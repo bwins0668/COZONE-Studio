@@ -397,10 +397,10 @@ def test_vhub_federated_search_streams_fast_sites_and_bounds_stragglers(
     assert vs_mod._CATALOG_WATCHDOG_DEFAULT_MS <= 2_800
     assert vs_mod._FEDERATED_WAVE_BUDGET_S <= 2.8
 
-    # Preserve all 34 VHub built-in sources
+    # Preserve all VHub built-in sources (34 core + 26 v1.1.0 expanded = 60 full / 58 Lite)
     vhub_registry.reload_registry()
-    assert len(vhub_registry.active_sources(lite_mode=False)) == 34
-    assert len(vhub_registry.active_sources(lite_mode=True)) == 32
+    assert len(vhub_registry.active_sources(lite_mode=False)) == 60
+    assert len(vhub_registry.active_sources(lite_mode=True)) == 58
 
     set_force_motion_for_tests(True)
     studio_theme.apply("obsidian", app=qapp, reduced_motion=False)

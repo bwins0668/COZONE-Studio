@@ -42,6 +42,7 @@ from ...core.vhub_models import (
     VhubSiteAdapter,
     VhubStreamResult,
     VhubVideoItem,
+    extract_av_code,
     filter_compliant_catalog_page,
     is_compliant_vhub_text,
 )
@@ -52,7 +53,7 @@ from .motion import motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .section_kit import Pager, PictureQueue, StateLine
 from .theme import studio_theme
-from .vhub_browser import VhubCookieJar, VhubGateDialog, make_vhub_profile, webengine_available
+from .vhub_browser import VhubCookieJar, VhubGateDialog, _ensure_wcag_contrast, make_vhub_profile, webengine_available
 from .vhub_player_bridge import VhubPlayerBridge
 from .vhub_widgets import (
     HOVER_PREVIEW_DELAY_MS,
@@ -162,6 +163,8 @@ class VhubSection(DbSectionPage):
         self._fed_worker: FnWorker | None = None
         self._fed_cancel_ev: threading.Event | None = None
         self._federated_active: bool = False
+        self._fast_maccms_only: bool = False
+        self._fast_maccms_top_k: int = 8
         self._fed_items: list[VhubVideoItem] = []
         self._fed_seen_urls: set[str] = set()
         self._fed_seen_keys: set[tuple[str, str]] = set()
@@ -173,8 +176,10 @@ class VhubSection(DbSectionPage):
         self._hover_preresolve_worker: FnWorker | None = None
         self._retry_action: Callable[[], None] = self._load_catalog
         self._empty_action: Callable[[], None] = self._load_catalog
+        self._empty_secondary_action: Callable[[], None] | None = None
         self._pending_challenge_url: str = ""
         self._pending_challenge_kind: str = "cloudflare"
+        self._pending_challenge_keyword: str = ""
         self._pending_challenge_retry: Callable[[], None] | None = None
 
         self._scroll_cover_timer = QTimer(self)
@@ -210,6 +215,8 @@ class VhubSection(DbSectionPage):
         self.player_bridge.resolve_item_requested.connect(self._on_player_resolve_next)
         if hasattr(self.player_bridge, "player_closed"):
             self.player_bridge.player_closed.connect(self._cancel_stream_resolution)
+        if hasattr(self.player_bridge, "fast_maccms_fallback_requested"):
+            self.player_bridge.fast_maccms_fallback_requested.connect(self._on_bridge_fast_maccms_fallback)
 
         # DPR-aware cover queue (12-thread bounded pool, 2x of 320x180 for crisp HiDPI supersampling)
         self.covers = PictureQueue(
@@ -345,7 +352,7 @@ class VhubSection(DbSectionPage):
         )
         root.addWidget(self.search_history_bar)
 
-        # Row 3: StateLine with retry + inline on-demand 「站点验证」 button
+        # Row 3: StateLine with retry + inline on-demand 「站点验证」 & 「高速直连源搜同款 / 切换最快直连源」 buttons
         self.state = StateLine(self)
         self.state.retry.connect(self._on_retry)
         self.verify_btn = QPushButton("站点验证", self.state)
@@ -357,9 +364,22 @@ class VhubSection(DbSectionPage):
         self.verify_btn.setAccessibleName("站点验证")
         self.verify_btn.clicked.connect(self._reopen_gate_dialog)
         self.verify_btn.hide()
+
+        self.fast_direct_btn = QPushButton("高速直连源搜同款", self.state)
+        self.fast_direct_btn.setObjectName("vhubFastDirectBtn")
+        self.fast_direct_btn.setProperty("pill", True)
+        self.fast_direct_btn.setAutoDefault(False)
+        self.fast_direct_btn.setCursor(Qt.PointingHandCursor)
+        self.fast_direct_btn.setToolTip("直连源搜同款或切最快源")
+        self.fast_direct_btn.setAccessibleName("高速直连源搜同款")
+        self.fast_direct_btn.clicked.connect(self._on_challenge_fast_direct_clicked)
+        self.fast_direct_btn.hide()
+
         state_lay = self.state.layout()
         if state_lay is not None:
-            state_lay.insertWidget(max(1, state_lay.count() - 1), self.verify_btn)
+            insert_idx = max(1, state_lay.count() - 1)
+            state_lay.insertWidget(insert_idx, self.verify_btn)
+            state_lay.insertWidget(insert_idx + 1, self.fast_direct_btn)
         root.addWidget(self.state)
 
         # Row 4: Content switcher (VhubGridSkeleton / VhubCardView / EmptyState)
@@ -391,6 +411,7 @@ class VhubSection(DbSectionPage):
             icon_name="tv",
             action_text="重试",
             on_action=self._on_empty_primary,
+            on_secondary=self._on_empty_secondary,
             parent=self.body_stack,
         )
         self.empty_state.title_lbl.setTextFormat(Qt.PlainText)
@@ -450,11 +471,12 @@ class VhubSection(DbSectionPage):
         else:
             self.preview_btn.setIcon(studio_theme.icon("volume_mute", "muted", 13))
         div = studio_theme.token("divider")
-        muted = studio_theme.token("muted")
-        text = studio_theme.token("text")
-        hover = studio_theme.token("hover")
-        accent = studio_theme.token("accent")
-        accent_bg = studio_theme.token("accent_bg")
+        inp_bg = studio_theme.color("input")
+        hov_bg = studio_theme.color("hover")
+        acc_bg_c = studio_theme.color("accent_bg")
+        muted_c = _ensure_wcag_contrast(studio_theme.color("muted"), inp_bg, 4.5)
+        text_c = _ensure_wcag_contrast(studio_theme.color("text"), hov_bg, 4.5)
+        acc_c = _ensure_wcag_contrast(studio_theme.color("accent"), acc_bg_c, 4.5)
         self.search_scope_btn.setStyleSheet(
             "QPushButton#vhubSearchScopeBtn {"
             " background: transparent;"
@@ -462,19 +484,71 @@ class VhubSection(DbSectionPage):
             f" border-left: 1px solid {div};"
             " border-radius: 0px;"
             " padding: 0px 10px;"
-            f" color: {muted};"
+            f" color: {muted_c.name()};"
             " font-weight: 500;"
             " }"
             "QPushButton#vhubSearchScopeBtn:hover {"
-            f" background: {hover};"
-            f" color: {text};"
+            f" background: {hov_bg.name()};"
+            f" color: {text_c.name()};"
             " }"
             "QPushButton#vhubSearchScopeBtn:checked {"
-            f" background: {accent_bg};"
-            f" color: {accent};"
+            f" background: {acc_bg_c.name()};"
+            f" color: {acc_c.name()};"
             " font-weight: 600;"
             " }"
         )
+        pill_bg_c = studio_theme.color("card2" if studio_theme.is_dark else "card")
+        pill_fg_c = _ensure_wcag_contrast(studio_theme.color("accent"), pill_bg_c, 4.5)
+        verify_fg_c = _ensure_wcag_contrast(studio_theme.color("text"), pill_bg_c, 4.5)
+        border_tok = studio_theme.token("qss_border")
+        self.verify_btn.setStyleSheet(
+            "QPushButton#vhubVerifyBtn {"
+            f" background: {pill_bg_c.name()};"
+            f" color: {verify_fg_c.name()};"
+            f" border: 1px solid {border_tok};"
+            " border-radius: 12px;"
+            " padding: 2px 10px;"
+            " font-weight: 500;"
+            " }"
+            "QPushButton#vhubVerifyBtn:hover {"
+            f" background: {hov_bg.name()};"
+            f" color: {text_c.name()};"
+            " }"
+        )
+        self.fast_direct_btn.setIcon(
+            studio_theme.icon("play", "accent", 12, color_override=pill_fg_c.name())
+        )
+        self.fast_direct_btn.setStyleSheet(
+            "QPushButton#vhubFastDirectBtn {"
+            f" background: {pill_bg_c.name()};"
+            f" color: {pill_fg_c.name()};"
+            f" border: 1px solid {border_tok};"
+            " border-radius: 12px;"
+            " padding: 2px 10px;"
+            " font-weight: 600;"
+            " }"
+            "QPushButton#vhubFastDirectBtn:hover {"
+            f" background: {hov_bg.name()};"
+            f" color: {text_c.name()};"
+            " }"
+        )
+        sec_btn = getattr(self.empty_state, "secondary_btn", None)
+        if sec_btn is not None:
+            sec_btn.setIcon(studio_theme.icon("play", "accent", 12, color_override=pill_fg_c.name()))
+            sec_btn.setStyleSheet(
+                "QPushButton {"
+                f" background: {pill_bg_c.name()};"
+                f" color: {pill_fg_c.name()};"
+                f" border: 1px solid {border_tok};"
+                " border-radius: 8px;"
+                " padding: 5px 14px;"
+                " font-weight: 600;"
+                " }"
+                "QPushButton:hover {"
+                f" background: {hov_bg.name()};"
+                f" color: {text_c.name()};"
+                " }"
+            )
 
     # ------------------------------------------------------------------ properties
     @property
@@ -637,6 +711,12 @@ class VhubSection(DbSectionPage):
     def on_enter(self, params: dict | None = None) -> None:
         params = dict(params or {})
         self._refresh_sources(preserve_current=True)
+        fast_kw = str(params.get("fast_maccms_query") or params.get("vhub_code") or "").strip()
+        if fast_kw:
+            self._first_enter = False
+            self._interrupted_catalog_query = None
+            self.search_across_fast_maccms(fast_kw)
+            return
         want = str(params.get("source") or params.get("module") or "").strip()
         if want and want in self.source_bar.source_keys():
             self._first_enter = False
@@ -710,14 +790,17 @@ class VhubSection(DbSectionPage):
         if was_loading and not self._has_bound_cards_for_current_query():
             self._clear_displayed_cards()
             self._empty_action = self._load_catalog
+            self._empty_secondary_action = None
             site_title = "" if self._federated_active else self._site_title_for(self._current_key)
             self.empty_state.set_content(
                 f"{site_title} 加载已暂停" if site_title else "加载已暂停",
                 "切换页面时已取消未完成的查询，返回后将自动继续或点击下方重试。",
                 icon_name="tv",
                 action_text=f"重试 {site_title}" if site_title else "重试",
+                secondary_text="",
             )
             self.body_stack.setCurrentWidget(self.empty_state)
+            self.fast_direct_btn.hide()
             self.state.set("", retry=False)
             self.state.hide()
         elif was_loading and self._has_bound_cards_for_current_query() and self._displayed_cached_at is not None:
@@ -991,6 +1074,8 @@ class VhubSection(DbSectionPage):
         return (str(site_key or "").strip(), str(category or ""), max(1, int(page or 1)), str(query or "").strip())
 
     def _current_query_sig(self) -> tuple[str, str, int, str]:
+        if self._fast_maccms_only and self._query:
+            return ("__fast_maccms__", "", 1, str(self._query or "").strip())
         if self.search_scope_btn.isChecked() and self._query:
             return ("__federated__", "", 1, str(self._query or "").strip())
         return self._catalog_cache_key(self._current_key, self._category, self._page, self._query)
@@ -1098,16 +1183,19 @@ class VhubSection(DbSectionPage):
             return
         self.stop_hover_preview()
         self._federated_active = False
+        self._fast_maccms_only = False
         if self._current_key != key or (self._displayed_query_sig is not None and self._displayed_query_sig[0] != key):
             self._clear_displayed_cards()
         self._current_key = key
         self.source_bar.select(key, emit=False, animate=True)
         self._page = 1
         self._query = ""
+        self._pending_challenge_keyword = ""
         self.search_edit.blockSignals(True)
         self.search_edit.clear()
         self.search_edit.blockSignals(False)
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
 
         adapter = self._current_adapter()
         cats = list(adapter.categories()) if adapter is not None else []
@@ -1185,6 +1273,7 @@ class VhubSection(DbSectionPage):
     def _on_category_changed(self, key: str) -> None:
         self.stop_hover_preview()
         self._federated_active = False
+        self._fast_maccms_only = False
         self._category = str(key or "")
         if self._more_cat is not None:
             self._more_cat.setCurrentIndex(0)
@@ -1201,6 +1290,7 @@ class VhubSection(DbSectionPage):
             return
         self.stop_hover_preview()
         self._federated_active = False
+        self._fast_maccms_only = False
         self._category = key
         self._query = ""
         self.search_edit.clear()
@@ -1209,12 +1299,131 @@ class VhubSection(DbSectionPage):
 
     def _on_search_scope_toggled(self, checked: bool) -> None:
         self.search_scope_btn.setText("全源" if checked else "本站")
+        if not checked:
+            self._fast_maccms_only = False
         self.stop_hover_preview()
 
     def _switch_to_federated_search(self) -> None:
+        self._fast_maccms_only = False
         self.search_scope_btn.setChecked(True)
         self._page = 1
         self._load_catalog()
+
+    def _pick_fastest_maccms_key(self) -> str:
+        """Select the lowest-latency enabled ``builtin_maccms`` (or direct fallback) source key."""
+        bar_key = self.source_bar.fastest_maccms_key(self._sources)
+        if bar_key:
+            return bar_key
+        available = set(self.source_bar.source_keys())
+        for entry in self._sources:
+            k = str(getattr(entry, "key", "") or "").strip()
+            if k in available and not getattr(entry, "requires_webengine", False):
+                return k
+        return ""
+
+    def _is_maccms_source_key(self, key: str) -> bool:
+        k = str(key or "").strip()
+        if not k:
+            return False
+        if k.lower().startswith("maccms_"):
+            return True
+        for entry in self._sources:
+            if getattr(entry, "key", "") == k:
+                return "maccms" in str(getattr(entry, "kind", "") or "").lower()
+        return False
+
+    def _is_web_source_blocked_error(self, error_text: str, *, item: Any = None) -> bool:
+        site_key = str(getattr(item, "site_key", "") or self._current_key or "").strip()
+        if self._is_maccms_source_key(site_key):
+            return False
+        low = str(error_text or "").lower()
+        return any(tok in low for tok in ("403", "cloudflare", "challenge", "验证"))
+
+    def _configure_fast_direct_cta(self, label: str, *, in_state_line: bool) -> None:
+        clean_label = str(label or "切换最快直连源").strip()
+        self.fast_direct_btn.setText(clean_label)
+        self.fast_direct_btn.setAccessibleName(clean_label)
+        self.fast_direct_btn.setVisible(bool(in_state_line))
+        sec_btn = getattr(self.empty_state, "secondary_btn", None)
+        if sec_btn is not None:
+            sec_btn.setObjectName("vhubEmptyFastDirectBtn")
+            sec_btn.setAccessibleName(clean_label)
+            sec_btn.setToolTip("直连源搜同款或切最快源")
+            self._apply_icons()
+
+    def switch_to_fastest_maccms(self) -> str:
+        """Switch directly to the lowest-latency enabled ``builtin_maccms`` source and reload."""
+        if not self._sources:
+            self._refresh_sources(preserve_current=True)
+        self._close_gate_dialog()
+        self._pending_challenge_url = ""
+        self._pending_challenge_retry = None
+        self._pending_challenge_keyword = ""
+        self.verify_btn.hide()
+        self.fast_direct_btn.hide()
+        best_key = self._pick_fastest_maccms_key()
+        if not best_key:
+            self.open_source_drawer()
+            return ""
+        self._first_enter = False
+        self._interrupted_catalog_query = None
+        self._select_source(best_key, force_reload=True)
+        return best_key
+
+    def search_across_fast_maccms(self, keyword: str, *, top_k: int = 8) -> str:
+        """Switch to cross-site search mode and concurrently query Top-8 fast ``builtin_maccms`` sources."""
+        kw = str(keyword or "").strip()
+        if not kw:
+            self.switch_to_fastest_maccms()
+            return self._catalog_req_id
+        if not self._sources:
+            self._refresh_sources(preserve_current=True)
+        self._first_enter = False
+        self._interrupted_catalog_query = None
+        self._close_gate_dialog()
+        self._pending_challenge_url = ""
+        self._pending_challenge_retry = None
+        self._pending_challenge_keyword = ""
+        self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_catalog_load()
+        self._cancel_stream_resolve(silent=True)
+        self.verify_btn.hide()
+        self.fast_direct_btn.hide()
+
+        self._query = kw
+        self.search_edit.blockSignals(True)
+        self.search_edit.setText(kw)
+        self.search_edit.blockSignals(False)
+        self._search_history.record(kw)
+        self._refresh_search_history_bar()
+
+        self._page = 1
+        self._fast_maccms_only = True
+        self._fast_maccms_top_k = max(1, int(top_k or 8))
+        self.search_scope_btn.setChecked(True)
+        self._retry_action = lambda q=kw, k=self._fast_maccms_top_k: self.search_across_fast_maccms(q, top_k=k)
+        self._load_federated_search(fast_maccms_only=True, top_k=self._fast_maccms_top_k)
+        return self._catalog_req_id
+
+    def trigger_fast_direct_fallback(self) -> str:
+        """Execute the ``403`` web challenge fallback: cross-search same code or switch to fastest MacCMS."""
+        kw = str(self._pending_challenge_keyword or self._query or "").strip()
+        if kw:
+            return self.search_across_fast_maccms(kw)
+        return self.switch_to_fastest_maccms()
+
+    def _on_challenge_fast_direct_clicked(self) -> None:
+        self.trigger_fast_direct_fallback()
+
+    def _on_bridge_fast_maccms_fallback(self, keyword: str) -> None:
+        if self._db_section_shut:
+            return
+        kw = str(keyword or "").strip()
+        if kw:
+            self.search_across_fast_maccms(kw)
+        else:
+            self.switch_to_fastest_maccms()
 
     def _refresh_search_history_bar(self) -> None:
         bar = getattr(self, "search_history_bar", None)
@@ -1241,6 +1450,7 @@ class VhubSection(DbSectionPage):
 
     def _on_search(self) -> None:
         self.stop_hover_preview()
+        self._fast_maccms_only = False
         kw = self.search_edit.text().strip()
         self._query = kw
         if kw:
@@ -1274,6 +1484,10 @@ class VhubSection(DbSectionPage):
     def _on_empty_primary(self) -> None:
         if callable(self._empty_action):
             self._empty_action()
+
+    def _on_empty_secondary(self) -> None:
+        if callable(self._empty_secondary_action):
+            self._empty_secondary_action()
 
     # ------------------------------------------------------------------ catalog loading
     def _cancel_federated_search(self) -> None:
@@ -1325,30 +1539,44 @@ class VhubSection(DbSectionPage):
 
     def _show_no_sources_empty(self) -> None:
         self._empty_action = self.open_source_drawer
+        self._empty_secondary_action = None
         self.empty_state.set_content(
             "未启用可用视频源",
-            "点击下方「源管理」启用内置源或添加公开 MacCMS VOD JSON / 网页源。",
+            "点击下方「源管理」启用内置源或添加公开 MacCMS VOD JSON / XML / 网页源。",
             icon_name="sliders",
             action_text="打开源管理",
+            secondary_text="",
         )
         self.pager.set(1, False)
         self.state.set("")
         self.body_stack.setCurrentWidget(self.empty_state)
 
     def _show_lite_source_notice(self, title: str) -> None:
-        static_alt = next((s.key for s in self._sources if not getattr(s, "requires_webengine", False)), "")
+        static_alt = self._pick_fastest_maccms_key() or next(
+            (s.key for s in self._sources if not getattr(s, "requires_webengine", False)),
+            "",
+        )
+        self._empty_secondary_action = None
+        sec_text = ""
         if static_alt:
             self._empty_action = lambda k=static_alt: self._select_source(k, force_reload=True)
             act_text = "切换到直连源"
+            if self._query:
+                self._pending_challenge_keyword = self._query
+                self._empty_secondary_action = self._on_challenge_fast_direct_clicked
+                sec_text = "高速直连源搜同款"
         else:
             self._empty_action = self.open_source_drawer
             act_text = "打开源管理"
         self.empty_state.set_content(
             f"{title} 需要完整版组件",
-            "当前 Lite 构建不含内置页面引擎；请切换其他直连视频源，或在源管理中添加公开 MacCMS VOD JSON 源。",
+            "当前 Lite 构建不含内置页面引擎；请切换其他直连视频源，或在源管理中添加公开 MacCMS VOD JSON / XML 源。",
             icon_name="shield",
             action_text=act_text,
+            secondary_text=sec_text,
         )
+        if sec_text:
+            self._configure_fast_direct_cta(sec_text, in_state_line=False)
         self.pager.set(1, False)
         self.state.set("")
         self.body_stack.setCurrentWidget(self.empty_state)
@@ -1368,6 +1596,14 @@ class VhubSection(DbSectionPage):
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
+        if self._fast_maccms_only and self.search_scope_btn.isChecked() and self._query:
+            self._retry_action = lambda q=self._query, k=self._fast_maccms_top_k: self.search_across_fast_maccms(
+                q, top_k=k
+            )
+            self._load_federated_search(fast_maccms_only=True, top_k=self._fast_maccms_top_k)
+            return
+        self._fast_maccms_only = False
         self._retry_action = self._load_catalog
 
         if self.search_scope_btn.isChecked() and self._query:
@@ -1391,12 +1627,14 @@ class VhubSection(DbSectionPage):
             else:
                 self._clear_displayed_cards()
                 self._empty_action = self._load_catalog
+                self._empty_secondary_action = None
                 site_title = self._site_title_for(self._current_key)
                 self.empty_state.set_content(
                     f"{site_title} 视频源不可用" if site_title else "视频源不可用",
                     "未找到该视频源适配器",
                     icon_name="alert",
                     action_text=f"重试 {site_title}" if site_title else "重试",
+                    secondary_text="",
                 )
                 self.body_stack.setCurrentWidget(self.empty_state)
                 self.state.set("未找到该视频源适配器", retry=False)
@@ -1531,15 +1769,53 @@ class VhubSection(DbSectionPage):
         indexed_targets.sort(key=_wave_priority)
         return [(key, title, ad, cookies) for _idx, key, title, ad, cookies in indexed_targets]
 
-    def _load_federated_search(self) -> None:
+    def _collect_fast_maccms_targets(
+        self,
+        query: str,
+        *,
+        top_k: int = 8,
+    ) -> list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]]:
+        cap = max(1, int(top_k or 8))
+        pool = list(self._sources) if self._sources else list(vhub_registry.active_sources(lite_mode=True) or [])
+        fast_entries = vhub_registry.top_fast_maccms_sources(limit=cap, sources=pool)
+        targets: list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]] = []
+        seen_keys: set[str] = set()
+        for entry in fast_entries:
+            key = str(getattr(entry, "key", "") or "").strip()
+            if not key or key in seen_keys or not getattr(entry, "enabled", True):
+                continue
+            adapter = vhub_registry.get_adapter(key)
+            if adapter is None:
+                continue
+            seen_keys.add(key)
+            title = str(getattr(entry, "title", "") or getattr(adapter, "title", "") or key).strip()
+            try:
+                search_url = adapter.build_search_url(query, page=1)
+            except Exception:  # noqa: BLE001
+                search_url = getattr(adapter, "active_base", "")
+            cookies = self._cookies_for(search_url)
+            targets.append((key, title, adapter, cookies or None))
+            if len(targets) >= cap:
+                break
+        if targets:
+            return targets
+        return self._collect_federated_targets(query)[:cap]
+
+    def _load_federated_search(self, *, fast_maccms_only: bool = False, top_k: int = 8) -> None:
         query = self._query
-        targets = self._collect_federated_targets(query)
+        targets = (
+            self._collect_fast_maccms_targets(query, top_k=top_k)
+            if fast_maccms_only
+            else self._collect_federated_targets(query)
+        )
         if not targets:
             self._federated_active = False
+            self._fast_maccms_only = False
             self._show_no_sources_empty()
             return
 
         self._federated_active = True
+        self._fast_maccms_only = bool(fast_maccms_only)
         self._fed_items = []
         self._fed_seen_urls = set()
         self._fed_seen_keys = set()
@@ -1559,7 +1835,8 @@ class VhubSection(DbSectionPage):
         self.pager.set(1, False)
         self.body_stack.setCurrentWidget(self.skeleton)
         self.state.show()
-        self.state.set(f"正在全源搜索「{query}」…", retry=False)
+        scope_prefix = "正在跨高速直连源搜索" if fast_maccms_only else "正在全源搜索"
+        self.state.set(f"{scope_prefix}「{query}」…", retry=False)
         self._start_catalog_watchdog()
 
         wave_budget_s = max(0.05, float(self._federated_budget_s))
@@ -1739,8 +2016,9 @@ class VhubSection(DbSectionPage):
                 QTimer.singleShot(0, self, self._want_covers)
 
         self.state.show()
+        scope_label = "高速直连源搜索" if self._fast_maccms_only else "全源搜索"
         self.state.set(
-            f"全源搜索「{self._query}」：{len(self._fed_items)} 条（{done_count}/{total_count} 源）",
+            f"{scope_label}「{self._query}」：{len(self._fed_items)} 条（{done_count}/{total_count} 源）",
             retry=False,
         )
 
@@ -1766,24 +2044,27 @@ class VhubSection(DbSectionPage):
             self._displayed_query_sig = None
             self._displayed_cached_at = None
             self._empty_action = self._load_catalog
+            self._empty_secondary_action = self._switch_to_federated_search if self._fast_maccms_only else None
             self.empty_state.set_content(
                 "没有找到视频",
-                "已搜索全部可用源，换个关键词试试。",
+                "已搜索高速直连源，可改搜全部可用源或换个关键词。" if self._fast_maccms_only else "已搜索全部可用源，换个关键词试试。",
                 icon_name="search",
                 action_text="重新搜索",
+                secondary_text="改搜全源" if self._fast_maccms_only else "",
             )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state.set("")
             return
 
         self.body_stack.setCurrentWidget(self.card_view)
+        prefix = "高速直连源共" if self._fast_maccms_only else "全源共"
         if timed_out_sites > 0:
             self.state.set(
-                f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源，已跳过慢源）",
+                f"{prefix} {len(self._fed_items)} 条（{ok_sites}/{total} 源，已跳过慢源）",
                 retry=False,
             )
         else:
-            self.state.set(f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源）", retry=False)
+            self.state.set(f"{prefix} {len(self._fed_items)} 条（{ok_sites}/{total} 源）", retry=False)
         QTimer.singleShot(0, self, self._want_covers)
 
     def _on_catalog_loaded(self, req_id: str, page_obj: Any) -> None:
@@ -1808,6 +2089,7 @@ class VhubSection(DbSectionPage):
         self._req_sig_map.pop(req_id, None)
         self._catalog_req_id = ""
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
 
         if not isinstance(page_obj, VhubCatalogPage):
             raw_page = VhubCatalogPage(
@@ -1860,6 +2142,7 @@ class VhubSection(DbSectionPage):
             self.card_model.set_items(())
             self._displayed_query_sig = None
             self._displayed_cached_at = None
+            self._empty_secondary_action = None
             if self._query and not self.search_scope_btn.isChecked() and len(self._sources) > 1:
                 self._empty_action = self._switch_to_federated_search
                 self.empty_state.set_content(
@@ -1867,6 +2150,7 @@ class VhubSection(DbSectionPage):
                     "当前站点无匹配结果，可改搜全部已启用源。",
                     icon_name="search",
                     action_text="改搜全源",
+                    secondary_text="",
                 )
             else:
                 self._empty_action = self._load_catalog
@@ -1875,6 +2159,7 @@ class VhubSection(DbSectionPage):
                     "换个关键词、分类或切换到其他视频源试试。",
                     icon_name="search" if self._query else "tv",
                     action_text="重新加载",
+                    secondary_text="",
                 )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state.set("")
@@ -2104,11 +2389,15 @@ class VhubSection(DbSectionPage):
             return
         self._pending_challenge_url = str(url or "")
         self._pending_challenge_kind = str(kind or "cloudflare")
+        self._pending_challenge_keyword = (self._query or extract_av_code(self._pending_challenge_url)).strip()
         self._pending_challenge_retry = self._load_catalog
         self._retry_action = self._load_catalog
+        has_fast_alt = bool(self._pick_fastest_maccms_key())
+        cta_label = "高速直连源搜同款" if self._pending_challenge_keyword else "切换最快直连源"
         if self._has_bound_cards_for_current_query():
             self.body_stack.setCurrentWidget(self.card_view)
             self.verify_btn.show()
+            self._configure_fast_direct_cta(cta_label, in_state_line=has_fast_alt)
             self.state.show()
             self.state.set("该站点需要人工验证，通过后自动继续载入目录", retry=True)
         else:
@@ -2116,14 +2405,19 @@ class VhubSection(DbSectionPage):
             self._displayed_query_sig = None
             self._displayed_cached_at = None
             self.verify_btn.hide()
+            self.fast_direct_btn.hide()
             self._empty_action = self._reopen_gate_dialog
+            self._empty_secondary_action = self._on_challenge_fast_direct_clicked if has_fast_alt else None
             site_title = "" if self._federated_active else self._site_title_for(self._current_key)
             self.empty_state.set_content(
                 f"{site_title} 需要完成站点验证" if site_title else "需要完成站点验证",
-                "请点击下方按钮打开验证窗口，通过后自动继续。",
+                "请点击下方按钮打开验证窗口，或直接切换至高速直连源。",
                 icon_name="shield",
                 action_text="站点验证",
+                secondary_text=cta_label if has_fast_alt else "",
             )
+            if has_fast_alt:
+                self._configure_fast_direct_cta(cta_label, in_state_line=False)
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state.set("该站点需要人工验证，通过后自动继续载入目录", retry=False)
             self.state.hide()
@@ -2150,7 +2444,11 @@ class VhubSection(DbSectionPage):
         msg = str(error_text or "目录加载失败")
         self._retry_action = self._load_catalog
         cur_sig = self._current_query_sig()
-        cached_entry = None if cur_sig[0] == "__federated__" else self._get_cached_catalog_entry(cur_sig)
+        cached_entry = (
+            None
+            if cur_sig[0] in ("__federated__", "__fast_maccms__")
+            else self._get_cached_catalog_entry(cur_sig)
+        )
         if cached_entry is not None and cached_entry[1].items:
             wall_ts, cached_page = cached_entry
             if cached_page.categories:
@@ -2176,14 +2474,26 @@ class VhubSection(DbSectionPage):
 
         self._clear_displayed_cards()
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
         self._empty_action = self._load_catalog
+        offer_fast_alt = self._is_web_source_blocked_error(msg) and bool(self._pick_fastest_maccms_key())
+        if offer_fast_alt:
+            self._pending_challenge_keyword = self._query.strip()
+            cta_label = "高速直连源搜同款" if self._pending_challenge_keyword else "切换最快直连源"
+            self._empty_secondary_action = self._on_challenge_fast_direct_clicked
+        else:
+            cta_label = ""
+            self._empty_secondary_action = None
         site_title = "" if self._federated_active else self._site_title_for(self._current_key)
         self.empty_state.set_content(
             f"{site_title} 目录加载失败" if site_title else "目录加载失败",
             msg,
             icon_name="alert",
             action_text=f"重试 {site_title}" if site_title else "重试",
+            secondary_text=cta_label,
         )
+        if cta_label:
+            self._configure_fast_direct_cta(cta_label, in_state_line=False)
         self.body_stack.setCurrentWidget(self.empty_state)
         self.state.set(msg, retry=True)
         self.state.hide()
@@ -2422,6 +2732,7 @@ class VhubSection(DbSectionPage):
         self._cancel_hover_preresolve()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
         if not self._federated_active:
             cur_key = str(self._current_key or "").strip()
             item_site = str(getattr(item, "site_key", "") or "").strip()
@@ -2523,14 +2834,30 @@ class VhubSection(DbSectionPage):
 
         self._pending_challenge_url = str(url or (item.url if item is not None else ""))
         self._pending_challenge_kind = str(kind or "cloudflare")
+        raw_kw = ""
         if item is not None:
+            raw_kw = (
+                str(getattr(item, "code", "") or "").strip()
+                or extract_av_code(str(getattr(item, "title", "") or ""))
+                or extract_av_code(self._pending_challenge_url)
+                or self._query.strip()
+                or str(getattr(item, "title", "") or "").strip()
+            )
             self._pending_challenge_retry = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
             self._retry_action = self._pending_challenge_retry
+        else:
+            raw_kw = (self._query or extract_av_code(self._pending_challenge_url)).strip()
+        self._pending_challenge_keyword = raw_kw
+        has_fast_alt = bool(self._pick_fastest_maccms_key())
+        cta_label = "高速直连源搜同款" if raw_kw else "切换最快直连源"
         if self._has_visible_cards():
             self.verify_btn.show()
+            self._configure_fast_direct_cta(cta_label, in_state_line=has_fast_alt)
+            self.state.show()
             self.state.set("播放前需完成站点验证，通过后自动继续", retry=True)
         else:
             self.verify_btn.hide()
+            self.fast_direct_btn.hide()
             self.state.set("播放前需完成站点验证，通过后自动继续", retry=False)
             self.state.hide()
         site_title = self._site_title_for(getattr(item, "site_key", "")) if item is not None else ""
@@ -2548,6 +2875,22 @@ class VhubSection(DbSectionPage):
         if item is not None:
             self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
         msg = str(error_text or "媒体流解析失败")
+        if self._has_visible_cards() and self._is_web_source_blocked_error(msg, item=item) and self._pick_fastest_maccms_key():
+            raw_kw = ""
+            if item is not None:
+                raw_kw = (
+                    str(getattr(item, "code", "") or "").strip()
+                    or extract_av_code(str(getattr(item, "title", "") or ""))
+                    or extract_av_code(str(getattr(item, "url", "") or ""))
+                    or self._query.strip()
+                    or str(getattr(item, "title", "") or "").strip()
+                )
+            self._pending_challenge_keyword = raw_kw
+            self._configure_fast_direct_cta(
+                "高速直连源搜同款" if raw_kw else "切换最快直连源",
+                in_state_line=True,
+            )
+            self.state.show()
         self.state.set(f"解析失败：{msg}", retry=self._has_visible_cards())
 
     def _on_player_resolve_next(self, item: Any) -> None:
@@ -2595,9 +2938,11 @@ class VhubSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 pass
         self.verify_btn.hide()
+        self.fast_direct_btn.hide()
         retry = self._pending_challenge_retry
         self._pending_challenge_retry = None
         self._pending_challenge_url = ""
+        self._pending_challenge_keyword = ""
         if callable(retry):
             retry()
 
@@ -2606,8 +2951,12 @@ class VhubSection(DbSectionPage):
             return
         if self._pending_challenge_url and self._has_visible_cards():
             self.verify_btn.show()
+            if self._pick_fastest_maccms_key():
+                cta_label = "高速直连源搜同款" if self._pending_challenge_keyword else "切换最快直连源"
+                self._configure_fast_direct_cta(cta_label, in_state_line=True)
         else:
             self.verify_btn.hide()
+            self.fast_direct_btn.hide()
 
     # ------------------------------------------------------------------ source management drawer
     def open_source_drawer(self) -> VhubSourceDrawer:
@@ -2633,3 +2982,6 @@ class VhubSection(DbSectionPage):
             return
         if prev not in keys:
             self._select_source(self._pick_initial_source(), force_reload=True)
+
+
+VhubSectionPage = VhubSection

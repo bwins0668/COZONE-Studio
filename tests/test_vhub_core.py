@@ -394,23 +394,25 @@ EXPECTED_ARCHIVED_KEYS = frozenset(
 
 def test_registry_all_28_builtin_adapters_and_lite_filtering() -> None:
     active_full = vr.active_sources(lite_mode=False)
-    assert tuple(s.key for s in active_full) == EXPECTED_ACTIVE_KEYS
-    assert len(active_full) == 34
+    full_keys = tuple(s.key for s in active_full)
+    assert full_keys[: len(EXPECTED_ACTIVE_KEYS)] == EXPECTED_ACTIVE_KEYS
+    assert set(EXPECTED_ACTIVE_KEYS).issubset(full_keys)
+    assert len(active_full) == 60
     assert all(s.enabled and s.kind != "archived_legacy" for s in active_full)
 
-    # Every one of the 34 built-in adapters loads cleanly via get_adapter(key)
-    for key in EXPECTED_ACTIVE_KEYS:
+    # Every built-in adapter loads cleanly via get_adapter(key)
+    for key in full_keys:
         adapter = vr.get_adapter(key)
         assert adapter is not None, f"missing adapter for {key}"
         assert adapter.key == key
         assert adapter.active_base.startswith(("http://", "https://")), key
 
-    # Lite mode returns exact 32 static sources (excluding WebEngine-only jable & avple)
+    # Lite mode returns 58 static sources (excluding WebEngine-only jable & avple)
     active_lite = vr.active_sources(lite_mode=True)
-    assert len(active_lite) == 32
+    assert len(active_lite) == 58
     assert all(not s.requires_webengine for s in active_lite)
     assert {s.key for s in active_full if s.requires_webengine} == EXPECTED_WEBENGINE_KEYS
-    assert {s.key for s in active_lite} == set(EXPECTED_ACTIVE_KEYS) - EXPECTED_WEBENGINE_KEYS
+    assert {s.key for s in active_lite} == set(full_keys) - EXPECTED_WEBENGINE_KEYS
 
     # Add custom MacCMS VOD JSON source -> visible in BOTH Full and Lite!
     entry = vr.add_custom_source("测试片库", "https://vod.example.org/api.php/provide/vod/")

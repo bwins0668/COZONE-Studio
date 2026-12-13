@@ -183,9 +183,10 @@ def _build_candidates(
 class VhubPlayerBridge(QObject):
     """Owns one lazily created :class:`JavdbPlayerWindow` for 聚合视频 playback."""
 
-    resolve_item_requested = Signal(object)  # VhubVideoItem
-    playback_started = Signal(object)        # VhubVideoItem
+    resolve_item_requested = Signal(object)       # VhubVideoItem
+    playback_started = Signal(object)             # VhubVideoItem
     player_closed = Signal()
+    fast_maccms_fallback_requested = Signal(str)  # normalized code or title keyword
 
     def __init__(
         self,
@@ -426,6 +427,23 @@ class VhubPlayerBridge(QObject):
     ) -> bool:
         """Start playback strictly if ``play_gen`` matches the current generation."""
         return self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
+
+    def request_fast_maccms_fallback(self, item: Any = None, *, keyword: str = "") -> str:
+        """Cancel blocked web stream resolution and emit ``fast_maccms_fallback_requested`` with code/title."""
+        if self._shut:
+            return ""
+        from ...core.vhub_models import extract_av_code
+
+        target = item if item is not None else (self._pending_item or self._current_item)
+        kw = _clean_line(keyword)
+        if not kw and target is not None:
+            raw_code = _clean_line(getattr(target, "code", ""))
+            raw_title = _clean_line(getattr(target, "title", ""))
+            raw_url = str(getattr(target, "url", "") or "").strip()
+            kw = raw_code or extract_av_code(raw_title) or extract_av_code(raw_url) or raw_title
+        self.cancel_pending(bump_generation=True)
+        self.fast_maccms_fallback_requested.emit(kw)
+        return kw
 
     # ------------------------------------------------------------------ public api
     def play_stream(

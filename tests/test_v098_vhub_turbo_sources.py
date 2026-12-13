@@ -146,15 +146,19 @@ def test_28_builtin_sources_lite_mode_and_compliance_filters():
     from cozone.core.vhub_sites.redtube import create_adapter as make_redtube
     from cozone.core.vhub_sites.tnaflix import create_adapter as make_tnaflix
 
-    # A. Exact 34 sources in full mode, exact 32 in lite_mode=True, with zero QtWebEngine import.
+    # A. Preserves all 34 v1.0 core sources in exact prefix order within the 60 active sources (58 in lite_mode=True).
     full_entries = vhub_registry.active_sources(lite_mode=False)
-    assert tuple(e.key for e in full_entries) == EXPECTED_28_KEYS
-    assert len(full_entries) == 34
+    full_keys = tuple(e.key for e in full_entries)
+    assert full_keys[: len(EXPECTED_28_KEYS)] == EXPECTED_28_KEYS
+    assert set(EXPECTED_28_KEYS).issubset(full_keys)
+    assert len(full_entries) == 60
 
     lite_entries = vhub_registry.active_sources(lite_mode=True)
-    expected_lite = tuple(k for k in EXPECTED_28_KEYS if k not in EXPECTED_WEBENGINE_KEYS)
-    assert tuple(e.key for e in lite_entries) == expected_lite
-    assert len(lite_entries) == 32
+    expected_lite_prefix = tuple(k for k in EXPECTED_28_KEYS if k not in EXPECTED_WEBENGINE_KEYS)
+    lite_keys = tuple(e.key for e in lite_entries)
+    assert lite_keys[: len(expected_lite_prefix)] == expected_lite_prefix
+    assert set(lite_keys) == set(full_keys) - EXPECTED_WEBENGINE_KEYS
+    assert len(lite_entries) == 58
     # Verify zero QtWebEngine import in a clean Lite-mode Python process (immune to earlier GUI test imports).
     probe = subprocess.run(
         [
@@ -163,7 +167,7 @@ def test_28_builtin_sources_lite_mode_and_compliance_filters():
             (
                 "import sys; from cozone.core import vhub_registry as r; "
                 "ents = r.active_sources(lite_mode=True); "
-                "assert len(ents) == 32; "
+                "assert len(ents) == 58; "
                 "[r.get_adapter(e.key) for e in ents]; "
                 "assert 'PySide6.QtWebEngineCore' not in sys.modules; "
                 "assert 'PySide6.QtWebEngineWidgets' not in sys.modules"

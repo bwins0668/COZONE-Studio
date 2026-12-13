@@ -49,12 +49,16 @@ from .vhub_models import (
     VhubStreamResult,
     VhubSubtitleTrack,
     VhubVideoItem,
+    _ensure_maccms_adapter_xml_compatible,
     detect_challenge_kind,
     extract_av_code,
     filter_compliant_catalog_page,
     is_direct_media_url,
     is_hls_url,
+    is_maccms_xml_text,
     normalize_relative_url,
+    parse_maccms_payload_dict,
+    parse_maccms_xml_payload,
     validate_vhub_url,
 )
 
@@ -628,6 +632,25 @@ def extract_static_streams(
 
     raw_candidates: list[tuple[int, str, str]] = []  # (source_tier_bonus, hint, raw_url)
     raw_subtitles: list[tuple[str, str, str]] = []
+
+    # 0. MacCMS standard XML (<rss><list><video><dl><dd>) safe DTD-free stream extraction
+    if is_maccms_xml_text(doc):
+        try:
+            xml_payload = parse_maccms_xml_payload(doc)
+        except ValueError:
+            xml_payload = {}
+        for row in xml_payload.get("list") or ():
+            if not isinstance(row, dict):
+                continue
+            play_str = str(row.get("vod_play_url") or "").strip()
+            for group in play_str.split("$$$"):
+                for seg in group.split("#"):
+                    seg_clean = seg.strip()
+                    if not seg_clean:
+                        continue
+                    hint_lbl, stream_u = seg_clean.split("$", 1) if "$" in seg_clean else ("xml_hls", seg_clean)
+                    if stream_u.strip():
+                        raw_candidates.append((28, hint_lbl.strip() or "xml_hls", stream_u.strip()))
 
     # 1. Dean Edwards unpacked JS blocks (highest confidence)
     unpacked_blocks = unpack_dean_edwards(doc)
@@ -2005,12 +2028,17 @@ class VhubCatalogLoader(QObject):
         self.loaded.emit(req_id, catalog)
 
 
+_ensure_maccms_adapter_xml_compatible()
+
 __all__ = [
     "AD_AND_POPUP_DOMAIN_BLOCKLIST",
     "VhubCatalogLoader",
     "VhubStreamResolver",
     "extract_static_streams",
     "is_blocked_ad_url",
+    "is_maccms_xml_text",
+    "parse_maccms_payload_dict",
+    "parse_maccms_xml_payload",
     "shutdown_all_hidden_pages",
     "unpack_dean_edwards",
     "webengine_available",
