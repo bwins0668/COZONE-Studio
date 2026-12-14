@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core.global_resume_hub import ResumeEntry, is_private_portal_entry
 from ..task_model import fmt_bytes
 from .motion import (
     AnimatedProgressTracker,
@@ -64,11 +65,17 @@ def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallba
         fb = QColor(fallback_hex)
         if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
             return fb.name()
-    light = QColor("#ffffff")
-    dark = QColor("#09090b")
+    candidates = [
+        QColor(studio_theme.token(tok))
+        for tok in ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
+    ]
+    valid_cands = [c for c in candidates if c.isValid()]
     if not bg.isValid():
-        return fg.name() if fg.isValid() else "#ffffff"
-    return light.name() if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark.name()
+        if fg.isValid():
+            return fg.name()
+        return valid_cands[0].name() if valid_cands else studio_theme.token("text")
+    best = max(valid_cands, key=lambda c: _wcag_contrast(c, bg))
+    return best.name()
 
 
 def _measure_text_height(font: QFont, sample: str = "中文下载Agqy0123456789") -> int:
@@ -185,6 +192,8 @@ class MiniFloatingPill(QFrame):
         self._queued: int = 0
         self._avg_pct: float = 0.0
         self._icon_sz: int = 13
+        self._badge_tone: str = "muted"
+        self._resume_hint: ResumeEntry | None = None
         self._tracker = AnimatedProgressTracker(0.26)
 
         lay = QHBoxLayout(self)
@@ -199,14 +208,25 @@ class MiniFloatingPill(QFrame):
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(2)
         self._info_lay = info
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+        self._top_info_row = top_row
         self.speed_lbl = QLabel("空闲", self)
         self.speed_lbl.setProperty("role", "strong")
         self.speed_lbl.setAccessibleName("当前下载速度")
         self.speed_lbl.setFont(_scaled_mono_font(self, 0.97, bold=True))
+        self.state_badge = QLabel("待命", self)
+        self.state_badge.setObjectName("studioMiniPillBadge")
+        self.state_badge.setAccessibleName("浮条状态徽章")
+        self.state_badge.setAlignment(Qt.AlignCenter)
+        top_row.addWidget(self.speed_lbl)
+        top_row.addWidget(self.state_badge, 0, Qt.AlignVCenter)
+        top_row.addStretch(1)
         self.sub_lbl = QLabel("拖拽链接至此下载", self)
         self.sub_lbl.setProperty("role", "muted")
         self.sub_lbl.setAccessibleName("当前队列状态")
-        info.addWidget(self.speed_lbl)
+        info.addLayout(top_row)
         info.addWidget(self.sub_lbl)
         lay.addLayout(info, 1)
 
@@ -285,6 +305,58 @@ class MiniFloatingPill(QFrame):
             self.ring.update()
         self.update()
 
+    def _set_badge(self, text: str, tone: str = "muted") -> None:
+        if not _qt_valid(self):
+            return
+        clean = str(text or "待命").strip() or "待命"
+        self._badge_tone = tone if tone in ("muted", "ok", "warn", "err", "accent") else "muted"
+        self.state_badge.setText(clean)
+
+    def _apply_badge_style(self, ui_font: QFont | None = None) -> tuple[int, int]:
+        if not _qt_valid(self) or not _qt_valid(self.state_badge):
+            return (0, 0)
+        tone_map = {
+            "ok": ("ok_bg", "ok", "border_strong"),
+            "warn": ("warn_bg", "warn", "border_strong"),
+            "err": ("err_bg", "err", "border_strong"),
+            "accent": ("accent_bg", "accent", "border_strong"),
+            "muted": ("card2", "muted", "border"),
+        }
+        bg_tok, fg_tok, brd_tok = tone_map.get(self._badge_tone, tone_map["muted"])
+        bg_hex = studio_theme.token("card" if self._drag_hover else bg_tok)
+        brd_hex = studio_theme.token("accent" if self._drag_hover else brd_tok)
+        fg_hex = _ensure_contrast(
+            studio_theme.token(fg_tok),
+            bg_hex,
+            min_ratio=4.5,
+            fallback_hex=studio_theme.token("text"),
+        )
+
+        if ui_font is None:
+            app = QApplication.instance()
+            ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+        badge_pt = round(max(8.0, base_pt * 0.86), 1)
+        badge_font = QFont(ui_font)
+        badge_font.setPointSizeF(badge_pt)
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        self.state_badge.setFont(badge_font)
+
+        lbl_txt = self.state_badge.text().strip() or "待命"
+        badge_th = _measure_text_height(badge_font, f"{lbl_txt}准备中100%Agqy")
+        badge_py = max(1, round(badge_th * 0.12))
+        badge_px = max(7, round(badge_th * 0.40))
+        badge_h = max(20, badge_th + 2 * badge_py + 4)
+        rad = badge_h // 2
+        badge_w = max(40, QFontMetrics(badge_font).horizontalAdvance(lbl_txt) + 2 * badge_px + 6)
+        self.state_badge.setFixedSize(badge_w, badge_h)
+        self.state_badge.setStyleSheet(
+            f"QLabel#studioMiniPillBadge {{ color: {fg_hex}; background: {bg_hex}; "
+            f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
+            f"padding: {badge_py}px {badge_px}px; }}"
+        )
+        return (badge_w, badge_h)
+
     def _sync_metrics_layout(
         self,
         *,
@@ -300,22 +372,26 @@ class MiniFloatingPill(QFrame):
         speed_font = _scaled_mono_font(self, 0.97, bold=True)
         self.speed_lbl.setFont(speed_font)
         self.sub_lbl.setFont(ui_font)
+        badge_w, badge_h = self._apply_badge_style(ui_font)
 
-        speed_h = _measure_text_height(speed_font, "↓ 999.9 MB/s 空闲解析准备中Agqy")
-        sub_h = _measure_text_height(ui_font, "拖拽链接至此下载 99% Agqy")
+        cur_speed = self.speed_lbl.text().strip() or "↓ 99.9 MB/s"
+        cur_sub = self.sub_lbl.text().strip() or "2 进行 · 9 排队 · 99%"
+        speed_h = _measure_text_height(speed_font, f"{cur_speed} ↓ 999.9 MB/s 空闲解析准备中Agqy")
+        sub_h = _measure_text_height(ui_font, f"{cur_sub} 拖拽链接至此下载 99% Agqy")
         self.speed_lbl.setMinimumHeight(speed_h + 2)
         self.sub_lbl.setMinimumHeight(sub_h + 2)
 
-        v_pad = max(7, round(max(speed_h, sub_h) * 0.35))
+        top_row_h = max(speed_h + 2, badge_h)
+        v_pad = max(7, round(max(top_row_h, sub_h) * 0.32))
         info_gap = max(2, round(sub_h * 0.12))
         self._info_lay.setSpacing(info_gap)
         self._root_lay.setContentsMargins(12, v_pad, 10, v_pad)
 
-        pill_h = max(56, speed_h + sub_h + info_gap + 2 * v_pad + 8)
-        ring_sz = max(32, min(44, pill_h - 2 * v_pad))
+        pill_h = max(56, top_row_h + sub_h + 2 + info_gap + 2 * v_pad + 8)
+        ring_sz = max(32, min(48, pill_h - 2 * v_pad))
         self.ring.setFixedSize(ring_sz, ring_sz)
 
-        btn_sz = max(28, min(38, round(pill_h * 0.50)))
+        btn_sz = max(28, min(42, round(pill_h * 0.50)))
         self._icon_sz = max(13, round(btn_sz * 0.46))
         rad = btn_sz // 2
         card_hex = studio_theme.token("card")
@@ -335,14 +411,42 @@ class MiniFloatingPill(QFrame):
             btn.setIconSize(QSize(self._icon_sz, self._icon_sz))
             btn.setStyleSheet(btn_qss)
 
-        speed_w = QFontMetrics(speed_font).horizontalAdvance("↓ 99.9 MB/s")
-        sub_w = QFontMetrics(ui_font).horizontalAdvance("2 进行 · 9 排队 · 99%")
-        text_w = max(speed_w, sub_w)
-        pill_w = max(348, min(520, 12 + ring_sz + 8 + text_w + 14 + 3 * btn_sz + 8 + 10))
+        speed_fm = QFontMetrics(speed_font)
+        sub_fm = QFontMetrics(ui_font)
+        speed_w = max(speed_fm.horizontalAdvance(cur_speed), speed_fm.horizontalAdvance("↓ 99.9 MB/s"))
+        top_w = speed_w + 6 + badge_w + 4
+        sub_w = max(sub_fm.horizontalAdvance(cur_sub), sub_fm.horizontalAdvance("2 进行 · 9 排队 · 99%"))
+        text_w = max(top_w, sub_w)
+        needed_w = 12 + ring_sz + 8 + text_w + 14 + 3 * btn_sz + 8 + 10
+        avail = self._target_screen_geometry()
+        max_cap_w = max(360, avail.width() - 16) if (avail is not None and not avail.isEmpty()) else 720
+        pill_w = max(348, min(max_cap_w, needed_w))
         if self.width() != pill_w or self.height() != pill_h:
             self.setFixedSize(pill_w, pill_h)
             if self.isVisible():
                 self.clamp_to_screen(margin=8)
+
+    def verify_layout_fit(self) -> dict[str, bool]:
+        """Verify zero vertical/horizontal text clipping and child containment at current DPI."""
+        if self.layout() is not None:
+            self.layout().activate()
+        checks: dict[str, bool] = {}
+        for key, lbl in (
+            ("speed_lbl", self.speed_lbl),
+            ("state_badge", self.state_badge),
+            ("sub_lbl", self.sub_lbl),
+        ):
+            txt = lbl.text().strip()
+            fm = QFontMetrics(lbl.font())
+            req_h = max(fm.height(), fm.boundingRect(txt or "Ag").height())
+            req_w = fm.horizontalAdvance(txt)
+            checks[f"{key}_no_v_clip"] = lbl.contentsRect().height() >= req_h
+            checks[f"{key}_no_h_clip"] = lbl.width() >= req_w
+        checks["children_contained"] = all(
+            self.rect().contains(w.geometry())
+            for w in (self.ring, self.pause_btn, self.restore_btn, self._close_btn)
+        )
+        return checks
 
     def _sync_pill_icons(self, _name: str = "") -> None:
         if not _qt_valid(self):
@@ -403,10 +507,15 @@ class MiniFloatingPill(QFrame):
         p.drawRoundedRect(r, rad, rad)
 
         if studio_theme.is_dark and not self._drag_hover:
+            sheen = QColor(studio_theme.token("text"))
+            s_zero = QColor(sheen)
+            s_zero.setAlpha(0)
+            s_mid = QColor(sheen)
+            s_mid.setAlpha(32)
             hi = QLinearGradient(rad, 0.0, r.width() - rad, 0.0)
-            hi.setColorAt(0.0, QColor(255, 255, 255, 0))
-            hi.setColorAt(0.5, QColor(255, 255, 255, 32))
-            hi.setColorAt(1.0, QColor(255, 255, 255, 0))
+            hi.setColorAt(0.0, s_zero)
+            hi.setColorAt(0.5, s_mid)
+            hi.setColorAt(1.0, s_zero)
             p.setPen(QPen(hi, 1.0))
             p.drawLine(QPointF(rad, 1.6), QPointF(r.width() - rad, 1.6))
         p.end()
@@ -425,19 +534,34 @@ class MiniFloatingPill(QFrame):
         self._music_title = clean if self._music_playing else ""
         self._refresh_status()
 
+    def set_resume_hint(self, entry: ResumeEntry | None) -> bool:
+        """Bind an optional public-workspace resume entry for idle pill hint (rejects private portals)."""
+        if entry is None or not isinstance(entry, ResumeEntry) or is_private_portal_entry(entry):
+            self._resume_hint = None
+            self._refresh_status()
+            return False
+        self._resume_hint = entry
+        self._status_ready = True
+        self._refresh_status()
+        return True
+
     def _refresh_status(self) -> None:
-        """Single explicit status state machine (download > music playing > idle)."""
+        """Single explicit status state machine (download > music playing > public resume hint > idle)."""
         if not self._status_ready:
             return
         if self._paused:
             self.speed_lbl.setText("队列已暂停")
             self.sub_lbl.setText(f"等待 {self._queued} · 点击继续下载")
+            self._set_badge("已暂停", "warn")
         elif self._speed_bps > 0:
             self.speed_lbl.setText(f"↓ {fmt_bytes(self._speed_bps)}/s")
             self.sub_lbl.setText(f"{self._running} 进行 · {self._queued} 排队 · {int(self._avg_pct)}%")
+            pct_txt = f"{int(round(self._avg_pct))}%" if self._avg_pct > 0 else "下载中"
+            self._set_badge(pct_txt, "ok")
         elif self._running > 0:
             self.speed_lbl.setText("解析 / 准备中…")
             self.sub_lbl.setText(f"{self._running} 活跃 · {self._queued} 排队")
+            self._set_badge("准备中", "accent")
         elif self._music_playing and self._music_title:
             if self._hover_peek:
                 self.speed_lbl.setText("♪ 正在播放音乐")
@@ -445,9 +569,17 @@ class MiniFloatingPill(QFrame):
             else:
                 self.speed_lbl.setText(f"♪ {self._music_title[:16]}")
                 self.sub_lbl.setText("正在播放")
+            self._set_badge("播放中", "accent")
+        elif self._resume_hint is not None:
+            rh = self._resume_hint
+            self.speed_lbl.setText("空闲")
+            self.sub_lbl.setText(f"上次：{rh.title[:16]}")
+            self._set_badge(rh.workspace_label, "accent")
         else:
             self.speed_lbl.setText("空闲")
             self.sub_lbl.setText("拖拽链接至此下载")
+            self._set_badge("待命", "muted")
+        self._sync_metrics_layout()
 
     def update_metrics(self, *, speed_bps: float, running: int, queued: int, avg_pct: float, paused: bool) -> None:
         self._paused = bool(paused)
@@ -572,6 +704,7 @@ class MiniFloatingPill(QFrame):
         if md is not None and (md.hasUrls() or md.hasText()):
             self._drag_hover = True
             self.speed_lbl.setText("松手立即加入下载")
+            self._set_badge("投放", "accent")
             self.apply_theme()
             event.acceptProposedAction()
             return
