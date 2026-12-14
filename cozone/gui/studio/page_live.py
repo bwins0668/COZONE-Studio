@@ -1176,10 +1176,10 @@ class LiveHubPage(QWidget):
         self._update_stage_panel()
 
     def _load_prefs(self) -> dict:
-        return load_live_prefs(self._prefs_path)
+        return load_live_prefs() if self._prefs_path is None else load_live_prefs(self._prefs_path)
 
     def _save_prefs(self, patch: dict) -> bool:
-        return save_live_prefs(patch, self._prefs_path)
+        return save_live_prefs(patch) if self._prefs_path is None else save_live_prefs(patch, self._prefs_path)
 
     def _ensure_directory_cards_built(self) -> None:
         if self._directory_cards_built:
@@ -3306,7 +3306,7 @@ class LiveHubPage(QWidget):
         self._apply_filters(preserve_scroll=True, preserve_order=True)
 
         # Multi-source station rotation: latency-first across backup_urls / lines / same-station lines
-        if self._station_total_backups > 0:
+        if not self._is_paused and self._station_total_backups > 0:
             if self.auto_failover_check.isChecked() and self._station_backup_step < min(
                 MAX_STATION_BACKUP_HOPS, self._station_total_backups
             ):

@@ -954,6 +954,16 @@ class DbPortalOverlay(QWidget):
         )
         _try("window_fullscreen_requested", self._on_section_window_fullscreen)
         _try("chrome_visibility_requested", self._set_chrome_visible)
+        _try("cross_section_search_requested", self._on_cross_section_search)
+
+    def _on_cross_section_search(self, code: str) -> None:
+        clean = str(code or "").strip()
+        if not clean:
+            return
+        if self.switch_section(_VHUB_SECTION_KEY, {"fast_maccms_query": clean}):
+            vhub = self._sections.get(_VHUB_SECTION_KEY)
+            if vhub is not None and hasattr(vhub, "search_across_fast_maccms"):
+                vhub.search_across_fast_maccms(clean)
 
     def _on_segment_changed(self, key: str) -> None:
         if self.switch_section(str(key), {}) or self._closing:

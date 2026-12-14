@@ -148,19 +148,37 @@ _RESOLVER_VOD_KINDS: tuple[str, ...] = ("maccms_json", "maccms_xml", "m3u_playli
 
 def _try_get_health_router():
     """Soft-import optional shared ``cozone.core.source_health_router`` when available."""
-    try:
-        from . import source_health_router as _shr  # type: ignore[attr-defined]
+    import importlib
+    import sys
 
-        return _shr
+    mod = sys.modules.get("cozone.core.source_health_router")
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module("cozone.core.source_health_router")
     except Exception:
         return None
+
+
+def _resolve_router_targets(shr):
+    targets = [shr]
+    for getter_name in ("shared_source_router", "default_router"):
+        getter = getattr(shr, getter_name, None)
+        if callable(getter):
+            try:
+                inst = getter()
+                if inst is not None:
+                    targets.append(inst)
+            except Exception:
+                pass
+    return targets
 
 
 def _router_record_health(source_id: str, *, ok: bool, latency_ms: int) -> None:
     shr = _try_get_health_router()
     if shr is None:
         return
-    for target in (shr, getattr(shr, "default_router", lambda: None)() if callable(getattr(shr, "default_router", None)) else None):
+    for target in _resolve_router_targets(shr):
         if target is None:
             continue
         for fn_name in ("record_source_health", "record_outcome", "record"):
@@ -185,7 +203,7 @@ def _router_query_latency_ms(source_id: str) -> int:
     shr = _try_get_health_router()
     if shr is None:
         return 0
-    for target in (shr, getattr(shr, "default_router", lambda: None)() if callable(getattr(shr, "default_router", None)) else None):
+    for target in _resolve_router_targets(shr):
         if target is None:
             continue
         for fn_name in ("get_source_latency_ms", "get_ewma_ms", "get_latency_ms"):

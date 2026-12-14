@@ -483,10 +483,22 @@ def _extract_dynamic_source_item(
         "SITE",
         "BASE_URL",
         "ORIGIN",
+        "SEARCH_API",
+        "META_API",
     ):
         v = getattr(raw, attr, None)
         if isinstance(v, str) and v.strip():
             urls_raw.append(v.strip())
+    if not urls_raw:
+        target_cls = raw if isinstance(raw, type) else type(raw)
+        for cls in getattr(target_cls, "__mro__", ()):
+            cls_mod = sys.modules.get(getattr(cls, "__module__", ""))
+            for mod_attr in ("API", "SITE", "ROOT", "BASE_URL"):
+                mv = getattr(cls_mod, mod_attr, None) if cls_mod is not None else None
+                if isinstance(mv, str) and mv.strip().startswith(("http://", "https://")):
+                    urls_raw.append(mv.strip())
+            if urls_raw:
+                break
     if info_obj is not None:
         hp = getattr(info_obj, "homepage", None)
         if isinstance(hp, str) and hp.strip():
@@ -1045,6 +1057,7 @@ def _discover_online_comic_sources() -> list[PoolSourceItem]:
             "list_comic_sources",
             "all_comic_sources",
             "create_open_comic_sources",
+            "build_open_comic_sources",
             "get_open_comic_sources",
             "comic_sources",
         ):

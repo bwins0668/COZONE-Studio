@@ -637,7 +637,8 @@ class LiveMP4Recorder:
         exe = ffmpeg_exe or resolve_ffmpeg_exe()
         if not exe:
             raise RuntimeError("未找到内置 FFmpeg 组件")
-        self.url = cleaned_url
+        self.url = str(url or "").strip()
+        self._ffmpeg_input = cleaned_url
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._exe = exe
@@ -719,7 +720,7 @@ class LiveMP4Recorder:
             "-y",
             *http_opts,
             "-i",
-            self.url,
+            self._ffmpeg_input,
             "-map",
             "0:v:0?",
             "-map",

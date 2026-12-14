@@ -426,6 +426,7 @@ def test_s13_shimmer_skeleton_under_16ms_switch_and_zero_orphan_popups(
 
     from cozone.gui.studio.window import StudioWindow
 
+    pre_existing_top = set(QApplication.topLevelWidgets())
     opts = settings_mod.Settings(out_dir=str(tmp_path / "dl"))
     opts.check_updates = False
     win = StudioWindow(opts, start_in_tray=False, resume_restored=False)
@@ -503,7 +504,7 @@ def test_s13_shimmer_skeleton_under_16ms_switch_and_zero_orphan_popups(
 
         orphans = [
             w for w in QApplication.topLevelWidgets()
-            if w is not win and w.isVisible()
+            if w is not win and w not in pre_existing_top and w.isVisible()
         ]
         assert orphans == [], f"Found visible orphan top-level popups after leaving Live page: {orphans}"
     finally:

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from .motion import ShimmerSkeleton
+from .skeleton_views import retire_layout_widget
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
 
@@ -929,14 +930,13 @@ class AlbumDetailView(QWidget):
                     continue
                 w = item.widget()
                 if w is not None:
-                    w.hide()
                     cb = getattr(w, "_clock_binding", None)
                     if cb is not None and hasattr(cb, "close"):
                         try:
                             cb.close()
                         except Exception:
                             pass
-                    w.deleteLater()
+                    retire_layout_widget(w, None)
                     continue
                 sub = item.layout()
                 if sub is not None:

@@ -748,6 +748,9 @@ class StudioWindow(QMainWindow):
         self._refresh_lib_badge_cache()
         self._refresh_kw_badge_cache()
         self._refresh_shell_badges()
+        from ...core.app_updater import register_pre_update_drain_hook
+
+        self._unreg_update_drain = register_pre_update_drain_hook(self._drain_before_update_handoff)
         if self._should_check_app_updates():
             QTimer.singleShot(1800, self, self._start_background_app_update_check)
 
@@ -1144,6 +1147,10 @@ class StudioWindow(QMainWindow):
         self.omnibar.win_minimize_clicked.connect(self.showMinimized)
         self.omnibar.win_maximize_clicked.connect(self._toggle_maximize)
         self.omnibar.win_close_clicked.connect(self.close)
+        if hasattr(self.omnibar, "resume_requested"):
+            self.omnibar.resume_requested.connect(self._on_global_resume_requested)
+            self.omnibar.refresh_resume_suggestions()
+            QTimer.singleShot(0, self.omnibar.refresh_resume_suggestions)
 
         # IntentPopover actions
         self.popover.submit_requested.connect(self._submit_from_omnibar)
@@ -4681,10 +4688,68 @@ class StudioWindow(QMainWindow):
         w.start()
         return 0
 
+    def _on_global_resume_requested(self, entry_obj: object) -> None:
+        data = (
+            entry_obj.to_dict()
+            if hasattr(entry_obj, "to_dict")
+            else (entry_obj if isinstance(entry_obj, dict) else {})
+        )
+        ws = str(data.get("workspace") or "").strip().lower()
+        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+        if ws == "cinema":
+            from ...core.cinema_store import WatchHistoryEntry
+
+            self.switch_workspace("cinema", target_page="cinema_discover")
+            pg = self._ensure_cinema_page()
+            wh = WatchHistoryEntry(
+                item_key=str(payload.get("item_key") or data.get("item_id") or ""),
+                title=str(payload.get("title") or data.get("title") or ""),
+                poster_url=str(payload.get("poster_url") or ""),
+                source_id=str(payload.get("source_id") or ""),
+                vod_id=str(payload.get("vod_id") or ""),
+                detail_url=str(payload.get("detail_url") or ""),
+                route_name=str(payload.get("route_name") or ""),
+                episode_index=int(payload.get("episode_index") or 0),
+                episode_name=str(payload.get("episode_name") or ""),
+                episode_url=str(payload.get("episode_url") or ""),
+                position_ms=int(payload.get("position_ms") or 0),
+                duration_ms=int(payload.get("duration_ms") or 0),
+                updated_at=float(data.get("updated_at") or 0.0),
+            )
+            if hasattr(pg, "_resume_history_entry"):
+                pg._resume_history_entry(wh)
+        elif ws == "ebook":
+            self.switch_workspace("ebook", target_page="ebook_reader")
+            bid = str(payload.get("book_id") or data.get("item_id") or "")
+            if bid and hasattr(self.page_ebook, "open_book_by_id"):
+                self.page_ebook.open_book_by_id(bid)
+        elif ws == "music":
+            self.switch_workspace("music", target_page="music_player")
+            pg = self._ensure_music_page()
+            if not getattr(pg, "_queue", None) and hasattr(pg, "_restore_last_session"):
+                pg._restore_last_session()
+        elif ws == "live":
+            self.switch_workspace("live", target_page="live_home")
+
+    def _drain_before_update_handoff(self) -> None:
+        from PySide6.QtCore import QMetaObject, QThread
+
+        if QThread.currentThread() is self.thread():
+            self.shutdown()
+        else:
+            QMetaObject.invokeMethod(self, "shutdown", Qt.BlockingQueuedConnection)
+
     def shutdown(self) -> None:
         if self._shut:
             return
         self._shut = True
+        unreg = getattr(self, "_unreg_update_drain", None)
+        self._unreg_update_drain = None
+        if callable(unreg):
+            try:
+                unreg()
+            except Exception:
+                pass
         self._closing = True
         self._portal_shell_takeover = False
         self._pending_hide_portal_close = False
