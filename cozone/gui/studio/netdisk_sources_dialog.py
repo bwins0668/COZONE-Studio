@@ -481,6 +481,8 @@ class NetdiskSourcesDialog(QDialog):
         add_menu = QMenu(self.add_source_btn)
         add_menu.addAction("PanSou / PanSeek API", lambda: self._add_preset("pansou_api"))
         add_menu.addAction("WordPress 资源站", lambda: self._add_preset("wp_json"))
+        add_menu.addAction("RSS / Atom 订阅源", lambda: self._add_preset("rss_atom_web"))
+        add_menu.addAction("Discourse 社区 JSON", lambda: self._add_preset("discourse_api"))
         add_menu.addAction("网页直连资源站", lambda: self._add_preset("html_detail_web"))
         add_menu.addAction("Telegram 公开频道", lambda: self._add_preset("tg_web"))
         add_menu.addSeparator()
@@ -811,6 +813,28 @@ class NetdiskSourcesDialog(QDialog):
                 enabled=True,
                 needs_proxy=False,
                 note="搜索页自动抓取前 3 篇同源详情页中的各网盘分享链接与提取码",
+            )
+        elif kind == "rss_atom_web":
+            src = NetdiskSource(
+                id=sid,
+                name="自定义 RSS / Atom 订阅源",
+                kind="rss_atom_web",
+                endpoint="https://example.com/feed",
+                platforms=ALL_SEARCH_PLATFORMS,
+                enabled=True,
+                needs_proxy=False,
+                note="支持软件站、影视站、无损音乐站与开源仓库的 RSS/Atom XML 检索",
+            )
+        elif kind == "discourse_api":
+            src = NetdiskSource(
+                id=sid,
+                name="自定义 Discourse 社区源",
+                kind="discourse_api",
+                endpoint="https://discourse.example/search.json?q={keyword}",
+                platforms=ALL_SEARCH_PLATFORMS,
+                enabled=True,
+                needs_proxy=False,
+                note="填写 Discourse 社区 /search.json?q={keyword} 接口以提取分享帖",
             )
         else:
             src = NetdiskSource(

@@ -33,6 +33,11 @@ from .netdisk_search_models import (
     normalize_platform,
     parse_size_bytes,
 )
+from .netdisk_source_health import (
+    DEAD_SOURCE_COOLDOWN_SECS,
+    NetdiskSourceCircuitBreaker,
+    is_dead_source_error,
+)
 from .share_probe import probe_netdisk_hit
 
 _EXPLICIT_SIZE_RE = re.compile(
@@ -80,7 +85,7 @@ _DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000\uff0c\u3002\uff1b\uff09\u3011]+", re.I)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000\uff0c\u3002\uff1b\uff08\uff09\u3010\u3011]+", re.I)
 _MAGNET_RE = re.compile(r"magnet:\?[^\s<>\"'`\u3000\uff0c\u3002\uff1b\uff09\u3011]+", re.I)
 _LANZOU_URL_RE = re.compile(
     r"https?://[a-z0-9.-]*(?:lanzou[a-z]?|lanzn|woozooo)\.(?:com|cn|net)/[A-Za-z0-9_./?=&%-]+(?:#[^\s<>\"'`\u3000\uff0c\uff0c\u3002\uff1b\uff09\u3011]+)?",
@@ -97,15 +102,30 @@ _JUNK_ASSET_RE = re.compile(
 )
 _HTTPS_UPGRADE_HOSTS: frozenset[str] = frozenset({
     "pan.baidu.com",
+    "yun.baidu.com",
     "pan.quark.cn",
     "drive.uc.cn",
     "fast.uc.cn",
     "www.alipan.com",
+    "alipan.com",
     "www.aliyundrive.com",
+    "aliyundrive.com",
     "pan.xunlei.com",
     "www.123pan.com",
+    "123pan.com",
+    "www.123pan.cn",
+    "123pan.cn",
     "www.123684.com",
+    "123684.com",
     "www.123865.com",
+    "123865.com",
+    "www.123912.com",
+    "123912.com",
+    "www.123592.com",
+    "123592.com",
+    "caiyun.139.com",
+    "yun.139.com",
+    "cloud.189.cn",
 })
 _META_CHARSET_RE = re.compile(rb'<meta[^>]+charset=["\']?\s*([a-zA-Z0-9_-]{2,24})', re.I)
 
@@ -165,19 +185,32 @@ _CODE_QUERY_KEYS: frozenset[str] = frozenset({
 _NON_CODE_TOKENS: frozenset[str] = frozenset({
     "top", "home", "list", "main", "share", "index", "content", "comments",
     "footer", "header", "download", "null", "none", "void", "http", "https", "undefined",
+    "html", "htm", "json", "true", "false",
 })
 _SHARE_CODE_VALID_RE = re.compile(r"^[A-Za-z0-9]{3,16}$")
 _HASH_LABELED_CODE_RE = re.compile(
-    r"^(?:(?:提取码|访问码|提取密码|访问密码|提取|密码|口令)\s*[:：=\s]*|"
+    r"^(?:(?:提取码|访问码|提取密码|访问密码|分享密码|取件码|提取|密码|口令)\s*[:：=\s]*|"
     r"(?:pwd|code|pass|passcode|password|p)\s*[:：=\s]+)"
     r"([A-Za-z0-9]{3,16})$",
     re.I,
 )
 _HASH_BARE_CODE_RE = re.compile(r"^([A-Za-z0-9]{4,8})$")
 _PROSE_HASH_CODE_RE = re.compile(
-    r"#\s*(?:提取码|访问码|提取密码|访问密码|密码|口令|pwd|code)\s*(?:为|是)?\s*[:：=\s]*([A-Za-z0-9]{3,16})(?![A-Za-z0-9/])",
+    r"#\s*(?:提取码|访问码|提取密码|访问密码|分享密码|取件码|密码|口令|pwd|code)\s*(?:为|是)?\s*[:：=\s]*([A-Za-z0-9]{3,16})(?![A-Za-z0-9/])",
     re.I,
 )
+_EXTENDED_PROSE_CODE_RE = re.compile(
+    r"(?<!解压)(?<!压缩)(?<!压缩包)(?<!解压缩)"
+    r"(?<!unpack_)(?<!unpack-)(?<!unpack )"
+    r"(?<!unzip_)(?<!unzip-)(?<!unzip )"
+    r"(?<!archive_)(?<!archive-)(?<!archive )"
+    r"(?<![A-Za-z0-9_])"
+    r"(?:提取码|访问码|提取密码|访问密码|分享密码|网盘密码|取件码|提取|密码|口令|pwd|passcode|code)"
+    r"(?:/(?:提取码|访问码|密码|口令))?"
+    r"\s*(?:为|是)?\s*(?:[:：=\s]\s*|[\[【(（]\s*)([A-Za-z0-9]{3,12})(?![A-Za-z0-9/])",
+    re.I,
+)
+_NO_CODE_HINT_RE = re.compile(r"(?:无需|免|没有|无|不需|不需要)\s*(?:提取码|访问码|密码|口令)")
 
 
 def normalize_share_code(raw: str) -> str:
@@ -242,6 +275,11 @@ def extract_share_code(url: str, context: str = "") -> str:
         cand = normalize_share_code(text_pwd(ctx_str) or "")
         if cand:
             return cand
+        m_ext = _EXTENDED_PROSE_CODE_RE.search(ctx_str)
+        if m_ext:
+            cand = normalize_share_code(m_ext.group(1))
+            if cand:
+                return cand
     return ""
 
 
@@ -360,8 +398,250 @@ def _stopped(stop) -> bool:
 _MAX_REDIRECTS = 5
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 _LIVE_CONNECT_TIMEOUT_S = 1.2
-_LIVE_ADAPTER_TIMEOUT_S = 2.2
-_LIVE_WALL_BUDGET_S = 2.55
+_LIVE_ADAPTER_TIMEOUT_S = 2.8
+_LIVE_WALL_BUDGET_S = 3.2
+
+_EXT_PAN123_HOST_RE = re.compile(r"(?:^|\.)(?:123pan|123684|123865|123912|123592)\.(?:com|cn)$", re.I)
+_EXT_LANZOU_HOST_RE = re.compile(
+    r"(?:^|\.)(?:lanzou[a-z]?|lanzn|lanzv|lanpw|ilanzou|woozooo)\.(?:com|cn|net)$",
+    re.I,
+)
+_EXT_ALI_HOST_RE = re.compile(r"(?:^|\.)(?:alipan|aliyundrive)\.com$", re.I)
+_EXT_UC_HOST_RE = re.compile(r"(?:^|\.)(?:drive|fast)\.uc\.cn$", re.I)
+_EXT_QUARK_HOST_RE = re.compile(r"(?:^|\.)pan\.quark\.cn$", re.I)
+_EXT_BAIDU_HOST_RE = re.compile(r"(?:^|\.)(?:pan|yun)\.baidu\.com$", re.I)
+_EXT_XUNLEI_HOST_RE = re.compile(r"(?:^|\.)pan\.xunlei\.com$", re.I)
+_EXT_139_HOST_RE = re.compile(r"(?:^|\.)(?:(?:caiyun|yun)\.139\.com|feixin\.10086\.cn)$", re.I)
+_EXT_189_HOST_RE = re.compile(r"(?:^|\.)cloud\.189\.cn$", re.I)
+
+_SPECIAL_SHARE_RE = re.compile(r"(?:thunder|flashget|qqdl)://[A-Za-z0-9+/=_-]+", re.I)
+_BARE_NETDISK_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9./:])("
+    r"(?:pan\.quark\.cn|(?:www\.)?(?:alipan|aliyundrive)\.com|(?:pan|yun)\.baidu\.com|"
+    r"(?:www\.)?(?:123pan|123684|123865|123912|123592)\.(?:com|cn)|"
+    r"(?:drive|fast)\.uc\.cn|pan\.xunlei\.com|"
+    r"[a-z0-9-]+\.(?:lanzou[a-z]?|lanzn|lanzv|lanpw|ilanzou|woozooo)\.(?:com|cn|net)|"
+    r"(?:caiyun|yun)\.139\.com|feixin\.10086\.cn|cloud\.189\.cn)"
+    r"/[^\s<>\"'`(\[\u3000\uff0c\u3002\uff1b\uff08\uff09\u3010\u3011]+)",
+    re.I,
+)
+_TAG_LINK_ATTR_RE = re.compile(
+    r"<[a-zA-Z0-9]+\b[^>]*?(?:href|data-url|data-href|data-link|data-clipboard-text)\s*=\s*[\"']([^\"']+)[\"'][^>]*>",
+    re.I,
+)
+_TAG_DATA_PWD_RE = re.compile(
+    r"(?:data-pwd|data-code|data-pass|data-password|data-extract-code)\s*=\s*[\"']([^\"']+)[\"']",
+    re.I,
+)
+_BLOCK_BREAK_RE = re.compile(
+    r"(?:</(?:p|div|li|tr|td|blockquote|section|article|h[1-6])\b|<br\b|[\r\n])",
+    re.I,
+)
+_NEXT_LINK_START_RE = re.compile(
+    r"(?:https?://|magnet:\?|(?:thunder|flashget|qqdl)://|<a\b)",
+    re.I,
+)
+_REDIRECT_QUERY_KEYS: frozenset[str] = frozenset({
+    "url", "target", "u", "goto", "to", "link", "jump", "redirect", "dest",
+})
+
+
+def _resolve_adapter_platform(raw_type: str, url: str) -> str:
+    """Resolve netdisk platform including newly added 123684/123865/123592, alipan, uc, 139, and lanzou mirrors."""
+    plat = normalize_platform(raw_type, url)
+    if plat:
+        return plat
+    if url:
+        host = (urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
+        if _EXT_PAN123_HOST_RE.search(host):
+            return "pan123"
+        if _EXT_LANZOU_HOST_RE.search(host):
+            return "lanzou"
+        if _EXT_ALI_HOST_RE.search(host):
+            return "aliyun"
+        if _EXT_UC_HOST_RE.search(host):
+            return "uc"
+        if _EXT_QUARK_HOST_RE.search(host):
+            return "quark"
+        if _EXT_BAIDU_HOST_RE.search(host):
+            return "baidu"
+        if _EXT_XUNLEI_HOST_RE.search(host):
+            return "xunlei"
+        if _EXT_139_HOST_RE.search(host):
+            return "cloud139"
+        if _EXT_189_HOST_RE.search(host):
+            return "cloud189"
+    return ""
+
+
+def _unwrap_article_share_url(raw_u: str) -> str:
+    """Unwrap special schemes, share shorteners, and blog /go?url=... (URL-encoded or Base64) jump links."""
+    import base64 as _b64
+    from .router import decode_special_link, unwrap_share_url
+
+    s = html.unescape(str(raw_u or "")).replace(r"\/", "/").strip()
+    if not s:
+        return ""
+    if s.lower().startswith(("thunder://", "flashget://", "qqdl://")):
+        s = decode_special_link(s) or s
+    elif not s.lower().startswith(("http://", "https://", "magnet:")):
+        if _BARE_NETDISK_URL_RE.match(s):
+            s = "https://" + s
+    unwrapped = unwrap_share_url(s)
+    if _resolve_adapter_platform("", unwrapped):
+        return unwrapped
+    try:
+        sp = urlsplit(unwrapped)
+    except ValueError:
+        return unwrapped
+    if sp.query:
+        for k, v in parse_qsl(sp.query, keep_blank_values=False):
+            if k.strip().lower() not in _REDIRECT_QUERY_KEYS:
+                continue
+            cand = unquote(v.strip())
+            if cand.lower().startswith(("http://", "https://", "magnet:")):
+                inner = unwrap_share_url(cand)
+                if _resolve_adapter_platform("", inner):
+                    return inner
+            if re.fullmatch(r"[A-Za-z0-9+/=_-]{16,}", v.strip()):
+                token = v.strip()
+                pad = (-len(token)) % 4
+                try:
+                    raw_b = (
+                        _b64.urlsafe_b64decode(token + ("=" * pad))
+                        if ("-" in token or "_" in token)
+                        else _b64.b64decode(token + ("=" * pad))
+                    )
+                    dec = raw_b.decode("utf-8", errors="ignore").strip()
+                    if dec.lower().startswith(("http://", "https://", "magnet:")):
+                        inner = unwrap_share_url(dec)
+                        if _resolve_adapter_platform("", inner):
+                            return inner
+                except Exception:
+                    pass
+    return unwrapped
+
+
+def _scoped_context_for_offset(body: str, end_pos: int) -> str:
+    """Extract strictly scoped extraction-code prose after a link without bleeding into neighboring links."""
+    if end_pos < 0 or end_pos >= len(body):
+        return ""
+    window = body[end_pos : end_pos + 320]
+    brk = _BLOCK_BREAK_RE.search(window)
+    same_block = window[: brk.start()] if brk else window
+    nxt_lk = _NEXT_LINK_START_RE.search(same_block)
+    if nxt_lk:
+        same_block = same_block[: nxt_lk.start()]
+    nxt_bare = _BARE_NETDISK_URL_RE.search(same_block)
+    if nxt_bare:
+        same_block = same_block[: nxt_bare.start()]
+    ctx = html.unescape(_HTML_TAG_RE.sub(" ", same_block)).strip()
+    if extract_share_code("", ctx) or _NO_CODE_HINT_RE.search(ctx) or not brk:
+        return ctx
+    # Peek one immediately adjacent URL-free line only when it explicitly carries an extraction-code label.
+    after = window[brk.end() :]
+    after_stripped = re.sub(r"^(?:\s*<(?:p|div|li|span|strong|b)\b[^>]*>\s*)+", "", after, flags=re.I)
+    brk2 = _BLOCK_BREAK_RE.search(after_stripped)
+    next_line_raw = after_stripped[: brk2.start()] if brk2 else after_stripped[:96]
+    if (
+        next_line_raw
+        and not _NEXT_LINK_START_RE.search(next_line_raw)
+        and not _BARE_NETDISK_URL_RE.search(next_line_raw)
+    ):
+        next_plain = html.unescape(_HTML_TAG_RE.sub(" ", next_line_raw)).strip()
+        if len(next_plain) <= 64 and extract_share_code("", next_plain):
+            return f"{ctx} {next_plain}".strip()
+    return ctx
+
+
+def _extract_article_netdisk_hits(
+    raw_blob: str,
+    *,
+    title: str,
+    date_text: str,
+    source: NetdiskSource,
+    channel: str,
+    target_platforms: set[str] | None = None,
+) -> list[NetdiskHit]:
+    """Deeply extract multi-netdisk share links and strictly scoped codes from WP/RSS/Discourse/HTML articles."""
+    if not raw_blob:
+        return []
+    body = raw_blob.replace(r"\/", "/")
+    plain = html.unescape(_HTML_TAG_RE.sub(" ", body))
+    candidates: list[tuple[str, str, int, bool]] = []  # (raw_url, explicit_pwd, end_pos_in_source, in_body)
+
+    for m in _TAG_LINK_ATTR_RE.finditer(body):
+        tag_txt = m.group(0)
+        raw_u = m.group(1)
+        m_pwd = _TAG_DATA_PWD_RE.search(tag_txt)
+        exp_pwd = m_pwd.group(1).strip() if m_pwd else ""
+        candidates.append((raw_u, exp_pwd, m.end(), True))
+
+    for pat in (_URL_RE, _MAGNET_RE, _SPECIAL_SHARE_RE):
+        for m in pat.finditer(plain):
+            candidates.append((m.group(0), "", m.end(), False))
+
+    for m in _BARE_NETDISK_URL_RE.finditer(plain):
+        candidates.append(("https://" + m.group(1), "", m.end(), False))
+
+    hits_by_url: dict[str, NetdiskHit] = {}
+    url_order: list[str] = []
+    for raw_u, exp_pwd, end_pos, in_body in candidates:
+        unwrapped = _unwrap_article_share_url(raw_u)
+        cleaned_raw = _clean_share_url(unwrapped)
+        if not cleaned_raw:
+            continue
+        plat = _resolve_adapter_platform("", cleaned_raw)
+        if not plat or (target_platforms and plat not in target_platforms):
+            continue
+        if in_body:
+            ctx = _scoped_context_for_offset(body, end_pos)
+        else:
+            raw_needle = raw_u[8:] if raw_u.startswith("https://") and raw_u not in body else raw_u
+            bpos = body.find(raw_needle)
+            if bpos >= 0:
+                ctx = _scoped_context_for_offset(body, bpos + len(raw_needle))
+            else:
+                ctx = _scoped_context_for_offset(plain, end_pos)
+        url, pwd = _clean_url_and_code(
+            cleaned_raw,
+            explicit_pwd=exp_pwd,
+            context=ctx,
+            extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+        )
+        if not url:
+            continue
+        sz_txt = _extract_size_hint(ctx, title, plain[:2400])
+        if url in hits_by_url:
+            prev = hits_by_url[url]
+            if (pwd and not prev.password) or (sz_txt and not prev.size_text):
+                hits_by_url[url] = NetdiskHit(
+                    platform=prev.platform,
+                    title=prev.title,
+                    url=prev.url,
+                    password=prev.password or pwd,
+                    size_text=prev.size_text or sz_txt,
+                    date_text=prev.date_text,
+                    source_id=prev.source_id,
+                    source_name=prev.source_name,
+                    channel=prev.channel,
+                    sources=prev.sources,
+                )
+            continue
+        url_order.append(url)
+        hits_by_url[url] = NetdiskHit(
+            platform=plat,
+            title=title or url,
+            url=url,
+            password=pwd,
+            size_text=sz_txt,
+            date_text=date_text,
+            source_id=source.id,
+            source_name=source.name,
+            channel=channel,
+            sources=(source.name,),
+        )
+    return [hits_by_url[u] for u in url_order]
 
 
 def _redirect_method(status: int, method: str) -> str:
@@ -493,7 +773,7 @@ def parse_pansou_response(
         cleaned_raw = _clean_share_url(raw_u)
         if not cleaned_raw:
             return
-        plat = normalize_platform(raw_type, cleaned_raw)
+        plat = _resolve_adapter_platform(raw_type, cleaned_raw)
         if not plat:
             return
         if target_platforms and plat not in target_platforms:
@@ -585,9 +865,10 @@ _PANSOU_BACKUP_ENDPOINTS: dict[str, tuple[str, ...]] = {
 }
 
 _PUBLIC_WP_BACKUP_ENDPOINTS: tuple[str, ...] = (
-    "https://www.ypojie.com/wp-json/wp/v2/posts",
-    "https://www.foxirj.com/wp-json/wp/v2/posts",
-    "https://www.qiuquan.cc/wp-json/wp/v2/posts",
+    "https://www.luochenzhimu.com/wp-json/wp/v2/posts",
+    "https://www.flysheep6.com/wp-json/wp/v2/posts",
+    "https://www.ittel.cn/wp-json/wp/v2/posts",
+    "https://www.freedidi.com/wp-json/wp/v2/posts",
 )
 
 _DEAD_PANSEARCH_HOSTS: frozenset[str] = frozenset({
@@ -701,6 +982,53 @@ def _search_public_wp_backups(
     return []
 
 
+def build_pansou_search_url(
+    endpoint: str,
+    keyword: str,
+    *,
+    target_platforms: set[str] | None = None,
+    channels: Iterable[str] = (),
+) -> str:
+    """Build a well-formed PanSou / PanSeek GET search URL with encoded query parameters (avoiding bare 400 errors)."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        raise ValueError("PanSou 源未配置接口地址")
+    kw_val = (keyword or "").strip() or "potplayer"
+    if "{keyword}" in ep or "{query}" in ep:
+        q_enc = quote(kw_val, safe="")
+        built = ep.replace("{keyword}", q_enc).replace("{query}", q_enc)
+        sp = urlsplit(built)
+        existing_keys = {k.lower() for k, _ in parse_qsl(sp.query, keep_blank_values=True)}
+        extra: list[tuple[str, str]] = []
+        if "res" not in existing_keys:
+            extra.append(("res", "merge"))
+        if target_platforms and not set(ALL_NETDISK_FILTER_PLATFORMS).issubset(target_platforms) and "cloud_types" not in existing_keys:
+            cts = sorted({PLATFORM_TO_PANSOU_TYPE[p] for p in target_platforms if p in PLATFORM_TO_PANSOU_TYPE})
+            if cts:
+                extra.append(("cloud_types", ",".join(cts)))
+        if extra:
+            sep = "&" if sp.query else "?"
+            return f"{built}{sep}{urlencode(extra)}"
+        return built
+
+    sp = urlsplit(ep)
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(sp.query, keep_blank_values=False)
+        if k.lower() not in {"kw", "keyword", "q", "res", "cloud_types", "channels"}
+    ]
+    kept.append(("kw", kw_val))
+    kept.append(("res", "merge"))
+    if target_platforms and not set(ALL_NETDISK_FILTER_PLATFORMS).issubset(target_platforms):
+        cts = sorted({PLATFORM_TO_PANSOU_TYPE[p] for p in target_platforms if p in PLATFORM_TO_PANSOU_TYPE})
+        if cts:
+            kept.append(("cloud_types", ",".join(cts)))
+    ch_list = [str(c).strip() for c in (channels or ()) if str(c).strip()]
+    if ch_list:
+        kept.append(("channels", ",".join(ch_list)))
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(kept), ""))
+
+
 def _search_pansou(
     source: NetdiskSource,
     keyword: str,
@@ -713,6 +1041,7 @@ def _search_pansou(
     raw_ep = source.endpoint.strip()
     if not raw_ep:
         raise ValueError("PanSou 源未配置接口地址")
+    kw_val = (keyword or "").strip() or "potplayer"
     # Filter dead legacy pansou.252035.xyz mirror automatically unless explicitly mocked
     endpoints = [
         u.strip()
@@ -726,7 +1055,7 @@ def _search_pansou(
             if alt not in endpoints:
                 endpoints.append(alt)
 
-    body: dict = {"kw": keyword, "res": "merge"}
+    body: dict = {"kw": kw_val, "res": "merge"}
     if target_platforms and not set(ALL_NETDISK_FILTER_PLATFORMS).issubset(target_platforms):
         cloud_types = sorted({PLATFORM_TO_PANSOU_TYPE[p] for p in target_platforms if p in PLATFORM_TO_PANSOU_TYPE})
         if cloud_types:
@@ -741,8 +1070,10 @@ def _search_pansou(
     deadline = time.monotonic() + max(0.25, adapter_budget)
     last_exc: Exception | None = None
 
-    def _build_ep_headers(ep: str) -> dict[str, str]:
+    def _build_ep_headers(ep: str, *, for_get: bool = False) -> dict[str, str]:
         req_h = dict(base_headers)
+        if for_get:
+            req_h.pop("Content-Type", None)
         if not _is_private_or_loopback_host(ep):
             ep_parts = urlsplit(ep)
             if ep_parts.scheme in ("http", "https") and ep_parts.netloc:
@@ -751,22 +1082,62 @@ def _search_pansou(
                 req_h.setdefault("Referer", origin + "/")
         return req_h
 
+    def _call_pansou_once(ep: str, hop_to: float) -> tuple[int, str]:
+        q_keys = {k.lower() for k, _ in parse_qsl(urlsplit(ep).query, keep_blank_values=True)}
+        prefer_get = "{keyword}" in ep or "{query}" in ep or bool(q_keys & {"kw", "keyword", "q"})
+        if prefer_get:
+            get_url = build_pansou_search_url(
+                ep, kw_val, target_platforms=target_platforms, channels=source.channels
+            )
+            st, txt, _ = fn(
+                get_url,
+                method="GET",
+                headers=_build_ep_headers(ep, for_get=True),
+                proxy=proxy if source.needs_proxy else None,
+                timeout=hop_to,
+                allow_private=True,
+            )
+            return st, txt
+        st, txt, _ = fn(
+            ep,
+            method="POST",
+            json_body=body,
+            headers=_build_ep_headers(ep, for_get=False),
+            proxy=proxy if source.needs_proxy else None,
+            timeout=hop_to,
+            allow_private=True,
+        )
+        need_get_fallback = st in (400, 405, 415, 422)
+        if not need_get_fallback and st == 200:
+            try:
+                probe_obj = json.loads(txt)
+                if isinstance(probe_obj, dict) and probe_obj.get("code") == 400:
+                    need_get_fallback = True
+            except Exception:
+                pass
+        if need_get_fallback:
+            get_url = build_pansou_search_url(
+                ep, kw_val, target_platforms=target_platforms, channels=source.channels
+            )
+            rem_get = max(0.25, deadline - time.monotonic()) if fetcher is None else hop_to
+            st, txt, _ = fn(
+                get_url,
+                method="GET",
+                headers=_build_ep_headers(ep, for_get=True),
+                proxy=proxy if source.needs_proxy else None,
+                timeout=min(hop_to, rem_get),
+                allow_private=True,
+            )
+        return st, txt
+
     if fetcher is None and len(endpoints) > 1:
-        race_budget = min(adapter_budget, 1.5)
+        race_budget = min(adapter_budget, 2.4)
 
         def _query_ep(ep: str) -> list[NetdiskHit]:
             rem = deadline - time.monotonic()
             if rem <= 0.15:
                 return []
-            status, text, _ = fn(
-                ep,
-                method="POST",
-                json_body=body,
-                headers=_build_ep_headers(ep),
-                proxy=proxy if source.needs_proxy else None,
-                timeout=min(race_budget, rem),
-                allow_private=True,
-            )
+            status, text = _call_pansou_once(ep, min(race_budget, rem))
             if status >= 400:
                 raise RuntimeError(f"HTTP {status}")
             payload = json.loads(text)
@@ -795,7 +1166,6 @@ def _search_pansou(
             remaining = deadline - time.monotonic()
             if fetcher is None and remaining <= 0.2:
                 break
-            req_headers = _build_ep_headers(endpoint)
             allow_retry = fetcher is None and not _is_private_or_loopback_host(endpoint) and len(endpoints) == 1
             for attempt in range(2 if allow_retry else 1):
                 rem_now = deadline - time.monotonic()
@@ -807,16 +1177,8 @@ def _search_pansou(
                     else adapter_budget
                 )
                 try:
-                    status, text, _ = fn(
-                        endpoint,
-                        method="POST",
-                        json_body=body,
-                        headers=req_headers,
-                        proxy=proxy if source.needs_proxy else None,
-                        timeout=hop_timeout,
-                        allow_private=True,
-                    )
-                    if status in (400, 502, 503, 504) and allow_retry and attempt == 0 and (deadline - time.monotonic()) > 0.6:
+                    status, text = _call_pansou_once(endpoint, hop_timeout)
+                    if status in (502, 503, 504) and allow_retry and attempt == 0 and (deadline - time.monotonic()) > 0.6:
                         time.sleep(0.15)
                         continue
                     if status >= 400:
@@ -838,7 +1200,7 @@ def _search_pansou(
         if rem > 0.35:
             try:
                 return _search_public_wp_backups(
-                    source, keyword, target_platforms, proxy=proxy, timeout=min(_LIVE_ADAPTER_TIMEOUT_S, rem)
+                    source, kw_val, target_platforms, proxy=proxy, timeout=min(_LIVE_ADAPTER_TIMEOUT_S, rem)
                 )
             except Exception:
                 pass
@@ -900,7 +1262,7 @@ def parse_pansearch_html(
                 cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
                 if not cleaned_raw:
                     continue
-                plat = normalize_platform("", cleaned_raw) or normalize_platform(raw_pan, cleaned_raw)
+                plat = _resolve_adapter_platform("", cleaned_raw) or _resolve_adapter_platform(raw_pan, cleaned_raw)
                 if not plat or (target_platforms and plat not in target_platforms):
                     continue
                 url, pwd = _clean_url_and_code(
@@ -1015,7 +1377,7 @@ def parse_wp_json_response(
     *,
     target_platforms: set[str] | None = None,
 ) -> list[NetdiskHit]:
-    """Extract netdisk download links (CtFile, Lanzou, Baidu, Quark, Xunlei, 123) from WP REST JSON."""
+    """Extract netdisk download links (Quark, Alipan, Baidu, 123, UC, Xunlei, Lanzou, CtFile, 139) from WP REST JSON."""
     if not isinstance(payload, list):
         return []
     hits: list[NetdiskHit] = []
@@ -1027,49 +1389,22 @@ def parse_wp_json_response(
         title = html.unescape(_HTML_TAG_RE.sub("", title_html)).strip()
         raw_content = post.get("content")
         body_html = raw_content.get("rendered", "") if isinstance(raw_content, dict) else str(raw_content or "")
-        if not body_html:
+        raw_excerpt = post.get("excerpt")
+        exc_html = raw_excerpt.get("rendered", "") if isinstance(raw_excerpt, dict) else str(raw_excerpt or "")
+        combined_html = f"{body_html}\n{exc_html}".strip()
+        if not combined_html:
             continue
         dt = _clean_dt(str(post.get("date") or post.get("modified") or ""))
-        plain = html.unescape(_HTML_TAG_RE.sub(" ", body_html))
-        candidates = list(dict.fromkeys(_HREF_RE.findall(body_html) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)))
-        seen_urls: set[str] = set()
-        for raw_u in candidates:
-            cleaned_raw = _clean_share_url(html.unescape(raw_u))
-            if not cleaned_raw:
-                continue
-            plat = normalize_platform("", cleaned_raw)
-            if not plat or (target_platforms and plat not in target_platforms):
-                continue
-            hidx = body_html.find(cleaned_raw)
-            if hidx >= 0:
-                ctx_html = body_html[max(0, hidx - 80) : hidx + len(cleaned_raw) + 180]
-                ctx = html.unescape(_HTML_TAG_RE.sub(" ", ctx_html))
-            else:
-                idx = plain.find(cleaned_raw[:32])
-                ctx = plain[max(0, idx - 60) : idx + len(cleaned_raw) + 120] if idx >= 0 else ""
-            url, pwd = _clean_url_and_code(
-                cleaned_raw,
-                context=ctx,
-                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+        hits.extend(
+            _extract_article_netdisk_hits(
+                combined_html,
+                title=title,
+                date_text=dt,
+                source=source,
+                channel=source.id,
+                target_platforms=target_platforms,
             )
-            if not url or url in seen_urls:
-                continue
-            seen_urls.add(url)
-            sz_txt = _extract_size_hint(ctx, title, plain)
-            hits.append(
-                NetdiskHit(
-                    platform=plat,
-                    title=title or url,
-                    url=url,
-                    password=pwd,
-                    size_text=sz_txt,
-                    date_text=dt,
-                    source_id=source.id,
-                    source_name=source.name,
-                    channel=source.id,
-                    sources=(source.name,),
-                )
-            )
+        )
     return hits
 
 
@@ -1128,48 +1463,15 @@ def parse_detail_page_html(
     title = html.unescape(_HTML_TAG_RE.sub(" ", raw_title))
     title = re.sub(r"\s+", " ", title).strip()
     title = re.split(r"\s+[-|_–—]\s+", title, maxsplit=1)[0].strip()
-    plain = html.unescape(_HTML_TAG_RE.sub(" ", html_text))
     page_dt = _extract_html_date(html_text)
-    candidates = list(dict.fromkeys(_HREF_RE.findall(html_text) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)))
-    hits: list[NetdiskHit] = []
-    seen_urls: set[str] = set()
-    for raw_u in candidates:
-        cleaned_raw = _clean_share_url(html.unescape(raw_u))
-        if not cleaned_raw:
-            continue
-        plat = normalize_platform("", cleaned_raw)
-        if not plat or (target_platforms and plat not in target_platforms):
-            continue
-        hidx = html_text.find(cleaned_raw)
-        if hidx >= 0:
-            ctx = html.unescape(_HTML_TAG_RE.sub(" ", html_text[max(0, hidx - 80) : hidx + len(cleaned_raw) + 180]))
-        else:
-            idx = plain.find(cleaned_raw[:32])
-            ctx = plain[max(0, idx - 60) : idx + len(cleaned_raw) + 120] if idx >= 0 else ""
-        url, pwd = _clean_url_and_code(
-            cleaned_raw,
-            context=ctx,
-            extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
-        )
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        sz_txt = _extract_size_hint(ctx, title, plain[:4000])
-        hits.append(
-            NetdiskHit(
-                platform=plat,
-                title=title or page_url or url,
-                url=url,
-                password=pwd,
-                size_text=sz_txt,
-                date_text=page_dt,
-                source_id=source.id,
-                source_name=source.name,
-                channel=source.id,
-                sources=(source.name,),
-            )
-        )
-    return hits
+    return _extract_article_netdisk_hits(
+        html_text,
+        title=title or page_url,
+        date_text=page_dt,
+        source=source,
+        channel=source.id,
+        target_platforms=target_platforms,
+    )
 
 
 def _extract_same_origin_detail_urls(search_html: str, base_url: str, *, limit: int = 3) -> list[str]:
@@ -1397,7 +1699,7 @@ def parse_tg_channel_html(
                 cleaned_raw = _clean_share_url(raw_url)
                 if not cleaned_raw:
                     continue
-                plat = normalize_platform("", cleaned_raw)
+                plat = _resolve_adapter_platform("", cleaned_raw)
                 if not plat or (target_platforms and plat not in target_platforms):
                     continue
                 url, pwd = _clean_url_and_code(
@@ -1606,7 +1908,7 @@ def parse_custom_json_response(
         cleaned_raw = _clean_share_url(raw_url)
         if not cleaned_raw:
             continue
-        plat = normalize_platform(str(row.get("platform") or row.get("type") or ""), cleaned_raw)
+        plat = _resolve_adapter_platform(str(row.get("platform") or row.get("type") or ""), cleaned_raw)
         if not plat or (target_platforms and plat not in target_platforms):
             continue
         title = str(row.get("title") or row.get("name") or row.get("note") or cleaned_raw).strip()
@@ -1737,43 +2039,18 @@ def parse_rss_atom_response(
         if need_kw_filter and kw not in f"{title} {plain}".casefold():
             continue
         clean_dt = _clean_dt(dt)
-        candidates = list(
-            dict.fromkeys(_HREF_RE.findall(body_raw) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain) + ([link_url] if link_url else []))
+        sub_hits = _extract_article_netdisk_hits(
+            body_raw + (f"\n{link_url}" if link_url else ""),
+            title=title,
+            date_text=clean_dt,
+            source=source,
+            channel=f"rss:{source.id}",
+            target_platforms=target_platforms,
         )
-        for raw_u in candidates:
-            from .router import unwrap_share_url
-
-            cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-            if not cleaned_raw:
-                continue
-            plat = normalize_platform("", cleaned_raw)
-            if not plat or (target_platforms and plat not in target_platforms):
-                continue
-            pos = plain.find(cleaned_raw[:24])
-            ctx = plain[max(0, pos - 60) : pos + len(cleaned_raw) + 120] if pos >= 0 else plain[:300]
-            url, pwd = _clean_url_and_code(
-                cleaned_raw,
-                context=ctx,
-                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
-            )
-            if not url or url in seen_urls:
-                continue
-            seen_urls.add(url)
-            sz_txt = _extract_size_hint(ctx, title, plain[:600])
-            hits.append(
-                NetdiskHit(
-                    platform=plat,
-                    title=title or url,
-                    url=url,
-                    password=pwd,
-                    size_text=sz_txt,
-                    date_text=clean_dt,
-                    source_id=source.id,
-                    source_name=source.name,
-                    channel=f"rss:{source.id}",
-                    sources=(source.name,),
-                )
-            )
+        for sh in sub_hits:
+            if sh.url not in seen_urls:
+                seen_urls.add(sh.url)
+                hits.append(sh)
     return hits
 
 
@@ -1845,53 +2122,18 @@ def parse_discourse_response(
     hits: list[NetdiskHit] = []
     seen_urls: set[str] = set()
     for title, dt, blob in records:
-        plain = html.unescape(_HTML_TAG_RE.sub(" ", blob))
-        raw_candidates = list(dict.fromkeys(_HREF_RE.findall(blob) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)))
-        for raw_u in raw_candidates:
-            from .router import unwrap_share_url
-
-            cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-            if not cleaned_raw:
-                continue
-            plat = normalize_platform("", cleaned_raw)
-            if not plat or (target_platforms and plat not in target_platforms):
-                continue
-            # Scope context strictly around this link to avoid cross-link extraction code leakage.
-            bidx = blob.find(cleaned_raw)
-            if bidx < 0:
-                bidx = blob.find(raw_u)
-            if bidx >= 0:
-                tail = blob[bidx : bidx + len(cleaned_raw) + 180]
-                next_tag = re.search(r"</(?:p|div|li|br)\b", tail, re.I)
-                if next_tag:
-                    tail = tail[: next_tag.start()]
-                ctx = html.unescape(_HTML_TAG_RE.sub(" ", tail))
-            else:
-                pidx = plain.find(cleaned_raw[:28])
-                ctx = plain[max(0, pidx - 40) : pidx + len(cleaned_raw) + 80] if pidx >= 0 else (plain if len(raw_candidates) == 1 else "")
-            url, pwd = _clean_url_and_code(
-                cleaned_raw,
-                context=ctx,
-                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
-            )
-            if not url or url in seen_urls:
-                continue
-            seen_urls.add(url)
-            sz_txt = _extract_size_hint(ctx or plain, title)
-            hits.append(
-                NetdiskHit(
-                    platform=plat,
-                    title=title or url,
-                    url=url,
-                    password=pwd,
-                    size_text=sz_txt,
-                    date_text=dt,
-                    source_id=source.id,
-                    source_name=source.name,
-                    channel=f"discourse:{source.id}",
-                    sources=(source.name,),
-                )
-            )
+        sub_hits = _extract_article_netdisk_hits(
+            blob,
+            title=title,
+            date_text=dt,
+            source=source,
+            channel=f"discourse:{source.id}",
+            target_platforms=target_platforms,
+        )
+        for sh in sub_hits:
+            if sh.url not in seen_urls:
+                seen_urls.add(sh.url)
+                hits.append(sh)
     return hits
 
 
@@ -1927,8 +2169,32 @@ def _search_discourse_api(
 
 
 # ---------------------------------------------------------------------------
-# Concurrent Orchestrator
+# Concurrent Orchestrator (Two-Wave Fast-First + 15-min Runtime Dead-Source Breaker)
 # ---------------------------------------------------------------------------
+_WAVE1_FAST_KINDS: frozenset[str] = frozenset({"wp_json", "discourse_api", "rss_atom_web", "custom_json"})
+_RUNTIME_DEAD_BREAKER = NetdiskSourceCircuitBreaker(
+    fail_threshold=3,
+    cooldown_seconds=DEAD_SOURCE_COOLDOWN_SECS,
+)
+_RUNTIME_BREAKER_PYTEST_KEY = ""
+
+
+def _get_runtime_dead_breaker() -> NetdiskSourceCircuitBreaker:
+    global _RUNTIME_BREAKER_PYTEST_KEY
+    cur_test = os.environ.get("PYTEST_CURRENT_TEST", "")
+    if cur_test:
+        test_id = cur_test.split(" ", 1)[0]
+        if test_id != _RUNTIME_BREAKER_PYTEST_KEY:
+            _RUNTIME_BREAKER_PYTEST_KEY = test_id
+            _RUNTIME_DEAD_BREAKER.reset()
+    return _RUNTIME_DEAD_BREAKER
+
+
+def reset_runtime_dead_breaker() -> None:
+    """Clear process-local runtime dead-source cooldown entries."""
+    _RUNTIME_DEAD_BREAKER.reset()
+
+
 def search_netdisk_sources(
     sources: tuple[NetdiskSource, ...] | list[NetdiskSource],
     keyword: str,
@@ -1948,7 +2214,7 @@ def search_netdisk_sources(
     """Run all enabled netdisk sources in parallel and return (merged_hits, per_source_states).
 
     When ``on_partial`` is supplied, it is invoked after each source finishes with the
-    deduplicated snapshot so fast sources render immediately without waiting on slower ones.
+    deduplicated snapshot so fast Wave-1 sources render immediately without waiting on slower ones.
     """
     kw = (keyword or "").strip()
     if not kw:
@@ -1958,19 +2224,30 @@ def search_netdisk_sources(
     if not enabled:
         return (), {}
 
+    rt_breaker = _get_runtime_dead_breaker() if circuit_breaker is None else None
     states: dict[str, dict] = {}
     retry_ids = set(retry_source_ids) if retry_source_ids else set()
     is_single = len(enabled) == 1
     runnable: list[NetdiskSource] = []
     for src in enabled:
         allow_manual = (explicit_retry and is_single) or (src.id in retry_ids)
+        rt_key = f"{src.id}@{src.endpoint}"
         if circuit_breaker is not None and not circuit_breaker.try_acquire(src.id, explicit_retry=allow_manual):
             snap = circuit_breaker.snapshot(src.id)
             rem = max(1, int(round(float(snap.get("cooldown_remaining_s", 0.0) or 0.0))))
             states[src.id] = {
                 "state": "open_circuit",
                 "count": 0,
-                "error": f"源连续失败已熔断冷却中（约 {rem} 秒后自动试探）",
+                "error": f"源故障已自动熔断冷却中（约 {rem} 秒后自动试探）",
+                "circuit_status": "open_circuit",
+            }
+        elif rt_breaker is not None and not rt_breaker.try_acquire(rt_key, explicit_retry=allow_manual):
+            snap = rt_breaker.snapshot(rt_key)
+            rem = max(1, int(round(float(snap.get("cooldown_remaining_s", 0.0) or 0.0))))
+            states[src.id] = {
+                "state": "open_circuit",
+                "count": 0,
+                "error": f"死源已自动熔断冷却跳过（约 {rem} 秒后自动试探）",
                 "circuit_status": "open_circuit",
             }
         else:
@@ -1984,9 +2261,18 @@ def search_netdisk_sources(
                 pass
         return (), states
 
+    # Wave-1 fast single-hop JSON/RSS sources dispatch ahead of Wave-2 multi-hop scrapers
+    runnable_ordered = [
+        src
+        for _idx, src in sorted(
+            enumerate(runnable),
+            key=lambda pair: (0 if pair[1].kind in _WAVE1_FAST_KINDS else 1, pair[0]),
+        )
+    ]
+
     lease = None
     active_proxy = proxy
-    if any(s.needs_proxy for s in runnable) and not active_proxy and proxy_provider is not None:
+    if any(s.needs_proxy for s in runnable_ordered) and not active_proxy and proxy_provider is not None:
         try:
             lease = proxy_provider()
             if lease is not None and getattr(lease, "endpoint", None):
@@ -2005,20 +2291,25 @@ def search_netdisk_sources(
         adapter_timeout = max(0.05, float(timeout))
         wall_budget = max(0.1, float(timeout))
     else:
-        adapter_timeout = min(float(timeout), 10.5) if len(runnable) > 1 else float(timeout)
-        wall_budget = min(float(timeout), 12.0) if len(runnable) > 1 else float(timeout) + 2.0
+        adapter_timeout = min(float(timeout), 10.5) if len(runnable_ordered) > 1 else float(timeout)
+        wall_budget = min(float(timeout), 12.0) if len(runnable_ordered) > 1 else float(timeout) + 2.0
 
     def _run_one(src: NetdiskSource) -> tuple[str, list[NetdiskHit], str, str]:
         t0 = time.monotonic()
+        rt_key = f"{src.id}@{src.endpoint}"
         if _stopped(stop):
             if circuit_breaker is not None:
                 circuit_breaker.release_probe(src.id)
                 return src.id, [], "cancelled", circuit_breaker.status(src.id)
+            if rt_breaker is not None:
+                rt_breaker.release_probe(rt_key)
             return src.id, [], "cancelled", ""
         if src.needs_proxy and not active_proxy and fetcher is None:
             if circuit_breaker is not None:
                 circuit_breaker.release_probe(src.id)
                 return src.id, [], "needs_proxy", circuit_breaker.status(src.id)
+            if rt_breaker is not None:
+                rt_breaker.release_probe(rt_key)
             return src.id, [], "needs_proxy", ""
         src_targets = wanted & set(src.platforms)
         try:
@@ -2035,6 +2326,8 @@ def search_netdisk_sources(
                     if circuit_breaker is not None:
                         circuit_breaker.release_probe(src.id)
                         return src.id, [], "no_channels", circuit_breaker.status(src.id)
+                    if rt_breaker is not None:
+                        rt_breaker.release_probe(rt_key)
                     return src.id, [], "no_channels", ""
                 res = _search_tg_web(src, kw, src_targets, proxy=active_proxy, timeout=adapter_timeout, stop=stop, fetcher=fetcher)
             elif src.kind == "github_lanzou":
@@ -2050,21 +2343,25 @@ def search_netdisk_sources(
                 c_st = circuit_breaker.record_failure(src.id, err_msg) if circuit_breaker is not None else ""
                 return src.id, [], err_msg, c_st
             c_st = ""
+            elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             if circuit_breaker is not None:
-                elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
                 c_st = circuit_breaker.record_success(src.id, latency_ms=elapsed_ms)
+            elif rt_breaker is not None:
+                rt_breaker.record_success(rt_key, latency_ms=elapsed_ms)
             return src.id, res, "", c_st
         except Exception as exc:
-            err_msg = str(exc)
+            err_msg = f"{type(exc).__name__}: {exc}" if isinstance(exc, OSError) and type(exc).__name__ not in str(exc) else str(exc)
             c_st = ""
+            timed_out = any(tok in err_msg.lower() for tok in ("timed out", "timeout", "超时"))
             if circuit_breaker is not None:
-                timed_out = any(tok in err_msg.lower() for tok in ("timed out", "timeout", "超时"))
                 c_st = circuit_breaker.record_failure(src.id, error=err_msg, is_timeout=timed_out)
+            elif rt_breaker is not None and is_dead_source_error(err_msg):
+                c_st = rt_breaker.record_failure(rt_key, error=err_msg, is_timeout=False)
             return src.id, [], err_msg, c_st
 
-    pool = ThreadPoolExecutor(max_workers=min(12, len(runnable)))
+    pool = ThreadPoolExecutor(max_workers=min(24, len(runnable_ordered)))
     try:
-        fut_to_src = {pool.submit(_run_one, src): src for src in runnable}
+        fut_to_src = {pool.submit(_run_one, src): src for src in runnable_ordered}
         try:
             for fut in as_completed(fut_to_src, timeout=wall_budget):
                 if _stopped(stop):

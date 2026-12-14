@@ -27,7 +27,7 @@ from .netdisk_search_models import (
 from .settings import app_dir
 
 STORE_FILENAME = "netdisk_sources.json"
-STORE_SCHEMA = 4
+STORE_SCHEMA = 5
 
 SOURCE_PACK_SCHEMA = "cozone.netdisk-source-pack.v1"
 MAX_SOURCE_PACK_BYTES = 512 * 1024
@@ -382,6 +382,215 @@ def default_netdisk_sources() -> tuple[NetdiskSource, ...]:
             needs_proxy=False,
             note="模板源：填入任意 Discourse 社区 /search.json?q={keyword} 接口并启用即可检索论坛分享帖",
         ),
+        NetdiskSource(
+            id="luochen_wp",
+            name="落尘之木软件资源库（免代理 · 夸克/百度/123/蓝奏）",
+            kind="wp_json",
+            endpoint="https://www.luochenzhimu.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="国内高活跃软件与效率工具站（WordPress REST），高频包含夸克 / 百度 / 123 / 蓝奏分流",
+        ),
+        NetdiskSource(
+            id="flysheep_wp",
+            name="避风港软件与游戏库（免代理 · 夸克/百度/阿里/123）",
+            kind="wp_json",
+            endpoint="https://www.flysheep6.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="国内高速软件与单机资源站（约 1.1 秒返回），覆盖夸克 / 百度 / 阿里 / 123 云盘",
+        ),
+        NetdiskSource(
+            id="ittel_wp",
+            name="IT小站精品软件库（免代理 · 夸克/百度/123）",
+            kind="wp_json",
+            endpoint="https://www.ittel.cn/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="国内专业生产力与系统工具网盘站（WordPress REST），包含夸克 / 百度 / 123 云盘直连与提取码",
+        ),
+        NetdiskSource(
+            id="freedidi_wp",
+            name="零度解说软件资源库（免代理 · 夸克/百度/蓝奏）",
+            kind="wp_json",
+            endpoint="https://www.freedidi.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="国内实用工具与开源项目推荐库（WordPress REST），覆盖夸克 / 百度 / 蓝奏云分享",
+        ),
+        NetdiskSource(
+            id="ahhhhfs_wp",
+            name="A姐分享网盘资源库（免代理 · 夸克/阿里/UC/迅雷）",
+            kind="wp_json",
+            endpoint="https://www.ahhhhfs.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_SEARCH_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="综合影视、课程、软件与电子书网盘聚合站，高频覆盖夸克 / 阿里 / UC / 百度 / 迅雷云盘",
+        ),
+        NetdiskSource(
+            id="abskoop_wp",
+            name="赞噢学习与影视网盘库（免代理 · 夸克/阿里/百度）",
+            kind="wp_json",
+            endpoint="https://www.abskoop.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_SEARCH_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="学习资料、电子书与高清影视网盘分享索引（WordPress REST），覆盖夸克 / 阿里云盘 / 百度",
+        ),
+        NetdiskSource(
+            id="qxnav_wp",
+            name="奇心网盘软件导航库（免代理 · 夸克/百度/蓝奏）",
+            kind="wp_json",
+            endpoint="https://www.qxnav.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="精选效率工具与网盘资源汇总（WordPress REST），覆盖夸克 / 百度 / 蓝奏 / 123 云盘",
+        ),
+        NetdiskSource(
+            id="shuge_wp",
+            name="书格公版古籍网盘库（免代理 · 百度/夸克/阿里）",
+            kind="wp_json",
+            endpoint="https://www.shuge.org/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="书格数字古籍善本高清 PDF 网盘归档（约 1.2 秒返回），含夸克 / 百度 / 阿里云盘直连",
+        ),
+        NetdiskSource(
+            id="lxapk_wp",
+            name="绿享安卓与桌面软件库（免代理 · 夸克/蓝奏/123）",
+            kind="wp_json",
+            endpoint="https://www.lxapk.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="移动端与桌面绿色软件网盘索引（WordPress REST），高频提供蓝奏免登与夸克 / 123 分流",
+        ),
+        NetdiskSource(
+            id="i3zh_wp",
+            name="异星软件空间（免代理 · 百度/夸克/城通）",
+            kind="wp_json",
+            endpoint="https://www.i3zh.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="老牌跨平台软件与移动应用推荐库（WordPress REST），覆盖城通 / 百度 / 夸克 / 蓝奏",
+        ),
+        NetdiskSource(
+            id="appmiu_wp",
+            name="喵软跨平台资源库（免代理 · 夸克/百度/蓝奏）",
+            kind="wp_json",
+            endpoint="https://www.appmiu.com/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="桌面与移动效率工具网盘库（WordPress REST），支持提取码自动匹配",
+        ),
+        NetdiskSource(
+            id="uy5_wp",
+            name="优软绿色分享库（免代理 · 夸克/百度/蓝奏）",
+            kind="wp_json",
+            endpoint="https://www.uy5.net/wp-json/wp/v2/posts",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="实用绿色软件与开发工具资源站（WordPress REST）",
+        ),
+        NetdiskSource(
+            id="appinn_discourse",
+            name="小众软件社区资源区（免代理 · Discourse JSON）",
+            kind="discourse_api",
+            endpoint="https://meta.appinn.net/search.json?q={keyword}",
+            channels=(),
+            platforms=ALL_SEARCH_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="小众软件官方论坛公开检索接口（约 1 秒返回），自动提取开发者与网友分享的各网盘链接",
+        ),
+        NetdiskSource(
+            id="ghxi_rss",
+            name="果核剥壳最新订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.ghxi.com/feed",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="果核剥壳官方 RSS 2.0 高速订阅源（约 0.8 秒返回），自动按关键词匹配网盘链接",
+        ),
+        NetdiskSource(
+            id="appinn_rss",
+            name="小众软件主站订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.appinn.com/feed/",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="小众软件主站 RSS 2.0 订阅源，提取文章内蓝奏 / 夸克 / 百度 / 123 云盘直连",
+        ),
+        NetdiskSource(
+            id="freedidi_rss",
+            name="零度解说最新订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.freedidi.com/feed",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="零度解说最新文章 RSS 订阅源，自动提取正文中的多网盘分流与提取码",
+        ),
+        NetdiskSource(
+            id="apprcn_rss",
+            name="反斗软件精选订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.apprcn.com/feed",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="反斗软件官方 RSS 2.0 订阅源，覆盖独立软件与开源工具网盘镜像",
+        ),
+        NetdiskSource(
+            id="shuge_rss",
+            name="书格善本更新订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.shuge.org/feed/",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="书格公版数字古籍最新刊布 RSS 2.0（约 0.6 秒返回）",
+        ),
+        NetdiskSource(
+            id="runningcheese_rss",
+            name="奔跑中的奶酪工具订阅（RSS · 免代理）",
+            kind="rss_atom_web",
+            endpoint="https://www.runningcheese.com/feed",
+            channels=(),
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=True,
+            needs_proxy=False,
+            note="浏览器配置与效率工具博客 RSS 2.0（约 1 秒返回），含夸克 / 百度 / 蓝奏分享",
+        ),
     )
 
 
@@ -468,7 +677,50 @@ def curated_netdisk_source_presets() -> tuple[NetdiskSource, ...]:
             needs_proxy=False,
             note="Internet Archive 开源软件合集官方 RSS 2.0 订阅源模板",
         ),
+        NetdiskSource(
+            id="preset_oschina_rss",
+            name="开源中国软件资讯订阅 (RSS · 免代理)",
+            kind="rss_atom_web",
+            endpoint="https://www.oschina.net/news/rss",
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=False,
+            needs_proxy=False,
+            note="OSCHINA 开源项目与工具更新 RSS 2.0 订阅源",
+        ),
+        NetdiskSource(
+            id="preset_dayanzai_rss",
+            name="大眼仔旭软件更新订阅 (RSS · 免代理)",
+            kind="rss_atom_web",
+            endpoint="https://www.dayanzai.me/feed",
+            platforms=ALL_NETDISK_FILTER_PLATFORMS,
+            enabled=False,
+            needs_proxy=False,
+            note="国内绿色汉化软件博客 RSS 2.0 订阅源",
+        ),
     )
+
+
+_V110_ADDED_SOURCE_IDS: tuple[str, ...] = (
+    "luochen_wp",
+    "flysheep_wp",
+    "ittel_wp",
+    "freedidi_wp",
+    "ahhhhfs_wp",
+    "abskoop_wp",
+    "qxnav_wp",
+    "shuge_wp",
+    "lxapk_wp",
+    "i3zh_wp",
+    "appmiu_wp",
+    "uy5_wp",
+    "appinn_discourse",
+    "ghxi_rss",
+    "appinn_rss",
+    "freedidi_rss",
+    "apprcn_rss",
+    "shuge_rss",
+    "runningcheese_rss",
+)
 
 
 def _migrate_sources(existing: list[NetdiskSource], schema: int) -> list[NetdiskSource]:
@@ -497,10 +749,12 @@ def _migrate_sources(existing: list[NetdiskSource], schema: int) -> list[Netdisk
                 )
             cleaned_existing.append(src)
         return (live_defaults + cleaned_existing)[:MAX_NETDISK_SOURCES]
-    # schema 2 -> 3/4: inject newly verified v0.59/v0.63 sources if absent
-    wanted_ids = ("s423down_web", "xzys_web") if schema == 2 else ()
+    # schema 2 -> 3/4/5: inject newly verified v0.59/v0.63/v1.1.0 sources if absent
+    wanted_ids: tuple[str, ...] = ("s423down_web", "xzys_web") if schema == 2 else ()
     if schema < 4:
         wanted_ids = (*wanted_ids, "iplaysoft_rss", "discourse_custom")
+    if schema < 5:
+        wanted_ids = (*wanted_ids, *_V110_ADDED_SOURCE_IDS)
     added = [s for s in defaults if s.id in wanted_ids and s.id not in existing_ids]
     return (list(existing) + added)[:MAX_NETDISK_SOURCES]
 
@@ -835,7 +1089,7 @@ def import_source_pack(
 
     if isinstance(data, dict):
         schema = data.get("schema")
-        if schema is not None and schema not in (SOURCE_PACK_SCHEMA, legacy_schema(SOURCE_PACK_SCHEMA), STORE_SCHEMA):
+        if schema is not None and schema not in (SOURCE_PACK_SCHEMA, legacy_schema(SOURCE_PACK_SCHEMA), STORE_SCHEMA, 4):
             raise ValueError(f"不支持的源包 schema: {schema}")
         rows = data.get("sources")
         declared_sha = data.get("sha256")
@@ -958,7 +1212,7 @@ def preflight_merge_sources_json(
 
     if isinstance(data, dict):
         schema = data.get("schema")
-        if schema is not None and schema not in (SOURCE_PACK_SCHEMA, legacy_schema(SOURCE_PACK_SCHEMA), STORE_SCHEMA, 1, 2, 3):
+        if schema is not None and schema not in (SOURCE_PACK_SCHEMA, legacy_schema(SOURCE_PACK_SCHEMA), STORE_SCHEMA, 1, 2, 3, 4):
             raise ValueError(f"不支持的配置 schema: {schema}")
         rows = data.get("sources")
         declared_sha = data.get("sha256")

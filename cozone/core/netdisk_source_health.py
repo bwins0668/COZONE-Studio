@@ -23,6 +23,28 @@ from .settings import app_dir
 NETDISK_HEALTH_FILE = "netdisk_source_health.json"
 DEFAULT_ND_FAIL_THRESHOLD = 3
 DEFAULT_ND_COOLDOWN_SECS = 30 * 60
+DEAD_SOURCE_COOLDOWN_SECS = 15 * 60
+
+_DEAD_SOURCE_ERROR_RE = re.compile(
+    r"(?:connectionerror|connectionrefused|connecttimeout|newconnectionerror|nameresolutionerror|"
+    r"max\s+retries\s+exceeded|failed\s+to\s+establish\s+a\s+new\s+connection|remotedisconnected|"
+    r"connection\s+aborted|sslerror|certificate_verify_failed|"
+    r"\bhttp\s+(?:401|403|404|410)\b|rest_disabled|rest_forbidden|rest_cannot_access|"
+    r"拒绝连接|无法连接)",
+    re.I,
+)
+
+
+def is_dead_source_error(error: object) -> bool:
+    """Return True when *error* indicates an unreachable/refused/403/404 dead endpoint warranting immediate cooldown."""
+    txt = str(error or "").strip()
+    if not txt:
+        return False
+    # Exclude pure read-timeout / per-source wall-timeout strings so transient slow sources still use fail_threshold.
+    low = txt.lower()
+    if ("read timed out" in low or "单源检索超时" in txt) and "connecttimeout" not in low and "max retries" not in low:
+        return False
+    return bool(_DEAD_SOURCE_ERROR_RE.search(txt))
 
 # The persisted metrics are defensive input: the file can be hand-edited or half-written by an older build, so every
 # field is clamped to a sane range instead of letting float()/int() raise later on the GUI thread.
@@ -153,14 +175,21 @@ class NetdiskSourceHealth:
 
     def record_error(self, source_id: str, error: str = "", *, now: float | None = None) -> bool:
         ts = time.time() if now is None else float(now)
+        err_str = str(error or "")[:160]
+        fast_dead = is_dead_source_error(err_str)
         with self._lock:
             cur = dict(self._data.get(source_id) or {})
             fail_n = _clamped_count(cur.get("fail")) + 1
             streak = _clamped_count(cur.get("streak")) + 1
-            tripped = streak >= self._threshold
-            cur.update({"fail": fail_n, "streak": streak, "last_error": str(error or "")[:160]})
+            tripped = fast_dead or (streak >= self._threshold)
+            cur.update({"fail": fail_n, "streak": streak, "last_fail": ts, "last_error": err_str})
             if tripped:
-                cur["cool_until"] = ts + self._cooldown
+                cd = (
+                    DEAD_SOURCE_COOLDOWN_SECS
+                    if (fast_dead and self._cooldown == DEFAULT_ND_COOLDOWN_SECS)
+                    else self._cooldown
+                )
+                cur["cool_until"] = max(_clamped_ts(cur.get("cool_until")), ts + cd)
             self._data[source_id] = cur
             self.save()
         return tripped
@@ -419,9 +448,10 @@ class NetdiskSourceCircuitBreaker:
         is_timeout: bool = False,
         now: float | None = None,
     ) -> str:
-        """Record a failure/timeout and return updated circuit state."""
+        """Record a failure/timeout and return updated circuit state (immediate 15-min trip on dead/403/404 sources)."""
         ts = self._now(now)
         err_txt = str(error or "")[:160]
+        fast_dead = is_dead_source_error(err_txt)
         timeout_hit = bool(is_timeout or (err_txt and _TIMEOUT_ERROR_RE.search(err_txt)))
         with self._lock:
             entry = self._entries.setdefault(source_id, _CircuitEntry())
@@ -434,8 +464,13 @@ class NetdiskSourceCircuitBreaker:
                 entry.timeout_count += 1
             entry.last_error = err_txt
             entry.last_failure_at = ts
-            if was_half_open or was_open or entry.consecutive_failures >= self._fail_threshold:
-                entry.open_until = ts + self._cooldown
+            if fast_dead or was_half_open or was_open or entry.consecutive_failures >= self._fail_threshold:
+                cd = (
+                    DEAD_SOURCE_COOLDOWN_SECS
+                    if (fast_dead and self._cooldown == DEFAULT_ND_COOLDOWN_SECS)
+                    else self._cooldown
+                )
+                entry.open_until = ts + cd
                 entry.trip_count += 1
             new_status = self._status_for(entry, ts)
         if self._health is not None:
