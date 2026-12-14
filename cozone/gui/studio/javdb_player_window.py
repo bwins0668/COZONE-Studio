@@ -14,7 +14,7 @@ import re
 import weakref
 
 from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QFont, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtGui import QCursor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -47,10 +47,11 @@ except ImportError:
 
     def release_media_focus(owner_key: str) -> None:
         return None
+from .db_detail_sections import ensure_wcag_fg
 from .motion import CollapsibleSection
 from .pip_window import MiniPiPWindow
 from .player_tools import AbLoop, BookmarkList, FrameStepper, FrameTransform, ResumeMemory, SleepTimer
-from .theme import mono_font, studio_theme
+from .theme import apply_windows_titlebar, mono_font, studio_theme
 from .widgets import FlowLayout, ToastBanner, _BackdropScrim, apply_studio_chrome
 
 MIN_SIZE = QSize(720, 480)
@@ -167,6 +168,73 @@ def _plain(text: str, parent: QWidget, role: str = "", *, wrap: bool = False) ->
     return lbl
 
 
+def clamp_window_rect_to_screens(
+    rect: QRect,
+    screen_rects: Sequence[QRect],
+    *,
+    fallback_rect: QRect | None = None,
+    min_size: QSize = MIN_SIZE,
+) -> QRect:
+    """Clamp *rect* inside the best matching available screen geometry (multi-monitor & High-DPI safe)."""
+    valid_screens = [QRect(sr) for sr in screen_rects if isinstance(sr, QRect) and sr.isValid() and sr.width() > 64 and sr.height() > 64]
+    if fallback_rect is not None and fallback_rect.isValid() and fallback_rect.width() > 64 and fallback_rect.height() > 64:
+        fb = QRect(fallback_rect)
+        if fb not in valid_screens:
+            valid_screens.insert(0, fb)
+    else:
+        fb = valid_screens[0] if valid_screens else None
+
+    if not valid_screens:
+        base_w = max(min_size.width(), rect.width() if rect.isValid() else 1120)
+        base_h = max(min_size.height(), rect.height() if rect.isValid() else 680)
+        return QRect(rect.left() if rect.isValid() else 0, rect.top() if rect.isValid() else 0, base_w, base_h)
+
+    chosen: QRect | None = None
+    recenter = not rect.isValid()
+    if rect.isValid():
+        center = rect.center()
+        for sr in valid_screens:
+            if sr.contains(center):
+                chosen = sr
+                break
+        if chosen is None:
+            best_area = 0
+            best_sr: QRect | None = None
+            for sr in valid_screens:
+                inter = rect.intersected(sr)
+                if inter.isValid():
+                    area = max(0, inter.width()) * max(0, inter.height())
+                    if area > best_area:
+                        best_area = area
+                        best_sr = sr
+            if best_sr is not None and best_area >= 64 * 64:
+                chosen = best_sr
+            else:
+                chosen = fb or valid_screens[0]
+                recenter = True
+    else:
+        chosen = fb or valid_screens[0]
+
+    avail = chosen
+    eff_min_w = min(max(1, min_size.width()), avail.width())
+    eff_min_h = min(max(1, min_size.height()), avail.height())
+    raw_w = rect.width() if rect.isValid() and rect.width() > 0 else min(1120, avail.width())
+    raw_h = rect.height() if rect.isValid() and rect.height() > 0 else min(680, avail.height())
+    w = max(eff_min_w, min(raw_w, avail.width()))
+    h = max(eff_min_h, min(raw_h, avail.height()))
+
+    out = QRect(rect.left() if rect.isValid() else avail.left(), rect.top() if rect.isValid() else avail.top(), w, h)
+    inter = out.intersected(avail)
+    if recenter or not inter.isValid() or inter.width() < min(64, w) or inter.height() < min(48, h):
+        out.moveCenter(avail.center())
+
+    max_left = avail.left() + max(0, avail.width() - w)
+    max_top = avail.top() + max(0, avail.height() - h)
+    out.moveLeft(max(avail.left(), min(out.left(), max_left)))
+    out.moveTop(max(avail.top(), min(out.top(), max_top)))
+    return out
+
+
 class _ElidedRowButton(QPushButton):
     """Single-line left-aligned row button that elides long labels without overflowing scroll viewports."""
 
@@ -226,12 +294,12 @@ class _PanelSection(QWidget):
         self.header = QPushButton(self)
         self.header.setObjectName(name)
         self.header.setProperty("tier", "ghost")
+        self.header.setProperty("panelHeader", True)
         self.header.setAutoDefault(False)
         self.header.setCursor(Qt.PointingHandCursor)
         self.header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.header.setMinimumWidth(0)
         self.header.setFixedHeight(32)
-        self.header.setStyleSheet("QPushButton { text-align: left; padding: 0 6px; }")
         self.header.clicked.connect(lambda: self.set_expanded(not self.section.is_expanded))
         lay.addWidget(self.header)
         self.content = QWidget(self)
@@ -354,6 +422,7 @@ class JavdbPlayerWindow(QWidget):
         self._docked_portal_ref: Callable[[], object | None] = lambda: None
         self._undocked_geometry: QRect | None = None
         self._undocked_on_top = False
+        self._screen_hooked_handle: object | None = None
         self._controls_auto_hidden = False
         self._controls_idle_timer = QTimer(self)
         self._controls_idle_timer.setSingleShot(True)
@@ -739,59 +808,135 @@ class JavdbPlayerWindow(QWidget):
             if not btn.isEnabled():
                 btn.setIcon(studio_theme.icon("play", "accent", 12))
 
+    def apply_theme(self) -> None:
+        """Public 4-theme refresh entry point matching Studio theme contract."""
+        self._apply_theme()
+
     def _apply_theme(self, *_args) -> None:
+        if self._shut:
+            return
         t = studio_theme.token
+        bg = t("bg")
+        surface = t("surface")
+        card = t("card")
+        card2 = t("card2")
+        hover = t("hover")
+        pressed = t("pressed")
+        divider = t("divider")
+        border = t("border")
+        border_strong = t("border_strong")
+        qss_border = t("qss_border")
+        qss_border_strong = t("qss_border_strong")
+        accent_bg = t("accent_bg")
+        menu_bg = t("menu")
+
+        text_bg = ensure_wcag_fg(t("text"), bg, min_ratio=4.5)
+        muted_bg = ensure_wcag_fg(t("muted"), bg, min_ratio=4.5)
+        text_hover = ensure_wcag_fg(t("text"), hover, min_ratio=4.5)
+        text_pressed = ensure_wcag_fg(t("text"), pressed, min_ratio=4.5)
+        accent_on_accent_bg = ensure_wcag_fg(t("accent"), accent_bg, min_ratio=4.5)
+        text_card = ensure_wcag_fg(t("text"), card, min_ratio=4.5)
+        muted_card = ensure_wcag_fg(t("muted"), card, min_ratio=4.5)
+        text_card2 = ensure_wcag_fg(t("text"), card2, min_ratio=4.5)
+        text_surface = ensure_wcag_fg(t("text"), surface, min_ratio=4.5)
+        muted_surface = ensure_wcag_fg(t("muted"), surface, min_ratio=4.5)
+        text_menu = ensure_wcag_fg(t("text"), menu_bg, min_ratio=4.5)
+
         self.setStyleSheet(
-            f"QWidget#dbPlayerWindow {{ background: {t('bg')}; }}"
-            f"QWidget#dbPlayerTools {{ border-top: 1px solid {t('divider')}; background: transparent; }}"
+            f"QWidget#dbPlayerWindow {{ background: {bg}; color: {text_bg}; }}"
+            f"QWidget#dbPlayerTopStrip {{ background: transparent; }}"
+            f"QWidget#dbPlayerTools {{ border-top: 1px solid {divider}; background: transparent; }}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"] {{'
-            f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px;"
+            f"  background: transparent; color: {muted_bg}; border: none; border-radius: 6px;"
             f"  padding: 0 7px; font-weight: 500;"
             f"}}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"][iconOnly="true"] {{ padding: 0px; }}'
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:hover {{'
-            f"  background: {t('hover')}; color: {t('text')};"
+            f"  background: {hover}; color: {text_hover};"
             f"}}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:pressed {{'
-            f"  background: {t('pressed')}; color: {t('text')};"
+            f"  background: {pressed}; color: {text_pressed};"
             f"}}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:checked,'
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"][active="true"] {{'
-            f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+            f"  background: {accent_bg}; color: {accent_on_accent_bg}; font-weight: 600;"
             f"}}"
             f'QWidget#dbPlayerWindow QPushButton[tier="subtle"] {{'
-            f"  background: {t('card2')}; color: {t('text')}; border: 1px solid {t('qss_border')};"
+            f"  background: {card2}; color: {text_card2}; border: 1px solid {qss_border};"
             f"  border-radius: 6px; padding: 0 10px; font-weight: 500;"
             f"}}"
             f'QWidget#dbPlayerWindow QPushButton[tier="subtle"]:hover {{'
-            f"  background: {t('hover')}; border-color: {t('qss_border_strong')};"
+            f"  background: {hover}; border-color: {qss_border_strong};"
             f"}}"
             f"QWidget#dbPlayerTools QComboBox {{"
-            f"  background: {t('card')}; color: {t('text')}; border: 1px solid {t('qss_border')};"
+            f"  background: {card}; color: {text_card}; border: 1px solid {qss_border};"
             f"  border-radius: 6px; padding: 1px 6px;"
             f"}}"
             f"QWidget#dbPlayerTools QComboBox::drop-down {{ width: 18px; border: none; }}"
             f"QScrollArea#dbPlayerPanelArea {{"
-            f"  background: {t('surface')}; border: none; border-left: 1px solid {t('divider')};"
+            f"  background: {surface}; border: none; border-left: 1px solid {divider};"
             f"}}"
-            f"QScrollArea#dbPlayerPanelArea > QWidget > QWidget {{ background: {t('surface')}; border: none; }}"
+            f"QScrollArea#dbPlayerPanelArea > QWidget > QWidget {{ background: {surface}; border: none; }}"
+            f'QScrollArea#dbPlayerPanelArea QPushButton[panelHeader="true"] {{'
+            f"  background: transparent; color: {text_surface}; border: none; border-radius: 6px;"
+            f"  text-align: left; padding: 0 6px; font-weight: 600;"
+            f"}}"
+            f'QScrollArea#dbPlayerPanelArea QPushButton[panelHeader="true"]:hover {{'
+            f"  background: {hover}; color: {text_hover};"
+            f"}}"
+            f'QScrollArea#dbPlayerPanelArea QLabel[role="section"] {{'
+            f"  color: {text_surface}; font-weight: 600; background: transparent;"
+            f"}}"
+            f'QScrollArea#dbPlayerPanelArea QLabel[role="muted"] {{'
+            f"  color: {muted_surface}; background: transparent;"
+            f"}}"
+            f"QFrame#studioModalCard {{"
+            f"  background: {card}; border: 1px solid {border_strong}; border-radius: 12px;"
+            f"}}"
+            f'QFrame#studioModalCard QLabel[role="title"] {{'
+            f"  color: {text_card}; font-weight: 700; background: transparent;"
+            f"}}"
+            f'QFrame#studioModalCard QLabel[role="section"] {{'
+            f"  color: {text_card}; font-weight: 600; background: transparent;"
+            f"}}"
+            f'QFrame#studioModalCard QLabel[role="muted"] {{'
+            f"  color: {muted_card}; background: transparent;"
+            f"}}"
+            f"QFrame#studioModalCard QPushButton#dbPlayerHelpClose {{"
+            f"  background: {card2}; color: {text_card2}; border: 1px solid {border};"
+            f"  border-radius: 6px; padding: 3px 10px;"
+            f"}}"
+            f"QFrame#studioModalCard QPushButton#dbPlayerHelpClose:hover {{"
+            f"  background: {hover}; border-color: {border_strong};"
+            f"}}"
             f"QPushButton#dbPlayerQueueItem, QPushButton#dbPlayerBookmark {{"
-            f"  background: transparent; color: {t('text')}; border: none; border-radius: 6px;"
+            f"  background: transparent; color: {text_surface}; border: none; border-radius: 6px;"
             f"  text-align: left; padding: 0 8px; font-weight: 400;"
             f"}}"
             f"QPushButton#dbPlayerQueueItem:hover, QPushButton#dbPlayerBookmark:hover {{"
-            f"  background: {t('hover')}; color: {t('text')};"
+            f"  background: {hover}; color: {text_hover};"
             f"}}"
             f"QPushButton#dbPlayerQueueItem:disabled {{"
-            f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+            f"  background: {accent_bg}; color: {accent_on_accent_bg}; font-weight: 600;"
             f"}}"
             f"QPushButton#dbPlayerQueueRemove, QPushButton#dbPlayerBookmarkRemove {{"
             f"  background: transparent; border: none; border-radius: 6px; padding: 0px;"
             f"}}"
             f"QPushButton#dbPlayerQueueRemove:hover, QPushButton#dbPlayerBookmarkRemove:hover {{"
-            f"  background: {t('hover')};"
+            f"  background: {hover};"
             f"}}"
         )
+        if hasattr(self, "sleep_menu") and self.sleep_menu is not None:
+            self.sleep_menu.setStyleSheet(
+                f"QMenu {{ background: {menu_bg}; color: {text_menu}; border: 1px solid {border}; border-radius: 8px; padding: 4px; }}"
+                f"QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}"
+                f"QMenu::item:selected {{ background: {hover}; color: {text_hover}; }}"
+            )
+        if self.isWindow():
+            try:
+                apply_windows_titlebar(self)
+            except Exception:
+                pass
         for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
             sec._sync()
         self._refresh_tool_icons()
@@ -804,12 +949,81 @@ class JavdbPlayerWindow(QWidget):
 
         return QSettings(str(app_dir() / UI_STATE_FILE), QSettings.IniFormat)
 
+    def _available_screen_rects(self) -> tuple[list[QRect], QRect | None]:
+        parent = self._parent_ref()
+        fallback_screen = None
+        if parent is not None:
+            try:
+                pwin = parent.window() if isinstance(parent, QWidget) else parent
+                fallback_screen = pwin.screen() if pwin is not None else parent.screen()
+            except RuntimeError:
+                fallback_screen = None
+        if fallback_screen is None:
+            fallback_screen = QApplication.primaryScreen()
+        fallback_rect = fallback_screen.availableGeometry() if fallback_screen is not None else None
+        rects: list[QRect] = []
+        for scr in QGuiApplication.screens():
+            try:
+                ag = scr.availableGeometry()
+                if ag.isValid() and ag not in rects:
+                    rects.append(ag)
+            except RuntimeError:
+                continue
+        if fallback_rect is not None and fallback_rect.isValid() and fallback_rect not in rects:
+            rects.insert(0, fallback_rect)
+        return rects, fallback_rect
+
+    def _clamp_to_available_screen(self, candidate: QRect | None = None) -> QRect | None:
+        """Clamp *candidate* (or current window geometry) onto active screen availableGeometry()."""
+        if self.is_docked_in_portal or self._fullscreen or self.isMaximized():
+            return None
+        rects, fallback_rect = self._available_screen_rects()
+        if not rects:
+            return None
+        src = candidate if (candidate is not None and candidate.isValid()) else self.geometry()
+        clamped = clamp_window_rect_to_screens(
+            src,
+            rects,
+            fallback_rect=fallback_rect,
+            min_size=MIN_SIZE,
+        )
+        eff_min = QSize(
+            min(MIN_SIZE.width(), clamped.width()),
+            min(MIN_SIZE.height(), clamped.height()),
+        )
+        if self.minimumSize() != eff_min and (clamped.width() < MIN_SIZE.width() or clamped.height() < MIN_SIZE.height()):
+            self.setMinimumSize(eff_min)
+        elif clamped.width() >= MIN_SIZE.width() and clamped.height() >= MIN_SIZE.height() and self.minimumSize() != MIN_SIZE:
+            self.setMinimumSize(MIN_SIZE)
+        if self.geometry() != clamped:
+            self.setGeometry(clamped)
+        return clamped
+
+    def _hook_screen_changes(self) -> None:
+        if self._shut or not self.isWindow():
+            return
+        handle = self.windowHandle()
+        if handle is None or handle is self._screen_hooked_handle:
+            return
+        self._screen_hooked_handle = handle
+        try:
+            handle.screenChanged.connect(self._on_window_screen_changed)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _on_window_screen_changed(self, _screen=None) -> None:
+        if self._shut or self._closing or self.is_docked_in_portal or self._fullscreen:
+            return
+        self._clamp_to_available_screen()
+        self._refresh_tool_icons()
+
     def _load_window_state(self) -> None:
         try:
             st = self._ui_settings()
             geo = st.value(_GEOMETRY_KEY)
             if geo is not None and self.restoreGeometry(geo):
                 self._placed = True
+                self._clamp_to_available_screen()
             if str(st.value(_ONTOP_KEY, "")).lower() in ("1", "true"):
                 self._undocked_on_top = True
                 self.ontop_btn.setChecked(True)
@@ -836,17 +1050,16 @@ class JavdbPlayerWindow(QWidget):
             return
         self._placed = True
         parent = self._parent_ref()
-        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
-        if screen is None:
+        rects, fallback_rect = self._available_screen_rects()
+        if not rects or fallback_rect is None:
             return
-        avail = screen.availableGeometry()
-        size = self.size().boundedTo(avail.size()).expandedTo(MIN_SIZE)
+        avail = fallback_rect
+        eff_min = QSize(min(MIN_SIZE.width(), avail.width()), min(MIN_SIZE.height(), avail.height()))
+        size = self.size().boundedTo(avail.size()).expandedTo(eff_min)
         center = parent.frameGeometry().center() if parent is not None and parent.isVisible() else avail.center()
         rect = QRect(0, 0, size.width(), size.height())
         rect.moveCenter(center)
-        rect.moveLeft(max(avail.left(), min(rect.left(), avail.right() - rect.width())))
-        rect.moveTop(max(avail.top(), min(rect.top(), avail.bottom() - rect.height())))
-        self.setGeometry(rect)
+        self._clamp_to_available_screen(rect)
 
     def _present(self) -> None:
         if self.is_docked_in_portal:
@@ -857,11 +1070,15 @@ class JavdbPlayerWindow(QWidget):
             self._sync_dock_ui()
             self.player.setFocus()
             return
-        self._place()
+        if not self._placed:
+            self._place()
+        else:
+            self._clamp_to_available_screen()
         if self.isMinimized():
             self.showNormal()
         else:
             self.show()
+        self._hook_screen_changes()
         self.raise_()
         self.activateWindow()
         self._sync_dock_ui()
@@ -1027,11 +1244,13 @@ class JavdbPlayerWindow(QWidget):
         apply_studio_chrome(self, animate=False)
         if restore_window:
             if self._undocked_geometry is not None and self._undocked_geometry.isValid():
-                self.setGeometry(self._undocked_geometry)
+                self._clamp_to_available_screen(self._undocked_geometry)
                 self._placed = True
             else:
+                self._placed = False
                 self._place()
             self.show()
+            self._hook_screen_changes()
             self.raise_()
             self.activateWindow()
             self.player.setFocus()
@@ -1378,6 +1597,7 @@ class JavdbPlayerWindow(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._hook_screen_changes()
         self._sync_dock_ui()
         if not self._fullscreen:
             self.player.fs_drawer_btn.hide()
@@ -2051,6 +2271,7 @@ class JavdbPlayerWindow(QWidget):
 __all__ = [
     "JavdbPlayerWindow",
     "claim_portal_playback",
+    "clamp_window_rect_to_screens",
     "movie_number",
     "SHORTCUTS",
     "MIN_SIZE",

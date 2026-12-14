@@ -26,7 +26,7 @@ from ..qthreads import FnWorker, disconnect_all, release
 from .cinema_poster_wall import _PosterCache
 from .javdb_web_bridge import redact_portal_text
 from .motion import CollapsibleSection
-from .theme import studio_theme
+from .theme import TOKENS, studio_theme
 from .widgets import _bind_theme_changed
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -52,11 +52,82 @@ def field(src, key: str, default=None):
 
 
 _ERR_PREFIX_RE = re.compile(r"^(?:[A-Za-z_][\w.]*(?:Error|Exception|Timeout|Warning)\s*:\s*)+")
+_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b")
+_FORBIDDEN_CODE_TOKEN_RE = re.compile(r"javdb", re.IGNORECASE)
+_FC2_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])FC2[-_ ]?(PPV[-_ ]?)?(\d{4,9})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_HYPHEN_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z0-9]{1,12})([-_])(\d{1,9}[A-Za-z]?)(?![A-Za-z0-9])"
+)
+_BARE_ALNUM_CODE_RE = re.compile(r"^[A-Za-z]{1,8}\d{2,9}[A-Za-z]?$")
+
+
+def extract_clean_movie_code(detail=None, item=None, *, fallback_number: str = "") -> str:
+    """Extract a clean, uppercase catalog code (e.g. ``DEMO-101``) without title or site noise."""
+    explicit_candidates: list[str] = []
+    for key in ("code", "number"):
+        val = field(detail, key)
+        if val:
+            explicit_candidates.append(str(val).strip())
+    if fallback_number:
+        explicit_candidates.append(str(fallback_number).strip())
+    for key in ("code", "number"):
+        val = field(item, key)
+        if val:
+            explicit_candidates.append(str(val).strip())
+
+    freeform_candidates: list[str] = []
+    for src, key in ((item, "remarks"), (item, "title"), (detail, "title"), (detail, "origin_title")):
+        val = field(src, key)
+        if val:
+            freeform_candidates.append(str(val).strip())
+
+    def _scan_text(raw: str, *, allow_bare: bool) -> str:
+        if not raw:
+            return ""
+        cleaned = _ISO_DATE_RE.sub(" ", raw)
+        cleaned = re.sub(r"[\[\]【】()（）]", " ", cleaned).strip()
+        if not cleaned or cleaned in ("—", "-", "_"):
+            return ""
+        m_fc2 = _FC2_CODE_RE.search(cleaned)
+        if m_fc2:
+            ppv = "-PPV-" if m_fc2.group(1) else "-"
+            return f"FC2{ppv}{m_fc2.group(2)}"
+        for m in _HYPHEN_CODE_RE.finditer(cleaned):
+            prefix, sep, suffix = m.group(1), m.group(2), m.group(3)
+            full_tok = f"{prefix}{sep}{suffix}"
+            if _FORBIDDEN_CODE_TOKEN_RE.search(full_tok):
+                continue
+            has_alpha_prefix = any(ch.isalpha() for ch in prefix)
+            is_studio_date_code = prefix.isdigit() and len(prefix) == 6 and suffix.isdigit() and 2 <= len(suffix) <= 4
+            if has_alpha_prefix:
+                return f"{prefix.upper()}-{suffix.upper()}"
+            if is_studio_date_code:
+                return f"{prefix}{sep}{suffix}"
+        if allow_bare:
+            for tok in cleaned.split():
+                if _FORBIDDEN_CODE_TOKEN_RE.search(tok):
+                    continue
+                if _BARE_ALNUM_CODE_RE.fullmatch(tok):
+                    return tok.upper()
+        return ""
+
+    for cand in explicit_candidates:
+        found = _scan_text(cand, allow_bare=True)
+        if found:
+            return found
+    for cand in freeform_candidates:
+        found = _scan_text(cand, allow_bare=False)
+        if found:
+            return found
+    return ""
 
 
 def relative_luminance(color: QColor | str) -> float:
     """Compute WCAG 2.1 relative luminance for a QColor or hex color string."""
-    c = color if isinstance(color, QColor) else QColor(str(color or "#000000"))
+    c = color if isinstance(color, QColor) else (QColor(str(color)) if color else QColor(0, 0, 0))
 
     def _ch(v: int) -> float:
         s = v / 255.0
@@ -74,14 +145,14 @@ def contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
 
 def ensure_wcag_fg(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5) -> str:
     """Return ``fg_hex`` if it meets ``min_ratio`` against ``bg_hex``, else shift toward high-contrast ink."""
-    fg = QColor(str(fg_hex or "#ffffff"))
-    bg = QColor(str(bg_hex or "#000000"))
+    dark_ink = QColor(TOKENS["alabaster"]["text"])
+    light_ink = QColor(TOKENS["alabaster"]["surface"])
+    fg = QColor(str(fg_hex)) if fg_hex else QColor(light_ink)
+    bg = QColor(str(bg_hex)) if bg_hex else QColor(0, 0, 0)
     if not fg.isValid() or not bg.isValid():
         return fg_hex
     if contrast_ratio(fg, bg) >= min_ratio:
         return fg.name()
-    dark_ink = QColor("#09090b")
-    light_ink = QColor("#ffffff")
     target = light_ink if contrast_ratio(light_ink, bg) >= contrast_ratio(dark_ink, bg) else dark_ink
     for step in range(1, 21):
         t = step / 20.0

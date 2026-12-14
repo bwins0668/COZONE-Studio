@@ -68,6 +68,7 @@ from .cinema_poster_wall import (
     _PosterCache,
     _scale_crop_qimage,
 )
+from .db_detail_sections import ensure_wcag_fg
 from .motion import ShimmerSkeleton, bind_frame_clock, motion_enabled, window_frame_clock
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
@@ -407,7 +408,7 @@ class _InlineRefreshBar(QFrame):
             self.hide()
 
     def apply_theme(self) -> None:
-        muted = studio_theme.token("muted")
+        muted = ensure_wcag_fg(studio_theme.token("muted"), studio_theme.token("bg"))
         self.setStyleSheet("QFrame#javdbRefreshBar { background: transparent; border: none; }")
         self.label.setStyleSheet(f"QLabel#javdbRefreshLabel {{ color: {muted}; background: transparent; }}")
         self.pulse.update()
@@ -772,6 +773,7 @@ class JavdbCinemaStage(QWidget):
         if self._shut:
             return
         try:
+            bg = studio_theme.token("bg")
             surface = studio_theme.token("surface")
             border = studio_theme.token("border")
             qss_border = studio_theme.token("qss_border")
@@ -782,20 +784,23 @@ class JavdbCinemaStage(QWidget):
             warn_bg = studio_theme.token("warn_bg")
             err = studio_theme.token("err")
             err_bg = studio_theme.token("err_bg")
-            pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
-            pri_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+            pri_bg = studio_theme.token("accent")
+            pri_fg = ensure_wcag_fg(studio_theme.token("accent_fg"), pri_bg, min_ratio=4.5)
+            muted_on_bg = ensure_wcag_fg(muted, bg, min_ratio=4.5)
+            text_on_hover = ensure_wcag_fg(text, hover, min_ratio=4.5)
+            muted_on_surface = ensure_wcag_fg(muted, surface, min_ratio=4.5)
 
             self._pills.setStyleSheet(
                 'QPushButton[pill="true"] {'
                 " background: transparent;"
-                f" color: {muted};"
+                f" color: {muted_on_bg};"
                 " border: 1px solid transparent;"
                 " border-radius: 13px;"
                 " padding: 4px 12px;"
                 " }"
                 'QPushButton[pill="true"]:hover {'
                 f" background: {hover};"
-                f" color: {text};"
+                f" color: {text_on_hover};"
                 f" border-color: {qss_border};"
                 " }"
                 'QPushButton[pill="true"]:checked {'
@@ -809,8 +814,9 @@ class JavdbCinemaStage(QWidget):
             level = str(self.stage_banner.property("level") or "warn")
             b_fg = err if level == "err" else warn
             b_bg = err_bg if level == "err" else warn_bg
+            banner_text = ensure_wcag_fg(text, b_bg, min_ratio=4.5)
             self.stage_banner.setStyleSheet(
-                f"QLabel#javdbStageBanner {{ background: {b_bg}; color: {text}; "
+                f"QLabel#javdbStageBanner {{ background: {b_bg}; color: {banner_text}; "
                 f"border: 1px solid {border}; border-left: 3px solid {b_fg}; "
                 f"border-radius: 10px; padding: 6px 14px; }}"
             )
@@ -819,10 +825,10 @@ class JavdbCinemaStage(QWidget):
                 f"border: 1px solid {border}; border-radius: 19px; }}"
             )
             self.page_lbl.setStyleSheet(
-                f"QLabel#javdbPageBadge {{ background: transparent; color: {muted}; "
+                f"QLabel#javdbPageBadge {{ background: transparent; color: {muted_on_surface}; "
                 "border: none; padding: 0 10px; }"
             )
-            self._status_lbl.setStyleSheet(f"color: {muted}; background: transparent;")
+            self._status_lbl.setStyleSheet(f"color: {muted_on_bg}; background: transparent;")
             self._refresh_bar.apply_theme()
             self.loading_skeleton.update()
             self._refresh_icons()

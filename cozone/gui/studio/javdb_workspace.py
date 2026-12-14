@@ -33,6 +33,7 @@ from ...core.javdb_models import (
     JavdbStreamCandidate,
     LOGIN_URL,
     SITE_HOSTS,
+    extract_official_api_hosts_from_startup,
     extract_official_mirrors_from_startup,
     is_official_site_host,
     sanitize_external_javdb_url,
@@ -53,7 +54,7 @@ from ...core.javdb_html_client import JavdbHybridClient
 from ...core.javdb_transport import JavdbTransport, JavdbTransportError
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_detail_page import DbDetailPage
-from .db_detail_sections import CoverLabel, ElidedLabel, FoldSection, ensure_wcag_fg
+from .db_detail_sections import CoverLabel, ElidedLabel, FoldSection, ensure_wcag_fg, extract_clean_movie_code
 from .db_section import DbSectionPage
 from .javdb_auth_panel import JavdbAuthPanel
 from .javdb_cinema_stage import JavdbCinemaStage
@@ -238,6 +239,8 @@ class JavdbSectionPage(DbSectionPage):
     ``db_section.DbSectionPage`` 协议；``shutdown()`` 幂等下探 ``controller.shutdown()``。
     """
 
+    cross_section_search_requested = Signal(str)
+
     def __init__(
         self,
         parent: QWidget | None = None,
@@ -315,9 +318,11 @@ class JavdbSectionPage(DbSectionPage):
         return (
             f"QPushButton#dbDetailPlayBtn, QPushButton#dbDetailLoginBtn {{"
             f" color: {play_fg}; background-color: {accent}; }}"
-            f"QPushButton#dbDetailPreviewBtn, QPushButton#dbDetailQueueBtn {{"
+            f"QPushButton#dbDetailPreviewBtn, QPushButton#dbDetailQueueBtn,"
+            f" QPushButton#dbDetailCrossSearchBtn {{"
             f" color: {text_card2}; background-color: {card2}; border: 1px solid {border}; }}"
-            f"QPushButton#dbDetailPreviewBtn:hover, QPushButton#dbDetailQueueBtn:hover {{"
+            f"QPushButton#dbDetailPreviewBtn:hover, QPushButton#dbDetailQueueBtn:hover,"
+            f" QPushButton#dbDetailCrossSearchBtn:hover {{"
             f" background-color: {hover}; border: 1px solid {border_strong}; }}"
             f"QPushButton#dbDetailWantBtn, QPushButton#dbDetailWatchedBtn {{ color: {muted_bg}; }}"
             f"QLabel#dbDetailTag {{ color: {tag_fg}; background-color: {accent_bg}; }}"
@@ -341,6 +346,10 @@ class JavdbSectionPage(DbSectionPage):
         if play_btn is not None:
             play_fg = ensure_wcag_fg(studio_theme.token("accent_fg"), studio_theme.token("accent"))
             play_btn.setIcon(studio_theme.icon("play", size=13, color_override=play_fg))
+        cross_btn = getattr(page, "_cross_search_btn", None)
+        if cross_btn is not None:
+            cross_fg = ensure_wcag_fg(studio_theme.token("text"), studio_theme.token("card2"))
+            cross_btn.setIcon(studio_theme.icon("search", size=13, color_override=cross_fg))
         for sec in page.findChildren(FoldSection):
             sec.apply_theme()
         for elided in page.findChildren(ElidedLabel):
@@ -575,6 +584,7 @@ class JavdbSectionPage(DbSectionPage):
         detail_page.request_preview.connect(ctrl._on_detail_preview_requested)
         detail_page.request_login.connect(ctrl._on_login_requested)
         detail_page.request_send_magnet.connect(ctrl._on_send_magnet_requested)
+        detail_page.request_cross_portal_search.connect(self._on_detail_cross_portal_search)
         detail_page.detail_loaded.connect(ctrl._on_detail_page_loaded)
         detail_page.context_changed.connect(ctrl._sync_player_context)
         detail_page.request_movie.connect(self._on_detail_movie_requested)
@@ -590,6 +600,20 @@ class JavdbSectionPage(DbSectionPage):
         self._sync_nav()
         detail_page.setFocus()
         _log_step("detail", "open", True, f"panel {self._panel_state}")
+
+    def _on_detail_cross_portal_search(self, code: str) -> None:
+        if self._db_section_shut or self._controller is None or self._controller._closed:
+            return
+        detail_obj = getattr(self._detail_page, "_detail", None) if self._detail_page is not None else None
+        clean_code = extract_clean_movie_code(
+            detail_obj,
+            self._detail_item,
+            fallback_number=str(code or ""),
+        )
+        if not clean_code:
+            return
+        _log_step("detail", "cross_portal_search", True, clean_code)
+        self.cross_section_search_requested.emit(clean_code)
 
     def _sync_nav(self) -> None:
         page = self._detail_page
@@ -851,10 +875,23 @@ class _JavdbWorkspaceController(QObject):
             if _cancelled():
                 return []
             if isinstance(payload, Mapping):
+                discovered: list[str] = []
                 try:
-                    return extract_official_mirrors_from_startup(payload)
+                    discovered.extend(extract_official_mirrors_from_startup(payload))
                 except Exception:
-                    return []
+                    pass
+                try:
+                    api_hosts = extract_official_api_hosts_from_startup(payload)
+                    if api_hosts:
+                        reg_fn = getattr(api, "register_backup_hosts", None)
+                        if callable(reg_fn):
+                            reg_fn(api_hosts)
+                        for host_item in api_hosts:
+                            if host_item not in discovered:
+                                discovered.append(host_item)
+                except Exception:
+                    pass
+                return discovered
             return []
 
         startup_worker = FnWorker(_work, parent=None, abandon=True)
