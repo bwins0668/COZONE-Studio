@@ -24,7 +24,7 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
 
 from ...core.db_diag import log_step
 from .theme import studio_theme
@@ -33,6 +33,7 @@ from .widgets import _bind_theme_changed
 _log = logging.getLogger("cozone.player_tools")
 
 BOOKMARK_FILE = "db_bookmarks.json"
+SKIP_TIMING_FILE = "cinema_skip_prefs.json"
 SETTING_KEY = "db_player/remember"
 AB_MIN_MS = 500
 BOOKMARK_MAX = 100
@@ -41,6 +42,8 @@ RESUME_MAX = 200
 RESUME_MIN_MS = 5000
 RESUME_TAIL_MS = 15_000
 RESUME_DONE_RATIO = 0.95
+SKIP_MIN_SEC = 0
+SKIP_MAX_SEC = 180
 STEP_MS = 40
 _SOURCE_ID = "db"
 _KEY_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,80}$")
@@ -365,6 +368,15 @@ def _ms(value: object) -> int:
         return max(0, int(value))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def clamp_skip_seconds(value: object) -> int:
+    """Clamp intro/outro skip seconds into the supported 0..180s window."""
+    try:
+        raw = int(round(float(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return SKIP_MIN_SEC
+    return max(SKIP_MIN_SEC, min(SKIP_MAX_SEC, raw))
 
 
 def _fmt_tool_ms(ms: int) -> str:
@@ -1103,6 +1115,192 @@ class SleepTimer(QObject):
                 pass
 
 
+# ---------------------------------------------------------------------------------------- intro / outro skip memory
+class IntroOutroMemory(QObject):
+    """Per-series intro & outro skip durations (0..180 s), optionally persisted atomically with sanitized keys."""
+
+    changed = Signal(str, int, int)  # (sanitized_key, intro_sec, outro_sec)
+    io_error = Signal(str, str)      # (diag_code, detail)
+
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        *,
+        storage_path: Path | str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._timings: dict[str, tuple[int, int]] = {}
+        self._path: Path | None = None
+        self._shut = False
+        self._last_error = ""
+        if storage_path is not None:
+            self.attach_file(storage_path)
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    @staticmethod
+    def normalize_key(raw_key: object) -> str:
+        text = str(raw_key or "").strip()
+        if not text:
+            return ""
+        return _clean_key(text) or sanitize_storage_key(text, fallback_prefix="series")
+
+    def has_entry(self, key: object) -> bool:
+        norm = self.normalize_key(key)
+        return bool(norm and norm in self._timings)
+
+    def get(self, key: object) -> tuple[int, int]:
+        norm = self.normalize_key(key)
+        if not norm:
+            return (0, 0)
+        return self._timings.get(norm, (0, 0))
+
+    def get_intro(self, key: object) -> int:
+        return self.get(key)[0]
+
+    def get_outro(self, key: object) -> int:
+        return self.get(key)[1]
+
+    def set_intro(self, key: object, seconds: object) -> int:
+        cur_intro, cur_outro = self.get(key)
+        new_intro = clamp_skip_seconds(seconds)
+        if new_intro != cur_intro or not self.has_entry(key):
+            self.set_timings(key, new_intro, cur_outro)
+        return new_intro
+
+    def set_outro(self, key: object, seconds: object) -> int:
+        cur_intro, cur_outro = self.get(key)
+        new_outro = clamp_skip_seconds(seconds)
+        if new_outro != cur_outro or not self.has_entry(key):
+            self.set_timings(key, cur_intro, new_outro)
+        return new_outro
+
+    def set_timings(self, key: object, intro_sec: object, outro_sec: object) -> tuple[int, int]:
+        if self._shut or not _qt_valid(self):
+            return (0, 0)
+        norm = self.normalize_key(key)
+        intro = clamp_skip_seconds(intro_sec)
+        outro = clamp_skip_seconds(outro_sec)
+        if not norm:
+            return (intro, outro)
+        prev = self._timings.get(norm)
+        if intro == 0 and outro == 0:
+            if prev is None:
+                return (0, 0)
+            self._timings.pop(norm, None)
+        else:
+            if prev == (intro, outro):
+                return (intro, outro)
+            self._timings[norm] = (intro, outro)
+        self._save()
+        if not self._shut and _qt_valid(self):
+            self.changed.emit(norm, intro, outro)
+        return (intro, outro)
+
+    def clear(self, key: object = "") -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        raw = str(key or "").strip()
+        if raw:
+            norm = self.normalize_key(raw)
+            if norm and norm in self._timings:
+                self._timings.pop(norm, None)
+                self._save()
+                self.changed.emit(norm, 0, 0)
+            return
+        if not self._timings:
+            return
+        keys = list(self._timings)
+        self._timings.clear()
+        self._save()
+        for norm in keys:
+            if not self._shut and _qt_valid(self):
+                self.changed.emit(norm, 0, 0)
+
+    def attach_file(self, path: Path | str | None) -> None:
+        if self._shut:
+            return
+        self._path = Path(path) if path is not None else None
+        if self._path is not None:
+            self._load()
+
+    def detach_file(self, *, delete_disk: bool = False) -> bool:
+        path, self._path = self._path, None
+        if path is None or not delete_disk:
+            return False
+        try:
+            existed = path.exists()
+            path.unlink(missing_ok=True)
+            return existed
+        except OSError as exc:
+            self._emit_io_error("E_SKIP_PREFS_DELETE", exc)
+            return False
+
+    def _emit_io_error(self, code: str, exc: BaseException) -> None:
+        detail = f"{type(exc).__name__}: {exc}"
+        self._last_error = f"{code}: {detail}"
+        log_step("player", code, False, type(exc).__name__)
+        _log.warning("[%s] %s", code, detail)
+        if not self._shut and _qt_valid(self):
+            try:
+                self.io_error.emit(code, detail)
+            except RuntimeError:
+                pass
+
+    def _load(self) -> None:
+        if self._path is None or not self._path.is_file():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self._emit_io_error("E_SKIP_PREFS_LOAD", exc)
+            return
+        if not isinstance(data, dict):
+            return
+        for key, raw_val in data.items():
+            clean = _clean_key(key)
+            if not clean:
+                continue
+            intro = outro = 0
+            if isinstance(raw_val, (list, tuple)) and len(raw_val) >= 2:
+                intro = clamp_skip_seconds(raw_val[0])
+                outro = clamp_skip_seconds(raw_val[1])
+            elif isinstance(raw_val, dict):
+                intro = clamp_skip_seconds(raw_val.get("intro", 0))
+                outro = clamp_skip_seconds(raw_val.get("outro", 0))
+            if intro > 0 or outro > 0:
+                self._timings[clean] = (intro, outro)
+
+    def _save(self) -> None:
+        if self._shut or self._path is None:
+            return
+        try:
+            payload = {
+                _clean_key(k): [int(v[0]), int(v[1])]
+                for k, v in self._timings.items()
+                if _clean_key(k) and (v[0] > 0 or v[1] > 0)
+            }
+            atomic_write_text(
+                self._path,
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+                allow_overwrite=True,
+                min_bytes=2,
+            )
+            self._last_error = ""
+        except OSError as exc:
+            self._emit_io_error("E_SKIP_PREFS_SAVE", exc)
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        self._path = None
+        self._timings.clear()
+
+
 # ---------------------------------------------------------------------------------------- 4-theme tools panel
 def player_tools_theme_tokens() -> dict[str, str]:
     """Return dynamic 4-theme surface/ink/badge tokens for player tools (WCAG >= 4.5:1 across all 4 modes)."""
@@ -1126,7 +1324,9 @@ def player_tools_theme_tokens() -> dict[str, str]:
 
 
 class PlayerToolsPanel(QFrame):
-    """Compact 4-theme status and quick-control strip for A-B loop, bookmarks, frame transform & sleep timer."""
+    """Compact 4-theme status and quick-control strip for A-B loop, bookmarks, skip intro/outro, transform & sleep."""
+
+    skip_timings_changed = Signal(int, int)  # (intro_sec, outro_sec)
 
     def __init__(
         self,
@@ -1135,6 +1335,8 @@ class PlayerToolsPanel(QFrame):
         bookmarks: BookmarkList | None = None,
         frame_transform: FrameTransform | None = None,
         sleep_timer: SleepTimer | None = None,
+        intro_outro: IntroOutroMemory | None = None,
+        series_key: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1145,12 +1347,16 @@ class PlayerToolsPanel(QFrame):
         self._bookmarks = bookmarks
         self._frame_transform = frame_transform
         self._sleep_timer = sleep_timer
+        self._intro_outro = intro_outro
+        self._series_key = IntroOutroMemory.normalize_key(series_key) or "series:default"
+        self._local_skip: tuple[int, int] = (0, 0)
+        self._syncing_skip_controls = False
         self._shut = False
         self._theme_bound = False
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 6)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         self.header_lbl = QLabel("播放工具", self)
         self.header_lbl.setObjectName("playerToolsHeader")
@@ -1185,7 +1391,46 @@ class PlayerToolsPanel(QFrame):
         self.sleep_badge.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.sleep_badge)
 
+        self.skip_badge = QLabel("跳头尾 关", self)
+        self.skip_badge.setObjectName("playerToolsBadge")
+        self.skip_badge.setTextFormat(Qt.PlainText)
+        self.skip_badge.setFixedHeight(24)
+        self.skip_badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.skip_badge)
+
         lay.addStretch(1)
+
+        self.intro_lbl = QLabel("片头", self)
+        self.intro_lbl.setObjectName("playerToolsHeader")
+        self.intro_lbl.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.intro_lbl)
+
+        self.intro_spin = QSpinBox(self)
+        self.intro_spin.setObjectName("playerToolsSpin")
+        self.intro_spin.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        self.intro_spin.setSingleStep(5)
+        self.intro_spin.setSuffix("s")
+        self.intro_spin.setFixedHeight(26)
+        self.intro_spin.setToolTip("跳过片头秒数（0-180s）")
+        self.intro_spin.setAccessibleName("跳过片头秒数")
+        self.intro_spin.valueChanged.connect(self._on_skip_spin_changed)
+        lay.addWidget(self.intro_spin)
+
+        self.outro_lbl = QLabel("片尾", self)
+        self.outro_lbl.setObjectName("playerToolsHeader")
+        self.outro_lbl.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.outro_lbl)
+
+        self.outro_spin = QSpinBox(self)
+        self.outro_spin.setObjectName("playerToolsSpin")
+        self.outro_spin.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        self.outro_spin.setSingleStep(5)
+        self.outro_spin.setSuffix("s")
+        self.outro_spin.setFixedHeight(26)
+        self.outro_spin.setToolTip("跳过片尾秒数（0-180s）")
+        self.outro_spin.setAccessibleName("跳过片尾秒数")
+        self.outro_spin.valueChanged.connect(self._on_skip_spin_changed)
+        lay.addWidget(self.outro_spin)
 
         ico_sz = QSize(14, 14)
         self.rotate_btn = QPushButton("旋转", self)
@@ -1230,6 +1475,8 @@ class PlayerToolsPanel(QFrame):
         if self._sleep_timer is not None and _qt_valid(self._sleep_timer):
             self._sleep_timer.changed.connect(self._on_tool_state_changed)
             self._sleep_timer.tick.connect(self._on_tool_state_changed)
+        if self._intro_outro is not None and _qt_valid(self._intro_outro):
+            self._intro_outro.changed.connect(self._on_tool_state_changed)
 
     def _unbind_tools(self) -> None:
         for obj, sig_name in (
@@ -1238,6 +1485,7 @@ class PlayerToolsPanel(QFrame):
             (self._frame_transform, "transform_changed"),
             (self._sleep_timer, "changed"),
             (self._sleep_timer, "tick"),
+            (self._intro_outro, "changed"),
         ):
             if obj is not None and _qt_valid(obj):
                 sig = getattr(obj, sig_name, None)
@@ -1246,6 +1494,55 @@ class PlayerToolsPanel(QFrame):
                         sig.disconnect(self._on_tool_state_changed)
                     except (RuntimeError, TypeError):
                         pass
+
+    def set_series_key(self, series_key: object) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self._series_key = IntroOutroMemory.normalize_key(series_key) or "series:default"
+        self.refresh_state()
+
+    def skip_timings(self) -> tuple[int, int]:
+        if self._intro_outro is not None and _qt_valid(self._intro_outro):
+            return self._intro_outro.get(self._series_key)
+        return self._local_skip
+
+    def set_skip_timings(
+        self,
+        intro_sec: object,
+        outro_sec: object,
+        *,
+        emit_change: bool = True,
+    ) -> tuple[int, int]:
+        if self._shut or not _qt_valid(self):
+            return (0, 0)
+        intro = clamp_skip_seconds(intro_sec)
+        outro = clamp_skip_seconds(outro_sec)
+        self._local_skip = (intro, outro)
+        if self._intro_outro is not None and _qt_valid(self._intro_outro):
+            self._intro_outro.set_timings(self._series_key, intro, outro)
+        self._syncing_skip_controls = True
+        try:
+            if _qt_valid(self.intro_spin) and self.intro_spin.value() != intro:
+                self.intro_spin.setValue(intro)
+            if _qt_valid(self.outro_spin) and self.outro_spin.value() != outro:
+                self.outro_spin.setValue(outro)
+        finally:
+            self._syncing_skip_controls = False
+        self.refresh_state()
+        if emit_change:
+            self.skip_timings_changed.emit(intro, outro)
+        return (intro, outro)
+
+    def _on_skip_spin_changed(self, _val: int = 0) -> None:
+        if self._shut or self._syncing_skip_controls or not _qt_valid(self):
+            return
+        intro = clamp_skip_seconds(self.intro_spin.value())
+        outro = clamp_skip_seconds(self.outro_spin.value())
+        self._local_skip = (intro, outro)
+        if self._intro_outro is not None and _qt_valid(self._intro_outro):
+            self._intro_outro.set_timings(self._series_key, intro, outro)
+        self.refresh_state()
+        self.skip_timings_changed.emit(intro, outro)
 
     def _on_rotate_clicked(self) -> None:
         if not self._shut and self._frame_transform is not None and _qt_valid(self._frame_transform):
@@ -1290,6 +1587,19 @@ class PlayerToolsPanel(QFrame):
                 self.sleep_badge.setText(f"休眠 {mins}分")
             else:
                 self.sleep_badge.setText("休眠 关闭")
+        intro_s, outro_s = self.skip_timings()
+        if intro_s > 0 or outro_s > 0:
+            self.skip_badge.setText(f"跳过 {intro_s}s/{outro_s}s")
+        else:
+            self.skip_badge.setText("跳头尾 关")
+        self._syncing_skip_controls = True
+        try:
+            if _qt_valid(self.intro_spin) and self.intro_spin.value() != intro_s:
+                self.intro_spin.setValue(intro_s)
+            if _qt_valid(self.outro_spin) and self.outro_spin.value() != outro_s:
+                self.outro_spin.setValue(outro_s)
+        finally:
+            self._syncing_skip_controls = False
 
     def apply_theme(self) -> None:
         if self._shut or not _qt_valid(self):
@@ -1331,6 +1641,17 @@ class PlayerToolsPanel(QFrame):
             f"QPushButton#playerToolsBtn:pressed {{"
             f"  background: {toks['pressed']};"
             f"}}"
+            f"QSpinBox#playerToolsSpin {{"
+            f"  background: {toks['card2']};"
+            f"  color: {toks['text']};"
+            f"  border: 1px solid {toks['border']};"
+            f"  border-radius: 6px;"
+            f"  padding: 1px 6px;"
+            f"  font-size: 12px;"
+            f"}}"
+            f"QSpinBox#playerToolsSpin:focus {{"
+            f"  border-color: {toks['accent']};"
+            f"}}"
         )
         self.rotate_btn.setIcon(studio_theme.icon("rotate_cw", "text", 14))
         self.mirror_btn.setIcon(studio_theme.icon("flip_h", "text", 14))
@@ -1354,6 +1675,7 @@ class PlayerToolsPanel(QFrame):
         self._bookmarks = None
         self._frame_transform = None
         self._sleep_timer = None
+        self._intro_outro = None
 
 
 __all__ = [
@@ -1361,14 +1683,19 @@ __all__ = [
     "BookmarkList",
     "FrameStepper",
     "FrameTransform",
+    "IntroOutroMemory",
     "PersistResult",
     "PlayerToolsPanel",
     "ResumeMemory",
     "SleepTimer",
     "BOOKMARK_FILE",
     "SETTING_KEY",
+    "SKIP_MAX_SEC",
+    "SKIP_MIN_SEC",
+    "SKIP_TIMING_FILE",
     "atomic_write_bytes",
     "atomic_write_text",
+    "clamp_skip_seconds",
     "plan_nonconflicting_path",
     "player_tools_theme_tokens",
     "sanitize_storage_key",

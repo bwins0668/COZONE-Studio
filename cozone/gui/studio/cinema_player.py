@@ -26,8 +26,8 @@ import warnings
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PySide6.QtCore import SIGNAL, QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QRectF, QSize, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QCursor, QImage, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import SIGNAL, QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QStyle,
     QStyleOptionSlider,
@@ -52,7 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import dlna_cast, live_catalog
-from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute
+from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, extract_episode_number, match_episode_index
 from ...core.cinema_proxy import LocalCinemaProxy
 from ...core.cinema_subtitles import (
     OnlineSubtitleHit,
@@ -65,13 +66,19 @@ from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
 from . import media_focus as _media_focus_mod
 from .player_tools import (
+    SKIP_MAX_SEC,
+    SKIP_MIN_SEC,
+    SKIP_TIMING_FILE,
     AbLoop,
     BookmarkList,
     FrameStepper,
     FrameTransform,
+    IntroOutroMemory,
+    PlayerToolsPanel,
     SleepTimer,
     atomic_write_bytes,
     atomic_write_text,
+    clamp_skip_seconds,
     plan_nonconflicting_path,
     sanitize_storage_key,
 )
@@ -79,6 +86,148 @@ from .theme import mono_font, studio_theme
 from .widgets import _bind_theme_changed, polish_studio_dialog, style_dialog_buttons
 
 _log = logging.getLogger("cozone.cinema_player")
+
+CREATE_NO_WINDOW_FLAG = 0x08000000
+DEFAULT_STALL_FAILOVER_MS = 4500
+
+
+def _win32_creationflags(flags: int = 0) -> int:
+    """Bitwise-OR CREATE_NO_WINDOW (0x08000000) on Windows to prevent console window flashes."""
+    base = int(flags or 0)
+    if sys.platform == "win32" or os.name == "nt":
+        return base | int(getattr(subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW_FLAG)) | CREATE_NO_WINDOW_FLAG
+    return base
+
+
+def _run_media_subprocess(
+    cmd: Sequence[str],
+    *,
+    timeout: float = 8.0,
+    creationflags: int = 0,
+    **kwargs,
+) -> subprocess.CompletedProcess:
+    """Execute an ffmpeg/ffprobe media probe command headlessly with CREATE_NO_WINDOW on Windows."""
+    kwargs["creationflags"] = _win32_creationflags(creationflags)
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    kwargs.setdefault("encoding", "utf-8")
+    kwargs.setdefault("errors", "replace")
+    return subprocess.run(list(cmd), timeout=timeout, **kwargs)
+
+
+def _popen_media_subprocess(
+    cmd: Sequence[str],
+    *,
+    creationflags: int = 0,
+    **kwargs,
+) -> subprocess.Popen:
+    """Spawn a media helper subprocess with CREATE_NO_WINDOW bitwise-ORed on Windows."""
+    kwargs["creationflags"] = _win32_creationflags(creationflags)
+    return subprocess.Popen(list(cmd), **kwargs)
+
+
+def resolve_ffprobe_exe() -> str:
+    """Locate bundled or system ffprobe executable without triggering network downloads."""
+    from ...core.live_ffmpeg_bridge import resolve_ffmpeg_exe
+
+    ff_exe = resolve_ffmpeg_exe()
+    if ff_exe:
+        ff_path = Path(ff_exe)
+        probe_name = "ffprobe.exe" if (sys.platform == "win32" or ff_path.suffix.lower() == ".exe") else "ffprobe"
+        sibling = ff_path.with_name(probe_name)
+        try:
+            if sibling.is_file():
+                return str(sibling)
+        except OSError:
+            pass
+    found = shutil.which("ffprobe.exe" if sys.platform == "win32" else "ffprobe") or shutil.which("ffprobe")
+    if found and "\\windowsapps\\" not in found.lower():
+        return found
+    return ""
+
+
+def probe_media_stream_info(
+    source: str | Path,
+    *,
+    timeout: float = 5.0,
+    headers: dict[str, str] | None = None,
+    ffprobe_exe: str | None = None,
+    ffmpeg_exe: str | None = None,
+    creationflags: int = 0,
+) -> dict[str, object]:
+    """Headlessly probe video/audio stream metadata via ffprobe or ffmpeg with CREATE_NO_WINDOW."""
+    from ...core.live_ffmpeg_bridge import _safe_headers_arg, resolve_ffmpeg_exe
+
+    target = str(source or "").strip()
+    if not target:
+        return {}
+    hdr_args = _safe_headers_arg(headers) if target.lower().startswith(("http://", "https://")) else []
+    probe_bin = str(ffprobe_exe).strip() if ffprobe_exe is not None else resolve_ffprobe_exe()
+    if probe_bin:
+        cmd = [
+            probe_bin,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            *hdr_args,
+            target,
+        ]
+        res = _run_media_subprocess(cmd, timeout=timeout, creationflags=creationflags)
+        if res.returncode == 0 and res.stdout:
+            try:
+                parsed = json.loads(res.stdout)
+            except ValueError:
+                parsed = {}
+            if isinstance(parsed, dict):
+                streams = parsed.get("streams") or []
+                fmt = parsed.get("format") or {}
+                out: dict[str, object] = {"tool": "ffprobe"}
+                for st in streams:
+                    if isinstance(st, dict) and st.get("codec_type") == "video":
+                        out["codec"] = str(st.get("codec_name") or "")
+                        out["width"] = int(st.get("width") or 0)
+                        out["height"] = int(st.get("height") or 0)
+                        break
+                if isinstance(fmt, dict) and fmt.get("duration"):
+                    try:
+                        out["duration_ms"] = max(0, int(round(float(fmt["duration"]) * 1000.0)))
+                    except (TypeError, ValueError):
+                        pass
+                return out
+
+    ff_bin = str(ffmpeg_exe).strip() if ffmpeg_exe is not None else resolve_ffmpeg_exe()
+    if not ff_bin:
+        return {}
+    cmd = [
+        ff_bin,
+        "-nostdin",
+        "-hide_banner",
+        *hdr_args,
+        "-i",
+        target,
+    ]
+    res = _run_media_subprocess(cmd, timeout=timeout, creationflags=creationflags)
+    stderr_txt = str(res.stderr or "")
+    out = {"tool": "ffmpeg"}
+    for line in stderr_txt.splitlines():
+        if "Video:" in line and "codec" not in out:
+            after = line.split("Video:", 1)[1].strip()
+            codec_tok = after.split(",", 1)[0].split(" ", 1)[0].strip()
+            if codec_tok:
+                out["codec"] = codec_tok
+            for part in after.split(","):
+                tok = part.strip().split(" ", 1)[0]
+                if "x" in tok:
+                    halves = tok.split("x", 1)
+                    if len(halves) == 2 and halves[0].isdigit() and halves[1].isdigit():
+                        out["width"] = int(halves[0])
+                        out["height"] = int(halves[1])
+                        break
+    return out
 
 
 def _qt_valid(obj: object) -> bool:
@@ -453,6 +602,26 @@ class _SubtitleOverlay(QLabel):
                 pass
 
 
+def _measure_scrub_pill_size(label: QLabel, text: str) -> QSize:
+    """Measure DPI-safe capsule size so tabular digits & CJK chapter hints never clip at 100%-200% DPI."""
+    label.setMinimumSize(0, 0)
+    label.setMaximumSize(16777215, 16777215)
+    label.ensurePolished()
+    fm = label.fontMetrics()
+    clean = str(text or "")
+    br = fm.boundingRect(clean)
+    adv = fm.horizontalAdvance(clean)
+    text_w = max(br.width(), adv)
+    text_h = max(br.height(), fm.height(), fm.ascent() + fm.descent())
+    pad_x = max(18, int(round(text_h * 0.95)))
+    pad_y = max(10, int(round(text_h * 0.55)))
+    hint = label.sizeHint()
+    return QSize(
+        max(hint.width(), text_w + pad_x, 56),
+        max(hint.height(), text_h + pad_y, 24),
+    )
+
+
 class _FloatingScrubPopup(QLabel):
     """Click-through floating scrub timestamp pill that stays above native D3D11 QVideoWidget."""
 
@@ -468,6 +637,7 @@ class _FloatingScrubPopup(QLabel):
             | Qt.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.NoFocus)
@@ -486,24 +656,49 @@ class _FloatingScrubPopup(QLabel):
         self.setFont(mono_font(8.8, bold=True))
         self.setStyleSheet(
             "QLabel#cinemaScrubBubblePopup {"
-            f"  background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 242);"
+            f"  background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 244);"
             f"  color: {t('text')};"
             f"  border: 1px solid {t('border_strong')};"
             "  border-radius: 9px;"
-            "  padding: 3px 8px;"
+            "  padding: 4px 10px;"
             "}"
         )
+        if self.text():
+            self.setFixedSize(_measure_scrub_pill_size(self, self.text()))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        if self._shut or not _qt_valid(self):
+            return
+        t = studio_theme.token
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        bg = QColor(t("surface3"))
+        bg.setAlpha(246)
+        bd = QColor(t("border_strong"))
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = min(9.0, rect.height() / 2.0)
+        p.setBrush(bg)
+        p.setPen(QPen(bd, 1.0))
+        p.drawRoundedRect(rect, radius, radius)
+        if self.text():
+            p.setFont(self.font())
+            p.setPen(QColor(t("text")))
+            p.drawText(self.rect(), Qt.AlignCenter, self.text())
+        p.end()
 
     def show_at(self, text: str, global_pos: QPoint) -> None:
         if self._shut or not _qt_valid(self):
             return
         if self.text() != text:
             self.setText(text)
-        self.adjustSize()
+        self.setFixedSize(_measure_scrub_pill_size(self, text))
         self.move(global_pos)
         if self.isHidden():
             self.show()
         self.raise_()
+        self.update()
 
     def shutdown(self) -> None:
         if self._shut:
@@ -600,13 +795,27 @@ class CinemaPlayerWidget(QFrame):
     )
     _LAST_DLNA_UDN: str = ""
 
-    def __init__(self, host_obj, parent: QWidget | None = None, *, live_mode: bool = False):
+    def __init__(
+        self,
+        host_obj,
+        parent: QWidget | None = None,
+        *,
+        live_mode: bool = False,
+        stall_failover_ms: int = DEFAULT_STALL_FAILOVER_MS,
+    ):
         super().__init__(parent)
         self.setObjectName("studioSurfaceCard")
         self.setMouseTracking(True)
         self._host = host_obj
         self._proxy = LocalCinemaProxy()
         self._live_mode = bool(live_mode)
+        self._stall_failover_ms: int = max(50, int(stall_failover_ms))
+        self._stall_failover_custom: bool = int(stall_failover_ms) != DEFAULT_STALL_FAILOVER_MS
+        self._is_buffering_state: bool = False
+        self._tried_failover_routes: set[int] = set()
+        self._tried_failover_route_keys: set[tuple[str, str]] = set()
+        self._auto_failover_seeking: bool = False
+        self._loaded_preseek_issued: bool = False
         self._live_channel_title = "直播频道"
         self._live_channel_status = "LIVE"
         self._playback_started = False
@@ -639,6 +848,7 @@ class CinemaPlayerWidget(QFrame):
         self._prefs_dir: Path | None = None
         self._auto_next = True
         self._filter_ads = True
+        self._intro_outro = IntroOutroMemory(self)
         if not self._live_mode:
             self._load_toggle_prefs()
         self._show_tech_hud = False
@@ -944,6 +1154,7 @@ class CinemaPlayerWidget(QFrame):
 
         self.seek_slider = _ClickJumpSlider(Qt.Horizontal, self._ctrl_bar, tooltip_fmt=None)
         self._pos_slider = self.seek_slider
+        self.seek_slider.setMinimumHeight(22)
         self.seek_slider.setRange(0, 0)
         self.seek_slider.setSingleStep(5_000)
         self.seek_slider.setPageStep(10_000)
@@ -1077,9 +1288,15 @@ class CinemaPlayerWidget(QFrame):
         self._load_watchdog.setInterval(12_000)
         self._load_watchdog.timeout.connect(self._on_load_timeout)
 
-        # Mid-playback stall recovery watchdog (polls every 3s while playing)
+        # Non-paused buffering stall failover timer (configurable via stall_failover_ms, default 4500ms)
+        self._buffer_stall_timer = QTimer(self)
+        self._buffer_stall_timer.setSingleShot(True)
+        self._buffer_stall_timer.setInterval(self._stall_failover_ms)
+        self._buffer_stall_timer.timeout.connect(self._on_buffer_stall_timeout)
+
+        # Mid-playback stall recovery watchdog (adaptive interval based on stall_failover_ms)
         self._stall_timer = QTimer(self)
-        self._stall_timer.setInterval(3000)
+        self._stall_timer.setInterval(self._vod_stall_poll_interval_ms())
         self._stall_timer.timeout.connect(self._check_mid_playback_stall)
 
         # Auto-hide chrome timer in fullscreen mode (hover-safe)
@@ -1103,6 +1320,7 @@ class CinemaPlayerWidget(QFrame):
         self._bookmarks.changed.connect(self._on_bookmarks_changed)
         self._bookmarks.io_error.connect(self._on_bookmarks_io_error)
         self._frame_transform.transform_changed.connect(self._on_frame_transform_changed)
+        self._intro_outro.changed.connect(self._on_intro_outro_memory_changed)
 
         self._setup_shortcuts()
         for child_ctrl in (
@@ -2115,6 +2333,8 @@ class CinemaPlayerWidget(QFrame):
 
     def _disarm_playback_watchdogs(self) -> None:
         self._load_watchdog.stop()
+        self._buffer_stall_timer.stop()
+        self._is_buffering_state = False
         self._stall_timer.stop()
         cancel_cd = getattr(self, "_cancel_next_countdown", None)
         if callable(cancel_cd):
@@ -2123,12 +2343,51 @@ class CinemaPlayerWidget(QFrame):
         if cd_timer is not None and hasattr(cd_timer, "stop"):
             cd_timer.stop()
 
+    def _vod_stall_poll_interval_ms(self) -> int:
+        return max(25, min(3000, self._stall_failover_ms // 2))
+
+    @property
+    def stall_failover_ms(self) -> int:
+        return self._stall_failover_ms
+
+    def set_stall_failover_ms(self, ms: int) -> int:
+        """Configure stall/load auto-failover timeout in milliseconds (default 4500ms; shortenable in tests)."""
+        self._stall_failover_ms = max(50, int(ms))
+        self._stall_failover_custom = True
+        self._buffer_stall_timer.setInterval(self._stall_failover_ms)
+        if not self._live_mode:
+            if self._buffer_stall_timer.isActive():
+                self._buffer_stall_timer.start(self._stall_failover_ms)
+            if self._load_watchdog.isActive():
+                self._load_watchdog.start(self._effective_load_timeout_ms())
+            if self._stall_timer.isActive():
+                self._stall_timer.start(self._vod_stall_poll_interval_ms())
+        return self._stall_failover_ms
+
+    def probe_stream_metadata(
+        self,
+        source: str | Path | None = None,
+        *,
+        timeout: float = 5.0,
+        creationflags: int = 0,
+    ) -> dict[str, object]:
+        """Headlessly probe active or specified stream metadata via ffprobe/ffmpeg with CREATE_NO_WINDOW."""
+        target = str(source if source is not None else (self._cur_proxy_url or self._cur_raw_url) or "").strip()
+        if not target:
+            return {}
+        return probe_media_stream_info(
+            target,
+            timeout=timeout,
+            headers=self._cur_headers,
+            creationflags=creationflags,
+        )
+
     def _arm_playback_watchdogs_on_resume(self) -> None:
         if not self._cur_proxy_url and self._cur_episode is None:
             return
         self._stall_since = time.monotonic()
         self._last_stall_pos = self.current_position_ms()
-        self._stall_timer.start(1000 if self._live_mode else 3000)
+        self._stall_timer.start(1000 if self._live_mode else self._vod_stall_poll_interval_ms())
 
     def _on_error_list_requested(self) -> None:
         if self._live_mode:
@@ -2153,12 +2412,18 @@ class CinemaPlayerWidget(QFrame):
         base = self._prefs_dir if self._prefs_dir is not None else app_dir()
         return Path(base) / "cinema_player_prefs.json"
 
+    def _skip_prefs_file_path(self) -> Path:
+        base = self._prefs_dir if self._prefs_dir is not None else app_dir()
+        return Path(base) / SKIP_TIMING_FILE
+
     def set_prefs_dir(self, base_dir: Path | str | None) -> None:
         self._prefs_dir = Path(base_dir) if base_dir is not None else None
         if not self._live_mode:
             self._load_toggle_prefs()
 
     def _load_toggle_prefs(self) -> None:
+        if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+            self._intro_outro.attach_file(self._skip_prefs_file_path())
         try:
             fp = self._prefs_file_path()
             if not fp.is_file():
@@ -2206,9 +2471,125 @@ class CinemaPlayerWidget(QFrame):
         if announce:
             self.show_osd("自动连播下一集：开" if val else "自动连播下一集：关")
 
+    def _current_series_skip_key(self, series_key: str | None = None) -> str:
+        if series_key is not None and str(series_key).strip():
+            return IntroOutroMemory.normalize_key(series_key)
+        if self._cur_item is not None and self._cur_item.key:
+            return IntroOutroMemory.normalize_key(self._cur_item.key)
+        return "series:default"
+
+    def _on_intro_outro_memory_changed(self, norm_key: str, intro_sec: int, outro_sec: int) -> None:
+        if self._shut or not _qt_valid(self) or self._live_mode:
+            return
+        if norm_key == self._current_series_skip_key():
+            changed = False
+            clamped_i = clamp_skip_seconds(intro_sec)
+            clamped_o = clamp_skip_seconds(outro_sec)
+            if self._skip_intro_sec != clamped_i:
+                self._skip_intro_sec = clamped_i
+                changed = True
+            if self._skip_outro_sec != clamped_o:
+                self._skip_outro_sec = clamped_o
+                self._outro_triggered = False
+                changed = True
+            if changed:
+                self._emit_prefs()
+
+    def create_tools_panel(self, parent: QWidget | None = None) -> PlayerToolsPanel:
+        """Create a 4-theme PlayerToolsPanel bound to this player's A-B loop, bookmarks, skip memory, transform & sleep."""
+        panel = PlayerToolsPanel(
+            ab_loop=self._ab_loop,
+            bookmarks=self._bookmarks,
+            frame_transform=self._frame_transform,
+            sleep_timer=self._sleep_timer,
+            intro_outro=self._intro_outro,
+            series_key=self._current_series_skip_key(),
+            parent=parent,
+        )
+        panel.set_skip_timings(self._skip_intro_sec, self._skip_outro_sec, emit_change=False)
+        panel.skip_timings_changed.connect(
+            lambda i, o: self.set_series_skip_prefs(i, o, announce=False)
+        )
+        return panel
+
+    def get_series_skip_prefs(self, series_key: str | None = None) -> tuple[int, int]:
+        key = self._current_series_skip_key(series_key)
+        if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro) and self._intro_outro.has_entry(key):
+            return self._intro_outro.get(key)
+        if series_key is None or key == self._current_series_skip_key():
+            return (clamp_skip_seconds(self._skip_intro_sec), clamp_skip_seconds(self._skip_outro_sec))
+        return (0, 0)
+
+    def set_series_skip_prefs(
+        self,
+        intro_sec: int,
+        outro_sec: int,
+        *,
+        series_key: str | None = None,
+        announce: bool = False,
+    ) -> tuple[int, int]:
+        clamped_i = clamp_skip_seconds(intro_sec)
+        clamped_o = clamp_skip_seconds(outro_sec)
+        target_key = self._current_series_skip_key(series_key)
+        cur_key = self._current_series_skip_key()
+        if target_key == cur_key:
+            self._skip_intro_sec = clamped_i
+            self._skip_outro_sec = clamped_o
+            self._outro_triggered = False
+        if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+            self._intro_outro.set_timings(target_key, clamped_i, clamped_o)
+        if target_key == cur_key:
+            self._emit_prefs()
+            if announce:
+                self.show_osd(f"片头跳过 {clamped_i}s · 片尾跳过 {clamped_o}s")
+        return (clamped_i, clamped_o)
+
+    def set_skip_intro(
+        self,
+        sec: int,
+        *,
+        series_key: str | None = None,
+        announce: bool = True,
+    ) -> int:
+        clamped = clamp_skip_seconds(sec)
+        target_key = self._current_series_skip_key(series_key)
+        cur_key = self._current_series_skip_key()
+        if target_key == cur_key:
+            self._skip_intro_sec = clamped
+        if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+            self._intro_outro.set_intro(target_key, clamped)
+        if target_key == cur_key:
+            self._emit_prefs()
+            if announce:
+                self.show_osd(f"跳过片头：{'关闭' if clamped == 0 else f'{clamped} 秒'}")
+        return clamped
+
+    def set_skip_outro(
+        self,
+        sec: int,
+        *,
+        series_key: str | None = None,
+        announce: bool = True,
+    ) -> int:
+        clamped = clamp_skip_seconds(sec)
+        target_key = self._current_series_skip_key(series_key)
+        cur_key = self._current_series_skip_key()
+        if target_key == cur_key:
+            self._skip_outro_sec = clamped
+            self._outro_triggered = False
+        if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+            self._intro_outro.set_outro(target_key, clamped)
+        if target_key == cur_key:
+            self._emit_prefs()
+            if announce:
+                self.show_osd(f"跳过片尾：{'关闭' if clamped == 0 else f'提前 {clamped} 秒'}")
+        return clamped
+
     def apply_series_prefs(self, prefs: dict[str, object]) -> None:
-        self._skip_intro_sec = max(0, int(prefs.get("skip_intro_sec") or 0))
-        self._skip_outro_sec = max(0, int(prefs.get("skip_outro_sec") or 0))
+        self._skip_intro_sec = clamp_skip_seconds(prefs.get("skip_intro_sec") or 0)
+        self._skip_outro_sec = clamp_skip_seconds(prefs.get("skip_outro_sec") or 0)
+        if self._cur_item is not None and hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+            self._intro_outro.set_timings(self._cur_item.key, self._skip_intro_sec, self._skip_outro_sec)
         if "auto_next" in prefs:
             self._auto_next = bool(prefs.get("auto_next"))
             self.auto_next_changed.emit(self._auto_next)
@@ -2265,21 +2646,21 @@ class CinemaPlayerWidget(QFrame):
 
     def _populate_skip_submenu(self, menu: QMenu) -> None:
         intro_menu = menu.addMenu(f"跳过片头（当前 {self._skip_intro_sec}s）")
-        for sec in (0, 60, 90, 120, 150, 180):
+        for sec in (0, 30, 60, 90, 120, 150, 180):
             lbl = "关闭" if sec == 0 else f"跳过前 {sec} 秒"
             act = intro_menu.addAction(lbl)
             act.setCheckable(True)
             act.setChecked(self._skip_intro_sec == sec)
             act.triggered.connect(lambda _c=False, v=sec: self._set_skip_intro(v))
         if self.current_position_ms() >= 5000:
-            cur_s = self.current_position_ms() // 1000
+            cur_s = clamp_skip_seconds(self.current_position_ms() // 1000)
             intro_menu.addSeparator()
             intro_menu.addAction(f"设为当前位置（{_fmt_ms(cur_s * 1000)}）").triggered.connect(
                 lambda _c=False, v=cur_s: self._set_skip_intro(v)
             )
 
         outro_menu = menu.addMenu(f"跳过片尾（当前 {self._skip_outro_sec}s）")
-        for sec in (0, 60, 90, 120, 150):
+        for sec in (0, 30, 60, 90, 120, 150, 180):
             lbl = "关闭" if sec == 0 else f"提前 {sec} 秒切下集"
             act = outro_menu.addAction(lbl)
             act.setCheckable(True)
@@ -2287,7 +2668,7 @@ class CinemaPlayerWidget(QFrame):
             act.triggered.connect(lambda _c=False, v=sec: self._set_skip_outro(v))
         if self._dur_ms > 60_000 and self.current_position_ms() > 30_000:
             rem_s = max(0, (self._dur_ms - self.current_position_ms()) // 1000)
-            if 5 <= rem_s <= 360:
+            if 5 <= rem_s <= SKIP_MAX_SEC:
                 outro_menu.addSeparator()
                 outro_menu.addAction(f"设为当前剩余时长（{rem_s}s）").triggered.connect(
                     lambda _c=False, v=rem_s: self._set_skip_outro(v)
@@ -2296,6 +2677,52 @@ class CinemaPlayerWidget(QFrame):
         menu.addAction("片头和片尾各跳过 90 秒").triggered.connect(
             lambda _c=False: (self._set_skip_intro(90), self._set_skip_outro(90))
         )
+        menu.addAction("自定义跳过秒数（0-180s）…").triggered.connect(self._open_skip_timing_dialog)
+
+    def _open_skip_timing_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("片头与片尾跳过设置")
+        dlg.resize(360, 210)
+        lay = QVBoxLayout(dlg)
+
+        row_intro = QHBoxLayout()
+        row_intro.addWidget(QLabel("跳过片头（0-180 秒）", dlg), 1)
+        intro_sp = QSpinBox(dlg)
+        intro_sp.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        intro_sp.setSingleStep(5)
+        intro_sp.setSuffix(" 秒")
+        intro_sp.setValue(clamp_skip_seconds(self._skip_intro_sec))
+        row_intro.addWidget(intro_sp)
+        lay.addLayout(row_intro)
+
+        row_outro = QHBoxLayout()
+        row_outro.addWidget(QLabel("跳过片尾（0-180 秒）", dlg), 1)
+        outro_sp = QSpinBox(dlg)
+        outro_sp.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        outro_sp.setSingleStep(5)
+        outro_sp.setSuffix(" 秒")
+        outro_sp.setValue(clamp_skip_seconds(self._skip_outro_sec))
+        row_outro.addWidget(outro_sp)
+        lay.addLayout(row_outro)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        cancel_btn = QPushButton("取消", dlg)
+        cancel_btn.clicked.connect(dlg.reject)
+        ok_btn = QPushButton("保存", dlg)
+        ok_btn.clicked.connect(
+            lambda: (
+                self.set_series_skip_prefs(intro_sp.value(), outro_sp.value(), announce=True),
+                dlg.accept(),
+            )
+        )
+        foot.addWidget(cancel_btn)
+        foot.addWidget(ok_btn)
+        lay.addLayout(foot)
+
+        polish_studio_dialog(dlg, lay, "片头与片尾跳过设置", "按剧集记忆片头和片尾自动跳过秒数")
+        style_dialog_buttons(primary=(ok_btn,), ghost=(cancel_btn,))
+        dlg.exec()
 
     def _populate_tracks_submenu(self, menu: QMenu) -> None:
         if self._mp is not None:
@@ -2443,15 +2870,10 @@ class CinemaPlayerWidget(QFrame):
         menu.exec(self.settings_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
 
     def _set_skip_intro(self, sec: int) -> None:
-        self._skip_intro_sec = max(0, min(600, int(sec)))
-        self._emit_prefs()
-        self.show_osd(f"跳过片头：{'关闭' if self._skip_intro_sec == 0 else f'{self._skip_intro_sec} 秒'}")
+        self.set_skip_intro(sec, announce=True)
 
     def _set_skip_outro(self, sec: int) -> None:
-        self._skip_outro_sec = max(0, min(600, int(sec)))
-        self._outro_triggered = False
-        self._emit_prefs()
-        self.show_osd(f"跳过片尾：{'关闭' if self._skip_outro_sec == 0 else f'提前 {self._skip_outro_sec} 秒'}")
+        self.set_skip_outro(sec, announce=True)
 
     def _set_aspect_idx(self, idx: int) -> None:
         self._aspect_idx = max(0, min(len(self._ASPECTS) - 1, int(idx)))
@@ -3013,9 +3435,11 @@ class CinemaPlayerWidget(QFrame):
                     f"  color: {t('text')};"
                     f"  border: 1px solid {t('border_strong')};"
                     f"  border-radius: 9px;"
-                    f"  padding: 3px 8px;"
+                    f"  padding: 4px 10px;"
                     f"}}"
                 )
+                if self._scrub_bubble.text():
+                    self._scrub_bubble.setFixedSize(_measure_scrub_pill_size(self._scrub_bubble, self._scrub_bubble.text()))
             if hasattr(self, "_scrub_bubble_popup") and _qt_valid(self._scrub_bubble_popup):
                 self._scrub_bubble_popup.apply_theme()
         except RuntimeError:
@@ -3091,19 +3515,61 @@ class CinemaPlayerWidget(QFrame):
         hint = self._scrub_hint_for_ms(ms, dur)
         return f"{tc} · {hint}" if hint else tc
 
+    def seek_handle_rect(self) -> QRect:
+        """Return the visual seek-slider handle rectangle in CinemaPlayerWidget coordinates."""
+        opt = QStyleOptionSlider()
+        self.seek_slider.initStyleOption(opt)
+        handle = self.seek_slider.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self.seek_slider
+        )
+        tl = self.seek_slider.mapTo(self, handle.topLeft())
+        return QRect(tl, handle.size()).adjusted(-2, -2, 2, 2)
+
+    def scrub_bubble_rect(self) -> QRect:
+        """Return the hover timecode preview capsule rectangle in CinemaPlayerWidget coordinates."""
+        return QRect(self._scrub_bubble.geometry())
+
+    def _horizontal_scrub_bounds(self, bw: int) -> tuple[int, int]:
+        if (
+            hasattr(self, "_stage_stack")
+            and _qt_valid(self._stage_stack)
+            and not self._stage_stack.isHidden()
+            and self._stage_stack.width() >= bw + 8
+        ):
+            stage_geo = self._stage_stack.geometry()
+            min_bx = max(4, stage_geo.left() + 4)
+            max_bx = max(min_bx, min(self.width() - bw - 4, stage_geo.right() + 1 - bw - 4))
+            return min_bx, max_bx
+        pad_x = 4 if self.width() >= bw + 8 else 0
+        return pad_x, max(pad_x, self.width() - bw - pad_x)
+
+    def _vertical_scrub_ceiling(self, bh: int) -> int:
+        slider_top = self.seek_slider.mapTo(self, QPoint(0, 0)).y()
+        handle_top = self.seek_handle_rect().top()
+        ceil_y = min(slider_top, handle_top)
+        if (
+            hasattr(self, "_ctrl_bar")
+            and _qt_valid(self._ctrl_bar)
+            and not self._ctrl_bar.isHidden()
+            and self._ctrl_bar.geometry().top() >= bh + 6
+        ):
+            ceil_y = min(ceil_y, self._ctrl_bar.geometry().top() + 2)
+        return ceil_y
+
     def _position_scrub_bubble_for_x(self, x: float | int) -> QPoint:
         bw = max(1, self._scrub_bubble.width())
         bh = max(1, self._scrub_bubble.height())
         slider_w = max(1, self.seek_slider.width())
         clamped_x = max(0, min(slider_w, int(round(float(x)))))
         anchor = self.seek_slider.mapTo(self, QPoint(clamped_x, 0))
-        pad_x = 4 if self.width() >= bw + 8 else 0
+        min_bx, max_bx = self._horizontal_scrub_bounds(bw)
         pad_y = 4 if self.height() >= bh + 8 else 0
-        max_bx = max(pad_x, self.width() - bw - pad_x)
         max_by = max(pad_y, self.height() - bh - pad_y)
-        bx = max(pad_x, min(max_bx, anchor.x() - bw // 2))
-        by = max(pad_y, min(max_by, anchor.y() - bh - 6))
+        ceil_y = self._vertical_scrub_ceiling(bh)
+        bx = max(min_bx, min(max_bx, anchor.x() - bw // 2))
+        by = max(pad_y, min(max_by, ceil_y - bh - 6))
         self._scrub_bubble.move(bx, by)
+        self._scrub_bubble.raise_()
         return QPoint(bx, by)
 
     def _on_seek_hover_moved(self, x: float) -> None:
@@ -3116,7 +3582,7 @@ class CinemaPlayerWidget(QFrame):
             return
         if self._scrub_bubble.text() != text:
             self._scrub_bubble.setText(text)
-        self._scrub_bubble.adjustSize()
+        self._scrub_bubble.setFixedSize(_measure_scrub_pill_size(self._scrub_bubble, text))
         pos = self._position_scrub_bubble_for_x(x)
         is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
         if is_offscreen:
@@ -3287,6 +3753,8 @@ class CinemaPlayerWidget(QFrame):
                 self._video_widget = vw
                 mp.setVideoOutput(vw)
                 self._apply_aspect_mode()
+                if hasattr(self, "_scrub_bubble") and _qt_valid(self._scrub_bubble):
+                    self._scrub_bubble.raise_()
             except Exception as exc:
                 self._last_diag_code = "E_VIDEO_WIDGET_INIT"
                 _diag_log("E_VIDEO_WIDGET_INIT", exc)
@@ -3572,11 +4040,13 @@ class CinemaPlayerWidget(QFrame):
         if not self._scrub_bubble.isHidden() or popup_vis:
             bw = max(1, self._scrub_bubble.width())
             bh = max(1, self._scrub_bubble.height())
-            pad_x = 4 if self.width() >= bw + 8 else 0
+            min_bx, max_bx = self._horizontal_scrub_bounds(bw)
             pad_y = 4 if self.height() >= bh + 8 else 0
-            bx = max(pad_x, min(max(pad_x, self.width() - bw - pad_x), self._scrub_bubble.x()))
-            by = max(pad_y, min(max(pad_y, self.height() - bh - pad_y), self._scrub_bubble.y()))
+            max_by = max(pad_y, min(self.height() - bh - pad_y, self._vertical_scrub_ceiling(bh) - bh - 6))
+            bx = max(min_bx, min(max_bx, self._scrub_bubble.x()))
+            by = max(pad_y, min(max_by, self._scrub_bubble.y()))
             self._scrub_bubble.move(bx, by)
+            self._scrub_bubble.raise_()
             if popup_vis:
                 self._scrub_bubble_popup.move(self.mapToGlobal(QPoint(bx, by)))
         if self._sub_track is not None:
@@ -3686,7 +4156,9 @@ class CinemaPlayerWidget(QFrame):
         raw = self._raw_mp_position_ms()
         if raw > 0:
             return raw
-        if not self._live_mode and self._failover_pending and self._last_valid_pos_ms > 0:
+        if not self._live_mode and self._last_valid_pos_ms > 0 and (
+            self._failover_pending or self._auto_failover_seeking
+        ):
             return int(self._last_valid_pos_ms)
         return 0
 
@@ -3988,13 +4460,92 @@ class CinemaPlayerWidget(QFrame):
             th.start()
         return result_box[0]
 
+    def _mark_route_tried(self, item: CinemaItem | None, route: PlayRoute | None) -> None:
+        if item is None or route is None:
+            return
+        self._tried_failover_route_keys.add((str(route.source_id or ""), str(route.name or "")))
+        for idx, rt in enumerate(item.routes):
+            if rt is route or (rt.source_id == route.source_id and rt.name == route.name) or rt.name == route.name:
+                self._tried_failover_routes.add(idx)
+
+    def _find_next_untried_backup_route(self) -> tuple[int, PlayRoute, PlayEpisode] | None:
+        if self._live_mode or self._cur_item is None or self._cur_episode is None:
+            return None
+        routes = self._cur_item.routes
+        if len(routes) <= 1:
+            return None
+        if self._cur_route is not None:
+            self._mark_route_tried(self._cur_item, self._cur_route)
+        candidates: list[tuple[tuple[int, int, int], int, PlayRoute, PlayEpisode]] = []
+        fallback_ep_idx = max(0, int(getattr(self._cur_episode, "index", 0) or 0))
+        for idx, rt in enumerate(routes):
+            if idx in self._tried_failover_routes:
+                continue
+            if (str(rt.source_id or ""), str(rt.name or "")) in self._tried_failover_route_keys:
+                continue
+            if not rt.episodes:
+                continue
+            ep_idx = match_episode_index(rt.episodes, self._cur_episode, fallback_idx=fallback_ep_idx)
+            if not (0 <= ep_idx < len(rt.episodes)):
+                continue
+            lat = int(getattr(rt, "latency_ms", 0) or 0)
+            prio = (0, lat, idx) if lat > 0 else (1, 0, idx)
+            candidates.append((prio, idx, rt, rt.episodes[ep_idx]))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda entry: entry[0])
+        _prio, best_idx, best_rt, best_ep = candidates[0]
+        return (best_idx, best_rt, best_ep)
+
+    def _has_untried_backup_route(self) -> bool:
+        return self._find_next_untried_backup_route() is not None
+
+    def _find_next_episode_on_current_route(self) -> PlayEpisode | None:
+        if self._live_mode or self._cur_route is None or self._cur_episode is None:
+            return None
+        eps = self._cur_route.episodes
+        if len(eps) <= 1:
+            return None
+        cur_idx = -1
+        for idx, ep in enumerate(eps):
+            if ep is self._cur_episode or (ep.url and ep.url == self._cur_episode.url and ep.name == self._cur_episode.name):
+                cur_idx = idx
+                break
+        if cur_idx < 0:
+            cur_idx = match_episode_index(eps, self._cur_episode, fallback_idx=max(0, int(self._cur_episode.index or 0)))
+        if not (0 <= cur_idx < len(eps)):
+            return None
+        cur_num = extract_episode_number(eps[cur_idx].name)
+        if cur_num is not None:
+            for idx, ep in enumerate(eps):
+                if idx != cur_idx and extract_episode_number(ep.name) == cur_num + 1:
+                    return ep
+            best_idx: int | None = None
+            best_num: int | None = None
+            for idx, ep in enumerate(eps):
+                n = extract_episode_number(ep.name)
+                if n is not None and n > cur_num and (best_num is None or n < best_num):
+                    best_num = n
+                    best_idx = idx
+            if best_idx is not None:
+                return eps[best_idx]
+            first_n = extract_episode_number(eps[0].name)
+            last_n = extract_episode_number(eps[-1].name)
+            if first_n is not None and last_n is not None and first_n > last_n:
+                return eps[cur_idx - 1] if cur_idx - 1 >= 0 else None
+        return eps[cur_idx + 1] if cur_idx + 1 < len(eps) else None
+
     def _effective_load_timeout_ms(self, *, _is_retry: bool = False) -> int:
         if self._live_mode:
             return 4000 if _is_retry else (12_000 if self._live_proxy else 8_000)
+        if self._has_untried_backup_route() or self._stall_failover_custom:
+            return self._stall_failover_ms
         return 12_000
 
     def _effective_stall_threshold_sec(self) -> float:
         if not self._live_mode:
+            if self._has_untried_backup_route() or self._stall_failover_custom:
+                return max(0.05, self._stall_failover_ms / 1000.0)
             return 15.0
         hint = self._proxy.stream_health_hint(self._cur_proxy_url) if hasattr(self._proxy, "stream_health_hint") else {}
         td = float(hint.get("target_duration") or 0.0)
@@ -4045,9 +4596,11 @@ class CinemaPlayerWidget(QFrame):
         headers: dict[str, str] | None = None,
         raw_url: str | None = None,
         _is_retry: bool = False,
+        _is_auto_failover: bool = False,
     ) -> bool:
         if self._shut or not _qt_valid(self):
             return False
+        prev_item_key = self._cur_item.key if self._cur_item is not None else ""
         same_vod_episode = (
             not self._live_mode
             and self._cur_item is not None
@@ -4060,12 +4613,19 @@ class CinemaPlayerWidget(QFrame):
                 or (bool(self._cur_episode.name) and self._cur_episode.name == episode.name)
             )
         )
-        preserve_failover_pos = not self._live_mode and (_is_retry or (self._failover_pending and same_vod_episode))
+        preserve_failover_pos = not self._live_mode and (
+            _is_retry
+            or _is_auto_failover
+            or ((self._failover_pending or self._auto_failover_seeking) and same_vod_episode)
+        )
         if preserve_failover_pos:
             resume_ms = self._vod_failover_pos_ms(resume_ms)
-        if not _is_retry:
+        if not _is_retry and not _is_auto_failover:
             if not preserve_failover_pos:
                 self._emit_progress()
+                self._tried_failover_routes.clear()
+                self._tried_failover_route_keys.clear()
+                self._auto_failover_seeking = False
             self._mid_retries = 0
             self._remux_retried = False
             self._cancel_ext_sub_worker()
@@ -4078,8 +4638,23 @@ class CinemaPlayerWidget(QFrame):
                     self._active_ext_sub_idx = -1
                     self._sub_track = None
                     self._subtitle_overlay.set_cue(self._stage_stack, "")
+        elif _is_auto_failover:
+            self._mid_retries = 0
+            self._remux_retried = False
+        if not self._live_mode and item is not None:
+            self._mark_route_tried(item, route)
+            if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
+                if self._intro_outro.has_entry(item.key):
+                    mem_i, mem_o = self._intro_outro.get(item.key)
+                    self._skip_intro_sec = mem_i
+                    self._skip_outro_sec = mem_o
+                elif prev_item_key and prev_item_key != item.key:
+                    self._skip_intro_sec = 0
+                    self._skip_outro_sec = 0
         self.stop_recording()
         self._hide_scrub_bubble()
+        self._buffer_stall_timer.stop()
+        self._is_buffering_state = False
         self._failover_pending = False
         prev_proxy_url = self._cur_proxy_url
         prev_base_url = self._base_live_proxy_url
@@ -4105,6 +4680,9 @@ class CinemaPlayerWidget(QFrame):
         self._dur_ms = 0
         self._cancel_auto_seek()
         self._pending_seek_ms = 0 if self._live_mode else max(0, int(resume_ms or 0))
+        self._auto_failover_seeking = bool(
+            not self._live_mode and self._pending_seek_ms > 0 and (_is_auto_failover or preserve_failover_pos)
+        )
         self._last_valid_pos_ms = self._pending_seek_ms
         self._outro_triggered = False
         self._intro_applied = False
@@ -4243,12 +4821,13 @@ class CinemaPlayerWidget(QFrame):
         self._sync_player_media_focus(register_on_start=True)
         self._save_timer.start()
         self._load_watchdog.start(self._effective_load_timeout_ms(_is_retry=_is_retry))
-        self._stall_timer.start(1000 if self._live_mode else 3000)
+        self._stall_timer.start(1000 if self._live_mode else self._vod_stall_poll_interval_ms())
         return True
 
     def stop_playback(self, *, keep_fullscreen: bool = False) -> None:
         self.stop_recording()
         self._hide_scrub_bubble()
+        self.flush_progress(force=False)
         self._user_paused_or_stopped = True
         self._accept_live_callbacks = False
         self._playback_generation += 1
@@ -4256,9 +4835,11 @@ class CinemaPlayerWidget(QFrame):
         if self._vol_save_timer.isActive():
             self._vol_save_timer.stop()
             self._emit_prefs()
-        self._emit_progress()
         self._last_valid_pos_ms = 0
         self._failover_pending = False
+        self._auto_failover_seeking = False
+        self._tried_failover_routes.clear()
+        self._tried_failover_route_keys.clear()
         self._cancel_auto_seek()
         self._save_timer.stop()
         self._disarm_playback_watchdogs()
@@ -4372,15 +4953,18 @@ class CinemaPlayerWidget(QFrame):
 
     def _resume_unfinished(self) -> bool:
         """A wanted resume position has not been reached yet (so the current position is not progress)."""
+        min_resume = 1 if self._auto_failover_seeking else 2000
         return (
             not self._live_mode
-            and self._pending_seek_ms > 2000
-            and (self._dur_ms <= 0 or self._dur_ms > self._pending_seek_ms + 3000)
-            and self.current_position_ms() < self._pending_seek_ms - _AUTO_SEEK_TOLERANCE_MS
+            and self._pending_seek_ms > min_resume
+            and (self._dur_ms <= 0 or self._dur_ms > self._pending_seek_ms + 1000)
+            and self._raw_mp_position_ms() < self._pending_seek_ms - _AUTO_SEEK_TOLERANCE_MS
         )
 
     def _cancel_auto_seek(self) -> None:
         self._pending_seek_ms = 0
+        self._auto_failover_seeking = False
+        self._loaded_preseek_issued = False
         self._auto_seek_target = 0
         self._auto_seek_kind = ""
         self._auto_seek_tries = 0
@@ -4393,17 +4977,14 @@ class CinemaPlayerWidget(QFrame):
         self._auto_seek_kind = kind
         self._auto_seek_target = int(target)
         self._auto_seek_tries = 0
+        self._loaded_preseek_issued = False
         self._auto_seek_issued_at = 0.0
         self._auto_seek_landed_pos = -1
-        self._drive_auto_seek(self.current_position_ms())
+        self._drive_auto_seek(self._raw_mp_position_ms())
 
-    def _maybe_arm_pending_resume(self) -> None:
-        if self._live_mode or self._mp is None or self._auto_seek_kind:
-            return
-        if self._pending_seek_ms <= 2000:
-            return
-        dur = self._dur_ms
-        if dur <= 0 and hasattr(self._mp, "duration"):
+    def _sync_mp_duration_if_needed(self) -> int:
+        dur = int(self._dur_ms or 0)
+        if dur <= 0 and self._mp is not None and hasattr(self._mp, "duration"):
             try:
                 dur = max(0, int(self._mp.duration() or 0))
             except Exception:
@@ -4411,9 +4992,74 @@ class CinemaPlayerWidget(QFrame):
             if dur > 0:
                 self._dur_ms = dur
                 self.seek_slider.setRange(0, self._dur_ms)
-        if dur > self._pending_seek_ms + 3000:
-            self._intro_applied = True
-            self._arm_auto_seek("resume", self._pending_seek_ms)
+        return dur
+
+    def _maybe_arm_pending_resume(self, *, immediate_on_loaded: bool = False) -> None:
+        if self._live_mode or self._mp is None:
+            return
+        min_resume = 0 if self._auto_failover_seeking else 2000
+        if self._pending_seek_ms <= min_resume:
+            return
+        dur = self._sync_mp_duration_if_needed()
+        target = int(self._pending_seek_ms)
+        can_arm = (dur > target + 1000) if self._auto_failover_seeking else (dur > target + 3000)
+        if immediate_on_loaded and dur <= 0:
+            can_arm = True
+        if not can_arm:
+            return
+        self._intro_applied = True
+        if not self._auto_seek_kind:
+            self._arm_auto_seek("resume", target)
+        if immediate_on_loaded and not self._loaded_preseek_issued:
+            self._loaded_preseek_issued = True
+            self._issue_immediate_loaded_seek(target, kind="resume")
+
+    def _maybe_arm_intro_skip(self, *, immediate_on_loaded: bool = False) -> None:
+        if self._live_mode or self._mp is None or self._pending_seek_ms > 0 or self._skip_intro_sec <= 0:
+            return
+        if self._intro_applied:
+            if (
+                immediate_on_loaded
+                and not self._loaded_preseek_issued
+                and self._auto_seek_kind == "intro"
+                and self._auto_seek_target > 0
+            ):
+                self._loaded_preseek_issued = True
+                self._issue_immediate_loaded_seek(self._auto_seek_target, kind="intro")
+            return
+        dur = self._sync_mp_duration_if_needed()
+        intro_ms = int(self._skip_intro_sec) * 1000
+        if dur <= intro_ms + 5_000:
+            return
+        self._intro_applied = True
+        self._arm_auto_seek("intro", intro_ms)
+        if immediate_on_loaded and not self._loaded_preseek_issued:
+            self._loaded_preseek_issued = True
+            self._issue_immediate_loaded_seek(intro_ms, kind="intro")
+
+    def _issue_immediate_loaded_seek(self, target: int, *, kind: str) -> None:
+        if self._mp is None or not _qt_valid(self._mp):
+            return
+        now = time.monotonic()
+        self._last_stall_pos = target
+        self._stall_since = now
+        try:
+            self._mp.setPosition(target)
+        except Exception as exc:
+            self._last_diag_code = "E_AUTO_SEEK"
+            _diag_log("E_AUTO_SEEK", exc)
+            self.status_message.emit(f"自动定位失败（E_AUTO_SEEK）：{exc}")
+            return
+        landed = self._raw_mp_position_ms()
+        if landed >= target - _AUTO_SEEK_TOLERANCE_MS:
+            self._last_valid_pos_ms = landed
+            self.seek_slider.blockSignals(True)
+            self.seek_slider.setValue(landed)
+            self.seek_slider.blockSignals(False)
+            if self._dur_ms > 0:
+                self.time_lbl.setText(f"{_fmt_ms(landed)} / {_fmt_ms(self._dur_ms)}")
+            if kind == "intro":
+                self.show_osd(f"已跳过片头 {_fmt_ms(landed)}")
 
     def _on_seekable_changed(self, seekable: bool) -> None:
         if self._shut or not _qt_valid(self) or self._live_mode or not seekable:
@@ -4654,6 +5300,8 @@ class CinemaPlayerWidget(QFrame):
         if pos_i != self._last_stall_pos:
             self._last_stall_pos = pos_i
             self._stall_since = now
+            if self._is_buffering_state and not self._live_mode and pos_i > 0:
+                self._buffer_stall_timer.start(self._stall_failover_ms)
         if self._live_mode and not self._playback_started:
             if self._last_live_pos < 0:
                 self._live_pos_advances = 0
@@ -4685,21 +5333,45 @@ class CinemaPlayerWidget(QFrame):
             self._prewarm_next_emitted = True
             self.prewarm_next_requested.emit()
         # Skip outro automation
+        outro_ms = int(self._skip_outro_sec) * 1000
+        intro_ms = int(self._skip_intro_sec) * 1000
         if (
             not self._live_mode
             and self._auto_next
             and not self._outro_triggered
-            and self._skip_outro_sec > 0
-            and self._dur_ms > 180_000
-            and pos_i >= self._dur_ms - self._skip_outro_sec * 1000
-            and pos_i > 60_000
+            and outro_ms > 0
+            and self._dur_ms > outro_ms + max(5_000, intro_ms)
+            and pos_i >= self._dur_ms - outro_ms
+            and pos_i > max(1_000, intro_ms)
         ):
             self._outro_triggered = True
-            self._emit_progress()
-            if self._sleep_timer.notify_finished():
-                return
+            self._advance_to_next_episode_or_emit(from_outro=True)
+
+    def _advance_to_next_episode_or_emit(self, *, from_outro: bool = False) -> None:
+        self._emit_progress()
+        self._failover_pending = False
+        self._auto_failover_seeking = False
+        if self._sleep_timer.notify_finished():
+            return
+        if from_outro:
             self.show_osd("已跳过片尾，连播下一集")
-            self.episode_finished.emit()
+        gen_before = self._playback_generation
+        self.episode_finished.emit()
+        if self._shut or not _qt_valid(self) or self._playback_generation != gen_before:
+            return
+        next_ep = self._find_next_episode_on_current_route()
+        if next_ep is not None and self._cur_item is not None and self._cur_route is not None:
+            self.play_episode(
+                self._cur_item,
+                self._cur_route,
+                next_ep,
+                resume_ms=0,
+                headers=self._cur_headers,
+            )
+            if from_outro:
+                self.show_osd(f"已跳过片尾，连播「{next_ep.name}」")
+            else:
+                self.show_osd(f"自动连播：{next_ep.name}")
 
     def _on_dur(self, dur: int) -> None:
         if self._shut or not _qt_valid(self):
@@ -4718,18 +5390,13 @@ class CinemaPlayerWidget(QFrame):
                 self._stage_stack.setCurrentWidget(self._video_widget)
             self._refresh_media_info()
         self.seek_slider.setRange(0, self._dur_ms)
-        if self._pending_seek_ms > 2000 and self._dur_ms > self._pending_seek_ms + 3000 and self._mp is not None:
+        min_resume = 0 if self._auto_failover_seeking else 2000
+        min_margin = 1000 if self._auto_failover_seeking else 3000
+        if self._pending_seek_ms > min_resume and self._dur_ms > self._pending_seek_ms + min_margin and self._mp is not None:
             self._intro_applied = True
             self._arm_auto_seek("resume", self._pending_seek_ms)
-        elif (
-            not self._intro_applied
-            and self._pending_seek_ms == 0
-            and self._skip_intro_sec > 0
-            and self._dur_ms > self._skip_intro_sec * 1000 + 15_000
-            and self._mp is not None
-        ):
-            self._intro_applied = True
-            self._arm_auto_seek("intro", self._skip_intro_sec * 1000)
+        else:
+            self._maybe_arm_intro_skip(immediate_on_loaded=False)
 
     def _on_state(self, _state) -> None:
         if self._shut or not _qt_valid(self):
@@ -4760,10 +5427,24 @@ class CinemaPlayerWidget(QFrame):
         if mm is None:
             return
         QMediaPlayer, _ = mm
-        if status == QMediaPlayer.MediaStatus.BufferingMedia:
+        stalled_status = getattr(QMediaPlayer.MediaStatus, "StalledMedia", None)
+        invalid_status = getattr(QMediaPlayer.MediaStatus, "InvalidMedia", None)
+        if status == QMediaPlayer.MediaStatus.BufferingMedia or (stalled_status is not None and status == stalled_status):
             if not self._user_paused_or_stopped:
                 self.state_badge.setText("缓冲中…")
+                if not self._live_mode:
+                    self._is_buffering_state = True
+                    if not self._buffer_stall_timer.isActive():
+                        self._buffer_stall_timer.start(self._stall_failover_ms)
+        elif invalid_status is not None and status == invalid_status:
+            self._is_buffering_state = False
+            self._buffer_stall_timer.stop()
+            if not self._user_paused_or_stopped:
+                self._on_error(object(), "无效媒体流")
+                return
         elif status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._is_buffering_state = False
+            self._buffer_stall_timer.stop()
             if self._user_paused_or_stopped:
                 if self._mp is not None and self.is_playing():
                     try:
@@ -4777,18 +5458,27 @@ class CinemaPlayerWidget(QFrame):
                     self._mark_live_playback_started()
                     if self._video_widget is not None:
                         self._stage_stack.setCurrentWidget(self._video_widget)
-            elif self._mp is not None and (has_video or self._dur_ms > 0):
+            elif self._mp is not None and (has_video or self._dur_ms > 0 or self._sync_mp_duration_if_needed() > 0):
                 self._load_watchdog.stop()
                 self.state_badge.setText("播放中")
                 self._refresh_media_info()
                 if self._video_widget is not None:
                     self._stage_stack.setCurrentWidget(self._video_widget)
-                self._maybe_arm_pending_resume()
+                self._maybe_arm_pending_resume(immediate_on_loaded=True)
+                self._maybe_arm_intro_skip(immediate_on_loaded=True)
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._is_buffering_state = False
+            self._buffer_stall_timer.stop()
             if self._user_paused_or_stopped:
                 return
             if self._live_mode:
-                if self._mid_retries < 1 and self._cur_item and self._cur_route and self._cur_episode:
+                if (
+            self._mid_retries < 1
+            and len(self._tried_failover_routes) <= 1
+            and self._cur_item
+            and self._cur_route
+            and self._cur_episode
+        ):
                     self._mid_retries += 1
                     self.show_osd("直播流中断，正在同线重连…", duration_ms=1800)
                     self.status_message.emit("直播中断，正在重连…")
@@ -4803,12 +5493,86 @@ class CinemaPlayerWidget(QFrame):
                     return
                 self._on_error(None, "直播流已结束")
                 return
-            self._emit_progress()
-            self._failover_pending = False
-            if self._sleep_timer.notify_finished():
-                return
             if self._auto_next:
-                self.episode_finished.emit()
+                self._advance_to_next_episode_or_emit(from_outro=False)
+            else:
+                self._emit_progress()
+                self._failover_pending = False
+                self._sleep_timer.notify_finished()
+
+    def _execute_seamless_route_failover(self, reason: str, saved_pos: int) -> bool:
+        """Switch seamlessly to the fastest untried backup route at saved_pos (at most 1 attempt per route)."""
+        if self._live_mode or self._shut or not _qt_valid(self) or self._user_paused_or_stopped:
+            return False
+        if self._cur_item is not None and self._cur_route is not None:
+            self._mark_route_tried(self._cur_item, self._cur_route)
+        nxt = self._find_next_untried_backup_route()
+        if nxt is None:
+            return False
+        _next_idx, next_route, next_ep = nxt
+        self._load_watchdog.stop()
+        self._buffer_stall_timer.stop()
+        self._is_buffering_state = False
+        self._failover_pending = True
+        self._last_valid_pos_ms = max(0, int(saved_pos or 0))
+        msg = str(reason or "线路缓冲超时")
+        gen_before = self._playback_generation
+        self.route_failover_requested.emit(msg, self._last_valid_pos_ms)
+        self.playback_failed.emit(msg)
+        if self._shut or not _qt_valid(self) or self._user_paused_or_stopped:
+            return True
+        if self._playback_generation == gen_before:
+            self._mark_route_tried(self._cur_item, next_route)
+            self.play_episode(
+                self._cur_item,
+                next_route,
+                next_ep,
+                resume_ms=self._last_valid_pos_ms,
+                headers=self._cur_headers,
+                _is_auto_failover=True,
+            )
+            active_route_name = next_route.name or next_route.source_name or "备用线路"
+        else:
+            if self._cur_item is not None and self._cur_route is not None:
+                self._mark_route_tried(self._cur_item, self._cur_route)
+            if self._pending_seek_ms > 0:
+                self._auto_failover_seeking = True
+            active_route_name = (
+                (self._cur_route.name or self._cur_route.source_name)
+                if self._cur_route is not None
+                else (next_route.name or next_route.source_name or "备用线路")
+            )
+        osd_msg = f"当前线路卡顿，已自动切换至「{active_route_name}」续播"
+        self.show_osd(osd_msg, duration_ms=2200)
+        self.status_message.emit(osd_msg)
+        return True
+
+    def _on_buffer_stall_timeout(self) -> None:
+        if (
+            self._shut
+            or not _qt_valid(self)
+            or self._mp is None
+            or not _qt_valid(self._mp)
+            or self._user_paused_or_stopped
+            or self._live_mode
+            or self._dragging
+        ):
+            return
+        try:
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is not None and hasattr(self._mp, "playbackState"):
+                QMediaPlayer, _ = mm
+                if self._mp.playbackState() == QMediaPlayer.PlaybackState.PausedState:
+                    return
+        except Exception as exc:
+            _diag_log("E_STALL_TIMEOUT_CHECK", exc, warn=False)
+        saved_pos = self._vod_failover_pos_ms(self.current_position_ms())
+        self._last_valid_pos_ms = saved_pos
+        if self._execute_seamless_route_failover("当前线路缓冲超时", saved_pos):
+            return
+        self._on_error(None, "线路缓冲超时")
 
     def _check_mid_playback_stall(self) -> None:
         """Detect dead initial live manifests (<=2s fast-fail) and silent mid-stream freezes."""
@@ -4838,7 +5602,13 @@ class CinemaPlayerWidget(QFrame):
             return
         stalled_sec = now - self._stall_since
         threshold = self._effective_stall_threshold_sec()
-        if not self._live_mode and self._auto_seek_kind == "resume" and self._auto_seek_tries > 0:
+        if (
+            not self._live_mode
+            and not self._stall_failover_custom
+            and not self._has_untried_backup_route()
+            and self._auto_seek_kind == "resume"
+            and self._auto_seek_tries > 0
+        ):
             threshold = max(threshold, 18.0)
         if stalled_sec < threshold:
             return
@@ -4853,7 +5623,22 @@ class CinemaPlayerWidget(QFrame):
         vod_resume_ms = 0 if self._live_mode else self._vod_failover_pos_ms(cur_pos)
         if not self._live_mode:
             self._last_valid_pos_ms = vod_resume_ms
-        if self._mid_retries < 1 and self._cur_item and self._cur_route and self._cur_episode:
+            if self._has_untried_backup_route() and (
+                self._is_buffering_state
+                or self._stall_failover_custom
+                or self._raw_mp_position_ms() > 0
+                or self._mid_retries >= 1
+            ):
+                self._stall_since = now
+                if self._execute_seamless_route_failover("当前线路卡顿", vod_resume_ms):
+                    return
+        if (
+            self._mid_retries < 1
+            and len(self._tried_failover_routes) <= 1
+            and self._cur_item
+            and self._cur_route
+            and self._cur_episode
+        ):
             self._mid_retries += 1
             self._stall_since = now
             self.show_osd("节点卡顿，正在同线重连…", duration_ms=1800)
@@ -4904,9 +5689,12 @@ class CinemaPlayerWidget(QFrame):
         saved_pos = 0 if self._live_mode else self._vod_failover_pos_ms()
         if not self._live_mode:
             self._last_valid_pos_ms = saved_pos
+            if self._execute_seamless_route_failover(str(err_str or "线路加载失败"), saved_pos):
+                return
         if (
             not self._live_mode
             and self._mid_retries < 1
+            and len(self._tried_failover_routes) <= 1
             and saved_pos > 0
             and self._cur_item is not None
             and self._cur_route is not None
@@ -4927,6 +5715,7 @@ class CinemaPlayerWidget(QFrame):
         ep_url = str(self._cur_episode.url or "") if self._cur_episode is not None else ""
         if (
             not self._remux_retried
+            and (self._live_mode or len(self._tried_failover_routes) <= 1)
             and self._cur_episode is not None
             and ep_url
             and not ep_url.lower().startswith("file:")
@@ -4993,6 +5782,8 @@ class CinemaPlayerWidget(QFrame):
                     self._remux_retried = True
         gen = self._playback_generation
         self._load_watchdog.stop()
+        self._buffer_stall_timer.stop()
+        self._is_buffering_state = False
         if self._live_mode:
             self._accept_live_callbacks = False
             self._stall_timer.stop()
@@ -5012,6 +5803,7 @@ class CinemaPlayerWidget(QFrame):
                 except Exception as exc:
                     _diag_log("E_LIVE_STOP", exc, warn=False)
         else:
+            self._stall_timer.stop()
             self._failover_pending = True
             self._last_valid_pos_ms = saved_pos
         self.time_lbl.setText("00:00 / 00:00")
@@ -5115,16 +5907,27 @@ class CinemaPlayerWidget(QFrame):
         self.auto_next_changed.emit(self._auto_next)
         self.show_osd("自动连播下一集：开" if checked else "自动连播下一集：关")
 
-    def _emit_progress(self) -> None:
-        if self._cur_item is None or self._cur_route is None or self._cur_episode is None:
-            return
-        pos = self.current_position_ms()
-        if not self._live_mode and pos <= 0 and self._last_valid_pos_ms > 0 and not self._resume_unfinished():
-            pos = int(self._last_valid_pos_ms)
-        if pos <= 0 and self._dur_ms <= 0:
-            return
+    def flush_progress(self, *, force: bool = True) -> int:
+        """Synchronously emit the latest valid playback position snapshot and return emitted position_ms."""
+        if self._live_mode or self._cur_item is None or self._cur_route is None or self._cur_episode is None:
+            return 0
+        raw_pos = self._raw_mp_position_ms()
         if self._resume_unfinished():
-            return  # still near the start: saving this would erase the real progress
+            if not force:
+                return 0
+            pos = max(int(self._last_valid_pos_ms or 0), int(self._pending_seek_ms or 0), raw_pos)
+        else:
+            pos = raw_pos if raw_pos > 0 else int(self._last_valid_pos_ms or 0)
+            if pos > 0:
+                self._last_valid_pos_ms = pos
+        dur = int(self._dur_ms or 0)
+        if dur <= 0 and self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "duration"):
+            try:
+                dur = max(0, int(self._mp.duration() or 0))
+            except Exception:
+                dur = 0
+        if pos <= 0 and dur <= 0:
+            return 0
         self.progress_snapshot.emit(
             self._cur_item,
             self._cur_route.name,
@@ -5132,8 +5935,12 @@ class CinemaPlayerWidget(QFrame):
             self._cur_episode.name,
             self._cur_episode.url,
             pos,
-            self._dur_ms,
+            dur,
         )
+        return pos
+
+    def _emit_progress(self) -> None:
+        self.flush_progress(force=False)
 
     def _emit_download_current(self) -> None:
         if self._hides("download"):
@@ -5165,7 +5972,7 @@ class CinemaPlayerWidget(QFrame):
                     cmd.append(f"--sub-file={self._ext_sub_path}")
                 elif label == "PotPlayer":
                     cmd.extend(["/sub", self._ext_sub_path])
-            subprocess.Popen(cmd)
+            _popen_media_subprocess(cmd)
             if self.is_playing() and self._mp is not None:
                 self.pause_if_playing()
             self.status_message.emit(f"已通过 {label} 打开本地代理流")
@@ -5202,6 +6009,8 @@ class CinemaPlayerWidget(QFrame):
     def shutdown(self) -> None:
         if self._shutdown_done:
             return
+        if _qt_valid(self):
+            self.flush_progress(force=True)
         self._shut = True
         self._shutdown_done = True
         if _qt_valid(self):
@@ -5220,6 +6029,7 @@ class CinemaPlayerWidget(QFrame):
                 (self._bookmarks, "changed", self._on_bookmarks_changed),
                 (self._bookmarks, "io_error", self._on_bookmarks_io_error),
                 (self._frame_transform, "transform_changed", self._on_frame_transform_changed),
+                (self._intro_outro, "changed", self._on_intro_outro_memory_changed),
             ):
                 if _qt_valid(obj):
                     sig = getattr(obj, sig_name, None)
@@ -5228,7 +6038,14 @@ class CinemaPlayerWidget(QFrame):
                             sig.disconnect(slot)
                         except (RuntimeError, TypeError):
                             pass
-            for tool in (self._sleep_timer, self._ab_loop, self._bookmarks, self._frame_stepper, self._frame_transform):
+            for tool in (
+                self._sleep_timer,
+                self._ab_loop,
+                self._bookmarks,
+                self._frame_stepper,
+                self._frame_transform,
+                self._intro_outro,
+            ):
                 try:
                     tool.shutdown()
                 except RuntimeError:
@@ -5250,6 +6067,7 @@ class CinemaPlayerWidget(QFrame):
             self._vol_save_timer,
             self._save_timer,
             self._load_watchdog,
+            self._buffer_stall_timer,
             self._stall_timer,
             self._fs_hide_timer,
             self._boost_hold_timer,
