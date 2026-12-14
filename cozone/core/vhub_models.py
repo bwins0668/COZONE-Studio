@@ -10,11 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import html as _html
 import ipaddress
+import json
 import re
+import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
+import xml.etree.ElementTree as _ET
 
 from .live_catalog import PublicHTTPURLError, validate_public_http_url
 
@@ -55,9 +58,16 @@ _NON_VIDEO_CATEGORY_RE = re.compile(
 )
 
 _MACCMS_ENDPOINT_RE = re.compile(
-    r"(?:/provide/vod|/api\.php|/api/json\.php|/at/json|[?&]ac=(?:list|detail))",
+    r"(?:/provide/vod|/api\.php|/api/json\.php|/apijson\.php|/at/(?:json|xml)|[?&]ac=(?:list|detail|videolist))",
     re.IGNORECASE,
 )
+
+_XML_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.DOTALL)
+_XML_BARE_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_MACCMS_XML_LOCK = threading.Lock()
+_MACCMS_XML_INSTALLED = False
 
 #: Tight per-mirror (connect, read) timeout so dead mirrors fail over rapidly.
 DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (4.0, 7.0)
@@ -190,12 +200,325 @@ def validate_vhub_url(
             raise ValueError(f"合规策略禁止访问该站点：{canonical_host}")
 
     if allow_loopback_for_tests and _is_loopback_host(canonical_host):
+        _ensure_maccms_adapter_xml_compatible()
         return text
 
     try:
-        return validate_public_http_url(text, resolve_dns=resolve_dns)
+        validated = validate_public_http_url(text, resolve_dns=resolve_dns)
     except PublicHTTPURLError as exc:
         raise ValueError(str(exc)) from exc
+    _ensure_maccms_adapter_xml_compatible()
+    return validated
+
+
+def is_maccms_xml_text(text: str) -> bool:
+    """Return True if ``text`` looks like a MacCMS ``<rss><list><video>`` XML payload."""
+    head = str(text or "").lstrip("\ufeff").lstrip()[:128].lower()
+    if not head.startswith("<"):
+        return False
+    return head.startswith(("<?xml", "<rss", "<list"))
+
+
+def _escape_bare_xml_amps(xml_text: str) -> str:
+    parts = _XML_CDATA_SPLIT_RE.split(xml_text)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _XML_BARE_AMP_RE.sub("&amp;", parts[idx])
+    return "".join(parts)
+
+
+def _xml_local_tag(tag: str) -> str:
+    raw = str(tag or "")
+    return raw.rsplit("}", 1)[-1].lower() if "}" in raw else raw.lower()
+
+
+def _xml_child_text(elem: _ET.Element, *names: str) -> str:
+    wanted = {n.lower() for n in names}
+    for child in elem:
+        if _xml_local_tag(child.tag) in wanted:
+            return (child.text or "").strip()
+    return ""
+
+
+def parse_maccms_xml_payload(xml_text: str) -> dict[str, Any]:
+    """Safely parse a MacCMS ``<rss><list><video>`` XML document without DTD/entity expansion.
+
+    Produces a dictionary completely isomorphic to MacCMS v10 JSON payloads
+    (``page``, ``pagecount``, ``limit``, ``total``, ``class``, ``list``).
+    """
+    cleaned = str(xml_text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return {"code": 1, "page": 1, "pagecount": 0, "limit": 20, "total": 0, "class": [], "list": []}
+    if _XML_DTD_OR_ENTITY_RE.search(cleaned):
+        raise ValueError("MacCMS XML 安全策略禁止包含 DTD 或实体声明")
+
+    sanitized = _XML_INVALID_CTRL_RE.sub("", cleaned)
+    try:
+        root = _ET.fromstring(sanitized)
+    except _ET.ParseError:
+        try:
+            root = _ET.fromstring(_escape_bare_xml_amps(sanitized))
+        except _ET.ParseError as exc:
+            raise ValueError(f"MacCMS XML 解析失败：{exc}") from exc
+
+    root_tag = _xml_local_tag(root.tag)
+    if root_tag == "list":
+        list_el: _ET.Element | None = root
+        class_el: _ET.Element | None = None
+    elif root_tag == "rss":
+        list_el = next((ch for ch in root if _xml_local_tag(ch.tag) == "list"), None)
+        class_el = next((ch for ch in root if _xml_local_tag(ch.tag) == "class"), None)
+    else:
+        raise ValueError(f"不支持的 MacCMS XML 根节点：{root_tag}")
+
+    def _safe_int(val: Any, default: int = 0) -> int:
+        try:
+            return int(str(val or "").strip())
+        except (TypeError, ValueError):
+            return default
+
+    page_val = _safe_int(list_el.attrib.get("page") if list_el is not None else 1, 1) or 1
+    pagecount_val = _safe_int(list_el.attrib.get("pagecount") if list_el is not None else 0, 0)
+    limit_val = _safe_int(
+        (list_el.attrib.get("pagesize") or list_el.attrib.get("limit")) if list_el is not None else 20,
+        20,
+    ) or 20
+    total_val = _safe_int(
+        (list_el.attrib.get("recordcount") or list_el.attrib.get("total")) if list_el is not None else 0,
+        0,
+    )
+
+    classes: list[dict[str, str]] = []
+    if class_el is not None:
+        for ty in class_el:
+            if _xml_local_tag(ty.tag) != "ty":
+                continue
+            tid = str(ty.attrib.get("id") or "").strip()
+            tname = (ty.text or "").strip()
+            if tid and tname:
+                classes.append({"type_id": tid, "type_name": tname})
+
+    rows: list[dict[str, Any]] = []
+    if list_el is not None:
+        for vid_el in list_el:
+            if _xml_local_tag(vid_el.tag) != "video":
+                continue
+            vod_id = _xml_child_text(vid_el, "id", "vod_id")
+            type_id = _xml_child_text(vid_el, "tid", "type_id")
+            vod_name = _xml_child_text(vid_el, "name", "vod_name")
+            type_name = _xml_child_text(vid_el, "type", "type_name")
+            vod_pic = _xml_child_text(vid_el, "pic", "vod_pic")
+            vod_remarks = _xml_child_text(vid_el, "note", "vod_remarks")
+            vod_duration = _xml_child_text(vid_el, "duration", "vod_duration")
+
+            dd_pairs: list[tuple[str, str]] = []
+            for ch in vid_el:
+                ctag = _xml_local_tag(ch.tag)
+                if ctag == "dl":
+                    for dd in ch:
+                        if _xml_local_tag(dd.tag) == "dd":
+                            play_txt = (dd.text or "").strip()
+                            if play_txt:
+                                flag = str(dd.attrib.get("flag") or "").strip() or "m3u8"
+                                dd_pairs.append((flag, play_txt))
+                elif ctag == "dd":
+                    play_txt = (ch.text or "").strip()
+                    if play_txt:
+                        flag = str(ch.attrib.get("flag") or "").strip() or "m3u8"
+                        dd_pairs.append((flag, play_txt))
+
+            if dd_pairs:
+                vod_play_from = "$$$".join(flag for flag, _ in dd_pairs)
+                vod_play_url = "$$$".join(play for _, play in dd_pairs)
+            else:
+                vod_play_from = _xml_child_text(vid_el, "dt", "vod_play_from")
+                vod_play_url = _xml_child_text(vid_el, "vod_play_url")
+
+            rows.append(
+                {
+                    "vod_id": vod_id,
+                    "type_id": type_id,
+                    "vod_name": vod_name,
+                    "type_name": type_name,
+                    "vod_pic": vod_pic,
+                    "vod_remarks": vod_remarks,
+                    "vod_duration": vod_duration,
+                    "vod_play_from": vod_play_from,
+                    "vod_play_url": vod_play_url,
+                }
+            )
+
+    return {
+        "code": 1,
+        "msg": "xml",
+        "page": page_val,
+        "pagecount": pagecount_val,
+        "limit": limit_val,
+        "total": total_val,
+        "class": classes,
+        "list": rows,
+    }
+
+
+def parse_maccms_payload_dict(payload: dict[str, Any] | str) -> dict[str, Any]:
+    """Decode either a MacCMS JSON object/string or a MacCMS XML string into a normalized dict."""
+    if isinstance(payload, dict):
+        return payload
+    if not isinstance(payload, str):
+        raise ValueError("MacCMS 响应格式无效")
+    text = payload.lstrip("\ufeff").strip()
+    if not text:
+        return {}
+    if _XML_DTD_OR_ENTITY_RE.search(text):
+        raise ValueError("MacCMS XML 安全策略禁止包含 DTD 或实体声明")
+    if is_maccms_xml_text(text):
+        return parse_maccms_xml_payload(text)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("MacCMS 响应不是 JSON 对象")
+    return data
+
+
+def _ensure_maccms_adapter_xml_compatible() -> bool:
+    """Idempotently equip ``MacCmsVodAdapter`` with automatic DTD-free XML recognition."""
+    global _MACCMS_XML_INSTALLED
+    if _MACCMS_XML_INSTALLED:
+        return True
+    mod = sys.modules.get("cozone.core.vhub_sites.maccms")
+    if mod is None:
+        return False
+    cls = getattr(mod, "MacCmsVodAdapter", None)
+    if cls is None:
+        return False
+    with _MACCMS_XML_LOCK:
+        if getattr(cls, "_xml_compat_installed", False):
+            _MACCMS_XML_INSTALLED = True
+            return True
+
+        orig_parse_json = cls.parse_catalog_json
+        cat_timeout_s = float(getattr(mod, "_OPTIONAL_CATEGORY_TIMEOUT_S", 3.5))
+
+        def _parse_catalog_json_or_xml(
+            self: Any,
+            payload: dict[str, Any] | str,
+            *,
+            base_url: str = "",
+            page: int = 1,
+        ) -> VhubCatalogPage:
+            if isinstance(payload, str):
+                stripped = payload.lstrip("\ufeff").strip()
+                if stripped and (_XML_DTD_OR_ENTITY_RE.search(stripped) or is_maccms_xml_text(stripped)):
+                    payload = parse_maccms_xml_payload(stripped)
+            return orig_parse_json(self, payload, base_url=base_url, page=page)
+
+        def _parse_catalog_xml(
+            self: Any,
+            xml_text: str,
+            *,
+            base_url: str = "",
+            page: int = 1,
+        ) -> VhubCatalogPage:
+            data = parse_maccms_xml_payload(xml_text)
+            return orig_parse_json(self, data, base_url=base_url, page=page)
+
+        def _fetch_catalog_json_or_xml(
+            self: Any,
+            category: str = "",
+            page: int = 1,
+            *,
+            query: str = "",
+            session: Any = None,
+            cookies: dict[str, str] | None = None,
+            stop: Callable[[], bool] | None = None,
+        ) -> VhubCatalogPage:
+            pg = max(1, int(page or 1))
+            tracker = _get_health_tracker() if self.key else None
+            last_exc: Exception | None = None
+            for base in self._ordered_maccms_mirrors():
+                if stop is not None and stop():
+                    break
+                url = (
+                    self.build_search_url(query, page=pg, base=base)
+                    if str(query or "").strip()
+                    else self.build_list_url(category=category, page=pg, base=base)
+                )
+                t0 = time.perf_counter()
+                try:
+                    text, _final_url = self._http_get_text(
+                        url,
+                        session=session,
+                        cookies=cookies,
+                        stop=stop,
+                        referer=base,
+                    )
+                    elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000.0)))
+                    result = self.parse_catalog_json(text, base_url=base, page=pg)
+                    if tracker is not None and self.key:
+                        tracker.record_success(self.key, base, elapsed_ms)
+                    if (
+                        not self._dynamic_categories
+                        and not self._categories_probed
+                        and pg == 1
+                        and not str(query or "").strip()
+                        and (not category or category == "all")
+                    ):
+                        if stop is None or not stop():
+                            self._categories_probed = True
+                            base_t = self._timeout
+                            if isinstance(base_t, tuple):
+                                capped_t: float | tuple[float, float] = (
+                                    min(float(base_t[0]), cat_timeout_s),
+                                    min(float(base_t[1]), cat_timeout_s),
+                                )
+                            else:
+                                capped_t = min(float(base_t), cat_timeout_s)
+                            self._tls.timeout_override = capped_t
+                            try:
+                                cat_url = self._build_api_url({"ac": "list", "pg": "1"}, base=base)
+                                cat_text, _ = self._http_get_text(
+                                    cat_url,
+                                    session=session,
+                                    cookies=cookies,
+                                    stop=stop,
+                                    referer=base,
+                                )
+                                cat_data = parse_maccms_payload_dict(cat_text)
+                                parsed_cats = self._parse_class_list(
+                                    cat_data.get("class") if isinstance(cat_data, dict) else None
+                                )
+                                if parsed_cats:
+                                    self._dynamic_categories = parsed_cats
+                                    result = VhubCatalogPage(
+                                        site_key=result.site_key,
+                                        items=result.items,
+                                        page=result.page,
+                                        has_next=result.has_next,
+                                        categories=parsed_cats,
+                                    )
+                            except Exception:  # noqa: BLE001 - optional category lookup
+                                pass
+                            finally:
+                                self._tls.timeout_override = None
+                    return result
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if tracker is not None and self.key and not (stop is not None and stop()):
+                        tracker.record_failure(self.key, base, str(exc)[:120])
+            if last_exc is not None:
+                raise last_exc
+            return VhubCatalogPage(
+                site_key=self.key,
+                items=(),
+                page=pg,
+                has_next=False,
+                categories=tuple(self.categories()),
+            )
+
+        cls.parse_catalog_json = _parse_catalog_json_or_xml
+        cls.parse_catalog_xml = _parse_catalog_xml
+        cls.fetch_catalog = _fetch_catalog_json_or_xml
+        cls._xml_compat_installed = True
+        _MACCMS_XML_INSTALLED = True
+        return True
 
 
 def is_compliant_vhub_text(text: str, *, is_category: bool = False) -> bool:
@@ -898,7 +1221,10 @@ __all__ = [
     "is_direct_media_url",
     "is_hls_url",
     "is_maccms_endpoint",
+    "is_maccms_xml_text",
     "normalize_relative_url",
+    "parse_maccms_payload_dict",
+    "parse_maccms_xml_payload",
     "validate_vhub_url",
     "vhub_http_get",
 ]

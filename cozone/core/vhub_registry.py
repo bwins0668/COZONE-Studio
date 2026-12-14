@@ -25,6 +25,7 @@ from .vhub_models import (
     DEFAULT_DESKTOP_UA,
     DEFAULT_HTTP_TIMEOUT,
     VhubSiteAdapter,
+    _ensure_maccms_adapter_xml_compatible,
     detect_challenge_kind,
     is_maccms_endpoint,
     validate_vhub_url,
@@ -34,8 +35,10 @@ from .vhub_modules import ARCHIVED_LEGACY_MODULES
 from .vhub_sites import (
     GenericWebSiteAdapter,
     MacCmsVodAdapter,
-    create_builtin_adapters,
+    create_builtin_adapters as _base_create_builtin_adapters,
 )
+
+_ensure_maccms_adapter_xml_compatible()
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +48,10 @@ MAX_COVER_BYTES = 4 * 1024 * 1024
 COVER_TIMEOUT_S: tuple[float, float] = DEFAULT_HTTP_TIMEOUT
 
 _KEY_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
-_MACCMS_URL_HINT_RE = re.compile(r"(?:/provide/vod|/api\.php|/api/json\.php|/at/json|[?&]ac=(?:list|detail))", re.IGNORECASE)
+_MACCMS_URL_HINT_RE = re.compile(
+    r"(?:/provide/vod|/api\.php|/api/json\.php|/apijson\.php|/at/(?:json|xml)|[?&]ac=(?:list|detail|videolist))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -261,7 +267,119 @@ _BUILTIN_REASONS: dict[str, str] = {
     "empflix": "静态 HTML 目录 + 多画质 MP4 直链（Full / Lite 通用）",
     "jable": "Cloudflare 公开网页源（完整版静默过盾 + HLS 独立播放）",
     "avple": "Cloudflare 动态网页源（完整版静默嗅探 HLS 独立播放）",
+    "maccms_dadi": "MacCMS 标准公开 XML 片库，多分类直连 HLS（Full / Lite 通用）",
+    "maccms_lsb": "MacCMS v10 公开 JSON 片库，多分类直连 HLS（Full / Lite 通用）",
+    "maccms_vnzy": "MacCMS v10 公开 JSON 片库，多分类直连 HLS（Full / Lite 通用）",
+    "maccms_jingpin": "MacCMS v10 公开 JSON 片库，多分类直连 HLS（Full / Lite 通用）",
+    "maccms_taohua": "MacCMS v10 公开 JSON 片库，多分类直连 HLS（Full / Lite 通用）",
+    "maccms_dytt": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_subo": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_huya": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_ikun": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_zuida": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_ckzy": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_baiduyun": "MacCMS v10 高速 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_yinghua": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_feifan": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_ruyi": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_1080zy": "MacCMS v10 高清 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_liangzi": "MacCMS v10 JSON/XML 双模片库，直连 HLS（Full / Lite 通用）",
+    "maccms_hongniu": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_jisu": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_haohua": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_360zy": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_modu": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_guangsu": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_baofeng": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_uku": "MacCMS v10 双镜像 JSON 片库，直连 HLS（Full / Lite 通用）",
+    "maccms_xinlang": "MacCMS v10 公开 JSON 片库，直连 HLS（Full / Lite 通用）",
 }
+
+# Verified non-duplicate-domain MacCMS v10 JSON / XML direct HLS expansion pool (v1.1.0 S21).
+_EXPANDED_MACCMS_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("maccms_dadi", "大地资源", "https://dadiapi.com/api.php/provide/vod/at/xml/", ()),
+    ("maccms_lsb", "LSB资源", "https://apilsbzy1.com/api.php/provide/vod/", ()),
+    ("maccms_vnzy", "越南资源", "https://vnzyz.com/api.php/provide/vod/", ()),
+    ("maccms_jingpin", "精品资源", "https://www.jingpinx.com/api.php/provide/vod/", ()),
+    ("maccms_taohua", "桃花资源", "https://thzy1.me/api.php/provide/vod/", ()),
+    ("maccms_dytt", "天堂资源", "http://caiji.dyttzyapi.com/api.php/provide/vod/", ()),
+    ("maccms_subo", "速播资源", "https://subocaiji.com/api.php/provide/vod/", ()),
+    ("maccms_huya", "虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/", ()),
+    ("maccms_ikun", "爱坤资源", "https://ikunzyapi.com/api.php/provide/vod/", ()),
+    ("maccms_zuida", "最大资源", "https://api.zuidapi.com/api.php/provide/vod/", ()),
+    ("maccms_ckzy", "CK资源", "https://ckzy.me/api.php/provide/vod/", ()),
+    ("maccms_baiduyun", "BD资源", "https://api.apibdzy.com/api.php/provide/vod/", ()),
+    ("maccms_yinghua", "樱花资源", "https://m3u8.apiyhzy.com/api.php/provide/vod/", ()),
+    ("maccms_feifan", "非凡资源", "https://cj.ffzyapi.com/api.php/provide/vod/", ()),
+    ("maccms_ruyi", "如意资源", "https://cj.rycjapi.com/api.php/provide/vod/", ()),
+    ("maccms_1080zy", "1080资源", "https://api.1080zyku.com/inc/apijson.php", ()),
+    (
+        "maccms_liangzi",
+        "量子资源",
+        "https://cj.lziapi.com/api.php/provide/vod/",
+        ("https://cj.lziapi.com/api.php/provide/vod/at/xml/",),
+    ),
+    ("maccms_hongniu", "红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/", ()),
+    ("maccms_jisu", "吉速资源", "https://jszyapi.com/api.php/provide/vod/", ()),
+    ("maccms_haohua", "豪华资源", "https://hhzyapi.com/api.php/provide/vod/", ()),
+    ("maccms_360zy", "360资源", "https://360zy.com/api.php/provide/vod/", ()),
+    ("maccms_modu", "魔都资源", "https://www.mdzyapi.com/api.php/provide/vod/", ()),
+    ("maccms_guangsu", "光速资源", "https://api.guangsuapi.com/api.php/provide/vod/", ()),
+    ("maccms_baofeng", "暴风资源", "https://bfzyapi.com/api.php/provide/vod/", ()),
+    (
+        "maccms_uku",
+        "U酷资源",
+        "https://api.ukuapi88.com/api.php/provide/vod/",
+        ("https://api.ukuapi.com/api.php/provide/vod/",),
+    ),
+    ("maccms_xinlang", "新浪资源", "https://api.xinlangapi.com/xinlangapi.php/provide/vod/", ()),
+)
+
+# Measured probe latency priors (ms) used only before live session probes complete;
+# code-indexed fast MacCMS repositories rank in the default Top-8 for instant code lookup.
+_MACCMS_BASELINE_LATENCY_MS: dict[str, int] = {
+    "maccms_fanhao": 281,
+    "maccms_91md": 389,
+    "maccms_dadi": 562,
+    "maccms_lsb": 828,
+    "maccms_senlin": 843,
+    "maccms_naixx": 953,
+    "maccms_shayu": 960,
+    "maccms_155zy": 980,
+    "maccms_hsck": 1020,
+    "maccms_souav": 1050,
+    "maccms_jkun": 1080,
+    "maccms_yutu": 1120,
+    "maccms_xingba": 1150,
+    "maccms_lebo": 1180,
+    "maccms_lajiao": 1220,
+    "maccms_didi": 1260,
+    "maccms_aosika": 1300,
+    "maccms_vnzy": 1414,
+    "maccms_jingpin": 1687,
+    "maccms_taohua": 1750,
+    "maccms_kxgav": 1820,
+}
+
+
+def _create_expanded_maccms_adapters() -> list[VhubSiteAdapter]:
+    _ensure_maccms_adapter_xml_compatible()
+    return [
+        MacCmsVodAdapter(key=key, title=title, api_url=api_url, mirrors=mirrors)
+        for key, title, api_url, mirrors in _EXPANDED_MACCMS_SPECS
+    ]
+
+
+def create_builtin_adapters() -> list[VhubSiteAdapter]:
+    """Instantiate all 60 active built-in site adapters (34 core + 26 verified MacCMS JSON/XML)."""
+    _ensure_maccms_adapter_xml_compatible()
+    adapters = list(_base_create_builtin_adapters())
+    seen = {str(getattr(a, "key", "") or "").strip() for a in adapters}
+    for adapter in _create_expanded_maccms_adapters():
+        if adapter.key not in seen:
+            seen.add(adapter.key)
+            adapters.append(adapter)
+    return adapters
 
 
 def _ensure_defaults_registered() -> None:
@@ -349,7 +467,7 @@ def _write_store(store: dict[str, Any]) -> None:
 
 def _detect_custom_kind(url: str, requested_kind: str) -> str:
     req = str(requested_kind or "auto").strip().lower()
-    if req in ("custom_maccms", "maccms", "maccms_json", "json", "vod"):
+    if req in ("custom_maccms", "maccms", "maccms_json", "maccms_xml", "json", "xml", "vod"):
         return "custom_maccms"
     if req in ("custom_web", "web", "html"):
         return "custom_web"
@@ -513,6 +631,57 @@ def active_sources(*, lite_mode: bool = False) -> list[VhubSourceEntry]:
             )
         )
     return out
+
+
+def top_fast_maccms_sources(
+    limit: int = 8,
+    *,
+    sources: Sequence[VhubSourceEntry] | None = None,
+) -> list[VhubSourceEntry]:
+    """Return Top-N enabled ``builtin_maccms`` sources ordered by live health & latency."""
+    cap = max(1, int(limit or 8))
+    pool = list(sources) if sources is not None else active_sources(lite_mode=True)
+    maccms_rows: list[tuple[int, VhubSourceEntry]] = []
+    custom_rows: list[tuple[int, VhubSourceEntry]] = []
+    for idx, entry in enumerate(pool):
+        if not getattr(entry, "enabled", True):
+            continue
+        kind = str(getattr(entry, "kind", "") or "").strip().lower()
+        if kind == "builtin_maccms":
+            maccms_rows.append((idx, entry))
+        elif kind == "custom_maccms":
+            custom_rows.append((idx, entry))
+
+    candidates = maccms_rows if len(maccms_rows) >= cap else (maccms_rows + custom_rows)
+    if not candidates:
+        return []
+
+    def _rank(row: tuple[int, VhubSourceEntry]) -> tuple[int, int, int, int, int]:
+        idx, entry = row
+        is_custom = 0 if entry.kind == "builtin_maccms" else 1
+        adapter = get_adapter(entry.key)
+        mirrors = tuple(getattr(adapter, "mirrors", ()) or ()) if adapter is not None else ()
+        best_m = (_HEALTH.best_mirror(entry.key, mirrors) if mirrors else "") or entry.entry_url
+        in_cooldown = 1 if (best_m and _HEALTH.is_in_cooldown(entry.key, best_m)) else 0
+        measured = _HEALTH.latency_ms(entry.key)
+        if measured is None and entry.latency_ms is not None and entry.latency_ms > 0:
+            measured = int(entry.latency_ms)
+        if measured is not None and measured > 0:
+            return (is_custom, in_cooldown, 0, int(measured), idx)
+        prior = _MACCMS_BASELINE_LATENCY_MS.get(entry.key, 1500 + idx)
+        return (is_custom, in_cooldown, 1, int(prior), idx)
+
+    ordered = [entry for _, entry in sorted(candidates, key=_rank)]
+    return ordered[:cap]
+
+
+def fastest_maccms_source(
+    *,
+    sources: Sequence[VhubSourceEntry] | None = None,
+) -> VhubSourceEntry | None:
+    """Return the lowest-latency enabled ``builtin_maccms`` (or ``custom_maccms``) entry."""
+    top = top_fast_maccms_sources(limit=1, sources=sources)
+    return top[0] if top else None
 
 
 def all_manageable_sources() -> list[VhubSourceEntry]:
@@ -852,6 +1021,8 @@ __all__ = [
     "active_sources",
     "add_custom_source",
     "all_manageable_sources",
+    "create_builtin_adapters",
+    "fastest_maccms_source",
     "fetch_cover_bytes",
     "get_adapter",
     "health_tracker",
@@ -861,4 +1032,5 @@ __all__ = [
     "remove_custom_source",
     "set_source_enabled",
     "sources_path",
+    "top_fast_maccms_sources",
 ]

@@ -155,10 +155,14 @@ def _is_custom_entry(entry: Any) -> bool:
 
 def _kind_badge_label(entry: Any) -> str:
     kind = str(getattr(entry, "kind", "") or "").strip().lower()
+    entry_url = str(getattr(entry, "entry_url", "") or "").strip().lower()
+    is_xml = "/at/xml" in entry_url or entry_url.endswith(".xml")
     if _is_custom_entry(entry):
-        return "自定义 JSON" if ("maccms" in kind or "json" in kind or "vod" in kind) else "自定义网页"
-    if "maccms" in kind or "json" in kind or "vod" in kind:
-        return "直连 JSON"
+        if "maccms" in kind or "json" in kind or "xml" in kind or "vod" in kind:
+            return "自定义 XML" if is_xml else "自定义 JSON"
+        return "自定义网页"
+    if "maccms" in kind or "json" in kind or "xml" in kind or "vod" in kind:
+        return "直连 XML" if is_xml else "直连 JSON"
     if getattr(entry, "requires_webengine", False) or "webengine" in kind:
         return "动态页"
     if _is_archived_entry(entry):
@@ -749,6 +753,26 @@ class VhubSourceBar(QWidget):
     def source_keys(self) -> list[str]:
         return list(self._strip._order)
 
+    def fastest_maccms_key(self, entries: Sequence[Any] | None = None) -> str:
+        """Return the lowest-latency enabled MacCMS key available on this source bar."""
+        keys = set(self._strip._order)
+        if not keys:
+            return ""
+        try:
+            from ...core import vhub_registry as reg
+
+            best = reg.fastest_maccms_source(sources=entries)
+            if best is not None and best.key in keys:
+                return str(best.key)
+        except Exception:  # noqa: BLE001
+            pass
+        for entry in entries or ():
+            k = str(getattr(entry, "key", "") or "").strip()
+            kind = str(getattr(entry, "kind", "") or "").strip().lower()
+            if k in keys and ("maccms" in kind or not getattr(entry, "requires_webengine", False)):
+                return k
+        return ""
+
     def current_key(self) -> str:
         return self._strip._current_key
 
@@ -976,7 +1000,7 @@ class VhubSourceDrawer(QDialog):
         al = add_card.body_layout()
         self._add_title_lbl = QLabel("添加自定义源", add_card)
         self._add_title_lbl.setProperty("role", "section")
-        add_hint = QLabel("支持 MacCMS VOD JSON (api.php/provide/vod/) 或公开网页地址", add_card)
+        add_hint = QLabel("支持 MacCMS VOD JSON / XML (api.php/provide/vod/) 或公开网页地址", add_card)
         add_hint.setProperty("role", "muted")
         add_hint.setWordWrap(True)
         al.addWidget(self._add_title_lbl)

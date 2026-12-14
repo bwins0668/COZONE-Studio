@@ -86,13 +86,16 @@ def test_v100_34_builtin_sources_lite_32_and_zero_webengine_import() -> None:
 
     full_sources = vr.active_sources(lite_mode=False)
     lite_sources = vr.active_sources(lite_mode=True)
+    full_keys = tuple(s.key for s in full_sources)
+    lite_keys = tuple(s.key for s in lite_sources)
+    expected_lite_prefix = tuple(k for k in EXPECTED_34_KEYS if k not in EXPECTED_WEBENGINE_KEYS)
 
-    assert len(full_sources) == 34
-    assert tuple(s.key for s in full_sources) == EXPECTED_34_KEYS
-    assert len(lite_sources) == 32
-    assert tuple(s.key for s in lite_sources) == tuple(
-        k for k in EXPECTED_34_KEYS if k not in EXPECTED_WEBENGINE_KEYS
-    )
+    assert len(full_sources) == 60
+    assert full_keys[: len(EXPECTED_34_KEYS)] == EXPECTED_34_KEYS
+    assert set(EXPECTED_34_KEYS).issubset(full_keys)
+    assert len(lite_sources) == 58
+    assert lite_keys[: len(expected_lite_prefix)] == expected_lite_prefix
+    assert set(lite_keys) == set(full_keys) - EXPECTED_WEBENGINE_KEYS
 
     # Every built-in source has a crisp non-empty reason, valid public URL, and zero forbidden domains/tokens.
     for entry in full_sources:
@@ -106,7 +109,7 @@ def test_v100_34_builtin_sources_lite_32_and_zero_webengine_import() -> None:
             assert not any(suf in low for suf in FORBIDDEN_HOST_SUFFIXES)
             assert not any(tok in low for tok in FORBIDDEN_SITE_TOKENS)
 
-    # Verify clean Lite subprocess loads all 32 Lite adapters with zero QtWebEngine imports.
+    # Verify clean Lite subprocess loads all 58 Lite adapters with zero QtWebEngine imports.
     probe = subprocess.run(
         [
             sys.executable,
@@ -114,7 +117,7 @@ def test_v100_34_builtin_sources_lite_32_and_zero_webengine_import() -> None:
             (
                 "import sys; from cozone.core import vhub_registry as r; "
                 "ents = r.active_sources(lite_mode=True); "
-                "assert len(ents) == 32, len(ents); "
+                "assert len(ents) == 58, len(ents); "
                 "[r.get_adapter(e.key) for e in ents]; "
                 "assert 'PySide6.QtWebEngineCore' not in sys.modules; "
                 "assert 'PySide6.QtWebEngineWidgets' not in sys.modules"
