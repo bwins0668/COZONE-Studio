@@ -65,6 +65,104 @@ _MAX_SETUP_BYTES = 2 * 1024**3
 # Never execute a staged file based on a user-writable on-disk receipt.
 _verified_setups: dict[str, str] = {}
 _setup_lock = threading.Lock()
+_drain_hooks_lock = threading.Lock()
+_pre_update_drain_hooks: list[Callable[[], Any]] = []
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
+
+
+def register_pre_update_drain_hook(fn: Callable[[], Any]) -> Callable[[], None]:
+    """Register a pre-handoff drain callback executed before launching Setup.exe / update helpers.
+
+    Callbacks run in FIFO registration order to release standalone player windows, WebEngine
+    child processes, FFmpeg/proxy subprocesses, and SQLite WAL handles prior to file replacement.
+    Returns an idempotent ``unregister()`` callable.
+    """
+    if not callable(fn):
+        raise TypeError(f"Pre-update drain hook must be callable, got {type(fn).__name__}")
+    with _drain_hooks_lock:
+        if fn not in _pre_update_drain_hooks:
+            _pre_update_drain_hooks.append(fn)
+
+    def _unregister() -> None:
+        unregister_pre_update_drain_hook(fn)
+
+    return _unregister
+
+
+def unregister_pre_update_drain_hook(fn: Callable[[], Any]) -> bool:
+    """Remove a previously registered pre-update drain hook; return True if removed."""
+    with _drain_hooks_lock:
+        try:
+            _pre_update_drain_hooks.remove(fn)
+            return True
+        except ValueError:
+            return False
+
+
+def clear_pre_update_drain_hooks() -> None:
+    """Clear all registered pre-update drain hooks."""
+    with _drain_hooks_lock:
+        _pre_update_drain_hooks.clear()
+
+
+def run_pre_update_drain_hooks(timeout_s: float = 3.0) -> dict[str, Any]:
+    """Execute registered pre-update drain hooks sequentially with exception isolation and bounded timeout."""
+    with _drain_hooks_lock:
+        hooks = list(_pre_update_drain_hooks)
+
+    started = time.monotonic()
+    budget = max(0.0, float(timeout_s))
+    deadline = started + budget
+    ran = 0
+    succeeded = 0
+    failed = 0
+    timed_out = 0
+    errors: list[str] = []
+
+    for hook in hooks:
+        hook_name = getattr(hook, "__qualname__", None) or getattr(hook, "__name__", None) or repr(hook)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            timed_out += 1
+            msg = f"{hook_name}: skipped after total drain timeout ({budget:.2f}s)"
+            errors.append(msg)
+            log.warning("Pre-update drain hook timed out before start: %s", msg)
+            continue
+
+        ran += 1
+        hook_err: list[BaseException] = []
+
+        def _invoke(target: Callable[[], Any] = hook, sink: list[BaseException] = hook_err) -> None:
+            try:
+                target()
+            except Exception as exc:  # noqa: BLE001
+                sink.append(exc)
+
+        runner = threading.Thread(target=_invoke, name="cozone-pre-update-drain", daemon=True)
+        runner.start()
+        runner.join(timeout=remaining)
+        if runner.is_alive():
+            timed_out += 1
+            msg = f"{hook_name}: timed out (>{remaining:.2f}s)"
+            errors.append(msg)
+            log.warning("Pre-update drain hook timed out: %s", msg)
+        elif hook_err:
+            failed += 1
+            msg = f"{hook_name}: {hook_err[0]}"
+            errors.append(msg)
+            log.warning("Pre-update drain hook failed (isolated): %s", msg)
+        else:
+            succeeded += 1
+
+    return {
+        "total": len(hooks),
+        "ran": ran,
+        "succeeded": succeeded,
+        "failed": failed,
+        "timed_out": timed_out,
+        "errors": errors,
+        "elapsed_s": round(time.monotonic() - started, 4),
+    }
 
 
 def _record_verified_setup(staged_path: Path, expected_sha256: str) -> None:
@@ -845,13 +943,73 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
+def _part_meta_path(part: Path) -> Path:
+    return part.with_name(part.name + ".meta")
+
+
+def _read_part_meta(part: Path) -> dict[str, Any]:
+    meta_file = _part_meta_path(part)
+    try:
+        if not meta_file.is_symlink() and meta_file.is_file():
+            payload = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                return payload
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _write_part_meta(part: Path, meta: dict[str, Any]) -> None:
+    meta_file = _part_meta_path(part)
+    try:
+        _atomic_write_bytes(meta_file, json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _remove_part_files(part: Path) -> None:
+    for candidate in (part, _part_meta_path(part)):
+        try:
+            if candidate.exists() or candidate.is_symlink():
+                candidate.unlink()
+        except OSError:
+            pass
+
+
+def inspect_partial_download(info: AppReleaseInfo | None, staging_root: Path | None = None) -> int:
+    """Return byte count of an existing resumable ``.part`` file for ``info``, or 0 if none exists."""
+    if info is None:
+        return 0
+    ver = str(info.version or "").strip().lstrip("vV")
+    asset_name = os.path.basename(str(info.full_asset_name or info.lite_asset_name or "").replace("\\", "/"))
+    if not ver or not asset_name:
+        return 0
+    root = Path(staging_root) if staging_root is not None else _default_staging_root()
+    part = root / f"v{ver}" / f"{asset_name}.part"
+    try:
+        if not part.is_symlink() and part.is_file():
+            sz = int(part.stat().st_size)
+            total = int(info.full_asset_size or info.lite_asset_size or 0)
+            if sz > 0 and (total <= 0 or sz < total):
+                return sz
+    except OSError:
+        pass
+    return 0
+
+
 def cleanup_partial_downloads(staging_root: Path | None = None) -> int:
-    """Remove leftover ``*.part`` temporary download files under ``staging_root``."""
+    """Remove leftover ``*.part`` (and ``*.part.meta``) temporary download files under ``staging_root``."""
     root = Path(staging_root) if staging_root is not None else _default_staging_root()
     if not root.exists():
         return 0
     removed = 0
     try:
+        for meta in list(root.rglob("*.part.meta")):
+            try:
+                if meta.is_file() or meta.is_symlink():
+                    meta.unlink()
+            except OSError:
+                pass
         for part in list(root.rglob("*.part")):
             try:
                 if part.is_file() or part.is_symlink():
@@ -864,6 +1022,44 @@ def cleanup_partial_downloads(staging_root: Path | None = None) -> int:
     return removed
 
 
+def _resp_header(hdrs: Any, key: str) -> str:
+    k_low = key.lower()
+    if hasattr(hdrs, "get"):
+        val = hdrs.get(key)
+        if val is not None:
+            return str(val).strip()
+        val = hdrs.get(k_low)
+        if val is not None:
+            return str(val).strip()
+    if hasattr(hdrs, "items"):
+        for hk, hv in hdrs.items():
+            if str(hk).lower() == k_low and hv is not None:
+                return str(hv).strip()
+    return ""
+
+
+def _hash_existing_part_prefix(
+    part: Path,
+    expected_len: int,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> hashlib._Hash:
+    hasher = hashlib.sha256()
+    read_total = 0
+    with part.open("rb") as fh:
+        while True:
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            chunk = fh.read(_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            read_total += len(chunk)
+    if read_total != expected_len:
+        raise AppUpdateError(f"本地续传分片长度变化 ({read_total} != {expected_len})")
+    return hasher
+
+
 def _download_to_part_once(
     url: str,
     part: Path,
@@ -871,30 +1067,80 @@ def _download_to_part_once(
     proxy: str | None = None,
     timeout: float = 30.0,
     expected_size: int = 0,
+    expected_sha256: str = "",
     max_bytes: int = 0,
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
+    on_resume: Callable[[int, int], None] | None = None,
+    allow_resume: bool = False,
+    _allow_range_retry: bool = True,
 ) -> tuple[str, int]:
-    """Stream ``url`` into ``part`` (.part file) without renaming; clean ``part`` on cancel/error."""
-    hasher = hashlib.sha256()
+    """Stream ``url`` into ``part`` supporting HTTP 206 Range resume with safe 200/mismatch fallback."""
     if callable(cancel_check) and cancel_check():
+        _remove_part_files(part)
         raise AppUpdateError("已取消更新")
     if max_bytes > 0 and expected_size > max_bytes:
+        _remove_part_files(part)
         raise AppUpdateError(f"安装包体积超出安全限制: {expected_size} 字节")
 
+    resume_offset = 0
+    saved_meta: dict[str, Any] = {}
+    want_sha = str(expected_sha256 or "").strip().lower()
+    if allow_resume and _allow_range_retry:
+        if part.is_symlink() or (part.exists() and not part.is_file()):
+            _remove_part_files(part)
+        elif part.is_file():
+            try:
+                st_size = int(part.stat().st_size)
+            except OSError:
+                st_size = 0
+            saved_meta = _read_part_meta(part)
+            meta_url = str(saved_meta.get("url") or "").strip()
+            meta_sha = str(saved_meta.get("expected_sha256") or "").strip().lower()
+            try:
+                meta_total = int(saved_meta.get("total_size") or 0)
+            except (TypeError, ValueError):
+                meta_total = 0
+            invalid_existing = (
+                st_size <= 0
+                or (max_bytes > 0 and st_size >= max_bytes)
+                or (expected_size > 0 and st_size >= expected_size)
+                or (meta_total > 0 and st_size >= meta_total)
+                or (meta_url and meta_url != url)
+                or (want_sha and meta_sha and meta_sha != want_sha)
+                or (expected_size > 0 and meta_total > 0 and meta_total != expected_size)
+            )
+            if invalid_existing:
+                _remove_part_files(part)
+                saved_meta = {}
+            else:
+                resume_offset = st_size
+    elif not allow_resume:
+        _remove_part_files(part)
+
+    req_headers = {"Range": f"bytes={resume_offset}-"} if resume_offset > 0 else None
     if fetcher is not None:
-        resp = _call_custom_fetcher(fetcher, url, proxy=proxy, timeout=timeout, stream=True)
+        resp = _call_custom_fetcher(
+            fetcher, url, proxy=proxy, timeout=timeout, headers=req_headers, stream=True
+        )
     else:
-        resp = _http_get_validated(url, proxy=proxy, timeout=timeout, stream=True)
+        resp = _http_get_validated(
+            url, proxy=proxy, timeout=timeout, headers=req_headers, stream=True
+        )
 
     done = 0
+    non_resumable_failure = False
+    restart_full_download = False
     try:
         if isinstance(resp, (bytes, bytearray)):
+            _remove_part_files(part)
+            hasher = hashlib.sha256()
             data = bytes(resp)
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
             if max_bytes > 0 and len(data) > max_bytes:
+                non_resumable_failure = True
                 raise AppUpdateError(f"安装包体积超出安全限制: {len(data)} 字节")
             with part.open("wb") as fh:
                 if data:
@@ -909,10 +1155,13 @@ def _download_to_part_once(
             if on_chunk:
                 on_chunk(done, done or expected_size)
         elif isinstance(resp, str):
+            _remove_part_files(part)
+            hasher = hashlib.sha256()
             data = resp.encode("utf-8")
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
             if max_bytes > 0 and len(data) > max_bytes:
+                non_resumable_failure = True
                 raise AppUpdateError(f"安装包体积超出安全限制: {len(data)} 字节")
             with part.open("wb") as fh:
                 if data:
@@ -928,81 +1177,257 @@ def _download_to_part_once(
                 on_chunk(done, done or expected_size)
         else:
             status = int(getattr(resp, "status_code", 200))
-            if status >= 400:
-                raise AppUpdateError(f"下载失败 (HTTP {status}): {url}")
             hdrs = getattr(resp, "headers", None) or {}
-            total = expected_size
-            try:
-                cl = int(hdrs.get("Content-Length") or hdrs.get("content-length") or 0)
-                if cl > 0:
-                    total = cl
-            except (TypeError, ValueError):
-                pass
-            if max_bytes > 0 and total > max_bytes:
-                raise AppUpdateError(f"安装包体积超出安全限制: {total} 字节")
+            if resume_offset > 0 and status == 416 and _allow_range_retry:
+                restart_full_download = True
+            elif status >= 400:
+                raise AppUpdateError(f"下载失败 (HTTP {status}): {url}")
+            else:
+                resp_etag = _resp_header(hdrs, "ETag")
+                cl_raw = _resp_header(hdrs, "Content-Length")
+                cr_raw = _resp_header(hdrs, "Content-Range")
+                cl_val = -1
+                if cl_raw:
+                    try:
+                        cl_val = int(cl_raw)
+                    except (TypeError, ValueError):
+                        cl_val = -2
 
-            iter_content = getattr(resp, "iter_content", None)
-            with part.open("wb") as fh:
-                if callable(iter_content):
-                    for chunk in iter_content(chunk_size=_CHUNK_BYTES):
-                        if callable(cancel_check) and cancel_check():
-                            raise AppUpdateError("已取消更新")
-                        if not chunk:
-                            continue
-                        if max_bytes > 0 and done + len(chunk) > max_bytes:
-                            raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        done += len(chunk)
-                        if on_chunk:
-                            on_chunk(done, total)
-                elif hasattr(resp, "read"):
-                    while True:
-                        if callable(cancel_check) and cancel_check():
-                            raise AppUpdateError("已取消更新")
-                        chunk = resp.read(_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if max_bytes > 0 and done + len(chunk) > max_bytes:
-                            raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        done += len(chunk)
-                        if on_chunk:
-                            on_chunk(done, total)
+                use_append = False
+                total = expected_size
+                expected_stream_bytes = -1
+
+                if resume_offset > 0 and status == 206:
+                    saved_etag = str(saved_meta.get("etag") or "").strip()
+                    try:
+                        saved_total = int(saved_meta.get("total_size") or 0)
+                    except (TypeError, ValueError):
+                        saved_total = 0
+                    etag_mismatch = bool(saved_etag and resp_etag and saved_etag != resp_etag)
+                    range_mismatch = False
+                    cr_total_int = 0
+                    cr_span = 0
+
+                    if cr_raw:
+                        m_cr = _CONTENT_RANGE_RE.match(cr_raw)
+                        if not m_cr:
+                            range_mismatch = True
+                        else:
+                            cr_start = int(m_cr.group(1))
+                            cr_end = int(m_cr.group(2))
+                            cr_tot_s = m_cr.group(3)
+                            if cr_start != resume_offset or cr_end < cr_start:
+                                range_mismatch = True
+                            else:
+                                cr_span = cr_end - cr_start + 1
+                            if cr_tot_s != "*":
+                                cr_total_int = int(cr_tot_s)
+                                if cr_end >= cr_total_int:
+                                    range_mismatch = True
+                                if expected_size > 0 and cr_total_int != expected_size:
+                                    range_mismatch = True
+                                if saved_total > 0 and cr_total_int != saved_total:
+                                    range_mismatch = True
+
+                    if cl_raw:
+                        if cl_val <= 0:
+                            range_mismatch = True
+                        else:
+                            if cr_span > 0 and cl_val != cr_span:
+                                range_mismatch = True
+                            ref_total = cr_total_int or saved_total or expected_size
+                            if ref_total > 0 and (resume_offset + cl_val) != ref_total:
+                                range_mismatch = True
+                    elif cr_span <= 0:
+                        range_mismatch = True
+
+                    if etag_mismatch or range_mismatch:
+                        log.info(
+                            "HTTP 206 Range validation mismatch for %s (etag_mismatch=%s, range_mismatch=%s); "
+                            "truncating .part and restarting full download",
+                            part.name,
+                            etag_mismatch,
+                            range_mismatch,
+                        )
+                        if _allow_range_retry:
+                            restart_full_download = True
+                        else:
+                            non_resumable_failure = True
+                            raise AppUpdateError("服务器分段响应头不匹配，无法安全续传")
+                    else:
+                        use_append = True
+                        expected_stream_bytes = cl_val if cl_val > 0 else cr_span
+                        total = (
+                            cr_total_int
+                            or saved_total
+                            or expected_size
+                            or (resume_offset + expected_stream_bytes if expected_stream_bytes > 0 else 0)
+                        )
                 else:
-                    raw = getattr(resp, "content", b"")
-                    if isinstance(raw, str):
-                        raw = raw.encode("utf-8")
-                    if callable(cancel_check) and cancel_check():
-                        raise AppUpdateError("已取消更新")
-                    if max_bytes > 0 and len(raw) > max_bytes:
-                        raise AppUpdateError(f"安装包体积超出安全限制: {len(raw)} 字节")
-                    if raw:
-                        fh.write(raw)
-                        hasher.update(raw)
-                    done = len(raw)
-                    if on_chunk:
-                        on_chunk(done, total or done)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-        if callable(cancel_check) and cancel_check():
-            raise AppUpdateError("已取消更新")
-        return hasher.hexdigest(), done
-    except Exception:
-        try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
-        raise
+                    # Server returned 200 (or initial download from offset 0): safely truncate and write from 0
+                    if resume_offset > 0:
+                        log.info(
+                            "Server returned HTTP %s instead of 206 for %s; truncating .part and downloading from 0",
+                            status,
+                            part.name,
+                        )
+                        _remove_part_files(part)
+                        resume_offset = 0
+                    if cl_val > 0:
+                        total = cl_val
+                        expected_stream_bytes = cl_val
+
+                if not restart_full_download:
+                    if max_bytes > 0 and total > max_bytes:
+                        non_resumable_failure = True
+                        raise AppUpdateError(f"安装包体积超出安全限制: {total} 字节")
+
+                    if use_append:
+                        try:
+                            hasher = _hash_existing_part_prefix(
+                                part, resume_offset, cancel_check=cancel_check
+                            )
+                        except AppUpdateError:
+                            if _allow_range_retry and not (callable(cancel_check) and cancel_check()):
+                                restart_full_download = True
+                            else:
+                                raise
+                        if not restart_full_download:
+                            done = resume_offset
+                            if allow_resume:
+                                _write_part_meta(
+                                    part,
+                                    {
+                                        "url": url,
+                                        "etag": resp_etag or str(saved_meta.get("etag") or ""),
+                                        "total_size": total,
+                                        "expected_sha256": want_sha,
+                                    },
+                                )
+                            if callable(on_resume):
+                                on_resume(resume_offset, total)
+                            if on_chunk:
+                                on_chunk(done, total)
+                    else:
+                        hasher = hashlib.sha256()
+                        done = 0
+                        if allow_resume:
+                            _write_part_meta(
+                                part,
+                                {
+                                    "url": url,
+                                    "etag": resp_etag,
+                                    "total_size": total,
+                                    "expected_sha256": want_sha,
+                                },
+                            )
+
+                if not restart_full_download:
+                    file_mode = "ab" if use_append else "wb"
+                    streamed_this_req = 0
+                    iter_content = getattr(resp, "iter_content", None)
+                    with part.open(file_mode) as fh:
+                        if callable(iter_content):
+                            for chunk in iter_content(chunk_size=_CHUNK_BYTES):
+                                if callable(cancel_check) and cancel_check():
+                                    raise AppUpdateError("已取消更新")
+                                if not chunk:
+                                    continue
+                                if max_bytes > 0 and done + len(chunk) > max_bytes:
+                                    non_resumable_failure = True
+                                    raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
+                                fh.write(chunk)
+                                hasher.update(chunk)
+                                done += len(chunk)
+                                streamed_this_req += len(chunk)
+                                if on_chunk:
+                                    on_chunk(done, total)
+                        elif hasattr(resp, "read"):
+                            while True:
+                                if callable(cancel_check) and cancel_check():
+                                    raise AppUpdateError("已取消更新")
+                                chunk = resp.read(_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                if max_bytes > 0 and done + len(chunk) > max_bytes:
+                                    non_resumable_failure = True
+                                    raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
+                                fh.write(chunk)
+                                hasher.update(chunk)
+                                done += len(chunk)
+                                streamed_this_req += len(chunk)
+                                if on_chunk:
+                                    on_chunk(done, total)
+                        else:
+                            raw = getattr(resp, "content", b"")
+                            if isinstance(raw, str):
+                                raw = raw.encode("utf-8")
+                            if callable(cancel_check) and cancel_check():
+                                raise AppUpdateError("已取消更新")
+                            if max_bytes > 0 and done + len(raw) > max_bytes:
+                                non_resumable_failure = True
+                                raise AppUpdateError(f"安装包体积超出安全限制: {done + len(raw)} 字节")
+                            if raw:
+                                fh.write(raw)
+                                hasher.update(raw)
+                            done += len(raw)
+                            streamed_this_req += len(raw)
+                            if on_chunk:
+                                on_chunk(done, total or done)
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+
+                    if expected_stream_bytes > 0 and streamed_this_req != expected_stream_bytes:
+                        if streamed_this_req > expected_stream_bytes:
+                            non_resumable_failure = True
+                            raise AppUpdateError(
+                                f"下载字节数超出响应声明 ({streamed_this_req} > {expected_stream_bytes})"
+                            )
+                        raise AppUpdateError(
+                            f"下载连接中断（已接收 {done} / {total or (resume_offset + expected_stream_bytes)} 字节）"
+                        )
+
+        if not restart_full_download:
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            return hasher.hexdigest(), done
+    except Exception as exc:
+        is_cancelled = bool(callable(cancel_check) and cancel_check())
+        keep_partial = False
+        if allow_resume and not is_cancelled and not non_resumable_failure:
+            try:
+                keep_partial = not part.is_symlink() and part.is_file() and part.stat().st_size > 0
+            except OSError:
+                keep_partial = False
+        if not keep_partial:
+            _remove_part_files(part)
+        if isinstance(exc, AppUpdateError):
+            raise
+        raise AppUpdateError(f"下载传输中断: {exc}") from exc
     finally:
         close_fn = getattr(resp, "close", None)
         if callable(close_fn):
             close_fn()
+
+    _remove_part_files(part)
+    return _download_to_part_once(
+        url,
+        part,
+        proxy=proxy,
+        timeout=timeout,
+        expected_size=expected_size,
+        expected_sha256=expected_sha256,
+        max_bytes=max_bytes,
+        fetcher=fetcher,
+        cancel_check=cancel_check,
+        on_chunk=on_chunk,
+        on_resume=on_resume,
+        allow_resume=allow_resume,
+        _allow_range_retry=False,
+    )
 
 
 def _download_to_part(
@@ -1012,10 +1437,13 @@ def _download_to_part(
     proxy: str | None = None,
     timeout: float = 30.0,
     expected_size: int = 0,
+    expected_sha256: str = "",
     max_bytes: int = 0,
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
+    on_resume: Callable[[int, int], None] | None = None,
+    allow_resume: bool = False,
 ) -> tuple[str, int]:
     """Stream ``url`` into ``part`` with direct-HTTPS fallback on proxy failure."""
     _validate_url(url)
@@ -1029,10 +1457,13 @@ def _download_to_part(
             proxy=proxy,
             timeout=timeout,
             expected_size=expected_size,
+            expected_sha256=expected_sha256,
             max_bytes=max_bytes,
             fetcher=fetcher,
             cancel_check=cancel_check,
             on_chunk=on_chunk,
+            on_resume=on_resume,
+            allow_resume=allow_resume,
         )
     except Exception as exc:  # noqa: BLE001
         if fetcher is None and has_proxy and not (callable(cancel_check) and cancel_check()):
@@ -1043,10 +1474,13 @@ def _download_to_part(
                 proxy=None,
                 timeout=timeout,
                 expected_size=expected_size,
+                expected_sha256=expected_sha256,
                 max_bytes=max_bytes,
                 fetcher=None,
                 cancel_check=cancel_check,
                 on_chunk=on_chunk,
+                on_resume=on_resume,
+                allow_resume=allow_resume,
             )
         raise
 
@@ -1470,6 +1904,8 @@ def download_and_stage_release(
     allow_downgrade: bool = False,
     current_version: str | None = None,
     sha256_cb: Callable[[str], None] | None = None,
+    resume_cb: Callable[[int, int], None] | None = None,
+    allow_resume: bool = True,
     sys_platform: str | None = None,
     machine: str | None = None,
 ) -> Path:
@@ -1603,17 +2039,30 @@ def download_and_stage_release(
     _check_cancel()
     archive_path = stage_dir / safe_name
     part_path = archive_path.with_name(archive_path.name + ".part")
-    try:
-        if part_path.exists():
-            part_path.unlink()
-    except OSError:
-        pass
+    if not allow_resume:
+        _remove_part_files(part_path)
 
-    _emit(5, f"正在下载 {safe_name}…", 0, asset_size)
+    resumed_state = [0]
+
+    def _on_resume(offset_b: int, total_b: int) -> None:
+        resumed_state[0] = int(offset_b)
+        if callable(resume_cb):
+            try:
+                resume_cb(int(offset_b), int(total_b))
+            except Exception:  # noqa: BLE001
+                pass
+
+    initial_part_bytes = inspect_partial_download(info, staging_root=root) if allow_resume else 0
+    if initial_part_bytes > 0:
+        init_pct = 5 + int(75 * initial_part_bytes / asset_size) if asset_size > 0 else 5
+        _emit(min(80, init_pct), f"正在续传 {safe_name}…", initial_part_bytes, asset_size)
+    else:
+        _emit(5, f"正在下载 {safe_name}…", 0, asset_size)
 
     def _on_chunk(done_b: int, total_b: int) -> None:
         pct = 5 + int(75 * done_b / total_b) if total_b > 0 else 40
-        _emit(min(80, pct), f"正在下载 {safe_name}…", done_b, total_b)
+        verb = "正在续传" if resumed_state[0] > 0 else "正在下载"
+        _emit(min(80, pct), f"{verb} {safe_name}…", done_b, total_b)
 
     actual_sha256, bytes_written = _download_to_part(
         asset_url,
@@ -1621,10 +2070,13 @@ def download_and_stage_release(
         proxy=proxy,
         timeout=60.0,
         expected_size=asset_size,
+        expected_sha256=expected_sha256,
         max_bytes=0 if is_darwin else _MAX_SETUP_BYTES,
         fetcher=fetcher,
         cancel_check=_is_cancelled,
         on_chunk=_on_chunk,
+        on_resume=_on_resume,
+        allow_resume=allow_resume,
     )
 
     try:
@@ -1640,16 +2092,17 @@ def download_and_stage_release(
 
         if not is_darwin:
             _emit(90, "正在校验安装程序文件头…", bytes_written, asset_size or bytes_written)
-            _validate_pe_executable(part_path)
+            disk_sha = _sha256_and_validate_pe_file(part_path, max_bytes=_MAX_SETUP_BYTES)
+            if disk_sha.lower() != expected_sha256.lower():
+                raise AppUpdateError(
+                    f"SHA-256 校验失败: 期望 {expected_sha256[:16]}…，实际 {disk_sha[:16]}…"
+                )
 
         _check_cancel()
         os.replace(part_path, archive_path)
+        _remove_part_files(part_path)
     except Exception:
-        try:
-            if part_path.exists():
-                part_path.unlink()
-        except OSError:
-            pass
+        _remove_part_files(part_path)
         raise
 
     _check_cancel()
@@ -2238,12 +2691,19 @@ def prepare_gui_install(
     return write_plan(plan, staged.parent.parent if staged.parent.name == "extracted" else staged.parent)
 
 
-def start_gui_installer(plan_path: Path) -> subprocess.Popen:
-    """Start the staged program's installer window for ``plan_path``."""
+def start_gui_installer(
+    plan_path: Path,
+    *,
+    run_drain_hooks: bool = True,
+    drain_timeout_s: float = 3.0,
+) -> subprocess.Popen:
+    """Start the staged program's installer window for ``plan_path`` after running pre-update drain hooks."""
     from .update_install import load_plan
 
     plan = load_plan(Path(plan_path))
     exe = Path(plan.staged_dir) / "COZONE.exe"
+    if run_drain_hooks:
+        run_pre_update_drain_hooks(timeout_s=drain_timeout_s)
     flags = (_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
     try:
         return subprocess.Popen(
@@ -2284,6 +2744,8 @@ def cleanup_staging_leftovers(staging_root: Path | None = None, *, keep_exe: Pat
                         pass
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 0 if child.exists() else 1
+            elif child.is_file() and child.name.endswith(".part.meta"):
+                child.unlink()
             elif child.is_file() and (
                 (child.name.startswith("apply_update_v") and child.suffix in (".ps1", ".sh"))
                 or child.suffix == ".part"
@@ -2350,6 +2812,8 @@ def apply_staged_update(
     expected_sha256: str | None = None,
     install_dir: Path | None = None,
     launcher: Callable[..., Any] | None = None,
+    run_drain_hooks: bool = True,
+    drain_timeout_s: float = 3.0,
 ) -> dict[str, Any]:
     """Apply a verified staged update (Windows Setup EXE, legacy directory swap, or macOS DMG/app).
 
@@ -2412,7 +2876,10 @@ def apply_staged_update(
             pass
 
         launched = False
+        drain_report: dict[str, Any] | None = None
         if not dry_run:
+            if run_drain_hooks:
+                drain_report = run_pre_update_drain_hooks(timeout_s=drain_timeout_s)
             try:
                 subprocess.Popen(
                     ["/bin/bash", str(script_path)],
@@ -2429,6 +2896,7 @@ def apply_staged_update(
             "target_exe": target_exe_str,
             "script_path": str(script_path),
             "launched": launched,
+            "drain": drain_report,
         }
 
     if raw_staged.suffix.lower() == ".exe" or (staged.is_file() and staged.suffix.lower() == ".exe"):
@@ -2483,7 +2951,10 @@ def apply_staged_update(
         )
 
         launched = False
+        drain_report = None
         if not dry_run:
+            if run_drain_hooks:
+                drain_report = run_pre_update_drain_hooks(timeout_s=drain_timeout_s)
             creationflags = (_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
             try:
                 if launcher is not None:
@@ -2512,6 +2983,7 @@ def apply_staged_update(
             "create_shortcut": bool(create_shortcut),
             "launched": launched,
             "should_exit": launched,
+            "drain": drain_report,
         }
 
     if not staged.is_dir() or not (staged / "COZONE.exe").is_file():
@@ -2527,6 +2999,9 @@ def apply_staged_update(
 
     script_path = staged.parent / f"apply_update_v{ver}.ps1"
     launched = False
+    drain_report = None
+    if not dry_run and run_drain_hooks:
+        drain_report = run_pre_update_drain_hooks(timeout_s=drain_timeout_s)
 
     if _is_standard_install(cur_exe):
         mode = "standard"
@@ -2602,4 +3077,5 @@ def apply_staged_update(
         "target_exe": str(target_exe),
         "script_path": str(script_path),
         "launched": launched,
+        "drain": drain_report,
     }

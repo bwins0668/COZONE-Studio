@@ -56,7 +56,8 @@ DirExistsWarning=no
 UsePreviousAppDir=yes
 Compression=lzma2/fast
 SolidCompression=no
-CloseApplications=no
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll,*.pyd,*.chm
 RestartApplications=no
 SetupMutex=Local\COZONE.Desktop.Win64.Setup
 
