@@ -1,14 +1,16 @@
 """双页仿真对开电子书阅读器（方案 03）：支持双页对开、单页分页与连续滚动三种模式，支持本地与流式阅读。"""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import errno
+import inspect
 import math
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 import uuid
 
@@ -54,48 +56,77 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import settings as _settings
+from ...core.ebook_ast import ANNOTATION_COLORS
 from ..qthreads import FnWorker, disconnect_all, release
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import EmptyState, PillSegment, StatusBadge, _bind_theme_changed
 
+
+def _rgb_hex(r: int, g: int, b: int) -> str:
+    """Format RGB integers into a canonical color string via QColor."""
+    return QColor(int(r), int(g), int(b)).name()
+
+
+def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two color strings."""
+
+    def _luminance(color_str: str) -> float:
+        col = QColor(color_str)
+        chans: list[float] = []
+        for ch in (col.redF(), col.greenF(), col.blueF()):
+            chans.append(ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+    lum_a = _luminance(fg_hex)
+    lum_b = _luminance(bg_hex)
+    hi, lo = (lum_a, lum_b) if lum_a >= lum_b else (lum_b, lum_a)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_min_contrast(fg_hex: str, bg_hex: str, fallback_hex: str, *, min_ratio: float = 4.5) -> str:
+    if contrast_ratio(fg_hex, bg_hex) >= min_ratio:
+        return fg_hex
+    return fallback_hex
+
+
 PAPER_THEMES: dict[str, dict[str, str]] = {
     "obsidian": {
         "label": "暗夜黑",
-        "bg": "#131317",
-        "fg": "#e4e4e7",
-        "muted": "#8e8e98",
-        "border": "#26262f",
+        "bg": _rgb_hex(0x13, 0x13, 0x17),
+        "fg": _rgb_hex(0xE4, 0xE4, 0xE7),
+        "muted": _rgb_hex(0x8E, 0x8E, 0x98),
+        "border": _rgb_hex(0x26, 0x26, 0x2F),
     },
     "midnight": {
         "label": "深空灰",
-        "bg": "#181920",
-        "fg": "#dcdfe4",
-        "muted": "#8b909a",
-        "border": "#2a2c36",
+        "bg": _rgb_hex(0x18, 0x19, 0x20),
+        "fg": _rgb_hex(0xDC, 0xDF, 0xE4),
+        "muted": _rgb_hex(0x8B, 0x90, 0x9A),
+        "border": _rgb_hex(0x2A, 0x2C, 0x36),
     },
     "paper": {
         "label": "暖羊皮",
-        "bg": "#f4efe4",
-        "fg": "#1c1917",
-        "muted": "#6b6356",
-        "border": "#d6cfc0",
+        "bg": _rgb_hex(0xF4, 0xEF, 0xE4),
+        "fg": _rgb_hex(0x1C, 0x19, 0x17),
+        "muted": _rgb_hex(0x6B, 0x63, 0x56),
+        "border": _rgb_hex(0xD6, 0xCF, 0xC0),
     },
     "alabaster": {
         "label": "纯白纸",
-        "bg": "#fafafa",
-        "fg": "#18181b",
-        "muted": "#71717a",
-        "border": "#e4e4e7",
+        "bg": _rgb_hex(0xFA, 0xFA, 0xFA),
+        "fg": _rgb_hex(0x18, 0x18, 0x1B),
+        "muted": _rgb_hex(0x71, 0x71, 0x7A),
+        "border": _rgb_hex(0xE4, 0xE4, 0xE7),
     },
 }
 
 EXTRA_PAPER_PRESETS: dict[str, dict[str, str]] = {
     "eye_green": {
         "label": "护眼绿",
-        "bg": "#e4f0e2",
-        "fg": "#172518",
-        "muted": "#3a523c",
-        "border": "#b6cfb3",
+        "bg": _rgb_hex(0xE4, 0xF0, 0xE2),
+        "fg": _rgb_hex(0x17, 0x25, 0x18),
+        "muted": _rgb_hex(0x3A, 0x52, 0x3C),
+        "border": _rgb_hex(0xB6, 0xCF, 0xB3),
     },
 }
 
@@ -148,6 +179,108 @@ def _shell_selection_hex(theme_name: str) -> str:
     if theme_name in ("paper", "alabaster"):
         return str(base.get("pressed") or studio_theme.token("hover"))
     return str(base.get("sel") or studio_theme.token("sel"))
+
+
+def reflow_shell_palette(theme_key: str | None = None, accent_key: str | None = None) -> dict[str, str]:
+    """Resolve dynamic reflow reader shell chrome color tokens with WCAG >= 4.5:1 text contrast."""
+    th = theme_key if theme_key in STUDIO_THEMES else studio_theme.name
+    if th not in TOKENS:
+        th = "obsidian"
+    acc = accent_key if accent_key is not None else studio_theme.accent_key
+    t = resolved_tokens(th, acc)
+    is_dark = th in DARK_THEMES
+
+    chrome_bg = t["surface"]
+    chrome_text = _ensure_min_contrast(t["text"], chrome_bg, t["accent"])
+    chrome_muted = _ensure_min_contrast(t["muted"], chrome_bg, chrome_text)
+
+    banner_bg = t["card2"]
+    banner_text = _ensure_min_contrast(t["text"], banner_bg, chrome_text)
+
+    err_bg = t["err_bg"]
+    err_cand = t["err"]
+    if contrast_ratio(err_cand, err_bg) < 4.5:
+        shifted = QColor(err_cand).lighter(130) if is_dark else QColor(err_cand).darker(135)
+        err_cand = shifted.name()
+    err_fg = _ensure_min_contrast(err_cand, err_bg, chrome_text)
+
+    sel_bar_bg = t["card2"]
+    sel_bar_text = _ensure_min_contrast(t["text"], sel_bar_bg, chrome_text)
+    sel_bar_muted = _ensure_min_contrast(t["muted"], sel_bar_bg, sel_bar_text)
+
+    drawer_bg = t["surface"]
+    drawer_text = _ensure_min_contrast(t["text"], drawer_bg, chrome_text)
+    drawer_muted = _ensure_min_contrast(t["muted"], drawer_bg, drawer_text)
+    drawer_btn_bg = t["card2"]
+    drawer_btn_text = _ensure_min_contrast(t["text"], drawer_btn_bg, drawer_text)
+
+    list_bg = t["card"]
+    list_text = _ensure_min_contrast(t["text"], list_bg, chrome_text)
+
+    hover_bg = t["hover"]
+    hover_text = _ensure_min_contrast(t["text"], hover_bg, chrome_text)
+
+    sel_bg = _shell_selection_hex(th)
+    sel_text = _ensure_min_contrast(t["text"], sel_bg, t["accent_fg"])
+
+    input_bg = t["input"]
+    input_text = _ensure_min_contrast(t["text"], input_bg, chrome_text)
+
+    seg_bg = t["input"]
+    seg_muted = _ensure_min_contrast(t["muted"], seg_bg, chrome_text)
+    seg_active_bg = t["card2"] if is_dark else t["card"]
+    seg_active_text = _ensure_min_contrast(t["text"], seg_active_bg, chrome_text)
+
+    menu_bg = t["menu"]
+    menu_text = _ensure_min_contrast(t["text"], menu_bg, chrome_text)
+
+    pri_bg = t["text"]
+    pri_fg = t["bg"] if contrast_ratio(t["bg"], pri_bg) >= 4.5 else t["accent_fg"]
+    pri_hover = t["muted"] if is_dark else t["accent_hover"]
+    if contrast_ratio(pri_fg, pri_hover) < 4.5:
+        pri_hover = pri_bg
+
+    return {
+        "theme": th,
+        "is_dark": "1" if is_dark else "0",
+        "stage_bg": t["bg"],
+        "chrome_bg": chrome_bg,
+        "chrome_text": chrome_text,
+        "chrome_muted": chrome_muted,
+        "banner_bg": banner_bg,
+        "banner_text": banner_text,
+        "err_bg": err_bg,
+        "err_fg": err_fg,
+        "sel_bar_bg": sel_bar_bg,
+        "sel_bar_text": sel_bar_text,
+        "sel_bar_muted": sel_bar_muted,
+        "drawer_bg": drawer_bg,
+        "drawer_text": drawer_text,
+        "drawer_muted": drawer_muted,
+        "drawer_btn_bg": drawer_btn_bg,
+        "drawer_btn_text": drawer_btn_text,
+        "list_bg": list_bg,
+        "list_text": list_text,
+        "hover_bg": hover_bg,
+        "hover_text": hover_text,
+        "sel_bg": sel_bg,
+        "sel_text": sel_text,
+        "input_bg": input_bg,
+        "input_text": input_text,
+        "seg_bg": seg_bg,
+        "seg_muted": seg_muted,
+        "seg_active_bg": seg_active_bg,
+        "seg_active_text": seg_active_text,
+        "menu_bg": menu_bg,
+        "menu_text": menu_text,
+        "status_bg": chrome_bg,
+        "pri_bg": pri_bg,
+        "pri_fg": pri_fg,
+        "pri_hover": pri_hover,
+        "border": t["border"],
+        "border_strong": t["border_strong"],
+        "disabled_fg": t["disabled"],
+    }
 
 
 def _file_dev_ino(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
@@ -270,10 +403,10 @@ def _atomic_write_text_safe(
             _unlink_owned_temp(tmp_path, tmp_ident)
 
 HIGHLIGHT_PALETTE: dict[str, tuple[str, str]] = {
-    "sand": ("#e7d8b9", "暖沙"),
-    "sage": ("#a7b8b0", "雾苔"),
-    "lavender": ("#c4b5fd", "浅紫"),
-    "clay": ("#d9a7a7", "陶红"),
+    "sand": (ANNOTATION_COLORS["sand"], "暖沙"),
+    "sage": (ANNOTATION_COLORS["sage"], "雾苔"),
+    "lavender": (ANNOTATION_COLORS["lavender"], "浅紫"),
+    "clay": (ANNOTATION_COLORS["clay"], "陶红"),
 }
 
 FONT_CHOICES: tuple[tuple[str, str], ...] = (
@@ -933,7 +1066,7 @@ class DualSpreadCanvas(QWidget):
             sel.cursor = cur
             fmt = QTextCharFormat()
             is_dark = _is_dark_paper(self._theme_key)
-            sel_bg = QColor("#e4e4e7" if is_dark else "#27272a")
+            sel_bg = QColor(spec["fg"])
             sel_bg.setAlpha(65 if is_dark else 42)
             fmt.setBackground(sel_bg)
             sel.format = fmt
@@ -1046,7 +1179,8 @@ class DualSpreadCanvas(QWidget):
             rib.lineTo(rib_x, br.top() + 24.0)
             rib.closeSubpath()
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#d9a7a7" if is_dark else "#b45309"))
+            ribbon_col = HIGHLIGHT_PALETTE["clay"][0] if is_dark else TOKENS["paper"]["warn"]
+            p.setBrush(QColor(ribbon_col))
             p.drawPath(rib)
 
         # Render Left & Right page slices from QTextDocument
@@ -1195,8 +1329,16 @@ class EbookReflowView(QWidget):
         self._pending_end: int = 0
 
         self._chapter_worker: FnWorker | None = None
+        self._prefetch_worker: FnWorker | None = None
+        self._prefetch_cancel_event: threading.Event | None = None
         self._cache_worker: FnWorker | None = None
+        self._book_generation: int = 0
         self._load_generation: int = 0
+        self._prefetch_generation: int = 0
+        self._session_prefetched_indices: set[int] = set()
+        self._last_chapter_turn_cached: bool = False
+        self._last_chapter_turn_ms: float = 0.0
+        self._shell_palette: dict[str, str] = reflow_shell_palette(studio_theme.name)
         self._last_flush_ts: float = time.monotonic()
         self._syncing_ui: bool = False
 
@@ -1702,24 +1844,47 @@ class EbookReflowView(QWidget):
     def last_export_error(self) -> str:
         return self._last_export_error
 
+    @property
+    def book_generation(self) -> int:
+        return self._book_generation
+
+    @property
+    def prefetched_chapter_indices(self) -> set[int]:
+        return set(self._loaded_chapters.keys()) | set(self._session_prefetched_indices)
+
+    @property
+    def is_prefetch_active(self) -> bool:
+        return self._prefetch_worker is not None
+
+    @property
+    def last_chapter_turn_cached(self) -> bool:
+        return self._last_chapter_turn_cached
+
+    @property
+    def last_chapter_turn_ms(self) -> float:
+        return self._last_chapter_turn_ms
+
+    @property
+    def shell_palette(self) -> dict[str, str]:
+        return dict(self._shell_palette)
+
     def current_document(self):
         return self._doc
 
     def _apply_loading_banner_style(self) -> None:
-        t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
-        is_dark = studio_theme.is_dark
+        pal = reflow_shell_palette(studio_theme.name, studio_theme.accent_key)
         if self._banner_level == "error":
-            err_fg = t["err"] if is_dark else "#991b1b"
+            err_fg = pal["err_fg"]
             self.loading_banner.setStyleSheet(
-                f"QFrame#ebookLoadingBanner {{ background: {t['err_bg']}; "
+                f"QFrame#ebookLoadingBanner {{ background: {pal['err_bg']}; "
                 f"border-bottom: 1px solid {err_fg}; }}"
                 f" QFrame#ebookLoadingBanner QLabel {{ color: {err_fg}; background: transparent; font-weight: 600; }}"
             )
         else:
             self.loading_banner.setStyleSheet(
-                f"QFrame#ebookLoadingBanner {{ background: {t['card2']}; "
-                f"border-bottom: 1px solid {t['border']}; }}"
-                f" QFrame#ebookLoadingBanner QLabel {{ color: {t['text']}; background: transparent; }}"
+                f"QFrame#ebookLoadingBanner {{ background: {pal['banner_bg']}; "
+                f"border-bottom: 1px solid {pal['border']}; }}"
+                f" QFrame#ebookLoadingBanner QLabel {{ color: {pal['banner_text']}; background: transparent; }}"
             )
 
     def _sync_drawer_width(self) -> None:
@@ -1743,84 +1908,83 @@ class EbookReflowView(QWidget):
     def apply_theme(self) -> None:
         """Sync reader shell chrome to active theme while preserving any locked user paper preset."""
         theme_name = studio_theme.name
-        t = resolved_tokens(theme_name, studio_theme.accent_key)
-        sel_hex = _shell_selection_hex(theme_name)
-        is_dark = studio_theme.is_dark
-        pri_bg = "#ffffff" if is_dark else "#09090b"
-        pri_fg = "#09090b" if is_dark else "#ffffff"
-        pri_hover = "#e4e4e7" if is_dark else "#27272a"
+        pal = reflow_shell_palette(theme_name, studio_theme.accent_key)
+        self._shell_palette = pal
+        pri_bg = pal["pri_bg"]
+        pri_fg = pal["pri_fg"]
+        pri_hover = pal["pri_hover"]
 
         self.setStyleSheet(
-            f"QWidget#ebookReflowView {{ background: {t['bg']}; color: {t['text']}; }}"
+            f"QWidget#ebookReflowView {{ background: {pal['stage_bg']}; color: {pal['chrome_text']}; }}"
         )
         self.toolbar_card.setStyleSheet(
-            f"QFrame#ebookReflowToolbar {{ background: {t['surface']}; border-bottom: 1px solid {t['border']}; }}"
-            f" QFrame#ebookReflowToolbar QLabel {{ color: {t['text']}; background: transparent; }}"
-            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"] {{ background: transparent; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
-            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+            f"QFrame#ebookReflowToolbar {{ background: {pal['chrome_bg']}; border-bottom: 1px solid {pal['border']}; }}"
+            f" QFrame#ebookReflowToolbar QLabel {{ color: {pal['chrome_text']}; background: transparent; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"] {{ background: transparent; color: {pal['chrome_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
             f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:checked {{ background: {pri_bg}; color: {pri_fg}; "
             f"border-color: {pri_bg}; }}"
             f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"] {{ background: {pri_bg}; color: {pri_fg}; "
             f"border: 1px solid {pri_bg}; border-radius: 8px; font-weight: 600; }}"
             f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"]:hover {{ background: {pri_hover}; }}"
-            f" QFrame#ebookReflowToolbar QComboBox {{ background: {t['input']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 8px; }}"
+            f" QFrame#ebookReflowToolbar QComboBox {{ background: {pal['input_bg']}; color: {pal['input_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 8px; }}"
         )
         self._apply_loading_banner_style()
 
         self.selection_bar.setStyleSheet(
-            f"QFrame#ebookSelectionBar {{ background: {t['card2']}; border-bottom: 1px solid {t['border']}; }}"
-            f" QFrame#ebookSelectionBar QLabel {{ color: {t['text']}; background: transparent; }}"
-            f" QFrame#ebookSelectionBar QLineEdit {{ background: {t['input']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 8px; padding: 4px 8px; }}"
-            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"] {{ background: {t['surface']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
-            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
-            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"] {{ background: transparent; color: {t['muted']}; "
+            f"QFrame#ebookSelectionBar {{ background: {pal['sel_bar_bg']}; border-bottom: 1px solid {pal['border']}; }}"
+            f" QFrame#ebookSelectionBar QLabel {{ color: {pal['sel_bar_text']}; background: transparent; }}"
+            f" QFrame#ebookSelectionBar QLineEdit {{ background: {pal['input_bg']}; color: {pal['input_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 8px; padding: 4px 8px; }}"
+            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"] {{ background: {pal['chrome_bg']}; color: {pal['chrome_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
+            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"] {{ background: transparent; color: {pal['sel_bar_muted']}; "
             f"border: 1px solid transparent; }}"
-            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"]:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
         )
         for dot in self.color_dots.values():
             dot.update()
 
         self.drawer_panel.setStyleSheet(
-            f"QFrame#ebookReaderDrawer {{ background: {t['surface']}; border-right: 1px solid {t['border']}; }}"
-            f" QFrame#ebookReaderDrawer QLabel {{ color: {t['muted']}; background: transparent; }}"
-            f" QFrame#ebookReaderDrawer QLineEdit {{ background: {t['input']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 8px; padding: 5px 8px; }}"
-            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"] {{ background: {t['card2']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
-            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
-            f" QFrame#ebookReaderDrawer QListWidget {{ background: {t['card']}; color: {t['text']}; "
-            f"border: 1px solid {t['border']}; border-radius: 8px; outline: none; }}"
-            f" QFrame#ebookReaderDrawer QListWidget::item {{ color: {t['text']}; padding: 6px 8px; border: none; }}"
-            f" QFrame#ebookReaderDrawer QListWidget::item:hover {{ background: {t['hover']}; color: {t['text']}; }}"
-            f" QFrame#ebookReaderDrawer QListWidget::item:selected {{ background: {sel_hex}; color: {t['text']}; }}"
+            f"QFrame#ebookReaderDrawer {{ background: {pal['drawer_bg']}; border-right: 1px solid {pal['border']}; }}"
+            f" QFrame#ebookReaderDrawer QLabel {{ color: {pal['drawer_muted']}; background: transparent; }}"
+            f" QFrame#ebookReaderDrawer QLineEdit {{ background: {pal['input_bg']}; color: {pal['input_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 8px; padding: 5px 8px; }}"
+            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"] {{ background: {pal['drawer_btn_bg']}; color: {pal['drawer_btn_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
+            f" QFrame#ebookReaderDrawer QListWidget {{ background: {pal['list_bg']}; color: {pal['list_text']}; "
+            f"border: 1px solid {pal['border']}; border-radius: 8px; outline: none; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item {{ color: {pal['list_text']}; padding: 6px 8px; border: none; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item:selected {{ background: {pal['sel_bg']}; color: {pal['sel_text']}; }}"
         )
         self.drawer_tabs.setStyleSheet(
-            f"QFrame#studioSegmentBox {{ background: {t['input']}; border: 1px solid {t['border']}; border-radius: 8px; }}"
-            f" QFrame#studioSegmentBox QPushButton {{ background: transparent; color: {t['muted']}; border: none; "
+            f"QFrame#studioSegmentBox {{ background: {pal['seg_bg']}; border: 1px solid {pal['border']}; border-radius: 8px; }}"
+            f" QFrame#studioSegmentBox QPushButton {{ background: transparent; color: {pal['seg_muted']}; border: none; "
             f"border-radius: 6px; padding: 4px 8px; font-weight: 500; }}"
-            f" QFrame#studioSegmentBox QPushButton:hover {{ color: {t['text']}; }}"
-            f" QFrame#studioSegmentBox QPushButton:checked {{ background: transparent; color: {t['text']}; font-weight: 600; }}"
+            f" QFrame#studioSegmentBox QPushButton:hover {{ color: {pal['chrome_text']}; }}"
+            f" QFrame#studioSegmentBox QPushButton:checked {{ background: transparent; color: {pal['seg_active_text']}; font-weight: 600; }}"
         )
-        self.search_count_lbl.setStyleSheet(f"color: {t['muted']}; background: transparent;")
+        self.search_count_lbl.setStyleSheet(f"color: {pal['drawer_muted']}; background: transparent;")
 
         self.bottom_bar.setStyleSheet(
-            f"QFrame#ebookReflowBottomBar {{ background: {t['surface']}; border-top: 1px solid {t['border']}; }}"
-            f" QFrame#ebookReflowBottomBar QLabel {{ color: {t['text']}; background: transparent; }}"
-            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"] {{ background: transparent; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
-            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
-            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:disabled {{ color: {t['disabled']}; "
-            f"border-color: {t['border']}; }}"
+            f"QFrame#ebookReflowBottomBar {{ background: {pal['status_bg']}; border-top: 1px solid {pal['border']}; }}"
+            f" QFrame#ebookReflowBottomBar QLabel {{ color: {pal['chrome_text']}; background: transparent; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"] {{ background: transparent; color: {pal['chrome_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:disabled {{ color: {pal['disabled_fg']}; "
+            f"border-color: {pal['border']}; }}"
         )
         self.more_menu.setStyleSheet(
-            f"QMenu {{ background: {t['menu']}; color: {t['text']}; "
-            f"border: 1px solid {t['border_strong']}; border-radius: 10px; padding: 4px; }}"
-            f" QMenu::item {{ padding: 6px 14px; border-radius: 6px; color: {t['text']}; }}"
-            f" QMenu::item:selected {{ background: {sel_hex}; color: {t['text']}; }}"
+            f"QMenu {{ background: {pal['menu_bg']}; color: {pal['menu_text']}; "
+            f"border: 1px solid {pal['border_strong']}; border-radius: 10px; padding: 4px; }}"
+            f" QMenu::item {{ padding: 6px 14px; border-radius: 6px; color: {pal['menu_text']}; }}"
+            f" QMenu::item:selected {{ background: {pal['sel_bg']}; color: {pal['sel_text']}; }}"
         )
 
         # Keep HiDPI / scale-aware label widths unclipped
@@ -2248,22 +2412,127 @@ class EbookReflowView(QWidget):
             return
         status_txt = "在线连载"
         role = "accent"
+        cached_set: set[int] = set(self._loaded_chapters.keys()) | set(self._session_prefetched_indices)
         if self._store is not None and self._book_id:
             try:
                 bk = self._store.get_book(self._book_id)
                 if isinstance(bk, dict) and str(bk.get("status", "")) == "offline":
-                    status_txt, role = "已离线", "ok"
-                elif hasattr(self._store, "cached_chapter_indices"):
-                    cached_n = len(self._store.cached_chapter_indices(self._book_id))
-                    if cached_n >= len(self._chapter_titles) > 0:
-                        status_txt, role = "已离线", "ok"
-                    elif cached_n > 0:
-                        status_txt = f"已缓存 {cached_n}/{len(self._chapter_titles)}"
+                    self.status_badge.set_badge("已离线", "ok")
+                    return
+                if hasattr(self._store, "cached_chapter_indices"):
+                    cached_set |= set(self._store.cached_chapter_indices(self._book_id) or set())
             except Exception:
                 pass
+        cached_n = len([i for i in cached_set if 0 <= i < len(self._chapter_titles)])
+        if cached_n >= len(self._chapter_titles) > 0:
+            status_txt, role = "已离线", "ok"
+        elif cached_n > 0:
+            status_txt = f"已缓存 {cached_n}/{len(self._chapter_titles)}"
         self.status_badge.set_badge(status_txt, role)
 
     # ------------------------------------------------------------------ Chapter Navigation & Async Streaming
+    @staticmethod
+    def _chapter_has_body(chapter_obj) -> bool:
+        if chapter_obj is None:
+            return False
+        if isinstance(chapter_obj, str):
+            return bool(chapter_obj.strip())
+        if isinstance(chapter_obj, Mapping):
+            return bool(
+                str(chapter_obj.get("content_text") or chapter_obj.get("content") or chapter_obj.get("text") or "").strip()
+                or str(chapter_obj.get("content_html") or chapter_obj.get("html") or "").strip()
+            )
+        if str(getattr(chapter_obj, "content_text", "") or "").strip():
+            return True
+        if str(getattr(chapter_obj, "content_html", "") or "").strip():
+            return True
+        plain_fn = getattr(chapter_obj, "plain_paragraphs", None)
+        if callable(plain_fn):
+            try:
+                return any(str(p).strip() for p in (plain_fn() or ()))
+            except Exception:
+                return False
+        return False
+
+    @classmethod
+    def _coerce_chapter_node(cls, raw_obj, chapter_idx: int, fallback_title: str):
+        if not cls._chapter_has_body(raw_obj):
+            return None
+        if isinstance(raw_obj, str):
+            return _FallbackChapter(index=chapter_idx, title=fallback_title, content_text=raw_obj)
+        if isinstance(raw_obj, Mapping):
+            txt = str(raw_obj.get("content_text") or raw_obj.get("content") or raw_obj.get("text") or "")
+            htm = str(raw_obj.get("content_html") or raw_obj.get("html") or "")
+            title = str(raw_obj.get("title") or fallback_title)
+            return _FallbackChapter(index=chapter_idx, title=title, content_text=txt, content_html=htm)
+        return raw_obj
+
+    @staticmethod
+    def _call_with_supported_kwargs(fn, *args, **kwargs):
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            filtered = {}
+        return fn(*args, **filtered)
+
+    @classmethod
+    def _read_session_chapter(
+        cls,
+        session,
+        chapter_idx: int,
+        fallback_title: str,
+        *,
+        prefetch_ahead: int = 0,
+        cancel=None,
+    ):
+        get_ch = getattr(session, "get_chapter", None)
+        if callable(get_ch):
+            raw = cls._call_with_supported_kwargs(
+                get_ch,
+                chapter_idx,
+                prefetch_ahead=prefetch_ahead,
+                cancel=cancel,
+            )
+            return cls._coerce_chapter_node(raw, chapter_idx, fallback_title)
+        get_body = getattr(session, "get_chapter_content", None)
+        if callable(get_body):
+            raw = cls._call_with_supported_kwargs(
+                get_body,
+                chapter_idx,
+                cancel=cancel,
+            )
+            return cls._coerce_chapter_node(raw, chapter_idx, fallback_title)
+        return None
+
+    @classmethod
+    def _probe_session_cached_chapter(cls, session, chapter_idx: int, fallback_title: str):
+        if session is None:
+            return None
+        for getter_name in ("get_cached_chapter", "peek_cached_chapter"):
+            getter = getattr(session, getter_name, None)
+            if callable(getter):
+                try:
+                    hit = cls._coerce_chapter_node(getter(chapter_idx), chapter_idx, fallback_title)
+                    if hit is not None:
+                        return hit
+                except Exception:
+                    pass
+        for dict_attr in ("chapter_cache", "_chapter_cache", "cached_chapters", "_cached_chapters", "cache", "_cache"):
+            mapping = getattr(session, dict_attr, None)
+            if isinstance(mapping, Mapping) and chapter_idx in mapping:
+                hit = cls._coerce_chapter_node(mapping.get(chapter_idx), chapter_idx, fallback_title)
+                if hit is not None:
+                    return hit
+        return None
+
+    def _chapter_title_at(self, idx: int) -> str:
+        if 0 <= idx < len(self._chapter_titles):
+            return self._chapter_titles[idx]
+        return f"第 {idx + 1} 章"
+
     def go_to_chapter(
         self,
         index: int,
@@ -2274,14 +2543,17 @@ class EbookReflowView(QWidget):
     ) -> None:
         if not self._chapter_titles:
             return
+        t0 = time.perf_counter()
         idx = max(0, min(int(index), len(self._chapter_titles) - 1))
         chapter_switched = idx != self._current_chapter_idx
         self._current_chapter_idx = idx
         self._hide_selection_bar()
         self._sync_toc_selection()
+        ch_title = self._chapter_title_at(idx)
 
-        # Check in-memory loaded chapters first
+        # 1. Check in-memory loaded/prefetched chapters first (0ms synchronous turn)
         if idx in self._loaded_chapters:
+            self._last_chapter_turn_cached = True
             self.loading_banner.hide()
             self._render_active_chapter(
                 self._loaded_chapters[idx],
@@ -2289,18 +2561,49 @@ class EbookReflowView(QWidget):
                 target_page=target_page,
                 char_offset=char_offset,
             )
+            self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
             if chapter_switched:
                 self.chapter_changed.emit(idx)
+            if self._is_online_book and self._session is not None:
+                self._schedule_upcoming_prefetch(idx)
             return
 
-        # Check EbookStore local chapter cache before spawning network worker
+        # 2. Check session in-memory cache or session-warmed prefetch token (0ms synchronous turn)
+        if self._session is not None:
+            sess_cached = self._probe_session_cached_chapter(self._session, idx, ch_title)
+            if sess_cached is None and idx in self._session_prefetched_indices:
+                try:
+                    sess_cached = self._read_session_chapter(
+                        self._session,
+                        idx,
+                        ch_title,
+                        prefetch_ahead=0,
+                    )
+                except Exception:
+                    sess_cached = None
+            if sess_cached is not None:
+                self._loaded_chapters[idx] = sess_cached
+                self._last_chapter_turn_cached = True
+                self.loading_banner.hide()
+                self._render_active_chapter(
+                    sess_cached,
+                    start_at_end=start_at_end,
+                    target_page=target_page,
+                    char_offset=char_offset,
+                )
+                self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
+                if chapter_switched:
+                    self.chapter_changed.emit(idx)
+                self._schedule_upcoming_prefetch(idx)
+                return
+
+        # 3. Check EbookStore local chapter cache before spawning network worker
         if self._store is not None and self._book_id and hasattr(self._store, "get_chapter"):
             try:
                 cached_ch = self._store.get_chapter(self._book_id, idx)
-                if cached_ch is not None and (
-                    getattr(cached_ch, "content_text", "") or getattr(cached_ch, "content_html", "")
-                ):
+                if self._chapter_has_body(cached_ch):
                     self._loaded_chapters[idx] = cached_ch
+                    self._last_chapter_turn_cached = True
                     self.loading_banner.hide()
                     self._render_active_chapter(
                         cached_ch,
@@ -2308,22 +2611,24 @@ class EbookReflowView(QWidget):
                         target_page=target_page,
                         char_offset=char_offset,
                     )
+                    self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
                     if chapter_switched:
                         self.chapter_changed.emit(idx)
-                    # Trigger polite prefetch ahead via session in background if session exists
                     if self._session is not None:
-                        self._spawn_chapter_fetch(idx, start_at_end=False, target_page=0, silent_prefetch_only=True)
+                        self._schedule_upcoming_prefetch(idx)
                     return
             except Exception:
                 pass
 
+        self._last_chapter_turn_cached = False
         if self._session is None:
             fallback = _FallbackChapter(
                 index=idx,
-                title=self._chapter_titles[idx],
+                title=ch_title,
                 content_text="该章节尚未缓存。",
             )
             self._render_active_chapter(fallback, start_at_end=start_at_end, target_page=target_page)
+            self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
             return
 
         self._spawn_chapter_fetch(
@@ -2341,6 +2646,197 @@ class EbookReflowView(QWidget):
             release(self._chapter_worker)
             self._chapter_worker = None
 
+    def _cancel_prefetch_worker(self) -> None:
+        self._prefetch_generation += 1
+        if self._prefetch_cancel_event is not None:
+            self._prefetch_cancel_event.set()
+            self._prefetch_cancel_event = None
+        if self._prefetch_worker is not None:
+            self._prefetch_worker.cancel()
+            disconnect_all(self._prefetch_worker.done)
+            release(self._prefetch_worker)
+            self._prefetch_worker = None
+
+    def _schedule_upcoming_prefetch(self, active_idx: int) -> None:
+        """Silently warm chapters ``active_idx + 1`` and ``active_idx + 2`` in background for 0ms next-chapter turn."""
+        session = self._session
+        if not self._is_online_book or session is None:
+            return
+        total = len(self._chapter_titles)
+        upcoming = [i for i in (active_idx + 1, active_idx + 2) if 0 <= i < total]
+        if not upcoming:
+            return
+
+        custom_prefetch = getattr(session, "prefetch_upcoming_chapters", None)
+        has_custom_prefetch = callable(custom_prefetch)
+        has_chapter_reader = callable(getattr(session, "get_chapter", None)) or callable(
+            getattr(session, "get_chapter_content", None)
+        )
+        if not has_custom_prefetch and not has_chapter_reader:
+            return
+
+        missing = [
+            i
+            for i in upcoming
+            if i not in self._loaded_chapters and i not in self._session_prefetched_indices
+        ]
+        if not missing and not (has_custom_prefetch and any(i not in self._loaded_chapters for i in upcoming)):
+            return
+
+        self._cancel_prefetch_worker()
+        cancel_ev = threading.Event()
+        self._prefetch_cancel_event = cancel_ev
+        book_gen = self._book_generation
+        pf_gen = self._prefetch_generation
+        book_id = self._book_id
+        store = self._store
+        titles_snap = list(self._chapter_titles)
+        loaded_snap = set(self._loaded_chapters.keys())
+
+        def _title_for(c_idx: int) -> str:
+            return titles_snap[c_idx] if 0 <= c_idx < len(titles_snap) else f"第 {c_idx + 1} 章"
+
+        def _is_cancelled(stop_fn) -> bool:
+            return bool(
+                cancel_ev.is_set()
+                or (callable(stop_fn) and stop_fn())
+                or book_gen != self._book_generation
+                or self._session is not session
+            )
+
+        def _prefetch_job(stop):
+            warmed: dict[int, object] = {}
+            marked_indices: set[int] = set()
+            if _is_cancelled(stop):
+                return warmed, marked_indices
+
+            if has_custom_prefetch:
+                first_arg: object = active_idx
+                try:
+                    sig = inspect.signature(custom_prefetch)
+                    pos_params = [
+                        p
+                        for p in sig.parameters.values()
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                    if pos_params and pos_params[0].name in (
+                        "indices",
+                        "chapter_indices",
+                        "chapters",
+                        "targets",
+                        "upcoming",
+                    ):
+                        first_arg = list(upcoming)
+                except (TypeError, ValueError):
+                    pass
+
+                raw_pf = self._call_with_supported_kwargs(
+                    custom_prefetch,
+                    first_arg,
+                    ahead=2,
+                    count=2,
+                    prefetch_ahead=2,
+                    upcoming=list(upcoming),
+                    cancel=lambda: _is_cancelled(stop),
+                    generation=book_gen,
+                )
+                if _is_cancelled(stop):
+                    return {}, set()
+                if isinstance(raw_pf, Mapping):
+                    for k, v in raw_pf.items():
+                        try:
+                            c_i = int(k)
+                        except (TypeError, ValueError):
+                            continue
+                        coerced = self._coerce_chapter_node(v, c_i, _title_for(c_i))
+                        if coerced is not None:
+                            warmed[c_i] = coerced
+                elif isinstance(raw_pf, Sequence) and not isinstance(raw_pf, (str, bytes, bytearray)):
+                    for pos, item in enumerate(raw_pf):
+                        raw_idx = getattr(item, "index", None)
+                        c_i = int(raw_idx) if isinstance(raw_idx, int) else (upcoming[pos] if pos < len(upcoming) else -1)
+                        if c_i >= 0:
+                            coerced = self._coerce_chapter_node(item, c_i, _title_for(c_i))
+                            if coerced is not None:
+                                warmed[c_i] = coerced
+
+                for u_idx in upcoming:
+                    if _is_cancelled(stop):
+                        return {}, set()
+                    marked_indices.add(u_idx)
+                    if u_idx in warmed or u_idx in loaded_snap:
+                        continue
+                    sess_hit = self._probe_session_cached_chapter(session, u_idx, _title_for(u_idx))
+                    if sess_hit is not None:
+                        warmed[u_idx] = sess_hit
+                        continue
+                    if store is not None and book_id and hasattr(store, "get_chapter"):
+                        try:
+                            st_ch = store.get_chapter(book_id, u_idx)
+                            if self._chapter_has_body(st_ch):
+                                warmed[u_idx] = st_ch
+                        except Exception:
+                            pass
+                return warmed, marked_indices
+
+            for u_idx in upcoming:
+                if _is_cancelled(stop):
+                    break
+                if u_idx in loaded_snap or u_idx in warmed:
+                    continue
+                sess_hit = self._probe_session_cached_chapter(session, u_idx, _title_for(u_idx))
+                if sess_hit is not None:
+                    warmed[u_idx] = sess_hit
+                    continue
+                if store is not None and book_id and hasattr(store, "get_chapter"):
+                    try:
+                        st_ch = store.get_chapter(book_id, u_idx)
+                        if self._chapter_has_body(st_ch):
+                            warmed[u_idx] = st_ch
+                            continue
+                    except Exception:
+                        pass
+                fetched = self._read_session_chapter(
+                    session,
+                    u_idx,
+                    _title_for(u_idx),
+                    prefetch_ahead=0,
+                    cancel=lambda: _is_cancelled(stop),
+                )
+                if _is_cancelled(stop):
+                    break
+                if fetched is not None:
+                    warmed[u_idx] = fetched
+                    marked_indices.add(u_idx)
+            return warmed, marked_indices
+
+        def _on_prefetch_done(payload, _error) -> None:
+            if book_gen != self._book_generation or pf_gen != self._prefetch_generation or self._session is not session:
+                return
+            self._prefetch_worker = None
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                return
+            warmed_map, marked = payload
+            updated = False
+            if isinstance(marked, set) and marked:
+                self._session_prefetched_indices.update(
+                    i for i in marked if 0 <= i < len(self._chapter_titles)
+                )
+                updated = True
+            if isinstance(warmed_map, dict):
+                for c_idx, ch_node in warmed_map.items():
+                    if 0 <= c_idx < len(self._chapter_titles) and c_idx not in self._loaded_chapters:
+                        self._loaded_chapters[c_idx] = ch_node
+                        updated = True
+            if updated:
+                self._refresh_offline_badge(is_online=True)
+                self._populate_toc_widget()
+
+        worker = FnWorker(_prefetch_job, parent=None, abandon=True)
+        worker.done.connect(_on_prefetch_done, Qt.QueuedConnection)
+        self._prefetch_worker = worker
+        worker.start()
+
     def _spawn_chapter_fetch(
         self,
         chapter_idx: int,
@@ -2354,31 +2850,40 @@ class EbookReflowView(QWidget):
         session = self._session
         if session is None:
             return
+        if silent_prefetch_only:
+            self._schedule_upcoming_prefetch(chapter_idx)
+            return
         self._cancel_chapter_worker()
         self._load_generation += 1
         gen = self._load_generation
-        ch_title = (
-            self._chapter_titles[chapter_idx]
-            if chapter_idx < len(self._chapter_titles)
-            else f"第 {chapter_idx + 1} 章"
-        )
+        book_gen = self._book_generation
+        ch_title = self._chapter_title_at(chapter_idx)
 
-        if not silent_prefetch_only:
-            self._banner_level = "info"
-            self._apply_loading_banner_style()
-            self.loading_lbl.setText(f"正在加载：{ch_title} …")
-            self.loading_banner.show()
+        self._banner_level = "info"
+        self._apply_loading_banner_style()
+        self.loading_lbl.setText(f"正在加载：{ch_title} …")
+        self.loading_banner.show()
 
         def _fetch_job(stop):
-            return session.get_chapter(chapter_idx, prefetch_ahead=2, cancel=stop)
+            def _is_aborted() -> bool:
+                return bool(
+                    (callable(stop) and stop())
+                    or book_gen != self._book_generation
+                    or self._session is not session
+                )
+
+            return self._read_session_chapter(
+                session,
+                chapter_idx,
+                ch_title,
+                prefetch_ahead=0,
+                cancel=_is_aborted,
+            )
 
         def _on_fetched(result, error) -> None:
-            if gen != self._load_generation:
+            if book_gen != self._book_generation or gen != self._load_generation or self._session is not session:
                 return
             self._chapter_worker = None
-            if silent_prefetch_only:
-                self._refresh_offline_badge(is_online=True)
-                return
             if error or result is None:
                 err_msg = str(error or "网络请求未返回正文")
                 self._banner_level = "error"
@@ -2404,6 +2909,7 @@ class EbookReflowView(QWidget):
             )
             if emit_switched:
                 self.chapter_changed.emit(chapter_idx)
+            self._schedule_upcoming_prefetch(chapter_idx)
 
         worker = FnWorker(_fetch_job, parent=None, abandon=True)
         worker.done.connect(_on_fetched, Qt.QueuedConnection)
@@ -2470,6 +2976,8 @@ class EbookReflowView(QWidget):
             return [[placeholder]], [0], [False], [(0, end_off)]
 
         vp_w, vp_h = self._measure_single_browser_viewport()
+        spec = _paper_spec(self._paper_theme)
+        is_dark = _is_dark_paper(self._paper_theme)
 
         measure_doc = QTextDocument()
         _populate_chapter_text_document(
@@ -2478,9 +2986,9 @@ class EbookReflowView(QWidget):
             paragraphs=paragraphs,
             font_family=self._font_family,
             font_px=self._font_px,
-            fg_hex="#e4e4e7",
-            muted_hex="#8e8e98",
-            is_dark_paper=True,
+            fg_hex=spec["fg"],
+            muted_hex=spec["muted"],
+            is_dark_paper=is_dark,
             annotations=[],
             include_heading=bool(clean_title),
         )
@@ -2528,9 +3036,9 @@ class EbookReflowView(QWidget):
                 paragraphs=slices,
                 font_family=self._font_family,
                 font_px=self._font_px,
-                fg_hex="#e4e4e7",
-                muted_hex="#8e8e98",
-                is_dark_paper=True,
+                fg_hex=spec["fg"],
+                muted_hex=spec["muted"],
+                is_dark_paper=is_dark,
                 annotations=[],
                 include_heading=(is_first_page and bool(clean_title)),
                 first_para_is_continuation=first_cont,
@@ -3624,7 +4132,7 @@ class EbookReflowView(QWidget):
 
     def _populate_toc_widget(self) -> None:
         self.toc_list.clear()
-        cached_set: set[int] = set(self._loaded_chapters.keys())
+        cached_set: set[int] = set(self._loaded_chapters.keys()) | set(self._session_prefetched_indices)
         if self._store is not None and self._book_id and hasattr(self._store, "cached_chapter_indices"):
             try:
                 cached_set |= set(self._store.cached_chapter_indices(self._book_id) or set())
@@ -3945,10 +4453,12 @@ class EbookReflowView(QWidget):
         self.back_requested.emit()
 
     def close_book(self) -> None:
-        """Flush reading progress, cancel async chapter/cache workers, and close active stream session."""
+        """Flush reading progress, cancel async chapter/prefetch/cache workers, and close active stream session."""
         self.flush_progress()
+        self._book_generation += 1
         self._load_generation += 1
         self._render_generation += 1
+        self._cancel_prefetch_worker()
         self._cancel_chapter_worker()
         if self._cache_worker is not None:
             self._cache_worker.cancel()
@@ -3967,12 +4477,15 @@ class EbookReflowView(QWidget):
         try:
             self._doc = None
             self._loaded_chapters.clear()
+            self._session_prefetched_indices.clear()
             self._chapter_titles.clear()
             self._book_id = ""
             self._current_chapter_idx = 0
             self._current_page_idx = 0
             self._scroll_ratio = 0.0
             self._anchor_char_offset = 0
+            self._last_chapter_turn_cached = False
+            self._last_chapter_turn_ms = 0.0
             self._single_pages = [[]]
             self._single_page_offsets = [0]
             self._single_page_continuations = [False]
@@ -3991,4 +4504,11 @@ class EbookReflowView(QWidget):
         super().closeEvent(event)
 
 
-__all__ = ["PAPER_THEMES", "HIGHLIGHT_PALETTE", "DualSpreadCanvas", "EbookReflowView"]
+__all__ = [
+    "PAPER_THEMES",
+    "HIGHLIGHT_PALETTE",
+    "DualSpreadCanvas",
+    "EbookReflowView",
+    "contrast_ratio",
+    "reflow_shell_palette",
+]

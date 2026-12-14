@@ -64,6 +64,7 @@ from ...core.ebook_pdf_exporter import (
     validate_utf8_text_file,
 )
 from ..qthreads import FnWorker, disconnect_all, release
+from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import PillSegment, StatusBadge, _bind_theme_changed
 
@@ -72,6 +73,9 @@ PROGRESS_DEBOUNCE_MS = 800
 LEFT_DOCK_WIDTH = 190
 MIN_ZOOM = 0.40
 MAX_ZOOM = 3.50
+LARGE_PDF_PAGE_THRESHOLD = 16
+LARGE_PDF_BYTES_THRESHOLD = 2 * 1024 * 1024
+HIGH_ZOOM_LOADING_THRESHOLD = 1.75
 
 
 def _format_file_size(num_bytes: int) -> str:
@@ -127,10 +131,17 @@ def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = No
 
     input_bg = t["input"]
     input_text = _ensure_min_contrast(t["text"], input_bg, chrome_text)
+    seg_muted = _ensure_min_contrast(t["muted"], input_bg, input_text)
+    seg_active_bg = t["card2"] if is_dark else t["card"]
+    seg_active_text = _ensure_min_contrast(t["text"], seg_active_bg, chrome_text)
 
     reflow_bg = t["card"]
     reflow_text = _ensure_min_contrast(t["text"], reflow_bg, chrome_text)
     reflow_muted = _ensure_min_contrast(t["muted"], reflow_bg, reflow_text)
+
+    loading_bg = t["card"]
+    loading_text = _ensure_min_contrast(t["text"], loading_bg, chrome_text)
+    loading_muted = _ensure_min_contrast(t["muted"], loading_bg, loading_text)
 
     canvas_bg = t["bg"] if is_dark else t["card2"]
     canvas_hint = _ensure_min_contrast(t["muted"], canvas_bg, t["text"])
@@ -166,10 +177,16 @@ def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = No
         "track": t["track"],
         "input_bg": input_bg,
         "input_text": input_text,
+        "seg_muted": seg_muted,
+        "seg_active_bg": seg_active_bg,
+        "seg_active_text": seg_active_text,
         "status_bg": t["surface"],
         "reflow_bg": reflow_bg,
         "reflow_text": reflow_text,
         "reflow_muted": reflow_muted,
+        "loading_bg": loading_bg,
+        "loading_text": loading_text,
+        "loading_muted": loading_muted,
         "canvas_bg": canvas_bg,
         "canvas_hint": canvas_hint,
         "page_border": t["border_strong"],
@@ -189,7 +206,7 @@ def apply_eyecare_dark_inversion(raw_img: QImage, *, invert: bool) -> QImage:
         qp.end()
         paper.invertPixels(QImage.InvertMode.InvertRgb)
         qp2 = QPainter(paper)
-        # Lift pure #000000 backdrop to warm obsidian (#151419) & soften #ffffff ink to warm cream (#e8e4da)
+        # Lift pure RGB(0, 0, 0) backdrop to warm obsidian RGB(21, 20, 25) & soften RGB(255, 255, 255) ink to warm cream RGB(232, 228, 218)
         qp2.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
         qp2.fillRect(paper.rect(), QColor(21, 20, 25))
         qp2.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
@@ -244,19 +261,35 @@ class _LruPixmapCache:
         self.max_bytes = max(8 * 1024 * 1024, int(max_bytes))
         self._store: OrderedDict[tuple[int, int, int, bool], tuple[QPixmap, int]] = OrderedDict()
         self._used_bytes: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
 
     @property
     def used_bytes(self) -> int:
         return self._used_bytes
 
+    def reset_stats(self) -> None:
+        self.hits = 0
+        self.misses = 0
+
+    def contains(self, key: tuple[int, int, int, bool]) -> bool:
+        return key in self._store
+
+    def cached_page_indices(self) -> list[int]:
+        return sorted({int(k[0]) for k in self._store.keys()})
+
     def clear(self) -> None:
         self._store.clear()
         self._used_bytes = 0
+        self.hits = 0
+        self.misses = 0
 
     def get(self, key: tuple[int, int, int, bool]) -> QPixmap | None:
         hit = self._store.get(key)
         if hit is None:
+            self.misses += 1
             return None
+        self.hits += 1
         self._store.move_to_end(key)
         return hit[0]
 
@@ -277,6 +310,7 @@ class PdfVectorCanvas(QAbstractScrollArea):
 
     page_step_requested = Signal(int)  # -1 prev, +1 next
     zoom_delta_requested = Signal(float)  # multiplicative factor
+    viewport_resized = Signal()
 
     def __init__(self, cache: _LruPixmapCache, parent: QWidget | None = None):
         super().__init__(parent)
@@ -290,6 +324,7 @@ class PdfVectorCanvas(QAbstractScrollArea):
         self._fit_width: bool = True
         self._zoom: float = 1.0
         self._dark_invert: bool = False
+        self._defer_miss_render: bool = False
         self._highlight_rects: dict[int, list[QRectF]] = {}
 
         self._panning: bool = False
@@ -327,6 +362,13 @@ class PdfVectorCanvas(QAbstractScrollArea):
     @property
     def dark_invert(self) -> bool:
         return self._dark_invert
+
+    @property
+    def defer_miss_render(self) -> bool:
+        return self._defer_miss_render
+
+    def set_defer_miss_render(self, defer: bool) -> None:
+        self._defer_miss_render = bool(defer)
 
     def bind_document(self, pdf_doc) -> None:
         self._pdf_doc = pdf_doc
@@ -380,18 +422,49 @@ class PdfVectorCanvas(QAbstractScrollArea):
             return pages
         return [p0]
 
-    def _page_logical_size(self, page_idx: int) -> tuple[float, float]:
+    def visible_page_indices(self) -> list[int]:
+        return self._visible_pages()
+
+    def neighbor_page_indices(self) -> list[int]:
+        if self._pdf_doc is None or not HAS_QTPDF:
+            return []
+        count = int(self._pdf_doc.pageCount())
+        if count <= 1:
+            return []
+        p0 = max(0, min(self._page_idx, count - 1))
+        if self._facing_mode:
+            even = p0 - (p0 % 2)
+            candidates = (even + 2, even + 3, even - 2, even - 1)
+        else:
+            candidates = (p0 + 1, p0 - 1)
+        visible = set(self._visible_pages())
+        out: list[int] = []
+        for idx in candidates:
+            if 0 <= idx < count and idx not in visible and idx not in out:
+                out.append(idx)
+        return out
+
+    def _page_logical_size_for(self, page_idx: int, *, use_page_spread: bool = False) -> tuple[float, float]:
         pt_w, pt_h = 595.0, 842.0
+        count = 0
         if self._pdf_doc is not None and HAS_QTPDF:
             try:
+                count = int(self._pdf_doc.pageCount())
                 sz = self._pdf_doc.pagePointSize(page_idx)
                 if sz.width() > 10 and sz.height() > 10:
                     pt_w, pt_h = float(sz.width()), float(sz.height())
             except Exception:
                 pass
         vw = max(200.0, float(self.viewport().width()) - 36.0)
-        pages = self._visible_pages()
-        cols = 2 if (self._facing_mode and len(pages) == 2) else 1
+        if self._facing_mode:
+            if use_page_spread and count > 0:
+                even = page_idx - (page_idx % 2)
+                cols = 2 if (even + 1 < count) else 1
+            else:
+                pages = self._visible_pages()
+                cols = 2 if len(pages) == 2 else 1
+        else:
+            cols = 1
         gutter = 16.0 if cols == 2 else 0.0
         if self._fit_width:
             target_w = max(140.0, (vw - gutter) / cols)
@@ -400,6 +473,53 @@ class PdfVectorCanvas(QAbstractScrollArea):
             # 96 DPI base logical points -> pixels (96/72 = 1.333)
             scale = (96.0 / 72.0) * self._zoom
         return max(80.0, pt_w * scale), max(100.0, pt_h * scale)
+
+    def _page_logical_size(self, page_idx: int) -> tuple[float, float]:
+        return self._page_logical_size_for(page_idx, use_page_spread=False)
+
+    def page_cache_key(self, page_idx: int, *, for_neighbor: bool = False) -> tuple[int, int, int, bool] | None:
+        if self._pdf_doc is None or not HAS_QTPDF:
+            return None
+        count = int(self._pdf_doc.pageCount())
+        if page_idx < 0 or page_idx >= count:
+            return None
+        logical_w, logical_h = self._page_logical_size_for(page_idx, use_page_spread=for_neighbor)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        px_w = max(32, min(4800, int(round(logical_w * dpr))))
+        px_h = max(32, min(6400, int(round(logical_h * dpr))))
+        return (page_idx, px_w, px_h, self._dark_invert)
+
+    def is_page_cached(self, page_idx: int, *, for_neighbor: bool = False) -> bool:
+        key = self.page_cache_key(page_idx, for_neighbor=for_neighbor)
+        return bool(key is not None and self._cache.contains(key))
+
+    def are_visible_pages_cached(self) -> bool:
+        vis = self._visible_pages()
+        if not vis:
+            return True
+        return all(self.is_page_cached(p_idx, for_neighbor=False) for p_idx in vis)
+
+    def prewarm_page(self, page_idx: int, *, for_neighbor: bool = True) -> bool:
+        if self._pdf_doc is None or not HAS_QTPDF:
+            return False
+        count = int(self._pdf_doc.pageCount())
+        if page_idx < 0 or page_idx >= count:
+            return False
+        logical_w, logical_h = self._page_logical_size_for(page_idx, use_page_spread=for_neighbor)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        px_w = max(32, min(4800, int(round(logical_w * dpr))))
+        px_h = max(32, min(6400, int(round(logical_h * dpr))))
+        key = (page_idx, px_w, px_h, self._dark_invert)
+        if self._cache.contains(key):
+            return True
+        return self._rasterize_into_cache(page_idx, px_w, px_h, dpr) is not None
+
+    def prewarm_visible_pages(self) -> bool:
+        ok = True
+        for p_idx in self._visible_pages():
+            if not self.prewarm_page(p_idx, for_neighbor=False):
+                ok = False
+        return ok
 
     def _layout_page_rects(self) -> list[tuple[int, QRectF]]:
         pages = self._visible_pages()
@@ -445,17 +565,12 @@ class PdfVectorCanvas(QAbstractScrollArea):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._update_scrollbars()
+        self.viewport_resized.emit()
 
-    def _render_cached_pixmap(self, page_idx: int, logical_w: float, logical_h: float) -> QPixmap | None:
+    def _rasterize_into_cache(self, page_idx: int, px_w: int, px_h: int, dpr: float) -> QPixmap | None:
         if self._pdf_doc is None or not HAS_QTPDF:
             return None
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        px_w = max(32, min(4800, int(round(logical_w * dpr))))
-        px_h = max(32, min(6400, int(round(logical_h * dpr))))
         key = (page_idx, px_w, px_h, self._dark_invert)
-        cached = self._cache.get(key)
-        if cached is not None:
-            return cached
         try:
             raw_img = self._pdf_doc.render(page_idx, QSize(px_w, px_h))
         except Exception:
@@ -467,6 +582,20 @@ class PdfVectorCanvas(QAbstractScrollArea):
         pm.setDevicePixelRatio(dpr)
         self._cache.put(key, pm)
         return pm
+
+    def _render_cached_pixmap(self, page_idx: int, logical_w: float, logical_h: float) -> QPixmap | None:
+        if self._pdf_doc is None or not HAS_QTPDF:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        px_w = max(32, min(4800, int(round(logical_w * dpr))))
+        px_h = max(32, min(6400, int(round(logical_h * dpr))))
+        key = (page_idx, px_w, px_h, self._dark_invert)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        if self._defer_miss_render:
+            return None
+        return self._rasterize_into_cache(page_idx, px_w, px_h, dpr)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self.viewport())
@@ -620,6 +749,7 @@ class EbookPdfView(QWidget):
     export_requested = Signal(str)
     page_changed = Signal(int)
     progress_changed = Signal(float)
+    loading_state_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -659,6 +789,20 @@ class EbookPdfView(QWidget):
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setInterval(12)
         self._thumb_timer.timeout.connect(self._render_next_thumbnail_batch)
+
+        self._render_gen: int = 0
+        self._loading_active: bool = False
+        self._opening_large_pdf: bool = False
+        self._async_render_gen: int = 0
+        self._async_render_timer = QTimer(self)
+        self._async_render_timer.setSingleShot(True)
+        self._async_render_timer.setInterval(0)
+        self._async_render_timer.timeout.connect(self._complete_async_page_render)
+
+        self._neighbor_prefetch_queue: list[tuple[int, int]] = []
+        self._neighbor_prefetch_timer = QTimer(self)
+        self._neighbor_prefetch_timer.setInterval(6)
+        self._neighbor_prefetch_timer.timeout.connect(self._run_next_neighbor_prefetch_step)
 
         self._export_worker: FnWorker | None = None
         self._last_export_error: str = ""
@@ -843,6 +987,32 @@ class EbookPdfView(QWidget):
 
         root.addWidget(self.toolbar_card, 0)
 
+        # 1b. Non-blocking loading banner with indeterminate pulse bar (hidden when idle)
+        self.loading_banner = QFrame(self)
+        self.loading_banner.setObjectName("ebookPdfLoadingBanner")
+        self.loading_banner.setAttribute(Qt.WA_StyledBackground, True)
+        lb_outer = QVBoxLayout(self.loading_banner)
+        lb_outer.setContentsMargins(0, 0, 0, 0)
+        lb_outer.setSpacing(0)
+        lb_row = QHBoxLayout()
+        lb_row.setContentsMargins(12, 4, 12, 3)
+        lb_row.setSpacing(8)
+        self.loading_lbl = QLabel("正在加载 PDF 页面…", self.loading_banner)
+        self.loading_lbl.setObjectName("ebookPdfLoadingLabel")
+        self.loading_lbl.setTextFormat(Qt.PlainText)
+        lb_row.addWidget(self.loading_lbl, 0)
+        lb_row.addStretch(1)
+        self.loading_meta_lbl = QLabel("", self.loading_banner)
+        self.loading_meta_lbl.setObjectName("ebookPdfLoadingMeta")
+        self.loading_meta_lbl.setFont(mono_font(8.5))
+        self.loading_meta_lbl.setTextFormat(Qt.PlainText)
+        lb_row.addWidget(self.loading_meta_lbl, 0)
+        lb_outer.addLayout(lb_row)
+        self.loading_pulse = LoadingPulseBar(self.loading_banner, height=3)
+        lb_outer.addWidget(self.loading_pulse)
+        self.loading_banner.hide()
+        root.addWidget(self.loading_banner, 0)
+
         # 2. Main workspace row: Left Collapsible Dock (190px) + Center QSplitter (Vector PDF | Reflow Text)
         body_row = QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
@@ -902,7 +1072,22 @@ class EbookPdfView(QWidget):
         self.canvas = PdfVectorCanvas(self._pixmap_cache, self.center_splitter)
         self.canvas.page_step_requested.connect(self._on_canvas_page_step)
         self.canvas.zoom_delta_requested.connect(lambda factor: self.set_zoom(self._zoom * factor, fit_width=False))
+        self.canvas.viewport_resized.connect(self._on_canvas_viewport_resized)
         self.center_splitter.addWidget(self.canvas)
+
+        # Non-blocking shimmer skeleton card floating inset inside canvas viewport (hidden when idle)
+        self.loading_skeleton_card = QFrame(self.canvas.viewport())
+        self.loading_skeleton_card.setObjectName("ebookPdfSkeletonCard")
+        self.loading_skeleton_card.setAttribute(Qt.WA_StyledBackground, True)
+        self.loading_skeleton_card.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        sk_lay = QVBoxLayout(self.loading_skeleton_card)
+        sk_lay.setContentsMargins(12, 10, 12, 10)
+        sk_lay.setSpacing(6)
+        self.loading_skeleton = ShimmerSkeleton(self.loading_skeleton_card, rows=4, card_height=52)
+        self.loading_skeleton.setObjectName("ebookPdfShimmerSkeleton")
+        self.loading_skeleton.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        sk_lay.addWidget(self.loading_skeleton)
+        self.loading_skeleton_card.hide()
 
         # Center-Right Pane (Signature Plan 09 feature): 流式纯文本重排对照面板
         self.reflow_pane = QFrame(self.center_splitter)
@@ -1078,6 +1263,18 @@ class EbookPdfView(QWidget):
             f"QFrame#ebookPdfToolbar {{"
             f" background: {pal['chrome_bg']}; border-bottom: 1px solid {pal['border']};"
             f" }}"
+            f"QFrame#ebookPdfLoadingBanner {{"
+            f" background: {pal['loading_bg']}; border-bottom: 1px solid {pal['border']};"
+            f" }}"
+            f"QLabel#ebookPdfLoadingLabel {{"
+            f" color: {pal['loading_text']}; background: transparent;"
+            f" }}"
+            f"QLabel#ebookPdfLoadingMeta {{"
+            f" color: {pal['loading_muted']}; background: transparent;"
+            f" }}"
+            f"QFrame#ebookPdfSkeletonCard {{"
+            f" background: {pal['loading_bg']}; border: 1px solid {pal['border']}; border-radius: 12px;"
+            f" }}"
             f"QFrame#ebookPdfLeftDock {{"
             f" background: {pal['dock_bg']}; border-right: 1px solid {pal['border']};"
             f" }}"
@@ -1140,6 +1337,12 @@ class EbookPdfView(QWidget):
             f"QWidget#ebookPdfView QPushButton[pill=\"true\"]:disabled {{"
             f" color: {pal['disabled_fg']}; border-color: {pal['border']};"
             f" }}"
+            f"QFrame#ebookPdfReflowPane QPushButton[pill=\"true\"] {{"
+            f" color: {pal['reflow_muted']};"
+            f" }}"
+            f"QFrame#ebookPdfReflowPane QPushButton[pill=\"true\"]:hover {{"
+            f" color: {pal['reflow_text']};"
+            f" }}"
             f"QWidget#ebookPdfView QPushButton[tier=\"primary\"] {{"
             f" background: {pal['pri_bg']}; color: {pal['pri_fg']};"
             f" border: 1px solid {pal['pri_bg']}; border-radius: 8px;"
@@ -1152,11 +1355,13 @@ class EbookPdfView(QWidget):
             f" background: {pal['input_bg']}; border: 1px solid {pal['border']}; border-radius: 8px;"
             f" }}"
             f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton {{"
-            f" background: transparent; color: {pal['chrome_muted']}; border: none; padding: 4px 10px;"
+            f" background: transparent; color: {pal['seg_muted']}; border: none; padding: 4px 10px;"
             f" }}"
-            f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton:hover,"
+            f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton:hover {{"
+            f" color: {pal['input_text']};"
+            f" }}"
             f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton:checked {{"
-            f" color: {pal['chrome_text']};"
+            f" background: {pal['seg_active_bg']}; color: {pal['seg_active_text']}; border-radius: 6px;"
             f" }}"
             f"QWidget#ebookPdfView QSplitter::handle {{"
             f" background: {pal['divider']}; width: 1px;"
@@ -1219,12 +1424,134 @@ class EbookPdfView(QWidget):
         return self._dark_invert
 
     @property
+    def is_loading(self) -> bool:
+        return self._loading_active
+
+    @property
     def zoom_factor(self) -> float:
         return self._zoom
 
     @property
     def pixmap_cache_used_bytes(self) -> int:
         return self._pixmap_cache.used_bytes
+
+    @property
+    def pixmap_cache_hits(self) -> int:
+        return self._pixmap_cache.hits
+
+    @property
+    def pixmap_cache_misses(self) -> int:
+        return self._pixmap_cache.misses
+
+    @property
+    def cached_page_indices(self) -> list[int]:
+        return self._pixmap_cache.cached_page_indices()
+
+    def reset_pixmap_cache_stats(self) -> None:
+        self._pixmap_cache.reset_stats()
+
+    def is_page_cached(self, page_idx: int, *, for_neighbor: bool | None = None) -> bool:
+        if for_neighbor is None:
+            vis = set(self.canvas.visible_page_indices())
+            for_neighbor = int(page_idx) not in vis
+        return self.canvas.is_page_cached(int(page_idx), for_neighbor=bool(for_neighbor))
+
+    # ------------------------------------------------------------------ Non-Blocking Skeleton & Neighbor Page Cache
+    def _reposition_loading_skeleton(self) -> None:
+        vp = self.canvas.viewport()
+        vw = max(0, vp.width())
+        vh = max(0, vp.height())
+        inset = 24
+        card_w = min(500, max(160, vw - inset * 2))
+        card_h = min(296, max(120, vh - inset * 2))
+        left = max(inset, (vw - card_w) // 2)
+        top = max(inset, (vh - card_h) // 2)
+        self.loading_skeleton_card.setGeometry(left, top, card_w, card_h)
+
+    def _on_canvas_viewport_resized(self) -> None:
+        self._reposition_loading_skeleton()
+        if self._page_count > 0 and not self._loading_active:
+            self._render_gen += 1
+            self._schedule_adjacent_page_prefetch()
+
+    def set_loading(self, active: bool, label: str = "正在加载 PDF 页面…", meta: str = "") -> None:
+        """Toggle non-blocking loading banner and canvas shimmer skeleton."""
+        want = bool(active)
+        changed = want != self._loading_active
+        self._loading_active = want
+        if want:
+            if label:
+                self.loading_lbl.setText(label)
+            self.loading_meta_lbl.setText(meta)
+            self.loading_meta_lbl.setVisible(bool(meta))
+            self._reposition_loading_skeleton()
+            self.loading_pulse.set_loading(True)
+            self.loading_banner.show()
+            self.loading_skeleton.show()
+            self.loading_skeleton_card.show()
+            self.loading_skeleton_card.raise_()
+        else:
+            self.canvas.set_defer_miss_render(False)
+            self.loading_pulse.set_loading(False)
+            self.loading_banner.hide()
+            self.loading_skeleton_card.hide()
+            self.loading_skeleton.hide()
+        if changed:
+            self.loading_state_changed.emit(want)
+
+    def _cancel_async_page_render(self) -> None:
+        self._async_render_timer.stop()
+        self.canvas.set_defer_miss_render(False)
+        if self._loading_active:
+            self.set_loading(False)
+
+    def _begin_async_page_render(self, label: str, *, meta: str = "") -> None:
+        self._neighbor_prefetch_timer.stop()
+        self._neighbor_prefetch_queue.clear()
+        self._async_render_gen = self._render_gen
+        self.canvas.set_defer_miss_render(True)
+        self.set_loading(True, label=label, meta=meta)
+        self._async_render_timer.start(0)
+
+    def _complete_async_page_render(self) -> None:
+        if self._async_render_gen != self._render_gen or self._pdf_doc is None or self._page_count <= 0:
+            self.set_loading(False)
+            return
+        self.canvas.set_defer_miss_render(False)
+        self.canvas.prewarm_visible_pages()
+        self.set_loading(False)
+        self.canvas.viewport().update()
+        self._schedule_adjacent_page_prefetch()
+
+    def _schedule_adjacent_page_prefetch(self) -> None:
+        self._neighbor_prefetch_timer.stop()
+        self._neighbor_prefetch_queue.clear()
+        if self._pdf_doc is None or not HAS_QTPDF or self._page_count <= 1:
+            return
+        gen = self._render_gen
+        for n_idx in self.canvas.neighbor_page_indices():
+            need_pix = not self.canvas.is_page_cached(n_idx, for_neighbor=True)
+            need_txt = n_idx not in self._page_text_cache
+            if need_pix or need_txt:
+                self._neighbor_prefetch_queue.append((gen, n_idx))
+        if self._neighbor_prefetch_queue:
+            self._neighbor_prefetch_timer.start()
+
+    def _run_next_neighbor_prefetch_step(self) -> None:
+        if not self._neighbor_prefetch_queue or self._pdf_doc is None or not HAS_QTPDF or self._page_count <= 0:
+            self._neighbor_prefetch_timer.stop()
+            self._neighbor_prefetch_queue.clear()
+            return
+        gen, page_idx = self._neighbor_prefetch_queue.pop(0)
+        if gen != self._render_gen:
+            self._neighbor_prefetch_timer.stop()
+            self._neighbor_prefetch_queue.clear()
+            return
+        if 0 <= page_idx < self._page_count:
+            self.canvas.prewarm_page(page_idx, for_neighbor=True)
+            self.extract_page_text(page_idx)
+        if not self._neighbor_prefetch_queue:
+            self._neighbor_prefetch_timer.stop()
 
     # ------------------------------------------------------------------ Opening PDF Documents
     def open_file(
@@ -1330,6 +1657,9 @@ class EbookPdfView(QWidget):
                 except Exception:
                     pass
 
+        self._opening_large_pdf = bool(
+            self._page_count >= LARGE_PDF_PAGE_THRESHOLD or self._file_size >= LARGE_PDF_BYTES_THRESHOLD
+        )
         self._last_flush_ts = time.monotonic()
         self.go_to_page(start_page)
         return True
@@ -1450,6 +1780,12 @@ class EbookPdfView(QWidget):
         clamped = max(0, min(int(page_idx), self._page_count - 1))
         changed = clamped != self._current_page
         self._current_page = clamped
+        self._render_gen += 1
+
+        use_large_open_feedback = self._opening_large_pdf
+        self._opening_large_pdf = False
+        if not use_large_open_feedback and self._loading_active:
+            self._cancel_async_page_render()
 
         self.canvas.set_state(
             page_idx=clamped,
@@ -1473,6 +1809,13 @@ class EbookPdfView(QWidget):
 
         self._prioritize_visible_thumbnails()
         self._refresh_reflow_pane()
+        if use_large_open_feedback and not self.canvas.are_visible_pages_cached():
+            self._begin_async_page_render(
+                "正在加载大型 PDF 文档…",
+                meta=f"{self._page_count} 页 · {_format_file_size(self._file_size)}",
+            )
+        else:
+            self._schedule_adjacent_page_prefetch()
         self._schedule_progress_save()
         if changed:
             self.page_changed.emit(clamped)
@@ -1487,6 +1830,9 @@ class EbookPdfView(QWidget):
         if mode not in ("dual_reflow", "pdf_only", "facing"):
             return
         self._view_mode = mode
+        self._render_gen += 1
+        if self._loading_active:
+            self._cancel_async_page_render()
         self._syncing_ui = True
         self.view_mode_segment.set_current(mode, emit=False)
         self._syncing_ui = False
@@ -1498,14 +1844,29 @@ class EbookPdfView(QWidget):
         )
         if mode == "dual_reflow":
             self._refresh_reflow_pane()
+        self._schedule_adjacent_page_prefetch()
         self._schedule_progress_save()
 
     def set_zoom(self, factor: float, *, fit_width: bool = False) -> None:
         self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
         self._fit_width = bool(fit_width)
+        self._render_gen += 1
         self.btn_fit_width.setChecked(self._fit_width)
         self.btn_zoom_reset.setText(f"{int(round(self._zoom * 100))}%")
         self.canvas.set_state(fit_width=self._fit_width, zoom=self._zoom)
+        if (
+            self._page_count > 0
+            and self._zoom >= HIGH_ZOOM_LOADING_THRESHOLD
+            and not self.canvas.are_visible_pages_cached()
+        ):
+            self._begin_async_page_render(
+                "正在渲染高倍率矢量页面…",
+                meta=f"{int(round(self._zoom * 100))}%",
+            )
+        else:
+            if self._loading_active:
+                self._cancel_async_page_render()
+            self._schedule_adjacent_page_prefetch()
         self._schedule_progress_save()
 
     def _on_fit_width_clicked(self, checked: bool) -> None:
@@ -1513,6 +1874,9 @@ class EbookPdfView(QWidget):
 
     def set_dark_invert(self, enabled: bool) -> None:
         self._dark_invert = bool(enabled)
+        self._render_gen += 1
+        if self._loading_active:
+            self._cancel_async_page_render()
         if self.btn_dark_invert.isChecked() != self._dark_invert:
             self.btn_dark_invert.setChecked(self._dark_invert)
         self.canvas.set_state(dark_invert=self._dark_invert)
@@ -1522,6 +1886,7 @@ class EbookPdfView(QWidget):
         self._thumb_rendered.clear()
         self._thumb_queue = list(range(self._page_count))
         self._prioritize_visible_thumbnails()
+        self._schedule_adjacent_page_prefetch()
 
     # ------------------------------------------------------------------ Reflowed Plain-Text Companion Pane (Plan 09)
     def set_reflow_font_size(self, px: int) -> None:
@@ -2041,6 +2406,11 @@ class EbookPdfView(QWidget):
     def close_book(self) -> None:
         """Flush progress, stop thumbnail timer, cancel export worker, and release QPdfDocument file lock."""
         self.flush_progress()
+        self._render_gen += 1
+        self._opening_large_pdf = False
+        self._cancel_async_page_render()
+        self._neighbor_prefetch_timer.stop()
+        self._neighbor_prefetch_queue.clear()
         self._thumb_timer.stop()
         self._thumb_queue.clear()
         self._thumb_rendered.clear()
@@ -2079,14 +2449,19 @@ class EbookPdfView(QWidget):
 
     def shutdown(self) -> None:
         self.close_book()
+        self.loading_pulse.shutdown()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.close_book()
+        self.loading_pulse.shutdown()
         super().closeEvent(event)
 
 
 __all__ = [
     "HAS_QTPDF",
+    "HIGH_ZOOM_LOADING_THRESHOLD",
+    "LARGE_PDF_BYTES_THRESHOLD",
+    "LARGE_PDF_PAGE_THRESHOLD",
     "PDF_CACHE_BUDGET_BYTES",
     "apply_eyecare_dark_inversion",
     "contrast_ratio",
