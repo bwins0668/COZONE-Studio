@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import platform as _platform
 import re
@@ -74,6 +75,7 @@ from typing import Any, Iterable, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 from . import settings as _settings
+from .db_pool_tuning import studio_db_tuning_profile
 
 LOG_DAYS = 3                          # per-task log folders included (today counts as day 1)
 # logs/<name>* that go in whole (scrubbed); v0.12: the 抖音 signing service's too
@@ -115,6 +117,7 @@ NEVER_NAMES = (
     "library_playback.json",
     "tasks_readonly_delta.json",
     "browser_bridge.json",
+    "source_health_telemetry.json",
 )
 _DEFAULT_NEVER_NAMES = NEVER_NAMES
 _NEVER_NAMES_SET = frozenset(n.lower() for n in NEVER_NAMES)
@@ -839,6 +842,15 @@ def _is_quarantine_name(name: str, db_filename: str) -> bool:
     )
 
 
+def _exec_fetch_one_ro(conn: sqlite3.Connection, sql: str) -> Any:
+    cur = conn.execute(sql)
+    try:
+        row = cur.fetchone()
+        return row[0] if row is not None and len(row) > 0 else None
+    finally:
+        cur.close()
+
+
 def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
     conn: sqlite3.Connection | None = None
     try:
@@ -848,33 +860,39 @@ def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
         except sqlite3.Error:
             conn = sqlite3.connect(str(db_path), timeout=2.0)
             try:
-                conn.execute("PRAGMA query_only=ON")
+                _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
             except sqlite3.Error:
                 pass
         try:
-            conn.execute("PRAGMA busy_timeout=2000")
+            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
         except sqlite3.Error:
             pass
-        row = conn.execute("PRAGMA quick_check(1)").fetchone()
-        res = str(row[0]).strip() if row is not None and row[0] is not None else "ok"
+        qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
+        res = str(qval).strip() if qval is not None else "ok"
         qc = "ok" if res.lower() == "ok" else res[:160]
         journal_mode = ""
         try:
-            jrow = conn.execute("PRAGMA journal_mode").fetchone()
-            if jrow is not None and jrow[0] is not None:
-                journal_mode = str(jrow[0]).strip().lower()
+            jval = _exec_fetch_one_ro(conn, "PRAGMA journal_mode")
+            if jval is not None:
+                journal_mode = str(jval).strip().lower()
         except sqlite3.Error:
             journal_mode = ""
         return qc, journal_mode
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
+        err_name = type(exc).__name__
+        del exc
         if "locked" in msg or "busy" in msg:
             return "busy", ""
-        return f"error: {type(exc).__name__}", ""
+        return f"error: {err_name}", ""
     except sqlite3.DatabaseError as exc:
-        return f"error: {type(exc).__name__}", ""
+        err_name = type(exc).__name__
+        del exc
+        return f"error: {err_name}", ""
     except OSError as exc:
-        return f"error: {type(exc).__name__}", ""
+        err_name = type(exc).__name__
+        del exc
+        return f"error: {err_name}", ""
     finally:
         if conn is not None:
             try:
@@ -904,6 +922,330 @@ def _file_intact_json(path: Path) -> bool:
         return False
 
 
+_SOURCE_TELEMETRY_FILENAME = "source_health_telemetry.json"
+_KNOWN_TELEMETRY_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "aggregation",
+        "bt",
+        "bulk_queue",
+        "cinema",
+        "cnhifi",
+        "comic",
+        "custom",
+        "default",
+        "ebook",
+        "javdb",
+        "library",
+        "live",
+        "music",
+        "netdisk",
+        "opds",
+        "podcast",
+        "resource",
+        "sites",
+        "vhub",
+        "zlib",
+    }
+)
+_FORBIDDEN_NS_SCHEMES: frozenset[str] = frozenset(
+    {"http", "https", "ws", "wss", "ftp", "ftps", "file", "magnet", "socks", "socks4", "socks5", "bearer", "token"}
+)
+_SAFE_TELEMETRY_NS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,19}$")
+_TELEMETRY_META_KEYS: frozenset[str] = frozenset(
+    {"schema", "version", "updated_at", "saved_at", "generated_at", "created_at", "ts", "timestamp"}
+)
+_TELEMETRY_METRIC_HINT_KEYS: frozenset[str] = frozenset(
+    {
+        "ewma_ms",
+        "ewma_latency_ms",
+        "avg_ewma_ms",
+        "avg_ms",
+        "latency_ewma_ms",
+        "latency_ms",
+        "cool_until",
+        "cooldown_until",
+        "open_until",
+        "circuit_open_until",
+        "blocked_until",
+        "mute_until",
+        "cooldown_remaining_s",
+        "cooldown_remaining",
+        "is_cooling",
+        "cooled_down",
+        "breaker_open",
+        "circuit_open",
+        "is_open",
+        "ok",
+        "fail",
+        "fails",
+        "streak",
+        "consecutive_failures",
+        "success_count",
+        "failure_count",
+        "status",
+        "state",
+        "circuit_state",
+        "last_ok",
+        "last_fail",
+        "last_error",
+    }
+)
+_TELEMETRY_COOL_UNTIL_KEYS: tuple[str, ...] = (
+    "cool_until",
+    "cooldown_until",
+    "open_until",
+    "circuit_open_until",
+    "blocked_until",
+    "mute_until",
+)
+_TELEMETRY_COOL_BOOL_KEYS: tuple[str, ...] = (
+    "is_cooling",
+    "cooled_down",
+    "breaker_open",
+    "circuit_open",
+    "is_open",
+)
+_TELEMETRY_COOL_STATUSES: frozenset[str] = frozenset(
+    {"open", "open_circuit", "cooling", "cooldown", "cooled_down", "tripped", "circuit_open"}
+)
+_TELEMETRY_LATENCY_KEYS: tuple[str, ...] = (
+    "ewma_ms",
+    "ewma_latency_ms",
+    "avg_ewma_ms",
+    "avg_ms",
+    "latency_ewma_ms",
+    "latency_ms",
+)
+_MAX_TELEMETRY_MS = 3_600_000.0
+
+
+def _shannon_bits(text: str) -> float:
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(len(text))
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _sanitize_telemetry_namespace(raw_ns: Any, *, fallback: str = "custom") -> str:
+    """Return a clean namespace tag, collapsing any URL, host, IP, or token-like string into ``fallback``."""
+    if not isinstance(raw_ns, str):
+        return fallback
+    low = raw_ns.strip().lower()
+    if not low:
+        return fallback
+    if low in _KNOWN_TELEMETRY_NAMESPACES:
+        return low
+    if low in _FORBIDDEN_NS_SCHEMES:
+        return fallback
+    if any(ch in low for ch in (".", ":", "/", "\\", "@", "?", "=", "&", "#")):
+        return fallback
+    if not _SAFE_TELEMETRY_NS_RE.fullmatch(low):
+        return fallback
+    digit_count = sum(1 for ch in low if ch.isdigit())
+    if digit_count > 2:
+        return fallback
+    if len(low) >= 12 and _shannon_bits(low) >= 3.2:
+        return fallback
+    return low
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _is_metric_leaf_dict(obj: Any) -> bool:
+    if not isinstance(obj, dict) or not obj:
+        return False
+    if any(k in _TELEMETRY_METRIC_HINT_KEYS for k in obj):
+        return True
+    return all(not isinstance(v, (dict, list)) for v in obj.values())
+
+
+def _extract_source_metric(entry: dict[str, Any], ts: float) -> tuple[bool, float | None]:
+    is_cooling = False
+    saw_until_key = False
+    for uk in _TELEMETRY_COOL_UNTIL_KEYS:
+        if uk in entry:
+            saw_until_key = True
+            uval = _finite_float(entry.get(uk))
+            if uval is not None and uval > ts:
+                is_cooling = True
+                break
+    if not is_cooling:
+        for bk in _TELEMETRY_COOL_BOOL_KEYS:
+            if entry.get(bk) is True:
+                is_cooling = True
+                break
+    if not is_cooling:
+        for sk in ("status", "state", "circuit_state"):
+            sval = entry.get(sk)
+            if isinstance(sval, str) and sval.strip().lower() in _TELEMETRY_COOL_STATUSES:
+                is_cooling = True
+                break
+    if not is_cooling and not saw_until_key:
+        for rk in ("cooldown_remaining_s", "cooldown_remaining", "remaining_cooldown_s"):
+            rval = _finite_float(entry.get(rk))
+            if rval is not None and rval > 0.0:
+                is_cooling = True
+                break
+
+    ewma_ms: float | None = None
+    for lk in _TELEMETRY_LATENCY_KEYS:
+        if lk in entry:
+            lval = _finite_float(entry.get(lk))
+            if lval is not None and lval > 0.0:
+                ewma_ms = min(_MAX_TELEMETRY_MS, lval)
+                break
+    return is_cooling, ewma_ms
+
+
+def _infer_namespace_from_composite_key(raw_key: Any, entry: dict[str, Any]) -> str:
+    for nk in ("namespace", "ns", "subsystem", "domain"):
+        if isinstance(entry.get(nk), str) and entry[nk].strip():
+            return _sanitize_telemetry_namespace(entry[nk], fallback="custom")
+    if isinstance(raw_key, str) and ":" in raw_key:
+        prefix, rest = raw_key.split(":", 1)
+        p_low = prefix.strip().lower()
+        if p_low and p_low not in _FORBIDDEN_NS_SCHEMES and not rest.startswith("//"):
+            cand = _sanitize_telemetry_namespace(p_low, fallback="")
+            if cand:
+                return cand
+    return "default"
+
+
+def collect_source_health_summary(root: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    """Build a strictly desensitized per-namespace source health aggregation.
+
+    Reports ONLY namespace counts (healthy sources, circuit-breaker cooling sources) and average
+    EWMA latency in milliseconds.  Strips 100% of custom source IDs, URLs, tokens, hosts, and error strings.
+    """
+    ts = time.time() if now is None else float(now)
+    base = Path(root) if root is not None else _settings.app_dir()
+    buckets: dict[str, list[tuple[bool, float | None]]] = {}
+
+    def _record_entry(ns: str, entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        buckets.setdefault(ns, []).append(_extract_source_metric(entry, ts))
+
+    def _ingest_namespace_container(ns: str, container: Any) -> None:
+        if isinstance(container, list):
+            for item in container:
+                if isinstance(item, dict):
+                    item_ns = (
+                        _sanitize_telemetry_namespace(item.get("namespace"), fallback=ns)
+                        if isinstance(item.get("namespace"), str) and item.get("namespace", "").strip()
+                        else ns
+                    )
+                    _record_entry(item_ns, item)
+            return
+        if not isinstance(container, dict):
+            return
+        if _is_metric_leaf_dict(container):
+            _record_entry(ns, container)
+            return
+        inner_sources = container.get("sources")
+        if isinstance(inner_sources, (dict, list)) and not _is_metric_leaf_dict(inner_sources):
+            _ingest_namespace_container(ns, inner_sources)
+            return
+        for _src_id, val in container.items():
+            if isinstance(val, dict):
+                _record_entry(ns, val)
+
+    telemetry_path = base / _SOURCE_TELEMETRY_FILENAME
+    telemetry_present = False
+    try:
+        telemetry_present = telemetry_path.is_file()
+    except OSError:
+        telemetry_present = False
+
+    raw_tel = _load_json(telemetry_path, None) if telemetry_present else None
+    if isinstance(raw_tel, dict):
+        if isinstance(raw_tel.get("namespaces"), dict):
+            for raw_ns, ns_val in raw_tel["namespaces"].items():
+                ns = _sanitize_telemetry_namespace(raw_ns, fallback="custom")
+                _ingest_namespace_container(ns, ns_val)
+        elif any(isinstance(raw_tel.get(k), (dict, list)) for k in ("sources", "records", "entries")):
+            for list_key in ("sources", "records", "entries"):
+                coll = raw_tel.get(list_key)
+                if isinstance(coll, dict):
+                    for comp_k, item in coll.items():
+                        if isinstance(item, dict):
+                            ns = _infer_namespace_from_composite_key(comp_k, item)
+                            _record_entry(ns, item)
+                elif isinstance(coll, list):
+                    for item in coll:
+                        if isinstance(item, dict):
+                            ns = _infer_namespace_from_composite_key("", item)
+                            _record_entry(ns, item)
+        else:
+            for top_k, top_v in raw_tel.items():
+                if str(top_k).strip().lower() in _TELEMETRY_META_KEYS:
+                    continue
+                if isinstance(top_v, dict) and _is_metric_leaf_dict(top_v):
+                    ns = _infer_namespace_from_composite_key(top_k, top_v)
+                    _record_entry(ns, top_v)
+                elif isinstance(top_v, (dict, list)):
+                    ns = _sanitize_telemetry_namespace(top_k, fallback="custom")
+                    _ingest_namespace_container(ns, top_v)
+    elif isinstance(raw_tel, list):
+        for item in raw_tel:
+            if isinstance(item, dict):
+                ns = _infer_namespace_from_composite_key("", item)
+                _record_entry(ns, item)
+
+    # Supplement with legacy bt_source_health.json / netdisk_source_health.json if those namespaces are absent
+    for fallback_ns, fallback_fname in (
+        ("bt", "bt_source_health.json"),
+        ("netdisk", "netdisk_source_health.json"),
+    ):
+        if fallback_ns in buckets:
+            continue
+        fb_data = _load_json(base / fallback_fname, None)
+        if isinstance(fb_data, dict) and fb_data:
+            _ingest_namespace_container(fallback_ns, fb_data)
+
+    namespaces_out: dict[str, dict[str, Any]] = {}
+    total_healthy = 0
+    total_cooling = 0
+    all_latencies: list[float] = []
+
+    for ns in sorted(buckets):
+        rows = buckets[ns]
+        cooling_n = sum(1 for cooling, _ms in rows if cooling)
+        healthy_n = len(rows) - cooling_n
+        ns_lats = [ms for _cooling, ms in rows if ms is not None and ms > 0.0]
+        avg_ms = round(sum(ns_lats) / len(ns_lats), 2) if ns_lats else 0.0
+        namespaces_out[ns] = {
+            "total_count": len(rows),
+            "healthy_count": healthy_n,
+            "cooling_count": cooling_n,
+            "avg_ewma_ms": avg_ms,
+        }
+        total_healthy += healthy_n
+        total_cooling += cooling_n
+        all_latencies.extend(ns_lats)
+
+    return {
+        "telemetry_present": telemetry_present,
+        "namespace_count": len(namespaces_out),
+        "total_sources": total_healthy + total_cooling,
+        "healthy_count": total_healthy,
+        "cooling_count": total_cooling,
+        "avg_ewma_ms": round(sum(all_latencies) / len(all_latencies), 2) if all_latencies else 0.0,
+        "namespaces": namespaces_out,
+    }
+
+
 def collect_subsystem_health(root: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Offline health matrix for all 7 SQLite subsystems, settings recovery, BT breakers & credential presence.
 
@@ -920,8 +1262,10 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
     for subsystem, filename in SUBSYSTEM_DBS:
         db_path = base / filename
         wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
         exists = db_path.is_file()
         wal_exists = wal_path.is_file()
+        shm_exists = shm_path.is_file()
         try:
             db_bytes = int(db_path.stat().st_size) if exists else 0
         except OSError:
@@ -930,6 +1274,10 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
             wal_bytes = int(wal_path.stat().st_size) if wal_exists else 0
         except OSError:
             wal_bytes = 0
+        try:
+            shm_bytes = int(shm_path.stat().st_size) if shm_exists else 0
+        except OSError:
+            shm_bytes = 0
         quarantined = [name for name in dir_names if _is_quarantine_name(name, filename)]
         qc, journal_mode = _inspect_sqlite_readonly(db_path) if exists else ("missing", "")
         databases[filename] = {
@@ -942,6 +1290,8 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
             "db_bytes": db_bytes,
             "wal_exists": wal_exists,
             "wal_bytes": wal_bytes,
+            "shm_exists": shm_exists,
+            "shm_bytes": shm_bytes,
             "quarantined_files": quarantined,
             "quarantined_count": len(quarantined),
         }
@@ -983,6 +1333,7 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
     return {
         "generated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
         "databases": databases,
+        "wal_bytes_by_db": {fname: d["wal_bytes"] for fname, d in databases.items()},
         "total_db_bytes": sum(d["db_bytes"] for d in databases.values()),
         "total_wal_bytes": sum(d["wal_bytes"] for d in databases.values()),
         "existing_count": sum(1 for d in databases.values() if d["exists"]),
@@ -994,6 +1345,8 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         "settings_recovered": settings_recovered,
         "bt_breaker_open_count": bt_breaker_open_count,
         "credential_files_status": credential_files_status,
+        "db_tuning_profile": studio_db_tuning_profile(),
+        "source_health_summary": collect_source_health_summary(base, now=ts),
     }
 
 
@@ -1022,17 +1375,18 @@ def checkpoint_subsystem_databases(root: Path | None = None) -> dict[str, Any]:
         busy_flag = 0
         try:
             conn = sqlite3.connect(str(db_path), timeout=5.0)
-            conn.execute("PRAGMA busy_timeout=5000")
-            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            busy_flag = int(row[0]) if row is not None else 0
+            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=5000")
+            bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+            busy_flag = int(bval) if bval is not None else 0
             if busy_flag != 0:
                 mode_used = "PASSIVE"
-                row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                busy_flag = int(row[0]) if row is not None else 0
+                bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(PASSIVE)")
+                busy_flag = int(bval) if bval is not None else 0
             ok = True
             checkpointed += 1
         except sqlite3.Error as exc:
             err_text = f"{type(exc).__name__}: {exc}"[:120]
+            del exc
         finally:
             if conn is not None:
                 try:
@@ -1266,8 +1620,8 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
 
 
 __all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
-           "collect_subsystem_health", "checkpoint_subsystem_databases", "SUBSYSTEM_DBS",
-           "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
+           "collect_subsystem_health", "collect_source_health_summary", "checkpoint_subsystem_databases",
+           "SUBSYSTEM_DBS", "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
            "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
            "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
            "LOG_CAP", "LOG_DAYS", "PROGRAM_LOG_CAP", "RECENT_TASKS", "CAPTURE_CAP", "NICK_TOKEN", "never_bundled",
