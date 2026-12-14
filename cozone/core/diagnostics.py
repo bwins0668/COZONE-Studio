@@ -105,6 +105,7 @@ NEVER_NAMES = (
     "zlib_account.bin",
     "javdb_credentials.bin",
     "db_bookmarks.json",
+    "db_p5_state.json",
     "cinema_state.db",
     "ebook_library.db",
     "comic_state.db",

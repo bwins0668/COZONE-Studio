@@ -353,8 +353,8 @@ def test_t5_reserved_slots_render_without_instantiating_pages(studio, qapp, monk
     register_db_section(harness.provider("secLater", order=92, enabled=False))
     portal = open_portal(studio)
     bar = portal.portal_bar
-    # v0.94 W2: the portal carries a third real section (聚合视频) beside JavDB / 漫画
-    assert list(bar.segment._buttons.keys()) == ["javdb", "comic", "vhub"]
+    # v1.1.1: the portal carries a fourth real section (精选专线) beside JavDB / 漫画 / 聚合视频
+    assert list(bar.segment._buttons.keys()) == ["javdb", "comic", "vhub", "p5vod"]
     dots = bar.findChildren(QLabel, "dbPortalReserved")
     assert dots == []  # v0.93: reserved slots hide beside two real sections
     # nothing was instantiated besides the JavDB placeholder page

@@ -69,6 +69,7 @@ _THEATER_RATIO_MAX = 0.78
 _JAVDB_SECTION_KEY = "javdb"
 _COMIC_SECTION_KEY = "comic"
 _VHUB_SECTION_KEY = "vhub"
+_P5VOD_SECTION_KEY = "p5vod"
 _LAST_KEY = "db_portal/last_section"
 
 
@@ -1044,6 +1045,18 @@ def register_default_db_sections() -> None:
                 factory=lambda portal: __import__(
                     "cozone.gui.studio.vhub_section", fromlist=["mount_vhub_section"]
                 ).mount_vhub_section(portal),
+            )
+        )
+    if get_db_section(_P5VOD_SECTION_KEY) is None:
+        register_db_section(
+            DbSectionProvider(
+                key=_P5VOD_SECTION_KEY,
+                title="精选专线",
+                icon="play",
+                order=40,
+                factory=lambda portal: __import__(
+                    "cozone.gui.studio.db_p5_section", fromlist=["mount_p5vod_section"]
+                ).mount_p5vod_section(portal),
             )
         )
     for key, order in (("reserved_gallery", 90), ("reserved_more", 91)):

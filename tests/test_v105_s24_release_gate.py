@@ -366,7 +366,7 @@ def test_user_data_guard_default_roots_and_zero_plaintext_logging(
 
 def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
     ver = cozone.__version__
-    assert ver == "1.1.0"
+    assert ver == "1.1.1"
     # Verify CLI defaults: --repo defaults to REPO_ROOT and --bundle is optional
     parsed = release_gate._build_parser().parse_args(["prepare-docs", "--version", ver])
     assert parsed.repo == release_gate.REPO_ROOT
@@ -375,7 +375,7 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
     fake_repo = tmp_path / "repo"
     (fake_repo / "docs").mkdir(parents=True)
     (fake_repo / "README.md").write_text(_make_clean_setup_readme(ver), encoding="utf-8")
-    shutil.copy2(REPO_ROOT / "docs" / "v110-external-test.md", fake_repo / "docs" / "v110-external-test.md")
+    shutil.copy2(REPO_ROOT / "docs" / "v111-external-test.md", fake_repo / "docs" / "v111-external-test.md")
 
     rc = release_gate.main(["prepare-docs", "--repo", str(fake_repo), "--version", ver])
     assert rc == 0
@@ -403,14 +403,14 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
 
     # Clean README + retired Windows ZIP in external test doc MUST fail
     (fake_repo / "README.md").write_text(_make_clean_setup_readme(ver), encoding="utf-8")
-    (fake_repo / "docs" / "v110-external-test.md").write_text(
+    (fake_repo / "docs" / "v111-external-test.md").write_text(
         _make_clean_setup_ext_doc(ver, extra=f"请解压 COZONE-win64-v{ver}.zip。"),
         encoding="utf-8",
     )
     assert release_gate.main(["prepare-docs", "--repo", str(fake_repo), "--version", ver]) != 0
 
-    # Clean README + forbidden word in v110 external test doc MUST fail
-    (fake_repo / "docs" / "v110-external-test.md").write_text(
+    # Clean README + forbidden word in v111 external test doc MUST fail
+    (fake_repo / "docs" / "v111-external-test.md").write_text(
         _make_clean_setup_ext_doc(ver, extra="不要提 五击 进入。"),
         encoding="utf-8",
     )
@@ -427,6 +427,7 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
         "cookies_export.json",
         "password_vault.json",
         "browser_bridge.json",
+        "db_p5_state.json",
         "search_history.json",
         "tasks.json",
         "tasks_readonly_delta.json",
@@ -924,7 +925,7 @@ def test_v105_external_test_doc_contract() -> None:
 
 
 def test_v109_external_test_doc_setup_exe_contract() -> None:
-    assert cozone.__version__ == "1.1.0"
+    assert cozone.__version__ == "1.1.1"
     ver = "1.0.9"
     doc_path = release_gate.resolve_external_test_doc(REPO_ROOT, ver)
     assert doc_path == REPO_ROOT / "docs" / "v109-external-test.md"

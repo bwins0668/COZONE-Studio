@@ -35,6 +35,7 @@ INPUTS = {
     "simple_collection.py": {"self.query_edit"},
     "studio/cinema_player.py": {"q_edit"},
     "studio/cinema_sources_dialog.py": {"self.sub_url_edit", "self.json_edit"},
+    "studio/db_p5_section.py": {"self.search_edit"},
     "studio/ebook_discover_section.py": {"self.search_edit"},
     "studio/ebook_export_dialog.py": {"self.output_dir_edit"},
     "studio/ebook_pdf_view.py": {"self.search_edit"},
