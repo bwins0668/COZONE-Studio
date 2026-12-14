@@ -11,13 +11,14 @@ from collections.abc import Callable
 from pathlib import Path
 import weakref
 
-from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +27,7 @@ from ...core import settings as _settings
 from ..viewer_media import UI_STATE_FILE
 from .cinema_player import CinemaPlayerWidget
 from .motion import attach_window_frame_clock
+from .player_tools import SKIP_MAX_SEC, SKIP_MIN_SEC, clamp_skip_seconds
 from .theme import studio_theme
 from .widgets import StudioCard, ToastBanner, _bind_theme_changed, apply_studio_chrome
 
@@ -105,6 +107,8 @@ class CinemaPlayerWindow(QWidget):
         self._fullscreen = False
         self._was_maximized = False
         self._drawer_open = False
+        self._progress_store = None
+        self._syncing_skip_spins = False
 
         attach_window_frame_clock(self, getattr(host_obj, "s", None))
 
@@ -187,6 +191,8 @@ class CinemaPlayerWindow(QWidget):
 
         # Build CinemaPlayerWidget directly inside this top-level window from birth (zero reparent).
         self.player = CinemaPlayerWidget(host_obj, self)
+        if self._base_dir is not None:
+            self.player.set_prefs_dir(self._base_dir)
         self.player.set_hidden_actions({"widescreen"})
         if hasattr(self.player, "top_back_btn"):
             self.player.top_back_btn.setVisible(False)
@@ -222,6 +228,45 @@ class CinemaPlayerWindow(QWidget):
         drawer_hdr.addWidget(self.drawer_close_btn)
         self._watch_side.body_layout().addLayout(drawer_hdr)
 
+        skip_row = QHBoxLayout()
+        skip_row.setContentsMargins(0, 0, 0, 2)
+        skip_row.setSpacing(6)
+        intro_lbl = QLabel("跳片头", self._watch_side)
+        intro_lbl.setProperty("role", "muted")
+        intro_lbl.setTextFormat(Qt.PlainText)
+        skip_row.addWidget(intro_lbl)
+
+        self.skip_intro_spin = QSpinBox(self._watch_side)
+        self.skip_intro_spin.setObjectName("cinemaSkipIntroSpin")
+        self.skip_intro_spin.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        self.skip_intro_spin.setSingleStep(5)
+        self.skip_intro_spin.setSuffix("s")
+        self.skip_intro_spin.setFixedHeight(26)
+        self.skip_intro_spin.setToolTip("跳过片头秒数（0-180s）")
+        self.skip_intro_spin.setAccessibleName("跳过片头秒数")
+        self.skip_intro_spin.valueChanged.connect(self._on_drawer_skip_changed)
+        skip_row.addWidget(self.skip_intro_spin, 1)
+
+        outro_lbl = QLabel("跳片尾", self._watch_side)
+        outro_lbl.setProperty("role", "muted")
+        outro_lbl.setTextFormat(Qt.PlainText)
+        skip_row.addWidget(outro_lbl)
+
+        self.skip_outro_spin = QSpinBox(self._watch_side)
+        self.skip_outro_spin.setObjectName("cinemaSkipOutroSpin")
+        self.skip_outro_spin.setRange(SKIP_MIN_SEC, SKIP_MAX_SEC)
+        self.skip_outro_spin.setSingleStep(5)
+        self.skip_outro_spin.setSuffix("s")
+        self.skip_outro_spin.setFixedHeight(26)
+        self.skip_outro_spin.setToolTip("跳过片尾秒数（0-180s）")
+        self.skip_outro_spin.setAccessibleName("跳过片尾秒数")
+        self.skip_outro_spin.valueChanged.connect(self._on_drawer_skip_changed)
+        skip_row.addWidget(self.skip_outro_spin, 1)
+        self._watch_side.body_layout().addLayout(skip_row)
+
+        self.player.prefs_changed.connect(self._sync_skip_spins_from_player)
+        self.player.playback_generation_changed.connect(self._sync_skip_spins_from_player)
+
         self._watch_side.hide()
         self._watch_lay.addWidget(self._watch_side)
 
@@ -233,9 +278,111 @@ class CinemaPlayerWindow(QWidget):
         self._load_window_state()
 
     # ------------------------------------------------------------------ state & geometry
+    def _effective_base_dir(self) -> Path:
+        return self._base_dir if self._base_dir is not None else _settings.app_dir()
+
     def _ui_settings(self) -> QSettings:
-        root = self._base_dir if self._base_dir is not None else _settings.app_dir()
+        root = self._effective_base_dir()
         return QSettings(str(Path(root) / UI_STATE_FILE), QSettings.IniFormat)
+
+    def _ensure_progress_store(self):
+        if self._progress_store is None:
+            from ...core.cinema_store import CinemaStore
+
+            self._progress_store = CinemaStore(self._effective_base_dir())
+        return self._progress_store
+
+    def _close_progress_store(self) -> None:
+        store, self._progress_store = self._progress_store, None
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
+    def _sync_skip_spins_from_player(self, *_args) -> None:
+        if self._shut or self._syncing_skip_spins or not _qt_valid(self) or not _qt_valid(self.player):
+            return
+        intro = clamp_skip_seconds(getattr(self.player, "_skip_intro_sec", 0))
+        outro = clamp_skip_seconds(getattr(self.player, "_skip_outro_sec", 0))
+        self._syncing_skip_spins = True
+        try:
+            if _qt_valid(self.skip_intro_spin) and self.skip_intro_spin.value() != intro:
+                self.skip_intro_spin.setValue(intro)
+            if _qt_valid(self.skip_outro_spin) and self.skip_outro_spin.value() != outro:
+                self.skip_outro_spin.setValue(outro)
+        finally:
+            self._syncing_skip_spins = False
+
+    def _on_drawer_skip_changed(self, _val: int = 0) -> None:
+        if self._shut or self._syncing_skip_spins or not _qt_valid(self) or not _qt_valid(self.player):
+            return
+        self.player.set_series_skip_prefs(
+            self.skip_intro_spin.value(),
+            self.skip_outro_spin.value(),
+            announce=False,
+        )
+
+    def flush_playback_progress(self) -> int:
+        """Synchronously flush last valid watch progress & per-series skip prefs to disk before close/shutdown."""
+        if not hasattr(self, "player") or not _qt_valid(self.player):
+            return 0
+        player = self.player
+        if player.is_live_mode():
+            return 0
+        item = getattr(player, "_cur_item", None)
+        route = getattr(player, "_cur_route", None)
+        ep = getattr(player, "_cur_episode", None)
+        if item is None or route is None or ep is None:
+            return 0
+        pos_ms = player.flush_progress(force=True)
+        dur_ms = max(0, int(getattr(player, "_dur_ms", 0) or 0))
+        if dur_ms <= 0 and hasattr(player, "_sync_mp_duration_if_needed"):
+            try:
+                dur_ms = max(0, int(player._sync_mp_duration_if_needed() or 0))
+            except Exception:
+                dur_ms = 0
+        if pos_ms <= 0 and dur_ms <= 0:
+            return 0
+        try:
+            store = self._ensure_progress_store()
+            if pos_ms > 0:
+                existing = store.get_progress(item.key)
+                if (
+                    existing is None
+                    or existing.position_ms != pos_ms
+                    or existing.episode_index != ep.index
+                    or existing.episode_name != ep.name
+                    or existing.route_name != route.name
+                ):
+                    store.record_progress(
+                        item,
+                        route_name=route.name,
+                        episode_index=ep.index,
+                        episode_name=ep.name,
+                        episode_url=ep.url,
+                        position_ms=pos_ms,
+                        duration_ms=dur_ms,
+                    )
+            intro_s = clamp_skip_seconds(getattr(player, "_skip_intro_sec", 0))
+            outro_s = clamp_skip_seconds(getattr(player, "_skip_outro_sec", 0))
+            if intro_s > 0 or outro_s > 0:
+                rate = float(player._RATES[getattr(player, "_rate_idx", 2)])
+                aspect = str(player._ASPECTS[getattr(player, "_aspect_idx", 0)][0])
+                vol = int(player.vol_slider.value()) if _qt_valid(player.vol_slider) else 85
+                muted = bool(player.mute_btn.isChecked()) if _qt_valid(player.mute_btn) else False
+                store.save_series_prefs(
+                    item.key,
+                    skip_intro_sec=intro_s,
+                    skip_outro_sec=outro_s,
+                    playback_rate=rate,
+                    aspect_mode=aspect,
+                    volume=vol,
+                    muted=muted,
+                )
+        except Exception:
+            pass
+        return pos_ms
 
     def _target_screen(self, preferred_rect: QRect | None = None):
         if preferred_rect is not None and preferred_rect.isValid():
@@ -505,6 +652,7 @@ class CinemaPlayerWindow(QWidget):
             return
         self._closing = True
         try:
+            self.flush_playback_progress()
             self.clear_toasts()
             if self._fullscreen or self.player.is_fullscreen:
                 self.player.exit_fullscreen()
@@ -512,13 +660,24 @@ class CinemaPlayerWindow(QWidget):
             self._save_window_state()
             self.hide()
             event.accept()
+            has_close_owner = False
+            try:
+                has_close_owner = self.receivers(SIGNAL("closed_by_user()")) > 0
+            except Exception:
+                has_close_owner = False
             self.closed_by_user.emit()
+            if not has_close_owner and _qt_valid(self.player):
+                try:
+                    self.player.stop_playback()
+                except RuntimeError:
+                    pass
         finally:
             self._closing = False
 
     def shutdown(self) -> None:
         if self._shut:
             return
+        self.flush_playback_progress()
         self._save_window_state()
         self.clear_toasts()
         self._shut = True
@@ -530,10 +689,18 @@ class CinemaPlayerWindow(QWidget):
             except Exception:
                 pass
         if hasattr(self, "player") and _qt_valid(self.player):
+            for sig_name in ("prefs_changed", "playback_generation_changed"):
+                sig = getattr(self.player, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self._sync_skip_spins_from_player)
+                    except (RuntimeError, TypeError):
+                        pass
             try:
                 self.player.shutdown()
             except RuntimeError:
                 pass
+        self._close_progress_store()
         try:
             self.hide()
             self.deleteLater()
