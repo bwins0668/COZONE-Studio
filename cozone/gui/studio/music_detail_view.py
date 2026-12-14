@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,8 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .motion import ShimmerSkeleton
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
+
+_TRACK_FIRST_WAVE_BATCH = 24
+_TRACK_NEXT_WAVE_BATCH = 24
 
 CNHIFI_QUALITY_TIERS: tuple[tuple[str, str], ...] = (
     ("exhigh", "试听流畅"),
@@ -460,10 +464,18 @@ class AlbumDetailView(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._detail: Any = None
+        self._is_loading: bool = False
         self._quality_tier: str = "lossless"
         self._status_tone: str = "muted"
         self._netdisk_auth_map: dict[str, bool] = {}
         self._track_rows: list[_TrackRowButton] = []
+        self._pending_tracks: list[Any] = []
+        self._pending_default_spec: str = ""
+        self._track_render_offset: int = 0
+        self._track_batch_timer = QTimer(self)
+        self._track_batch_timer.setSingleShot(True)
+        self._track_batch_timer.setInterval(0)
+        self._track_batch_timer.timeout.connect(self._append_next_track_batch)
         self._mirror_cards: list[QWidget] = []
         self._mirror_style_refs: list[tuple[QFrame, QLabel | None, QLabel | None, QLabel | None]] = []
         self._telemetry_cells: list[QWidget] = []
@@ -714,10 +726,24 @@ class AlbumDetailView(QWidget):
         self._apply_responsive_layout()
 
     def shutdown(self) -> None:
+        try:
+            if self._track_batch_timer.isActive():
+                self._track_batch_timer.stop()
+        except RuntimeError:
+            pass
+        self._pending_tracks.clear()
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
         self._unbind_theme = None
+        try:
+            self._clear_layout(self._tracks_box)
+            self._clear_layout(self._mirrors_box)
+        except RuntimeError:
+            pass
+        self._track_rows.clear()
+        self._mirror_cards.clear()
+        self._mirror_style_refs.clear()
 
     def _apply_status_theme(self) -> None:
         if self._status_tone == "accent":
@@ -836,6 +862,7 @@ class AlbumDetailView(QWidget):
     def set_detail(self, detail: Any, *, cover_pixmap: QPixmap | None = None, loading: bool = False) -> None:
         """Populate the in-app album detail view from a HiResAlbumDetail instance."""
         self._detail = detail
+        self._is_loading = bool(loading)
         title = str(getattr(detail, "title", "") or "未命名专辑")
         artist = str(getattr(detail, "artist", "") or "未知歌手")
         release = str(getattr(detail, "release_info", "") or "").strip()
@@ -887,34 +914,93 @@ class AlbumDetailView(QWidget):
         else:
             self.desc_lbl.hide()
 
-    def _clear_layout(self, lay: QVBoxLayout) -> None:
-        while lay.count():
-            item = lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+    def _clear_layout(self, lay: QBoxLayout) -> None:
+        try:
+            from shiboken6 import isValid
 
-    def _rebuild_tracks(self, tracks: list[Any], default_spec: str) -> None:
-        self._clear_layout(self._tracks_box)
-        self._track_rows.clear()
-        self.track_count_lbl.setText(f"{len(tracks)} 首")
-        if not tracks:
-            empty = QLabel("暂无曲目列表，可试播首曲。", self)
-            empty.setProperty("role", "muted")
-            empty.setWordWrap(True)
-            self._tracks_box.addWidget(empty)
+            if not isValid(lay):
+                return
+        except Exception:
+            pass
+        try:
+            while lay.count():
+                item = lay.takeAt(0)
+                if item is None:
+                    continue
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    cb = getattr(w, "_clock_binding", None)
+                    if cb is not None and hasattr(cb, "close"):
+                        try:
+                            cb.close()
+                        except Exception:
+                            pass
+                    w.deleteLater()
+                    continue
+                sub = item.layout()
+                if sub is not None:
+                    if isinstance(sub, QBoxLayout):
+                        self._clear_layout(sub)
+                    sub.deleteLater()
+        except RuntimeError:
             return
-        for idx, tr in enumerate(tracks):
+
+    def _append_track_slice(self, start: int, end: int) -> None:
+        for idx in range(start, min(end, len(self._pending_tracks))):
+            tr = self._pending_tracks[idx]
             t_idx = int(getattr(tr, "index", idx + 1) or (idx + 1))
             t_title = str(getattr(tr, "title", "") or f"Track {t_idx:02d}")
-            t_spec = str(getattr(tr, "spec", "") or default_spec or "")
+            t_spec = str(getattr(tr, "spec", "") or self._pending_default_spec or "")
             t_dur = _fmt_duration(getattr(tr, "duration_sec", 0))
             row = _TrackRowButton(idx, f"{t_idx:02d}", t_title, t_spec, t_dur, self)
             row.clicked.connect(self._on_track_clicked)
             self._tracks_box.addWidget(row)
             self._track_rows.append(row)
+        self._track_render_offset = min(end, len(self._pending_tracks))
+
+    def _append_next_track_batch(self) -> None:
+        if self._track_render_offset >= len(self._pending_tracks):
+            return
+        nxt_end = min(len(self._pending_tracks), self._track_render_offset + _TRACK_NEXT_WAVE_BATCH)
+        self._append_track_slice(self._track_render_offset, nxt_end)
+        if self._track_render_offset < len(self._pending_tracks):
+            self._track_batch_timer.start()
+
+    def flush_pending_tracks(self) -> None:
+        """Synchronously complete any remaining incremental track rows."""
+        if self._track_batch_timer.isActive():
+            self._track_batch_timer.stop()
+        if self._track_render_offset < len(self._pending_tracks):
+            self._append_track_slice(self._track_render_offset, len(self._pending_tracks))
+
+    def _rebuild_tracks(self, tracks: list[Any], default_spec: str) -> None:
+        if self._track_batch_timer.isActive():
+            self._track_batch_timer.stop()
+        self._pending_tracks = []
+        self._pending_default_spec = ""
+        self._track_render_offset = 0
+        self._clear_layout(self._tracks_box)
+        self._track_rows.clear()
+        if not tracks:
+            if self._is_loading:
+                self.track_count_lbl.setText("加载中…")
+                skel = ShimmerSkeleton(self, rows=4, card_height=40)
+                skel.setObjectName("albumDetailTracksSkeleton")
+                self._tracks_box.addWidget(skel)
+                return
+            self.track_count_lbl.setText("0 首")
+            empty = QLabel("暂无曲目列表，可试播首曲。", self)
+            empty.setProperty("role", "muted")
+            empty.setWordWrap(True)
+            self._tracks_box.addWidget(empty)
+            return
+        self.track_count_lbl.setText(f"{len(tracks)} 首")
+        self._pending_tracks = list(tracks)
+        self._pending_default_spec = str(default_spec or "")
+        self._append_track_slice(0, min(len(self._pending_tracks), _TRACK_FIRST_WAVE_BATCH))
+        if self._track_render_offset < len(self._pending_tracks):
+            self._track_batch_timer.start()
 
     def set_netdisk_auth_map(self, auth_map: dict[str, bool] | None) -> None:
         """Update per-platform netdisk login connectivity badges and mirror card actions."""
@@ -927,6 +1013,11 @@ class AlbumDetailView(QWidget):
         self._mirror_cards.clear()
         self._mirror_style_refs.clear()
         if not mirrors:
+            if self._is_loading:
+                skel = ShimmerSkeleton(self, rows=2, card_height=68)
+                skel.setObjectName("albumDetailMirrorsSkeleton")
+                self._mirrors_box.addWidget(skel)
+                return
             empty = QLabel("暂无网盘镜像，登录 CNHiRes 会员可访问夸克、百度、115、123 原盘。", self)
             empty.setProperty("role", "muted")
             empty.setWordWrap(True)

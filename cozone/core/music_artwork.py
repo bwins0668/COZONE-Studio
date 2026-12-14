@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import base64
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -21,6 +22,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import tempfile
 import threading
 import time
 from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
@@ -48,13 +50,20 @@ _USER_AGENT = (
 _QQ_MID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
 _QQ_COVER_SIZE_RE = re.compile(r"T002R(\d+)x(\d+)M000", re.IGNORECASE)
 _NETEASE_PARAM_RE = re.compile(r"([?&])param=\d+y\d+", re.IGNORECASE)
-_ITUNES_SIZE_RE = re.compile(r"/\d+x\d+bb(\.[a-z0-9]+)$", re.IGNORECASE)
+_ITUNES_SIZE_RE = re.compile(r"/\d+x\d+(?:bb|bf|sr|SC\.DN01)?(\.[a-z0-9]+)$", re.IGNORECASE)
+_DEEZER_SIZE_RE = re.compile(r"/(\d+)x(\d+)-(\d+-\d+-\d+-\d+\.[a-z0-9]+)$", re.IGNORECASE)
+_MBID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 _COVER_RAM_LOCK = threading.Lock()
 _COVER_RAM: OrderedDict[str, bytes] = OrderedDict()
 
 _URL_RAM_LOCK = threading.Lock()
 _URL_RAM: OrderedDict[tuple[str, str, str, str, str], tuple[float, str]] = OrderedDict()
+
+_DEAD_URL_LOCK = threading.Lock()
+_DEAD_COVER_URLS: OrderedDict[str, float] = OrderedDict()
+_DEAD_URL_TTL_S = 600.0
+_DEAD_URL_MAX = 256
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -120,6 +129,31 @@ def clear_cover_cache() -> None:
         _COVER_RAM.clear()
     with _URL_RAM_LOCK:
         _URL_RAM.clear()
+    with _DEAD_URL_LOCK:
+        _DEAD_COVER_URLS.clear()
+
+
+def _is_dead_cover_url(url: str) -> bool:
+    now = time.monotonic()
+    with _DEAD_URL_LOCK:
+        exp = _DEAD_COVER_URLS.get(url)
+        if exp is None:
+            return False
+        if exp <= now:
+            _DEAD_COVER_URLS.pop(url, None)
+            return False
+        _DEAD_COVER_URLS.move_to_end(url)
+        return True
+
+
+def _mark_dead_cover_url(url: str) -> None:
+    if not url:
+        return
+    with _DEAD_URL_LOCK:
+        _DEAD_COVER_URLS[url] = time.monotonic() + _DEAD_URL_TTL_S
+        _DEAD_COVER_URLS.move_to_end(url)
+        while len(_DEAD_COVER_URLS) > _DEAD_URL_MAX:
+            _DEAD_COVER_URLS.popitem(last=False)
 
 
 def _ram_cover_get(key: str) -> bytes | None:
@@ -157,17 +191,60 @@ def _disk_cover_read(url_hash: str) -> bytes | None:
     return None
 
 
+def _atomic_write_cache_file(target: Path, payload: bytes) -> bool:
+    """Atomically write *payload* via a same-directory owned temp file + flush + fsync + os.replace."""
+    if not payload:
+        return False
+    fd = -1
+    tmp_path: Path | None = None
+    committed = False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EINVAL,
+                    getattr(errno, "ENOTSUP", errno.EINVAL),
+                    getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                ):
+                    raise
+        os.replace(tmp_path, target)
+        committed = True
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed and tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _disk_cover_write(url_hash: str, data: bytes) -> None:
     if not is_valid_image_bytes(data) or len(data) > MAX_COVER_BYTES:
         return
     try:
         root = _cover_cache_dir()
-        root.mkdir(parents=True, exist_ok=True)
         target = root / f"{url_hash}{_image_ext(data)}"
-        tmp = root / f".{url_hash}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
-        _maybe_prune_disk_cache(root)
+        if _atomic_write_cache_file(target, bytes(data)):
+            _maybe_prune_disk_cache(root)
     except OSError:
         pass
 
@@ -519,15 +596,38 @@ def upgrade_cover_url(url: str) -> str:
         path = _ITUNES_SIZE_RE.sub(r"/600x600bb\1", path)
         return urlunsplit((scheme, parsed.netloc, path, query, ""))
 
+    if host.endswith(".dzcdn.net") or host == "dzcdn.net":
+        scheme = "https"
+        def _up_dz(match: re.Match) -> str:
+            w, h = int(match.group(1)), int(match.group(2))
+            if w < 500 or h < 500:
+                return f"/500x500-{match.group(3)}"
+            return match.group(0)
+        path = _DEEZER_SIZE_RE.sub(_up_dz, path)
+        return urlunsplit((scheme, parsed.netloc, path, query, ""))
+
+    if host == "coverartarchive.org" or host.endswith(".coverartarchive.org") or host.endswith(".archive.org"):
+        return urlunsplit(("https", parsed.netloc, path, query, ""))
+
     return validated
 
 
-def fetch_cover_bytes(url: str, *, timeout: float = 4.5, proxy: str | None = None) -> bytes:
-    """Fetch binary album cover bytes via DNS-pinned public HTTP(S) with disk+RAM cache.
+def _validate_public_https_cover_url(url: str) -> str:
+    """Validate and normalize a public HTTPS-only cover URL; returns '' on rejection."""
+    upgraded = upgrade_cover_url(url)
+    if not upgraded:
+        return ""
+    try:
+        validated = validate_public_http_url(upgraded, resolve_dns=False)
+    except PublicHTTPURLError:
+        return ""
+    if urlsplit(validated).scheme.lower() != "https":
+        return ""
+    return validated
 
-    Validates public URL, verifies JPEG/PNG/WebP/GIF magic bytes, caps body at 2.5 MB,
-    and caches valid images under ``app_dir() / 'cover_cache'``. Never raises.
-    """
+
+def _fetch_single_cover_bytes(url: str, *, timeout: float = 4.5, proxy: str | None = None) -> bytes:
+    """Fetch binary cover bytes from a single public HTTP(S) URL with magic-byte check & atomic disk cache."""
     try:
         text = str(url or "").strip()
         if text.startswith("//"):
@@ -565,6 +665,42 @@ def fetch_cover_bytes(url: str, *, timeout: float = 4.5, proxy: str | None = Non
         return body
     except Exception:
         return b""
+
+
+def fetch_cover_bytes(
+    url: str,
+    *,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    source: str = "",
+    rid: str = "",
+    timeout: float = 4.5,
+    proxy: str | None = None,
+) -> bytes:
+    """Fetch binary album cover bytes via DNS-pinned public HTTP(S) with disk+RAM cache.
+
+    Validates public URL, verifies JPEG/PNG/WebP/GIF magic bytes, caps body at 2.5 MB,
+    and atomically caches valid images under ``app_dir() / 'cover_cache'``. When track
+    metadata (*title* / *artist* / *album* / *rid*) is supplied and *url* is missing or
+    returns 403/404/dead-link, automatically falls back to keyless iTunes (600x600bb) /
+    Deezer / Cover Art Archive HTTPS covers. Never raises.
+    """
+    raw = _fetch_single_cover_bytes(url, timeout=timeout, proxy=proxy)
+    if raw or not (str(title or "").strip() or str(album or "").strip() or str(rid or "").strip()):
+        return raw
+    fb_bytes, _fb_url = fetch_track_cover_bytes(
+        "",
+        title=title,
+        artist=artist,
+        album=album,
+        source=source,
+        rid=rid,
+        timeout=timeout,
+        proxy=proxy,
+        failed_url=url,
+    )
+    return fb_bytes
 
 
 def fetch_cnhifi_cover_bytes(
@@ -700,40 +836,170 @@ def _qq_cover_by_search(title: str, artist: str, *, timeout: float, proxy: str |
     return ""
 
 
-def _itunes_cover_by_search(title: str, artist: str, *, timeout: float, proxy: str | None = None) -> str:
-    term = f"{title} {artist}".strip()[:120]
+def _itunes_cover_by_search(
+    title: str,
+    artist: str,
+    album: str = "",
+    *,
+    timeout: float,
+    proxy: str | None = None,
+) -> str:
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    queries: list[tuple[str, str]] = []
+    song_term = f"{clean_title} {clean_artist}".strip()[:120]
+    if song_term:
+        queries.append((song_term, "song"))
+    album_term = f"{clean_album or clean_title} {clean_artist}".strip()[:120]
+    if album_term and (clean_album or not clean_artist):
+        queries.append((album_term, "album"))
+    if not queries:
+        return ""
+
+    t_norm = clean_title.casefold()
+    a_norm = clean_artist.casefold()
+    al_norm = clean_album.casefold()
+    deadline = time.monotonic() + max(0.2, float(timeout or 2.0))
+
+    for term, entity in queries:
+        rem = deadline - time.monotonic()
+        if rem <= 0.12:
+            break
+        url = "https://itunes.apple.com/search?" + urlencode(
+            {"term": term, "entity": entity, "limit": "5", "country": "HK"}
+        )
+        data = _fetch_json_pinned(url, method="GET", referer="", timeout=min(rem, 2.2), proxy=proxy)
+        if not isinstance(data, dict):
+            continue
+        results = data.get("results") or []
+        if not isinstance(results, list):
+            continue
+        best_url = ""
+        best_score = -1 if entity == "song" else 0
+        for item in results[:5]:
+            if not isinstance(item, dict):
+                continue
+            art = str(
+                item.get("artworkUrl600")
+                or item.get("artworkUrl100")
+                or item.get("artworkUrl60")
+                or ""
+            ).strip()
+            https_art = _validate_public_https_cover_url(art)
+            if not https_art:
+                continue
+            score = 0
+            tn = str(item.get("trackName") or item.get("collectionName") or "").casefold()
+            an = str(item.get("artistName") or "").casefold()
+            cn = str(item.get("collectionName") or "").casefold()
+            if t_norm and (t_norm in tn or tn in t_norm):
+                score += 2
+            if a_norm and (a_norm in an or an in a_norm):
+                score += 2
+            if al_norm and (al_norm in cn or cn in al_norm):
+                score += 1
+            if score > best_score:
+                best_score = score
+                best_url = https_art
+        if best_url:
+            return best_url
+    return ""
+
+
+def _deezer_cover_by_search(
+    title: str,
+    artist: str,
+    album: str = "",
+    *,
+    timeout: float,
+    proxy: str | None = None,
+) -> str:
+    """Query keyless Deezer Search API over public HTTPS for 500x500 / 1000x1000 album artwork."""
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    term = f"{clean_title or clean_album} {clean_artist}".strip()[:120]
     if not term:
         return ""
-    url = "https://itunes.apple.com/search?" + urlencode(
-        {"term": term, "entity": "song", "limit": "3", "country": "HK"}
+    url = "https://api.deezer.com/search?" + urlencode({"q": term, "limit": "5"})
+    data = _fetch_json_pinned(url, method="GET", referer="", timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        return ""
+    rows = data.get("data") or []
+    if not isinstance(rows, list):
+        return ""
+    t_norm = clean_title.casefold()
+    a_norm = clean_artist.casefold()
+    al_norm = clean_album.casefold()
+    best_url = ""
+    best_score = -1
+    for item in rows[:5]:
+        if not isinstance(item, dict):
+            continue
+        alb = item.get("album") if isinstance(item.get("album"), dict) else {}
+        art_obj = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+        raw_cov = str(
+            alb.get("cover_xl")
+            or alb.get("cover_big")
+            or alb.get("cover_medium")
+            or alb.get("cover")
+            or ""
+        ).strip()
+        https_cov = _validate_public_https_cover_url(raw_cov)
+        if not https_cov:
+            continue
+        score = 0
+        tn = str(item.get("title") or "").casefold()
+        an = str(art_obj.get("name") or "").casefold()
+        cn = str(alb.get("title") or "").casefold()
+        if t_norm and (t_norm in tn or tn in t_norm):
+            score += 2
+        if a_norm and (a_norm in an or an in a_norm):
+            score += 2
+        if al_norm and (al_norm in cn or cn in al_norm):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_url = https_cov
+    return best_url
+
+
+def _caa_cover_by_search(
+    title: str,
+    artist: str,
+    album: str = "",
+    *,
+    timeout: float,
+    proxy: str | None = None,
+) -> str:
+    """Query MusicBrainz release search to build a Cover Art Archive (CAA) 500px HTTPS front cover URL."""
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    release_term = clean_album or clean_title
+    if not release_term:
+        return ""
+    parts = [f'release:"{release_term[:60]}"']
+    if clean_artist:
+        parts.append(f'artist:"{clean_artist[:50]}"')
+    mb_query = " AND ".join(parts)
+    url = "https://musicbrainz.org/ws/2/release/?" + urlencode(
+        {"query": mb_query, "fmt": "json", "limit": "3"}
     )
     data = _fetch_json_pinned(url, method="GET", referer="", timeout=timeout, proxy=proxy)
     if not isinstance(data, dict):
         return ""
-    results = data.get("results") or []
-    if not isinstance(results, list):
+    releases = data.get("releases") or []
+    if not isinstance(releases, list):
         return ""
-    t_norm = title.casefold()
-    a_norm = artist.casefold()
-    best_url = ""
-    best_score = -1
-    for item in results[:3]:
-        if not isinstance(item, dict):
+    for rel in releases[:3]:
+        if not isinstance(rel, dict):
             continue
-        art = str(item.get("artworkUrl100") or item.get("artworkUrl60") or "").strip()
-        if not art:
-            continue
-        score = 0
-        tn = str(item.get("trackName") or "").casefold()
-        an = str(item.get("artistName") or "").casefold()
-        if t_norm and t_norm in tn:
-            score += 2
-        if a_norm and a_norm in an:
-            score += 2
-        if score > best_score:
-            best_score = score
-            best_url = art
-    return upgrade_cover_url(best_url) if best_url else ""
+        mbid = str(rel.get("id") or "").strip()
+        if mbid and _MBID_RE.fullmatch(mbid):
+            return f"https://coverartarchive.org/release/{mbid}/front-500"
+    return ""
 
 
 def _netease_cover_by_search(title: str, artist: str, *, timeout: float, proxy: str | None = None) -> str:
@@ -804,14 +1070,113 @@ def _url_disk_write(key: tuple[str, str, str, str, str], url: str) -> None:
         return
     try:
         root = _url_cache_dir()
-        root.mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256("|".join(key).encode("utf-8")).hexdigest()[:24]
         target = root / f"{h}.txt"
-        tmp = root / f".{h}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_text(url, encoding="utf-8")
-        os.replace(tmp, target)
+        _atomic_write_cache_file(target, url.encode("utf-8"))
     except OSError:
         pass
+
+
+def _normalize_source_code(source: str) -> str:
+    src = str(source or "").strip().lower()
+    if src in ("qing_tx", "tx"):
+        return "qq"
+    if src == "qing_wy":
+        return "wy"
+    if src == "qing_kw":
+        return "kw"
+    return src
+
+
+def _iter_fallback_cover_candidates(
+    title: str,
+    artist: str = "",
+    album: str = "",
+    *,
+    source: str = "",
+    rid: str = "",
+    deadline: float,
+    proxy: str | None = None,
+    skip_urls: set[str] | None = None,
+    https_only: bool = False,
+):
+    """Yield deduplicated public cover URLs in priority order within *deadline*."""
+    seen = set(skip_urls or ())
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    src = _normalize_source_code(source)
+    clean_rid = str(rid or "").strip()
+
+    def _accept(raw_u: str) -> str:
+        u = _validate_public_https_cover_url(raw_u) if https_only else upgrade_cover_url(raw_u)
+        if not u or u in seen:
+            return ""
+        seen.add(u)
+        return u
+
+    if src == "qq" and clean_rid and _QQ_MID_RE.fullmatch(clean_rid):
+        rem = deadline - time.monotonic()
+        if rem > 0.15:
+            cand = _accept(_qq_cover_by_songmid(clean_rid, timeout=min(rem, 2.0), proxy=proxy))
+            if cand:
+                yield cand
+
+    if clean_title or clean_album:
+        rem = deadline - time.monotonic()
+        if rem > 0.15:
+            cand = _accept(
+                _itunes_cover_by_search(
+                    clean_title or clean_album,
+                    clean_artist,
+                    clean_album,
+                    timeout=min(rem, 2.0),
+                    proxy=proxy,
+                )
+            )
+            if cand:
+                yield cand
+
+        rem = deadline - time.monotonic()
+        if rem > 0.15:
+            cand = _accept(
+                _deezer_cover_by_search(
+                    clean_title,
+                    clean_artist,
+                    clean_album,
+                    timeout=min(rem, 1.8),
+                    proxy=proxy,
+                )
+            )
+            if cand:
+                yield cand
+
+        rem = deadline - time.monotonic()
+        if rem > 0.15 and (clean_album or clean_artist):
+            cand = _accept(
+                _caa_cover_by_search(
+                    clean_title,
+                    clean_artist,
+                    clean_album,
+                    timeout=min(rem, 1.6),
+                    proxy=proxy,
+                )
+            )
+            if cand:
+                yield cand
+
+    if clean_title:
+        rem = deadline - time.monotonic()
+        if rem > 0.15:
+            cand = _accept(_netease_cover_by_search(clean_title, clean_artist, timeout=min(rem, 1.6), proxy=proxy))
+            if cand:
+                yield cand
+
+        rem = deadline - time.monotonic()
+        if rem > 0.15:
+            cand = _accept(_qq_cover_by_search(clean_title, clean_artist, timeout=min(rem, 1.6), proxy=proxy))
+            if cand:
+                yield cand
 
 
 def resolve_track_cover_url(
@@ -822,74 +1187,61 @@ def resolve_track_cover_url(
     source: str = "",
     rid: str = "",
     existing_url: str = "",
+    ignore_existing: bool = False,
     timeout: float = 3.5,
     proxy: str | None = None,
 ) -> str:
     """Resolve a high-resolution public cover URL for a music track.
 
-    1. Upgrades and returns *existing_url* if it is a valid public HTTP(S) URL.
+    1. Upgrades and returns *existing_url* if it is a valid public HTTP(S) URL (unless *ignore_existing*).
     2. Queries QQ ``musicu.fcg`` ``track_info`` when ``source == 'qq'`` and ``rid`` is a songmid.
-    3. Falls back to iTunes Search API, NetEase CloudSearch API, and QQ Search API,
-       with bounded RAM + disk caching. Never raises.
+    3. Falls back to keyless iTunes Search API (600x600bb), Deezer Album Cover API,
+       Cover Art Archive (CAA), NetEase CloudSearch, and QQ Search, with bounded RAM + atomic disk caching.
+       Never raises.
     """
     try:
+        skip_urls: set[str] = set()
         if existing_url and str(existing_url).strip():
             upgraded = upgrade_cover_url(existing_url)
-            if upgraded:
+            if upgraded and not ignore_existing:
                 return upgraded
+            if upgraded:
+                skip_urls.add(upgraded)
 
         clean_title = str(title or "").strip()
         clean_artist = str(artist or "").strip()
         clean_album = str(album or "").strip()
-        src = str(source or "").strip().lower()
-        if src in ("qing_tx", "tx"):
-            src = "qq"
-        elif src in ("qing_wy",):
-            src = "wy"
-        elif src in ("qing_kw",):
-            src = "kw"
+        src = _normalize_source_code(source)
         clean_rid = str(rid or "").strip()
 
-        if not clean_title and not clean_rid:
+        if not clean_title and not clean_album and not clean_rid:
             return ""
 
         cache_key = _url_cache_key(src, clean_rid, clean_title, clean_artist, clean_album)
         cached = _url_ram_get(cache_key)
-        if cached is not None:
+        if cached is not None and (not cached or cached not in skip_urls):
             return cached
 
         disk_hit = _url_disk_read(cache_key)
-        if disk_hit:
+        if disk_hit and disk_hit not in skip_urls:
             _url_ram_put(cache_key, disk_hit)
             return disk_hit
 
         budget = max(0.3, min(float(timeout or 3.5), 12.0))
         deadline = time.monotonic() + budget
         resolved = ""
-
-        # Step 2: QQ songmid -> track_info -> album.mid -> 500x500 cover
-        if src == "qq" and clean_rid and _QQ_MID_RE.fullmatch(clean_rid):
-            rem = deadline - time.monotonic()
-            if rem > 0.15:
-                resolved = _qq_cover_by_songmid(clean_rid, timeout=min(rem, 2.2), proxy=proxy)
-
-        # Step 3a: Apple Music / iTunes Search API (600x600)
-        if not resolved and clean_title:
-            rem = deadline - time.monotonic()
-            if rem > 0.15:
-                resolved = _itunes_cover_by_search(clean_title, clean_artist, timeout=min(rem, 2.0), proxy=proxy)
-
-        # Step 3b: NetEase Search API (p1/p2.music.126.net ?param=500y500)
-        if not resolved and clean_title:
-            rem = deadline - time.monotonic()
-            if rem > 0.15:
-                resolved = _netease_cover_by_search(clean_title, clean_artist, timeout=min(rem, 1.8), proxy=proxy)
-
-        # Step 3c: QQ Search API fallback
-        if not resolved and clean_title:
-            rem = deadline - time.monotonic()
-            if rem > 0.15:
-                resolved = _qq_cover_by_search(clean_title, clean_artist, timeout=min(rem, 1.8), proxy=proxy)
+        for cand in _iter_fallback_cover_candidates(
+            clean_title,
+            clean_artist,
+            clean_album,
+            source=src,
+            rid=clean_rid,
+            deadline=deadline,
+            proxy=proxy,
+            skip_urls=skip_urls,
+        ):
+            resolved = cand
+            break
 
         if resolved:
             resolved = upgrade_cover_url(resolved)
@@ -902,11 +1254,100 @@ def resolve_track_cover_url(
         return ""
 
 
+def fetch_track_cover_bytes(
+    url: str = "",
+    *,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    source: str = "",
+    rid: str = "",
+    timeout: float = 5.0,
+    proxy: str | None = None,
+    failed_url: str = "",
+) -> tuple[bytes, str]:
+    """Fetch verified cover bytes with automatic multi-source HD HTTPS fallback on missing/403/404 covers.
+
+    Returns ``(image_bytes, effective_cover_url)`` or ``(b"", "")`` when all sources fail.
+    Validates public HTTPS on all fallback URLs, verifies image magic headers, and atomically caches to disk.
+    Never raises.
+    """
+    try:
+        budget = max(0.4, min(float(timeout or 5.0), 14.0))
+        deadline = time.monotonic() + budget
+        skip_urls: set[str] = set()
+        if failed_url:
+            raw_failed = str(failed_url).strip()
+            if raw_failed:
+                skip_urls.add(raw_failed)
+            up_failed = upgrade_cover_url(raw_failed)
+            if up_failed:
+                skip_urls.add(up_failed)
+
+        raw_primary = str(url or "").strip()
+        if raw_primary:
+            primary = upgrade_cover_url(raw_primary) or raw_primary
+            if primary not in skip_urls and not _is_dead_cover_url(primary):
+                data = _fetch_single_cover_bytes(primary, timeout=min(budget * 0.55, 3.5), proxy=proxy)
+                if data:
+                    return data, primary
+                _mark_dead_cover_url(primary)
+            skip_urls.add(primary)
+            skip_urls.add(raw_primary)
+
+        clean_title = str(title or "").strip()
+        clean_artist = str(artist or "").strip()
+        clean_album = str(album or "").strip()
+        src = _normalize_source_code(source)
+        clean_rid = str(rid or "").strip()
+        if not clean_title and not clean_album and not clean_rid:
+            return b"", ""
+
+        cache_key = _url_cache_key(src, clean_rid, clean_title, clean_artist, clean_album)
+        cached_url = _url_ram_get(cache_key) or _url_disk_read(cache_key)
+        if cached_url and cached_url not in skip_urls:
+            https_cached = _validate_public_https_cover_url(cached_url)
+            if https_cached:
+                rem = deadline - time.monotonic()
+                if rem > 0.12:
+                    data = _fetch_single_cover_bytes(https_cached, timeout=min(rem, 3.0), proxy=proxy)
+                    if data:
+                        _url_ram_put(cache_key, https_cached)
+                        return data, https_cached
+                skip_urls.add(https_cached)
+
+        for cand_url in _iter_fallback_cover_candidates(
+            clean_title,
+            clean_artist,
+            clean_album,
+            source=src,
+            rid=clean_rid,
+            deadline=deadline,
+            proxy=proxy,
+            skip_urls=skip_urls,
+            https_only=True,
+        ):
+            rem = deadline - time.monotonic()
+            if rem <= 0.12:
+                break
+            data = _fetch_single_cover_bytes(cand_url, timeout=min(rem, 3.2), proxy=proxy)
+            if data:
+                _url_ram_put(cache_key, cand_url)
+                _url_disk_write(cache_key, cand_url)
+                return data, cand_url
+            skip_urls.add(cand_url)
+
+        return b"", ""
+    except Exception:
+        return b"", ""
+
+
 __all__ = [
     "MAX_COVER_BYTES",
     "clear_cover_cache",
     "fetch_cnhifi_cover_bytes",
     "fetch_cover_bytes",
+    "fetch_track_cover_bytes",
     "is_valid_image_bytes",
     "resolve_track_cover_url",
     "upgrade_cover_url",
