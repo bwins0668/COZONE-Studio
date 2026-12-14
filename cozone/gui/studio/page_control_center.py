@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import fields as _dc_fields
+import importlib
 import importlib.util
 import os
 from pathlib import Path
@@ -96,6 +97,7 @@ class _HealthCell(QFrame):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumHeight(34)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -134,6 +136,7 @@ class ControlCenterPage(QWidget):
         self._theme_unbind = None
         self._workers: set[FnWorker] = set()
         self._last_subsystem_health: dict | None = None
+        self._last_source_pool_health: dict[str, Any] | None = None
         self._section_pages: dict[str, QWidget] = {}
         self._draft: Settings = self._clone_settings(self._host.s)
         self._draft_ui_baseline: dict[str, Any] = {}
@@ -1164,6 +1167,41 @@ class ControlCenterPage(QWidget):
         lay.addWidget(c_tc)
         self._refresh_toolchain_pills()
 
+        # Unified 6-Domain Resource Pool Health & Circuit-Breaker Management Card (v1.1.0)
+        c_pool = StudioCard(w)
+        c_pool.setObjectName("sourcePoolHealthCard")
+        self.source_pool_card = c_pool
+        cl_pool = c_pool.body_layout()
+        pool_top = QHBoxLayout()
+        pool_top.addWidget(_make_card_title("全站资源池健康度与熔断管理", c_pool))
+        pool_top.addStretch(1)
+        self.refresh_pool_health_btn = QPushButton("刷新状态", c_pool)
+        self.refresh_pool_health_btn.setObjectName("refreshSourcePoolBtn")
+        self.refresh_pool_health_btn.setProperty("tier", "ghost")
+        self.refresh_pool_health_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_pool_health_btn.setToolTip("刷新六大资源域状态")
+        self.refresh_pool_health_btn.clicked.connect(self.refresh_source_pool_health)
+        self.reset_breaker_btn = QPushButton("重置熔断缓存", c_pool)
+        self.reset_breaker_btn.setObjectName("resetSourceBreakerBtn")
+        self.reset_breaker_btn.setProperty("tier", "primary")
+        self.reset_breaker_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_breaker_btn.setToolTip("恢复所有冷却期源节点")
+        self.reset_breaker_btn.clicked.connect(self.reset_source_circuit_breakers)
+        pool_top.addWidget(self.refresh_pool_health_btn)
+        pool_top.addWidget(self.reset_breaker_btn)
+        cl_pool.addLayout(pool_top)
+        self.source_pool_summary_lbl = QLabel("正在汇总六大资源域启用源数与熔断冷却状态…", c_pool)
+        self.source_pool_summary_lbl.setObjectName("sourcePoolSummaryLbl")
+        self.source_pool_summary_lbl.setProperty("role", "muted")
+        self.source_pool_summary_lbl.setWordWrap(True)
+        self.source_pool_summary_lbl.setMinimumHeight(20)
+        cl_pool.addWidget(self.source_pool_summary_lbl)
+        self.source_pool_grid = QGridLayout()
+        self.source_pool_grid.setSpacing(8)
+        cl_pool.addLayout(self.source_pool_grid)
+        lay.addWidget(c_pool)
+        self.refresh_source_pool_health()
+
         # Unified 6-SQLite Subsystem Health Matrix Card
         c_sub = StudioCard(w)
         cl_sub = c_sub.body_layout()
@@ -1410,8 +1448,8 @@ class ControlCenterPage(QWidget):
             quiet = 4
             side = n + quiet * 2
             img = QImage(side, side, QImage.Format_RGB32)
-            img.fill(QColor("#ffffff"))
-            black = QColor("#000000").rgb()
+            img.fill(QColor(255, 255, 255))
+            black = QColor(0, 0, 0).rgb()
             for y, row in enumerate(mat):
                 for x, on in enumerate(row):
                     if on:
@@ -2365,6 +2403,515 @@ class ControlCenterPage(QWidget):
             self._toolchain_flow.addWidget(badge)
             badge.show()
 
+    _SOURCE_POOL_DOMAINS: tuple[tuple[str, str, int, int], ...] = (
+        ("cinema", "影院", 30, 32),
+        ("live", "直播", 20, 20),
+        ("music", "音乐", 12, 12),
+        ("ebook", "电子书", 59, 59),
+        ("netdisk", "网盘", 7, 11),
+        ("portal", "扩展媒体源", 34, 44),
+    )
+
+    _ROUTER_DOMAIN_ALIASES: dict[str, tuple[str, ...]] = {
+        "cinema": ("cinema", "vod", "影院"),
+        "live": ("live", "iptv", "直播"),
+        "music": ("music", "audio", "音乐"),
+        "ebook": ("ebook", "book", "books", "电子书"),
+        "netdisk": ("netdisk", "pan", "cloud", "网盘"),
+        "portal": ("portal", "extension", "ext_media", "vhub", "media_ext", "extra", "扩展媒体源"),
+    }
+
+    @staticmethod
+    def _load_source_health_router() -> Any | None:
+        try:
+            return importlib.import_module("cozone.core.source_health_router")
+        except Exception:
+            return None
+
+    @classmethod
+    def _extract_router_domain_map(cls, router_mod: Any, base: Path) -> dict[str, dict[str, Any]]:
+        if router_mod is None:
+            return {}
+        raw_payload: Any = None
+        for fn_name in (
+            "collect_source_pool_health",
+            "get_all_domain_health",
+            "get_pool_health_snapshot",
+            "pool_health_snapshot",
+            "domain_summaries",
+            "snapshot",
+            "summary",
+            "get_summary",
+        ):
+            fn = getattr(router_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    raw_payload = fn(base_dir=base)
+                except TypeError:
+                    try:
+                        raw_payload = fn(base)
+                    except TypeError:
+                        try:
+                            raw_payload = fn()
+                        except Exception:
+                            raw_payload = None
+                    except Exception:
+                        raw_payload = None
+                except Exception:
+                    raw_payload = None
+                if raw_payload is not None:
+                    break
+
+        router_inst: Any = None
+        if raw_payload is None:
+            for getter_name in ("shared_source_health_router", "get_router", "default_router", "router"):
+                cand = getattr(router_mod, getter_name, None)
+                if callable(cand):
+                    try:
+                        router_inst = cand()
+                    except Exception:
+                        router_inst = None
+                elif cand is not None:
+                    router_inst = cand
+                if router_inst is not None:
+                    break
+            if router_inst is None:
+                cls_cand = getattr(router_mod, "SourceHealthRouter", None)
+                if callable(cls_cand):
+                    try:
+                        router_inst = cls_cand(base_dir=base)
+                    except TypeError:
+                        try:
+                            router_inst = cls_cand()
+                        except Exception:
+                            router_inst = None
+                    except Exception:
+                        router_inst = None
+
+            if router_inst is not None:
+                for m_name in ("snapshot", "summary", "domain_summaries", "all_domains", "collect"):
+                    m = getattr(router_inst, m_name, None)
+                    if callable(m):
+                        try:
+                            raw_payload = m()
+                            break
+                        except Exception:
+                            continue
+                if raw_payload is None and callable(getattr(router_inst, "get_domain_health", None)):
+                    per_dom: dict[str, Any] = {}
+                    for d_key, _lbl, _eb, _tb in cls._SOURCE_POOL_DOMAINS:
+                        try:
+                            per_dom[d_key] = router_inst.get_domain_health(d_key)
+                        except Exception:
+                            continue
+                    if per_dom:
+                        raw_payload = per_dom
+
+        if isinstance(raw_payload, dict) and isinstance(raw_payload.get("domains"), (dict, list)):
+            raw_payload = raw_payload["domains"]
+
+        records_by_raw_key: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_payload, dict):
+            for k, v in raw_payload.items():
+                if isinstance(v, dict):
+                    records_by_raw_key[str(k).strip().lower()] = v
+                elif hasattr(v, "__dict__"):
+                    records_by_raw_key[str(k).strip().lower()] = dict(vars(v))
+        elif isinstance(raw_payload, (list, tuple)):
+            for item in raw_payload:
+                d = dict(item) if isinstance(item, dict) else (dict(vars(item)) if hasattr(item, "__dict__") else None)
+                if isinstance(d, dict):
+                    dk = str(d.get("domain") or d.get("key") or d.get("id") or "").strip().lower()
+                    if dk:
+                        records_by_raw_key[dk] = d
+
+        if not records_by_raw_key:
+            return {}
+
+        matched: dict[str, dict[str, Any]] = {}
+        used_raw_keys: set[str] = set()
+        for canon_key, aliases in cls._ROUTER_DOMAIN_ALIASES.items():
+            for al in aliases:
+                al_low = al.lower()
+                if al_low in records_by_raw_key:
+                    matched[canon_key] = records_by_raw_key[al_low]
+                    used_raw_keys.add(al_low)
+                    break
+        if "portal" not in matched:
+            for rk, rv in records_by_raw_key.items():
+                if rk not in used_raw_keys:
+                    matched["portal"] = rv
+                    break
+        return matched
+
+    @classmethod
+    def _collect_local_domain_fallback(cls, domain_key: str, base: Path, def_enabled: int, def_total: int) -> dict[str, Any]:
+        enabled = def_enabled
+        total = def_total
+        avg_ms = 0
+        cooldown = 0
+        now_ts = time.time()
+
+        try:
+            if domain_key == "cinema":
+                from ...core import cinema_providers, cinema_sources
+
+                srcs = cinema_sources.CinemaSourceStore(base).load()
+                if srcs:
+                    total = len(srcs)
+                    enabled = sum(1 for s in srcs if s.enabled)
+                lats = list(cinema_sources.load_cached_source_latencies(base).values())
+                pos_lats = [int(v) for v in lats if isinstance(v, (int, float)) and v > 0]
+                if pos_lats:
+                    avg_ms = int(round(sum(pos_lats) / len(pos_lats)))
+                for s in srcs:
+                    if not s.enabled:
+                        continue
+                    h = cinema_providers.get_source_health(s.id)
+                    if isinstance(h, dict) and float(h.get("fail_cnt") or 0.0) >= 3.0 and float(h.get("cool_until") or 0.0) > now_ts:
+                        cooldown += 1
+            elif domain_key == "live":
+                from ...core import live_catalog, live_sources_store
+
+                builtin_n = len(getattr(live_catalog, "GLOBAL_PUBLIC_SOURCES", ()) or ())
+                custom_n = len(live_sources_store.LiveCustomSourceStore().list_sources())
+                total = max(1, builtin_n + custom_n)
+                enabled = total
+            elif domain_key == "music":
+                from ...core import free_music_hub
+
+                srcs = free_music_hub.SourceRegistry("music").sources()
+                if srcs:
+                    total = len(srcs)
+                    enabled = sum(1 for s in srcs if bool(s.get("enabled", True)) and not bool(s.get("deleted", False)))
+            elif domain_key == "ebook":
+                from ...core import ebook_hub
+
+                hub = ebook_hub.EbookHubService(app_dir=base)
+                srcs = hub.list_sources()
+                if srcs:
+                    total = len(srcs)
+                    enabled = sum(1 for s in srcs if bool(s.get("enabled", True)))
+                    ms_vals = [int(s["latency_ms"]) for s in srcs if isinstance(s.get("latency_ms"), (int, float)) and s["latency_ms"] > 0]
+                    if ms_vals:
+                        avg_ms = int(round(sum(ms_vals) / len(ms_vals)))
+            elif domain_key == "netdisk":
+                from ...core import netdisk_search_store, netdisk_source_health
+
+                srcs = netdisk_search_store.NetdiskSourceStore(base).load()
+                if srcs:
+                    total = len(srcs)
+                    enabled = sum(1 for s in srcs if s.enabled)
+                nd_h = netdisk_source_health.NetdiskSourceHealth(base)
+                cooldown = sum(1 for s in srcs if s.enabled and nd_h.is_cooled_down(s.id, now=now_ts))
+                with nd_h._lock:
+                    nd_ms = [
+                        int(round(float(v.get("avg_ms") or 0.0)))
+                        for v in nd_h._data.values()
+                        if isinstance(v, dict) and float(v.get("avg_ms") or 0.0) > 0
+                    ]
+                if nd_ms:
+                    avg_ms = int(round(sum(nd_ms) / len(nd_ms)))
+            elif domain_key == "portal":
+                from ...core import vhub_registry
+
+                all_s = vhub_registry.all_manageable_sources()
+                act_s = vhub_registry.active_sources()
+                if all_s:
+                    total = len(all_s)
+                    enabled = len(act_s)
+                ht = vhub_registry.health_tracker()
+                cd_cnt = 0
+                vh_ms: list[int] = []
+                for s in act_s:
+                    lat_val = ht.latency_ms(s.key)
+                    if isinstance(lat_val, (int, float)) and lat_val > 0:
+                        vh_ms.append(int(round(lat_val)))
+                    adp = vhub_registry.get_adapter(s.key)
+                    mirrors = tuple(getattr(adp, "mirrors", ()) or ()) or (str(getattr(s, "entry_url", "") or ""),)
+                    if any(m and ht.is_in_cooldown(s.key, m) for m in mirrors):
+                        cd_cnt += 1
+                cooldown = cd_cnt
+                if vh_ms:
+                    avg_ms = int(round(sum(vh_ms) / len(vh_ms)))
+        except Exception:
+            pass
+
+        return {
+            "key": domain_key,
+            "enabled": max(0, int(enabled)),
+            "total": max(max(0, int(enabled)), int(total)),
+            "avg_ms": max(0, int(avg_ms)),
+            "cooldown": max(0, int(cooldown)),
+        }
+
+    def collect_source_pool_health(self) -> dict[str, Any]:
+        base = app_dir()
+        router_mod = self._load_source_health_router()
+        router_map = self._extract_router_domain_map(router_mod, base)
+
+        domains_out: list[dict[str, Any]] = []
+        for domain_key, display_label, def_en, def_tot in self._SOURCE_POOL_DOMAINS:
+            fb = self._collect_local_domain_fallback(domain_key, base, def_en, def_tot)
+            r_item = router_map.get(domain_key)
+            if isinstance(r_item, dict):
+                en_val = r_item.get("enabled", r_item.get("enabled_count", r_item.get("active_count", fb["enabled"])))
+                tot_val = r_item.get("total", r_item.get("total_count", max(int(en_val or 0), fb["total"])))
+                ms_val = r_item.get("avg_latency_ms", r_item.get("latency_ms", r_item.get("avg_ms", fb["avg_ms"])))
+                cd_val = r_item.get(
+                    "cooldown",
+                    r_item.get(
+                        "cooldown_count",
+                        r_item.get("open_breakers", r_item.get("circuit_open_count", fb["cooldown"])),
+                    ),
+                )
+                try:
+                    enabled = max(0, int(en_val))
+                except (TypeError, ValueError):
+                    enabled = fb["enabled"]
+                try:
+                    total = max(enabled, int(tot_val))
+                except (TypeError, ValueError):
+                    total = max(enabled, fb["total"])
+                try:
+                    avg_ms = max(0, int(round(float(ms_val or 0))))
+                except (TypeError, ValueError):
+                    avg_ms = fb["avg_ms"]
+                try:
+                    cooldown = max(0, int(cd_val or 0))
+                except (TypeError, ValueError):
+                    cooldown = fb["cooldown"]
+                from_router = True
+            else:
+                enabled = fb["enabled"]
+                total = fb["total"]
+                avg_ms = fb["avg_ms"]
+                cooldown = fb["cooldown"]
+                from_router = False
+
+            domains_out.append(
+                {
+                    "key": domain_key,
+                    "label": display_label,
+                    "enabled": enabled,
+                    "total": total,
+                    "avg_ms": avg_ms,
+                    "cooldown": cooldown,
+                    "from_router": from_router,
+                }
+            )
+
+        return {
+            "router_active": bool(router_mod is not None and router_map),
+            "router_module_loaded": router_mod is not None,
+            "domains": domains_out,
+            "total_enabled": sum(d["enabled"] for d in domains_out),
+            "total_sources": sum(d["total"] for d in domains_out),
+            "total_cooldown": sum(d["cooldown"] for d in domains_out),
+        }
+
+    def refresh_source_pool_health(self) -> dict[str, Any]:
+        snap = self.collect_source_pool_health()
+        self._last_source_pool_health = snap
+        if hasattr(self, "source_pool_grid"):
+            while self.source_pool_grid.count():
+                it = self.source_pool_grid.takeAt(0)
+                cw = it.widget()
+                if cw is not None:
+                    cw.hide()
+                    cw.setParent(None)
+                    cw.deleteLater()
+
+            for idx, dom in enumerate(snap["domains"]):
+                cell = _HealthCell(self.source_pool_card)
+                cell.setObjectName(f"sourcePoolCell_{dom['key']}")
+                cell.setMinimumHeight(56)
+                cl = QVBoxLayout(cell)
+                cl.setContentsMargins(10, 7, 10, 7)
+                cl.setSpacing(3)
+
+                top_row = QHBoxLayout()
+                top_row.setContentsMargins(0, 0, 0, 0)
+                top_row.setSpacing(6)
+                name_lbl = QLabel(dom["label"], cell)
+                nf = QFont(name_lbl.font())
+                nf.setWeight(QFont.Weight.DemiBold)
+                name_lbl.setFont(nf)
+                name_lbl.setMinimumHeight(20)
+                top_row.addWidget(name_lbl, 1)
+
+                cd_n = int(dom["cooldown"])
+                en_n = int(dom["enabled"])
+                ms_n = int(dom["avg_ms"])
+                if cd_n > 0:
+                    badge = StatusBadge(f"冷却 {cd_n}", "warn", cell)
+                elif en_n <= 0:
+                    badge = StatusBadge("未启用", "muted", cell)
+                elif ms_n > 0:
+                    badge = StatusBadge("正常", "ok", cell)
+                else:
+                    badge = StatusBadge("就绪", "ok", cell)
+                top_row.addWidget(badge)
+                cl.addLayout(top_row)
+
+                lat_txt = f"延迟 {ms_n} ms" if ms_n > 0 else "待测速"
+                cool_txt = f" · 冷却 {cd_n} 源" if cd_n > 0 else " · 0 冷却"
+                meta_lbl = QLabel(f"启用 {en_n}/{dom['total']} 源 · {lat_txt}{cool_txt}", cell)
+                meta_lbl.setProperty("role", "muted")
+                meta_lbl.setMinimumHeight(18)
+                cl.addWidget(meta_lbl)
+
+                self.source_pool_grid.addWidget(cell, idx // 3, idx % 3)
+                cell.show()
+
+        if hasattr(self, "source_pool_summary_lbl"):
+            mode_txt = "实时健康路由" if snap["router_active"] else "内置基数巡检"
+            cd_total = int(snap["total_cooldown"])
+            cool_summary = f"熔断冷却 {cd_total} 源" if cd_total > 0 else "当前无熔断冷却节点"
+            self.source_pool_summary_lbl.setText(
+                f"六大资源域已启用 {snap['total_enabled']}/{snap['total_sources']} 源 ｜ {mode_txt} ｜ {cool_summary}"
+            )
+        return snap
+
+    def reset_source_circuit_breakers(self) -> dict[str, Any]:
+        """Idempotently clear all runtime circuit-breaker cooldowns across all 6 resource domains."""
+        base = app_dir()
+        now_ts = time.time()
+        recovered = 0
+        router_used = False
+
+        router_mod = self._load_source_health_router()
+        if router_mod is not None:
+            for fn_name in (
+                "reset_all_breakers",
+                "reset_circuit_breakers",
+                "reset_all",
+                "clear_cooldowns",
+                "reset",
+            ):
+                fn = getattr(router_mod, fn_name, None)
+                if callable(fn):
+                    try:
+                        res = fn(base_dir=base)
+                    except TypeError:
+                        try:
+                            res = fn()
+                        except Exception:
+                            res = None
+                    except Exception:
+                        res = None
+                    router_used = True
+                    if isinstance(res, int) and not isinstance(res, bool):
+                        recovered += max(0, res)
+                    elif isinstance(res, dict):
+                        recovered += max(0, int(res.get("recovered", res.get("reset_count", 0)) or 0))
+                    break
+            if not router_used:
+                for getter_name in ("shared_source_health_router", "get_router", "default_router", "router"):
+                    cand = getattr(router_mod, getter_name, None)
+                    inst = cand() if callable(cand) else cand
+                    if inst is None:
+                        continue
+                    for m_name in ("reset_all", "reset_breakers", "clear_cooldowns", "reset"):
+                        m = getattr(inst, m_name, None)
+                        if callable(m):
+                            try:
+                                res = m()
+                                router_used = True
+                                if isinstance(res, int) and not isinstance(res, bool):
+                                    recovered += max(0, res)
+                                elif isinstance(res, dict):
+                                    recovered += max(0, int(res.get("recovered", res.get("reset_count", 0)) or 0))
+                            except Exception:
+                                pass
+                            break
+                    if router_used:
+                        break
+
+        # 1. Cinema health cache & runtime streaks
+        try:
+            from ...core import cinema_providers
+
+            cinema_providers.reset_source_health()
+        except Exception:
+            pass
+
+        # 2. Netdisk 30-min circuit breaker cooldowns
+        try:
+            from ...core import netdisk_source_health
+
+            nd_h = netdisk_source_health.NetdiskSourceHealth(base)
+            nd_changed = False
+            with nd_h._lock:
+                for sid, cur in list(nd_h._data.items()):
+                    if not isinstance(cur, dict):
+                        continue
+                    was_cool = float(cur.get("cool_until") or 0.0) > now_ts
+                    had_streak = int(cur.get("streak") or 0) > 0
+                    if was_cool or had_streak:
+                        if was_cool:
+                            recovered += 1
+                        updated = dict(cur)
+                        updated["cool_until"] = 0.0
+                        updated["streak"] = 0
+                        updated["last_error"] = ""
+                        nd_h._data[sid] = updated
+                        nd_changed = True
+                if nd_changed:
+                    nd_h.save()
+        except Exception:
+            pass
+
+        # 3. BT / Resource 24h circuit breaker cooldowns
+        try:
+            from ...core import bt_source_health
+
+            bt_cb = bt_source_health.SourceCircuitBreaker(base)
+            bt_changed = False
+            for sid, cur in list(bt_cb._data.items()):
+                if not isinstance(cur, dict):
+                    continue
+                was_cool = float(cur.get("cool_until") or 0.0) > now_ts
+                had_fails = int(cur.get("fails") or 0) > 0
+                if was_cool or had_fails:
+                    if was_cool:
+                        recovered += 1
+                    updated = dict(cur)
+                    updated["cool_until"] = 0.0
+                    updated["fails"] = 0
+                    updated["last_error"] = ""
+                    bt_cb._data[sid] = updated
+                    bt_changed = True
+            if bt_changed:
+                bt_cb.save()
+        except Exception:
+            pass
+
+        # 4. Extension media source cooldown tracker
+        try:
+            from ...core import vhub_registry
+
+            ht = vhub_registry.health_tracker()
+            for s in vhub_registry.all_manageable_sources():
+                adp = vhub_registry.get_adapter(s.key)
+                mirrors = tuple(getattr(adp, "mirrors", ()) or ()) or (str(getattr(s, "entry_url", "") or ""),)
+                if any(m and ht.is_in_cooldown(s.key, m) for m in mirrors):
+                    recovered += 1
+            ht.reset()
+        except Exception:
+            pass
+
+        self.refresh_source_pool_health()
+        self.refresh_subsystem_health()
+        msg = (
+            f"已重置熔断缓存，恢复 {recovered} 个冷却节点"
+            if recovered > 0
+            else "熔断缓存已重置，当前无冷却节点"
+        )
+        if hasattr(self._host, "toast_requested"):
+            self._host.toast_requested.emit(msg)
+        return {"ok": True, "recovered": recovered, "router_used": router_used}
+
     _SUBSYSTEM_DB_LABELS: dict[str, str] = {
         "library.db": "作品库",
         "cinema_state.db": "影院",
@@ -2473,6 +3020,7 @@ class ControlCenterPage(QWidget):
         bt_txt = bt_policy.bt_status_summary(bt_cap)
         self.kernel_lbl.setText(" · ".join(v_parts + [bt_txt]))
         self._refresh_toolchain_pills()
+        self.refresh_source_pool_health()
         self.refresh_subsystem_health()
         self._refresh_rollback_button()
 
@@ -2490,7 +3038,9 @@ class ControlCenterPage(QWidget):
             row = _HealthCell()
             rl = QHBoxLayout(row)
             rl.setContentsMargins(10, 6, 10, 6)
-            rl.addWidget(QLabel(lbl, row))
+            pl_lbl = QLabel(lbl, row)
+            pl_lbl.setMinimumHeight(20)
+            rl.addWidget(pl_lbl)
             rl.addStretch(1)
             if pr is None:
                 rl.addWidget(StatusBadge("未探测", "muted", row))
