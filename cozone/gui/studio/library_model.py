@@ -5,11 +5,14 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import threading
 import time
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRect, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRect, QRectF, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -25,10 +28,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QAbstractItemView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
-from ...core.library import author_label
+from ...core.library import author_label, kind_of
 from ..library_presentation import _fmt_date, _label_platform, tag_list, thumb_source, type_badge
+from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
-from ..thumbs import ThumbLoader
+from ..thumbs import ThumbLoader, cache_dir, find_ffmpeg, read_image_scaled
 from .motion import motion_enabled
 from .theme import mono_font, platform_accent, studio_theme
 from .widgets import _bind_theme_changed, paint_checkbox_indicator
@@ -40,6 +44,144 @@ _TILE_IMG_H = 148
 _TILE_H = 212
 _ROLE_ROW = Qt.UserRole
 _ROLE_THUMB_STATE = Qt.UserRole + 1
+_FIRST_SCREEN_ROWS = 24
+_DEFERRED_REQ_BATCH = 12
+_FRAME_PIX_BUDGET = 12
+_FRAME_BUDGET_MS = 4.0
+WINDOWS_CREATE_NO_WINDOW = 0x08000000
+
+
+def _subprocess_creationflags(platform: str | None = None, extra_flags: int = 0) -> int:
+    """Return subprocess creationflags injecting CREATE_NO_WINDOW (0x08000000) on Windows."""
+    plat = sys.platform if platform is None else str(platform)
+    flags = int(extra_flags or 0)
+    if plat == "win32":
+        flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", WINDOWS_CREATE_NO_WINDOW)) | WINDOWS_CREATE_NO_WINDOW
+    return flags
+
+
+def probe_video_duration_ffprobe(
+    video_path: str | os.PathLike,
+    *,
+    ffprobe_exe: str | None = None,
+    timeout: float = 8.0,
+    platform: str | None = None,
+) -> float:
+    """Probe video duration in seconds via ffprobe without flashing a console window on Windows."""
+    src = str(video_path or "").strip()
+    if not src:
+        return 0.0
+    exe = ffprobe_exe or shutil.which("ffprobe")
+    if not exe:
+        return 0.0
+    cmd = [
+        exe,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        src,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=max(0.5, float(timeout)),
+            creationflags=_subprocess_creationflags(platform),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    if proc.returncode != 0:
+        return 0.0
+    try:
+        val = float((proc.stdout or "").strip().splitlines()[0])
+    except (IndexError, TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) and val > 0.0 else 0.0
+
+
+def extract_video_thumbnail_ffmpeg(
+    video_path: str | os.PathLike,
+    out_path: str | os.PathLike | None = None,
+    *,
+    long_side: int = 220,
+    ffmpeg_exe: str | None = None,
+    ffprobe_exe: str | None = None,
+    timeout: float = 15.0,
+    platform: str | None = None,
+) -> QImage | None:
+    """Extract one scaled representative video frame via ffmpeg/ffprobe with Windows CREATE_NO_WINDOW."""
+    src = str(video_path or "").strip()
+    if not src:
+        return None
+    exe = ffmpeg_exe or shutil.which("ffmpeg") or find_ffmpeg()
+    if not exe:
+        return None
+    dur = probe_video_duration_ffprobe(src, ffprobe_exe=ffprobe_exe, timeout=min(5.0, timeout), platform=platform)
+    seeks = ("0",) if (0.0 < dur < 1.2) else ("1", "0")
+    side = max(64, int(long_side or 220))
+    vf = f"scale=w={side}:h={side}:force_original_aspect_ratio=decrease"
+    owned_tmp = out_path is None
+    if out_path is not None:
+        tmp_jpg = Path(out_path)
+    else:
+        tmp_jpg = cache_dir() / f"s07_vthumb_{os.getpid()}_{threading.get_ident()}.jpg"
+    try:
+        for ss in seeks:
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-ss",
+                ss,
+                "-i",
+                src,
+                "-frames:v",
+                "1",
+                "-an",
+                "-vf",
+                vf,
+                "-q:v",
+                "4",
+                "-f",
+                "image2",
+                str(tmp_jpg),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=max(0.5, float(timeout)),
+                    creationflags=_subprocess_creationflags(platform),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode == 0 and tmp_jpg.is_file() and tmp_jpg.stat().st_size > 0:
+                img = read_image_scaled(tmp_jpg, side)
+                if img is not None and not img.isNull():
+                    return img
+            if owned_tmp:
+                try:
+                    tmp_jpg.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    finally:
+        if owned_tmp:
+            try:
+                tmp_jpg.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
 
 
 def _reveal_file_or_folder(path: str) -> bool:
@@ -49,7 +191,10 @@ def _reveal_file_or_folder(path: str) -> bool:
     if sys.platform == "win32" and os.path.isfile(p):
         try:
             exe = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe")
-            subprocess.Popen(f'"{exe}" /select,"{p}"')
+            subprocess.Popen(
+                f'"{exe}" /select,"{p}"',
+                creationflags=_subprocess_creationflags(),
+            )
             return True
         except OSError:
             pass
@@ -76,6 +221,79 @@ class StudioLibraryModel(QAbstractListModel):
         self._pending: set[str] = set()
         self._failed: set[str] = set()
         self._has_more = False
+        self._visible_range: tuple[int, int] = (0, _FIRST_SCREEN_ROWS - 1)
+        self._defer_all_requests: bool = False
+        self._frame_req_sent: int = 0
+        self._frame_req_ts: float = 0.0
+        self._deferred_requests: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._ready_queue: OrderedDict[str, object] = OrderedDict()
+        self._dirty_thumb_rows: set[int] = set()
+        self._frame_pix_converted: int = 0
+        self._frame_pix_ts: float = 0.0
+        self._ffmpeg_exe: str | None = None
+        self._ffprobe_exe: str | None = None
+        self._ffmpeg_retried: set[str] = set()
+        self._fallback_workers: list[FnWorker] = []
+        self.batched_data_changed_emits: int = 0
+        self.deferred_request_count: int = 0
+
+        self._defer_req_timer = QTimer(self)
+        self._defer_req_timer.setInterval(16)
+        self._defer_req_timer.timeout.connect(self._flush_deferred_requests)
+
+        self._thumb_batch_timer = QTimer(self)
+        self._thumb_batch_timer.setInterval(16)
+        self._thumb_batch_timer.timeout.connect(self._flush_ready_thumbs_frame)
+
+    def _cancel_fallback_workers(self) -> None:
+        active = list(self._fallback_workers)
+        self._fallback_workers.clear()
+        for fb_wk in active:
+            try:
+                fb_wk.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(fb_wk.done)
+            except Exception:
+                pass
+            try:
+                release(fb_wk)
+            except Exception:
+                pass
+
+    def _reset_async_queues(self) -> None:
+        self._deferred_requests.clear()
+        self._ready_queue.clear()
+        self._dirty_thumb_rows.clear()
+        self._ffmpeg_retried.clear()
+        self._frame_req_sent = 0
+        self._frame_pix_converted = 0
+        if self._defer_req_timer.isActive():
+            self._defer_req_timer.stop()
+        if self._thumb_batch_timer.isActive():
+            self._thumb_batch_timer.stop()
+        self._cancel_fallback_workers()
+
+    def shutdown(self) -> None:
+        self._reset_async_queues()
+
+    def set_visible_row_range(self, first_row: int, last_row: int, *, overscan: int = 8) -> None:
+        """Update first-screen / viewport row range so visible thumbnails are prioritized."""
+        lo = max(0, int(first_row) - max(0, int(overscan)))
+        hi = max(lo, int(last_row) + max(0, int(overscan)))
+        self._visible_range = (lo, hi)
+        if not self._defer_all_requests and self._deferred_requests and not self._defer_req_timer.isActive():
+            self._defer_req_timer.start()
+
+    def set_defer_thumb_requests(self, defer: bool) -> None:
+        """Defer non-urgent ThumbLoader dispatch during synchronous showEvent / hidden state."""
+        self._defer_all_requests = bool(defer)
+        if self._defer_all_requests:
+            if self._defer_req_timer.isActive():
+                self._defer_req_timer.stop()
+        elif self._deferred_requests and not self._defer_req_timer.isActive():
+            self._defer_req_timer.start()
 
     def _rebuild_id_index(self) -> None:
         self._id_to_row = {int(r.get("id") or 0): i for i, r in enumerate(self.rows)}
@@ -87,6 +305,7 @@ class StudioLibraryModel(QAbstractListModel):
         self._has_more = bool(has_more)
         self._loader.cancel_all()
         self._pending.clear()
+        self._reset_async_queues()
         self.endResetModel()
 
     def sync_rows(self, rows: list[dict], *, has_more: bool = False) -> bool:
@@ -148,8 +367,10 @@ class StudioLibraryModel(QAbstractListModel):
 
     def clear_cache(self) -> None:
         self._pix.clear()
+        self._pix_loaded_at.clear()
         self._pending.clear()
         self._failed.clear()
+        self._reset_async_queues()
 
     def canFetchMore(self, parent: QModelIndex = QModelIndex()) -> bool:
         if parent.isValid():
@@ -193,8 +414,22 @@ class StudioLibraryModel(QAbstractListModel):
                 return self._pix[key]
             src = thumb_source(r)
             if src and key not in self._pending and key not in self._failed:
+                row_idx = index.row()
+                lo, hi = self._visible_range
+                now = time.perf_counter()
+                if (now - self._frame_req_ts) >= 0.016:
+                    self._frame_req_ts = now
+                    self._frame_req_sent = 0
+                in_first_screen = lo <= row_idx <= hi
                 self._pending.add(key)
-                self._loader.request(key, src)
+                if not self._defer_all_requests and in_first_screen and self._frame_req_sent < _FIRST_SCREEN_ROWS:
+                    self._frame_req_sent += 1
+                    self._loader.request(key, src)
+                else:
+                    self._deferred_requests[key] = (src, row_idx)
+                    self.deferred_request_count += 1
+                    if not self._defer_all_requests and not self._defer_req_timer.isActive():
+                        self._defer_req_timer.start()
             return None
         if role == _ROLE_THUMB_STATE:
             key = str(r.get("id") or "")
@@ -213,26 +448,173 @@ class StudioLibraryModel(QAbstractListModel):
             return "\n".join(x for x in (f"{plat} · {author} · {dt}", cap) if x)
         return None
 
-    def _on_thumb_ready(self, key: str, image: object) -> None:
+    def _flush_deferred_requests(self) -> None:
+        if self._defer_all_requests or not self._deferred_requests:
+            if not self._deferred_requests and self._defer_req_timer.isActive():
+                self._defer_req_timer.stop()
+            return
+        t0 = time.perf_counter()
+        lo, hi = self._visible_range
+        center = (lo + hi) * 0.5
+        ranked_keys = sorted(
+            self._deferred_requests.keys(),
+            key=lambda k: (
+                0 if (lo <= self._deferred_requests[k][1] <= hi) else 1,
+                abs(self._deferred_requests[k][1] - center),
+            ),
+        )
+        sent = 0
+        for key in ranked_keys:
+            if sent >= _DEFERRED_REQ_BATCH or (time.perf_counter() - t0) * 1000.0 >= 2.5:
+                break
+            entry = self._deferred_requests.pop(key, None)
+            if entry is None:
+                continue
+            src, _row_idx = entry
+            if key in self._pix or key in self._failed:
+                self._pending.discard(key)
+                continue
+            self._loader.request(key, src)
+            sent += 1
+        if not self._deferred_requests and self._defer_req_timer.isActive():
+            self._defer_req_timer.stop()
+
+    def _maybe_start_ffmpeg_fallback(self, key: str) -> bool:
+        if key in self._ffmpeg_retried:
+            return False
+        try:
+            idx = self.index_of_id(int(key))
+        except ValueError:
+            return False
+        row = self.row_at(idx)
+        if not isinstance(row, dict):
+            return False
+        src = thumb_source(row)
+        if not src or kind_of(src) != "video" or not os.path.isfile(src):
+            return False
+        if find_ffmpeg() is not None and self._ffmpeg_exe is None:
+            return False
+        eff_ffmpeg = self._ffmpeg_exe or shutil.which("ffmpeg")
+        if not eff_ffmpeg:
+            return False
+        self._ffmpeg_retried.add(key)
+        self._pending.add(key)
+        side = int(getattr(self._loader, "long_side", 220) or 220)
+        eff_ffprobe = self._ffprobe_exe
+
+        def _work(stop):
+            if stop():
+                return None
+            return extract_video_thumbnail_ffmpeg(
+                src,
+                long_side=side,
+                ffmpeg_exe=eff_ffmpeg,
+                ffprobe_exe=eff_ffprobe,
+            )
+
+        fb_wk = FnWorker(_work, abandon=True)
+        self._fallback_workers.append(fb_wk)
+        fb_wk.done.connect(
+            lambda res, _err, k=key, wk=fb_wk: self._on_fallback_thumb_done(k, res, wk),
+            Qt.QueuedConnection,
+        )
+        fb_wk.start()
+        return True
+
+    def _on_fallback_thumb_done(self, key: str, img: object, fb_wk: FnWorker) -> None:
+        if fb_wk in self._fallback_workers:
+            self._fallback_workers.remove(fb_wk)
+        release(fb_wk)
+        self._on_thumb_ready(key, img)
+
+    def _ingest_one_thumb(self, key: str, image: object) -> None:
         self._pending.discard(key)
+        self._deferred_requests.pop(key, None)
         if isinstance(image, QImage) and not image.isNull():
+            self._failed.discard(key)
             self._pix[key] = QPixmap.fromImage(image)
             self._pix_loaded_at[key] = time.perf_counter()
-            # Keep memory bounded for very large libraries
             if len(self._pix) > 500:
                 oldest = next(iter(self._pix))
                 if oldest != key:
                     self._pix.pop(oldest, None)
                     self._pix_loaded_at.pop(oldest, None)
         else:
+            if self._maybe_start_ffmpeg_fallback(key):
+                return
             self._failed.add(key)
         try:
             idx = self.index_of_id(int(key))
         except ValueError:
             idx = -1
         if idx >= 0:
-            mi = self.index(idx, 0)
-            self.dataChanged.emit(mi, mi, [Qt.DecorationRole, _ROLE_THUMB_STATE])
+            self._dirty_thumb_rows.add(idx)
+
+    def _emit_coalesced_thumb_changes(self) -> None:
+        if not self._dirty_thumb_rows or not self.rows:
+            self._dirty_thumb_rows.clear()
+            return
+        max_idx = len(self.rows) - 1
+        valid_rows = sorted(r for r in self._dirty_thumb_rows if 0 <= r <= max_idx)
+        self._dirty_thumb_rows.clear()
+        if not valid_rows:
+            return
+        roles = [Qt.DecorationRole, _ROLE_THUMB_STATE]
+        run_start = valid_rows[0]
+        run_end = valid_rows[0]
+        for row_idx in valid_rows[1:]:
+            if row_idx <= run_end + 2:
+                run_end = row_idx
+            else:
+                self.batched_data_changed_emits += 1
+                self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+                run_start = run_end = row_idx
+        self.batched_data_changed_emits += 1
+        self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+
+    def _flush_ready_thumbs_frame(self) -> None:
+        t0 = time.perf_counter()
+        if self._ready_queue:
+            lo, hi = self._visible_range
+            prioritized: list[str] = []
+            deferred_tail: list[str] = []
+            for k in self._ready_queue.keys():
+                try:
+                    r_idx = self.index_of_id(int(k))
+                except ValueError:
+                    r_idx = -1
+                if lo <= r_idx <= hi:
+                    prioritized.append(k)
+                else:
+                    deferred_tail.append(k)
+            converted = 0
+            for key in prioritized + deferred_tail:
+                if converted >= _FRAME_PIX_BUDGET or (time.perf_counter() - t0) * 1000.0 >= _FRAME_BUDGET_MS:
+                    break
+                image = self._ready_queue.pop(key, None)
+                self._ingest_one_thumb(key, image)
+                converted += 1
+        self._emit_coalesced_thumb_changes()
+        if not self._ready_queue and not self._dirty_thumb_rows and self._thumb_batch_timer.isActive():
+            self._thumb_batch_timer.stop()
+
+    def _on_thumb_ready(self, key: str, image: object) -> None:
+        now = time.perf_counter()
+        if (now - self._frame_pix_ts) >= 0.016:
+            self._frame_pix_ts = now
+            self._frame_pix_converted = 0
+        if not self._ready_queue and self._frame_pix_converted < _FRAME_PIX_BUDGET:
+            t0 = time.perf_counter()
+            self._ingest_one_thumb(key, image)
+            self._frame_pix_converted += 1
+            if (time.perf_counter() - t0) * 1000.0 >= _FRAME_BUDGET_MS:
+                self._frame_pix_converted = _FRAME_PIX_BUDGET
+        else:
+            self._pending.discard(key)
+            self._deferred_requests.pop(key, None)
+            self._ready_queue[key] = image
+        if (self._dirty_thumb_rows or self._ready_queue) and not self._thumb_batch_timer.isActive():
+            self._thumb_batch_timer.start()
 
 
 def _is_qt_valid(obj: object) -> bool:

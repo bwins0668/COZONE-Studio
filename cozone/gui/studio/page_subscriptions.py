@@ -25,9 +25,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -53,7 +56,7 @@ from ...core.subscriptions import (
     subscription_url,
 )
 from ..qthreads import FnWorker, disconnect_all, release
-from .motion import FadeSlideStack
+from .motion import AnimatedProgressTracker, FadeSlideStack, ShimmerSkeleton, animate_variant
 from .theme import studio_theme
 from .widgets import (
     EmptyState,
@@ -104,7 +107,7 @@ def _is_qt_valid(obj: object) -> bool:
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-    h = str(hex_color or "#000000").strip().lstrip("#")
+    h = str(hex_color or "").strip().lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     if len(h) != 6:
@@ -662,11 +665,12 @@ class SubscriptionsPage(QWidget):
     open_library_new = Signal(str)       # sub_key
     inspect_requested = Signal(str, object)
 
-    def __init__(self, host_obj, parent: QWidget | None = None):
+    def __init__(self, host_obj, parent: QWidget | None = None, *, defer_initial_load: bool = False):
         super().__init__(parent)
         self._host = host_obj
         self._shut = False
         self._filter = "all"
+        self._initial_loading: bool = bool(defer_initial_load)
         self._kw_store = KeywordWatchStore(_settings.app_dir())
         self._kw_workers: list[FnWorker] = []
         self._poll_workers: list[FnWorker] = []
@@ -678,6 +682,8 @@ class SubscriptionsPage(QWidget):
         self._kw_selected_ids: set[str] = set()
         self._kw_checks: dict[str, QCheckBox] = {}
         self._refreshing_keys: set[str] = set()
+        self._refresh_batch_keys: list[str] = []
+        self._refresh_prog_tracker = AnimatedProgressTracker(smoothing=0.28)
         self._refresh_errors: dict[str, str] = {}
         self._refresh_state: dict[str, str] = {}
         self._last_success_at: dict[str, float] = {}
@@ -789,6 +795,31 @@ class SubscriptionsPage(QWidget):
         f_row.addWidget(self.retry_failed_btn)
         cl.addLayout(f_row)
 
+        # Smooth batch refresh progress indicator ("正在检查 X/Y 个订阅…")
+        self.refresh_progress_bar = StudioCard(creators_page, padding=(12, 8, 12, 8), spacing=6)
+        self.refresh_progress_bar.setObjectName("subscriptionsRefreshProgress")
+        rpl = self.refresh_progress_bar.body_layout()
+        rp_top = QHBoxLayout()
+        rp_top.setContentsMargins(0, 0, 0, 0)
+        rp_top.setSpacing(8)
+        self.refresh_progress_badge = StatusBadge("检查中", "accent", self.refresh_progress_bar)
+        self.refresh_progress_lbl = QLabel("", self.refresh_progress_bar)
+        self.refresh_progress_pct_lbl = QLabel("", self.refresh_progress_bar)
+        self.refresh_progress_pct_lbl.setProperty("role", "muted")
+        rp_top.addWidget(self.refresh_progress_badge)
+        rp_top.addWidget(self.refresh_progress_lbl, 1)
+        rp_top.addWidget(self.refresh_progress_pct_lbl)
+        rpl.addLayout(rp_top)
+        self.refresh_prog_widget = QProgressBar(self.refresh_progress_bar)
+        self.refresh_prog_widget.setRange(0, 1000)
+        self.refresh_prog_widget.setValue(0)
+        self.refresh_prog_widget.setTextVisible(False)
+        self.refresh_prog_widget.setFixedHeight(4)
+        self.refresh_prog_widget.setStyleSheet(self._progress_bar_qss())
+        rpl.addWidget(self.refresh_prog_widget)
+        self.refresh_progress_bar.hide()
+        cl.addWidget(self.refresh_progress_bar)
+
         # Creators multi-select floating dock strip
         self._sub_batch_bar = QFrame(creators_page)
         self._sub_batch_bar.setObjectName("studioFloatingDock")
@@ -816,15 +847,23 @@ class SubscriptionsPage(QWidget):
         self._sub_batch_bar.hide()
         cl.addWidget(self._sub_batch_bar)
 
-        scroll = QScrollArea(creators_page)
+        self.creators_content_stack = QStackedWidget(creators_page)
+        scroll = QScrollArea(self.creators_content_stack)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        self._creators_scroll = scroll
         self._grid_host = QWidget(scroll)
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(0, 2, 4, 2)
         self._grid.setSpacing(10)
         scroll.setWidget(self._grid_host)
-        cl.addWidget(scroll, 1)
+        self.creators_content_stack.addWidget(scroll)
+        self.loading_skeleton = ShimmerSkeleton(self.creators_content_stack, rows=4, card_height=68)
+        self.loading_skeleton.setObjectName("subscriptionsShimmerSkeleton")
+        self.loading_skeleton.setMinimumHeight(120)
+        self.loading_skeleton.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.creators_content_stack.addWidget(self.loading_skeleton)
+        cl.addWidget(self.creators_content_stack, 1)
         self.mode_stack.addWidget(creators_page)
 
         # Page 1: Netdisk Keyword Watch (v0.61)
@@ -902,21 +941,32 @@ class SubscriptionsPage(QWidget):
         self._kw_batch_bar.hide()
         kl.addWidget(self._kw_batch_bar)
 
-        kw_scroll = QScrollArea(kw_page)
+        self.kw_content_stack = QStackedWidget(kw_page)
+        kw_scroll = QScrollArea(self.kw_content_stack)
         kw_scroll.setWidgetResizable(True)
         kw_scroll.setFrameShape(QFrame.NoFrame)
+        self._kw_scroll = kw_scroll
         self._kw_host = QWidget(kw_scroll)
         self._kw_lay = QVBoxLayout(self._kw_host)
         self._kw_lay.setContentsMargins(0, 2, 4, 2)
         self._kw_lay.setSpacing(10)
         kw_scroll.setWidget(self._kw_host)
-        kl.addWidget(kw_scroll, 1)
+        self.kw_content_stack.addWidget(kw_scroll)
+        self.kw_loading_skeleton = ShimmerSkeleton(self.kw_content_stack, rows=3, card_height=64)
+        self.kw_loading_skeleton.setObjectName("keywordWatchShimmerSkeleton")
+        self.kw_loading_skeleton.setMinimumHeight(120)
+        self.kw_loading_skeleton.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.kw_content_stack.addWidget(self.kw_loading_skeleton)
+        kl.addWidget(self.kw_content_stack, 1)
         self.mode_stack.addWidget(kw_page)
 
         self._host.subscriptions_changed.connect(self.refresh)
         self._host.library_changed.connect(self.refresh)
         _bind_theme_changed(self, "apply_theme")
-        self.refresh()
+        if self._initial_loading:
+            self.set_loading(True)
+        else:
+            self.refresh()
 
     # ------------------------------------------------------------------ refresh state persistence & helpers
     def _refresh_state_path(self) -> Path:
@@ -1125,17 +1175,101 @@ class SubscriptionsPage(QWidget):
             if error:
                 self._refresh_errors[key] = error[:300]
         if not self._shut:
+            self._sync_refresh_progress_ui()
             self._last_creator_sig = None
             self.refresh()
+
+    @property
+    def is_loading(self) -> bool:
+        return bool(
+            self._initial_loading
+            or getattr(self._host, "subs", None) is None
+            or bool(getattr(self._host, "subs_loading", False))
+        )
+
+    def set_loading(self, active: bool) -> None:
+        """Toggle first-load shimmer skeleton placeholder across Creators and Keyword Watch tabs."""
+        if self._shut or not _is_qt_valid(self):
+            return
+        self._initial_loading = bool(active)
+        if self._initial_loading:
+            self.creators_content_stack.setCurrentWidget(self.loading_skeleton)
+            self.kw_content_stack.setCurrentWidget(self.kw_loading_skeleton)
+        else:
+            self.creators_content_stack.setCurrentWidget(self._creators_scroll)
+            self.kw_content_stack.setCurrentWidget(self._kw_scroll)
+
+    @staticmethod
+    def _progress_bar_qss() -> str:
+        track = studio_theme.token("track")
+        accent = studio_theme.token("accent")
+        return (
+            f"QProgressBar {{ background: {track}; border: none; border-radius: 2px; max-height: 4px; min-height: 4px; }}"
+            f"QProgressBar::chunk {{ background: {accent}; border-radius: 2px; }}"
+        )
+
+    def refresh_progress_counts(self) -> tuple[int, int, int]:
+        """Return (completed_count, current_index_x, total_count_y) for active batch refresh."""
+        if not self._refreshing_keys:
+            return (0, 0, 0)
+        for k in self._refreshing_keys:
+            if k not in self._refresh_batch_keys:
+                self._refresh_batch_keys.append(k)
+        total = max(1, len(self._refresh_batch_keys))
+        remaining = sum(1 for k in self._refresh_batch_keys if k in self._refreshing_keys)
+        done_n = max(0, total - remaining)
+        cur_x = min(total, done_n + 1) if remaining > 0 else total
+        return (done_n, cur_x, total)
+
+    def _sync_refresh_progress_ui(self) -> None:
+        if not hasattr(self, "refresh_progress_bar") or not _is_qt_valid(self.refresh_progress_bar):
+            return
+        if not self._refreshing_keys:
+            self._refresh_batch_keys.clear()
+            self._refresh_prog_tracker.prune(set())
+            self.refresh_progress_bar.hide()
+            self.refresh_prog_widget.setValue(0)
+            return
+        done_n, cur_x, total = self.refresh_progress_counts()
+        self.refresh_progress_lbl.setText(f"正在检查 {cur_x}/{total} 个订阅…")
+        self.refresh_progress_pct_lbl.setText(f"已完成 {done_n}/{total}")
+        raw_pct = max(10.0, min(98.0, ((done_n + 0.35) / float(total)) * 100.0))
+        damped_pct = self._refresh_prog_tracker.value_for("sub_batch", raw_pct, animate=True)
+        target_permille = int(round(damped_pct * 10.0))
+        cur_val = self.refresh_prog_widget.value()
+        self.refresh_progress_bar.show()
+        animate_variant(
+            self.refresh_progress_bar,
+            "sub_refresh_prog",
+            cur_val,
+            target_permille,
+            lambda val: self.refresh_prog_widget.setValue(int(round(float(val))))
+            if _is_qt_valid(self.refresh_prog_widget)
+            else None,
+            duration=180,
+        )
 
     def _begin_refresh(self, keys: list[str]) -> None:
         if self._shut or not keys:
             return
-        for k in keys:
+        clean_keys = list(dict.fromkeys(k for k in keys if k))
+        if not clean_keys:
+            return
+        if not self._refreshing_keys:
+            self._refresh_batch_keys = list(clean_keys)
+            self._refresh_prog_tracker.prune(set())
+            if hasattr(self, "refresh_prog_widget"):
+                self.refresh_prog_widget.setValue(0)
+        else:
+            for k in clean_keys:
+                if k not in self._refresh_batch_keys:
+                    self._refresh_batch_keys.append(k)
+        for k in clean_keys:
             self._refreshing_keys.add(k)
             self._refresh_state[k] = "refreshing"
         if not self._poll_timer.isActive():
             self._poll_timer.start()
+        self._sync_refresh_progress_ui()
         self._last_creator_sig = None
         self.refresh()
 
@@ -1145,10 +1279,12 @@ class SubscriptionsPage(QWidget):
             return
         if not self._refreshing_keys:
             self._poll_timer.stop()
+            self._sync_refresh_progress_ui()
             return
         sched = getattr(self._host, "sched", None)
         still_active: set[str] = set()
-        subs_by_key = {s.key: s for s in list(self._host.subs)}
+        subs_raw = getattr(self._host, "subs", None)
+        subs_by_key = {s.key: s for s in list(subs_raw)} if subs_raw is not None else {}
         for k in list(self._refreshing_keys):
             s = subs_by_key.get(k)
             if s is None:
@@ -1163,6 +1299,7 @@ class SubscriptionsPage(QWidget):
             self._refreshing_keys = still_active
             if not self._refreshing_keys:
                 self._poll_timer.stop()
+            self._sync_refresh_progress_ui()
             self._last_creator_sig = None
             self.refresh()
 
@@ -1187,6 +1324,8 @@ class SubscriptionsPage(QWidget):
                 self._add_action.setIcon(studio_theme.icon("paste", "muted", 14))
             if getattr(self, "_kw_search_action", None) is not None:
                 self._kw_search_action.setIcon(studio_theme.icon("search", "muted", 14))
+            if hasattr(self, "refresh_prog_widget"):
+                self.refresh_prog_widget.setStyleSheet(self._progress_bar_qss())
             if self._drawer_panel_ref is not None:
                 panel = self._drawer_panel_ref()
                 if _is_qt_valid(panel):
@@ -1239,6 +1378,12 @@ class SubscriptionsPage(QWidget):
                 except (RuntimeError, TypeError):
                     pass
         self._refreshing_keys.clear()
+        self._refresh_batch_keys.clear()
+        if hasattr(self, "refresh_progress_bar") and _is_qt_valid(self.refresh_progress_bar):
+            self.refresh_progress_bar.hide()
+        for sk in (getattr(self, "loading_skeleton", None), getattr(self, "kw_loading_skeleton", None)):
+            if sk is not None and _is_qt_valid(sk):
+                sk.hide()
         self._cancel_and_release_workers(self._kw_workers)
         self._cancel_and_release_workers(self._poll_workers)
 
@@ -1334,7 +1479,8 @@ class SubscriptionsPage(QWidget):
     def _refresh_kpis(self) -> None:
         if not hasattr(self, "kpi_total"):
             return
-        subs = list(self._host.subs)
+        subs_raw = getattr(self._host, "subs", None)
+        subs = list(subs_raw) if subs_raw is not None else []
         try:
             watches = list(self._kw_store.load())
         except Exception:
@@ -1376,6 +1522,10 @@ class SubscriptionsPage(QWidget):
                 w.deleteLater()
         watches = self._kw_store.load()
         self._kw_batch_bar.setVisible(bool(watches))
+        if self._initial_loading or (not watches and bool(self._kw_workers)):
+            self.kw_content_stack.setCurrentWidget(self.kw_loading_skeleton)
+            return
+        self.kw_content_stack.setCurrentWidget(self._kw_scroll)
         if not watches:
             self._kw_selected_ids.clear()
             self._refresh_kpis()
@@ -1474,10 +1624,10 @@ class SubscriptionsPage(QWidget):
                 return None
             return check_keyword_watch(watch, sources, proxy=proxy)
 
-        wk = FnWorker(_work, abandon=True)
-        self._kw_workers.append(wk)
-        wk.done.connect(lambda res, err, w=wk: self._on_kw_checked(w, res, err), Qt.QueuedConnection)
-        wk.start()
+        kw_wk = FnWorker(_work, abandon=True)
+        self._kw_workers.append(kw_wk)
+        kw_wk.done.connect(lambda res, err, w=kw_wk: self._on_kw_checked(w, res, err), Qt.QueuedConnection)
+        kw_wk.start()
 
     def _check_all_keywords(self) -> None:
         if self._shut:
@@ -1489,10 +1639,10 @@ class SubscriptionsPage(QWidget):
         for w in watches[:8]:
             self._check_one_keyword(w)
 
-    def _on_kw_checked(self, worker: FnWorker, res, err) -> None:
-        if worker in self._kw_workers:
-            self._kw_workers.remove(worker)
-        release(worker)
+    def _on_kw_checked(self, kw_wk: FnWorker, res, err) -> None:
+        if kw_wk in self._kw_workers:
+            self._kw_workers.remove(kw_wk)
+        release(kw_wk)
         if self._shut or not _is_qt_valid(self):
             return
         try:
@@ -1687,6 +1837,13 @@ class SubscriptionsPage(QWidget):
     def refresh(self) -> None:
         if self._shut or not _is_qt_valid(self):
             return
+        subs_store = getattr(self._host, "subs", None)
+        if subs_store is None or bool(getattr(self._host, "subs_loading", False)):
+            self._initial_loading = True
+            self.creators_content_stack.setCurrentWidget(self.loading_skeleton)
+            return
+        self._initial_loading = False
+        self.creators_content_stack.setCurrentWidget(self._creators_scroll)
         new_counts = {}
         if self._host.library is not None:
             try:
@@ -1694,8 +1851,9 @@ class SubscriptionsPage(QWidget):
             except Exception:
                 pass
 
-        subs = list(self._host.subs)
+        subs = list(subs_store)
         self._sync_subscription_states(subs)
+        self._sync_refresh_progress_ui()
         if hasattr(self, "retry_failed_btn"):
             self.retry_failed_btn.setEnabled(bool(self.failed_subscription_keys()))
 

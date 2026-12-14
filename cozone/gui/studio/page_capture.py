@@ -40,7 +40,7 @@ from ...core.settings import QUALITY_HEIGHTS, quality_label
 from ...core.task_display import label as status_label
 from ...engines.netdisk import text_pwd
 from ..task_model import fmt_bytes
-from .motion import CollapsibleSection, FadeSlideStack
+from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
 from .theme import mono_font, studio_theme
 from .transfers_model import _STATUS_ROLE_MAP, _human_task_title
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
@@ -276,6 +276,27 @@ class CapturePage(QWidget):
         rf_top.addWidget(self.preadmit_badge, 0, Qt.AlignTop)
         rf_top.addLayout(text_col, 1)
         rf_outer.addLayout(rf_top)
+
+        self.probe_loading_row = QFrame(self.recog_frame)
+        self.probe_loading_row.setFrameShape(QFrame.NoFrame)
+        pl_lay = QHBoxLayout(self.probe_loading_row)
+        pl_lay.setContentsMargins(2, 2, 2, 2)
+        pl_lay.setSpacing(8)
+        self.probe_skeleton = ShimmerSkeleton(self.probe_loading_row, rows=1, card_height=36)
+        self.probe_skeleton.setMinimumHeight(46)
+        self.probe_skeleton.setMaximumHeight(50)
+        self.probe_skeleton.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.cancel_probe_btn = QPushButton("取消探测", self.probe_loading_row)
+        self.cancel_probe_btn.setProperty("tier", "ghost")
+        self.cancel_probe_btn.setProperty("chrome", "tool")
+        self.cancel_probe_btn.setFixedHeight(28)
+        self.cancel_probe_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_probe_btn.setToolTip("停止当前链接探测")
+        self.cancel_probe_btn.clicked.connect(self.cancel_active_probe)
+        pl_lay.addWidget(self.probe_skeleton, 1)
+        pl_lay.addWidget(self.cancel_probe_btn, 0, Qt.AlignVCenter)
+        self.probe_loading_row.hide()
+        rf_outer.addWidget(self.probe_loading_row)
 
         rf_actions = QHBoxLayout()
         rf_actions.setContentsMargins(2, 0, 2, 2)
@@ -893,6 +914,10 @@ class CapturePage(QWidget):
             self._refresh_right_dock()
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        if self._probe_worker is not None or self._probe_timer.isActive():
+            self._cancel_intent_probe()
+        if self._batch_probe_worker is not None:
+            self._cancel_batch_probe()
         if self._queue_refresh_timer.isActive():
             self._queue_refresh_timer.stop()
             self._dock_dirty = True
@@ -1391,7 +1416,47 @@ class CapturePage(QWidget):
             self._recent_row_slots[idx]["frame"].hide()
 
     # ------------------------------------------------------------------ Live Link Input & Intent Probe
+    @property
+    def is_probing(self) -> bool:
+        return bool(
+            not self._shut
+            and (
+                self._probe_worker is not None
+                or self._probe_timer.isActive()
+                or self._batch_probe_worker is not None
+            )
+        )
+
+    def _sync_probe_loading_ui(self) -> None:
+        row = getattr(self, "probe_loading_row", None)
+        if row is None:
+            return
+        if self.is_probing:
+            row.show()
+        else:
+            row.hide()
+
+    def cancel_active_probe(self) -> None:
+        was_single = self._probe_worker is not None or self._probe_timer.isActive()
+        was_batch = self._batch_probe_worker is not None
+        self._cancel_intent_probe()
+        self._cancel_batch_probe()
+        if was_single and not self._shut:
+            self.probe_detail_lbl.setProperty("role", "muted")
+            self.probe_detail_lbl.style().unpolish(self.probe_detail_lbl)
+            self.probe_detail_lbl.style().polish(self.probe_detail_lbl)
+            self.probe_detail_lbl.setText("已取消链接探测")
+            self.probe_detail_lbl.show()
+        if was_batch and not self._shut:
+            self.batch_summary_lbl.setText("已取消批量验活")
+            self.batch_probe_bar.show()
+
     def _on_link_text_changed(self) -> None:
+        if not self._applying_batch_edit:
+            if self._probe_worker is not None or self._probe_timer.isActive():
+                self._cancel_intent_probe()
+            if self._batch_probe_worker is not None:
+                self._cancel_batch_probe()
         self._update_line_count_badge()
         self._preview_timer.start()
 
@@ -1410,14 +1475,15 @@ class CapturePage(QWidget):
         self._probe_timer.stop()
         self._probe_gen += 1
         self._probe_target = ""
-        worker = self._probe_worker
+        probe_wk = self._probe_worker
         self._probe_worker = None
-        if worker is not None:
+        if probe_wk is not None:
             from ..qthreads import disconnect_all, release
 
-            worker.cancel()
-            disconnect_all(worker.done)
-            release(worker)
+            probe_wk.cancel()
+            disconnect_all(probe_wk.done)
+            release(probe_wk)
+        self._sync_probe_loading_ui()
 
     def _reset_probe_detail(self) -> None:
         self.probe_detail_lbl.clear()
@@ -1426,11 +1492,27 @@ class CapturePage(QWidget):
         self.probe_detail_lbl.style().polish(self.probe_detail_lbl)
         self.probe_detail_lbl.hide()
 
+    def start_intent_probe_now(self) -> int:
+        """Start link metadata probing immediately and return the active generation token."""
+        if self._shut:
+            return self._probe_gen
+        raw = self.link_edit.toPlainText().strip()
+        if not raw:
+            return self._probe_gen
+        self._probe_timer.stop()
+        self._probe_target = raw
+        self.recog_frame.show()
+        self.recog_collapsible.set_expanded(True)
+        self._start_intent_probe()
+        return self._probe_gen
+
     def _start_intent_probe(self) -> None:
         if self._shut:
+            self._sync_probe_loading_ui()
             return
         target = self._probe_target
         if not target or target != self.link_edit.toPlainText().strip():
+            self._sync_probe_loading_ui()
             return
         from ..qthreads import FnWorker
 
@@ -1455,23 +1537,25 @@ class CapturePage(QWidget):
 
             return probe_input_intent(target, settings=settings_obj, stop=stop)
 
-        worker = FnWorker(_run, abandon=True)
-        self._probe_worker = worker
+        probe_wk = FnWorker(_run, abandon=True)
+        self._probe_worker = probe_wk
+        self._sync_probe_loading_ui()
         QObject.connect(
-            worker,
+            probe_wk,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, g=gen, t=target, w=worker: self._on_intent_probe_done(g, t, res, err, w),
+            lambda res, err, g=gen, t=target, wk=probe_wk: self._on_intent_probe_done(g, t, res, err, wk),
             Qt.QueuedConnection,
         )
-        worker.start()
+        probe_wk.start()
 
-    def _on_intent_probe_done(self, gen: int, target: str, res: object, err: object, worker) -> None:
+    def _on_intent_probe_done(self, gen: int, target: str, res: object, err: object, probe_wk) -> None:
         from ..qthreads import release
 
-        if self._probe_worker is worker:
+        if self._probe_worker is probe_wk:
             self._probe_worker = None
-        release(worker)
+        release(probe_wk)
+        self._sync_probe_loading_ui()
         if self._shut or gen != self._probe_gen or target != self.link_edit.toPlainText().strip():
             return
         if err or res is None:
@@ -1859,6 +1943,7 @@ class CapturePage(QWidget):
                     self.probe_detail_lbl.setText("正在检查链接和剩余空间")
                     self.probe_detail_lbl.show()
                     self._probe_timer.start()
+                    self._sync_probe_loading_ui()
             self._refresh_preadmit_health(cands)
         self.recog_frame.show()
         self.recog_collapsible.set_expanded(True)
@@ -1917,16 +2002,17 @@ class CapturePage(QWidget):
 
     def _cancel_batch_probe(self) -> None:
         self._batch_probe_gen += 1
-        worker = self._batch_probe_worker
+        batch_wk = self._batch_probe_worker
         self._batch_probe_worker = None
-        if worker is not None:
+        if batch_wk is not None:
             from ..qthreads import disconnect_all, release
 
-            worker.cancel()
-            disconnect_all(worker.done)
-            release(worker)
+            batch_wk.cancel()
+            disconnect_all(batch_wk.done)
+            release(batch_wk)
         if hasattr(self, "batch_probe_btn"):
             self.batch_probe_btn.setEnabled(True)
+        self._sync_probe_loading_ui()
 
     def _reset_batch_probe_ui(self) -> None:
         self._cancel_batch_probe()
@@ -2027,23 +2113,25 @@ class CapturePage(QWidget):
 
         from ..qthreads import FnWorker
 
-        w = FnWorker(_run_batch, abandon=True)
-        self._batch_probe_worker = w
+        batch_wk = FnWorker(_run_batch, abandon=True)
+        self._batch_probe_worker = batch_wk
+        self._sync_probe_loading_ui()
         QObject.connect(
-            w,
+            batch_wk,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, g=gen, wk=w: self._on_batch_probe_done(g, wk, res, err),
+            lambda res, err, g=gen, wk=batch_wk: self._on_batch_probe_done(g, wk, res, err),
             Qt.QueuedConnection,
         )
-        w.start()
+        batch_wk.start()
 
-    def _on_batch_probe_done(self, gen: int, worker, res: object, err: object) -> None:
+    def _on_batch_probe_done(self, gen: int, batch_wk, res: object, err: object) -> None:
         from ..qthreads import release
 
-        if self._batch_probe_worker is worker:
+        if self._batch_probe_worker is batch_wk:
             self._batch_probe_worker = None
-        release(worker)
+        release(batch_wk)
+        self._sync_probe_loading_ui()
         if self._shut or gen != self._batch_probe_gen:
             return
         self.batch_probe_btn.setEnabled(True)
