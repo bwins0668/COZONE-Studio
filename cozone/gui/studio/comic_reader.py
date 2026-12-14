@@ -33,6 +33,9 @@ FITS = (("width", "适合宽度"), ("height", "适合高度"), ("original", "原
 BUDGET = 128 << 20
 TEXTURE_CACHE_MAX_PAGES = 16
 TEXTURE_CACHE_MAX_BYTES = BUDGET
+PREFETCH_BEHIND_PAGES = 1
+PREFETCH_AHEAD_PAGES = 4
+PREFETCH_CONCURRENCY = 6
 SAVE_MS = 800
 END_AGAIN_S = (0.6, 8.0)                  # (one spin of the wheel must not skip a chapter)
 _GAP = 8
@@ -277,7 +280,7 @@ class ComicCanvas(QAbstractScrollArea):
 
         queue = PictureQueue(
             _guarded_read,
-            limit=3,
+            limit=PREFETCH_CONCURRENCY,
             budget=self._textures.max_bytes,
             raw_budget=64 << 20,
             parent=self,
@@ -398,25 +401,30 @@ class ComicCanvas(QAbstractScrollArea):
         area = QRectF(0, top, 1e9, self.viewport().height())
         return [i for i, r in self._rects if r.bottom() > area.top() and r.top() < area.bottom()]
 
+    def prefetch_window(self) -> list[int]:
+        """Return ordered page indices in the active viewport + [page-1 .. page+4] prefetch window."""
+        return self._compute_window()[1]
+
     def _compute_window(self) -> tuple[list[int], list[int], set[int]]:
         n = len(self.pages)
         if n <= 0:
             return [], [], set()
         shown = self._visible() or self._spread(self.current)
-        lo, hi = min(shown), max(shown)
+        shown_set = set(shown)
+        lo = min(min(shown), self.current)
+        hi = max(max(shown), self.current)
         budget_rem = max(0, self._textures.max_pages - len(shown))
-        if self.mode == "strip":
-            ahead_n = min(6, budget_rem)
-            behind_n = min(2, max(0, budget_rem - ahead_n))
-        elif self.mode == "double":
-            ahead_n = min(4, budget_rem)
-            behind_n = min(2, max(0, budget_rem - ahead_n))
-        else:
-            ahead_n = min(3, budget_rem)
-            behind_n = min(1, max(0, budget_rem - ahead_n))
-        ahead = [i for i in range(hi + 1, min(n, hi + 1 + ahead_n))]
-        behind = [i for i in range(max(0, lo - behind_n), lo)]
-        near = list(dict.fromkeys([*shown, *ahead, *behind]))
+        ahead_want = PREFETCH_AHEAD_PAGES
+        behind_want = 2 if self.mode == "double" else PREFETCH_BEHIND_PAGES
+        if self.mode == "strip" and budget_rem >= (PREFETCH_AHEAD_PAGES + PREFETCH_BEHIND_PAGES + 2):
+            ahead_want = min(6, budget_rem - 2)
+            behind_want = 2
+        ahead_n = min(ahead_want, budget_rem)
+        behind_n = min(behind_want, max(0, budget_rem - ahead_n))
+        ahead = [i for i in range(self.current + 1, min(n, hi + 1 + ahead_n)) if i not in shown_set]
+        behind = [i for i in range(max(0, lo - behind_n), lo) if i not in shown_set]
+        cap = max(len(shown), self._textures.max_pages)
+        near = list(dict.fromkeys([*shown, *ahead, *behind]))[:cap]
         return shown, near, set(near)
 
     def _evict_far_pages(self, shown: list[int], retain_window: set[int]) -> None:
@@ -1107,8 +1115,22 @@ class ComicReader(QWidget):
         return self._jump_popup is not None and self._jump_popup.isVisible()
 
     def _hide_jump_popup(self) -> None:
-        if self._jump_popup is not None and self._jump_popup.isVisible():
+        if self._jump_popup is not None:
             self._jump_popup.hide()
+
+    def _destroy_jump_popup(self) -> None:
+        popup = self._jump_popup
+        self._jump_popup = None
+        self._jump_spin = None
+        self._jump_total = None
+        self._jump_go = None
+        if popup is not None:
+            try:
+                popup.hide()
+                popup.close()
+                popup.deleteLater()
+            except RuntimeError:
+                pass
 
     def open_page_jump(self) -> None:
         n = len(self.canvas.pages)
@@ -1294,7 +1316,7 @@ class ComicReader(QWidget):
 
     def shut(self) -> None:
         self._chapter_gen += 1
-        self._hide_jump_popup()
+        self._destroy_jump_popup()
         self.flush()
         self._save.stop()
         self.set_fullscreen(False)
