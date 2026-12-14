@@ -8,17 +8,30 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
 from typing import Iterator
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from . import live_catalog
 
+WIN_CREATE_NO_WINDOW = 0x08000000
+_TS_PACKET_BYTES = 188
+_MIN_RECORDING_BYTES = 1024
+
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_RECORDERS: set["LiveMP4Recorder"] = set()
+
+
+def ffmpeg_creationflags() -> int:
+    """Return CREATE_NO_WINDOW (0x08000000) unconditionally on Windows; 0 elsewhere."""
+    if os.name == "nt" or sys.platform == "win32":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or WIN_CREATE_NO_WINDOW)
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _track_proc(proc: subprocess.Popen) -> None:
@@ -26,20 +39,26 @@ def _track_proc(proc: subprocess.Popen) -> None:
         _ACTIVE_PROCS.add(proc)
 
 
-def _untrack_proc(proc: subprocess.Popen) -> None:
+def _untrack_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
     with _ACTIVE_PROCS_LOCK:
         _ACTIVE_PROCS.discard(proc)
 
 
-def _kill_proc(proc: subprocess.Popen | None) -> None:
+def _track_recorder(rec: "LiveMP4Recorder") -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_RECORDERS.add(rec)
+
+
+def _untrack_recorder(rec: "LiveMP4Recorder") -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_RECORDERS.discard(rec)
+
+
+def _close_proc_handles(proc: subprocess.Popen | None) -> None:
     if proc is None:
         return
-    try:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.0)
-    except Exception:
-        pass
     for attr in ("stdin", "stdout", "stderr"):
         stream = getattr(proc, attr, None)
         if stream is not None:
@@ -47,16 +66,162 @@ def _kill_proc(proc: subprocess.Popen | None) -> None:
                 stream.close()
             except Exception:
                 pass
-    _untrack_proc(proc)
 
 
-def cleanup_all_ffmpeg_processes() -> None:
-    """Terminate all active remux/recording FFmpeg subprocesses immediately."""
+def _kill_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        _close_proc_handles(proc)
+        _untrack_proc(proc)
+
+
+def _graceful_stop_proc(proc: subprocess.Popen | None, *, grace_timeout: float = 2.5) -> bool:
+    """Send 'q' to FFmpeg stdin to flush MP4/TS trailer index within bounded timeout, then reap handles."""
+    if proc is None:
+        return True
+    flushed = False
+    try:
+        if proc.poll() is not None:
+            flushed = True
+        else:
+            stdin = getattr(proc, "stdin", None)
+            budget = max(0.0, float(grace_timeout))
+            if stdin is not None and budget > 0.0:
+                try:
+                    stdin.write(b"q\n")
+                    stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=budget)
+                except Exception:
+                    pass
+            flushed = proc.poll() is not None
+            if not flushed:
+                _kill_proc(proc)
+                return False
+    finally:
+        _close_proc_handles(proc)
+        _untrack_proc(proc)
+    return flushed
+
+
+def _validate_or_cleanup_recording_file(path: Path) -> int:
+    """Verify container header & index boxes; trim incomplete tail or delete corrupt unindexed stubs."""
+    try:
+        if not path.is_file():
+            return 0
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    if size < _MIN_RECORDING_BYTES:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+
+    low_name = path.name.lower()
+    if low_name.endswith((".ts", ".m2ts")):
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(_TS_PACKET_BYTES * 2)
+            if len(head) < _TS_PACKET_BYTES * 2 or head[0] != 0x47 or head[_TS_PACKET_BYTES] != 0x47:
+                path.unlink(missing_ok=True)
+                return 0
+            aligned = (size // _TS_PACKET_BYTES) * _TS_PACKET_BYTES
+            if aligned < _MIN_RECORDING_BYTES:
+                path.unlink(missing_ok=True)
+                return 0
+            if aligned < size:
+                with path.open("r+b") as fh:
+                    fh.truncate(aligned)
+                size = aligned
+        except OSError:
+            return 0
+        return size
+
+    # ISO BMFF / fragmented MP4 (.mp4, .mp4.part): require ftyp + moov + >=1 complete mdat
+    has_ftyp = False
+    has_moov = False
+    mdat_count = 0
+    offset = 0
+    last_safe_end = 0
+    pending_moof_offset: int | None = None
+    try:
+        with path.open("rb") as fh:
+            while offset + 8 <= size:
+                fh.seek(offset)
+                hdr = fh.read(16)
+                if len(hdr) < 8:
+                    break
+                box_size, box_type = struct.unpack(">I4s", hdr[:8])
+                header_len = 8
+                if box_size == 1:
+                    if len(hdr) < 16:
+                        break
+                    box_size = struct.unpack(">Q", hdr[8:16])[0]
+                    header_len = 16
+                elif box_size == 0:
+                    box_size = size - offset
+                if box_size < header_len or offset + box_size > size:
+                    break
+                if offset == 0:
+                    if box_type != b"ftyp":
+                        break
+                    has_ftyp = True
+                elif box_type == b"moov":
+                    has_moov = True
+                elif box_type == b"moof":
+                    pending_moof_offset = offset
+                elif box_type == b"mdat":
+                    if box_size > header_len:
+                        mdat_count += 1
+                    pending_moof_offset = None
+                offset += box_size
+                if pending_moof_offset is None:
+                    last_safe_end = offset
+        if not (has_ftyp and has_moov and mdat_count >= 1) or last_safe_end < _MIN_RECORDING_BYTES:
+            path.unlink(missing_ok=True)
+            return 0
+        if last_safe_end < size:
+            with path.open("r+b") as fh:
+                fh.truncate(last_safe_end)
+            size = last_safe_end
+    except OSError:
+        return 0
+    return size
+
+
+def cleanup_all_ffmpeg_processes(grace_timeout: float = 1.8) -> None:
+    """Gracefully flush active recordings with 'q' and reap all active FFmpeg subprocesses."""
+    with _ACTIVE_PROCS_LOCK:
+        recorders = list(_ACTIVE_RECORDERS)
+        _ACTIVE_RECORDERS.clear()
+    for rec in recorders:
+        try:
+            rec.stop(cancel=False, grace_timeout=grace_timeout)
+        except Exception:
+            pass
     with _ACTIVE_PROCS_LOCK:
         procs = list(_ACTIVE_PROCS)
         _ACTIVE_PROCS.clear()
+    proc_budget = min(0.5, max(0.05, float(grace_timeout)))
     for proc in procs:
-        _kill_proc(proc)
+        _graceful_stop_proc(proc, grace_timeout=proc_budget)
 
 
 atexit.register(cleanup_all_ffmpeg_processes)
@@ -170,7 +335,7 @@ def probe_mp4_media(
             error="missing_ffmpeg",
         )
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    flags = ffmpeg_creationflags()
     strict_cmd = [
         exe,
         "-nostdin",
@@ -381,7 +546,8 @@ class LiveFFmpegRemuxSession:
             "mpegts",
             "pipe:1",
         ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags = ffmpeg_creationflags()
+        self._creationflags = flags
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -436,6 +602,23 @@ def _is_loopback_proxy_url(url: str) -> bool:
     return (sp.path or "").startswith(("/stream/", "/seg/", "/remux/", "/audio/"))
 
 
+def _normalize_ffmpeg_input(url: str) -> str:
+    """Normalize file:// URIs to native paths so Windows FFmpeg opens drive-letter paths cleanly."""
+    cleaned = str(url or "").strip()
+    try:
+        sp = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if (sp.scheme or "").lower() == "file":
+        raw_path = unquote(sp.path or "")
+        if (os.name == "nt" or sys.platform == "win32") and len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+            raw_path = raw_path[1:]
+        if sp.netloc and sp.netloc.lower() != "localhost":
+            raw_path = f"//{sp.netloc}{raw_path}"
+        return raw_path or cleaned
+    return cleaned
+
+
 class LiveMP4Recorder:
     """Fragmented-MP4 stream recorder: always produces a playable MP4 even on immediate stop."""
 
@@ -447,7 +630,7 @@ class LiveMP4Recorder:
         headers: dict[str, str] | None = None,
         ffmpeg_exe: str | None = None,
     ) -> None:
-        cleaned_url = str(url or "").strip()
+        cleaned_url = _normalize_ffmpeg_input(url)
         sp = urlsplit(cleaned_url)
         if (sp.scheme or "").lower() in ("http", "https") and not _is_loopback_proxy_url(cleaned_url):
             live_catalog.validate_public_http_url(cleaned_url)
@@ -465,7 +648,19 @@ class LiveMP4Recorder:
         self._stopped = False
         self._cancelled = False
         self._exited_before_stop = False
+        self._flushed_cleanly = False
+        self._creationflags = 0
         self._returncode: int | None = None
+
+    @property
+    def flushed_cleanly(self) -> bool:
+        with self._lock:
+            return self._flushed_cleanly
+
+    @property
+    def creationflags_used(self) -> int:
+        with self._lock:
+            return self._creationflags
 
     @property
     def cancelled(self) -> bool:
@@ -510,6 +705,12 @@ class LiveMP4Recorder:
                 "8000000",
                 *_safe_headers_arg(self._headers),
             ]
+        is_ts = self.output_path.name.lower().endswith((".ts", ".m2ts"))
+        mux_opts = (
+            ["-mpegts_flags", "+resend_headers", "-f", "mpegts"]
+            if is_ts
+            else ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"]
+        )
         cmd = [
             self._exe,
             "-hide_banner",
@@ -529,13 +730,10 @@ class LiveMP4Recorder:
             "aac",
             "-b:a",
             "128k",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
+            *mux_opts,
             str(self.output_path),
         ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags = ffmpeg_creationflags()
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -549,7 +747,10 @@ class LiveMP4Recorder:
             self._stopped = False
             self._cancelled = False
             self._exited_before_stop = False
+            self._flushed_cleanly = False
+            self._creationflags = flags
         _track_proc(proc)
+        _track_recorder(self)
         return self.output_path
 
     def wait_finished(self, timeout: float | None = None) -> tuple[Path, int, float]:
@@ -561,7 +762,8 @@ class LiveMP4Recorder:
                 pass
         return self.stop()
 
-    def stop(self, *, cancel: bool = False) -> tuple[Path, int, float]:
+    def stop(self, *, cancel: bool = False, grace_timeout: float | None = None) -> tuple[Path, int, float]:
+        _untrack_recorder(self)
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -574,25 +776,12 @@ class LiveMP4Recorder:
             if not was_running:
                 with self._lock:
                     self._exited_before_stop = True
-            try:
-                if was_running and proc.stdin is not None:
-                    proc.stdin.write(b"q\n")
-                    proc.stdin.flush()
-                    proc.wait(timeout=0.4 if cancel else 2.5)
-            except Exception:
-                pass
-            _kill_proc(proc)
+            eff_grace = float(grace_timeout) if grace_timeout is not None else (0.6 if cancel else 2.5)
+            flushed = _graceful_stop_proc(proc, grace_timeout=eff_grace)
             with self._lock:
+                self._flushed_cleanly = flushed
                 self._returncode = proc.returncode
-        size = 0
-        try:
-            if self.output_path.is_file():
-                size = self.output_path.stat().st_size
-                if size < 1024:
-                    self.output_path.unlink(missing_ok=True)
-                    size = 0
-        except OSError:
-            size = 0
+        size = _validate_or_cleanup_recording_file(self.output_path)
         return self.output_path, size, dur
 
     def verify_output(self) -> MediaProbeResult:
