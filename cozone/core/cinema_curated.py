@@ -162,7 +162,8 @@ _MACCMS_CAT_CACHE_LOCK = threading.Lock()
 _MACCMS_CAT_CACHE: dict[str, tuple[float, list[CinemaCategory]]] = {}
 _MACCMS_CAT_CACHE_TTL = 1800.0
 
-_THREAD_LOCAL = threading.local()
+_CURATED_HTTP_POOL_LOCK = threading.Lock()
+_CURATED_HTTP_POOLS: dict[str, requests.Session] = {}
 
 _INFLIGHT_GUARD = threading.Lock()
 _INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
@@ -677,22 +678,20 @@ def _deserialize_cinema_item_compact(d: dict[str, Any]) -> CinemaItem | None:
 
 
 def _get_curated_session(proxy: str | None = None) -> requests.Session:
+    """Return a shared connection-pooled Session per proxy string to eliminate repeated TLS handshakes across threads."""
     key = str(proxy or "").strip()
-    sessions: dict[str, requests.Session] | None = getattr(_THREAD_LOCAL, "sessions", None)
-    if sessions is None:
-        sessions = {}
-        _THREAD_LOCAL.sessions = sessions
-    sess = sessions.get(key)
-    if sess is None:
-        sess = requests.Session()
-        sess.trust_env = False
-        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
-        if key:
-            sess.proxies = {"http": key, "https": key}
-        sessions[key] = sess
-    return sess
+    with _CURATED_HTTP_POOL_LOCK:
+        sess = _CURATED_HTTP_POOLS.get(key)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            if key:
+                sess.proxies = {"http": key, "https": key}
+            _CURATED_HTTP_POOLS[key] = sess
+        return sess
 
 
 def _inflight_lock(base_dir: Path | None, slot: str) -> threading.Lock:
@@ -1294,8 +1293,9 @@ def fetch_maccms_vertical_items(
     fetcher: FetcherFn | None = None,
     base_dir: Path | None = None,
     force_refresh: bool = False,
+    on_partial: Callable[..., None] | None = None,
 ) -> list[CinemaItem]:
-    """Aggregate directly-playable vertical category items from top fast HTTPS MacCMS VOD sources."""
+    """Aggregate directly-playable vertical category items from Top-6 ``<1.0s`` Wave-1 MacCMS (JSON/XML) VOD sources."""
     if sources is None and _is_pytest_offline(fetcher):
         return []
     vid = str(vertical_id or "").strip().lower()
@@ -1314,15 +1314,28 @@ def fetch_maccms_vertical_items(
             if isinstance(raw_list, list) and raw_list:
                 restored = [it for it in (_deserialize_cinema_item_compact(x) for x in raw_list) if it and it.playable]
                 if restored:
+                    if callable(on_partial):
+                        from .cinema_providers import _invoke_partial_callback
+
+                        _invoke_partial_callback(on_partial, restored, 1, 1, {"cache": "warm"})
                     return restored
 
-    from .cinema_providers import fetch_cinema_catalog, rank_sources_by_health, resolver_sources_from
+    from .cinema_providers import (
+        _MACCMS_VOD_KINDS,
+        _WAVE1_FAST_COUNT,
+        _invoke_partial_callback,
+        fetch_cinema_catalog,
+        get_source_latency_ms,
+        merge_and_rank_cinema_items,
+        partition_search_waves,
+        resolver_sources_from,
+    )
     from .cinema_sources import default_cinema_sources, filter_items_for_vertical
 
     pool_src = list(sources) if sources is not None else list(default_cinema_sources())
-    maccms_all = [s for s in resolver_sources_from(pool_src) if getattr(s, "kind", "") == "maccms_json"]
-    vod_pool = (rank_sources_by_health(maccms_all) if sources is None else maccms_all)[:6]
-    if not vod_pool:
+    maccms_all = [s for s in resolver_sources_from(pool_src) if getattr(s, "kind", "") in _MACCMS_VOD_KINDS]
+    wave1_pool, wave2_pool = partition_search_waves(maccms_all, wave1_size=_WAVE1_FAST_COUNT)
+    if not wave1_pool:
         return []
 
     now_mono = time.monotonic()
@@ -1333,8 +1346,10 @@ def fetch_maccms_vertical_items(
         rem = max(0.05, deadline - time.monotonic())
         return (min(CURATED_CONNECT_TIMEOUT_SEC, rem), min(CURATED_READ_TIMEOUT_SEC, rem))
 
-    def _fetch_src(src) -> list[CinemaItem]:
+    def _fetch_src(src) -> tuple[str, list[CinemaItem]]:
+        sid = str(getattr(src, "id", "") or "")
         ep_key = str(getattr(src, "endpoint", "") or "").rstrip("/").lower()
+        t_call = time.monotonic()
         cats: list[CinemaCategory] = []
         with _MACCMS_CAT_CACHE_LOCK:
             cached = _MACCMS_CAT_CACHE.get(ep_key)
@@ -1342,7 +1357,7 @@ def fetch_maccms_vertical_items(
                 cats = list(cached[1])
         if not cats:
             if deadline - time.monotonic() <= 0.05:
-                return []
+                return sid, []
             try:
                 _init_items, fetched_cats = fetch_cinema_catalog(
                     src, category="", page=1, proxy=proxy, timeout=_timeout_for_remaining()
@@ -1352,10 +1367,10 @@ def fetch_maccms_vertical_items(
                     with _MACCMS_CAT_CACHE_LOCK:
                         _MACCMS_CAT_CACHE[ep_key] = (time.monotonic(), cats)
             except Exception:
-                return []
+                return sid, []
         cat_candidates = _resolve_vertical_category_candidates(vid, cats)
         if not cat_candidates:
-            return []
+            return sid, []
         for cat_id in cat_candidates[:2]:
             if deadline - time.monotonic() <= 0.05:
                 break
@@ -1365,28 +1380,74 @@ def fetch_maccms_vertical_items(
                 )
             except Exception:
                 continue
-            playable = [_clean_maccms_item_title(it) for it in items if it.playable]
+            call_ms = max(1, int((time.monotonic() - t_call) * 1000))
+            known_lat = get_source_latency_ms(sid) or call_ms
+            playable = [
+                replace(
+                    _clean_maccms_item_title(it),
+                    routes=tuple(rt if rt.latency_ms > 0 else replace(rt, latency_ms=known_lat) for rt in it.routes),
+                )
+                for it in items
+                if it.playable
+            ]
             filtered = filter_items_for_vertical(playable, vid)
             if filtered:
-                return filtered
-        return []
+                return sid, filtered
+        return sid, []
 
     collected: list[CinemaItem] = []
-    pool = ThreadPoolExecutor(max_workers=min(6, len(vod_pool)))
-    try:
-        futs = [pool.submit(_fetch_src, s) for s in vod_pool]
-        done, _pending = wait(futs, timeout=wave_budget)
-        for fut in done:
+    statuses_v: dict[str, str] = {}
+
+    def _run_wave(wave_srcs: list[Any], budget_sec: float) -> None:
+        if not wave_srcs or budget_sec <= 0.05:
+            return
+        done_cnt = 0
+        tot_cnt = len(wave_srcs)
+        pool = ThreadPoolExecutor(max_workers=min(_WAVE1_FAST_COUNT, tot_cnt))
+        try:
+            fut_map = {pool.submit(_fetch_src, s): s for s in wave_srcs}
             try:
-                collected.extend(fut.result())
-            except Exception:
-                continue
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+                for fut in as_completed(fut_map, timeout=budget_sec):
+                    done_cnt += 1
+                    try:
+                        sid, batch_its = fut.result()
+                    except Exception:
+                        sid = str(getattr(fut_map[fut], "id", ""))
+                        batch_its = []
+                    statuses_v[sid] = f"命中 {len(batch_its)} 条"
+                    if batch_its:
+                        collected.extend(batch_its)
+                        if callable(on_partial):
+                            snap = [it for it in merge_and_rank_cinema_items(collected) if it.playable]
+                            snap.sort(
+                                key=lambda it: (
+                                    -(it.routes[0].latency_ms if it.routes and it.routes[0].latency_ms > 0 else 950),
+                                    len(it.routes),
+                                    1 if it.poster_url else 0,
+                                ),
+                                reverse=True,
+                            )
+                            _invoke_partial_callback(on_partial, snap[:CURATED_PAGE_SIZE], done_cnt, tot_cnt, statuses_v)
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    _run_wave(wave1_pool, max(0.05, deadline - time.monotonic()))
+    if len(collected) < 6 and wave2_pool and (deadline - time.monotonic()) > 0.25:
+        _run_wave(wave2_pool[:_WAVE1_FAST_COUNT], max(0.05, deadline - time.monotonic()))
+
     if not collected:
         return []
-    merged = [it for it in merge_cinema_items(collected) if it.playable]
-    merged.sort(key=lambda it: (len(it.routes), 1 if it.poster_url else 0), reverse=True)
+    merged = [it for it in merge_and_rank_cinema_items(collected) if it.playable]
+    merged.sort(
+        key=lambda it: (
+            len(it.routes),
+            -(it.routes[0].latency_ms if it.routes and it.routes[0].latency_ms > 0 else 950),
+            1 if it.poster_url else 0,
+        ),
+        reverse=True,
+    )
     result = merged[:CURATED_PAGE_SIZE]
     if sources is None and result:
         _write_disk_cache(
@@ -1638,6 +1699,7 @@ def get_curated_vertical_items(
     sources: Iterable[Any] | None = None,
     base_dir: Path | None = None,
     force_refresh: bool = False,
+    on_partial: Callable[..., None] | None = None,
 ) -> list[CinemaItem]:
     """Return live dynamic CinemaItem list for any of the 8 Cinema verticals (offline seeds as network-down fallback)."""
     from .cinema_sources import filter_items_for_vertical
@@ -1730,6 +1792,7 @@ def get_curated_vertical_items(
                         fetcher=fetcher,
                         base_dir=base_dir,
                         force_refresh=force_refresh,
+                        on_partial=on_partial,
                     )
                 )
                 active_futs = [f for f in (f_db, f_mc) if f is not None]

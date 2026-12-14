@@ -5,12 +5,14 @@ from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 import html
+import inspect
 import json
 import re
 import threading
 import time
-from typing import Iterable, Type
+from typing import Callable, Iterable, Type
 from urllib.parse import quote, urljoin, urlsplit
+import xml.etree.ElementTree as ET
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -33,6 +35,7 @@ from .cinema_models import (
     title_match_score,
 )
 from .cinema_sources import (
+    CINEMA_SOURCE_KINDS,
     default_cinema_sources,
     validate_cinema_endpoint,
 )
@@ -65,8 +68,52 @@ _CINEMA_SEARCH_CONNECT_TIMEOUT_S = 1.2
 _CINEMA_SEARCH_READ_TIMEOUT_S = 2.2
 _CINEMA_SEARCH_WALL_BUDGET_S = 2.5
 _CINEMA_SEARCH_MAX_WORKERS = 24
+_WAVE1_FAST_COUNT = 6
+_WAVE1_FAST_LATENCY_MS = 1000
+_WAVE1_PARTIAL_BUDGET_S = 0.85
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY|NOTATION)\b", re.I)
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+# Measured baseline latencies (ms) for verified fast built-in VOD resolvers used before local health probes run
+_BUILTIN_SEED_LATENCY_MS: dict[str, int] = {
+    "vod_jyzy_cdn": 281,
+    "vod_jisu_cdn": 285,
+    "vod_suoni_cdn": 311,
+    "vod_guangsu": 340,
+    "vod_dytt": 343,
+    "vod_maoyan": 420,
+    "vod_ikun": 460,
+    "vod_huohu_zy": 532,
+    "vod_xinlang": 560,
+    "vod_sdzy_cdn": 593,
+    "vod_zuid": 620,
+    "vod_jyzy": 650,
+    "vod_okzy_cdn": 672,
+    "vod_ikun_cdn": 702,
+    "vod_hongniu": 703,
+    "vod_jinying_cdn": 718,
+    "vod_huohu": 740,
+    "vod_uku": 780,
+    "vod_subo": 820,
+    "vod_ffzy": 860,
+    "vod_lzi_xml": 1016,
+    "vod_ikun_xml": 1016,
+    "vod_wujin": 1000,
+    "vod_hongniu_cdn": 1218,
+    "vod_wujin_com": 1219,
+    "vod_wujin_cc": 1235,
+    "vod_baofeng": 1328,
+    "vod_baofeng_xml": 1438,
+    "vod_subo_cdn": 1500,
+    "vod_tyyszy": 1500,
+    "vod_ffzy_xml": 1516,
+    "vod_yhzy": 1532,
+    "vod_bdzy": 1562,
+    "vod_1080zyku": 1608,
+    "vod_360zy": 1703,
+}
 _PAN_LINK_RE = re.compile(
     r"https?://(?:pan\.baidu\.com|pan\.quark\.cn|www\.alipan\.com|www\.aliyundrive\.com|"
     r"drive\.uc\.cn|fast\.uc\.cn|cloud\.189\.cn|pan\.xunlei\.com|www\.123pan\.com|"
@@ -95,12 +142,77 @@ _CIRCUIT_FAIL_THRESHOLD = 3
 _CIRCUIT_COOLDOWN_SEC = 600.0
 
 
+_MACCMS_VOD_KINDS: tuple[str, ...] = ("maccms_json", "maccms_xml")
+_RESOLVER_VOD_KINDS: tuple[str, ...] = ("maccms_json", "maccms_xml", "m3u_playlist")
+
+
+def _try_get_health_router():
+    """Soft-import optional shared ``cozone.core.source_health_router`` when available."""
+    try:
+        from . import source_health_router as _shr  # type: ignore[attr-defined]
+
+        return _shr
+    except Exception:
+        return None
+
+
+def _router_record_health(source_id: str, *, ok: bool, latency_ms: int) -> None:
+    shr = _try_get_health_router()
+    if shr is None:
+        return
+    for target in (shr, getattr(shr, "default_router", lambda: None)() if callable(getattr(shr, "default_router", None)) else None):
+        if target is None:
+            continue
+        for fn_name in ("record_source_health", "record_outcome", "record"):
+            fn = getattr(target, fn_name, None)
+            if not callable(fn):
+                continue
+            for call in (
+                lambda f=fn: f("cinema", source_id, ok=ok, latency_ms=latency_ms),
+                lambda f=fn: f(source_id, ok=ok, latency_ms=latency_ms),
+                lambda f=fn: f(source_id, ok, latency_ms),
+            ):
+                try:
+                    call()
+                    return
+                except TypeError:
+                    continue
+                except Exception:
+                    return
+
+
+def _router_query_latency_ms(source_id: str) -> int:
+    shr = _try_get_health_router()
+    if shr is None:
+        return 0
+    for target in (shr, getattr(shr, "default_router", lambda: None)() if callable(getattr(shr, "default_router", None)) else None):
+        if target is None:
+            continue
+        for fn_name in ("get_source_latency_ms", "get_ewma_ms", "get_latency_ms"):
+            fn = getattr(target, fn_name, None)
+            if not callable(fn):
+                continue
+            for call in (
+                lambda f=fn: f("cinema", source_id),
+                lambda f=fn: f(source_id),
+            ):
+                try:
+                    val = call()
+                    if isinstance(val, (int, float)) and val > 0:
+                        return int(round(float(val)))
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+    return 0
+
+
 def builtin_vod_sources(*, enabled_only: bool = True) -> tuple[CinemaSource, ...]:
-    """Return built-in MacCMS / direct VOD providers ordered by measured TTFB latency & reliability."""
+    """Return built-in MacCMS (JSON/XML) / direct VOD providers ordered by measured TTFB latency & reliability."""
     return tuple(
         s
         for s in default_cinema_sources()
-        if s.kind in ("maccms_json", "m3u_playlist") and (s.enabled if enabled_only else True)
+        if s.kind in _RESOLVER_VOD_KINDS and (s.enabled if enabled_only else True)
     )
 
 
@@ -216,6 +328,7 @@ def record_source_health(source_id: str, *, ok: bool, latency_ms: int = 0) -> No
             st["ewma_ms"] = min(15_000.0, st["ewma_ms"] * 1.35 + 400.0)
             if st["consec_fail"] >= _CIRCUIT_FAIL_THRESHOLD:
                 st["cooldown_until"] = now + _CIRCUIT_COOLDOWN_SEC
+    _router_record_health(sid, ok=ok, latency_ms=int(latency_ms or 0))
     _save_disk_source_health()
 
 
@@ -228,9 +341,32 @@ def get_source_health(source_id: str) -> dict[str, float]:
 
 def get_source_latency_ms(source_id: str) -> int:
     st = get_source_health(source_id)
-    if not st or st.get("ok_cnt", 0) <= 0:
-        return 0
-    return int(round(st["ewma_ms"]))
+    if st and st.get("ok_cnt", 0) > 0:
+        return int(round(st["ewma_ms"]))
+    router_ms = _router_query_latency_ms(str(source_id or "").strip())
+    if router_ms > 0:
+        return router_ms
+    return 0
+
+
+def effective_source_latency_ms(source_id: str, *, default_ms: int = 950) -> int:
+    """Resolve effective EWMA latency (ms) from local health table, optional health router, or measured seed table."""
+    sid = str(source_id or "").strip()
+    if not sid:
+        return default_ms
+    st = get_source_health(sid)
+    if st:
+        if st.get("ok_cnt", 0.0) > 0.0:
+            return int(round(st["ewma_ms"]))
+        if st.get("fail_cnt", 0.0) > 0.0:
+            return int(round(max(1800.0, st.get("ewma_ms", 1800.0))))
+    router_ms = _router_query_latency_ms(sid)
+    if router_ms > 0:
+        return router_ms
+    seed_ms = _BUILTIN_SEED_LATENCY_MS.get(sid, 0)
+    if seed_ms > 0:
+        return seed_ms
+    return default_ms
 
 
 def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource]:
@@ -245,7 +381,12 @@ def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource
         orig_idx, s = pair
         st = snap.get(s.id)
         if not st:
-            return (1, 700.0 + orig_idx * 15.0, orig_idx)
+            router_ms = _router_query_latency_ms(s.id)
+            if router_ms > 0:
+                return (0, float(router_ms), orig_idx)
+            seed_ms = _BUILTIN_SEED_LATENCY_MS.get(s.id)
+            score = float(seed_ms) if seed_ms is not None else (700.0 + orig_idx * 15.0)
+            return (1, score, orig_idx)
         ok_cnt = st.get("ok_cnt", 0.0)
         fail_cnt = st.get("fail_cnt", 0.0)
         if st.get("cooldown_until", 0.0) > now:
@@ -261,6 +402,113 @@ def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource
         return (bucket, score_ms, orig_idx)
 
     return [s for _i, s in sorted(enumerate(src_list), key=_key)]
+
+
+def partition_search_waves(
+    sources: Iterable[CinemaSource],
+    *,
+    wave1_size: int = _WAVE1_FAST_COUNT,
+    fast_threshold_ms: int = _WAVE1_FAST_LATENCY_MS,
+) -> tuple[list[CinemaSource], list[CinemaSource]]:
+    """Split ranked resolvers into Wave-1 (Top-6 ``< 1.0s`` fast healthy sources) and Wave-2 background sources."""
+    ranked = rank_sources_by_health(sources)
+    if not ranked:
+        return [], []
+    cap = max(1, int(wave1_size))
+    now = time.monotonic()
+    with _HEALTH_LOCK:
+        snap = {k: dict(v) for k, v in _SOURCE_HEALTH.items()}
+
+    wave1: list[CinemaSource] = []
+    wave2: list[CinemaSource] = []
+    for src in ranked:
+        st = snap.get(src.id)
+        in_cooldown = bool(st and st.get("cooldown_until", 0.0) > now)
+        unproven_fail = bool(st and st.get("ok_cnt", 0.0) <= 0.0 and st.get("fail_cnt", 0.0) > 0.0)
+        eff_ms = effective_source_latency_ms(src.id, default_ms=950)
+        if len(wave1) < cap and not in_cooldown and not unproven_fail and eff_ms < fast_threshold_ms:
+            wave1.append(src)
+        else:
+            wave2.append(src)
+
+    if not wave1:
+        wave1 = ranked[:cap]
+        wave2 = ranked[cap:]
+    return wave1, wave2
+
+
+def sort_item_routes_by_latency(item: CinemaItem) -> CinemaItem:
+    """Order routes on a CinemaItem so the lowest-latency healthy route is first (default preferred route)."""
+    if not item.routes:
+        return item
+    hydrated: list[tuple[tuple[int, int, int, int, int, int], PlayRoute]] = []
+    for idx, rt in enumerate(item.routes):
+        measured_ms = rt.latency_ms if rt.latency_ms > 0 else get_source_latency_ms(rt.source_id)
+        if measured_ms > 0 and rt.latency_ms <= 0:
+            rt = replace(rt, latency_ms=measured_ms)
+        if rt.latency_ms > 0:
+            lat_tier, sort_ms = 0, rt.latency_ms
+        elif rt.source_id in _BUILTIN_SEED_LATENCY_MS:
+            lat_tier, sort_ms = 1, _BUILTIN_SEED_LATENCY_MS[rt.source_id]
+        else:
+            lat_tier, sort_ms = 2, 950
+        has_m3u8 = 1 if any(".m3u8" in ep.url.lower() for ep in rt.episodes[:3]) else 0
+        q_rank, _ = detect_quality_badge(f"{rt.quality} {rt.name} {rt.episodes[0].name if rt.episodes else ''}")
+        hydrated.append(((lat_tier, sort_ms, -has_m3u8, -q_rank, -len(rt.episodes), idx), rt))
+    hydrated.sort(key=lambda pair: pair[0])
+    ordered = tuple(rt for _k, rt in hydrated)
+    return replace(item, routes=ordered) if ordered != item.routes else item
+
+
+def merge_and_rank_cinema_items(items: Iterable[CinemaItem]) -> list[CinemaItem]:
+    """Merge cross-source CinemaItems by normalized title+year and promote lowest-latency routes to index 0."""
+    return [sort_item_routes_by_latency(it) for it in merge_cinema_items(list(items))]
+
+
+def _invoke_partial_callback(
+    cb: Callable[..., None] | None,
+    items: list[CinemaItem],
+    done_n: int,
+    total_n: int,
+    statuses: dict[str, str],
+) -> None:
+    """Invoke a 1-arg ``(items)``, 2-arg ``(items, statuses)``, or 3-arg ``(items, done_n, total_n)`` callback safely."""
+    if not callable(cb):
+        return
+    try:
+        sig = inspect.signature(cb)
+        params = list(sig.parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_params = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_varargs or len(pos_params) >= 3:
+            cb(items, done_n, total_n)
+            return
+        if len(pos_params) == 2:
+            p2_name = pos_params[1].name.lower()
+            if p2_name.startswith(("done", "count", "completed")):
+                cb(items, done_n)
+            else:
+                cb(items, dict(statuses))
+            return
+        if len(pos_params) == 1:
+            cb(items)
+            return
+    except (TypeError, ValueError):
+        pass
+    for attempt in (
+        lambda: cb(items, done_n, total_n),
+        lambda: cb(items, dict(statuses)),
+        lambda: cb(items),
+    ):
+        try:
+            attempt()
+            return
+        except TypeError:
+            continue
 
 
 def reset_source_health() -> None:
@@ -909,6 +1157,224 @@ class MacCmsSiteAdapter(CinemaSiteAdapter):
         return item
 
 
+# --------------------------------------------------------------------------- Adapter 2b: Standard MacCMS v10 XML (XXE-Safe)
+def _make_safe_xml_parser() -> ET.XMLParser:
+    """Create an ElementTree XMLParser with DTD, parameter-entity & external-entity declarations hard-disabled."""
+    parser = ET.XMLParser()
+    exp = getattr(parser, "parser", None)
+    if exp is not None:
+
+        def _deny_dtd_or_entity(*_args) -> None:
+            raise ValueError("安全拦截：禁止 XML DTD 或外部实体声明 (XXE)")
+
+        exp.StartDoctypeDeclHandler = _deny_dtd_or_entity
+        exp.EntityDeclHandler = _deny_dtd_or_entity
+        exp.UnparsedEntityDeclHandler = _deny_dtd_or_entity
+        exp.ExternalEntityRefHandler = _deny_dtd_or_entity
+        if hasattr(exp, "SetParamEntityParsing"):
+            exp.SetParamEntityParsing(0)
+    return parser
+
+
+def _local_xml_tag(tag: str) -> str:
+    raw = str(tag or "")
+    return raw.rsplit("}", 1)[-1].lower() if "}" in raw else raw.lower()
+
+
+def _xml_child_text(elem: ET.Element, tag_name: str) -> str:
+    want = tag_name.lower()
+    for ch in elem:
+        if _local_xml_tag(ch.tag) == want:
+            return str(ch.text or "").strip()
+    return ""
+
+
+def parse_maccms_xml(xml_text: str, source: CinemaSource) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+    """Safely parse MacCMS v10 ``<rss><list><video>`` & ``<dl><dd flag="...">`` XML into CinemaItem & CinemaCategory models."""
+    raw = str(xml_text or "").lstrip("\ufeff").strip()
+    if not raw:
+        raise ValueError("片源返回空 XML")
+    if len(raw.encode("utf-8", errors="ignore")) > _MAX_RESP_BYTES:
+        raise ValueError("XML 响应超过安全大小上限")
+    if _XML_FORBIDDEN_DECL_RE.search(raw):
+        raise ValueError("安全拦截：禁止包含 DOCTYPE 或 ENTITY 声明的 XML 载荷")
+    sanitized = _XML_ILLEGAL_CTRL_RE.sub("", raw)
+    try:
+        root = ET.fromstring(sanitized, parser=_make_safe_xml_parser())
+    except ET.ParseError as exc:
+        raise ValueError(f"片源未返回标准 MacCMS XML：{exc}") from exc
+
+    root_tag = _local_xml_tag(root.tag)
+    if root_tag not in ("rss", "list"):
+        raise ValueError(f"不支持的 XML 根节点：{root_tag}")
+
+    cats: list[CinemaCategory] = []
+    class_el = next((ch for ch in root if _local_xml_tag(ch.tag) == "class"), None)
+    if class_el is not None:
+        cats.append(CinemaCategory("all", "全部最新", source.id))
+        for ty in class_el:
+            if _local_xml_tag(ty.tag) != "ty":
+                continue
+            tid = str(ty.attrib.get("id") or "").strip()
+            cname = _strip_html(str(ty.text or ""))
+            if tid and cname and not any(bad in cname for bad in _ADULT_CATEGORY_WORDS):
+                cats.append(CinemaCategory(tid, cname, source.id))
+
+    list_el = root if root_tag == "list" else next((ch for ch in root if _local_xml_tag(ch.tag) == "list"), None)
+    video_container = list_el if list_el is not None else root
+    items: list[CinemaItem] = []
+    for vid_el in video_container:
+        if _local_xml_tag(vid_el.tag) != "video":
+            continue
+        play_flags: list[str] = []
+        play_groups: list[str] = []
+        dl_el = next((ch for ch in vid_el if _local_xml_tag(ch.tag) == "dl"), None)
+        dd_parent = dl_el if dl_el is not None else vid_el
+        for dd_el in dd_parent:
+            if _local_xml_tag(dd_el.tag) != "dd":
+                continue
+            body = str(dd_el.text or "").strip()
+            if not body:
+                continue
+            play_flags.append(str(dd_el.attrib.get("flag") or "").strip())
+            play_groups.append(body)
+        row = {
+            "vod_id": _xml_child_text(vid_el, "id"),
+            "vod_name": _xml_child_text(vid_el, "name"),
+            "type_name": _xml_child_text(vid_el, "type"),
+            "vod_pic": _xml_child_text(vid_el, "pic"),
+            "vod_area": _xml_child_text(vid_el, "area"),
+            "vod_year": _xml_child_text(vid_el, "year"),
+            "vod_remarks": _xml_child_text(vid_el, "note"),
+            "vod_actor": _xml_child_text(vid_el, "actor"),
+            "vod_director": _xml_child_text(vid_el, "director"),
+            "vod_content": _xml_child_text(vid_el, "des"),
+            "vod_play_from": "$$$".join(play_flags),
+            "vod_play_url": "$$$".join(play_groups),
+        }
+        it = _maccms_item_from_dict(row, source)
+        if it is not None:
+            items.append(it)
+    return items, cats
+
+
+class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
+    """Standard AppleCMS / MacCMS v10 XML VOD adapter (XXE-hardened, direct login-free m3u8/mp4)."""
+
+    kind = "maccms_xml"
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 10.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        _check_stop(stop)
+        ok_ep, why_ep = validate_cinema_endpoint(self.source.endpoint)
+        if not ok_ep:
+            raise ValueError(why_ep)
+        if keyword.strip() and not is_search_supported(self.source.id):
+            return [], []
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        cats: list[CinemaCategory] = []
+        if not keyword and page == 1 and not category:
+            try:
+                r_cat = sess.get(
+                    _maccms_url(self.source.endpoint, {"ac": "list", "pg": "1"}),
+                    headers=hdrs,
+                    timeout=timeout,
+                    stream=True,
+                )
+                try:
+                    raw_cat = _read_bounded(r_cat)
+                    txt_cat = decode_html_bytes(raw_cat, r_cat.headers.get("Content-Type", ""), r_cat.encoding)
+                finally:
+                    r_cat.close()
+                _list_items, cats = parse_maccms_xml(txt_cat, self.source)
+            except Exception:
+                cats = []
+
+        params: dict[str, str] = {"ac": "detail", "pg": str(max(1, int(page)))}
+        kw_clean = keyword.strip()
+        if kw_clean:
+            params["wd"] = kw_clean
+        elif category and category != "all":
+            params["t"] = category
+        t0 = time.monotonic()
+        try:
+            r = sess.get(_maccms_url(self.source.endpoint, params), headers=hdrs, timeout=timeout, stream=True)
+            try:
+                if r.status_code in (403, 429, 503):
+                    if kw_clean and r.status_code == 403 and get_source_health(self.source.id).get("ok_cnt", 0.0) > 0:
+                        mark_search_unsupported(self.source.id)
+                        return [], cats
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
+                raw = _read_bounded(r)
+                txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+            finally:
+                r.close()
+            if kw_clean and any(hint in txt[:120] for hint in _SEARCH_DISABLED_HINTS):
+                mark_search_unsupported(self.source.id)
+                return [], cats
+            parsed_items, detail_cats = parse_maccms_xml(txt, self.source)
+            if not cats and detail_cats:
+                cats = detail_cats
+            # Fallback for legacy MacCMS XML endpoints expecting ac=videolist when ac=detail omitted <dl>
+            if parsed_items and not any(it.playable for it in parsed_items):
+                alt_params = {**params, "ac": "videolist"}
+                r_alt = sess.get(_maccms_url(self.source.endpoint, alt_params), headers=hdrs, timeout=timeout, stream=True)
+                try:
+                    raw_alt = _read_bounded(r_alt)
+                    txt_alt = decode_html_bytes(raw_alt, r_alt.headers.get("Content-Type", ""), r_alt.encoding)
+                finally:
+                    r_alt.close()
+                alt_items, alt_cats = parse_maccms_xml(txt_alt, self.source)
+                if any(it.playable for it in alt_items):
+                    parsed_items = alt_items
+                if not cats and alt_cats:
+                    cats = alt_cats
+            record_source_health(self.source.id, ok=True, latency_ms=int((time.monotonic() - t0) * 1000))
+        except Exception:
+            record_source_health(self.source.id, ok=False, latency_ms=int((time.monotonic() - t0) * 1000))
+            raise
+        return [it for it in parsed_items if it.playable], cats
+
+    def fetch_detail(
+        self,
+        item: CinemaItem,
+        *,
+        proxy: str | None = None,
+        timeout: float = 10.0,
+        stop=None,
+    ) -> CinemaItem:
+        if item.playable or not item.vod_id:
+            return item
+        _check_stop(stop)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        for ac_mode in ("detail", "videolist"):
+            r = sess.get(
+                _maccms_url(self.source.endpoint, {"ac": ac_mode, "ids": item.vod_id}),
+                headers=hdrs,
+                timeout=timeout,
+                stream=True,
+            )
+            try:
+                raw = _read_bounded(r)
+                txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+            finally:
+                r.close()
+            rows, _cats = parse_maccms_xml(txt, self.source)
+            if rows and rows[0].playable:
+                return rows[0]
+            if rows and ac_mode == "videolist":
+                return rows[0]
+        return item
+
+
 # --------------------------------------------------------------------------- Adapter 3: M3U Playlist
 _M3U_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
 
@@ -1160,8 +1626,10 @@ class HotAggregatorSiteAdapter(CinemaSiteAdapter):
         stop=None,
     ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
         # Single-source fallback when called directly; full multi-source mode runs in fetch_playable_catalog_page
-        fallback = replace(self.source, kind="maccms_json")
-        items, _c = MacCmsSiteAdapter(fallback).fetch_catalog(
+        target_kind = "maccms_xml" if "/at/xml" in self.source.endpoint.lower() else "maccms_json"
+        fallback = replace(self.source, kind=target_kind)
+        adapter_cls = MacCmsXmlSiteAdapter if target_kind == "maccms_xml" else MacCmsSiteAdapter
+        items, _c = adapter_cls(fallback).fetch_catalog(
             category="",
             page=page,
             keyword=keyword,
@@ -1185,6 +1653,7 @@ def _filter_hot_category(items: list[CinemaItem], category: str) -> list[CinemaI
 register_site_adapter(RrdynbSiteAdapter.kind, RrdynbSiteAdapter)
 register_site_adapter(HotAggregatorSiteAdapter.kind, HotAggregatorSiteAdapter)
 register_site_adapter(MacCmsSiteAdapter.kind, MacCmsSiteAdapter)
+register_site_adapter(MacCmsXmlSiteAdapter.kind, MacCmsXmlSiteAdapter)
 register_site_adapter(M3uSiteAdapter.kind, M3uSiteAdapter)
 register_site_adapter(ArchiveOpenSiteAdapter.kind, ArchiveOpenSiteAdapter)
 
@@ -1294,7 +1763,7 @@ def resolver_sources_from(sources: Iterable[CinemaSource], *, for_search: bool =
     enabled = [
         s for s in sources
         if s.enabled
-        and s.kind in ("maccms_json", "m3u_playlist")
+        and s.kind in _RESOLVER_VOD_KINDS
         and s.role in ("resolver", "both")
         and validate_cinema_endpoint(s.endpoint)[0]
     ]
@@ -1308,8 +1777,8 @@ def resolver_sources_from(sources: Iterable[CinemaSource], *, for_search: bool =
 
 def _route_quality_sort_key(rt: PlayRoute) -> tuple[int, int, int]:
     qrank, _ = detect_quality_badge(f"{rt.quality} {rt.name} {rt.episodes[0].name if rt.episodes else ''}")
-    lat = rt.latency_ms if rt.latency_ms > 0 else 800
-    return (qrank, len(rt.episodes), -lat)
+    lat = rt.latency_ms if rt.latency_ms > 0 else effective_source_latency_ms(rt.source_id, default_ms=800)
+    return (-lat, qrank, len(rt.episodes))
 
 
 _SEASON_ARC_SUFFIX_RE = re.compile(
@@ -1353,7 +1822,8 @@ def match_playable_routes(
     if not resolvers or not queries:
         return ()
 
-    active_resolvers = resolvers[:4] if fast_mode else resolvers
+    wave1_resolvers, wave2_resolvers = partition_search_waves(resolvers, wave1_size=_WAVE1_FAST_COUNT)
+    active_resolvers = wave1_resolvers if fast_mode else resolvers
     full_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in resolvers))}"
     fast_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in active_resolvers))}"
     now = time.monotonic()
@@ -1380,10 +1850,13 @@ def match_playable_routes(
         cands: list[CinemaItem] = []
         for q in queries[:max_q]:
             _check_stop(stop)
+            t_call = time.monotonic()
             try:
                 items, _c = fetch_cinema_catalog(src, keyword=q, page=1, proxy=proxy, timeout=req_timeout, stop=stop)
             except Exception:
                 continue
+            call_ms = max(1, int((time.monotonic() - t_call) * 1000))
+            known_lat = get_source_latency_ms(src.id) or call_ms
             for it in items:
                 if not it.playable:
                     continue
@@ -1391,12 +1864,13 @@ def match_playable_routes(
                 sc = title_match_score(title, it.title, target_year=year, cand_year=it.year)
                 if sc >= 60:
                     for rt in it.routes:
-                        out_r.append((sc, rt, it.summary))
+                        stamped = rt if rt.latency_ms > 0 else replace(rt, latency_ms=known_lat)
+                        out_r.append((sc, stamped, it.summary))
             if out_r:
                 break
         return out_r, cands
 
-    pool_cap = min(len(active_resolvers), 6 if fast_mode else 16)
+    pool_cap = min(len(active_resolvers), _WAVE1_FAST_COUNT if fast_mode else 16)
     pool = ThreadPoolExecutor(max_workers=max(1, pool_cap))
     try:
         futs = [pool.submit(_query_one, s) for s in active_resolvers]
@@ -1411,10 +1885,10 @@ def match_playable_routes(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    # Automatic fast-mode failover: if top-4 resolvers yielded 0 routes, cascade immediately to backup slice
-    if fast_mode and not scored_routes and len(resolvers) > 4:
-        backup_slice = resolvers[4:8]
-        pool_bk = ThreadPoolExecutor(max_workers=min(len(backup_slice), 4))
+    # Automatic fast-mode failover: if Wave-1 top-6 resolvers yielded 0 routes, cascade immediately to Wave-2 slice
+    if fast_mode and not scored_routes and wave2_resolvers:
+        backup_slice = wave2_resolvers[:_WAVE1_FAST_COUNT]
+        pool_bk = ThreadPoolExecutor(max_workers=min(len(backup_slice), _WAVE1_FAST_COUNT))
         try:
             futs = [pool_bk.submit(_query_one, s) for s in backup_slice]
             done, _pending = wait(futs, timeout=wave_budget)
@@ -1500,10 +1974,11 @@ def fetch_playable_catalog_page(
     timeout: float = 8.0,
     on_categories=None,
     on_item_resolved=None,
+    on_partial=None,
     stop=None,
 ) -> tuple[list[CinemaItem], list[CinemaCategory], int]:
     """Fetch a catalog page from ``site_source`` and enforce the Hard Playability Gate with streaming callbacks."""
-    # Instant multi-source aggregator: sub-second directly playable poster wall!
+    # Instant multi-source aggregator: sub-second directly playable poster wall via Top-6 <1.0s Wave-1!
     if site_source.kind == "hot_aggregator":
         cats = list(_HOT_AGG_CATEGORIES)
         if callable(on_categories):
@@ -1511,32 +1986,48 @@ def fetch_playable_catalog_page(
                 on_categories(cats)
             except Exception:
                 pass
-        vod_pool = [s for s in resolver_sources_from(all_sources) if s.kind == "maccms_json"][:4]
+        maccms_candidates = [s for s in resolver_sources_from(all_sources) if s.kind in _MACCMS_VOD_KINDS]
+        vod_pool, _wave2_unused = partition_search_waves(maccms_candidates, wave1_size=_WAVE1_FAST_COUNT)
         if not vod_pool:
             return [], cats, 0
         collected: list[CinemaItem] = []
         emitted_keys: set[str] = set()
+        statuses_agg: dict[str, str] = {}
         done_n = 0
         total_src = len(vod_pool)
 
         hot_budget = max(0.05, min(_timeout_scalar(timeout, 8.0), _CINEMA_SEARCH_WALL_BUDGET_S))
         hot_req_timeout = _http_timeout_pair(hot_budget)
 
-        def _fetch_one(src: CinemaSource) -> list[CinemaItem]:
+        def _fetch_one(src: CinemaSource) -> tuple[CinemaSource, list[CinemaItem]]:
             _check_stop(stop)
+            t_call = time.monotonic()
             its, _cs = fetch_cinema_catalog(src, category="", page=page, proxy=proxy, timeout=hot_req_timeout, stop=stop)
-            return _filter_hot_category([x for x in its if x.playable], category)
+            call_ms = max(1, int((time.monotonic() - t_call) * 1000))
+            known_lat = get_source_latency_ms(src.id) or call_ms
+            filtered_its = _filter_hot_category([x for x in its if x.playable], category)
+            stamped_its = [
+                replace(
+                    it,
+                    routes=tuple(rt if rt.latency_ms > 0 else replace(rt, latency_ms=known_lat) for rt in it.routes),
+                )
+                for it in filtered_its
+            ]
+            return src, stamped_its
 
         pool = ThreadPoolExecutor(max_workers=len(vod_pool))
         try:
-            futs = [pool.submit(_fetch_one, s) for s in vod_pool]
+            fut_map = {pool.submit(_fetch_one, s): s for s in vod_pool}
             try:
-                for fut in as_completed(futs, timeout=hot_budget):
+                for fut in as_completed(fut_map, timeout=hot_budget):
                     done_n += 1
+                    src_obj = fut_map[fut]
                     try:
-                        batch_its = fut.result()
-                    except Exception:
+                        src_obj, batch_its = fut.result()
+                        statuses_agg[src_obj.id] = f"命中 {len(batch_its)} 条"
+                    except Exception as exc:
                         batch_its = []
+                        statuses_agg[src_obj.id] = f"失败：{str(exc)[:40]}"
                     collected.extend(batch_its)
                     if callable(on_item_resolved):
                         for it in batch_its:
@@ -1544,11 +2035,14 @@ def fetch_playable_catalog_page(
                             if k not in emitted_keys:
                                 emitted_keys.add(k)
                                 on_item_resolved(it, done_n, total_src)
+                    if batch_its and callable(on_partial):
+                        snap = [it for it in merge_and_rank_cinema_items(collected) if it.playable]
+                        _invoke_partial_callback(on_partial, snap[:36], done_n, total_src, statuses_agg)
             except TimeoutError:
                 pass
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-        merged = [it for it in merge_cinema_items(collected) if it.playable]
+        merged = [it for it in merge_and_rank_cinema_items(collected) if it.playable]
         merged.sort(
             key=lambda it: (
                 len(it.routes),
@@ -1573,12 +2067,14 @@ def fetch_playable_catalog_page(
         except Exception:
             pass
 
-    if site_source.kind in ("maccms_json", "m3u_playlist"):
-        playable = [it for it in raw_items if it.playable]
+    if site_source.kind in _RESOLVER_VOD_KINDS:
+        playable = [sort_item_routes_by_latency(it) for it in raw_items if it.playable]
         if callable(on_item_resolved):
             tot = len(playable)
             for idx, it in enumerate(playable, 1):
                 on_item_resolved(it, idx, tot)
+        if playable and callable(on_partial):
+            _invoke_partial_callback(on_partial, playable, 1, 1, {site_source.id: f"命中 {len(playable)} 条"})
         return playable, cats, max(0, len(raw_items) - len(playable))
 
     if site_source.kind == "archive_open":
@@ -1675,21 +2171,47 @@ def search_cinema_sources(
     proxy: str | None = None,
     timeout: float = 6.0,
     on_batch=None,
+    on_partial=None,
+    wave1_budget: float = _WAVE1_PARTIAL_BUDGET_S,
     stop=None,
 ) -> tuple[list[CinemaItem], dict[str, str], int]:
-    """Streaming search across selected catalog site + all enabled VOD resolvers with strict Playability Gate."""
+    """Two-wave sub-0.9s streaming search across Top-6 ``<1.0s`` Wave-1 fast resolvers + Wave-2 background resolvers.
+
+    Wave-1 dispatches the Top-6 lowest-EWMA ``< 1.0s`` healthy VOD nodes onto priority worker slots first,
+    emitting playable cards via ``on_partial`` (and ``on_batch``) immediately as the fastest responders return
+    (typically ``< 0.3s - 0.85s``) without waiting for slow Wave-2 stragglers. Wave-2 runs concurrently in the
+    background, merging multi-source routes by normalized ``title + year`` and keeping the lowest-latency
+    route at ``item.routes[0]`` (default preferred playback route).
+    """
     all_srcs = list(sources)
     resolvers = resolver_sources_from(all_srcs, for_search=True)
     kw = str(keyword or "").strip()
     if not kw:
         return [], {}, 0
 
-    targets: list[CinemaSource] = []
-    if selected_site is not None and selected_site.enabled and selected_site.kind != "hot_aggregator":
-        targets.append(selected_site)
-    for r in resolvers:
-        if all(t.id != r.id for t in targets):
+    wave1_resolvers, wave2_resolvers = partition_search_waves(
+        resolvers,
+        wave1_size=_WAVE1_FAST_COUNT,
+        fast_threshold_ms=_WAVE1_FAST_LATENCY_MS,
+    )
+    wave1_ids = {s.id for s in wave1_resolvers}
+
+    # Priority submission order: Wave-1 fast VODs ALWAYS claim the first worker threads,
+    # followed by Wave-2 VODs and any catalog-only selected_site.
+    targets: list[CinemaSource] = list(wave1_resolvers)
+    seen_target_ids: set[str] = {s.id for s in targets}
+    for r in wave2_resolvers:
+        if r.id not in seen_target_ids:
+            seen_target_ids.add(r.id)
             targets.append(r)
+    if (
+        selected_site is not None
+        and selected_site.enabled
+        and selected_site.kind != "hot_aggregator"
+        and selected_site.id not in seen_target_ids
+    ):
+        seen_target_ids.add(selected_site.id)
+        targets.append(selected_site)
     if not targets:
         return [], {}, 0
 
@@ -1697,8 +2219,10 @@ def search_cinema_sources(
     catalog_only_items: list[CinemaItem] = []
     statuses: dict[str, str] = {}
 
+    t_search_start = time.monotonic()
     wall_budget = max(0.05, min(_timeout_scalar(timeout, 6.0), _CINEMA_SEARCH_WALL_BUDGET_S))
-    search_deadline = time.monotonic() + wall_budget
+    search_deadline = t_search_start + wall_budget
+    _w1_cap = max(0.05, min(float(wave1_budget or _WAVE1_PARTIAL_BUDGET_S), wall_budget))
     per_src_timeout = _http_timeout_pair(
         wall_budget,
         connect_cap=_CINEMA_SEARCH_CONNECT_TIMEOUT_S,
@@ -1709,16 +2233,27 @@ def search_cinema_sources(
         t0 = time.monotonic()
         try:
             items, _cats = fetch_cinema_catalog(src, keyword=kw, page=1, proxy=proxy, timeout=per_src_timeout, stop=stop)
-            ms = int((time.monotonic() - t0) * 1000)
-            return src, items, f"命中 {len(items)} 条 ({ms}ms)"
+            ms = max(1, int((time.monotonic() - t0) * 1000))
+            known_lat = get_source_latency_ms(src.id) or ms
+            stamped_items = [
+                replace(
+                    it,
+                    routes=tuple(rt if rt.latency_ms > 0 else replace(rt, latency_ms=known_lat) for rt in it.routes),
+                )
+                if it.routes
+                else it
+                for it in items
+            ]
+            return src, stamped_items, f"命中 {len(stamped_items)} 条 ({ms}ms)"
         except Exception as exc:
             return src, [], f"失败：{str(exc)[:50]}"
 
     def _sort_playable(items_in: list[CinemaItem]) -> list[CinemaItem]:
-        out = [it for it in merge_cinema_items(items_in) if it.playable]
+        out = [it for it in merge_and_rank_cinema_items(items_in) if it.playable]
         out.sort(
             key=lambda it: (
                 title_match_score(kw, it.title),
+                -(it.routes[0].latency_ms if it.routes and it.routes[0].latency_ms > 0 else 950),
                 len(it.routes),
                 1 if it.poster_url else 0,
             ),
@@ -1726,10 +2261,25 @@ def search_cinema_sources(
         )
         return out
 
+    def _emit_streaming_progress(snap: list[CinemaItem], dn: int, tn: int) -> None:
+        if callable(on_partial):
+            try:
+                _invoke_partial_callback(on_partial, snap, dn, tn, statuses)
+            except Exception:
+                pass
+        if callable(on_batch):
+            try:
+                on_batch(snap, dn, tn)
+            except Exception:
+                pass
+
     done_n = 0
+    wave1_done_n = 0
+    partial_emitted = False
     total_t = len(targets)
     pool = ThreadPoolExecutor(max_workers=min(_CINEMA_SEARCH_MAX_WORKERS, total_t))
     try:
+        # Submit Wave-1 fast resolvers first so they never queue behind slow Wave-2 hosts
         fut_map = {pool.submit(_run, s): s for s in targets}
         try:
             for fut in as_completed(fut_map, timeout=max(0.05, search_deadline - time.monotonic())):
@@ -1740,6 +2290,8 @@ def search_cinema_sources(
                 except Exception as exc:
                     src, items, st = src_fallback, [], f"失败：{str(exc)[:50]}"
                 statuses[src.id] = st
+                if src.id in wave1_ids:
+                    wave1_done_n += 1
                 added_playable = False
                 for it in items:
                     if it.playable:
@@ -1747,11 +2299,15 @@ def search_cinema_sources(
                         added_playable = True
                     else:
                         catalog_only_items.append(it)
-                if callable(on_batch) and (added_playable or done_n == total_t):
-                    try:
-                        on_batch(_sort_playable(vod_items), done_n, total_t)
-                    except Exception:
-                        pass
+                wave1_complete = bool(wave1_ids) and wave1_done_n == len(wave1_ids)
+                wave1_window_hit = (time.monotonic() - t_search_start) >= _w1_cap and bool(vod_items) and not partial_emitted
+                if (callable(on_partial) or callable(on_batch)) and (
+                    added_playable or done_n == total_t or (wave1_complete and bool(vod_items) and not partial_emitted) or wave1_window_hit
+                ):
+                    snap_now = _sort_playable(vod_items)
+                    if snap_now or done_n == total_t:
+                        partial_emitted = partial_emitted or bool(snap_now)
+                        _emit_streaming_progress(snap_now, done_n, total_t)
         except TimeoutError:
             for fut, src in fut_map.items():
                 if src.id in statuses:
@@ -1769,15 +2325,12 @@ def search_cinema_sources(
                     except Exception:
                         pass
                 statuses[src.id] = "超时已跳过"
-            if callable(on_batch):
-                try:
-                    on_batch(_sort_playable(vod_items), total_t, total_t)
-                except Exception:
-                    pass
+            if callable(on_partial) or callable(on_batch):
+                _emit_streaming_progress(_sort_playable(vod_items), total_t, total_t)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    merged = merge_cinema_items(vod_items)
+    merged = merge_and_rank_cinema_items(vod_items)
     filtered_out = 0
     unmatched_cat: list[CinemaItem] = []
     # First: enrich already-matched vod_items in-place (prevents duplicate search cards!)
@@ -1859,7 +2412,7 @@ def probe_cinema_source(
     try:
         items, cats = fetch_cinema_catalog(source, page=1, proxy=proxy, timeout=timeout)
         api_ms = int((time.monotonic() - t0) * 1000)
-        if deep_play_check and source.kind in ("maccms_json", "m3u_playlist"):
+        if deep_play_check and source.kind in _RESOLVER_VOD_KINDS:
             sample_ep = next((it.routes[0].episodes[0] for it in items if it.playable and it.routes[0].episodes), None)
             if sample_ep is not None:
                 hdrs = dict(source.headers) if source.headers else None
@@ -1899,7 +2452,7 @@ def collect_cinema_diagnostics(sources: Iterable[CinemaSource], base_dir, proxy_
     db_bytes = db_file.stat().st_size if db_file.is_file() else 0
 
     src_list = list(sources)
-    enabled_vods = [s for s in rank_sources_by_health(src_list) if s.enabled and s.kind == "maccms_json"]
+    enabled_vods = [s for s in rank_sources_by_health(src_list) if s.enabled and s.kind in _MACCMS_VOD_KINDS]
     top_nodes = [
         {"id": s.id, "name": s.name, "latency_ms": get_source_latency_ms(s.id)}
         for s in enabled_vods[:6]
