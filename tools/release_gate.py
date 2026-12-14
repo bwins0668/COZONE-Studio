@@ -38,8 +38,10 @@ PACK_MANIFEST_NAME = "SHA256SUMS.txt"
 DELIVERY_RECEIPT_NAME = "交付回执.json"
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_INIT_VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
 _WIN_ZIP_NAME_RE = re.compile(r"^cozone-win64(?:-lite)?-v(\d+\.\d+\.\d+)\.zip$", re.IGNORECASE)
 _WIN_ANY_ZIP_RE = re.compile(r"^cozone-win64.*\.zip$", re.IGNORECASE)
+_WIN_INLINE_ZIP_MENTION_RE = re.compile(r"\bCOZONE-win64(?:-[A-Za-z0-9._-]+)?\.zip\b", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"(!?\[([^\]]*)\])\(([^)]+)\)")
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -106,6 +108,19 @@ def validate_version_str(version: str) -> str:
 def _version_tuple(version: str) -> tuple[int, int, int]:
     major, minor, patch = validate_version_str(version).split(".")
     return (int(major), int(minor), int(patch))
+
+
+def _read_repo_package_version(repo_root: Path) -> str | None:
+    """Read ``__version__`` from ``<repo_root>/cozone/__init__.py`` when present on disk."""
+    init_py = repo_root.resolve() / "cozone" / "__init__.py"
+    if not init_py.is_file():
+        return None
+    try:
+        raw = init_py.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    m = _INIT_VERSION_RE.search(raw)
+    return m.group(1).strip() if m else None
 
 
 def check_forbidden_disclosure(text: str, label: str) -> None:
@@ -349,17 +364,17 @@ def verify_no_windows_zip_packages(
             raise ReleaseGateError(f"{ctx} 不得混入任何 ZIP 压缩包: {', '.join(bad[:10])}")
         return
 
-    for item in sorted(base.iterdir()):
+    for item in sorted(base.rglob("*")):
         if not item.is_file() or not item.name.lower().endswith(".zip"):
             continue
-        m = _WIN_ZIP_NAME_RE.fullmatch(item.name)
-        if m:
-            if _version_tuple(m.group(1)) >= allow_historical_before:
-                bad.append(item.name)
-        elif _WIN_ANY_ZIP_RE.fullmatch(item.name):
-            bad.append(item.name)
+        rel = item.relative_to(base).as_posix()
+        if item.parent == base:
+            m = _WIN_ZIP_NAME_RE.fullmatch(item.name)
+            if m and _version_tuple(m.group(1)) < allow_historical_before:
+                continue
+        bad.append(rel)
     if bad:
-        raise ReleaseGateError(f"{ctx} 严禁存在 Windows ZIP 发行包: {', '.join(bad[:10])}")
+        raise ReleaseGateError(f"{ctx} 严禁存在或混入 Windows ZIP 发行包: {', '.join(bad[:10])}")
 
 
 def _installer_payload(folder: Path, version: str) -> dict[str, str]:
@@ -527,6 +542,11 @@ def verify_readme_content(readme_text: str, version: str, *, check_history_prese
         for retired_zip in (f"COZONE-win64-v{ver}.zip", f"COZONE-win64-lite-v{ver}.zip"):
             if retired_zip in current_part:
                 raise ReleaseGateError(f"README.md 当前版本说明仍残留已退役的 Windows ZIP 包名: {retired_zip}")
+        inline_zips = sorted({m.group(0) for m in _WIN_INLINE_ZIP_MENTION_RE.finditer(current_part)})
+        if inline_zips:
+            raise ReleaseGateError(
+                f"README.md 当前版本说明仍残留已退役的 Windows ZIP 包名: {', '.join(inline_zips)}"
+            )
     if "五大主工作台" not in current_part:
         raise ReleaseGateError("README.md 当前架构未声明「五大主工作台」")
     if "四大主工作台" in current_part:
@@ -559,11 +579,23 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         for retired_zip in (f"COZONE-win64-v{ver}.zip", f"COZONE-win64-lite-v{ver}.zip"):
             if retired_zip in text:
                 raise ReleaseGateError(f"外测说明仍残留已退役的 Windows ZIP 包名: {retired_zip}")
+        inline_zips = sorted({m.group(0) for m in _WIN_INLINE_ZIP_MENTION_RE.finditer(text)})
+        if inline_zips:
+            raise ReleaseGateError(f"外测说明仍残留已退役的 Windows ZIP 包名: {', '.join(inline_zips)}")
     if f'"{ver}"' not in text and f"`{ver}`" not in text:
         raise ReleaseGateError(f"外测说明未包含精确版本核对项 {ver}")
     for old_leak in ("确认当前版本显示为 `1.0.0`", 'version` 为 `"1.0.0"`', "版本号（`1.0.0`）"):
         if old_leak in text and ver != "1.0.0":
             raise ReleaseGateError(f"外测说明仍残留旧版 1.0.0 检查要求: {old_leak}")
+    if _version_tuple(ver) >= (1, 1, 0):
+        for prev_leak in (
+            "确认显示的版本号为 `1.0.9`",
+            '结果中版本为 `"1.0.9"`',
+            "版本号（`1.0.9`）",
+            "COZONE-Setup-win64-v1.0.9.exe",
+        ):
+            if prev_leak in text:
+                raise ReleaseGateError(f"外测说明仍残留旧版 1.0.9 检查要求: {prev_leak}")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),
@@ -617,11 +649,12 @@ def verify_repo_docs(repo_root: Path, version: str) -> dict[str, object]:
 def prepare_bundle_docs(repo_root: Path, bundle_dir: Path, version: str) -> dict[str, object]:
     """Copy release docs into ``bundle_dir`` and ensure zero broken relative Markdown links."""
     ver = validate_version_str(version)
-    if str(cozone.__version__).strip() != ver:
-        raise ReleaseGateError(
-            f"应用内 cozone.__version__ ({cozone.__version__!r}) 与构建目标版本 ({ver!r}) 不一致"
-        )
     repo = repo_root.resolve()
+    repo_pkg_ver = _read_repo_package_version(repo)
+    if repo_pkg_ver is not None and repo_pkg_ver != ver:
+        raise ReleaseGateError(
+            f"仓库内 cozone.__version__ ({repo_pkg_ver!r}) 与构建目标版本 ({ver!r}) 不一致"
+        )
     bundle = bundle_dir.resolve()
     if not bundle.is_dir():
         raise ReleaseGateError(f"目标打包目录不存在: {bundle}")
@@ -1074,11 +1107,12 @@ def write_release_manifest(
 ) -> dict[str, object]:
     """Generate ``release/SHA256SUMS-win64.txt`` for the built variants without deleting historical archives."""
     ver = validate_version_str(version)
-    if str(cozone.__version__).strip() != ver:
-        raise ReleaseGateError(
-            f"cozone.__version__ ({cozone.__version__!r}) 与清单目标版本 ({ver!r}) 不一致"
-        )
     root = out_root.resolve()
+    root_pkg_ver = _read_repo_package_version(root)
+    if root_pkg_ver is not None and root_pkg_ver != ver:
+        raise ReleaseGateError(
+            f"cozone.__version__ ({root_pkg_ver!r}) 与清单目标版本 ({ver!r}) 不一致"
+        )
     release_dir = root / "release"
     if not release_dir.is_dir():
         raise ReleaseGateError(f"release 目录不存在: {release_dir}")
@@ -1601,9 +1635,11 @@ def _create_windows_shortcut(lnk_path: Path, target: Path, workdir: Path, args: 
         raise ReleaseGateError(f"自检创建临时快捷方式失败: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
-def run_self_test() -> dict[str, object]:
+def run_self_test(version: str | None = None) -> dict[str, object]:
     """Run isolated temp-dir positive & negative assertions covering every Windows Setup EXE release_gate invariant."""
-    ver = validate_version_str(cozone.__version__)
+    ver = validate_version_str(version if version is not None else cozone.__version__)
+    if _version_tuple(ver) < (1, 0, 9):
+        raise ReleaseGateError(f"Windows Setup EXE 单轨门禁自检要求版本 >= 1.0.9，收到: {ver}")
     setup_name = expected_windows_name(ver, "full")
     cases: list[dict[str, object]] = []
 
@@ -1773,6 +1809,12 @@ def run_self_test() -> dict[str, object]:
         _expect_fail("negative_stray_zip_in_release_dir", _verify_all)
         stray_rel_zip.unlink()
 
+        # 5b. Negative: arbitrary non-historical .zip mixed into release_dir
+        stray_misc_zip = rel_dir / "arbitrary-mixed-archive.zip"
+        stray_misc_zip.write_bytes(b"PK\x03\x04stray-misc")
+        _expect_fail("negative_arbitrary_zip_in_release_dir", _verify_all)
+        stray_misc_zip.unlink()
+
         # 6. Negative: missing required file in pack_dir
         ext_backup = (pack_dir / "外测说明.md").read_text(encoding="utf-8")
         (pack_dir / "外测说明.md").unlink()
@@ -1834,6 +1876,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run isolated positive and negative release gate self-tests",
     )
     p.add_argument(
+        "--version",
+        default=None,
+        help="Target version (major.minor.patch) when running --self-test",
+    )
+    p.add_argument(
         "--report",
         type=Path,
         default=None,
@@ -1875,6 +1922,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 
     p_st = sub.add_parser("self-test", help="Run isolated positive and negative release gate self-tests")
+    p_st.add_argument("--version", default=argparse.SUPPRESS, help="Target version for self-test (e.g. 1.1.0)")
     p_st.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write self-test JSON report to disk")
     return p
 
@@ -1882,7 +1930,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.self_test and not args.cmd:
+    if (args.self_test or getattr(args, "version", None) is not None) and not args.cmd:
         args.cmd = "self-test"
     if not args.cmd:
         parser.error("the following arguments are required: cmd (or --self-test)")
@@ -1940,7 +1988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strict_payload=True if args.strict_payload else None,
             )
         elif args.cmd == "self-test":
-            res = run_self_test()
+            res = run_self_test(version=getattr(args, "version", None))
         else:
             raise ReleaseGateError(f"未知子命令: {args.cmd}")
     except ReleaseGateError as exc:
