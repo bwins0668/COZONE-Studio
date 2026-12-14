@@ -40,6 +40,7 @@ STREAM_CHUNK_BYTES = 65536
 MIN_NOVEL_CHAPTER_WORDS = 120
 NOVEL_TOC_THRESHOLD = 5
 BATCH_PERSIST_SIZE = 8
+DEFAULT_PREFETCH_WINDOW = 3
 DEFAULT_HOST_DELAY_S = 0.25
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -118,8 +119,20 @@ class EbookStreamCancelled(EbookStreamError):
     """Raised when an online ebook read, prefetch, or download is cancelled."""
 
 
-def _check_cancel(cancel: Callable[[], bool] | None) -> None:
-    if cancel is not None and cancel():
+def _coerce_cancel_fn(cancel: Callable[[], bool] | threading.Event | Any | None) -> Callable[[], bool] | None:
+    if cancel is None:
+        return None
+    if callable(cancel):
+        return lambda: bool(cancel())
+    is_set = getattr(cancel, "is_set", None)
+    if callable(is_set):
+        return lambda: bool(is_set())
+    return None
+
+
+def _check_cancel(cancel: Callable[[], bool] | threading.Event | Any | None) -> None:
+    fn = _coerce_cancel_fn(cancel)
+    if fn is not None and fn():
         raise EbookStreamCancelled("电子书任务已取消")
 
 
@@ -390,11 +403,20 @@ def _fetch_http_bytes(
         return b""
 
     proxies = {"http": proxy, "https": proxy} if proxy else None
-    with requests.Session() as sess:
-        sess.trust_env = False
-        for _ in range(MAX_REDIRECT_HOPS + 1):
-            _check_cancel(cancel)
-            current_url = validate_public_http_url(current_url, resolve_dns=True)
+    try:
+        from .ebook_legado_engine import get_pooled_http_session as _get_pooled_sess
+    except ImportError:
+        _get_pooled_sess = None  # type: ignore[assignment]
+
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        _check_cancel(cancel)
+        current_url = validate_public_http_url(current_url, resolve_dns=True)
+        sess = _get_pooled_sess(current_url, proxy=proxy) if _get_pooled_sess is not None else None
+        owns_sess = sess is None
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+        try:
             with sess.get(
                 current_url,
                 headers=headers,
@@ -425,6 +447,9 @@ def _fetch_http_bytes(
                         return b""
                     chunks.append(chunk)
                 return b"".join(chunks)
+        finally:
+            if owns_sess:
+                sess.close()
     return b""
 
 
@@ -1086,6 +1111,7 @@ class EbookStreamSession:
         self._closed: bool = False
         self._stop_event = threading.Event()
         self._prefetch_threads: list[threading.Thread] = []
+        self._prefetch_inflight: set[int] = set()
         self._pacer = _HostPacer(
             min_interval_s=self._host_delay_s,
             max_per_host=3,
@@ -1387,27 +1413,54 @@ class EbookStreamSession:
             raise EbookStreamError(f"章节内容无效（{ch_title}）：{invalid_reason}")
         raise EbookStreamError(f"章节内容为空或无法读取：{ch_title}")
 
-    def _spawn_prefetch(self, book_id: str, next_start: int, prefetch_ahead: int, gen: int) -> None:
+    def _spawn_prefetch(
+        self,
+        book_id: str,
+        next_start: int,
+        prefetch_ahead: int,
+        gen: int,
+        *,
+        cancel: Callable[[], bool] | threading.Event | Any | None = None,
+    ) -> list[int]:
         if self._closed or prefetch_ahead <= 0 or next_start >= len(self.toc):
-            return
-        end_idx = min(len(self.toc), next_start + int(prefetch_ahead))
-        indices = list(range(next_start, end_idx))
+            return []
+        start_idx = max(0, int(next_start))
+        end_idx = min(len(self.toc), start_idx + int(prefetch_ahead))
+        indices = list(range(start_idx, end_idx))
         if not indices:
-            return
+            return []
+
+        ext_cancel_fn = _coerce_cancel_fn(cancel)
+        if ext_cancel_fn is not None and ext_cancel_fn():
+            return []
 
         def _is_stale() -> bool:
-            return self._closed or self._stop_event.is_set() or self._generation_id != gen
+            return (
+                self._closed
+                or self._stop_event.is_set()
+                or self._generation_id != gen
+                or (ext_cancel_fn is not None and ext_cancel_fn())
+            )
 
         def _worker() -> None:
-            try:
-                for idx in indices:
-                    if _is_stale():
-                        return
+            for idx in indices:
+                if _is_stale():
+                    return
+                with self._lock:
+                    if idx in self._prefetch_inflight:
+                        continue
+                    self._prefetch_inflight.add(idx)
+                try:
                     try:
                         cached = self.store.get_chapter(book_id, idx)
                     except Exception:
                         cached = None
                     if cached is not None and is_valid_chapter_body(cached):
+                        if read_chapter_disk_cache(book_id, idx, cache_dir=self._chapter_cache_root) is None:
+                            try:
+                                write_chapter_disk_cache(book_id, cached, cache_dir=self._chapter_cache_root)
+                            except OSError:
+                                pass
                         continue
                     if _is_stale():
                         return
@@ -1427,14 +1480,18 @@ class EbookStreamSession:
                         return
                     if is_valid_chapter_body(node):
                         self._persist_chapter(book_id, node)
-            except EbookStreamCancelled:
-                return
-            except Exception as exc:
-                _log.debug("后台预取章节中止: %s", exc)
+                except EbookStreamCancelled:
+                    return
+                except Exception as exc:
+                    _log.debug("后台预取章节 #%d 跳过（不写入缓存）: %s", idx, exc)
+                    continue
+                finally:
+                    with self._lock:
+                        self._prefetch_inflight.discard(idx)
 
         with self._lock:
             if self._closed or self._generation_id != gen:
-                return
+                return []
             self._prefetch_threads = [t for t in self._prefetch_threads if t.is_alive()]
             worker_thread = threading.Thread(
                 target=_worker,
@@ -1443,15 +1500,59 @@ class EbookStreamSession:
             )
             self._prefetch_threads.append(worker_thread)
             worker_thread.start()
+        return indices
+
+    def prefetch_upcoming_chapters(
+        self,
+        current_index: int,
+        window: int = DEFAULT_PREFETCH_WINDOW,
+        *,
+        cancel: Callable[[], bool] | threading.Event | Any | None = None,
+    ) -> list[int]:
+        """Non-blocking background sliding-window prefetch for chapters ``current_index + 1 .. + window``.
+
+        Rejects Cloudflare/anti-bot challenge HTML, HTTP error shells, and truncated trial snippets
+        before persistence so error pages are never cached, and aborts immediately when ``cancel`` fires
+        or when a newer chapter navigation supersedes ``generation_id``.
+        """
+        win = int(window)
+        if self._closed or win <= 0:
+            return []
+        ext_cancel_fn = _coerce_cancel_fn(cancel)
+        if ext_cancel_fn is not None and ext_cancel_fn():
+            return []
+        next_start = max(0, int(current_index) + 1)
+        if next_start >= len(self.toc):
+            return []
+        book_id = self.ensure_registered()
+        with self._lock:
+            gen = self._generation_id
+        return self._spawn_prefetch(book_id, next_start, win, gen, cancel=ext_cancel_fn)
+
+    def wait_for_prefetch(self, timeout: float = 5.0) -> bool:
+        """Wait up to ``timeout`` seconds for currently spawned background prefetch workers to finish."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            threads = list(self._prefetch_threads)
+        current = threading.current_thread()
+        all_done = True
+        for th in threads:
+            if th is current or not th.is_alive():
+                continue
+            rem = max(0.0, deadline - time.monotonic())
+            th.join(timeout=rem)
+            if th.is_alive():
+                all_done = False
+        return all_done
 
     def get_chapter(
         self,
         index: int,
         *,
-        prefetch_ahead: int = 2,
+        prefetch_ahead: int = DEFAULT_PREFETCH_WINDOW,
         cancel: Callable[[], bool] | None = None,
     ) -> ChapterNode:
-        """Return chapter ``index`` (< 5ms from SQLite cache if present), then prefetch ahead."""
+        """Return chapter ``index`` (< 5ms from SQLite/atomic disk cache if present), then prefetch ahead."""
         if not (0 <= index < len(self.toc)):
             raise IndexError(f"章节索引越界: {index} (共 {len(self.toc)} 章)")
         _check_cancel(cancel)
@@ -1981,8 +2082,22 @@ def download_whole_file_book(
     return book_id, final_path
 
 
+def prefetch_upcoming_chapters(
+    session: EbookStreamSession,
+    current_index: int,
+    window: int = DEFAULT_PREFETCH_WINDOW,
+    *,
+    cancel: Callable[[], bool] | threading.Event | Any | None = None,
+) -> list[int]:
+    """Schedule non-blocking sliding-window prefetch of ``N+1..N+window`` on ``session``."""
+    if not isinstance(session, EbookStreamSession):
+        raise TypeError("session 必须为 EbookStreamSession 实例")
+    return session.prefetch_upcoming_chapters(current_index, window=window, cancel=cancel)
+
+
 __all__ = [
     "COVER_MIN_BYTES",
+    "DEFAULT_PREFETCH_WINDOW",
     "EbookStreamCancelled",
     "EbookStreamError",
     "EbookStreamSession",
@@ -1998,6 +2113,7 @@ __all__ = [
     "is_valid_chapter_body",
     "is_valid_cover_bytes",
     "normalize_chapter_title",
+    "prefetch_upcoming_chapters",
     "read_chapter_disk_cache",
     "resolve_and_cache_cover",
     "validate_chapter_body",

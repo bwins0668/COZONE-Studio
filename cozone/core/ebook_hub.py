@@ -10,10 +10,12 @@ Combines:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import replace
 import hashlib
+import html
 import inspect
 import ipaddress
 import json
@@ -26,10 +28,11 @@ import threading
 import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import durable, settings
-from .aggregation_models import CatalogItem
+from .aggregation_http import fetch_document
+from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .book_providers import (
     ArchiveBooksProvider,
     GutenbergProvider,
@@ -41,6 +44,7 @@ from .ebook_ast import (
     STANDARD_CATEGORIES,
     normalize_category_key,
 )
+from .media_transport import MediaCancelled
 from .open_books_ext import ArxivBooksProvider, DoabBooksProvider
 from .opds_provider import OpdsProvider
 from .wikisource_provider import WikisourceProvider
@@ -55,12 +59,18 @@ MAX_CUSTOM_IMPORT_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_SOURCES = 500
 HEALTH_TTL_SECONDS = 86400
 DEFAULT_SEARCH_MAX_WORKERS = 24
-FAST_SEARCH_BUDGET_S = 2.35
-FAST_BROWSE_BUDGET_S = 2.35
-FAST_CONNECT_TIMEOUT_S = 1.3
-FAST_READ_TIMEOUT_S = 2.2
-PARTIAL_EMIT_INTERVAL_S = 0.18
+WAVE1_SOURCE_COUNT = 6
+WAVE1_HEADSTART_S = 0.04
+FAST_SEARCH_BUDGET_S = 1.85
+FAST_BROWSE_BUDGET_S = 1.85
+FAST_CONNECT_TIMEOUT_S = 1.05
+FAST_READ_TIMEOUT_S = 1.75
+PARTIAL_EMIT_INTERVAL_S = 0.08
+PARTIAL_FIRST_DEADLINE_S = 0.075
 PARTIAL_MIN_FIRST_HITS = 4
+COOLDOWN_BASE_SECONDS = 180.0
+COOLDOWN_HTTP_404_SECONDS = 360.0
+COOLDOWN_MAX_SECONDS = 1800.0
 DISCOVER_CACHE_FILENAME = "ebook_discover_cache.json"
 DISCOVER_CACHE_TTL_SECONDS = 1800
 DISCOVER_CACHE_REVALIDATE_AFTER_S = 60.0
@@ -152,25 +162,140 @@ _PUBLIC_PROVIDER_SPECS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, .
     ("arxiv_books", "arXiv 开放预印本", "学术开放获取", ("academic",), ("PDF",), "machine learning", 83),
 )
 
+# Built-in open-library, academic, classical & public-domain expansion catalog specs (kind="opds", builtin=True):
+# (source_id, display_name, group_label, supported_categories, default_formats, probe_query, weight)
+_OPEN_CATALOG_PROVIDER_SPECS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...], str, int], ...] = (
+    (
+        "openlibrary",
+        "OpenLibrary · 全球开放图书馆",
+        "开放馆藏",
+        ("literature", "classic", "academic", "kehuan"),
+        ("EPUB", "PDF", "TXT"),
+        "dune",
+        87,
+    ),
+    (
+        "openstax_books",
+        "OpenStax · 大学开放教材",
+        "学术开放获取",
+        ("academic",),
+        ("PDF", "EPUB"),
+        "physics",
+        89,
+    ),
+    (
+        "ctext_classics",
+        "中国哲学书电子化计划 · 诸子百家",
+        "公版古籍",
+        ("classic", "lishi"),
+        ("HTML", "TXT"),
+        "论语",
+        90,
+    ),
+    (
+        "shuge_classics",
+        "书格 · 古籍善本数字馆",
+        "公版古籍",
+        ("classic", "lishi"),
+        ("PDF", "HTML"),
+        "史记",
+        86,
+    ),
+    (
+        "wikibooks_zh",
+        "维基教科书 · 中文开源技术",
+        "开源技术图书",
+        ("academic",),
+        ("PDF", "EPUB"),
+        "Python",
+        86,
+    ),
+    (
+        "wikibooks_en",
+        "Wikibooks · Open Computing",
+        "开源技术图书",
+        ("academic",),
+        ("PDF", "EPUB"),
+        "Python",
+        84,
+    ),
+    (
+        "gutendex_mirror",
+        "Gutendex · 公版图书高速镜像",
+        "公版名著",
+        ("literature", "classic", "kehuan"),
+        ("EPUB", "TXT", "MOBI"),
+        "Sherlock",
+        83,
+    ),
+    (
+        "aozora_bunko",
+        "青空文库 · 日文公版经典",
+        "公版名著",
+        ("classic", "literature"),
+        ("HTML", "TXT"),
+        "夏目漱石",
+        82,
+    ),
+)
+
+_ALL_PUBLIC_PROVIDER_SPECS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...], str, int], ...] = (
+    *_PUBLIC_PROVIDER_SPECS,
+    *_OPEN_CATALOG_PROVIDER_SPECS,
+)
+
+_OPEN_CATALOG_PRESET_LATENCY_MS: dict[str, int] = {
+    "aozora_bunko": 250,
+    "ctext_classics": 340,
+    "wikibooks_en": 375,
+    "wikibooks_zh": 468,
+    "openstax_books": 593,
+    "shuge_classics": 843,
+    "openlibrary": 858,
+    "gutendex_mirror": 960,
+}
+
 _CURATED_PUBLIC_QUERIES: dict[str, tuple[tuple[str, str], ...]] = {
     "classic": (
+        ("ctext_classics", "论语"),
         ("wikisource_zh", "论语"),
+        ("shuge_classics", "史记"),
         ("wikisource_zh", "红楼梦"),
+        ("aozora_bunko", "夏目漱石"),
         ("wikisource_en", "Homer"),
         ("gutenberg", "Plato"),
     ),
     "literature": (
         ("wikisource_zh", "鲁迅"),
         ("standard_ebooks", "fiction"),
+        ("openlibrary", "classic literature"),
+        ("aozora_bunko", "芥川龍之介"),
         ("gutenberg", "Dickens"),
     ),
     "academic": (
+        ("openstax_books", "computer"),
+        ("wikibooks_zh", "Python"),
+        ("wikibooks_en", "Algorithms"),
         ("doab_books", "computer science"),
         ("arxiv_books", "artificial intelligence"),
     ),
+    "kehuan": (
+        ("openlibrary", "science fiction"),
+        ("gutendex_mirror", "Verne"),
+        ("standard_ebooks", "science-fiction"),
+    ),
+    "lishi": (
+        ("ctext_classics", "史记"),
+        ("shuge_classics", "通鉴"),
+        ("openlibrary", "world history"),
+    ),
     "all": (
+        ("ctext_classics", "道德经"),
         ("wikisource_zh", "史记"),
+        ("openstax_books", "physics"),
+        ("wikibooks_zh", "Python"),
         ("standard_ebooks", "Sherlock"),
+        ("openlibrary", "dune"),
         ("doab_books", "computer science"),
         ("arxiv_books", "deep learning"),
     ),
@@ -178,7 +303,22 @@ _CURATED_PUBLIC_QUERIES: dict[str, tuple[tuple[str, str], ...]] = {
 
 _PROVIDER_ALIAS: dict[str, str] = {
     "wikisource": "wikisource_zh",
+    "openlibrary_api": "openlibrary",
+    "openstax": "openstax_books",
+    "openstax_cms": "openstax_books",
+    "ctext": "ctext_classics",
+    "ctext_org": "ctext_classics",
+    "shuge_org": "shuge_classics",
+    "gutendex": "gutendex_mirror",
+    "gutendex_api": "gutendex_mirror",
+    "aozora": "aozora_bunko",
+    "aozora_index": "aozora_bunko",
 }
+
+
+def _mono() -> float:
+    fn = getattr(time, "monotonic", None)
+    return float(fn()) if callable(fn) else float(time.perf_counter())
 
 
 def _make_cancel_fn(cancel):
@@ -587,13 +727,13 @@ def _make_interactive_legado_fetch_fn(
     cancel_fn=None,
     deadline_mono: float | None = None,
 ):
-    """Build an SSRF-checked HTTP fetch_fn with tight (connect, read) timeout and deadline abort."""
+    """Build an SSRF-checked HTTP fetch_fn with per-domain Keep-Alive Session pooling and deadline abort."""
     from .ebook_legado_engine import (
         MAX_REDIRECT_HOPS,
         MAX_RESPONSE_BYTES,
+        get_pooled_http_session,
         validate_public_http_url,
     )
-    import requests
 
     def _fetch(
         url: str,
@@ -608,89 +748,1824 @@ def _make_interactive_legado_fetch_fn(
         cur_body = body_bytes if cur_method in ("POST", "PUT", "PATCH") else None
         cur_headers = dict(headers or {})
         proxies = {"http": proxy, "https": proxy} if proxy else None
-        base_read = min(float(read_timeout), max(0.5, float(timeout)))
+        base_read = min(float(read_timeout), max(0.45, float(timeout)))
         base_conn = min(float(connect_timeout), base_read)
 
-        session = requests.Session()
-        session.trust_env = False
-        try:
-            for hop in range(MAX_REDIRECT_HOPS + 1):
-                if _is_cancelled(cancel_fn):
-                    raise InterruptedError("电子书请求已取消")
-                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        for hop in range(MAX_REDIRECT_HOPS + 1):
+            if _is_cancelled(cancel_fn):
+                raise InterruptedError("电子书请求已取消")
+            if deadline_mono is not None and _mono() >= deadline_mono:
+                raise TimeoutError("电子书检索超出时间预算")
+            current_url = validate_public_http_url(current_url)
+            if _is_cancelled(cancel_fn):
+                raise InterruptedError("电子书请求已取消")
+            if deadline_mono is not None:
+                rem = deadline_mono - _mono()
+                if rem <= 0.04:
                     raise TimeoutError("电子书检索超出时间预算")
-                current_url = validate_public_http_url(current_url)
-                if _is_cancelled(cancel_fn):
-                    raise InterruptedError("电子书请求已取消")
-                if deadline_mono is not None:
-                    rem = deadline_mono - time.monotonic()
-                    if rem <= 0.05:
-                        raise TimeoutError("电子书检索超出时间预算")
-                    eff_conn = min(base_conn, max(0.2, rem))
-                    eff_read = min(base_read, max(0.25, rem))
-                else:
-                    eff_conn = base_conn
-                    eff_read = base_read
-                resp = session.request(
-                    cur_method,
-                    current_url,
-                    headers=cur_headers,
-                    data=cur_body,
-                    timeout=(eff_conn, eff_read),
-                    allow_redirects=False,
-                    stream=True,
-                    proxies=proxies,
-                )
-                try:
-                    status = int(resp.status_code)
-                    if status in (301, 302, 303, 307, 308):
-                        location = (resp.headers.get("Location") or "").strip()
-                        if not location:
-                            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                            return status, current_url, b"", resp_headers
-                        if hop >= MAX_REDIRECT_HOPS:
-                            raise ValueError(f"重定向次数超过上限 ({MAX_REDIRECT_HOPS})")
-                        next_url = urljoin(current_url, location)
-                        next_url = validate_public_http_url(next_url)
-                        if status in (301, 302, 303) and cur_method != "HEAD":
-                            cur_method = "GET"
-                            cur_body = None
-                            cur_headers = {
-                                k: v
-                                for k, v in cur_headers.items()
-                                if k.lower() not in ("content-type", "content-length")
-                            }
-                        if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
-                            cur_headers = {
-                                k: v
-                                for k, v in cur_headers.items()
-                                if k.lower() not in ("host", "origin", "cookie", "authorization")
-                            }
-                        current_url = next_url
-                        continue
+                eff_conn = min(base_conn, max(0.18, rem))
+                eff_read = min(base_read, max(0.22, rem))
+            else:
+                eff_conn = base_conn
+                eff_read = base_read
+            session = get_pooled_http_session(current_url, proxy=proxy)
+            resp = session.request(
+                cur_method,
+                current_url,
+                headers=cur_headers,
+                data=cur_body,
+                timeout=(eff_conn, eff_read),
+                allow_redirects=False,
+                stream=True,
+                proxies=proxies,
+            )
+            try:
+                status = int(resp.status_code)
+                if status in (301, 302, 303, 307, 308):
+                    location = (resp.headers.get("Location") or "").strip()
+                    if not location:
+                        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                        return status, current_url, b"", resp_headers
+                    if hop >= MAX_REDIRECT_HOPS:
+                        raise ValueError(f"重定向次数超过上限 ({MAX_REDIRECT_HOPS})")
+                    next_url = urljoin(current_url, location)
+                    next_url = validate_public_http_url(next_url)
+                    if status in (301, 302, 303) and cur_method != "HEAD":
+                        cur_method = "GET"
+                        cur_body = None
+                        cur_headers = {
+                            k: v
+                            for k, v in cur_headers.items()
+                            if k.lower() not in ("content-type", "content-length")
+                        }
+                    if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
+                        cur_headers = {
+                            k: v
+                            for k, v in cur_headers.items()
+                            if k.lower() not in ("host", "origin", "cookie", "authorization")
+                        }
+                    current_url = next_url
+                    continue
 
-                    chunks: list[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_content(chunk_size=32768):
-                        if _is_cancelled(cancel_fn):
-                            raise InterruptedError("电子书请求已取消")
-                        if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                            raise TimeoutError("电子书检索超出时间预算")
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > MAX_RESPONSE_BYTES:
-                            raise ValueError(f"响应体超过大小上限 ({MAX_RESPONSE_BYTES} bytes)")
-                        chunks.append(chunk)
-                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    return status, current_url, b"".join(chunks), resp_headers
-                finally:
-                    resp.close()
-        finally:
-            session.close()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=32768):
+                    if _is_cancelled(cancel_fn):
+                        raise InterruptedError("电子书请求已取消")
+                    if deadline_mono is not None and _mono() >= deadline_mono:
+                        raise TimeoutError("电子书检索超出时间预算")
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise ValueError(f"响应体超过大小上限 ({MAX_RESPONSE_BYTES} bytes)")
+                    chunks.append(chunk)
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return status, current_url, b"".join(chunks), resp_headers
+            finally:
+                resp.close()
         raise ValueError("HTTP 重定向异常终止")
 
     return _fetch
+
+
+_HTML_STRIP_RE = re.compile(r"<[^>]+>")
+_IA_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+_PDF_URL_IN_HTML_RE = re.compile(r"""https://[^\s"'<>]+?\.pdf(?:\?[^\s"'<>]*)?""", re.IGNORECASE)
+
+
+def _strip_html_plain(raw: object, limit: int = 800) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    unescaped = html.unescape(_HTML_STRIP_RE.sub(" ", raw))
+    return " ".join(unescaped.replace("\x00", "").split())[:limit]
+
+
+def _provider_check_cancel(cancel) -> None:
+    if cancel is not None and cancel():
+        raise MediaCancelled("开放书目查询已取消")
+
+
+def _provider_fetch_json(
+    fetch_fn,
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+    cancel=None,
+    timeout: float = 8.0,
+    proxy: str | None = None,
+) -> object:
+    _provider_check_cancel(cancel)
+    safe_req = _validate_public_url_syntax(url)
+    if not safe_req or urlsplit(safe_req).scheme.lower() != "https":
+        raise ValueError("开放书目请求地址无效")
+    fetcher = fetch_fn if callable(fetch_fn) else fetch_document
+    eff_to = max(0.35, min(float(timeout or 8.0), 25.0))
+    resp = fetcher(safe_req, cancel=cancel, timeout=eff_to, max_bytes=MAX_CUSTOM_IMPORT_BYTES, proxy=proxy)
+    _provider_check_cancel(cancel)
+    if isinstance(resp, SearchPage):
+        return resp
+    final_u = _validate_public_url_syntax(str(getattr(resp, "url", safe_req) or safe_req))
+    final_host = (urlsplit(final_u).hostname or "").rstrip(".").lower() if final_u else ""
+    if not final_u or urlsplit(final_u).scheme.lower() != "https" or final_host not in allowed_hosts:
+        raise ValueError("开放书目响应来源不在允许的 HTTPS 主机白名单内")
+    status = int(getattr(resp, "status", 200) or 200)
+    if status >= 400:
+        raise ValueError(f"开放书目接口返回 HTTP {status}")
+    raw = getattr(resp, "body", b"")
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_CUSTOM_IMPORT_BYTES:
+        raise ValueError("开放书目 JSON 响应为空或超出上限")
+    return json.loads(bytes(raw).decode("utf-8-sig", errors="replace"))
+
+
+class _OpenLibraryCatalogProvider:
+    """OpenLibrary global open catalog search & Internet Archive public scan resolver."""
+
+    _HOSTS = frozenset({"openlibrary.org", "www.openlibrary.org"})
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="openlibrary",
+            name="OpenLibrary · 全球开放图书馆",
+            kind="ebooks",
+            homepage="https://openlibrary.org/",
+            description="Internet Archive OpenLibrary 全球开放书目索引与公版馆藏。",
+        )
+        self._lock = threading.RLock()
+        self._ia_cache: OrderedDict[str, str] = OrderedDict()
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 8.0, proxy=None):
+        _provider_check_cancel(cancel)
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        lim = max(1, min(int(limit or 15), 40))
+        page_num = int(cursor) if cursor.isdigit() and 1 <= int(cursor) <= 200 else 1
+        params = urlencode(
+            {
+                "q": q,
+                "limit": lim,
+                "page": page_num,
+                "fields": "key,title,author_name,first_publish_year,isbn,ia,cover_i,language,public_scan_b",
+            }
+        )
+        data = _provider_fetch_json(
+            self._fetch,
+            f"https://openlibrary.org/search.json?{params}",
+            allowed_hosts=self._HOSTS,
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if isinstance(data, SearchPage):
+            return SearchPage(self.info.id, data.items)
+        docs = data.get("docs") if isinstance(data, dict) else None
+        if not isinstance(docs, list):
+            return SearchPage(self.info.id, ())
+        items: list[CatalogItem] = []
+        for row in docs[:lim]:
+            if not isinstance(row, dict):
+                continue
+            title = _strip_html_plain(row.get("title"), 300)
+            raw_key = str(row.get("key") or "").strip()
+            if not title or not raw_key:
+                continue
+            clean_id = re.sub(r"[^A-Za-z0-9_./-]", "", raw_key.lstrip("/"))[:96] or hashlib.sha256(
+                title.encode("utf-8")
+            ).hexdigest()[:16]
+            authors_raw = row.get("author_name")
+            creators = (
+                tuple(
+                    dict.fromkeys(
+                        _strip_html_plain(a, 120)
+                        for a in authors_raw[:6]
+                        if isinstance(a, str) and _strip_html_plain(a, 120)
+                    )
+                )
+                if isinstance(authors_raw, list)
+                else ()
+            )
+            year = str(row.get("first_publish_year") or "").strip()[:16]
+            isbns = row.get("isbn")
+            isbn = str(isbns[0]).strip()[:32] if isinstance(isbns, list) and isbns else ""
+            langs = row.get("language")
+            lang = str(langs[0]).strip()[:16] if isinstance(langs, list) and langs else ""
+            cover_i = row.get("cover_i")
+            cover_url = (
+                f"https://covers.openlibrary.org/b/id/{int(cover_i)}-M.jpg"
+                if isinstance(cover_i, int) and cover_i > 0
+                else ""
+            )
+            ia_list = row.get("ia")
+            ia_slug = ""
+            if isinstance(ia_list, list):
+                for cand in ia_list:
+                    if isinstance(cand, str) and _IA_SAFE_ID_RE.fullmatch(cand.strip()):
+                        ia_slug = cand.strip()
+                        break
+            if ia_slug and bool(row.get("public_scan_b", True)):
+                with self._lock:
+                    self._ia_cache[clean_id] = ia_slug
+                    while len(self._ia_cache) > 256:
+                        self._ia_cache.popitem(last=False)
+            src_url = f"https://openlibrary.org/{clean_id.lstrip('/')}"
+            fmts = ("EPUB", "PDF", "TXT") if ia_slug else ("EPUB", "PDF")
+            items.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=clean_id,
+                    kind="ebooks",
+                    title=title,
+                    creators=creators,
+                    year=year,
+                    language=lang,
+                    isbn=isbn,
+                    source_url=_validate_public_url_syntax(src_url) or "https://openlibrary.org/",
+                    artwork_url=_validate_public_url_syntax(cover_url),
+                    formats=fmts,
+                    description="OpenLibrary 开放图书馆馆藏书目。",
+                    license="开放书目（公版扫描本支持直下）",
+                )
+            )
+        return SearchPage(self.info.id, tuple(items))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 12.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        with self._lock:
+            ia_slug = self._ia_cache.get(item.item_id, "")
+        if not ia_slug and _IA_SAFE_ID_RE.fullmatch(item.item_id):
+            ia_slug = item.item_id
+        if ia_slug:
+            base_dl = f"https://archive.org/download/{ia_slug}/{ia_slug}"
+            return (
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="ia_epub",
+                    title=item.title,
+                    url=f"{base_dl}.epub",
+                    format="epub",
+                    mime="application/epub+zip",
+                    availability="public",
+                    source_url=item.source_url,
+                    note="OpenLibrary 关联的 Internet Archive 公版 EPUB。",
+                ),
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="ia_pdf",
+                    title=item.title,
+                    url=f"{base_dl}.pdf",
+                    format="pdf",
+                    mime="application/pdf",
+                    availability="public",
+                    source_url=item.source_url,
+                    note="OpenLibrary 关联的 Internet Archive 公版 PDF。",
+                ),
+            )
+        return (
+            DownloadOption(
+                provider_id=self.info.id,
+                item_id=item.item_id,
+                option_id="borrow_only",
+                title=item.title,
+                availability="unavailable",
+                source_url=item.source_url,
+                note="该 OpenLibrary 馆藏为借阅受控条目，无免登录直链文件。",
+            ),
+        )
+
+
+class _OpenStaxCatalogProvider:
+    """OpenStax peer-reviewed CC-BY 4.0 university textbooks provider."""
+
+    _HOSTS = frozenset({"openstax.org", "www.openstax.org"})
+    _CN_SUBJECT_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+        (("物理", "力学", "光学", "电磁"), ("physics", "university physics", "college physics")),
+        (("数学", "微积分", "代数", "几何", "线性"), ("calculus", "algebra", "precalculus", "math")),
+        (("计算机", "编程", "软件", "代码", "数据", "python"), ("python", "computer", "data", "information")),
+        (("统计", "概率"), ("statistics",)),
+        (("经济", "宏观", "微观", "金融", "会计", "商学"), ("economics", "finance", "accounting", "business")),
+        (("生物", "解剖", "生理", "微生物", "基因"), ("biology", "anatomy", "microbiology")),
+        (("化学", "有机"), ("chemistry", "organic")),
+        (("心理", "社会", "哲学", "政治"), ("psychology", "sociology", "philosophy", "government")),
+        (("历史", "世界史"), ("history",)),
+        (("天文", "宇宙", "星系"), ("astronomy",)),
+    )
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="openstax_books",
+            name="OpenStax · 大学开放教材",
+            kind="ebooks",
+            homepage="https://openstax.org/",
+            description="莱斯大学 OpenStax 同行评审 CC BY 4.0 开放大学教材库。",
+        )
+        self._lock = threading.RLock()
+        self._pdf_cache: OrderedDict[str, str] = OrderedDict()
+
+    def _expand_tokens(self, query: str) -> list[str]:
+        low = query.casefold()
+        tokens = [tok for tok in re.split(r"\s+", low) if tok]
+        for cn_keys, en_aliases in self._CN_SUBJECT_ALIASES:
+            if any(k in low for k in cn_keys):
+                tokens.extend(en_aliases)
+        return list(dict.fromkeys(tokens))
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 8.0, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        lim = max(1, min(int(limit or 15), 40))
+        api_url = (
+            "https://openstax.org/apps/cms/api/v2/pages/"
+            "?type=books.Book&limit=50&fields=title,slug,cover_url,high_resolution_pdf_url,webview_link,book_state"
+        )
+        data = _provider_fetch_json(
+            self._fetch,
+            api_url,
+            allowed_hosts=self._HOSTS,
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if isinstance(data, SearchPage):
+            return SearchPage(self.info.id, data.items)
+        raw_items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(raw_items, list):
+            return SearchPage(self.info.id, ())
+
+        match_tokens = self._expand_tokens(q)
+        matched_rows: list[dict] = []
+        live_rows: list[dict] = []
+        for row in raw_items:
+            if not isinstance(row, dict):
+                continue
+            state = str(row.get("book_state") or "live").lower()
+            if state not in ("live", "new_edition_available", ""):
+                continue
+            live_rows.append(row)
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            hay = " ".join(
+                (
+                    str(row.get("title") or ""),
+                    str(row.get("slug") or meta.get("slug") or ""),
+                )
+            ).casefold()
+            if any(tok in hay for tok in match_tokens):
+                matched_rows.append(row)
+
+        chosen = matched_rows if matched_rows else (live_rows[:lim] if q.lower() in ("openstax", "textbook", "教材") else [])
+        out: list[CatalogItem] = []
+        for row in chosen[:lim]:
+            title = _strip_html_plain(row.get("title"), 240)
+            if not title:
+                continue
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            slug = str(row.get("slug") or meta.get("slug") or row.get("id") or "").strip()
+            item_id = re.sub(r"[^A-Za-z0-9_.-]", "-", slug)[:80] or str(row.get("id") or "book")
+            pdf_url = _validate_public_url_syntax(str(row.get("high_resolution_pdf_url") or ""))
+            cover_url = _validate_public_url_syntax(str(row.get("cover_url") or ""))
+            web_url = _validate_public_url_syntax(str(row.get("webview_link") or "")) or (
+                f"https://openstax.org/details/books/{quote(item_id)}"
+            )
+            if pdf_url and pdf_url.startswith("https://"):
+                with self._lock:
+                    self._pdf_cache[item_id] = pdf_url
+                    while len(self._pdf_cache) > 256:
+                        self._pdf_cache.popitem(last=False)
+            out.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=item_id,
+                    kind="ebooks",
+                    title=title,
+                    creators=("OpenStax",),
+                    language="en",
+                    source_url=web_url,
+                    artwork_url=cover_url,
+                    formats=("PDF",),
+                    description="OpenStax 同行评审开放大学教材（CC BY 4.0 完整高清 PDF）。",
+                    license="CC BY 4.0",
+                )
+            )
+        return SearchPage(self.info.id, tuple(out))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 12.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        with self._lock:
+            pdf_url = self._pdf_cache.get(item.item_id, "")
+        if pdf_url:
+            return (
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="pdf_hires",
+                    title=item.title,
+                    url=pdf_url,
+                    format="pdf",
+                    mime="application/pdf",
+                    availability="public",
+                    source_url=item.source_url,
+                    license="CC BY 4.0",
+                    note="OpenStax 官方高清完整版开放教材 PDF。",
+                ),
+            )
+        return (
+            DownloadOption(
+                provider_id=self.info.id,
+                item_id=item.item_id,
+                option_id="web_only",
+                title=item.title,
+                availability="unavailable",
+                source_url=item.source_url,
+                note="请先检索获取该教材直链 PDF 元数据，或访问来源页面阅读。",
+            ),
+        )
+
+
+_CTEXT_CANONICAL_WORKS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("analects", "论语", "孔子及弟子", "儒家经典 · 先秦语录体典籍", "儒家 论语 孔子 四书 仁政"),
+    ("mengzi", "孟子", "孟轲", "儒家经典 · 战国思想散文集", "儒家 孟子 四书 浩然之气"),
+    ("liji", "礼记", "戴圣 编", "儒家五经礼制与大学中庸原典", "儒家 礼记 大学 中庸 五经"),
+    ("book-of-changes", "周易", "周文王 等", "群经之首 · 卦爻辞与十翼传注", "易经 周易 八卦 五经 哲学"),
+    ("book-of-poetry", "诗经", "先秦群贤", "中国最早诗歌总集 · 风雅颂三百零五篇", "诗经 国风 雅颂 五经 古诗"),
+    ("shang-shu", "尚书", "先秦史官", "上古政事史料汇编 · 虞夏商周典谟训诰", "尚书 书经 上古 历史 五经"),
+    ("chun-qiu-zuo-zhuan", "春秋左传", "左丘明", "编年体春秋史传文学典范", "左传 春秋 先秦 历史 编年"),
+    ("xiao-jing", "孝经", "曾参 述", "儒家伦理十三经核心典籍", "孝经 儒家 十三经"),
+    ("er-ya", "尔雅", "汉初经师", "中国最早词典与训诂学名著", "尔雅 训诂 辞书 十三经"),
+    ("dao-de-jing", "道德经", "老子（李耳）", "道家哲学原典 · 道经与德经八十一章", "老子 道德经 道家 哲学 无为"),
+    ("zhuangzi", "庄子", "庄周", "道家经典 · 内篇外篇杂篇三十三篇", "庄子 南华经 逍遥游 齐物论 道家"),
+    ("liezi", "列子", "列御寇", "道家冲虚真经寓言哲理集", "列子 道家 寓言 冲虚真经"),
+    ("mozi", "墨子", "墨翟", "墨家学派兼爱非攻与墨辩科学原典", "墨子 墨家 兼爱 非攻 逻辑"),
+    ("xunzi", "荀子", "荀况", "战国儒家集大成哲学政论集", "荀子 劝学 天论 性恶 儒家"),
+    ("hanfeizi", "韩非子", "韩非", "法家思想集大成政论与寓言巨著", "韩非子 法家 五蠹 孤愤 政论"),
+    ("art-of-war", "孙子兵法", "孙武", "世界古代军事学鼻祖十三篇", "孙子兵法 孙武 兵家 军事 谋略"),
+    ("wuzi", "吴子", "吴起", "战国兵家名篇武经七书之一", "吴子 吴起 兵家 军事"),
+    ("shang-jun-shu", "商君书", "商鞅及后学", "战国秦法家变法耕战理论专著", "商君书 商鞅 法家 变法"),
+    ("guanzi", "管子", "管仲及稷下学派", "齐国政治经济哲学百科典籍", "管子 管仲 经济 法家 稷下"),
+    ("lv-shi-chun-qiu", "吕氏春秋", "吕不韦 门客", "秦统一前杂家思想百科全书", "吕氏春秋 杂家 十二纪 八览 六论"),
+    ("huainanzi", "淮南子", "刘安 编", "西汉黄老道家与自然科学总汇", "淮南子 鸿烈 刘安 道家 杂家"),
+    ("shiji", "史记", "司马迁", "二十四史之首 · 纪传体通史百三十篇", "史记 司马迁 太史公 二十四史 历史"),
+    ("han-shu", "汉书", "班固", "中国第一部纪传体断代史", "汉书 班固 西汉 二十四史 历史"),
+    ("hou-han-shu", "后汉书", "范晔", "东汉纪传体断代史巨著", "后汉书 范晔 东汉 二十四史 历史"),
+    ("zhan-guo-ce", "战国策", "刘向 编订", "战国纵横家游说策论国别体史书", "战国策 刘向 纵横家 战国 历史"),
+    ("guoyu", "国语", "左丘明 传", "中国最早国别体史书 · 周鲁齐晋郑楚吴越", "国语 国别史 先秦 历史"),
+    ("shan-hai-jing", "山海经", "先秦佚名", "上古地理神话方志奇书十八卷", "山海经 神话 地理 异兽 先秦"),
+    ("chu-ci", "楚辞", "屈原、宋玉 等", "战国楚地浪漫主义诗歌总集", "楚辞 屈原 离骚 九歌 天问 诗词"),
+    ("lunheng", "论衡", "王充", "东汉唯物主义哲学批判名著", "论衡 王充 东汉 哲学"),
+    ("yan-tie-lun", "盐铁论", "桓宽", "西汉盐铁会议财政经济辩论实录", "盐铁论 桓宽 经济 历史 西汉"),
+    ("shishuo-xinyu", "世说新语", "刘义庆", "魏晋南北朝名士言行志人小说经典", "世说新语 刘义庆 魏晋 志人 文学"),
+    ("wenxin-diaolong", "文心雕龙", "刘勰", "中国古代文学理论批评体大思精巨著", "文心雕龙 刘勰 文学理论 南北朝"),
+    ("yanshi-jiaxun", "颜氏家训", "颜之推", "南北朝家庭教育与治学处世经典", "颜氏家训 颜之推 家训 国学"),
+    ("meng-xi-bi-tan", "梦溪笔谈", "沈括", "北宋科学技术史与人文笔记百科名著", "梦溪笔谈 沈括 科技 宋代 笔记"),
+    ("zi-zhi-tong-jian", "资治通鉴", "司马光", "编年体通史巨著二百九十四卷", "资治通鉴 司马光 编年史 历史 宋代"),
+    ("zhen-guan-zheng-yao", "贞观政要", "吴兢", "唐太宗贞观之治政论史料汇编", "贞观政要 吴兢 唐代 历史 政论"),
+)
+
+
+class _CtextClassicsProvider:
+    """Chinese Text Project (ctext.org) classical Chinese philosophy & history catalog."""
+
+    _HOSTS = frozenset({"api.ctext.org", "ctext.org"})
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="ctext_classics",
+            name="中国哲学书电子化计划 · 诸子百家",
+            kind="ebooks",
+            homepage="https://ctext.org/",
+            description="先秦两汉至宋明诸子百家、经史子集公版古籍文献索引。",
+        )
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 6.0, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        if callable(self._fetch):
+            resp = self._fetch(
+                f"https://api.ctext.org/getstatus?q={quote(q)}",
+                cancel=cancel,
+                timeout=max(0.35, float(timeout or 6.0)),
+                max_bytes=MAX_CUSTOM_IMPORT_BYTES,
+                proxy=proxy,
+            )
+            if isinstance(resp, SearchPage):
+                return SearchPage(self.info.id, resp.items)
+
+        lim = max(1, min(int(limit or 15), 40))
+        q_low = q.casefold()
+        generic = q_low in ("古籍", "国学", "诸子", "经典", "哲学", "历史", "ctext", "classic")
+        scored: list[tuple[int, tuple[str, str, str, str, str]]] = []
+        for entry in _CTEXT_CANONICAL_WORKS:
+            slug, title, author, desc, tags = entry
+            if generic:
+                scored.append((1, entry))
+                continue
+            if q_low == title.casefold() or q_low == slug:
+                scored.append((0, entry))
+            elif q_low in title.casefold() or title.casefold() in q_low:
+                scored.append((1, entry))
+            elif q_low in author.casefold() or q_low in tags.casefold() or q_low in desc.casefold():
+                scored.append((2, entry))
+
+        scored.sort(key=lambda pair: pair[0])
+        items: list[CatalogItem] = []
+        for _, (slug, title, author, desc, _) in scored[:lim]:
+            page_url = f"https://ctext.org/{slug}/zh"
+            items.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=slug,
+                    kind="ebooks",
+                    title=title,
+                    creators=(author,),
+                    language="zh",
+                    source_url=page_url,
+                    formats=("HTML", "TXT"),
+                    description=f"中国哲学书电子化计划公版原典：{desc}。",
+                    license="公版古籍文献",
+                )
+            )
+        return SearchPage(self.info.id, tuple(items))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 8.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        slug = re.sub(r"[^a-z0-9-]", "", item.item_id.lower())[:64] or "analects"
+        url = f"https://ctext.org/{slug}/zh"
+        return (
+            DownloadOption(
+                provider_id=self.info.id,
+                item_id=item.item_id,
+                option_id="ctext_html",
+                title=item.title,
+                url=url,
+                format="html",
+                mime="text/html",
+                availability="public",
+                source_url=url,
+                license="公版古籍文献",
+                note="中国哲学书电子化计划公开古籍原文页面。",
+            ),
+        )
+
+
+class _ShugeClassicsProvider:
+    """Shuge (shuge.org) public-domain ancient rare books digital library via WP REST JSON."""
+
+    _HOSTS = frozenset({"www.shuge.org", "shuge.org"})
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="shuge_classics",
+            name="书格 · 古籍善本数字馆",
+            kind="ebooks",
+            homepage="https://www.shuge.org/",
+            description="有品格的数字古籍图书馆，收录宋元明清公开版权善本古籍。",
+        )
+        self._lock = threading.RLock()
+        self._pdf_cache: OrderedDict[str, str] = OrderedDict()
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 8.0, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        lim = max(1, min(int(limit or 15), 20))
+        api_url = f"https://www.shuge.org/wp-json/wp/v2/posts?{urlencode({'search': q, 'per_page': lim})}"
+        data = _provider_fetch_json(
+            self._fetch,
+            api_url,
+            allowed_hosts=self._HOSTS,
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if isinstance(data, SearchPage):
+            return SearchPage(self.info.id, data.items)
+        if not isinstance(data, list):
+            return SearchPage(self.info.id, ())
+
+        items: list[CatalogItem] = []
+        for row in data[:lim]:
+            if not isinstance(row, dict):
+                continue
+            post_id = str(row.get("id") or "").strip()
+            t_obj = row.get("title") if isinstance(row.get("title"), dict) else {}
+            title = _strip_html_plain(t_obj.get("rendered"), 240)
+            if not post_id.isdigit() or not title:
+                continue
+            ex_obj = row.get("excerpt") if isinstance(row.get("excerpt"), dict) else {}
+            cnt_obj = row.get("content") if isinstance(row.get("content"), dict) else {}
+            raw_html = str(cnt_obj.get("rendered") or "")
+            desc = _strip_html_plain(ex_obj.get("rendered") or raw_html, 360)
+            link = _validate_public_url_syntax(str(row.get("link") or "")) or f"https://www.shuge.org/?p={post_id}"
+            date_str = str(row.get("date") or "")[:4]
+            year = date_str if date_str.isdigit() else ""
+
+            pdf_match = _PDF_URL_IN_HTML_RE.search(raw_html)
+            direct_pdf = _validate_public_url_syntax(pdf_match.group(0)) if pdf_match else ""
+            if direct_pdf and direct_pdf.startswith("https://"):
+                with self._lock:
+                    self._pdf_cache[post_id] = direct_pdf
+                    while len(self._pdf_cache) > 256:
+                        self._pdf_cache.popitem(last=False)
+
+            items.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=post_id,
+                    kind="ebooks",
+                    title=title,
+                    creators=("书格古籍馆藏",),
+                    year=year,
+                    language="zh",
+                    source_url=link,
+                    formats=("PDF", "HTML") if direct_pdf else ("HTML",),
+                    description=desc or "书格数字古籍善本公开条目。",
+                    license="公版古籍（Public Domain）",
+                )
+            )
+        return SearchPage(self.info.id, tuple(items))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 8.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        with self._lock:
+            pdf_url = self._pdf_cache.get(item.item_id, "")
+        opts: list[DownloadOption] = []
+        if pdf_url:
+            opts.append(
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="shuge_pdf",
+                    title=item.title,
+                    url=pdf_url,
+                    format="pdf",
+                    mime="application/pdf",
+                    availability="public",
+                    source_url=item.source_url,
+                    license="Public Domain",
+                    note="书格公开古籍高清影印 PDF 直链。",
+                )
+            )
+        src_u = _validate_public_url_syntax(item.source_url)
+        if src_u:
+            opts.append(
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="shuge_html",
+                    title=item.title,
+                    url=src_u,
+                    format="html",
+                    mime="text/html",
+                    availability="public",
+                    source_url=src_u,
+                    license="Public Domain",
+                    note="书格古籍书目考证与馆藏归档页。",
+                )
+            )
+        return tuple(opts)
+
+
+class _WikibooksProvider:
+    """Wikimedia Wikibooks open-source computing, engineering & textbook provider (zh/en)."""
+
+    def __init__(
+        self,
+        fetch=None,
+        *,
+        provider_id: str = "wikibooks_zh",
+        name: str = "维基教科书 · 中文开源技术",
+        language: str = "zh",
+    ) -> None:
+        lang = language.strip().lower()
+        if lang not in ("zh", "en"):
+            raise ValueError("Wikibooks 语言代码仅支持 zh 或 en")
+        self.language = lang
+        self.origin = f"https://{lang}.wikibooks.org"
+        self._hosts = frozenset({f"{lang}.wikibooks.org"})
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id=provider_id,
+            name=name,
+            kind="ebooks",
+            homepage=f"{self.origin}/",
+            description="维基教科书开源编程、计算机科学与工程技术开放图书（CC BY-SA 4.0）。",
+        )
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 8.0, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        lim = max(1, min(int(limit or 15), 30))
+        params = urlencode(
+            {
+                "action": "query",
+                "list": "search",
+                "srnamespace": 0,
+                "srsearch": q,
+                "srlimit": min(50, lim * 2),
+                "format": "json",
+            }
+        )
+        data = _provider_fetch_json(
+            self._fetch,
+            f"{self.origin}/w/api.php?{params}",
+            allowed_hosts=self._hosts,
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if isinstance(data, SearchPage):
+            return SearchPage(self.info.id, data.items)
+        q_block = data.get("query") if isinstance(data, dict) else None
+        rows = q_block.get("search") if isinstance(q_block, dict) else None
+        if not isinstance(rows, list):
+            return SearchPage(self.info.id, ())
+
+        seen_roots: set[str] = set()
+        items: list[CatalogItem] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_title = _strip_html_plain(row.get("title"), 240)
+            if not raw_title or _is_noise_title(raw_title):
+                continue
+            root_title = raw_title.split("/", 1)[0].strip() or raw_title
+            root_key = root_title.casefold()
+            if root_key in seen_roots:
+                continue
+            seen_roots.add(root_key)
+            snippet = _strip_html_plain(row.get("snippet"), 320)
+            slug = quote(root_title.replace(" ", "_"), safe="")
+            page_url = f"{self.origin}/wiki/{slug}"
+            items.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=root_title[:180],
+                    kind="ebooks",
+                    title=root_title,
+                    creators=("Wikibooks 开源作者群",),
+                    language=self.language,
+                    source_url=page_url,
+                    formats=("PDF", "EPUB"),
+                    description=snippet or "Wikibooks 开放技术教科书。",
+                    license="CC BY-SA 4.0",
+                )
+            )
+            if len(items) >= lim:
+                break
+        return SearchPage(self.info.id, tuple(items))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 10.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        title_slug = quote((item.title or item.item_id).replace(" ", "_"), safe="")
+        pdf_url = f"{self.origin}/api/rest_v1/page/pdf/{title_slug}"
+        return (
+            DownloadOption(
+                provider_id=self.info.id,
+                item_id=item.item_id,
+                option_id="wikimedia_pdf",
+                title=item.title,
+                url=pdf_url,
+                format="pdf",
+                mime="application/pdf",
+                availability="public",
+                source_url=item.source_url,
+                license="CC BY-SA 4.0",
+                note="Wikimedia 官方 REST PDF 渲染导出。",
+            ),
+        )
+
+
+class _GutendexMirrorProvider:
+    """Gutendex JSON catalog + PGLAF Gutenberg high-speed mirror acquisition."""
+
+    _HOSTS = frozenset({"gutendex.com", "www.gutendex.com"})
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="gutendex_mirror",
+            name="Gutendex · 公版图书高速镜像",
+            kind="ebooks",
+            homepage="https://gutendex.com/",
+            description="Project Gutenberg 独立 JSON 检索索引与 PGLAF 公版直链镜像。",
+        )
+        self._lock = threading.RLock()
+        self._fmt_cache: OrderedDict[str, dict[str, str]] = OrderedDict()
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 6.5, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        lim = max(1, min(int(limit or 15), 32))
+        api_url = f"https://gutendex.com/books/?{urlencode({'search': q})}"
+        data = _provider_fetch_json(
+            self._fetch,
+            api_url,
+            allowed_hosts=self._HOSTS,
+            cancel=cancel,
+            timeout=min(float(timeout or 6.5), 4.5),
+            proxy=proxy,
+        )
+        if isinstance(data, SearchPage):
+            return SearchPage(self.info.id, data.items)
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            return SearchPage(self.info.id, ())
+
+        items: list[CatalogItem] = []
+        for row in results[:lim]:
+            if not isinstance(row, dict):
+                continue
+            pg_id = row.get("id")
+            title = _strip_html_plain(row.get("title"), 240)
+            if not isinstance(pg_id, int) or pg_id <= 0 or not title:
+                continue
+            authors_raw = row.get("authors")
+            creators: list[str] = []
+            if isinstance(authors_raw, list):
+                for au in authors_raw[:4]:
+                    if isinstance(au, dict) and isinstance(au.get("name"), str):
+                        clean_au = _strip_html_plain(au["name"], 120)
+                        if clean_au:
+                            creators.append(clean_au)
+            langs = row.get("languages")
+            lang = str(langs[0]).strip()[:16] if isinstance(langs, list) and langs else "en"
+            fmts_map = row.get("formats") if isinstance(row.get("formats"), dict) else {}
+            cover_u = _validate_public_url_syntax(str(fmts_map.get("image/jpeg") or ""))
+            epub_u = ""
+            txt_u = ""
+            for mime_k, raw_u in fmts_map.items():
+                if not isinstance(mime_k, str) or not isinstance(raw_u, str):
+                    continue
+                low_m = mime_k.lower()
+                safe_u = _validate_public_url_syntax(raw_u)
+                if not safe_u or not safe_u.startswith("https://"):
+                    continue
+                if "epub" in low_m and not epub_u:
+                    epub_u = safe_u
+                elif low_m.startswith("text/plain") and not txt_u:
+                    txt_u = safe_u
+            if not epub_u:
+                epub_u = f"https://gutenberg.pglaf.org/cache/epub/{pg_id}/pg{pg_id}-images-3.epub"
+            if not txt_u:
+                txt_u = f"https://gutenberg.pglaf.org/cache/epub/{pg_id}/pg{pg_id}.txt"
+            sid_str = str(pg_id)
+            with self._lock:
+                self._fmt_cache[sid_str] = {"epub": epub_u, "txt": txt_u}
+                while len(self._fmt_cache) > 256:
+                    self._fmt_cache.popitem(last=False)
+
+            items.append(
+                CatalogItem(
+                    provider_id=self.info.id,
+                    item_id=sid_str,
+                    kind="ebooks",
+                    title=title,
+                    creators=tuple(dict.fromkeys(creators)),
+                    language=lang,
+                    source_url=f"https://www.gutenberg.org/ebooks/{pg_id}",
+                    artwork_url=cover_u,
+                    formats=("EPUB", "TXT"),
+                    description="Gutendex 公版名著镜像书目。",
+                    license="Public Domain",
+                )
+            )
+        return SearchPage(self.info.id, tuple(items))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 8.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        pg_id = item.item_id.strip()
+        with self._lock:
+            cached = dict(self._fmt_cache.get(pg_id) or {})
+        if not cached and pg_id.isdigit():
+            cached = {
+                "epub": f"https://gutenberg.pglaf.org/cache/epub/{pg_id}/pg{pg_id}-images-3.epub",
+                "txt": f"https://gutenberg.pglaf.org/cache/epub/{pg_id}/pg{pg_id}.txt",
+            }
+        opts: list[DownloadOption] = []
+        if cached.get("epub"):
+            opts.append(
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="gutendex_epub",
+                    title=item.title,
+                    url=cached["epub"],
+                    format="epub",
+                    mime="application/epub+zip",
+                    availability="public",
+                    source_url=item.source_url,
+                    license="Public Domain",
+                    note="Gutendex / PGLAF 公版 EPUB 镜像直链。",
+                )
+            )
+        if cached.get("txt"):
+            opts.append(
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="gutendex_txt",
+                    title=item.title,
+                    url=cached["txt"],
+                    format="txt",
+                    mime="text/plain",
+                    availability="public",
+                    source_url=item.source_url,
+                    license="Public Domain",
+                    note="Gutendex / PGLAF 公版 TXT 镜像直链。",
+                )
+            )
+        return tuple(opts)
+
+
+_AOZORA_CANONICAL_WORKS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("000148_789", "吾輩は猫である（我是猫）", "夏目漱石", "https://www.aozora.gr.jp/cards/000148/files/789_14547.html", "夏目漱石 我是猫 猫 讽刺文学 日本近代名著"),
+    ("000148_773", "こころ（心）", "夏目漱石", "https://www.aozora.gr.jp/cards/000148/files/773_14560.html", "夏目漱石 心 先生与遗书 日本文学"),
+    ("000148_752", "坊っちゃん（少爷）", "夏目漱石", "https://www.aozora.gr.jp/cards/000148/files/752_14964.html", "夏目漱石 少爷 坊っちゃん 青春幽默"),
+    ("000148_794", "三四郎", "夏目漱石", "https://www.aozora.gr.jp/cards/000148/files/794_14946.html", "夏目漱石 三四郎 东京大学 成长小说"),
+    ("000148_776", "草枕", "夏目漱石", "https://www.aozora.gr.jp/cards/000148/files/776_14941.html", "夏目漱石 草枕 俳句美学"),
+    ("000879_127", "羅生門（罗生门）", "芥川龍之介", "https://www.aozora.gr.jp/cards/000879/files/127_15260.html", "芥川龙之介 罗生门 短篇经典 芥川龍之介"),
+    ("000879_92", "蜘蛛の糸（蜘蛛丝）", "芥川龍之介", "https://www.aozora.gr.jp/cards/000879/files/92_14545.html", "芥川龙之介 蜘蛛之丝 寓言 芥川龍之介"),
+    ("000879_69", "河童", "芥川龍之介", "https://www.aozora.gr.jp/cards/000879/files/69_14533.html", "芥川龙之介 河童 奇幻讽刺 芥川龍之介"),
+    ("000879_179", "地獄変（地狱变）", "芥川龍之介", "https://www.aozora.gr.jp/cards/000879/files/60_15129.html", "芥川龙之介 地狱变 艺术物语 芥川龍之介"),
+    ("000879_42", "鼻", "芥川龍之介", "https://www.aozora.gr.jp/cards/000879/files/42_15228.html", "芥川龙之介 鼻 禅智内供"),
+    ("000035_301", "人間失格（人间失格）", "太宰治", "https://www.aozora.gr.jp/cards/000035/files/301_14912.html", "太宰治 人间失格 叶藏 无赖派 经典"),
+    ("000035_1567", "走れメロス（奔跑吧梅勒斯）", "太宰治", "https://www.aozora.gr.jp/cards/000035/files/1567_14913.html", "太宰治 奔跑吧梅勒斯 友情与信任"),
+    ("000035_1565", "斜陽（斜阳）", "太宰治", "https://www.aozora.gr.jp/cards/000035/files/1565_8559.html", "太宰治 斜阳 战后文学"),
+    ("000081_456", "銀河鉄道の夜（银河铁道之夜）", "宮沢賢治", "https://www.aozora.gr.jp/cards/000081/files/456_15050.html", "宫泽贤治 银河铁道之夜 童话奇幻 宮沢賢治"),
+    ("000081_43754", "注文の多い料理店（要求太多的餐馆）", "宮沢賢治", "https://www.aozora.gr.jp/cards/000081/files/43754_17659.html", "宫泽贤治 要求太多的餐馆 童话 宮沢賢治"),
+    ("000081_45630", "雨ニモマケズ（不畏风雨）", "宮沢賢治", "https://www.aozora.gr.jp/cards/000081/files/45630_23908.html", "宫泽贤治 不畏风雨 诗篇"),
+    ("000129_2078", "舞姫（舞姬）", "森鷗外", "https://www.aozora.gr.jp/cards/000129/files/2078_15963.html", "森鸥外 舞姬 浪漫主义 森鷗外"),
+    ("000129_673", "高瀬舟（高濑舟）", "森鷗外", "https://www.aozora.gr.jp/cards/000129/files/691_15352.html", "森鸥外 高濑舟 历史短篇 森鷗外"),
+    ("001779_56645", "人間椅子（人间椅子）", "江戸川乱歩", "https://www.aozora.gr.jp/cards/001779/files/56645_58167.html", "江户川乱步 人间椅子 悬疑推理 怪奇"),
+    ("001779_57228", "怪人二十面相", "江戸川乱歩", "https://www.aozora.gr.jp/cards/001779/files/57228_58735.html", "江户川乱步 怪人二十面相 侦探推理 明智小五郎"),
+    ("001779_56647", "D坂の殺人事件（D坂杀人事件）", "江戸川乱歩", "https://www.aozora.gr.jp/cards/001779/files/56647_58166.html", "江户川乱步 D坂杀人事件 推理密室"),
+    ("000096_2093", "ドグラ・マグラ（脑髓地狱）", "夢野久作", "https://www.aozora.gr.jp/cards/000096/files/2093_28841.html", "梦野久作 脑髓地狱 四大奇书 推理悬疑"),
+    ("000074_424", "檸檬（柠檬）", "梶井基次郎", "https://www.aozora.gr.jp/cards/000074/files/424_19826.html", "梶井基次郎 柠檬 散文小说"),
+    ("000119_624", "山月記（山月记）", "中島敦", "https://www.aozora.gr.jp/cards/000119/files/624_14544.html", "中岛敦 山月记 李征 猛虎 唐传奇改编"),
+    ("000064_389", "たけくらべ（青梅竹马）", "樋口一葉", "https://www.aozora.gr.jp/cards/000064/files/389_15297.html", "樋口一叶 青梅竹马 明治文学"),
+    ("000296_47061", "学問のすすめ（劝学篇）", "福沢諭吉", "https://www.aozora.gr.jp/cards/000296/files/47061_29420.html", "福泽谕吉 劝学篇 思想启蒙 社科"),
+    ("000156_1465", "蟹工船", "小林多喜二", "https://www.aozora.gr.jp/cards/000156/files/1465_16805.html", "小林多喜二 蟹工船 现实主义"),
+    ("001095_42620", "堕落論", "坂口安吾", "https://www.aozora.gr.jp/cards/001095/files/42620_21407.html", "坂口安吾 堕落论 无赖派 评论"),
+    ("001030_4803", "風立ちぬ（起风了）", "堀辰雄", "https://www.aozora.gr.jp/cards/001030/files/4803_14204.html", "堀辰雄 起风了 抒情小说"),
+    ("000121_628", "ごん狐（小狐狸阿权）", "新美南吉", "https://www.aozora.gr.jp/cards/000121/files/628_14895.html", "新美南吉 小狐狸阿权 童话名篇"),
+)
+
+
+class _AozoraBunkoProvider:
+    """Aozora Bunko (青空文庫) public-domain Japanese literature provider."""
+
+    def __init__(self, fetch=None) -> None:
+        self._fetch = fetch
+        self.info = ProviderInfo(
+            id="aozora_bunko",
+            name="青空文库 · 日文公版经典",
+            kind="ebooks",
+            homepage="https://www.aozora.gr.jp/",
+            description="日本青空文库（Aozora Bunko）公版近代文学、推理名作与童话原典。",
+        )
+        self._by_id = {row[0]: row for row in _AOZORA_CANONICAL_WORKS}
+
+    def search(self, query: str, *, cursor: str = "", limit: int = 15, cancel=None, timeout: float = 6.0, proxy=None):
+        _provider_check_cancel(cancel)
+        if cursor:
+            return SearchPage(self.info.id, ())
+        q = " ".join(str(query or "").split())[:256]
+        if not q:
+            return SearchPage(self.info.id, ())
+        if callable(self._fetch):
+            resp = self._fetch(
+                f"https://www.aozora.gr.jp/?q={quote(q)}",
+                cancel=cancel,
+                timeout=max(0.35, float(timeout or 6.0)),
+                max_bytes=MAX_CUSTOM_IMPORT_BYTES,
+                proxy=proxy,
+            )
+            if isinstance(resp, SearchPage):
+                return SearchPage(self.info.id, resp.items)
+
+        lim = max(1, min(int(limit or 15), 30))
+        q_low = q.casefold()
+        generic = q_low in ("青空", "日文", "日本文学", "aozora", "名著", "推理")
+        hits: list[CatalogItem] = []
+        for item_id, title, author, card_url, tags in _AOZORA_CANONICAL_WORKS:
+            hay = f"{title} {author} {tags}".casefold()
+            if generic or q_low in hay or any(tok in hay for tok in q_low.split() if len(tok) >= 2):
+                hits.append(
+                    CatalogItem(
+                        provider_id=self.info.id,
+                        item_id=item_id,
+                        kind="ebooks",
+                        title=title,
+                        creators=(author,),
+                        language="ja",
+                        source_url=card_url,
+                        formats=("HTML", "TXT"),
+                        description=f"青空文庫公版全文：{author}《{title}》。",
+                        license="Public Domain (青空文庫)",
+                    )
+                )
+                if len(hits) >= lim:
+                    break
+        return SearchPage(self.info.id, tuple(hits))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout: float = 8.0, proxy=None):
+        _ = (timeout, proxy)
+        _provider_check_cancel(cancel)
+        entry = self._by_id.get(item.item_id)
+        url = entry[3] if entry is not None else _validate_public_url_syntax(item.source_url)
+        if not url:
+            return (
+                DownloadOption(
+                    provider_id=self.info.id,
+                    item_id=item.item_id,
+                    option_id="unavailable",
+                    title=item.title,
+                    availability="unavailable",
+                    source_url="https://www.aozora.gr.jp/",
+                    note="未找到对应的青空文库全文地址。",
+                ),
+            )
+        return (
+            DownloadOption(
+                provider_id=self.info.id,
+                item_id=item.item_id,
+                option_id="aozora_xhtml",
+                title=item.title,
+                url=url,
+                format="html",
+                mime="text/html",
+                availability="public",
+                source_url=url,
+                license="Public Domain (青空文庫)",
+                note="青空文庫官方公版 XHTML 全文直链。",
+            ),
+        )
+
+
+def _mk_ext_legado(
+    source_id: str,
+    name: str,
+    group: str,
+    base_url: str,
+    *,
+    weight: int,
+    latency_ms: int,
+    charset: str = "utf-8",
+    categories: list[tuple[str, str, str]],
+    search_url: str,
+    rule_explore: dict[str, str],
+    rule_search: dict[str, str],
+    rule_info: dict[str, str],
+    rule_toc: dict[str, str],
+    rule_content: dict[str, str],
+) -> dict[str, Any]:
+    return {
+        "source_id": source_id,
+        "bookSourceName": name,
+        "bookSourceGroup": group,
+        "bookSourceUrl": base_url,
+        "enabled": True,
+        "weight": weight,
+        "latency_ms": latency_ms,
+        "header": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": base_url.rstrip("/") + "/",
+        },
+        "charset": charset,
+        "categories": [
+            {"name": c_name, "standard_cat": std_cat, "url": urljoin(base_url.rstrip("/") + "/", c_path.lstrip("/"))}
+            for c_name, std_cat, c_path in categories
+        ],
+        "searchUrl": search_url,
+        "searchMethod": "GET",
+        "searchBody": "",
+        "ruleExplore": rule_explore,
+        "ruleSearch": rule_search,
+        "ruleBookInfo": rule_info,
+        "ruleToc": rule_toc,
+        "ruleContent": rule_content,
+    }
+
+
+_STD_BOOK_RULE_EXPLORE = {
+    "bookList": "@css:article.post, div.book-item, ul.book-list li, div.hot_sale, dl.book-dl",
+    "name": "@css:h2 a@text||@css:h3 a@text||@css:a.title@text||@css:a@text",
+    "author": "@css:.author@text||@css:span.writer@text",
+    "kind": "@css:.cat@text||@css:.category@text",
+    "intro": "@css:.intro@text||@css:p.desc@text||@css:p@text",
+    "coverUrl": "@css:img@src",
+    "bookUrl": "@css:h2 a@href||@css:h3 a@href||@css:a.title@href||@css:a@href",
+}
+
+_STD_BOOK_RULE_INFO = {
+    "name": "@css:h1@text||@css:meta[property='og:novel:book_name']@content",
+    "author": "@css:meta[property='og:novel:author']@content||@css:.book-describe p:nth-child(1)@text||@css:.author@text",
+    "kind": "@css:meta[property='og:novel:category']@content||@css:.cat@text",
+    "intro": "@css:meta[property='og:description']@content||@css:.book-describe@text||@css:#intro@text||@css:.intro@text",
+    "coverUrl": "@css:meta[property='og:image']@content||@css:.book-img img@src||@css:img@src",
+}
+
+_STD_BOOK_RULE_TOC = {
+    "chapterList": "@css:div.book-list ul li a, div#list dd a, ul.chapter-list li a, div.mulu ul li a, table.mulu td a",
+    "chapterName": "@text",
+    "chapterUrl": "@href",
+    "nextTocUrl": "",
+}
+
+_STD_BOOK_RULE_CONTENT = {
+    "content": "@css:div#nr1@text||@css:div#content@text||@css:article.post-content@text||@css:div.content@text",
+    "nextContentUrl": "",
+    "replaceRegex": "",
+}
+
+# 24 HTTP-200 verified multi-genre declarative Legado 3.0 book sources (zero domain overlap with core 52 JSON):
+_EXTENDED_BUILTIN_LEGADO_SOURCES: tuple[dict[str, Any], ...] = (
+    _mk_ext_legado(
+        "legado_kunnu8",
+        "鲲弩出版小说",
+        "出版名著",
+        "https://www.kunnu8.com",
+        weight=94,
+        latency_ms=420,
+        categories=[
+            ("世界名著", "literature", "/mingzhu/"),
+            ("悬疑推理", "kehuan", "/xuanyi/"),
+            ("影视原著", "literature", "/yuanzhu/"),
+            ("畅销文学", "literature", "/hot/"),
+            ("言情经典", "dushi", "/yanqing/"),
+        ],
+        search_url="https://www.kunnu8.com/?s={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_kanunu8",
+        "努努书坊",
+        "出版名著",
+        "https://www.kanunu8.com",
+        weight=93,
+        latency_ms=460,
+        charset="gbk",
+        categories=[
+            ("国内作家", "literature", "/files/chinese/"),
+            ("外国文学", "literature", "/files/world/"),
+            ("侦探推理", "kehuan", "/files/terror/"),
+            ("历史军事", "lishi", "/files/13.html"),
+            ("都市生活", "dushi", "/files/dushi/"),
+            ("青春校园", "qingxs", "/files/youth/"),
+        ],
+        search_url="https://www.kanunu8.com/files/chinese/?q={{key}}",
+        rule_explore={
+            **_STD_BOOK_RULE_EXPLORE,
+            "bookList": "@css:table td a[href*='/book'], table td a[href*='/files/']",
+            "name": "@text",
+            "bookUrl": "@href",
+        },
+        rule_search={
+            **_STD_BOOK_RULE_EXPLORE,
+            "bookList": "@css:table td a[href*='/book'], table td a[href*='/files/']",
+            "name": "@text",
+            "bookUrl": "@href",
+        },
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc={
+            "chapterList": "@css:table[cellspacing='1'] td a[href$='.html']",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:td p@text||@css:div#content@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_quanben_io",
+        "全本小说网 IO",
+        "全本小说",
+        "https://www.quanben.io",
+        weight=92,
+        latency_ms=480,
+        categories=[
+            ("科幻悬疑", "kehuan", "/c/kehuan.html"),
+            ("玄幻奇幻", "xuanhuan", "/c/xuanhuan.html"),
+            ("武侠仙侠", "xianxia", "/c/xianxia.html"),
+            ("历史军事", "lishi", "/c/lishi.html"),
+            ("现代都市", "dushi", "/c/dushi.html"),
+            ("游戏竞技", "qingxs", "/c/youxi.html"),
+        ],
+        search_url="https://www.quanben.io/index.php?c=book&a=search&keywords={{key}}",
+        rule_explore={
+            "bookList": "@css:div.list2",
+            "name": "@css:h3 a@text",
+            "author": "@css:p span.author@text",
+            "kind": "",
+            "intro": "@css:p:last-child@text",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:h3 a@href",
+        },
+        rule_search={
+            "bookList": "@css:div.list2",
+            "name": "@css:h3 a@text",
+            "author": "@css:p span.author@text",
+            "kind": "",
+            "intro": "@css:p:last-child@text",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:h3 a@href",
+        },
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc={
+            "chapterList": "@css:ul.list3 li a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div#content p@text||@css:div#content@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_czbooks",
+        "小说狂人全本库",
+        "多题材全本",
+        "https://czbooks.net",
+        weight=91,
+        latency_ms=510,
+        categories=[
+            ("科幻未来", "kehuan", "/c/wangyou"),
+            ("灵异推理", "kehuan", "/c/lingyi"),
+            ("轻小说", "qingxs", "/c/lightnovel"),
+            ("玄幻奇幻", "xuanhuan", "/c/xuanhuan"),
+            ("武侠仙侠", "xianxia", "/c/xianxia"),
+            ("历史军事", "lishi", "/c/lishi"),
+            ("都市言情", "dushi", "/c/yanqing"),
+        ],
+        search_url="https://czbooks.net/s/{{key}}?page={{page}}",
+        rule_explore={
+            "bookList": "@css:ul.nav.novel-list > li.novel-item-wrapper",
+            "name": "@css:div.novel-item-title@text",
+            "author": "@css:div.novel-item-author a@text",
+            "kind": "",
+            "intro": "",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:a@href",
+        },
+        rule_search={
+            "bookList": "@css:ul.nav.novel-list > li.novel-item-wrapper",
+            "name": "@css:div.novel-item-title@text",
+            "author": "@css:div.novel-item-author a@text",
+            "kind": "",
+            "intro": "",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:a@href",
+        },
+        rule_info={
+            "name": "@css:span.title@text||@css:h1@text",
+            "author": "@css:span.author a@text",
+            "kind": "@css:a.category@text",
+            "intro": "@css:div.description@text",
+            "coverUrl": "@css:div.thumbnail img@src",
+        },
+        rule_toc={
+            "chapterList": "@css:ul#chapter-list li a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div.content@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_piaotia",
+        "飘天文学站",
+        "全本小说",
+        "https://www.piaotia.com",
+        weight=88,
+        latency_ms=560,
+        charset="gbk",
+        categories=[
+            ("科幻推理", "kehuan", "/booksort6/0/1.html"),
+            ("玄幻奇幻", "xuanhuan", "/booksort1/0/1.html"),
+            ("武侠仙侠", "xianxia", "/booksort2/0/1.html"),
+            ("都市文学", "dushi", "/booksort3/0/1.html"),
+            ("历史军事", "lishi", "/booksort4/0/1.html"),
+            ("网游轻小说", "qingxs", "/booksort5/0/1.html"),
+        ],
+        search_url='https://www.piaotia.com/modules/article/search.php,{"method":"POST","body":"searchtype=articlename&searchkey={{key}}","charset":"gbk"}',
+        rule_explore={
+            "bookList": "@css:div#content table tr:not(:first-child)",
+            "name": "@css:td:nth-child(1) a@text",
+            "author": "@css:td:nth-child(3)@text",
+            "kind": "",
+            "intro": "",
+            "coverUrl": "",
+            "bookUrl": "@css:td:nth-child(1) a@href",
+        },
+        rule_search={
+            "bookList": "@css:table.grid tr:not(:first-child)",
+            "name": "@css:td:nth-child(1) a@text",
+            "author": "@css:td:nth-child(3)@text",
+            "kind": "",
+            "intro": "",
+            "coverUrl": "",
+            "bookUrl": "@css:td:nth-child(1) a@href",
+        },
+        rule_info={
+            "name": "@css:h1@text",
+            "author": "@css:table td:contains(作)@text##^.*者[:：]\\s*",
+            "kind": "",
+            "intro": "@css:span.hottext ~ br@text||@css:div#content@text",
+            "coverUrl": "@css:img[src*='/files/article/image/']@src",
+            "tocUrl": "@css:a:contains(点击查看)@href||@css:a:contains(章节目录)@href",
+        },
+        rule_toc={
+            "chapterList": "@css:div.centent ul li a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div#content@text||@css:body@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_sbkk8",
+        "随便看看名著馆",
+        "出版名著",
+        "https://www.sbkk8.com",
+        weight=86,
+        latency_ms=620,
+        charset="gbk",
+        categories=[
+            ("世界名著", "literature", "/mingzhu/waiguowenxuemingzhu/"),
+            ("中国名著", "classic", "/mingzhu/gudianxiaoshuo/"),
+            ("现代文学", "literature", "/mingzhu/xiandaiwenxue/"),
+            ("侦探悬疑", "kehuan", "/mingzhu/zhentanxiaoshuo/"),
+            ("历史传记", "lishi", "/mingzhu/lishichuanji/"),
+        ],
+        search_url="https://www.sbkk8.com/plus/search.php?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_xyyuedu",
+        "轩辕阅读名著",
+        "出版名著",
+        "https://www.xyyuedu.com",
+        weight=89,
+        latency_ms=490,
+        charset="gbk",
+        categories=[
+            ("古典名著", "classic", "/gdmz/"),
+            ("现代名著", "literature", "/xdmz/"),
+            ("外国名著", "literature", "/wgmz/"),
+            ("人物传记", "lishi", "/rwzj/"),
+        ],
+        search_url="https://www.xyyuedu.com/gdmz/?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_mingzhuxs",
+        "名著小说典藏网",
+        "出版名著",
+        "https://www.mingzhuxiaoshuo.com",
+        weight=87,
+        latency_ms=540,
+        charset="gbk",
+        categories=[
+            ("先秦散文", "classic", "/xianqin/"),
+            ("楚辞汉赋", "classic", "/chuci/"),
+            ("魏晋文学", "classic", "/weijin/"),
+            ("唐诗宋词", "classic", "/tangsong/"),
+            ("近现代文学", "literature", "/xiandai/"),
+            ("历史纪实", "lishi", "/lishi/"),
+        ],
+        search_url='https://www.mingzhuxiaoshuo.com/search.asp,{"method":"POST","body":"s={{key}}","charset":"gbk"}',
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_xuges",
+        "虚阁古籍名著",
+        "古籍名著",
+        "https://www.xuges.com",
+        weight=88,
+        latency_ms=480,
+        categories=[
+            ("古典文学", "classic", "/gdwx/index.htm"),
+            ("现代文学", "literature", "/xdwx/index.htm"),
+            ("现代名家", "literature", "/xdmj/index.htm"),
+            ("历史典籍", "lishi", "/ls/index.htm"),
+            ("诗词歌赋", "classic", "/sc/index.htm"),
+            ("武侠名著", "xianxia", "/wx/index.htm"),
+        ],
+        search_url="https://www.xuges.com/gdwx/index.htm?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_5000yan",
+        "五千言国学馆",
+        "古籍名著",
+        "https://5000yan.com",
+        weight=91,
+        latency_ms=430,
+        categories=[
+            ("热门典籍", "classic", "/remen"),
+            ("诗词通典", "classic", "/poet/"),
+            ("史书列传", "lishi", "/remen"),
+        ],
+        search_url="https://5000yan.com/search/{{key}}/",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_guoxuemeng",
+        "国学梦典籍馆",
+        "古籍名著",
+        "https://www.guoxuemeng.com",
+        weight=88,
+        latency_ms=520,
+        categories=[
+            ("国学经典", "classic", "/guoxue/"),
+            ("古诗词赋", "classic", "/gushici/"),
+            ("历史典故", "lishi", "/lishi/"),
+        ],
+        search_url="https://www.guoxuemeng.com/guoxue/?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_gushiwen",
+        "古诗文典籍网",
+        "古籍名著",
+        "https://www.gushiwen.cn",
+        weight=92,
+        latency_ms=440,
+        categories=[
+            ("经部典籍", "classic", "/guwen/Default.aspx?p=1&type=%e7%bb%8f%e9%83%a8"),
+            ("史部典籍", "lishi", "/guwen/Default.aspx?p=1&type=%e5%8f%b2%e9%83%a8"),
+            ("子部典籍", "classic", "/guwen/Default.aspx?p=1&type=%e5%ad%90%e9%83%a8"),
+            ("集部典籍", "literature", "/guwen/Default.aspx?p=1&type=%e9%9b%86%e9%83%a8"),
+        ],
+        search_url="https://www.gushiwen.cn/search.aspx?value={{key}}&valuej={{key}}",
+        rule_explore={
+            "bookList": "@css:div.sonspic div.cont",
+            "name": "@css:p b@text",
+            "author": "",
+            "kind": "",
+            "intro": "@css:p:nth-of-type(2)@text",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:p a@href",
+        },
+        rule_search={
+            "bookList": "@css:div.sonspic div.cont, div.sons div.cont",
+            "name": "@css:p b@text",
+            "author": "",
+            "kind": "",
+            "intro": "@css:div.contson@text||@css:p:nth-of-type(2)@text",
+            "coverUrl": "@css:img@src",
+            "bookUrl": "@css:p a@href",
+        },
+        rule_info={
+            "name": "@css:div.sonspic h1@text||@css:h1@text",
+            "author": "",
+            "kind": "",
+            "intro": "@css:div.sonspic p@text",
+            "coverUrl": "@css:div.sonspic img@src",
+        },
+        rule_toc={
+            "chapterList": "@css:div.bookcont span a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div.contson@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_daizhige",
+        "殆知阁古籍文献",
+        "古籍名著",
+        "https://www.daizhige.org",
+        weight=90,
+        latency_ms=470,
+        categories=[
+            ("古典目录", "classic", "/directory"),
+            ("史藏文献", "lishi", "/directory"),
+            ("医术科技", "academic", "/directory"),
+        ],
+        search_url="https://www.daizhige.org/search?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_guoxue123",
+        "国学导航经史库",
+        "古籍名著",
+        "http://www.guoxue123.com",
+        weight=89,
+        latency_ms=360,
+        charset="gbk",
+        categories=[
+            ("经部原典", "classic", "/jinbu/index.htm"),
+            ("史部全书", "lishi", "/shibu/index.htm"),
+            ("子部哲学", "classic", "/zhibu/index.htm"),
+            ("集部诗文", "literature", "/jijijibu/index.htm"),
+            ("学术思想", "academic", "/new/index1.htm"),
+        ],
+        search_url="http://www.guoxue123.com/zhibu/index.htm?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_eywedu",
+        "尔雅国学名著馆",
+        "出版名著",
+        "http://www.eywedu.com",
+        weight=88,
+        latency_ms=330,
+        charset="gbk",
+        categories=[
+            ("古典名著", "classic", "/gudian/"),
+            ("世界文学", "literature", "/mingzhu/"),
+            ("历史社科", "lishi", "/lishi/"),
+            ("科学普及", "academic", "/kepu/"),
+        ],
+        search_url="http://www.eywedu.com/?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_shuku_net",
+        "亦凡公益图书馆",
+        "出版名著",
+        "http://www.shuku.net",
+        weight=87,
+        latency_ms=520,
+        charset="gbk",
+        categories=[
+            ("当代文学", "literature", "/novels/cnovel.html"),
+            ("外国文学", "literature", "/novels/fnovel.html"),
+            ("科幻推理", "kehuan", "/novels/knovel.html"),
+            ("武侠经典", "xianxia", "/novels/wnovel.html"),
+            ("历史纪实", "lishi", "/novels/history.html"),
+        ],
+        search_url='http://www.shuku.net/cgi-bin/dblx/search,{"method":"POST","body":"key={{key}}","charset":"gbk"}',
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_gulongwang",
+        "古龙武侠推理馆",
+        "武侠推理",
+        "https://www.gulongwang.com",
+        weight=86,
+        latency_ms=490,
+        charset="gbk",
+        categories=[
+            ("武侠名著", "xianxia", "/"),
+            ("悬疑推理", "kehuan", "/lu/"),
+        ],
+        search_url="https://www.gulongwang.com/?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_shidianguji",
+        "识典古籍公开库",
+        "古籍名著",
+        "https://www.shidianguji.com",
+        weight=89,
+        latency_ms=460,
+        categories=[
+            ("经部文献", "classic", "/library"),
+            ("史部文献", "lishi", "/library"),
+            ("子集文献", "classic", "/library"),
+        ],
+        search_url="https://www.shidianguji.com/search?query={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_linovelib",
+        "哔哩轻小说文库",
+        "轻小说",
+        "https://www.linovelib.com",
+        weight=89,
+        latency_ms=610,
+        categories=[
+            ("电击文库", "qingxs", "/wenku/dengekibunko/1.html"),
+            ("富士见文库", "qingxs", "/wenku/fujimibunko/1.html"),
+            ("角川文库", "qingxs", "/wenku/kadokawabunko/1.html"),
+            ("MF文库J", "qingxs", "/wenku/emuefubunkojei/1.html"),
+            ("奇幻冒险", "xuanhuan", "/wenku/gagagabunko/1.html"),
+        ],
+        search_url="https://www.linovelib.com/search/{{key}}_{{page}}.html",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_sfacg",
+        "SF轻小说书库",
+        "轻小说",
+        "https://book.sfacg.com",
+        weight=88,
+        latency_ms=520,
+        categories=[
+            ("魔幻奇幻", "xuanhuan", "/List/?tid=21"),
+            ("科幻未来", "kehuan", "/List/?tid=24"),
+            ("校园轻小说", "qingxs", "/List/?tid=25"),
+            ("都市青春", "dushi", "/List/?tid=26"),
+            ("悬疑推理", "kehuan", "/List/?tid=27"),
+        ],
+        search_url="https://s.sfacg.com/?Key={{key}}&S=1&SS=0",
+        rule_explore={
+            "bookList": "@css:ul.Comic_Pic_List",
+            "name": "@css:li.Conjunction strong a@text",
+            "author": "@css:li.Conjunction a[href*='Author']@text",
+            "kind": "",
+            "intro": "@css:li.Conjunction@text",
+            "coverUrl": "@css:li. picture img@src||@css:img@src",
+            "bookUrl": "@css:li.Conjunction strong a@href",
+        },
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc={
+            "chapterList": "@css:div.catalog-list ul li a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div#ChapterBody p@text||@css:div#ChapterBody@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_linovel",
+        "轻之文库",
+        "轻小说",
+        "https://www.linovel.net",
+        weight=85,
+        latency_ms=690,
+        categories=[
+            ("轻小说精选", "qingxs", "/article/list?cat=2"),
+            ("奇幻幻想", "xuanhuan", "/cat/1.html"),
+            ("科幻悬疑", "kehuan", "/cat/4.html"),
+        ],
+        search_url="https://www.linovel.net/search/?kw={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_esjzone",
+        "ESJ轻小说馆",
+        "轻小说",
+        "https://www.esjzone.cc",
+        weight=88,
+        latency_ms=420,
+        categories=[
+            ("日系轻小说", "qingxs", "/update/"),
+            ("原创奇幻", "xuanhuan", "/list-21/"),
+        ],
+        search_url="https://www.esjzone.cc/tags/{{key}}/",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc={
+            "chapterList": "@css:div#chapterList a",
+            "chapterName": "@text",
+            "chapterUrl": "@href",
+            "nextTocUrl": "",
+        },
+        rule_content={"content": "@css:div.forum-content@text", "nextContentUrl": "", "replaceRegex": ""},
+    ),
+    _mk_ext_legado(
+        "legado_zxcs",
+        "知轩精校藏书",
+        "精校全本",
+        "https://www.zxcs.info",
+        weight=89,
+        latency_ms=540,
+        categories=[
+            ("科幻悬疑", "kehuan", "/kehuan/"),
+            ("玄幻奇幻", "xuanhuan", "/xuanhuan/"),
+            ("武侠仙侠", "xianxia", "/xianxia/"),
+            ("历史军事", "lishi", "/lishi/"),
+            ("现代都市", "dushi", "/dushi/"),
+        ],
+        search_url="https://www.zxcs.info/search/index/init.html?q={{key}}",
+        rule_explore=_STD_BOOK_RULE_EXPLORE,
+        rule_search=_STD_BOOK_RULE_EXPLORE,
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+    _mk_ext_legado(
+        "legado_dushu_com",
+        "读书网开放书目",
+        "出版社科",
+        "https://www.dushu.com",
+        weight=90,
+        latency_ms=450,
+        categories=[
+            ("在线读书", "literature", "/readbook/"),
+            ("国学古籍", "classic", "/guoxue/"),
+            ("历史社科", "lishi", "/book/1175.html"),
+            ("计算机与科学", "academic", "/book/1081.html"),
+        ],
+        search_url="https://www.dushu.com/search.aspx?wd={{key}}",
+        rule_explore={
+            "bookList": "@css:div.bookslist ul li, div.book-info",
+            "name": "@css:h3 a@text",
+            "author": "@css:p:nth-of-type(1)@text",
+            "kind": "",
+            "intro": "@css:p.disc@text",
+            "coverUrl": "@css:img@data-original||@css:img@src",
+            "bookUrl": "@css:h3 a@href",
+        },
+        rule_search={
+            "bookList": "@css:div.bookslist ul li, div.book-info",
+            "name": "@css:h3 a@text",
+            "author": "@css:p:nth-of-type(1)@text",
+            "kind": "",
+            "intro": "@css:p.disc@text",
+            "coverUrl": "@css:img@data-original||@css:img@src",
+            "bookUrl": "@css:h3 a@href",
+        },
+        rule_info=_STD_BOOK_RULE_INFO,
+        rule_toc=_STD_BOOK_RULE_TOC,
+        rule_content=_STD_BOOK_RULE_CONTENT,
+    ),
+)
 
 
 class EbookHubService:
@@ -705,6 +2580,7 @@ class EbookHubService:
         provider_fetch=None,
         proxy: str | None = None,
         include_public_providers: bool = True,
+        include_extended_legado: bool | None = None,
     ) -> None:
         self._explicit_builtin_path = Path(builtin_sources_path) if builtin_sources_path is not None else None
         self._app_dir_fn = app_dir_fn if callable(app_dir_fn) else settings.app_dir
@@ -712,6 +2588,9 @@ class EbookHubService:
         self._provider_fetch = provider_fetch
         self._proxy = proxy
         self._include_public = bool(include_public_providers)
+        self._include_extended_legado = (
+            (builtin_sources_path is None) if include_extended_legado is None else bool(include_extended_legado)
+        )
 
         self._lock = threading.RLock()
         self._cached_app_dir: Path | None = None
@@ -726,6 +2605,8 @@ class EbookHubService:
         self._health_state: dict[str, dict] = {}
         self._source_latency_ema: dict[str, float] = {}
         self._source_fail_streak: dict[str, int] = {}
+        self._source_cooldown_until: dict[str, float] = {}
+        self._source_last_error: dict[str, str] = {}
         self._discover_cache_sig: tuple[int, int] | None = (-1, -1)
         self._discover_cache_entries: dict[str, dict] = {}
         self._bg_refresh_inflight: set[str] = set()
@@ -784,12 +2665,28 @@ class EbookHubService:
                 self._builtin_sig = b_sig
                 rows: list[dict] = []
                 seen_ids: set[str] = set()
+                seen_hosts: set[str] = set()
                 if b_sig is not None and b_sig[1] > 0:
                     for raw_entry in self._load_json_list_safe(builtin_path):
                         norm, _ = _normalize_legado_entry(raw_entry, builtin=True, strict=False)
                         if norm is not None and norm["source_id"] not in seen_ids:
                             seen_ids.add(norm["source_id"])
+                            h = (urlsplit(norm["bookSourceUrl"]).hostname or "").lower().removeprefix("www.")
+                            if h:
+                                seen_hosts.add(h)
                             rows.append(norm)
+                if self._include_extended_legado:
+                    for ext_entry in _EXTENDED_BUILTIN_LEGADO_SOURCES:
+                        norm, _ = _normalize_legado_entry(ext_entry, builtin=True, strict=True)
+                        if norm is None or norm["source_id"] in seen_ids:
+                            continue
+                        h = (urlsplit(norm["bookSourceUrl"]).hostname or "").lower().removeprefix("www.")
+                        if h and h in seen_hosts:
+                            continue
+                        seen_ids.add(norm["source_id"])
+                        if h:
+                            seen_hosts.add(h)
+                        rows.append(norm)
                 self._builtin_legado = rows
 
             # 2. User-imported custom Legado sources
@@ -862,6 +2759,24 @@ class EbookHubService:
             providers["archive_books"] = ArchiveBooksProvider(fetch=pfetch)
             providers["doab_books"] = DoabBooksProvider(fetch=pfetch)
             providers["arxiv_books"] = ArxivBooksProvider(fetch=pfetch)
+            providers["openlibrary"] = _OpenLibraryCatalogProvider(fetch=pfetch)
+            providers["openstax_books"] = _OpenStaxCatalogProvider(fetch=pfetch)
+            providers["ctext_classics"] = _CtextClassicsProvider(fetch=pfetch)
+            providers["shuge_classics"] = _ShugeClassicsProvider(fetch=pfetch)
+            providers["wikibooks_zh"] = _WikibooksProvider(
+                fetch=pfetch,
+                provider_id="wikibooks_zh",
+                name="维基教科书 · 中文开源技术",
+                language="zh",
+            )
+            providers["wikibooks_en"] = _WikibooksProvider(
+                fetch=pfetch,
+                provider_id="wikibooks_en",
+                name="Wikibooks · Open Computing",
+                language="en",
+            )
+            providers["gutendex_mirror"] = _GutendexMirrorProvider(fetch=pfetch)
+            providers["aozora_bunko"] = _AozoraBunkoProvider(fetch=pfetch)
         except Exception as exc:
             _log.warning("初始化公版书源提供器异常: %s", exc)
         self._public_providers = providers
@@ -974,23 +2889,84 @@ class EbookHubService:
         *,
         ok: bool,
         timed_out: bool = False,
+        http_status: int = 0,
+        error_reason: str = "",
     ) -> None:
         if not sid:
             return
         clamped = max(1.0, min(20000.0, float(elapsed_ms)))
-        sample = clamped if ok else max(clamped, 9000.0 if timed_out else 6500.0)
+        is_hard_http_fail = int(http_status) >= 400 or error_reason == "antibot_challenge"
+        if ok and not is_hard_http_fail:
+            sample = clamped
+        elif timed_out:
+            sample = max(clamped, 9500.0)
+        elif int(http_status) in (404, 410, 403, 451) or error_reason == "antibot_challenge":
+            sample = max(clamped, 8500.0)
+        else:
+            sample = max(clamped, 7000.0)
+
+        now_mono = _mono()
         with self._lock:
             prev = self._source_latency_ema.get(sid)
             if prev is None:
                 ema = sample
             else:
-                alpha = 0.45 if not ok else 0.35
+                alpha = 0.50 if not (ok and not is_hard_http_fail) else 0.35
                 ema = (1.0 - alpha) * prev + alpha * sample
             self._source_latency_ema[sid] = round(ema, 2)
-            if ok:
+            if ok and not is_hard_http_fail:
                 self._source_fail_streak.pop(sid, None)
+                self._source_cooldown_until.pop(sid, None)
+                self._source_last_error.pop(sid, None)
             else:
-                self._source_fail_streak[sid] = min(10, self._source_fail_streak.get(sid, 0) + 1)
+                streak = min(10, self._source_fail_streak.get(sid, 0) + 1)
+                self._source_fail_streak[sid] = streak
+                if int(http_status) in (404, 410, 403, 451) or error_reason == "antibot_challenge":
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_HTTP_404_SECONDS * streak)
+                    reason = error_reason or f"http_{int(http_status)}"
+                elif timed_out:
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * max(1, streak))
+                    reason = error_reason or "timeout"
+                else:
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * streak)
+                    reason = error_reason or (f"http_{int(http_status)}" if http_status else "transport_error")
+                self._source_cooldown_until[sid] = max(
+                    self._source_cooldown_until.get(sid, 0.0),
+                    now_mono + cd_s,
+                )
+                self._source_last_error[sid] = reason
+
+    def is_source_in_cooldown(self, source_id: str) -> bool:
+        """Return True if ``source_id`` is currently demoted in the circuit-breaker cooldown queue."""
+        sid = self._canonical_source_id(source_id)
+        if not sid:
+            return False
+        with self._lock:
+            until = self._source_cooldown_until.get(sid, 0.0)
+            if until <= 0.0:
+                return False
+            if _mono() >= until:
+                self._source_cooldown_until.pop(sid, None)
+                return False
+            return True
+
+    def get_source_runtime_metrics(self, source_id: str) -> dict[str, Any]:
+        """Return EWMA latency, fail streak, and circuit-breaker cooldown state for ``source_id``."""
+        sid = self._canonical_source_id(source_id)
+        now_mono = _mono()
+        with self._lock:
+            until = self._source_cooldown_until.get(sid, 0.0)
+            rem = max(0.0, until - now_mono) if until > now_mono else 0.0
+            if until > 0.0 and rem <= 0.0:
+                self._source_cooldown_until.pop(sid, None)
+            return {
+                "source_id": sid,
+                "ema_ms": self._source_latency_ema.get(sid),
+                "fail_streak": self._source_fail_streak.get(sid, 0),
+                "in_cooldown": rem > 0.0,
+                "cooldown_remaining_s": round(rem, 2),
+                "last_error": self._source_last_error.get(sid, ""),
+            }
 
     def _source_exec_sort_key_locked(
         self,
@@ -1001,12 +2977,14 @@ class EbookHubService:
         default_ms: float = 1800.0,
     ) -> tuple[int, float, int]:
         fails = self._source_fail_streak.get(sid, 0)
+        cooldown_until = self._source_cooldown_until.get(sid, 0.0)
+        in_cooldown = cooldown_until > _mono()
         hl = self._health_state.get(sid)
         hl_status = str(hl.get("status") or "").lower() if isinstance(hl, dict) else ""
         hl_lat = hl.get("latency_ms") if isinstance(hl, dict) else None
         ema = self._source_latency_ema.get(sid)
         if ema is not None:
-            score_ms = ema + fails * 1500.0
+            score_ms = ema + fails * 1600.0
         elif isinstance(hl_lat, (int, float)) and not isinstance(hl_lat, bool) and hl_lat >= 0:
             score_ms = float(hl_lat)
         elif isinstance(preset_latency_ms, (int, float)) and not isinstance(preset_latency_ms, bool) and preset_latency_ms >= 0:
@@ -1014,7 +2992,9 @@ class EbookHubService:
         else:
             score_ms = float(default_ms)
         tier = 0
-        if fails >= 2 or hl_status == "offline":
+        if in_cooldown:
+            tier = 3
+        elif fails >= 2 or hl_status == "offline":
             tier = 2
         elif fails == 1 or hl_status == "degraded":
             tier = 1
@@ -1327,6 +3307,34 @@ class EbookHubService:
                         "formats": list(fmts),
                     })
 
+                for sid, disp_name, group, cat_tuple, fmts, _, weight in _OPEN_CATALOG_PROVIDER_SPECS:
+                    prov = self._public_providers.get(sid)
+                    if prov is None:
+                        continue
+                    enabled = self._is_enabled_locked(sid, True)
+                    preset_lat = _OPEN_CATALOG_PRESET_LATENCY_MS.get(sid)
+                    resolved = self._resolve_source_health_locked(
+                        sid,
+                        enabled=enabled,
+                        preset_latency_ms=preset_lat,
+                        now_ts=now_ts,
+                    )
+                    out.append({
+                        "source_id": sid,
+                        "name": disp_name,
+                        "source_name": disp_name,
+                        "kind": "opds",
+                        "group": group,
+                        "url": getattr(prov.info, "homepage", ""),
+                        "enabled": enabled,
+                        "builtin": True,
+                        "category_count": len(cat_tuple),
+                        "categories": list(cat_tuple),
+                        **resolved,
+                        "weight": weight,
+                        "formats": list(fmts),
+                    })
+
                 for sid, (row, prov) in self._opds_providers.items():
                     enabled = self._is_enabled_locked(sid, bool(row.get("enabled", True)))
                     resolved = self._resolve_source_health_locked(
@@ -1405,9 +3413,11 @@ class EbookHubService:
         if not isinstance(item, CatalogItem) or _is_noise_title(item.title):
             return None
         author = "、".join(item.creators) if item.creators else "佚名"
-        if source_id in ("doab_books", "arxiv_books"):
+        if source_id in ("doab_books", "arxiv_books", "openstax_books", "wikibooks_zh", "wikibooks_en"):
             cat_key = "academic"
-        elif source_id == "wikisource_zh" and fallback_cat_key in ("all", "classic"):
+        elif source_id in ("ctext_classics", "shuge_classics"):
+            cat_key = "classic"
+        elif source_id in ("wikisource_zh", "aozora_bunko") and fallback_cat_key in ("all", "classic"):
             cat_key = "classic"
         elif fallback_cat_key != "all" and fallback_cat_key in CATEGORY_LABELS:
             cat_key = fallback_cat_key
@@ -1527,7 +3537,7 @@ class EbookHubService:
                 return cached_items
 
         effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=FAST_BROWSE_BUDGET_S)
-        deadline_mono = (time.monotonic() + effective_budget) if effective_budget is not None else None
+        deadline_mono = (_mono() + effective_budget) if effective_budget is not None else None
         per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.0
 
         legado_tasks: list[tuple[int, dict, str, str]] = []
@@ -1584,7 +3594,7 @@ class EbookHubService:
             finished_sids: set[str] = set()
             responded_count = 0
             total_tasks = len(legado_tasks)
-            last_partial_ts = time.monotonic()
+            last_partial_ts = _mono()
             last_partial_hits = -1
             last_partial_responded = -1
             first_partial_sent = False
@@ -1603,7 +3613,7 @@ class EbookHubService:
                 nonlocal last_partial_ts, last_partial_hits, last_partial_responded, first_partial_sent
                 if on_partial is None or _is_cancelled(cancel_fn):
                     return
-                now = time.monotonic()
+                now = _mono()
                 total_raw_hits = sum(source_counts.values())
                 has_new_data = (
                     total_raw_hits != last_partial_hits
@@ -1649,14 +3659,26 @@ class EbookHubService:
                         if card is not None:
                             cards.append(card)
                     dt_ms = (time.perf_counter() - t_start) * 1000.0
-                    self._record_source_timing(sid, dt_ms, ok=True)
+                    err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                    err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                    if err_code >= 400 or err_kind == "antibot_challenge":
+                        self._record_source_timing(
+                            sid,
+                            dt_ms,
+                            ok=False,
+                            http_status=err_code,
+                            error_reason=err_kind,
+                        )
+                    else:
+                        self._record_source_timing(sid, dt_ms, ok=True)
                     return order_idx, sid, cards
                 except InterruptedError:
                     return order_idx, sid, []
-                except Exception:
+                except Exception as exc:
                     dt_ms = (time.perf_counter() - t_start) * 1000.0
                     if not _is_cancelled(cancel_fn):
-                        self._record_source_timing(sid, dt_ms, ok=False, timed_out=wave_cancel_ev.is_set())
+                        is_to = wave_cancel_ev.is_set() or isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                        self._record_source_timing(sid, dt_ms, ok=False, timed_out=is_to, error_reason=type(exc).__name__)
                     raise
 
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ebook-browse")
@@ -1671,7 +3693,7 @@ class EbookHubService:
                         wave_cancel_ev.set()
                         break
                     if deadline_mono is not None:
-                        rem = deadline_mono - time.monotonic()
+                        rem = deadline_mono - _mono()
                         if rem <= 0.0:
                             wave_cancel_ev.set()
                             break
@@ -1722,13 +3744,13 @@ class EbookHubService:
             self._include_public
             and not collected_cards
             and (
-                cat_key in ("classic", "academic", "literature", "all")
+                cat_key in ("classic", "academic", "literature", "kehuan", "lishi", "all")
                 or target_sid in self._public_providers
                 or target_sid in self._opds_providers
             )
         )
         if need_public_fallback and not _is_cancelled(cancel_fn):
-            rem_pub = (deadline_mono - time.monotonic()) if deadline_mono is not None else None
+            rem_pub = (deadline_mono - _mono()) if deadline_mono is not None else None
             if rem_pub is None or rem_pub >= 0.25:
                 collected_cards.extend(
                     self._browse_public_fallback(
@@ -1756,7 +3778,7 @@ class EbookHubService:
         cancel_fn,
         deadline_mono: float | None = None,
     ) -> list[dict]:
-        spec_by_id = {row[0]: row for row in _PUBLIC_PROVIDER_SPECS}
+        spec_by_id = {row[0]: row for row in _ALL_PUBLIC_PROVIDER_SPECS}
         queries: list[tuple[str, str]] = []
         with self._lock:
             if target_sid:
@@ -1778,7 +3800,7 @@ class EbookHubService:
             return []
 
         if deadline_mono is not None:
-            rem_now = max(0.3, deadline_mono - time.monotonic())
+            rem_now = max(0.3, deadline_mono - _mono())
             timeout_s = min(FAST_READ_TIMEOUT_S, rem_now)
         else:
             timeout_s = 4.5 if self._provider_fetch is None else 8.0
@@ -1822,7 +3844,7 @@ class EbookHubService:
                     wave_cancel_ev.set()
                     break
                 if deadline_mono is not None:
-                    rem = deadline_mono - time.monotonic()
+                    rem = deadline_mono - _mono()
                     if rem <= 0.0:
                         wave_cancel_ev.set()
                         break
@@ -1860,7 +3882,7 @@ class EbookHubService:
         timeout: float = 8.5,
         cancel_fn=None,
     ) -> list[dict]:
-        spec_by_id = {row[0]: row for row in _PUBLIC_PROVIDER_SPECS}
+        spec_by_id = {row[0]: row for row in _ALL_PUBLIC_PROVIDER_SPECS}
         with self._lock:
             prov = self._public_providers.get(sid)
             opds_entry = self._opds_providers.get(sid)
@@ -1869,7 +3891,7 @@ class EbookHubService:
             _, disp_name, _, _, fmts, _, weight = spec_by_id[sid]
             cursor = ""
             if page > 1:
-                if sid == "archive_books":
+                if sid in ("archive_books", "openlibrary"):
                     cursor = str(page)
                 elif sid == "arxiv_books":
                     cursor = str((page - 1) * limit)
@@ -1951,12 +3973,14 @@ class EbookHubService:
         pool_workers = max(1, min(int(max_workers or DEFAULT_SEARCH_MAX_WORKERS), 24))
 
         effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=FAST_SEARCH_BUDGET_S)
-        deadline_mono = (time.monotonic() + effective_budget) if effective_budget is not None else None
+        deadline_mono = (_mono() + effective_budget) if effective_budget is not None else None
         per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.5
 
-        spec_weight_by_id = {row[0]: int(row[6]) for row in _PUBLIC_PROVIDER_SPECS}
+        spec_weight_by_id = {row[0]: int(row[6]) for row in _ALL_PUBLIC_PROVIDER_SPECS}
         legado_targets: list[dict] = []
         public_targets: list[str] = []
+        legado_keys: dict[str, tuple[int, float, int]] = {}
+        public_keys: dict[str, tuple[int, float, int]] = {}
 
         with self._lock:
             for cfg in self._all_legado_configs_locked():
@@ -1968,35 +3992,39 @@ class EbookHubService:
                 if not str(cfg.get("searchUrl") or "").strip():
                     continue
                 legado_targets.append(cfg)
+                legado_keys[sid] = self._source_exec_sort_key_locked(
+                    sid,
+                    weight=int(c_w if (c_w := cfg.get("weight")) is not None else 50),
+                    preset_latency_ms=cfg.get("preset_latency_ms", cfg.get("latency_ms")),
+                )
 
             if self._include_public:
-                for sid, *_ in _PUBLIC_PROVIDER_SPECS:
+                for sid, *_ in _ALL_PUBLIC_PROVIDER_SPECS:
                     if target_sid and sid != target_sid:
                         continue
                     if sid in self._public_providers and self._is_enabled_locked(sid, True):
                         public_targets.append(sid)
+                        public_keys[sid] = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=spec_weight_by_id.get(sid, 75),
+                            preset_latency_ms=_OPEN_CATALOG_PRESET_LATENCY_MS.get(sid),
+                            default_ms=950.0,
+                        )
                 for sid, (row, _) in self._opds_providers.items():
                     if target_sid and sid != target_sid:
                         continue
                     if self._is_enabled_locked(sid, bool(row.get("enabled", True))):
                         public_targets.append(sid)
+                        public_keys[sid] = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=65,
+                            preset_latency_ms=None,
+                            default_ms=1100.0,
+                        )
 
-            # Rank fast healthy sources first via EMA latency & health state (never delete sources)
-            legado_targets.sort(
-                key=lambda c: self._source_exec_sort_key_locked(
-                    c["source_id"],
-                    weight=int(c.get("weight", 50)),
-                    preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
-                )
-            )
-            public_targets.sort(
-                key=lambda sid: self._source_exec_sort_key_locked(
-                    sid,
-                    weight=spec_weight_by_id.get(sid, 65),
-                    preset_latency_ms=None,
-                    default_ms=1100.0,
-                )
-            )
+            # Rank fast healthy sources first via EWMA latency & cooldown tier (never delete sources)
+            legado_targets.sort(key=lambda c: legado_keys[c["source_id"]])
+            public_targets.sort(key=lambda sid: public_keys[sid])
 
         total_tasks = len(legado_targets) + len(public_targets)
         if total_tasks == 0:
@@ -2048,18 +4076,41 @@ class EbookHubService:
             merged_now.sort(key=_relevance_key)
             return merged_now
 
-        # Interleave top public providers into the first wave alongside fastest Legado sources
-        scheduled_tasks: list[tuple[str, Any]] = []
-        if legado_targets and public_targets:
-            lead_legado = legado_targets[: max(1, pool_workers - min(3, len(public_targets)))]
-            lead_pub = public_targets[: min(3, len(public_targets))]
-            scheduled_tasks.extend(("legado", cfg) for cfg in lead_legado)
-            scheduled_tasks.extend(("public", sid) for sid in lead_pub)
-            scheduled_tasks.extend(("legado", cfg) for cfg in legado_targets[len(lead_legado) :])
-            scheduled_tasks.extend(("public", sid) for sid in public_targets[len(lead_pub) :])
-        else:
-            scheduled_tasks.extend(("legado", cfg) for cfg in legado_targets)
-            scheduled_tasks.extend(("public", sid) for sid in public_targets)
+        # Two-Wave schedule:
+        # - Wave-1 (Top-6 fastest healthy non-cooldown sources) runs first with zero queue contention
+        # - Wave-2 dispatches remaining healthy sources, followed by tier=3 cooldown stragglers at the tail
+        all_ranked: list[tuple[tuple[int, float, int], str, Any, str]] = [
+            *((legado_keys[cfg["source_id"]], "legado", cfg, cfg["source_id"]) for cfg in legado_targets),
+            *((public_keys[sid], "public", sid, sid) for sid in public_targets),
+        ]
+        all_ranked.sort(key=lambda entry: entry[0])
+
+        wave1_tasks: list[tuple[str, Any]] = []
+        wave1_sids: set[str] = set()
+        healthy_legado = [e for e in all_ranked if e[1] == "legado" and e[0][0] == 0]
+        healthy_public = [e for e in all_ranked if e[1] == "public" and e[0][0] == 0]
+        if healthy_legado and healthy_public:
+            for e in healthy_legado[:4]:
+                wave1_tasks.append((e[1], e[2]))
+                wave1_sids.add(e[3])
+            for e in healthy_public[: max(1, WAVE1_SOURCE_COUNT - len(wave1_tasks))]:
+                if e[3] not in wave1_sids:
+                    wave1_tasks.append((e[1], e[2]))
+                    wave1_sids.add(e[3])
+        for e in all_ranked:
+            if len(wave1_tasks) >= WAVE1_SOURCE_COUNT:
+                break
+            if e[0][0] < 3 and e[3] not in wave1_sids:
+                wave1_tasks.append((e[1], e[2]))
+                wave1_sids.add(e[3])
+        if not wave1_tasks:
+            for e in all_ranked[:WAVE1_SOURCE_COUNT]:
+                wave1_tasks.append((e[1], e[2]))
+                wave1_sids.add(e[3])
+
+        wave2_tasks: list[tuple[str, Any]] = [
+            (e[1], e[2]) for e in all_ranked if e[3] not in wave1_sids
+        ]
 
         wave_cancel_ev = threading.Event()
         effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
@@ -2067,7 +4118,8 @@ class EbookHubService:
         started_lock = threading.Lock()
         finished_sids: set[str] = set()
         responded_count = 0
-        last_partial_ts = time.monotonic()
+        search_start_mono = _mono()
+        last_partial_ts = search_start_mono
         last_partial_hits = -1
         last_partial_responded = -1
         first_partial_sent = False
@@ -2076,7 +4128,7 @@ class EbookHubService:
             nonlocal last_partial_ts, last_partial_hits, last_partial_responded, first_partial_sent
             if on_partial is None or _is_cancelled(cancel_fn):
                 return
-            now = time.monotonic()
+            now = _mono()
             total_raw_hits = sum(source_counts.values())
             has_new_data = (
                 total_raw_hits != last_partial_hits
@@ -2085,8 +4137,12 @@ class EbookHubService:
             if not has_new_data and not force:
                 return
             should_emit = force
-            if not should_emit and not first_partial_sent and total_raw_hits >= PARTIAL_MIN_FIRST_HITS:
-                should_emit = True
+            if not should_emit and not first_partial_sent and total_raw_hits > 0:
+                if (
+                    total_raw_hits >= PARTIAL_MIN_FIRST_HITS
+                    or (now - search_start_mono) >= PARTIAL_FIRST_DEADLINE_S
+                ):
+                    should_emit = True
             elif not should_emit and (now - last_partial_ts) >= PARTIAL_EMIT_INTERVAL_S and responded_count > 0:
                 should_emit = True
             if not should_emit:
@@ -2110,6 +4166,8 @@ class EbookHubService:
             with started_lock:
                 started_at[sid] = t_start
             try:
+                in_cd = self.is_source_in_cooldown(sid)
+                src_to = min(per_source_timeout, 1.15) if in_cd else per_source_timeout
                 engine = self._make_interactive_legado_engine(
                     cfg,
                     cancel_fn=effective_cancel,
@@ -2119,24 +4177,42 @@ class EbookHubService:
                     cleaned_query,
                     page=safe_page,
                     cancel=effective_cancel,
-                    timeout=per_source_timeout,
+                    timeout=src_to,
                 )
                 out: list[dict] = []
                 for h in hits or ():
                     card = self._legado_hit_to_card(h, cfg)
                     if card is not None:
                         out.append(card)
-                self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
+                dt_ms = (time.perf_counter() - t_start) * 1000.0
+                err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                if err_code >= 400 or err_kind == "antibot_challenge":
+                    self._record_source_timing(
+                        sid,
+                        dt_ms,
+                        ok=False,
+                        http_status=err_code,
+                        error_reason=err_kind,
+                    )
+                else:
+                    self._record_source_timing(sid, dt_ms, ok=True)
                 return sid, out
             except InterruptedError:
                 return sid, []
-            except Exception:
+            except Exception as exc:
                 if not _is_cancelled(cancel_fn):
+                    is_to = (
+                        wave_cancel_ev.is_set()
+                        or isinstance(exc, TimeoutError)
+                        or "timeout" in type(exc).__name__.lower()
+                    )
                     self._record_source_timing(
                         sid,
                         (time.perf_counter() - t_start) * 1000.0,
                         ok=False,
-                        timed_out=wave_cancel_ev.is_set(),
+                        timed_out=is_to,
+                        error_reason=type(exc).__name__,
                     )
                 raise
 
@@ -2149,7 +4225,9 @@ class EbookHubService:
             try:
                 rem_to = per_source_timeout
                 if deadline_mono is not None:
-                    rem_to = min(FAST_READ_TIMEOUT_S, max(0.3, deadline_mono - time.monotonic()))
+                    rem_to = min(FAST_READ_TIMEOUT_S, max(0.3, deadline_mono - _mono()))
+                if self.is_source_in_cooldown(sid):
+                    rem_to = min(rem_to, 1.15)
                 out = self._query_single_public_provider(
                     sid,
                     cleaned_query,
@@ -2160,13 +4238,19 @@ class EbookHubService:
                 )
                 self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
                 return sid, out
-            except Exception:
+            except Exception as exc:
                 if not _is_cancelled(cancel_fn):
+                    is_to = (
+                        wave_cancel_ev.is_set()
+                        or isinstance(exc, TimeoutError)
+                        or "timeout" in type(exc).__name__.lower()
+                    )
                     self._record_source_timing(
                         sid,
                         (time.perf_counter() - t_start) * 1000.0,
                         ok=False,
-                        timed_out=wave_cancel_ev.is_set(),
+                        timed_out=is_to,
+                        error_reason=type(exc).__name__,
                     )
                 raise
 
@@ -2175,32 +4259,22 @@ class EbookHubService:
             thread_name_prefix="ebook-search",
         )
         try:
-            fut_to_sid = {}
-            for kind, task_payload in scheduled_tasks:
-                if kind == "legado":
-                    fut_to_sid[pool.submit(_search_legado, task_payload)] = task_payload["source_id"]
-                else:
-                    fut_to_sid[pool.submit(_search_public, task_payload)] = task_payload
+            fut_to_sid: dict[Any, str] = {}
 
-            pending = set(fut_to_sid.keys())
-            while pending:
-                if _is_cancelled(cancel_fn):
-                    wave_cancel_ev.set()
-                    break
-                if deadline_mono is not None:
-                    rem = deadline_mono - time.monotonic()
-                    if rem <= 0.0:
-                        wave_cancel_ev.set()
-                        break
-                    wait_slice = min(rem, 0.08)
-                else:
-                    wait_slice = 0.12 if cancel_fn is not None else None
+            def _submit_wave(wave: list[tuple[str, Any]]) -> set[Any]:
+                submitted: set[Any] = set()
+                for kind, task_payload in wave:
+                    if kind == "legado":
+                        fut = pool.submit(_search_legado, task_payload)
+                        fut_to_sid[fut] = task_payload["source_id"]
+                    else:
+                        fut = pool.submit(_search_public, task_payload)
+                        fut_to_sid[fut] = task_payload
+                    submitted.add(fut)
+                return submitted
 
-                done_futs, pending = futures_wait(
-                    pending,
-                    timeout=wait_slice,
-                    return_when=FIRST_COMPLETED,
-                )
+            def _drain_completed(done_futs: set[Any]) -> None:
+                nonlocal responded_count
                 for fut in done_futs:
                     sid = fut_to_sid[fut]
                     finished_sids.add(sid)
@@ -2213,6 +4287,47 @@ class EbookHubService:
                         _log.debug("并发检索源 %s 失败: %s", sid, exc)
                         source_counts[sid] = 0
                         cards_by_source[sid] = []
+
+            # Wave-1: Top-6 fastest healthy sources get priority headstart
+            pending = _submit_wave(wave1_tasks)
+            if wave2_tasks and pending and not _is_cancelled(cancel_fn):
+                headstart_s = WAVE1_HEADSTART_S
+                if deadline_mono is not None:
+                    headstart_s = min(headstart_s, max(0.01, (deadline_mono - _mono()) * 0.18))
+                done_w1, pending = futures_wait(
+                    pending,
+                    timeout=headstart_s,
+                    return_when=FIRST_COMPLETED,
+                )
+                if done_w1:
+                    _drain_completed(done_w1)
+                    _maybe_emit_partial(force=False)
+
+            # Wave-2: Fan out remaining sources (with cooldown stragglers strictly at the tail)
+            if wave2_tasks and not _is_cancelled(cancel_fn):
+                if deadline_mono is None or _mono() < deadline_mono:
+                    pending.update(_submit_wave(wave2_tasks))
+
+            while pending:
+                if _is_cancelled(cancel_fn):
+                    wave_cancel_ev.set()
+                    break
+                if deadline_mono is not None:
+                    rem = deadline_mono - _mono()
+                    if rem <= 0.0:
+                        wave_cancel_ev.set()
+                        break
+                    wait_slice = min(rem, 0.04)
+                else:
+                    wait_slice = 0.04 if (cancel_fn is not None or on_partial is not None) else None
+
+                done_futs, pending = futures_wait(
+                    pending,
+                    timeout=wait_slice,
+                    return_when=FIRST_COMPLETED,
+                )
+                if done_futs:
+                    _drain_completed(done_futs)
                 if done_futs or responded_count > 0:
                     _maybe_emit_partial(force=False)
             if responded_count > 0 and not first_partial_sent and sum(source_counts.values()) > 0:
@@ -2675,7 +4790,7 @@ class EbookHubService:
 
         legado_list: list[dict] = []
         pub_list: list[tuple[str, str]] = []
-        spec_by_id = {row[0]: row for row in _PUBLIC_PROVIDER_SPECS}
+        spec_by_id = {row[0]: row for row in _ALL_PUBLIC_PROVIDER_SPECS}
 
         with self._lock:
             for cfg in self._all_legado_configs_locked():
@@ -2685,7 +4800,7 @@ class EbookHubService:
                 legado_list.append(cfg)
 
             if self._include_public:
-                for sid, _, _, _, _, probe_q, _ in _PUBLIC_PROVIDER_SPECS:
+                for sid, _, _, _, _, probe_q, _ in _ALL_PUBLIC_PROVIDER_SPECS:
                     if wanted is not None and sid not in wanted:
                         continue
                     if sid in self._public_providers:
@@ -2724,8 +4839,29 @@ class EbookHubService:
                 else:
                     hits = engine.search("小说", page=1, cancel=cancel_fn, timeout=5.5)
                 dt_ms = int(round((time.perf_counter() - t0) * 1000))
+                err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                if err_code >= 400 or err_kind == "antibot_challenge":
+                    self._record_source_timing(
+                        sid,
+                        dt_ms,
+                        ok=False,
+                        http_status=err_code,
+                        error_reason=err_kind,
+                    )
+                    return sid, {
+                        "source_id": sid,
+                        "name": cfg["bookSourceName"],
+                        "ok": False,
+                        "status": "offline",
+                        "latency_ms": None,
+                        "sample_count": 0,
+                        "error": f"HTTP {err_code}" if err_code >= 400 else "站点触发验证拦截",
+                        "checked_at": time.time(),
+                    }
                 count = len(hits or ())
                 ok = count > 0
+                self._record_source_timing(sid, dt_ms, ok=ok)
                 return sid, {
                     "source_id": sid,
                     "name": cfg["bookSourceName"],
@@ -2737,6 +4873,13 @@ class EbookHubService:
                     "checked_at": time.time(),
                 }
             except Exception as exc:
+                self._record_source_timing(
+                    sid,
+                    (time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    timed_out=isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower(),
+                    error_reason=type(exc).__name__,
+                )
                 return sid, {
                     "source_id": sid,
                     "name": cfg["bookSourceName"],

@@ -9,20 +9,24 @@ from __future__ import annotations
 
 import ast
 import codecs
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import html
 from html.parser import HTMLParser
+import http.cookiejar
 import ipaddress
 import json
 import re
 import socket
+import threading
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import charset_normalizer
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     from .ebook_ast import BlockNode, BookMetadata, ChapterNode, normalize_category_key
@@ -350,6 +354,67 @@ def validate_public_http_url(url: str) -> str:
     return normalized
 
 
+MAX_HOST_SESSION_POOLS = 96
+_SESSION_POOL_LOCK = threading.Lock()
+_HOST_SESSION_POOLS: OrderedDict[tuple[str, str, int, str], requests.Session] = OrderedDict()
+
+
+def _origin_pool_key(url: str, proxy: str | None = None) -> tuple[str, str, int, str]:
+    parsed = urlsplit((url or "").strip())
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "default").strip().lower().rstrip(".") or "default"
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, int(port), str(proxy or "").strip())
+
+
+def get_pooled_http_session(url: str, proxy: str | None = None) -> requests.Session:
+    """Return a thread-safe per-origin Keep-Alive ``requests.Session`` with zero cookie persistence."""
+    key = _origin_pool_key(url, proxy)
+    evicted: list[requests.Session] = []
+    with _SESSION_POOL_LOCK:
+        sess = _HOST_SESSION_POOLS.get(key)
+        if sess is not None:
+            _HOST_SESSION_POOLS.move_to_end(key)
+            return sess
+        sess = requests.Session()
+        sess.trust_env = False
+        sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=12, max_retries=0)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _HOST_SESSION_POOLS[key] = sess
+        while len(_HOST_SESSION_POOLS) > MAX_HOST_SESSION_POOLS:
+            _, old_sess = _HOST_SESSION_POOLS.popitem(last=False)
+            evicted.append(old_sess)
+    for old in evicted:
+        try:
+            old.close()
+        except Exception:
+            pass
+    return sess
+
+
+def pooled_http_session_keys() -> list[tuple[str, str, int, str]]:
+    """Return active per-origin Keep-Alive session pool keys (diagnostic/testing helper)."""
+    with _SESSION_POOL_LOCK:
+        return list(_HOST_SESSION_POOLS.keys())
+
+
+def clear_pooled_http_sessions() -> None:
+    """Close and clear all cached per-origin Keep-Alive HTTP sessions."""
+    with _SESSION_POOL_LOCK:
+        sessions = list(_HOST_SESSION_POOLS.values())
+        _HOST_SESSION_POOLS.clear()
+    for sess in sessions:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
 def _default_http_fetch(
     url: str,
     method: str,
@@ -367,68 +432,64 @@ def _default_http_fetch(
     cur_headers = dict(headers or {})
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
-    session = requests.Session()
-    session.trust_env = False
-    try:
-        for hop in range(MAX_REDIRECT_HOPS + 1):
-            _check_cancel(cancel)
-            current_url = validate_public_http_url(current_url)
-            connect_to = min(max(float(timeout), 1.0), 6.5)
-            read_to = max(float(timeout), 1.0)
-            resp = session.request(
-                cur_method,
-                current_url,
-                headers=cur_headers,
-                data=cur_body,
-                timeout=(connect_to, read_to),
-                allow_redirects=False,
-                stream=True,
-                proxies=proxies,
-            )
-            try:
-                status = int(resp.status_code)
-                if status in (301, 302, 303, 307, 308):
-                    location = (resp.headers.get("Location") or "").strip()
-                    if not location:
-                        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                        return status, current_url, b"", resp_headers
-                    if hop >= MAX_REDIRECT_HOPS:
-                        raise ValueError(f"重定向次数超过上限 ({MAX_REDIRECT_HOPS})")
-                    next_url = urljoin(current_url, location)
-                    next_url = validate_public_http_url(next_url)
-                    if status in (301, 302, 303) and cur_method != "HEAD":
-                        cur_method = "GET"
-                        cur_body = None
-                        cur_headers = {
-                            k: v
-                            for k, v in cur_headers.items()
-                            if k.lower() not in ("content-type", "content-length")
-                        }
-                    if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
-                        cur_headers = {
-                            k: v
-                            for k, v in cur_headers.items()
-                            if k.lower() not in ("host", "origin", "cookie", "authorization")
-                        }
-                    current_url = next_url
-                    continue
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        _check_cancel(cancel)
+        current_url = validate_public_http_url(current_url)
+        session = get_pooled_http_session(current_url, proxy=proxy)
+        connect_to = min(max(float(timeout), 1.0), 6.5)
+        read_to = max(float(timeout), 1.0)
+        resp = session.request(
+            cur_method,
+            current_url,
+            headers=cur_headers,
+            data=cur_body,
+            timeout=(connect_to, read_to),
+            allow_redirects=False,
+            stream=True,
+            proxies=proxies,
+        )
+        try:
+            status = int(resp.status_code)
+            if status in (301, 302, 303, 307, 308):
+                location = (resp.headers.get("Location") or "").strip()
+                if not location:
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    return status, current_url, b"", resp_headers
+                if hop >= MAX_REDIRECT_HOPS:
+                    raise ValueError(f"重定向次数超过上限 ({MAX_REDIRECT_HOPS})")
+                next_url = urljoin(current_url, location)
+                next_url = validate_public_http_url(next_url)
+                if status in (301, 302, 303) and cur_method != "HEAD":
+                    cur_method = "GET"
+                    cur_body = None
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("content-type", "content-length")
+                    }
+                if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("host", "origin", "cookie", "authorization")
+                    }
+                current_url = next_url
+                continue
 
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_content(chunk_size=32768):
-                    _check_cancel(cancel)
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError(f"响应体超过大小上限 ({max_bytes} bytes)")
-                    chunks.append(chunk)
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                return status, current_url, b"".join(chunks), resp_headers
-            finally:
-                resp.close()
-    finally:
-        session.close()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=32768):
+                _check_cancel(cancel)
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"响应体超过大小上限 ({max_bytes} bytes)")
+                chunks.append(chunk)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return status, current_url, b"".join(chunks), resp_headers
+        finally:
+            resp.close()
     raise ValueError("HTTP 重定向异常终止")
 
 
@@ -2964,6 +3025,8 @@ class LegadoSourceEngine:
         self._fetch_fn = fetch_fn
         self._proxy = proxy
         self._base_headers = _parse_source_headers(source_cfg)
+        self.last_status_code: int = 0
+        self.last_error_kind: str = ""
 
     def list_categories(self) -> list[dict[str, str]]:
         return parse_explore_categories(self.source_cfg)
@@ -2982,6 +3045,8 @@ class LegadoSourceEngine:
         max_bytes: int = MAX_RESPONSE_BYTES,
         cancel: Callable[[], bool] | None = None,
     ) -> tuple[int, str, bytes, dict[str, str], str]:
+        self.last_status_code = 0
+        self.last_error_kind = ""
         _check_cancel(cancel)
         resolved_raw = _urljoin_preserving_options(self.base_url, raw_target_url) if self.base_url else raw_target_url
         url_template, opts = split_legado_url_and_options(resolved_raw)
@@ -3045,7 +3110,14 @@ class LegadoSourceEngine:
             )
             _validate_url_syntax_and_host(final_url or normalized_url)
             norm_headers = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
-            return int(status), final_url or normalized_url, bytes(raw or b""), norm_headers, req_charset
+            code = int(status)
+            payload = bytes(raw or b"")
+            self.last_status_code = code
+            if code >= 400:
+                self.last_error_kind = f"http_{code}"
+            elif not payload:
+                self.last_error_kind = "empty_body"
+            return code, final_url or normalized_url, payload, norm_headers, req_charset
 
         status, final_url, raw, norm_headers = _default_http_fetch(
             normalized_url,
@@ -3057,6 +3129,11 @@ class LegadoSourceEngine:
             max_bytes=max_bytes,
             cancel=cancel,
         )
+        self.last_status_code = int(status)
+        if int(status) >= 400:
+            self.last_error_kind = f"http_{int(status)}"
+        elif not raw:
+            self.last_error_kind = "empty_body"
         return status, final_url, raw, norm_headers, req_charset
 
     def _parse_book_hits(
@@ -3164,6 +3241,9 @@ class LegadoSourceEngine:
         if status >= 400 or not raw:
             return []
         text = decode_response_bytes(raw, resp_headers, hint_charset=req_charset)
+        if is_antibot_challenge_html(text, resp_headers=resp_headers, status_code=status):
+            self.last_error_kind = "antibot_challenge"
+            return []
         rule_explore = self.source_cfg.get("ruleExplore") or {}
         rule_search = self.source_cfg.get("ruleSearch") or {}
         return self._parse_book_hits(text, final_url, rule_explore, fallback_block=rule_search)
@@ -3197,6 +3277,9 @@ class LegadoSourceEngine:
         if status >= 400 or not raw:
             return []
         text = decode_response_bytes(raw, resp_headers, hint_charset=req_charset)
+        if is_antibot_challenge_html(text, resp_headers=resp_headers, status_code=status):
+            self.last_error_kind = "antibot_challenge"
+            return []
         rule_search = self.source_cfg.get("ruleSearch") or {}
         hits = self._parse_book_hits(text, final_url, rule_search)
         if hits:
