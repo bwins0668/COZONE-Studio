@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import html
 import json
+import math
 import re
 import threading
 import time
+import unicodedata
 from urllib.parse import urlencode
 
 import requests
@@ -25,6 +28,7 @@ from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import fetch_metadata
 from .music_artwork import _fetch_json_pinned
 from .music_library_store import LrcLine, parse_lrc_text
+from .qing_music_provider import is_qing_node_tripped, trip_qing_node
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -39,14 +43,19 @@ _BILINGUAL_TOLERANCE_MS = 150
 _DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
 _QQ_MID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
 _JSONP_RE = re.compile(r"^\s*[A-Za-z0-9_$.]+\((.*)\)\s*;?\s*$", re.S)
+_ENHANCED_WORD_TAG_RE = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
+_SEPARATORS_RE = re.compile(r"[\W_]+", re.UNICODE)
+_BRACKET_NOISE_RE = re.compile(r"\s*[\(\[（【《][^)\]）】》]{1,48}[\)\]）】》]\s*", re.UNICODE)
+_LRCLIB_DURATION_TOLERANCE_S = 5.0
 
 _METING_ENDPOINTS = (
-    "https://api.injahow.cn/meting/",
     "https://api.qijieya.cn/meting/",
+    "https://api.i-meto.com/meting/api",
+    "https://api.injahow.cn/meting/",
 )
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: OrderedDict[tuple[str, str, str, str, str], tuple[float, tuple[LrcLine, ...]]] = OrderedDict()
+_CACHE: OrderedDict[tuple[str, ...], tuple[float, tuple[LrcLine, ...]]] = OrderedDict()
 
 
 def clear_lyrics_cache() -> None:
@@ -55,7 +64,7 @@ def clear_lyrics_cache() -> None:
         _CACHE.clear()
 
 
-def _cache_get(key: tuple[str, str, str, str, str]) -> list[LrcLine] | None:
+def _cache_get(key: tuple[str, ...]) -> list[LrcLine] | None:
     now = time.monotonic()
     with _CACHE_LOCK:
         entry = _CACHE.get(key)
@@ -69,7 +78,7 @@ def _cache_get(key: tuple[str, str, str, str, str]) -> list[LrcLine] | None:
         return list(lines)
 
 
-def _cache_put(key: tuple[str, str, str, str, str], lines: list[LrcLine]) -> None:
+def _cache_put(key: tuple[str, ...], lines: list[LrcLine]) -> None:
     ttl = _HIT_TTL_S if lines else _MISS_TTL_S
     with _CACHE_LOCK:
         _CACHE[key] = (time.monotonic() + ttl, tuple(lines))
@@ -120,6 +129,8 @@ def _fetch_lrc_plain_safe(
                 allow_redirects=False,
             ) as resp:
                 if resp.status_code != 200:
+                    if resp.status_code == 403 or 500 <= resp.status_code < 600:
+                        trip_qing_node(validated)
                     return ""
                 buf = bytearray()
                 for chunk in resp.iter_content(chunk_size=16 * 1024):
@@ -147,9 +158,15 @@ def _fetch_lrc_plain_safe(
             max_bytes=_MAX_LYRIC_BYTES,
             user_agent=_UA,
         )
-    except Exception:
+    except Exception as exc:
+        msg = str(exc)
+        if "HTTP 403" in msg or any(f"HTTP {c}" in msg for c in (500, 502, 503, 504, 522)):
+            trip_qing_node(url)
         return ""
-    if getattr(resp, "status", 0) != 200:
+    status = getattr(resp, "status", 0)
+    if status != 200:
+        if status == 403 or 500 <= int(status) < 600:
+            trip_qing_node(url)
         return ""
     body = getattr(resp, "body", b"") or b""
     if not isinstance(body, (bytes, bytearray)) or not body:
@@ -293,9 +310,9 @@ def _fetch_qq_lrc(rid: str, deadline: float, *, proxy: str | None = None) -> lis
 
 
 def _fetch_meting_lrc(server: str, rid: str, deadline: float, *, proxy: str | None = None) -> list[LrcLine]:
-    if server not in ("netease", "tencent") or not rid:
+    if server not in ("netease", "tencent", "kuwo", "kugou") or not rid:
         return []
-    if server == "netease" and not _DIGITS_RE.fullmatch(rid):
+    if server in ("netease", "kuwo") and not _DIGITS_RE.fullmatch(rid):
         return []
     if server == "tencent" and not _QQ_MID_RE.fullmatch(rid):
         return []
@@ -303,11 +320,14 @@ def _fetch_meting_lrc(server: str, rid: str, deadline: float, *, proxy: str | No
     for base in _METING_ENDPOINTS:
         if _remaining(deadline) <= 0.15:
             break
+        if is_qing_node_tripped(base):
+            continue
+        sep = "&" if "?" in base else "?"
         raw = _fetch_lrc_plain_safe(
-            f"{base}?{query}", referer=base, deadline=deadline, cap_s=1.6, proxy=proxy
+            f"{base}{sep}{query}", referer=base, deadline=deadline, cap_s=1.6, proxy=proxy
         )
-        if raw and "[" in raw and "]" in raw:
-            lines = parse_lrc_text(html.unescape(raw))
+        if raw and len(raw.encode("utf-8")) > 24 and "[" in raw and "]" in raw:
+            lines = _parse_and_clean_synced_lrc(raw)
             if lines:
                 return lines
     return []
@@ -392,45 +412,329 @@ def _lookup_qq_songmid(title: str, artist: str, deadline: float, *, proxy: str |
     return best_mid
 
 
-def _fetch_lrclib_lrc(
-    title: str, artist: str, deadline: float, *, proxy: str | None = None
-) -> list[LrcLine]:
+def _norm_lyric_token(value: str) -> str:
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return _SEPARATORS_RE.sub("", text)
+
+
+def _base_lyric_title(title: str) -> str:
+    raw = unicodedata.normalize("NFKC", str(title or "")).strip()
+    if not raw:
+        return ""
+    stripped = _BRACKET_NOISE_RE.sub(" ", raw)
+    norm = _norm_lyric_token(stripped)
+    return norm if norm else _norm_lyric_token(raw)
+
+
+def _clean_enhanced_word_tags(text: str) -> str:
+    cleaned = _ENHANCED_WORD_TAG_RE.sub("", str(text or ""))
+    lines = [" ".join(part.split()) for part in cleaned.splitlines()]
+    return "\n".join(part for part in lines if part).strip()
+
+
+def _parse_and_clean_synced_lrc(raw: str) -> list[LrcLine]:
+    unescaped = html.unescape(str(raw or ""))
+    parsed = parse_lrc_text(unescaped)
+    if not parsed:
+        return []
+    coalesced: list[LrcLine] = []
+    for item in parsed:
+        txt = _clean_enhanced_word_tags(item.text)
+        if not txt:
+            continue
+        if (
+            coalesced
+            and coalesced[-1].time_ms == item.time_ms
+            and txt.casefold() not in {p.casefold() for p in coalesced[-1].text.splitlines()}
+            and len(coalesced[-1].text.splitlines()) < 2
+        ):
+            coalesced[-1] = LrcLine(time_ms=item.time_ms, text=f"{coalesced[-1].text}\n{txt}")
+        else:
+            coalesced.append(LrcLine(time_ms=item.time_ms, text=txt))
+    return coalesced
+
+
+def plain_lyrics_to_lrc_lines(raw_plain: str, *, duration_s: float = 0.0) -> list[LrcLine]:
+    """Convert unsynced ``plainLyrics`` text into ascending ``LrcLine`` entries."""
+    text = html.unescape(str(raw_plain or "")).strip()
+    if not text:
+        return []
+    # If plainLyrics actually contains embedded [mm:ss.xx] LRC tags, preserve them
+    embedded = _parse_and_clean_synced_lrc(text)
+    if embedded:
+        return embedded
+    clean_rows = [
+        _clean_enhanced_word_tags(line)
+        for line in text.splitlines()
+        if _clean_enhanced_word_tags(line)
+    ]
+    if not clean_rows:
+        return []
+    eff_dur = float(duration_s) if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and math.isfinite(duration_s) and duration_s > 0) else 0.0
+    if eff_dur > 0 and len(clean_rows) > 1:
+        span_ms = max(2000, int(eff_dur * 900.0))
+        step_ms = max(1000, span_ms // len(clean_rows))
+    else:
+        step_ms = 2500 if len(clean_rows) > 1 else 0
+    return [LrcLine(time_ms=idx * step_ms, text=row) for idx, row in enumerate(clean_rows)]
+
+
+def score_lrclib_candidate(
+    row: dict,
+    *,
+    title: str,
+    artist: str = "",
+    duration_s: float = 0.0,
+    album: str = "",
+) -> float:
+    """Score an LRCLIB search candidate by title, artist, and <=5s duration precision."""
+    if not isinstance(row, dict):
+        return -1e9
+    want_title = _norm_lyric_token(title)
+    want_base = _base_lyric_title(title)
+    if not want_title and not want_base:
+        return -1e9
+
+    track_raw = str(row.get("trackName") or row.get("name") or "").strip()
+    artist_raw = str(row.get("artistName") or "").strip()
+    album_raw = str(row.get("albumName") or "").strip()
+    if not track_raw:
+        return -1e9
+
+    cand_title = _norm_lyric_token(track_raw)
+    cand_base = _base_lyric_title(track_raw)
+
+    score = 0.0
+    if want_title and cand_title == want_title:
+        score += 50.0
+    elif want_base and cand_base == want_base:
+        score += 44.0
+    elif want_base and cand_base and (want_base in cand_base or cand_base in want_base):
+        score += 24.0
+    elif want_title and cand_title and (want_title in cand_title or cand_title in want_title):
+        score += 20.0
+    else:
+        return -1e9
+
+    want_artist = _norm_lyric_token(artist)
+    cand_artist = _norm_lyric_token(artist_raw)
+    if want_artist:
+        artist_tokens = [
+            _norm_lyric_token(tok)
+            for tok in re.split(r"[\s/,、&+;]+", str(artist or ""))
+            if len(_norm_lyric_token(tok)) >= 2
+        ]
+        if cand_artist == want_artist:
+            score += 35.0
+        elif cand_artist and (
+            want_artist in cand_artist
+            or cand_artist in want_artist
+            or any(tok in cand_artist for tok in artist_tokens)
+        ):
+            score += 24.0
+        elif cand_artist:
+            score -= 30.0
+
+    target_dur = (
+        float(duration_s)
+        if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and math.isfinite(duration_s) and duration_s > 0)
+        else 0.0
+    )
+    raw_dur = row.get("duration")
+    cand_dur = (
+        float(raw_dur)
+        if (isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur) and raw_dur > 0)
+        else 0.0
+    )
+    if target_dur > 0.0 and cand_dur > 0.0:
+        diff = abs(cand_dur - target_dur)
+        if diff <= _LRCLIB_DURATION_TOLERANCE_S:
+            score += 45.0 - diff * 3.0
+        elif diff <= 12.0:
+            score += 6.0 - (diff - _LRCLIB_DURATION_TOLERANCE_S)
+        else:
+            score -= min(65.0, 20.0 + (diff - 12.0) * 1.2)
+
+    want_album = _norm_lyric_token(album)
+    cand_album = _norm_lyric_token(album_raw)
+    if want_album and cand_album and (
+        want_album == cand_album or want_album in cand_album or cand_album in want_album
+    ):
+        score += 8.0
+
+    return score
+
+
+def select_best_lrclib_lyrics(
+    rows: list[dict] | tuple[dict, ...],
+    *,
+    title: str,
+    artist: str = "",
+    duration_s: float = 0.0,
+    album: str = "",
+) -> tuple[list[LrcLine], bool]:
+    """Select the highest-scoring LRCLIB match, prioritizing ``syncedLyrics`` and falling back to ``plainLyrics``.
+
+    Returns ``(lines, is_synced)``.
+    """
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return [], False
+
+    target_dur = (
+        float(duration_s)
+        if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and math.isfinite(duration_s) and duration_s > 0)
+        else 0.0
+    )
+    synced_matches: list[tuple[float, int, list[LrcLine]]] = []
+    plain_matches: list[tuple[float, int, list[LrcLine]]] = []
+
+    for idx, row in enumerate(rows[:25]):
+        if not isinstance(row, dict):
+            continue
+        meta_score = score_lrclib_candidate(
+            row,
+            title=title,
+            artist=artist,
+            duration_s=target_dur,
+            album=album,
+        )
+        if meta_score < 15.0:
+            continue
+
+        synced_raw = row.get("syncedLyrics")
+        if isinstance(synced_raw, str) and synced_raw.strip():
+            s_lines = _parse_and_clean_synced_lrc(synced_raw)
+            if s_lines:
+                synced_matches.append((meta_score, -idx, s_lines))
+                continue
+
+        plain_raw = row.get("plainLyrics")
+        if isinstance(plain_raw, str) and plain_raw.strip():
+            raw_dur = row.get("duration")
+            cand_dur = (
+                float(raw_dur)
+                if (isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur) and raw_dur > 0)
+                else 0.0
+            )
+            p_lines = plain_lyrics_to_lrc_lines(plain_raw, duration_s=target_dur or cand_dur)
+            if p_lines:
+                plain_matches.append((meta_score, -idx, p_lines))
+
+    if synced_matches:
+        best_synced = max(synced_matches, key=lambda item: (item[0], item[1]))
+        return best_synced[2], True
+    if plain_matches:
+        best_plain = max(plain_matches, key=lambda item: (item[0], item[1]))
+        return best_plain[2], False
+    return [], False
+
+
+def _fetch_lrclib_with_kind(
+    title: str,
+    artist: str,
+    deadline: float,
+    *,
+    duration_s: float = 0.0,
+    album: str = "",
+    proxy: str | None = None,
+) -> tuple[list[LrcLine], bool]:
     clean_title = str(title or "").strip()[:160]
     clean_artist = str(artist or "").strip()[:160]
-    if not clean_title:
-        return []
+    if not clean_title or _remaining(deadline) <= 0.2:
+        return [], False
 
-    if clean_artist and _remaining(deadline) > 0.25:
-        url = "https://lrclib.net/api/get?" + urlencode(
-            {"track_name": clean_title, "artist_name": clean_artist}
-        )
-        data = _fetch_json_safe(
-            url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5, proxy=proxy
-        )
-        if isinstance(data, dict):
-            synced = data.get("syncedLyrics")
-            if isinstance(synced, str) and synced.strip():
-                lines = parse_lrc_text(synced)
-                if lines:
-                    return lines
+    queries: list[dict[str, str]] = []
+    q_combined = f"{clean_title} {clean_artist}".strip()
+    queries.append({"q": q_combined[:200]})
+    if clean_artist:
+        queries.append({"track_name": clean_title, "artist_name": clean_artist})
+    base_only = unicodedata.normalize("NFKC", clean_title)
+    base_stripped = _BRACKET_NOISE_RE.sub(" ", base_only).strip()
+    if base_stripped and base_stripped != clean_title:
+        queries.append({"q": f"{base_stripped} {clean_artist}".strip()[:200]})
 
-    if _remaining(deadline) <= 0.25:
-        return []
-    q = f"{clean_title} {clean_artist}".strip()
-    search_url = "https://lrclib.net/api/search?" + urlencode({"q": q[:200]})
-    rows = _fetch_json_safe(
-        search_url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5, proxy=proxy
+    fallback_plain: list[LrcLine] = []
+    seen_qs: set[str] = set()
+    for params in queries:
+        if _remaining(deadline) <= 0.2:
+            break
+        encoded = urlencode(params)
+        if encoded in seen_qs:
+            continue
+        seen_qs.add(encoded)
+        search_url = f"https://lrclib.net/api/search?{encoded}"
+        rows = _fetch_json_safe(
+            search_url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.8, proxy=proxy
+        )
+        if not isinstance(rows, list) or not rows:
+            continue
+        lines, is_synced = select_best_lrclib_lyrics(
+            rows,
+            title=clean_title,
+            artist=clean_artist,
+            duration_s=duration_s,
+            album=album,
+        )
+        if lines and is_synced:
+            return lines, True
+        if lines and not fallback_plain:
+            fallback_plain = lines
+
+    if fallback_plain:
+        return fallback_plain, False
+    return [], False
+
+
+def _fetch_lrclib_lrc(
+    title: str,
+    artist: str,
+    deadline: float,
+    *,
+    duration_s: float = 0.0,
+    album: str = "",
+    proxy: str | None = None,
+) -> list[LrcLine]:
+    lines, _is_synced = _fetch_lrclib_with_kind(
+        title,
+        artist,
+        deadline,
+        duration_s=duration_s,
+        album=album,
+        proxy=proxy,
     )
-    if isinstance(rows, list):
-        for row in rows[:8]:
-            if not isinstance(row, dict):
-                continue
-            synced = row.get("syncedLyrics")
-            if isinstance(synced, str) and synced.strip():
-                lines = parse_lrc_text(synced)
-                if lines:
-                    return lines
-    return []
+    return lines
+
+
+def _fetch_primary_platform_lrc(
+    src: str,
+    clean_rid: str,
+    deadline: float,
+    *,
+    proxy: str | None = None,
+) -> list[LrcLine]:
+    lines: list[LrcLine] = []
+    if src == "wy" and clean_rid:
+        lines = _fetch_netease_lrc(clean_rid, deadline, proxy=proxy)
+        if not lines and _remaining(deadline) > 0.2:
+            lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=proxy)
+    elif src == "qq" and clean_rid:
+        lines = _fetch_qq_lrc(clean_rid, deadline, proxy=proxy)
+        if not lines and _remaining(deadline) > 0.2:
+            lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=proxy)
+    elif src == "kw" and clean_rid:
+        lines = _fetch_meting_lrc("kuwo", clean_rid, deadline, proxy=proxy)
+    elif src == "kg" and clean_rid:
+        lines = _fetch_meting_lrc("kugou", clean_rid, deadline, proxy=proxy)
+    elif clean_rid:
+        if _DIGITS_RE.fullmatch(clean_rid):
+            lines = _fetch_netease_lrc(clean_rid, deadline, proxy=proxy)
+            if not lines and _remaining(deadline) > 0.2:
+                lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=proxy)
+        elif _QQ_MID_RE.fullmatch(clean_rid):
+            lines = _fetch_qq_lrc(clean_rid, deadline, proxy=proxy)
+            if not lines and _remaining(deadline) > 0.2:
+                lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=proxy)
+    return lines
 
 
 def fetch_lyrics_for_track(
@@ -439,32 +743,51 @@ def fetch_lyrics_for_track(
     *,
     source: str = "",
     rid: str = "",
+    duration_s: float | int = 0,
+    album: str = "",
     timeout: float = 4.0,
     proxy: str | None = None,
 ) -> list[LrcLine]:
-    """Fetch synced .lrc lyrics via NetEase / QQ / Meting / LRCLIB with hard timeout and LRU cache.
+    """Fetch synced .lrc (or graceful plain-lyric fallback) via concurrent Platform/Meting + LRCLIB dual-insurance.
 
-    Supports bilingual translation merging (QQ ``trans`` and NetEase ``tlyric``)
+    Supports bilingual translation merging (QQ ``trans`` and NetEase ``tlyric``),
+    LRCLIB ``syncedLyrics`` -> ``plainLyrics`` fallback with ``<= 5s`` duration scoring,
     and optional explicit HTTP(S) proxy routing via ``Session(trust_env=False)``.
-    Never raises; returns ``[]`` on offline, timeout, or missing synced lyrics.
+    Never raises; returns ``[]`` on offline, timeout, or missing lyrics.
     """
     try:
         clean_title = str(title or "").strip()
         clean_artist = str(artist or "").strip()
+        clean_album = str(album or "").strip()
         src = str(source or "").strip().lower()
         if src in ("qing_tx", "tx"):
             src = "qq"
-        elif src in ("qing_wy",):
+        elif src == "qing_wy":
             src = "wy"
-        elif src in ("qing_kw",):
+        elif src == "qing_kw":
             src = "kw"
+        elif src == "qing_kg":
+            src = "kg"
         clean_rid = str(rid or "").strip()
         clean_proxy = str(proxy or "").strip() or None
+        target_dur = (
+            float(duration_s)
+            if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and math.isfinite(duration_s) and duration_s > 0)
+            else 0.0
+        )
 
         if not clean_title and not clean_rid:
             return []
 
-        cache_key = (src, clean_rid, clean_title.casefold(), clean_artist.casefold(), clean_proxy or "")
+        dur_key = str(int(round(target_dur))) if target_dur > 0 else ""
+        cache_key = (
+            src,
+            clean_rid,
+            clean_title.casefold(),
+            clean_artist.casefold(),
+            dur_key,
+            clean_proxy or "",
+        )
         cached = _cache_get(cache_key)
         if cached is not None:
             return cached
@@ -472,31 +795,63 @@ def fetch_lyrics_for_track(
         budget = max(0.2, min(float(timeout or 4.0), 12.0))
         deadline = time.monotonic() + budget
         lines: list[LrcLine] = []
+        lrclib_plain_backup: list[LrcLine] = []
 
-        # 1. Direct provider lookup by rid (+ Meting fallback for same provider)
-        if src == "wy" and clean_rid:
-            lines = _fetch_netease_lrc(clean_rid, deadline, proxy=clean_proxy)
-            if not lines and _remaining(deadline) > 0.2:
-                lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=clean_proxy)
-        elif src == "qq" and clean_rid:
-            lines = _fetch_qq_lrc(clean_rid, deadline, proxy=clean_proxy)
-            if not lines and _remaining(deadline) > 0.2:
-                lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=clean_proxy)
+        # 1. Concurrent Dual-Insurance: Platform/Meting by rid || LRCLIB open search
+        if clean_rid and clean_title:
+            pool = ThreadPoolExecutor(max_workers=2)
+            try:
+                fut_primary = pool.submit(
+                    _fetch_primary_platform_lrc,
+                    src,
+                    clean_rid,
+                    deadline,
+                    proxy=clean_proxy,
+                )
+                fut_lrclib = pool.submit(
+                    _fetch_lrclib_with_kind,
+                    clean_title,
+                    clean_artist,
+                    deadline,
+                    duration_s=target_dur,
+                    album=clean_album,
+                    proxy=clean_proxy,
+                )
+                try:
+                    lines = fut_primary.result(timeout=max(0.05, _remaining(deadline)))
+                except (FuturesTimeoutError, Exception):
+                    lines = []
+
+                if not lines:
+                    rem = _remaining(deadline)
+                    if rem > 0.02 or fut_lrclib.done():
+                        try:
+                            lrc_lines, is_synced = fut_lrclib.result(timeout=max(0.02, rem))
+                            if lrc_lines and is_synced:
+                                lines = lrc_lines
+                            elif lrc_lines:
+                                lrclib_plain_backup = lrc_lines
+                        except (FuturesTimeoutError, Exception):
+                            pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
         elif clean_rid:
-            if _DIGITS_RE.fullmatch(clean_rid):
-                lines = _fetch_netease_lrc(clean_rid, deadline, proxy=clean_proxy)
-                if not lines and _remaining(deadline) > 0.2:
-                    lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=clean_proxy)
-            elif _QQ_MID_RE.fullmatch(clean_rid):
-                lines = _fetch_qq_lrc(clean_rid, deadline, proxy=clean_proxy)
-                if not lines and _remaining(deadline) > 0.2:
-                    lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=clean_proxy)
+            lines = _fetch_primary_platform_lrc(src, clean_rid, deadline, proxy=clean_proxy)
+        elif clean_title and _remaining(deadline) > 0.2:
+            lrc_lines, is_synced = _fetch_lrclib_with_kind(
+                clean_title,
+                clean_artist,
+                deadline,
+                duration_s=target_dur,
+                album=clean_album,
+                proxy=clean_proxy,
+            )
+            if lrc_lines and is_synced:
+                lines = lrc_lines
+            elif lrc_lines:
+                lrclib_plain_backup = lrc_lines
 
-        # 2. LRCLIB fallback by title + artist
-        if not lines and clean_title and _remaining(deadline) > 0.2:
-            lines = _fetch_lrclib_lrc(clean_title, clean_artist, deadline, proxy=clean_proxy)
-
-        # 3. QQ songmid lookup fallback (especially when source != "qq" or rid missing)
+        # 2. QQ songmid lookup fallback when primary/LRCLIB synced missed
         if not lines and clean_title and _remaining(deadline) > 0.2:
             qq_mid = _lookup_qq_songmid(clean_title, clean_artist, deadline, proxy=clean_proxy)
             if qq_mid and _remaining(deadline) > 0.15:
@@ -504,10 +859,21 @@ def fetch_lyrics_for_track(
                 if not lines and _remaining(deadline) > 0.15:
                     lines = _fetch_meting_lrc("tencent", qq_mid, deadline, proxy=clean_proxy)
 
+        # 3. Graceful fallback to LRCLIB plainLyrics when no synced timestamps exist anywhere
+        if not lines and lrclib_plain_backup:
+            lines = lrclib_plain_backup
+
         _cache_put(cache_key, lines)
         return lines
     except Exception:
         return []
 
 
-__all__ = ["clear_lyrics_cache", "fetch_lyrics_for_track", "merge_bilingual_lrc"]
+__all__ = [
+    "clear_lyrics_cache",
+    "fetch_lyrics_for_track",
+    "merge_bilingual_lrc",
+    "plain_lyrics_to_lrc_lines",
+    "score_lrclib_candidate",
+    "select_best_lrclib_lyrics",
+]

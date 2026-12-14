@@ -305,7 +305,12 @@ class _Provider:
         if not isinstance(body, bytes) or len(body) > MAX_BODY_BYTES:
             raise MusicProviderError("来源元数据无效或超过大小上限")
         content_type = str(getattr(response, "content_type", "")).partition(";")[0].strip().lower()
-        if content_type and content_type not in ("application/json", "text/json", "application/javascript"):
+        if content_type and content_type not in (
+            "application/json",
+            "text/json",
+            "application/javascript",
+            "text/javascript",
+        ):
             raise MusicProviderError("来源没有返回JSON音乐元数据")
         try:
             value = json.loads(body, object_pairs_hook=_json_pairs, parse_constant=_reject_constant)
@@ -671,6 +676,46 @@ def _archive_query(query):
     )
 
 
+_LMA_AUDIO_FILTER = " OR ".join(
+    (
+        'format:"24bit Flac"',
+        "format:Flac",
+        'format:"Apple Lossless Audio"',
+        'format:"Apple Lossless"',
+        "format:ALAC",
+        "format:WAVE",
+        'format:"VBR MP3"',
+        "format:MP3",
+    )
+)
+
+
+def _lma_archive_query(query):
+    literal = '"' + query.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return (
+        f"collection:(etree) AND mediatype:audio "
+        f"AND (title:({literal}) OR creator:({literal}) OR identifier:({literal})) "
+        f"AND ({_LMA_AUDIO_FILTER})"
+    )
+
+
+def _url_domain_suffix(value, suffixes):
+    clean = _url(value)
+    if not clean:
+        return ""
+    host = (urlsplit(clean).hostname or "").lower().rstrip(".")
+    if any(host == suf or host.endswith("." + suf) for suf in suffixes):
+        return clean
+    return ""
+
+
+def _upgrade_itunes_artwork(raw_url):
+    clean = _url_domain_suffix(raw_url, ("mzstatic.com", "itunes.apple.com", "apple.com"))
+    if not clean:
+        return ""
+    return re.sub(r"/[0-9]{2,4}x[0-9]{2,4}bb\.", "/600x600bb.", clean)
+
+
 class ArchiveMusicProvider(_Provider):
     info = ProviderInfo(
         id="archive_music",
@@ -680,6 +725,10 @@ class ArchiveMusicProvider(_Provider):
         description="公开音乐和现场音频档案；本页优先来源标称无损，合集音轨分别显示，实际格式在保存时核验。",
     )
 
+    @staticmethod
+    def _build_search_query(query):
+        return _archive_query(query)
+
     def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None):
         query, limit = _query_limit(query, limit)
         page = _decode_cursor(cursor, query, limit)
@@ -687,7 +736,7 @@ class ArchiveMusicProvider(_Provider):
             page = 1
         if _integer(page, minimum=1, maximum=100000) is None or type(page) is not int:
             raise MusicProviderError("Internet Archive音乐分页信息无效")
-        params = [("q", _archive_query(query)), ("rows", limit), ("page", page), ("output", "json")]
+        params = [("q", self._build_search_query(query)), ("rows", limit), ("page", page), ("output", "json")]
         params += [
             ("fl[]", field)
             for field in (
@@ -894,3 +943,308 @@ class ArchiveMusicProvider(_Provider):
                 ),
             )
         return tuple(options)
+
+
+class LiveMusicArchiveProvider(ArchiveMusicProvider):
+    """Internet Archive Live Music Archive (etree) lossless concert recordings."""
+
+    info = ProviderInfo(
+        id="live_music_archive",
+        name="Internet Archive 现场无损音乐会 (FLAC)",
+        kind="music",
+        homepage="https://archive.org/details/etree",
+        description="Internet Archive Live Music Archive (etree) 授权现场无损音乐会集；优先 FLAC/24-bit 音轨。",
+    )
+
+    @staticmethod
+    def _build_search_query(query):
+        return _lma_archive_query(query)
+
+
+class DeezerPublicMusicProvider(_Provider):
+    """Deezer login-free public search for high-res track metadata, artwork, and MP3 previews."""
+
+    info = ProviderInfo(
+        id="deezer_music",
+        name="Deezer 公开曲目与试听",
+        kind="music",
+        homepage="https://www.deezer.com/",
+        description="免登录公开曲目元数据、高清专辑封面与 30 秒试听片段；试听音频明确标示为 preview。",
+    )
+
+    def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None):
+        query, limit = _query_limit(query, limit)
+        offset = _decode_cursor(cursor, query, limit)
+        if offset is None:
+            offset = 0
+        if _integer(offset, minimum=0, maximum=100000) is None or type(offset) is not int:
+            raise MusicProviderError("Deezer 音乐分页信息无效")
+        params = {"q": query, "limit": limit, "index": offset}
+        value = self._json(
+            "https://api.deezer.com/search?" + urlencode(params),
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+            referer="https://www.deezer.com/",
+        )
+        rows_raw = value.get("data")
+        if not isinstance(rows_raw, list):
+            raise MusicProviderError("Deezer 音乐结果结构无效")
+        rows, seen = [], set()
+        for doc in rows_raw[:MAX_LIMIT]:
+            _check_cancel(cancel)
+            item = self._item(doc)
+            if item is not None and item.item_id not in seen:
+                rows.append(item)
+                seen.add(item.item_id)
+        total = _integer(value.get("total"), minimum=0, maximum=10**9)
+        has_next = isinstance(value.get("next"), str) and bool(value["next"].strip())
+        next_cursor = ""
+        warnings = []
+        truncated = len(rows_raw) > limit
+        if total is not None and offset + limit < total:
+            next_cursor = _encode_cursor(query, limit, offset + limit)
+        elif has_next:
+            next_cursor = _encode_cursor(query, limit, offset + limit)
+        if len(rows_raw) > limit:
+            warnings.append("来源返回条目超过本页上限，已限制展示数量。")
+        return SearchPage(self.info.id, tuple(rows[:limit]), next_cursor, tuple(warnings), truncated)
+
+    def _item(self, doc):
+        if not isinstance(doc, dict):
+            return None
+        track_id = _integer(doc.get("id"), minimum=1, maximum=10**18)
+        title = _text(doc.get("title") or doc.get("title_short"), 512)
+        if track_id is None or not title:
+            return None
+        artist = doc.get("artist") if isinstance(doc.get("artist"), dict) else {}
+        album = doc.get("album") if isinstance(doc.get("album"), dict) else {}
+        artwork = _url_domain_suffix(
+            album.get("cover_xl")
+            or album.get("cover_big")
+            or album.get("cover_medium")
+            or artist.get("picture_xl")
+            or "",
+            ("dzcdn.net", "deezer.com"),
+        )
+        link = _url_domain_suffix(doc.get("link") or "", ("deezer.com",)) or f"https://www.deezer.com/track/{track_id}"
+        preview = _url_domain_suffix(doc.get("preview") or "", ("dzcdn.net", "deezer.com"))
+        return CatalogItem(
+            self.info.id,
+            str(track_id),
+            "music",
+            title,
+            creators=_strings(artist.get("name")),
+            album=_text(album.get("title"), 512),
+            duration=_duration(doc.get("duration")),
+            source_url=link,
+            artwork_url=artwork,
+            description="Deezer 公开曲目元数据与高清封面；匿名接口仅提供试听片段。",
+            formats=("MP3",) if preview else (),
+            evidence=("deezer:public_search", "source:reported_metadata"),
+        )
+
+    def detail(self, item, *, cancel=None, timeout=25, proxy=None):
+        if (
+            not isinstance(item, CatalogItem)
+            or item.provider_id != self.info.id
+            or item.kind != "music"
+            or item.redacted
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", item.item_id)
+        ):
+            raise MusicProviderError("选中的 Deezer 曲目身份无效，请重新搜索")
+        value = self._json(
+            "https://api.deezer.com/track/" + item.item_id,
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+            referer="https://www.deezer.com/",
+        )
+        preview = _url_domain_suffix(value.get("preview") or "", ("dzcdn.net", "deezer.com"))
+        if value.get("readable") is False or not preview:
+            return (
+                DownloadOption(
+                    self.info.id,
+                    item.item_id,
+                    "unavailable",
+                    title=item.title,
+                    availability="unavailable",
+                    source_url=item.source_url,
+                    note="该条目在 Deezer 公开接口无可用试听音频。",
+                ),
+            )
+        return (
+            DownloadOption(
+                self.info.id,
+                item.item_id,
+                "preview:" + item.item_id,
+                title=item.title,
+                url=preview,
+                format="MP3",
+                mime="audio/mpeg",
+                quality=AudioQuality(
+                    codec="mp3",
+                    container="mp3",
+                    bitrate=128000,
+                    lossless=False,
+                    verified=False,
+                    label="Deezer 128kbps MP3 试听",
+                ),
+                availability="preview",
+                source_url=item.source_url,
+                is_original=False,
+                evidence=("deezer:track:preview", "source:reported_metadata_not_file_verified"),
+                note="Deezer 免登录公开试听片段（约 30 秒 MP3），不作为完整无损母带。",
+                recording_id="deezer:" + item.item_id,
+            ),
+        )
+
+
+class ITunesMusicProvider(_Provider):
+    """Apple Music / iTunes public search for high-res 600x600 artwork, metadata, and AAC previews."""
+
+    info = ProviderInfo(
+        id="itunes_music",
+        name="Apple Music / iTunes 公开目录",
+        kind="music",
+        homepage="https://music.apple.com/",
+        description="免登录高解析专辑封面、曲目时长元数据与 256kbps AAC 试听片段。",
+    )
+
+    def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None):
+        query, limit = _query_limit(query, limit)
+        offset = _decode_cursor(cursor, query, limit)
+        if offset is None:
+            offset = 0
+        if _integer(offset, minimum=0, maximum=100000) is None or type(offset) is not int:
+            raise MusicProviderError("iTunes 音乐分页信息无效")
+        params = {
+            "term": query,
+            "media": "music",
+            "entity": "song",
+            "limit": limit,
+            "offset": offset,
+        }
+        value = self._json(
+            "https://itunes.apple.com/search?" + urlencode(params),
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+            referer="https://music.apple.com/",
+        )
+        results = value.get("results")
+        if not isinstance(results, list):
+            raise MusicProviderError("iTunes 音乐结果结构无效")
+        rows, seen = [], set()
+        for doc in results[:MAX_LIMIT]:
+            _check_cancel(cancel)
+            item = self._item(doc)
+            if item is not None and item.item_id not in seen:
+                rows.append(item)
+                seen.add(item.item_id)
+        next_cursor = _encode_cursor(query, limit, offset + limit) if len(results) >= limit else ""
+        warnings = []
+        if len(results) > limit:
+            warnings.append("来源返回条目超过本页上限，已限制展示数量。")
+        return SearchPage(self.info.id, tuple(rows[:limit]), next_cursor, tuple(warnings), len(results) > limit)
+
+    def _item(self, doc):
+        if not isinstance(doc, dict):
+            return None
+        track_id = _integer(doc.get("trackId"), minimum=1, maximum=10**18)
+        title = _text(doc.get("trackName") or doc.get("trackCensoredName"), 512)
+        if track_id is None or not title:
+            return None
+        dur_ms = _integer(doc.get("trackTimeMillis"), minimum=1, maximum=7 * 86400 * 1000)
+        rel_date = str(doc.get("releaseDate") or "").strip()
+        year = rel_date[:4] if len(rel_date) >= 4 and rel_date[:4].isdecimal() else ""
+        artwork = _upgrade_itunes_artwork(doc.get("artworkUrl100") or doc.get("artworkUrl60") or "")
+        view_url = (
+            _url_domain_suffix(doc.get("trackViewUrl") or "", ("apple.com", "itunes.apple.com"))
+            or f"https://music.apple.com/song/{track_id}"
+        )
+        preview = _url_domain_suffix(doc.get("previewUrl") or "", ("apple.com", "itunes.apple.com", "mzstatic.com"))
+        return CatalogItem(
+            self.info.id,
+            str(track_id),
+            "music",
+            title,
+            creators=_strings(doc.get("artistName")),
+            album=_text(doc.get("collectionName"), 512),
+            year=year,
+            duration=_duration(dur_ms / 1000.0) if dur_ms is not None else None,
+            source_url=view_url,
+            artwork_url=artwork,
+            description="Apple Music / iTunes 高清封面与曲目元数据；公开接口提供 AAC 试听片段。",
+            formats=("M4A",) if preview else (),
+            evidence=("itunes:search", "source:reported_metadata"),
+        )
+
+    def detail(self, item, *, cancel=None, timeout=25, proxy=None):
+        if (
+            not isinstance(item, CatalogItem)
+            or item.provider_id != self.info.id
+            or item.kind != "music"
+            or item.redacted
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", item.item_id)
+        ):
+            raise MusicProviderError("选中的 iTunes 曲目身份无效，请重新搜索")
+        value = self._json(
+            "https://itunes.apple.com/lookup?" + urlencode({"id": item.item_id, "entity": "song"}),
+            cancel=cancel,
+            timeout=timeout,
+            proxy=proxy,
+            referer="https://music.apple.com/",
+        )
+        results = value.get("results")
+        if not isinstance(results, list):
+            raise MusicProviderError("iTunes 曲目详情结构无效")
+        matched = next(
+            (row for row in results if isinstance(row, dict) and str(row.get("trackId")) == item.item_id),
+            None,
+        )
+        preview = (
+            _url_domain_suffix(
+                matched.get("previewUrl") or "",
+                ("apple.com", "itunes.apple.com", "mzstatic.com"),
+            )
+            if isinstance(matched, dict)
+            else ""
+        )
+        if not preview:
+            return (
+                DownloadOption(
+                    self.info.id,
+                    item.item_id,
+                    "unavailable",
+                    title=item.title,
+                    availability="unavailable",
+                    source_url=item.source_url,
+                    note="该条目在 iTunes 公开目录无可用试听音频。",
+                ),
+            )
+        return (
+            DownloadOption(
+                self.info.id,
+                item.item_id,
+                "preview:" + item.item_id,
+                title=item.title,
+                url=preview,
+                format="M4A",
+                mime="audio/mp4",
+                quality=AudioQuality(
+                    codec="aac",
+                    container="m4a",
+                    bitrate=256000,
+                    lossless=False,
+                    verified=False,
+                    label="iTunes 256kbps AAC 试听",
+                ),
+                availability="preview",
+                source_url=item.source_url,
+                is_original=False,
+                evidence=("itunes:lookup:preview", "source:reported_metadata_not_file_verified"),
+                note="iTunes 免登录公开试听片段（256kbps AAC M4A），不作为完整无损母带。",
+                recording_id="itunes:" + item.item_id,
+            ),
+        )

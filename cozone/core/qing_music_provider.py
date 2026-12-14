@@ -24,9 +24,10 @@ import json
 import math
 from pathlib import PurePosixPath
 import re
+import threading
 import time
 import unicodedata
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from .aggregation_http import fetch_document
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
@@ -34,13 +35,30 @@ from .audio_quality import AudioQuality
 from .media_transport import MediaCancelled, MediaTransportError, probe_media
 from .music_providers import (MusicProviderError, _check_cancel, _integer, _json_pairs,
                               _query_limit, _reject_constant, _text, _validate_tree)
-from .qing_gateway import QingGatewayError, shared_gateway
+from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_LIMIT = 50
 MAX_DURATION_MS = 86400000
 MAX_GD_BYTES = 2 * 1024 ** 3
 _MAX_TIER_PROBE_S = 4.5
+HAITANGW_HOST = "music.haitangw.cc"
+HAITANGW_COOLDOWN_S = 15 * 60.0
+_METING_FALLBACK_ENDPOINTS = (
+    "https://api.qijieya.cn/meting/",
+    "https://api.i-meto.com/meting/api",
+    "https://api.injahow.cn/meting/",
+)
+_METING_SERVER_MAP = {
+    "wy": "netease",
+    "tx": "tencent",
+    "qq": "tencent",
+    "kw": "kuwo",
+    "kg": "kugou",
+}
+_HTTP_STATUS_RE = re.compile(r"(?<![A-Za-z])HTTP[\s/:]*([1-5][0-9]{2})\b", re.IGNORECASE)
+_BREAKER_LOCK = threading.Lock()
+_NODE_COOLDOWN_UNTIL: dict[str, float] = {}
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 _GD_ENDPOINT = "https://music-api.gdstudio.xyz/api.php"
@@ -89,6 +107,79 @@ _NO_URL = "已匹配到同曲条目，但聚合接口没有返回可用的完整
 def _normalize(value):
     text = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return _SEPARATORS.sub("", text)
+
+
+def _normalize_node_key(host: str) -> str:
+    raw = str(host or "").strip().lower()
+    if "://" in raw:
+        raw = (urlsplit(raw).hostname or raw).lower()
+    return raw.rstrip(".")
+
+
+def is_qing_node_tripped(host: str = HAITANGW_HOST) -> bool:
+    """Return True if ``host`` is within its 403/5xx circuit-breaker cooldown window."""
+    key = _normalize_node_key(host)
+    if not key:
+        return False
+    now = time.monotonic()
+    with _BREAKER_LOCK:
+        until = _NODE_COOLDOWN_UNTIL.get(key)
+        if until is None:
+            return False
+        if now >= until:
+            _NODE_COOLDOWN_UNTIL.pop(key, None)
+            return False
+        return True
+
+
+def trip_qing_node(host: str = HAITANGW_HOST, *, cooldown_s: float = HAITANGW_COOLDOWN_S) -> None:
+    """Place ``host`` into fast circuit-breaker cooldown (default 15 minutes)."""
+    key = _normalize_node_key(host)
+    if not key:
+        return
+    dur = max(0.0, float(cooldown_s))
+    with _BREAKER_LOCK:
+        if dur <= 0.0:
+            _NODE_COOLDOWN_UNTIL.pop(key, None)
+        else:
+            _NODE_COOLDOWN_UNTIL[key] = time.monotonic() + dur
+
+
+def reset_qing_circuit_breakers() -> None:
+    """Clear all in-memory Qing/Meting node circuit-breaker cooldowns."""
+    with _BREAKER_LOCK:
+        _NODE_COOLDOWN_UNTIL.clear()
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    for attr in ("code", "status", "status_code"):
+        val = getattr(exc, attr, None)
+        if type(val) is int and 100 <= val <= 599:
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        val = getattr(resp, "status_code", None) or getattr(resp, "status", None)
+        if type(val) is int and 100 <= val <= 599:
+            return val
+    match = _HTTP_STATUS_RE.search(str(exc))
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _is_circuit_trip_status(status: int | None) -> bool:
+    return status == 403 or (type(status) is int and 500 <= status < 600)
+
+
+def _is_gateway_outage_error(exc: BaseException) -> bool:
+    status = _extract_http_status(exc)
+    if _is_circuit_trip_status(status):
+        return True
+    msg = str(exc)
+    return any(
+        token in msg
+        for token in ("访问券已失效", "未发放访问券", "暂时不可用", "无法连接青听音乐网关")
+    )
 
 
 def _clean(value, limit=1024):
@@ -206,7 +297,7 @@ class QingLineProvider:
     """One imported QingTing line with bounded search and a resolver detail step."""
 
     def __init__(self, *, source_id, provider_id, name, homepage="", description="", fetch=None,
-                 gateway=None, probe=None):
+                 gateway=None, probe=None, meting_fallback=None):
         line = _LINES.get(source_id)
         if line is None:
             raise MusicProviderError("该青听线路尚无公开检索实现")
@@ -216,6 +307,7 @@ class QingLineProvider:
             raise MusicProviderError("青听网关解析器无效")
         self._fetch = fetch if fetch is not None else fetch_document
         self._fixture_transport = fetch is not None
+        self._meting_fallback = (not self._fixture_transport) if meting_fallback is None else bool(meting_fallback)
         self._source_id = source_id
         self._line = line
         self._gateway = gateway
@@ -240,20 +332,30 @@ class QingLineProvider:
 
     def _document(self, url, *, cancel, deadline, proxy, referer):
         remaining = self._remaining(deadline, cancel)
+        requested = urlsplit(url)
+        req_host = (requested.hostname or "").lower()
         try:
             response = self._fetch(url, cancel=cancel, timeout=remaining, proxy=proxy, referer=referer,
                                    max_bytes=MAX_BODY, user_agent=_UA)
         except MusicProviderError:
             raise
+        except Exception as exc:
+            if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
+                if _is_circuit_trip_status(_extract_http_status(exc)):
+                    trip_qing_node(req_host)
+            raise
         _check_cancel(cancel)
         self._remaining(deadline, cancel)
+        resp_status = getattr(response, "status", 200)
+        if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
+            if _is_circuit_trip_status(resp_status):
+                trip_qing_node(req_host)
         try:
             final = urlsplit(getattr(response, "url", ""))
         except (TypeError, ValueError):
             raise MusicProviderError("青听线路返回了无效地址") from None
-        requested = urlsplit(url)
         if (final.scheme != "https" or final.hostname != requested.hostname
-                or getattr(response, "status", 200) != 200
+                or resp_status != 200
                 or getattr(response, "body_truncated", False)):
             raise MusicProviderError("青听线路接口状态、跳转或完整性无效")
         body = getattr(response, "body", None)
@@ -305,17 +407,33 @@ class QingLineProvider:
             if identity is None:
                 raise MusicProviderError("选中的网易云条目身份无效，请重新搜索")
             options = self._resolve(identity, item, cancel=cancel, deadline=deadline, proxy=proxy, matched=False)
+            if not options and self._meting_fallback:
+                options = self._resolve_meting("wy", str(identity), item, cancel=cancel, deadline=deadline, proxy=proxy)
             return options or self._blocked(item, _NO_URL)
+        if self._meting_fallback and self._source_id in ("tx", "kw", "kg"):
+            direct_meting = ()
+        else:
+            direct_meting = ()
         try:
             identity = self._match(item, cancel=cancel, deadline=deadline, proxy=proxy)
         except MusicProviderError:
-            if self._source_id != "kg":
+            if self._source_id != "kg" and not self._meting_fallback:
                 raise
             identity = None
         if identity is not None:
             options = self._resolve(identity, item, cancel=cancel, deadline=deadline, proxy=proxy, matched=True)
             if options:
                 return options
+            if self._meting_fallback:
+                options = self._resolve_meting("wy", str(identity), item, cancel=cancel, deadline=deadline, proxy=proxy,
+                                               matched=True)
+                if options:
+                    return options
+        if self._meting_fallback and self._source_id in ("tx", "kw", "kg"):
+            direct_meting = self._resolve_meting(self._source_id, item.item_id, item,
+                                                 cancel=cancel, deadline=deadline, proxy=proxy)
+            if direct_meting:
+                return direct_meting
         if self._source_id == "kg":
             return self._kugou_detail(item, cancel=cancel, deadline=deadline, proxy=proxy)
         return self._blocked(item, _NO_MATCH)
@@ -341,10 +459,12 @@ class QingLineProvider:
         if source not in ("wy", "qq", "kg", "kw"):
             return ()
         client = self._gateway_client(proxy)
-        if client is None:
+        if client is None or is_qing_node_tripped(HAITANGW_HOST):
             return ()
         size_deadline = min(deadline, time.monotonic() + 3.5)
         metadata = self._quality_sizes(source, item.item_id, cancel=cancel, deadline=size_deadline, proxy=proxy)
+        if is_qing_node_tripped(HAITANGW_HOST):
+            return ()
         level_rows = [(row["level"], row) for row in metadata if row.get("available") is not False]
         if not level_rows:
             level_rows = [(level, {}) for level in _GATEWAY_LEVELS.get(source, ("lossless", "exhigh", "standard"))]
@@ -361,7 +481,13 @@ class QingLineProvider:
                     data = client.resolve(source, item.item_id, level, cancel=cancel,
                                           timeout=min(_MAX_TIER_PROBE_S, remaining, tier_left))
                     break
-                except (QingGatewayError, MusicProviderError):
+                except (QingGatewayError, MusicProviderError) as gw_err:
+                    if isinstance(client, QingGateway) and _is_gateway_outage_error(gw_err):
+                        trip_qing_node(HAITANGW_HOST)
+                        return ()
+                    if _is_circuit_trip_status(_extract_http_status(gw_err)):
+                        trip_qing_node(HAITANGW_HOST)
+                        return ()
                     if attempt:
                         break
                     time.sleep(0.15)
@@ -400,6 +526,8 @@ class QingLineProvider:
         return tuple(options)
 
     def _quality_sizes(self, source, rid, *, cancel, deadline, proxy):
+        if is_qing_node_tripped(HAITANGW_HOST):
+            return []
         template = _QUALITY_SIZE_URLS.get(source)
         if not template:
             return []
@@ -563,8 +691,117 @@ class QingLineProvider:
                 note="经公开聚合接口解析的完整文件；链接有效期和地区可用性由来源控制。保存时按实际字节核验，不把标称当已验证。",
                 recording_id="ne:" + str(identity)))
         if not options and failures == len(_TIERS) and first_error is not None:
+            if self._meting_fallback:
+                meting_opts = self._resolve_meting("wy", str(identity), item,
+                                                   cancel=cancel, deadline=deadline, proxy=proxy, matched=matched)
+                if meting_opts:
+                    return meting_opts
             raise first_error
         return tuple(options)
+
+    def _resolve_meting(self, source, rid, item, *, cancel, deadline, proxy, matched=False):
+        """High-bitrate Meting multi-node fallback with explicit ``server`` and empty-shell circuit break."""
+        server = _METING_SERVER_MAP.get(source)
+        if not server or not rid:
+            return ()
+        for base in _METING_FALLBACK_ENDPOINTS:
+            host = (urlsplit(base).hostname or "").lower()
+            if host and is_qing_node_tripped(host):
+                continue
+            try:
+                remaining = self._remaining(deadline, cancel)
+            except MusicProviderError:
+                break
+            if remaining <= 0.2:
+                break
+            url = base + "?" + urlencode({"server": server, "type": "song", "id": str(rid)})
+            node_deadline = min(deadline, time.monotonic() + min(2.4, remaining))
+            try:
+                raw_text = self._document(url, cancel=cancel, deadline=node_deadline, proxy=proxy, referer=base)
+            except (MusicProviderError, MediaTransportError):
+                continue
+            if len(raw_text.encode("utf-8")) <= 32:
+                if host:
+                    trip_qing_node(host)
+                continue
+            try:
+                payload = _parse_json(raw_text)
+            except MusicProviderError:
+                continue
+            rows = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+            for row in rows[:4]:
+                if not isinstance(row, dict):
+                    continue
+                cand_url = str(row.get("url") or "").strip()
+                media = _media_url(cand_url)
+                if not media:
+                    continue
+                cand_qs = parse_qs(urlsplit(media).query)
+                if cand_qs.get("type") == ["url"] and (urlsplit(media).hostname or "").lower() == host:
+                    # Meting song metadata returned its own redirector endpoint; probe once for real audio/CDN
+                    try:
+                        info = self._probe(media, cancel=cancel, timeout=min(2.2, self._remaining(deadline, cancel)))
+                    except MediaCancelled:
+                        raise
+                    except Exception:
+                        continue
+                    final_media = _media_url(getattr(info, "url", "") or "")
+                    prefix = getattr(info, "prefix", b"") or b""
+                    total_sz = getattr(info, "total_bytes", None)
+                    if not final_media:
+                        continue
+                    if prefix[:4] == b"fLaC":
+                        described = ("flac", "flac", True, "audio/flac")
+                    elif prefix[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2") or prefix[:3] == b"ID3":
+                        described = ("mp3", "mp3", False, "audio/mpeg")
+                    elif prefix[4:8] == b"ftyp" or prefix[:4] == b"ftyp":
+                        described = ("aac", "m4a", False, "audio/mp4")
+                    else:
+                        described = _suffix_format(final_media)
+                    media = final_media
+                else:
+                    described = _suffix_format(media)
+                    total_sz = None
+                if described is None:
+                    continue
+                codec, container, lossless, mime = described
+                bitrate = None if lossless else 320000
+                label = "Meting 无损 · FLAC" if lossless else f"Meting 高码率 · 320 kbps {container.upper()}"
+                evidence = [
+                    "meting:public_fallback",
+                    "meting:server:" + server,
+                    "qing:line:" + self._source_id,
+                    "source:reported_metadata_not_file_verified",
+                ]
+                if matched:
+                    evidence.append("source:netease_exact_title_artist_match")
+                return (
+                    DownloadOption(
+                        self.info.id,
+                        item.item_id,
+                        f"meting-{server}-{str(rid)[:16]}-{container}",
+                        title=item.title,
+                        url=media,
+                        format=container.upper(),
+                        mime=mime,
+                        size_bytes=_integer(total_sz, minimum=1, maximum=MAX_GD_BYTES),
+                        quality=AudioQuality(
+                            codec=codec,
+                            container=container,
+                            bitrate=bitrate,
+                            lossless=lossless,
+                            verified=False,
+                            label=label,
+                        ),
+                        availability="public",
+                        source_url=item.source_url,
+                        is_original=True,
+                        evidence=tuple(evidence),
+                        note="经多节点 Meting 公共网关回退解析的音频地址；保存时按实际字节核验。",
+                        recording_id=f"meting:{server}:{rid}",
+                    ),
+                )
+        return ()
 
     def _kugou_detail(self, item, *, cancel, deadline, proxy):
         """Kugou's own anonymous player address, when the NetEase match has none.
@@ -851,6 +1088,15 @@ def line_metadata(source_id):
                                           description=line.description)
 
 
-__all__ = ["LINE_IDS", "QingLineProvider", "line_metadata"]
+__all__ = [
+    "HAITANGW_COOLDOWN_S",
+    "HAITANGW_HOST",
+    "LINE_IDS",
+    "QingLineProvider",
+    "is_qing_node_tripped",
+    "line_metadata",
+    "reset_qing_circuit_breakers",
+    "trip_qing_node",
+]
 
 
