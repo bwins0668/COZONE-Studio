@@ -1,6 +1,8 @@
 """Bounded, non-decoding availability probes for public HTTP live channels."""
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import re
@@ -11,14 +13,18 @@ from urllib.parse import urljoin, urlsplit
 
 from .aggregation_http import fetch_document
 from .live_catalog import LiveChannel
-from .live_health import LiveHealth, LiveHealthStatus, classify_live_failure
+from .live_health import LiveHealth, LiveHealthStatus, LiveHealthStore, classify_live_failure
 from .media_transport import _payload_mime
 
 _DEFAULT_FETCH_DOCUMENT = fetch_document
-_PROBE_TLS = threading.local()
+_PROBE_SESSION_LOCK = threading.Lock()
+_PROBE_SESSIONS: OrderedDict[str, object] = OrderedDict()
 _FAST_MEDIA_PREFIX_BYTES = 8192
 
 MAX_PROBE_CHANNELS = 80
+PROBE_POOL_CONNECTIONS = 24
+PROBE_POOL_MAXSIZE = 24
+MAX_CACHED_PROBE_SESSIONS = 4
 _PLAYLIST_BYTES = 1024 * 1024
 _PREFIX_BYTES = 64 * 1024
 _ATTRIBUTE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
@@ -110,24 +116,70 @@ def _looks_like_html(body: bytes, content_type="") -> bool:
     return prefix.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
 
 
+def close_probe_sessions() -> None:
+    """Close and clear all cached bounded HTTP probe connection pools."""
+    with _PROBE_SESSION_LOCK:
+        sessions = list(_PROBE_SESSIONS.values())
+        _PROBE_SESSIONS.clear()
+    for sess in sessions:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_probe_sessions)
+
+
 def _probe_session(proxy: str | None = None):
-    sess = getattr(_PROBE_TLS, "session", None)
-    if sess is None or getattr(_PROBE_TLS, "proxy", None) != (proxy or None):
-        from requests.adapters import HTTPAdapter
+    """Return a shared, bounded urllib3 connection-pooled session for ``proxy``."""
+    cache_key = str(proxy or "").strip()
+    with _PROBE_SESSION_LOCK:
+        cached = _PROBE_SESSIONS.get(cache_key)
+        if cached is not None:
+            _PROBE_SESSIONS.move_to_end(cache_key)
+            return cached
 
-        from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+    from requests.adapters import HTTPAdapter
 
-        if proxy:
-            sess = _PublicProxiedSession(proxy)
-            adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+    from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+
+    if cache_key:
+        created = _PublicProxiedSession(cache_key)
+        adapter = HTTPAdapter(
+            pool_connections=PROBE_POOL_CONNECTIONS,
+            pool_maxsize=PROBE_POOL_MAXSIZE,
+            pool_block=True,
+        )
+    else:
+        created = _PublicSession()
+        adapter = _PublicHTTPAdapter(
+            pool_connections=PROBE_POOL_CONNECTIONS,
+            pool_maxsize=PROBE_POOL_MAXSIZE,
+            pool_block=True,
+        )
+    created.trust_env = False
+    created.mount("http://", adapter)
+    created.mount("https://", adapter)
+
+    evicted: list[object] = []
+    with _PROBE_SESSION_LOCK:
+        existing = _PROBE_SESSIONS.get(cache_key)
+        if existing is not None:
+            _PROBE_SESSIONS.move_to_end(cache_key)
+            evicted.append(created)
+            sess = existing
         else:
-            sess = _PublicSession()
-            adapter = _PublicHTTPAdapter(pool_connections=20, pool_maxsize=20)
-        sess.trust_env = False
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
-        _PROBE_TLS.session = sess
-        _PROBE_TLS.proxy = proxy or None
+            _PROBE_SESSIONS[cache_key] = created
+            while len(_PROBE_SESSIONS) > MAX_CACHED_PROBE_SESSIONS:
+                _old_key, old_sess = _PROBE_SESSIONS.popitem(last=False)
+                evicted.append(old_sess)
+            sess = created
+    for old_sess in evicted:
+        try:
+            old_sess.close()
+        except Exception:
+            pass
     return sess
 
 
@@ -710,6 +762,7 @@ def probe_channels(
     cancel=None,
     on_result=None,
     proxy=None,
+    health_store: LiveHealthStore | None = None,
 ) -> tuple[LiveProbeResult, ...]:
     """Probe in input order, with one in-flight request chain per hostname.
 
@@ -773,4 +826,8 @@ def probe_channels(
         return result
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="live-probe") as executor:
-        return tuple(executor.map(task, values))
+        results = tuple(executor.map(task, values))
+    if health_store is not None and results and not _cancelled(cancel):
+        existing = health_store.all()
+        health_store.update_many(res.to_health(existing.get(res.key)) for res in results if res.key)
+    return results

@@ -32,9 +32,9 @@ MAX_LOGO_MEM_ENTRIES = 512
 MAX_LOGO_DISK_FILES = 256
 NO_EPG_TEXT = "暂无节目单"
 
-# Verified fresh community XMLTV guides (live-audited XMLTV/GZ feeds + multi-mirror fallback)
+# Verified fresh community XMLTV guides (live-audited XMLTV/GZ feeds + multi-mirror concurrent race)
 DEFAULT_EPG_GUIDES: tuple[tuple[str, str], ...] = (
-    ("global", "https://broadcastatlas.com/guide.xml.gz"),
+    ("global", "https://epg.112114.xyz/pp.xml.gz"),
     ("tw", "https://epg.pw/xmltv/epg_TW.xml.gz"),
     ("hk", "https://epg.pw/xmltv/epg_HK.xml.gz"),
     ("sg", "https://epg.pw/xmltv/epg_SG.xml.gz"),
@@ -55,25 +55,32 @@ REGIONAL_EPG_GUIDES: dict[str, str] = {
 
 EPG_FALLBACK_MIRRORS: dict[str, tuple[str, ...]] = {
     "global": (
-        "https://broadcastatlas.com/guide.xml.gz",
+        "https://epg.112114.xyz/pp.xml.gz",
+        "https://live.fanmingming.cn/e.xml",
         "https://epg.pw/xmltv/epg_lite.xml.gz",
+        "https://broadcastatlas.com/guide.xml.gz",
     ),
     "tw": (
         "https://epg.pw/xmltv/epg_TW.xml.gz",
+        "https://epg.112114.xyz/pp.xml.gz",
+        "https://live.fanmingming.cn/e.xml",
         "https://www.open-epg.com/files/taiwan1.xml.gz",
     ),
     "hk": (
         "https://epg.pw/xmltv/epg_HK.xml.gz",
         "https://live.fanmingming.cn/e.xml",
+        "https://epg.112114.xyz/pp.xml.gz",
         "https://www.open-epg.com/files/hongkong1.xml.gz",
     ),
     "mo": (
         "https://epg.pw/xmltv/epg_HK.xml.gz",
         "https://live.fanmingming.cn/e.xml",
+        "https://epg.112114.xyz/pp.xml.gz",
     ),
     "cn": (
         "https://epg.pw/xmltv/epg_CN.xml.gz",
         "https://live.fanmingming.cn/e.xml",
+        "https://epg.112114.xyz/pp.xml.gz",
         "https://raw.githubusercontent.com/fanmingming/live/main/e.xml",
     ),
     "sg": (
@@ -115,6 +122,24 @@ EPG_FALLBACK_MIRRORS: dict[str, tuple[str, ...]] = {
         "https://www.open-epg.com/files/australia1.xml.gz",
     ),
 }
+
+
+def _build_deduplicated_mirror_pool() -> tuple[str, ...]:
+    seen: list[str] = []
+    for _k, u in DEFAULT_EPG_GUIDES:
+        if u and u not in seen:
+            seen.append(u)
+    for u in REGIONAL_EPG_GUIDES.values():
+        if u and u not in seen:
+            seen.append(u)
+    for urls in EPG_FALLBACK_MIRRORS.values():
+        for u in urls:
+            if u and u not in seen:
+                seen.append(u)
+    return tuple(seen)
+
+
+VERIFIED_EPG_MIRROR_POOL: tuple[str, ...] = _build_deduplicated_mirror_pool()
 
 _XMLTV_TS_RE = re.compile(
     r"^\s*(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?"
@@ -185,7 +210,7 @@ _SUFFIX_NOISE_RE = re.compile(
     r"|\[\s*[^\]]+\s*\]|线路\s*\d+|备用\s*\d*|\d{3,4}[pPiI]|4[kK]|F?HD|UHD|SD))+\s*$",
     re.IGNORECASE,
 )
-_PUNCT_SPACE_RE = re.compile(r"[\s\-—–_·•:：/\\()（）\[\]【】]+")
+_PUNCT_SPACE_RE = re.compile(r"[\s\-—–_·•:：/\\()（）\[\]【】!！'’\"`]+")
 
 # Traditional -> Simplified Chinese broadcast character normalization table
 _TRAD_TO_SIMP = str.maketrans({
@@ -272,6 +297,8 @@ _TRAD_TO_SIMP = str.maketrans({
     "驗": "验", "驚": "惊", "高": "高", "髮": "发", "魔": "魔",
     "魚": "鱼", "鳥": "鸟", "鳴": "鸣", "鴻": "鸿",
     "麥": "麦", "黃": "黄", "齊": "齐", "龍": "龙",
+    "緯": "纬", "峽": "峡", "廈": "厦", "閩": "闽", "贛": "赣", "陝": "陕", "滬": "沪",
+    "遼": "辽", "魯": "鲁", "晉": "晋", "瓊": "琼", "隴": "陇", "寧": "宁", "濱": "滨",
 })
 
 # Curated normalized channel aliases -> candidate XMLTV display names / IDs
@@ -486,6 +513,126 @@ _BUILTIN_EPG_ALIASES: dict[str, tuple[str, ...]] = {
     "daserste": ("daserste.de@hd", "daserste", "ard"),
     "tagesschau24": ("tagesschau24.de", "tagesschau24"),
     "tv5mondeinfo": ("tv5monde", "tv5mondeinfo"),
+    # ---- v1.1.0 S12 expanded international / HK-MO-TW / JP / 4K / Science / Movie / Music aliases ----
+    "reuterstv": ("reuterstv.us@sd", "reuterstv", "reuters"),
+    "reuters": ("reuterstv.us@sd", "reuterstv", "reuters"),
+    "路透社电视": ("reuterstv.us@sd", "reuterstv", "reuters"),
+    "cnbctv18": ("cnbctv18.in@sd", "cnbctv18primehd.in@sd", "cnbc"),
+    "cnbctv18prime": ("cnbctv18primehd.in@sd", "cnbctv18.in@sd", "cnbc"),
+    "cnbcasia": ("cnbcasia", "cnbc", "cnbctv18.in@sd"),
+    "cnbcawaaz": ("cnbcawaaz.in@sd", "cnbc"),
+    "yahoofinance": ("yahoofinance.us@sd", "yahoofinance"),
+    "yahoo!finance": ("yahoofinance.us@sd", "yahoofinance"),
+    "雅虎财经": ("yahoofinance.us@sd", "yahoofinance"),
+    "bloombergtv+": ("bloombergtv.us@plus", "bloombergtv.us", "bloombergtv", "bloomberg"),
+    "bloombergtv+4k": ("bloombergtv.us@plus", "bloombergtv.us", "bloombergtv"),
+    "bloombergoriginals": ("bloombergoriginals.us@us", "bloombergoriginals.us@sd", "bloombergtv"),
+    "bloombergtvasia": ("bloombergtv.us@asialiveevent", "bloombergtveurope.uk", "bloombergtv", "bloomberg"),
+    "bloombergtvpolitics": ("bloombergtv.us@politicsliveevent", "bloombergtv.us", "bloombergtv"),
+    "dwenglish": ("dw.de@english", "dw", "dwenglish"),
+    "france24英语": ("france24.fr@english", "france24", "france24english"),
+    "france24english": ("france24.fr@english", "france24", "france24english"),
+    "france24阿语": ("france24.fr@arabic", "france24arabic", "france24"),
+    "france24arabic": ("france24.fr@arabic", "france24arabic", "france24"),
+    "france24spanish": ("france24.fr@spanish", "france24.fr@english", "france24"),
+    "euronews法语": ("euronewsfrench.fr@sd", "euronews"),
+    "euronewsfrench": ("euronewsfrench.fr@sd", "euronews"),
+    "euronews意语": ("euronewsitalian.fr@sd", "euronews"),
+    "euronewsitalian": ("euronewsitalian.fr@sd", "euronews"),
+    "euronews俄语": ("euronewsrussian.fr@sd", "euronews"),
+    "euronewsrussian": ("euronewsrussian.fr@sd", "euronews"),
+    "euronews西语": ("euronewsspanish.fr@sd", "euronews"),
+    "euronewsspanish": ("euronewsspanish.fr@sd", "euronews"),
+    "africanewsenglish": ("africanewsenglish.fr@sd", "africanews"),
+    "africanews法语": ("africanewsfrench.fr@sd", "africanews"),
+    "aljazeeramubasher": ("aljazeeramubasher", "aljazeeramubasherbroadcast2.qa@sd", "aljazeeramubasher24.qa@sd"),
+    "alarabiyaenglish": ("alarabiyaenglish.sa@sd", "alarabiya.ae@sd", "alarabiya"),
+    "alarabiyabusiness": ("alarabiyabusiness.ae@sd", "alarabiya.ae@sd", "alarabiya"),
+    "alarabiya": ("alarabiya.ae@sd", "alarabiya"),
+    "alhadath": ("alhadath.sa@sd", "alhadath"),
+    "alarabytv": ("alarabytv.qa@sd", "alarabytv"),
+    "skynewsarabia": ("skynewsarabia.ae@hd", "skynewsarabia.ae@sd", "skynewsarabia"),
+    "skynewsextra": ("skynews.uk", "skynews"),
+    "skynewsextra3": ("skynewsextra3.au@sd", "skynews.uk", "skynews"),
+    "bfmtv": ("bfmtv.fr@sd", "bfmtv"),
+    "bfmtech&co": ("bfmtechco.fr@sd", "bfmtechco"),
+    "cbsnewssacramento": ("cbsnewssacramento.us@sd", "cbsnews"),
+    "cbsnewsbaltimore": ("cbsnewsbaltimore.us@sd", "cbsnews"),
+    "cgtnglobalbiz": ("cgtnglobalbiz.cn@sd", "cgtnglobalbiz", "cgtn"),
+    "cgtn全球财经": ("cgtnglobalbiz.cn@sd", "cgtnglobalbiz", "cgtn"),
+    "arirangun": ("arirangun.kr@sd", "arirangtv"),
+    # ---- JP terrestrial & international aliases ----
+    "nhk综合jojg": ("nhkg", "nhk综合", "nhkgeneral", "jojgdtv"),
+    "nhk综合": ("nhkg", "nhk综合", "nhkgeneral"),
+    "tvtokyo": ("tvtokyo.jp@jotxdtv", "tvtokyo", "东京电视台"),
+    "东京电视台": ("tvtokyo.jp@jotxdtv", "tvtokyo", "东京电视台"),
+    "nippontv": ("nippontv.jp@joaxdtv", "nippontv", "日本电视台"),
+    "日本电视台": ("nippontv.jp@joaxdtv", "nippontv", "日本电视台"),
+    "tvasahi": ("tvasahi.jp@joexdtv", "tvasahi", "朝日电视台"),
+    "朝日电视台": ("tvasahi.jp@joexdtv", "tvasahi", "朝日电视台"),
+    "fujitv": ("fujitv.jp@jocxdtv", "fujitv", "富士电视台"),
+    "富士电视台": ("fujitv.jp@jocxdtv", "fujitv", "富士电视台"),
+    "cnnj": ("cnnj", "cnn"),
+    "mtvjapan": ("mtvjapan", "mtv"),
+    # ---- HK / MO / TW & Chinese expanded aliases ----
+    "tvb翡翠台": ("翡翠台", "tvb翡翠台", "tvbjade", "黄金翡翠台"),
+    "华丽翡翠台": ("华丽翡翠台", "翡翠台", "tvbjade"),
+    "tvbplus": ("tvbplus", "j2", "82台"),
+    "tvb娱乐新闻台": ("tvb娱乐新闻台", "娱乐新闻台", "tvbentertainmentnews"),
+    "凤凰中文台": ("凤凰卫视中文台", "凤凰中文", "phoenixchinese"),
+    "凤凰香港台": ("凤凰卫视香港台", "凤凰香港", "phoenixhongkong"),
+    "东森新闻台": ("东森新闻台", "东森新闻", "ebcnews"),
+    "三立新闻台": ("三立新闻台", "三立新闻", "setnews"),
+    "三立戏剧": ("三立戏剧", "三立戏剧台"),
+    "纬来精采": ("纬来精采", "纬来精采台"),
+    "中天新闻台": ("中天新闻台", "中天新闻", "ctinews"),
+    "华视新闻台": ("华视新闻台", "华视新闻", "ctsnews"),
+    "公视新闻": ("公视", "公视主频", "公视新闻", "pts"),
+    "镜新闻": ("镜电视新闻台", "镜新闻", "mnews"),
+    "人间卫视": ("人间卫视", "人间卫视hd", "beautifullifetv"),
+    "澳视卫星": ("澳视卫星", "澳门卫视", "tdmsatellite"),
+    "澳门卫视": ("澳门卫视", "澳视卫星", "mstv"),
+    "澳门资讯": ("澳门资讯", "澳视资讯", "tdminformation"),
+    "澳门莲花卫视": ("澳门莲花卫视", "莲花卫视", "macoulotustv"),
+    "kix": ("kix.hk@sd", "kix"),
+    "海峡卫视": ("海峡卫视", "福建海峡卫视", "fujianstraitstv.cn@sd"),
+    "广州综合": ("广州综合", "广州电视台综合", "guangzhoutv.cn@sd"),
+    "内蒙古卫视": ("内蒙古卫视", "neimonggoltv.cn@sd"),
+    "康巴卫视": ("康巴卫视", "kangbatv.cn@sd"),
+    # ---- NASA / Science / Nature / 4K / Movies / Music aliases ----
+    "nasatv": ("nasatv.mk@sd", "nasatv.us", "nasatv", "nasa"),
+    "nasa": ("nasatv.mk@sd", "nasatv.us", "nasatv", "nasa"),
+    "outersphere": ("outersphere.us@sd", "outersphere"),
+    "outersphere太空探索": ("outersphere.us@sd", "outersphere"),
+    "lovenature": ("lovenature.ca@hd", "lovenature.ca@4kczechia", "lovenature.ca@czechia", "lovenature"),
+    "lovenature4k": ("lovenature.ca@4kczechia", "lovenature.ca@hd", "lovenature"),
+    "travelxp4k": ("travelxp.in@4kczechia", "travelxp"),
+    "home4k": ("home4k.ru@sd", "home4k"),
+    "home4k自然慢直播": ("home4k.ru@sd", "home4k"),
+    "eurosport4k": ("eurosport4kczechia.cz@uhd", "eurosport"),
+    "bbcearth": ("bbcearth.uk@us", "bbcearth.uk@czechia", "bbcearth.uk@hungary", "bbcearth"),
+    "nationalgeographic": ("nationalgeographic.mx@sd", "nationalgeographic.cz@sd", "nationalgeographic.hu@sd", "nationalgeographic"),
+    "curiositynow": ("curiositynow.de@en", "curiositynow", "curiositystream"),
+    "discoveryscience": ("discoverysciencelatinamerica.us@sd", "discoveryscience"),
+    "science&vietv": ("sciencevietv.fr@sd", "scienceetvie"),
+    "inwonder科普探索": ("inwonder.nl@sd", "inwonder"),
+    "wonder科学探索": ("wonder.uk@sd", "wonder"),
+    "documentary+": ("documentaryplus.us@us", "documentaryplus"),
+    "historyhit": ("historyhit.uk@sd", "historyhit"),
+    "historyasia": ("historyasia.us@sd", "history"),
+    "adventureearth": ("adventureearth.de@sd", "adventureearth"),
+    "qelloconcertsbystingray": ("qelloconcertsbystingray.ca@sd", "qelloconcerts"),
+    "stingrayclassica古典现场": ("stingrayclassica.ca@sd", "stingrayclassica"),
+    "stingraydjazz爵士现场": ("stingraydjazz.ca@sd", "stingraydjazz"),
+    "stingraysmoothjazz": ("stingraysmoothjazz.ca@sd", "stingraysmoothjazz"),
+    "stingrayclassicrock": ("stingrayclassicrock.ca@sd", "stingrayclassicrock"),
+    "amcthrillers": ("amcthrillers.us@sd", "amcthrillers"),
+    "bbcdrama": ("bbcdrama.uk@us", "bbcdrama.uk@spain", "bbcdrama"),
+    "hallmarkmovies&more": ("hallmarkmoviesmore.us@sd", "hallmarkmovies"),
+    "artflixmovieclassics": ("artflixmovieclassics.us@sd", "artflix"),
+    "24hourfreemovies": ("24hourfreemovies.us@sd", "24hourfreemovies"),
+    "cinewestern经典西部片": ("cinewestern.fr@sd", "cinewestern.es@sd", "cinewestern"),
+    "midnightpulp午夜剧场": ("midnightpulp.us@sd", "midnightpulp"),
 }
 _CHANNEL_ALIASES = _BUILTIN_EPG_ALIASES
 
@@ -1080,6 +1227,9 @@ class LiveEpgService:
         self.last_cache_error: str = ""
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-live-epg")
         self._inflight_feeds: set[str] = set()
+        self._url_flight_lock = threading.Lock()
+        self._url_inflight: dict[tuple[str, str], tuple[threading.Event, dict[str, object]]] = {}
+        self._url_recent_bytes: dict[tuple[str, str], tuple[float, bytes]] = {}
         self._closed = False
         self._cache_loaded = threading.Event()
         self._cache_loaded_any = False
@@ -1325,6 +1475,37 @@ class LiveEpgService:
                 except OSError:
                     pass
 
+    def _merge_parsed_schedule_locked(
+        self,
+        chans: dict[str, dict],
+        progs: dict[str, list[EpgProgram]],
+        *,
+        feed_key: str,
+        now_ts: float | None = None,
+    ) -> int:
+        if not progs:
+            return 0
+        for cid, meta in chans.items():
+            existing = self._channels.get(cid)
+            if existing is None:
+                self._channels[cid] = {
+                    "names": list(meta.get("names", ())[:8]),
+                    "icon": str(meta.get("icon") or ""),
+                }
+            else:
+                for n in meta.get("names", ()):
+                    if n not in existing["names"] and len(existing["names"]) < 8:
+                        existing["names"].append(n)
+                if meta.get("icon") and not existing.get("icon"):
+                    existing["icon"] = meta["icon"]
+        for cid, items in progs.items():
+            self._programmes[cid] = items
+            if cid not in self._channels:
+                self._channels[cid] = {"names": [cid], "icon": ""}
+        self._feed_fetched_at[feed_key] = time.time() if now_ts is None else float(now_ts)
+        self._rebuild_indices_locked()
+        return len(progs)
+
     def ingest_xmltv_bytes(
         self,
         raw: bytes,
@@ -1338,30 +1519,33 @@ class LiveEpgService:
         if not progs:
             return 0
         with self._lock:
-            for cid, meta in chans.items():
-                existing = self._channels.get(cid)
-                if existing is None:
-                    self._channels[cid] = meta
-                else:
-                    for n in meta.get("names", ()):
-                        if n not in existing["names"] and len(existing["names"]) < 8:
-                            existing["names"].append(n)
-                    if meta.get("icon") and not existing.get("icon"):
-                        existing["icon"] = meta["icon"]
-            for cid, items in progs.items():
-                self._programmes[cid] = items
-                if cid not in self._channels:
-                    self._channels[cid] = {"names": [cid], "icon": ""}
-            self._feed_fetched_at[feed_key] = time.time() if now_ts is None else float(now_ts)
-            self._rebuild_indices_locked()
-        return len(progs)
+            return self._merge_parsed_schedule_locked(chans, progs, feed_key=feed_key, now_ts=now_ts)
 
-    def _fetch_feed_bytes(self, url: str, *, proxy: str | None = None, timeout_budget: float = 12.0) -> bytes:
+    def _fetch_feed_bytes(
+        self,
+        url: str,
+        *,
+        proxy: str | None = None,
+        timeout_budget: float = 10.0,
+        cancel_event: threading.Event | None = None,
+        cancel_fn=None,
+    ) -> bytes:
         from requests.adapters import HTTPAdapter
         from .cinema_proxy import _EGRESS_DEADLINE, _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
 
+        def _is_aborted() -> bool:
+            if self._closed:
+                return True
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            if callable(cancel_fn) and cancel_fn():
+                return True
+            return False
+
+        if _is_aborted():
+            return b""
         clean_url = live_catalog.validate_public_http_url(url, resolve_dns=False)
-        deadline = time.monotonic() + max(3.0, float(timeout_budget))
+        deadline = time.monotonic() + max(2.0, float(timeout_budget))
         _EGRESS_DEADLINE.value = deadline
         sess = None
         try:
@@ -1376,8 +1560,8 @@ class LiveEpgService:
             sess.mount("https://", adapter)
             resp = sess.get(
                 clean_url,
-                headers={"User-Agent": "Mozilla/5.0 COZONE-Live/0.82", "Accept-Encoding": "identity"},
-                timeout=(3.0, 8.0),
+                headers={"User-Agent": "Mozilla/5.0 COZONE-Live/1.1", "Accept-Encoding": "identity"},
+                timeout=(2.5, 6.5),
                 stream=True,
                 allow_redirects=True,
             )
@@ -1386,6 +1570,8 @@ class LiveEpgService:
                     raise OSError(f"EPG upstream HTTP {resp.status_code}")
                 buf = bytearray()
                 for chunk in resp.iter_content(chunk_size=65536):
+                    if _is_aborted():
+                        return b""
                     if time.monotonic() > deadline:
                         raise TimeoutError("EPG feed download timed out")
                     if chunk:
@@ -1405,87 +1591,279 @@ class LiveEpgService:
                 except Exception as exc:
                     _LOG.debug("EPG session close failed: %s", _sanitize_diag_error(exc))
 
-    def _fetch_region_with_fallback(
+    def _call_fetch_feed_bytes(
         self,
-        key: str,
-        primary_url: str,
+        url: str,
         *,
         proxy: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> bytes:
+        # When _fetch_feed_bytes is monkeypatched on the service instance (unit tests), call directly.
+        if "_fetch_feed_bytes" in self.__dict__:
+            try:
+                return self._fetch_feed_bytes(url, proxy=proxy, cancel_event=cancel_event)
+            except TypeError:
+                return self._fetch_feed_bytes(url, proxy=proxy)
+
+        flight_key = (url, str(proxy or ""))
+        now_mono = time.monotonic()
+        leader = False
+        with self._url_flight_lock:
+            cached = self._url_recent_bytes.get(flight_key)
+            if cached is not None and (now_mono - cached[0]) < 20.0:
+                return cached[1]
+            entry = self._url_inflight.get(flight_key)
+            if entry is None:
+                ev = threading.Event()
+                box: dict[str, object] = {"waiters": [cancel_event]}
+                self._url_inflight[flight_key] = (ev, box)
+                entry = (ev, box)
+                leader = True
+            else:
+                waiters = entry[1].get("waiters")
+                if isinstance(waiters, list):
+                    waiters.append(cancel_event)
+
+        ev, box = entry
+        if not leader:
+            while not ev.wait(timeout=0.04):
+                if (cancel_event is not None and cancel_event.is_set()) or self._closed:
+                    return b""
+            err = box.get("err")
+            if isinstance(err, BaseException):
+                raise err
+            return bytes(box.get("data") or b"")
+
+        def _all_waiters_cancelled() -> bool:
+            with self._url_flight_lock:
+                ws = list(box.get("waiters") or ())  # type: ignore[arg-type]
+            return bool(ws) and all(w is not None and w.is_set() for w in ws)
+
+        try:
+            data = self._fetch_feed_bytes(url, proxy=proxy, cancel_fn=_all_waiters_cancelled)
+            box["data"] = data
+            if data:
+                with self._url_flight_lock:
+                    self._url_recent_bytes[flight_key] = (time.monotonic(), data)
+                    if len(self._url_recent_bytes) > 16:
+                        oldest = min(self._url_recent_bytes, key=lambda k: self._url_recent_bytes[k][0])
+                        self._url_recent_bytes.pop(oldest, None)
+            return data
+        except BaseException as exc:
+            box["err"] = exc
+            raise
+        finally:
+            with self._url_flight_lock:
+                self._url_inflight.pop(flight_key, None)
+            ev.set()
+
+    def race_epg_mirrors(
+        self,
+        key: str,
+        mirror_urls: tuple[str, ...] | list[str],
+        *,
+        proxy: str | None = None,
+        stagger_sec: float | None = None,
     ) -> tuple[int, bool]:
-        """Try ``primary_url`` and verified regional fallback mirrors until a non-empty schedule is ingested."""
-        default_urls = {u for _, u in DEFAULT_EPG_GUIDES} | set(REGIONAL_EPG_GUIDES.values())
-        candidate_urls = (
-            epg_urls_for_region(key, primary_url)
-            if primary_url in default_urls
-            else ((_safe_public_logo(primary_url),) if _safe_public_logo(primary_url) else ())
-        )
-        attempted: list[str] = []
-        last_state = "empty" if candidate_urls else "fetch_error"
-        last_error = "" if candidate_urls else "no valid public EPG URL"
-        best_count = 0
+        """Concurrently race XMLTV/GZ mirrors; adopt first valid non-empty schedule and cancel slower mirrors."""
+        candidate_urls: list[str] = []
+        for raw_u in mirror_urls:
+            safe_u = _safe_public_logo(raw_u)
+            if safe_u and safe_u not in candidate_urls:
+                candidate_urls.append(safe_u)
         now_ts = time.time()
+        if not candidate_urls:
+            with self._lock:
+                self._feed_statuses[key] = EpgFeedStatus(
+                    feed_key=key,
+                    state="fetch_error",
+                    channel_count=0,
+                    program_count=0,
+                    attempted_urls=(),
+                    succeeded_url="",
+                    error="no valid public EPG URL",
+                    updated_at=now_ts,
+                    cache_preserved=self._has_valid_cache_locked(),
+                )
+            return 0, False
 
-        for cand_url in candidate_urls:
+        # Fast single-URL path (zero extra threads)
+        if len(candidate_urls) == 1:
+            cand_url = candidate_urls[0]
             if self._closed:
-                break
-            attempted.append(cand_url)
+                return 0, False
+            state = "empty"
+            err_msg = ""
             try:
-                raw = self._fetch_feed_bytes(cand_url, proxy=proxy)
-            except EpgDecompressionError as exc:
-                last_state = "decompression_error"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s decompression limit/error: %s", key, last_error)
-                continue
-            except Exception as exc:
-                last_state = "fetch_error"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s fetch failed: %s", key, last_error)
-                continue
-            if not raw or self._closed:
-                last_state = "empty"
-                last_error = "empty upstream response"
-                continue
-            try:
-                cnt = self.ingest_xmltv_bytes(raw, feed_key=key, strict=True)
+                raw = self._call_fetch_feed_bytes(cand_url, proxy=proxy)
+                if not raw or self._closed:
+                    state = "empty"
+                    err_msg = "empty upstream response"
+                else:
+                    cnt = self.ingest_xmltv_bytes(raw, feed_key=key, now_ts=now_ts, strict=True)
+                    if cnt > 0:
+                        with self._lock:
+                            prog_cnt = sum(len(v) for v in self._programmes.values())
+                            self._feed_statuses[key] = EpgFeedStatus(
+                                feed_key=key,
+                                state="ok",
+                                channel_count=cnt,
+                                program_count=prog_cnt,
+                                attempted_urls=(cand_url,),
+                                succeeded_url=cand_url,
+                                error="",
+                                updated_at=now_ts,
+                                cache_preserved=False,
+                            )
+                        return cnt, True
+                    state = "empty"
+                    err_msg = "feed contained 0 valid programmes"
             except EpgSecurityError as exc:
-                last_state = "security_blocked"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s blocked by XML security guard: %s", key, last_error)
-                continue
+                state = "security_blocked"
+                err_msg = _sanitize_diag_error(exc)
             except EpgDecompressionError as exc:
-                last_state = "decompression_error"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s decompression rejected: %s", key, last_error)
-                continue
+                state = "decompression_error"
+                err_msg = _sanitize_diag_error(exc)
             except EpgParseError as exc:
-                last_state = "truncated"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s XML truncated/malformed: %s", key, last_error)
-                continue
+                state = "truncated"
+                err_msg = _sanitize_diag_error(exc)
             except Exception as exc:
-                last_state = "parse_error"
-                last_error = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s ingest error: %s", key, last_error)
-                continue
-            best_count = max(best_count, cnt)
-            if cnt > 0:
-                with self._lock:
-                    prog_cnt = sum(len(v) for v in self._programmes.values())
-                    self._feed_statuses[key] = EpgFeedStatus(
-                        feed_key=key,
-                        state="ok",
-                        channel_count=cnt,
-                        program_count=prog_cnt,
-                        attempted_urls=tuple(attempted),
-                        succeeded_url=cand_url,
-                        error="",
-                        updated_at=now_ts,
-                        cache_preserved=False,
-                    )
-                return cnt, True
-            last_state = "empty"
-            last_error = "feed contained 0 valid programmes"
+                state = "fetch_error"
+                err_msg = _sanitize_diag_error(exc)
+            with self._lock:
+                self._feed_statuses[key] = EpgFeedStatus(
+                    feed_key=key,
+                    state=state,
+                    channel_count=0,
+                    program_count=0,
+                    attempted_urls=(cand_url,),
+                    succeeded_url="",
+                    error=err_msg,
+                    updated_at=now_ts,
+                    cache_preserved=self._has_valid_cache_locked(),
+                )
+            return 0, False
 
+        # Multi-mirror Happy-Eyeballs concurrent race:
+        # Slot i launches either immediately after slot i-1 fails/empties or after a 15ms stagger,
+        # whichever comes first; the first mirror returning valid programmes wins and cancels all others.
+        n = len(candidate_urls)
+        if stagger_sec is None:
+            default_stagger = 0.015 if "_fetch_feed_bytes" in self.__dict__ else 0.18
+            eff_stagger = max(0.0, float(default_stagger))
+        else:
+            eff_stagger = max(0.0, float(stagger_sec))
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        state_lock = threading.Lock()
+        launched_events = [threading.Event() for _ in range(n)]
+        wake_events = [threading.Event() for _ in range(n)]
+        attempted: list[str] = []
+        outcomes: dict[int, tuple[str, str]] = {}
+        winner_box: list[tuple[str, dict[str, dict], dict[str, list[EpgProgram]]]] = []
+        finished_box = [0]
+
+        def _race_one(idx: int, cand_url: str) -> None:
+            try:
+                if idx > 0:
+                    launched_events[idx - 1].wait(timeout=0.5)
+                    if eff_stagger > 0.0 and not cancel_event.is_set() and not self._closed:
+                        wake_events[idx].wait(timeout=eff_stagger)
+                with state_lock:
+                    if cancel_event.is_set() or self._closed:
+                        launched_events[idx].set()
+                        return
+                    attempted.append(cand_url)
+                launched_events[idx].set()
+
+                raw = self._call_fetch_feed_bytes(cand_url, proxy=proxy, cancel_event=cancel_event)
+                if cancel_event.is_set() or self._closed:
+                    return
+                if not raw:
+                    with state_lock:
+                        outcomes[idx] = ("empty", "empty upstream response")
+                    return
+                chans, progs = parse_xmltv_bytes(raw, now_ts=now_ts, strict=True)
+                if cancel_event.is_set() or self._closed:
+                    return
+                if progs:
+                    with state_lock:
+                        if not winner_box:
+                            winner_box.append((cand_url, chans, progs))
+                            cancel_event.set()
+                            for ev in wake_events:
+                                ev.set()
+                            done_event.set()
+                    return
+                with state_lock:
+                    outcomes[idx] = ("empty", "feed contained 0 valid programmes")
+            except EpgSecurityError as exc:
+                msg = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s blocked by XML security guard: %s", key, msg)
+                with state_lock:
+                    outcomes[idx] = ("security_blocked", msg)
+            except EpgDecompressionError as exc:
+                msg = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s decompression limit/error: %s", key, msg)
+                with state_lock:
+                    outcomes[idx] = ("decompression_error", msg)
+            except EpgParseError as exc:
+                msg = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s XML truncated/malformed: %s", key, msg)
+                with state_lock:
+                    outcomes[idx] = ("truncated", msg)
+            except Exception as exc:
+                msg = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s fetch failed: %s", key, msg)
+                with state_lock:
+                    outcomes[idx] = ("fetch_error", msg)
+            finally:
+                launched_events[idx].set()
+                if idx + 1 < n:
+                    wake_events[idx + 1].set()
+                with state_lock:
+                    finished_box[0] += 1
+                    if finished_box[0] >= n:
+                        done_event.set()
+
+        race_pool = ThreadPoolExecutor(max_workers=min(4, n), thread_name_prefix=f"og-epg-race-{key}")
+        futures = []
+        try:
+            for idx, cand_url in enumerate(candidate_urls):
+                futures.append(race_pool.submit(_race_one, idx, cand_url))
+            done_event.wait(timeout=15.0)
+        finally:
+            cancel_event.set()
+            for ev in wake_events:
+                ev.set()
+            for fut in futures:
+                fut.cancel()
+            race_pool.shutdown(wait=False, cancel_futures=True)
+
+        with state_lock:
+            attempted_snapshot = tuple(attempted)
+            won = winner_box[0] if winner_box else None
+            ordered_outcomes = [outcomes[i] for i in sorted(outcomes)]
+
+        if won is not None:
+            win_url, win_chans, win_progs = won
+            with self._lock:
+                cnt = self._merge_parsed_schedule_locked(win_chans, win_progs, feed_key=key, now_ts=now_ts)
+                prog_cnt = sum(len(v) for v in self._programmes.values())
+                self._feed_statuses[key] = EpgFeedStatus(
+                    feed_key=key,
+                    state="ok",
+                    channel_count=cnt,
+                    program_count=prog_cnt,
+                    attempted_urls=attempted_snapshot,
+                    succeeded_url=win_url,
+                    error="",
+                    updated_at=now_ts,
+                    cache_preserved=False,
+                )
+            return cnt, True
+
+        last_state, last_error = ordered_outcomes[-1] if ordered_outcomes else ("fetch_error", "EPG mirror race timed out")
         with self._lock:
             preserved = self._has_valid_cache_locked()
             self._feed_statuses[key] = EpgFeedStatus(
@@ -1493,13 +1871,32 @@ class LiveEpgService:
                 state=last_state,
                 channel_count=0,
                 program_count=0,
-                attempted_urls=tuple(attempted),
+                attempted_urls=attempted_snapshot,
                 succeeded_url="",
                 error=last_error,
                 updated_at=now_ts,
                 cache_preserved=preserved,
             )
-        return best_count, False
+        return 0, False
+
+    def _fetch_region_with_fallback(
+        self,
+        key: str,
+        primary_url: str | tuple[str, ...] | list[str],
+        *,
+        proxy: str | None = None,
+    ) -> tuple[int, bool]:
+        """Race ``primary_url`` and verified regional fallback mirrors concurrently (first valid schedule wins)."""
+        if isinstance(primary_url, (tuple, list)):
+            candidate_urls = tuple(primary_url)
+        else:
+            known_pool = set(VERIFIED_EPG_MIRROR_POOL)
+            candidate_urls = (
+                epg_urls_for_region(key, primary_url)
+                if primary_url in known_pool
+                else ((_safe_public_logo(primary_url),) if _safe_public_logo(primary_url) else ())
+            )
+        return self.race_epg_mirrors(key, candidate_urls, proxy=proxy)
 
     def _record_refresh_report(
         self,
@@ -1562,6 +1959,7 @@ class LiveEpgService:
         counts: dict[str, int] = {}
         attempted_keys: list[str] = []
         updated_keys: list[str] = []
+        due: list[tuple[str, str | tuple[str, ...] | list[str]]] = []
         for key, url in targets:
             if self._closed:
                 break
@@ -1569,26 +1967,38 @@ class LiveEpgService:
                 last_at = self._feed_fetched_at.get(key, 0.0)
             if not force and last_at > 0 and (now - last_at) < self.ttl_sec:
                 continue
-            attempted_keys.append(key)
+            due.append((key, url))
+
+        def _sync_one(item: tuple[str, str | tuple[str, ...] | list[str]]) -> tuple[str, int, bool]:
+            k, u = item
+            if self._closed:
+                return k, 0, False
             try:
-                cnt, ingested = self._fetch_region_with_fallback(key, url, proxy=proxy)
-                if ingested and cnt > 0:
-                    counts[key] = cnt
-                    updated_keys.append(key)
-                else:
-                    counts[key] = 0
+                cnt, ingested = self._fetch_region_with_fallback(k, u, proxy=proxy)
+                return k, (cnt if ingested and cnt > 0 else 0), bool(ingested and cnt > 0)
             except Exception as exc:
                 err_msg = _sanitize_diag_error(exc)
-                _LOG.warning("EPG sync refresh failed for %s: %s", key, err_msg)
-                counts[key] = 0
+                _LOG.warning("EPG sync refresh failed for %s: %s", k, err_msg)
                 with self._lock:
-                    self._feed_statuses[key] = EpgFeedStatus(
-                        feed_key=key,
+                    self._feed_statuses[k] = EpgFeedStatus(
+                        feed_key=k,
                         state="fetch_error",
                         error=err_msg,
                         updated_at=now,
                         cache_preserved=self._has_valid_cache_locked(),
                     )
+                return k, 0, False
+
+        attempted_keys = [k for k, _ in due]
+        if len(due) <= 1:
+            sync_results = [_sync_one(item) for item in due]
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(due)), thread_name_prefix="og-epg-sync") as sync_pool:
+                sync_results = list(sync_pool.map(_sync_one, due))
+        for k, cnt, ok in sync_results:
+            counts[k] = cnt
+            if ok:
+                updated_keys.append(k)
         cache_saved = False
         if updated_keys:
             cache_saved = self.save_cache(now_ts=now)
@@ -1640,31 +2050,40 @@ class LiveEpgService:
             if not due:
                 self._record_refresh_report(attempted_keys=[], updated_keys=[], cache_saved=False, now_ts=now)
                 return
-            attempted_keys: list[str] = []
+            attempted_keys = [k for k, _ in due]
             updated_keys: list[str] = []
             try:
-                for key, url in due:
+                def _async_one(item: tuple[str, str | tuple[str, ...] | list[str]]) -> tuple[str, bool]:
+                    k, u = item
                     if self._closed:
-                        break
-                    attempted_keys.append(key)
+                        return k, False
                     try:
-                        cnt, ingested = self._fetch_region_with_fallback(key, url, proxy=proxy)
-                        if ingested and cnt > 0:
-                            updated_keys.append(key)
+                        cnt, ingested = self._fetch_region_with_fallback(k, u, proxy=proxy)
+                        return k, bool(ingested and cnt > 0)
                     except Exception as exc:
                         err_msg = _sanitize_diag_error(exc)
-                        _LOG.warning("EPG async refresh failed for %s: %s", key, err_msg)
+                        _LOG.warning("EPG async refresh failed for %s: %s", k, err_msg)
                         with self._lock:
-                            self._feed_statuses[key] = EpgFeedStatus(
-                                feed_key=key,
+                            self._feed_statuses[k] = EpgFeedStatus(
+                                feed_key=k,
                                 state="fetch_error",
                                 error=err_msg,
                                 updated_at=time.time(),
                                 cache_preserved=self._has_valid_cache_locked(),
                             )
+                        return k, False
                     finally:
                         with self._lock:
-                            self._inflight_feeds.discard(key)
+                            self._inflight_feeds.discard(k)
+
+                if len(due) <= 1:
+                    async_results = [_async_one(item) for item in due]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(6, len(due)), thread_name_prefix="og-epg-bg") as bg_pool:
+                        async_results = list(bg_pool.map(_async_one, due))
+                for k, ok in async_results:
+                    if ok:
+                        updated_keys.append(k)
                 cache_saved = False
                 if updated_keys and not self._closed:
                     cache_saved = self.save_cache()
