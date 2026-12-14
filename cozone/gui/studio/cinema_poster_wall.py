@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
@@ -229,6 +231,15 @@ def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QCol
     watchlist_bgs = tuple(_alpha_composite(watchlist_bg, wb) for wb in worst_poster_bgs)
     watchlist_fg = _ensure_wcag_contrast(accent_fg, watchlist_bgs)
 
+    resume_bg = _with_alpha(pill_base, 242 if is_dark else 248)
+    resume_bgs = tuple(_alpha_composite(resume_bg, wb) for wb in worst_poster_bgs)
+    resume_fg = _ensure_wcag_contrast(text, resume_bgs)
+    resume_border = badge_border
+
+    progress_track_bg = QColor(18, 18, 22, 226)
+    progress_track_bgs = tuple(_alpha_composite(progress_track_bg, wb) for wb in worst_poster_bgs)
+    progress_fill = _ensure_wcag_contrast(QColor(248, 250, 252), progress_track_bgs)
+
     # Panoramic Hero Stage keeps its dark cinema theater canvas across themes so editorial text & artwork pop.
     hero_bg = QColor(toks["surface0"] if is_dark else dark_stage["surface0"])
     hero_title_fg = _ensure_wcag_contrast(QColor(toks["text"] if is_dark else dark_stage["text"]), (hero_bg,))
@@ -272,6 +283,11 @@ def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QCol
         "rating_fg_high": rating_fg_high,
         "watchlist_bg": watchlist_bg,
         "watchlist_fg": watchlist_fg,
+        "resume_bg": resume_bg,
+        "resume_fg": resume_fg,
+        "resume_border": resume_border,
+        "progress_track_bg": progress_track_bg,
+        "progress_fill": progress_fill,
         "tag_bg": tag_bg,
         "tag_fg": tag_fg,
         "tag_border": tag_border,
@@ -488,6 +504,107 @@ _CARD_H = 294
 _POSTER_DRAW_W = _CARD_W - 12
 _POSTER_DRAW_H = _POSTER_H
 _MAX_POSTER_DISK_BYTES = 150 * 1024 * 1024
+
+
+def format_poster_route_badge(it: CinemaItem) -> str:
+    """Format the top-left poster card route-count & quality corner badge (e.g. ``6条线路`` or ``4K · 6条线路``)."""
+    if it.playable and it.routes:
+        route_cnt = len(it.routes)
+        route_txt = f"{route_cnt}条线路"
+        best_rank = -1
+        best_q = ""
+        for rt in it.routes:
+            q_cand = str(rt.quality or "").strip()
+            if not q_cand:
+                continue
+            q_rank, q_norm = detect_quality_badge(q_cand)
+            lbl = q_norm or q_cand
+            if q_rank > best_rank:
+                best_rank = q_rank
+                best_q = lbl
+        if best_q:
+            return f"{best_q} · {route_txt}"
+        return route_txt
+    return (it.category or it.remarks or "影视")[:10]
+
+
+def format_resume_badge(episode_name: str, position_ms: int, duration_ms: int) -> tuple[str, int]:
+    """Format resume progress text & clamped percentage (e.g. ``('第03集 · 已看 64%', 64)``)."""
+    pos = max(0, int(position_ms or 0))
+    dur = max(0, int(duration_ms or 0))
+    if pos <= 0 and dur <= 0:
+        return "", 0
+    if dur > 0 and pos > 0:
+        pct = max(1, min(100, int(round(pos * 100.0 / dur))))
+    elif pos > 0:
+        pct = 1
+    else:
+        return "", 0
+    ep = str(episode_name or "").strip()
+    if ep:
+        return f"{ep} · 已看 {pct}%", pct
+    return f"已看 {pct}%", pct
+
+
+def merge_poster_card_item(existing: CinemaItem, incoming: CinemaItem) -> tuple[CinemaItem, bool]:
+    """Merge newly streamed routes & metadata into an existing poster card item without resetting identity."""
+    seen_urls = {ep.url for r in existing.routes for ep in r.episodes if ep.url}
+    seen_route_keys = {(r.source_id, r.name) for r in existing.routes}
+    extra_routes = []
+    for rt in incoming.routes:
+        if not rt.episodes:
+            continue
+        has_new_url = any(ep.url and ep.url not in seen_urls for ep in rt.episodes)
+        is_new_source_route = (rt.source_id, rt.name) not in seen_route_keys and has_new_url
+        if has_new_url or is_new_source_route:
+            extra_routes.append(rt)
+            for ep in rt.episodes:
+                if ep.url:
+                    seen_urls.add(ep.url)
+            seen_route_keys.add((rt.source_id, rt.name))
+
+    all_routes = existing.routes + tuple(extra_routes)
+    dl_links = tuple(dict.fromkeys((*existing.download_links, *incoming.download_links)))
+    new_poster = existing.poster_url or incoming.poster_url
+    new_year = existing.year or incoming.year
+    new_area = existing.area or incoming.area
+    new_cat = existing.category or incoming.category
+    new_remarks = existing.remarks or incoming.remarks
+    new_actor = existing.actor or incoming.actor
+    new_director = existing.director or incoming.director
+    new_summary = existing.summary if len(existing.summary) >= len(incoming.summary) else incoming.summary
+    new_detail = existing.detail_url or incoming.detail_url
+
+    changed = bool(
+        extra_routes
+        or len(dl_links) != len(existing.download_links)
+        or new_poster != existing.poster_url
+        or new_year != existing.year
+        or new_area != existing.area
+        or new_cat != existing.category
+        or new_remarks != existing.remarks
+        or new_summary != existing.summary
+        or new_detail != existing.detail_url
+    )
+    if not changed:
+        return existing, False
+    return (
+        replace(
+            existing,
+            poster_url=new_poster,
+            year=new_year,
+            area=new_area,
+            category=new_cat,
+            remarks=new_remarks,
+            actor=new_actor,
+            director=new_director,
+            summary=new_summary,
+            detail_url=new_detail,
+            routes=all_routes,
+            download_links=dl_links,
+        ),
+        True,
+    )
 
 
 def _fmt_relative_time(ts: float) -> str:
@@ -759,53 +876,116 @@ class _CinemaGridModel(QAbstractListModel):
         self.set_items(skels)
 
     def append_item(self, item: CinemaItem) -> None:
-        for row, cur in enumerate(self._items):
-            if cur.key == "__skeleton__":
-                self._items[row] = item
-                idx = self.index(row, 0)
-                self.dataChanged.emit(idx, idx)
-                return
-        if any(cur.key == item.key for cur in self._items):
+        if item.key == "__skeleton__":
             return
-        row = len(self._items)
-        self.beginInsertRows(QModelIndex(), row, row)
-        self._items.append(item)
-        self.endInsertRows()
+        self.upsert_items((item,), trim_skeletons=False)
 
-    def append_items(self, items: list[CinemaItem]) -> None:
+    def append_items(self, items: Sequence[CinemaItem]) -> None:
+        self.upsert_items(items, trim_skeletons=False)
+
+    def trim_skeletons(self) -> int:
+        """Remove leftover trailing/inline ``__skeleton__`` placeholders without resetting displayed cards."""
+        skel_rows = [row for row, cur in enumerate(self._items) if cur.key == "__skeleton__"]
+        if not skel_rows:
+            return 0
+        ranges: list[tuple[int, int]] = []
+        start = skel_rows[0]
+        prev = skel_rows[0]
+        for r in skel_rows[1:]:
+            if r == prev + 1:
+                prev = r
+            else:
+                ranges.append((start, prev))
+                start = prev = r
+        ranges.append((start, prev))
+        for r0, r1 in reversed(ranges):
+            self.beginRemoveRows(QModelIndex(), r0, r1)
+            del self._items[r0 : r1 + 1]
+            self.endRemoveRows()
+        return len(skel_rows)
+
+    def upsert_items(
+        self,
+        items: Sequence[CinemaItem],
+        *,
+        trim_skeletons: bool = False,
+    ) -> tuple[int, int]:
+        """In-place flicker-free multi-source card merge + incremental append.
+
+        Existing cards with matching ``key`` merge newly discovered routes in-place and emit targeted
+        ``dataChanged`` signals (zero ``beginResetModel``, zero card teardown); genuinely new cards fill
+        skeleton slots first and then append to the tail via ``beginInsertRows``.
+        Returns ``(inserted_count, updated_count)``.
+        """
         if not items:
-            return
-        existing_keys = {cur.key for cur in self._items if cur.key != "__skeleton__"}
+            if trim_skeletons:
+                self.trim_skeletons()
+            return (0, 0)
+
+        key_to_row: dict[str, int] = {
+            cur.key: row for row, cur in enumerate(self._items) if cur.key != "__skeleton__"
+        }
+        updated_rows: set[int] = set()
         fresh: list[CinemaItem] = []
+        fresh_by_key: dict[str, int] = {}
+
         for item in items:
-            if item.key == "__skeleton__" or item.key in existing_keys:
+            if item is None or item.key == "__skeleton__" or not item.key:
                 continue
-            existing_keys.add(item.key)
+            existing_row = key_to_row.get(item.key)
+            if existing_row is not None:
+                merged, changed = merge_poster_card_item(self._items[existing_row], item)
+                if changed:
+                    self._items[existing_row] = merged
+                    updated_rows.add(existing_row)
+                continue
+            fresh_idx = fresh_by_key.get(item.key)
+            if fresh_idx is not None:
+                merged_fresh, _ = merge_poster_card_item(fresh[fresh_idx], item)
+                fresh[fresh_idx] = merged_fresh
+                continue
+            fresh_by_key[item.key] = len(fresh)
             fresh.append(item)
-        if not fresh:
-            return
+
+        if updated_rows:
+            ordered_upd = sorted(updated_rows)
+            r_start = ordered_upd[0]
+            r_prev = ordered_upd[0]
+            for r in ordered_upd[1:]:
+                if r == r_prev + 1:
+                    r_prev = r
+                else:
+                    self.dataChanged.emit(self.index(r_start, 0), self.index(r_prev, 0))
+                    r_start = r_prev = r
+            self.dataChanged.emit(self.index(r_start, 0), self.index(r_prev, 0))
 
         first_replaced = -1
         last_replaced = -1
         it_idx = 0
-        for row, cur in enumerate(self._items):
-            if it_idx >= len(fresh):
-                break
-            if cur.key == "__skeleton__":
-                self._items[row] = fresh[it_idx]
-                if first_replaced < 0:
-                    first_replaced = row
-                last_replaced = row
-                it_idx += 1
-        if first_replaced >= 0:
-            self.dataChanged.emit(self.index(first_replaced, 0), self.index(last_replaced, 0))
+        if fresh:
+            for row, cur in enumerate(self._items):
+                if it_idx >= len(fresh):
+                    break
+                if cur.key == "__skeleton__":
+                    self._items[row] = fresh[it_idx]
+                    if first_replaced < 0:
+                        first_replaced = row
+                    last_replaced = row
+                    it_idx += 1
+            if first_replaced >= 0:
+                self.dataChanged.emit(self.index(first_replaced, 0), self.index(last_replaced, 0))
 
-        tail = fresh[it_idx:]
-        if tail:
-            start = len(self._items)
-            self.beginInsertRows(QModelIndex(), start, start + len(tail) - 1)
-            self._items.extend(tail)
-            self.endInsertRows()
+            tail = fresh[it_idx:]
+            if tail:
+                start = len(self._items)
+                self.beginInsertRows(QModelIndex(), start, start + len(tail) - 1)
+                self._items.extend(tail)
+                self.endInsertRows()
+
+        if trim_skeletons:
+            self.trim_skeletons()
+
+        return (len(fresh), len(updated_rows))
 
     def item_at(self, row: int) -> CinemaItem | None:
         if 0 <= row < len(self._items):
@@ -853,12 +1033,14 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         parent: QWidget | None = None,
         *,
         rating_lookup_fn=None,
+        progress_lookup_fn=None,
     ):
         super().__init__(parent)
         self._cache = cache
         self._request_poster = request_poster_fn
         self._watchlist_keys = watchlist_keys_fn
         self._rating_lookup = rating_lookup_fn
+        self._progress_lookup = progress_lookup_fn
         self._hover_pos: QPointF | None = None
         self._forced_hover_row: int = -1
         self._shimmer_phase: float = -0.35
@@ -917,6 +1099,31 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             except Exception:
                 pass
         return resolve_rating_badge(it.title, remarks=it.remarks)
+
+    def _resolve_progress(self, it: CinemaItem) -> tuple[str, int]:
+        if not callable(self._progress_lookup):
+            return "", 0
+        try:
+            info = self._progress_lookup(it)
+        except Exception:
+            return "", 0
+        if info is None:
+            return "", 0
+        if isinstance(info, tuple) and len(info) == 2:
+            lbl = str(info[0] or "").strip()
+            pct = max(0, min(100, int(info[1] or 0)))
+            return (lbl, pct) if (lbl and pct > 0) else ("", 0)
+        if isinstance(info, dict):
+            return format_resume_badge(
+                str(info.get("episode_name") or ""),
+                int(info.get("position_ms") or 0),
+                int(info.get("duration_ms") or 0),
+            )
+        return format_resume_badge(
+            str(getattr(info, "episode_name", "") or ""),
+            int(getattr(info, "position_ms", 0) or 0),
+            int(getattr(info, "duration_ms", 0) or 0),
+        )
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         return QSize(_CARD_W, _CARD_H)
@@ -1066,15 +1273,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
 
         rating_val = self._resolve_rating(it)
         in_watchlist = it.key in self._watchlist_keys()
-        if it.playable:
-            ep_cnt = len(it.routes[0].episodes)
-            q_lbl = it.routes[0].quality or ""
-            if ep_cnt > 1:
-                badge_txt = f"{q_lbl} · {ep_cnt}集" if q_lbl else f"可播 · {ep_cnt}集"
-            else:
-                badge_txt = f"{q_lbl} · {len(it.routes)}线" if q_lbl else f"可播 · {len(it.routes)}线"
-        else:
-            badge_txt = (it.category or it.remarks or "影视")[:10]
+        badge_txt = format_poster_route_badge(it)
 
         # High-contrast theme-aware corner badges (WCAG >= 4.5:1 in dark & light themes)
         f_small = QFont(painter.font())
@@ -1095,6 +1294,9 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         right_reserve = (rw + 18) if rating_val else (38 if in_watchlist else 14)
         max_left_bw = max(36, poster_rect.width() - right_reserve)
         badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
+        if it.playable and it.routes and badge_tw + pill_pad_x * 2 > max_left_bw:
+            badge_txt = f"{len(it.routes)}条线路"
+            badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
         bw = max(36, min(max_left_bw, badge_tw + pill_pad_x * 2))
         br = QRect(poster_rect.left() + 7, poster_rect.top() + 7, bw, pill_h)
         br_f = QRectF(br)
@@ -1139,27 +1341,69 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             painter.setPen(pal["watchlist_fg"])
             painter.drawText(sr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, "★")
 
-        tag_txt = " · ".join(b for b in (it.year, it.category) if b)[:14]
-        if tag_txt:
-            tag_tw = max(fm_small.horizontalAdvance(tag_txt), fm_small.boundingRect(tag_txt).width())
-            tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
-            tag_h = max(18, fm_small.height() + 2)
-            tr_f = QRectF(
-                poster_rect.right() - tag_w - 6,
-                poster_rect.bottom() - tag_h - 6,
-                tag_w,
-                tag_h,
+        resume_txt, resume_pct = self._resolve_progress(it)
+        if resume_txt and resume_pct > 0:
+            bar_rf = QRectF(
+                poster_rect.left() + 6.0,
+                poster_rect.bottom() - 6.0,
+                max(20.0, poster_rect.width() - 12.0),
+                4.0,
             )
-            tp = QPainterPath()
-            tp.addRoundedRect(tr_f, 4.5, 4.5)
-            painter.fillPath(tp, pal["tag_bg"])
-            painter.setPen(QPen(pal["tag_border"], 0.8))
+            track_path = QPainterPath()
+            track_path.addRoundedRect(bar_rf, 2.0, 2.0)
+            painter.fillPath(track_path, pal["progress_track_bg"])
+
+            fill_w = max(4.0, min(bar_rf.width(), bar_rf.width() * (resume_pct / 100.0)))
+            fill_rf = QRectF(bar_rf.left(), bar_rf.top(), fill_w, bar_rf.height())
+            fill_path = QPainterPath()
+            fill_path.addRoundedRect(fill_rf, 2.0, 2.0)
+            painter.fillPath(fill_path, pal["progress_fill"])
+
+            res_tw = max(fm_small.horizontalAdvance(resume_txt), fm_small.boundingRect(resume_txt).width())
+            res_w = min(poster_rect.width() - 12, res_tw + pill_pad_x * 2)
+            res_h = max(18, fm_small.height() + 2)
+            res_rf = QRectF(
+                poster_rect.left() + 6.0,
+                bar_rf.top() - res_h - 4.0,
+                res_w,
+                res_h,
+            )
+            res_p = QPainterPath()
+            res_p.addRoundedRect(res_rf, 4.5, 4.5)
+            painter.fillPath(res_p, pal["resume_bg"])
+            painter.setPen(QPen(pal["resume_border"], 0.8))
             painter.setBrush(Qt.NoBrush)
-            painter.drawPath(tp)
-            painter.setPen(pal["tag_fg"])
-            avail_tag_w = max(8, int(tag_w) - pill_pad_x * 2)
-            shown_tag = tag_txt if tag_tw <= avail_tag_w else fm_small.elidedText(tag_txt, Qt.ElideRight, avail_tag_w)
-            painter.drawText(tr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_tag)
+            painter.drawPath(res_p)
+            painter.setPen(pal["resume_fg"])
+            avail_res_w = max(8, int(res_w) - pill_pad_x * 2)
+            shown_res = (
+                resume_txt
+                if res_tw <= avail_res_w
+                else fm_small.elidedText(resume_txt, Qt.ElideLeft, avail_res_w)
+            )
+            painter.drawText(res_rf, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_res)
+        else:
+            tag_txt = " · ".join(b for b in (it.year, it.category) if b)[:14]
+            if tag_txt:
+                tag_tw = max(fm_small.horizontalAdvance(tag_txt), fm_small.boundingRect(tag_txt).width())
+                tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
+                tag_h = max(18, fm_small.height() + 2)
+                tr_f = QRectF(
+                    poster_rect.right() - tag_w - 6,
+                    poster_rect.bottom() - tag_h - 6,
+                    tag_w,
+                    tag_h,
+                )
+                tp = QPainterPath()
+                tp.addRoundedRect(tr_f, 4.5, 4.5)
+                painter.fillPath(tp, pal["tag_bg"])
+                painter.setPen(QPen(pal["tag_border"], 0.8))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(tp)
+                painter.setPen(pal["tag_fg"])
+                avail_tag_w = max(8, int(tag_w) - pill_pad_x * 2)
+                shown_tag = tag_txt if tag_tw <= avail_tag_w else fm_small.elidedText(tag_txt, Qt.ElideRight, avail_tag_w)
+                painter.drawText(tr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_tag)
         painter.restore()
 
         # Subtle 1px hairline seals rounded poster corners cleanly across 100%-200% DPI
@@ -1199,8 +1443,11 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         elided_title = painter.fontMetrics().elidedText(it.title, Qt.ElideRight, int(title_rect.width()))
         painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, elided_title)
 
-        sub_bits = [b for b in (it.remarks, it.area) if b]
-        sub_txt = " · ".join(sub_bits) or it.source_name
+        if resume_txt and resume_pct > 0:
+            sub_txt = resume_txt
+        else:
+            sub_bits = [b for b in (it.remarks, it.area) if b]
+            sub_txt = " · ".join(sub_bits) or it.source_name
         sub_rect = QRectF(r.left() + 2, title_rect.bottom() + 2, r.width() - 4, 18)
         f_sub = QFont(painter.font())
         f_sub.setPointSizeF(8.2)
@@ -1217,6 +1464,7 @@ class _CinemaHeroBanner(QFrame):
 
     play_requested = Signal(object)       # CinemaItem
     watchlist_requested = Signal(object)  # CinemaItem
+    search_4k_requested = Signal(object)  # CinemaItem
 
     def __init__(self, cache: _PosterCache, request_poster_fn, watchlist_keys_fn, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1276,6 +1524,14 @@ class _CinemaHeroBanner(QFrame):
         self.wl_btn.setCursor(Qt.PointingHandCursor)
         self.wl_btn.clicked.connect(self._on_wl)
         cta_row.addWidget(self.wl_btn)
+
+        self.search_4k_btn = QPushButton("搜 4K 原盘", self)
+        self.search_4k_btn.setFixedHeight(38)
+        self.search_4k_btn.setMinimumWidth(118)
+        self.search_4k_btn.setCursor(Qt.PointingHandCursor)
+        self.search_4k_btn.setToolTip("搜索本片 4K 原盘")
+        self.search_4k_btn.clicked.connect(self._on_search_4k)
+        cta_row.addWidget(self.search_4k_btn)
         cta_row.addStretch(1)
         left.addLayout(cta_row)
         left.addSpacing(4)
@@ -1327,12 +1583,14 @@ class _CinemaHeroBanner(QFrame):
                 f"QPushButton:hover {{ background: {pal['hero_play_hover'].name()}; border-color: {acc}; }} "
                 f"QPushButton:pressed {{ background: {pal['hero_play_pressed'].name()}; }}"
             )
-            self.wl_btn.setStyleSheet(
+            sec_qss = (
                 f"QPushButton {{ background: {_qss_rgba(pal['hero_wl_bg'])}; color: {pal['hero_wl_fg'].name()}; "
                 f"border: 1px solid {_qss_rgba(pal['hero_wl_border'])}; border-radius: 19px; padding: 0 18px; "
                 f"font-weight: 600; font-size: 12.5px; }} "
                 f"QPushButton:hover {{ background: {_qss_rgba(pal['hero_wl_hover'])}; border-color: {acc}; }}"
             )
+            self.wl_btn.setStyleSheet(sec_qss)
+            self.search_4k_btn.setStyleSheet(sec_qss)
             nav_qss = (
                 f"QPushButton {{ background: {_qss_rgba(pal['hero_nav_bg'])}; color: {pal['hero_nav_fg'].name()}; "
                 f"border: 1px solid {_qss_rgba(pal['hero_nav_border'])}; border-radius: 15px; padding: 0px; font-size: 15px; }} "
@@ -1374,8 +1632,14 @@ class _CinemaHeroBanner(QFrame):
     def maybe_adopt_stream_item(self, item: CinemaItem) -> None:
         if item.key == "__skeleton__" or not item.title:
             return
-        if any(x.key == item.key for x in self._items):
-            return
+        for i, existing in enumerate(self._items):
+            if existing.key == item.key:
+                merged, changed = merge_poster_card_item(existing, item)
+                if changed:
+                    self._items[i] = merged
+                    if i == self._idx:
+                        self._sync_ui()
+                return
         if len(self._items) < 5:
             self._items.append(item)
             if len(self._items) == 1:
@@ -1444,10 +1708,12 @@ class _CinemaHeroBanner(QFrame):
         if it is None:
             self.play_btn.setEnabled(False)
             self.wl_btn.setEnabled(False)
+            self.search_4k_btn.setEnabled(False)
             self.update()
             return
         self.play_btn.setEnabled(True)
         self.wl_btn.setEnabled(True)
+        self.search_4k_btn.setEnabled(True)
         q_lbl = ""
         if it.playable and it.routes:
             q_lbl = it.routes[0].quality or detect_quality_badge(it.remarks)[1] or "1080P"
@@ -1490,6 +1756,11 @@ class _CinemaHeroBanner(QFrame):
         if it is not None:
             self.watchlist_requested.emit(it)
             self.refresh_watchlist()
+
+    def _on_search_4k(self) -> None:
+        it = self.current_item()
+        if it is not None:
+            self.search_4k_requested.emit(it)
 
     def _get_scaled_backdrop(self, pix: QPixmap, target_pw: int, target_ph: int, hi_dpr: float) -> QPixmap:
         key = ((target_pw, target_ph), round(hi_dpr, 2), int(pix.cacheKey()))
