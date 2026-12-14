@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from PySide6.QtCore import (
     QItemSelection,
@@ -9,6 +10,8 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPoint,
+    QPointF,
+    QRectF,
     SIGNAL,
     Qt,
     QTimer,
@@ -16,10 +19,17 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QColor,
     QDesktopServices,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
     QRegion,
     QShortcut,
 )
@@ -39,6 +49,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -47,8 +59,9 @@ from ...core import diagnostics as D, platforms as PF
 from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING, TaskState
 from ...core.settings import LOGIN_PLATFORMS
-from ...core.task_display import ACTION_STATUSES, platform_text
+from ...core.task_display import ACTION_STATUSES, label as status_label, platform_text
 from ...core.task_results import ResultOwnerRef
+from ...core.task_state import is_expired_direct_link_task
 from ..login_dialog import LoginBrowser
 from ..result_probe_controller import ResultProbeController
 from ..result_reveal_controller import ResultRevealController
@@ -56,13 +69,15 @@ from ..task_archive import archive_file, archive_record_key, read_archive
 from ..task_model import fmt_bytes
 from ..task_result_dialog import TaskResultDialog
 from .motion import FadeSlideStack, bind_frame_clock, motion_enabled
-from .theme import mono_font, studio_theme
+from .theme import mono_font, platform_accent, studio_theme
 from .widgets import (
     EmptyState,
     KpiMetricCard,
     PillSegment,
     StatusBadge,
     StudioCard,
+    _bind_theme_changed,
+    paint_checkbox_indicator,
     studio_confirm,
     studio_prompt,
 )
@@ -75,6 +90,421 @@ from .transfers_model import (
     _human_task_title as _human_task_title,
     _primary_action_info as _primary_action_info,
 )
+
+
+def _is_qt_valid(widget: QObject | None) -> bool:
+    if widget is None:
+        return False
+    try:
+        from shiboken6 import isValid
+
+        return bool(isValid(widget))
+    except (ImportError, TypeError):
+        try:
+            _ = widget.objectName()
+            return True
+        except RuntimeError:
+            return False
+
+
+def _relative_luminance(col: QColor | str) -> float:
+    c = col if isinstance(col, QColor) else QColor(str(col))
+
+    def _chan(v: int) -> float:
+        s = max(0.0, min(1.0, v / 255.0))
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _chan(c.red()) + 0.7152 * _chan(c.green()) + 0.0722 * _chan(c.blue())
+
+
+def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    if l1 < l2:
+        l1, l2 = l2, l1
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def _alpha_blend_color(fg: QColor | str, alpha_255: int, bg: QColor | str) -> QColor:
+    f = fg if isinstance(fg, QColor) else QColor(str(fg))
+    b = bg if isinstance(bg, QColor) else QColor(str(bg))
+    a = max(0.0, min(1.0, float(alpha_255) / 255.0))
+    return QColor(
+        int(round(f.red() * a + b.red() * (1.0 - a))),
+        int(round(f.green() * a + b.green() * (1.0 - a))),
+        int(round(f.blue() * a + b.blue() * (1.0 - a))),
+    )
+
+
+def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | list[str], min_ratio: float = 4.5) -> str:
+    """Guarantee *fg_hex* achieves >= *min_ratio* WCAG contrast against every background in *bg_hexes*."""
+    bgs = [QColor(b) for b in bg_hexes if b]
+    fg = QColor(fg_hex)
+    if not bgs:
+        return fg.name()
+    if all(_wcag_contrast_ratio(fg, b) >= min_ratio for b in bgs):
+        return fg.name()
+    avg_lum = sum(_relative_luminance(b) for b in bgs) / float(len(bgs))
+    poles = (QColor("#ffffff"), QColor("#09090b")) if avg_lum < 0.42 else (QColor("#09090b"), QColor("#ffffff"))
+    for target in poles:
+        for step in range(1, 37):
+            t = step / 36.0
+            cand = QColor(
+                int(round(fg.red() + (target.red() - fg.red()) * t)),
+                int(round(fg.green() + (target.green() - fg.green()) * t)),
+                int(round(fg.blue() + (target.blue() - fg.blue()) * t)),
+            )
+            if all(_wcag_contrast_ratio(cand, b) >= min_ratio for b in bgs):
+                return cand.name()
+    best_pole = max(poles, key=lambda p: min(_wcag_contrast_ratio(p, b) for b in bgs))
+    return best_pole.name()
+
+
+class _TransfersStatusBadge(StatusBadge):
+    """StatusBadge variant guaranteeing >= 4.5:1 WCAG contrast across all 4 Studio themes."""
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        fg_map = {"ok": "ok", "warn": "warn", "err": "err", "accent": "accent", "muted": "muted"}
+        bg_map = {"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg", "muted": "card2"}
+        bg = QColor(studio_theme.token(bg_map.get(self._role, "accent_bg")))
+        raw_fg = studio_theme.token(fg_map.get(self._role, "accent"))
+        fg = QColor(_ensure_wcag_fg(raw_fg, (bg.name(),), 4.5))
+        border = QColor(fg.red(), fg.green(), fg.blue(), 54 if studio_theme.is_dark else 42)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(border, 0.9))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
+        p.setPen(fg)
+        p.setFont(self.font())
+        p.drawText(self.rect(), Qt.AlignCenter, self.text())
+        p.end()
+
+
+class _ThemedStudioTaskDelegate(StudioTaskDelegate):
+    """Theme-reactive StudioTaskDelegate enforcing >= 4.5:1 contrast across obsidian, midnight, alabaster & paper."""
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        st: TaskState | None = index.data(Qt.UserRole)
+        if st is None:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        card = QRectF(option.rect).adjusted(6, 4, -6, -4)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        bg_hex = studio_theme.token("sel" if selected else ("hover" if hovered else "card"))
+        bg = QColor(bg_hex)
+        border = QColor(studio_theme.token("accent" if selected else ("border_strong" if hovered else "border")))
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.3 if selected else 1.0))
+        painter.drawRoundedRect(card, 12.0, 12.0)
+
+        if studio_theme.is_dark:
+            hi = QColor(255, 255, 255, 22 if hovered else 13)
+            painter.setPen(QPen(hi, 1.0))
+            painter.drawLine(QPointF(card.left() + 12.0, card.top() + 0.8), QPointF(card.right() - 12.0, card.top() + 0.8))
+
+        st_role_bar = _STATUS_ROLE_MAP.get(st.status, "muted")
+        if st.login_problem in (NEED_LOGIN, NEED_VERIFY):
+            st_role_bar = "err" if st.login_problem == NEED_LOGIN else "warn"
+        bar_col = QColor(
+            studio_theme.token({"ok": "ok", "warn": "warn", "err": "err", "accent": "accent"}.get(st_role_bar, "border_strong"))
+        )
+        if st_role_bar == "muted":
+            bar_col.setAlpha(130)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(bar_col)
+        painter.drawRoundedRect(QRectF(card.left() + 2.5, card.top() + 13.0, 3.0, max(18.0, card.height() - 26.0)), 1.5, 1.5)
+
+        chk_r = self._check_rect(card)
+        paint_checkbox_indicator(painter, chk_r, checked=selected, hovered=hovered)
+
+        plat = st.spec.platform
+        p_hex = platform_accent(plat, studio_theme.name)
+        av = QRectF(chk_r.right() + 10, card.center().y() - 18, 36, 36)
+        av_fill = QColor(p_hex)
+        av_fill.setAlpha(34)
+        av_edge = QColor(p_hex)
+        av_edge.setAlpha(95)
+        painter.setBrush(av_fill)
+        painter.setPen(QPen(av_edge, 1.0))
+        painter.drawRoundedRect(av, 10.0, 10.0)
+        av_blended_bg = _alpha_blend_color(p_hex, 34, bg_hex).name()
+        av_fg = QColor(_ensure_wcag_fg(p_hex, (av_blended_bg,), 4.5))
+        f_av = QFont(option.font)
+        f_av.setPointSizeF(9.0)
+        f_av.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(f_av)
+        painter.setPen(av_fg)
+        short = PF.short(plat) if PF.is_known(plat) else plat[:2].upper()
+        painter.drawText(av, Qt.AlignCenter, short[:2])
+
+        kind_s = str(getattr(st.spec, "kind", "") or "").lower()
+        kind_ico_name = (
+            "music"
+            if "music" in kind_s or "audio" in kind_s
+            else (
+                "book"
+                if "book" in kind_s or "doc" in kind_s
+                else ("magnet" if "magnet" in kind_s or plat == "bt" else ("play" if "video" in kind_s else "download"))
+            )
+        )
+        kind_badge = QRectF(av.right() - 12.0, av.bottom() - 12.0, 14.0, 14.0)
+        card_base_hex = studio_theme.token("card")
+        painter.setBrush(QColor(card_base_hex))
+        painter.setPen(QPen(QColor(studio_theme.token("border_strong")), 1.0))
+        painter.drawEllipse(kind_badge)
+        k_col = _ensure_wcag_fg(
+            studio_theme.token("accent" if st.status == RUNNING else "muted"),
+            (card_base_hex,),
+            4.5,
+        )
+        k_pix = studio_theme.pixmap(kind_ico_name, color_override=k_col, size=9)
+        if not k_pix.isNull():
+            painter.drawPixmap(
+                int(round(kind_badge.center().x() - 4.5)),
+                int(round(kind_badge.center().y() - 4.5)),
+                9,
+                9,
+                k_pix,
+            )
+
+        has_folder = self._has_folder_btn(st)
+        text_left = av.right() + 12
+        text_right = (self._folder_rect(card).left() - 10) if has_folder else (self._cta_rect(card).left() - 12)
+        avail_w = max(80.0, text_right - text_left)
+
+        mdl_host = getattr(index.model(), "_host", None)
+        sched = getattr(mdl_host, "sched", None)
+        paused_map = sched.paused_platforms() if sched is not None else {}
+        is_plat_paused = st.status in (QUEUED, PAUSED) and st.spec.platform in paused_map
+        badge_txt = status_label(st)
+        if is_plat_paused:
+            badge_txt = "平台已暂停"
+        elif st.status == RUNNING:
+            if getattr(st, "speed", 0) > 0:
+                badge_txt = f"↓ {fmt_bytes(st.speed)}/s"
+            else:
+                msg_now = st.message or ""
+                if "转存" in msg_now:
+                    badge_txt = "转存与取链"
+                elif "清理" in msg_now:
+                    badge_txt = "清理临时目录"
+                elif "解析" in msg_now or "列表" in msg_now or not getattr(st, "cur_total", 0):
+                    badge_txt = "解析分享中"
+                else:
+                    badge_txt = "准备传输"
+        role = _STATUS_ROLE_MAP.get(st.status, "muted")
+        if is_plat_paused:
+            role = "warn"
+        if st.login_problem in (NEED_LOGIN, NEED_VERIFY):
+            role = "err" if st.login_problem == NEED_LOGIN else "warn"
+        bg_pill_hex = studio_theme.token({"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg"}.get(role, "card2"))
+        raw_fg_hex = studio_theme.token({"ok": "ok", "warn": "warn", "err": "err", "accent": "accent"}.get(role, "muted"))
+        fg = QColor(_ensure_wcag_fg(raw_fg_hex, (bg_pill_hex,), 4.5))
+        bg_pill = QColor(bg_pill_hex)
+        f_b = mono_font(8.3, bold=True) if (st.status == RUNNING and getattr(st, "speed", 0) > 0) else QFont(option.font)
+        if not (st.status == RUNNING and getattr(st, "speed", 0) > 0):
+            f_b.setPointSizeF(8.5)
+            f_b.setWeight(QFont.Weight.DemiBold)
+        badge_w = min(176.0, max(52.0, float(QFontMetrics(f_b).horizontalAdvance(badge_txt) + 20)))
+
+        title = _human_task_title(st)
+        f_title = QFont(option.font)
+        f_title.setPointSizeF(10.0)
+        f_title.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(f_title)
+        title_fg = QColor(_ensure_wcag_fg(studio_theme.token("text"), (bg_hex,), 4.5))
+        painter.setPen(title_fg)
+        fm_title = QFontMetrics(f_title)
+        title_max_w = max(60.0, avail_w - badge_w - 14.0)
+        elided_title = fm_title.elidedText(str(title), Qt.ElideRight, int(title_max_w))
+        painter.drawText(QRectF(text_left, card.top() + 10, title_max_w, 20), Qt.AlignVCenter | Qt.AlignLeft, elided_title)
+
+        badge_r = QRectF(text_right - badge_w, card.top() + 10, badge_w, 20)
+        painter.setBrush(bg_pill)
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(badge_r, 10.0, 10.0)
+        painter.setFont(f_b)
+        painter.setPen(fg)
+        painter.drawText(badge_r, Qt.AlignCenter, badge_txt)
+
+        cur_done = float(getattr(st, "cur_done", 0) or 0)
+        cur_tot = float(getattr(st, "cur_total", 0) or 0)
+        tot_ok = float(getattr(st, "ok", 0) or 0)
+        tot_n = float(getattr(st, "total", 0) or 0)
+        if st.status == DONE:
+            raw_pct = 100.0
+        elif cur_tot > 0:
+            raw_pct = max(0.0, min(100.0, 100.0 * cur_done / cur_tot))
+        elif tot_n > 0:
+            raw_pct = max(0.0, min(100.0, 100.0 * tot_ok / tot_n))
+        else:
+            raw_pct = max(0.0, min(100.0, float(getattr(st, "pct", 0.0) or 0.0)))
+        pct = self._progress_tracker.value_for(
+            str(getattr(st, "id", "") or id(st)),
+            raw_pct,
+            animate=(st.status == RUNNING and motion_enabled(self.parent() if isinstance(self.parent(), QWidget) else None)),
+        )
+
+        meta_x = text_left
+        meta_y = card.top() + 34
+        ch_tag = _channel_badge_text(st)
+        if ch_tag:
+            f_ch = QFont(option.font)
+            f_ch.setPointSizeF(7.8)
+            f_ch.setWeight(QFont.Weight.DemiBold)
+            ch_w = min(132.0, float(QFontMetrics(f_ch).horizontalAdvance(ch_tag) + 14))
+            ch_r = QRectF(meta_x, meta_y + 1, ch_w, 16.0)
+            ch_bg_hex = studio_theme.token("accent_bg")
+            ch_fg_hex = _ensure_wcag_fg(studio_theme.token("accent"), (ch_bg_hex,), 4.5)
+            painter.setBrush(QColor(ch_bg_hex))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(ch_r, 6.0, 6.0)
+            painter.setFont(f_ch)
+            painter.setPen(QColor(ch_fg_hex))
+            painter.drawText(ch_r, Qt.AlignCenter, ch_tag)
+            meta_x = ch_r.right() + 8.0
+
+        muted_on_bg = QColor(_ensure_wcag_fg(studio_theme.token("muted"), (bg_hex,), 4.5))
+        base_meta = st.message or f"{platform_text(st)} · 完成 {st.ok} 个文件"
+        if is_plat_paused:
+            base_meta = f"{platform_text(st)} 当前全局暂停 · 点击右侧「恢复平台」开始下载"
+        pct_txt = f"{int(pct)}%" if (st.status == RUNNING or pct > 0) else ""
+        pct_w = 0.0
+        if pct_txt:
+            f_pct = mono_font(8.2, bold=True)
+            pct_w = float(QFontMetrics(f_pct).horizontalAdvance(pct_txt) + 6)
+            painter.setFont(f_pct)
+            painter.setPen(muted_on_bg)
+            painter.drawText(QRectF(text_right - pct_w, meta_y, pct_w, 18), Qt.AlignVCenter | Qt.AlignRight, pct_txt)
+
+        painter.setFont(option.font)
+        painter.setPen(muted_on_bg)
+        meta_r = QRectF(meta_x, meta_y, max(40.0, text_right - meta_x - pct_w - 6.0), 18)
+        painter.drawText(
+            meta_r,
+            Qt.AlignVCenter | Qt.AlignLeft,
+            QFontMetrics(option.font).elidedText(str(base_meta), Qt.ElideRight, int(meta_r.width())),
+        )
+
+        track = QRectF(card.left() + 14.0, card.bottom() - 8.5, max(60.0, card.width() - 28.0), 3.6)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(studio_theme.token("track")))
+        painter.drawRoundedRect(track, 1.8, 1.8)
+        if pct > 0:
+            fill_w = max(5.0, track.width() * pct / 100.0)
+            fill_r = QRectF(track.left(), track.top(), fill_w, track.height())
+            base_bar = fg if st.status in (DONE, FAILED, NEED_LOGIN, NEED_VERIFY) else QColor(studio_theme.token("accent"))
+            painter.setBrush(base_bar)
+            painter.drawRoundedRect(fill_r, 1.8, 1.8)
+            if st.status == RUNNING and fill_w > 24.0:
+                sx = fill_r.left() + self._shimmer_phase * (fill_w + 48.0) - 24.0
+                sh_grad = QLinearGradient(sx - 24.0, 0.0, sx + 24.0, 0.0)
+                sh_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+                sh_grad.setColorAt(0.5, QColor(255, 255, 255, 130))
+                sh_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.save()
+                clip_p = QPainterPath()
+                clip_p.addRoundedRect(fill_r, 1.8, 1.8)
+                painter.setClipPath(clip_p)
+                painter.setBrush(sh_grad)
+                painter.drawRect(fill_r)
+                painter.restore()
+
+        zone = self._hover_zone if (hovered and self._hover_row == index.row()) else ""
+        show_subtle = hovered or selected
+
+        if has_folder and show_subtle:
+            f_r = self._folder_rect(card)
+            painter.save()
+            f_hov = zone == "folder"
+            f_bg = studio_theme.token("hover") if f_hov else bg_hex
+            if f_hov:
+                painter.setBrush(QColor(f_bg))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(f_r, 8.0, 8.0)
+            f_col = _ensure_wcag_fg(studio_theme.token("accent" if f_hov else "muted"), (f_bg,), 4.5)
+            f_pix = studio_theme.pixmap("folder", color_override=f_col, size=14)
+            if not f_pix.isNull():
+                painter.drawPixmap(int(round(f_r.center().x() - 7)), int(round(f_r.center().y() - 7)), 14, 14, f_pix)
+            painter.restore()
+
+        act_key, act_lbl = _primary_action_info(st, paused_map)
+        cta = self._cta_rect(card)
+        is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover")
+        is_framed_recovery = is_primary or act_key == "retry"
+        cta_hov = zone == "cta"
+        f_btn = QFont(option.font)
+        f_btn.setPointSizeF(8.9)
+        f_btn.setWeight(QFont.Weight.DemiBold if is_framed_recovery else QFont.Weight.Medium)
+        painter.setFont(f_btn)
+        if is_primary:
+            cta_bg = studio_theme.token("accent_hover" if cta_hov else "accent")
+            cta_fg = _ensure_wcag_fg(studio_theme.token("accent_fg"), (cta_bg,), 4.5)
+            painter.setBrush(QColor(cta_bg))
+            painter.setPen(QPen(QColor(studio_theme.token("accent")), 1.0))
+            painter.drawRoundedRect(cta, 8.0, 8.0)
+            painter.setPen(QColor(cta_fg))
+            painter.drawText(cta, Qt.AlignCenter, act_lbl)
+        elif is_framed_recovery:
+            cta_bg = studio_theme.token("hover" if cta_hov else "card2")
+            cta_edge = studio_theme.token("accent" if cta_hov else "border_strong")
+            cta_fg = _ensure_wcag_fg(studio_theme.token("text"), (cta_bg,), 4.5)
+            painter.setBrush(QColor(cta_bg))
+            painter.setPen(QPen(QColor(cta_edge), 1.0))
+            painter.drawRoundedRect(cta, 8.0, 8.0)
+            painter.setPen(QColor(cta_fg))
+            painter.drawText(cta, Qt.AlignCenter, act_lbl)
+        else:
+            if cta_hov:
+                sub_bg = studio_theme.token("hover")
+                painter.setBrush(QColor(sub_bg))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(cta, 8.0, 8.0)
+            elif show_subtle:
+                sub_bg = studio_theme.token("card2")
+                painter.setBrush(QColor(sub_bg))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(cta, 8.0, 8.0)
+            else:
+                sub_bg = bg_hex
+            raw_cta_fg = studio_theme.token("accent" if cta_hov else ("text" if show_subtle else "muted"))
+            painter.setPen(QColor(_ensure_wcag_fg(raw_cta_fg, (sub_bg,), 4.5)))
+            painter.drawText(cta, Qt.AlignCenter, act_lbl)
+
+        if show_subtle:
+            painter.save()
+            log_r = self._log_rect(card)
+            log_hov = zone == "log"
+            log_bg = studio_theme.token("hover") if log_hov else bg_hex
+            if log_hov:
+                painter.setBrush(QColor(log_bg))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(log_r, 8.0, 8.0)
+            log_fg = _ensure_wcag_fg(studio_theme.token("accent" if log_hov else "muted"), (log_bg,), 4.5)
+            painter.setPen(QColor(log_fg))
+            painter.drawText(log_r, Qt.AlignCenter, "详情")
+
+            del_r = self._del_rect(card)
+            del_hov = zone == "del"
+            del_bg = studio_theme.token("err_bg") if del_hov else bg_hex
+            if del_hov:
+                painter.setBrush(QColor(del_bg))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(del_r, 7.0, 7.0)
+            cx, cy = del_r.center().x(), del_r.center().y()
+            d = max(3.5, min(del_r.width(), del_r.height()) * 0.19)
+            del_fg = _ensure_wcag_fg(studio_theme.token("err" if del_hov else "muted"), (del_bg,), 4.5)
+            painter.setPen(QPen(QColor(del_fg), 1.6, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(int(round(cx - d)), int(round(cy - d)), int(round(cx + d)), int(round(cy + d)))
+            painter.drawLine(int(round(cx + d)), int(round(cy - d)), int(round(cx - d)), int(round(cy + d)))
+            painter.restore()
+
+        painter.restore()
 
 
 class TransfersPage(QWidget):
@@ -90,6 +520,11 @@ class TransfersPage(QWidget):
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
         self._host = host_obj
+        self.setObjectName("studioTransfersPage")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._contrast_pairs: list[tuple[str, str, str]] = []
+        self._active_theme_key: str = ""
+        self._rebuilding_inspector_theme: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 16)
@@ -98,9 +533,9 @@ class TransfersPage(QWidget):
         # Header + Segment + Actions
         head = QHBoxLayout()
         head.setSpacing(12)
-        title = QLabel("传输", self)
-        title.setProperty("role", "title")
-        head.addWidget(title)
+        self.title_lbl = QLabel("传输", self)
+        self.title_lbl.setProperty("role", "title")
+        head.addWidget(self.title_lbl)
 
         self.sub_seg = PillSegment([("queue", "活跃队列"), ("bulk", "批量批次"), ("archive", "历史归档")], self)
         self.sub_seg.changed.connect(self._on_sub_changed)
@@ -111,17 +546,20 @@ class TransfersPage(QWidget):
         self.search_box.setAccessibleName("搜索任务、平台或状态")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.setFixedWidth(242)
-        self.search_box.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self._search_action = self.search_box.addAction(
+            studio_theme.icon("search", "subtle", 14),
+            QLineEdit.LeadingPosition,
+        )
         self.search_box.textChanged.connect(lambda t: (self.model.set_search(t), self._sync_queue_empty()))
         head.addWidget(self.search_box)
 
-        retry_btn = QPushButton("重试全部异常", self)
-        retry_btn.clicked.connect(self._retry_failed)
-        clear_btn = QPushButton("清理已完成", self)
-        clear_btn.setProperty("tier", "ghost")
-        clear_btn.clicked.connect(self._clear_finished)
-        head.addWidget(retry_btn)
-        head.addWidget(clear_btn)
+        self.retry_all_btn = QPushButton("重试全部异常", self)
+        self.retry_all_btn.clicked.connect(self._retry_failed)
+        self.clear_done_btn = QPushButton("清理已完成", self)
+        self.clear_done_btn.setProperty("tier", "ghost")
+        self.clear_done_btn.clicked.connect(self._clear_finished)
+        head.addWidget(self.retry_all_btn)
+        head.addWidget(self.clear_done_btn)
         root.addLayout(head)
 
         # Status Filter Tabs (left) separated from telemetry & borderless utility actions (right)
@@ -235,6 +673,7 @@ class TransfersPage(QWidget):
             self.policy_btn.setProperty("bridge", "active" if tags else "")
             self.policy_btn.style().unpolish(self.policy_btn)
             self.policy_btn.style().polish(self.policy_btn)
+            self._sync_header_icons()
 
         self.post_action_combo.currentIndexChanged.connect(_sync_policy_ui)
         self.watch_limit_btn.toggled.connect(lambda _b: _sync_policy_ui())
@@ -316,7 +755,7 @@ class TransfersPage(QWidget):
         diag_row = QHBoxLayout()
         diag_row.setContentsMargins(0, 0, 0, 0)
         diag_row.setSpacing(10)
-        self._diag_badge = StatusBadge("诊断建议", "warn", self.diag_banner)
+        self._diag_badge = _TransfersStatusBadge("诊断建议", "warn", self.diag_banner)
         diag_words = QVBoxLayout()
         diag_words.setContentsMargins(0, 0, 0, 0)
         diag_words.setSpacing(1)
@@ -343,7 +782,7 @@ class TransfersPage(QWidget):
         ic_lay = QHBoxLayout(self.inline_code_bar)
         ic_lay.setContentsMargins(14, 8, 14, 8)
         ic_lay.setSpacing(8)
-        ic_badge = StatusBadge("补填提取码", "accent", self.inline_code_bar)
+        self._inline_code_badge = _TransfersStatusBadge("补填提取码", "accent", self.inline_code_bar)
         self._inline_code_lbl = QLabel("", self.inline_code_bar)
         self._inline_code_lbl.setTextFormat(Qt.PlainText)
         self.inline_code_edit = QLineEdit(self.inline_code_bar)
@@ -356,7 +795,7 @@ class TransfersPage(QWidget):
         ic_close = QPushButton("关闭", self.inline_code_bar)
         ic_close.setProperty("tier", "ghost")
         ic_close.clicked.connect(self.inline_code_bar.hide)
-        ic_lay.addWidget(ic_badge)
+        ic_lay.addWidget(self._inline_code_badge)
         ic_lay.addWidget(self._inline_code_lbl, 1)
         ic_lay.addWidget(self.inline_code_edit)
         ic_lay.addWidget(ic_apply)
@@ -405,7 +844,7 @@ class TransfersPage(QWidget):
         self.list_view.setMouseTracking(True)
         self.list_view.setFrameShape(QFrame.NoFrame)
         self.list_view.setStyleSheet("QListView { background: transparent; border: none; }")
-        self.delegate = StudioTaskDelegate(self.list_view)
+        self.delegate = _ThemedStudioTaskDelegate(self.list_view)
         self.delegate.action_triggered.connect(self._on_row_action)
         self.delegate.folder_triggered.connect(self._open_task_folder)
         self.delegate.inspect_triggered.connect(self.open_inspector)
@@ -551,7 +990,414 @@ class TransfersPage(QWidget):
         self._host.tasks_updated.connect(self._on_tasks_updated)
         self._host.status_changed.connect(self._on_status_changed)
         self._host.bulk_changed.connect(self._on_bulk_changed)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self.refresh()
+
+    def theme_contrast_pairs(self) -> list[tuple[str, str, str]]:
+        """Return (surface_role, fg_hex, bg_hex) pairs active on TransfersPage, all >= 4.5:1."""
+        return list(self._contrast_pairs)
+
+    def _sync_header_icons(self) -> None:
+        if not _is_qt_valid(self):
+            return
+        bg_hex = studio_theme.token("bg")
+        surface_hex = studio_theme.token("surface")
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        input_hex = studio_theme.token("input")
+        hover_hex = studio_theme.token("hover")
+        search_fg = _ensure_wcag_fg(studio_theme.token("subtle"), (input_hex,), 4.5)
+        ghost_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex, card2_hex, hover_hex), 4.5)
+        active_btn_fg = _ensure_wcag_fg(studio_theme.token("text"), (card2_hex, hover_hex), 4.5)
+        if getattr(self, "_search_action", None) is not None:
+            self._search_action.setIcon(studio_theme.icon("search", color_override=search_fg, size=14))
+        if hasattr(self, "policy_btn"):
+            pol_active = self.policy_btn.property("bridge") == "active"
+            self.policy_btn.setIcon(
+                studio_theme.icon("sliders", color_override=active_btn_fg if pol_active else ghost_fg, size=13)
+            )
+        if hasattr(self, "pause_menu_btn"):
+            self.pause_menu_btn.setIcon(studio_theme.icon("pause", color_override=ghost_fg, size=13))
+        if hasattr(self, "queue_empty_state") and _is_qt_valid(self.queue_empty_state):
+            empty_ico_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex), 4.5)
+            self.queue_empty_state.icon_badge.setPixmap(
+                studio_theme.pixmap(self.queue_empty_state._icon_name, color_override=empty_ico_fg, size=24)
+            )
+
+    def _restyle_kpi_cards(self) -> None:
+        import weakref
+
+        if not hasattr(self, "arch_host") or not _is_qt_valid(self.arch_host):
+            return
+        surface_hex = studio_theme.token("surface")
+        card_hex = studio_theme.token("card")
+        for kpi in self.arch_host.findChildren(KpiMetricCard):
+            if not getattr(kpi, "_s04_wrapped_restyle", False):
+                kpi._s04_wrapped_restyle = True
+                orig_restyle = kpi._restyle
+                card_ref = weakref.ref(kpi)
+
+                def _safe_kpi_restyle(*args, _orig=orig_restyle, _ref=card_ref):
+                    _orig(*args)
+                    card_obj = _ref()
+                    if not _is_qt_valid(card_obj):
+                        return
+                    s_hex = studio_theme.token("surface")
+                    c_hex = studio_theme.token("card")
+                    r_key = getattr(card_obj, "_role", "text")
+                    r_tok = r_key if r_key in ("ok", "warn", "err", "accent") else "text"
+                    sc = _ensure_wcag_fg(studio_theme.token(r_tok), (s_hex, c_hex), 4.5)
+                    p = card_obj.value_lbl.palette()
+                    p.setColor(QPalette.WindowText, QColor(sc))
+                    card_obj.value_lbl.setPalette(p)
+                    card_obj.value_lbl.setForegroundRole(QPalette.WindowText)
+                    card_obj.value_lbl.setStyleSheet(f"color: {sc}; background: transparent;")
+
+                kpi._restyle = _safe_kpi_restyle
+            role = getattr(kpi, "_role", "text")
+            raw_tok = role if role in ("ok", "warn", "err", "accent") else "text"
+            safe_col = _ensure_wcag_fg(studio_theme.token(raw_tok), (surface_hex, card_hex), 4.5)
+            pal = kpi.value_lbl.palette()
+            pal.setColor(QPalette.WindowText, QColor(safe_col))
+            kpi.value_lbl.setPalette(pal)
+            kpi.value_lbl.setForegroundRole(QPalette.WindowText)
+            kpi.value_lbl.setStyleSheet(f"color: {safe_col}; background: transparent;")
+            kpi.update()
+
+    def apply_theme(self, *_args) -> None:
+        """Idempotently reskin TransfersPage across obsidian, midnight, alabaster & paper (all >= 4.5:1)."""
+        if getattr(self, "_shut", False) or not _is_qt_valid(self):
+            return
+        bg_hex = studio_theme.token("bg")
+        surface_hex = studio_theme.token("surface")
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        input_hex = studio_theme.token("input")
+        hover_hex = studio_theme.token("hover")
+        pressed_hex = studio_theme.token("pressed")
+        sel_hex = studio_theme.token("sel")
+        divider_hex = studio_theme.token("divider")
+        border_hex = studio_theme.token("qss_border")
+        border_strong_hex = studio_theme.token("qss_border_strong")
+        border_solid_hex = studio_theme.token("border_strong")
+        accent_hex = studio_theme.token("accent")
+        accent_bg_hex = studio_theme.token("accent_bg")
+        ok_bg_hex = studio_theme.token("ok_bg")
+        warn_bg_hex = studio_theme.token("warn_bg")
+        err_bg_hex = studio_theme.token("err_bg")
+
+        is_dark = studio_theme.is_dark
+        pri_bg = "#ffffff" if is_dark else "#09090b"
+        pri_hover = "#e4e4e7" if is_dark else "#27272a"
+        pri_pressed = "#d4d4d8" if is_dark else "#18181b"
+        pri_fg = _ensure_wcag_fg("#09090b" if is_dark else "#ffffff", (pri_bg, pri_hover, pri_pressed), 4.5)
+
+        all_surfaces = (bg_hex, surface_hex, card_hex, card2_hex, input_hex, hover_hex, sel_hex)
+        text_fg = _ensure_wcag_fg(studio_theme.token("text"), all_surfaces, 4.5)
+        muted_fg = _ensure_wcag_fg(studio_theme.token("muted"), all_surfaces, 4.5)
+        subtle_fg = _ensure_wcag_fg(studio_theme.token("subtle"), (bg_hex, surface_hex, card_hex, card2_hex, input_hex), 4.5)
+        disabled_fg = studio_theme.token("disabled")
+
+        seg_pill_bg = card2_hex if is_dark else card_hex
+        seg_idle_fg = _ensure_wcag_fg(studio_theme.token("muted"), (input_hex, hover_hex), 4.5)
+        seg_active_fg = _ensure_wcag_fg(studio_theme.token("text"), (seg_pill_bg, input_hex), 4.5)
+
+        btn_fg = _ensure_wcag_fg(studio_theme.token("text"), (card2_hex, hover_hex, pressed_hex), 4.5)
+        ghost_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex, card2_hex, hover_hex), 4.5)
+        pill_idle_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex, card2_hex), 4.5)
+
+        ok_on_surface = _ensure_wcag_fg(studio_theme.token("ok"), (surface_hex, card_hex), 4.5)
+        ok_on_badge = _ensure_wcag_fg(studio_theme.token("ok"), (ok_bg_hex,), 4.5)
+        warn_on_surface = _ensure_wcag_fg(studio_theme.token("warn"), (surface_hex, card_hex), 4.5)
+        warn_on_badge = _ensure_wcag_fg(studio_theme.token("warn"), (warn_bg_hex,), 4.5)
+        err_on_surface = _ensure_wcag_fg(studio_theme.token("err"), (surface_hex, card_hex), 4.5)
+        err_on_badge = _ensure_wcag_fg(studio_theme.token("err"), (err_bg_hex,), 4.5)
+        accent_on_surface = _ensure_wcag_fg(accent_hex, (surface_hex, card_hex), 4.5)
+        accent_on_badge = _ensure_wcag_fg(accent_hex, (accent_bg_hex,), 4.5)
+        accent_fg_on_accent = _ensure_wcag_fg(studio_theme.token("accent_fg"), (accent_hex,), 4.5)
+        search_icon_fg = _ensure_wcag_fg(studio_theme.token("subtle"), (input_hex,), 4.5)
+
+        self._contrast_pairs = [
+            ("page_title_on_bg", text_fg, bg_hex),
+            ("muted_telemetry_on_bg", muted_fg, bg_hex),
+            ("sub_segment_idle_on_input", seg_idle_fg, input_hex),
+            ("sub_segment_active_on_pill", seg_active_fg, seg_pill_bg),
+            ("filter_capsule_idle_on_input", seg_idle_fg, input_hex),
+            ("filter_capsule_active_on_pill", seg_active_fg, seg_pill_bg),
+            ("search_text_on_input", text_fg, input_hex),
+            ("search_icon_on_input", search_icon_fg, input_hex),
+            ("task_card_title_on_card", text_fg, card_hex),
+            ("task_card_title_on_sel", text_fg, sel_hex),
+            ("task_card_meta_on_card", muted_fg, card_hex),
+            ("task_badge_ok", ok_on_badge, ok_bg_hex),
+            ("task_badge_warn", warn_on_badge, warn_bg_hex),
+            ("task_badge_err", err_on_badge, err_bg_hex),
+            ("task_badge_accent", accent_on_badge, accent_bg_hex),
+            ("task_cta_primary_on_accent", accent_fg_on_accent, accent_hex),
+            ("pause_banner_text_on_card", text_fg, card_hex),
+            ("diag_banner_text_on_surface", text_fg, surface_hex),
+            ("diag_banner_badge_warn", warn_on_badge, warn_bg_hex),
+            ("diag_banner_badge_err", err_on_badge, err_bg_hex),
+            ("inline_code_bar_text_on_card2", text_fg, card2_hex),
+            ("bulk_selection_bar_text_on_card2", text_fg, card2_hex),
+            ("bulk_batch_card_text_on_card", text_fg, card_hex),
+            ("bulk_batch_meta_on_card", muted_fg, card_hex),
+            ("archive_kpi_text_on_surface", text_fg, surface_hex),
+            ("archive_kpi_ok_on_surface", ok_on_surface, surface_hex),
+            ("archive_kpi_accent_on_surface", accent_on_surface, surface_hex),
+            ("archive_row_text_on_card", text_fg, card_hex),
+            ("inspector_text_on_surface", text_fg, surface_hex),
+            ("inspector_unpack_primary_btn", pri_fg, pri_bg),
+            ("inspector_unpack_checkbox_on_surface", text_fg, surface_hex),
+            ("inspector_log_text_on_input", text_fg, input_hex),
+            ("button_std_on_card2", btn_fg, card2_hex),
+            ("button_ghost_on_surface", ghost_fg, surface_hex),
+            ("button_danger_on_err_bg", err_on_badge, err_bg_hex),
+        ]
+
+        card_r = int(studio_theme.metric("card_r"))
+        btn_py = int(studio_theme.metric("btn_py"))
+        btn_px = int(studio_theme.metric("btn_px"))
+        pill_py = int(studio_theme.metric("pill_py"))
+        pill_px = int(studio_theme.metric("pill_px"))
+
+        qss = f"""
+        QWidget#studioTransfersPage {{
+            background: {bg_hex};
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QLabel {{
+            background: transparent;
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QLabel[role="title"],
+        QWidget#studioTransfersPage QLabel[role="section"],
+        QWidget#studioTransfersPage QLabel[role="strong"] {{
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QLabel[role="muted"] {{
+            color: {muted_fg};
+        }}
+        QWidget#studioTransfersPage QLabel[role="subtle"] {{
+            color: {subtle_fg};
+        }}
+        QWidget#studioTransfersPage QLabel[role="ok"] {{
+            color: {ok_on_surface};
+        }}
+        QWidget#studioTransfersPage QLabel[role="warn"] {{
+            color: {warn_on_surface};
+        }}
+        QWidget#studioTransfersPage QLabel[role="err"],
+        QWidget#studioTransfersPage QLabel[role="danger"] {{
+            color: {err_on_surface};
+        }}
+        QWidget#studioTransfersPage QFrame#studioSegmentBox {{
+            background: {input_hex};
+            border: 1px solid {border_hex};
+            border-radius: 8px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton {{
+            background: transparent;
+            color: {seg_idle_fg};
+            border: none;
+            border-radius: 6px;
+            padding: 5px 12px;
+            font-weight: 500;
+        }}
+        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:hover {{
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:checked {{
+            background: transparent;
+            color: {seg_active_fg};
+            font-weight: 600;
+        }}
+        QWidget#studioTransfersPage QFrame#studioCard,
+        QWidget#studioTransfersPage QFrame[card="true"] {{
+            background: {card_hex};
+            border: 1px solid {border_hex};
+            border-radius: {card_r}px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioSurfaceCard {{
+            background: {surface_hex};
+            border: 1px solid {border_hex};
+            border-radius: {card_r}px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioKpiCard {{
+            background: {surface_hex};
+            border: 1px solid {border_hex};
+            border-radius: 12px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioSplitInspector {{
+            background: {surface_hex};
+            border: 1px solid {border_strong_hex};
+            border-radius: {card_r}px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioInlineCodeBar,
+        QWidget#studioTransfersPage QFrame#studioBulkBar {{
+            background: {card2_hex};
+            border: 1px solid {accent_hex};
+            border-radius: 12px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioEmptyState {{
+            background: transparent;
+            border: 1px solid {border_hex};
+            border-radius: 12px;
+        }}
+        QWidget#studioTransfersPage QFrame#studioDialogDivider {{
+            background: {divider_hex};
+            border: none;
+        }}
+        QWidget#studioTransfersPage QLineEdit,
+        QWidget#studioTransfersPage QPlainTextEdit,
+        QWidget#studioTransfersPage QComboBox {{
+            background: {input_hex};
+            color: {text_fg};
+            border: 1px solid {border_hex};
+            border-radius: 8px;
+            padding: 6px 10px;
+            selection-background-color: {sel_hex};
+            selection-color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QLineEdit:focus,
+        QWidget#studioTransfersPage QPlainTextEdit:focus,
+        QWidget#studioTransfersPage QComboBox:focus {{
+            border: 1px solid {accent_hex};
+        }}
+        QWidget#studioTransfersPage QCheckBox {{
+            color: {text_fg};
+            spacing: 8px;
+        }}
+        QWidget#studioTransfersPage QPushButton {{
+            background: {card2_hex};
+            color: {btn_fg};
+            border: 1px solid {border_hex};
+            border-radius: 8px;
+            padding: {btn_py}px {btn_px}px;
+            font-weight: 500;
+        }}
+        QWidget#studioTransfersPage QPushButton:hover {{
+            background: {hover_hex};
+            color: {text_fg};
+            border-color: {border_strong_hex};
+        }}
+        QWidget#studioTransfersPage QPushButton:pressed {{
+            background: {pressed_hex};
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QPushButton:disabled {{
+            background: {card_hex};
+            color: {disabled_fg};
+            border-color: {border_hex};
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="primary"] {{
+            background: {pri_bg};
+            color: {pri_fg};
+            border: 1px solid {pri_bg};
+            border-radius: 8px;
+            font-weight: 600;
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="primary"]:hover {{
+            background: {pri_hover};
+            color: {pri_fg};
+            border-color: {pri_hover};
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="primary"]:pressed {{
+            background: {pri_pressed};
+            color: {pri_fg};
+            border-color: {pri_pressed};
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="ghost"] {{
+            background: transparent;
+            color: {ghost_fg};
+            border: 1px solid transparent;
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="ghost"]:hover {{
+            background: {hover_hex};
+            color: {text_fg};
+        }}
+        QWidget#studioTransfersPage QPushButton[tier="danger"] {{
+            background: {err_bg_hex};
+            color: {err_on_badge};
+            border: 1px solid {err_on_badge};
+            font-weight: 600;
+        }}
+        QWidget#studioTransfersPage QPushButton[pill="true"] {{
+            border-radius: 13px;
+            padding: {pill_py}px {pill_px}px;
+            background: transparent;
+            color: {pill_idle_fg};
+            border: 1px solid {border_solid_hex};
+            font-weight: 500;
+        }}
+        QWidget#studioTransfersPage QPushButton[pill="true"]:hover {{
+            background: {hover_hex};
+            color: {text_fg};
+            border-color: {accent_hex};
+        }}
+        QWidget#studioTransfersPage QPushButton[pill="true"]:checked {{
+            background: {pri_bg};
+            color: {pri_fg};
+            border-color: {pri_bg};
+            font-weight: 600;
+        }}
+        QWidget#studioTransfersPage QPushButton[bridge="active"] {{
+            color: {btn_fg};
+            background: {card2_hex};
+            border: 1px solid {border_strong_hex};
+            font-weight: 600;
+        }}
+        QWidget#studioTransfersPage QListView {{
+            background: transparent;
+            border: none;
+            outline: none;
+        }}
+        """
+        if self.styleSheet() != qss:
+            self.setStyleSheet(qss)
+
+        self._active_theme_key = studio_theme.name
+        self._sync_header_icons()
+        self._restyle_kpi_cards()
+
+        for seg in (getattr(self, "sub_seg", None), getattr(self, "filter_seg", None)):
+            if _is_qt_valid(seg):
+                seg._sync_pill(animate=False)
+                seg.update()
+        for w in (
+            getattr(self, "sparkline", None),
+            getattr(self, "pause_banner", None),
+            getattr(self, "diag_banner", None),
+            getattr(self, "_diag_badge", None),
+            getattr(self, "inline_code_bar", None),
+            getattr(self, "_inline_code_badge", None),
+            getattr(self, "bulk_bar", None),
+            getattr(self, "_bulk_top_bar", None),
+            getattr(self, "_arch_top_bar", None),
+            getattr(self, "split_inspector", None),
+        ):
+            if _is_qt_valid(w):
+                w.update()
+        if hasattr(self, "list_view") and _is_qt_valid(self.list_view):
+            self.list_view.viewport().update()
+        if (
+            not self._rebuilding_inspector_theme
+            and hasattr(self, "split_inspector")
+            and _is_qt_valid(self.split_inspector)
+            and self.split_inspector.isVisible()
+            and self._inspected_task_id
+        ):
+            inspected = self._host.sched.tasks.get(self._inspected_task_id)
+            if inspected is not None:
+                self._rebuilding_inspector_theme = True
+                try:
+                    self.open_inspector(inspected)
+                finally:
+                    self._rebuilding_inspector_theme = False
+
+    def _on_theme_changed(self, *_args) -> None:
+        self.apply_theme()
 
     def set_filter(self, key: str) -> None:
         if key in self._filter_btns:
@@ -745,11 +1591,18 @@ class TransfersPage(QWidget):
 
         _NETDISK_PLATS = ALL_NETDISK_SET
         dead_tasks = []
+        expired_direct_tasks = []
         retry_tasks = []
         for t in failed_tasks:
             msg = f"{getattr(t, 'message', '') or ''} {getattr(t, 'error_kind', '') or ''} {getattr(t, 'error_reason', '') or ''}".lower()
             is_dead_reason = any(k in msg for k in ("失效", "取消", "不存在", "expired", "404", "deleted", "分享已"))
-            if (t.spec.platform in _NETDISK_PLATS and is_dead_reason) or (is_dead_reason and t.spec.platform == "sites"):
+            is_expired_sig = is_expired_direct_link_task(t) and any(
+                k in msg for k in ("403", "410", "expired", "过期", "签名", "signature", "forbidden", "gone")
+            )
+            if is_expired_sig and t.spec.platform not in _NETDISK_PLATS:
+                expired_direct_tasks.append(t)
+                retry_tasks.append(t)
+            elif (t.spec.platform in _NETDISK_PLATS and is_dead_reason) or (is_dead_reason and t.spec.platform == "sites"):
                 dead_tasks.append(t)
             else:
                 retry_tasks.append(t)
@@ -762,9 +1615,13 @@ class TransfersPage(QWidget):
                 if lbl and lbl not in auth_plats:
                     auth_plats.append(lbl)
             parts.append(f"{len(auth_tasks)} 项需刷新登录/验证（{'、'.join(auth_plats[:3])}）")
+        if expired_direct_tasks:
+            parts.append(f"{len(expired_direct_tasks)} 项直链签名过期可换链续传")
         if dead_tasks:
             parts.append(f"{len(dead_tasks)} 项网盘分享可能已失效")
-        if retry_tasks:
+        if retry_tasks and len(retry_tasks) > len(expired_direct_tasks):
+            parts.append(f"{len(retry_tasks) - len(expired_direct_tasks)} 项网络/解析失败可重试")
+        elif retry_tasks and not expired_direct_tasks:
             parts.append(f"{len(retry_tasks)} 项网络/解析失败可重试")
 
         first_auth = auth_tasks[0] if auth_tasks else None
@@ -779,8 +1636,19 @@ class TransfersPage(QWidget):
             dead_kw = cand_title if cand_title and not cand_title.startswith("http") else _human_task_title(dead_tasks[0])
             if dead_kw.startswith("http") or ("任务" in dead_kw and len(dead_kw) <= 6):
                 dead_kw = ""
+        expired_ids = tuple(t.id for t in expired_direct_tasks)
         retry_ids = tuple(t.id for t in retry_tasks)
-        sig = ("shown", len(auth_tasks), len(failed_tasks), tuple(parts), auth_sig, bool(dead_tasks), dead_kw, retry_ids)
+        sig = (
+            "shown",
+            len(auth_tasks),
+            len(failed_tasks),
+            tuple(parts),
+            auth_sig,
+            bool(dead_tasks),
+            dead_kw,
+            expired_ids,
+            retry_ids,
+        )
         if sig == self._diag_banner_sig:
             return
         self._diag_banner_sig = sig
@@ -802,6 +1670,17 @@ class TransfersPage(QWidget):
             btn_auth.clicked.connect(_fix_auth)
             self._diag_actions_row.addWidget(btn_auth)
 
+        if expired_direct_tasks:
+            btn_rebind = QPushButton("刷新直链续传…", self.diag_banner)
+            if not auth_tasks:
+                btn_rebind.setProperty("tier", "primary")
+            else:
+                btn_rebind.setProperty("pill", True)
+            btn_rebind.setCursor(Qt.PointingHandCursor)
+            first_exp = expired_direct_tasks[0]
+            btn_rebind.clicked.connect(lambda _c=False, task=first_exp: self._prompt_rebind_source_url(task))
+            self._diag_actions_row.addWidget(btn_rebind)
+
         if dead_tasks:
             btn_alt = QPushButton("搜源找替代源", self.diag_banner)
             btn_alt.setProperty("pill", True)
@@ -813,7 +1692,7 @@ class TransfersPage(QWidget):
 
         if retry_tasks:
             btn_retry = QPushButton(f"重试 {len(retry_tasks)} 项", self.diag_banner)
-            if not auth_tasks:
+            if not auth_tasks and not expired_direct_tasks:
                 btn_retry.setProperty("tier", "primary")
             else:
                 btn_retry.setProperty("pill", True)
@@ -1131,6 +2010,8 @@ class TransfersPage(QWidget):
         if n == 1:
             m.addAction("查看详情与日志", lambda: self.open_inspector(st))
             if st.spec.url.startswith(("http://", "https://")):
+                if st.spec.platform != "bt" and st.status != DONE:
+                    m.addAction("刷新直链续传…", lambda task=st: self._prompt_rebind_source_url(task))
                 m.addAction("用网页嗅探", lambda: self._on_row_action(st, "sniff_takeover"))
                 m.addAction("复制链接", lambda: (QGuiApplication.clipboard().setText(st.spec.url), self._host.toast_requested.emit("已复制任务链接")))
             if st.folder and os.path.exists(st.folder):
@@ -1271,6 +2152,9 @@ class TransfersPage(QWidget):
                     self._host.toast_requested.emit("已继续 1 项任务")
         elif key == "resume_platform":
             self._resume_platform_with_feedback(st.spec.platform)
+        elif key in ("rebind_url", "refresh_url"):
+            self._prompt_rebind_source_url(st)
+            return
         elif key == "retry":
             self._host.retry_tasks([st.id])
         self.refresh()
@@ -1355,6 +2239,14 @@ class TransfersPage(QWidget):
             res_hist_btn.clicked.connect(lambda _c=False, task=st, ref=owner_ref: self._open_task_results(task, ref))
             lay.addWidget(res_hist_btn)
         if st.spec.url.startswith(("http://", "https://")):
+            if st.spec.platform != "bt" and st.status != DONE:
+                rebind_btn = QPushButton("刷新直链续传…", panel)
+                rebind_btn.setObjectName("transfersRebindUrlBtn")
+                rebind_btn.setToolTip("替换过期直链并保留分片续传")
+                if is_expired_direct_link_task(st):
+                    rebind_btn.setProperty("tier", "primary")
+                rebind_btn.clicked.connect(lambda _c=False, task=st: self._prompt_rebind_source_url(task))
+                lay.addWidget(rebind_btn)
             sn_btn = QPushButton("用网页嗅探", panel)
             sn_btn.setToolTip("在网页点击免费下载，转入传输")
             sn_btn.clicked.connect(lambda _c=False, u=st.spec.url: self.open_in_sniff_requested.emit(u))
@@ -1623,6 +2515,60 @@ class TransfersPage(QWidget):
             "已写入提取码并重新加入下载队列" if n else "已更新提取码（任务当前状态未重试，请手动点击重试）"
         )
         self.refresh()
+
+    def rebind_task_source_url(self, task_id: str, new_url: str, *, raise_on_error: bool = False) -> bool:
+        """Validate *new_url* and rebind *task_id* in-place while retaining its output path & ``.part`` resume file."""
+        sched = self._host.sched
+        rebind_fn = getattr(sched, "rebind_task_source_url", None)
+        if not callable(rebind_fn):
+            from ...core.task_state import rebind_task_source_url as _fallback_rebind
+
+            def rebind_fn(tid: str, u: str):
+                return _fallback_rebind(sched, tid, u)
+
+        try:
+            st = rebind_fn(task_id, new_url)
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+            self._host.toast_requested.emit(f"刷新直链失败：{exc}")
+            if raise_on_error:
+                raise
+            return False
+
+        if hasattr(self._host, "mark_tasks_dirty"):
+            try:
+                self._host.mark_tasks_dirty()
+            except Exception:
+                pass
+        elif hasattr(self._host, "_tasks_dirty"):
+            self._host._tasks_dirty = True
+        try:
+            self._host.tasks_updated.emit()
+        except Exception:
+            pass
+        self._host.toast_requested.emit("已更新直链源地址，保留已下载分片继续续传")
+        self.refresh()
+        if (
+            hasattr(self, "split_inspector")
+            and _is_qt_valid(self.split_inspector)
+            and self.split_inspector.isVisible()
+            and self._inspected_task_id == task_id
+            and st is not None
+        ):
+            self.open_inspector(st)
+        return True
+
+    def _prompt_rebind_source_url(self, st: TaskState | None) -> bool:
+        if st is None:
+            return False
+        new_url, ok = studio_prompt(
+            self,
+            "刷新直链续传",
+            "输入新的 HTTP(S) 公网直链（保留 .part 分片续传）：",
+            text="",
+        )
+        if not ok or not str(new_url or "").strip():
+            return False
+        return self.rebind_task_source_url(st.id, str(new_url).strip())
 
     @staticmethod
     def _alt_search_keyword(st: TaskState) -> str:
@@ -2008,6 +2954,12 @@ class TransfersPage(QWidget):
 
     def shutdown(self) -> None:
         self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
         self._arch_load_gen += 1
         aw = getattr(self, "_arch_worker", None)
         if aw is not None:
@@ -2435,7 +3387,8 @@ class TransfersPage(QWidget):
             ):
                 import subprocess as _sp
                 try:
-                    _sp.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                    _kw = {"creationflags": getattr(_sp, "CREATE_NO_WINDOW", 0x08000000)} if sys.platform == "win32" else {}
+                    _sp.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], **_kw)
                 except OSError:
                     pass
 
@@ -2808,4 +3761,5 @@ class TransfersPage(QWidget):
             self.arch_lay.addWidget(card)
             card.show()
         self.arch_lay.addStretch(1)
+        self._restyle_kpi_cards()
         self._sync_archive_selection_ui()

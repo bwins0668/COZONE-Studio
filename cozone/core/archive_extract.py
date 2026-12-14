@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import dataclass
 import hashlib
 import hmac
+import inspect
 import io
 import os
 from pathlib import Path
@@ -17,6 +18,55 @@ import sys
 from typing import Iterable
 import zipfile
 import zlib
+
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+
+
+def _win32_creationflags(existing_flags: int = 0) -> int:
+    """Bitwise-merge CREATE_NO_WINDOW into *existing_flags* on win32 without clobbering existing flags."""
+    flags = int(existing_flags or 0)
+    if sys.platform == "win32":
+        flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW))
+    return flags
+
+
+def _accepts_creationflags(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "creationflags":
+            return True
+    return False
+
+
+def _subprocess_nowindow_kwargs(kwargs: dict | None = None, *, existing_flags: int = 0, target_fn=None) -> dict:
+    """Return subprocess kwargs with CREATE_NO_WINDOW merged on win32 while remaining compatible with narrow mocks."""
+    out = dict(kwargs or {})
+    merged = int(out.pop("creationflags", 0) or 0) | int(existing_flags or 0)
+    if sys.platform == "win32":
+        merged = _win32_creationflags(merged)
+        if target_fn is None or _accepts_creationflags(target_fn):
+            out["creationflags"] = merged
+    elif merged and (target_fn is None or _accepts_creationflags(target_fn)):
+        out["creationflags"] = merged
+    return out
+
+
+def _run_no_window(cmd, *args, **kwargs):
+    fn = subprocess.run
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _popen_no_window(cmd, *args, **kwargs):
+    fn = subprocess.Popen
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _check_output_no_window(cmd, *args, **kwargs):
+    fn = subprocess.check_output
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
 
 MAX_EXTRACT_FILES = 2000
 MAX_EXTRACT_BYTES = 4 * 1024 ** 3
@@ -248,7 +298,7 @@ def detect_bsdtar_binary() -> str:
             candidates.append(found)
     for cand in candidates:
         try:
-            proc = subprocess.run(
+            proc = _run_no_window(
                 [cand, "--version"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -636,7 +686,7 @@ def _extract_with_bsdtar(
     if suf in (".7z", ".rar") and password:
         raise ValueError(f"加密的 {suf} 压缩包解压需要本机安装 7-Zip（系统内置 tar 不支持带口令解压 .7z/.rar）")
     pass_args = ["--passphrase", password] if password else []
-    proc_t = subprocess.run(
+    proc_t = _run_no_window(
         [tar_bin, *pass_args, "-tf", str(src)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -661,7 +711,7 @@ def _extract_with_bsdtar(
         if rel.startswith("/") or ".." in rel.split("/") or (len(rel) >= 2 and rel[1] == ":"):
             raise ValueError(f"压缩包包含不安全路径（Zip-Slip 已拦截）：{rel}")
 
-    proc_v = subprocess.run(
+    proc_v = _run_no_window(
         [tar_bin, *pass_args, "-tvf", str(src)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -690,7 +740,7 @@ def _extract_with_bsdtar(
             before_entries = None
     target_root.mkdir(parents=True, exist_ok=True)
     try:
-        proc_x = subprocess.run(
+        proc_x = _run_no_window(
             [tar_bin, *pass_args, "-xf", str(src), "-C", str(target_root)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1142,7 +1192,7 @@ def extract_archive_safely(
     # path traversal, zip bombs, and symbolic-link members are rejected up front.
     # Always pass -p<password> (even -p with empty password) plus stdin=DEVNULL so 7z never prompts interactively.
     list_cmd = [bin_7z, "l", "-slt", "-y", f"-p{password}", str(src)]
-    proc_l = subprocess.run(
+    proc_l = _run_no_window(
         list_cmd,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -1217,7 +1267,7 @@ def extract_archive_safely(
     target_root.mkdir(parents=True, exist_ok=True)
     ext_cmd = [bin_7z, "x", "-y", f"-p{password}", f"-o{target_root}", str(src)]
     try:
-        proc_x = subprocess.run(
+        proc_x = _run_no_window(
             ext_cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
