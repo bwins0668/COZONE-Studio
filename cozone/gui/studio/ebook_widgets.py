@@ -43,6 +43,7 @@ from ...core.ebook_ast import (
 )
 from ..qthreads import FnWorker, disconnect_all, release
 from .motion import attach_console_hover
+from . import theme as _theme_mod
 from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
 
@@ -77,17 +78,45 @@ def retire_child_widget(w: QWidget | None, layout: QLayout | None = None) -> Non
     w.deleteLater()
 
 
-def _srgb_luminance(c: QColor) -> float:
-    def _lin(v: int) -> float:
-        s = v / 255.0
-        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+def _srgb_luminance(c: QColor | str) -> float:
+    """Compute WCAG 2.1 relative luminance, delegating to shared theme helpers when available."""
+    rel_fn = getattr(_theme_mod, "relative_luminance", None)
+    if callable(rel_fn):
+        return float(rel_fn(c))
+    col = c if isinstance(c, QColor) else QColor(str(c or ""))
 
-    return 0.2126 * _lin(c.red()) + 0.7152 * _lin(c.green()) + 0.0722 * _lin(c.blue())
+    def _lin(ch: float) -> float:
+        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
 
 
-def _wcag_contrast(a: QColor, b: QColor) -> float:
+def _wcag_contrast(a: QColor | str, b: QColor | str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two colors."""
+    ratio_fn = getattr(_theme_mod, "wcag_contrast_ratio", None)
+    if callable(ratio_fn):
+        return float(ratio_fn(a, b))
     l1, l2 = _srgb_luminance(a), _srgb_luminance(b)
-    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def contrast_ratio(fg_hex: QColor | str, bg_hex: QColor | str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two color strings or QColors."""
+    return _wcag_contrast(fg_hex, bg_hex)
+
+
+def _ensure_min_contrast(
+    fg_hex: str,
+    bg_hex: str,
+    fallback_hex: str,
+    *,
+    min_ratio: float = 4.5,
+) -> str:
+    """Return ``fg_hex`` when its contrast against ``bg_hex`` meets ``min_ratio``, else ``fallback_hex``."""
+    if _wcag_contrast(fg_hex, bg_hex) >= min_ratio:
+        return fg_hex
+    return fallback_hex
 
 
 def _best_contrast_fg(bg_color_str: str, tokens: dict[str, str]) -> str:
