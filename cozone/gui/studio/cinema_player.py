@@ -29,7 +29,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from PySide6.QtCore import SIGNAL, QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QCursor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSpinBox,
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -47,6 +50,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyleOptionSlider,
+    QTextEdit,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -89,6 +93,7 @@ _log = logging.getLogger("cozone.cinema_player")
 
 CREATE_NO_WINDOW_FLAG = 0x08000000
 DEFAULT_STALL_FAILOVER_MS = 4500
+_SEEK_STEP_MS = 5_000
 
 
 def _win32_creationflags(flags: int = 0) -> int:
@@ -230,15 +235,28 @@ def probe_media_stream_info(
     return out
 
 
-def _qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
+try:
+    from .motion import _qt_valid as _qt_valid
+except ImportError:  # pragma: no cover
+    def _qt_valid(obj: object) -> bool:
+        if obj is None:
+            return False
+        try:
+            from shiboken6 import isValid
 
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
+            return bool(isValid(obj))
+        except (ImportError, TypeError):
+            return True
+
+
+def _is_text_entry_widget(widget: object) -> bool:
+    if widget is None:
+        return False
+    if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)):
         return True
+    if isinstance(widget, QComboBox) and widget.isEditable():
+        return True
+    return False
 
 
 def _diag_log(code: str, detail: object, *, warn: bool = True) -> None:
@@ -404,7 +422,16 @@ class _ClickJumpSlider(QSlider):
                 self.setValue(val)
                 self.sliderMoved.emit(val)
             if callable(self._tooltip_fmt):
-                gpos = self.mapToGlobal(QPoint(int(round(x)), -28))
+                clamped_x = max(0, min(max(1, self.width()), int(round(x))))
+                gpos = self.mapToGlobal(QPoint(clamped_x, -28))
+                scr = self.screen() or QApplication.primaryScreen()
+                if scr is not None:
+                    avail = scr.availableGeometry()
+                    if avail.isValid():
+                        gpos = QPoint(
+                            max(avail.left() + 4, min(avail.right() - 4, gpos.x())),
+                            max(avail.top() + 4, min(avail.bottom() - 4, gpos.y())),
+                        )
                 QToolTip.showText(gpos, str(self._tooltip_fmt(val)), self)
         if self._press_dragging:
             event.accept()
@@ -497,6 +524,26 @@ class _FloatingOSD(QLabel):
         if _qt_valid(self._hide_timer):
             self._hide_timer.start(duration_ms)
 
+    def stop_timer(self) -> None:
+        if _qt_valid(self._hide_timer):
+            try:
+                self._hide_timer.stop()
+            except RuntimeError:
+                pass
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if _qt_valid(self._hide_timer):
+            try:
+                self._hide_timer.stop()
+            except RuntimeError:
+                pass
+        super().hideEvent(event)
+
     def shutdown(self) -> None:
         if self._shut:
             return
@@ -504,16 +551,11 @@ class _FloatingOSD(QLabel):
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
+        self.stop_timer()
         if _qt_valid(self._hide_timer):
             try:
-                self._hide_timer.stop()
                 self._hide_timer.timeout.disconnect(self.hide)
             except (RuntimeError, TypeError):
-                pass
-        if _qt_valid(self):
-            try:
-                self.hide()
-            except RuntimeError:
                 pass
 
 
@@ -693,8 +735,21 @@ class _FloatingScrubPopup(QLabel):
             return
         if self.text() != text:
             self.setText(text)
-        self.setFixedSize(_measure_scrub_pill_size(self, text))
-        self.move(global_pos)
+        sz = _measure_scrub_pill_size(self, text)
+        self.setFixedSize(sz)
+        pos = QPoint(global_pos)
+        scr = QApplication.screenAt(pos) or self.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            if avail.isValid() and avail.width() >= sz.width() and avail.height() >= sz.height():
+                if not avail.contains(QRect(pos, sz)):
+                    max_x = avail.left() + avail.width() - sz.width()
+                    max_y = avail.top() + avail.height() - sz.height()
+                    pos = QPoint(
+                        max(avail.left(), min(max_x, pos.x())),
+                        max(avail.top(), min(max_y, pos.y())),
+                    )
+        self.move(pos)
         if self.isHidden():
             self.show()
         self.raise_()
@@ -917,6 +972,9 @@ class CinemaPlayerWidget(QFrame):
         self._last_valid_pos_ms: int = 0
         self._failover_pending: bool = False
         self._chapters: list[tuple[int, str]] = []
+        self._last_scrub_hover_x: float | None = None
+        self._suspended_timers: set[str] = set()
+        self._suspended_load_rem_ms: int = 0
         self._focus_owner_override: str = ""
         self._claimed_focus_owner: str = ""
         self._recorder = None
@@ -1342,6 +1400,12 @@ class CinemaPlayerWidget(QFrame):
             self.fs_btn,
             self.top_back_btn,
             self.fs_drawer_btn,
+            self._dlna_banner,
+            self._error_retry_btn,
+            self._error_search_alt_btn,
+            self._error_search_4k_btn,
+            self._error_ext_btn,
+            self._error_list_btn,
         ):
             child_ctrl.installEventFilter(self)
         self._theme_bound = True
@@ -1354,8 +1418,7 @@ class CinemaPlayerWidget(QFrame):
             def _run():
                 if not self.isVisible():
                     return
-                fw = QApplication.focusWidget()
-                if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+                if _is_text_entry_widget(QApplication.focusWidget()):
                     return
                 fn()
             return _run
@@ -1478,13 +1541,13 @@ class CinemaPlayerWidget(QFrame):
         if self._live_mode:
             self.step_live_timeshift(15)
         else:
-            self.seek_relative(-10_000)
+            self.seek_relative(-_SEEK_STEP_MS)
 
     def _on_right_hotkey(self) -> None:
         if self._live_mode:
             self.step_live_timeshift(-15)
         else:
-            self.seek_relative(10_000)
+            self.seek_relative(_SEEK_STEP_MS)
 
     def _build_timeshift_url(self, base_url: str, offset_sec: int) -> str:
         sp = urlsplit(str(base_url or ""))
@@ -3556,6 +3619,28 @@ class CinemaPlayerWidget(QFrame):
             ceil_y = min(ceil_y, self._ctrl_bar.geometry().top() + 2)
         return ceil_y
 
+    def _vertical_scrub_floor(self, bh: int, ceil_y: int) -> int:
+        pad_y = 4 if self.height() >= bh + 8 else 0
+        if (
+            hasattr(self, "_stage_stack")
+            and _qt_valid(self._stage_stack)
+            and not self._stage_stack.isHidden()
+        ):
+            stage_top = self._stage_stack.geometry().top() + 4
+            if stage_top + bh <= ceil_y - 4:
+                return max(pad_y, stage_top)
+        return pad_y
+
+    def _raise_scrub_bubble_if_active(self) -> None:
+        if hasattr(self, "_scrub_bubble") and _qt_valid(self._scrub_bubble):
+            self._scrub_bubble.raise_()
+        if (
+            hasattr(self, "_scrub_bubble_popup")
+            and _qt_valid(self._scrub_bubble_popup)
+            and not self._scrub_bubble_popup.isHidden()
+        ):
+            self._scrub_bubble_popup.raise_()
+
     def _position_scrub_bubble_for_x(self, x: float | int) -> QPoint:
         bw = max(1, self._scrub_bubble.width())
         bh = max(1, self._scrub_bubble.height())
@@ -3563,11 +3648,12 @@ class CinemaPlayerWidget(QFrame):
         clamped_x = max(0, min(slider_w, int(round(float(x)))))
         anchor = self.seek_slider.mapTo(self, QPoint(clamped_x, 0))
         min_bx, max_bx = self._horizontal_scrub_bounds(bw)
-        pad_y = 4 if self.height() >= bh + 8 else 0
-        max_by = max(pad_y, self.height() - bh - pad_y)
         ceil_y = self._vertical_scrub_ceiling(bh)
+        min_by = self._vertical_scrub_floor(bh, ceil_y)
+        pad_y = 4 if self.height() >= bh + 8 else 0
+        max_by = max(min_by, self.height() - bh - pad_y)
         bx = max(min_bx, min(max_bx, anchor.x() - bw // 2))
-        by = max(pad_y, min(max_by, ceil_y - bh - 6))
+        by = max(min_by, min(max_by, ceil_y - bh - 6))
         self._scrub_bubble.move(bx, by)
         self._scrub_bubble.raise_()
         return QPoint(bx, by)
@@ -3580,6 +3666,7 @@ class CinemaPlayerWidget(QFrame):
         if not text:
             self._hide_scrub_bubble()
             return
+        self._last_scrub_hover_x = float(x)
         if self._scrub_bubble.text() != text:
             self._scrub_bubble.setText(text)
         self._scrub_bubble.setFixedSize(_measure_scrub_pill_size(self._scrub_bubble, text))
@@ -3597,12 +3684,15 @@ class CinemaPlayerWidget(QFrame):
             if hasattr(self, "_scrub_bubble_popup") and _qt_valid(self._scrub_bubble_popup):
                 if self.isVisible() and self.seek_slider.isVisible():
                     self._scrub_bubble_popup.show_at(text, self.mapToGlobal(pos))
+                    self._scrub_bubble_popup.raise_()
                 elif not self._scrub_bubble_popup.isHidden():
                     self._scrub_bubble_popup.hide()
         if self._is_fullscreen:
             self._reveal_fullscreen_chrome()
+        self._raise_scrub_bubble_if_active()
 
     def _hide_scrub_bubble(self) -> None:
+        self._last_scrub_hover_x = None
         if hasattr(self, "_scrub_bubble") and _qt_valid(self._scrub_bubble) and not self._scrub_bubble.isHidden():
             self._scrub_bubble.hide()
         if (
@@ -3799,16 +3889,24 @@ class CinemaPlayerWidget(QFrame):
                 return
         self.show_osd(f"恢复 {self._pre_boost_rate:g}x")
 
-    def _handle_player_key_press(self, ev) -> bool:
+    def _handle_player_key_press(self, ev, *, target_obj: object = None) -> bool:
         if self._handle_media_key_event(ev):
             return True
         if not self.isVisible():
             return False
-        fw = QApplication.focusWidget()
-        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
-            return False
         key = ev.key()
         mods = ev.modifiers()
+        if key == Qt.Key_Escape and self._is_fullscreen:
+            self.exit_fullscreen()
+            ev.accept()
+            return True
+        if _is_text_entry_widget(target_obj) or _is_text_entry_widget(QApplication.focusWidget()):
+            return False
+        if key == Qt.Key_Space and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self.toggle_play()
+            ev.accept()
+            return True
         if key == Qt.Key_Right and mods == Qt.NoModifier:
             if self._live_mode:
                 if not ev.isAutoRepeat():
@@ -3830,6 +3928,24 @@ class CinemaPlayerWidget(QFrame):
                 self._on_left_hotkey()
             ev.accept()
             return True
+        if key == Qt.Key_Up and mods == Qt.NoModifier:
+            self._step_volume(5)
+            ev.accept()
+            return True
+        if key == Qt.Key_Down and mods == Qt.NoModifier:
+            self._step_volume(-5)
+            ev.accept()
+            return True
+        if key == Qt.Key_F and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self.toggle_fullscreen()
+            ev.accept()
+            return True
+        if key == Qt.Key_C and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self._cycle_rate()
+            ev.accept()
+            return True
         if not self._live_mode and mods == Qt.NoModifier and not self._has_db_player_window_ancestor():
             if key == Qt.Key_Comma:
                 self.step_frame(-1)
@@ -3843,13 +3959,9 @@ class CinemaPlayerWidget(QFrame):
             self._on_m_hotkey()
             ev.accept()
             return True
-        if key == Qt.Key_Escape and self._is_fullscreen:
-            self.exit_fullscreen()
-            ev.accept()
-            return True
         return False
 
-    def _handle_player_key_release(self, ev) -> bool:
+    def _handle_player_key_release(self, ev, *, target_obj: object = None) -> bool:
         if ev.key() == Qt.Key_Right and not ev.isAutoRepeat():
             if self._live_mode:
                 self._right_key_down = False
@@ -3859,8 +3971,16 @@ class CinemaPlayerWidget(QFrame):
                 self._end_temp_boost()
             elif self._right_key_down:
                 self._boost_hold_timer.stop()
-                self.seek_relative(10_000)
+                self.seek_relative(_SEEK_STEP_MS)
             self._right_key_down = False
+            ev.accept()
+            return True
+        if (
+            ev.key() == Qt.Key_Space
+            and ev.modifiers() == Qt.NoModifier
+            and isinstance(target_obj, QAbstractButton)
+            and not _is_text_entry_widget(QApplication.focusWidget())
+        ):
             ev.accept()
             return True
         return False
@@ -3942,21 +4062,44 @@ class CinemaPlayerWidget(QFrame):
                     self._reveal_fullscreen_chrome()
                 return True
         if etype == QEvent.ShortcutOverride:
-            fw = QApplication.focusWidget()
-            if not isinstance(fw, (QLineEdit, QPlainTextEdit)):
-                if ev.key() in (Qt.Key_Right, Qt.Key_Left) and ev.modifiers() == Qt.NoModifier:
+            if not _is_text_entry_widget(obj) and not _is_text_entry_widget(QApplication.focusWidget()):
+                if ev.modifiers() == Qt.NoModifier and ev.key() in (
+                    Qt.Key_Space,
+                    Qt.Key_Right,
+                    Qt.Key_Left,
+                    Qt.Key_Up,
+                    Qt.Key_Down,
+                    Qt.Key_F,
+                    Qt.Key_C,
+                ):
                     ev.accept()
                     return True
         elif etype == QEvent.KeyPress:
-            if self._handle_player_key_press(ev):
+            if self._handle_player_key_press(ev, target_obj=obj):
                 return True
         elif etype == QEvent.KeyRelease:
-            if self._handle_player_key_release(ev):
+            if self._handle_player_key_release(ev, target_obj=obj):
                 return True
         elif etype == QEvent.FocusOut:
             if self._temp_boost_active or self._right_key_down:
                 self._end_temp_boost()
         return super().eventFilter(obj, ev)
+
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev.type() == QEvent.ShortcutOverride:
+            if not _is_text_entry_widget(QApplication.focusWidget()):
+                if ev.modifiers() == Qt.NoModifier and ev.key() in (
+                    Qt.Key_Space,
+                    Qt.Key_Right,
+                    Qt.Key_Left,
+                    Qt.Key_Up,
+                    Qt.Key_Down,
+                    Qt.Key_F,
+                    Qt.Key_C,
+                ):
+                    ev.accept()
+                    return True
+        return super().event(ev)
 
     _MEDIA_KEY_ACTIONS: dict[object, str] = {
         Qt.Key_MediaTogglePlayPause: "toggle_play",
@@ -4025,9 +4168,108 @@ class CinemaPlayerWidget(QFrame):
         self._hide_scrub_bubble()
         super().leaveEvent(event)
 
+    def suspend_idle_timers(self, *, flush: bool = True, remember_for_show: bool = True) -> None:
+        """Stop all 9 internal QTimers + 2 player_tools QTimers on hide/close/shutdown (0% idle CPU)."""
+        if not remember_for_show:
+            self._suspended_timers.clear()
+            self._suspended_load_rem_ms = 0
+        if _qt_valid(self._vol_save_timer) and self._vol_save_timer.isActive():
+            self._vol_save_timer.stop()
+            if flush and not self._shut and _qt_valid(self):
+                self._emit_prefs()
+        if _qt_valid(self._save_timer) and self._save_timer.isActive():
+            if remember_for_show:
+                self._suspended_timers.add("save")
+            self._save_timer.stop()
+            if flush and not self._shut and _qt_valid(self):
+                self._emit_progress()
+        if _qt_valid(self._load_watchdog) and self._load_watchdog.isActive():
+            if remember_for_show:
+                rem = self._load_watchdog.remainingTime()
+                self._suspended_load_rem_ms = rem if rem > 0 else self._effective_load_timeout_ms()
+                self._suspended_timers.add("load")
+            self._load_watchdog.stop()
+        if _qt_valid(self._buffer_stall_timer) and self._buffer_stall_timer.isActive():
+            if remember_for_show:
+                self._suspended_timers.add("buffer_stall")
+            self._buffer_stall_timer.stop()
+        if _qt_valid(self._stall_timer) and self._stall_timer.isActive():
+            if remember_for_show:
+                self._suspended_timers.add("stall")
+            self._stall_timer.stop()
+        if _qt_valid(self._fs_hide_timer) and self._fs_hide_timer.isActive():
+            if remember_for_show:
+                self._suspended_timers.add("fs_hide")
+            self._fs_hide_timer.stop()
+        if _qt_valid(self._boost_hold_timer) and (
+            self._boost_hold_timer.isActive() or self._temp_boost_active or self._right_key_down
+        ):
+            self._end_temp_boost()
+        if _qt_valid(self._record_timer) and self._record_timer.isActive():
+            if remember_for_show:
+                self._suspended_timers.add("record")
+            self._record_timer.stop()
+        cd_timer = getattr(self, "_next_countdown_timer", None)
+        if cd_timer is not None and _qt_valid(cd_timer) and hasattr(cd_timer, "stop"):
+            try:
+                cd_timer.stop()
+            except RuntimeError:
+                pass
+        if hasattr(self, "_osd") and _qt_valid(self._osd):
+            self._osd.stop_timer()
+        if hasattr(self, "_frame_transform") and _qt_valid(self._frame_transform):
+            self._frame_transform.stop_timers()
+        if hasattr(self, "_sleep_timer") and _qt_valid(self._sleep_timer):
+            st_tmr = getattr(self._sleep_timer, "_timer", None)
+            if remember_for_show and _qt_valid(st_tmr) and st_tmr.isActive():
+                self._suspended_timers.add("sleep")
+            self._sleep_timer.pause_timer()
+
+    def resume_idle_timers(self) -> None:
+        """Resume suspended playback/recording/sleep timers when the player becomes visible again."""
+        if self._shut or not _qt_valid(self):
+            self._suspended_timers.clear()
+            return
+        suspended = set(self._suspended_timers)
+        load_rem = self._suspended_load_rem_ms
+        self._suspended_timers.clear()
+        self._suspended_load_rem_ms = 0
+        if not suspended:
+            return
+        active_stream = bool(self._cur_proxy_url or self._cur_episode is not None)
+        if "save" in suspended and not self._user_paused_or_stopped and active_stream:
+            if _qt_valid(self._save_timer):
+                self._save_timer.start()
+        if "load" in suspended and not self._user_paused_or_stopped and active_stream and self._dur_ms <= 0:
+            if _qt_valid(self._load_watchdog):
+                self._load_watchdog.start(max(50, load_rem or self._effective_load_timeout_ms()))
+        if "buffer_stall" in suspended and not self._user_paused_or_stopped and self._is_buffering_state and not self._live_mode:
+            if _qt_valid(self._buffer_stall_timer):
+                self._buffer_stall_timer.start(self._stall_failover_ms)
+        if "stall" in suspended and not self._user_paused_or_stopped and active_stream:
+            self._arm_playback_watchdogs_on_resume()
+        if "fs_hide" in suspended and self._is_fullscreen and self.is_playing():
+            if _qt_valid(self._fs_hide_timer):
+                self._fs_hide_timer.start()
+        if "record" in suspended and self.is_recording():
+            self._tick_recording_label()
+            if _qt_valid(self._record_timer):
+                self._record_timer.start()
+        if "sleep" in suspended and hasattr(self, "_sleep_timer") and _qt_valid(self._sleep_timer):
+            self._sleep_timer.resume_timer()
+        if hasattr(self, "_frame_transform") and _qt_valid(self._frame_transform) and self._frame_transform.active:
+            self._frame_transform.sync()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._shut:
+            self.resume_idle_timers()
+
     def hideEvent(self, event) -> None:  # noqa: N802
         self._hide_scrub_bubble()
-        self._subtitle_overlay.hide()
+        if hasattr(self, "_subtitle_overlay") and _qt_valid(self._subtitle_overlay):
+            self._subtitle_overlay.hide()
+        self.suspend_idle_timers(flush=True, remember_for_show=True)
         super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -4038,17 +4280,24 @@ class CinemaPlayerWidget(QFrame):
             and not self._scrub_bubble_popup.isHidden()
         )
         if not self._scrub_bubble.isHidden() or popup_vis:
-            bw = max(1, self._scrub_bubble.width())
-            bh = max(1, self._scrub_bubble.height())
-            min_bx, max_bx = self._horizontal_scrub_bounds(bw)
-            pad_y = 4 if self.height() >= bh + 8 else 0
-            max_by = max(pad_y, min(self.height() - bh - pad_y, self._vertical_scrub_ceiling(bh) - bh - 6))
-            bx = max(min_bx, min(max_bx, self._scrub_bubble.x()))
-            by = max(pad_y, min(max_by, self._scrub_bubble.y()))
-            self._scrub_bubble.move(bx, by)
-            self._scrub_bubble.raise_()
+            if self._last_scrub_hover_x is not None:
+                pos = self._position_scrub_bubble_for_x(self._last_scrub_hover_x)
+                bx, by = pos.x(), pos.y()
+            else:
+                bw = max(1, self._scrub_bubble.width())
+                bh = max(1, self._scrub_bubble.height())
+                min_bx, max_bx = self._horizontal_scrub_bounds(bw)
+                ceil_y = self._vertical_scrub_ceiling(bh)
+                min_by = self._vertical_scrub_floor(bh, ceil_y)
+                pad_y = 4 if self.height() >= bh + 8 else 0
+                max_by = max(min_by, self.height() - bh - pad_y)
+                bx = max(min_bx, min(max_bx, self._scrub_bubble.x()))
+                by = max(min_by, min(max_by, ceil_y - bh - 6))
+                self._scrub_bubble.move(bx, by)
+                self._scrub_bubble.raise_()
             if popup_vis:
-                self._scrub_bubble_popup.move(self.mapToGlobal(QPoint(bx, by)))
+                self._scrub_bubble_popup.show_at(self._scrub_bubble.text(), self.mapToGlobal(QPoint(bx, by)))
+                self._scrub_bubble_popup.raise_()
         if self._sub_track is not None:
             self._update_subtitle_overlay(self.current_position_ms())
 
@@ -4112,6 +4361,7 @@ class CinemaPlayerWidget(QFrame):
             self._video_widget.unsetCursor()
         self._top_bar.show()
         self._ctrl_bar.show()
+        self._raise_scrub_bubble_if_active()
         if self.is_playing():
             self._fs_hide_timer.start()
         else:
@@ -4804,8 +5054,13 @@ class CinemaPlayerWidget(QFrame):
 
         if self._video_widget is not None:
             self._stage_stack.setCurrentWidget(self._video_widget)
+            self._raise_scrub_bubble_if_active()
         if self._frame_transform.active:
             self._frame_transform.sync()
+        self._suspended_timers.clear()
+        self._suspended_load_rem_ms = 0
+        if hasattr(self, "_sleep_timer") and _qt_valid(self._sleep_timer) and self._sleep_timer.mode == "timer":
+            self._sleep_timer.resume_timer()
         self._sync_slider_bookmarks()
         mp.stop()
         if prev_proxy_url:
@@ -4845,6 +5100,12 @@ class CinemaPlayerWidget(QFrame):
         self._disarm_playback_watchdogs()
         self._fs_hide_timer.stop()
         self._end_temp_boost()
+        self._suspended_timers.clear()
+        self._suspended_load_rem_ms = 0
+        if hasattr(self, "_frame_transform") and _qt_valid(self._frame_transform):
+            self._frame_transform.stop_timers()
+        if hasattr(self, "_sleep_timer") and _qt_valid(self._sleep_timer):
+            self._sleep_timer.pause_timer()
         self._cancel_ext_sub_worker()
         self._ext_sub_tracks.clear()
         self._ext_sub_cache.clear()
@@ -5388,6 +5649,7 @@ class CinemaPlayerWidget(QFrame):
             self.state_badge.setText("播放中")
             if self._video_widget is not None:
                 self._stage_stack.setCurrentWidget(self._video_widget)
+                self._raise_scrub_bubble_if_active()
             self._refresh_media_info()
         self.seek_slider.setRange(0, self._dur_ms)
         min_resume = 0 if self._auto_failover_seeking else 2000
@@ -5464,6 +5726,7 @@ class CinemaPlayerWidget(QFrame):
                 self._refresh_media_info()
                 if self._video_widget is not None:
                     self._stage_stack.setCurrentWidget(self._video_widget)
+                    self._raise_scrub_bubble_if_active()
                 self._maybe_arm_pending_resume(immediate_on_loaded=True)
                 self._maybe_arm_intro_skip(immediate_on_loaded=True)
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
@@ -6062,22 +6325,7 @@ class CinemaPlayerWidget(QFrame):
                         studio_theme.theme_changed.disconnect(self._refresh_icons)
                     except (RuntimeError, TypeError):
                         pass
-        for timer in (
-            self._record_timer,
-            self._vol_save_timer,
-            self._save_timer,
-            self._load_watchdog,
-            self._buffer_stall_timer,
-            self._stall_timer,
-            self._fs_hide_timer,
-            self._boost_hold_timer,
-            getattr(self, "_next_countdown_timer", None),
-        ):
-            if _qt_valid(timer):
-                try:
-                    timer.stop()
-                except RuntimeError:
-                    pass
+        self.suspend_idle_timers(flush=False, remember_for_show=False)
         for overlay in (
             getattr(self, "_osd", None),
             getattr(self, "_subtitle_overlay", None),

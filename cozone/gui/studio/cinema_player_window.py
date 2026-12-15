@@ -8,11 +8,14 @@ video widget until :meth:`shutdown` runs.
 from __future__ import annotations
 
 from collections.abc import Callable
+import json
 from pathlib import Path
 import weakref
 
 from PySide6.QtCore import SIGNAL, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QHBoxLayout,
     QLabel,
@@ -25,28 +28,96 @@ from PySide6.QtWidgets import (
 
 from ...core import settings as _settings
 from ..viewer_media import UI_STATE_FILE
-from .cinema_player import CinemaPlayerWidget
+from .cinema_player import CinemaPlayerWidget, _is_text_entry_widget
 from .motion import attach_window_frame_clock
-from .player_tools import SKIP_MAX_SEC, SKIP_MIN_SEC, clamp_skip_seconds
+from .player_tools import SKIP_MAX_SEC, SKIP_MIN_SEC, atomic_write_text, clamp_skip_seconds
 from .theme import studio_theme
 from .widgets import StudioCard, ToastBanner, _bind_theme_changed, apply_studio_chrome
 
 MIN_SIZE = QSize(760, 480)
 DEFAULT_SIZE = QSize(1180, 720)
 DRAWER_WIDTH = 352
+WINDOW_STATE_FILE = "cinema_player_window.json"
 _GEOMETRY_KEY = "cinema_player/geometry"
 _ONTOP_KEY = "cinema_player/on_top"
 
+try:
+    from .motion import _qt_valid as _qt_valid
+except ImportError:  # pragma: no cover
+    def _qt_valid(obj: object) -> bool:
+        if obj is None:
+            return False
+        try:
+            from shiboken6 import isValid
 
-def _qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
+            return bool(isValid(obj))
+        except (ImportError, TypeError):
+            return True
 
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
+
+def clamp_to_available_screen(
+    rect: QRect,
+    *,
+    screens=None,
+    primary_screen=None,
+    min_size: QSize = MIN_SIZE,
+) -> QRect:
+    """Clamp a window geometry rectangle cleanly inside a visible screen's ``availableGeometry()``."""
+    live_screens = list(screens) if screens is not None else list(QGuiApplication.screens() or ())
+    prim = primary_screen if primary_screen is not None else QApplication.primaryScreen()
+    geos: list[QRect] = []
+    for scr in live_screens:
+        if scr is None:
+            continue
+        try:
+            g = scr.availableGeometry()
+        except Exception:
+            continue
+        if g.isValid() and g.width() > 0 and g.height() > 0:
+            geos.append(QRect(g))
+    prim_geo: QRect | None = None
+    if prim is not None:
+        try:
+            pg = prim.availableGeometry()
+            if pg.isValid() and pg.width() > 0 and pg.height() > 0:
+                prim_geo = QRect(pg)
+        except Exception:
+            prim_geo = None
+    if not geos and prim_geo is not None:
+        geos.append(prim_geo)
+    if not geos:
+        return QRect(rect)
+
+    src = QRect(rect)
+    target_geo: QRect | None = None
+    best_area = 0
+    if src.isValid():
+        for g in geos:
+            inter = src.intersected(g)
+            area = max(0, inter.width()) * max(0, inter.height())
+            if area > best_area:
+                best_area = area
+                target_geo = g
+    if target_geo is None:
+        target_geo = prim_geo if prim_geo is not None else geos[0]
+
+    min_w = min(min_size.width(), target_geo.width())
+    min_h = min(min_size.height(), target_geo.height())
+    raw_w = int(src.width()) if src.isValid() and src.width() > 0 else DEFAULT_SIZE.width()
+    raw_h = int(src.height()) if src.isValid() and src.height() > 0 else DEFAULT_SIZE.height()
+    w = max(min_w, min(raw_w, target_geo.width()))
+    h = max(min_h, min(raw_h, target_geo.height()))
+    max_x = target_geo.left() + max(0, target_geo.width() - w)
+    max_y = target_geo.top() + max(0, target_geo.height() - h)
+    if best_area <= 0 and src.isValid() and not target_geo.contains(src.center()):
+        out = QRect(0, 0, w, h)
+        out.moveCenter(target_geo.center())
+        x = max(target_geo.left(), min(out.left(), max_x))
+        y = max(target_geo.top(), min(out.top(), max_y))
+    else:
+        x = max(target_geo.left(), min(int(src.left()) if src.isValid() else target_geo.left(), max_x))
+        y = max(target_geo.top(), min(int(src.top()) if src.isValid() else target_geo.top(), max_y))
+    return QRect(x, y, w, h)
 
 
 def clamp_geometry_to_screen(
@@ -58,18 +129,12 @@ def clamp_geometry_to_screen(
     """Clamp a window geometry rectangle cleanly inside ``screen.availableGeometry()``."""
     if screen is None:
         return QRect(rect)
-    avail = screen.availableGeometry()
-    if not avail.isValid() or avail.width() <= 0 or avail.height() <= 0:
-        return QRect(rect)
-    min_w = min(min_size.width(), avail.width())
-    min_h = min(min_size.height(), avail.height())
-    w = max(min_w, min(int(rect.width()), avail.width()))
-    h = max(min_h, min(int(rect.height()), avail.height()))
-    max_x = max(avail.left(), avail.right() - w + 1)
-    max_y = max(avail.top(), avail.bottom() - h + 1)
-    x = max(avail.left(), min(int(rect.left()), max_x))
-    y = max(avail.top(), min(int(rect.top()), max_y))
-    return QRect(x, y, w, h)
+    return clamp_to_available_screen(
+        rect,
+        screens=[screen],
+        primary_screen=screen,
+        min_size=min_size,
+    )
 
 
 class CinemaPlayerWindow(QWidget):
@@ -101,7 +166,13 @@ class CinemaPlayerWindow(QWidget):
         self._base_dir = Path(base_dir) if base_dir is not None else None
         self._parent_ref = weakref.ref(parent_window) if parent_window is not None else (lambda: None)
         self._media_key_handler: Callable[[object], bool] | None = None
+        self._init_done = False
         self._placed = False
+        self._user_geometry_dirty = False
+        self._normal_geometry: QRect | None = None
+        self._last_saved_state: dict[str, object] | None = None
+        self._toggling_on_top = False
+        self._key_filter_installed = False
         self._closing = False
         self._shut = False
         self._fullscreen = False
@@ -152,7 +223,7 @@ class CinemaPlayerWindow(QWidget):
         self.drawer_toggle_btn.setCursor(Qt.PointingHandCursor)
         self.drawer_toggle_btn.setIconSize(QSize(14, 14))
         self.drawer_toggle_btn.setToolTip("打开选集与线路面板")
-        self.drawer_toggle_btn.clicked.connect(self.drawer_toggle_requested.emit)
+        self.drawer_toggle_btn.clicked.connect(self._request_drawer_toggle)
         hdr_lay.addWidget(self.drawer_toggle_btn)
 
         self.search_4k_btn = QPushButton("搜 4K 原盘", self._watch_hdr)
@@ -224,7 +295,7 @@ class CinemaPlayerWindow(QWidget):
         self.drawer_close_btn.setCursor(Qt.PointingHandCursor)
         self.drawer_close_btn.setToolTip("收起面板")
         self.drawer_close_btn.setAccessibleName("收起面板")
-        self.drawer_close_btn.clicked.connect(self.drawer_close_requested.emit)
+        self.drawer_close_btn.clicked.connect(self._request_drawer_close)
         drawer_hdr.addWidget(self.drawer_close_btn)
         self._watch_side.body_layout().addLayout(drawer_hdr)
 
@@ -266,6 +337,7 @@ class CinemaPlayerWindow(QWidget):
 
         self.player.prefs_changed.connect(self._sync_skip_spins_from_player)
         self.player.playback_generation_changed.connect(self._sync_skip_spins_from_player)
+        self.player.fullscreen_toggled.connect(self._on_player_fullscreen_toggled)
 
         self._watch_side.hide()
         self._watch_lay.addWidget(self._watch_side)
@@ -276,6 +348,7 @@ class CinemaPlayerWindow(QWidget):
         self.apply_theme()
         apply_studio_chrome(self, animate=False)
         self._load_window_state()
+        self._init_done = True
 
     # ------------------------------------------------------------------ state & geometry
     def _effective_base_dir(self) -> Path:
@@ -284,6 +357,36 @@ class CinemaPlayerWindow(QWidget):
     def _ui_settings(self) -> QSettings:
         root = self._effective_base_dir()
         return QSettings(str(Path(root) / UI_STATE_FILE), QSettings.IniFormat)
+
+    def _window_state_path(self) -> Path:
+        return Path(self._effective_base_dir()) / WINDOW_STATE_FILE
+
+    def clamp_to_available_screen(
+        self,
+        *,
+        screens=None,
+        primary_screen=None,
+        rect: QRect | None = None,
+    ) -> QRect:
+        """Clamp window size and position safely inside an available screen's geometry."""
+        if not _qt_valid(self):
+            return QRect()
+        target_rect = QRect(rect) if rect is not None else QRect(self.geometry())
+        prim = primary_screen if primary_screen is not None else self._target_screen(target_rect)
+        clamped = clamp_to_available_screen(
+            target_rect,
+            screens=screens,
+            primary_screen=prim,
+            min_size=MIN_SIZE,
+        )
+        if not self._fullscreen and not self.isFullScreen() and not self.isMinimized():
+            eff_min_w = min(MIN_SIZE.width(), max(1, clamped.width()))
+            eff_min_h = min(MIN_SIZE.height(), max(1, clamped.height()))
+            if self.minimumWidth() != eff_min_w or self.minimumHeight() != eff_min_h:
+                self.setMinimumSize(eff_min_w, eff_min_h)
+            if clamped != self.geometry():
+                self.setGeometry(clamped)
+        return clamped
 
     def _ensure_progress_store(self):
         if self._progress_store is None:
@@ -400,37 +503,95 @@ class CinemaPlayerWindow(QWidget):
         return self.screen() or QApplication.primaryScreen()
 
     def _load_window_state(self) -> None:
+        loaded_geo = False
+        loaded_ontop: bool | None = None
+        try:
+            fp = self._window_state_path()
+            if fp.is_file():
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    w = int(data.get("width") or 0)
+                    h = int(data.get("height") or 0)
+                    if w > 0 and h > 0:
+                        raw_rect = QRect(int(data.get("x") or 0), int(data.get("y") or 0), w, h)
+                        clamped = self.clamp_to_available_screen(rect=raw_rect)
+                        self._normal_geometry = QRect(clamped)
+                        self._placed = True
+                        loaded_geo = True
+                    if "on_top" in data:
+                        loaded_ontop = bool(data.get("on_top"))
+        except Exception:
+            pass
         try:
             st = self._ui_settings()
-            geo = st.value(_GEOMETRY_KEY)
-            if geo is not None and self.restoreGeometry(geo):
-                clamped = clamp_geometry_to_screen(self.geometry(), self._target_screen(self.geometry()))
-                self.setGeometry(clamped)
-                self._placed = True
-            if str(st.value(_ONTOP_KEY, "")).lower() in ("1", "true"):
+            if not loaded_geo:
+                geo = st.value(_GEOMETRY_KEY)
+                if geo is not None and self.restoreGeometry(geo):
+                    clamped = self.clamp_to_available_screen()
+                    self._normal_geometry = QRect(clamped)
+                    self._placed = True
+                    loaded_geo = True
+            if loaded_ontop is None:
+                loaded_ontop = str(st.value(_ONTOP_KEY, "")).lower() in ("1", "true")
+            if loaded_ontop:
                 self.pin_btn.setChecked(True)
                 self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
                 self._refresh_header_icons()
+            if loaded_geo and self._normal_geometry is not None:
+                g = self._normal_geometry
+                self._last_saved_state = {
+                    "x": int(g.x()),
+                    "y": int(g.y()),
+                    "width": int(g.width()),
+                    "height": int(g.height()),
+                    "on_top": bool(self.on_top),
+                }
         except Exception:
             pass
 
     def _save_window_state(self) -> None:
-        if not self._placed or self._shut:
+        if self._shut or not _qt_valid(self):
+            return
+        if not (self._placed or self._user_geometry_dirty or self.size() != DEFAULT_SIZE or self.on_top):
             return
         try:
+            if not self._fullscreen and not self.isFullScreen() and not self.isMinimized() and not self.isMaximized():
+                rect = QRect(self.geometry())
+                self._normal_geometry = QRect(rect)
+            elif self._normal_geometry is not None and self._normal_geometry.isValid():
+                rect = QRect(self._normal_geometry)
+            else:
+                rect = QRect(self.geometry())
+            payload: dict[str, object] = {
+                "x": int(rect.x()),
+                "y": int(rect.y()),
+                "width": int(rect.width()),
+                "height": int(rect.height()),
+                "on_top": bool(self.on_top),
+            }
+            fp = self._window_state_path()
+            ini_fp = Path(self._effective_base_dir()) / UI_STATE_FILE
+            if payload == self._last_saved_state and fp.is_file() and ini_fp.is_file():
+                return
+            atomic_write_text(
+                fp,
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+                allow_overwrite=True,
+                min_bytes=2,
+            )
             st = self._ui_settings()
             if not self._fullscreen and self.isWindow() and not self.isMinimized():
                 st.setValue(_GEOMETRY_KEY, self.saveGeometry())
             st.setValue(_ONTOP_KEY, "1" if self.on_top else "0")
             st.sync()
+            self._last_saved_state = dict(payload)
         except Exception:
             pass
 
     def _place(self) -> None:
         if self._placed:
-            clamped = clamp_geometry_to_screen(self.geometry(), self._target_screen(self.geometry()))
-            if clamped != self.geometry():
-                self.setGeometry(clamped)
+            self.clamp_to_available_screen()
             return
         self._placed = True
         screen = self._target_screen()
@@ -438,6 +599,10 @@ class CinemaPlayerWindow(QWidget):
             return
         avail = screen.availableGeometry()
         parent = self._parent_ref()
+        if self._user_geometry_dirty or self.size() != DEFAULT_SIZE:
+            self.clamp_to_available_screen(primary_screen=screen)
+            self._normal_geometry = QRect(self.geometry())
+            return
         size = DEFAULT_SIZE.boundedTo(avail.size()).expandedTo(
             QSize(min(MIN_SIZE.width(), avail.width()), min(MIN_SIZE.height(), avail.height()))
         )
@@ -448,7 +613,8 @@ class CinemaPlayerWindow(QWidget):
         )
         rect = QRect(0, 0, size.width(), size.height())
         rect.moveCenter(center)
-        self.setGeometry(clamp_geometry_to_screen(rect, screen))
+        clamped = self.clamp_to_available_screen(primary_screen=screen, rect=rect)
+        self._normal_geometry = QRect(clamped)
 
     # ------------------------------------------------------------------ presentation & chrome
     def set_media_key_handler(self, handler: Callable[[object], bool] | None) -> None:
@@ -475,10 +641,13 @@ class CinemaPlayerWindow(QWidget):
     def hide_for_navigation(self) -> None:
         if self._shut or not _qt_valid(self):
             return
+        self._remove_key_filter()
         self._save_window_state()
         self.clear_toasts()
         if self._fullscreen:
             self.set_fullscreen(False)
+        if hasattr(self, "player") and _qt_valid(self.player):
+            self.player.suspend_idle_timers(flush=True, remember_for_show=True)
         if not self.isHidden():
             self.hide()
 
@@ -493,12 +662,40 @@ class CinemaPlayerWindow(QWidget):
         self.pin_btn.blockSignals(False)
         visible = self.isVisible()
         if self.on_top != want:
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, want)
-            if visible:
-                self.show()
-                self.raise_()
+            self._toggling_on_top = True
+            try:
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, want)
+                if visible:
+                    self.show()
+                    self.raise_()
+            finally:
+                self._toggling_on_top = False
         self._refresh_header_icons()
         self._save_window_state()
+
+    def _request_drawer_toggle(self) -> None:
+        has_owner = False
+        try:
+            has_owner = self.receivers(SIGNAL("drawer_toggle_requested()")) > 0
+        except Exception:
+            has_owner = False
+        self.drawer_toggle_requested.emit()
+        if not has_owner:
+            self.set_drawer_open(not self._drawer_open)
+
+    def _request_drawer_close(self) -> None:
+        has_owner = False
+        try:
+            has_owner = self.receivers(SIGNAL("drawer_close_requested()")) > 0
+        except Exception:
+            has_owner = False
+        self.drawer_close_requested.emit()
+        if not has_owner or not self._watch_side.isHidden():
+            self.set_drawer_open(False)
+
+    def _on_player_fullscreen_toggled(self, active: bool) -> None:
+        if not self._shut and _qt_valid(self):
+            self.set_fullscreen(bool(active))
 
     @property
     def drawer_open(self) -> bool:
@@ -524,6 +721,8 @@ class CinemaPlayerWindow(QWidget):
             self._watch_lay.setSpacing(10)
         if fs == self._fullscreen:
             return
+        if fs and not self.isMinimized() and not self.isMaximized() and not self.isFullScreen():
+            self._normal_geometry = QRect(self.geometry())
         self._fullscreen = fs
         if fs:
             if self.isVisible():
@@ -603,35 +802,201 @@ class CinemaPlayerWindow(QWidget):
         except RuntimeError:
             pass
 
-    # ------------------------------------------------------------------ Qt events
+    # ------------------------------------------------------------------ Qt events & focus-proof shortcuts
+    def _install_key_filter(self) -> None:
+        if self._shut or self._key_filter_installed or not _qt_valid(self):
+            return
+        app = QApplication.instance()
+        if app is not None and _qt_valid(app):
+            app.installEventFilter(self)
+            self._key_filter_installed = True
+
+    def _remove_key_filter(self) -> None:
+        if not self._key_filter_installed:
+            return
+        self._key_filter_installed = False
+        app = QApplication.instance()
+        if app is not None and _qt_valid(app) and _qt_valid(self):
+            try:
+                app.removeEventFilter(self)
+            except RuntimeError:
+                pass
+
+    def _handle_window_key_press(self, event, *, target_obj: object = None) -> bool:
+        if self._shut or not _qt_valid(self) or not _qt_valid(self.player):
+            return False
+        handler = self._media_key_handler
+        if callable(handler) and handler(event):
+            event.accept()
+            return True
+        key = event.key()
+        mods = event.modifiers()
+        if key == Qt.Key_Escape:
+            if self._fullscreen or self.player.is_fullscreen:
+                self.player.exit_fullscreen()
+                if self._fullscreen:
+                    self.set_fullscreen(False)
+                event.accept()
+                return True
+            if self._drawer_open or not self._watch_side.isHidden():
+                self._request_drawer_close()
+                event.accept()
+                return True
+            if target_obj is self:
+                event.accept()
+                return True
+            return False
+        if _is_text_entry_widget(target_obj) or _is_text_entry_widget(QApplication.focusWidget()):
+            return False
+        if mods == Qt.NoModifier:
+            if key == Qt.Key_Space:
+                if not event.isAutoRepeat():
+                    self.player.toggle_play()
+                event.accept()
+                return True
+            if key == Qt.Key_Left:
+                if not event.isAutoRepeat():
+                    self.player._on_left_hotkey()
+                event.accept()
+                return True
+            if key == Qt.Key_Right:
+                return bool(self.player._handle_player_key_press(event, target_obj=target_obj))
+            if key == Qt.Key_Up:
+                self.player._step_volume(5)
+                event.accept()
+                return True
+            if key == Qt.Key_Down:
+                self.player._step_volume(-5)
+                event.accept()
+                return True
+            if key == Qt.Key_F:
+                if not event.isAutoRepeat():
+                    self.player.toggle_fullscreen()
+                event.accept()
+                return True
+            if key == Qt.Key_C:
+                if not event.isAutoRepeat():
+                    self.player._cycle_rate()
+                event.accept()
+                return True
+        return False
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if self._shut or not _qt_valid(self) or not self.isVisible():
+            return False
+        etype = ev.type()
+        if etype not in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
+            return False
+        if not isinstance(obj, QWidget) or obj.window() is not self:
+            return False
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return False
+        if etype == QEvent.ShortcutOverride:
+            key = ev.key()
+            mods = ev.modifiers()
+            if key == Qt.Key_Escape:
+                if (
+                    self._fullscreen
+                    or (hasattr(self, "player") and _qt_valid(self.player) and self.player.is_fullscreen)
+                    or self._drawer_open
+                    or not self._watch_side.isHidden()
+                ):
+                    ev.accept()
+                    return True
+            elif (
+                mods == Qt.NoModifier
+                and key in (Qt.Key_Space, Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_F, Qt.Key_C)
+                and not _is_text_entry_widget(obj)
+                and not _is_text_entry_widget(QApplication.focusWidget())
+            ):
+                ev.accept()
+                return True
+            return False
+        if etype == QEvent.KeyPress:
+            return self._handle_window_key_press(ev, target_obj=obj)
+        if etype == QEvent.KeyRelease:
+            if not _is_text_entry_widget(obj) and not _is_text_entry_widget(QApplication.focusWidget()):
+                if ev.key() == Qt.Key_Right and hasattr(self, "player") and _qt_valid(self.player):
+                    return bool(self.player._handle_player_key_release(ev, target_obj=obj))
+                if ev.key() == Qt.Key_Space and ev.modifiers() == Qt.NoModifier and isinstance(obj, QAbstractButton):
+                    ev.accept()
+                    return True
+        return False
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._shut or not _qt_valid(self):
+            return
+        self._placed = True
+        if not self._fullscreen and not self.isFullScreen() and not self.isMinimized():
+            cur = self.geometry()
+            live_screens = list(QGuiApplication.screens() or ())
+            visible_on_any = any(
+                cur.intersects(scr.availableGeometry())
+                for scr in live_screens
+                if scr is not None and scr.availableGeometry().isValid()
+            )
+            if not visible_on_any:
+                self.clamp_to_available_screen()
+        self._install_key_filter()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if not self._toggling_on_top:
+            self._remove_key_filter()
+            if not self._closing and not self._shut:
+                self._save_window_state()
+                self.clear_toasts()
+                if hasattr(self, "player") and _qt_valid(self.player):
+                    self.player.suspend_idle_timers(flush=True, remember_for_show=True)
+        super().hideEvent(event)
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        if (
+            self._init_done
+            and not self._shut
+            and not self._fullscreen
+            and not self.isFullScreen()
+            and not self.isMaximized()
+            and not self.isMinimized()
+        ):
+            self._normal_geometry = QRect(self.geometry())
+            self._user_geometry_dirty = True
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if (
+            self._init_done
+            and not self._shut
+            and not self._fullscreen
+            and not self.isFullScreen()
+            and not self.isMaximized()
+            and not self.isMinimized()
+        ):
+            self._normal_geometry = QRect(self.geometry())
+            self._user_geometry_dirty = True
         if hasattr(self, "toast") and _qt_valid(self.toast):
             self.toast.place()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        key = event.key()
-        if key == Qt.Key_Escape:
-            if self._fullscreen or self.player.is_fullscreen:
-                self.player.exit_fullscreen()
-                event.accept()
-                return
-            if not self._watch_side.isHidden():
-                self.drawer_close_requested.emit()
-                event.accept()
-                return
-            event.accept()
-            return
-        handler = self._media_key_handler
-        if callable(handler) and handler(event):
-            event.accept()
+        if self._handle_window_key_press(event, target_obj=self):
             return
         super().keyPressEvent(event)
 
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        if (
+            hasattr(self, "player")
+            and _qt_valid(self.player)
+            and self.player._handle_player_key_release(event, target_obj=self)
+        ):
+            return
+        super().keyReleaseEvent(event)
+
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
+        etype = event.type()
         if (
-            event.type() == QEvent.WindowStateChange
+            etype == QEvent.WindowStateChange
             and self._fullscreen
             and not self._closing
             and not self.isFullScreen()
@@ -642,6 +1007,12 @@ class CinemaPlayerWindow(QWidget):
                 self,
                 lambda: self.player.exit_fullscreen() if (not self._shut and not self.isFullScreen()) else None,
             )
+        elif etype in (
+            getattr(QEvent, "ScreenChangeInternal", None),
+            getattr(QEvent, "DevicePixelRatioChange", None),
+        ):
+            if not self._shut and not self._fullscreen and not self.isMinimized() and self.isWindow():
+                self.clamp_to_available_screen()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._shut:
@@ -652,12 +1023,15 @@ class CinemaPlayerWindow(QWidget):
             return
         self._closing = True
         try:
+            self._remove_key_filter()
             self.flush_playback_progress()
             self.clear_toasts()
             if self._fullscreen or self.player.is_fullscreen:
                 self.player.exit_fullscreen()
                 self.set_fullscreen(False)
             self._save_window_state()
+            if hasattr(self, "player") and _qt_valid(self.player):
+                self.player.suspend_idle_timers(flush=False, remember_for_show=False)
             self.hide()
             event.accept()
             has_close_owner = False
@@ -677,6 +1051,7 @@ class CinemaPlayerWindow(QWidget):
     def shutdown(self) -> None:
         if self._shut:
             return
+        self._remove_key_filter()
         self.flush_playback_progress()
         self._save_window_state()
         self.clear_toasts()
@@ -689,16 +1064,26 @@ class CinemaPlayerWindow(QWidget):
             except Exception:
                 pass
         if hasattr(self, "player") and _qt_valid(self.player):
-            for sig_name in ("prefs_changed", "playback_generation_changed"):
+            for sig_name, slot in (
+                ("prefs_changed", self._sync_skip_spins_from_player),
+                ("playback_generation_changed", self._sync_skip_spins_from_player),
+                ("fullscreen_toggled", self._on_player_fullscreen_toggled),
+            ):
                 sig = getattr(self.player, sig_name, None)
                 if sig is not None:
                     try:
-                        sig.disconnect(self._sync_skip_spins_from_player)
+                        sig.disconnect(slot)
                     except (RuntimeError, TypeError):
                         pass
             try:
                 self.player.shutdown()
             except RuntimeError:
+                pass
+        clk = getattr(self, "_og_frame_clock", None)
+        if clk is not None and _qt_valid(clk):
+            try:
+                clk.close()
+            except Exception:
                 pass
         self._close_progress_store()
         try:
@@ -713,5 +1098,7 @@ __all__ = [
     "MIN_SIZE",
     "DEFAULT_SIZE",
     "DRAWER_WIDTH",
+    "WINDOW_STATE_FILE",
+    "clamp_to_available_screen",
     "clamp_geometry_to_screen",
 ]
