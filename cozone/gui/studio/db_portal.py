@@ -19,6 +19,11 @@ Wave C integration points (this file is complete without them):
   central widget itself, so geometry follows without any host change);
 * the JavDB factory lazily resolves ``javdb_workspace._mount_javdb_section``
   at call time (the Wave C J1 swap, in place since v0.89 Wave C).
+
+v1.1.3: the JavDB section is sealed (``JAVDB_SECTION_SEALED``) — upstream
+closed the mobile API for third-party clients, so the section is not
+registered in the default table (no nav pill, not routable). The code and
+its saved state are untouched; flip the flag back to restore the tab.
 """
 from __future__ import annotations
 
@@ -71,6 +76,8 @@ _COMIC_SECTION_KEY = "comic"
 _VHUB_SECTION_KEY = "vhub"
 _P5VOD_SECTION_KEY = "p5vod"
 _LAST_KEY = "db_portal/last_section"
+# v1.1.3 封存开关：True 时默认表不注册 JavDB 板块（门户不显示、不可路由、不挂载）。
+JAVDB_SECTION_SEALED = True
 
 
 def _ui_state() -> QSettings:
@@ -1004,8 +1011,8 @@ class DbPortalOverlay(QWidget):
 
 
 def register_default_db_sections() -> None:
-    """Idempotent default section table: JavDB section + two reserved slots."""
-    if get_db_section(_JAVDB_SECTION_KEY) is None:
+    """Idempotent default section table: 漫画 / 聚合视频 / 精选专线 (+ reserved slots)."""
+    if not JAVDB_SECTION_SEALED and get_db_section(_JAVDB_SECTION_KEY) is None:
         register_db_section(
             DbSectionProvider(
                 key=_JAVDB_SECTION_KEY,
@@ -1039,7 +1046,7 @@ def register_default_db_sections() -> None:
                 key=_VHUB_SECTION_KEY,
                 title="聚合视频",
                 icon="tv",
-                order=30,
+                order=10,     # v1.1.3: registered first so it is the portal's default section
                 # v0.94 W2：聚合视频板块（13 模块 / MissAV 全功能试点）。惰性 import，
                 # 冷启动零 vhub 依赖（A07 §3 import 纪律不变）。
                 factory=lambda portal: __import__(
@@ -1104,6 +1111,17 @@ def _find_live_portal(studio: QWidget) -> DbPortalOverlay | None:
     return None
 
 
+def _preferred_sections() -> list[DbSectionProvider]:
+    """Enabled providers ordered for the first mount.
+
+    The last-used section wins when it is still available; otherwise the
+    registered order decides (聚合视频 is registered first since v1.1.3)."""
+    enabled = [p for p in iter_db_sections() if p.enabled]
+    last = _last_section()
+    enabled.sort(key=lambda p: p.key != last)   # stable: last-used first, then registered order
+    return enabled
+
+
 def open_portal(studio: QWidget) -> DbPortalOverlay:
     """Open, unpark, or re-raise the portal inside ``studio`` (dedup, A07 D2)."""
     existing = _find_live_portal(studio)
@@ -1118,11 +1136,8 @@ def open_portal(studio: QWidget) -> DbPortalOverlay:
                     pass
                 existing.unpark()
                 if not existing.active_section_key():
-                    enabled = [p for p in iter_db_sections() if p.enabled]
-                    last = _last_section()
-                    enabled.sort(key=lambda p: p.key != last)
                     failed = ""
-                    for provider in enabled:
+                    for provider in _preferred_sections():
                         if existing.switch_section(provider.key, {}):
                             break
                         failed = failed or provider.key
@@ -1141,11 +1156,8 @@ def open_portal(studio: QWidget) -> DbPortalOverlay:
     except Exception:  # noqa: BLE001 - a host that forbids the attribute still works
         pass
     portal._reveal_open()
-    enabled = [p for p in iter_db_sections() if p.enabled]
-    last = _last_section()
-    enabled.sort(key=lambda p: p.key != last)      # (stable: the section used last, then the registered order)
     failed = ""
-    for provider in enabled:
+    for provider in _preferred_sections():
         if portal.switch_section(provider.key, {}):
             break
         failed = failed or provider.key

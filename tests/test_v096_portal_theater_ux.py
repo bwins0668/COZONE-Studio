@@ -483,6 +483,25 @@ def test_javdb_detail_cache_reuses_loaded_detail_and_clears_on_logout_shutdown(
     monkeypatch.setattr(javdb_workspace, "JavdbCredentialStore", lambda: _FakeCredStore())
     monkeypatch.setattr(javdb_workspace._JavdbWorkspaceController, "_fetch_poster_bytes", lambda self, _url: b"")
 
+    # v1.1.3：默认表封存了 JavDB 板块；该用例专门覆盖详情缓存，测试内自行启封注册
+    from cozone.gui.studio.db_section import (
+        DbSectionProvider,
+        register_db_section,
+        reset_db_sections,
+    )
+
+    reset_db_sections()
+    db_portal.register_default_db_sections()
+    register_db_section(
+        DbSectionProvider(
+            key="javdb",
+            title="JavDB",
+            icon="film",
+            order=10,
+            enabled=True,
+            factory=lambda portal: javdb_workspace._mount_javdb_section(portal),
+        )
+    )
     studio = _FakeStudio()
     studio.show()
     db_portal.open_portal(studio)
@@ -527,6 +546,8 @@ def test_javdb_detail_cache_reuses_loaded_detail_and_clears_on_logout_shutdown(
         db_portal.close_portal(studio)
         studio.close()
         studio.deleteLater()
+        reset_db_sections()
+        db_portal.register_default_db_sections()
         _flush_qt(qapp)
 
 

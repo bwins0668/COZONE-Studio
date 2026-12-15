@@ -74,16 +74,26 @@ class _StubJavdbSection(DbSectionPage):
         self.section_key = "javdb"
 
 
+class _StubVhubSection(DbSectionPage):
+    """Offline stand-in for the 聚合视频 section page (portal default in v1.1.3)."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dbVhubSection")
+        self.section_key = "vhub"
+
+
 @pytest.fixture
 def db_registry(monkeypatch):
     """Fresh registry with the default section table; defaults restored after.
 
-    The JavDB factory is pinned to ``_StubJavdbSection`` so opening the portal
-    here never mounts the real javdb_workspace page (or its network workers).
+    v1.1.3: the JavDB section is sealed, so the default landing is 聚合视频;
+    its factory is pinned to an offline stub so opening the portal here never
+    mounts the real vhub page (or its network workers).
     """
     monkeypatch.setattr(
-        "cozone.gui.studio.javdb_workspace._mount_javdb_section",
-        lambda _portal: _StubJavdbSection(),
+        "cozone.gui.studio.vhub_section.mount_vhub_section",
+        lambda _portal: _StubVhubSection(),
     )
     reset_db_sections()
     db_portal_mod.register_default_db_sections()

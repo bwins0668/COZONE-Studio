@@ -147,9 +147,9 @@ def test_the_default_table_offers_comics():
     reset_db_sections()
     P.register_default_db_sections()
     from cozone.gui.studio.db_section import iter_db_sections
-    # v1.1.1: 精选专线 joined the default table beside JavDB / 漫画 / 聚合视频
+    # v1.1.3: 聚合视频 registers first (default); the JavDB section is sealed
     assert [(p.key, p.title) for p in iter_db_sections() if p.enabled] == [
-        ("javdb", "JavDB"), ("comic", "漫画"), ("vhub", "聚合视频"), ("p5vod", "精选专线"),
+        ("vhub", "聚合视频"), ("comic", "漫画"), ("p5vod", "精选专线"),
     ]
 
 

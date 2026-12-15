@@ -561,11 +561,11 @@ def test_db_portal_active_clears_immediately_before_deferred_delete(
     class _StubSection(DbSectionPage):
         def __init__(self, parent: QWidget | None = None):
             super().__init__(parent)
-            self.setObjectName("dbJavdbSection")
-            self.section_key = "javdb"
+            self.setObjectName("dbVhubSection")
+            self.section_key = "vhub"
 
     monkeypatch.setattr(
-        "cozone.gui.studio.javdb_workspace._mount_javdb_section",
+        "cozone.gui.studio.vhub_section.mount_vhub_section",
         lambda _portal: _StubSection(),
     )
     reset_db_sections()

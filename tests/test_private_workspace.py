@@ -47,7 +47,13 @@ class _FakeCredStore:
 @pytest.fixture
 def studio(qapp, tmp_path, monkeypatch):
     from cozone.core import settings
+    from cozone.gui.studio import db_portal as db_portal_mod
     from cozone.gui.studio import javdb_workspace
+    from cozone.gui.studio.db_section import (
+        DbSectionProvider,
+        register_db_section,
+        reset_db_sections,
+    )
     from cozone.gui.studio.window import StudioWindow
 
     monkeypatch.setenv("OG_DISABLE_BRIDGE", "1")
@@ -57,6 +63,19 @@ def studio(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr("cozone.gui.studio.page_live.probe_channels", lambda *a, **kw: [])
     # Wave C 红线：凭据层全 fake（monkeypatch），绝不触碰真实 DPAPI / 凭据盘
     monkeypatch.setattr(javdb_workspace, "JavdbCredentialStore", _FakeCredStore)
+    # v1.1.3：默认表封存了 JavDB 板块；本文件的回归专门覆盖该板块，测试内自行启封注册
+    reset_db_sections()
+    db_portal_mod.register_default_db_sections()
+    register_db_section(
+        DbSectionProvider(
+            key="javdb",
+            title="JavDB",
+            icon="film",
+            order=10,
+            enabled=True,
+            factory=lambda portal: javdb_workspace._mount_javdb_section(portal),
+        )
+    )
     opts = settings.Settings(out_dir=str(tmp_path / "downloads"))
     opts.check_updates = opts.health_probe = False
     window = StudioWindow(opts)
@@ -71,6 +90,8 @@ def studio(qapp, tmp_path, monkeypatch):
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         qapp.processEvents()
+        reset_db_sections()
+        db_portal_mod.register_default_db_sections()
 
 
 def test_question_button_has_press_feedback_without_opening_help(studio):
@@ -113,6 +134,10 @@ def test_four_clicks_open_portal_once_and_keep_f1_help(studio, qapp, monkeypatch
     # C2: 挂载接缝 monkeypatch（原 _add_browser patch 的等价替换——板块工厂返回 None 拒挂载）
     monkeypatch.setattr(
         "cozone.gui.studio.javdb_workspace._mount_javdb_section", lambda _portal: None
+    )
+    # 封存后默认落点 聚合视频：同样钉成拒挂载，避免真 page 起网络 worker
+    monkeypatch.setattr(
+        "cozone.gui.studio.vhub_section.mount_vhub_section", lambda _portal: None
     )
     button = studio.omnibar.help_btn
     for _ in range(3):
@@ -295,6 +320,10 @@ def test_close_to_tray_deletes_workspace_session(studio, qapp, monkeypatch):
     # 板块工厂返回 None（原 _add_browser stub 语义）：只验证门户在托盘关闭路径被清场
     monkeypatch.setattr(
         "cozone.gui.studio.javdb_workspace._mount_javdb_section", lambda _portal: None
+    )
+    # 封存后默认落点 聚合视频：同样钉成拒挂载，避免真 page 起网络 worker
+    monkeypatch.setattr(
+        "cozone.gui.studio.vhub_section.mount_vhub_section", lambda _portal: None
     )
     for _ in range(4):
         QTest.mouseClick(studio.omnibar.help_btn, Qt.LeftButton)

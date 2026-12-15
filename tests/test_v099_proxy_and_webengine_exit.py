@@ -926,13 +926,34 @@ _STUDIO_PORTAL_QUIT_SCRIPT = textwrap.dedent(
     app = QApplication([])
 
     from cozone.core import db_credentials, settings
+    from cozone.gui.studio import db_portal as _db_portal
+    from cozone.gui.studio import javdb_workspace as _javdb_workspace
     from cozone.gui.studio.db_portal import open_portal
+    from cozone.gui.studio.db_section import (
+        DbSectionProvider,
+        register_db_section,
+        reset_db_sections,
+    )
     from cozone.gui.studio.javdb_web_bridge import JavdbWebBridge
     from cozone.gui.studio.window import StudioWindow
 
     app_root = Path(os.environ["PORTAL_EXIT_APP_DIR"])
     settings.app_dir = lambda: app_root
     db_credentials.default_credentials_path = lambda: app_root / "db-module" / "c.bin"
+
+    # v1.1.3：默认表封存了 JavDB 板块；本用例要验 WebEngine 桥退出，测试内自行启封注册
+    reset_db_sections()
+    _db_portal.register_default_db_sections()
+    register_db_section(
+        DbSectionProvider(
+            key="javdb",
+            title="JavDB",
+            icon="film",
+            order=10,
+            enabled=True,
+            factory=lambda portal: _javdb_workspace._mount_javdb_section(portal),
+        )
+    )
 
     win = StudioWindow(settings.Settings())
     win.show()

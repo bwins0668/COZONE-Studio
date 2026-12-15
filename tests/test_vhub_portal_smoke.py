@@ -305,8 +305,9 @@ def test_provider_registered() -> None:
     assert prov is not None and prov.enabled
     assert prov.title == "聚合视频"
     keys = [p.key for p in iter_db_sections() if p.enabled]
-    assert "javdb" in keys and "comic" in keys and "vhub" in keys
-    assert keys.index("vhub") > keys.index("javdb")
+    # v1.1.3: 聚合视频 is first (portal default); the JavDB section is sealed off
+    assert keys[0] == "vhub" and "comic" in keys
+    assert "javdb" not in keys
 
 
 def test_section_has_no_native_surface(env) -> None:

@@ -80,6 +80,15 @@ class _StubJavdbSection(DbSectionPage):
         self.section_key = "javdb"
 
 
+class _StubVhubSection(DbSectionPage):
+    """Offline stand-in for the portal-default 聚合视频 page (no real catalog load)."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dbVhubSection")
+        self.section_key = "vhub"
+
+
 @pytest.fixture(scope="module")
 def qapp() -> QApplication:
     return QApplication.instance() or QApplication([])
@@ -177,8 +186,14 @@ def _pump_until(qapp: QApplication, pred, timeout_s: float = 5.0) -> bool:
 # --------------------------------------------------------------------------- Gate 1
 
 
-def test_portal_topbar_vhub_not_hijacked_by_titlebar_drag(studio, qapp) -> None:
+def test_portal_topbar_vhub_not_hijacked_by_titlebar_drag(studio, qapp, monkeypatch) -> None:
     """Frameless StudioWindow in cinema workspace must not hijack portal top-bar buttons."""
+    from cozone.gui.studio import vhub_section as _vhub_section
+
+    # 只验顶栏几何/拖动仲裁：默认落点 聚合视频 用离线桩，别起真目录加载
+    monkeypatch.setattr(
+        _vhub_section, "mount_vhub_section", lambda _portal: _StubVhubSection()
+    )
     assert studio._current_workspace == "cinema"
     assert studio.omnibar.input.isHidden()
 
@@ -191,12 +206,14 @@ def test_portal_topbar_vhub_not_hijacked_by_titlebar_drag(studio, qapp) -> None:
     portal = _open_portal_via_help_clicks(studio, qapp)
     bar = portal.portal_bar
     buttons = bar.segment._buttons
-    assert {"javdb", "comic", "vhub"}.issubset(buttons.keys())
+    # v1.1.3: JavDB 板块封存（无 nav 药丸），默认落点 聚合视频
+    assert {"comic", "vhub", "p5vod"}.issubset(buttons.keys())
+    assert "javdb" not in buttons
 
     interactive = [
-        ("seg_javdb", buttons["javdb"]),
         ("seg_comic", buttons["comic"]),
         ("seg_vhub", buttons["vhub"]),
+        ("seg_p5vod", buttons["p5vod"]),
         ("exit_btn", bar.exit_btn),
     ]
     for name, btn in interactive:

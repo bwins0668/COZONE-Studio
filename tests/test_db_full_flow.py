@@ -174,6 +174,26 @@ def _mount_section(qapp, monkeypatch, tmp_path, *, stub=None, cred_saved=None, l
     if login_dialog_cls is not None:
         monkeypatch.setattr(javdb_workspace, "JavdbLoginDialog", login_dialog_cls)
 
+    # v1.1.3：默认表封存了 JavDB 板块；本文件专门覆盖该板块，测试内自行启封注册（排在最前 = 默认落点）
+    from cozone.gui.studio.db_section import (
+        DbSectionProvider,
+        register_db_section,
+        reset_db_sections,
+    )
+
+    reset_db_sections()
+    db_portal.register_default_db_sections()
+    register_db_section(
+        DbSectionProvider(
+            key="javdb",
+            title="JavDB",
+            icon="film",
+            order=10,
+            enabled=True,
+            factory=lambda portal: javdb_workspace._mount_javdb_section(portal),
+        )
+    )
+
     studio = _FakeStudio()
     studio.show()
     portal = db_portal.open_portal(studio)
@@ -185,6 +205,7 @@ def _mount_section(qapp, monkeypatch, tmp_path, *, stub=None, cred_saved=None, l
 
 def _teardown(studio, qapp):
     from cozone.gui.studio import db_portal
+    from cozone.gui.studio.db_section import reset_db_sections
 
     db_portal.close_portal(studio)
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
@@ -193,6 +214,8 @@ def _teardown(studio, qapp):
     studio.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     qapp.processEvents()
+    reset_db_sections()
+    db_portal.register_default_db_sections()
 
 
 def _pump_items(qapp, ctrl, count=2, timeout=15.0):

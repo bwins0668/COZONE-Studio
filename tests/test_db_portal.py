@@ -99,16 +99,26 @@ class _StubJavdbSection(DbSectionPage):
         self.section_key = "javdb"
 
 
+class _StubVhubSection(DbSectionPage):
+    """Offline stand-in for the real 聚合视频 section page (portal default)."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dbVhubSection")
+        self.section_key = "vhub"
+
+
 @pytest.fixture
 def db_registry(monkeypatch):
     """Fresh registry with the default section table; defaults restored after.
 
-    The JavDB factory is pinned to ``_StubJavdbSection`` so opening the portal
-    here never mounts the real javdb_workspace page (or its network workers).
+    The section factories are pinned to offline stubs so opening the portal
+    here never mounts the real javdb/vhub pages (or their network workers).
+    v1.1.3: the JavDB section is sealed, so 聚合视频 is the default landing.
     """
     monkeypatch.setattr(
-        "cozone.gui.studio.javdb_workspace._mount_javdb_section",
-        lambda _portal: _StubJavdbSection(),
+        "cozone.gui.studio.vhub_section.mount_vhub_section",
+        lambda _portal: _StubVhubSection(),
     )
     reset_db_sections()
     db_portal_mod.register_default_db_sections()
@@ -232,10 +242,10 @@ def test_t1_four_clicks_open_portal_once_and_dedup(studio, qapp, monkeypatch, db
     central = studio._central
     assert portal.geometry() == QRect(0, 0, central.width(), central.height())
     assert portal.geometry().contains(central.rect())
-    # JavDB is the default active section (first enabled provider)
-    assert portal.active_section_key() == "javdb"
+    # 聚合视频 is the default active section (registered first; JavDB sealed in v1.1.3)
+    assert portal.active_section_key() == "vhub"
     assert portal.section_stack.count() == 1
-    assert portal.section_stack.currentWidget().objectName() == "dbJavdbSection"
+    assert portal.section_stack.currentWidget().objectName() == "dbVhubSection"
     # four more clicks: raise the existing portal, never a second instance
     for _ in range(4):
         QTest.mouseClick(button, Qt.LeftButton)
@@ -349,21 +359,21 @@ def test_t4_section_routing_lifecycle_and_param_passthrough(studio, qapp, db_reg
 
 def test_t5_reserved_slots_render_without_instantiating_pages(studio, qapp, monkeypatch, db_registry):
     harness = _FakeSectionHarness()
-    # keep defaults (javdb + 2 reserved) and add one more disabled provider
+    # keep defaults (component sections + reserved) and add one more disabled provider
     register_db_section(harness.provider("secLater", order=92, enabled=False))
     portal = open_portal(studio)
     bar = portal.portal_bar
-    # v1.1.1: the portal carries a fourth real section (精选专线) beside JavDB / 漫画 / 聚合视频
-    assert list(bar.segment._buttons.keys()) == ["javdb", "comic", "vhub", "p5vod"]
+    # v1.1.3: 聚合视频 registers first (default), JavDB section is sealed (no nav pill)
+    assert list(bar.segment._buttons.keys()) == ["vhub", "comic", "p5vod"]
     dots = bar.findChildren(QLabel, "dbPortalReserved")
     assert dots == []  # v0.93: reserved slots hide beside two real sections
-    # nothing was instantiated besides the JavDB placeholder page
+    # nothing was instantiated besides the 聚合视频 placeholder page
     assert harness.created_keys == []
     assert portal.section_stack.count() == 1
-    assert portal.active_section_key() == "javdb"
+    assert portal.active_section_key() == "vhub"
     # a reserved slot is never routable
     qapp.processEvents()
-    assert portal.active_section_key() == "javdb"
+    assert portal.active_section_key() == "vhub"
     assert portal.section_stack.count() == 1
     assert portal.switch_section("secLater", {}) is False
     close_portal(studio)
@@ -432,7 +442,7 @@ def test_t7_portal_open_clears_cinema_and_live_fullscreen(studio, qapp, db_regis
 def test_t8_portal_ui_text_has_no_db_module_phrasing(studio, qapp, db_registry):
     portal = open_portal(studio)
     texts = _portal_texts(portal)
-    assert any("JavDB" in text for text in texts), "section title should be visible in the nav"
+    assert any("聚合视频" in text for text in texts), "section title should be visible in the nav"
     for text in texts:
         assert "DB 模块" not in text, f"forbidden phrasing in {text!r}"
         assert "DB模块" not in text, f"forbidden phrasing in {text!r}"
@@ -596,7 +606,7 @@ def test_t14_reopen_after_close_creates_fresh_portal(studio, qapp, db_registry):
     second = open_portal(studio)
     assert second is not first
     assert second.isVisible()
-    assert second.active_section_key() == "javdb"
+    assert second.active_section_key() == "vhub"
     assert studio.findChildren(QWidget, "dbPortal") == [second]
     close_portal(studio)
     _flush_deletes(qapp)
