@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import settings as _settings
-from ...core.audio_quality import AudioQuality
+from ...core.audio_quality import AudioQuality, MAX_BIT_DEPTH, MAX_SAMPLE_RATE
 from ...core.cnhifi_music_provider import (
     AudiophileRadioStation,
     BUILTIN_AUDIOPHILE_RADIOS,
@@ -72,6 +72,7 @@ from .music_detail_view import (
     _safe_paint_console_hover,
 )
 from .search_history_bar import SearchHistoryBar
+from . import theme as _theme_mod
 from .theme import mono_font, studio_theme
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
 
@@ -322,9 +323,43 @@ def _build_cnhifi_showcase() -> list[_CnHifiShowcaseAlbum]:
     ]
 
 
+def _build_safe_audio_quality(
+    codec: str,
+    *,
+    container: str = "",
+    sample_rate: int | None = None,
+    bit_depth: int | None = None,
+    lossless: bool | None = None,
+    label: str = "",
+    verified: bool = False,
+) -> AudioQuality:
+    clean_codec = str(codec or "flac").strip().lower() or "flac"
+    clean_container = str(container or clean_codec).strip().lower() or clean_codec
+    sr_i = int(sample_rate) if (sample_rate is not None and int(sample_rate) > 0) else None
+    if sr_i is not None and sr_i > MAX_SAMPLE_RATE:
+        sr_i = None
+    bd_i = int(bit_depth) if (bit_depth is not None and int(bit_depth) > 0) else None
+    if bd_i is not None and bd_i > MAX_BIT_DEPTH:
+        bd_i = None
+    eff_lossless = (
+        bool(lossless)
+        if lossless is not None
+        else clean_codec in ("flac", "wav", "dsd", "dsf", "dff", "ape", "alac", "aiff")
+    )
+    return AudioQuality(
+        codec=clean_codec,
+        container=clean_container,
+        sample_rate=sr_i,
+        bit_depth=bd_i,
+        lossless=eff_lossless,
+        label=str(label or ""),
+        verified=bool(verified),
+    )
+
+
 def _detail_from_showcase(item: _CnHifiShowcaseAlbum) -> Any:
-    quality = AudioQuality(
-        codec=item.codec,
+    quality = _build_safe_audio_quality(
+        item.codec,
         container=item.codec,
         sample_rate=item.sample_rate,
         bit_depth=item.bit_depth,
@@ -396,25 +431,48 @@ def _quarantine_corrupt_cover(path: Path) -> Path | None:
     return None
 
 
-def _srgb_luminance(col: QColor) -> float:
+def _srgb_luminance(col: QColor | str) -> float:
+    """Compute WCAG relative luminance, delegating to ``theme.relative_luminance`` when available."""
+    shared_fn = getattr(_theme_mod, "relative_luminance", None)
+    if callable(shared_fn):
+        return float(shared_fn(col))
+    c = col if isinstance(col, QColor) else QColor(col)
+    chan_fn = getattr(_theme_mod, "srgb_channel_to_linear", None)
+    if callable(chan_fn):
+        return 0.2126 * float(chan_fn(c.red())) + 0.7152 * float(chan_fn(c.green())) + 0.0722 * float(chan_fn(c.blue()))
+
     def _lin(ch: int) -> float:
         v = ch / 255.0
         return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
 
-    return 0.2126 * _lin(col.red()) + 0.7152 * _lin(col.green()) + 0.0722 * _lin(col.blue())
+    return 0.2126 * _lin(c.red()) + 0.7152 * _lin(c.green()) + 0.0722 * _lin(c.blue())
 
 
-def _wcag_contrast_ratio(fg: QColor, bg: QColor) -> float:
+def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    """Compute WCAG contrast ratio, delegating to ``theme.wcag_contrast_ratio`` when available."""
+    shared_fn = getattr(_theme_mod, "wcag_contrast_ratio", None)
+    if callable(shared_fn):
+        return float(shared_fn(fg, bg))
     l1 = _srgb_luminance(fg)
     l2 = _srgb_luminance(bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _ensure_wcag_fg(fg: QColor, bg: QColor, *, min_ratio: float = 4.5) -> QColor:
+def _ensure_wcag_fg(fg: QColor | str, bg: QColor | str, *, min_ratio: float = 4.5) -> QColor:
     """Adjust ``fg`` strictly from theme tokens so WCAG contrast against ``bg`` is >= ``min_ratio``."""
     cand = QColor(fg)
-    bg_opaque = QColor(bg.red(), bg.green(), bg.blue())
+    bg_c = QColor(bg)
+    bg_opaque = QColor(bg_c.red(), bg_c.green(), bg_c.blue())
+    shared_fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
+    if callable(shared_fn):
+        try:
+            resolved = shared_fn(cand, bg_opaque, min_ratio=min_ratio)
+            out = resolved if isinstance(resolved, QColor) else QColor(resolved)
+            if out.isValid() and _wcag_contrast_ratio(out, bg_opaque) >= min_ratio:
+                return out
+        except (TypeError, ValueError) as exc:
+            _log.debug("theme.ensure_wcag_contrast fallback engaged: %s", exc)
     if _wcag_contrast_ratio(cand, bg_opaque) >= min_ratio:
         return cand
     bg_is_light = _srgb_luminance(bg_opaque) > 0.35
@@ -425,6 +483,137 @@ def _ensure_wcag_fg(fg: QColor, bg: QColor, *, min_ratio: float = 4.5) -> QColor
     text_tok = QColor(studio_theme.token("text"))
     bg_tok = QColor(studio_theme.token("bg"))
     return text_tok if _wcag_contrast_ratio(text_tok, bg_opaque) >= _wcag_contrast_ratio(bg_tok, bg_opaque) else bg_tok
+
+
+_SPEC_BIT_DEPTH_RE = re.compile(r"\b(\d{1,2})\s*bit\b", re.I)
+_SPEC_RATE_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(k|m)hz\b", re.I)
+_SPEC_DSD_TIER_RE = re.compile(r"\bDSD(64|128|256|512)?\b", re.I)
+
+
+def format_lossless_spec_pill(
+    codec: str = "",
+    *,
+    bit_depth: int = 0,
+    sample_rate: int = 0,
+    spec_hint: str = "",
+    audio_path: str = "",
+    tracks: Iterable[Any] = (),
+    quality: Any = None,
+) -> str:
+    """Format a concise lossless format/bit-depth/sample-rate pill (FLAC / 24bit, DSD, APE, WAV)."""
+    raw_codec = str(codec or "").strip().lower().lstrip(".")
+    bd = max(0, int(bit_depth or 0))
+    sr = max(0, int(sample_rate or 0))
+    hint_parts: list[str] = []
+    if spec_hint:
+        hint_parts.append(str(spec_hint).strip())
+    if quality is not None:
+        if not raw_codec:
+            raw_codec = str(getattr(quality, "codec", "") or getattr(quality, "container", "") or "").strip().lower()
+        if bd <= 0:
+            bd = max(0, int(getattr(quality, "bit_depth", 0) or 0))
+        if sr <= 0:
+            sr = max(0, int(getattr(quality, "sample_rate", 0) or 0))
+        q_lbl = str(getattr(quality, "label", "") or "").strip()
+        if q_lbl:
+            hint_parts.append(q_lbl)
+    if not raw_codec and audio_path:
+        raw_codec = Path(str(audio_path)).suffix.lower().lstrip(".")
+    if not raw_codec and tracks:
+        for row in tracks:
+            if isinstance(row, dict):
+                cand_ext = str(row.get("ext") or "").strip().lower().lstrip(".")
+                if not cand_ext:
+                    cand_name = str(row.get("name") or row.get("local_path") or "").strip()
+                    cand_ext = Path(cand_name).suffix.lower().lstrip(".") if cand_name else ""
+                if cand_ext:
+                    raw_codec = cand_ext
+                    break
+            else:
+                tr_spec = str(getattr(row, "spec", "") or "").strip()
+                if tr_spec:
+                    hint_parts.append(tr_spec)
+                    break
+
+    hint_all = " ".join(p for p in hint_parts if p)
+    hint_up = hint_all.upper()
+
+    if not raw_codec:
+        for tok, norm in (
+            ("DSD", "dsd"),
+            ("DSF", "dsd"),
+            ("DFF", "dsd"),
+            ("SACD", "dsd"),
+            ("FLAC", "flac"),
+            ("WAV", "wav"),
+            ("APE", "ape"),
+            ("ALAC", "alac"),
+            ("AIFF", "aiff"),
+            ("MP3", "mp3"),
+            ("M4A", "m4a"),
+            ("AAC", "aac"),
+        ):
+            if tok in hint_up:
+                raw_codec = norm
+                break
+
+    if raw_codec in ("dsf", "dff", "dsd", "sacd"):
+        fmt = "DSD"
+    elif raw_codec in ("aif", "aiff"):
+        fmt = "AIFF"
+    elif raw_codec == "wave":
+        fmt = "WAV"
+    elif raw_codec:
+        fmt = raw_codec.upper()
+    else:
+        fmt = ""
+
+    if bd <= 0 and hint_all:
+        m_bd = _SPEC_BIT_DEPTH_RE.search(hint_all)
+        if m_bd:
+            cand_bd = int(m_bd.group(1))
+            if 1 <= cand_bd <= 64:
+                bd = cand_bd
+    if sr <= 0 and hint_all:
+        m_sr = _SPEC_RATE_RE.search(hint_all)
+        if m_sr:
+            val = float(m_sr.group(1))
+            unit = m_sr.group(2).lower()
+            sr = int(round(val * (1_000_000.0 if unit == "m" else 1_000.0)))
+
+    rate_str = ""
+    if sr >= 1_000_000:
+        rate_str = f"{sr / 1_000_000.0:.1f}MHz"
+    elif sr >= 1_000:
+        khz = sr / 1000.0
+        rate_str = f"{int(round(khz))}kHz" if abs(khz - round(khz)) < 0.05 else f"{khz:.1f}kHz"
+
+    if fmt == "DSD":
+        if sr >= 22_000_000:
+            dsd_tag = "DSD512"
+        elif sr >= 11_000_000:
+            dsd_tag = "DSD256"
+        elif sr >= 5_000_000:
+            dsd_tag = "DSD128"
+        elif sr >= 2_500_000:
+            dsd_tag = "DSD64"
+        else:
+            m_dsd = _SPEC_DSD_TIER_RE.search(hint_up)
+            dsd_tag = f"DSD{m_dsd.group(1)}" if (m_dsd and m_dsd.group(1)) else "DSD"
+        return f"{dsd_tag} / {rate_str}" if rate_str else dsd_tag
+
+    if fmt in ("FLAC", "WAV", "APE", "ALAC", "AIFF"):
+        if bd > 0 and rate_str:
+            return f"{fmt} / {bd}bit · {rate_str}"
+        if bd > 0:
+            return f"{fmt} / {bd}bit"
+        if rate_str:
+            return f"{fmt} / {rate_str}"
+        return fmt
+
+    if fmt:
+        return f"{fmt} / {rate_str}" if rate_str else fmt
+    return str(spec_hint or "HI-RES").strip() or "HI-RES"
 
 
 def _themed_placeholder_palette(variant: int) -> tuple[QColor, QColor, QColor, QColor, QColor, QColor, QColor]:
@@ -466,7 +655,25 @@ def _themed_spec_badge_colors(spec_text: str) -> tuple[QColor, QColor, QColor]:
         border = QColor(fg)
         border.setAlpha(165)
         return fg, bg, border
-    if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES", "FLAC", "LOSSLESS")):
+    if any(
+        tok in upper
+        for tok in (
+            "24BIT",
+            "24 BIT",
+            "88.2KHZ",
+            "96KHZ",
+            "176.4KHZ",
+            "192KHZ",
+            "384KHZ",
+            "HI-RES",
+            "FLAC",
+            "WAV",
+            "APE",
+            "ALAC",
+            "AIFF",
+            "LOSSLESS",
+        )
+    ):
         bg = QColor(studio_theme.token("accent_bg"))
         bg.setAlpha(244)
         fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
@@ -877,10 +1084,11 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
 class CnHifiStandalonePage(QWidget):
     """Standalone CNHiFi Hi-Res master zone with Pearl-Platinum design, quality selector & in-app album detail."""
 
-    play_stream_requested = Signal(dict)   # {title, artist, album, url, cover_url, spec_badge, codec, quality_tier}
-    download_requested = Signal(str, str)  # (share_url, passcode_or_empty)
-    open_accounts_requested = Signal(str)  # "cnhifi"
-    _play_progress_sig = Signal(int, str)  # (play_seq, status_message)
+    play_stream_requested = Signal(dict)    # {title, artist, album, url, cover_url, spec_badge, codec, quality_tier}
+    enqueue_album_requested = Signal(dict)  # {album, artist, spec_badge, track_count, track_index, album_tracks, ...}
+    download_requested = Signal(str, str)   # (share_url, passcode_or_empty)
+    open_accounts_requested = Signal(str)   # "cnhifi"
+    _play_progress_sig = Signal(int, str)   # (play_seq, status_message)
 
     def __init__(self, host, parent: QWidget | None = None):
         super().__init__(parent)
@@ -968,9 +1176,35 @@ class CnHifiStandalonePage(QWidget):
             self.radio_now_lbl.setStyleSheet(
                 f"color: {r_muted.name()}; background: transparent; border: none;"
             )
+        if hasattr(self, "album_action_bar"):
+            self._apply_album_action_bar_theme()
         if hasattr(self, "album_grid"):
             self.album_grid.viewport().update()
         self.update()
+
+    def _apply_album_action_bar_theme(self) -> None:
+        if not hasattr(self, "album_action_bar"):
+            return
+        bar_bg = QColor(studio_theme.token("card"))
+        bar_bd = QColor(studio_theme.token("border"))
+        sum_fg = _ensure_wcag_fg(QColor(studio_theme.token("muted")), bar_bg, min_ratio=4.5)
+        self.album_action_bar.setStyleSheet(
+            f"QFrame#cnhifiAlbumActionBar {{ background: {bar_bg.name()}; "
+            f"border: 1px solid {bar_bd.name()}; border-radius: 10px; }}"
+        )
+        pill_txt = self.album_spec_pill.text() if hasattr(self, "album_spec_pill") else "HI-RES"
+        p_fg, p_bg, p_bd = _themed_spec_badge_colors(pill_txt)
+        p_bg_opaque = QColor(p_bg.red(), p_bg.green(), p_bg.blue())
+        self.album_spec_pill.setStyleSheet(
+            f"QLabel#cnhifiAlbumSpecPill {{ color: {p_fg.name()}; background: {p_bg_opaque.name()}; "
+            f"border: 1px solid {p_bd.name()}; border-radius: 6px; padding: 3px 9px; font-weight: 700; }}"
+        )
+        self.album_queue_summary_lbl.setStyleSheet(
+            f"color: {sum_fg.name()}; background: transparent; border: none;"
+        )
+        if hasattr(self, "play_album_btn"):
+            pri_fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+            self.play_album_btn.setIcon(studio_theme.icon("play", size=14, color_override=pri_fg))
 
     _apply_theme = apply_theme
 
@@ -1416,6 +1650,33 @@ class CnHifiStandalonePage(QWidget):
         self.parse_error_banner.hide()
         detail_lay.addWidget(self.parse_error_banner)
 
+        # Album lossless spec pill & whole-album enqueue action strip (WCAG >= 4.5:1 across all 4 themes)
+        self.album_action_bar = QFrame(detail_wrap)
+        self.album_action_bar.setObjectName("cnhifiAlbumActionBar")
+        ab_lay = QHBoxLayout(self.album_action_bar)
+        ab_lay.setContentsMargins(12, 8, 12, 8)
+        ab_lay.setSpacing(10)
+
+        self.album_spec_pill = QLabel("HI-RES", self.album_action_bar)
+        self.album_spec_pill.setObjectName("cnhifiAlbumSpecPill")
+        self.album_spec_pill.setFont(mono_font(8.2, bold=True))
+        ab_lay.addWidget(self.album_spec_pill)
+
+        self.album_queue_summary_lbl = QLabel("整张专辑无损曲目", self.album_action_bar)
+        self.album_queue_summary_lbl.setObjectName("cnhifiAlbumQueueSummary")
+        self.album_queue_summary_lbl.setMinimumWidth(0)
+        ab_lay.addWidget(self.album_queue_summary_lbl, 1)
+
+        self.play_album_btn = QPushButton("播放整张专辑", self.album_action_bar)
+        self.play_album_btn.setObjectName("cnhifiPlayAlbumBtn")
+        self.play_album_btn.setProperty("tier", "primary")
+        self.play_album_btn.setIconSize(QSize(14, 14))
+        self.play_album_btn.setCursor(Qt.PointingHandCursor)
+        self.play_album_btn.setToolTip("加入整张专辑全部曲目并开始播放")
+        self.play_album_btn.clicked.connect(lambda: self.play_entire_album())
+        ab_lay.addWidget(self.play_album_btn)
+        detail_lay.addWidget(self.album_action_bar)
+
         self.detail_view = AlbumDetailView(detail_wrap)
         self.detail_view.set_quality(self._preferred_quality, emit=False)
         self.detail_view.back_requested.connect(self._on_detail_back)
@@ -1462,6 +1723,51 @@ class CnHifiStandalonePage(QWidget):
         if hasattr(self, "detail_view"):
             self.detail_view.set_status(f"{title}：{detail_txt}", tone="err")
         return info
+
+    def _sync_album_action_bar(self, detail: Any, *, parsed: dict[str, Any] | None = None) -> None:
+        """Synchronize the detail action strip's lossless format pill, track count, and enqueue CTA."""
+        if not hasattr(self, "album_action_bar"):
+            return
+        if detail is None:
+            self.album_spec_pill.setText("HI-RES")
+            self.album_queue_summary_lbl.setText("整张专辑无损曲目")
+            self.play_album_btn.setEnabled(False)
+            self._apply_album_action_bar_theme()
+            return
+        sess = parsed if isinstance(parsed, dict) else self._cue_sessions.get(_item_cache_key(detail))
+        sess_dict = sess if isinstance(sess, dict) else {}
+        tracks = list(getattr(detail, "tracks", ()) or ())
+        pill_txt = format_lossless_spec_pill(
+            codec=str(sess_dict.get("codec") or ""),
+            bit_depth=int(sess_dict.get("bit_depth") or 0),
+            sample_rate=int(sess_dict.get("sample_rate") or 0),
+            spec_hint=str(getattr(detail, "spec_badge", "") or ""),
+            audio_path=str(sess_dict.get("audio_path") or ""),
+            tracks=sess_dict.get("tracks") or tracks,
+            quality=getattr(detail, "quality", None),
+        )
+        self.album_spec_pill.setText(pill_txt)
+        kind = str(sess_dict.get("kind") or "").lower()
+        n_tracks = len(tracks) or len(list(sess_dict.get("tracks") or ()))
+        if kind in ("cue", "zip_cue"):
+            summary = f"CUE 整轨 · 共 {n_tracks} 首分轨"
+        elif kind == "zip_audio":
+            summary = f"ZIP 专辑 · 共 {n_tracks} 首曲目"
+        elif kind == "directory":
+            summary = f"本地专辑 · 共 {n_tracks} 首曲目"
+        elif n_tracks > 0:
+            summary = f"共 {n_tracks} 首无损曲目"
+        else:
+            summary = "整张专辑待加载"
+        self.album_queue_summary_lbl.setText(summary)
+        has_playable = bool(
+            getattr(detail, "mirrors", ())
+            or str(getattr(detail, "audition_url", "") or "").strip()
+            or sess_dict
+            or n_tracks > 0
+        )
+        self.play_album_btn.setEnabled(has_playable)
+        self._apply_album_action_bar_theme()
 
     def _on_retry_parse_clicked(self) -> None:
         fn = self._last_retry_action
@@ -1870,7 +2176,7 @@ class CnHifiStandalonePage(QWidget):
 
         low = kw.lower()
         unquoted = kw.strip().strip('"').strip("'")
-        if unquoted.lower().endswith(".cue") and Path(unquoted).exists():
+        if unquoted.lower().endswith((".cue", ".zip")) and Path(unquoted).exists():
             self.open_local_cue(Path(unquoted))
             return
 
@@ -2188,6 +2494,7 @@ class CnHifiStandalonePage(QWidget):
             detail = _detail_from_showcase(item)
             cov = self._cached_cover_for(item)
             self.detail_view.set_detail(detail, cover_pixmap=cov)
+            self._sync_album_action_bar(detail)
             self._stack.setCurrentIndex(1)
             if cov is None:
                 self._hydrate_covers_async([detail])
@@ -2196,6 +2503,7 @@ class CnHifiStandalonePage(QWidget):
         if hasattr(item, "mirrors") and hasattr(item, "tracks"):
             cov = self._cached_cover_for(item)
             self.detail_view.set_detail(item, cover_pixmap=cov)
+            self._sync_album_action_bar(item)
             self._stack.setCurrentIndex(1)
             if cov is None:
                 self._hydrate_covers_async([item])
@@ -2224,6 +2532,7 @@ class CnHifiStandalonePage(QWidget):
             cover_pixmap=cov,
             loading=True,
         )
+        self._sync_album_action_bar(placeholder)
         self._stack.setCurrentIndex(1)
         if cov is None:
             self._hydrate_covers_async([placeholder])
@@ -2276,6 +2585,7 @@ class CnHifiStandalonePage(QWidget):
                     self.album_grid.viewport().update()
                 cov = self._cached_cover_for(detail)
                 self.detail_view.set_detail(detail, cover_pixmap=cov)
+                self._sync_album_action_bar(detail)
                 if cov is None:
                     self._hydrate_covers_async([detail])
 
@@ -2353,10 +2663,26 @@ class CnHifiStandalonePage(QWidget):
         pwd_tuple = tuple(str(p).strip() for p in passwords if str(p or "").strip())
         parsed = inspect_local_archive_or_cue(src_p, passwords=pwd_tuple)
         audio_p_str = str(parsed.get("audio_path") or "").strip()
-        ext_up = (Path(audio_p_str).suffix.lstrip(".") if audio_p_str else "FLAC").upper() or "FLAC"
-        spec = f"{ext_up} · CUE 整轨"
-        item_id = f"cue-{hashlib.sha1(str(src_p.resolve()).encode('utf-8', 'ignore')).hexdigest()[:10]}"
         raw_tracks = list(parsed.get("tracks") or ())
+        probed_codec = str(parsed.get("codec") or "").strip().lower()
+        probed_sr = max(0, int(parsed.get("sample_rate") or 0))
+        probed_bd = max(0, int(parsed.get("bit_depth") or 0))
+        if not probed_codec and audio_p_str:
+            probed_codec = Path(audio_p_str).suffix.lower().lstrip(".")
+        if not probed_codec and raw_tracks and isinstance(raw_tracks[0], dict):
+            probed_codec = str(raw_tracks[0].get("ext") or "").strip().lower().lstrip(".")
+        if probed_codec in ("dsf", "dff"):
+            probed_codec = "dsd"
+        if not probed_codec:
+            probed_codec = "flac"
+        spec = format_lossless_spec_pill(
+            codec=probed_codec,
+            bit_depth=probed_bd,
+            sample_rate=probed_sr,
+            audio_path=audio_p_str,
+            tracks=raw_tracks,
+        )
+        item_id = f"cue-{hashlib.sha1(str(src_p.resolve()).encode('utf-8', 'ignore')).hexdigest()[:10]}"
         tracks = tuple(
             HiResTrack(
                 index=int(row.get("index") or (idx + 1)),
@@ -2367,12 +2693,20 @@ class CnHifiStandalonePage(QWidget):
             for idx, row in enumerate(raw_tracks)
             if isinstance(row, dict)
         )
-        quality = AudioQuality(
-            codec=ext_up.lower(),
-            container=ext_up.lower(),
-            lossless=ext_up.lower() in ("flac", "wav", "ape", "alac", "dsf", "dff", "aiff"),
+        quality = _build_safe_audio_quality(
+            probed_codec,
+            container=probed_codec,
+            sample_rate=probed_sr or None,
+            bit_depth=probed_bd or None,
+            lossless=probed_codec in ("flac", "wav", "ape", "alac", "dsd", "dsf", "dff", "aiff"),
             label=spec,
             verified=True,
+        )
+        parsed_kind = str(parsed.get("kind") or "cue").lower()
+        release_info = (
+            "ZIP 无损压缩包 · 已解析曲目"
+            if parsed_kind == "zip_audio"
+            else ("本地目录 · 无损专辑" if parsed_kind == "directory" else "CUE 虚拟分轨 · 免切分直播")
         )
         detail = HiResAlbumDetail(
             site_id="local_cue",
@@ -2383,7 +2717,7 @@ class CnHifiStandalonePage(QWidget):
             source_url=str(src_p),
             spec_badge=spec,
             quality=quality,
-            release_info="CUE 虚拟分轨 · 免切分直播",
+            release_info=release_info,
             description="",
             tracks=tracks,
             audition_url="",
@@ -2392,10 +2726,12 @@ class CnHifiStandalonePage(QWidget):
         sess = dict(parsed)
         sess["source_path"] = str(src_p)
         sess["passwords"] = pwd_tuple
+        sess["spec_badge"] = spec
         self._cue_sessions[_item_cache_key(detail)] = sess
         self.detail_view.set_quality(self._preferred_quality, emit=False)
         self.detail_view.set_detail(detail, cover_pixmap=None)
         self.detail_view.play_highest_btn.setEnabled(True)
+        self._sync_album_action_bar(detail, parsed=sess)
         self._stack.setCurrentIndex(1)
         enc = str(parsed.get("encoding") or "").strip()
         enc_map = {
@@ -2416,7 +2752,35 @@ class CnHifiStandalonePage(QWidget):
 
         raw_tracks = list(parsed.get("tracks") or ())
         cur = self.detail_view.current_detail() or base_detail
-        spec = str(getattr(cur, "spec_badge", "") or "HI-RES") if cur is not None else "HI-RES"
+        cur_spec = str(getattr(cur, "spec_badge", "") or "") if cur is not None else ""
+        cur_q = getattr(cur, "quality", None) if cur is not None else None
+        probed_codec = str(parsed.get("codec") or "").strip().lower()
+        probed_sr = max(0, int(parsed.get("sample_rate") or 0))
+        probed_bd = max(0, int(parsed.get("bit_depth") or 0))
+        spec = format_lossless_spec_pill(
+            codec=probed_codec,
+            bit_depth=probed_bd,
+            sample_rate=probed_sr,
+            spec_hint=cur_spec,
+            audio_path=str(parsed.get("audio_path") or ""),
+            tracks=raw_tracks,
+            quality=cur_q,
+        )
+        eff_codec = probed_codec or (str(getattr(cur_q, "codec", "") or "").lower() if cur_q is not None else "")
+        if not eff_codec:
+            for tok, norm in (("DSD", "dsd"), ("FLAC", "flac"), ("WAV", "wav"), ("APE", "ape"), ("ALAC", "alac")):
+                if tok in spec.upper():
+                    eff_codec = norm
+                    break
+        new_quality = _build_safe_audio_quality(
+            eff_codec or "flac",
+            container=eff_codec or "flac",
+            sample_rate=probed_sr or (getattr(cur_q, "sample_rate", None) if cur_q is not None else None),
+            bit_depth=probed_bd or (getattr(cur_q, "bit_depth", None) if cur_q is not None else None),
+            lossless=(eff_codec or "flac") in ("flac", "wav", "ape", "alac", "dsd", "dsf", "dff", "aiff"),
+            label=spec,
+            verified=bool(probed_sr or probed_bd or (cur_q is not None and getattr(cur_q, "verified", False))),
+        )
         parsed_tracks = tuple(
             HiResTrack(
                 index=int(row.get("index") or (idx + 1)),
@@ -2427,20 +2791,31 @@ class CnHifiStandalonePage(QWidget):
             for idx, row in enumerate(raw_tracks)
             if isinstance(row, dict)
         )
-        is_cue_payload = str(parsed.get("kind") or "") in ("cue", "zip_cue") or any(
-            isinstance(r, dict) and "start_ms" in r for r in raw_tracks
+        parsed_kind = str(parsed.get("kind") or "").lower()
+        is_local_parsed = parsed_kind in ("cue", "zip_cue", "zip_audio", "directory") or any(
+            isinstance(r, dict) and ("start_ms" in r or "local_path" in r) for r in raw_tracks
         )
         if cur is not None and parsed_tracks:
             if isinstance(cur, HiResAlbumDetail):
-                updated = dc_replace(cur, tracks=parsed_tracks)
+                updated = dc_replace(cur, tracks=parsed_tracks, spec_badge=spec, quality=new_quality)
             else:
                 updated = SimpleNamespace(**vars(cur))
                 updated.tracks = parsed_tracks
-            if is_cue_payload:
-                self._cue_sessions[_item_cache_key(updated)] = dict(parsed)
+                updated.spec_badge = spec
+                updated.quality = new_quality
+            sess_copy = dict(parsed)
+            sess_copy["spec_badge"] = spec
+            if is_local_parsed:
+                self._cue_sessions[_item_cache_key(updated)] = sess_copy
             cov = self._cached_cover_for(updated)
             self.detail_view.set_detail(updated, cover_pixmap=cov)
-            if is_cue_payload and (parsed.get("audio_path") or parsed.get("cue_path") or parsed.get("archive_path")):
+            self._sync_album_action_bar(updated, parsed=sess_copy)
+            if is_local_parsed and (
+                parsed.get("audio_path")
+                or parsed.get("cue_path")
+                or parsed.get("archive_path")
+                or any(isinstance(r, dict) and r.get("local_path") for r in raw_tracks)
+            ):
                 self.detail_view.play_highest_btn.setEnabled(True)
         enc = str(parsed.get("encoding") or "").strip()
         enc_map = {
@@ -2453,7 +2828,7 @@ class CnHifiStandalonePage(QWidget):
         }
         enc_lbl = enc_map.get(enc.lower(), enc.upper()) if enc else ""
         suffix = f"（{enc_lbl}）" if enc_lbl else ""
-        self.detail_view.set_status(f"已解析 {len(parsed_tracks)} 首曲目{suffix}", tone="accent")
+        self.detail_view.set_status(f"已解析 {len(parsed_tracks)} 首曲目 · {spec}{suffix}", tone="accent")
 
     # ── Stream Resolution (MusicStreamBridge + LocalCinemaProxy) & Download ──
 
@@ -2540,7 +2915,13 @@ class CnHifiStandalonePage(QWidget):
         detail_msg = why or (f"需登录 {plat}" if plat else "未登录对应网盘")
         return f"网盘未登录（{detail_msg}），当前仅为站内试听片段 · 请点右侧「登录此网盘」开启全曲滚动防爆播放"
 
-    def play_cue_virtual_track(self, track_index: int = 0, *, detail: Any = None) -> dict[str, Any] | None:
+    def play_cue_virtual_track(
+        self,
+        track_index: int = 0,
+        *,
+        detail: Any = None,
+        enqueue_album: bool = False,
+    ) -> dict[str, Any] | None:
         """Directly audition virtual CUE chapter ``track_index`` by seeking to ``start_ms`` without splitting."""
         from ...core.music_stream_bridge import resolve_cue_virtual_track_audition
 
@@ -2565,7 +2946,14 @@ class CnHifiStandalonePage(QWidget):
         tr_perf = str(chosen.get("performer") or res.get("artist") or getattr(cur, "artist", "") or "").strip()
         q = res.get("quality") or getattr(cur, "quality", None)
         codec = str(getattr(q, "codec", "") or "FLAC").upper()
-        spec = str(getattr(cur, "spec_badge", "") or getattr(q, "label", "") or "FLAC · CUE 整轨")
+        spec = format_lossless_spec_pill(
+            codec=str(res.get("codec") or getattr(q, "codec", "") or ""),
+            bit_depth=int(res.get("bit_depth") or getattr(q, "bit_depth", 0) or 0),
+            sample_rate=int(res.get("sample_rate") or getattr(q, "sample_rate", 0) or 0),
+            spec_hint=str(getattr(cur, "spec_badge", "") or getattr(q, "label", "") or ""),
+            audio_path=local_path,
+            quality=q,
+        )
         start_ms = max(0, int(res.get("start_ms") or 0))
         end_ms = max(0, int(res.get("end_ms") or 0))
         dur_s = max(0, int(res.get("duration_s") or 0))
@@ -2586,13 +2974,106 @@ class CnHifiStandalonePage(QWidget):
             cue_start_ms=start_ms,
             cue_end_ms=end_ms,
             cue_path=str(res.get("cue_path") or ""),
+            enqueue_album=enqueue_album,
         )
         mm, ss = divmod(start_ms // 1000, 60)
-        self.detail_view.set_status(
-            f"正在定位分轨：{tr_title or getattr(cur, 'title', '')}（{mm:02d}:{ss:02d} 起播）",
-            tone="accent",
-        )
+        if enqueue_album:
+            n_tracks = len(payload.get("cue_tracks") or payload.get("album_tracks") or ())
+            self.detail_view.set_status(
+                f"已加入整张专辑（{n_tracks} 首分轨），正在播放首曲",
+                tone="accent",
+            )
+        else:
+            self.detail_view.set_status(
+                f"正在定位分轨：{tr_title or getattr(cur, 'title', '')}（{mm:02d}:{ss:02d} 起播）",
+                tone="accent",
+            )
         return payload
+
+    def play_entire_album(self, detail: Any = None) -> dict[str, Any] | None:
+        """Enqueue every track of the active album in order and begin playback from track 1."""
+        cur = detail if detail is not None else self.detail_view.current_detail()
+        if cur is None:
+            return None
+        tracks = list(getattr(cur, "tracks", ()) or ())
+        sess = self._cue_sessions.get(_item_cache_key(cur))
+        sess_dict = sess if isinstance(sess, dict) else {}
+        spec_pill = format_lossless_spec_pill(
+            codec=str(sess_dict.get("codec") or ""),
+            bit_depth=int(sess_dict.get("bit_depth") or 0),
+            sample_rate=int(sess_dict.get("sample_rate") or 0),
+            spec_hint=str(getattr(cur, "spec_badge", "") or ""),
+            audio_path=str(sess_dict.get("audio_path") or ""),
+            tracks=sess_dict.get("tracks") or tracks,
+            quality=getattr(cur, "quality", None),
+        )
+        album_tracks = [
+            {
+                "track_index": idx_i,
+                "title": str(getattr(tr, "title", "") or f"Track {idx_i + 1:02d}").strip(),
+                "duration_s": max(0, int(getattr(tr, "duration_sec", 0) or 0)),
+                "spec_badge": str(getattr(tr, "spec", "") or spec_pill),
+            }
+            for idx_i, tr in enumerate(tracks)
+        ]
+        enqueue_info: dict[str, Any] = {
+            "album": str(getattr(cur, "title", "") or "CNHiFi Hi-Res"),
+            "artist": str(getattr(cur, "artist", "") or ""),
+            "spec_badge": spec_pill,
+            "track_index": 0,
+            "track_count": len(album_tracks),
+            "album_tracks": album_tracks,
+            "enqueue_album": True,
+            "album_detail": cur,
+        }
+        self.enqueue_album_requested.emit(enqueue_info)
+
+        # Fast synchronous path for local directory audio albums
+        kind = str(sess_dict.get("kind") or "").lower()
+        if kind == "directory":
+            raw_rows = [r for r in (sess_dict.get("tracks") or ()) if isinstance(r, dict) and r.get("local_path")]
+            if raw_rows and Path(str(raw_rows[0]["local_path"])).is_file():
+                first_p = Path(str(raw_rows[0]["local_path"])).resolve()
+                first_ext = first_p.suffix.lower().lstrip(".") or "flac"
+                payload = self._emit_play_payload(
+                    cur,
+                    track_index=0,
+                    url=first_p.as_uri(),
+                    local_path=str(first_p),
+                    raw_local_path=str(first_p),
+                    title_override=str(raw_rows[0].get("title") or first_p.stem),
+                    spec_badge=spec_pill,
+                    codec=("DSD" if first_ext in ("dsf", "dff") else first_ext).upper(),
+                    quality_tier="lossless",
+                    duration_s=max(0, int(raw_rows[0].get("duration_sec") or 0)),
+                    enqueue_album=True,
+                )
+                self.detail_view.set_status(
+                    f"已加入整张专辑（{len(raw_rows)} 首），正在播放首曲",
+                    tone="accent",
+                )
+                return payload
+
+        # Fast synchronous path for local single-image CUE albums
+        if kind == "cue":
+            cue_src = str(sess_dict.get("source_path") or sess_dict.get("cue_path") or "").strip()
+            if cue_src and Path(cue_src).exists():
+                try:
+                    played = self.play_cue_virtual_track(0, detail=cur, enqueue_album=True)
+                    if played is not None:
+                        return played
+                except Exception as exc:
+                    _log.warning("Whole-album CUE playback failed: %s", exc)
+                    self._show_parse_error_state(exc, retry_fn=lambda d=cur: self.play_entire_album(d))
+                    return None
+
+        self._on_detail_play_highest(cur, 0, enqueue_album=True)
+        if len(album_tracks) > 1 and hasattr(self, "detail_view"):
+            self.detail_view.set_status(
+                f"正在将整张专辑（{len(album_tracks)} 首）加入队列并解析首曲…",
+                tone="accent",
+            )
+        return enqueue_info
 
     def _on_detail_play_highest(
         self,
@@ -2600,19 +3081,137 @@ class CnHifiStandalonePage(QWidget):
         track_index: int,
         *,
         preferred_platforms: tuple[str, ...] = (),
+        enqueue_album: bool = False,
     ) -> None:
         seq = self._cancel_active_play_worker()
         detail_gen = self._detail_gen
         self._clear_parse_error_state()
 
-        # Direct virtual CUE track seek without splitting/transcoding when paired audio is available locally
+        # Direct virtual CUE track seek or local ZIP audio playback without unnecessary network roundtrips
         cue_sess = self._cue_sessions.get(_item_cache_key(detail))
         if isinstance(cue_sess, dict):
+            sess_kind = str(cue_sess.get("kind") or "").lower()
             cue_src = str(cue_sess.get("source_path") or cue_sess.get("cue_path") or cue_sess.get("archive_path") or "").strip()
             if cue_src and Path(cue_src).exists():
                 try:
-                    if not cue_src.lower().endswith(".zip"):
-                        if self.play_cue_virtual_track(track_index, detail=detail) is not None:
+                    if sess_kind == "directory":
+                        raw_rows = [r for r in (cue_sess.get("tracks") or ()) if isinstance(r, dict) and r.get("local_path")]
+                        if raw_rows:
+                            idx = min(max(0, int(track_index)), len(raw_rows) - 1)
+                            chosen_row = raw_rows[idx]
+                            p_aud = Path(str(chosen_row["local_path"])).resolve()
+                            if p_aud.is_file():
+                                ext = p_aud.suffix.lower().lstrip(".") or "flac"
+                                self._emit_play_payload(
+                                    detail,
+                                    track_index=idx,
+                                    url=p_aud.as_uri(),
+                                    local_path=str(p_aud),
+                                    raw_local_path=str(p_aud),
+                                    title_override=str(chosen_row.get("title") or p_aud.stem),
+                                    spec_badge=str(getattr(detail, "spec_badge", "") or "FLAC"),
+                                    codec=("DSD" if ext in ("dsf", "dff") else ext).upper(),
+                                    quality_tier="lossless",
+                                    duration_s=max(0, int(chosen_row.get("duration_sec") or 0)),
+                                    enqueue_album=enqueue_album,
+                                )
+                                return
+                    elif sess_kind == "zip_audio" and cue_src.lower().endswith(".zip"):
+                        self.detail_view.set_status("正在解压本地 ZIP 专辑无损音轨…", tone="accent")
+                        pwds = tuple(cue_sess.get("passwords") or ())
+                        zip_audio_proxy = self._ensure_audio_proxy()
+
+                        def _local_zip_audio_work(stop):
+                            from ...core import archive_extract as _ae
+                            from ...core.music_stream_bridge import (
+                                FFMPEG_WAV_TRANSCODE_EXTS,
+                                _candidate_passwords,
+                                _check_stop,
+                                _ext_of,
+                                _register_with_cinema_proxy,
+                                _scan_extracted_audio,
+                                _stable_cache_key,
+                                default_hires_cache_dir,
+                                probe_audio_header_info,
+                                prune_hires_rolling_cache,
+                            )
+
+                            _check_stop(stop)
+                            zp = Path(cue_src)
+                            st = zp.stat()
+                            base_dir = default_hires_cache_dir()
+                            key = _stable_cache_key("", zp.name, cache_identity=f"local_zip|{zp.resolve()}|{st.st_size}|{int(st.st_mtime)}")
+                            extract_dir = base_dir / key / "extracted"
+                            existing = _scan_extracted_audio(extract_dir)
+                            if not existing:
+                                cand_pwds = list(_candidate_passwords("", zp.name))
+                                for rp in pwds:
+                                    if rp and rp not in cand_pwds:
+                                        cand_pwds.insert(0, rp)
+                                extract_dir.mkdir(parents=True, exist_ok=True)
+                                _ae.extract_archive_with_passwords(zp, extract_dir, passwords=cand_pwds)
+                                _check_stop(stop)
+                                existing = _scan_extracted_audio(extract_dir)
+                            if not existing:
+                                raise ValueError("ZIP 压缩包中未发现可播放的音频文件")
+                            idx = min(max(0, int(track_index)), len(existing) - 1)
+                            chosen_p = existing[idx].resolve()
+                            prune_hires_rolling_cache(base_dir, keep_paths=[chosen_p])
+                            ext = _ext_of(chosen_p.name)
+                            pinfo = probe_audio_header_info(chosen_p)
+                            force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+                            s_url = (
+                                _register_with_cinema_proxy(zip_audio_proxy, str(chosen_p), headers={}, force_ffmpeg_wav=True, ext=ext)
+                                if (force_wav and zip_audio_proxy is not None)
+                                else chosen_p.as_uri()
+                            )
+                            return {
+                                "mode": "cached_lossless",
+                                "local_path": str(chosen_p),
+                                "stream_url": s_url,
+                                "platform": "local_zip",
+                                "sample_rate": int(pinfo.get("sample_rate") or 0),
+                                "bit_depth": int(pinfo.get("bit_depth") or 0),
+                                "codec": str(pinfo.get("codec") or ext or "flac"),
+                                "track": {"index": idx + 1, "title": chosen_p.stem, "name": chosen_p.name, "ext": ext},
+                                "quality": _build_safe_audio_quality(
+                                    str(pinfo.get("codec") or ext or "flac"),
+                                    container=ext or "flac",
+                                    sample_rate=int(pinfo.get("sample_rate") or 0) or None,
+                                    bit_depth=int(pinfo.get("bit_depth") or 0) or None,
+                                    lossless=True,
+                                    label=str(getattr(detail, "spec_badge", "") or "FLAC"),
+                                    verified=True,
+                                ),
+                            }
+
+                        def _local_zip_audio_done(res, err):
+                            if seq != self._play_seq or detail_gen != self._detail_gen or self._closed:
+                                return
+                            self._play_worker = None
+                            if err or not isinstance(res, dict):
+                                self._show_parse_error_state(
+                                    err or "ZIP 专辑解析失败",
+                                    retry_fn=lambda: self._on_detail_play_highest(
+                                        detail,
+                                        track_index,
+                                        preferred_platforms=preferred_platforms,
+                                        enqueue_album=enqueue_album,
+                                    ),
+                                )
+                                return
+                            self._handle_stream_resolved(
+                                detail,
+                                track_index,
+                                res,
+                                preferred_platforms=preferred_platforms,
+                                enqueue_album=enqueue_album,
+                            )
+
+                        self._play_worker = self._spawn_worker(_local_zip_audio_work, _local_zip_audio_done, abandon=True)
+                        return
+                    elif not cue_src.lower().endswith(".zip"):
+                        if self.play_cue_virtual_track(track_index, detail=detail, enqueue_album=enqueue_album) is not None:
                             return
                     else:
                         self.detail_view.set_status("正在读取压缩包内整轨 CUE 分轨…", tone="accent")
@@ -2635,10 +3234,21 @@ class CnHifiStandalonePage(QWidget):
                             if err or not isinstance(res, dict):
                                 self._show_parse_error_state(
                                     err or "CUE 整轨解析失败",
-                                    retry_fn=lambda: self._on_detail_play_highest(detail, track_index, preferred_platforms=preferred_platforms),
+                                    retry_fn=lambda: self._on_detail_play_highest(
+                                        detail,
+                                        track_index,
+                                        preferred_platforms=preferred_platforms,
+                                        enqueue_album=enqueue_album,
+                                    ),
                                 )
                                 return
-                            self._handle_stream_resolved(detail, track_index, res, preferred_platforms=preferred_platforms)
+                            self._handle_stream_resolved(
+                                detail,
+                                track_index,
+                                res,
+                                preferred_platforms=preferred_platforms,
+                                enqueue_album=enqueue_album,
+                            )
 
                         self._play_worker = self._spawn_worker(_cue_zip_work, _cue_zip_done, abandon=True)
                         return
@@ -2646,7 +3256,12 @@ class CnHifiStandalonePage(QWidget):
                     if not getattr(detail, "mirrors", ()) and not getattr(detail, "audition_url", ""):
                         self._show_parse_error_state(
                             cue_exc,
-                            retry_fn=lambda: self._on_detail_play_highest(detail, track_index, preferred_platforms=preferred_platforms),
+                            retry_fn=lambda: self._on_detail_play_highest(
+                                detail,
+                                track_index,
+                                preferred_platforms=preferred_platforms,
+                                enqueue_album=enqueue_album,
+                            ),
                         )
                         return
                     _log.debug("Local CUE direct audition fell back to mirror stream: %s", cue_exc)
@@ -2663,6 +3278,7 @@ class CnHifiStandalonePage(QWidget):
                 spec_badge="试听流畅",
                 codec="MP3",
                 quality_tier="exhigh",
+                enqueue_album=enqueue_album,
             )
             self.detail_view.set_status("正在播放站内试听", tone="accent")
             return
@@ -2827,7 +3443,13 @@ class CnHifiStandalonePage(QWidget):
 
                 res_dict = outcome.get("res") if isinstance(outcome, dict) and "res" in outcome else (outcome or {})
                 used_prefs = tuple(outcome.get("preferred_platforms") or pref_plats) if isinstance(outcome, dict) else pref_plats
-                self._handle_stream_resolved(detail, track_index, res_dict or {}, preferred_platforms=used_prefs)
+                self._handle_stream_resolved(
+                    detail,
+                    track_index,
+                    res_dict or {},
+                    preferred_platforms=used_prefs,
+                    enqueue_album=enqueue_album,
+                )
             except Exception as ui_exc:
                 self.detail_view.set_status(f"播放启动失败：{ui_exc}", tone="err")
 
@@ -2986,6 +3608,7 @@ class CnHifiStandalonePage(QWidget):
         res: dict[str, Any],
         *,
         preferred_platforms: tuple[str, ...] = (),
+        enqueue_album: bool = False,
     ) -> None:
         stream_url = str(res.get("stream_url") or "").strip()
         local_path = str(res.get("local_path") or "").strip()
@@ -3045,8 +3668,15 @@ class CnHifiStandalonePage(QWidget):
         tr_title = want_title or res_title
 
         q = res.get("quality") or getattr(detail, "quality", None)
-        codec = str(getattr(q, "codec", "") or "FLAC").upper()
-        spec_badge = str(getattr(detail, "spec_badge", "") or getattr(q, "label", "") or "HI-RES")
+        codec = str(res.get("codec") or getattr(q, "codec", "") or "FLAC").upper()
+        spec_badge = format_lossless_spec_pill(
+            codec=str(res.get("codec") or getattr(q, "codec", "") or ""),
+            bit_depth=int(res.get("bit_depth") or getattr(q, "bit_depth", 0) or 0),
+            sample_rate=int(res.get("sample_rate") or getattr(q, "sample_rate", 0) or 0),
+            spec_hint=str(getattr(detail, "spec_badge", "") or getattr(q, "label", "") or ""),
+            audio_path=local_path,
+            quality=q,
+        )
         tier = "exhigh" if mode == "audition_fallback" else self._preferred_quality
         use_http = stream_url.lower().startswith(("http://", "https://"))
         eff_local_path = "" if use_http else local_path
@@ -3067,6 +3697,7 @@ class CnHifiStandalonePage(QWidget):
             cue_start_ms=int(res.get("cue_start_ms") or 0),
             cue_end_ms=int(res.get("cue_end_ms") or 0),
             cue_path=str(res.get("cue_path") or ""),
+            enqueue_album=enqueue_album,
         )
         plat_names = {
             "baidu": "百度网盘",
@@ -3077,16 +3708,23 @@ class CnHifiStandalonePage(QWidget):
             "xunlei": "迅雷云盘",
             "lanzou": "蓝奏云",
             "ctfile": "城通网盘",
+            "local_zip": "本地压缩包",
         }
         plat_key = str(res.get("platform") or "").strip().lower()
         plat_label = plat_names.get(plat_key, plat_key or "网盘")
         display_title = tr_title or str(getattr(detail, "title", "") or "")
         if mode in ("direct_lossless", "cached_lossless"):
-            self.detail_view.set_status(
-                f"正在播放：{display_title}（{plat_label} · 滚动防爆无损）",
-                tone="accent",
-            )
-            if mode == "cached_lossless":
+            if enqueue_album:
+                self.detail_view.set_status(
+                    f"已将整张专辑加入队列，正在播放：{display_title}（{plat_label}）",
+                    tone="accent",
+                )
+            else:
+                self.detail_view.set_status(
+                    f"正在播放：{display_title}（{plat_label} · 滚动防爆无损）",
+                    tone="accent",
+                )
+            if mode == "cached_lossless" and plat_key != "local_zip":
                 self._spawn_prefetch_next(
                     detail,
                     int(track_index) + 1,
@@ -3099,7 +3737,10 @@ class CnHifiStandalonePage(QWidget):
                 tone="accent",
             )
         else:
-            self.detail_view.set_status(f"正在播放：{display_title}（高解析流）", tone="accent")
+            if enqueue_album:
+                self.detail_view.set_status(f"已将整张专辑加入队列，正在播放：{display_title}", tone="accent")
+            else:
+                self.detail_view.set_status(f"正在播放：{display_title}（高解析流）", tone="accent")
 
     def _emit_play_payload(
         self,
@@ -3121,6 +3762,7 @@ class CnHifiStandalonePage(QWidget):
         cue_start_ms: int = 0,
         cue_end_ms: int = 0,
         cue_path: str = "",
+        enqueue_album: bool = False,
     ) -> dict[str, Any]:
         tracks = list(getattr(detail, "tracks", ()) or ())
         title = title_override
@@ -3190,6 +3832,7 @@ class CnHifiStandalonePage(QWidget):
             "start_ms": norm_start_ms,
             "end_ms": norm_end_ms,
             "cue_path": str(cue_path or ""),
+            "enqueue_album": bool(enqueue_album),
         }
         self.play_stream_requested.emit(payload)
         return payload
@@ -3260,4 +3903,5 @@ __all__ = [
     "CNHIFI_CATEGORIES",
     "CNHIFI_QUALITY_TIERS",
     "CnHifiStandalonePage",
+    "format_lossless_spec_pill",
 ]

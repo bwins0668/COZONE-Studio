@@ -1658,17 +1658,26 @@ class FreeMusicHub:
         if not src_order:
             return []
 
+        seed_cancel_ev = threading.Event()
+
+        def _seed_cancelled() -> bool:
+            return seed_cancel_ev.is_set() or _is_cancelled(stop)
+
         def _resolve_seed(idx: int, seed: str) -> tuple[int, FreeMusicTrack | None]:
-            if _is_cancelled(stop):
+            if _seed_cancelled():
                 return idx, None
             for src in src_order[:2]:
+                if _seed_cancelled():
+                    return idx, None
                 prov = providers.get(src)
                 if prov is None:
                     continue
                 try:
-                    page = prov.search(seed, limit=6, cancel=stop, timeout=5.0, proxy=self._proxy)
+                    page = prov.search(seed, limit=6, cancel=_seed_cancelled, timeout=5.0, proxy=self._proxy)
                 except Exception:
                     continue
+                if _seed_cancelled():
+                    return idx, None
                 raw_tracks: list[FreeMusicTrack] = []
                 for item in getattr(page, "items", ()) or ():
                     tr = _catalog_item_to_track(item)
@@ -1683,16 +1692,33 @@ class FreeMusicHub:
 
         picked: list[tuple[int, FreeMusicTrack]] = []
         max_workers = min(3, len(seeds))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_resolve_seed, i, s) for i, s in enumerate(seeds)]
-            for fut in as_completed(futs):
-                try:
-                    idx, tr = fut.result()
-                    if tr is not None:
-                        picked.append((idx, tr))
-                except Exception:
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        pending = set()
+        try:
+            pending = {pool.submit(_resolve_seed, i, s) for i, s in enumerate(seeds)}
+            while pending:
+                if _is_cancelled(stop) or len(picked) >= limit:
+                    seed_cancel_ev.set()
+                    break
+                slice_to = 0.05 if stop is not None else 1.0
+                done, pending = wait(pending, timeout=slice_to, return_when=FIRST_COMPLETED)
+                if not done:
                     continue
+                for fut in done:
+                    try:
+                        idx, tr = fut.result()
+                        if tr is not None:
+                            picked.append((idx, tr))
+                    except Exception:
+                        continue
+        finally:
+            seed_cancel_ev.set()
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
 
+        if _is_cancelled(stop):
+            return []
         picked.sort(key=lambda pair: pair[0])
         ordered_tracks = [tr for _i, tr in picked]
         deduped = deduplicate_and_rank_tracks(ordered_tracks, strict_unique_title=True)
@@ -2386,49 +2412,61 @@ class FreeMusicHub:
         )
         src_timeout = min(_PER_SOURCE_SEARCH_TIMEOUT_S, max(0.35, wall_budget))
 
+        lane_cancel_ev = threading.Event()
+
+        def _lane_cancelled() -> bool:
+            return lane_cancel_ev.is_set() or _is_cancelled(stop)
+
         def _query_one(src: str, prov) -> tuple[str, list[FreeMusicTrack]]:
-            if _is_cancelled(stop):
+            if _lane_cancelled():
                 return src, []
             out: list[FreeMusicTrack] = []
             try:
                 page = prov.search(
                     query,
                     limit=per_source_limit,
-                    cancel=stop,
+                    cancel=_lane_cancelled,
                     timeout=src_timeout,
                     proxy=self._proxy,
                 )
                 for item in getattr(page, "items", ()) or ():
+                    if _lane_cancelled():
+                        break
                     track = _catalog_item_to_track(item)
                     if track is not None:
                         out.append(track)
             except Exception:
                 out = []
-            if not out and src == "qq" and (self._is_live_builtin_provider(prov) or http_get is not None):
-                out = self._search_qq_fallback(query, limit=per_source_limit, stop=stop, http_get=http_get)
+            if (
+                not out
+                and not _lane_cancelled()
+                and src == "qq"
+                and (self._is_live_builtin_provider(prov) or http_get is not None)
+            ):
+                out = self._search_qq_fallback(query, limit=per_source_limit, stop=_lane_cancelled, http_get=http_get)
             return src, out
 
         def _query_meting_lane() -> tuple[str, list[FreeMusicTrack]]:
-            if _is_cancelled(stop):
+            if _lane_cancelled():
                 return "meting", []
             rows = self._fetch_meting_rows(
                 server="netease",
                 req_type="search",
                 item_id=query[:128],
-                stop=stop,
+                stop=_lane_cancelled,
                 http_get=http_get,
                 timeout=min(2.2, src_timeout),
             )
             return "meting", self._meting_rows_to_tracks(rows, server="netease", limit=per_source_limit)
 
         def _query_public_meta_lane() -> tuple[str, list[FreeMusicTrack]]:
-            if _is_cancelled(stop):
+            if _lane_cancelled():
                 return "__meta__", []
             rows = self.search_public_metadata(
                 query,
                 sources=("deezer", "itunes"),
                 limit=min(10, per_source_limit),
-                stop=stop,
+                stop=_lane_cancelled,
                 http_get=http_get,
             )
             return "__meta__", rows
@@ -2439,6 +2477,7 @@ class FreeMusicHub:
             by_source[src] = rows
         else:
             pool = ThreadPoolExecutor(max_workers=max(2, min(10, total_lanes)))
+            pending = set()
             try:
                 futs = {pool.submit(_query_one, src, prov): src for src, prov in active}
                 if include_live_extras:
@@ -2447,20 +2486,38 @@ class FreeMusicHub:
                     futs[pool.submit(_query_public_meta_lane)] = "__meta__"
 
                 pending = set(futs.keys())
+                meta_lane_names = (
+                    frozenset(("__meta__", "deezer", "itunes"))
+                    if flt not in ("deezer", "itunes")
+                    else frozenset(("__meta__",))
+                )
+                primary_futs = {fut for fut, s_name in futs.items() if s_name not in meta_lane_names}
+                meta_futs = {fut for fut, s_name in futs.items() if s_name in meta_lane_names}
+                if not primary_futs:
+                    primary_futs = set(futs.keys())
+                    meta_futs = set()
+
                 hard_deadline = time.monotonic() + wall_budget
                 effective_deadline = hard_deadline
                 first_wave_emitted = False
                 non_empty_primary_sources = 0
                 collected_primary_tracks = 0
-                min_sources_for_quorum = min(2, max(1, len(active) + (1 if include_live_extras else 0)))
+                primary_tracks_missing_meta = 0
+                min_sources_for_quorum = min(2, max(1, len(primary_futs)))
 
                 while pending:
-                    rem = effective_deadline - time.monotonic()
+                    now = time.monotonic()
+                    rem = effective_deadline - now
                     if rem <= 0 or _is_cancelled(stop):
+                        lane_cancel_ev.set()
                         break
-                    done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                    wait_to = min(rem, 0.04) if stop is not None else rem
+                    done, pending = wait(pending, timeout=wait_to, return_when=FIRST_COMPLETED)
                     if not done:
-                        break
+                        if _is_cancelled(stop) or time.monotonic() >= effective_deadline:
+                            lane_cancel_ev.set()
+                            break
+                        continue
                     for fut in done:
                         try:
                             src, rows = fut.result()
@@ -2470,9 +2527,12 @@ class FreeMusicHub:
                             metadata_supplement.extend(rows)
                             continue
                         by_source[src] = rows
-                        if rows:
+                        if rows and fut in primary_futs:
                             non_empty_primary_sources += 1
                             collected_primary_tracks += len(rows)
+                            primary_tracks_missing_meta += sum(
+                                1 for tr in rows if not (tr.cover_url and tr.album and tr.duration_s > 0)
+                            )
 
                     if not first_wave_emitted and collected_primary_tracks > 0:
                         first_wave_emitted = True
@@ -2487,12 +2547,33 @@ class FreeMusicHub:
                             except Exception:
                                 pass
 
+                    pending_primary = pending & primary_futs
+                    pending_meta = pending & meta_futs
+                    if (
+                        non_empty_primary_sources >= min_sources_for_quorum
+                        and collected_primary_tracks >= cap
+                        and (not pending_meta or primary_tracks_missing_meta == 0)
+                    ):
+                        lane_cancel_ev.set()
+                        break
+
+                    if not pending_primary and collected_primary_tracks > 0 and pending_meta:
+                        meta_cap_deadline = time.monotonic() + min(grace_s, 0.20)
+                        if meta_cap_deadline < effective_deadline:
+                            effective_deadline = meta_cap_deadline
+
                     if non_empty_primary_sources >= min_sources_for_quorum or collected_primary_tracks >= min(cap, 10):
                         grace_deadline = time.monotonic() + min(grace_s, wall_budget)
                         if grace_deadline < effective_deadline:
                             effective_deadline = grace_deadline
             finally:
+                lane_cancel_ev.set()
+                for fut in pending:
+                    fut.cancel()
                 pool.shutdown(wait=False, cancel_futures=True)
+
+        if _is_cancelled(stop):
+            return []
 
         # Separate primary full-stream sources from public preview/metadata sources
         meta_pool = list(metadata_supplement)
@@ -2786,6 +2867,8 @@ class FreeMusicHub:
                     meting_targets.append((alt_src, alt_rid))
             prefer_gd_lossless = is_music_node_tripped(HAITANGW_HOST) and tier_key in ("hires", "lossless")
             for m_src, m_rid in meting_targets:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
                 if prefer_gd_lossless and m_src in _GDSTUDIO_SOURCE_MAP:
                     resolved_gd = self._try_resolve_via_gdstudio(
                         m_src, m_rid, tier_key, stop=stop
