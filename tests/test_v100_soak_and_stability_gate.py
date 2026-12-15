@@ -419,7 +419,10 @@ def test_gate1_100_cycle_workspace_theme_drawer_toast_and_portal_churn_soak(
             f"cycle100={recv_cycle_100}, delta={receiver_delta}"
         )
 
-        # 1b. Also verify live FrameClock subscription activates and settles back to 0 when idle.
+        # 1b. Also verify live FrameClock subscription activates while toast is visible and settles back to 0 when idle.
+        win.toast.flash("时钟存活验证", duration_ms=1500)
+        _flush_qt(qapp, rounds=2)
+        assert win.toast.isVisible() is True
         win.toast._bar_clock.set_active(True)
         assert win.frame_clock.diagnostics()["active_subscribers"] >= 1
         win.toast.clear()

@@ -434,7 +434,7 @@ def test_real_worktree_and_cz93_readonly_dry_run(tmp_path: Path) -> None:
     dyn_wt = set(wt_data["protections"]["dynamic_whitelist_paths"])
     assert "docs/audit2/core.md" in dyn_wt
     assert "docs/dy_service_memory.md" in dyn_wt
-    assert "docs/v114-external-test.md" in dyn_wt
+    assert "docs/v115-external-test.md" in dyn_wt
     assert "docs/ebook-sources-audit-2026.md" in dyn_wt
     assert "docs/handoff" not in dyn_wt
     assert "docs/notes" not in dyn_wt

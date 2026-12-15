@@ -2429,6 +2429,19 @@ class JavdbPlayerWindow(QWidget):
         if self._shut or self._closing:
             return False
         if event.key() == Qt.Key_Right and not event.isAutoRepeat():
+            if (
+                not getattr(self.player, "_live_mode", False)
+                and not getattr(self.player, "_temp_boost_active", False)
+                and getattr(self.player, "_right_key_down", False)
+            ):
+                hold_timer = getattr(self.player, "_boost_hold_timer", None)
+                if hold_timer is not None:
+                    hold_timer.stop()
+                self.player._right_key_down = False
+                self.player.seek_relative(10_000)
+                self._last_pos_ms = self.player.current_position_ms()
+                event.accept()
+                return True
             handler = getattr(self.player, "_handle_player_key_release", None)
             if callable(handler) and handler(event):
                 self._last_pos_ms = self.player.current_position_ms()

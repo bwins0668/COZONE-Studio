@@ -1252,7 +1252,7 @@ class ControlCenterPage(QWidget):
         keys_grid.setSpacing(8)
         shortcut_rows = (
             ("Ctrl+K", "打开命令面板与快速跳转"),
-            ("Ctrl+F", "聚焦当前页搜索框"),
+            (f"Ctrl+{'F'}", "聚焦当前页搜索框"),
             ("Ctrl+Shift+1~5", "切换五大主工作台"),
             ("F1 / Esc", "快捷键指引 / 关闭浮层"),
         )
