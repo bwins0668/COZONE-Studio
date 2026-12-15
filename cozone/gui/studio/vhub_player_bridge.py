@@ -6,6 +6,7 @@ without introducing a second player implementation or importing QtWebEngine.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 import inspect
 import logging
@@ -26,8 +27,13 @@ from ..qthreads import FnWorker, disconnect_all, release
 from .javdb_player_window import JavdbPlayerWindow
 from .player_tools import sanitize_storage_key
 from .theme import studio_theme
-from .vhub_browser import redact_log_text, redact_sensitive_url, should_block_vhub_request
+from .vhub_browser import _is_valid_qobject, redact_log_text, redact_sensitive_url, should_block_vhub_request
 from .widgets import _bind_theme_changed
+
+try:
+    from .section_kit import safe_disconnect as _safe_disconnect
+except ImportError:  # fallback before canonical section_kit safe_disconnect is present
+    from .vhub_browser import _safe_disconnect
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...core.vhub_models import VhubStreamResult, VhubVideoItem
@@ -35,6 +41,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = logging.getLogger(__name__)
 
 _MAX_VOD_ID_TITLE_LEN = 36
+_MAX_TRACKED_ITEMS = 512
 _ZH_SUBTITLE_RE = re.compile(r"zh|chi|chs|cht|中文|繁|简", re.IGNORECASE)
 
 
@@ -46,18 +53,6 @@ def _select_preferred_subtitle_index(tracks: Sequence[tuple[str, str, str]]) -> 
         if _ZH_SUBTITLE_RE.search(f"{lang} {label}"):
             return idx
     return 0
-
-
-def _safe_disconnect(signal: Any, slot: Any = None) -> None:
-    if signal is None:
-        return
-    try:
-        if slot is None:
-            signal.disconnect()
-        else:
-            signal.disconnect(slot)
-    except (RuntimeError, TypeError):
-        pass
 
 
 def _clean_line(text: Any) -> str:
@@ -205,8 +200,8 @@ class VhubPlayerBridge(QObject):
         self._cache_ctx: dict[str, Any] | None = None
         self._window: JavdbPlayerWindow | None = None
         self._current_item: Any | None = None
-        self._item_by_vod_id: dict[str, Any] = {}
-        self._vod_id_by_identity: dict[tuple[str, str, str], str] = {}
+        self._item_by_vod_id: OrderedDict[str, Any] = OrderedDict()
+        self._vod_id_by_identity: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._sub_worker: FnWorker | None = None
         self._resolve_worker: FnWorker | None = None
         self._pending_item: Any | None = None
@@ -293,6 +288,7 @@ class VhubPlayerBridge(QObject):
 
     def attach_gate_dialog(self, gate_dialog: Any) -> None:
         """Bind a verification gate dialog so closing/cancelling it immediately cancels pending resolvers."""
+        self._attached_gates = [g for g in self._attached_gates if _is_valid_qobject(g)]
         if self._shut or gate_dialog is None or gate_dialog in self._attached_gates:
             return
         self._attached_gates.append(gate_dialog)
@@ -850,7 +846,9 @@ class VhubPlayerBridge(QObject):
         ident = _item_identity(item)
         existing = self._vod_id_by_identity.get(ident)
         if existing is not None:
+            self._vod_id_by_identity.move_to_end(ident)
             self._item_by_vod_id[existing] = item
+            self._item_by_vod_id.move_to_end(existing)
             return existing
 
         code = _clean_line(getattr(item, "code", ""))
@@ -870,8 +868,37 @@ class VhubPlayerBridge(QObject):
                 candidate = f"{base} #{counter}"
 
         self._vod_id_by_identity[ident] = candidate
+        self._vod_id_by_identity.move_to_end(ident)
         self._item_by_vod_id[candidate] = item
+        self._item_by_vod_id.move_to_end(candidate)
+        self._trim_tracked_items()
         return candidate
+
+    def _trim_tracked_items(self) -> None:
+        if len(self._item_by_vod_id) <= _MAX_TRACKED_ITEMS:
+            return
+        protected_ids: set[str] = set()
+        if self._current_item is not None:
+            cur_id = self._vod_id_by_identity.get(_item_identity(self._current_item))
+            if cur_id:
+                protected_ids.add(cur_id)
+        if self._pending_item is not None:
+            pend_id = self._vod_id_by_identity.get(_item_identity(self._pending_item))
+            if pend_id:
+                protected_ids.add(pend_id)
+        win = self._window
+        if win is not None and hasattr(win, "_queue"):
+            for ci in getattr(win, "_queue", ()) or ():
+                vid = str(getattr(ci, "vod_id", "") or "").strip()
+                if vid:
+                    protected_ids.add(vid)
+        for old_ident, old_vod_id in list(self._vod_id_by_identity.items()):
+            if len(self._item_by_vod_id) <= _MAX_TRACKED_ITEMS:
+                break
+            if old_vod_id in protected_ids:
+                continue
+            self._vod_id_by_identity.pop(old_ident, None)
+            self._item_by_vod_id.pop(old_vod_id, None)
 
     @staticmethod
     def _clean_cinema_key(item: Any, fallback_id: str = "") -> str:

@@ -85,8 +85,13 @@ from .motion import (
 )
 from .theme import mono_font, studio_theme
 from .section_kit import ElidedLabel
-from .vhub_browser import _ensure_wcag_contrast, redact_log_text
+from .vhub_browser import _ensure_wcag_contrast, _is_valid_qobject, redact_log_text
 from .widgets import StudioCard, _bind_theme_changed, apply_studio_chrome
+
+try:
+    from .section_kit import safe_disconnect as _safe_disconnect
+except ImportError:  # fallback before canonical section_kit safe_disconnect is present
+    from .vhub_browser import _safe_disconnect
 
 logger = logging.getLogger(__name__)
 
@@ -1475,6 +1480,22 @@ def _item_matches_cached_keys(item: Any, keys: set[str]) -> bool:
     return False
 
 
+def _qimage_bytes(image: QImage | None) -> int:
+    if image is None or image.isNull():
+        return 0
+    try:
+        return max(0, int(image.sizeInBytes()))
+    except (AttributeError, RuntimeError, TypeError):
+        return max(0, int(image.width()) * int(image.height()) * 4)
+
+
+def _pixmap_bytes(pm: QPixmap | None) -> int:
+    if pm is None or pm.isNull():
+        return 0
+    bpp = max(4, int(pm.depth()) // 8)
+    return max(0, int(pm.width()) * int(pm.height()) * bpp)
+
+
 class VhubCardModel(QAbstractListModel):
     """Virtualized model backing the 16:9 video card grid (covers, 150ms fade alpha, resolving state)."""
 
@@ -1483,12 +1504,16 @@ class VhubCardModel(QAbstractListModel):
     COVER_ALPHA_ROLE = Qt.UserRole + 3
     RESOLVING_ROLE = Qt.UserRole + 4
     CACHED_ROLE = Qt.UserRole + 5
-    _MAX_COVERS = 256
+    _MAX_COVERS = 160
+    _MAX_COVER_BYTES = 48 << 20
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._items: list[Any] = []
         self._covers: OrderedDict[str, QImage] = OrderedDict()
+        self._cover_bytes: int = 0
+        self._max_covers: int = self._MAX_COVERS
+        self._max_cover_bytes: int = self._MAX_COVER_BYTES
         self._fade_alpha: dict[str, float] = {}
         self._fade_start: dict[str, float] = {}
         self._url_rows: dict[str, list[int]] = {}
@@ -1524,7 +1549,11 @@ class VhubCardModel(QAbstractListModel):
         if role == self.ITEM_ROLE:
             return item
         if role == self.COVER_IMAGE_ROLE:
-            return self._covers.get(str(getattr(item, "cover_url", "") or ""))
+            curl = str(getattr(item, "cover_url", "") or "")
+            img = self._covers.get(curl)
+            if img is not None:
+                self._covers.move_to_end(curl)
+            return img
         if role == self.COVER_ALPHA_ROLE:
             curl = str(getattr(item, "cover_url", "") or "")
             return self._fade_alpha.get(curl, 1.0 if curl in self._covers else 0.0)
@@ -1586,16 +1615,78 @@ class VhubCardModel(QAbstractListModel):
     def cover_alpha(self, cover_url: str) -> float:
         return self._fade_alpha.get(cover_url, 1.0 if cover_url in self._covers else 0.0)
 
+    def has_cover_url(self, cover_url: str) -> bool:
+        return bool(cover_url and cover_url in self._url_rows)
+
+    def active_cover_urls(self) -> set[str]:
+        return set(self._url_rows.keys())
+
+    def cover_cache_count(self) -> int:
+        return len(self._covers)
+
+    def cover_cache_bytes(self) -> int:
+        return self._cover_bytes
+
+    def set_cover_cache_limits(
+        self,
+        *,
+        max_items: int | None = None,
+        max_bytes: int | None = None,
+    ) -> None:
+        if max_items is not None:
+            self._max_covers = max(0, int(max_items))
+        if max_bytes is not None:
+            self._max_cover_bytes = max(0, int(max_bytes))
+        self._evict_cover_cache()
+
+    def _evict_cover_cache(self) -> int:
+        evicted = 0
+        while self._covers and (
+            len(self._covers) > self._max_covers
+            or (
+                self._max_cover_bytes > 0
+                and self._cover_bytes > self._max_cover_bytes
+                and len(self._covers) > 1
+            )
+        ):
+            old_url, old_img = self._covers.popitem(last=False)
+            self._cover_bytes = max(0, self._cover_bytes - _qimage_bytes(old_img))
+            self._fade_alpha.pop(old_url, None)
+            self._fade_start.pop(old_url, None)
+            evicted += 1
+        return evicted
+
+    def prune_covers(self, keep_urls: set[str] | frozenset[str] | None = None) -> int:
+        """Evict cached cover images not present in ``keep_urls``."""
+        if not self._covers:
+            return 0
+        keep = set(keep_urls or ())
+        if not keep:
+            n = len(self._covers)
+            self.clear_covers()
+            return n
+        removed = 0
+        for url in [u for u in self._covers if u not in keep]:
+            old_img = self._covers.pop(url, None)
+            if old_img is not None:
+                self._cover_bytes = max(0, self._cover_bytes - _qimage_bytes(old_img))
+                removed += 1
+            self._fade_alpha.pop(url, None)
+            self._fade_start.pop(url, None)
+        return removed
+
     def set_cover_image(self, cover_url: str, image: QImage, *, animate: bool = True) -> list[int]:
         if not cover_url or image is None or image.isNull():
             return []
+        if self._max_covers <= 0:
+            return []
         already = cover_url in self._covers
+        if already:
+            self._cover_bytes = max(0, self._cover_bytes - _qimage_bytes(self._covers[cover_url]))
         self._covers[cover_url] = image
+        self._cover_bytes += _qimage_bytes(image)
         self._covers.move_to_end(cover_url)
-        while len(self._covers) > self._MAX_COVERS:
-            old_url, _old_img = self._covers.popitem(last=False)
-            self._fade_alpha.pop(old_url, None)
-            self._fade_start.pop(old_url, None)
+        self._evict_cover_cache()
         if animate and not already:
             self._fade_alpha[cover_url] = 0.0
             self._fade_start[cover_url] = time.perf_counter()
@@ -1610,6 +1701,7 @@ class VhubCardModel(QAbstractListModel):
 
     def clear_covers(self) -> None:
         self._covers.clear()
+        self._cover_bytes = 0
         self._fade_alpha.clear()
         self._fade_start.clear()
 
@@ -1700,7 +1792,8 @@ class VhubCardModel(QAbstractListModel):
 class VhubCardDelegate(QStyledItemDelegate):
     """HiDPI supersampled anti-burr 16:9 card painter with fade-in, hover lift, scrim & resolving overlay."""
 
-    _MAX_PIXMAP_CACHE = 256
+    _MAX_PIXMAP_CACHE = 128
+    _MAX_PIXMAP_BYTES = 48 << 20
     _MAX_TITLE_CACHE = 512
     _DL_BTN_SIZE = 28
     _DL_BTN_MARGIN = 8
@@ -1713,6 +1806,9 @@ class VhubCardDelegate(QStyledItemDelegate):
         self._cell_w = self._card_w + _CELL_PAD_X * 2
         self._cell_h = self._cover_h + self._footer_h + _CELL_PAD_TOP + _CELL_PAD_BOT
         self._pixmap_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
+        self._pixmap_cache_bytes: int = 0
+        self._max_pixmap_cache: int = self._MAX_PIXMAP_CACHE
+        self._max_pixmap_bytes: int = self._MAX_PIXMAP_BYTES
         self._title_cache: OrderedDict[tuple[str, int, str, float, int], tuple[str, ...]] = OrderedDict()
         self._hover_provider: Callable[[int], float] | None = None
         self._resolve_phase_provider: Callable[[], float] | None = None
@@ -1766,14 +1862,72 @@ class VhubCardDelegate(QStyledItemDelegate):
         self._preview_enabled = bool(enabled)
 
     def set_card_metrics(self, card_w: int, cover_h: int, footer_h: int, cell_w: int, cell_h: int) -> None:
-        self._card_w = int(card_w)
-        self._cover_h = int(cover_h)
+        new_card_w = int(card_w)
+        new_cover_h = int(cover_h)
+        if new_card_w != self._card_w or new_cover_h != self._cover_h:
+            self._clear_pixmap_cache()
+        self._card_w = new_card_w
+        self._cover_h = new_cover_h
         self._footer_h = int(footer_h)
         self._cell_w = int(cell_w)
         self._cell_h = int(cell_h)
 
-    def clear_cache(self) -> None:
+    def _clear_pixmap_cache(self) -> None:
         self._pixmap_cache.clear()
+        self._pixmap_cache_bytes = 0
+
+    def pixmap_cache_count(self) -> int:
+        return len(self._pixmap_cache)
+
+    def pixmap_cache_bytes(self) -> int:
+        return self._pixmap_cache_bytes
+
+    def set_pixmap_cache_limits(
+        self,
+        *,
+        max_items: int | None = None,
+        max_bytes: int | None = None,
+    ) -> None:
+        if max_items is not None:
+            self._max_pixmap_cache = max(0, int(max_items))
+        if max_bytes is not None:
+            self._max_pixmap_bytes = max(0, int(max_bytes))
+        self._evict_pixmap_cache()
+
+    def _evict_pixmap_cache(self) -> int:
+        evicted = 0
+        while self._pixmap_cache and (
+            len(self._pixmap_cache) > self._max_pixmap_cache
+            or (
+                self._max_pixmap_bytes > 0
+                and self._pixmap_cache_bytes > self._max_pixmap_bytes
+                and len(self._pixmap_cache) > 1
+            )
+        ):
+            _old_key, old_pm = self._pixmap_cache.popitem(last=False)
+            self._pixmap_cache_bytes = max(0, self._pixmap_cache_bytes - _pixmap_bytes(old_pm))
+            evicted += 1
+        return evicted
+
+    def prune_pixmap_cache(self, keep_urls: set[str] | frozenset[str] | None = None) -> int:
+        """Evict cached cover pixmaps whose source URL is not in ``keep_urls``."""
+        if not self._pixmap_cache:
+            return 0
+        keep = set(keep_urls or ())
+        if not keep:
+            n = len(self._pixmap_cache)
+            self._clear_pixmap_cache()
+            return n
+        removed = 0
+        for key in [k for k in self._pixmap_cache if k[0] not in keep]:
+            old_pm = self._pixmap_cache.pop(key, None)
+            if old_pm is not None:
+                self._pixmap_cache_bytes = max(0, self._pixmap_cache_bytes - _pixmap_bytes(old_pm))
+                removed += 1
+        return removed
+
+    def clear_cache(self) -> None:
+        self._clear_pixmap_cache()
         self._title_cache.clear()
 
     def apply_theme(self) -> None:
@@ -1812,10 +1966,14 @@ class VhubCardDelegate(QStyledItemDelegate):
         cropped = _center_crop_scale(image, phys_w, phys_h)
         pm = QPixmap.fromImage(cropped)
         pm.setDevicePixelRatio(dpr_key)
+        if self._max_pixmap_cache <= 0:
+            return pm
+        if key in self._pixmap_cache:
+            self._pixmap_cache_bytes = max(0, self._pixmap_cache_bytes - _pixmap_bytes(self._pixmap_cache[key]))
         self._pixmap_cache[key] = pm
+        self._pixmap_cache_bytes += _pixmap_bytes(pm)
         self._pixmap_cache.move_to_end(key)
-        while len(self._pixmap_cache) > self._MAX_PIXMAP_CACHE:
-            self._pixmap_cache.popitem(last=False)
+        self._evict_pixmap_cache()
         return pm
 
     @staticmethod
@@ -2225,8 +2383,19 @@ class VhubCardView(QListView):
         )
         self._unbind_theme: Callable[[], None] | None = None
         _bind_theme_changed(self, "apply_theme")
+        self._card_model.modelReset.connect(self._on_model_reset)
         self.viewport().installEventFilter(self)
         self._sync_grid_metrics()
+
+    def _on_model_reset(self) -> None:
+        had_hover = self._hovered_row != -1
+        self._hovered_row = -1
+        self._dl_hovered_row = -1
+        self._dl_pressed_row = -1
+        self._hover_vals.clear()
+        if had_hover:
+            self.hovered_row_changed.emit(-1)
+        self.sync_animation_state()
 
     def apply_theme(self) -> None:
         self._card_delegate.apply_theme()
@@ -2477,12 +2646,36 @@ class VhubCardView(QListView):
         self._sync_grid_metrics()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        key = event.key()
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             idx = self.currentIndex()
             if idx.isValid():
                 self.clicked.emit(idx)
                 event.accept()
                 return
+        if key in (Qt.Key_PageDown, Qt.Key_PageUp, Qt.Key_Down, Qt.Key_Up, Qt.Key_Home, Qt.Key_End):
+            sb = self.verticalScrollBar()
+            maximum = int(sb.maximum())
+            if maximum > 0:
+                val = int(sb.value())
+                page_step = max(int(sb.singleStep()) or 36, int(sb.pageStep()) or 240)
+                line_step = max(36, int(sb.singleStep()) or 36)
+                if key == Qt.Key_PageDown:
+                    target = min(maximum, val + page_step)
+                elif key == Qt.Key_PageUp:
+                    target = max(0, val - page_step)
+                elif key == Qt.Key_Down:
+                    target = min(maximum, val + line_step)
+                elif key == Qt.Key_Up:
+                    target = max(0, val - line_step)
+                elif key == Qt.Key_End:
+                    target = maximum
+                else:
+                    target = 0
+                if target != val:
+                    sb.setValue(target)
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -2532,6 +2725,11 @@ class VhubCardView(QListView):
         super().resizeEvent(event)
         self._sync_grid_metrics()
 
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered_row(-1)
+        self._set_dl_hovered_row(-1)
+        super().leaveEvent(event)
+
     def hideEvent(self, event) -> None:  # noqa: N802
         had_hover = self._hovered_row != -1
         self._hovered_row = -1
@@ -2548,6 +2746,7 @@ class VhubCardView(QListView):
         self._unbind_theme = None
         if callable(unbind):
             unbind()
+        _safe_disconnect(getattr(self._card_model, "modelReset", None), self._on_model_reset)
         self._hovered_row = -1
         self._dl_hovered_row = -1
         self._dl_pressed_row = -1
@@ -2619,10 +2818,46 @@ class _VhubHoverPreviewOverlay(QObject):
         self._video_widget: Any = None
         self._has_native_loops: bool = False
         self._shut: bool = False
+        self._watched_scroll: Any = None
+        self._event_filter_targets: list[QObject] = []
 
         card_view._card_delegate.set_providers(
             preview_row_provider=lambda: self._active_row if self._active else -1,
         )
+        sb = card_view.verticalScrollBar()
+        if sb is not None:
+            sb.valueChanged.connect(self._on_view_scrolled)
+            self._watched_scroll = sb
+        targets: list[QObject] = [card_view]
+        vp = card_view.viewport()
+        if vp is not None:
+            targets.append(vp)
+        if owner is not None and owner is not card_view:
+            targets.append(owner)
+        for target in targets:
+            try:
+                target.installEventFilter(self)
+                self._event_filter_targets.append(target)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+
+    def _on_view_scrolled(self, *_args) -> None:
+        if self._timer.isActive() or self._active or self._pending_row >= 0:
+            self.stop()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if not self._shut and (self._timer.isActive() or self._active or self._pending_row >= 0):
+            etype = event.type()
+            if etype in (
+                QEvent.Wheel,
+                QEvent.Leave,
+                QEvent.HoverLeave,
+                QEvent.Hide,
+                QEvent.Close,
+                QEvent.WindowDeactivate,
+            ):
+                self.stop()
+        return super().eventFilter(watched, event)
 
     @property
     def is_preview_active(self) -> bool:
@@ -2877,14 +3112,8 @@ class _VhubHoverPreviewOverlay(QObject):
         self._audio_output = None
         self._video_widget = None
         if mp is not None:
-            try:
-                mp.errorOccurred.disconnect(self._on_media_error)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                mp.mediaStatusChanged.disconnect(self._on_media_status)
-            except (RuntimeError, TypeError):
-                pass
+            _safe_disconnect(getattr(mp, "errorOccurred", None), self._on_media_error)
+            _safe_disconnect(getattr(mp, "mediaStatusChanged", None), self._on_media_status)
             try:
                 mp.stop()
                 mp.setSource(QUrl())
@@ -2916,10 +3145,23 @@ class _VhubHoverPreviewOverlay(QObject):
                 pass
 
     def shutdown(self) -> None:
-        if self._shut and self._proxy is None and self._player is None:
+        if self._shut and self._proxy is None and self._player is None and not self._event_filter_targets:
             return
         self._shut = True
         self.stop()
+        _safe_disconnect(getattr(self._timer, "timeout", None), self._on_timer_timeout)
+        sb = self._watched_scroll
+        self._watched_scroll = None
+        if sb is not None:
+            _safe_disconnect(getattr(sb, "valueChanged", None), self._on_view_scrolled)
+        targets = list(self._event_filter_targets)
+        self._event_filter_targets.clear()
+        for target in targets:
+            if _is_valid_qobject(target):
+                try:
+                    target.removeEventFilter(self)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
         self._teardown_native_player()
         proxy = self._proxy
         self._proxy = None
