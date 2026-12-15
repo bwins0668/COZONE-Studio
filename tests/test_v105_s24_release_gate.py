@@ -366,7 +366,7 @@ def test_user_data_guard_default_roots_and_zero_plaintext_logging(
 
 def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
     ver = cozone.__version__
-    assert ver == "1.1.3"
+    assert ver == "1.1.4"
     # Verify CLI defaults: --repo defaults to REPO_ROOT and --bundle is optional
     parsed = release_gate._build_parser().parse_args(["prepare-docs", "--version", ver])
     assert parsed.repo == release_gate.REPO_ROOT
@@ -375,7 +375,7 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
     fake_repo = tmp_path / "repo"
     (fake_repo / "docs").mkdir(parents=True)
     (fake_repo / "README.md").write_text(_make_clean_setup_readme(ver), encoding="utf-8")
-    shutil.copy2(REPO_ROOT / "docs" / "v113-external-test.md", fake_repo / "docs" / "v113-external-test.md")
+    shutil.copy2(REPO_ROOT / "docs" / "v114-external-test.md", fake_repo / "docs" / "v114-external-test.md")
 
     rc = release_gate.main(["prepare-docs", "--repo", str(fake_repo), "--version", ver])
     assert rc == 0
@@ -403,14 +403,14 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
 
     # Clean README + retired Windows ZIP in external test doc MUST fail
     (fake_repo / "README.md").write_text(_make_clean_setup_readme(ver), encoding="utf-8")
-    (fake_repo / "docs" / "v113-external-test.md").write_text(
+    (fake_repo / "docs" / "v114-external-test.md").write_text(
         _make_clean_setup_ext_doc(ver, extra=f"请解压 COZONE-win64-v{ver}.zip。"),
         encoding="utf-8",
     )
     assert release_gate.main(["prepare-docs", "--repo", str(fake_repo), "--version", ver]) != 0
 
-    # Clean README + forbidden word in v111 external test doc MUST fail
-    (fake_repo / "docs" / "v113-external-test.md").write_text(
+    # Clean README + forbidden word in v114 external test doc MUST fail
+    (fake_repo / "docs" / "v114-external-test.md").write_text(
         _make_clean_setup_ext_doc(ver, extra="不要提 五击 进入。"),
         encoding="utf-8",
     )
@@ -428,6 +428,7 @@ def test_prepare_docs_optional_bundle_and_default_repo(tmp_path: Path) -> None:
         "password_vault.json",
         "browser_bridge.json",
         "db_p5_state.json",
+        "db_cache_state.json",
         "search_history.json",
         "tasks.json",
         "tasks_readonly_delta.json",
@@ -925,7 +926,7 @@ def test_v105_external_test_doc_contract() -> None:
 
 
 def test_v109_external_test_doc_setup_exe_contract() -> None:
-    assert cozone.__version__ == "1.1.3"
+    assert cozone.__version__ == "1.1.4"
     ver = "1.0.9"
     doc_path = release_gate.resolve_external_test_doc(REPO_ROOT, ver)
     assert doc_path == REPO_ROOT / "docs" / "v109-external-test.md"
@@ -958,3 +959,135 @@ def test_v109_external_test_doc_setup_exe_contract() -> None:
         "自动重启",
     ):
         assert kw in text, f"docs/v109-external-test.md missing keyword: {kw}"
+
+
+def test_v114_external_test_doc_setup_exe_contract() -> None:
+    ver = "1.1.4"
+    assert cozone.__version__ == ver
+    doc_path = release_gate.resolve_external_test_doc(REPO_ROOT, ver)
+    assert doc_path == REPO_ROOT / "docs" / "v114-external-test.md"
+    text = doc_path.read_text(encoding="utf-8")
+
+    release_gate.verify_external_test_doc_content(text, ver)
+    assert release_gate.find_broken_markdown_links(REPO_ROOT, [doc_path]) == []
+    assert release_gate.FORBIDDEN_DISCLOSURE_RE.findall(text) == []
+    assert f"COZONE-win64-v{ver}.zip" not in text
+    assert f"COZONE-win64-lite-v{ver}.zip" not in text
+
+    for kw in (
+        f"v{ver}",
+        f"COZONE-Setup-win64-v{ver}.exe",
+        "SHA256SUMS-win64.txt",
+        f"`{ver}`",
+        f'"{ver}"',
+        "COZONE 最新版",
+        "电子书",
+        "Ctrl+Shift+1 / 2 / 3 / 4 / 5",
+        "Start-COZONE-Test.cmd",
+        "--test-profile",
+        "tasks.json",
+        "只读保护",
+        "同一目录",
+        "obsidian",
+        "midnight",
+        "alabaster",
+        "paper",
+        "自动重启",
+        "本地离线缓存",
+        "MP4",
+        "CBZ",
+    ):
+        assert kw in text, f"docs/v114-external-test.md missing keyword: {kw}"
+
+
+def test_db_cache_state_blocked_by_config_backup_diagnostics_and_release_gate(tmp_path: Path) -> None:
+    from cozone.core import config_backup, diagnostics
+
+    sentinel = "PORTAL_CACHE_STATE_PRIVATE_SENTINEL_114"
+    state_name = "db_cache_state.json"
+
+    # 1. release_gate blocks db_cache_state.json and derivative/case variants
+    assert state_name in release_gate.FORBIDDEN_STATE_EXACT_NAMES
+    flagged = release_gate.find_forbidden_state_files(
+        [
+            f"COZONE/{state_name}",
+            f"COZONE/{state_name}.bak",
+            f"nested/{state_name.upper()}",
+        ]
+    )
+    assert len(flagged) == 3
+
+    # 2. config_backup blocks db_cache_state.json on export, inspect, validate, import, and restore
+    assert state_name in config_backup._FORBIDDEN_EXACT_NAMES
+    assert config_backup._is_forbidden_artifact_name(state_name) is True
+    assert config_backup._is_forbidden_artifact_name(state_name.upper()) is True
+    assert config_backup._is_forbidden_artifact_name(f"nested/{state_name}") is True
+
+    src_profile = tmp_path / "backup_src"
+    src_profile.mkdir(parents=True)
+    (src_profile / "settings.json").write_text(json.dumps({"theme": "obsidian"}), encoding="utf-8")
+    (src_profile / state_name).write_text(
+        json.dumps({"tasks": [{"title": sentinel}]}),
+        encoding="utf-8",
+    )
+    cap_zip = tmp_path / "capsule.zip"
+    exported = config_backup.export_migration_capsule(cap_zip, base_dir=src_profile, include_sensitive=False)
+    assert state_name not in exported["files"]
+    with zipfile.ZipFile(cap_zip, "r") as zf:
+        raw_cap = (zf.read("manifest.json") + b"\n" + zf.read("bundle.json")).decode("utf-8")
+        assert state_name not in raw_cap
+        assert sentinel not in raw_cap
+
+    dst_profile = tmp_path / "backup_dst"
+    evil_bundle = {
+        "app": "COZONE",
+        "schema": 3,
+        "files": {
+            "settings.json": {"theme": "obsidian"},
+            state_name: {"tasks": [{"title": sentinel}]},
+        },
+    }
+    with pytest.raises(ValueError):
+        config_backup.validate_export_bundle(evil_bundle)
+    with pytest.raises(ValueError):
+        config_backup.import_config_bundle(evil_bundle, base_dir=dst_profile)
+
+    evil_zip = tmp_path / "evil_cache_state.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr(
+            "bundle.json",
+            json.dumps({"app": "COZONE", "schema": 3, "files": {"settings.json": {"theme": "obsidian"}}}),
+        )
+        zf.writestr(state_name, json.dumps({"tasks": [{"title": sentinel}]}))
+    with pytest.raises(ValueError):
+        config_backup.inspect_backup(evil_zip)
+    with pytest.raises(ValueError):
+        config_backup.restore_backup(evil_zip, base_dir=dst_profile)
+    assert not dst_profile.exists()
+
+    # 3. diagnostics blocks db_cache_state.json and derivatives everywhere in build_bundle
+    assert state_name in diagnostics.NEVER_NAMES
+    assert diagnostics.never_bundled(state_name) is True
+    assert diagnostics.never_bundled(state_name.upper()) is True
+    assert diagnostics.never_bundled(f"nested/{state_name}") is True
+    for suf in ("-wal", "-shm", "-journal", ".bak", ".tmp"):
+        assert diagnostics.never_bundled(f"{state_name}{suf}") is True
+
+    diag_app = tmp_path / "diag_app"
+    (diag_app / "captures" / "demo").mkdir(parents=True)
+    (diag_app / "logs" / "2026-12-15").mkdir(parents=True)
+    payload_str = json.dumps({"tasks": [{"title": sentinel}]})
+    (diag_app / state_name).write_text(payload_str, encoding="utf-8")
+    (diag_app / "captures" / "demo" / state_name).write_text(payload_str, encoding="utf-8")
+    (diag_app / "logs" / "2026-12-15" / state_name).write_text(payload_str, encoding="utf-8")
+
+    diag_zip = diagnostics.build_bundle(
+        tmp_path / "diag_out",
+        app_dir=diag_app,
+        settings_dict={},
+        now=1797336000.0,
+    )
+    with zipfile.ZipFile(diag_zip, "r") as zf:
+        for member in zf.namelist():
+            assert state_name not in member.lower()
+            assert sentinel.encode("utf-8") not in zf.read(member)

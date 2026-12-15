@@ -383,6 +383,7 @@ class JavdbPlayerWindow(QWidget):
     send_magnet_requested = Signal(str)
     status_message = Signal(str)
     login_requested = Signal()
+    cache_requested = Signal()
 
     def __init__(self, proxy_getter: Callable[[], str | None], parent_window: QWidget | None = None) -> None:
         super().__init__(None, Qt.Window)
@@ -419,6 +420,7 @@ class JavdbPlayerWindow(QWidget):
         self._shot_confirmed = False
         self._pip: MiniPiPWindow | None = None
         self._context_pixmap_for: Callable[[str], object] | None = None
+        self._cache_ctx: dict[str, object] | None = None
         self._docked_portal_ref: Callable[[], object | None] = lambda: None
         self._undocked_geometry: QRect | None = None
         self._undocked_on_top = False
@@ -468,6 +470,29 @@ class JavdbPlayerWindow(QWidget):
         self.back_btn.clicked.connect(self._on_back_clicked)
         ts_lay.addWidget(self.back_btn)
         ts_lay.addStretch(1)
+        self._cache_hint_lbl = QLabel("", self._top_strip)
+        self._cache_hint_lbl.setObjectName("dbPlayerCacheHint")
+        self._cache_hint_lbl.setTextFormat(Qt.PlainText)
+        self._cache_hint_lbl.setFixedHeight(26)
+        self._cache_hint_lbl.hide()
+        ts_lay.addWidget(self._cache_hint_lbl)
+
+        self.cache_btn = QPushButton("缓存本片", self._top_strip)
+        self.cache_btn.setObjectName("dbPlayerCache")
+        self.cache_btn.setProperty("chrome", "tool")
+        self.cache_btn.setProperty("tier", "ghost")
+        self.cache_btn.setProperty("_tool_icon", "download")
+        self.cache_btn.setAutoDefault(False)
+        self.cache_btn.setFocusPolicy(Qt.NoFocus)
+        self.cache_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_btn.setFixedHeight(28)
+        self.cache_btn.setIconSize(QSize(14, 14))
+        self.cache_btn.setIcon(studio_theme.icon("download", "muted", 14))
+        self.cache_btn.setToolTip("缓存当前视频到本地")
+        self.cache_btn.setAccessibleName("缓存本片")
+        self.cache_btn.clicked.connect(self._on_cache_clicked)
+        ts_lay.addWidget(self.cache_btn)
+
         self.dock_btn = QPushButton("嵌入门户", self._top_strip)
         self.dock_btn.setObjectName("dbPlayerDockToggle")
         self.dock_btn.setProperty("chrome", "tool")
@@ -793,12 +818,13 @@ class JavdbPlayerWindow(QWidget):
     def _refresh_tool_icons(self) -> None:
         if self._shut:
             return
-        for btn in self.tool_row.findChildren(QPushButton):
-            icon_name = btn.property("_tool_icon")
-            if not icon_name:
-                continue
-            active = bool(btn.isChecked() or btn.property("active"))
-            btn.setIcon(studio_theme.icon(str(icon_name), "accent" if active else "muted", 14))
+        for container in (self.tool_row, self._top_strip):
+            for btn in container.findChildren(QPushButton):
+                icon_name = btn.property("_tool_icon")
+                if not icon_name:
+                    continue
+                active = bool(btn.isChecked() or btn.property("active"))
+                btn.setIcon(studio_theme.icon(str(icon_name), "accent" if active else "muted", 14))
         self.add_bookmark_btn.setIcon(studio_theme.icon("bookmark", "muted", 13))
         for btn in self.panel.findChildren(QPushButton, "dbPlayerQueueRemove"):
             btn.setIcon(studio_theme.icon("x", "muted", 13))
@@ -846,6 +872,7 @@ class JavdbPlayerWindow(QWidget):
             f"QWidget#dbPlayerWindow {{ background: {bg}; color: {text_bg}; }}"
             f"QWidget#dbPlayerTopStrip {{ background: transparent; }}"
             f"QWidget#dbPlayerTools {{ border-top: 1px solid {divider}; background: transparent; }}"
+            f"QLabel#dbPlayerCacheHint {{ color: {muted_bg}; background: transparent; padding: 0 6px; font-weight: 500; }}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"] {{'
             f"  background: transparent; color: {muted_bg}; border: none; border-radius: 6px;"
             f"  padding: 0 7px; font-weight: 500;"
@@ -1171,6 +1198,7 @@ class JavdbPlayerWindow(QWidget):
         portal = self._docked_portal_ref() if docked else self._find_visible_portal()
         can_dock = docked or portal is not None
         self.back_btn.setVisible(not self._fullscreen)
+        self.cache_btn.setVisible(not self._fullscreen)
         self.dock_btn.setText("弹出窗口" if docked else "嵌入门户")
         self.dock_btn.setToolTip("切换内嵌或独立窗")
         self.dock_btn.setVisible(can_dock)
@@ -1654,6 +1682,92 @@ class JavdbPlayerWindow(QWidget):
             self.player.show_osd(str(text), duration_ms=1600)   # over the video, never over the controls
             return
         self.toast.flash(text, 1600, level=level)
+
+    def _on_cache_clicked(self) -> None:
+        if not self._shut:
+            self.cache_requested.emit()
+
+    def set_cache_context(
+        self,
+        *,
+        section_key: str,
+        source_key: str,
+        item_id: str,
+        title: str,
+        stream_url: str,
+        headers: dict[str, str] | None = None,
+        cover_url: str = "",
+        cover_fetcher: Callable[[], bytes | None] | None = None,
+        is_preview: bool = False,
+        is_local: bool = False,
+    ) -> None:
+        """Record active stream metadata used when the user clicks 「缓存本片」."""
+        clean_url = str(stream_url or "").strip()
+        local_flag = bool(is_local) or clean_url.lower().startswith("file:")
+        self._cache_ctx = {
+            "section_key": str(section_key or "").strip() or "vhub",
+            "source_key": str(source_key or "").strip(),
+            "item_id": str(item_id or "").strip(),
+            "title": str(title or "").strip(),
+            "stream_url": clean_url,
+            "headers": dict(headers or {}),
+            "cover_url": str(cover_url or "").strip(),
+            "cover_fetcher": cover_fetcher,
+            "is_preview": bool(is_preview),
+            "is_local": local_flag,
+        }
+        self._sync_cache_button_state(is_local=local_flag)
+        if hasattr(self, "_cache_hint_lbl"):
+            self._cache_hint_lbl.setText("")
+            self._cache_hint_lbl.hide()
+
+    def cache_context(self) -> dict[str, object] | None:
+        """Return a snapshot of the active stream's cache context, synced with the chosen candidate."""
+        if self._cache_ctx is None:
+            return None
+        ctx = dict(self._cache_ctx)
+        if not ctx.get("is_local") and self._candidates and 0 <= self._cand_index < len(self._candidates):
+            cand = self._candidates[self._cand_index]
+            cand_url = str(getattr(cand, "url", "") or "").strip()
+            if cand_url:
+                ctx["stream_url"] = cand_url
+                if cand_url.lower().startswith("file:"):
+                    ctx["is_local"] = True
+                elif callable(self._headers_for):
+                    try:
+                        hdrs = self._headers_for(cand_url)
+                        if isinstance(hdrs, dict) and hdrs:
+                            ctx["headers"] = dict(hdrs)
+                    except Exception:  # noqa: BLE001
+                        pass
+        return ctx
+
+    def set_cache_status_hint(self, text: str, *, level: str | None = None) -> None:
+        """Show non-blocking cache feedback inline in the toolbar and via OSD/toast."""
+        if self._shut:
+            return
+        clean = str(text or "").strip()
+        lbl = getattr(self, "_cache_hint_lbl", None)
+        if lbl is not None:
+            if clean:
+                lbl.setText(clean)
+                lbl.show()
+            else:
+                lbl.setText("")
+                lbl.hide()
+            self._top_strip.updateGeometry()
+        if clean:
+            self._flash(clean, level=level)
+
+    def _sync_cache_button_state(self, *, is_local: bool = False) -> None:
+        btn = getattr(self, "cache_btn", None)
+        if btn is None:
+            return
+        btn.setProperty("active", bool(is_local))
+        btn.setProperty("_tool_icon", "check" if is_local else "download")
+        btn.setToolTip("当前已是本地缓存文件" if is_local else "缓存当前视频到本地")
+        self._repolish_btn(btn)
+        self._refresh_tool_icons()
 
     def _on_status(self, text: str) -> None:
         self._flash(text)
@@ -2206,10 +2320,13 @@ class JavdbPlayerWindow(QWidget):
                 self._pip.detach()
             self.host.stop_playback()
             self.sleep.set(0)
+            if hasattr(self, "sleep_menu") and self.sleep_menu is not None:
+                self.sleep_menu.hide()
             self.ab.clear()
             self.transform.reset()
             self.help_card.dismiss()
             self._item = None
+            self._cache_ctx = None
             self._candidates = ()
             self._cand_index = 0
             self._tried_cand_indices.clear()
@@ -2224,6 +2341,10 @@ class JavdbPlayerWindow(QWidget):
             self.player._cur_proxy_url = ""
             self._fill_combos()
             self.login_btn.hide()
+            if hasattr(self, "_cache_hint_lbl"):
+                self._cache_hint_lbl.setText("")
+                self._cache_hint_lbl.hide()
+            self._sync_cache_button_state(is_local=False)
             self.tool_row.show()
             self.setWindowTitle("播放窗口")
             self.hide()

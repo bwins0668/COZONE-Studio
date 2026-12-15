@@ -56,6 +56,7 @@ FORBIDDEN_STATE_EXACT_NAMES = frozenset(
         "password_vault.json",
         "browser_bridge.json",
         "db_p5_state.json",
+        "db_cache_state.json",
         "search_history.json",
         "tasks.json",
         "tasks_readonly_delta.json",

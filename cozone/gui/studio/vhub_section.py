@@ -15,18 +15,20 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import replace
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 import weakref
 
-from PySide6.QtCore import QModelIndex, QObject, SIGNAL, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLineEdit,
+    QMenu,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -114,6 +116,7 @@ class VhubSection(DbSectionPage):
     section_key = KEY
     HOVER_PREVIEW_DELAY_MS = HOVER_PREVIEW_DELAY_MS
     _fed_site_result = Signal(str, str, str, object, int, int)  # req_id, site_key, site_title, items|None, done, total
+    _cache_event_signal = Signal(str)
 
     def __init__(
         self,
@@ -132,6 +135,9 @@ class VhubSection(DbSectionPage):
         self._cookie_store_hooked: Any = None
         self._source_drawer: VhubSourceDrawer | None = None
         self._gate_dialog: VhubGateDialog | None = None
+        self._ctx_menu: QMenu | None = None
+        self._cache_unbind: Callable[[], None] | None = None
+        self._cache_mgr_ref: Callable[[], Any | None] = lambda: None
         self._stream_cache: OrderedDict[tuple[str, str], tuple[float, VhubStreamResult]] = OrderedDict()
         self._catalog_cache: OrderedDict[tuple[str, str, int, str], tuple[float, float, VhubCatalogPage]] = OrderedDict()
         self._swr_active_key: tuple[str, str, int, str] | None = None
@@ -198,6 +204,12 @@ class VhubSection(DbSectionPage):
         self._catalog_watchdog.setSingleShot(True)
         self._catalog_watchdog.timeout.connect(self._on_catalog_watchdog_timeout)
 
+        self._cache_badge_timer = QTimer(self)
+        self._cache_badge_timer.setSingleShot(True)
+        self._cache_badge_timer.setInterval(80)
+        self._cache_badge_timer.timeout.connect(self._on_cache_badge_refresh_timeout)
+        self._cache_event_signal.connect(self._on_cache_event_queued, Qt.QueuedConnection)
+
         self._fed_site_result.connect(self._on_fed_site_result, Qt.QueuedConnection)
 
         # Core async controllers
@@ -212,6 +224,8 @@ class VhubSection(DbSectionPage):
         self.stream_resolver.failed.connect(self._on_stream_failed)
 
         self.player_bridge = player_bridge if player_bridge is not None else VhubPlayerBridge(host=host, parent=self)
+        if hasattr(self.player_bridge, "set_cache_options"):
+            self.player_bridge.set_cache_options(section_key=KEY)
         self.player_bridge.resolve_item_requested.connect(self._on_player_resolve_next)
         if hasattr(self.player_bridge, "player_closed"):
             self.player_bridge.player_closed.connect(self._cancel_stream_resolution)
@@ -230,7 +244,9 @@ class VhubSection(DbSectionPage):
 
         self._build_ui()
         self._bind_theme()
+        self._bind_cache_listener()
         self._refresh_sources(preserve_current=False)
+        self.refresh_cache_dir_hint()
 
     # ------------------------------------------------------------------ UI construction
     def _build_ui(self) -> None:
@@ -244,10 +260,10 @@ class VhubSection(DbSectionPage):
         self.source_bar.manage_requested.connect(self.open_source_drawer)
         root.addWidget(self.source_bar)
 
-        # Row 2: Dynamic category pills (+ overflow combo) + unified 32px search bar + preview toggle + refresh
+        # Row 2: Dynamic category pills (+ overflow combo) + unified 32px search bar + cache controls + preview + refresh
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
-        toolbar.setSpacing(8)
+        toolbar.setSpacing(6)
 
         self._cat_host = QWidget(self)
         self._cat_host.setFixedHeight(32)
@@ -263,8 +279,8 @@ class VhubSection(DbSectionPage):
         self._search_box = QFrame(self)
         self._search_box.setObjectName("cinemaSearchBox")
         self._search_box.setFixedHeight(32)
-        self._search_box.setMinimumWidth(250)
-        self._search_box.setMaximumWidth(400)
+        self._search_box.setMinimumWidth(200)
+        self._search_box.setMaximumWidth(360)
         s_lay = QHBoxLayout(self._search_box)
         s_lay.setContentsMargins(2, 1, 2, 1)
         s_lay.setSpacing(2)
@@ -307,6 +323,31 @@ class VhubSection(DbSectionPage):
         self.search_btn.clicked.connect(self._on_search)
         s_lay.addWidget(self.search_btn)
         toolbar.addWidget(self._search_box, 0, Qt.AlignVCenter)
+
+        # Local cache directory picker & batch page cache controls (compact at 940px)
+        self._cache_dir_btn = QPushButton("缓存目录", self)
+        self._cache_dir_btn.setObjectName("vhubCacheDirBtn")
+        self._cache_dir_btn.setProperty("tier", "subtle")
+        self._cache_dir_btn.setAutoDefault(False)
+        self._cache_dir_btn.setFixedHeight(32)
+        self._cache_dir_btn.setIconSize(QSize(13, 13))
+        self._cache_dir_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_dir_btn.setToolTip("选择本地缓存目录")
+        self._cache_dir_btn.setAccessibleName("缓存目录")
+        self._cache_dir_btn.clicked.connect(self._on_pick_cache_dir)
+        toolbar.addWidget(self._cache_dir_btn, 0, Qt.AlignVCenter)
+
+        self._cache_page_btn = QPushButton("缓存本页", self)
+        self._cache_page_btn.setObjectName("vhubCachePageBtn")
+        self._cache_page_btn.setProperty("tier", "subtle")
+        self._cache_page_btn.setAutoDefault(False)
+        self._cache_page_btn.setFixedHeight(32)
+        self._cache_page_btn.setIconSize(QSize(13, 13))
+        self._cache_page_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_page_btn.setToolTip("缓存本页全部视频")
+        self._cache_page_btn.setAccessibleName("缓存本页")
+        self._cache_page_btn.clicked.connect(self._on_cache_current_page)
+        toolbar.addWidget(self._cache_page_btn, 0, Qt.AlignVCenter)
 
         # Optional muted hover preview toggle (default OFF to avoid unsolicited bandwidth)
         self.preview_btn = QPushButton("预览", self)
@@ -401,6 +442,8 @@ class VhubSection(DbSectionPage):
         self.card_view.hovered_row_changed.connect(self._hover_preview.on_hover_changed)
         self.card_view.hovered_row_changed.connect(self._on_card_hovered_for_preresolve)
         self.card_view.clicked.connect(self._on_card_clicked)
+        self.card_view.download_requested.connect(self._on_card_download_requested)
+        self.card_view.card_context_menu_requested.connect(self._on_card_context_menu)
         self.card_view.verticalScrollBar().valueChanged.connect(self._on_cards_scrolled)
         self.card_view.metrics_changed.connect(self._on_card_metrics_changed)
         self.card_model.modelReset.connect(self.stop_hover_preview)
@@ -466,6 +509,12 @@ class VhubSection(DbSectionPage):
         self._search_icon_action.setIcon(studio_theme.icon("search", "subtle", 14))
         self.refresh_btn.setIcon(studio_theme.icon("sync", "muted", 15))
         self.verify_btn.setIcon(studio_theme.icon("shield", "muted", 13))
+        if hasattr(self, "_cache_dir_btn"):
+            self._cache_dir_btn.setIcon(studio_theme.icon("folder", "muted", 13))
+        if hasattr(self, "_cache_page_btn"):
+            self._cache_page_btn.setIcon(studio_theme.icon("download", "muted", 13))
+        if self._ctx_menu is not None:
+            self._style_context_menu(self._ctx_menu)
         if self.preview_btn.isChecked():
             self.preview_btn.setIcon(studio_theme.icon("play", "accent", 13))
         else:
@@ -711,6 +760,9 @@ class VhubSection(DbSectionPage):
     def on_enter(self, params: dict | None = None) -> None:
         params = dict(params or {})
         self._refresh_sources(preserve_current=True)
+        self._bind_cache_listener()
+        self.refresh_cache_dir_hint()
+        self.refresh_cache_badges()
         fast_kw = str(params.get("fast_maccms_query") or params.get("vhub_code") or "").strip()
         if fast_kw:
             self._first_enter = False
@@ -787,6 +839,7 @@ class VhubSection(DbSectionPage):
         if self._source_drawer is not None and self._source_drawer.isVisible():
             self._source_drawer.close()
         self._close_gate_dialog()
+        self._close_context_menu()
         if was_loading and not self._has_bound_cards_for_current_query():
             self._clear_displayed_cards()
             self._empty_action = self._load_catalog
@@ -818,6 +871,9 @@ class VhubSection(DbSectionPage):
         self.card_view.sync_animation_state()
 
     def handle_escape(self) -> bool:
+        if self._ctx_menu is not None and self._ctx_menu.isVisible():
+            self._close_context_menu()
+            return True
         if self._stream_req_id or self.card_model.resolving_url():
             self._cancel_stream_resolve()
             return True
@@ -833,6 +889,15 @@ class VhubSection(DbSectionPage):
         if self._db_section_shut:
             return
         super().shutdown()
+        self._close_context_menu()
+        self._cache_badge_timer.stop()
+        unbind_cache = self._cache_unbind
+        self._cache_unbind = None
+        if callable(unbind_cache):
+            try:
+                unbind_cache()
+            except Exception:  # noqa: BLE001
+                pass
         self.stop_hover_preview()
         self._scroll_cover_timer.stop()
         self._cancel_hover_preresolve()
@@ -969,6 +1034,7 @@ class VhubSection(DbSectionPage):
             self._profile = None
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._close_context_menu()
         self.stop_hover_preview()
         self._scroll_cover_timer.stop()
         self._cancel_hover_preresolve()
@@ -1676,6 +1742,7 @@ class VhubSection(DbSectionPage):
             self._displayed_cached_at = wall_ts
             self._has_next = bool(cached_page.has_next)
             self.card_model.set_items(list(cached_page.items))
+            self.refresh_cache_badges()
             self.pager.set(cached_page.page, cached_page.has_next)
             self.body_stack.setCurrentWidget(self.card_view)
             self.card_view.scrollToTop()
@@ -2013,6 +2080,7 @@ class VhubSection(DbSectionPage):
                     self.card_view.scrollToTop()
                 else:
                     self.card_model.append_items(added)
+                self.refresh_cache_badges()
                 QTimer.singleShot(0, self, self._want_covers)
 
         self.state.show()
@@ -2177,6 +2245,7 @@ class VhubSection(DbSectionPage):
             self.card_model.set_items(items)
             if not was_swr:
                 self.card_view.scrollToTop()
+        self.refresh_cache_badges()
         self._displayed_query_sig = self._current_query_sig()
         self._displayed_cached_at = None
         self.body_stack.setCurrentWidget(self.card_view)
@@ -2363,6 +2432,7 @@ class VhubSection(DbSectionPage):
 
         if added:
             self.card_model.append_items(added)
+            self.refresh_cache_badges()
         self._page = actual_page
         self._has_next = bool(filtered_page.has_next and bool(added))
         self._displayed_query_sig = self._current_query_sig()
@@ -2727,7 +2797,13 @@ class VhubSection(DbSectionPage):
         if had_active and not silent:
             self.state.set("已取消流解析", retry=False)
 
-    def _resolve_and_play(self, item: VhubVideoItem, *, bypass_cache: bool = False) -> None:
+    def _resolve_and_play(
+        self,
+        item: VhubVideoItem,
+        *,
+        bypass_cache: bool = False,
+        bypass_local_cache: bool = False,
+    ) -> None:
         self.stop_hover_preview()
         self._cancel_hover_preresolve()
         self._cancel_stream_resolve(silent=True)
@@ -2745,6 +2821,11 @@ class VhubSection(DbSectionPage):
                     item = replace(item, site_key=cur_key)
                 except Exception:  # noqa: BLE001
                     pass
+        if not bypass_local_cache:
+            local_path = self._find_cached_path_for_item(item)
+            if local_path is not None and local_path.is_file():
+                if self._play_local_cached_item(item, local_path):
+                    return
         if not bypass_cache:
             cached = self._get_cached_stream(item)
             if cached is not None:
@@ -2982,6 +3063,437 @@ class VhubSection(DbSectionPage):
             return
         if prev not in keys:
             self._select_source(self._pick_initial_source(), force_reload=True)
+
+    # ------------------------------------------------------------------ local caching & offline playback
+    def _cache_manager(self) -> Any | None:
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            return shared_portal_cache_manager()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _bind_cache_listener(self) -> None:
+        if self._db_section_shut:
+            return
+        mgr = self._cache_manager()
+        if mgr is None:
+            return
+        if self._cache_unbind is not None and self._cache_mgr_ref() is mgr:
+            return
+        old_unbind = self._cache_unbind
+        self._cache_unbind = None
+        self._cache_mgr_ref = lambda: None
+        if callable(old_unbind):
+            try:
+                old_unbind()
+            except Exception:  # noqa: BLE001
+                pass
+        ref = weakref.ref(self)
+
+        def _on_event(event_name: str, _payload: Any = None) -> None:
+            sec = ref()
+            if sec is None or sec._db_section_shut:
+                return
+            try:
+                sec._cache_event_signal.emit(str(event_name or ""))
+            except RuntimeError:
+                pass
+
+        try:
+            self._cache_unbind = mgr.add_listener(_on_event)
+            self._cache_mgr_ref = weakref.ref(mgr)
+        except Exception:  # noqa: BLE001
+            self._cache_unbind = None
+            self._cache_mgr_ref = lambda: None
+
+    def _on_cache_event_queued(self, event_name: str) -> None:
+        if self._db_section_shut:
+            return
+        if event_name == "settings_changed":
+            self.refresh_cache_dir_hint()
+        if not self._cache_badge_timer.isActive():
+            self._cache_badge_timer.start()
+
+    def _on_cache_badge_refresh_timeout(self) -> None:
+        if not self._db_section_shut:
+            self.refresh_cache_badges()
+
+    def _cache_source_key_for(self, item: Any) -> str:
+        return str(getattr(item, "site_key", "") or self._current_key or KEY).strip() or KEY
+
+    def _cache_item_id_for(self, item: Any) -> str:
+        return (
+            str(getattr(item, "video_id", "") or "").strip()
+            or str(getattr(item, "url", "") or "").strip()
+            or str(getattr(item, "code", "") or "").strip()
+        )
+
+    def _find_cached_path_for_item(self, item: Any) -> Path | None:
+        mgr = self._cache_manager()
+        if mgr is None or item is None:
+            return None
+        source_key = self._cache_source_key_for(item)
+        item_id = self._cache_item_id_for(item)
+        if not item_id:
+            return None
+        try:
+            return mgr.find_cached_path(KEY, source_key, item_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def refresh_cache_badges(self) -> None:
+        """Refresh ``已缓存`` pill badges on the current card wall."""
+        if self._db_section_shut:
+            return
+        mgr = self._cache_manager()
+        if mgr is None:
+            self.card_view.set_cached_keys(set())
+            return
+        cached_keys: set[str] = set()
+        for item in self.card_model.items():
+            source_key = self._cache_source_key_for(item)
+            item_id = self._cache_item_id_for(item)
+            if not item_id:
+                continue
+            try:
+                if mgr.is_cached(KEY, source_key, item_id):
+                    cached_keys.add(item_id)
+                    if source_key:
+                        cached_keys.add(f"{source_key}:{item_id}")
+            except Exception:  # noqa: BLE001
+                continue
+        self.card_view.set_cached_keys(cached_keys)
+
+    def refresh_cache_dir_hint(self) -> None:
+        """Keep the toolbar cache-directory button tooltip concise and in sync."""
+        if self._db_section_shut or not hasattr(self, "_cache_dir_btn"):
+            return
+        mgr = self._cache_manager()
+        if mgr is None:
+            self._cache_dir_btn.setToolTip("选择本地缓存目录")
+            return
+        try:
+            out_dir = Path(mgr.effective_output_dir())
+            leaf = out_dir.name or str(out_dir)
+            self._cache_dir_btn.setToolTip(f"目录：{leaf[:14]}")
+        except Exception:  # noqa: BLE001
+            self._cache_dir_btn.setToolTip("选择本地缓存目录")
+
+    def _on_pick_cache_dir(self) -> None:
+        if self._db_section_shut:
+            return
+        try:
+            from .db_cache_drawer import pick_portal_cache_directory
+
+            chosen = str(pick_portal_cache_directory(self) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self.state.show()
+            self.state.set(f"无法打开目录选择器：{exc}", retry=False)
+            return
+        if chosen:
+            self.refresh_cache_dir_hint()
+            self.state.show()
+            self.state.set(f"缓存目录已设为：{chosen}", retry=False)
+
+    def _make_lazy_stream_resolver(self, item: VhubVideoItem) -> Callable[[], tuple[str, dict[str, str]]]:
+        adapter = self._adapter_for_item(item)
+        item_url = str(getattr(item, "url", "") or "").strip()
+        cookies_snapshot = dict(self._cookies_for(item_url) or {})
+
+        def _resolve() -> tuple[str, dict[str, str]]:
+            direct = str(getattr(item, "direct_play_url", "") or "").strip()
+            if direct.lower().startswith(("http://", "https://")):
+                hdrs: dict[str, str] = {}
+                if adapter is not None:
+                    try:
+                        hdrs = dict(adapter.stream_headers(direct, referer_url=item_url) or {})
+                    except Exception:  # noqa: BLE001
+                        hdrs = {}
+                if not any(k.lower() == "user-agent" for k in hdrs):
+                    hdrs["User-Agent"] = DEFAULT_DESKTOP_UA
+                return (direct, hdrs)
+            if adapter is None:
+                raise RuntimeError("未找到视频源适配器，无法解析播放地址")
+            res = adapter.resolve_stream_static(item, cookies=cookies_snapshot or None)
+            if res is not None and str(getattr(res, "url", "") or "").strip():
+                return (str(res.url).strip(), dict(getattr(res, "headers", None) or {}))
+            raise RuntimeError("该视频需先在线播放完成页面解析后再缓存")
+
+        return _resolve
+
+    def _make_cover_fetcher(self, item: VhubVideoItem) -> Callable[[], bytes | None] | None:
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+        if not cover_url:
+            return None
+        hdrs_raw = getattr(item, "cover_headers", ()) or ()
+        hdrs = dict(hdrs_raw) if isinstance(hdrs_raw, dict) else {str(k): str(v) for k, v in hdrs_raw}
+
+        def _fetch() -> bytes | None:
+            return vhub_registry.fetch_cover_bytes(cover_url, headers=hdrs or None)
+
+        return _fetch
+
+    def _enqueue_item_cache(
+        self,
+        item: VhubVideoItem,
+        *,
+        custom_output_dir: str = "",
+        silent: bool = False,
+    ) -> str:
+        mgr = self._cache_manager()
+        if mgr is None or item is None:
+            if not silent:
+                self.state.show()
+                self.state.set("本地缓存服务暂不可用", retry=False)
+            return ""
+        source_key = self._cache_source_key_for(item)
+        item_id = self._cache_item_id_for(item)
+        title = str(getattr(item, "title", "") or getattr(item, "code", "") or item_id or "视频").strip()
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+
+        cached_stream = self._get_cached_stream(item)
+        stream_url = ""
+        headers: dict[str, str] = {}
+        resolver: Callable[[], tuple[str, dict[str, str]]] | None = None
+        if cached_stream is not None and str(getattr(cached_stream, "url", "") or "").strip():
+            stream_url = str(cached_stream.url).strip()
+            headers = dict(getattr(cached_stream, "headers", None) or {})
+        else:
+            resolver = self._make_lazy_stream_resolver(item)
+
+        try:
+            _task, outcome = mgr.enqueue_video(
+                section_key=KEY,
+                source_key=source_key,
+                item_id=item_id,
+                title=title,
+                stream_url=stream_url,
+                headers=headers,
+                cover_url=cover_url,
+                cover_fetcher=self._make_cover_fetcher(item),
+                stream_resolver=resolver,
+                custom_output_dir=str(custom_output_dir or "").strip(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not silent:
+                self.state.show()
+                self.state.set(f"加入缓存队列失败：{exc}", retry=False)
+            return ""
+
+        if not silent:
+            self.state.show()
+            if outcome == "already_cached":
+                self.state.set("已缓存到本地", retry=False)
+            elif outcome == "already_queued":
+                self.state.set("已在缓存队列", retry=False)
+            else:
+                self.state.set("已加入缓存队列", retry=False)
+            self.refresh_cache_badges()
+        return str(outcome or "")
+
+    def _on_card_download_requested(self, index: QModelIndex) -> None:
+        if self._db_section_shut or not index.isValid():
+            return
+        self.stop_hover_preview()
+        item = self.card_view.card_at_index(index)
+        if item is not None:
+            self._enqueue_item_cache(item)
+
+    def _on_cache_current_page(self) -> None:
+        if self._db_section_shut:
+            return
+        items = self.card_model.items()
+        if not items:
+            self.state.show()
+            self.state.set("当前页暂无可缓存视频", retry=False)
+            return
+        queued = 0
+        already_cached = 0
+        already_queued = 0
+        for item in items:
+            outcome = self._enqueue_item_cache(item, silent=True)
+            if outcome in ("queued", "requeued"):
+                queued += 1
+            elif outcome == "already_cached":
+                already_cached += 1
+            elif outcome == "already_queued":
+                already_queued += 1
+        self.state.show()
+        if queued > 0:
+            suffix = f"（已缓存 {already_cached} 部）" if already_cached > 0 else ""
+            self.state.set(f"已将本页 {queued} 部视频加入缓存队列{suffix}", retry=False)
+        elif already_cached == len(items):
+            self.state.set("本页视频均已缓存到本地", retry=False)
+        elif already_queued > 0:
+            self.state.set("本页视频已在缓存队列", retry=False)
+        else:
+            self.state.set("未加入新的缓存任务", retry=False)
+        self.refresh_cache_badges()
+
+    def _play_local_cached_item(self, item: VhubVideoItem, local_path: Path) -> bool:
+        if self._db_section_shut or item is None or not local_path.is_file():
+            return False
+        play_local = getattr(self.player_bridge, "play_local_file", None)
+        started = False
+        if callable(play_local):
+            started = bool(
+                play_local(
+                    item,
+                    local_path,
+                    queue=self.card_model.items(),
+                    section_key=KEY,
+                )
+            )
+        if started:
+            short_title = (
+                str(getattr(item, "title", "") or getattr(item, "code", "") or getattr(item, "video_id", ""))[:36]
+            )
+            self.state.show()
+            self.state.set(f"正在播放本地缓存：{short_title}", retry=False)
+        return started
+
+    def open_cached_item(self, source_key: str, item_id: str, output_path: str) -> bool:
+        """Open a cached local video file directly in the standalone player window."""
+        if self._db_section_shut:
+            return False
+        path_obj = Path(str(output_path or "").strip())
+        if not path_obj.is_file():
+            self.state.show()
+            self.state.set("本地缓存文件不存在或已移动", retry=False)
+            self.refresh_cache_badges()
+            return False
+        want_src = str(source_key or "").strip()
+        want_id = str(item_id or "").strip()
+        matched: VhubVideoItem | None = None
+        for it in self.card_model.items():
+            it_id = self._cache_item_id_for(it)
+            it_src = self._cache_source_key_for(it)
+            if it_id == want_id and (not want_src or it_src == want_src):
+                matched = it
+                break
+        if matched is None:
+            matched = VhubVideoItem(
+                site_key=want_src or self._current_key or KEY,
+                video_id=want_id or path_obj.stem,
+                title=path_obj.stem,
+                url="",
+                cover_url="",
+            )
+        return self._play_local_cached_item(matched, path_obj)
+
+    def _style_context_menu(self, menu: QMenu) -> None:
+        menu_bg = studio_theme.color("menu")
+        hov_bg = studio_theme.color("hover")
+        border_tok = studio_theme.token("border")
+        div_tok = studio_theme.token("divider")
+        text_c = _ensure_wcag_contrast(studio_theme.color("text"), menu_bg, 4.5)
+        muted_c = _ensure_wcag_contrast(studio_theme.color("muted"), menu_bg, 4.5)
+        hov_text_c = _ensure_wcag_contrast(studio_theme.color("text"), hov_bg, 4.5)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {menu_bg.name()}; color: {text_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}"
+            f"QMenu::item:selected {{ background: {hov_bg.name()}; color: {hov_text_c.name()}; }}"
+            f"QMenu::item:disabled {{ color: {muted_c.name()}; }}"
+            f"QMenu::separator {{ height: 1px; background: {div_tok}; margin: 4px 8px; }}"
+        )
+
+    def _close_context_menu(self) -> None:
+        menu = self._ctx_menu
+        self._ctx_menu = None
+        if menu is not None:
+            try:
+                menu.close()
+                menu.hide()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _cache_item_to_picked_dir(self, item: VhubVideoItem) -> None:
+        if self._db_section_shut or item is None:
+            return
+        try:
+            from .db_cache_drawer import pick_portal_cache_directory
+
+            chosen = str(pick_portal_cache_directory(self, persist=False) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self.state.show()
+            self.state.set(f"无法打开目录选择器：{exc}", retry=False)
+            return
+        if chosen:
+            self._enqueue_item_cache(item, custom_output_dir=chosen)
+
+    def _open_cached_dir(self, path: Path) -> None:
+        try:
+            from .db_cache_drawer import open_path_in_explorer
+
+            open_path_in_explorer(path)
+        except Exception as exc:  # noqa: BLE001
+            self.state.show()
+            self.state.set(f"无法打开目录：{exc}", retry=False)
+
+    def _open_cache_dialog(self) -> None:
+        try:
+            from .db_cache_drawer import open_portal_cache_dialog
+
+            open_portal_cache_dialog(self, section_key=KEY)
+        except Exception as exc:  # noqa: BLE001
+            self.state.show()
+            self.state.set(f"无法打开缓存管理：{exc}", retry=False)
+
+    def _on_card_context_menu(self, index: QModelIndex, global_pos: QPoint) -> None:
+        if self._db_section_shut or not index.isValid():
+            return
+        self.stop_hover_preview()
+        item = self.card_view.card_at_index(index)
+        if item is None:
+            return
+        self._close_context_menu()
+        cached_path = self._find_cached_path_for_item(item)
+        has_local = cached_path is not None and cached_path.is_file()
+
+        menu = QMenu(self)
+        menu.setObjectName("vhubCardContextMenu")
+        self._style_context_menu(menu)
+
+        act_online = menu.addAction("在线播放")
+        act_online.triggered.connect(lambda _c=False, it=item: self._resolve_and_play(it, bypass_local_cache=True))
+
+        act_local = menu.addAction("播放本地缓存")
+        act_local.setEnabled(has_local)
+        if has_local and cached_path is not None:
+            act_local.triggered.connect(lambda _c=False, it=item, p=cached_path: self._play_local_cached_item(it, p))
+
+        menu.addSeparator()
+
+        act_cache = menu.addAction("缓存到本地")
+        act_cache.triggered.connect(lambda _c=False, it=item: self._enqueue_item_cache(it))
+
+        act_cache_dir = menu.addAction("选择目录并缓存…")
+        act_cache_dir.triggered.connect(lambda _c=False, it=item: self._cache_item_to_picked_dir(it))
+
+        menu.addSeparator()
+
+        act_reveal = menu.addAction("打开所在目录")
+        act_reveal.setEnabled(has_local)
+        if has_local and cached_path is not None:
+            act_reveal.triggered.connect(lambda _c=False, p=cached_path: self._open_cached_dir(p))
+
+        act_mgr = menu.addAction("打开缓存管理")
+        act_mgr.triggered.connect(self._open_cache_dialog)
+
+        self._ctx_menu = menu
+        menu.aboutToHide.connect(lambda m=menu: self._on_context_menu_hidden(m))
+        menu.popup(global_pos)
+
+    def _on_context_menu_hidden(self, menu: QMenu) -> None:
+        if self._ctx_menu is menu:
+            self._ctx_menu = None
+        try:
+            menu.deleteLater()
+        except RuntimeError:
+            pass
 
 
 VhubSectionPage = VhubSection

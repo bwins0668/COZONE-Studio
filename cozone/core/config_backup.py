@@ -127,6 +127,7 @@ _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
         "javdb_credentials.bin",
         "db_bookmarks.json",
         "db_p5_state.json",
+        "db_cache_state.json",
         "password_vault.json",
         "cnhifi_account.bin",
         "zlib_account.bin",

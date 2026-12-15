@@ -27,11 +27,12 @@ its saved state are untouched; flip the flag back to restore the tab.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import weakref
-from typing import Any
+from typing import Any, Callable
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QPainter
 from PySide6.QtWidgets import (
     QFrame,
@@ -239,12 +240,16 @@ class _PortalBodySplitter(QSplitter):
 
 
 class DbPortalBar(QFrame):
-    """48px portal chrome: section segment, reserved slots, exit button (A07 §5.2)."""
+    """48px portal chrome: section segment, reserved slots, cache controls, exit button (A07 §5.2)."""
+
+    cache_dir_requested = Signal()
+    cache_drawer_requested = Signal()
 
     def __init__(self, providers: list[DbSectionProvider], parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("dbPortalBar")
         self.setFixedHeight(_DB_PORTAL_BAR_H)
+        self._cache_active_count: int = 0
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 7, 14, 7)
         lay.setSpacing(10)
@@ -269,22 +274,64 @@ class DbPortalBar(QFrame):
 
         lay.addStretch(1)
 
+        self.cache_dir_btn = QPushButton("缓存目录", self)
+        self.cache_dir_btn.setObjectName("dbPortalCacheDir")
+        self.cache_dir_btn.setProperty("tier", "ghost")
+        self.cache_dir_btn.setFixedHeight(30)
+        self.cache_dir_btn.setIconSize(QSize(13, 13))
+        self.cache_dir_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_dir_btn.setToolTip("选择本地缓存目录")
+        self.cache_dir_btn.setAccessibleName("缓存目录")
+        self.cache_dir_btn.clicked.connect(self.cache_dir_requested)
+        lay.addWidget(self.cache_dir_btn)
+
+        self.cache_btn = QPushButton("本地缓存", self)
+        self.cache_btn.setObjectName("dbPortalCacheBtn")
+        self.cache_btn.setProperty("tier", "ghost")
+        self.cache_btn.setFixedHeight(30)
+        self.cache_btn.setIconSize(QSize(13, 13))
+        self.cache_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_btn.setToolTip("打开本地缓存管理")
+        self.cache_btn.setAccessibleName("本地缓存")
+        self.cache_btn.clicked.connect(self.cache_drawer_requested)
+        lay.addWidget(self.cache_btn)
+
         self.exit_btn = QPushButton(self)
         self.exit_btn.setObjectName("dbPortalExit")
         self.exit_btn.setProperty("tier", "ghost")
         self.exit_btn.setFixedSize(30, 30)
         self.exit_btn.setCursor(Qt.PointingHandCursor)
-        self.exit_btn.setIcon(studio_theme.icon("x", "muted", 13))
         self.exit_btn.setToolTip("返回主界面")
         self.exit_btn.setAccessibleName("退出门户")
         lay.addWidget(self.exit_btn)
+
+        self.refresh_icons()
+
+    def refresh_icons(self) -> None:
+        """Refresh top-bar monochrome SVG icons for the active theme."""
+        self.cache_dir_btn.setIcon(studio_theme.icon("folder", "muted", 13))
+        badge_role = "accent" if self._cache_active_count > 0 else "muted"
+        self.cache_btn.setIcon(studio_theme.icon("download", badge_role, 13))
+        self.exit_btn.setIcon(studio_theme.icon("x", "muted", 13))
+
+    def set_cache_active_count(self, count: int) -> None:
+        """Update the local cache button badge count without widening the left drag area."""
+        n = max(0, int(count or 0))
+        self._cache_active_count = n
+        self.cache_btn.setText(f"本地缓存 ({n})" if n > 0 else "本地缓存")
+        self.cache_btn.setProperty("activeBadge", n > 0)
+        self.cache_btn.setIcon(studio_theme.icon("download", "accent" if n > 0 else "muted", 13))
+        st = self.cache_btn.style()
+        if st is not None:
+            st.unpolish(self.cache_btn)
+            st.polish(self.cache_btn)
 
     def set_active(self, key: str) -> None:
         """Sync the segment capsule to ``key`` without re-emitting the change."""
         self.segment.set_current(str(key), emit=False)
 
     def is_drag_region(self, local_pos: QPoint) -> bool:
-        """True only on empty DbPortalBar background (never on segment pills or exit button)."""
+        """True only on empty DbPortalBar background (never on segment pills, cache buttons, or exit button)."""
         if not self.rect().contains(local_pos):
             return False
         child = self.childAt(local_pos)
@@ -303,6 +350,7 @@ class DbPortalOverlay(QWidget):
     """
 
     portal_closed = Signal()
+    _cache_count_signal = Signal(int)
 
     def __init__(self, studio: QWidget):
         self._studio = studio
@@ -326,6 +374,8 @@ class DbPortalOverlay(QWidget):
         self._theater_h_ratio: float = 0.62
         self._theater_v_ratio: float = 0.52
         self._syncing_splitter: bool = False
+        self._cache_dialog: QWidget | None = None
+        self._unbind_cache_listener: Callable[[], None] | None = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -372,9 +422,13 @@ class DbPortalOverlay(QWidget):
 
         self.portal_bar.exit_btn.clicked.connect(self.request_exit)
         self.portal_bar.segment.changed.connect(self._on_segment_changed)
+        self.portal_bar.cache_dir_requested.connect(self._on_cache_dir_requested)
+        self.portal_bar.cache_drawer_requested.connect(self._on_cache_drawer_requested)
+        self._cache_count_signal.connect(self._on_cache_active_count_changed, Qt.QueuedConnection)
 
         self._apply_theme()
         self._bind_theme()
+        self._bind_cache_manager()
         self._sync_geometry()
         central.installEventFilter(self)
 
@@ -382,6 +436,156 @@ class DbPortalOverlay(QWidget):
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(_portal_qss())
+        if _qt_valid(getattr(self, "portal_bar", None)):
+            self.portal_bar.refresh_icons()
+
+    # --------------------------------------------------------------- local cache center
+
+    def _bind_cache_manager(self) -> None:
+        if self._unbind_cache_listener is not None:
+            return
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            mgr = shared_portal_cache_manager()
+            self._on_cache_active_count_changed(mgr.active_count())
+            ref = weakref.ref(self)
+
+            def _on_mgr_event(_event: str, _payload: Any) -> None:
+                overlay = ref()
+                if overlay is None or getattr(overlay, "_closing", False):
+                    return
+                try:
+                    overlay._cache_count_signal.emit(int(mgr.active_count()))
+                except RuntimeError:
+                    pass
+
+            self._unbind_cache_listener = mgr.add_listener(_on_mgr_event)
+        except Exception:  # noqa: BLE001
+            logger.exception("db_portal: failed to bind portal cache manager")
+            self._unbind_cache_listener = None
+
+    def _unbind_cache_manager(self) -> None:
+        unbind = self._unbind_cache_listener
+        self._unbind_cache_listener = None
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_cache_active_count_changed(self, count: int) -> None:
+        if self._closing or not _qt_valid(self) or not _qt_valid(getattr(self, "portal_bar", None)):
+            return
+        try:
+            self.portal_bar.set_cache_active_count(count)
+        except RuntimeError:
+            pass
+
+    def _notify_cache_dir_changed(self, chosen_dir: str) -> None:
+        if self._closing or not _qt_valid(self):
+            return
+        for page in list(self._sections.values()):
+            if not _qt_valid(page):
+                continue
+            hint_fn = getattr(page, "refresh_cache_dir_hint", None)
+            if callable(hint_fn):
+                try:
+                    params = inspect.signature(hint_fn).parameters
+                    if len(params) >= 1:
+                        hint_fn(chosen_dir)
+                    else:
+                        hint_fn()
+                except Exception:  # noqa: BLE001
+                    logger.exception("db_portal: refresh_cache_dir_hint failed")
+            badge_fn = getattr(page, "refresh_cache_badges", None)
+            if callable(badge_fn):
+                try:
+                    badge_fn()
+                except Exception:  # noqa: BLE001
+                    logger.exception("db_portal: refresh_cache_badges failed")
+        dlg = self._cache_dialog
+        if dlg is not None and _qt_valid(dlg) and not getattr(dlg, "_shut", False):
+            refresh_fn = getattr(dlg, "refresh_now", None)
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except RuntimeError:
+                    pass
+
+    def _on_cache_dir_requested(self) -> None:
+        if self._closing:
+            return
+        from .db_cache_drawer import pick_portal_cache_directory
+
+        chosen = pick_portal_cache_directory(self)
+        if chosen:
+            self._notify_cache_dir_changed(chosen)
+
+    def _on_cache_drawer_requested(self) -> None:
+        if self._closing:
+            return
+        self.open_cache_dialog(section_key="")
+
+    def open_cache_dialog(self, section_key: str = "") -> QWidget:
+        """Open or reuse the portal-owned local cache center dialog."""
+        from .db_cache_drawer import PortalCacheDialog
+
+        dlg = self._cache_dialog
+        if not (isinstance(dlg, PortalCacheDialog) and _qt_valid(dlg) and not getattr(dlg, "_shut", False)):
+            self._close_cache_dialog()
+            dlg = PortalCacheDialog(parent=self)
+            dlg.open_item_requested.connect(self._on_cache_open_item_requested)
+            dlg.directory_changed.connect(self._notify_cache_dir_changed)
+            self._cache_dialog = dlg
+        dlg.set_section_filter(str(section_key or ""))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def _on_cache_open_item_requested(
+        self,
+        section_key: str,
+        source_key: str,
+        item_id: str,
+        output_path: str,
+    ) -> None:
+        if self._closing:
+            return
+        sec = str(section_key or "").strip()
+        if sec:
+            self.switch_section(sec, {})
+            page = self._sections.get(sec)
+            if page is not None and _qt_valid(page):
+                opener = getattr(page, "open_cached_item", None)
+                if callable(opener):
+                    try:
+                        opener(str(source_key or ""), str(item_id or ""), str(output_path or ""))
+                        return
+                    except Exception:  # noqa: BLE001
+                        logger.exception("db_portal: open_cached_item failed for %s", sec)
+        from .db_cache_drawer import open_path_in_explorer
+
+        open_path_in_explorer(output_path)
+
+    def _close_cache_dialog(self) -> None:
+        dlg = self._cache_dialog
+        self._cache_dialog = None
+        if dlg is None or not _qt_valid(dlg):
+            return
+        shut_fn = getattr(dlg, "shutdown", None)
+        if callable(shut_fn):
+            try:
+                shut_fn()
+            except RuntimeError:
+                pass
+        try:
+            dlg.hide()
+            dlg.close()
+            dlg.deleteLater()
+        except RuntimeError:
+            pass
 
     def _bind_theme(self) -> None:
         ref = weakref.ref(self)
@@ -791,6 +995,7 @@ class DbPortalOverlay(QWidget):
         """Hide overlay and leave active section without destroying mounted sections (0ms reopen)."""
         if self._closing or self._parked:
             return
+        self._close_cache_dialog()
         self._teardown_docked_player()
         if not self._chrome_visible or getattr(self._studio, "_db_fullscreen", False):
             self._on_section_window_fullscreen(False)
@@ -816,6 +1021,13 @@ class DbPortalOverlay(QWidget):
         if self.objectName() != "dbPortal":
             self.setObjectName("dbPortal")
         self._apply_theme()
+        self._bind_cache_manager()
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            self._on_cache_active_count_changed(shared_portal_cache_manager().active_count())
+        except Exception:  # noqa: BLE001
+            pass
         self._reveal_open()
         if was_parked:
             active = self._sections.get(self._active_key)
@@ -857,6 +1069,8 @@ class DbPortalOverlay(QWidget):
         self.close_now()
 
     def _exit_switch(self) -> None:
+        self._unbind_cache_manager()
+        self._close_cache_dialog()
         self._teardown_docked_player()
         self._teardown_sections()
         if _qt_valid(self):
@@ -867,6 +1081,8 @@ class DbPortalOverlay(QWidget):
         self._set_shell_takeover(False)
 
     def _finish_close(self) -> None:
+        self._unbind_cache_manager()
+        self._close_cache_dialog()
         self._remove_central_event_filter()
         self._set_shell_takeover(False)
         try:
@@ -1217,13 +1433,56 @@ def close_portal(studio: QWidget) -> None:
 # --------------------------------------------------------------------------- QSS
 
 
+def _portal_rel_lum(col: QColor) -> float:
+    def _lin(ch: float) -> float:
+        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
+
+
+def _portal_contrast(fg: QColor, bg: QColor) -> float:
+    l1, l2 = _portal_rel_lum(fg), _portal_rel_lum(bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _portal_ensure_wcag(fg_tok: str, bg_tok: str, min_ratio: float = 4.5) -> str:
+    fg = QColor(fg_tok)
+    bg = QColor(bg_tok)
+    if not fg.isValid() or not bg.isValid() or _portal_contrast(fg, bg) >= min_ratio:
+        return fg.name() if fg.isValid() else fg_tok
+    target = QColor(0, 0, 0) if _portal_rel_lum(bg) >= 0.179 else QColor(255, 255, 255)
+    lo, hi = 0.0, 1.0
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(fg.red() + (target.red() - fg.red()) * mid)),
+            int(round(fg.green() + (target.green() - fg.green()) * mid)),
+            int(round(fg.blue() + (target.blue() - fg.blue()) * mid)),
+        )
+        if _portal_contrast(cand, bg) >= min_ratio:
+            hi = mid
+        else:
+            lo = mid
+    return QColor(
+        int(round(fg.red() + (target.red() - fg.red()) * hi)),
+        int(round(fg.green() + (target.green() - fg.green()) * hi)),
+        int(round(fg.blue() + (target.blue() - fg.blue()) * hi)),
+    ).name()
+
+
 def _portal_qss() -> str:
-    bg = studio_theme.token("bg") or "#09090b"
-    inp = studio_theme.token("input") or "#0d0d10"
-    border = studio_theme.token("border") or "#27272a"
-    card2 = studio_theme.token("card2") or "#18181b"
-    muted = studio_theme.token("muted") or "#a1a1aa"
-    text = studio_theme.token("text") or "#f5f5f7"
+    bg = studio_theme.token("bg")
+    inp = studio_theme.token("input")
+    border = studio_theme.token("border")
+    border_strong = studio_theme.token("border_strong")
+    card2 = studio_theme.token("card2")
+    muted = _portal_ensure_wcag(studio_theme.token("muted"), bg, 4.5)
+    text = _portal_ensure_wcag(studio_theme.token("text"), bg, 4.5)
+    text_card2 = _portal_ensure_wcag(studio_theme.token("text"), card2, 4.5)
+    accent = studio_theme.token("accent")
+    accent_bg = studio_theme.token("accent_bg")
+    badge_fg = _portal_ensure_wcag(accent, accent_bg, 4.5)
     return (
         "#dbPortal {"
         f" background: {bg};"
@@ -1266,6 +1525,25 @@ def _portal_qss() -> str:
         " }\n"
         "#dbPortalBodySplitter::handle {"
         f" background: {border};"
+        " }\n"
+        "#dbPortalCacheDir, #dbPortalCacheBtn {"
+        " background: transparent;"
+        f" border: 1px solid {border};"
+        " border-radius: 8px;"
+        " padding: 3px 10px;"
+        f" color: {muted};"
+        " font-weight: 500;"
+        " }\n"
+        "#dbPortalCacheDir:hover, #dbPortalCacheBtn:hover {"
+        f" background: {card2};"
+        f" border: 1px solid {border_strong};"
+        f" color: {text_card2};"
+        " }\n"
+        "#dbPortalCacheBtn[activeBadge=\"true\"] {"
+        f" background: {accent_bg};"
+        f" border: 1px solid {badge_fg};"
+        f" color: {badge_fg};"
+        " font-weight: 600;"
         " }\n"
         "#dbPortalExit {"
         " background: transparent;"

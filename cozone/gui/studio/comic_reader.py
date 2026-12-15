@@ -735,6 +735,7 @@ class ComicReader(QWidget):
     fullscreen_requested = Signal(bool)
     page_changed = Signal(int, int)          # current (0-based), total
     spread_offset_changed = Signal(bool)     # double-page spread pairing toggle
+    cache_chapter_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -742,6 +743,9 @@ class ComicReader(QWidget):
         self._chapter_gen = 0
         self._last_end = (0, 0.0)
         self._syncing_scrubber = False
+        self._cache_available = True
+        self._cache_cached = False
+        self._cache_busy = False
         self._jump_popup: QFrame | None = None
         self._jump_spin: QSpinBox | None = None
         self._jump_total: QLabel | None = None
@@ -779,6 +783,10 @@ class ComicReader(QWidget):
         self.spread_offset_btn.setCheckable(True)
         self.spread_offset_btn.setChecked(False)
         row.addWidget(self.spread_offset_btn)
+        self.cache_chapter_btn = self._button("缓存本章", "缓存当前章节到本地", self.cache_chapter_requested.emit)
+        self.cache_chapter_btn.setObjectName("comicReaderCacheBtn")
+        self.cache_chapter_btn.setProperty("cacheState", "idle")
+        row.addWidget(self.cache_chapter_btn)
         self.full = self._button("全屏", "全屏（F）", self.toggle_fullscreen)
         row.addWidget(self.full)
         self.counter = QPushButton("", self.bar)
@@ -871,6 +879,8 @@ class ComicReader(QWidget):
         hover_c = studio_theme.color("hover")
         accent_c = studio_theme.color("accent")
         accent_hover_c = studio_theme.color("accent_hover")
+        accent_bg_c = studio_theme.color("accent_bg")
+        ok_bg_c = studio_theme.color("ok_bg")
         menu_c = studio_theme.color("menu")
         divider = studio_theme.token("divider")
         track = studio_theme.token("track")
@@ -882,6 +892,8 @@ class ComicReader(QWidget):
         hover_text = _ensure_wcag_contrast(studio_theme.color("text"), hover_c, 4.5).name()
         checked_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5).name()
         checked_hover_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5).name()
+        ok_fg = _ensure_wcag_contrast(studio_theme.color("ok"), ok_bg_c, 4.5).name()
+        accent_bg_fg = _ensure_wcag_contrast(studio_theme.color("text"), accent_bg_c, 4.5).name()
         combo_fg = _ensure_wcag_contrast(studio_theme.color("text"), input_c, 4.5).name()
         menu_text = _ensure_wcag_contrast(studio_theme.color("text"), menu_c, 4.5).name()
         bg_text = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5).name()
@@ -897,6 +909,10 @@ class ComicReader(QWidget):
             f"#comicReaderBar QPushButton:disabled {{ color: {disabled}; }}"
             f"#comicReaderBar QPushButton#comicReaderCounter {{ color: {bar_muted}; }}"
             f"#comicReaderBar QPushButton#comicReaderCounter:hover {{ color: {hover_text}; }}"
+            f"#comicReaderBar QPushButton#comicReaderCacheBtn {{ color: {bar_text}; border: 1px solid {border_strong}; padding: 0px 9px; }}"
+            f"#comicReaderBar QPushButton#comicReaderCacheBtn:hover {{ background: {hover_c.name()}; color: {hover_text}; }}"
+            f"#comicReaderBar QPushButton#comicReaderCacheBtn[cacheState='cached'] {{ background: {ok_bg_c.name()}; color: {ok_fg}; border: 1px solid {border_strong}; }}"
+            f"#comicReaderBar QPushButton#comicReaderCacheBtn[cacheState='busy'] {{ background: {accent_bg_c.name()}; color: {accent_bg_fg}; border: 1px solid {border_strong}; }}"
             f"#comicReaderBar QComboBox {{ background: {input_c.name()}; color: {combo_fg}; "
             f"border: 1px solid {border_strong}; border-radius: 6px; padding: 0px 8px; }}"
         )
@@ -929,10 +945,60 @@ class ComicReader(QWidget):
         self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14, color_override=bar_muted))
         self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13, color_override=bar_muted))
         self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13, color_override=bar_muted))
+        self._sync_cache_icon()
         self._sync_full_icon(bar_muted)
         self.canvas.apply_theme()
 
     _apply_theme_styles = apply_theme
+
+    def _sync_cache_icon(self, color_override: str | None = None) -> None:
+        icon_name = "check" if self._cache_cached else "download"
+        if icon_name not in _SVG_PATHS:
+            return
+        if color_override is None:
+            if self._cache_cached:
+                ok_bg_c = studio_theme.color("ok_bg")
+                color_override = _ensure_wcag_contrast(studio_theme.color("ok"), ok_bg_c, 4.5).name()
+            else:
+                surface_c = studio_theme.color("surface")
+                color_override = _ensure_wcag_contrast(studio_theme.color("muted"), surface_c, 4.5).name()
+        self.cache_chapter_btn.setIcon(studio_theme.icon(icon_name, "muted", 13, color_override=color_override))
+
+    def set_cache_state(self, *, available: bool = True, cached: bool = False, in_progress: bool = False) -> None:
+        self._cache_available = bool(available)
+        self._cache_cached = bool(cached)
+        self._cache_busy = bool(in_progress)
+        self.cache_chapter_btn.setVisible(self._cache_available)
+        self.cache_chapter_btn.setEnabled(self._cache_available)
+        if not self._cache_available:
+            self.cache_chapter_btn.setText("缓存本章")
+            self.cache_chapter_btn.setToolTip("当前已是本地文件")
+            self.cache_chapter_btn.setProperty("cacheState", "local")
+        elif self._cache_cached:
+            self.cache_chapter_btn.setText("已缓存")
+            self.cache_chapter_btn.setToolTip("当前章节已缓存到本地")
+            self.cache_chapter_btn.setProperty("cacheState", "cached")
+        elif self._cache_busy:
+            self.cache_chapter_btn.setText("缓存中")
+            self.cache_chapter_btn.setToolTip("正在缓存当前章节")
+            self.cache_chapter_btn.setProperty("cacheState", "busy")
+        else:
+            self.cache_chapter_btn.setText("缓存本章")
+            self.cache_chapter_btn.setToolTip("缓存当前章节到本地")
+            self.cache_chapter_btn.setProperty("cacheState", "idle")
+        self._sync_cache_icon()
+        st = self.cache_chapter_btn.style()
+        if st is not None:
+            st.unpolish(self.cache_chapter_btn)
+            st.polish(self.cache_chapter_btn)
+
+    def show_notice(self, text: str) -> None:
+        msg = str(text or "").strip()
+        if msg:
+            self.notice.setText(msg)
+            self.notice.show()
+        else:
+            self.notice.hide()
 
     def _sync_full_icon(self, color_override: str | None = None) -> None:
         if self._full:
@@ -968,7 +1034,8 @@ class ComicReader(QWidget):
         return c
 
     def open(self, title: str, pages: list[PageRef], read, *, start: int = 0, mode: str = "", rtl: bool = False,
-             credit: str = "", has_prev: bool = False, has_next: bool = False, spread_offset: bool = False) -> None:
+             credit: str = "", has_prev: bool = False, has_next: bool = False, spread_offset: bool = False,
+             can_cache: bool = True, is_cached: bool = False, is_caching: bool = False) -> None:
         if self._unbind_theme is None:
             _bind_theme_changed(self, "apply_theme")
             self.apply_theme()
@@ -982,6 +1049,7 @@ class ComicReader(QWidget):
         self._last_end = (0, 0.0)
         self.prev_chapter.setEnabled(has_prev)
         self.next_chapter.setEnabled(has_next)
+        self.set_cache_state(available=can_cache, cached=is_cached, in_progress=is_caching)
         c = self.canvas
         c.mode = mode if mode in dict(MODES) else c.mode
         c.rtl = rtl

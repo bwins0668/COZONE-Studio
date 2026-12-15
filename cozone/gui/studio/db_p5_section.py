@@ -11,11 +11,13 @@ Key architectural invariants:
 """
 from __future__ import annotations
 
+import inspect
 import logging
+from pathlib import Path
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QModelIndex, QObject, SIGNAL, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -33,12 +36,12 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.search_history_store import EphemeralSearchHistory
-from ...core.vhub_models import VhubStreamResult, VhubVideoItem
+from ...core.vhub_models import VhubStreamCandidate, VhubStreamResult, VhubVideoItem
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_section import DbSectionPage
 from .motion import motion_enabled
 from .search_history_bar import SearchHistoryBar
-from .section_kit import Pager, PictureQueue, StateLine
+from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine
 from .skeleton_views import clear_layout_safely
 from .theme import mono_font, studio_theme
 from .vhub_browser import _ensure_wcag_contrast, redact_log_text
@@ -68,6 +71,84 @@ _RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _RESOLVE_WATCHDOG_MS = 16_000
 _DEFAULT_PAGE_SIZE = 24
 _MIN_OAUTH_LEN = 12
+_CACHE_BADGE_DEBOUNCE_MS = 80
+_MAX_PURCHASED_PAGES = 50
+_AUTH_PROMPT_TOKENS: tuple[str, ...] = (
+    "未登录",
+    "请登录",
+    "登录失效",
+    "登录已过期",
+    "重新登录",
+    "401",
+    "403",
+    "unauthorized",
+    "token",
+)
+
+
+def _shared_cache_manager() -> Any:
+    try:
+        from ...core.db_cache_manager import shared_portal_cache_manager
+
+        return shared_portal_cache_manager()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pick_cache_directory(
+    parent: QWidget | None,
+    *,
+    manager: Any = None,
+    title: str = "选择本地缓存目录",
+    persist: bool = True,
+) -> str:
+    from .db_cache_drawer import pick_portal_cache_directory
+
+    return str(
+        pick_portal_cache_directory(
+            parent,
+            manager=manager,
+            title=title,
+            persist=persist,
+        )
+        or ""
+    ).strip()
+
+
+def _open_cache_dialog(
+    parent: QWidget | None,
+    *,
+    manager: Any = None,
+    section_key: str = KEY,
+) -> Any:
+    from .db_cache_drawer import open_portal_cache_dialog
+
+    return open_portal_cache_dialog(parent, manager=manager, section_key=section_key)
+
+
+def _reveal_in_explorer(path: str | Path) -> bool:
+    from .db_cache_drawer import open_path_in_explorer
+
+    return bool(open_path_in_explorer(path))
+
+
+def _short_title(text: Any, limit: int = 24) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)] + "…"
+
+
+def _is_valid_local_media_file(path: Path | str | None) -> Path | None:
+    if not path:
+        return None
+    try:
+        p = Path(path)
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    except OSError:
+        return None
+    return None
 
 
 def _mask_ident(ident: str) -> str:
@@ -798,6 +879,7 @@ class DbP5VodSection(DbSectionPage):
     section_key = KEY
 
     _stream_resolve_outcome = Signal(int, object, str, str, object)
+    _cache_event = Signal(str, object)
 
     def __init__(
         self,
@@ -806,6 +888,7 @@ class DbP5VodSection(DbSectionPage):
         host: QWidget | None = None,
         client: Any = None,
         player_bridge: VhubPlayerBridge | None = None,
+        cache_manager: Any = None,
     ):
         super().__init__(parent)
         self.setObjectName("dbP5Section")
@@ -816,6 +899,14 @@ class DbP5VodSection(DbSectionPage):
         self._account_info: Any = None
         self._account_dialog: DbP5AccountDialog | None = None
         self._unbind_theme: Callable[[], None] | None = None
+        self._cache_manager_override: Any = cache_manager
+        self._unbind_cache_listener: Callable[[], None] | None = None
+        self._ctx_menu: QMenu | None = None
+        self._cache_dialog: Any = None
+        self._cache_dialog_connected: bool = False
+        self._purchased_cache_worker: FnWorker | None = None
+        self._purchased_cache_seq: int = 0
+        self._last_online_stream: tuple[Any, Any, bool] | None = None
 
         self._mode: str = "all"
         self._query: str = ""
@@ -848,7 +939,13 @@ class DbP5VodSection(DbSectionPage):
         self._resolve_watchdog.setInterval(_RESOLVE_WATCHDOG_MS)
         self._resolve_watchdog.timeout.connect(self._on_resolve_watchdog_timeout)
 
+        self._cache_badge_timer = QTimer(self)
+        self._cache_badge_timer.setSingleShot(True)
+        self._cache_badge_timer.setInterval(_CACHE_BADGE_DEBOUNCE_MS)
+        self._cache_badge_timer.timeout.connect(self._on_cache_badge_timer)
+
         self._stream_resolve_outcome.connect(self._on_stream_resolve_outcome, Qt.QueuedConnection)
+        self._cache_event.connect(self._on_cache_event, Qt.QueuedConnection)
 
         self.player_bridge = (
             player_bridge if player_bridge is not None else VhubPlayerBridge(host=host, parent=self)
@@ -856,6 +953,14 @@ class DbP5VodSection(DbSectionPage):
         self.player_bridge.resolve_item_requested.connect(self._on_player_resolve_requested)
         if hasattr(self.player_bridge, "player_closed"):
             self.player_bridge.player_closed.connect(self._on_player_closed)
+        if hasattr(self.player_bridge, "playback_started"):
+            self.player_bridge.playback_started.connect(self._on_bridge_playback_started)
+        set_cache_opts = getattr(self.player_bridge, "set_cache_options", None)
+        if callable(set_cache_opts):
+            try:
+                set_cache_opts(section_key=KEY, cover_fetcher_factory=self._make_cover_fetcher)
+            except Exception:  # noqa: BLE001
+                pass
 
         self.covers = PictureQueue(
             self._fetch_cover,
@@ -868,6 +973,9 @@ class DbP5VodSection(DbSectionPage):
 
         self._build_ui()
         self._sync_controls_from_client(initial=True)
+        self._bind_cache_listener()
+        self.refresh_cache_dir_hint()
+        self._refresh_cache_queue_badge()
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
 
@@ -1031,6 +1139,71 @@ class DbP5VodSection(DbSectionPage):
 
         root.addLayout(row2)
 
+        # Row 2b: Local cache & offline download toolbar (fits 940px cleanly)
+        self._cache_strip = QFrame(self)
+        self._cache_strip.setObjectName("dbP5CacheStrip")
+        self._cache_strip.setFixedHeight(36)
+        row_cache = QHBoxLayout(self._cache_strip)
+        row_cache.setContentsMargins(10, 3, 8, 3)
+        row_cache.setSpacing(6)
+
+        self._cache_dir_label = ElidedLabel(self._cache_strip)
+        self._cache_dir_label.setObjectName("dbP5CacheDirLabel")
+        self._cache_dir_label.setMinimumWidth(110)
+        self._cache_dir_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._cache_dir_label.set_full("缓存目录：默认")
+        row_cache.addWidget(self._cache_dir_label, 1, Qt.AlignVCenter)
+
+        self._cache_dir_btn = QPushButton("输出目录", self._cache_strip)
+        self._cache_dir_btn.setObjectName("dbP5CacheDirBtn")
+        self._cache_dir_btn.setProperty("tier", "subtle")
+        self._cache_dir_btn.setAutoDefault(False)
+        self._cache_dir_btn.setFixedHeight(28)
+        self._cache_dir_btn.setIconSize(QSize(13, 13))
+        self._cache_dir_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_dir_btn.setToolTip("选择本地缓存目录")
+        self._cache_dir_btn.setAccessibleName("输出目录")
+        self._cache_dir_btn.clicked.connect(self._on_pick_cache_dir)
+        row_cache.addWidget(self._cache_dir_btn, 0, Qt.AlignVCenter)
+
+        self._cache_page_btn = QPushButton("缓存本页", self._cache_strip)
+        self._cache_page_btn.setObjectName("dbP5CachePageBtn")
+        self._cache_page_btn.setProperty("tier", "subtle")
+        self._cache_page_btn.setAutoDefault(False)
+        self._cache_page_btn.setFixedHeight(28)
+        self._cache_page_btn.setIconSize(QSize(13, 13))
+        self._cache_page_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_page_btn.setToolTip("缓存当前页全部视频")
+        self._cache_page_btn.setAccessibleName("缓存本页")
+        self._cache_page_btn.clicked.connect(self._on_cache_current_page)
+        row_cache.addWidget(self._cache_page_btn, 0, Qt.AlignVCenter)
+
+        self._cache_purchased_btn = QPushButton("补缓存已购", self._cache_strip)
+        self._cache_purchased_btn.setObjectName("dbP5CachePurchasedBtn")
+        self._cache_purchased_btn.setProperty("tier", "subtle")
+        self._cache_purchased_btn.setAutoDefault(False)
+        self._cache_purchased_btn.setFixedHeight(28)
+        self._cache_purchased_btn.setIconSize(QSize(13, 13))
+        self._cache_purchased_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_purchased_btn.setToolTip("补缓存未缓存已购视频")
+        self._cache_purchased_btn.setAccessibleName("补缓存已购")
+        self._cache_purchased_btn.clicked.connect(self._on_cache_purchased)
+        row_cache.addWidget(self._cache_purchased_btn, 0, Qt.AlignVCenter)
+
+        self._cache_queue_btn = QPushButton("缓存队列", self._cache_strip)
+        self._cache_queue_btn.setObjectName("dbP5CacheQueueBtn")
+        self._cache_queue_btn.setProperty("tier", "subtle")
+        self._cache_queue_btn.setAutoDefault(False)
+        self._cache_queue_btn.setFixedHeight(28)
+        self._cache_queue_btn.setIconSize(QSize(13, 13))
+        self._cache_queue_btn.setCursor(Qt.PointingHandCursor)
+        self._cache_queue_btn.setToolTip("打开本地缓存队列")
+        self._cache_queue_btn.setAccessibleName("缓存队列")
+        self._cache_queue_btn.clicked.connect(self._on_open_cache_queue)
+        row_cache.addWidget(self._cache_queue_btn, 0, Qt.AlignVCenter)
+
+        root.addWidget(self._cache_strip)
+
         # Ephemeral search history bar (RAM-only, zero disk persistence)
         self.history_bar = SearchHistoryBar(
             self,
@@ -1059,6 +1232,10 @@ class DbP5VodSection(DbSectionPage):
         self.card_view.clicked.connect(self._on_card_clicked)
         self.card_view.verticalScrollBar().valueChanged.connect(self._on_cards_scrolled)
         self.card_view.metrics_changed.connect(self._on_card_metrics_changed)
+        if hasattr(self.card_view, "download_requested"):
+            self.card_view.download_requested.connect(self._on_card_download_requested)
+        if hasattr(self.card_view, "card_context_menu_requested"):
+            self.card_view.card_context_menu_requested.connect(self._on_card_context_menu)
 
         self.empty_state = EmptyState(
             "暂无视频",
@@ -1138,6 +1315,7 @@ class DbP5VodSection(DbSectionPage):
         text_bg_c = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5)
         muted_bg_c = _ensure_wcag_contrast(studio_theme.color("muted"), bg_c, 4.5)
         text_card_c = _ensure_wcag_contrast(studio_theme.color("text"), card_c, 4.5)
+        muted_card_c = _ensure_wcag_contrast(studio_theme.color("muted"), card_c, 4.5)
         text_card2_c = _ensure_wcag_contrast(studio_theme.color("text"), card2_c, 4.5)
         muted_card2_c = _ensure_wcag_contrast(studio_theme.color("muted"), card2_c, 4.5)
         text_inp_c = _ensure_wcag_contrast(studio_theme.color("text"), inp_c, 4.5)
@@ -1160,6 +1338,16 @@ class DbP5VodSection(DbSectionPage):
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 9px; font-weight: 500; }}"
             f"QFrame#dbP5AccountStrip QPushButton[tier=\"subtle\"]:hover {{"
             f" background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
+            f"QFrame#dbP5CacheStrip {{"
+            f" background: {card_c.name()}; border: 1px solid {border_tok}; border-radius: 9px; }}"
+            f"QLabel#dbP5CacheDirLabel {{ color: {muted_card_c.name()}; background: transparent; }}"
+            f"QFrame#dbP5CacheStrip QPushButton[tier=\"subtle\"] {{"
+            f" background: {card2_c.name()}; color: {text_card2_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 9px; font-weight: 500; }}"
+            f"QFrame#dbP5CacheStrip QPushButton[tier=\"subtle\"]:hover {{"
+            f" background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
+            f"QFrame#dbP5CacheStrip QPushButton[tier=\"subtle\"]:disabled {{"
+            f" color: {muted_card2_c.name()}; }}"
             f"QPushButton#dbP5AutoUnlockBtn {{"
             f" background: {card2_c.name()}; color: {muted_card2_c.name()};"
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 9px; font-weight: 500; }}"
@@ -1236,6 +1424,23 @@ class DbP5VodSection(DbSectionPage):
         self.balance_btn.setIcon(
             studio_theme.icon("sync", "text", 13, color_override=text_card2_c.name())
         )
+        self._cache_dir_btn.setIcon(
+            studio_theme.icon("folder", "text", 13, color_override=text_card2_c.name())
+        )
+        self._cache_page_btn.setIcon(
+            studio_theme.icon("download", "text", 13, color_override=text_card2_c.name())
+        )
+        self._cache_purchased_btn.setIcon(
+            studio_theme.icon("layers", "text", 13, color_override=text_card2_c.name())
+        )
+        self._cache_queue_btn.setIcon(
+            studio_theme.icon("list", "text", 13, color_override=text_card2_c.name())
+        )
+        if self._ctx_menu is not None:
+            try:
+                self._ctx_menu.setStyleSheet(self._context_menu_qss())
+            except RuntimeError:
+                self._ctx_menu = None
         if self.auto_unlock_btn.isChecked():
             self.auto_unlock_btn.setIcon(
                 studio_theme.icon("check", "accent_fg", 13, color_override=pri_fg_c.name())
@@ -1326,6 +1531,8 @@ class DbP5VodSection(DbSectionPage):
         self._entered = True
         params = dict(params or {})
         self._ensure_client()
+        self._bind_cache_listener()
+        self.refresh_cache_dir_hint()
 
         want_mode = str(params.get("mode") or "").strip().lower()
         if want_mode in _MODE_LABELS:
@@ -1374,6 +1581,7 @@ class DbP5VodSection(DbSectionPage):
             return
 
         if self.card_model.rowCount() > 0:
+            self.refresh_cache_badges()
             self._want_covers()
 
     def on_leave(self) -> None:
@@ -1382,7 +1590,10 @@ class DbP5VodSection(DbSectionPage):
         if was_loading:
             self._interrupted_query = (self._mode, self._query, self._page)
         self._scroll_cover_timer.stop()
+        self._cache_badge_timer.stop()
+        self._close_context_menu()
         self._cancel_catalog_load()
+        self._cancel_purchased_cache_worker()
         self._cancel_stream_resolve(silent=True)
 
         bridge = self.player_bridge
@@ -1402,6 +1613,14 @@ class DbP5VodSection(DbSectionPage):
             except RuntimeError:
                 self._account_dialog = None
 
+        if self._cache_dialog is not None:
+            try:
+                if self._cache_dialog.isVisible() and self._cache_dialog.parentWidget() is self:
+                    self._cache_dialog.close()
+            except RuntimeError:
+                self._cache_dialog = None
+                self._cache_dialog_connected = False
+
         if was_loading and self.card_model.rowCount() == 0:
             self._empty_action = lambda: self._load_catalog(ensure_auth=(self._account_info is None))
             self.empty_state.set_content(
@@ -1417,6 +1636,13 @@ class DbP5VodSection(DbSectionPage):
         self.card_view.sync_animation_state()
 
     def handle_escape(self) -> bool:
+        if self._ctx_menu is not None:
+            try:
+                if self._ctx_menu.isVisible():
+                    self._close_context_menu()
+                    return True
+            except RuntimeError:
+                self._ctx_menu = None
         if self._resolving_item is not None or self.card_model.resolving_url():
             self._cancel_stream_resolve()
             return True
@@ -1436,14 +1662,25 @@ class DbP5VodSection(DbSectionPage):
         self._entered = False
         self._scroll_cover_timer.stop()
         self._resolve_watchdog.stop()
+        self._cache_badge_timer.stop()
+        self._close_context_menu()
 
         unbind = getattr(self, "_unbind_theme", None)
         self._unbind_theme = None
         if callable(unbind):
             unbind()
 
+        unbind_cache = getattr(self, "_unbind_cache_listener", None)
+        self._unbind_cache_listener = None
+        if callable(unbind_cache):
+            try:
+                unbind_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
         self._cancel_catalog_load()
         self._cancel_account_worker()
+        self._cancel_purchased_cache_worker()
         self._cancel_stream_resolve(silent=True)
         self._search_history.clear()
         self._refresh_history_bar()
@@ -1456,6 +1693,32 @@ class DbP5VodSection(DbSectionPage):
                 dlg.close()
                 dlg.deleteLater()
             except Exception:  # noqa: BLE001
+                pass
+
+        cdlg = self._cache_dialog
+        self._cache_dialog = None
+        self._cache_dialog_connected = False
+        if cdlg is None:
+            cdlg = getattr(self, "_portal_cache_dialog", None)
+        if hasattr(self, "_portal_cache_dialog"):
+            try:
+                setattr(self, "_portal_cache_dialog", None)
+            except Exception:  # noqa: BLE001
+                pass
+        if cdlg is not None:
+            try:
+                if cdlg.parentWidget() is self:
+                    if hasattr(cdlg, "shutdown"):
+                        cdlg.shutdown()
+                    cdlg.close()
+                    cdlg.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if self.player_bridge is not None and hasattr(self.player_bridge, "playback_started"):
+            try:
+                self.player_bridge.playback_started.disconnect(self._on_bridge_playback_started)
+            except (RuntimeError, TypeError):
                 pass
 
         close_covers = getattr(self.covers, "close", None) or getattr(self.covers, "shutdown", None)
@@ -1483,6 +1746,8 @@ class DbP5VodSection(DbSectionPage):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._scroll_cover_timer.stop()
+        self._cache_badge_timer.stop()
+        self._close_context_menu()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -1883,6 +2148,7 @@ class DbP5VodSection(DbSectionPage):
 
         if not items:
             self.card_model.set_items(())
+            self.refresh_cache_badges()
             if query or mode != "all":
                 self._empty_action = self._clear_filters
                 self.empty_state.set_content(
@@ -1906,6 +2172,7 @@ class DbP5VodSection(DbSectionPage):
             return
 
         self.card_model.set_items(items)
+        self.refresh_cache_badges()
         self.body_stack.setCurrentWidget(self.card_view)
         self.card_view.scrollToTop()
         mode_lbl = _MODE_LABELS.get(mode, "全部片库")
@@ -1995,6 +2262,796 @@ class DbP5VodSection(DbSectionPage):
         if not self._db_section_shut and self.isVisible():
             self._scroll_cover_timer.start(0)
 
+    # ------------------------------------------------------------------ local cache & offline download
+    def _cache_manager(self) -> Any:
+        if self._cache_manager_override is not None:
+            return self._cache_manager_override
+        return _shared_cache_manager()
+
+    def _bind_cache_listener(self) -> None:
+        if self._db_section_shut or self._unbind_cache_listener is not None:
+            return
+        mgr = self._cache_manager()
+        add_fn = getattr(mgr, "add_listener", None) if mgr is not None else None
+        if not callable(add_fn):
+            return
+
+        def _on_mgr_event(event: str, payload: Any) -> None:
+            if self._db_section_shut:
+                return
+            try:
+                self._cache_event.emit(str(event or ""), payload)
+            except RuntimeError:
+                pass
+
+        try:
+            self._unbind_cache_listener = add_fn(_on_mgr_event)
+        except Exception:  # noqa: BLE001
+            self._unbind_cache_listener = None
+
+    def _on_cache_event(self, event: str, _payload: Any) -> None:
+        if self._db_section_shut:
+            return
+        if event == "settings_changed":
+            self.refresh_cache_dir_hint()
+        if not self._cache_badge_timer.isActive():
+            self._cache_badge_timer.start(_CACHE_BADGE_DEBOUNCE_MS)
+
+    def _on_cache_badge_timer(self) -> None:
+        if self._db_section_shut:
+            return
+        self.refresh_cache_badges()
+
+    def refresh_cache_dir_hint(self) -> str:
+        """Refresh the compact output directory display and tooltip from PortalCacheManager."""
+        if self._db_section_shut:
+            return ""
+        mgr = self._cache_manager()
+        dir_str = ""
+        eff_fn = getattr(mgr, "effective_output_dir", None) if mgr is not None else None
+        if callable(eff_fn):
+            try:
+                dir_str = str(eff_fn() or "").strip()
+            except Exception:  # noqa: BLE001
+                dir_str = ""
+        if dir_str:
+            self._cache_dir_label.set_full(f"缓存目录：{dir_str}")
+            tip = f"目录：{dir_str}"
+            self._cache_dir_btn.setToolTip(tip)
+        else:
+            self._cache_dir_label.set_full("缓存目录：默认")
+            self._cache_dir_btn.setToolTip("选择本地缓存目录")
+        return dir_str
+
+    def _refresh_cache_queue_badge(self, mgr: Any = None) -> None:
+        if self._db_section_shut:
+            return
+        manager = mgr if mgr is not None else self._cache_manager()
+        count = 0
+        if manager is not None:
+            list_fn = getattr(manager, "list_tasks", None)
+            if callable(list_fn):
+                try:
+                    tasks = list_fn(section_key=KEY, status_filter="active") or ()
+                    count = sum(1 for t in tasks if getattr(t, "status", "") in ("queued", "running"))
+                except Exception:  # noqa: BLE001
+                    count = 0
+            else:
+                active_fn = getattr(manager, "active_count", None)
+                if callable(active_fn):
+                    try:
+                        count = int(active_fn() or 0)
+                    except Exception:  # noqa: BLE001
+                        count = 0
+        self._cache_queue_btn.setText(f"缓存队列 ({count})" if count > 0 else "缓存队列")
+
+    def _find_cached_path_for_item(self, item: Any) -> Path | None:
+        if item is None:
+            return None
+        vid = str(getattr(item, "video_id", "") or "").strip()
+        if not vid:
+            return None
+        mgr = self._cache_manager()
+        find_fn = getattr(mgr, "find_cached_path", None) if mgr is not None else None
+        if not callable(find_fn):
+            return None
+        try:
+            found = find_fn(KEY, KEY, vid)
+        except Exception:  # noqa: BLE001
+            return None
+        return _is_valid_local_media_file(found)
+
+    def refresh_cache_badges(self) -> set[str]:
+        """Synchronize '已缓存' badges onto the card grid and update active queue count."""
+        if self._db_section_shut:
+            return set()
+        mgr = self._cache_manager()
+        cached_keys: set[str] = set()
+        if mgr is not None:
+            find_fn = getattr(mgr, "find_cached_path", None)
+            is_cached_fn = getattr(mgr, "is_cached", None)
+            for item in self.card_model.items():
+                vid = str(getattr(item, "video_id", "") or "").strip()
+                if not vid:
+                    continue
+                is_hit = False
+                if callable(find_fn):
+                    try:
+                        is_hit = _is_valid_local_media_file(find_fn(KEY, KEY, vid)) is not None
+                    except Exception:  # noqa: BLE001
+                        is_hit = False
+                elif callable(is_cached_fn):
+                    try:
+                        is_hit = bool(is_cached_fn(KEY, KEY, vid))
+                    except Exception:  # noqa: BLE001
+                        is_hit = False
+                if is_hit:
+                    cached_keys.add(vid)
+                    cached_keys.add(f"{KEY}:{vid}")
+                    url = str(getattr(item, "url", "") or "").strip()
+                    if url:
+                        cached_keys.add(url)
+        applied = False
+        for target in (self.card_view, self.card_model):
+            setter = getattr(target, "set_cached_keys", None)
+            if callable(setter):
+                try:
+                    setter(set(cached_keys))
+                    applied = True
+                except Exception:  # noqa: BLE001
+                    pass
+        if applied:
+            try:
+                self.card_view.viewport().update()
+            except RuntimeError:
+                pass
+        self._refresh_cache_queue_badge(mgr)
+        return cached_keys
+
+    def _make_cover_fetcher(self, item_or_url: Any) -> Callable[[], bytes | None] | None:
+        cover_url = (
+            str(getattr(item_or_url, "cover_url", "") or "").strip()
+            if not isinstance(item_or_url, str)
+            else item_or_url.strip()
+        )
+        if not cover_url:
+            return None
+        client = self._ensure_client()
+
+        def _fetch_unmasked_cover() -> bytes | None:
+            raw = client.fetch_cover(cover_url)
+            if not raw:
+                return None
+            data = bytes(raw)
+            from ...core.vhub_p5_mask import is_valid_image_bytes, unmask_p5_cover_bytes
+
+            if not is_valid_image_bytes(data):
+                data = unmask_p5_cover_bytes(data)
+            return data if is_valid_image_bytes(data) else None
+
+        return _fetch_unmasked_cover
+
+    def _make_stream_resolver(
+        self,
+        item: Any,
+        *,
+        allow_auto_unlock: bool,
+    ) -> Callable[[], tuple[str, dict[str, str], bool]]:
+        client = self._ensure_client()
+        video_id = str(getattr(item, "video_id", "") or "").strip()
+        fallback_url = str(getattr(item, "direct_play_url", "") or "").strip()
+
+        def _resolve_stream() -> tuple[str, dict[str, str], bool]:
+            from ...core.vhub_p5_client import P5_UA
+
+            resolved = client.resolve_stream(
+                video_id,
+                allow_auto_unlock=allow_auto_unlock,
+            )
+            if isinstance(resolved, tuple) and len(resolved) == 2:
+                stream_result, kind = resolved
+            else:
+                stream_result, kind = resolved, "full"
+
+            stream_url = str(getattr(stream_result, "url", "") or "").strip() or fallback_url
+            if not stream_url:
+                raise RuntimeError("当前条目暂无可用在线流地址")
+            raw_hdrs = getattr(stream_result, "headers", None)
+            headers = dict(raw_hdrs) if isinstance(raw_hdrs, dict) else {}
+            if not any(k.lower() == "user-agent" for k in headers):
+                headers["User-Agent"] = P5_UA
+
+            is_preview = str(kind or "full").strip().lower() == "preview"
+            return stream_url, headers, is_preview
+
+        return _resolve_stream
+
+    def _enqueue_p5_item(
+        self,
+        item: Any,
+        *,
+        manager: Any = None,
+        custom_output_dir: str = "",
+        force: bool = False,
+    ) -> tuple[Any, str]:
+        mgr = manager if manager is not None else self._cache_manager()
+        if mgr is None:
+            raise RuntimeError("本地缓存管理器未就绪")
+        video_id = str(getattr(item, "video_id", "") or "").strip()
+        if not video_id:
+            raise ValueError("视频编号为空")
+        title = str(getattr(item, "title", "") or getattr(item, "code", "") or video_id).strip()
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+        allow_auto_unlock = bool(self.auto_unlock_btn.isChecked())
+        badge = str(getattr(item, "badge", "") or "").strip()
+        is_preview_hint = bool(badge == "试看" and not str(getattr(item, "direct_play_url", "") or "").strip())
+
+        stream_resolver = self._make_stream_resolver(
+            item,
+            allow_auto_unlock=allow_auto_unlock,
+        )
+        cover_fetcher = self._make_cover_fetcher(item)
+        return mgr.enqueue_video(
+            section_key=KEY,
+            source_key=KEY,
+            item_id=video_id,
+            title=title,
+            stream_url="",
+            headers=None,
+            cover_url=cover_url,
+            cover_fetcher=cover_fetcher,
+            stream_resolver=stream_resolver,
+            custom_output_dir=str(custom_output_dir or "").strip(),
+            is_preview=is_preview_hint,
+            force=force,
+        )
+
+    def _enqueue_single_item(self, item: Any, *, custom_output_dir: str = "") -> None:
+        if self._db_section_shut or item is None:
+            return
+        label = _short_title(getattr(item, "title", "") or getattr(item, "video_id", ""))
+        try:
+            _task, status = self._enqueue_p5_item(item, custom_output_dir=custom_output_dir)
+        except Exception as exc:  # noqa: BLE001
+            self.state_line.set(f"加入缓存失败：{redact_log_text(str(exc))}", retry=False)
+            return
+        if status == "already_cached":
+            self.state_line.set(f"已缓存到本地：{label}", retry=False)
+        elif status == "already_queued":
+            self.state_line.set(f"已在缓存队列中：{label}", retry=False)
+        else:
+            self.state_line.set(f"已加入本地缓存：{label}", retry=False)
+        self.refresh_cache_badges()
+
+    def _enqueue_single_item_with_dir(self, item: Any) -> None:
+        if self._db_section_shut or item is None:
+            return
+        chosen = _pick_cache_directory(
+            self,
+            manager=self._cache_manager_override,
+            title="选择本次缓存目录",
+            persist=False,
+        )
+        if not chosen:
+            return
+        self._enqueue_single_item(item, custom_output_dir=chosen)
+
+    def _on_pick_cache_dir(self) -> None:
+        if self._db_section_shut:
+            return
+        chosen = _pick_cache_directory(
+            self,
+            manager=self._cache_manager_override,
+            title="选择本地缓存目录",
+            persist=True,
+        )
+        if not chosen:
+            return
+        self._cache_dir_label.set_full(f"缓存目录：{chosen}")
+        tip = f"目录：{chosen}"
+        self._cache_dir_btn.setToolTip(tip)
+        self.state_line.set(f"输出目录已设为：{chosen}", retry=False)
+        self.refresh_cache_badges()
+
+    def _on_cache_current_page(self) -> None:
+        if self._db_section_shut:
+            return
+        items = self.card_model.items()
+        if not items:
+            self.state_line.set("当前页暂无可缓存视频", retry=False)
+            return
+        mgr = self._cache_manager()
+        if mgr is None:
+            self.state_line.set("本地缓存服务未就绪", retry=False)
+            return
+        added = 0
+        already_queued = 0
+        already_cached = 0
+        for item in items:
+            try:
+                _task, status = self._enqueue_p5_item(item, manager=mgr)
+            except Exception:  # noqa: BLE001
+                continue
+            if status == "already_cached":
+                already_cached += 1
+            elif status == "already_queued":
+                already_queued += 1
+            else:
+                added += 1
+        if added > 0:
+            extras: list[str] = []
+            if already_cached > 0:
+                extras.append(f"跳过已缓存 {already_cached} 部")
+            if already_queued > 0:
+                extras.append(f"已在队列 {already_queued} 部")
+            suffix = f"（{'，'.join(extras)}）" if extras else ""
+            self.state_line.set(f"已加入 {added} 部本页视频缓存{suffix}", retry=False)
+        elif already_cached == len(items):
+            self.state_line.set("当前页视频均已缓存", retry=False)
+        elif already_queued > 0:
+            self.state_line.set("当前页未缓存视频均已在队列中", retry=False)
+        else:
+            self.state_line.set("当前页暂无可缓存视频", retry=False)
+        self.refresh_cache_badges()
+
+    def _is_signed_in_for_purchased(self, client: Any) -> bool:
+        info = self._account_info or (getattr(client, "current_account", None) if client is not None else None)
+        if info is not None:
+            oid = str(getattr(info, "oauth_id", "") or "").strip()
+            tok = str(getattr(info, "token", "") or "").strip()
+            if oid or tok:
+                return True
+        if client is not None:
+            cur_oauth = str(getattr(client, "current_oauth", "") or "").strip()
+            if cur_oauth:
+                return True
+        return False
+
+    def _cancel_purchased_cache_worker(self) -> None:
+        self._purchased_cache_seq += 1
+        wk = self._purchased_cache_worker
+        self._purchased_cache_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+        if hasattr(self, "_cache_purchased_btn") and not self._db_section_shut:
+            try:
+                self._cache_purchased_btn.setEnabled(True)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _collect_purchased_items(client: Any, stop: Callable[[], bool]) -> list[Any]:
+        seen_ids: set[str] = set()
+        collected: list[Any] = []
+
+        def _append_items(seq_items: Any) -> None:
+            for it in seq_items or ():
+                vid = str(getattr(it, "video_id", "") or "").strip()
+                if not vid or vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+                collected.append(it)
+
+        fetch_purchased = getattr(client, "fetch_purchased_videos", None)
+        if callable(fetch_purchased):
+            try:
+                params = inspect.signature(fetch_purchased).parameters
+            except (TypeError, ValueError):
+                params = {}
+            kwargs: dict[str, Any] = {}
+            if "stop" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["stop"] = stop
+            raw = fetch_purchased(**kwargs)
+            if isinstance(raw, tuple) and raw:
+                first = raw[0]
+                _append_items(getattr(first, "items", first))
+            else:
+                _append_items(getattr(raw, "items", raw))
+            return collected
+
+        for pg in range(1, _MAX_PURCHASED_PAGES + 1):
+            if stop():
+                return []
+            raw = client.fetch_catalog(
+                mode="purchased",
+                keyword="",
+                page=pg,
+                page_size=50,
+                stop=stop,
+            )
+            if stop():
+                return []
+            if isinstance(raw, tuple) and len(raw) >= 2:
+                catalog_page = raw[0]
+                total_pages = int(raw[1] or 1)
+            else:
+                catalog_page = raw
+                total_pages = pg + (1 if getattr(catalog_page, "has_next", False) else 0)
+            page_items = list(getattr(catalog_page, "items", ()) or ())
+            if not page_items:
+                break
+            before = len(collected)
+            _append_items(page_items)
+            has_next = bool(getattr(catalog_page, "has_next", pg < total_pages))
+            if not has_next or pg >= total_pages or len(collected) == before:
+                break
+        return collected
+
+    def _on_cache_purchased(self) -> None:
+        if self._db_section_shut:
+            return
+        client = self._ensure_client()
+        if not self._is_signed_in_for_purchased(client):
+            self.state_line.set("请先登录账号后再补缓存已购视频", retry=False)
+            return
+        self._cancel_purchased_cache_worker()
+        seq = self._purchased_cache_seq
+        self._cache_purchased_btn.setEnabled(False)
+        self.state_line.set("正在获取已购视频列表…", retry=False)
+
+        def _work(stop: Callable[[], bool]) -> list[Any]:
+            if stop():
+                return []
+            return self._collect_purchased_items(client, stop)
+
+        worker = FnWorker(_work, abandon=True)
+        self._purchased_cache_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=worker, s=seq: self._on_purchased_cache_loaded(wk, s, res, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_purchased_cache_loaded(
+        self,
+        worker: FnWorker,
+        seq: int,
+        res: Any,
+        err: Any,
+    ) -> None:
+        if self._purchased_cache_worker is worker:
+            self._purchased_cache_worker = None
+        disconnect_all(worker.done)
+        release(worker)
+        if self._db_section_shut:
+            return
+        self._cache_purchased_btn.setEnabled(True)
+        if seq != self._purchased_cache_seq:
+            return
+        if err is not None:
+            raw_err = str(err or "")
+            low = raw_err.lower()
+            if any(tok in low for tok in _AUTH_PROMPT_TOKENS):
+                self.state_line.set("请先登录账号后再补缓存已购视频", retry=False)
+            else:
+                self.state_line.set(f"获取已购视频失败：{redact_log_text(raw_err)}", retry=False)
+            return
+
+        purchased_items = list(res or ())
+        if not purchased_items:
+            self.state_line.set("当前账号暂无已购视频", retry=False)
+            return
+
+        mgr = self._cache_manager()
+        if mgr is None:
+            self.state_line.set("本地缓存服务未就绪", retry=False)
+            return
+
+        is_cached_fn = getattr(mgr, "is_cached", None)
+        uncached: list[Any] = []
+        for item in purchased_items:
+            vid = str(getattr(item, "video_id", "") or "").strip()
+            if not vid:
+                continue
+            already = False
+            if callable(is_cached_fn):
+                try:
+                    already = bool(is_cached_fn(KEY, KEY, vid))
+                except Exception:  # noqa: BLE001
+                    already = False
+            if not already:
+                uncached.append(item)
+
+        if not uncached:
+            self.state_line.set("全部已购视频均已缓存", retry=False)
+            self.refresh_cache_badges()
+            return
+
+        added = 0
+        already_queued = 0
+        for item in uncached:
+            try:
+                _task, status = self._enqueue_p5_item(item, manager=mgr)
+            except Exception:  # noqa: BLE001
+                continue
+            if status in ("queued", "requeued"):
+                added += 1
+            elif status == "already_queued":
+                already_queued += 1
+
+        if added > 0:
+            self.state_line.set(f"已加入 {added} 部已购视频缓存", retry=False)
+        elif already_queued > 0:
+            self.state_line.set("未缓存已购视频均已在队列中", retry=False)
+        else:
+            self.state_line.set("全部已购视频均已缓存", retry=False)
+        self.refresh_cache_badges()
+
+    def _on_open_cache_queue(self) -> Any:
+        if self._db_section_shut:
+            return None
+        dlg = _open_cache_dialog(self, manager=self._cache_manager_override, section_key=KEY)
+        if dlg is not None:
+            if dlg is not self._cache_dialog:
+                self._cache_dialog = dlg
+                self._cache_dialog_connected = False
+            if not self._cache_dialog_connected and hasattr(dlg, "open_item_requested"):
+                try:
+                    dlg.open_item_requested.connect(self._on_cache_dialog_open_item)
+                    self._cache_dialog_connected = True
+                except (RuntimeError, TypeError):
+                    pass
+        return dlg
+
+    def _on_cache_dialog_open_item(
+        self,
+        section_key: str,
+        source_key: str,
+        item_id: str,
+        output_path: str,
+    ) -> None:
+        if self._db_section_shut:
+            return
+        if str(section_key or "").strip().lower() != KEY:
+            return
+        self.open_cached_item(source_key, item_id, output_path)
+
+    def _context_menu_qss(self) -> str:
+        t = studio_theme.token
+        menu_c = studio_theme.color("menu")
+        hov_c = studio_theme.color("hover")
+        border_tok = t("border")
+        divider_tok = t("divider")
+        text_menu_c = _ensure_wcag_contrast(studio_theme.color("text"), menu_c, 4.5)
+        muted_menu_c = _ensure_wcag_contrast(studio_theme.color("muted"), menu_c, 4.5)
+        text_hov_c = _ensure_wcag_contrast(studio_theme.color("text"), hov_c, 4.5)
+        return (
+            f"QMenu {{ background: {menu_c.name()}; color: {text_menu_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}"
+            f"QMenu::item:selected {{ background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
+            f"QMenu::item:disabled {{ color: {muted_menu_c.name()}; }}"
+            f"QMenu::separator {{ height: 1px; background: {divider_tok}; margin: 4px 8px; }}"
+        )
+
+    def _close_context_menu(self) -> None:
+        menu = self._ctx_menu
+        self._ctx_menu = None
+        if menu is not None:
+            try:
+                menu.hide()
+                menu.close()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _on_card_download_requested(self, index: QModelIndex) -> None:
+        if self._db_section_shut or not index.isValid():
+            return
+        item = self.card_model.item_at(index.row())
+        if item is None:
+            return
+        self._enqueue_single_item(item)
+
+    def _on_card_context_menu(self, index: QModelIndex, global_pos: QPoint) -> None:
+        if self._db_section_shut or not index.isValid():
+            return
+        item = self.card_model.item_at(index.row())
+        if item is None:
+            return
+        self._close_context_menu()
+        cached_path = self._find_cached_path_for_item(item)
+
+        menu = QMenu(self)
+        menu.setObjectName("dbP5CardContextMenu")
+        menu.setStyleSheet(self._context_menu_qss())
+
+        act_online = menu.addAction("在线播放")
+        act_online.triggered.connect(lambda _c=False, it=item: self._play_item(it, force_online=True))
+
+        act_local = menu.addAction("播放本地缓存")
+        act_local.setEnabled(cached_path is not None)
+        if cached_path is not None:
+            act_local.triggered.connect(
+                lambda _c=False, it=item, p=cached_path: self._play_local_item(it, p)
+            )
+
+        menu.addSeparator()
+
+        act_cache = menu.addAction("缓存到本地")
+        act_cache.triggered.connect(lambda _c=False, it=item: self._enqueue_single_item(it))
+
+        act_cache_dir = menu.addAction("选择目录并缓存…")
+        act_cache_dir.triggered.connect(
+            lambda _c=False, it=item: self._enqueue_single_item_with_dir(it)
+        )
+
+        menu.addSeparator()
+
+        act_reveal = menu.addAction("打开所在目录")
+        act_reveal.setEnabled(cached_path is not None)
+        if cached_path is not None:
+            act_reveal.triggered.connect(lambda _c=False, p=cached_path: _reveal_in_explorer(p))
+
+        act_manage = menu.addAction("打开缓存管理")
+        act_manage.triggered.connect(lambda _c=False: self._on_open_cache_queue())
+
+        def _cleanup_on_hide(m: QMenu = menu) -> None:
+            if self._ctx_menu is m:
+                self._ctx_menu = None
+            try:
+                m.deleteLater()
+            except RuntimeError:
+                pass
+
+        menu.aboutToHide.connect(_cleanup_on_hide)
+        self._ctx_menu = menu
+        menu.popup(global_pos)
+
+    def open_cached_item(self, source_key: str, item_id: str, output_path: str) -> bool:
+        """Play a locally cached P5 video directly without network requests."""
+        if self._db_section_shut:
+            return False
+        vid = str(item_id or "").strip()
+        src = str(source_key or KEY).strip() or KEY
+        mgr = self._cache_manager()
+
+        resolved_path = _is_valid_local_media_file(output_path)
+        if resolved_path is None and mgr is not None and vid:
+            find_fn = getattr(mgr, "find_cached_path", None)
+            if callable(find_fn):
+                try:
+                    resolved_path = _is_valid_local_media_file(find_fn(KEY, src, vid))
+                except Exception:  # noqa: BLE001
+                    resolved_path = None
+        if resolved_path is None:
+            self.state_line.set("本地缓存文件不存在或已被移除", retry=False)
+            self.refresh_cache_badges()
+            return False
+
+        matched: Any = None
+        if vid:
+            for cand in self.card_model.items():
+                if str(getattr(cand, "video_id", "") or "").strip() == vid:
+                    matched = cand
+                    break
+        if matched is None:
+            title = resolved_path.stem
+            cover_url = ""
+            if mgr is not None and vid:
+                get_task = getattr(mgr, "get_task", None)
+                if callable(get_task):
+                    try:
+                        task = get_task(f"{KEY}:{src}:{vid}")
+                        if task is not None:
+                            title = str(getattr(task, "title", "") or title).strip()
+                            cover_url = str(getattr(task, "cover_url", "") or "").strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+            matched = VhubVideoItem(
+                site_key=KEY,
+                video_id=vid or resolved_path.stem,
+                title=title,
+                url=QUrl.fromLocalFile(str(resolved_path.resolve())).toString(),
+                cover_url=cover_url,
+            )
+        return self._play_local_item(matched, resolved_path)
+
+    def _play_local_item(self, item: Any, local_path: Path | str) -> bool:
+        if self._db_section_shut or item is None:
+            return False
+        resolved_path = _is_valid_local_media_file(local_path)
+        if resolved_path is None:
+            self.state_line.set("本地缓存文件不存在或已被移除", retry=False)
+            self.refresh_cache_badges()
+            return False
+
+        self._cancel_stream_resolve(silent=True)
+        self._last_online_stream = None
+        visible_items = self.card_model.items()
+
+        play_local = getattr(self.player_bridge, "play_local_file", None)
+        started = False
+        if callable(play_local):
+            try:
+                started = bool(
+                    play_local(
+                        item,
+                        str(resolved_path),
+                        queue=visible_items,
+                        section_key=KEY,
+                    )
+                )
+            except TypeError:
+                started = bool(play_local(item, str(resolved_path), queue=visible_items))
+        else:
+            file_url = QUrl.fromLocalFile(str(resolved_path.resolve())).toString()
+            local_stream = VhubStreamResult(
+                url=file_url,
+                headers={},
+                is_hls=False,
+                candidates=(
+                    VhubStreamCandidate(
+                        url=file_url,
+                        label="本地缓存",
+                        quality="本地",
+                        is_hls=False,
+                    ),
+                ),
+                title=str(getattr(item, "title", "") or ""),
+                code=str(getattr(item, "code", "") or ""),
+            )
+            started = bool(self.player_bridge.play_stream(item, local_stream, queue=visible_items))
+
+        if started:
+            self.state_line.set("正在播放本地缓存", retry=False)
+        else:
+            self.state_line.set("无法打开本地缓存文件", retry=False)
+        return started
+
+    def _sync_player_cache_context(self, item: Any, stream: Any, *, is_preview: bool = False) -> None:
+        if self._db_section_shut or item is None or stream is None:
+            return
+        stream_url = str(getattr(stream, "url", "") or "").strip()
+        if not stream_url or stream_url.lower().startswith("file:"):
+            return
+        vid = str(getattr(item, "video_id", "") or "").strip()
+        title = str(getattr(item, "title", "") or getattr(stream, "title", "") or vid).strip()
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+        raw_hdrs = getattr(stream, "headers", None)
+        headers = dict(raw_hdrs) if isinstance(raw_hdrs, dict) else {}
+        cover_fetcher = self._make_cover_fetcher(item)
+
+        payload: dict[str, Any] = {
+            "section_key": KEY,
+            "source_key": KEY,
+            "item_id": vid,
+            "title": title,
+            "stream_url": stream_url,
+            "headers": headers,
+            "cover_url": cover_url,
+            "is_preview": bool(is_preview),
+            "cover_fetcher": cover_fetcher,
+        }
+
+        targets: list[Any] = [self.player_bridge]
+        pwin = getattr(self.player_bridge, "player_window", None)
+        if pwin is not None:
+            targets.append(pwin)
+        for target in targets:
+            setter = getattr(target, "set_cache_context", None)
+            if not callable(setter):
+                continue
+            try:
+                sig = inspect.signature(setter).parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())
+                call_kw = payload if has_varkw else {k: v for k, v in payload.items() if k in sig}
+                setter(**call_kw)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_bridge_playback_started(self, item: Any) -> None:
+        if self._db_section_shut or item is None or self._last_online_stream is None:
+            return
+        rec_item, rec_stream, rec_preview = self._last_online_stream
+        if str(getattr(rec_item, "video_id", "") or "") == str(getattr(item, "video_id", "") or ""):
+            self._sync_player_cache_context(rec_item, rec_stream, is_preview=rec_preview)
+
     # ------------------------------------------------------------------ online streaming playback
     def _on_card_clicked(self, index: QModelIndex) -> None:
         if self._db_section_shut or self.body_stack.currentWidget() is not self.card_view:
@@ -2013,14 +3070,23 @@ class DbP5VodSection(DbSectionPage):
                 return
             self._cancel_stream_resolve()
             return
+        cached_path = self._find_cached_path_for_item(item)
+        if cached_path is not None:
+            self._play_local_item(item, cached_path)
+            return
         self._play_item(item)
 
     def _on_player_resolve_requested(self, item: Any) -> None:
         if self._db_section_shut or item is None:
             return
+        cached_path = self._find_cached_path_for_item(item)
+        if cached_path is not None:
+            self._play_local_item(item, cached_path)
+            return
         self._play_item(item)
 
     def _on_player_closed(self) -> None:
+        self._last_online_stream = None
         self._cancel_stream_resolve(silent=True)
 
     def _on_resolve_watchdog_timeout(self) -> None:
@@ -2028,7 +3094,7 @@ class DbP5VodSection(DbSectionPage):
             return
         item = self._resolving_item
         self._cancel_stream_resolve(silent=True)
-        self._retry_action = lambda it=item: self._play_item(it)
+        self._retry_action = lambda it=item: self._play_item(it, force_online=True)
         self.state_line.set("播放地址解析超时，请点击重试", retry=True)
 
     def _cancel_stream_resolve(self, *, silent: bool = False) -> None:
@@ -2079,15 +3145,20 @@ class DbP5VodSection(DbSectionPage):
                 pass
         return None
 
-    def _play_item(self, item: VhubVideoItem) -> None:
+    def _play_item(self, item: VhubVideoItem, *, force_online: bool = False) -> None:
         if self._db_section_shut or item is None:
             return
+        if not force_online:
+            cached_path = self._find_cached_path_for_item(item)
+            if cached_path is not None:
+                self._play_local_item(item, cached_path)
+                return
         client = self._ensure_client()
         self._stream_seq += 1
         seq = self._stream_seq
         self._resolving_item = item
         self._resolving_started_at = time.monotonic()
-        self._retry_action = lambda it=item: self._play_item(it)
+        self._retry_action = lambda it=item, fo=force_online: self._play_item(it, force_online=fo)
 
         item_url = str(getattr(item, "url", "") or "")
         self.card_model.set_resolving_url(item_url)
@@ -2136,6 +3207,7 @@ class DbP5VodSection(DbSectionPage):
                 self._stream_resolve_outcome.emit(seq, item, "", "当前条目暂无可用在线流地址", acct_snapshot)
                 return None
 
+            self._last_online_stream = (item, stream_result, kind_str == "preview")
             self._stream_resolve_outcome.emit(seq, item, kind_str, "", acct_snapshot)
             return stream_result
 
@@ -2166,9 +3238,14 @@ class DbP5VodSection(DbSectionPage):
                     self._account_dialog = None
 
         if error_msg:
-            self._retry_action = lambda it=item: self._play_item(it)
+            self._retry_action = lambda it=item: self._play_item(it, force_online=True)
             self.state_line.set(f"播放解析失败：{error_msg}", retry=True)
             return
+
+        if self._last_online_stream is not None:
+            rec_item, rec_stream, rec_preview = self._last_online_stream
+            if str(getattr(rec_item, "video_id", "") or "") == str(getattr(item, "video_id", "") or ""):
+                self._sync_player_cache_context(rec_item, rec_stream, is_preview=rec_preview)
 
         if kind == "unlocked":
             self.state_line.set("已解锁并播放完整版", retry=False)

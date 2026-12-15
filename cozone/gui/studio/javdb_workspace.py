@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 import inspect
+from pathlib import Path
 import re
 import threading
 import time
@@ -473,6 +474,12 @@ class JavdbSectionPage(DbSectionPage):
     def has_native_surface(self) -> bool:
         # 视频面在独立播放窗口里，板块自身没有原生视频面
         return False
+
+    def open_cached_item(self, source_key: str, item_id: str, output_path: str) -> bool:
+        ctrl = self._controller
+        if self._db_section_shut or ctrl is None or ctrl._closed:
+            return False
+        return ctrl.open_cached_item(source_key, item_id, output_path)
 
     # --------------------------------------------------------- panel state
 
@@ -971,6 +978,8 @@ class _JavdbWorkspaceController(QObject):
         self.player_window.send_magnet_requested.connect(self._on_send_magnet_requested)
         self.player_window.login_requested.connect(self._on_login_requested)
         self.player_window.status_message.connect(self._on_player_status)
+        if hasattr(self.player_window, "cache_requested"):
+            self.player_window.cache_requested.connect(self._on_player_cache_requested)
 
     # ------------------------------------------------------------------ Poster fetch helper
     def _fetch_poster_bytes(self, url: str) -> bytes:
@@ -1616,9 +1625,113 @@ class _JavdbWorkspaceController(QObject):
         self._sync_player_context()
         if started is False:  # 失败原因由播放窗口与 playback_error_classified 展示
             return False
+        if hasattr(self.player_window, "set_cache_context"):
+            active_url = str(pool[index].url or "").strip()
+            active_hdrs = build_stream_headers(self.session_store, active_url, referer=referer)
+            movie_id = _movie_id_of(item) or str(getattr(item, "key", "") or "")
+            title_txt = str(getattr(item, "title", "") or getattr(item, "remarks", "") or movie_id or "影片").strip()
+            self.player_window.set_cache_context(
+                section_key=_SECTION_KEY,
+                source_key=_SECTION_KEY,
+                item_id=movie_id,
+                title=title_txt,
+                stream_url=active_url,
+                headers=active_hdrs,
+                cover_url=str(getattr(item, "poster_url", "") or "").strip(),
+                is_preview=bool(is_preview),
+                is_local=active_url.lower().startswith("file:"),
+            )
         self.auth_panel.set_status_text(
             "正在播放预告片" if is_preview else "正在播放影片"
         )
+        return True
+
+    def _on_player_cache_requested(self) -> None:
+        if self._closed:
+            return
+        ctx = self.player_window.cache_context() if hasattr(self.player_window, "cache_context") else None
+        if not ctx:
+            if hasattr(self.player_window, "set_cache_status_hint"):
+                self.player_window.set_cache_status_hint("当前无可缓存的视频", level="info")
+            return
+        stream_url = str(ctx.get("stream_url") or "").strip()
+        if bool(ctx.get("is_local")) or stream_url.lower().startswith("file:"):
+            if hasattr(self.player_window, "set_cache_status_hint"):
+                self.player_window.set_cache_status_hint("当前已是本地缓存文件", level="info")
+            return
+        if not stream_url:
+            if hasattr(self.player_window, "set_cache_status_hint"):
+                self.player_window.set_cache_status_hint("当前视频暂无可缓存地址", level="warn")
+            return
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            mgr = shared_portal_cache_manager()
+            _task, outcome = mgr.enqueue_video(
+                section_key=_SECTION_KEY,
+                source_key=str(ctx.get("source_key") or _SECTION_KEY),
+                item_id=str(ctx.get("item_id") or ""),
+                title=str(ctx.get("title") or "影片"),
+                stream_url=stream_url,
+                headers=dict(ctx.get("headers") or {}),
+                cover_url=str(ctx.get("cover_url") or ""),
+                is_preview=bool(ctx.get("is_preview", False)),
+            )
+            if outcome == "already_cached":
+                msg, lvl = "已缓存到本地", "ok"
+            elif outcome == "already_queued":
+                msg, lvl = "已在缓存队列", "info"
+            else:
+                msg, lvl = "已加入本地缓存", "ok"
+        except Exception as exc:  # noqa: BLE001
+            _log_step("cache", "enqueue", False, type(exc).__name__)
+            msg, lvl = f"缓存失败：{_clean_err(exc)}", "err"
+        if hasattr(self.player_window, "set_cache_status_hint"):
+            self.player_window.set_cache_status_hint(msg, level=lvl)
+        self._notify(msg)
+
+    def open_cached_item(self, source_key: str, item_id: str, output_path: str) -> bool:
+        if self._closed:
+            return False
+        path_obj = Path(str(output_path or "").strip())
+        if not path_obj.is_file():
+            self._notify("本地缓存文件不存在或已移动", "warn")
+            return False
+        file_url = QUrl.fromLocalFile(str(path_obj.resolve())).toString()
+        if not file_url:
+            return False
+        mid = str(item_id or path_obj.stem).strip()
+        item = _item_for_movie_id(mid)
+        cand = JavdbStreamCandidate(
+            url=file_url,
+            label="本地缓存",
+            kind="full",
+            mime="video/mp4",
+            quality="本地",
+            referer="",
+        )
+        started = self.player_window.play(
+            item,
+            (cand,),
+            index=0,
+            is_preview=False,
+            headers_for=lambda _u: {},
+        )
+        if started is False:
+            return False
+        if hasattr(self.player_window, "set_cache_context"):
+            self.player_window.set_cache_context(
+                section_key=_SECTION_KEY,
+                source_key=str(source_key or _SECTION_KEY),
+                item_id=mid,
+                title=item.title,
+                stream_url=file_url,
+                headers={},
+                cover_url="",
+                is_preview=False,
+                is_local=True,
+            )
+        self.auth_panel.set_status_text("正在播放本地缓存")
         return True
 
     def _sync_player_context(self) -> None:

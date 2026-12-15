@@ -31,6 +31,7 @@ from PySide6.QtCore import (
     QEvent,
     QModelIndex,
     QObject,
+    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -1459,6 +1460,21 @@ def _paint_two_line_title(
     painter.restore()
 
 
+def _item_matches_cached_keys(item: Any, keys: set[str]) -> bool:
+    if item is None or not keys:
+        return False
+    vid = str(getattr(item, "video_id", "") or "").strip()
+    if vid and vid in keys:
+        return True
+    sk = str(getattr(item, "site_key", "") or "").strip()
+    if sk and vid and f"{sk}:{vid}" in keys:
+        return True
+    url = str(getattr(item, "url", "") or "").strip()
+    if url and url in keys:
+        return True
+    return False
+
+
 class VhubCardModel(QAbstractListModel):
     """Virtualized model backing the 16:9 video card grid (covers, 150ms fade alpha, resolving state)."""
 
@@ -1466,6 +1482,7 @@ class VhubCardModel(QAbstractListModel):
     COVER_IMAGE_ROLE = Qt.UserRole + 2
     COVER_ALPHA_ROLE = Qt.UserRole + 3
     RESOLVING_ROLE = Qt.UserRole + 4
+    CACHED_ROLE = Qt.UserRole + 5
     _MAX_COVERS = 256
 
     def __init__(self, parent: QWidget | None = None):
@@ -1477,6 +1494,8 @@ class VhubCardModel(QAbstractListModel):
         self._url_rows: dict[str, list[int]] = {}
         self._resolving_url: str = ""
         self._resolve_gen: int = 0
+        self._cached_keys: set[str] = set()
+        self._cached_checker: Callable[[Any], bool] | None = None
 
     @property
     def resolve_generation(self) -> int:
@@ -1512,6 +1531,8 @@ class VhubCardModel(QAbstractListModel):
         if role == self.RESOLVING_ROLE:
             url = str(getattr(item, "url", "") or "")
             return bool(self._resolving_url and url == self._resolving_url)
+        if role == self.CACHED_ROLE:
+            return self.is_cached(index.row())
         return None
 
     def set_items(self, items: Sequence[Any]) -> None:
@@ -1642,12 +1663,47 @@ class VhubCardModel(QAbstractListModel):
                     idx = self.index(r, 0)
                     self.dataChanged.emit(idx, idx, [self.RESOLVING_ROLE])
 
+    def set_cached_keys(self, keys: Sequence[str] | set[str] | frozenset[str] | None) -> None:
+        new_keys = {str(k).strip() for k in (keys or ()) if str(k).strip()}
+        if new_keys == self._cached_keys:
+            return
+        self._cached_keys = new_keys
+        if self._items:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._items) - 1, 0),
+                [self.CACHED_ROLE],
+            )
+
+    def set_cached_checker(self, checker: Callable[[Any], bool] | None) -> None:
+        self._cached_checker = checker
+        if self._items:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._items) - 1, 0),
+                [self.CACHED_ROLE],
+            )
+
+    def is_cached(self, row: int) -> bool:
+        item = self.item_at(row)
+        if item is None:
+            return False
+        if callable(self._cached_checker):
+            try:
+                if self._cached_checker(item):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return _item_matches_cached_keys(item, self._cached_keys)
+
 
 class VhubCardDelegate(QStyledItemDelegate):
     """HiDPI supersampled anti-burr 16:9 card painter with fade-in, hover lift, scrim & resolving overlay."""
 
     _MAX_PIXMAP_CACHE = 256
     _MAX_TITLE_CACHE = 512
+    _DL_BTN_SIZE = 28
+    _DL_BTN_MARGIN = 8
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1662,6 +1718,9 @@ class VhubCardDelegate(QStyledItemDelegate):
         self._resolve_phase_provider: Callable[[], float] | None = None
         self._preview_row_provider: Callable[[], int] | None = None
         self._site_label_provider: Callable[[Any], str] | None = None
+        self._cached_provider: Callable[[Any], bool] | None = None
+        self._dl_hover_row_provider: Callable[[], int] | None = None
+        self._cached_keys: set[str] = set()
         self._preview_enabled: bool = False
 
     def set_providers(
@@ -1671,6 +1730,8 @@ class VhubCardDelegate(QStyledItemDelegate):
         resolve_phase_provider: Callable[[], float] | None = None,
         preview_row_provider: Callable[[], int] | None = None,
         site_label_provider: Callable[[Any], str] | None = None,
+        cached_provider: Callable[[Any], bool] | None = None,
+        dl_hover_row_provider: Callable[[], int] | None = None,
     ) -> None:
         if hover_provider is not None:
             self._hover_provider = hover_provider
@@ -1680,6 +1741,26 @@ class VhubCardDelegate(QStyledItemDelegate):
             self._preview_row_provider = preview_row_provider
         if site_label_provider is not None:
             self._site_label_provider = site_label_provider
+        if cached_provider is not None:
+            self._cached_provider = cached_provider
+        if dl_hover_row_provider is not None:
+            self._dl_hover_row_provider = dl_hover_row_provider
+
+    def set_cached_keys(self, keys: Sequence[str] | set[str] | frozenset[str] | None) -> None:
+        self._cached_keys = {str(k).strip() for k in (keys or ()) if str(k).strip()}
+
+    def download_button_rect(self, option_rect: QRect | QRectF, *, hover_t: float = 0.0) -> QRect:
+        """Return the 28x28 quick-cache download button hit rect in the top-right corner of the thumbnail."""
+        cell = option_rect.toRect() if isinstance(option_rect, QRectF) else QRect(option_rect)
+        if cell.isEmpty():
+            return QRect()
+        card_left = cell.left() + _CELL_PAD_X
+        card_w = max(120, cell.width() - _CELL_PAD_X * 2)
+        lift_y = int(round(-2.0 * max(0.0, min(1.0, float(hover_t)))))
+        cover_top = cell.top() + _CELL_PAD_TOP + lift_y
+        size = self._DL_BTN_SIZE
+        margin = self._DL_BTN_MARGIN
+        return QRect(card_left + card_w - size - margin, cover_top + margin, size, size)
 
     def set_preview_enabled(self, enabled: bool) -> None:
         self._preview_enabled = bool(enabled)
@@ -1862,7 +1943,7 @@ class VhubCardDelegate(QStyledItemDelegate):
             painter.setPen(b_fg)
             painter.drawText(br, Qt.AlignCenter | Qt.TextSingleLine, shown_badge)
 
-        # Top-right site short-title badge (shown in federated all-site search or cross-site cards)
+        # Top-right site short-title badge (positioned cleanly left of the quick-cache button)
         site_label = (
             str(self._site_label_provider(item) or "").strip()
             if callable(self._site_label_provider)
@@ -1873,7 +1954,7 @@ class VhubCardDelegate(QStyledItemDelegate):
             sf.setPointSizeF(7.6)
             sf.setWeight(QFont.Weight.DemiBold)
             sfm = QFontMetricsF(sf)
-            max_sw = max(36.0, aligned_cover.width() * 0.45)
+            max_sw = max(36.0, aligned_cover.width() * 0.42)
             raw_sw = math.ceil(sfm.horizontalAdvance(site_label)) + 14.0
             sw = min(max_sw, max(32.0, raw_sw))
             sh = max(20.0, math.ceil(sfm.height()) + 5.0)
@@ -1882,13 +1963,27 @@ class VhubCardDelegate(QStyledItemDelegate):
                 if raw_sw <= max_sw
                 else sfm.elidedText(site_label, Qt.ElideRight, max(12.0, sw - 12.0))
             )
-            sr = QRectF(aligned_cover.right() - sw - 8.0, aligned_cover.top() + 8.0, sw, sh)
+            sr = QRectF(
+                aligned_cover.right() - sw - self._DL_BTN_SIZE - 14.0,
+                aligned_cover.top() + 8.0,
+                sw,
+                sh,
+            )
             sp_path = QPainterPath()
             sp_path.addRoundedRect(sr, 5.0, 5.0)
             painter.fillPath(sp_path, scrim_bg)
             painter.setFont(sf)
             painter.setPen(scrim_fg)
             painter.drawText(sr, Qt.AlignCenter | Qt.TextSingleLine, shown_site)
+
+        is_cached = bool(index.data(VhubCardModel.CACHED_ROLE))
+        if not is_cached and callable(self._cached_provider):
+            try:
+                is_cached = bool(self._cached_provider(item))
+            except Exception:  # noqa: BLE001
+                is_cached = False
+        if not is_cached and self._cached_keys:
+            is_cached = _item_matches_cached_keys(item, self._cached_keys)
 
         active_preview_row = (
             int(self._preview_row_provider())
@@ -1921,6 +2016,34 @@ class VhubCardDelegate(QStyledItemDelegate):
             painter.drawPolygon(tri)
             painter.restore()
 
+        # Top-left "已缓存" pill badge (zero hardcoded hex; WCAG >= 4.5:1 across all 4 themes)
+        cached_badge_w = 0.0
+        if is_cached and not resolving:
+            cf = QFont(option.font)
+            cf.setPointSizeF(7.6)
+            cf.setWeight(QFont.Weight.DemiBold)
+            cfm = QFontMetricsF(cf)
+            ctxt = "已缓存"
+            cw = math.ceil(cfm.horizontalAdvance(ctxt)) + 16.0
+            ch = max(20.0, math.ceil(cfm.height()) + 5.0)
+            cr = QRectF(aligned_cover.left() + 8.0, aligned_cover.top() + 8.0, cw, ch)
+            cp = QPainterPath()
+            cp.addRoundedRect(cr, 5.0, 5.0)
+            ok_col = studio_theme.color("ok")
+            base_ink = QColor(strong_scrim_bg.red(), strong_scrim_bg.green(), strong_scrim_bg.blue())
+            ok_bg_solid = lerp_color(base_ink, ok_col, 0.22)
+            ok_bg = QColor(ok_bg_solid.red(), ok_bg_solid.green(), ok_bg_solid.blue(), 224)
+            ok_fg = _ensure_wcag_contrast(ok_col, ok_bg_solid, 6.5)
+            ok_edge = QColor(ok_fg.red(), ok_fg.green(), ok_fg.blue(), 140)
+            painter.fillPath(cp, ok_bg)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(ok_edge, 1.0))
+            painter.drawPath(cp)
+            painter.setFont(cf)
+            painter.setPen(ok_fg)
+            painter.drawText(cr, Qt.AlignCenter | Qt.TextSingleLine, ctxt)
+            cached_badge_w = cw
+
         # Compact subtle badge ONLY while muted hover preview is actively running on this row
         if preview_running:
             pf = QFont(option.font)
@@ -1930,13 +2053,56 @@ class VhubCardDelegate(QStyledItemDelegate):
             ptxt = "静音预览"
             pw = math.ceil(pfm.horizontalAdvance(ptxt)) + 14.0
             ph = max(20.0, math.ceil(pfm.height()) + 5.0)
-            pr = QRectF(aligned_cover.left() + 8.0, aligned_cover.top() + 8.0, pw, ph)
+            px_left = aligned_cover.left() + 8.0 + (cached_badge_w + 6.0 if cached_badge_w > 0 else 0.0)
+            pr = QRectF(px_left, aligned_cover.top() + 8.0, pw, ph)
             pp = QPainterPath()
             pp.addRoundedRect(pr, 5.0, 5.0)
             painter.fillPath(pp, scrim_bg)
             painter.setFont(pf)
             painter.setPen(scrim_warm)
             painter.drawText(pr, Qt.AlignCenter | Qt.TextSingleLine, ptxt)
+
+        # Top-right subtle quick-cache download button (always hit-testable, brighter on hover)
+        if not resolving:
+            dl_rect = QRectF(self.download_button_rect(cell, hover_t=hover_t))
+            dl_hovered = (
+                callable(self._dl_hover_row_provider)
+                and int(self._dl_hover_row_provider()) == row
+            )
+            dl_alpha = 0.96 if (dl_hovered or hover_t > 0.05) else 0.68
+            painter.save()
+            painter.setOpacity(dl_alpha)
+            dl_path = QPainterPath()
+            dl_path.addRoundedRect(dl_rect, 7.0, 7.0)
+            if dl_hovered:
+                acc_c = studio_theme.color("accent")
+                btn_bg = QColor(acc_c.red(), acc_c.green(), acc_c.blue(), 232)
+                icon_col = _ensure_wcag_contrast(studio_theme.color("accent_fg"), acc_c, 4.5)
+                edge_col = QColor(acc_c)
+            else:
+                btn_bg = strong_scrim_bg
+                if is_cached:
+                    base_ink = QColor(strong_scrim_bg.red(), strong_scrim_bg.green(), strong_scrim_bg.blue())
+                    icon_col = _ensure_wcag_contrast(studio_theme.color("ok"), base_ink, 6.5)
+                else:
+                    icon_col = scrim_fg
+                edge_col = QColor(icon_col.red(), icon_col.green(), icon_col.blue(), 110)
+            painter.fillPath(dl_path, btn_bg)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(edge_col, 1.0))
+            painter.drawPath(dl_path)
+            icon_name = "check" if is_cached else "download"
+            dl_pm = studio_theme.pixmap(
+                icon_name,
+                "text",
+                14,
+                color_override=icon_col.name(),
+                dpr=dpr,
+            )
+            ix = dl_rect.center().x() - 7.0
+            iy = dl_rect.center().y() - 7.0
+            painter.drawPixmap(QPointF(ix, iy), dl_pm)
+            painter.restore()
 
         # In-place stream resolving overlay
         if resolving:
@@ -2007,8 +2173,11 @@ class VhubCardDelegate(QStyledItemDelegate):
 class VhubCardView(QListView):
     """Responsive 16:9 card list view with hover spring tracking, 150ms cover fade & 0% idle CPU."""
 
-    metrics_changed = Signal(int, int, int, int)  # cols, card_w, cover_h, footer_h
-    hovered_row_changed = Signal(int)             # row index, or -1 when pointer leaves cards
+    metrics_changed = Signal(int, int, int, int)          # cols, card_w, cover_h, footer_h
+    hovered_row_changed = Signal(int)                     # row index, or -1 when pointer leaves cards
+    card_activated = Signal(QModelIndex)                  # normal card click (never emitted for download button)
+    download_requested = Signal(QModelIndex)              # quick-cache download icon clicked
+    card_context_menu_requested = Signal(QModelIndex, QPoint)  # right-click on a valid card (index, global_pos)
 
     def __init__(self, model: VhubCardModel, delegate: VhubCardDelegate, parent: QWidget | None = None):
         super().__init__(parent)
@@ -2033,8 +2202,13 @@ class VhubCardView(QListView):
         self.verticalScrollBar().setSingleStep(36)
         self.setStyleSheet("QListView#vhubCardView { background: transparent; border: none; }")
         self.setAccessibleName("视频列表")
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_custom_context_menu)
+        self.clicked.connect(self.card_activated.emit)
 
         self._hovered_row: int = -1
+        self._dl_hovered_row: int = -1
+        self._dl_pressed_row: int = -1
         self._hover_vals: dict[int, float] = {}
         self._resolve_phase: float = 0.0
         self._last_ts: float | None = None
@@ -2047,6 +2221,7 @@ class VhubCardView(QListView):
         delegate.set_providers(
             hover_provider=self._hover_value_for,
             resolve_phase_provider=lambda: self._resolve_phase,
+            dl_hover_row_provider=lambda: self._dl_hovered_row,
         )
         self._unbind_theme: Callable[[], None] | None = None
         _bind_theme_changed(self, "apply_theme")
@@ -2082,6 +2257,61 @@ class VhubCardView(QListView):
         card_w = max(120, cell.width() - _CELL_PAD_X * 2)
         cover_top = cell.top() + _CELL_PAD_TOP - int(round(2.0 * hover_t))
         return QRect(card_left + 1, cover_top + 1, max(1, card_w - 2), max(1, self._cover_h - 2))
+
+    def set_cached_keys(self, keys: Sequence[str] | set[str] | frozenset[str] | None) -> None:
+        self._card_model.set_cached_keys(keys)
+        self._card_delegate.set_cached_keys(keys)
+        self.viewport().update()
+
+    def card_at_index(self, index: QModelIndex) -> Any | None:
+        if not index.isValid():
+            return None
+        return self._card_model.item_at(index.row())
+
+    def download_button_rect(self, option_rect: QRect | QRectF, *, hover_t: float = 0.0) -> QRect:
+        return self._card_delegate.download_button_rect(option_rect, hover_t=hover_t)
+
+    def download_button_rect_for_row(self, row: int) -> QRect:
+        """Return viewport-relative 28x28 quick-cache button rect for ``row``."""
+        if not (0 <= row < self._card_model.rowCount()):
+            return QRect()
+        cell = self.visualRect(self._card_model.index(row, 0))
+        if cell.isEmpty():
+            return QRect()
+        hover_t = self._hover_vals.get(row, 0.0)
+        return self._card_delegate.download_button_rect(cell, hover_t=hover_t)
+
+    def _is_point_in_download_button(self, index: QModelIndex, pos: QPoint) -> bool:
+        if not index.isValid():
+            return False
+        row = index.row()
+        if self._card_model.is_resolving(row):
+            return False
+        cell = self.visualRect(index)
+        if cell.isEmpty():
+            return False
+        hover_t = self._hover_vals.get(row, 0.0)
+        if self._card_delegate.download_button_rect(cell, hover_t=hover_t).contains(pos):
+            return True
+        if hover_t > 0.01 and self._card_delegate.download_button_rect(cell, hover_t=0.0).contains(pos):
+            return True
+        return False
+
+    def _set_dl_hovered_row(self, row: int) -> None:
+        if row == self._dl_hovered_row:
+            return
+        prev = self._dl_hovered_row
+        self._dl_hovered_row = row
+        for r in (prev, row):
+            if 0 <= r < self._card_model.rowCount():
+                self.update(self._card_model.index(r, 0))
+
+    def _on_custom_context_menu(self, pos: QPoint) -> None:
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return
+        global_pos = self.viewport().mapToGlobal(pos)
+        self.card_context_menu_requested.emit(idx, global_pos)
 
     def is_animating(self) -> bool:
         return bool(self._clock._active)
@@ -2210,8 +2440,12 @@ class VhubCardView(QListView):
                 pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
                 idx = self.indexAt(pos)
                 self._set_hovered_row(idx.row() if idx.isValid() else -1)
+                self._set_dl_hovered_row(
+                    idx.row() if (idx.isValid() and self._is_point_in_download_button(idx, pos)) else -1
+                )
             elif etype in (QEvent.Leave, QEvent.HoverLeave):
                 self._set_hovered_row(-1)
+                self._set_dl_hovered_row(-1)
         return super().eventFilter(watched, event)
 
     def _sync_grid_metrics(self) -> None:
@@ -2252,14 +2486,37 @@ class VhubCardView(QListView):
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self.indexAt(pos)
+            if idx.isValid() and self._is_point_in_download_button(idx, pos):
+                self._dl_pressed_row = idx.row()
+                event.accept()
+                return
+        self._dl_pressed_row = -1
         super().mousePressEvent(event)
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._dl_pressed_row >= 0:
+            pressed_row = self._dl_pressed_row
+            self._dl_pressed_row = -1
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self.indexAt(pos)
+            if idx.isValid() and idx.row() == pressed_row and self._is_point_in_download_button(idx, pos):
+                self.download_requested.emit(idx)
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self.indexAt(pos)
+            if idx.isValid() and self._is_point_in_download_button(idx, pos):
+                event.accept()
+                return
         super().mouseDoubleClickEvent(event)
         event.accept()
 
@@ -2278,6 +2535,8 @@ class VhubCardView(QListView):
     def hideEvent(self, event) -> None:  # noqa: N802
         had_hover = self._hovered_row != -1
         self._hovered_row = -1
+        self._dl_hovered_row = -1
+        self._dl_pressed_row = -1
         self._hover_vals.clear()
         self._clock.set_active(False)
         if had_hover:
@@ -2290,9 +2549,14 @@ class VhubCardView(QListView):
         if callable(unbind):
             unbind()
         self._hovered_row = -1
+        self._dl_hovered_row = -1
+        self._dl_pressed_row = -1
         self._hover_vals.clear()
         self._clock.close()
         self._card_delegate.clear_cache()
+
+
+VhubCardGrid = VhubCardView
 
 
 # --------------------------------------------------------------------------- _VhubHoverPreviewOverlay

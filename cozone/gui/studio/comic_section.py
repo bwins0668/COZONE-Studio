@@ -10,10 +10,12 @@ from collections.abc import Callable
 from dataclasses import replace
 import json
 import os
+from pathlib import Path
+import re
 import time
 import weakref
 
-from PySide6.QtCore import QAbstractAnimation, QObject, SIGNAL, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QAbstractAnimation, QObject, SIGNAL, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy,
@@ -28,7 +30,7 @@ from ...core.comic_mangadex import (
     RATINGS,
     MangaDexSource,
 )
-from ...core.comic_models import Chapter, ComicError, ComicItem, PageRef, natural_key
+from ...core.comic_models import Chapter, ComicError, ComicItem, PageRef, image_kind, natural_key
 from ...core.comic_open_sources import (
     OnlineSourceSpec,
     OpdsPseComicSource,
@@ -81,6 +83,17 @@ _SEARCH_HISTORY_MAX_ITEMS = 10
 _PAGE_CACHE_MAX = 24
 _PAGE_CACHE_TTL_S = 300.0
 _INTERACTIVE_TIMEOUT_S = 2.6
+_CACHE_CONFIRM_THRESHOLD = 50
+_KIND_TO_EXT: dict[str, str] = {
+    "jpeg": ".jpg",
+    "png": ".png",
+    "webp": ".webp",
+    "gif": ".gif",
+    "bmp": ".bmp",
+    "avif": ".avif",
+}
+_PICTURE_EXTS = frozenset({".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".avif", ".bmp"})
+_HASH_SUFFIX_RE = re.compile(r"__[0-9a-fA-F]{6,16}$")
 
 
 class _ComicGridShimmerSkeleton(ShimmerSkeleton):
@@ -228,6 +241,7 @@ def mount_comic_section(portal) -> "ComicSection":
 
 class ComicSection(DbSectionPage):
     section_key = KEY
+    _cache_event_sig = Signal(str, object)
 
     def __init__(self, parent: QWidget | None = None, *, host: QWidget | None = None, store: ComicStore | None = None,
                  local=None, online=None, webtoon=None, extra_sources: dict[str, object] | None = None):
@@ -250,6 +264,9 @@ class ComicSection(DbSectionPage):
         self._browse_gen: int = 0
         self._syncing_source_combo: bool = False
         self._active_menu: QMenu | None = None
+        self._ctx_menu: QMenu | None = None
+        self._unbind_cache_listener: Callable[[], None] | None = None
+        self._cache_listener_mgr = None
         self._pages: dict[str, tuple[str, object]] = {}      # what each source shows: (words, result)
         self._page_cache: OrderedDict[tuple[str, str, str, str, int, str], tuple[float, object]] = OrderedDict()
         self._interactive_timeout_s: float = _INTERACTIVE_TIMEOUT_S
@@ -306,7 +323,10 @@ class ComicSection(DbSectionPage):
         self.reader.page_changed.connect(self._on_reader_page_changed)
         self.reader.spread_offset_changed.connect(self._on_spread_offset_changed)
         self.reader.fullscreen_requested.connect(self.window_fullscreen_requested)
+        self.reader.cache_chapter_requested.connect(self._cache_current_chapter)
         self.stack.addWidget(self.reader)
+        self._cache_event_sig.connect(self._on_cache_event, Qt.QueuedConnection)
+        self._bind_cache_listener_safe()
         self._unbind_theme: Callable[[], None] | None = None
         self._bind_theme()
         self._apply_theme_styles()
@@ -394,6 +414,9 @@ class ComicSection(DbSectionPage):
             f"QFrame#comicOpdsBar QLabel#comicOpdsHint {{ color: {card_text}; }}"
         )
         _ = surface_fg
+        self.cache_local_button.setIcon(studio_theme.icon("download", "muted", 14, color_override=bg_muted))
+        self.cache_dir_button.setIcon(studio_theme.icon("folder", "muted", 14, color_override=bg_muted))
+        self.cache_queue_button.setIcon(studio_theme.icon("layers", "muted", 14, color_override=bg_muted))
         self.browse_skeleton.update()
         self.chapter_skeleton.update()
 
@@ -632,9 +655,21 @@ class ComicSection(DbSectionPage):
         lay.addLayout(head)
         row = QHBoxLayout()
         self.read_button = self._button("开始阅读", self._read_or_continue, primary=True)
+        self.cache_local_button = self._button("缓存到本地", self._cache_selected_or_default)
+        self.cache_local_button.setObjectName("comicCacheLocalBtn")
+        self.cache_local_button.setToolTip("缓存选中章节到本地")
+        self.cache_dir_button = self._button("缓存目录", self._pick_cache_directory)
+        self.cache_dir_button.setObjectName("comicCacheDirBtn")
+        self.cache_dir_button.setToolTip("选择本地缓存目录")
+        self.cache_queue_button = self._button("缓存队列", self._open_cache_dialog)
+        self.cache_queue_button.setObjectName("comicCacheQueueBtn")
+        self.cache_queue_button.setToolTip("打开本地缓存管理")
         self.download_button = self._button("下载选中章节", self._download_selected)
         self.select_button = self._button("全选本页", lambda: self.list.selectAll())
         row.addWidget(self.read_button)
+        row.addWidget(self.cache_local_button)
+        row.addWidget(self.cache_dir_button)
+        row.addWidget(self.cache_queue_button)
         row.addWidget(self.download_button)
         row.addWidget(self.select_button)
         row.addStretch(1)
@@ -650,6 +685,8 @@ class ComicSection(DbSectionPage):
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list.setAccessibleName("章节列表")
         self.list.itemActivated.connect(lambda i: self._open_chapter_from_list(i.data(_DATA)))
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._chapter_menu)
         self.chapter_body.addWidget(self.list)
         self.chapter_skeleton = _ComicChapterShimmerSkeleton(self.chapter_body, rows=6, card_height=46)
         self.chapter_body.addWidget(self.chapter_skeleton)
@@ -662,17 +699,20 @@ class ComicSection(DbSectionPage):
 
     # ------------------------------------------------------------ section protocol
     def _hide_popups(self) -> None:
-        menu, self._active_menu = self._active_menu, None
-        if menu is not None:
-            try:
-                menu.hide()
-                menu.close()
-                menu.deleteLater()
-            except RuntimeError:
-                pass
+        for attr in ("_active_menu", "_ctx_menu"):
+            menu = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if menu is not None:
+                try:
+                    menu.hide()
+                    menu.close()
+                    menu.deleteLater()
+                except RuntimeError:
+                    pass
         self.reader._hide_jump_popup()
 
     def on_enter(self, params: dict | None = None) -> None:
+        self._bind_cache_listener_safe()
         if params and isinstance(params.get("source"), str):
             req_src = str(params["source"]).strip()
             if req_src in self._source_specs:
@@ -714,6 +754,8 @@ class ComicSection(DbSectionPage):
             return
         self._db_section_shut = True
         self._hide_popups()
+        self._unbind_cache_events()
+        disconnect_all(self._cache_event_sig)
         if self._unbind_theme is not None:
             self._unbind_theme()
             self._unbind_theme = None
@@ -1624,8 +1666,17 @@ class ComicSection(DbSectionPage):
         self.cover.clear()
         local = item.source == "local"
         self.site_button.setText("打开所在文件夹" if local else "在原站打开")
-        for w in (self.download_button, self.select_button, self.refresh_button):
-            w.setVisible(item.source in ("mangadex", "mangadex_zh"))
+        # Legacy comic_downloads path stays strictly scoped to MangaDex (v0.93 test contract).
+        self.download_button.setVisible(item.source in ("mangadex", "mangadex_zh"))
+        for w in (
+            self.cache_local_button,
+            self.cache_dir_button,
+            self.cache_queue_button,
+            self.select_button,
+            self.refresh_button,
+        ):
+            w.setVisible(not local)
+        self._bind_cache_listener_safe()
         self.chapter_pager.set(1, False)
         self._sync_detail()
         self.stack.setCurrentIndex(1)
@@ -1663,16 +1714,49 @@ class ComicSection(DbSectionPage):
         return int(value) if value.isdecimal() else 1
 
     def _offline_chapters(self) -> None:
-        """Downloaded chapters are readable before (and without) any answer from the site."""
+        """Downloaded or locally cached chapters are readable before (and without) any answer from the site."""
         item = self._item
         if item is None or item.source == "local":
             return
+        rows: list[Chapter] = []
+        seen_ids: set[str] = set()
         dl_rows = self.store.downloads(item.id)
-        rows = [
-            Chapter(d.chapter, d.title, pages=d.pages)
-            for d in dl_rows
-            if comic_downloads.state_for(d, d.chapter).found
-        ]
+        for d in dl_rows:
+            if comic_downloads.state_for(d, d.chapter).found:
+                rows.append(Chapter(d.chapter, d.title, pages=d.pages))
+                seen_ids.add(d.chapter)
+        prefix = f"{item.id}::"
+        cached_tasks = []
+        try:
+            mgr = self._portal_cache_manager()
+            cached_tasks = mgr.list_tasks(section_key="comic", status_filter="completed")
+        except Exception:  # noqa: BLE001
+            cached_tasks = []
+        cached_rows: list[Chapter] = []
+        for task in cached_tasks:
+            if getattr(task, "source_key", "") != item.source:
+                continue
+            tid = str(getattr(task, "item_id", "") or "")
+            if not tid.startswith(prefix):
+                continue
+            ch_id = tid[len(prefix):]
+            if not ch_id or ch_id in seen_ids:
+                continue
+            if self._find_chapter_cached_path(item.source, item.id, ch_id) is None:
+                continue
+            raw_title = str(getattr(task, "title", "") or "")
+            sep_prefix = f"{item.title} - "
+            if item.title and raw_title.startswith(sep_prefix):
+                ch_title = raw_title[len(sep_prefix):].strip() or raw_title
+            elif " - " in raw_title:
+                ch_title = raw_title.split(" - ", 1)[1].strip() or raw_title
+            else:
+                ch_title = raw_title or ch_id
+            pages_n = max(0, int(getattr(task, "total_units", 0) or getattr(task, "done_units", 0) or 0))
+            cached_rows.append(Chapter(ch_id, ch_title, pages=pages_n))
+            seen_ids.add(ch_id)
+        cached_rows.sort(key=lambda c: natural_key(c.title or c.id))
+        rows.extend(cached_rows)
         if rows:
             self._set_chapters(rows)
 
@@ -1751,8 +1835,14 @@ class ComicSection(DbSectionPage):
                 parts.append("在原站阅读")
             elif not local:
                 s = self._states[c.id] = comic_downloads.state_for(by_ch.get(c.id), c.id)
-                parts.append({"ready": "已下载", "partial": f"已下载 {s.found}/{s.pages} 页",
-                              "missing": "等待下载或文件已移走"}.get(s.state, ""))
+                dl_badge = {"ready": "已下载", "partial": f"已下载 {s.found}/{s.pages} 页",
+                            "missing": "等待下载或文件已移走"}.get(s.state, "")
+                if dl_badge:
+                    parts.append(dl_badge)
+                if self._item is not None:
+                    cache_badge = self._chapter_cache_badge(self._item.source, self._item.id, c.id)
+                    if cache_badge:
+                        parts.append(cache_badge)
             row.setText("   ·   ".join(p for p in parts if p))
             row.setToolTip(row.text())
         self._sync_detail()
@@ -1783,6 +1873,7 @@ class ComicSection(DbSectionPage):
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _back_to_browse(self) -> None:
+        self._hide_popups()
         self._cancel()
         self._clear_preload()
         self._after_load = None
@@ -1818,6 +1909,589 @@ class ComicSection(DbSectionPage):
         return QMessageBox.question(self, "下载章节", f"要把 {n} 话加入下载吗？",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
+    # ------------------------------------------------------------ portal cache (all online sources)
+    @staticmethod
+    def _cache_item_id(comic_id: str, chapter_id: str) -> str:
+        return f"{comic_id}::{chapter_id}"
+
+    @staticmethod
+    def _cache_task_id(source_key: str, comic_id: str, chapter_id: str) -> str:
+        return f"comic:{source_key}:{comic_id}::{chapter_id}"
+
+    def _unbind_cache_events(self) -> None:
+        unbind, self._unbind_cache_listener = self._unbind_cache_listener, None
+        self._cache_listener_mgr = None
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _portal_cache_manager(self):
+        from ...core.db_cache_manager import shared_portal_cache_manager
+
+        mgr = shared_portal_cache_manager()
+        self._ensure_cache_listener(mgr)
+        return mgr
+
+    def _ensure_cache_listener(self, mgr=None):
+        if self._db_section_shut:
+            return None
+        if mgr is None:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            mgr = shared_portal_cache_manager()
+        if mgr is self._cache_listener_mgr and self._unbind_cache_listener is not None:
+            return mgr
+        self._unbind_cache_events()
+        ref = weakref.ref(self)
+
+        def _on_mgr_event(event: str, payload: object = None) -> None:
+            sec = ref()
+            if sec is None or sec._db_section_shut:
+                return
+            try:
+                sec._cache_event_sig.emit(str(event or ""), payload)
+            except RuntimeError:
+                pass
+
+        self._unbind_cache_listener = mgr.add_listener(_on_mgr_event)
+        self._cache_listener_mgr = mgr
+        return mgr
+
+    def _bind_cache_listener_safe(self) -> None:
+        if self._db_section_shut:
+            return
+        try:
+            self._ensure_cache_listener()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_cache_event(self, event: str, payload: object) -> None:
+        if self._db_section_shut:
+            return
+        if event == "settings_changed":
+            return
+        if payload is not None and hasattr(payload, "section_key"):
+            if getattr(payload, "section_key", "") != "comic":
+                return
+            if self._item is not None:
+                p_src = str(getattr(payload, "source_key", "") or "")
+                p_item = str(getattr(payload, "item_id", "") or "")
+                if p_src and p_item and (p_src != self._item.source or not p_item.startswith(f"{self._item.id}::")):
+                    return
+        self.refresh_cache_badges()
+        if (
+            self.stack.currentWidget() is self.reader
+            and self._item is not None
+            and self._chapter is not None
+            and payload is not None
+            and getattr(payload, "status", "") == "completed"
+            and getattr(payload, "task_id", "") == self._cache_task_id(self._item.source, self._item.id, self._chapter.id)
+        ):
+            self.reader.show_notice("当前章节已缓存到本地")
+
+    def _find_chapter_cached_path(self, source_key: str, comic_id: str, chapter_id: str) -> Path | None:
+        if not source_key or source_key == "local" or not comic_id or not chapter_id:
+            return None
+        try:
+            return self._portal_cache_manager().find_cached_path(
+                "comic", source_key, self._cache_item_id(comic_id, chapter_id)
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _get_chapter_cache_task(self, source_key: str, comic_id: str, chapter_id: str):
+        if not source_key or source_key == "local" or not comic_id or not chapter_id:
+            return None
+        try:
+            return self._portal_cache_manager().get_task(self._cache_task_id(source_key, comic_id, chapter_id))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _is_chapter_caching(self, source_key: str, comic_id: str, chapter_id: str) -> bool:
+        task = self._get_chapter_cache_task(source_key, comic_id, chapter_id)
+        return task is not None and getattr(task, "status", "") in ("queued", "running")
+
+    def _chapter_cache_badge(self, source_key: str, comic_id: str, chapter_id: str) -> str:
+        if self._find_chapter_cached_path(source_key, comic_id, chapter_id) is not None:
+            return "已缓存"
+        task = self._get_chapter_cache_task(source_key, comic_id, chapter_id)
+        if task is None:
+            return ""
+        status = str(getattr(task, "status", "") or "")
+        if status == "running":
+            pct = int(round(float(getattr(task, "progress_pct", 0.0) or 0.0)))
+            return f"缓存中 {pct}%" if pct > 0 else "缓存中"
+        if status == "queued":
+            return "等待缓存"
+        if status == "paused":
+            return "缓存暂停"
+        return ""
+
+    def _resolve_offline_chapter(self, source_key: str, comic_id: str, chapter_id: str) -> str | None:
+        """Return a valid local .cbz file or image folder path if the chapter is ready offline."""
+        if not source_key or source_key == "local":
+            return None
+        cached_path = self._find_chapter_cached_path(source_key, comic_id, chapter_id)
+        if cached_path is not None:
+            return str(cached_path)
+        offline = comic_downloads.state(self.store, chapter_id)
+        if offline is not None and offline.state == "ready" and offline.folder:
+            return str(offline.folder)
+        return None
+
+    def _sync_reader_cache_state(self) -> None:
+        if self._db_section_shut:
+            return
+        item, chapter = self._item, self._chapter
+        if item is None or chapter is None:
+            return
+        if item.source == "local":
+            self.reader.set_cache_state(available=False, cached=False, in_progress=False)
+            return
+        is_cached = self._resolve_offline_chapter(item.source, item.id, chapter.id) is not None
+        is_caching = False if is_cached else self._is_chapter_caching(item.source, item.id, chapter.id)
+        self.reader.set_cache_state(available=True, cached=is_cached, in_progress=is_caching)
+
+    def refresh_cache_badges(self) -> None:
+        if self._db_section_shut:
+            return
+        if self._item is not None and self.list.count() > 0:
+            self._refresh_states()
+        if self.stack.currentWidget() is self.reader:
+            self._sync_reader_cache_state()
+
+    def refresh_cache_dir_hint(self) -> None:
+        if self._db_section_shut:
+            return
+        try:
+            out_dir = self._portal_cache_manager().effective_output_dir()
+        except Exception:  # noqa: BLE001
+            return
+        if self._item is not None and self.stack.currentIndex() == 1:
+            self.detail_state.set(f"当前缓存目录：{out_dir}")
+
+    def _build_page_fetcher(self, source_key: str, chapter_id: str) -> Callable:
+        """Build a cancel- and progress-aware page fetcher reusing the source's exact session/headers."""
+        source = self._source(source_key)
+
+        def _report_progress(progress_cb, done: int, total: int, bytes_acc: int) -> None:
+            if not callable(progress_cb):
+                return
+            try:
+                progress_cb(done, total, bytes_acc)
+            except TypeError:
+                try:
+                    progress_cb(done, total)
+                except TypeError:
+                    pass
+
+        def _fetch(progress_cb=None, cancel_check=None) -> list[tuple[str, bytes]]:
+            stop = cancel_check if callable(cancel_check) else (lambda: False)
+            if stop():
+                return []
+            try:
+                page_refs = source.pages(chapter_id, stop)
+            except ComicError as exc:
+                if exc.kind == "cancelled" and stop():
+                    return []
+                raise
+            if not page_refs or stop():
+                return []
+            total = len(page_refs)
+            width = 4 if total >= 1000 else 3
+            bytes_acc = 0
+            _report_progress(progress_cb, 0, total, 0)
+            pages_out: list[tuple[str, bytes]] = []
+            for idx, page_ref in enumerate(page_refs):
+                if stop():
+                    return []
+                try:
+                    data = source.read(page_ref, stop)
+                except ComicError as exc:
+                    if exc.kind == "cancelled" and stop():
+                        return []
+                    raise
+                if stop():
+                    return []
+                ext = _KIND_TO_EXT.get(image_kind(data), "")
+                if not ext and page_ref.name:
+                    raw_ext = os.path.splitext(page_ref.name)[1].lower()
+                    if raw_ext in _PICTURE_EXTS:
+                        ext = ".jpg" if raw_ext in (".jpeg", ".jfif") else raw_ext
+                if not ext:
+                    ext = ".jpg"
+                pages_out.append((f"{idx + 1:0{width}d}{ext}", data))
+                bytes_acc += len(data)
+                _report_progress(progress_cb, idx + 1, total, bytes_acc)
+            return pages_out
+
+        return _fetch
+
+    def _build_cover_fetcher(self, source_key: str, cover_url: str) -> Callable[[], bytes | None] | None:
+        if not cover_url or source_key == "local":
+            return None
+        source = self._source(source_key)
+        cover_fn = getattr(source, "cover", None)
+        if not callable(cover_fn):
+            return None
+
+        def _fetch_cover() -> bytes | None:
+            try:
+                data = cover_fn(cover_url, lambda: False)
+                return bytes(data) if data else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        return _fetch_cover
+
+    def _confirm_cache(self, n: int) -> bool:
+        return QMessageBox.question(
+            self,
+            "缓存章节",
+            f"要把 {n} 话加入本地缓存吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) == QMessageBox.Yes
+
+    def _enqueue_chapters_to_cache(
+        self,
+        chapters: list[Chapter],
+        *,
+        custom_output_dir: str = "",
+        comic_format: str = "",
+        feedback_in_reader: bool = False,
+        skip_confirm: bool = False,
+    ) -> tuple[int, int, int, int]:
+        item = self._item
+        if item is None or item.source == "local":
+            return (0, 0, 0, 0)
+        unique: list[Chapter] = []
+        seen_ids: set[str] = set()
+        for ch in chapters:
+            if ch is None or ch.id in seen_ids:
+                continue
+            seen_ids.add(ch.id)
+            unique.append(ch)
+        readable = [c for c in unique if not c.external_url]
+        external_n = len(unique) - len(readable)
+        if not readable:
+            msg = "所选章节只能在原站看" if external_n else "没有可缓存的章节"
+            if feedback_in_reader:
+                self.reader.show_notice(msg)
+            else:
+                self.detail_state.set(msg)
+            return (0, 0, 0, external_n)
+        if not skip_confirm and len(readable) > _CACHE_CONFIRM_THRESHOLD and not self._confirm_cache(len(readable)):
+            return (0, 0, 0, external_n)
+        mgr = self._portal_cache_manager()
+        queued = cached = in_queue = 0
+        for ch in readable:
+            _task, tag = mgr.enqueue_comic_chapter(
+                source_key=item.source,
+                comic_id=item.id,
+                comic_title=item.title or item.id,
+                chapter_id=ch.id,
+                chapter_title=ch.title or ch.id,
+                page_fetcher=self._build_page_fetcher(item.source, ch.id),
+                cover_url=item.cover,
+                cover_fetcher=self._build_cover_fetcher(item.source, item.cover),
+                custom_output_dir=custom_output_dir,
+                comic_format=comic_format,
+            )
+            if tag in ("queued", "requeued"):
+                queued += 1
+            elif tag == "already_cached":
+                cached += 1
+            elif tag == "already_queued":
+                in_queue += 1
+        if (queued or cached or in_queue) and not self.store.problem:
+            self.store.add(item)
+        if feedback_in_reader:
+            if queued:
+                self.reader.show_notice("已加入本地缓存队列")
+            elif cached:
+                self.reader.show_notice("当前章节已缓存到本地")
+            elif in_queue:
+                self.reader.show_notice("当前章节已在缓存队列中")
+            self._sync_reader_cache_state()
+        else:
+            parts = [
+                f"已加入本地缓存 {queued} 话" if queued else "",
+                f"{cached} 话已缓存到本地" if cached else "",
+                f"{in_queue} 话已在缓存队列" if in_queue else "",
+                f"{external_n} 话只能在原站看" if external_n else "",
+            ]
+            self._refresh_states()
+            self.detail_state.set("，".join(p for p in parts if p))
+        return (queued, cached, in_queue, external_n)
+
+    def _cache_selected_or_default(self) -> None:
+        """Cache selected chapters; when none selected, cache current row or first uncached chapter."""
+        item = self._item
+        if item is None or item.source == "local":
+            return
+        selected = [i.data(_DATA) for i in self.list.selectedItems() if i.data(_DATA) is not None]
+        if selected:
+            self._enqueue_chapters_to_cache(selected)
+            return
+        readable = [c for c in self._chapters if not c.external_url]
+        if not readable:
+            self.detail_state.set("没有可缓存的章节")
+            return
+        cur_row = self.list.currentItem()
+        cur_ch = cur_row.data(_DATA) if cur_row is not None else None
+        if cur_ch is not None and not cur_ch.external_url:
+            target = cur_ch
+        else:
+            target = next(
+                (c for c in readable if self._find_chapter_cached_path(item.source, item.id, c.id) is None),
+                readable[0],
+            )
+        self._enqueue_chapters_to_cache([target])
+
+    def _cache_all_chapters(self) -> None:
+        item = self._item
+        if item is None or item.source == "local":
+            return
+        if not self._chapters:
+            self.detail_state.set("没有可缓存的章节")
+            return
+        self._enqueue_chapters_to_cache(list(self._chapters))
+
+    def _cache_current_chapter(self) -> None:
+        item, chapter = self._item, self._chapter
+        if item is None or chapter is None or item.source == "local":
+            self.reader.show_notice("当前已是本地文件")
+            return
+        self._enqueue_chapters_to_cache([chapter], feedback_in_reader=True)
+
+    def _cache_chapters_to_custom_dir(self, chapters: list[Chapter]) -> None:
+        from .db_cache_drawer import pick_portal_cache_directory
+
+        chosen = pick_portal_cache_directory(
+            self,
+            manager=self._portal_cache_manager(),
+            title="选择本章缓存目录",
+            persist=False,
+        )
+        if not chosen:
+            return
+        self._enqueue_chapters_to_cache(chapters, custom_output_dir=chosen)
+
+    def _pick_cache_directory(self) -> None:
+        from .db_cache_drawer import pick_portal_cache_directory
+
+        chosen = pick_portal_cache_directory(self, manager=self._portal_cache_manager(), persist=True)
+        if chosen:
+            self.detail_state.set(f"缓存目录已设为：{chosen}")
+
+    def _open_cache_dialog(self) -> None:
+        from .db_cache_drawer import _find_portal_ancestor, open_portal_cache_dialog
+
+        has_portal = _find_portal_ancestor(self) is not None
+        dlg = open_portal_cache_dialog(self, section_key="comic")
+        if not has_portal and dlg is not None and hasattr(dlg, "open_item_requested"):
+            try:
+                dlg.open_item_requested.connect(self._on_cache_dialog_open_item, Qt.UniqueConnection)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _on_cache_dialog_open_item(self, section_key: str, source_key: str, item_id: str, output_path: str) -> None:
+        if section_key == "comic" and not self._db_section_shut:
+            self.open_cached_item(source_key, item_id, output_path)
+
+    def _open_cached_path_in_explorer(self, path: str | Path) -> bool:
+        from .db_cache_drawer import open_path_in_explorer
+
+        return bool(open_path_in_explorer(path))
+
+    def _build_chapter_menu(self, chapter: Chapter) -> QMenu:
+        menu = QMenu(self)
+        item = self._item
+        local = item is None or item.source == "local"
+        offline_path = (
+            None
+            if local or item is None
+            else self._resolve_offline_chapter(item.source, item.id, chapter.id)
+        )
+        read_label = "离线阅读" if (not local and offline_path is not None) else "开始阅读"
+        menu.addAction(read_label, lambda ch=chapter: self._open_chapter_from_list(ch))
+        if not local and item is not None:
+            if not chapter.external_url:
+                menu.addAction("缓存本章到本地", lambda ch=chapter: self._enqueue_chapters_to_cache([ch]))
+                menu.addAction("选择目录并缓存…", lambda ch=chapter: self._cache_chapters_to_custom_dir([ch]))
+            act_all = menu.addAction("缓存全部章节", self._cache_all_chapters)
+            act_all.setEnabled(any(not c.external_url for c in self._chapters))
+            if offline_path is not None:
+                menu.addAction("打开所在目录", lambda p=offline_path: self._open_cached_path_in_explorer(p))
+            menu.addSeparator()
+            menu.addAction("打开缓存管理", self._open_cache_dialog)
+        elif local:
+            menu.addAction("打开所在目录", lambda p=chapter.id: self._open_cached_path_in_explorer(p))
+        return menu
+
+    def _chapter_menu(self, at) -> None:
+        row = self.list.itemAt(at)
+        if row is None or self._item is None:
+            return
+        chapter: Chapter | None = row.data(_DATA)
+        if chapter is None:
+            return
+        self._hide_popups()
+        menu = self._build_chapter_menu(chapter)
+        self._ctx_menu = menu
+        try:
+            menu.exec(self.list.viewport().mapToGlobal(at))
+        finally:
+            if self._ctx_menu is menu:
+                self._ctx_menu = None
+            try:
+                menu.hide()
+                menu.close()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _open_local_path_in_reader(
+        self,
+        local_path: Path,
+        *,
+        item: ComicItem,
+        chapter: Chapter,
+        start: int | None = None,
+    ) -> None:
+        seen = self.store.progress(item.source, item.id)
+        if start is None:
+            start = seen.page if seen is not None and seen.chapter == chapter.id else 0
+        line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
+        target = str(local_path)
+        self._clear_preload()
+
+        def done(pages_out) -> None:
+            self.reader.flush()
+            self._chapter, self._reading_local = chapter, True
+            read_list = self._active_read_chapters()
+            at = self._position(chapter.id, read_list)
+            style = self._source(item.source)
+            credit = "" if item.source == "local" else getattr(style, "title", item.source) + (
+                f" · {chapter.group}" if chapter.group else ""
+            )
+            self.stack.setCurrentWidget(self.reader)
+            read_page = self._read_chapter_page if self._read_chapters else self._browse_chapter_page
+            read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
+            has_prev = self._neighbour(at, -1, read_list) is not None or (item.source != "local" and read_page > 1)
+            has_next = self._neighbour(at, 1, read_list) is not None or (item.source != "local" and read_has_next)
+            self._opening_chapter = True
+            try:
+                self.reader.open(
+                    f"{chapter.title} · {item.title}",
+                    pages_out,
+                    self.local.read,
+                    start=start,
+                    mode=seen.mode if seen else getattr(style, "reading", "single"),
+                    rtl=seen.rtl if seen else getattr(style, "right_to_left", False),
+                    credit=credit,
+                    has_prev=has_prev,
+                    has_next=has_next,
+                    spread_offset=self.store.spread_offset(item.source, item.id),
+                    can_cache=(item.source != "local"),
+                    is_cached=(item.source != "local"),
+                    is_caching=False,
+                )
+            finally:
+                self._opening_chapter = False
+            if not self.store.problem:
+                self.store.add(item)
+
+        def work(stop):
+            pages_out = self.local.pages(target, stop)
+            if not pages_out:
+                raise ComicError("本地缓存中没有可阅读的图片", "missing")
+            return pages_out
+
+        self._run(
+            work,
+            done,
+            line,
+            "正在打开本地缓存…",
+            lambda: self._open_local_path_in_reader(local_path, item=item, chapter=chapter, start=start),
+        )
+
+    def open_cached_item(self, source_key: str, item_id: str, output_path: str) -> bool:
+        """Open a locally cached .cbz archive or image folder directly in ComicReader (zero network)."""
+        if self._db_section_shut:
+            return False
+        self._hide_popups()
+        src_key = str(source_key or "").strip() or "local"
+        raw_id = str(item_id or "").strip()
+        path = Path(str(output_path or "").strip()) if str(output_path or "").strip() else None
+        if path is None or not path.exists():
+            if src_key != "local" and raw_id:
+                try:
+                    path = self._portal_cache_manager().find_cached_path("comic", src_key, raw_id)
+                except Exception:  # noqa: BLE001
+                    path = None
+        if path is None or not path.exists():
+            line = self.detail_state if self.stack.currentIndex() == 1 else self.state
+            line.set("本地缓存文件不存在或已被移动")
+            return False
+
+        if "::" in raw_id:
+            comic_id, chapter_id = raw_id.split("::", 1)
+        else:
+            comic_id, chapter_id = (raw_id or str(path)), (raw_id or str(path))
+
+        comic_title = ""
+        chapter_title = ""
+        if src_key != "local" and raw_id:
+            task = self._get_chapter_cache_task(src_key, comic_id, chapter_id)
+            if task is not None and getattr(task, "title", ""):
+                t_text = str(task.title)
+                if " - " in t_text:
+                    comic_title, chapter_title = (part.strip() for part in t_text.split(" - ", 1))
+                else:
+                    chapter_title = t_text.strip()
+        if not chapter_title:
+            raw_stem = path.stem if path.is_file() else path.name
+            chapter_title = _HASH_SUFFIX_RE.sub("", raw_stem).strip() or raw_stem or chapter_id
+        if not comic_title:
+            comic_title = path.parent.name or comic_id
+
+        if self._item is None or self._item.source != src_key or self._item.id != comic_id:
+            self._item = ComicItem(src_key, comic_id, comic_title)
+            self._chapters, self._states = [], {}
+            self._browse_chapter_page = 1
+            self._browse_chapter_has_next = False
+            self._read_chapters = []
+            self._read_chapter_page = 1
+            self._read_chapter_has_next = False
+            self.name.set_full(self._item.title)
+            self.about.setText("")
+            self.cover.clear()
+            local = src_key == "local"
+            self.site_button.setText("打开所在文件夹" if local else "在原站打开")
+            self.download_button.setVisible(src_key in ("mangadex", "mangadex_zh"))
+            for w in (
+                self.cache_local_button,
+                self.cache_dir_button,
+                self.cache_queue_button,
+                self.select_button,
+                self.refresh_button,
+            ):
+                w.setVisible(not local)
+            self.chapter_pager.set(1, False)
+            self._offline_chapters()
+
+        chapter = next((c for c in self._chapters if c.id == chapter_id), None)
+        if chapter is None:
+            chapter = Chapter(chapter_id, chapter_title)
+            self._set_chapters([*self._chapters, chapter])
+        self._set_read_context(self._chapters, max(1, self._browse_chapter_page), self._browse_chapter_has_next)
+        self._open_local_path_in_reader(path, item=self._item, chapter=chapter)
+        return True
+
     # ------------------------------------------------------------ reading
     def _read_hint_page(self, item: ComicItem) -> int:
         if item.source == "local":
@@ -1841,8 +2515,7 @@ class ComicSection(DbSectionPage):
             self._open_chapter(known, start=seen.page)
             return
 
-        offline = comic_downloads.state(self.store, seen.chapter)
-        if offline is not None and offline.state == "ready":
+        if self._resolve_offline_chapter(item.source, item.id, seen.chapter) is not None:
             known = (
                 next((c for c in self._read_chapters if c.id == seen.chapter), None)
                 or next((c for c in self._chapters if c.id == seen.chapter), None)
@@ -2007,10 +2680,10 @@ class ComicSection(DbSectionPage):
         if self._preloaded_chapter is not None and self._preloaded_chapter[:2] == key:
             return
         self._clear_preload()
-        offline = comic_downloads.state(self.store, next_ch.id) if source_key != "local" else None
-        ready = offline is not None and offline.state == "ready"
+        offline_target = self._resolve_offline_chapter(source_key, book_id, next_ch.id)
+        ready = offline_target is not None
         source = self.local if ready else self._source(source_key)
-        target = offline.folder if ready else next_ch.id
+        target = offline_target if ready else next_ch.id
         self._preload_inflight = key
         worker = FnWorker(lambda stop, src=source, tgt=target: src.pages(tgt, stop), abandon=True)
         self._preload_worker = worker
@@ -2072,10 +2745,10 @@ class ComicSection(DbSectionPage):
         seen = self.store.progress(item.source, item.id)
         if start is None:
             start = seen.page if seen is not None and seen.chapter == chapter.id else 0
-        offline = comic_downloads.state(self.store, chapter.id) if item.source != "local" else None
-        ready = offline is not None and offline.state == "ready"
+        offline_target = self._resolve_offline_chapter(item.source, item.id, chapter.id)
+        ready = offline_target is not None
         source = self.local if ready else self._source(item.source)
-        target = offline.folder if ready else chapter.id
+        target = offline_target if ready else chapter.id
         line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
 
         def done(payload) -> None:
@@ -2093,6 +2766,15 @@ class ComicSection(DbSectionPage):
             read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
             has_prev = self._neighbour(at, -1, read_list) is not None or (item.source != "local" and read_page > 1)
             has_next = self._neighbour(at, 1, read_list) is not None or (item.source != "local" and read_has_next)
+            actual_cached = (
+                item.source != "local"
+                and (ready or self._resolve_offline_chapter(item.source, item.id, actual_chapter.id) is not None)
+            )
+            actual_caching = (
+                False
+                if (item.source == "local" or actual_cached)
+                else self._is_chapter_caching(item.source, item.id, actual_chapter.id)
+            )
             self._opening_chapter = True
             try:
                 self.reader.open(
@@ -2106,6 +2788,9 @@ class ComicSection(DbSectionPage):
                     has_prev=has_prev,
                     has_next=has_next,
                     spread_offset=self.store.spread_offset(item.source, item.id),
+                    can_cache=(item.source != "local"),
+                    is_cached=actual_cached,
+                    is_caching=actual_caching,
                 )
             finally:
                 self._opening_chapter = False
@@ -2240,6 +2925,7 @@ class ComicSection(DbSectionPage):
         self.list.setFocus()
 
     def hideEvent(self, e) -> None:  # noqa: N802
+        self._hide_popups()
         self._preload_defer_timer.stop()
         self.reader.flush()
         self.reader._save.stop()

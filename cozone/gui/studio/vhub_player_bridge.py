@@ -194,10 +194,15 @@ class VhubPlayerBridge(QObject):
         *,
         proxy_getter: Callable[[], str | None] | None = None,
         parent: QObject | None = None,
+        section_key: str = "",
+        cover_fetcher_factory: Callable[[Any], Callable[[], bytes | None] | None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._host = host
         self._custom_proxy_getter = proxy_getter
+        self._section_key: str = str(section_key or "").strip()
+        self._cover_fetcher_factory = cover_fetcher_factory
+        self._cache_ctx: dict[str, Any] | None = None
         self._window: JavdbPlayerWindow | None = None
         self._current_item: Any | None = None
         self._item_by_vod_id: dict[str, Any] = {}
@@ -505,7 +510,176 @@ class VhubPlayerBridge(QObject):
             return False
 
         self._current_item = item
+        self._populate_stream_cache_context(window, item, stream, candidates[0].url, headers, cinema_item)
         self._wire_subtitles(window, stream, play_gen)
+        self.playback_started.emit(item)
+        return True
+
+    def set_cache_options(
+        self,
+        *,
+        section_key: str = "",
+        cover_fetcher_factory: Callable[[Any], Callable[[], bytes | None] | None] | None = None,
+    ) -> None:
+        """Configure default portal section key and optional per-item cover fetcher factory."""
+        if section_key:
+            self._section_key = str(section_key).strip()
+        if cover_fetcher_factory is not None:
+            self._cover_fetcher_factory = cover_fetcher_factory
+
+    def set_cache_context(
+        self,
+        *,
+        section_key: str,
+        source_key: str,
+        item_id: str,
+        title: str,
+        stream_url: str,
+        headers: dict[str, str] | None = None,
+        cover_url: str = "",
+        cover_fetcher: Callable[[], bytes | None] | None = None,
+        is_preview: bool = False,
+        is_local: bool = False,
+    ) -> None:
+        """Set or override the active player window's local-cache context."""
+        clean_url = str(stream_url or "").strip()
+        local_flag = bool(is_local) or clean_url.lower().startswith("file:")
+        self._cache_ctx = {
+            "section_key": str(section_key or "").strip() or self._section_key or "vhub",
+            "source_key": str(source_key or "").strip(),
+            "item_id": str(item_id or "").strip(),
+            "title": str(title or "").strip(),
+            "stream_url": clean_url,
+            "headers": dict(headers or {}),
+            "cover_url": str(cover_url or "").strip(),
+            "cover_fetcher": cover_fetcher,
+            "is_preview": bool(is_preview),
+            "is_local": local_flag,
+        }
+        win = self._window
+        if win is not None and hasattr(win, "set_cache_context"):
+            win.set_cache_context(
+                section_key=str(self._cache_ctx["section_key"]),
+                source_key=str(self._cache_ctx["source_key"]),
+                item_id=str(self._cache_ctx["item_id"]),
+                title=str(self._cache_ctx["title"]),
+                stream_url=clean_url,
+                headers=dict(headers or {}),
+                cover_url=str(self._cache_ctx["cover_url"]),
+                cover_fetcher=cover_fetcher,
+                is_preview=bool(is_preview),
+                is_local=local_flag,
+            )
+
+    def _populate_stream_cache_context(
+        self,
+        window: JavdbPlayerWindow,
+        item: Any,
+        stream: Any,
+        active_url: str,
+        headers: dict[str, str],
+        cinema_item: CinemaItem,
+    ) -> None:
+        site_key = str(getattr(item, "site_key", "") or "").strip()
+        eff_section = self._section_key or ("p5vod" if site_key == "p5vod" else "vhub")
+        eff_source = site_key or eff_section
+        item_id = (
+            str(getattr(item, "video_id", "") or "").strip()
+            or str(getattr(item, "url", "") or "").strip()
+            or cinema_item.vod_id
+        )
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+        cover_fetcher = None
+        if callable(self._cover_fetcher_factory):
+            try:
+                cover_fetcher = self._cover_fetcher_factory(item)
+            except Exception:  # noqa: BLE001
+                cover_fetcher = None
+        is_preview = bool(getattr(stream, "is_preview", False))
+        self.set_cache_context(
+            section_key=eff_section,
+            source_key=eff_source,
+            item_id=item_id,
+            title=cinema_item.title,
+            stream_url=active_url,
+            headers=headers,
+            cover_url=cover_url,
+            cover_fetcher=cover_fetcher,
+            is_preview=is_preview,
+            is_local=active_url.lower().startswith("file:"),
+        )
+
+    def play_local_file(
+        self,
+        item: Any,
+        local_path: str | Path,
+        *,
+        queue: Sequence[Any] = (),
+        section_key: str = "",
+    ) -> bool:
+        """Open a locally cached video file directly via ``file://`` with zero network traffic."""
+        if self._shut or item is None:
+            return False
+        path_obj = Path(str(local_path or ""))
+        if not path_obj.is_file():
+            return False
+        file_url = QUrl.fromLocalFile(str(path_obj.resolve())).toString()
+        if not file_url:
+            return False
+
+        self.cancel_pending(bump_generation=True)
+        window = self._ensure_window()
+        cinema_item = self._to_cinema_item(item)
+        if queue:
+            self._populate_queue(window, cinema_item, queue)
+
+        queue_len = len(getattr(window, "_queue", ()) or ()) if hasattr(window, "_queue") else len(queue)
+        if queue_len <= 1 and hasattr(window, "set_panel_wanted"):
+            try:
+                window.set_panel_wanted(False)
+            except Exception:  # noqa: BLE001
+                pass
+
+        cand = JavdbStreamCandidate(
+            url=file_url,
+            label="本地缓存",
+            kind="full",
+            mime="video/mp4",
+            quality="本地",
+            referer="",
+        )
+        started = bool(
+            window.play(
+                cinema_item,
+                (cand,),
+                index=0,
+                is_preview=False,
+                headers_for=lambda _u: {},
+            )
+        )
+        if not started:
+            return False
+
+        self._current_item = item
+        site_key = str(getattr(item, "site_key", "") or "").strip()
+        eff_section = str(section_key or self._section_key or ("p5vod" if site_key == "p5vod" else "vhub")).strip()
+        eff_source = site_key or eff_section
+        item_id = (
+            str(getattr(item, "video_id", "") or "").strip()
+            or str(getattr(item, "url", "") or "").strip()
+            or cinema_item.vod_id
+        )
+        self.set_cache_context(
+            section_key=eff_section,
+            source_key=eff_source,
+            item_id=item_id,
+            title=cinema_item.title,
+            stream_url=file_url,
+            headers={},
+            cover_url=str(getattr(item, "cover_url", "") or "").strip(),
+            is_preview=False,
+            is_local=True,
+        )
         self.playback_started.emit(item)
         return True
 
@@ -513,6 +687,7 @@ class VhubPlayerBridge(QObject):
         """Stop active playback and hide the player window without permanently shutting down the bridge."""
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._cache_ctx = None
         win = self._window
         if win is None:
             return
@@ -533,6 +708,7 @@ class VhubPlayerBridge(QObject):
         """Stop active playback without destroying the standalone player window."""
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._cache_ctx = None
         win = self._window
         if win is None:
             return
@@ -566,6 +742,7 @@ class VhubPlayerBridge(QObject):
         win = self._window
         self._window = None
         self._current_item = None
+        self._cache_ctx = None
         self._item_by_vod_id.clear()
         self._vod_id_by_identity.clear()
         self._host = None
@@ -573,6 +750,7 @@ class VhubPlayerBridge(QObject):
         if win is not None:
             _safe_disconnect(getattr(win, "resolve_requested", None), self._on_player_resolve_requested)
             _safe_disconnect(getattr(win, "closed", None), self._on_player_closed)
+            _safe_disconnect(getattr(win, "cache_requested", None), self._on_player_cache_requested)
             try:
                 if hasattr(win, "shutdown"):
                     win.shutdown()
@@ -615,9 +793,58 @@ class VhubPlayerBridge(QObject):
             win = JavdbPlayerWindow(self._resolve_proxy, parent_window=parent_win)
             win.resolve_requested.connect(self._on_player_resolve_requested)
             win.closed.connect(self._on_player_closed)
+            if hasattr(win, "cache_requested"):
+                win.cache_requested.connect(self._on_player_cache_requested)
             self._window = win
             self.apply_theme()
         return self._window
+
+    def _on_player_cache_requested(self) -> None:
+        if self._shut:
+            return
+        win = self._window
+        ctx = win.cache_context() if (win is not None and hasattr(win, "cache_context")) else None
+        if ctx is None:
+            ctx = dict(self._cache_ctx) if self._cache_ctx is not None else None
+        if not ctx:
+            if win is not None and hasattr(win, "set_cache_status_hint"):
+                win.set_cache_status_hint("当前无可缓存的视频", level="info")
+            return
+        stream_url = str(ctx.get("stream_url") or "").strip()
+        if bool(ctx.get("is_local")) or stream_url.lower().startswith("file:"):
+            if win is not None and hasattr(win, "set_cache_status_hint"):
+                win.set_cache_status_hint("当前已是本地缓存文件", level="info")
+            return
+        if not stream_url:
+            if win is not None and hasattr(win, "set_cache_status_hint"):
+                win.set_cache_status_hint("当前视频暂无可缓存地址", level="warn")
+            return
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            mgr = shared_portal_cache_manager()
+            _task, outcome = mgr.enqueue_video(
+                section_key=str(ctx.get("section_key") or self._section_key or "vhub"),
+                source_key=str(ctx.get("source_key") or self._section_key or "vhub"),
+                item_id=str(ctx.get("item_id") or ""),
+                title=str(ctx.get("title") or "视频"),
+                stream_url=stream_url,
+                headers=dict(ctx.get("headers") or {}),
+                cover_url=str(ctx.get("cover_url") or ""),
+                cover_fetcher=ctx.get("cover_fetcher"),
+                is_preview=bool(ctx.get("is_preview", False)),
+            )
+            if outcome == "already_cached":
+                msg, lvl = "已缓存到本地", "ok"
+            elif outcome == "already_queued":
+                msg, lvl = "已在缓存队列", "info"
+            else:
+                msg, lvl = "已加入本地缓存", "ok"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub player cache enqueue failed: %s", redact_log_text(str(exc)))
+            msg, lvl = f"缓存失败：{redact_log_text(str(exc))}", "err"
+        if win is not None and hasattr(win, "set_cache_status_hint"):
+            win.set_cache_status_hint(msg, level=lvl)
 
     def _allocate_vod_id(self, item: Any) -> str:
         ident = _item_identity(item)
@@ -905,6 +1132,7 @@ class VhubPlayerBridge(QObject):
     def _on_player_closed(self) -> None:
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._cache_ctx = None
         if not self._shut:
             self.player_closed.emit()
 
