@@ -5,6 +5,7 @@ import copy
 from dataclasses import dataclass
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -14,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import weakref
 
 from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -70,6 +71,62 @@ from .widgets import (
     studio_confirm,
 )
 
+try:
+    from .section_kit import is_qt_valid as _is_qt_valid
+except ImportError:
+    from .library_model import _is_qt_valid as _is_qt_valid
+
+try:
+    from ...core.durable import (
+        file_identity as _file_identity,
+        unlink_if_owned as _unlink_if_owned,
+    )
+except ImportError:
+    try:
+        from ...core.durable import (
+            _file_identity as _file_identity,
+            _unlink_if_owned as _unlink_if_owned,
+        )
+    except ImportError:  # pragma: no cover - safe fallback
+        def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+            try:
+                st = os.stat(path, follow_symlinks=follow_symlinks)
+            except OSError:
+                return None
+            return (st.st_dev, st.st_ino) if st.st_ino else None
+
+        def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
+            try:
+                st = os.stat(path, follow_symlinks=False)
+            except OSError:
+                return
+            if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
+                return
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        srgb_channel_to_linear as _theme_srgb_channel,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+    )
+except ImportError:
+    _theme_ensure_wcag_contrast = None
+    _theme_relative_luminance = None
+    _theme_srgb_channel = None
+    _theme_wcag_contrast_ratio = None
+
+from .library_model import (
+    _ensure_contrast as _lib_ensure_contrast,
+    _relative_luminance as _lib_relative_luminance,
+    _srgb_channel as _lib_srgb_channel,
+    contrast_ratio as _lib_contrast_ratio,
+)
+
 IMPORT_MAX_BYTES = 2 * 1024 * 1024
 _REFRESH_STATE_FILENAME = "subscription_refresh_state.json"
 _TRACKING_QUERY_KEYS = frozenset({
@@ -95,17 +152,6 @@ _TRACKING_QUERY_KEYS = frozenset({
 })
 
 
-def _is_qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
-
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
-
-
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     h = str(hex_color or "").strip().lstrip("#")
     if len(h) == 3:
@@ -118,60 +164,55 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
         return (0, 0, 0)
 
 
-def _rel_luminance(rgb: tuple[int, int, int]) -> float:
-    def _lin(ch: int) -> float:
-        c = ch / 255.0
-        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-    r, g, b = rgb
-    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+def _rel_luminance(rgb: tuple[int, int, int] | str | QColor) -> float:
+    if isinstance(rgb, (tuple, list)) and len(rgb) >= 3:
+        lin = _theme_srgb_channel or _lib_srgb_channel
+        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+        return 0.2126 * float(lin(r)) + 0.7152 * float(lin(g)) + 0.0722 * float(lin(b))
+    if _theme_relative_luminance is not None:
+        return float(_theme_relative_luminance(rgb))
+    return float(_lib_relative_luminance(rgb))
 
 
 def wcag_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     """Compute WCAG 2.1 contrast ratio between two ``#rrggbb`` hex colors."""
-    l1 = _rel_luminance(_hex_to_rgb(fg_hex))
-    l2 = _rel_luminance(_hex_to_rgb(bg_hex))
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    if _theme_wcag_contrast_ratio is not None:
+        return float(_theme_wcag_contrast_ratio(fg_hex, bg_hex))
+    return float(_lib_contrast_ratio(fg_hex, bg_hex))
 
 
 def ensure_wcag_contrast(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
     """Return ``fg_hex`` adjusted minimally toward black or white so contrast on ``bg_hex`` meets ``min_ratio``."""
     if wcag_contrast_ratio(fg_hex, bg_hex) >= min_ratio:
         return fg_hex
-    fg_rgb = _hex_to_rgb(fg_hex)
-    bg_lum = _rel_luminance(_hex_to_rgb(bg_hex))
-    target = (0, 0, 0) if bg_lum >= 0.5 else (255, 255, 255)
-    for step in range(1, 41):
-        t = step / 40.0
-        cand = tuple(int(round(fg_rgb[i] + (target[i] - fg_rgb[i]) * t)) for i in range(3))
-        cand_hex = f"#{cand[0]:02x}{cand[1]:02x}{cand[2]:02x}"
-        if wcag_contrast_ratio(cand_hex, bg_hex) >= min_ratio:
-            return cand_hex
-    return f"#{target[0]:02x}{target[1]:02x}{target[2]:02x}"
+    if _theme_ensure_wcag_contrast is not None:
+        res = _theme_ensure_wcag_contrast(fg_hex, bg_hex, min_ratio=min_ratio)
+        return res.name() if isinstance(res, QColor) else str(res)
+    bg_col = QColor(bg_hex)
+    fg_col = QColor(fg_hex)
+    target = QColor(Qt.GlobalColor.black) if _lib_relative_luminance(bg_col) >= 0.5 else QColor(Qt.GlobalColor.white)
+    return _lib_ensure_contrast(fg_col, (bg_col,), fallback_target=target, min_ratio=min_ratio).name()
 
 
-def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+def format_relative_check_time(ts: float, *, now: float | None = None, empty: str = "尚未检查") -> str:
+    """Format a check timestamp into concise relative labels ('刚刚' / 'X 分钟前' / 'X 小时前' / 'X 天前')."""
     try:
-        st = os.stat(path, follow_symlinks=follow_symlinks)
-    except OSError:
-        return None
-    if not st.st_ino:
-        return None
-    return (st.st_dev, st.st_ino)
-
-
-def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return
-    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+        val = float(ts or 0.0)
+    except (TypeError, ValueError):
+        return empty
+    if not math.isfinite(val) or val <= 0.0:
+        return empty
+    ref = time.time() if now is None else float(now)
+    delta = max(0.0, ref - val)
+    if delta < 60.0:
+        return "刚刚"
+    if delta < 3600.0:
+        return f"{max(1, int(delta // 60.0))} 分钟前"
+    if delta < 86400.0:
+        return f"{max(1, int(delta // 3600.0))} 小时前"
+    if delta < 86400.0 * 7.0:
+        return f"{max(1, int(delta // 86400.0))} 天前"
+    return time.strftime("%m-%d %H:%M", time.localtime(val))
 
 
 def _same_path_or_inode(a: Path, b: Path) -> bool:
@@ -1501,11 +1542,12 @@ class SubscriptionsPage(QWidget):
             + [float(getattr(w, "last_checked", 0) or 0) for w in watches],
             default=0.0,
         )
-        sync_txt = time.strftime("%m-%d %H:%M", time.localtime(last_ts)) if last_ts > 0 else "尚未检查"
+        sync_txt = format_relative_check_time(last_ts, empty="尚未检查")
+        sync_sub = time.strftime("%m-%d %H:%M", time.localtime(last_ts)) if last_ts > 0 else ""
         self.kpi_total.set_value(f"{len(subs)} 订阅", f"另 {len(watches)} 条关键词追更")
         self.kpi_unread.set_value(f"{unread_total} 条", f"博主 {unread_sub} · 网盘 {unread_kw}", role="err" if unread_total else "ok")
         self.kpi_issue.set_value(f"{fail_n} 异常", f"{paused_n} 个已暂停", role="err" if fail_n else "warn")
-        self.kpi_sync.set_value(sync_txt)
+        self.kpi_sync.set_value(sync_txt, sync_sub)
         if hasattr(self, "_kpi_strip"):
             self._kpi_strip.setVisible(bool(subs or watches))
 
@@ -1575,6 +1617,8 @@ class SubscriptionsPage(QWidget):
                 meta_parts.append("过滤死链")
             if getattr(w_item, "auto_download", False):
                 meta_parts.append("自动入队")
+            kw_checked_ts = float(getattr(w_item, "last_checked", 0.0) or 0.0)
+            meta_parts.append(f"上次检查：{format_relative_check_time(kw_checked_ts, empty='尚未检查')}")
             meta_lbl = QLabel(" · ".join(meta_parts), card)
             meta_lbl.setProperty("role", "muted")
             meta_lbl.setWordWrap(True)
@@ -1869,14 +1913,18 @@ class SubscriptionsPage(QWidget):
             if self._filter == "paused" and not s.paused:
                 continue
             shown.append((s, n_new))
+            lr_ts = float(getattr(s, "last_run", 0) or 0)
+            ok_ts = self.last_success_at_for(s)
             sig_items.append((
                 s.key,
                 s.name or s.ident or s.url,
                 n_new,
                 bool(s.paused),
                 int(getattr(s, "fail_streak", 0) or 0),
-                float(getattr(s, "last_run", 0) or 0),
-                self.last_success_at_for(s),
+                lr_ts,
+                ok_ts,
+                format_relative_check_time(lr_ts, empty="尚未检查"),
+                format_relative_check_time(ok_ts, empty="尚未成功"),
                 self.refresh_state_for(s),
                 self.failure_reason_for(s),
                 int(getattr(s, "interval_hours", 0) or 0),
@@ -1974,11 +2022,14 @@ class SubscriptionsPage(QWidget):
         info.addLayout(nr)
 
         iv = interval_text(int(getattr(s, "interval_hours", 0) or 0))
+        lr_ts = float(getattr(s, "last_run", 0.0) or 0.0)
+        lr_str = format_relative_check_time(lr_ts, empty="尚未检查")
         ok_ts = self.last_success_at_for(s)
-        ok_str = time.strftime("%m-%d %H:%M", time.localtime(ok_ts)) if ok_ts > 0 else "尚未成功"
+        ok_str = format_relative_check_time(ok_ts, empty="尚未成功")
         parts = [
             f"{PF.label(s.platform) if PF.is_known(s.platform) else s.platform}",
             f"周期：{iv}",
+            f"上次检查：{lr_str}",
             f"上次成功：{ok_str}",
         ]
         ov = s.override_text() if hasattr(s, "override_text") else ""
@@ -2256,7 +2307,12 @@ class SubscriptionsPage(QWidget):
         sc_lay.addLayout(st_top)
 
         ok_ts = self.last_success_at_for(s)
-        ok_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ok_ts)) if ok_ts > 0 else "尚未成功"
+        if ok_ts > 0:
+            ok_rel = format_relative_check_time(ok_ts, empty="尚未成功")
+            ok_abs = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ok_ts))
+            ok_str = f"{ok_rel}（{ok_abs}）" if ok_rel != ok_abs else ok_abs
+        else:
+            ok_str = "尚未成功"
         ok_lbl = QLabel(f"上次成功：{ok_str}", status_card)
         ok_lbl.setObjectName("subDrawerLastSuccessLabel")
         ok_lbl.setProperty("role", "muted")
@@ -2264,8 +2320,11 @@ class SubscriptionsPage(QWidget):
 
         lr_ts = float(getattr(s, "last_run", 0.0) or 0.0)
         if lr_ts > 0:
-            lr_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(lr_ts))
+            lr_rel = format_relative_check_time(lr_ts, empty="尚未检查")
+            lr_abs = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(lr_ts))
+            lr_str = f"{lr_rel}（{lr_abs}）" if lr_rel != lr_abs else lr_abs
             lr_lbl = QLabel(f"上次检查：{lr_str}", status_card)
+            lr_lbl.setObjectName("subDrawerLastCheckLabel")
             lr_lbl.setProperty("role", "muted")
             sc_lay.addWidget(lr_lbl)
 

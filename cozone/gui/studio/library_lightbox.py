@@ -44,15 +44,10 @@ _BOOK_DOC_EXTS: frozenset[str] = frozenset({".epub", ".pdf"})
 _SYNC_DECODE_GRACE_BYTES = 512 * 1024
 
 
-def _is_qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
-
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
+try:
+    from .section_kit import is_qt_valid as _is_qt_valid
+except ImportError:
+    from .library_model import _is_qt_valid as _is_qt_valid
 
 
 def extract_document_preview(path: str, *, max_chars: int = 12000) -> str:
