@@ -17,7 +17,7 @@ import re
 import threading
 import time
 
-from PySide6.QtCore import SIGNAL, QObject, Qt, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QObject, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -75,6 +75,19 @@ HEALTH_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("available", "可用"),
     ("cooldown", "超时冷却"),
 )
+
+_ROLE_FILTER_TOOLTIPS: dict[str, str] = {
+    "all": "显示全部片源",
+    "catalog": "仅看片单发现站",
+    "vod": "仅看视频播放源",
+}
+
+_HEALTH_FILTER_TOOLTIPS: dict[str, str] = {
+    "all": "显示全部状态片源",
+    "fast": "仅看延迟低于1秒片源",
+    "available": "仅看当前可用片源",
+    "cooldown": "仅看超时或冷却片源",
+}
 
 
 def _build_dialog_source_kinds() -> tuple[str, ...]:
@@ -185,18 +198,27 @@ def resolve_sources_panel_palette(theme_name: str | None = None) -> dict[str, QC
     bg = QColor(toks["bg"])
     surface = QColor(toks["surface"])
     card = QColor(toks["card"])
+    card2 = QColor(toks["card2"])
     hover = QColor(toks["hover"])
-    bgs = (bg, surface, card, hover)
+    sel = QColor(toks["sel"])
+    border = QColor(toks["border"])
+    border_strong = QColor(toks["border_strong"])
+    bgs = (bg, surface, card, hover, sel)
     return {
         "bg": bg,
         "surface": surface,
         "card": card,
+        "card2": card2,
         "hover": hover,
+        "sel": sel,
+        "border": border,
+        "border_strong": border_strong,
         "text_fg": _ensure_wcag_contrast(QColor(toks["text"]), bgs, min_ratio=4.55),
         "muted_fg": _ensure_wcag_contrast(QColor(toks["muted"]), bgs, min_ratio=4.55),
         "ok_fg": _ensure_wcag_contrast(QColor(toks["ok"]), bgs, min_ratio=4.55),
         "warn_fg": _ensure_wcag_contrast(QColor(toks["warn"]), bgs, min_ratio=4.55),
         "err_fg": _ensure_wcag_contrast(QColor(toks["err"]), bgs, min_ratio=4.55),
+        "empty_fg": _ensure_wcag_contrast(QColor(toks["muted"]), (bg, surface, card, card2), min_ratio=4.55),
     }
 
 
@@ -227,6 +249,7 @@ class CinemaSourcesPanel(QWidget):
         self._inflight_probe_ids: set[str] = set()
         self._role_filter = "all"    # all | catalog | vod
         self._health_filter = "all"  # all | fast | available | cooldown
+        self._keyword_filter = ""
         self._shut = False
 
         root = QVBoxLayout(self)
@@ -303,6 +326,7 @@ class CinemaSourcesPanel(QWidget):
             b.setCheckable(True)
             b.setChecked(key == "all")
             b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(_ROLE_FILTER_TOOLTIPS.get(key, ""))
             b.clicked.connect(lambda _c=False, k=key: self._set_role_filter(k))
             self._filter_btns[key] = b
             flt_row.addWidget(b)
@@ -311,6 +335,7 @@ class CinemaSourcesPanel(QWidget):
         sep.setFrameShape(QFrame.VLine)
         sep.setFixedWidth(1)
         sep.setFixedHeight(18)
+        self._flt_sep = sep
         flt_row.addWidget(sep)
 
         self._health_filter_btns: dict[str, QPushButton] = {}
@@ -320,15 +345,49 @@ class CinemaSourcesPanel(QWidget):
             hb.setCheckable(True)
             hb.setChecked(hkey == "all")
             hb.setCursor(Qt.PointingHandCursor)
+            hb.setToolTip(_HEALTH_FILTER_TOOLTIPS.get(hkey, ""))
             hb.clicked.connect(lambda _c=False, hk=hkey: self.set_health_filter(hk))
             self._health_filter_btns[hkey] = hb
             flt_row.addWidget(hb)
 
         flt_row.addStretch(1)
+        self.reset_filter_btn = QPushButton("重置筛选", self)
+        self.reset_filter_btn.setProperty("pill", True)
+        self.reset_filter_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_filter_btn.setToolTip("清空全部筛选条件")
+        self.reset_filter_btn.clicked.connect(self.reset_filters)
+        self.reset_filter_btn.hide()
+        flt_row.addWidget(self.reset_filter_btn)
+        root.addLayout(flt_row)
+
+        # Quick keyword filter + live status summary row
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self.filter_edit = QLineEdit(self)
+        self.filter_edit.setPlaceholderText("")
+        self.filter_edit.setAccessibleName("筛选片源名称、协议或地址")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setToolTip("按名称、协议或地址筛选")
+        self.filter_edit.setMinimumWidth(180)
+        self.filter_edit.setMaximumWidth(320)
+        self._filter_search_action = self.filter_edit.addAction(
+            studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition
+        )
+        self.filter_edit.textChanged.connect(self._on_keyword_filter_changed)
+        self.filter_edit.installEventFilter(self)
+        search_row.addWidget(self.filter_edit)
+        search_row.addStretch(1)
         self.summary_lbl = QLabel("", self)
         self.summary_lbl.setProperty("role", "muted")
-        flt_row.addWidget(self.summary_lbl)
-        root.addLayout(flt_row)
+        self.summary_lbl.setTextFormat(Qt.PlainText)
+        search_row.addWidget(self.summary_lbl)
+        root.addLayout(search_row)
+
+        self.empty_filter_lbl = QLabel("无匹配片源，可清空关键词或重置筛选", self)
+        self.empty_filter_lbl.setTextFormat(Qt.PlainText)
+        self.empty_filter_lbl.setAlignment(Qt.AlignCenter)
+        self.empty_filter_lbl.hide()
+        root.addWidget(self.empty_filter_lbl)
 
         # Source table
         self.table = QTableWidget(0, 6, self)
@@ -429,14 +488,32 @@ class CinemaSourcesPanel(QWidget):
         try:
             pal = resolve_sources_panel_palette()
             self.more_btn.setIcon(studio_theme.icon("chevron_down", "muted", 13))
+            self._filter_search_action.setIcon(studio_theme.icon("search", "subtle", 15))
             self._sub_paste_action.setIcon(studio_theme.icon("paste", "subtle", 15))
             self._imp_paste_btn.setIcon(studio_theme.icon("paste", "subtle", 15))
+            self._flt_sep.setStyleSheet(f"background: {pal['border'].name()}; border: none;")
             self.summary_lbl.setStyleSheet(f"color: {pal['muted_fg'].name()}; background: transparent;")
+            self.empty_filter_lbl.setStyleSheet(
+                f"color: {pal['empty_fg'].name()}; background: {pal['card2'].name()}; "
+                f"border: 1px solid {pal['border'].name()}; border-radius: 8px; padding: 8px 12px;"
+            )
             self._render_table()
         except RuntimeError:
             unbind = getattr(self, "_unbind_theme", None)
             if callable(unbind):
                 unbind()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if (
+            obj is getattr(self, "filter_edit", None)
+            and event is not None
+            and event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Escape
+            and bool(self.filter_edit.text())
+        ):
+            self.set_keyword_filter("")
+            return True
+        return super().eventFilter(obj, event)
 
     def _on_theme_changed(self, *_args) -> None:
         self.apply_theme(*_args)
@@ -495,6 +572,33 @@ class CinemaSourcesPanel(QWidget):
 
     _set_health_filter = set_health_filter
 
+    def keyword_filter(self) -> str:
+        return self._keyword_filter
+
+    def set_keyword_filter(self, keyword: str) -> None:
+        clean = str(keyword or "")
+        if self.filter_edit.text() != clean:
+            with QSignalBlocker(self.filter_edit):
+                self.filter_edit.setText(clean)
+        self._keyword_filter = clean.strip()
+        self._render_table()
+
+    def _on_keyword_filter_changed(self, text: str) -> None:
+        self._keyword_filter = str(text or "").strip()
+        self._render_table()
+
+    def reset_filters(self) -> None:
+        self._role_filter = "all"
+        self._health_filter = "all"
+        self._keyword_filter = ""
+        for k, b in self._filter_btns.items():
+            b.setChecked(k == "all")
+        for k, b in self._health_filter_btns.items():
+            b.setChecked(k == "all")
+        with QSignalBlocker(self.filter_edit):
+            self.filter_edit.clear()
+        self._render_table()
+
     def mark_source_cooldown(self, sid: str, active: bool = True) -> None:
         if active:
             self._cooldown_overrides[str(sid)] = True
@@ -511,8 +615,18 @@ class CinemaSourcesPanel(QWidget):
         now = time.monotonic()
         return bool(float(st.get("cooldown_until") or 0.0) > now or float(st.get("consec_fail") or 0.0) >= 3.0)
 
-    def _matches_health_filter(self, src: CinemaSource) -> bool:
-        flt = self._health_filter
+    def _matches_keyword_filter(self, src: CinemaSource) -> bool:
+        kw = self._keyword_filter.lower()
+        if not kw:
+            return True
+        tokens = [tok for tok in kw.split() if tok]
+        if not tokens:
+            return True
+        kind_lbl = DIALOG_SOURCE_KIND_LABELS.get(src.kind, src.kind)
+        haystack = " ".join((src.name, src.id, src.kind, kind_lbl, src.endpoint, src.note)).lower()
+        return all(tok in haystack for tok in tokens)
+
+    def _matches_health_value(self, src: CinemaSource, flt: str) -> bool:
         if flt == "all":
             return True
         rec = self._latency_record_for(src.id)
@@ -530,14 +644,45 @@ class CinemaSourcesPanel(QWidget):
             return in_cd or rec.state == LATENCY_STATE_UNAVAILABLE
         return True
 
-    def _visible_sources(self) -> list[CinemaSource]:
+    def _matches_health_filter(self, src: CinemaSource) -> bool:
+        return self._matches_health_value(src, self._health_filter)
+
+    def _role_and_keyword_pool(self) -> list[CinemaSource]:
         if self._role_filter == "catalog":
             pool = [s for s in self._sources if s.role == "catalog"]
         elif self._role_filter == "vod":
             pool = [s for s in self._sources if s.role in ("resolver", "both")]
         else:
             pool = list(self._sources)
-        return [s for s in pool if self._matches_health_filter(s)]
+        if not self._keyword_filter:
+            return pool
+        return [s for s in pool if self._matches_keyword_filter(s)]
+
+    def health_filter_counts(self) -> dict[str, int]:
+        """Count sources matching each status pill within the active role & keyword slice."""
+        pool = self._role_and_keyword_pool()
+        return {
+            hkey: sum(1 for s in pool if self._matches_health_value(s, hkey))
+            for hkey, _ in HEALTH_FILTER_OPTIONS
+        }
+
+    def _update_filter_controls(self) -> None:
+        counts = self.health_filter_counts()
+        for hkey, base_label in HEALTH_FILTER_OPTIONS:
+            btn = self._health_filter_btns.get(hkey)
+            if btn is None:
+                continue
+            cnt = counts.get(hkey, 0)
+            btn.setText(f"{base_label} ({cnt})" if cnt > 0 else base_label)
+        has_active_filter = (
+            self._role_filter != "all"
+            or self._health_filter != "all"
+            or bool(self._keyword_filter)
+        )
+        self.reset_filter_btn.setVisible(has_active_filter)
+
+    def _visible_sources(self) -> list[CinemaSource]:
+        return [s for s in self._role_and_keyword_pool() if self._matches_health_filter(s)]
 
     def _latency_record_for(
         self,
@@ -562,7 +707,7 @@ class CinemaSourcesPanel(QWidget):
     def latency_summary(self) -> dict[str, int]:
         return summarize_source_latencies(self._sources, self._effective_latency_records())
 
-    def _update_summary_label(self) -> None:
+    def _update_summary_label(self, *, visible_count: int | None = None) -> None:
         counts = self.latency_summary()
         if self._batch_probing:
             self.summary_lbl.setText(
@@ -571,14 +716,32 @@ class CinemaSourcesPanel(QWidget):
                 f"不可用 {counts['unavailable']} · 未实测 {counts['untested']}"
             )
             return
+        vis_cnt = len(self._visible_sources()) if visible_count is None else int(visible_count)
+        is_filtered = (
+            self._role_filter != "all"
+            or self._health_filter != "all"
+            or bool(self._keyword_filter)
+        )
+        prefix = (
+            f"显示 {vis_cnt}/{counts['total']} 源（启用 {counts['enabled']}）"
+            if is_filtered
+            else f"共 {counts['total']} 源（启用 {counts['enabled']}）"
+        )
         self.summary_lbl.setText(
-            f"共 {counts['total']} 源（启用 {counts['enabled']}）· "
+            f"{prefix}· "
             f"本机实测 {counts['measured']} · 缓存 {counts['cached']} · "
             f"不可用 {counts['unavailable']} · 未实测 {counts['untested']}"
         )
 
-    def _apply_status_cell_style(self, cell: QTableWidgetItem, src: CinemaSource) -> None:
-        pal = resolve_sources_panel_palette()
+    def _apply_status_cell_style(
+        self,
+        cell: QTableWidgetItem,
+        src: CinemaSource,
+        *,
+        pal: dict[str, QColor] | None = None,
+    ) -> None:
+        if pal is None:
+            pal = resolve_sources_panel_palette()
         if src.id in self._inflight_probe_ids:
             cell.setText("测速中…")
             cell.setIcon(QIcon())
@@ -625,7 +788,9 @@ class CinemaSourcesPanel(QWidget):
     def _render_table(self) -> None:
         pal = resolve_sources_panel_palette()
         vis = self._visible_sources()
-        self._update_summary_label()
+        self._update_filter_controls()
+        self._update_summary_label(visible_count=len(vis))
+        self.empty_filter_lbl.setVisible(bool(self._sources) and not vis)
         self._clear_table_cell_widgets()
         self.table.setRowCount(0)
         for idx, src in enumerate(vis):
@@ -655,7 +820,7 @@ class CinemaSourcesPanel(QWidget):
             self.table.setItem(idx, 3, ep_it)
 
             st_it = QTableWidgetItem()
-            self._apply_status_cell_style(st_it, src)
+            self._apply_status_cell_style(st_it, src, pal=pal)
             self.table.setItem(idx, 4, st_it)
 
             act_w = QWidget(self.table)
@@ -1042,6 +1207,7 @@ class CinemaSourcesPanel(QWidget):
                 self._render_table()
             else:
                 self._refresh_status_cell_for(target_sid)
+                self._update_filter_controls()
             if bgen != 0 and bgen == self._batch_gen and self._batch_probing:
                 self._batch_pending_ids.discard(target_sid)
                 self._batch_done += 1

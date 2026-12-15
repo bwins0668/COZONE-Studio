@@ -7,6 +7,7 @@ from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+import re
 import struct
 import tempfile
 import threading
@@ -35,8 +36,10 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
     QRadialGradient,
+    QRegion,
 )
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -68,17 +71,16 @@ except Exception:
     _window_frame_clock = None
 
 
-def _srgb_channel_to_linear(channel: int) -> float:
-    c = max(0, min(255, int(channel))) / 255.0
-    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def _relative_luminance(col: QColor) -> float:
-    return (
-        0.2126 * _srgb_channel_to_linear(col.red())
-        + 0.7152 * _srgb_channel_to_linear(col.green())
-        + 0.0722 * _srgb_channel_to_linear(col.blue())
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
     )
+except ImportError:
+    _theme_relative_luminance = None
+    _theme_wcag_contrast_ratio = None
+    _theme_ensure_wcag_contrast = None
 
 
 def _alpha_composite(fg: QColor, bg: QColor) -> QColor:
@@ -91,33 +93,52 @@ def _alpha_composite(fg: QColor, bg: QColor) -> QColor:
     )
 
 
-def _wcag_contrast_ratio(fg: QColor, bg: QColor) -> float:
-    eff_bg = bg if bg.alpha() == 255 else _alpha_composite(bg, QColor(255, 255, 255))
-    eff_fg = fg if fg.alpha() == 255 else _alpha_composite(fg, eff_bg)
-    l1 = _relative_luminance(eff_fg)
-    l2 = _relative_luminance(eff_bg)
+def _relative_luminance(col: QColor | str) -> float:
+    if _theme_relative_luminance is not None:
+        return float(_theme_relative_luminance(col))
+    c = col if isinstance(col, QColor) else QColor(col)
+    rgb = (c.red(), c.green(), c.blue())
+    lin = tuple(
+        v / 12.92 if (v := max(0, min(255, int(ch))) / 255.0) <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+        for ch in rgb
+    )
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    c_fg = fg if isinstance(fg, QColor) else QColor(fg)
+    c_bg = bg if isinstance(bg, QColor) else QColor(bg)
+    eff_bg = c_bg if c_bg.alpha() == 255 else _alpha_composite(c_bg, QColor(255, 255, 255))
+    eff_fg = c_fg if c_fg.alpha() == 255 else _alpha_composite(c_fg, eff_bg)
+    if _theme_wcag_contrast_ratio is not None:
+        return float(_theme_wcag_contrast_ratio(eff_fg, eff_bg))
+    l1, l2 = _relative_luminance(eff_fg), _relative_luminance(eff_bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
 
 
 def _ensure_wcag_contrast(
-    fg: QColor,
-    backgrounds: tuple[QColor, ...],
+    fg: QColor | str,
+    backgrounds: tuple[QColor, ...] | QColor | str,
     *,
     min_ratio: float = 4.5,
 ) -> QColor:
     """Guarantee ``fg`` achieves >= ``min_ratio`` WCAG contrast against every background in ``backgrounds``."""
     base = QColor(fg)
     base.setAlpha(255)
-    bgs = tuple(backgrounds) if backgrounds else (QColor(0, 0, 0),)
-
-    def _min_ratio(cand: QColor) -> float:
-        return min(_wcag_contrast_ratio(cand, b) for b in bgs)
-
-    if _min_ratio(base) >= min_ratio:
+    raw_bgs = backgrounds if isinstance(backgrounds, tuple) else (backgrounds,)
+    bgs = tuple(b if isinstance(b, QColor) else QColor(b) for b in raw_bgs) if raw_bgs else (QColor(0, 0, 0),)
+    if _theme_ensure_wcag_contrast is not None:
+        res = _theme_ensure_wcag_contrast(base, bgs, min_ratio=min_ratio)
+        cand = res if isinstance(res, QColor) else QColor(res)
+        if cand.isValid() and min(_wcag_contrast_ratio(cand, b) for b in bgs) >= min_ratio:
+            return cand
+    if min(_wcag_contrast_ratio(base, b) for b in bgs) >= min_ratio:
         return base
-
-    avg_lum = sum(_relative_luminance(b if b.alpha() == 255 else _alpha_composite(b, QColor(255, 255, 255))) for b in bgs) / len(bgs)
+    avg_lum = sum(
+        _relative_luminance(b if b.alpha() == 255 else _alpha_composite(b, QColor(255, 255, 255)))
+        for b in bgs
+    ) / len(bgs)
     target = QColor(9, 9, 11) if avg_lum >= 0.35 else QColor(245, 245, 247)
     for step in range(1, 21):
         t = step / 20.0
@@ -127,7 +148,7 @@ def _ensure_wcag_contrast(
             int(round(base.blue() * (1.0 - t) + target.blue() * t)),
             255,
         )
-        if _min_ratio(cand) >= min_ratio:
+        if min(_wcag_contrast_ratio(cand, b) for b in bgs) >= min_ratio:
             return cand
     return target
 
@@ -168,24 +189,23 @@ def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QCol
     subtitle_fg = _ensure_wcag_contrast(muted, (bg, surface, card))
     placeholder_fg = _ensure_wcag_contrast(muted, (card2, surface))
 
+    def _pill_fg(fg_col: QColor, pill_bg: QColor) -> QColor:
+        return _ensure_wcag_contrast(fg_col, tuple(_alpha_composite(pill_bg, wb) for wb in worst_poster_bgs))
+
     if is_dark:
         pill_base = surface
         badge_bg = _with_alpha(pill_base, 232)
-        badge_bgs = tuple(_alpha_composite(badge_bg, wb) for wb in worst_poster_bgs)
-        badge_fg = _ensure_wcag_contrast(text, badge_bgs)
+        badge_fg = _pill_fg(text, badge_bg)
         badge_border = _with_alpha(console_rim, 44)
 
         rating_bg = _with_alpha(pill_base, 236)
-        rating_bgs = tuple(_alpha_composite(rating_bg, wb) for wb in worst_poster_bgs)
-        rating_fg = _ensure_wcag_contrast(text, rating_bgs)
+        rating_fg = _pill_fg(text, rating_bg)
         rating_bg_high = _with_alpha(pill_base, 238)
-        rating_high_bgs = tuple(_alpha_composite(rating_bg_high, wb) for wb in worst_poster_bgs)
         amber_dark = QColor(ACCENT_PRESETS["amber"]["dark"]["accent"])
-        rating_fg_high = _ensure_wcag_contrast(amber_dark, rating_high_bgs)
+        rating_fg_high = _pill_fg(amber_dark, rating_bg_high)
 
         tag_bg = _with_alpha(pill_base, 228)
-        tag_bgs = tuple(_alpha_composite(tag_bg, wb) for wb in worst_poster_bgs)
-        tag_fg = _ensure_wcag_contrast(text, tag_bgs)
+        tag_fg = _pill_fg(text, tag_bg)
         tag_border = _with_alpha(console_rim, 36)
 
         scrim_top = _with_alpha(bg, 0)
@@ -199,23 +219,19 @@ def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QCol
     else:
         pill_base = card
         badge_bg = _with_alpha(pill_base, 240)
-        badge_bgs = tuple(_alpha_composite(badge_bg, wb) for wb in worst_poster_bgs)
-        badge_fg = _ensure_wcag_contrast(text, badge_bgs)
+        badge_fg = _pill_fg(text, badge_bg)
         badge_border = _with_alpha(border_strong, 210)
 
         rating_bg = _with_alpha(pill_base, 242)
-        rating_bgs = tuple(_alpha_composite(rating_bg, wb) for wb in worst_poster_bgs)
-        rating_fg = _ensure_wcag_contrast(text, rating_bgs)
+        rating_fg = _pill_fg(text, rating_bg)
 
         warn_surface = QColor(toks["warn_bg"])
         rating_bg_high = _with_alpha(warn_surface, 244)
-        rating_high_bgs = tuple(_alpha_composite(rating_bg_high, wb) for wb in worst_poster_bgs)
         amber_light = QColor(ACCENT_PRESETS["amber"]["light"]["accent_pressed"])
-        rating_fg_high = _ensure_wcag_contrast(amber_light, rating_high_bgs)
+        rating_fg_high = _pill_fg(amber_light, rating_bg_high)
 
         tag_bg = _with_alpha(pill_base, 238)
-        tag_bgs = tuple(_alpha_composite(tag_bg, wb) for wb in worst_poster_bgs)
-        tag_fg = _ensure_wcag_contrast(text, tag_bgs)
+        tag_fg = _pill_fg(text, tag_bg)
         tag_border = _with_alpha(border_strong, 195)
 
         scrim_top = _with_alpha(text, 0)
@@ -228,17 +244,14 @@ def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QCol
         sheen_mid = border_strong
 
     watchlist_bg = _with_alpha(accent, 242)
-    watchlist_bgs = tuple(_alpha_composite(watchlist_bg, wb) for wb in worst_poster_bgs)
-    watchlist_fg = _ensure_wcag_contrast(accent_fg, watchlist_bgs)
+    watchlist_fg = _pill_fg(accent_fg, watchlist_bg)
 
     resume_bg = _with_alpha(pill_base, 242 if is_dark else 248)
-    resume_bgs = tuple(_alpha_composite(resume_bg, wb) for wb in worst_poster_bgs)
-    resume_fg = _ensure_wcag_contrast(text, resume_bgs)
+    resume_fg = _pill_fg(text, resume_bg)
     resume_border = badge_border
 
     progress_track_bg = QColor(18, 18, 22, 226)
-    progress_track_bgs = tuple(_alpha_composite(progress_track_bg, wb) for wb in worst_poster_bgs)
-    progress_fill = _ensure_wcag_contrast(QColor(248, 250, 252), progress_track_bgs)
+    progress_fill = _pill_fg(QColor(248, 250, 252), progress_track_bg)
 
     # Panoramic Hero Stage keeps its dark cinema theater canvas across themes so editorial text & artwork pop.
     hero_bg = QColor(toks["surface0"] if is_dark else dark_stage["surface0"])
@@ -526,6 +539,76 @@ def format_poster_route_badge(it: CinemaItem) -> str:
             return f"{best_q} · {route_txt}"
         return route_txt
     return (it.category or it.remarks or "影视")[:10]
+
+
+def _norm_badge_token(text: str) -> str:
+    return "".join(str(text or "").strip().lower().split())
+
+
+def format_poster_bottom_tag(it: CinemaItem, top_badge_txt: str | None = None) -> str:
+    """Format the bottom-right poster corner pill without repeating ``top_badge_txt`` (e.g. duplicate ``电影``)."""
+    top_raw = format_poster_route_badge(it) if top_badge_txt is None else str(top_badge_txt or "")
+    top_norm = _norm_badge_token(top_raw)
+    top_parts = {
+        tok
+        for seg in re.split(r"[·/|]+", top_raw)
+        if (tok := _norm_badge_token(seg))
+    }
+    _, top_qual = detect_quality_badge(top_raw)
+    top_qual_norm = _norm_badge_token(top_qual)
+
+    def _overlaps_top(val: str) -> bool:
+        vn = _norm_badge_token(val)
+        if not vn:
+            return True
+        if not top_norm:
+            return False
+        if vn == top_norm or vn in top_parts or vn in top_norm:
+            return True
+        if len(top_norm) >= 8 and vn.startswith(top_norm):
+            return True
+        return False
+
+    year = str(getattr(it, "year", "") or "").strip()
+    category = str(getattr(it, "category", "") or "").strip()
+    remarks = str(getattr(it, "remarks", "") or "").strip()
+    area_raw = str(getattr(it, "area", "") or "").strip()
+    area = re.split(r"[/,，、|]+", area_raw, maxsplit=1)[0].strip() if area_raw else ""
+    _, qual = detect_quality_badge(remarks)
+    if top_qual_norm and _norm_badge_token(qual) == top_qual_norm:
+        qual = ""
+
+    cat_overlaps = bool(category) and _overlaps_top(category)
+
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        clean = str(val or "").strip()
+        if not clean or len(parts) >= 2 or _overlaps_top(clean):
+            return
+        norm = _norm_badge_token(clean)
+        if not norm or norm in seen:
+            return
+        seen.add(norm)
+        parts.append(clean)
+
+    if year:
+        _add(year)
+    if category and not cat_overlaps:
+        _add(category)
+    else:
+        for alt in (qual, area):
+            _add(alt)
+
+    if not parts:
+        for fallback in (qual, area):
+            _add(fallback)
+
+    tag_txt = " · ".join(parts)[:14].strip(" ·")
+    if not tag_txt or _overlaps_top(tag_txt):
+        return ""
+    return tag_txt
 
 
 def format_resume_badge(episode_name: str, position_ms: int, duration_ms: int) -> tuple[str, int]:
@@ -997,24 +1080,38 @@ class _CinemaGridModel(QAbstractListModel):
         if url:
             self.notify_urls_loaded({url})
 
-    def notify_urls_loaded(self, urls: set[str] | list[str]) -> list[QModelIndex]:
+    def notify_urls_loaded(
+        self,
+        urls: set[str] | list[str],
+        *,
+        visible_rows: set[int] | None = None,
+    ) -> list[QModelIndex]:
         url_set = urls if isinstance(urls, set) else set(urls)
         if not url_set:
             return []
         matched: list[QModelIndex] = []
         for row, it in enumerate(self._items):
+            if visible_rows is not None and row not in visible_rows:
+                continue
             if it.poster_url in url_set:
                 idx = self.index(row, 0)
                 self.dataChanged.emit(idx, idx, [Qt.DecorationRole])
                 matched.append(idx)
         return matched
 
-    def notify_item_keys_changed(self, keys: set[str] | list[str]) -> list[QModelIndex]:
+    def notify_item_keys_changed(
+        self,
+        keys: set[str] | list[str],
+        *,
+        visible_rows: set[int] | None = None,
+    ) -> list[QModelIndex]:
         key_set = keys if isinstance(keys, set) else set(keys)
         if not key_set:
             return []
         matched: list[QModelIndex] = []
         for row, it in enumerate(self._items):
+            if visible_rows is not None and row not in visible_rows:
+                continue
             if it.key in key_set:
                 idx = self.index(row, 0)
                 self.dataChanged.emit(idx, idx)
@@ -1055,7 +1152,12 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             try:
                 vp = parent.viewport()
                 if vp is not None:
-                    vp.update()
+                    vis_fn = getattr(parent, "visible_viewport_rect", None)
+                    vis_rect = vis_fn() if callable(vis_fn) else QRect()
+                    if vis_rect.isValid() and not vis_rect.isEmpty():
+                        vp.update(vis_rect)
+                    else:
+                        vp.update()
             except RuntimeError:
                 pass
 
@@ -1383,7 +1485,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             )
             painter.drawText(res_rf, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_res)
         else:
-            tag_txt = " · ".join(b for b in (it.year, it.category) if b)[:14]
+            tag_txt = format_poster_bottom_tag(it, badge_txt)
             if tag_txt:
                 tag_tw = max(fm_small.horizontalAdvance(tag_txt), fm_small.boundingRect(tag_txt).width())
                 tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
@@ -1958,6 +2060,143 @@ class _AutoHeightPosterListView(QListView):
         if callable(fn):
             fn(self._shimmer_phase, animate=self._shimmer_active)
 
+    def _skeleton_rows(self) -> list[int]:
+        m = self.model()
+        if m is None:
+            return []
+        rows: list[int] = []
+        for row in range(m.rowCount()):
+            it = m.data(m.index(row, 0), _CinemaGridModel.ITEM_ROLE)
+            if it is not None and getattr(it, "key", "") == "__skeleton__":
+                rows.append(row)
+        return rows
+
+    def visible_viewport_rect(self) -> QRect:
+        """Return the portion of ``viewport()`` currently visible (clipped by enclosing scroll areas)."""
+        vp = self.viewport()
+        if vp is None:
+            return QRect()
+        vp_rect = vp.rect()
+        if not vp_rect.isValid() or vp_rect.isEmpty():
+            return QRect()
+        vis = QRect(vp_rect)
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                p_vp = parent.viewport()
+                if p_vp is not None and p_vp.rect().isValid() and not p_vp.rect().isEmpty():
+                    tl = vp.mapFrom(p_vp, p_vp.rect().topLeft())
+                    br = vp.mapFrom(p_vp, p_vp.rect().bottomRight())
+                    vis = vis.intersected(QRect(tl, br))
+            parent = parent.parentWidget()
+        if self.isVisible():
+            vr = vp.visibleRegion().boundingRect()
+            if vr.isValid() and not vr.isEmpty():
+                vis = vis.intersected(vr)
+        return vis
+
+    def visible_row_indices(
+        self,
+        rows: Sequence[int] | Sequence[QModelIndex] | None = None,
+    ) -> list[int]:
+        """Return model row indices whose ``visualRect`` intersects the visible viewport."""
+        m = self.model()
+        if m is None:
+            return []
+        vis_rect = self.visible_viewport_rect()
+        if not vis_rect.isValid() or vis_rect.isEmpty():
+            return []
+        total = m.rowCount()
+        if total <= 0:
+            return []
+        candidates = range(total) if rows is None else rows
+        seen: set[int] = set()
+        visible: list[int] = []
+        for entry in candidates:
+            if isinstance(entry, QModelIndex):
+                if not entry.isValid():
+                    continue
+                row = entry.row()
+                idx = entry
+            else:
+                row = int(entry)
+                if not (0 <= row < total):
+                    continue
+                idx = m.index(row, 0)
+            if row in seen:
+                continue
+            seen.add(row)
+            rect = self.visualRect(idx)
+            if rect.isValid() and rect.intersects(vis_rect):
+                visible.append(row)
+        return visible
+
+    def repaint_visible_rows(
+        self,
+        rows: Sequence[int] | Sequence[QModelIndex] | None = None,
+        *,
+        pad: int = 4,
+    ) -> list[int]:
+        """Repaint only model rows whose ``visualRect`` intersects the visible viewport."""
+        vp = self.viewport()
+        m = self.model()
+        if vp is None or m is None:
+            return []
+        vis_rect = self.visible_viewport_rect()
+        if not vis_rect.isValid() or vis_rect.isEmpty():
+            return []
+        total = m.rowCount()
+        if total <= 0:
+            return []
+        candidates = range(total) if rows is None else rows
+        seen: set[int] = set()
+        repainted: list[int] = []
+        dirty_rects: list[QRect] = []
+        for entry in candidates:
+            if isinstance(entry, QModelIndex):
+                if not entry.isValid():
+                    continue
+                row = entry.row()
+                idx = entry
+            else:
+                row = int(entry)
+                if not (0 <= row < total):
+                    continue
+                idx = m.index(row, 0)
+            if row in seen:
+                continue
+            seen.add(row)
+            rect = self.visualRect(idx)
+            if rect.isValid() and rect.intersects(vis_rect):
+                clipped = rect.adjusted(-pad, -pad, pad, pad).intersected(vis_rect)
+                if clipped.isValid() and not clipped.isEmpty():
+                    dirty_rects.append(clipped)
+                    repainted.append(row)
+        if not dirty_rects:
+            return []
+        if len(dirty_rects) == 1:
+            vp.update(dirty_rects[0])
+        else:
+            region = QRegion()
+            for dr in dirty_rects:
+                region = region.united(dr)
+            vp.update(region)
+        return repainted
+
+    def dataChanged(self, topLeft: QModelIndex, bottomRight: QModelIndex, roles=()) -> None:  # noqa: N802
+        """Skip off-viewport repaints for fixed-size poster cells whose ``visualRect`` does not intersect viewport."""
+        m = self.model()
+        if m is None or not topLeft.isValid() or not bottomRight.isValid():
+            super().dataChanged(topLeft, bottomRight, roles)
+            return
+        if not self.uniformItemSizes() and roles and Qt.SizeHintRole in roles:
+            super().dataChanged(topLeft, bottomRight, roles)
+            return
+        r0 = max(0, min(topLeft.row(), bottomRight.row()))
+        r1 = min(m.rowCount() - 1, max(topLeft.row(), bottomRight.row()))
+        if r0 <= r1:
+            self.repaint_visible_rows(range(r0, r1 + 1), pad=4)
+
     def _stop_shimmer(self) -> None:
         was_active = self._shimmer_active
         self._shimmer_active = False
@@ -1972,7 +2211,11 @@ class _AutoHeightPosterListView(QListView):
             try:
                 vp = self.viewport()
                 if vp is not None:
-                    vp.update()
+                    vis_rect = self.visible_viewport_rect()
+                    if vis_rect.isValid() and not vis_rect.isEmpty():
+                        vp.update(vis_rect)
+                    else:
+                        vp.update()
             except RuntimeError:
                 pass
 
@@ -2003,15 +2246,17 @@ class _AutoHeightPosterListView(QListView):
         self._shimmer_clock.set_active(True)
 
     def _on_shimmer_frame(self, now: float) -> None:
-        if self._shut or not self.isVisible() or self.skeleton_count() <= 0 or not self._motion_allowed():
+        if self._shut or not self.isVisible() or not self._motion_allowed():
+            self._stop_shimmer()
+            return
+        skel_rows = self._skeleton_rows()
+        if not skel_rows:
             self._stop_shimmer()
             return
         self._shimmer_phase = -0.35 + ((float(now) / 1.35) % 1.0) * 1.70
         self._push_delegate_shimmer()
         try:
-            vp = self.viewport()
-            if vp is not None:
-                vp.update()
+            self.repaint_visible_rows(skel_rows, pad=2)
         except RuntimeError:
             self._stop_shimmer()
 
@@ -2055,7 +2300,11 @@ class _AutoHeightPosterListView(QListView):
             self._sync_shimmer_state()
             vp = self.viewport()
             if vp is not None:
-                vp.update()
+                vis_rect = self.visible_viewport_rect()
+                if vis_rect.isValid() and not vis_rect.isEmpty():
+                    vp.update(vis_rect)
+                else:
+                    vp.update()
             self.update()
         except RuntimeError:
             unbind = getattr(self, "_unbind_theme", None)
@@ -2073,17 +2322,15 @@ class _AutoHeightPosterListView(QListView):
             pos = event.position()
             dlg.set_hover_pos(pos)
             idx = self.indexAt(pos.toPoint())
-            vp = self.viewport()
+            dirty: list[QModelIndex] = []
             if self._last_hover_index.isValid():
                 prev_idx = QModelIndex(self._last_hover_index)
                 if prev_idx != idx:
-                    prev_rect = self.visualRect(prev_idx)
-                    if prev_rect.isValid():
-                        vp.update(prev_rect.adjusted(-4, -4, 4, 4))
+                    dirty.append(prev_idx)
             if idx.isValid():
-                cur_rect = self.visualRect(idx)
-                if cur_rect.isValid():
-                    vp.update(cur_rect.adjusted(-4, -4, 4, 4))
+                dirty.append(idx)
+            if dirty:
+                self.repaint_visible_rows(dirty, pad=4)
             self._last_hover_index = QPersistentModelIndex(idx) if idx.isValid() else QPersistentModelIndex()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
@@ -2092,12 +2339,15 @@ class _AutoHeightPosterListView(QListView):
         if hasattr(dlg, "set_hover_pos"):
             dlg.set_hover_pos(None)
             if self._last_hover_index.isValid():
-                prev_rect = self.visualRect(QModelIndex(self._last_hover_index))
+                prev_idx = QModelIndex(self._last_hover_index)
                 self._last_hover_index = QPersistentModelIndex()
-                if prev_rect.isValid():
-                    self.viewport().update(prev_rect.adjusted(-4, -4, 4, 4))
-                    return
-            self.viewport().update()
+                self.repaint_visible_rows((prev_idx,), pad=4)
+                return
+            vp = self.viewport()
+            if vp is not None:
+                vis_rect = self.visible_viewport_rect()
+                if vis_rect.isValid() and not vis_rect.isEmpty():
+                    vp.update(vis_rect)
 
     def sync_height(self) -> int:
         m = self.model()
