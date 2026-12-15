@@ -226,7 +226,7 @@ def assert_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Qt / WCAG 2.1 Color Math & QSS Cascade Resolver
 # ---------------------------------------------------------------------------
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, Qt  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QImage, QPalette  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractScrollArea,
@@ -248,6 +248,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QTableView,
     QTabWidget,
     QToolButton,
+    QToolTip,
     QWidget,
 )
 
@@ -1181,6 +1182,276 @@ def _walk_visible_widgets(root: QWidget) -> list[QWidget]:
     return out
 
 
+def _nearest_scroll_viewport(widget: QWidget) -> tuple[QAbstractScrollArea, QWidget] | None:
+    """Return the nearest enclosing ``(QAbstractScrollArea, viewport)`` containing ``widget``."""
+    cur = widget.parentWidget()
+    while cur is not None:
+        parent = cur.parentWidget()
+        if isinstance(parent, QAbstractScrollArea):
+            vp = parent.viewport()
+            if vp is not None and cur is vp:
+                return parent, vp
+        cur = parent
+    return None
+
+
+def audit_left_edge_clipping(
+    root: QWidget,
+    *,
+    page: str,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+    visible_widgets: Sequence[QWidget] | None = None,
+) -> list[dict[str, Any]]:
+    """Verify visible QLabel controls inside scroll viewports have ``mapTo(viewport, QPoint(0, 0)).x() >= 0``."""
+    widgets = list(visible_widgets) if visible_widgets is not None else _walk_visible_widgets(root)
+    violations: list[dict[str, Any]] = []
+    for w in widgets:
+        if not isinstance(w, QLabel):
+            continue
+        if not _is_effectively_visible(w):
+            continue
+        text = _widget_readable_text(w)
+        if not text:
+            continue
+        scroll_pair = _nearest_scroll_viewport(w)
+        if scroll_pair is None:
+            continue
+        scroll_area, viewport = scroll_pair
+        hbar = scroll_area.horizontalScrollBar()
+        if hbar is not None and hbar.value() > 0:
+            continue
+        try:
+            pos = w.mapTo(viewport, QPoint(0, 0))
+        except Exception:
+            continue
+        if int(pos.x()) < 0:
+            violations.append(
+                {
+                    "kind": "left_edge_clip",
+                    "page": page,
+                    "theme": theme,
+                    "theme_mode": theme_mode,
+                    "size": size_label,
+                    "dpi_scale": float(dpi_scale),
+                    "widget_class": type(w).__name__,
+                    "objectName": _widget_object_label(w),
+                    "viewport_objectName": _widget_object_label(scroll_area),
+                    "text": text[:80],
+                    "viewport_x": int(pos.x()),
+                    "viewport_y": int(pos.y()),
+                    "width": int(w.width()),
+                    "height": int(w.height()),
+                }
+            )
+    return violations
+
+
+def check_omnibar_workspace_dedup(win: QWidget) -> dict[str, Any]:
+    """Verify ``omnibar.workspace_btn.isHidden() is True`` whenever ``nav_rail.isVisible() is True``."""
+    omnibar = getattr(win, "omnibar", None)
+    nav_rail = getattr(win, "nav_rail", None)
+    ws_btn = getattr(omnibar, "workspace_btn", None) if omnibar is not None else None
+    nav_visible = bool(nav_rail is not None and nav_rail.isVisible())
+    ws_hidden = bool(ws_btn is None or ws_btn.isHidden())
+    if omnibar is None or nav_rail is None or ws_btn is None:
+        return {
+            "checked": False,
+            "ok": True,
+            "nav_rail_visible": nav_visible,
+            "workspace_btn_hidden": ws_hidden,
+        }
+    return {
+        "checked": True,
+        "ok": bool((not nav_visible) or ws_hidden),
+        "nav_rail_visible": nav_visible,
+        "workspace_btn_hidden": ws_hidden,
+    }
+
+
+def tooltip_max_height_for_dpi(dpi_scale: float) -> int:
+    """Compact single-line QToolTip height budget (<=48px @ 100% DPI, <=68px @ 150% DPI)."""
+    scale = max(1.0, float(dpi_scale))
+    if scale <= 1.01:
+        return 48
+    if abs(scale - 1.5) <= 0.02:
+        return 68
+    return int(round(48.0 * scale))
+
+
+def _find_active_tooltip_widget(app: QApplication) -> QWidget | None:
+    for tw in app.topLevelWidgets():
+        if tw.objectName() == "qtooltip_label":
+            return tw
+        mo = tw.metaObject()
+        if mo is not None and mo.className() == "QTipLabel":
+            return tw
+    return None
+
+
+def check_tooltip_size(
+    anchor: QWidget,
+    app: QApplication | None = None,
+    *,
+    sample_text: str = "选择片源站",
+    dpi_scale: float | None = None,
+) -> dict[str, Any]:
+    """Render a compact single-line QToolTip and assert its height stays within the DPI budget."""
+    qapp = app or QApplication.instance()
+    if not isinstance(qapp, QApplication):
+        return {
+            "checked": False,
+            "ok": True,
+            "dpi_scale": float(dpi_scale or 1.0),
+            "max_height_px": tooltip_max_height_for_dpi(float(dpi_scale or 1.0)),
+            "logical_height_px": 0,
+            "physical_height_px": 0,
+            "measured_height_px": 0,
+        }
+    try:
+        QToolTip.hideText()
+        _flush_events(qapp, 2)
+        pos = anchor.mapToGlobal(QPoint(24, 24))
+        # Reset cached QTipLabel layout before measuring sample_text under current QSS
+        QToolTip.showText(pos, " ", anchor)
+        _flush_events(qapp, 2)
+        QToolTip.showText(pos, sample_text, anchor)
+        _flush_events(qapp, 4)
+        tip = _find_active_tooltip_widget(qapp)
+        if tip is None:
+            eff_scale = float(dpi_scale if dpi_scale is not None else (anchor.devicePixelRatioF() or 1.0))
+            return {
+                "checked": False,
+                "ok": True,
+                "dpi_scale": round(eff_scale, 3),
+                "max_height_px": tooltip_max_height_for_dpi(eff_scale),
+                "logical_height_px": 0,
+                "physical_height_px": 0,
+                "measured_height_px": 0,
+                "sample_text": sample_text,
+            }
+        actual_dpr = float(tip.devicePixelRatioF() or anchor.devicePixelRatioF() or 1.0)
+        eff_scale = max(float(dpi_scale), actual_dpr) if dpi_scale is not None else actual_dpr
+        hint_h = int(tip.sizeHint().height())
+        cur_h = int(tip.height())
+        logical_h = cur_h if cur_h > 0 else hint_h
+        physical_h = int(round(logical_h * eff_scale))
+        measured_h = logical_h
+        max_h = tooltip_max_height_for_dpi(eff_scale)
+        return {
+            "checked": True,
+            "ok": bool(measured_h <= max_h),
+            "dpi_scale": round(eff_scale, 3),
+            "actual_dpr": round(actual_dpr, 3),
+            "logical_height_px": logical_h,
+            "size_hint_height_px": hint_h,
+            "physical_height_px": physical_h,
+            "measured_height_px": measured_h,
+            "max_height_px": max_h,
+            "width_px": int(tip.width()),
+            "sample_text": sample_text,
+        }
+    finally:
+        QToolTip.hideText()
+        _flush_events(qapp, 2)
+
+
+WORKSPACE_SWITCH_SEQUENCE: tuple[str, ...] = ("cinema", "live", "music", "grab", "ebook", "cinema")
+
+
+def _percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * max(0.0, min(100.0, float(pct))) / 100.0
+    lo = int(rank)
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = rank - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
+
+
+def measure_workspace_switch_latency(
+    win: Any,
+    app: QApplication,
+    *,
+    sequence: Sequence[str] = WORKSPACE_SWITCH_SEQUENCE,
+    rounds: int = 3,
+    spy: UnauthorizedPopupSpy | None = None,
+) -> dict[str, Any]:
+    """Measure warm round-trip switch latency across ``cinema -> live -> music -> grab -> ebook -> cinema``."""
+    seq = tuple(str(ws).strip().lower() for ws in sequence if str(ws).strip())
+    if len(seq) < 2 or not hasattr(win, "switch_workspace"):
+        return {
+            "measured": False,
+            "sequence": list(seq),
+            "rounds": 0,
+            "sample_count": 0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "min_ms": 0.0,
+            "max_ms": 0.0,
+            "mean_ms": 0.0,
+            "samples_ms": [],
+            "transitions": [],
+        }
+
+    # Warm-up pass hydrates lazy workspace pages before timing steady-state switches
+    for ws in seq:
+        if spy is not None:
+            spy.set_context(view=f"workspace_warmup:{ws}")
+        win.switch_workspace(ws)
+        _quiesce_page_timers(win)
+        _flush_events(app, 3)
+
+    samples_ms: list[float] = []
+    transitions: list[dict[str, Any]] = []
+    n_rounds = max(1, int(rounds))
+    for _ in range(n_rounds):
+        for idx in range(1, len(seq)):
+            src_ws = seq[idx - 1]
+            dst_ws = seq[idx]
+            if spy is not None:
+                spy.set_context(view=f"workspace_switch:{src_ws}->{dst_ws}")
+            t0 = time.perf_counter()
+            win.switch_workspace(dst_ws)
+            _quiesce_page_timers(win)
+            app.processEvents()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            samples_ms.append(dt_ms)
+            transitions.append({"from": src_ws, "to": dst_ws, "ms": round(dt_ms, 2)})
+
+    return {
+        "measured": True,
+        "sequence": list(seq),
+        "rounds": n_rounds,
+        "sample_count": len(samples_ms),
+        "p50_ms": round(_percentile(samples_ms, 50.0), 2),
+        "p95_ms": round(_percentile(samples_ms, 95.0), 2),
+        "min_ms": round(min(samples_ms), 2) if samples_ms else 0.0,
+        "max_ms": round(max(samples_ms), 2) if samples_ms else 0.0,
+        "mean_ms": round(sum(samples_ms) / len(samples_ms), 2) if samples_ms else 0.0,
+        "samples_ms": [round(v, 2) for v in samples_ms],
+        "transitions": transitions,
+    }
+
+
+def evaluate_v115_regressions(report: Mapping[str, Any]) -> list[str]:
+    """Return human-readable failure reasons for v1.1.5 visual regression gates."""
+    failures: list[str] = []
+    if report.get("omnibar_workspace_dedup") is False:
+        failures.append("omnibar_workspace_dedup failed (omnibar.workspace_btn visible while nav_rail visible)")
+    left_edge_cnt = int(report.get("left_edge_clip_violations") or 0)
+    if left_edge_cnt > 0:
+        failures.append(f"left_edge_clip_violations={left_edge_cnt}")
+    if report.get("tooltip_size_ok") is False:
+        failures.append("tooltip_size_ok failed (QToolTip exceeded DPI height budget)")
+    return failures
+
+
 def audit_widget_tree(
     root: QWidget,
     *,
@@ -1190,7 +1461,7 @@ def audit_widget_tree(
     size_label: str,
     dpi_scale: float,
 ) -> dict[str, Any]:
-    """Run contrast, disabled classification, sibling overlap, and vertical glyph clipping checks."""
+    """Run contrast, disabled classification, sibling overlap, vertical clipping, and left-edge clipping checks."""
     contrast_violations: list[dict[str, Any]] = []
     disabled_contrast_items: list[dict[str, Any]] = []
     overlap_violations: list[dict[str, Any]] = []
@@ -1319,6 +1590,16 @@ def audit_widget_tree(
                         }
                     )
 
+    left_edge_clip_violations = audit_left_edge_clipping(
+        root,
+        page=page,
+        theme=theme,
+        theme_mode=theme_mode,
+        size_label=size_label,
+        dpi_scale=dpi_scale,
+        visible_widgets=visible_widgets,
+    )
+
     return {
         "inspected_widgets": len(visible_widgets),
         "inspected_text_widgets": inspected_text_widgets,
@@ -1326,6 +1607,7 @@ def audit_widget_tree(
         "disabled_contrast_items": disabled_contrast_items,
         "overlap_violations": overlap_violations,
         "clip_violations": clip_violations,
+        "left_edge_clip_violations": left_edge_clip_violations,
     }
 
 
@@ -1356,6 +1638,7 @@ AUTHORIZED_TOP_LEVEL_OBJECT_NAMES: frozenset[str] = frozenset(
         "ogStudio",
         "cinemaPlayerWindow",
         "studio_audit_qss_anchor",
+        "qtooltip_label",
     }
 )
 
@@ -1460,6 +1743,9 @@ class UnauthorizedPopupSpy(QObject):
             return True
         cls_name = type(widget).__name__
         if cls_name in self._allowed_classes:
+            return True
+        mo = widget.metaObject()
+        if mo is not None and mo.className() in self._allowed_classes:
             return True
         obj_name = widget.objectName().strip()
         if obj_name and obj_name in self._allowed_object_names:
@@ -1628,6 +1914,9 @@ def _quiesce_page_timers(win: Any) -> None:
         "_viewport_probe_timer",
         "_epg_refresh_timer",
         "_net_recovery_timer",
+        "_seed_load_timer",
+        "_failover_watchdog",
+        "_failover_banner_timer",
     )
     targets = [
         win,
@@ -1641,6 +1930,11 @@ def _quiesce_page_timers(win: Any) -> None:
     for obj in targets:
         if obj is None:
             continue
+        if hasattr(obj, "_auto_probe"):
+            try:
+                obj._auto_probe = False
+            except Exception:
+                pass
         for attr in timer_attrs:
             tmr = getattr(obj, attr, None)
             if tmr is not None and hasattr(tmr, "stop"):
@@ -1800,6 +2094,7 @@ def _audit_transfers_substates(
         "disabled_contrast_items": [],
         "overlap_violations": [],
         "clip_violations": [],
+        "left_edge_clip_violations": [],
     }
     pt = getattr(win, "page_transfers", None)
     sub_seg = getattr(pt, "sub_seg", None)
@@ -1831,6 +2126,7 @@ def _audit_transfers_substates(
             out["disabled_contrast_items"].extend(res["disabled_contrast_items"])
             out["overlap_violations"].extend(res["overlap_violations"])
             out["clip_violations"].extend(res["clip_violations"])
+            out["left_edge_clip_violations"].extend(res.get("left_edge_clip_violations", ()))
     finally:
         sub_seg.set_current(prev_sub, emit=True)
         _flush_events(app, 3)
@@ -1853,6 +2149,7 @@ def _audit_control_substates(
         "disabled_contrast_items": [],
         "overlap_violations": [],
         "clip_violations": [],
+        "left_edge_clip_violations": [],
     }
     pc = getattr(win, "page_control", None)
     sub_seg = getattr(pc, "sub_seg", None)
@@ -1884,6 +2181,7 @@ def _audit_control_substates(
             out["disabled_contrast_items"].extend(res["disabled_contrast_items"])
             out["overlap_violations"].extend(res["overlap_violations"])
             out["clip_violations"].extend(res["clip_violations"])
+            out["left_edge_clip_violations"].extend(res.get("left_edge_clip_violations", ()))
     finally:
         pc.select_tab(prev_sub)
         _flush_events(app, 3)
@@ -2111,10 +2409,15 @@ def _run_dpi_worker_in_process(
     all_disabled: list[dict[str, Any]] = []
     all_overlap: list[dict[str, Any]] = []
     all_clip: list[dict[str, Any]] = []
+    all_left_edge_clip: list[dict[str, Any]] = []
+    tooltip_check: dict[str, Any] = {}
     try:
         win.resize(w_px, h_px)
         _flush_events(app, 6)
         dpi_metrics = _collect_dpi_metrics(win, app, dpi_scale)
+        spy.set_context(view="tooltip_size_probe")
+        tooltip_check = check_tooltip_size(win, app, dpi_scale=dpi_scale)
+        dpi_metrics["tooltip_size"] = tooltip_check
 
         for pg in pages:
             if pg == "cinema_player_window":
@@ -2133,6 +2436,7 @@ def _run_dpi_worker_in_process(
             all_disabled.extend(res["disabled_contrast_items"])
             all_overlap.extend(res["overlap_violations"])
             all_clip.extend(res["clip_violations"])
+            all_left_edge_clip.extend(res.get("left_edge_clip_violations", ()))
     finally:
         _dismiss_overlays(win, app)
         _shutdown_studio_window(app, win)
@@ -2142,10 +2446,12 @@ def _run_dpi_worker_in_process(
     payload = {
         "dpi_scale": float(dpi_scale),
         "metrics": dpi_metrics,
+        "tooltip_size": tooltip_check,
         "contrast_violations": all_contrast,
         "disabled_contrast_items": all_disabled,
         "overlap_violations": all_overlap,
         "clip_violations": all_clip,
+        "left_edge_clip_violations": all_left_edge_clip,
         "rogue_popup_violations": spy.violations,
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2255,6 +2561,19 @@ def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 it.get("objectName"),
                 it.get("window_title"),
             )
+        elif kind == "left_edge_clip":
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("viewport_objectName"),
+                it.get("viewport_x"),
+            )
         else:
             key = (
                 kind,
@@ -2285,9 +2604,11 @@ def run_visual_audit(
     run_dpi_subprocesses: bool = True,
     audit_secondary_windows: bool = True,
     fail_on_rogue_popups: bool = False,
+    fail_on_v115_regressions: bool = False,
+    measure_workspace_switch: bool = True,
     app: QApplication | None = None,
 ) -> dict[str, Any]:
-    """Execute the full 2.0 visual contrast, overlap, clipping, and rogue popup audit matrix."""
+    """Execute the full 2.0 visual contrast, overlap, clipping, rogue popup, and v1.1.5 audit matrix."""
     started = time.monotonic()
     assert_sandbox_env()
 
@@ -2312,7 +2633,23 @@ def run_visual_audit(
     disabled_items: list[dict[str, Any]] = []
     overlap_items: list[dict[str, Any]] = []
     clip_items: list[dict[str, Any]] = []
+    left_edge_clip_items: list[dict[str, Any]] = []
     rogue_items: list[dict[str, Any]] = []
+    dedup_samples: list[dict[str, Any]] = []
+    tooltip_samples: list[dict[str, Any]] = []
+    ws_perf: dict[str, Any] = {
+        "measured": False,
+        "sequence": list(WORKSPACE_SWITCH_SEQUENCE),
+        "rounds": 0,
+        "sample_count": 0,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "min_ms": 0.0,
+        "max_ms": 0.0,
+        "mean_ms": 0.0,
+        "samples_ms": [],
+        "transitions": [],
+    }
     screenshots: list[str] = []
     page_coverage: dict[str, int] = {}
     secondary_windows_report: dict[str, Any] = {}
@@ -2355,7 +2692,14 @@ def run_visual_audit(
                     disabled_items.extend(res["disabled_contrast_items"])
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
+                    left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+                dedup_res = check_omnibar_workspace_dedup(win)
+                dedup_res["theme"] = theme_name
+                dedup_res["theme_mode"] = "cold_start"
+                dedup_res["size"] = base_size
+                dedup_samples.append(dedup_res)
 
                 # Capture cold-start representative screenshot per theme
                 shot_name = f"S23_theme_{theme_name}_{base_size}.png"
@@ -2409,6 +2753,7 @@ def run_visual_audit(
                     disabled_items.extend(res["disabled_contrast_items"])
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
+                    left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                     if pg == "transfers":
@@ -2425,6 +2770,7 @@ def run_visual_audit(
                         disabled_items.extend(sub_res["disabled_contrast_items"])
                         overlap_items.extend(sub_res["overlap_violations"])
                         clip_items.extend(sub_res["clip_violations"])
+                        left_edge_clip_items.extend(sub_res.get("left_edge_clip_violations", ()))
                         spy.set_context(view=pg, theme=theme_name)
                     elif pg == "control":
                         ctrl_res = _audit_control_substates(
@@ -2440,6 +2786,7 @@ def run_visual_audit(
                         disabled_items.extend(ctrl_res["disabled_contrast_items"])
                         overlap_items.extend(ctrl_res["overlap_violations"])
                         clip_items.extend(ctrl_res["clip_violations"])
+                        left_edge_clip_items.extend(ctrl_res.get("left_edge_clip_violations", ()))
                         spy.set_context(view=pg, theme=theme_name)
 
                     # Save representative screenshots of key views on primary theme + light theme
@@ -2461,6 +2808,23 @@ def run_visual_audit(
                             screenshots.append(str(spath))
                             if screens_dir is not None:
                                 shutil.copy2(spath, Path(screens_dir) / sname)
+
+            # v1.1.5 top-bar workspace dedup, compact QToolTip height, and warm workspace switch latency
+            studio_theme.apply(primary_theme, reduced_motion=True, motion_feel="reduced", app=qapp)
+            _flush_events(qapp, 4)
+            dedup_hot = check_omnibar_workspace_dedup(win)
+            dedup_hot["theme"] = primary_theme
+            dedup_hot["theme_mode"] = "hot_switch"
+            dedup_hot["size"] = base_size
+            dedup_samples.append(dedup_hot)
+
+            spy.set_context(view="tooltip_size_probe", theme=primary_theme, theme_mode="hot_switch", size=base_size, dpi_scale=1.0)
+            tip_res = check_tooltip_size(win, qapp, dpi_scale=1.0)
+            tip_res["theme"] = primary_theme
+            tooltip_samples.append(tip_res)
+
+            if measure_workspace_switch:
+                ws_perf = measure_workspace_switch_latency(win, qapp, spy=spy)
 
             # Secondary standalone window 4-theme audit (CinemaPlayerWindow)
             if audit_secondary_windows or "cinema_player_window" in pages_list:
@@ -2519,6 +2883,7 @@ def run_visual_audit(
                     disabled_items.extend(res["disabled_contrast_items"])
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
+                    left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 sname = f"S23_size_{sz}_{primary_theme}.png"
@@ -2564,7 +2929,10 @@ def run_visual_audit(
                 disabled_items.extend(worker_res["disabled_contrast_items"])
                 overlap_items.extend(worker_res["overlap_violations"])
                 clip_items.extend(worker_res["clip_violations"])
+                left_edge_clip_items.extend(worker_res.get("left_edge_clip_violations", ()))
                 rogue_items.extend(worker_res.get("rogue_popup_violations", ()))
+                if isinstance(worker_res.get("tooltip_size"), dict) and worker_res["tooltip_size"]:
+                    tooltip_samples.append(worker_res["tooltip_size"])
         dpi_checks.sort(key=lambda item: float(item["requested_scale"]))
     else:
         for sc in dpi_list:
@@ -2574,17 +2942,28 @@ def run_visual_audit(
     disabled_dedup = _dedupe_violations(disabled_items)
     overlap_dedup = _dedupe_violations(overlap_items)
     clip_dedup = _dedupe_violations(clip_items)
+    left_edge_dedup = _dedupe_violations(left_edge_clip_items)
     rogue_dedup = _dedupe_violations(rogue_items)
     all_violations = contrast_dedup + overlap_dedup + clip_dedup + rogue_dedup
 
-    summary: dict[str, int] = {
+    checked_dedup = [s for s in dedup_samples if s.get("checked")]
+    omnibar_dedup_ok = all(bool(s.get("ok")) for s in checked_dedup) if checked_dedup else True
+    checked_tooltips = [s for s in tooltip_samples if s.get("checked")]
+    tooltip_size_ok = all(bool(s.get("ok")) for s in checked_tooltips) if checked_tooltips else True
+
+    summary: dict[str, Any] = {
         "contrast_violations": len(contrast_dedup),
         "overlap_violations": len(overlap_dedup),
         "clip_violations": len(clip_dedup),
+        "left_edge_clip_violations": len(left_edge_dedup),
         "disabled_contrast_count": len(disabled_dedup),
         "rogue_popups": len(rogue_dedup),
         "rogue_top_level_popups": len(rogue_dedup),
         "total_violations": len(all_violations),
+        "omnibar_workspace_dedup": omnibar_dedup_ok,
+        "tooltip_size_ok": tooltip_size_ok,
+        "workspace_switch_p50_ms": float(ws_perf["p50_ms"]),
+        "workspace_switch_p95_ms": float(ws_perf["p95_ms"]),
     }
 
     report: dict[str, Any] = {
@@ -2602,6 +2981,22 @@ def run_visual_audit(
         "contrast_violations": len(contrast_dedup),
         "overlap_violations": len(overlap_dedup),
         "clip_violations": len(clip_dedup),
+        "left_edge_clip_violations": len(left_edge_dedup),
+        "left_edge_clip_items": left_edge_dedup,
+        "omnibar_workspace_dedup": omnibar_dedup_ok,
+        "omnibar_workspace_dedup_details": {
+            "ok": omnibar_dedup_ok,
+            "checked_count": len(checked_dedup),
+            "samples": dedup_samples,
+        },
+        "tooltip_size_ok": tooltip_size_ok,
+        "tooltip_size_details": {
+            "ok": tooltip_size_ok,
+            "samples": tooltip_samples,
+        },
+        "workspace_switch_p50_ms": float(ws_perf["p50_ms"]),
+        "workspace_switch_p95_ms": float(ws_perf["p95_ms"]),
+        "workspace_switch_metrics": ws_perf,
         "rogue_top_level_popups": len(rogue_dedup),
         "rogue_popups": len(rogue_dedup),
         "disabled_contrast_count": len(disabled_dedup),
@@ -2611,6 +3006,7 @@ def run_visual_audit(
         "dpi_checks": dpi_checks,
         "screenshots": screenshots,
         "fail_on_rogue_popups": bool(fail_on_rogue_popups),
+        "fail_on_v115_regressions": bool(fail_on_v115_regressions),
     }
 
     report_file = out_path / "visual-audit-report.json"
@@ -2660,6 +3056,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Return non-zero exit code if any unauthorized top-level popup is detected.",
     )
+    ap.add_argument(
+        "--fail-on-v115-regressions",
+        action="store_true",
+        help="Return non-zero exit code if omnibar_workspace_dedup, left_edge_clip_violations, or tooltip_size_ok fails.",
+    )
     ap.add_argument("--dpi-worker", type=float, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dpi-result", type=Path, default=None, help=argparse.SUPPRESS)
     return ap
@@ -2707,14 +3108,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         pages=pages,
         run_dpi_subprocesses=not args.no_dpi_subprocesses,
         fail_on_rogue_popups=bool(args.fail_on_rogue_popups),
+        fail_on_v115_regressions=bool(args.fail_on_v115_regressions),
     )
-    rogue_cnt = int(report["summary"]["rogue_popups"])
+    rogue_cnt = int(report.get("summary", {}).get("rogue_popups", 0))
+    left_edge_cnt = int(report.get("left_edge_clip_violations", 0))
+    dedup_ok = report.get("omnibar_workspace_dedup", True)
+    tip_ok = report.get("tooltip_size_ok", True)
+    ws_p95 = report.get("workspace_switch_p95_ms", 0.0)
     print(
         f"[S23 AUDIT 2.0] themes={len(report['themes'])} sizes={len(report['sizes'])} "
         f"dpi={len(report['dpi_scales'])} pages={len(report['pages_audited'])} "
         f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
-        f"clip={report['clip_violations']} rogue_popups={rogue_cnt} "
-        f"disabled_low_contrast={report['disabled_contrast_count']} "
+        f"clip={report['clip_violations']} left_edge_clip={left_edge_cnt} "
+        f"omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} ws_p95_ms={ws_p95} "
+        f"rogue_popups={rogue_cnt} disabled_low_contrast={report['disabled_contrast_count']} "
         f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
     )
     if args.fail_on_rogue_popups and rogue_cnt > 0:
@@ -2723,6 +3130,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.fail_on_v115_regressions:
+        v115_failures = evaluate_v115_regressions(report)
+        if v115_failures:
+            print(
+                "[S30 V1.1.5 REGRESSION GATE FAILED] " + "; ".join(v115_failures),
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
