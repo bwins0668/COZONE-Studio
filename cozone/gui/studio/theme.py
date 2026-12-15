@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import hashlib
 import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, overload
 
 from PySide6.QtCore import QByteArray, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QWidget
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QToolTip, QWidget
 
 from ...core import platforms as _platforms
 
@@ -496,6 +497,339 @@ def resolved_tokens(theme_name: str, accent_key: str = "cobalt") -> dict[str, st
         mode = "dark" if th in DARK_THEMES else "light"
         base.update(preset[mode])
     return base
+
+
+# ---------------------------------------------------------------------------
+# Canonical cached WCAG 2.1 color math & contrast guarantees
+# ---------------------------------------------------------------------------
+_SRGB_LINEAR_LUT: tuple[float, ...] = tuple(
+    (c / 255.0) / 12.92 if (c / 255.0) <= 0.04045 else (((c / 255.0) + 0.055) / 1.055) ** 2.4
+    for c in range(256)
+)
+_WCAG_RGBA_RE = re.compile(r"^\s*rgba?\(\s*([^)]+?)\s*\)\s*$", re.IGNORECASE)
+_WCAG_HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_WCAG_LUMINANCE_CROSSOVER = 0.179128784747792  # sqrt(0.0525) - 0.05
+
+
+def srgb_channel_to_linear(channel: int) -> float:
+    """Convert an 8-bit sRGB channel (0..255) to WCAG 2.1 linear light intensity (0.0..1.0)."""
+    idx = int(channel)
+    if idx <= 0:
+        return 0.0
+    if idx >= 255:
+        return 1.0
+    return _SRGB_LINEAR_LUT[idx]
+
+
+def _parse_rgba_channel(token: str) -> int:
+    s = token.strip()
+    if s.endswith("%"):
+        return max(0, min(255, int(round(max(0.0, min(100.0, float(s[:-1]))) * 2.55))))
+    return max(0, min(255, int(round(float(s)))))
+
+
+def _parse_rgba_alpha(token: str) -> int:
+    s = token.strip()
+    if s.endswith("%"):
+        return max(0, min(255, int(round(max(0.0, min(100.0, float(s[:-1]))) * 2.55))))
+    val = float(s)
+    if "." in s or (0.0 <= val <= 1.0 and s != "255"):
+        return max(0, min(255, int(round(max(0.0, min(1.0, val)) * 255.0))))
+    return max(0, min(255, int(round(val))))
+
+
+@lru_cache(maxsize=2048)
+def _parse_str_rgba(raw: str) -> tuple[int, int, int, int] | None:
+    s = raw.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("transparent", "none"):
+        return (0, 0, 0, 0)
+    m_hex = _WCAG_HEX_RE.match(s)
+    if m_hex:
+        hx = m_hex.group(1)
+        n = len(hx)
+        if n == 6:
+            return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16), 255)
+        if n == 3:
+            return (int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16), 255)
+        if n == 8:
+            # Qt QSS 8-digit hex uses #AARRGGBB
+            return (int(hx[2:4], 16), int(hx[4:6], 16), int(hx[6:8], 16), int(hx[0:2], 16))
+        if n == 4:
+            # Qt QSS 4-digit hex uses #ARGB
+            return (int(hx[1] * 2, 16), int(hx[2] * 2, 16), int(hx[3] * 2, 16), int(hx[0] * 2, 16))
+    m_rgba = _WCAG_RGBA_RE.match(s)
+    if m_rgba:
+        parts = [p.strip() for p in m_rgba.group(1).split(",") if p.strip()]
+        try:
+            if len(parts) == 3:
+                return (
+                    _parse_rgba_channel(parts[0]),
+                    _parse_rgba_channel(parts[1]),
+                    _parse_rgba_channel(parts[2]),
+                    255,
+                )
+            if len(parts) == 4:
+                return (
+                    _parse_rgba_channel(parts[0]),
+                    _parse_rgba_channel(parts[1]),
+                    _parse_rgba_channel(parts[2]),
+                    _parse_rgba_alpha(parts[3]),
+                )
+        except ValueError:
+            return None
+    qc = QColor(s)
+    if qc.isValid():
+        return (qc.red(), qc.green(), qc.blue(), qc.alpha())
+    return None
+
+
+def _color_to_rgba(color: str | QColor) -> tuple[int, int, int, int] | None:
+    if isinstance(color, QColor):
+        if not color.isValid():
+            return None
+        return (color.red(), color.green(), color.blue(), color.alpha())
+    if isinstance(color, str):
+        return _parse_str_rgba(color)
+    return None
+
+
+@lru_cache(maxsize=4096)
+def _relative_luminance_rgb(r: int, g: int, b: int) -> float:
+    return (
+        0.2126 * _SRGB_LINEAR_LUT[r]
+        + 0.7152 * _SRGB_LINEAR_LUT[g]
+        + 0.0722 * _SRGB_LINEAR_LUT[b]
+    )
+
+
+def _alpha_composite_rgba(
+    fg: tuple[int, int, int, int],
+    bg: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Alpha-composite ``fg`` over opaque ``bg`` returning an opaque (r, g, b, 255) tuple."""
+    fa = fg[3]
+    if fa >= 255:
+        return (fg[0], fg[1], fg[2], 255)
+    if fa <= 0:
+        return (bg[0], bg[1], bg[2], 255)
+    a = fa / 255.0
+    inv = 1.0 - a
+    return (
+        max(0, min(255, int(round(fg[0] * a + bg[0] * inv)))),
+        max(0, min(255, int(round(fg[1] * a + bg[1] * inv)))),
+        max(0, min(255, int(round(fg[2] * a + bg[2] * inv)))),
+        255,
+    )
+
+
+def _opaque_bg_rgba(bg: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    if bg[3] >= 255:
+        return (bg[0], bg[1], bg[2], 255)
+    return _alpha_composite_rgba(bg, (255, 255, 255, 255))
+
+
+@lru_cache(maxsize=4096)
+def _wcag_contrast_rgba(
+    fg: tuple[int, int, int, int],
+    bg: tuple[int, int, int, int],
+) -> float:
+    eff_bg = _opaque_bg_rgba(bg)
+    eff_fg = _alpha_composite_rgba(fg, eff_bg)
+    l1 = _relative_luminance_rgb(eff_fg[0], eff_fg[1], eff_fg[2])
+    l2 = _relative_luminance_rgb(eff_bg[0], eff_bg[1], eff_bg[2])
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def relative_luminance(color: str | QColor) -> float:
+    """Compute cached WCAG 2.1 relative luminance (0.0..1.0) for a hex/rgba string or QColor."""
+    rgba = _color_to_rgba(color)
+    if rgba is None:
+        return 0.0
+    return _relative_luminance_rgb(rgba[0], rgba[1], rgba[2])
+
+
+def wcag_contrast_ratio(fg: str | QColor, bg: str | QColor) -> float:
+    """Compute cached WCAG 2.1 contrast ratio between ``fg`` and ``bg`` with accurate alpha compositing."""
+    fg_rgba = _color_to_rgba(fg)
+    bg_rgba = _color_to_rgba(bg)
+    if fg_rgba is None or bg_rgba is None:
+        return 1.0
+    return _wcag_contrast_rgba(fg_rgba, bg_rgba)
+
+
+def _lerp_rgb(
+    start: tuple[int, int, int],
+    end: tuple[int, int, int],
+    t: float,
+) -> tuple[int, int, int, int]:
+    inv = 1.0 - t
+    return (
+        max(0, min(255, int(round(start[0] * inv + end[0] * t)))),
+        max(0, min(255, int(round(start[1] * inv + end[1] * t)))),
+        max(0, min(255, int(round(start[2] * inv + end[2] * t)))),
+        255,
+    )
+
+
+def _min_contrast_against(
+    cand: tuple[int, int, int, int],
+    bgs: tuple[tuple[int, int, int, int], ...],
+) -> float:
+    return min(_wcag_contrast_rgba(cand, b) for b in bgs)
+
+
+def _search_segment_for_contrast(
+    start: tuple[int, int, int],
+    end: tuple[int, int, int],
+    bgs: tuple[tuple[int, int, int, int], ...],
+    min_ratio: float,
+) -> tuple[int, int, int, int] | None:
+    end_rgba = (end[0], end[1], end[2], 255)
+    if _min_contrast_against(end_rgba, bgs) >= min_ratio:
+        lo, hi = 0.0, 1.0
+        best = end_rgba
+        for _ in range(16):
+            mid = (lo + hi) * 0.5
+            cand = _lerp_rgb(start, end, mid)
+            if _min_contrast_against(cand, bgs) >= min_ratio:
+                best = cand
+                hi = mid
+            else:
+                lo = mid
+        return best
+    for step in range(1, 33):
+        cand = _lerp_rgb(start, end, step / 32.0)
+        if _min_contrast_against(cand, bgs) >= min_ratio:
+            return cand
+    return None
+
+
+@lru_cache(maxsize=4096)
+def _ensure_wcag_contrast_core(
+    fg_rgba: tuple[int, int, int, int] | None,
+    bg_rgbas: tuple[tuple[int, int, int, int], ...],
+    min_ratio: float,
+    fallback_rgba: tuple[int, int, int, int] | None,
+    preserve_alpha_if_passing: bool,
+) -> tuple[int, int, int, int]:
+    if not bg_rgbas:
+        if fg_rgba is not None:
+            return fg_rgba if preserve_alpha_if_passing else (fg_rgba[0], fg_rgba[1], fg_rgba[2], 255)
+        if fallback_rgba is not None:
+            return (fallback_rgba[0], fallback_rgba[1], fallback_rgba[2], 255)
+        return (0, 0, 0, 255)
+
+    avg_lum = sum(_relative_luminance_rgb(b[0], b[1], b[2]) for b in bg_rgbas) / len(bg_rgbas)
+    primary_extreme = (0, 0, 0) if avg_lum >= _WCAG_LUMINANCE_CROSSOVER else (255, 255, 255)
+    secondary_extreme = (255, 255, 255) if primary_extreme == (0, 0, 0) else (0, 0, 0)
+
+    if fg_rgba is None:
+        if fallback_rgba is not None:
+            fb_opaque = _opaque_bg_rgba(fallback_rgba)
+            return (fb_opaque[0], fb_opaque[1], fb_opaque[2], 255)
+        return (primary_extreme[0], primary_extreme[1], primary_extreme[2], 255)
+
+    if _min_contrast_against(fg_rgba, bg_rgbas) >= min_ratio:
+        if preserve_alpha_if_passing or fg_rgba[3] >= 255:
+            return fg_rgba
+        comp = _alpha_composite_rgba(fg_rgba, bg_rgbas[0])
+        if _min_contrast_against(comp, bg_rgbas) >= min_ratio:
+            return comp
+
+    if fg_rgba[3] < 255:
+        start_comp = _alpha_composite_rgba(fg_rgba, bg_rgbas[0])
+        opaque_fg = (fg_rgba[0], fg_rgba[1], fg_rgba[2])
+        found = _search_segment_for_contrast(start_comp[:3], opaque_fg, bg_rgbas, min_ratio)
+        if found is not None:
+            return found
+        start_rgb = opaque_fg
+    else:
+        start_rgb = (fg_rgba[0], fg_rgba[1], fg_rgba[2])
+
+    targets: list[tuple[int, int, int]] = []
+    if fallback_rgba is not None:
+        fb_opaque = _opaque_bg_rgba(fallback_rgba)[:3]
+        if _min_contrast_against((fb_opaque[0], fb_opaque[1], fb_opaque[2], 255), bg_rgbas) >= min_ratio:
+            targets.append(fb_opaque)
+    targets.extend([primary_extreme, secondary_extreme, (118, 118, 118)])
+
+    for target in targets:
+        found = _search_segment_for_contrast(start_rgb, target, bg_rgbas, min_ratio)
+        if found is not None:
+            return found
+
+    if fallback_rgba is not None:
+        fb_opaque = _opaque_bg_rgba(fallback_rgba)
+        return (fb_opaque[0], fb_opaque[1], fb_opaque[2], 255)
+
+    candidates = (
+        (primary_extreme[0], primary_extreme[1], primary_extreme[2], 255),
+        (secondary_extreme[0], secondary_extreme[1], secondary_extreme[2], 255),
+        (118, 118, 118, 255),
+    )
+    return max(candidates, key=lambda c: _min_contrast_against(c, bg_rgbas))
+
+
+@overload
+def ensure_wcag_contrast(
+    fg: str,
+    backgrounds: str | QColor | tuple[str | QColor, ...],
+    *,
+    min_ratio: float = 4.5,
+    fallback_hex: str | None = None,
+) -> str: ...
+
+
+@overload
+def ensure_wcag_contrast(
+    fg: QColor,
+    backgrounds: str | QColor | tuple[str | QColor, ...],
+    *,
+    min_ratio: float = 4.5,
+    fallback_hex: str | None = None,
+) -> QColor: ...
+
+
+def ensure_wcag_contrast(
+    fg: str | QColor,
+    backgrounds: str | QColor | tuple[str | QColor, ...] | Iterable[str | QColor],
+    *,
+    min_ratio: float = 4.5,
+    fallback_hex: str | None = None,
+) -> str | QColor:
+    """Guarantee ``fg`` achieves >= ``min_ratio`` WCAG 2.1 contrast against every background.
+
+    Accurately alpha-composites translucent foregrounds and backgrounds before measuring contrast.
+    Returns a ``#rrggbb`` string when ``fg`` is ``str``, or a ``QColor`` when ``fg`` is ``QColor``.
+    """
+    want_qcolor = isinstance(fg, QColor)
+    fg_rgba = _color_to_rgba(fg)
+    raw_bgs: tuple[str | QColor, ...]
+    if isinstance(backgrounds, (str, QColor)):
+        raw_bgs = (backgrounds,)
+    else:
+        raw_bgs = tuple(backgrounds)
+    bg_rgbas = tuple(
+        _opaque_bg_rgba(parsed)
+        for bg in raw_bgs
+        if (parsed := _color_to_rgba(bg)) is not None
+    )
+    fb_rgba = _color_to_rgba(fallback_hex) if fallback_hex is not None else None
+    ratio = max(1.0, float(min_ratio))
+    r, g, b, a = _ensure_wcag_contrast_core(
+        fg_rgba,
+        bg_rgbas,
+        ratio,
+        fb_rgba,
+        want_qcolor,
+    )
+    if want_qcolor:
+        return QColor(r, g, b, a)
+    return f"#{r:02x}{g:02x}{b:02x}"
 
 
 def platform_accent(platform_key: str, theme_name: str) -> str:
@@ -1318,8 +1652,12 @@ def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "com
         background: {t['card2']};
         color: {t['text']};
         border: 1px solid {t['border_strong']};
-        padding: 5px 8px;
+        min-height: 0px;
+        padding: 4px 8px;
         border-radius: 6px;
+        font-size: 9pt;
+        margin: 0px;
+        qproperty-margin: 0;
     }}
     QCheckBox {{
         color: {t['text']};
@@ -1430,6 +1768,8 @@ def build_studio_palette(th: str, *, accent_key: str = "cobalt") -> QPalette:
     p.setColor(QPalette.Text, text)
     p.setColor(QPalette.Button, QColor(t["card2"]))
     p.setColor(QPalette.ButtonText, text)
+    p.setColor(QPalette.ToolTipBase, QColor(t["card2"]))
+    p.setColor(QPalette.ToolTipText, text)
     p.setColor(QPalette.Highlight, accent)
     p.setColor(QPalette.HighlightedText, QColor(t["accent_fg"]))
     p.setColor(QPalette.PlaceholderText, muted)
@@ -1661,6 +2001,7 @@ class StudioTheme(QObject):
             next_pal = build_studio_palette(resolved, accent_key=self._accent)
             if qapp.palette() != next_pal:
                 qapp.setPalette(next_pal)
+            QToolTip.setPalette(next_pal)
             next_qss = build_studio_qss(
                 resolved,
                 accent_key=self._accent,
