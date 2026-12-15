@@ -94,6 +94,8 @@ datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
 datas.append(("cozone/resources/support-summary.json", "cozone/resources"))
 if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
     datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
+if (HERE / "cozone/resources/p5_cover_mask.bin").is_file():
+    datas.append(("cozone/resources/p5_cover_mask.bin", "cozone/resources"))
 # Full and lite share audited runtime assets; the native source ZIP is a separate deliverable.
 datas += packaging_inputs(HERE)
 
@@ -167,6 +169,7 @@ excludes = ["tkinter", "matplotlib", "PySide6.Qt3DCore", "PySide6.Qt3DRender", "
             "PySide6.QtHttpServer", "PySide6.QtSpatialAudio", "PySide6.QtUiTools", "PySide6.QtXml",
             "PySide6.QtConcurrent", "PySide6.QtDBus", "PySide6.QtNetworkAuth", "PySide6.QtSvgWidgets",
             "PySide6.QtOpenGLWidgets", "setuptools", "pkg_resources", "pydoc", "doctest",
+            "idlelib", "lib2to3", "ensurepip", "venv",
             *BUNDLE_EXCLUDES]
 if LITE:
     # no built-in login browser / no Chromium: ~340 MB smaller.  QtPrintSupport is only here because
@@ -206,7 +209,7 @@ else:
 # Network/Widgets/Gui/Core/Svg/OpenGL (+ the GL/ANGLE helpers Chromium needs).
 COMMON_DROP = (
     "/qml/", "qmltooling", "qt6qml", "qt6quick", "qt6labs", "qt63d", "qt6charts", "qt6graphs",
-    "qt6datavisualization", "qt6multimediaquick", "qt6spatialaudio", "qt6positioning", "qt6location",
+    "qt6datavisualization", "qt6multimediaquick", "qt6pdfquick", "qt6spatialaudio", "qt6positioning", "qt6location",
     "qt6sensors", "qt6serialport", "qt6serialbus", "qt6scxml", "qt6statemachine", "qt6remoteobjects",
     "qt6test", "qt6texttospeech", "qt6websockets", "qt6webview", "qt6webenginequick", "qt6sql", "qt6nfc",
     "qt6bluetooth", "qt6help", "qt6httpserver", "qt6uitools", "qt6xml", "qt6concurrent", "qt6dbus",
