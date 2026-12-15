@@ -929,3 +929,76 @@ def test_shutdown_cleanup_and_zero_rogue_top_level_popups(qapp: QApplication, mo
     _flush_qt(qapp)
     rogue_visible = [w for w in QApplication.topLevelWidgets() if w.isVisible()]
     assert rogue_visible == [], f"Unexpected visible top-level popups: {rogue_visible!r}"
+
+
+def test_section_filters_trial_badge_items_defense_in_depth(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeP5Client()
+
+    def _mixed_fetch_catalog(*, mode="all", keyword="", page=1, page_size=48, stop=None):
+        del keyword, stop
+        client.catalog_calls.append({"mode": mode, "page": page, "page_size": page_size})
+        mixed_items = (
+            VhubVideoItem(
+                site_key="p5vod",
+                video_id="trial-1",
+                title="SSIS-699 仅试看条目",
+                url="https://route1.example.test/video/trial-1",
+                cover_url="https://img.example.test/t1.png",
+                duration="17:39",
+                badge="试看",
+            ),
+            VhubVideoItem(
+                site_key="p5vod",
+                video_id="free-2",
+                title="STARS-002 免费正片",
+                url="https://route1.example.test/video/free-2",
+                cover_url="https://img.example.test/f2.png",
+                duration="45:00",
+                badge="免费",
+            ),
+            VhubVideoItem(
+                site_key="p5vod",
+                video_id="coin-3",
+                title="SONE-003 金币正片",
+                url="https://route1.example.test/video/coin-3",
+                cover_url="https://img.example.test/c3.png",
+                duration="1:06:36",
+                badge="68币",
+            ),
+            VhubVideoItem(
+                site_key="p5vod",
+                video_id="owned-4",
+                title="PRED-004 已购正片",
+                url="https://route1.example.test/video/owned-4",
+                cover_url="https://img.example.test/o4.png",
+                duration="55:12",
+                badge="已购",
+            ),
+        )
+        return (
+            VhubCatalogPage(site_key="p5vod", items=mixed_items, page=page, has_next=False),
+            1,
+            len(mixed_items),
+        )
+
+    monkeypatch.setattr(client, "fetch_catalog", _mixed_fetch_catalog)
+    bridge, _played, _events = _make_intercepted_bridge(monkeypatch)
+    sec = DbP5VodSection(client=client, player_bridge=bridge)
+    sec.resize(1060, 680)
+    sec.show()
+    try:
+        sec.on_enter()
+        assert _wait_until(qapp, lambda: sec.body_stack.currentWidget() is sec.card_view)
+        shown = list(sec.card_model.items())
+        assert [it.video_id for it in shown] == ["free-2", "coin-3", "owned-4"]
+        assert [it.badge for it in shown] == ["免费", "68币", "已购"]
+        assert all(it.badge != "试看" for it in shown)
+        assert client.catalog_calls[-1]["page_size"] == 48
+    finally:
+        sec.shutdown()
+        sec.close()
+        sec.deleteLater()
+        _flush_qt(qapp)

@@ -69,7 +69,7 @@ _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
 _RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _RESOLVE_WATCHDOG_MS = 16_000
-_DEFAULT_PAGE_SIZE = 24
+_DEFAULT_PAGE_SIZE = 48
 _MIN_OAUTH_LEN = 12
 _CACHE_BADGE_DEBOUNCE_MS = 80
 _MAX_PURCHASED_PAGES = 50
@@ -149,6 +149,10 @@ def _is_valid_local_media_file(path: Path | str | None) -> Path | None:
     except OSError:
         return None
     return None
+
+
+def _is_p5_trial_item(item: Any) -> bool:
+    return str(getattr(item, "badge", "") or "").strip() == "试看"
 
 
 def _mask_ident(ident: str) -> str:
@@ -2132,11 +2136,14 @@ class DbP5VodSection(DbSectionPage):
             self._apply_account_info(acct_info)
         self._sync_active_host_combo()
 
-        items = list(getattr(catalog_page, "items", ()) or ())
+        raw_items = list(getattr(catalog_page, "items", ()) or ())
+        items = [it for it in raw_items if not _is_p5_trial_item(it)]
+        if raw_items and int(total_count or 0) == len(raw_items):
+            total_count = len(items)
         actual_page = max(1, int(getattr(catalog_page, "page", page) or page))
         self._page = actual_page
         self._total_pages = max(1, int(total_pages or 1))
-        self._total_count = max(len(items), int(total_count or 0))
+        self._total_count = max(len(items), int(total_count or 0)) if items else 0
         self._has_next = bool(getattr(catalog_page, "has_next", self._page < self._total_pages))
 
         self.page_spin.blockSignals(True)
@@ -2556,7 +2563,7 @@ class DbP5VodSection(DbSectionPage):
     def _on_cache_current_page(self) -> None:
         if self._db_section_shut:
             return
-        items = self.card_model.items()
+        items = [it for it in self.card_model.items() if not _is_p5_trial_item(it)]
         if not items:
             self.state_line.set("当前页暂无可缓存视频", retry=False)
             return

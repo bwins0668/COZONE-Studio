@@ -608,14 +608,16 @@ def test_catalog_all_free_purchased_modes_and_compliance_filter(mock_p5, tmp_pat
         allow_loopback_for_tests=True,
     )
     try:
-        # Mode: all (compliance filter drops id=4)
+        # Mode: all (filters out trial-only id=3 and non-compliant id=4)
         page_all, pages_all, total_all = client.fetch_catalog(mode="all", page=1, page_size=24)
         assert page_all.site_key == P5_SITE_KEY
         assert pages_all == 1
-        assert total_all == 4  # max(len(items)=3, server total=4)
+        assert total_all == 4  # max(len(items)=2, server total=4)
         ids_all = [it.video_id for it in page_all.items]
-        assert ids_all == ["1", "2", "3"]
+        assert ids_all == ["1", "2"]
         by_id = {it.video_id: it for it in page_all.items}
+        assert "3" not in by_id
+        assert all(it.badge != "试看" for it in page_all.items)
         assert by_id["1"].badge == "免费"
         assert by_id["1"].code == "SSIS-001"
         assert by_id["1"].cover_url == f"{srv.base_url}/img/1.jpg"
@@ -623,8 +625,6 @@ def test_catalog_all_free_purchased_modes_and_compliance_filter(mock_p5, tmp_pat
         assert by_id["2"].badge == "12币"
         assert by_id["2"].duration == "1:01:05"
         assert by_id["2"].code == "IPX-002"
-        assert by_id["3"].badge == "试看"
-        assert by_id["3"].duration == "03:05"
 
         # Mode: free sends isFree=1 and keyword -> title
         page_free, _, _ = client.fetch_catalog(mode="free", keyword="SSIS-001")
@@ -642,6 +642,61 @@ def test_catalog_all_free_purchased_modes_and_compliance_filter(mock_p5, tmp_pat
         page_p2, _, total_p2 = client.fetch_catalog(mode="purchased", keyword="does-not-match")
         assert len(page_p2.items) == 0
         assert total_p2 == 0
+    finally:
+        client.close()
+
+
+def test_catalog_skips_all_trial_upstream_page_to_next_playable_page(mock_p5, tmp_path: Path):
+    srv, backend = mock_p5
+    backend.videos = {
+        "10": {
+            "id": 10,
+            "title": "SSIS-010 仅试看 1",
+            "cover": "/img/10.jpg",
+            "durationStr": "17:39",
+            "isFree": 0,
+            "chargeAmount": 0,
+        },
+        "11": {
+            "id": 11,
+            "title": "MIAD-011 仅试看 2",
+            "cover": "/img/11.jpg",
+            "durationStr": "16:53",
+            "isFree": 0,
+            "chargeAmount": 0,
+        },
+        "12": {
+            "id": 12,
+            "title": "STARS-012 免费正片",
+            "cover": "/img/12.jpg",
+            "durationStr": "42:10",
+            "isFree": 1,
+            "chargeAmount": 0,
+            "videoLink": f"{srv.base_url}/hls/12/full.m3u8",
+        },
+        "13": {
+            "id": 13,
+            "title": "SONE-013 金币正片",
+            "cover": "/img/13.jpg",
+            "durationStr": "1:06:36",
+            "isFree": 0,
+            "chargeAmount": 68,
+        },
+    }
+
+    client = P5VodClient(
+        hosts=(srv.base_url,),
+        state_path=tmp_path / P5_STATE_FILENAME,
+        allow_loopback_for_tests=True,
+    )
+    try:
+        page_res, total_pages, _ = client.fetch_catalog(mode="all", page=1, page_size=2)
+        assert page_res.page == 2
+        assert total_pages == 2
+        assert page_res.has_next is False
+        assert [it.video_id for it in page_res.items] == ["12", "13"]
+        assert [it.badge for it in page_res.items] == ["免费", "68币"]
+        assert all(it.badge != "试看" for it in page_res.items)
     finally:
         client.close()
 

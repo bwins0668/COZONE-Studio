@@ -63,6 +63,7 @@ _MAX_COVER_BYTES = 4 * 1024 * 1024
 _MAX_COVER_REDIRECTS = 5
 _STATE_SCHEMA_VERSION = 1
 _MIN_OAUTH_LEN = 12
+_MAX_EMPTY_TRIAL_SKIP_PAGES = 3
 
 _AUTH_EXPIRED_KEYWORDS: tuple[str, ...] = (
     "token",
@@ -801,132 +802,164 @@ class P5VodClient:
         pg = max(1, int(page or 1))
         ps = max(1, min(100, int(page_size or 24)))
         kw = str(keyword or "").strip()
+        kw_fold = kw.casefold()
 
-        if norm_mode == "purchased":
-            resp = self._call_authed_api(
-                "/purchases/myVideo",
-                {"page": pg, "pageSize": ps},
-            )
-        else:
-            req_body: dict[str, Any] = {
-                "page": pg,
-                "pageSize": ps,
-                "deviceType": 1,
-                "oauthType": "android",
-            }
-            if norm_mode == "free":
-                req_body["isFree"] = 1
-            if kw:
-                req_body["title"] = kw
-            resp = self._call_authed_api("/video/list", req_body)
-
-        if _is_stopped(stop):
-            raise RuntimeError("已取消")
-
-        data = resp.get("data")
-        if not _is_success_code(resp.get("code")) and not isinstance(data, (dict, list)):
-            msg = self._redact_text(str(resp.get("message") or resp.get("msg") or ""))
-            raise RuntimeError(f"片库加载失败：{msg or resp.get('code')}")
-
-        raw_list: list[Any]
+        cur_pg = pg
+        skipped_pages = 0
         total_pages = 0
         total_count = 0
-        if isinstance(data, dict):
-            candidates = data.get("list")
-            if not isinstance(candidates, list):
-                candidates = data.get("records")
-            if not isinstance(candidates, list):
-                candidates = data.get("rows")
-            raw_list = candidates if isinstance(candidates, list) else []
-            total_pages = _safe_int(data.get("pages"), 0)
-            total_count = _safe_int(data.get("total"), 0)
-        elif isinstance(data, list):
-            raw_list = data
-        else:
-            raw_list = []
-
-        if total_pages <= 0 and total_count > 0:
-            total_pages = (total_count + ps - 1) // ps
-
-        active_base = self.active_host.rstrip("/")
-        kw_fold = kw.casefold()
-        items: list[VhubVideoItem] = []
-
-        for rec in raw_list:
-            if not isinstance(rec, dict):
-                continue
-            vid_val = rec.get("id")
-            if vid_val is None:
-                vid_val = rec.get("videoId")
-            vid = str(vid_val if vid_val is not None else "").strip()
-            if not vid:
-                continue
-
-            title = str(rec.get("title") or rec.get("name") or "").strip()
-            if norm_mode == "purchased" and kw_fold:
-                if kw_fold not in title.casefold():
-                    continue
-
-            cover_raw = str(rec.get("cover") or rec.get("coverUrl") or rec.get("pic") or "").strip()
-            cover = normalize_relative_url(cover_raw, active_base) if cover_raw else ""
-            dur = _format_duration(rec)
-
-            charge_raw = rec.get("chargeAmount")
-            if charge_raw is None:
-                charge_raw = rec.get("charge")
-            charge = max(0, _safe_int(charge_raw, 0))
-            is_free = _is_truthy_flag(rec.get("isFree"))
-            is_purchased = (
-                norm_mode == "purchased"
-                or _is_truthy_flag(rec.get("isPurchased"))
-                or _is_truthy_flag(rec.get("purchased"))
-            )
-            vlink_raw = str(rec.get("videoLink") or "").strip()
-            vlink = normalize_relative_url(vlink_raw, active_base) if vlink_raw else ""
-            preview_raw = str(rec.get("previewVideoLink") or "").strip()
-            preview = normalize_relative_url(preview_raw, active_base) if preview_raw else ""
-
-            if is_purchased:
-                badge = "已购"
-            elif is_free or (charge == 0 and bool(vlink)):
-                badge = "免费"
-            elif charge > 0:
-                badge = f"{charge}币"
-            elif norm_mode == "free":
-                badge = "免费"
-            else:
-                badge = "试看"
-
-            items.append(
-                VhubVideoItem(
-                    site_key=P5_SITE_KEY,
-                    video_id=vid,
-                    title=title,
-                    url=f"{active_base}/video/{vid}",
-                    cover_url=cover,
-                    duration=dur,
-                    badge=badge,
-                    code=extract_av_code(title),
-                    preview_url=preview,
-                    cover_headers=(("User-Agent", P5_UA),),
-                    direct_play_url=vlink,
-                )
-            )
-
-        if total_pages > 0:
-            has_next = pg < total_pages
-        else:
-            has_next = len(raw_list) >= ps
-            total_pages = pg + (1 if has_next else 0)
-
+        has_next = False
         catalog_page = VhubCatalogPage(
             site_key=P5_SITE_KEY,
-            items=tuple(items),
-            page=pg,
-            has_next=has_next,
+            items=(),
+            page=cur_pg,
+            has_next=False,
             categories=P5_CATEGORIES,
         )
-        catalog_page = filter_compliant_catalog_page(catalog_page)
+
+        while True:
+            if _is_stopped(stop):
+                raise RuntimeError("已取消")
+
+            if norm_mode == "purchased":
+                resp = self._call_authed_api(
+                    "/purchases/myVideo",
+                    {"page": cur_pg, "pageSize": ps},
+                )
+            else:
+                req_body: dict[str, Any] = {
+                    "page": cur_pg,
+                    "pageSize": ps,
+                    "deviceType": 1,
+                    "oauthType": "android",
+                }
+                if norm_mode == "free":
+                    req_body["isFree"] = 1
+                if kw:
+                    req_body["title"] = kw
+                resp = self._call_authed_api("/video/list", req_body)
+
+            if _is_stopped(stop):
+                raise RuntimeError("已取消")
+
+            data = resp.get("data")
+            if not _is_success_code(resp.get("code")) and not isinstance(data, (dict, list)):
+                msg = self._redact_text(str(resp.get("message") or resp.get("msg") or ""))
+                raise RuntimeError(f"片库加载失败：{msg or resp.get('code')}")
+
+            raw_list: list[Any]
+            total_pages = 0
+            total_count = 0
+            if isinstance(data, dict):
+                candidates = data.get("list")
+                if not isinstance(candidates, list):
+                    candidates = data.get("records")
+                if not isinstance(candidates, list):
+                    candidates = data.get("rows")
+                raw_list = candidates if isinstance(candidates, list) else []
+                total_pages = _safe_int(data.get("pages"), 0)
+                total_count = _safe_int(data.get("total"), 0)
+            elif isinstance(data, list):
+                raw_list = data
+            else:
+                raw_list = []
+
+            if total_pages <= 0 and total_count > 0:
+                total_pages = (total_count + ps - 1) // ps
+
+            active_base = self.active_host.rstrip("/")
+            items: list[VhubVideoItem] = []
+
+            for rec in raw_list:
+                if not isinstance(rec, dict):
+                    continue
+                vid_val = rec.get("id")
+                if vid_val is None:
+                    vid_val = rec.get("videoId")
+                vid = str(vid_val if vid_val is not None else "").strip()
+                if not vid:
+                    continue
+
+                title = str(rec.get("title") or rec.get("name") or "").strip()
+                if norm_mode == "purchased" and kw_fold:
+                    if kw_fold not in title.casefold():
+                        continue
+
+                cover_raw = str(rec.get("cover") or rec.get("coverUrl") or rec.get("pic") or "").strip()
+                cover = normalize_relative_url(cover_raw, active_base) if cover_raw else ""
+                dur = _format_duration(rec)
+
+                charge_raw = rec.get("chargeAmount")
+                if charge_raw is None:
+                    charge_raw = rec.get("charge")
+                charge = max(0, _safe_int(charge_raw, 0))
+                is_free = _is_truthy_flag(rec.get("isFree"))
+                is_purchased = (
+                    norm_mode == "purchased"
+                    or _is_truthy_flag(rec.get("isPurchased"))
+                    or _is_truthy_flag(rec.get("purchased"))
+                )
+                vlink_raw = str(rec.get("videoLink") or "").strip()
+                vlink = normalize_relative_url(vlink_raw, active_base) if vlink_raw else ""
+                preview_raw = str(rec.get("previewVideoLink") or "").strip()
+                preview = normalize_relative_url(preview_raw, active_base) if preview_raw else ""
+
+                if is_purchased:
+                    badge = "已购"
+                elif is_free or (charge == 0 and bool(vlink)):
+                    badge = "免费"
+                elif charge > 0:
+                    badge = f"{charge}币"
+                elif norm_mode == "free":
+                    badge = "免费"
+                else:
+                    badge = "试看"
+
+                if badge == "试看":
+                    continue
+
+                items.append(
+                    VhubVideoItem(
+                        site_key=P5_SITE_KEY,
+                        video_id=vid,
+                        title=title,
+                        url=f"{active_base}/video/{vid}",
+                        cover_url=cover,
+                        duration=dur,
+                        badge=badge,
+                        code=extract_av_code(title),
+                        preview_url=preview,
+                        cover_headers=(("User-Agent", P5_UA),),
+                        direct_play_url=vlink,
+                    )
+                )
+
+            if total_pages > 0:
+                has_next = cur_pg < total_pages
+            else:
+                has_next = len(raw_list) >= ps
+
+            catalog_page = VhubCatalogPage(
+                site_key=P5_SITE_KEY,
+                items=tuple(items),
+                page=cur_pg,
+                has_next=has_next,
+                categories=P5_CATEGORIES,
+            )
+            catalog_page = filter_compliant_catalog_page(catalog_page)
+
+            if (
+                len(catalog_page.items) > 0
+                or not has_next
+                or norm_mode != "all"
+                or skipped_pages >= _MAX_EMPTY_TRIAL_SKIP_PAGES
+            ):
+                break
+            cur_pg += 1
+            skipped_pages += 1
+
+        if total_pages <= 0:
+            total_pages = cur_pg + (1 if has_next else 0)
 
         eff_pages = max(1, total_pages)
         eff_total = (
