@@ -994,7 +994,7 @@ def test_v115_external_test_doc_setup_exe_contract() -> None:
         "paper",
         "自动重启",
         "离线缓存",
-        "330 MB",
+        "510 MB",
         "MP4",
         "CBZ",
     ):

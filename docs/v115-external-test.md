@@ -2,7 +2,7 @@
 
 1. 校验瘦身安装包完整、完成向导引导安装并隔离启动测试：
    - 打开安装包同目录的 `SHA256SUMS.txt` 或官方发布清单 `SHA256SUMS-win64.txt`，在 Windows PowerShell 运行 `Get-FileHash -LiteralPath .\COZONE-Setup-win64-v1.1.5.exe -Algorithm SHA256`（macOS 运行 `shasum -a 256 <安装包>`），确认计算结果与清单完全一致。
-   - 核对固实压缩瘦身后的 Windows 安装包 `COZONE-Setup-win64-v1.1.5.exe` 体积（控制在 `330 MB` 以内，较早期非固实版本缩减约一半体积），且不包含任何独立便携归档包；通过 `release_gate.py verify-manifest --max-setup-mb 330` 或 `verify-delivery --max-setup-mb 330` 可自动复核体积上限。
+   - 核对固实压缩瘦身后的 Windows 安装包 `COZONE-Setup-win64-v1.1.5.exe` 体积（`604.2 MB` 应用本体经 `lzma2/ultra64` 固实压缩至 `180.03 MB`，叠加内置开源许可合规源码附件 `320.62 MB` 后合计约 `500.65 MB`，严格控制在 `510 MB` 以内），且不包含任何独立便携归档包；通过 `release_gate.py verify-manifest --max-setup-mb 510` 或 `verify-delivery --max-setup-mb 510` 可自动复核体积上限。
    - 双击运行官方向导安装程序 `COZONE-Setup-win64-v1.1.5.exe`，跟随图形向导完成当前用户安装（默认安装至 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，覆盖安装会自动保留既有个人设置、书架、下载记录与自定义来源，并在桌面生成「`COZONE 最新版`」快捷方式）。
    - 如需隔离外测，打开安装目录（默认 `%LOCALAPPDATA%\Programs\COZONE`），双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`；macOS 执行 `COZONE.app/Contents/MacOS/COZONE --test-profile`）。
    - 隔离测试模式不会读取或改动日常使用的个人设置、登录信息、下载队列与本地历史。启动后进入「控制中心 → 清理与健康」，确认当前显示的版本号为 `1.1.5`。

@@ -1994,7 +1994,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 330 for v1.1.5)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 510 for v1.1.5)",
     )
 
     p_del = sub.add_parser("verify-delivery", help="Verify delivered desktop package, manifest, and shortcut")
@@ -2010,7 +2010,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 330 for v1.1.5)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 510 for v1.1.5)",
     )
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 

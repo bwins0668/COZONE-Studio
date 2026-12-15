@@ -610,7 +610,7 @@ def test_v115_external_test_doc_contract_zero_hype_zero_disclosure() -> None:
         "COZONE-Setup-win64-v1.1.5.exe",
         "SHA256SUMS.txt",
         "SHA256SUMS-win64.txt",
-        "330 MB",
+        "510 MB",
         "--max-setup-mb",
         "`1.1.5`",
         '"1.1.5"',
