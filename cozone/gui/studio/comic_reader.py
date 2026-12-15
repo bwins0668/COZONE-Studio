@@ -30,6 +30,9 @@ from .widgets import _bind_theme_changed
 
 MODES = (("single", "单页"), ("double", "双页"), ("strip", "连续滚动"))
 FITS = (("width", "适合宽度"), ("height", "适合高度"), ("original", "原始大小"))
+READING_MODE_FIT_WIDTH = "适应页宽"
+READING_MODE_DOUBLE = "双页"
+READING_MODE_STRIP = "条漫"
 BUDGET = 128 << 20
 TEXTURE_CACHE_MAX_PAGES = 16
 TEXTURE_CACHE_MAX_BYTES = BUDGET
@@ -42,47 +45,85 @@ _GAP = 8
 STRIP_W = 860.0
 _HOVER_SHOW_Y = 36
 _HOVER_HIDE_Y = 56
+_NAV_FORWARD_KEYS = frozenset({
+    Qt.Key_Left,
+    Qt.Key_Right,
+    Qt.Key_Space,
+    Qt.Key_PageUp,
+    Qt.Key_PageDown,
+    Qt.Key_Home,
+    Qt.Key_End,
+    Qt.Key_Up,
+    Qt.Key_Down,
+})
 
-
-def _relative_luminance(color: QColor) -> float:
-    def _lin(c: float) -> float:
-        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(color.redF()) + 0.7152 * _lin(color.greenF()) + 0.0722 * _lin(color.blueF())
-
-
-def _contrast_ratio(fg: QColor, bg: QColor) -> float:
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
-    out = QColor(fg)
-    if _contrast_ratio(out, bg) >= min_ratio:
-        return out
-    bg_lum = _relative_luminance(bg)
-    target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
-    lo, hi = 0.0, 1.0
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(out.red() + (target.red() - out.red()) * mid)),
-            int(round(out.green() + (target.green() - out.green()) * mid)),
-            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
-            out.alpha(),
-        )
-        if _contrast_ratio(cand, bg) >= min_ratio:
-            hi = mid
-        else:
-            lo = mid
-    return QColor(
-        int(round(out.red() + (target.red() - out.red()) * hi)),
-        int(round(out.green() + (target.green() - out.green()) * hi)),
-        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
-        out.alpha(),
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
     )
+except ImportError:  # pragma: no cover - fallback until canonical theme helpers are merged
+    _theme_relative_luminance = None
+    _theme_wcag_contrast_ratio = None
+    _theme_ensure_wcag_contrast = None
+
+if (
+    _theme_relative_luminance is not None
+    and _theme_wcag_contrast_ratio is not None
+    and _theme_ensure_wcag_contrast is not None
+):
+    _relative_luminance = _theme_relative_luminance
+    _contrast_ratio = _theme_wcag_contrast_ratio
+
+    def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
+        res = _theme_ensure_wcag_contrast(QColor(fg), QColor(bg), min_ratio=float(min_ratio))
+        return res if isinstance(res, QColor) else QColor(res)
+else:
+    try:
+        from .vhub_browser import (
+            _contrast_ratio,
+            _ensure_wcag_contrast,
+            _relative_luminance,
+        )
+    except ImportError:  # pragma: no cover - isolated standalone fallback
+        def _fb_lum(color: QColor) -> float:
+            c = color if isinstance(color, QColor) else QColor(color)
+            vals = [
+                v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+                for v in (c.redF(), c.greenF(), c.blueF())
+            ]
+            return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+        def _fb_ratio(fg: QColor, bg: QColor) -> float:
+            l1, l2 = _fb_lum(fg), _fb_lum(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+        def _fb_ensure(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
+            out = QColor(fg)
+            if _fb_ratio(out, bg) >= min_ratio:
+                return out
+            tgt = QColor(0, 0, 0) if _fb_lum(bg) >= 0.179 else QColor(255, 255, 255)
+            lo, hi = 0.0, 1.0
+            for _ in range(14):
+                mid = (lo + hi) * 0.5
+                cand = QColor(
+                    int(round(out.red() + (tgt.red() - out.red()) * mid)),
+                    int(round(out.green() + (tgt.green() - out.green()) * mid)),
+                    int(round(out.blue() + (tgt.blue() - out.blue()) * mid)),
+                    out.alpha(),
+                )
+                hi, lo = (mid, lo) if _fb_ratio(cand, bg) >= min_ratio else (hi, mid)
+            return QColor(
+                int(round(out.red() + (tgt.red() - out.red()) * hi)),
+                int(round(out.green() + (tgt.green() - out.green()) * hi)),
+                int(round(out.blue() + (tgt.blue() - out.blue()) * hi)),
+                out.alpha(),
+            )
+
+        _relative_luminance = _fb_lum
+        _contrast_ratio = _fb_ratio
+        _ensure_wcag_contrast = _fb_ensure
 
 
 def _placeholder_text_color() -> QColor:
@@ -622,17 +663,23 @@ class ComicCanvas(QAbstractScrollArea):
         elif key in (Qt.Key_Left, Qt.Key_Right):
             forward = (key == Qt.Key_Right) != (self.rtl and self.mode != "strip")
             self.step(1 if forward else -1)
+            e.accept()
         elif key in (Qt.Key_Space, Qt.Key_PageDown):
             self.turn(not (key == Qt.Key_Space and e.modifiers() & Qt.ShiftModifier))
+            e.accept()
         elif key == Qt.Key_PageUp:
             self.turn(False)
+            e.accept()
         elif key == Qt.Key_Home:
             self.goto(0)
+            e.accept()
         elif key == Qt.Key_End:
             self.goto(len(self.pages) - 1)
+            e.accept()
         elif key in (Qt.Key_Up, Qt.Key_Down):
             bar = self.verticalScrollBar()
             bar.setValue(bar.value() + (60 if key == Qt.Key_Down else -60))
+            e.accept()
         else:
             e.ignore()
 
@@ -742,6 +789,8 @@ class ComicReader(QWidget):
         self._full = False
         self._chapter_gen = 0
         self._last_end = (0, 0.0)
+        self._next_chapter_title = ""
+        self._chapter_prompt_dismissed = False
         self._syncing_scrubber = False
         self._cache_available = True
         self._cache_cached = False
@@ -816,6 +865,41 @@ class ComicReader(QWidget):
         self.canvas.page_changed.connect(self._page_changed)
         self.canvas.end_reached.connect(self._end)
         root.addWidget(self.canvas, 1)
+        self.chapter_prompt_bar = QFrame(self)
+        self.chapter_prompt_bar.setObjectName("comicNextChapterPrompt")
+        self.chapter_prompt_bar.setFrameShape(QFrame.NoFrame)
+        self.chapter_prompt_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.chapter_prompt_bar.setFixedHeight(40)
+        prompt_row = QHBoxLayout(self.chapter_prompt_bar)
+        prompt_row.setContentsMargins(14, 4, 10, 4)
+        prompt_row.setSpacing(8)
+        self.chapter_prompt_label = ElidedLabel(self.chapter_prompt_bar)
+        self.chapter_prompt_label.setObjectName("comicNextChapterLabel")
+        prompt_row.addWidget(self.chapter_prompt_label, 1)
+        self.chapter_prompt_next_btn = QPushButton("继续下一话", self.chapter_prompt_bar)
+        self.chapter_prompt_next_btn.setObjectName("comicNextChapterBtn")
+        self.chapter_prompt_next_btn.setProperty("tier", "primary")
+        self.chapter_prompt_next_btn.setAutoDefault(False)
+        self.chapter_prompt_next_btn.setCursor(Qt.PointingHandCursor)
+        self.chapter_prompt_next_btn.setFixedHeight(28)
+        self.chapter_prompt_next_btn.setIconSize(QSize(13, 13))
+        self.chapter_prompt_next_btn.setAccessibleName("继续下一话")
+        self.chapter_prompt_next_btn.setToolTip("阅读下一话（Enter）")
+        self.chapter_prompt_next_btn.clicked.connect(self._accept_next_chapter_prompt)
+        prompt_row.addWidget(self.chapter_prompt_next_btn, 0, Qt.AlignVCenter)
+        self.chapter_prompt_dismiss_btn = QPushButton("", self.chapter_prompt_bar)
+        self.chapter_prompt_dismiss_btn.setObjectName("comicNextChapterCloseBtn")
+        self.chapter_prompt_dismiss_btn.setProperty("tier", "ghost")
+        self.chapter_prompt_dismiss_btn.setAutoDefault(False)
+        self.chapter_prompt_dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.chapter_prompt_dismiss_btn.setFixedSize(26, 26)
+        self.chapter_prompt_dismiss_btn.setIconSize(QSize(12, 12))
+        self.chapter_prompt_dismiss_btn.setAccessibleName("关闭下一话提示")
+        self.chapter_prompt_dismiss_btn.setToolTip("关闭提示")
+        self.chapter_prompt_dismiss_btn.clicked.connect(self._dismiss_chapter_prompt)
+        prompt_row.addWidget(self.chapter_prompt_dismiss_btn, 0, Qt.AlignVCenter)
+        self.chapter_prompt_bar.hide()
+        root.addWidget(self.chapter_prompt_bar)
         self.scrubber_bar = QFrame(self)
         self.scrubber_bar.setObjectName("comicScrubberBar")
         self.scrubber_bar.setFrameShape(QFrame.NoFrame)
@@ -824,6 +908,16 @@ class ComicReader(QWidget):
         scrub_row = QHBoxLayout(self.scrubber_bar)
         scrub_row.setContentsMargins(14, 4, 14, 4)
         scrub_row.setSpacing(10)
+        self.mode_indicator = QPushButton("", self.scrubber_bar)
+        self.mode_indicator.setObjectName("comicReaderModeIndicator")
+        self.mode_indicator.setProperty("tier", "subtle")
+        self.mode_indicator.setAutoDefault(False)
+        self.mode_indicator.setCursor(Qt.PointingHandCursor)
+        self.mode_indicator.setFixedHeight(24)
+        self.mode_indicator.setAccessibleName("当前阅读模式")
+        self.mode_indicator.setToolTip("点击切换阅读模式（M）")
+        self.mode_indicator.clicked.connect(self.cycle_reading_mode)
+        scrub_row.addWidget(self.mode_indicator, 0, Qt.AlignVCenter)
         self.scrubber_start = QLabel("", self.scrubber_bar)
         self.scrubber_start.setFont(mono_font(8.5))
         self.scrubber_start.setProperty("role", "muted")
@@ -838,6 +932,7 @@ class ComicReader(QWidget):
         self.scrubber.setRange(0, 0)
         self.scrubber.setEnabled(False)
         self.scrubber.valueChanged.connect(self._on_scrubber_changed)
+        self.scrubber.sliderReleased.connect(self.canvas.setFocus)
         scrub_row.addWidget(self.scrubber, 1)
         self.scrubber_end = QLabel("", self.scrubber_bar)
         self.scrubber_end.setFont(mono_font(8.5))
@@ -845,6 +940,11 @@ class ComicReader(QWidget):
         self.scrubber_end.setMinimumWidth(28)
         self.scrubber_end.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         scrub_row.addWidget(self.scrubber_end)
+        self.key_hint = QLabel("←/→ 翻页 · Space 下滚", self.scrubber_bar)
+        self.key_hint.setObjectName("comicReaderKeyHint")
+        self.key_hint.setTextFormat(Qt.PlainText)
+        self.key_hint.setProperty("role", "muted")
+        scrub_row.addWidget(self.key_hint, 0, Qt.AlignVCenter)
         root.addWidget(self.scrubber_bar)
         self.credit = QLabel("", self)
         self.credit.setTextFormat(Qt.PlainText)
@@ -875,6 +975,7 @@ class ComicReader(QWidget):
     def apply_theme(self) -> None:
         bg_c = studio_theme.color("bg")
         surface_c = studio_theme.color("surface")
+        card2_c = studio_theme.color("card2")
         input_c = studio_theme.color("input")
         hover_c = studio_theme.color("hover")
         accent_c = studio_theme.color("accent")
@@ -889,6 +990,7 @@ class ComicReader(QWidget):
 
         bar_text = _ensure_wcag_contrast(studio_theme.color("text"), surface_c, 4.5).name()
         bar_muted = _ensure_wcag_contrast(studio_theme.color("muted"), surface_c, 4.5).name()
+        mode_pill_fg = _ensure_wcag_contrast(studio_theme.color("text"), card2_c, 4.5).name()
         hover_text = _ensure_wcag_contrast(studio_theme.color("text"), hover_c, 4.5).name()
         checked_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5).name()
         checked_hover_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5).name()
@@ -919,12 +1021,31 @@ class ComicReader(QWidget):
         self.scrubber_bar.setStyleSheet(
             f"#comicScrubberBar {{ background: {surface_c.name()}; border: none; border-top: 1px solid {divider}; }}"
             f"#comicScrubberBar QLabel {{ color: {bar_muted}; background: transparent; }}"
+            f"#comicScrubberBar QPushButton#comicReaderModeIndicator {{"
+            f" background: {card2_c.name()}; color: {mode_pill_fg};"
+            f" border: 1px solid {border_strong}; border-radius: 11px; padding: 0px 10px; font-weight: 600; }}"
+            f"#comicScrubberBar QPushButton#comicReaderModeIndicator:hover {{"
+            f" background: {hover_c.name()}; color: {hover_text}; }}"
             f"#comicReaderScrubber::groove:horizontal {{ height: 4px; background: {track}; border-radius: 2px; }}"
             f"#comicReaderScrubber::sub-page:horizontal {{ background: {accent_c.name()}; border-radius: 2px; }}"
             f"#comicReaderScrubber::add-page:horizontal {{ background: {track}; border-radius: 2px; }}"
             f"#comicReaderScrubber::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; "
             f"background: {accent_c.name()}; border: 1px solid {border_strong}; border-radius: 6px; }}"
             f"#comicReaderScrubber::handle:horizontal:hover {{ background: {bar_text}; }}"
+        )
+        self.chapter_prompt_bar.setStyleSheet(
+            f"#comicNextChapterPrompt {{ background: {accent_bg_c.name()}; border: none;"
+            f" border-top: 1px solid {divider}; color: {accent_bg_fg}; }}"
+            f"#comicNextChapterPrompt QLabel {{ color: {accent_bg_fg}; background: transparent; font-weight: 500; }}"
+            f"#comicNextChapterPrompt QPushButton#comicNextChapterBtn {{"
+            f" background: {accent_c.name()}; color: {checked_fg};"
+            f" border: none; border-radius: 6px; padding: 0px 12px; font-weight: 600; }}"
+            f"#comicNextChapterPrompt QPushButton#comicNextChapterBtn:hover {{"
+            f" background: {accent_hover_c.name()}; color: {checked_hover_fg}; }}"
+            f"#comicNextChapterPrompt QPushButton#comicNextChapterCloseBtn {{"
+            f" background: transparent; color: {accent_bg_fg}; border: none; border-radius: 6px; padding: 0px; }}"
+            f"#comicNextChapterPrompt QPushButton#comicNextChapterCloseBtn:hover {{"
+            f" background: {hover_c.name()}; color: {hover_text}; }}"
         )
         self.notice.setStyleSheet(
             f"QLabel {{ background: {surface_c.name()}; color: {bar_text}; border-bottom: 1px solid {divider}; }}"
@@ -945,6 +1066,12 @@ class ComicReader(QWidget):
         self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14, color_override=bar_muted))
         self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13, color_override=bar_muted))
         self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13, color_override=bar_muted))
+        self.chapter_prompt_next_btn.setIcon(
+            studio_theme.icon("skip_forward", "accent_fg", 13, color_override=checked_fg)
+        )
+        self.chapter_prompt_dismiss_btn.setIcon(
+            studio_theme.icon("x", "text", 12, color_override=accent_bg_fg)
+        )
         self._sync_cache_icon()
         self._sync_full_icon(bar_muted)
         self.canvas.apply_theme()
@@ -1035,7 +1162,8 @@ class ComicReader(QWidget):
 
     def open(self, title: str, pages: list[PageRef], read, *, start: int = 0, mode: str = "", rtl: bool = False,
              credit: str = "", has_prev: bool = False, has_next: bool = False, spread_offset: bool = False,
-             can_cache: bool = True, is_cached: bool = False, is_caching: bool = False) -> None:
+             can_cache: bool = True, is_cached: bool = False, is_caching: bool = False,
+             fit: str = "", next_chapter_title: str = "") -> None:
         if self._unbind_theme is None:
             _bind_theme_changed(self, "apply_theme")
             self.apply_theme()
@@ -1047,11 +1175,17 @@ class ComicReader(QWidget):
         self.credit.setVisible(not self._full and bool(credit))
         self.notice.hide()
         self._last_end = (0, 0.0)
+        self._next_chapter_title = str(next_chapter_title or "").strip()
+        self._chapter_prompt_dismissed = False
+        self.chapter_prompt_bar.hide()
         self.prev_chapter.setEnabled(has_prev)
         self.next_chapter.setEnabled(has_next)
         self.set_cache_state(available=can_cache, cached=is_cached, in_progress=is_caching)
         c = self.canvas
         c.mode = mode if mode in dict(MODES) else c.mode
+        if fit in dict(FITS):
+            c.fit = fit
+            self.fit.setCurrentIndex(self.fit.findData(c.fit))
         c.rtl = rtl
         c.spread_offset = bool(spread_offset)
         self.mode.setCurrentIndex(self.mode.findData(c.mode))
@@ -1070,11 +1204,42 @@ class ComicReader(QWidget):
         self._save.start()
         self.canvas.setFocus()
 
+    def reading_mode_label(self) -> str:
+        """Return concise human-readable reading-mode pill text (适应页宽 / 双页 / 条漫)."""
+        if self.canvas.mode == "strip":
+            return READING_MODE_STRIP
+        if self.canvas.mode == "double":
+            return READING_MODE_DOUBLE
+        if self.canvas.fit == "width":
+            return READING_MODE_FIT_WIDTH
+        if self.canvas.fit == "original":
+            return "原始大小"
+        return "适应页高"
+
+    def cycle_reading_mode(self) -> str:
+        """Cycle reading-mode presets across 适应页宽 -> 双页 -> 条漫."""
+        if self.canvas.mode == "strip":
+            self.mode.setCurrentIndex(self.mode.findData("single"))
+            self.fit.setCurrentIndex(self.fit.findData("width"))
+            self._configure(mode="single", fit="width")
+        elif self.canvas.mode == "double":
+            self.mode.setCurrentIndex(self.mode.findData("strip"))
+            self._configure(mode="strip")
+        elif self.canvas.fit != "width":
+            self.fit.setCurrentIndex(self.fit.findData("width"))
+            self._configure(mode="single", fit="width")
+        else:
+            self.mode.setCurrentIndex(self.mode.findData("double"))
+            self._configure(mode="double")
+        return self.reading_mode_label()
+
     def _sync_fit(self) -> None:
         self.fit.setEnabled(self.canvas.mode != "strip")           # (a strip always fits the width)
         self.spread_offset_btn.setEnabled(self.canvas.mode == "double")
         self.spread_offset_btn.setChecked(self.canvas.spread_offset)
         self.spread_offset_btn.setText("双页偏移" if self.canvas.spread_offset else "首页单列")
+        self.mode_indicator.setText(self.reading_mode_label())
+        self.mode_indicator.setProperty("readingMode", self.canvas.mode)
 
     def toggle_spread_offset(self) -> None:
         new_val = not self.canvas.spread_offset
@@ -1125,6 +1290,7 @@ class ComicReader(QWidget):
         else:
             self.counter.setText(f"{i + 1} / {n}")
         self._sync_scrubber()
+        self._sync_chapter_prompt()
         if n:
             self._save.start()
 
@@ -1233,6 +1399,58 @@ class ComicReader(QWidget):
             self._save.stop()
             self._emit_progress()
 
+    def _is_at_chapter_end(self, page_index: int | None = None) -> bool:
+        n = len(self.canvas.pages)
+        if n <= 0:
+            return False
+        idx = self.canvas.current if page_index is None else int(page_index)
+        if self.canvas.mode == "double":
+            spread = self.canvas._spread(idx)
+            return bool(spread and spread[-1] >= n - 1)
+        return idx >= n - 1
+
+    def _sync_chapter_prompt(self, *, force_show: bool = False) -> None:
+        n = len(self.canvas.pages)
+        has_next = self.next_chapter.isEnabled()
+        if n <= 0 or not self._is_at_chapter_end():
+            self._chapter_prompt_dismissed = False
+            self.chapter_prompt_bar.hide()
+            return
+        if force_show:
+            self._chapter_prompt_dismissed = False
+        should_show = (not self._chapter_prompt_dismissed) and (
+            force_show or (has_next and n > 1 and not self._full)
+        )
+        if not should_show:
+            self.chapter_prompt_bar.hide()
+            return
+        if has_next:
+            if self._next_chapter_title:
+                msg = f"本章已读完 · 下一话：{self._next_chapter_title}"
+            else:
+                msg = "本章已读完 · 按 Enter 或点击继续下一话"
+        else:
+            msg = "本章已读完 · 已是最后一话"
+        self.chapter_prompt_label.set_full(msg)
+        self.chapter_prompt_next_btn.setVisible(has_next)
+        self.chapter_prompt_next_btn.setEnabled(has_next)
+        if self._full:
+            self._position_fullscreen_overlays()
+            self.chapter_prompt_bar.raise_()
+        self.chapter_prompt_bar.show()
+
+    def _accept_next_chapter_prompt(self) -> None:
+        if not self.next_chapter.isEnabled():
+            return
+        self._last_end = (0, 0.0)
+        self.chapter_prompt_bar.hide()
+        self.chapter_requested.emit(1)
+
+    def _dismiss_chapter_prompt(self) -> None:
+        self._chapter_prompt_dismissed = True
+        self.chapter_prompt_bar.hide()
+        self.canvas.setFocus()
+
     def _end(self, side: int) -> None:
         more = self.next_chapter.isEnabled() if side > 0 else self.prev_chapter.isEnabled()
         text = ("已是最后一页" if side > 0 else "已是第一页") + (("，再翻一次看下一话" if side > 0 else "，可点「上一话」") if more else "")
@@ -1240,12 +1458,15 @@ class ComicReader(QWidget):
         now = time.monotonic()
         if side > 0 and more and before == side and END_AGAIN_S[0] <= now - at <= END_AGAIN_S[1]:
             self._last_end = (0, 0.0)
+            self.chapter_prompt_bar.hide()
             self.chapter_requested.emit(1)
             return
         if before != side or now - at > END_AGAIN_S[1]:
             self._last_end = (side, now)
         self.notice.setText(text)
         self.notice.show()
+        if side > 0:
+            self._sync_chapter_prompt(force_show=True)
 
     def toggle_fullscreen(self) -> None:
         self.set_fullscreen(not self._full)
@@ -1256,6 +1477,9 @@ class ComicReader(QWidget):
         self.bar.setGeometry(0, 0, w, self.bar.height())
         sh = self.scrubber_bar.height()
         self.scrubber_bar.setGeometry(0, max(0, h - sh), w, sh)
+        ph = self.chapter_prompt_bar.height()
+        prompt_y = max(0, h - sh - ph) if self.scrubber_bar.isVisible() else max(0, h - ph)
+        self.chapter_prompt_bar.setGeometry(0, prompt_y, w, ph)
 
     def set_fullscreen(self, on: bool) -> None:
         if on == self._full:
@@ -1265,8 +1489,10 @@ class ComicReader(QWidget):
         if on:
             # Detach chrome from QVBoxLayout into floating overlays over canvas so hover never resizes ComicCanvas.
             self._root.removeWidget(self.bar)
+            self._root.removeWidget(self.chapter_prompt_bar)
             self._root.removeWidget(self.scrubber_bar)
             self.bar.hide()
+            self.chapter_prompt_bar.hide()
             self.scrubber_bar.hide()
             self._position_fullscreen_overlays()
         else:
@@ -1275,8 +1501,12 @@ class ComicReader(QWidget):
             if self._root.indexOf(self.scrubber_bar) < 0:
                 idx = self._root.indexOf(self.credit)
                 self._root.insertWidget(idx if idx >= 0 else self._root.count(), self.scrubber_bar)
+            if self._root.indexOf(self.chapter_prompt_bar) < 0:
+                idx = self._root.indexOf(self.scrubber_bar)
+                self._root.insertWidget(idx if idx >= 0 else self._root.count(), self.chapter_prompt_bar)
             self.bar.show()
             self.scrubber_bar.show()
+            self._sync_chapter_prompt()
         self.full.setText("退出全屏" if on else "全屏")
         self._sync_full_icon()
         self.credit.setVisible(not on and bool(self.credit.text()))
@@ -1332,6 +1562,7 @@ class ComicReader(QWidget):
 
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
+        self.key_hint.setVisible(self.width() >= 760)
         if self._full:
             self._position_fullscreen_overlays()
 
@@ -1359,15 +1590,31 @@ class ComicReader(QWidget):
         return True
 
     def keyPressEvent(self, e) -> None:  # noqa: N802
-        if e.key() == Qt.Key_F and not e.modifiers():
+        key = e.key()
+        mods = e.modifiers()
+        if key == Qt.Key_F and not mods:
             self.toggle_fullscreen()
-        elif e.key() == Qt.Key_M and not e.modifiers():
+            e.accept()
+        elif key == Qt.Key_M and not mods:
             self.mode.setCurrentIndex((self.mode.currentIndex() + 1) % self.mode.count())
             self._configure(mode=self.mode.currentData())
-        elif e.key() == Qt.Key_G and not e.modifiers():
+            e.accept()
+        elif key == Qt.Key_G and not mods:
             self.open_page_jump()
-        elif e.key() == Qt.Key_O and not e.modifiers():
+            e.accept()
+        elif key == Qt.Key_O and not mods:
             self.toggle_spread_offset()
+            e.accept()
+        elif key in (Qt.Key_Return, Qt.Key_Enter) and not mods and self.chapter_prompt_bar.isVisible() and self.next_chapter.isEnabled():
+            self._accept_next_chapter_prompt()
+            e.accept()
+        elif (
+            key in _NAV_FORWARD_KEYS
+            and not (mods & (Qt.ControlModifier | Qt.AltModifier))
+            and not self._jump_popup_visible()
+            and not isinstance(QApplication.focusWidget(), (QSpinBox, QComboBox))
+        ):
+            self.canvas.keyPressEvent(e)
         else:
             super().keyPressEvent(e)
 
@@ -1385,6 +1632,7 @@ class ComicReader(QWidget):
     def shut(self) -> None:
         self._chapter_gen += 1
         self._destroy_jump_popup()
+        self.chapter_prompt_bar.hide()
         self.flush()
         self._save.stop()
         self.set_fullscreen(False)
