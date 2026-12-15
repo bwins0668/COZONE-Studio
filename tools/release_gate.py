@@ -75,12 +75,13 @@ FORBIDDEN_STATE_SUFFIXES = (
     ".sqlite3-shm",
     ".bin",
 )
-# Legitimate Chromium V8 snapshot binary shipped inside PySide6 QtWebEngine full bundles.
+# Legitimate Chromium V8 snapshot & static bundled resource binaries shipped inside full bundles.
 _ALLOWED_BUNDLE_BIN_PATHS = frozenset(
     {
         "cozone/_internal/pyside6/resources/v8_context_snapshot.bin",
         "cozone/_internal/pyside6/resources/v8_context_snapshot.debug.bin",
         "cozone/_internal/pyside6/resources/snapshot_blob.bin",
+        "cozone/_internal/cozone/resources/p5_cover_mask.bin",
     }
 )
 _FFMPEG_EXE_RE = re.compile(r"^ffmpeg(?:[-._].+)?\.exe$", re.IGNORECASE)

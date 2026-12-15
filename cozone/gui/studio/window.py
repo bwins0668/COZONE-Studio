@@ -58,6 +58,7 @@ from .widgets import (
     DropZoneOverlay,
     MiniNowPlayingCard,
     NavRailButton,
+    NavSectionHeader,
     SlideDrawer,
     StatusBadge,
     ToastBanner,
@@ -147,6 +148,14 @@ _WORKSPACE_RAIL_ITEMS: tuple[tuple[str, str, str, str], ...] = (
     ("grab", "采集", "采集", "download"),
     ("ebook", "电子书", "电子书", "book"),
 )
+
+_SUB_NAV_SECTION_TITLES: dict[str, str] = {
+    "cinema": "影院分类",
+    "live": "直播分类",
+    "music": "音乐空间",
+    "grab": "采集视图",
+    "ebook": "书库视图",
+}
 
 _SHORT_NAV_LABELS: dict[str, str] = {
     "cinema_discover": "片库",
@@ -556,6 +565,7 @@ class StudioWindow(QMainWindow):
         # Always-visible 5-workspace primary switcher at top of NavRail
         for ws_idx, (ws_key, ws_full, ws_short, ws_icon) in enumerate(_WORKSPACE_RAIL_ITEMS, 1):
             wbtn = NavRailButton(f"  {ws_full}", self._nav_scroll_host)
+            wbtn.set_nav_tier("primary")
             wbtn.setCheckable(True)
             wbtn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
             wbtn.setIconSize(QSize(18, 18))
@@ -573,14 +583,14 @@ class StudioWindow(QMainWindow):
             self._ws_rail_buttons[ws_key] = wbtn
             self._ws_rail_labels[ws_key] = ws_full
 
-        ws_div = QFrame(self._nav_scroll_host)
-        ws_div.setObjectName("studioDialogDivider")
-        ws_div.setFixedHeight(1)
-        self._ws_rail_div = ws_div
-        upper_lay.addWidget(ws_div)
+        sub_nav_hdr = NavSectionHeader(_SUB_NAV_SECTION_TITLES["cinema"], self._nav_scroll_host)
+        self._sub_nav_hdr = sub_nav_hdr
+        self._ws_rail_div = sub_nav_hdr
+        upper_lay.addWidget(sub_nav_hdr)
 
         for key, label, icon_name in _NAV_ITEMS:
             btn = NavRailButton(f"  {label}", self._nav_scroll_host)
+            btn.set_nav_tier("secondary")
             btn.setCheckable(True)
             btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
             btn.setIconSize(QSize(18, 18))
@@ -596,6 +606,7 @@ class StudioWindow(QMainWindow):
         for items in (_CINEMA_NAV_ITEMS, _LIVE_NAV_ITEMS, _MUSIC_NAV_ITEMS, _EBOOK_NAV_ITEMS):
             for key, label, icon_name in items:
                 btn = NavRailButton(f"  {label}", self._nav_scroll_host)
+                btn.set_nav_tier("secondary")
                 btn.setCheckable(True)
                 btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
                 btn.setIconSize(QSize(18, 18))
@@ -661,6 +672,7 @@ class StudioWindow(QMainWindow):
 
         # Online App Update modal trigger (GitHub Releases) — always visible in left rail
         self.app_update_btn = NavRailButton("  检查更新", self.nav_rail)
+        self.app_update_btn.set_nav_tier("utility")
         self.app_update_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
         self.app_update_btn.setIconSize(QSize(18, 18))
         self.app_update_btn.setCursor(Qt.PointingHandCursor)
@@ -672,6 +684,7 @@ class StudioWindow(QMainWindow):
 
         # Accounts & Members modal trigger (single global entry)
         self.accounts_btn = NavRailButton("  账号与会员", self.nav_rail)
+        self.accounts_btn.set_nav_tier("utility")
         self.accounts_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
         self.accounts_btn.setIconSize(QSize(18, 18))
         self.accounts_btn.setCursor(Qt.PointingHandCursor)
@@ -683,6 +696,7 @@ class StudioWindow(QMainWindow):
 
         # Control Center nav item
         ctrl_btn = NavRailButton("  控制中心", self.nav_rail)
+        ctrl_btn.set_nav_tier("utility")
         ctrl_btn.setCheckable(True)
         ctrl_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
         ctrl_btn.setIconSize(QSize(18, 18))
@@ -1409,10 +1423,28 @@ class StudioWindow(QMainWindow):
     def _on_nav_button_clicked(self, key: str) -> None:
         if key == "cinema_watch":
             pc = self._ensure_cinema_page()
-            if getattr(pc, "_cur_item", None) is None:
-                self._flash_toast("请先在片库选择影片")
-                self.switch_page("cinema_discover")
+            has_active_fn = getattr(pc, "has_active_playback_or_item", None)
+            if callable(has_active_fn) and has_active_fn():
+                sync_ph = getattr(pc, "_sync_watch_placeholder", None)
+                if callable(sync_ph):
+                    sync_ph()
+                pc.show_player_window()
+                for k, b in self._nav_buttons.items():
+                    b.setChecked(k == self._current_page)
+                self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False)
+                self._sync_cinema_watch_live_indicator()
                 return
+            activate_fn = getattr(pc, "activate_or_resume_playback", None)
+            if callable(activate_fn) and activate_fn():
+                for k, b in self._nav_buttons.items():
+                    b.setChecked(k == self._current_page)
+                self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False)
+                self._sync_cinema_watch_live_indicator()
+                return
+            self._flash_toast("请先在片库选择影片")
+            self.switch_page("cinema_discover")
+            self._sync_cinema_watch_live_indicator()
+            return
         if key in _EBOOK_NAV_KEYS and self._current_workspace != "ebook":
             self.switch_workspace("ebook", target_page=key)
             return
@@ -1559,8 +1591,16 @@ class StudioWindow(QMainWindow):
                 pg.pip_requested.connect(lambda: self._toggle_pip("cinema"))
             if hasattr(pg, "search_4k_requested"):
                 pg.search_4k_requested.connect(self._search_4k_from_cinema)
+            pwin = getattr(pg, "_player_win", None)
+            if pwin is not None:
+                pwin.installEventFilter(self)
+                if hasattr(pwin, "closed_by_user"):
+                    pwin.closed_by_user.connect(lambda: self._sync_cinema_watch_live_indicator(False))
+                if hasattr(pwin, "back_requested"):
+                    pwin.back_requested.connect(lambda: self._sync_cinema_watch_live_indicator())
             self.stack.addWidget(pg)
             self.page_cinema = pg
+            self._sync_cinema_watch_live_indicator()
         return self.page_cinema
 
     def _ensure_live_page(self) -> LiveHubPage:
@@ -1731,6 +1771,13 @@ class StudioWindow(QMainWindow):
         except RuntimeError:
             return False
 
+    def _sync_cinema_watch_live_indicator(self, active: bool | None = None) -> None:
+        btn = self._nav_buttons.get("cinema_watch")
+        if btn is None:
+            return
+        want = self._has_standalone_cinema_window() if active is None else bool(active)
+        btn.set_live_playing(want)
+
     def _pause_cinema_for_exit(self, *, force: bool = False) -> None:
         if self._cinema_fullscreen:
             self._set_cinema_fullscreen(False)
@@ -1743,16 +1790,28 @@ class StudioWindow(QMainWindow):
             and not getattr(self, "_in_hide_event", False)
             and self._has_standalone_cinema_window()
         ):
+            self._sync_cinema_watch_live_indicator()
             return
         try:
             self.page_cinema.pause_if_playing()
         except RuntimeError:
             pass
+        self._sync_cinema_watch_live_indicator()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.page_live and event.type() == QEvent.Hide:
             if not self._is_pip_keeping("live"):
                 self._stop_live_playback()
+        elif (
+            not self._shut
+            and self.page_cinema is not None
+            and watched is getattr(self.page_cinema, "_player_win", None)
+            and event.type() in (QEvent.Show, QEvent.Hide, QEvent.Close)
+        ):
+            if event.type() == QEvent.Close:
+                self._sync_cinema_watch_live_indicator(False)
+            else:
+                self._sync_cinema_watch_live_indicator()
         elif (
             self._portal_shell_takeover
             and not self._shut
@@ -1901,12 +1960,14 @@ class StudioWindow(QMainWindow):
 
     def _sync_cinema_nav_selection(self, section: str) -> None:
         if self._current_workspace != "cinema" or section not in _CINEMA_NAV_KEYS:
+            self._sync_cinema_watch_live_indicator()
             return
         self._current_page = section
         self._workspace_last_page["cinema"] = section
         for k, btn in self._nav_buttons.items():
             btn.setChecked(k == section)
         self.nav_rail.set_active_button(self._nav_buttons.get(section), animate=True)
+        self._sync_cinema_watch_live_indicator()
         self._refresh_nav_icons()
 
     def _sync_live_nav_selection(self, section: str) -> None:
@@ -2173,8 +2234,11 @@ class StudioWindow(QMainWindow):
         visible_keys = nav_sets.get(ws_id, _GRAB_NAV_KEYS)
         for wk, wbtn in self._ws_rail_buttons.items():
             wbtn.setChecked(wk == ws_id)
+        if hasattr(self, "_sub_nav_hdr"):
+            self._sub_nav_hdr.setText(_SUB_NAV_SECTION_TITLES.get(ws_id, "功能视图"))
         for k, btn in self._nav_buttons.items():
             btn.setVisible(k in visible_keys or k == "control")
+        self._sync_cinema_watch_live_indicator()
         next_workspace = {
             "cinema": "live",
             "live": "music",
@@ -2295,6 +2359,7 @@ class StudioWindow(QMainWindow):
                 pg.switch_section(key)
             elif hasattr(pg, "set_section"):
                 pg.set_section(key)
+            self._sync_cinema_watch_live_indicator()
             self._refresh_nav_icons()
             self._refresh_mini_player()
             return
@@ -2312,6 +2377,7 @@ class StudioWindow(QMainWindow):
             self.stack.setCurrentWidget(pg)
             if hasattr(pg, "set_section"):
                 pg.set_section(key)
+            self._sync_cinema_watch_live_indicator()
             self._refresh_nav_icons()
             self._refresh_mini_player()
             return
@@ -2327,6 +2393,7 @@ class StudioWindow(QMainWindow):
             self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
             self.stack.setCurrentWidget(pg)
             pg.set_section(key)
+            self._sync_cinema_watch_live_indicator()
             self._refresh_nav_icons()
             self._refresh_mini_player()
             return
@@ -2611,7 +2678,11 @@ class StudioWindow(QMainWindow):
         all_btns = upper_btns + footer_btns
         vis_btns = [b for b in all_btns if not b.isHidden()]
 
-        min_btn_h = max(
+        floor_btn_h = min(
+            (b.minimum_rail_height(collapsed=collapsed) for b in vis_btns),
+            default=(35 if collapsed else 28),
+        )
+        pref_min_h = max(
             (b.minimum_rail_height(collapsed=collapsed) for b in vis_btns),
             default=(35 if collapsed else 28),
         )
@@ -2630,13 +2701,19 @@ class StudioWindow(QMainWindow):
         vis_total = vis_upper + vis_footer
 
         def _fixed_overhead(include_disk: bool) -> int:
-            upper_items = vis_upper + (
-                1 if (hasattr(self, "_ws_rail_div") and not self._ws_rail_div.isHidden()) else 0
+            hdr = getattr(self, "_sub_nav_hdr", None) or getattr(self, "_ws_rail_div", None)
+            hdr_vis = hdr is not None and not hdr.isHidden()
+            hdr_h = (
+                int(
+                    hdr.minimumHeight()
+                    if hdr.minimumHeight() > 0
+                    else (hdr.sizeHint().height() or hdr.height() or (10 if collapsed else 22))
+                )
+                if hdr_vis
+                else 0
             )
-            upper_fixed = (
-                (1 if (hasattr(self, "_ws_rail_div") and not self._ws_rail_div.isHidden()) else 0)
-                + max(0, upper_items - 1) * spacing
-            )
+            upper_items = vis_upper + (1 if hdr_vis else 0)
+            upper_fixed = hdr_h + max(0, upper_items - 1) * spacing
             mini_vis = hasattr(self, "mini_player") and not self.mini_player.isHidden()
             mini_h = int(self.mini_player.sizeHint().height() or self.mini_player.height() or 48) if mini_vis else 0
             disk_h = (
@@ -2657,7 +2734,10 @@ class StudioWindow(QMainWindow):
 
         fixed_h = _fixed_overhead(want_disk)
         fit_h = ((avail_h - fixed_h) // vis_total) if vis_total > 0 else ideal_h
-        btn_h = max(min_btn_h, min(ideal_h, fit_h))
+        if fit_h >= pref_min_h:
+            btn_h = min(ideal_h, fit_h)
+        else:
+            btn_h = max(floor_btn_h, min(ideal_h, fit_h))
 
         for b in all_btns:
             b.setFixedHeight(btn_h)
@@ -2721,6 +2801,8 @@ class StudioWindow(QMainWindow):
                     self.app_update_btn.set_collapsed(False)
                 self.accounts_btn.setText("  账号与会员")
                 self.accounts_btn.set_collapsed(False)
+            if hasattr(self, "_sub_nav_hdr"):
+                self._sub_nav_hdr.set_collapsed(self._rail_collapsed)
             if hasattr(self, "mini_player"):
                 self.mini_player.set_collapsed(self._rail_collapsed)
             self.nav_rail.setFixedWidth(target_w)

@@ -403,8 +403,14 @@ def test_studio_workspace_switcher_poster_render_and_failover(tmp_path, monkeypa
         app.processEvents()
 
         btn = win.omnibar.workspace_btn
-        center_in_bar = btn.mapTo(win.omnibar, QPoint(btn.width() // 2, btn.height() // 2))
-        assert win.omnibar.is_drag_region(center_in_bar) is False
+        # v1.1.5 S01: top-left workspace_btn is deduplicated while left nav_rail is visible
+        assert win.nav_rail.isVisible() is True
+        assert btn.isHidden() is True
+        center_in_bar = btn.mapTo(win.omnibar, QPoint(max(1, btn.width() // 2), max(1, btn.height() // 2)))
+        assert win.omnibar.is_drag_region(center_in_bar) is True
+        rail_btn = win.omnibar.rail_btn
+        rail_center = rail_btn.mapTo(win.omnibar, QPoint(rail_btn.width() // 2, rail_btn.height() // 2))
+        assert win.omnibar.is_drag_region(rail_center) is False
 
         # COZONE launches directly into Online Cinema as the default primary home workspace!
         assert win.windowTitle() == "COZONE"
@@ -420,6 +426,13 @@ def test_studio_workspace_switcher_poster_render_and_failover(tmp_path, monkeypa
         assert studio_theme.token("bg") == "#060608"
         assert studio_theme.token("accent") == "#f4f4f6"
 
+        # Fallback mode when left nav_rail is hidden: workspace_btn + popover switch cleanly
+        win.omnibar.set_nav_rail_visible(False)
+        app.processEvents()
+        assert btn.isHidden() is False
+        fb_center = btn.mapTo(win.omnibar, QPoint(btn.width() // 2, btn.height() // 2))
+        assert win.omnibar.is_drag_region(fb_center) is False
+
         btn.click()
         app.processEvents()
         assert win.workspace_popover.isVisible() is True
@@ -433,11 +446,14 @@ def test_studio_workspace_switcher_poster_render_and_failover(tmp_path, monkeypa
         assert win._current_workspace == "grab"
         assert win.omnibar._brand_title.text() == "采集"
 
+        win.omnibar.set_nav_rail_visible(False)
+        app.processEvents()
         btn.click()
         app.processEvents()
         win.workspace_popover._item_btns["cinema"].click()
         app.processEvents()
         assert win._current_workspace == "cinema"
+        assert win.omnibar.workspace_btn.isHidden() is True
         assert win.page_cinema is not None
 
         # Populate items & assert non-blank real pixel rendering of _CinemaPosterDelegate + Hero Stage!
