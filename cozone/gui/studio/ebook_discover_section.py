@@ -47,7 +47,7 @@ from .ebook_widgets import (
 from .motion import ShimmerSkeleton
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
-from .widgets import EmptyState, FlowLayout, StudioCard, _bind_theme_changed
+from .widgets import EmptyState, FlowLayout, StatusBadge, StudioCard, _bind_theme_changed
 
 if TYPE_CHECKING:
     from ...core.ebook_hub import EbookHubService
@@ -354,6 +354,22 @@ class EbookDiscoverSection(QWidget):
         self.retry_banner.setVisible(False)
         root.addWidget(self.retry_banner, 0)
 
+        # 3d. Subtle progressive live status pill while tail sources are still streaming
+        self.live_status_bar = QWidget(self)
+        self.live_status_bar.setObjectName("ebookDiscoverLiveBar")
+        live_row = QHBoxLayout(self.live_status_bar)
+        live_row.setContentsMargins(0, 0, 0, 0)
+        live_row.setSpacing(8)
+
+        self.live_status_pill = StatusBadge("", role="accent", parent=self.live_status_bar)
+        self.live_status_pill.setObjectName("ebookDiscoverLiveStatusPill")
+        self.live_status_pill.setToolTip("后台正在汇总更多书源")
+        live_row.addWidget(self.live_status_pill, 0, Qt.AlignVCenter)
+        live_row.addStretch(1)
+
+        self.live_status_bar.setVisible(False)
+        root.addWidget(self.live_status_bar, 0)
+
         # 4. Main Content Switcher: Page 0 = EmptyState, Page 1 = 2-Column Scrollable Results Grid
         self.content_stack = QStackedWidget(self)
 
@@ -428,6 +444,8 @@ class EbookDiscoverSection(QWidget):
                 f"QLabel#ebookDiscoverRetryLabel {{ color: {text_c}; background: transparent; }}"
             )
             self.retry_icon_label.setPixmap(studio_theme.pixmap("alert", "text", 15))
+            if hasattr(self, "live_status_pill") and is_qt_valid(self.live_status_pill):
+                self.live_status_pill.update()
             if hasattr(self, "loading_skeleton"):
                 self.loading_skeleton.update()
             self.update()
@@ -511,6 +529,7 @@ class EbookDiscoverSection(QWidget):
         self._req_gen += 1
         self._active_request_key = None
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         disconnect_all(self._partial_received)
         self._cancel_active_worker()
         self._hide_retry_banner()
@@ -592,6 +611,7 @@ class EbookDiscoverSection(QWidget):
         req_key: tuple[int, str, str, str, int] = (gen, target_sid, cat_key, "", safe_page)
         self._active_request_key = req_key
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         self._reset_scroll_on_next_render = True
         self._cancel_active_worker()
 
@@ -720,6 +740,7 @@ class EbookDiscoverSection(QWidget):
         self._active_request_key = req_key
         self._has_warm_cache_cards = False
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         self._reset_scroll_on_next_render = True
         self._cancel_active_worker()
         self._enter_loading_feedback(f"正在检索「{clean_q}」…")
@@ -819,6 +840,7 @@ class EbookDiscoverSection(QWidget):
         self._req_gen += 1
         self._active_request_key = None
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         self._cancel_active_worker()
         self.status_label.setText("已取消进行中的检索")
         if not self._cards:
@@ -1000,6 +1022,28 @@ class EbookDiscoverSection(QWidget):
                 bound.append(proj)
         return bound
 
+    def _show_live_status_pill(self, responded: int, total: int) -> None:
+        if self._shut or not hasattr(self, "live_status_pill") or not is_qt_valid(self.live_status_pill):
+            return
+        resp_n = max(0, int(responded or 0))
+        tot_n = max(resp_n, int(total or 0))
+        if tot_n <= 0:
+            self._hide_live_status_pill()
+            return
+        pill_text = f"正在汇总更多书源 ({resp_n}/{tot_n})…"
+        self.live_status_pill.set_badge(pill_text, "accent")
+        fm = self.live_status_pill.fontMetrics()
+        self.live_status_pill.setMinimumWidth(fm.horizontalAdvance(pill_text) + 28)
+        if hasattr(self, "live_status_bar") and is_qt_valid(self.live_status_bar):
+            if not self.live_status_bar.isVisible():
+                self.live_status_bar.setVisible(True)
+
+    def _hide_live_status_pill(self) -> None:
+        if hasattr(self, "live_status_bar") and is_qt_valid(self.live_status_bar):
+            self.live_status_bar.setVisible(False)
+        if hasattr(self, "live_status_pill") and is_qt_valid(self.live_status_pill):
+            self.live_status_pill.setText("")
+
     def _enter_loading_feedback(self, status_text: str) -> None:
         self.status_label.setText(status_text)
         self._empty_action_mode = ""
@@ -1033,6 +1077,7 @@ class EbookDiscoverSection(QWidget):
 
         resp_n = max(0, int(responded or 0))
         tot_n = max(resp_n, int(total or 0))
+        self._show_live_status_pill(resp_n, tot_n)
         if bound_items:
             self._last_error = ""
             self._has_warm_cache_cards = False
@@ -1114,6 +1159,7 @@ class EbookDiscoverSection(QWidget):
 
         _gen, target_sid, cat_id, _kw, page = validated
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         self._active_request_key = None
         had_warm_cache = self._has_warm_cache_cards
         self._has_warm_cache_cards = False
@@ -1185,6 +1231,7 @@ class EbookDiscoverSection(QWidget):
 
         _gen, target_sid, _cat_id, kw, page = validated
         self._reset_partial_throttle()
+        self._hide_live_status_pill()
         self._active_request_key = None
 
         if error is not None:
@@ -1394,6 +1441,12 @@ class EbookDiscoverSection(QWidget):
 
     def _on_format_filter_changed(self, _index: int = 0) -> None:
         if self._active_worker is not None:
+            if self._raw_items:
+                self._reset_scroll_on_next_render = True
+                self._render_filtered_results(
+                    status_override=self.status_label.text(),
+                    keep_skeleton_if_empty=True,
+                )
             return
         if not self._initial_loaded and not self._raw_items:
             return
