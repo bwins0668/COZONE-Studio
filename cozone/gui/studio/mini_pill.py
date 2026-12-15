@@ -1,12 +1,15 @@
 """Studio 4.0 Floating Glass Mini Download Pill & Animated Single-Page Keyboard Shortcuts Quick Help Overlay."""
 from __future__ import annotations
 
+from pathlib import Path
+from urllib.parse import urlparse
 import weakref
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
+    QDragMoveEvent,
     QDropEvent,
     QFont,
     QFontMetrics,
@@ -32,50 +35,19 @@ from ...core.global_resume_hub import ResumeEntry, is_private_portal_entry
 from ..task_model import fmt_bytes
 from .motion import (
     AnimatedProgressTracker,
+    _ensure_contrast,
     _qt_valid,
+    _rel_luminance,
+    _wcag_contrast,
     animate_property,
     animate_variant,
     motion_enabled,
+    schedule_guarded_delay,
     spring_curve,
     stop_animations_for,
 )
 from .theme import mono_font, studio_theme
 from .widgets import _BackdropScrim, _bind_theme_changed, attach_elevation
-
-
-def _rel_luminance(col: QColor) -> float:
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
-
-
-def _wcag_contrast(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallback_hex: str = "") -> str:
-    fg = QColor(fg_hex)
-    bg = QColor(bg_hex)
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
-        return fg.name()
-    if fallback_hex:
-        fb = QColor(fallback_hex)
-        if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
-            return fb.name()
-    candidates = [
-        QColor(studio_theme.token(tok))
-        for tok in ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
-    ]
-    valid_cands = [c for c in candidates if c.isValid()]
-    if not bg.isValid():
-        if fg.isValid():
-            return fg.name()
-        return valid_cands[0].name() if valid_cands else studio_theme.token("text")
-    best = max(valid_cands, key=lambda c: _wcag_contrast(c, bg))
-    return best.name()
 
 
 def _measure_text_height(font: QFont, sample: str = "中文下载Agqy0123456789") -> int:
@@ -100,8 +72,16 @@ class _RingGauge(QWidget):
         self._display_pct: float = 0.0
         self._active: bool = False
         self._paused: bool = False
+        self._drag_hover: bool = False
         self.setAccessibleName("下载进度环")
         self.setFixedSize(32, 32)
+
+    def set_drag_hover(self, hovering: bool) -> None:
+        want = bool(hovering)
+        if want != self._drag_hover:
+            self._drag_hover = want
+            if _qt_valid(self):
+                self.update()
 
     def set_state(self, pct: float, *, active: bool, paused: bool) -> None:
         if not _qt_valid(self):
@@ -144,11 +124,19 @@ class _RingGauge(QWidget):
         stroke = max(2.8, min(4.2, side * 0.095))
         inset = stroke * 0.5 + 2.0
         r = QRectF(inset, inset, max(4.0, w - inset * 2.0), max(4.0, h - inset * 2.0))
-        p.setPen(QPen(QColor(studio_theme.token("track")), stroke))
+        track_col = QColor(studio_theme.token("accent" if self._drag_hover else "track"))
+        if self._drag_hover:
+            track_col.setAlpha(155)
+        p.setPen(QPen(track_col, stroke))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(r)
 
-        if self._active or self._display_pct > 0.2:
+        if self._drag_hover:
+            pen = QPen(QColor(studio_theme.token("accent")), stroke + 0.3)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawArc(r, 90 * 16, -270 * 16)
+        elif self._active or self._display_pct > 0.2:
             col_key = "warn" if self._paused else ("ok" if self._display_pct >= 99.5 else "accent")
             pen = QPen(QColor(studio_theme.token(col_key)), stroke + 0.2)
             pen.setCapStyle(Qt.RoundCap)
@@ -156,7 +144,8 @@ class _RingGauge(QWidget):
             span = int(-max(10.0, self._display_pct) * 3.6 * 16)
             p.drawArc(r, 90 * 16, span)
 
-        dot_col = QColor(studio_theme.token("warn" if self._paused else ("ok" if self._active else "muted")))
+        dot_tok = "accent" if self._drag_hover else ("warn" if self._paused else ("ok" if self._active else "muted"))
+        dot_col = QColor(studio_theme.token(dot_tok))
         p.setPen(Qt.NoPen)
         p.setBrush(dot_col)
         dot_d = max(6.0, min(10.0, side * 0.22))
@@ -182,6 +171,7 @@ class MiniFloatingPill(QFrame):
         self.setFixedSize(348, 56)
         self._drag_offset: QPoint | None = None
         self._drag_hover: bool = False
+        self._drop_feedback_active: bool = False
         self._hover_peek: bool = False
         self._paused: bool = False
         self._music_title: str = ""
@@ -233,6 +223,7 @@ class MiniFloatingPill(QFrame):
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(4)
+        self._btn_row = btn_row
 
         self.pause_btn = QPushButton("", self)
         self.pause_btn.setProperty("tier", "ghost")
@@ -343,12 +334,14 @@ class MiniFloatingPill(QFrame):
         self.state_badge.setFont(badge_font)
 
         lbl_txt = self.state_badge.text().strip() or "待命"
+        badge_fm = QFontMetrics(badge_font)
         badge_th = _measure_text_height(badge_font, f"{lbl_txt}准备中100%Agqy")
-        badge_py = max(1, round(badge_th * 0.12))
-        badge_px = max(7, round(badge_th * 0.40))
+        badge_py = max(1, round(badge_th * 0.14))
+        badge_px = max(7, round(badge_th * 0.44))
         badge_h = max(20, badge_th + 2 * badge_py + 4)
         rad = badge_h // 2
-        badge_w = max(40, QFontMetrics(badge_font).horizontalAdvance(lbl_txt) + 2 * badge_px + 6)
+        badge_txt_w = max(badge_fm.horizontalAdvance(lbl_txt), badge_fm.boundingRect(lbl_txt).width())
+        badge_w = max(40, badge_txt_w + 2 * badge_px + 8)
         self.state_badge.setFixedSize(badge_w, badge_h)
         self.state_badge.setStyleSheet(
             f"QLabel#studioMiniPillBadge {{ color: {fg_hex}; background: {bg_hex}; "
@@ -374,6 +367,9 @@ class MiniFloatingPill(QFrame):
         self.sub_lbl.setFont(ui_font)
         badge_w, badge_h = self._apply_badge_style(ui_font)
 
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+        dpi_k = max(1.0, min(2.2, base_pt / 9.5))
+
         cur_speed = self.speed_lbl.text().strip() or "↓ 99.9 MB/s"
         cur_sub = self.sub_lbl.text().strip() or "2 进行 · 9 排队 · 99%"
         speed_h = _measure_text_height(speed_font, f"{cur_speed} ↓ 999.9 MB/s 空闲解析准备中Agqy")
@@ -382,20 +378,29 @@ class MiniFloatingPill(QFrame):
         self.sub_lbl.setMinimumHeight(sub_h + 2)
 
         top_row_h = max(speed_h + 2, badge_h)
-        v_pad = max(7, round(max(top_row_h, sub_h) * 0.32))
-        info_gap = max(2, round(sub_h * 0.12))
+        v_pad = max(7, round(max(top_row_h, sub_h) * 0.34))
+        left_pad = max(12, round(12.0 * (1.0 + (dpi_k - 1.0) * 0.72)))
+        right_pad = max(10, round(10.0 * (1.0 + (dpi_k - 1.0) * 0.80)))
+        root_gap = max(8, round(8.0 * (1.0 + (dpi_k - 1.0) * 0.72)))
+        top_gap = max(6, round(6.0 * (1.0 + (dpi_k - 1.0) * 0.70)))
+        btn_gap = max(4, round(4.0 * (1.0 + (dpi_k - 1.0) * 0.85)))
+        info_gap = max(2, round(sub_h * 0.16))
+
         self._info_lay.setSpacing(info_gap)
-        self._root_lay.setContentsMargins(12, v_pad, 10, v_pad)
+        self._top_info_row.setSpacing(top_gap)
+        self._btn_row.setSpacing(btn_gap)
+        self._root_lay.setSpacing(root_gap)
+        self._root_lay.setContentsMargins(left_pad, v_pad, right_pad, v_pad)
 
         pill_h = max(56, top_row_h + sub_h + 2 + info_gap + 2 * v_pad + 8)
-        ring_sz = max(32, min(48, pill_h - 2 * v_pad))
+        ring_sz = max(32, min(50, pill_h - 2 * v_pad))
         self.ring.setFixedSize(ring_sz, ring_sz)
 
-        btn_sz = max(28, min(42, round(pill_h * 0.50)))
+        btn_sz = max(28, min(44, round(pill_h * 0.50)))
         self._icon_sz = max(13, round(btn_sz * 0.46))
         rad = btn_sz // 2
-        card_hex = studio_theme.token("card")
-        fg_c = text_fg or _ensure_contrast(studio_theme.token("text"), card_hex)
+        surface_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
+        fg_c = text_fg or _ensure_contrast(studio_theme.token("text"), surface_hex)
         hov_c = hover_hex or studio_theme.token("hover")
         prs_c = pressed_hex or studio_theme.token("pressed")
         acc_c = accent_hex or studio_theme.token("accent")
@@ -413,13 +418,22 @@ class MiniFloatingPill(QFrame):
 
         speed_fm = QFontMetrics(speed_font)
         sub_fm = QFontMetrics(ui_font)
-        speed_w = max(speed_fm.horizontalAdvance(cur_speed), speed_fm.horizontalAdvance("↓ 99.9 MB/s"))
-        top_w = speed_w + 6 + badge_w + 4
-        sub_w = max(sub_fm.horizontalAdvance(cur_sub), sub_fm.horizontalAdvance("2 进行 · 9 排队 · 99%"))
+        speed_w = max(
+            speed_fm.horizontalAdvance(cur_speed),
+            speed_fm.boundingRect(cur_speed).width(),
+            speed_fm.horizontalAdvance("↓ 99.9 MB/s"),
+        )
+        top_w = speed_w + top_gap + badge_w + 4
+        sub_w = max(
+            sub_fm.horizontalAdvance(cur_sub),
+            sub_fm.boundingRect(cur_sub).width(),
+            sub_fm.horizontalAdvance("2 进行 · 9 排队 · 99%"),
+        )
         text_w = max(top_w, sub_w)
-        needed_w = 12 + ring_sz + 8 + text_w + 14 + 3 * btn_sz + 8 + 10
+        text_to_btn_gap = max(12, round(14.0 * dpi_k))
+        needed_w = left_pad + ring_sz + root_gap + text_w + text_to_btn_gap + (3 * btn_sz + 2 * btn_gap) + right_pad
         avail = self._target_screen_geometry()
-        max_cap_w = max(360, avail.width() - 16) if (avail is not None and not avail.isEmpty()) else 720
+        max_cap_w = max(360, avail.width() - 16) if (avail is not None and not avail.isEmpty()) else 760
         pill_w = max(348, min(max_cap_w, needed_w))
         if self.width() != pill_w or self.height() != pill_h:
             self.setFixedSize(pill_w, pill_h)
@@ -427,7 +441,7 @@ class MiniFloatingPill(QFrame):
                 self.clamp_to_screen(margin=8)
 
     def verify_layout_fit(self) -> dict[str, bool]:
-        """Verify zero vertical/horizontal text clipping and child containment at current DPI."""
+        """Verify zero vertical/horizontal text clipping, non-overlap & child containment at current DPI."""
         if self.layout() is not None:
             self.layout().activate()
         checks: dict[str, bool] = {}
@@ -442,16 +456,31 @@ class MiniFloatingPill(QFrame):
             req_w = fm.horizontalAdvance(txt)
             checks[f"{key}_no_v_clip"] = lbl.contentsRect().height() >= req_h
             checks[f"{key}_no_h_clip"] = lbl.width() >= req_w
-        checks["children_contained"] = all(
-            self.rect().contains(w.geometry())
-            for w in (self.ring, self.pause_btn, self.restore_btn, self._close_btn)
+        all_widgets = (
+            self.ring,
+            self.speed_lbl,
+            self.state_badge,
+            self.sub_lbl,
+            self.pause_btn,
+            self.restore_btn,
+            self._close_btn,
         )
+        checks["children_contained"] = all(self.rect().contains(w.geometry()) for w in all_widgets)
+        non_overlap = True
+        for i, a in enumerate(all_widgets):
+            for b in all_widgets[i + 1 :]:
+                if a.geometry().intersects(b.geometry()):
+                    non_overlap = False
+                    break
+            if not non_overlap:
+                break
+        checks["controls_non_overlapping"] = non_overlap
         return checks
 
     def _sync_pill_icons(self, _name: str = "") -> None:
         if not _qt_valid(self):
             return
-        card_hex = studio_theme.token("card")
+        card_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
         muted_col = _ensure_contrast(studio_theme.token("muted"), card_hex)
         text_col = _ensure_contrast(studio_theme.token("text"), card_hex)
         warn_col = _ensure_contrast(studio_theme.token("warn"), card_hex, fallback_hex=text_col)
@@ -480,10 +509,18 @@ class MiniFloatingPill(QFrame):
         self.clamp_to_screen(margin=8)
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._drag_hover = False
+        self._drop_feedback_active = False
+        if _qt_valid(self.ring):
+            self.ring.set_drag_hover(False)
         stop_animations_for(self)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._drag_hover = False
+        self._drop_feedback_active = False
+        if _qt_valid(self.ring):
+            self.ring.set_drag_hover(False)
         stop_animations_for(self)
         super().closeEvent(event)
 
@@ -493,18 +530,27 @@ class MiniFloatingPill(QFrame):
         r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
         rad = r.height() / 2.0
 
-        # Capsule fill with soft glass sheen
+        # Capsule fill with soft glass sheen & crisp drag-target drop ring
         bg = QColor(studio_theme.token("card"))
         bg.setAlpha(246 if studio_theme.is_dark else 250)
         edge = QColor(studio_theme.token("accent" if self._drag_hover else "border_strong"))
         if self._drag_hover:
             glow = QColor(studio_theme.token("accent_bg"))
+            glow.setAlpha(252)
             p.setBrush(glow)
             p.setPen(QPen(edge, 1.8))
+            p.drawRoundedRect(r, rad, rad)
+            inner = r.adjusted(3.5, 3.5, -3.5, -3.5)
+            inner_rad = max(4.0, inner.height() / 2.0)
+            dash_col = QColor(edge)
+            dash_col.setAlpha(135 if studio_theme.is_dark else 150)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(dash_col, 1.0, Qt.DashLine))
+            p.drawRoundedRect(inner, inner_rad, inner_rad)
         else:
             p.setBrush(bg)
             p.setPen(QPen(edge, 1.1))
-        p.drawRoundedRect(r, rad, rad)
+            p.drawRoundedRect(r, rad, rad)
 
         if studio_theme.is_dark and not self._drag_hover:
             sheen = QColor(studio_theme.token("text"))
@@ -545,10 +591,16 @@ class MiniFloatingPill(QFrame):
         self._refresh_status()
         return True
 
-    def _refresh_status(self) -> None:
+    def _refresh_status(self, *, force: bool = False) -> None:
         """Single explicit status state machine (download > music playing > public resume hint > idle)."""
-        if not self._status_ready:
+        if self._drag_hover and not force:
             return
+        if not self._status_ready and not force:
+            return
+        if self._drop_feedback_active and not force:
+            if not (self._paused or self._speed_bps > 0 or self._running > 0):
+                return
+            self._drop_feedback_active = False
         if self._paused:
             self.speed_lbl.setText("队列已暂停")
             self.sub_lbl.setText(f"等待 {self._queued} · 点击继续下载")
@@ -699,39 +751,135 @@ class MiniFloatingPill(QFrame):
         self.restore_requested.emit()
         event.accept()
 
+    @staticmethod
+    def _extract_drop_payload(md) -> tuple[list[str], str, str, int]:
+        """Extract (local_paths, combined_text_payload, host_hint, url_count) from QMimeData."""
+        if md is None:
+            return ([], "", "", 0)
+        local_paths: list[str] = []
+        remote_urls: list[str] = []
+        seen_paths: set[str] = set()
+        seen_urls: set[str] = set()
+        if md.hasUrls():
+            for u in md.urls():
+                if u.isLocalFile():
+                    lp = u.toLocalFile()
+                    if lp and lp not in seen_paths:
+                        seen_paths.add(lp)
+                        local_paths.append(lp)
+                else:
+                    raw_u = u.toString().strip()
+                    if raw_u and raw_u not in seen_urls:
+                        seen_urls.add(raw_u)
+                        remote_urls.append(raw_u)
+        raw_text = md.text().strip() if md.hasText() else ""
+        lines: list[str] = list(remote_urls)
+        if raw_text:
+            for ln in raw_text.splitlines():
+                s = ln.strip()
+                if s and s not in seen_urls:
+                    seen_urls.add(s)
+                    lines.append(s)
+        combined_text = "\n".join(lines).strip()
+        url_items = [
+            s
+            for s in lines
+            if s.lower().startswith(("http://", "https://", "magnet:", "ftp://", "ed2k://", "thunder://"))
+        ]
+        host_hint = ""
+        if url_items:
+            first_u = url_items[0]
+            if first_u.lower().startswith("magnet:"):
+                host_hint = "磁力链接"
+            else:
+                parsed = urlparse(first_u)
+                host_hint = (parsed.netloc or parsed.scheme or "").strip()
+        return (local_paths, combined_text, host_hint, len(url_items))
+
+    def _clear_drop_feedback(self) -> None:
+        if not _qt_valid(self):
+            return
+        self._drop_feedback_active = False
+        self._refresh_status(force=True)
+        self.apply_theme()
+
+    def _show_drop_confirmation(self, title_txt: str, sub_txt: str) -> None:
+        if not _qt_valid(self):
+            return
+        self._drop_feedback_active = True
+        self.speed_lbl.setText(title_txt)
+        self.sub_lbl.setText(sub_txt)
+        self._set_badge("已接收", "ok")
+        self.apply_theme()
+        if motion_enabled(self):
+            schedule_guarded_delay(self, 900, self._clear_drop_feedback, key="pill_drop_feedback")
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
-        md = event.mimeData()
-        if md is not None and (md.hasUrls() or md.hasText()):
+        paths, text_payload, host_hint, url_count = self._extract_drop_payload(event.mimeData())
+        if paths or text_payload:
             self._drag_hover = True
-            self.speed_lbl.setText("松手立即加入下载")
-            self._set_badge("投放", "accent")
+            self._drop_feedback_active = False
+            if _qt_valid(self.ring):
+                self.ring.set_drag_hover(True)
+            if paths:
+                self.speed_lbl.setText("松手导入本地文件")
+                sub = f"已选 {len(paths)} 个文件" if len(paths) > 1 else Path(paths[0]).name[:22]
+                self.sub_lbl.setText(sub or "松手加入下载队列")
+                self._set_badge("文件", "accent")
+            else:
+                self.speed_lbl.setText("松手立即加入下载")
+                if url_count > 1:
+                    sub = f"识别 {url_count} 条链接 · {host_hint[:14]}" if host_hint else f"识别 {url_count} 条下载链接"
+                elif host_hint:
+                    sub = f"识别链接 · {host_hint[:20]}"
+                else:
+                    sub = "松手解析并加入队列"
+                self.sub_lbl.setText(sub)
+                self._set_badge("投放", "accent")
             self.apply_theme()
             event.acceptProposedAction()
             return
-        super().dragEnterEvent(event)
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if self._drag_hover:
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
         self._drag_hover = False
-        self._refresh_status()
+        if _qt_valid(self.ring):
+            self.ring.set_drag_hover(False)
+        self._refresh_status(force=True)
         self.apply_theme()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         self._drag_hover = False
+        if _qt_valid(self.ring):
+            self.ring.set_drag_hover(False)
+        paths, text_payload, host_hint, url_count = self._extract_drop_payload(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths)
+            title = f"已导入 {len(paths)} 个文件" if len(paths) > 1 else "已接收本地文件"
+            sub = Path(paths[0]).name[:22] if paths else "已加入下载队列"
+            self._show_drop_confirmation(title, sub)
+            event.acceptProposedAction()
+            return
+        if text_payload:
+            self.text_dropped.emit(text_payload)
+            if url_count > 1:
+                sub = f"已接收 {url_count} 条链接"
+            elif host_hint:
+                sub = f"已接收 · {host_hint[:20]}"
+            else:
+                sub = "已接收下载链接"
+            self._show_drop_confirmation("已加入下载队列", sub)
+            event.acceptProposedAction()
+            return
+        self._refresh_status(force=True)
         self.apply_theme()
-        md = event.mimeData()
-        if md is not None and md.hasUrls():
-            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
-            if paths:
-                self.files_dropped.emit(paths)
-                event.acceptProposedAction()
-                return
-        if md is not None and md.hasText():
-            txt = md.text().strip()
-            if txt:
-                self.text_dropped.emit(txt)
-                event.acceptProposedAction()
-                return
         super().dropEvent(event)
 
 

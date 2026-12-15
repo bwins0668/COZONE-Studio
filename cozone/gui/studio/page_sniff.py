@@ -16,9 +16,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..task_model import fmt_bytes
 from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import studio_theme
 from .widgets import EmptyState, FlowLayout, StatusBadge, StudioCard, StudioPageHeader, _bind_theme_changed
+
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+    )
+except ImportError:
+    _theme_ensure_wcag_contrast = None
+    _theme_relative_luminance = None
+    _theme_wcag_contrast_ratio = None
 
 _TYPE_FILTER_SPECS: tuple[tuple[str, str], ...] = (
     ("all", "全部"),
@@ -32,26 +44,51 @@ _RES_FILTER_SPECS: tuple[tuple[int, str], ...] = (
     (1080, "1080p+"),
     (720, "720p+"),
 )
+_QUICK_MIN_SIZE_BYTES = 10 * 1024 * 1024
 _HEIGHT_P_RE = re.compile(r"(?<!\d)(2160|1440|1080|720|480|360)p\b", re.IGNORECASE)
 _DIM_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\d)", re.IGNORECASE)
 
 
-def _rel_luminance(hex_color: str) -> float:
-    c = QColor(hex_color)
+def _rel_luminance(hex_color: str | QColor) -> float:
+    if _theme_relative_luminance is not None:
+        try:
+            return float(_theme_relative_luminance(hex_color))
+        except Exception:
+            pass
+    c = hex_color if isinstance(hex_color, QColor) else QColor(hex_color)
     rgb = (c.redF(), c.greenF(), c.blueF())
     lin = tuple(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb)
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
 
 
-def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+def _contrast_ratio(fg_hex: str | QColor, bg_hex: str | QColor) -> float:
+    if _theme_wcag_contrast_ratio is not None:
+        try:
+            return float(_theme_wcag_contrast_ratio(fg_hex, bg_hex))
+        except Exception:
+            pass
     l1, l2 = _rel_luminance(fg_hex), _rel_luminance(bg_hex)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _ensure_wcag_fg_multi(fg_hex: str, bg_hexes: tuple[str, ...], min_ratio: float = 4.5) -> str:
-    bgs = tuple(b for b in bg_hexes if b)
-    if not bgs or all(_contrast_ratio(fg_hex, bg) >= min_ratio for bg in bgs):
+def _ensure_wcag_fg_multi(
+    fg_hex: str,
+    bg_hexes: str | tuple[str, ...],
+    min_ratio: float = 4.5,
+) -> str:
+    bgs = (bg_hexes,) if isinstance(bg_hexes, str) else tuple(b for b in bg_hexes if b)
+    if not bgs:
+        return QColor(fg_hex).name()
+    if _theme_ensure_wcag_contrast is not None:
+        try:
+            res = _theme_ensure_wcag_contrast(fg_hex, bgs, min_ratio=min_ratio)
+            res_hex = res if isinstance(res, str) else QColor(res).name()
+            if res_hex and all(_contrast_ratio(res_hex, bg) >= min_ratio for bg in bgs):
+                return QColor(res_hex).name()
+        except Exception:
+            pass
+    if all(_contrast_ratio(fg_hex, bg) >= min_ratio for bg in bgs):
         return QColor(fg_hex).name()
     avg_lum = sum(_rel_luminance(bg) for bg in bgs) / len(bgs)
     bg_dark = avg_lum < 0.5
@@ -80,8 +117,12 @@ def _ensure_wcag_fg_multi(fg_hex: str, bg_hexes: tuple[str, ...], min_ratio: flo
     return dark_ext if dark_min >= light_min else light_ext
 
 
-def _ensure_wcag_fg(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
-    return _ensure_wcag_fg_multi(fg_hex, (bg_hex,), min_ratio=min_ratio)
+def _ensure_wcag_fg(
+    fg_hex: str,
+    bg_hex: str | tuple[str, ...],
+    min_ratio: float = 4.5,
+) -> str:
+    return _ensure_wcag_fg_multi(fg_hex, bg_hex, min_ratio=min_ratio)
 
 
 def _set_label_fg(label: QLabel | None, hex_color: str) -> None:
@@ -92,6 +133,16 @@ def _set_label_fg(label: QLabel | None, hex_color: str) -> None:
     pal.setColor(QPalette.ColorRole.WindowText, col)
     pal.setColor(QPalette.ColorRole.Text, col)
     label.setPalette(pal)
+
+
+def _candidate_size_bytes(candidate) -> int:
+    sz = getattr(candidate, "size_bytes", None)
+    if sz is None:
+        return 0
+    try:
+        return max(0, int(sz))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _candidate_height(candidate) -> int:
@@ -130,8 +181,10 @@ class SniffStudioPage(QWidget):
         self._proxy_dirty = False
         self._type_filter: str = "all"
         self._min_height: int = 0
+        self._min_size_bytes: int = 0
         self._type_chip_buttons: dict[str, QPushButton] = {}
         self._res_chip_buttons: dict[int, QPushButton] = {}
+        self._quick_filter_buttons: dict[str, QPushButton] = {}
         self._syncing_filters = False
         self._sniff_loading = False
         self._applied_theme: str = ""
@@ -223,13 +276,46 @@ class SniffStudioPage(QWidget):
             btn.clicked.connect(lambda _c=False, h=min_h: self.set_resolution_filter(h))
             self._res_chip_buttons[min_h] = btn
             self._filter_flow.addWidget(btn)
+
+        # Quick filter-and-select pills (video only / audio only / >= 10MB)
+        self.btn_quick_video = QPushButton("仅选视频", bar_top)
+        self.btn_quick_video.setProperty("pill", True)
+        self.btn_quick_video.setCheckable(True)
+        self.btn_quick_video.setFixedHeight(26)
+        self.btn_quick_video.setCursor(Qt.PointingHandCursor)
+        self.btn_quick_video.setToolTip("筛选并勾选全部视频")
+        self.btn_quick_video.clicked.connect(self.toggle_quick_video)
+        self._quick_filter_buttons["video"] = self.btn_quick_video
+        self._filter_flow.addWidget(self.btn_quick_video)
+
+        self.btn_quick_audio = QPushButton("仅选音频", bar_top)
+        self.btn_quick_audio.setProperty("pill", True)
+        self.btn_quick_audio.setCheckable(True)
+        self.btn_quick_audio.setFixedHeight(26)
+        self.btn_quick_audio.setCursor(Qt.PointingHandCursor)
+        self.btn_quick_audio.setToolTip("筛选并勾选全部音频")
+        self.btn_quick_audio.clicked.connect(self.toggle_quick_audio)
+        self._quick_filter_buttons["audio"] = self.btn_quick_audio
+        self._filter_flow.addWidget(self.btn_quick_audio)
+
+        self.btn_quick_large = QPushButton("≥10MB", bar_top)
+        self.btn_quick_large.setProperty("pill", True)
+        self.btn_quick_large.setCheckable(True)
+        self.btn_quick_large.setFixedHeight(26)
+        self.btn_quick_large.setCursor(Qt.PointingHandCursor)
+        self.btn_quick_large.setToolTip("筛选并勾选大于10MB资源")
+        self.btn_quick_large.clicked.connect(self.toggle_quick_min_size)
+        self._quick_filter_buttons["size10m"] = self.btn_quick_large
+        self._filter_flow.addWidget(self.btn_quick_large)
         self.filter_bar.body_layout().addWidget(bar_top)
 
         sel_row = QHBoxLayout()
         sel_row.setContentsMargins(0, 0, 0, 0)
         sel_row.setSpacing(6)
+        self.selected_count_badge = StatusBadge("已选 0", "muted", self.filter_bar)
         self.selection_counter_lbl = QLabel("已选 0 / 0（筛选显示 0）", self.filter_bar)
         self.selection_counter_lbl.setProperty("role", "muted")
+        sel_row.addWidget(self.selected_count_badge)
         sel_row.addWidget(self.selection_counter_lbl, 1)
         self.btn_select_all = QPushButton("全选当前", self.filter_bar)
         self.btn_select_all.setProperty("pill", True)
@@ -373,8 +459,10 @@ class SniffStudioPage(QWidget):
             self.btn_select_all,
             self.btn_invert,
             self.btn_select_none,
+            self.selected_count_badge,
             *self._type_chip_buttons.values(),
             *self._res_chip_buttons.values(),
+            *self._quick_filter_buttons.values(),
         ):
             style = widget.style()
             if style is not None:
@@ -437,6 +525,10 @@ class SniffStudioPage(QWidget):
         self._type_filter = key
         for k, btn in self._type_chip_buttons.items():
             btn.setChecked(k == key)
+        if key != "video":
+            self.btn_quick_video.setChecked(False)
+        if key != "audio":
+            self.btn_quick_audio.setChecked(False)
         dlg = self._embedded
         if dlg is not None and not self._syncing_filters:
             self._syncing_filters = True
@@ -461,6 +553,55 @@ class SniffStudioPage(QWidget):
         for h, btn in self._res_chip_buttons.items():
             btn.setChecked(h == val)
         self._reapply_embedded_filter()
+
+    def set_min_size_filter(self, min_bytes: int, *, auto_select: bool = False) -> None:
+        val = max(0, int(min_bytes or 0))
+        self._min_size_bytes = val
+        self.btn_quick_large.setChecked(val >= _QUICK_MIN_SIZE_BYTES)
+        self._reapply_embedded_filter()
+        if auto_select:
+            self.select_all_visible()
+
+    def toggle_quick_video(self, checked: bool | None = None) -> None:
+        on = (not self.btn_quick_video.isChecked()) if checked is None else bool(checked)
+        self.btn_quick_video.setChecked(on)
+        if on:
+            self.btn_quick_audio.setChecked(False)
+            self.set_type_filter("video")
+            self.select_all_visible()
+        else:
+            self.set_type_filter("all")
+            if self._min_size_bytes > 0:
+                self.select_all_visible()
+
+    def toggle_quick_audio(self, checked: bool | None = None) -> None:
+        on = (not self.btn_quick_audio.isChecked()) if checked is None else bool(checked)
+        self.btn_quick_audio.setChecked(on)
+        if on:
+            self.btn_quick_video.setChecked(False)
+            self.set_type_filter("audio")
+            self.select_all_visible()
+        else:
+            self.set_type_filter("all")
+            if self._min_size_bytes > 0:
+                self.select_all_visible()
+
+    def toggle_quick_min_size(self, checked: bool | None = None) -> None:
+        on = (self._min_size_bytes < _QUICK_MIN_SIZE_BYTES) if checked is None else bool(checked)
+        if on:
+            self.set_min_size_filter(_QUICK_MIN_SIZE_BYTES, auto_select=True)
+        else:
+            keep_selected = self.btn_quick_video.isChecked() or self.btn_quick_audio.isChecked()
+            self.set_min_size_filter(0, auto_select=keep_selected)
+
+    def reset_quick_filters(self) -> None:
+        self._min_height = 0
+        self._min_size_bytes = 0
+        for h, btn in self._res_chip_buttons.items():
+            btn.setChecked(h == 0)
+        for btn in self._quick_filter_buttons.values():
+            btn.setChecked(False)
+        self.set_type_filter("all")
 
     def _reapply_embedded_filter(self) -> None:
         dlg = self._embedded
@@ -512,12 +653,20 @@ class SniffStudioPage(QWidget):
         dlg = self._embedded
         model = getattr(dlg, "model", None) if dlg is not None else None
         if model is None:
-            total = visible = selected = 0
+            total = visible = selected = sel_bytes = 0
         else:
             total = len(getattr(model, "candidates", ()))
             visible = len(getattr(model, "visible", ()))
-            selected = len(model.selected())
-        self.selection_counter_lbl.setText(f"已选 {selected} / {total}（筛选显示 {visible}）")
+            sel_items = model.selected()
+            selected = len(sel_items)
+            sel_bytes = sum(_candidate_size_bytes(c) for c in sel_items)
+        parts = [f"已选 {selected} / {total}（筛选显示 {visible}）"]
+        if sel_bytes > 0:
+            parts.append(f"共 {fmt_bytes(sel_bytes)}")
+        if self._min_size_bytes >= _QUICK_MIN_SIZE_BYTES:
+            parts.append("≥10MB")
+        self.selection_counter_lbl.setText(" · ".join(parts))
+        self.selected_count_badge.set_badge(f"已选 {selected}", "ok" if selected > 0 else "muted")
         has_vis = visible > 0
         self.btn_select_all.setEnabled(has_vis)
         self.btn_invert.setEnabled(has_vis)
@@ -602,6 +751,8 @@ class SniffStudioPage(QWidget):
                     rows = tuple(c for c in rows if getattr(c, "kind", "") == self._type_filter)
                 if self._min_height > 0:
                     rows = tuple(c for c in rows if _candidate_height(c) >= self._min_height)
+                if self._min_size_bytes > 0:
+                    rows = tuple(c for c in rows if _candidate_size_bytes(c) >= self._min_size_bytes)
                 return rows
 
             def _contrast_safe_data(index, role=Qt.DisplayRole):
@@ -657,6 +808,10 @@ class SniffStudioPage(QWidget):
                 self._type_filter = mapped
                 for k, btn in self._type_chip_buttons.items():
                     btn.setChecked(k == mapped)
+                if mapped != "video":
+                    self.btn_quick_video.setChecked(False)
+                if mapped != "audio":
+                    self.btn_quick_audio.setChecked(False)
                 self._sync_selection_counter()
 
             combo.currentIndexChanged.connect(_on_combo_changed)

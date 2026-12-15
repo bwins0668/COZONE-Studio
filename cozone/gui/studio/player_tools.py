@@ -53,16 +53,28 @@ _BUSY_WINERRORS = (5, 32, 33)
 _FULL_WINERRORS = (39, 112)
 
 
-def _qt_valid(obj: object) -> bool:
-    """Return True when ``obj`` is non-None and its underlying Qt C++ object is still alive."""
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
+try:
+    from ...core.durable import (
+        _file_identity as _durable_file_identity,
+        _unlink_if_owned as _durable_unlink_if_owned,
+    )
+except ImportError:  # pragma: no cover
+    _durable_file_identity = None
+    _durable_unlink_if_owned = None
 
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
+try:
+    from .motion import _qt_valid as _qt_valid
+except ImportError:  # pragma: no cover
+    def _qt_valid(obj: object) -> bool:
+        """Return True when ``obj`` is non-None and its underlying Qt C++ object is still alive."""
+        if obj is None:
+            return False
+        try:
+            from shiboken6 import isValid
+
+            return bool(isValid(obj))
+        except (ImportError, TypeError):
+            return True
 
 
 def _is_busy_oserror(exc: OSError) -> bool:
@@ -77,13 +89,13 @@ def _is_disk_full(exc: OSError) -> bool:
 
 
 def _file_identity(path: Path | str, *, follow_symlinks: bool = False) -> tuple[int, int] | None:
+    if _durable_file_identity is not None:
+        return _durable_file_identity(path, follow_symlinks=follow_symlinks)
     try:
         st = os.stat(path, follow_symlinks=follow_symlinks)
     except OSError:
         return None
-    if not st.st_ino:
-        return None
-    return (st.st_dev, st.st_ino)
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
 def _canonical_path_key(path: Path | str) -> tuple[str, str]:
@@ -172,14 +184,22 @@ def _unlink_if_owned(
     *,
     require_empty: bool = False,
 ) -> None:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except OSError:
+    if require_empty:
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return
+        if st.st_size != 0:
+            return
+        if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
+            return
+    if _durable_unlink_if_owned is not None:
+        _durable_unlink_if_owned(path, expected_ident)
         return
-    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
-        return
-    if require_empty and st.st_size != 0:
-        return
+    if expected_ident is not None:
+        cur_ident = _file_identity(path, follow_symlinks=False)
+        if cur_ident is not None and cur_ident != expected_ident:
+            return
     try:
         os.unlink(path)
     except OSError:
@@ -987,8 +1007,16 @@ class FrameTransform(QObject):
             except (RuntimeError, TypeError):
                 pass
 
+    def stop_timers(self) -> None:
+        """Stop pending deferred generation resync timer cleanly (0% idle CPU)."""
+        if _qt_valid(self._gen_timer):
+            try:
+                self._gen_timer.stop()
+            except RuntimeError:
+                pass
+
     def _on_generation(self, _generation: int = 0) -> None:
-        if self._shut or not _qt_valid(self) or not _qt_valid(self._gen_timer):
+        if self._shut or not self.active or not _qt_valid(self) or not _qt_valid(self._gen_timer):
             return
         # emitted before play_episode creates / re-targets the media player: look once it has returned
         self._gen_timer.start(0)
@@ -1005,9 +1033,9 @@ class FrameTransform(QObject):
         if self._shut:
             return
         self._shut = True
+        self.stop_timers()
         if _qt_valid(self._gen_timer):
             try:
-                self._gen_timer.stop()
                 self._gen_timer.timeout.disconnect(self._after_generation)
             except (RuntimeError, TypeError):
                 pass
@@ -1101,15 +1129,36 @@ class SleepTimer(QObject):
         if callable(cb):
             cb()
 
+    def pause_timer(self) -> None:
+        """Stop periodic countdown ticks while hidden/idle without discarding armed mode/deadline."""
+        if _qt_valid(self._timer):
+            try:
+                self._timer.stop()
+            except RuntimeError:
+                pass
+
+    def resume_timer(self) -> None:
+        """Resume periodic countdown ticks if an active timed sleep deadline is still armed."""
+        if self._shut or not _qt_valid(self) or self._mode != "timer":
+            return
+        if self.remaining() <= 0:
+            self._fire()
+            return
+        if _qt_valid(self._timer) and not self._timer.isActive():
+            try:
+                self._timer.start()
+            except RuntimeError:
+                pass
+
     def shutdown(self) -> None:
         if self._shut:
             return
         self._shut = True
         self._mode = "off"
         self._on_fire = None
+        self.pause_timer()
         if _qt_valid(self._timer):
             try:
-                self._timer.stop()
                 self._timer.timeout.disconnect(self._on_tick)
             except (RuntimeError, TypeError):
                 pass

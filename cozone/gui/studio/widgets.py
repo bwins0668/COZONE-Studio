@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -405,6 +405,9 @@ class PillSegment(QFrame):
             self._schedule_sync_pill()
 
 
+_NAV_TIERS: tuple[str, ...] = ("primary", "secondary", "utility")
+
+
 class AnimatedNavRail(QFrame):
     """Left navigation rail with a single continuous gliding active accent bar."""
 
@@ -413,6 +416,7 @@ class AnimatedNavRail(QFrame):
         self.setObjectName("studioNavRail")
         self._active_btn: QWidget | None = None
         self._bar_y: float = -1.0
+        _bind_theme_changed(self, "update")
 
     def _stop_bar_spring(self, *, snap: bool = False) -> None:
         store = getattr(self, "_og_spring_anims", None)
@@ -421,8 +425,19 @@ class AnimatedNavRail(QFrame):
             if drv is not None:
                 drv.stop(invoke_finished=snap)
 
+    def _bar_metrics_for(self, btn: QWidget | None) -> tuple[float, float]:
+        tier = str(getattr(btn, "nav_tier", "") or "").lower()
+        if tier == "primary":
+            return (3.0, 18.0)
+        if tier == "secondary":
+            return (2.5, 14.0)
+        if tier == "utility":
+            return (2.2, 12.0)
+        return (2.5, 16.0)
+
     def _button_bar_y(self, btn: QWidget) -> float:
-        return float(btn.mapTo(self, btn.rect().center()).y()) - 8.0
+        _bar_w, bar_h = self._bar_metrics_for(btn)
+        return float(btn.mapTo(self, btn.rect().center()).y()) - (bar_h / 2.0)
 
     def _button_visible_in_rail(self, btn: QWidget) -> bool:
         if not btn.isVisible():
@@ -470,18 +485,19 @@ class AnimatedNavRail(QFrame):
         super().paintEvent(event)
         if self._active_btn is None or not self._button_visible_in_rail(self._active_btn):
             return
+        bar_w, bar_h = self._bar_metrics_for(self._active_btn)
         y = self._bar_y if self._bar_y >= 0 else self._button_bar_y(self._active_btn)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         acc = QColor(studio_theme.token("accent"))
         p.setPen(Qt.NoPen)
         p.setBrush(acc)
-        p.drawRoundedRect(QRectF(2.0, y, 2.5, 16.0), 1.25, 1.25)
+        p.drawRoundedRect(QRectF(2.0, y, bar_w, bar_h), bar_w / 2.0, bar_w / 2.0)
         p.end()
 
 
 class NavRailButton(QPushButton):
-    """Navigation rail button supporting sleek 68px slim dock (icon + 2-char caption) and expanded rail."""
+    """Two-tier navigation rail button supporting 68px slim dock and 208px expanded rail modes."""
 
     def __init__(self, text: str = "", parent: QWidget | None = None):
         self._full_label: str = str(text or "").strip()
@@ -491,17 +507,75 @@ class NavRailButton(QPushButton):
         self._badge_role: str = "accent"
         self._collapsed: bool = False
         self._hover_t: float = 0.0
+        self._nav_tier: str = "secondary"
+        self._live_playing: bool = False
         self.setProperty("nav", True)
+        self.setProperty("nav_tier", self._nav_tier)
+        self.setProperty("live_playing", False)
         self._sync_accessible_name()
         self._console_hover = attach_console_hover(
             self,
             radius=8.0,
             on_update=lambda t: setattr(self, "_hover_t", float(t)),
         )
+        _bind_theme_changed(self, "update")
 
     @property
     def badge_count(self) -> int:
         return self._badge_count
+
+    @property
+    def nav_tier(self) -> str:
+        return self._nav_tier
+
+    def set_nav_tier(self, tier: str) -> None:
+        norm = str(tier or "").strip().lower()
+        if norm not in _NAV_TIERS:
+            raise ValueError(f"Unsupported nav_tier {tier!r}; expected one of {_NAV_TIERS}")
+        if norm != self._nav_tier:
+            self._nav_tier = norm
+            self.setProperty("nav_tier", norm)
+            self.updateGeometry()
+            self.update()
+
+    @property
+    def live_playing(self) -> bool:
+        return self._live_playing
+
+    def set_live_playing(self, active: bool) -> None:
+        want = bool(active)
+        if want != self._live_playing:
+            self._live_playing = want
+            self.setProperty("live_playing", want)
+            self.update()
+
+    def expanded_left_indent(self) -> int:
+        """Extra left content indent (px) applied in expanded 208px rail mode."""
+        return 8 if self._nav_tier == "secondary" else 0
+
+    def dock_icon_size(self, avail_h: float | None = None, text_h: float | None = None) -> int:
+        """Logical icon dimension (px) in slim 68px dock mode."""
+        if self._nav_tier == "primary":
+            if avail_h is not None and text_h is not None:
+                if avail_h >= (19.0 + 1.0 + text_h + 2.0):
+                    return 19
+                max_fit = int(math.floor(avail_h - text_h - 3.0))
+                return max(16, min(19, max_fit))
+            return 19
+        return 16
+
+    def live_indicator_rect(self) -> QRectF:
+        """Return exact 6x6 logical rect for the active playback status dot."""
+        if self._collapsed or self.width() <= 80:
+            dy = 17.0 if self._badge_count > 0 else 6.0
+            return QRectF(max(2.0, float(self.width()) - 12.0), dy, 6.0, 6.0)
+        cy = (float(self.height()) - 6.0) / 2.0
+        if self._badge_count > 0:
+            txt = "99+" if self._badge_count > 99 else str(self._badge_count)
+            fm = QFontMetrics(mono_font(8.0, bold=True))
+            bw = max(20.0, float(fm.horizontalAdvance(txt) + 12))
+            return QRectF(max(4.0, float(self.width()) - bw - 18.0), cy, 6.0, 6.0)
+        return QRectF(max(4.0, float(self.width()) - 16.0), cy, 6.0, 6.0)
 
     def _sync_accessible_name(self) -> None:
         full = getattr(self, "_full_label", "") or self.text().strip()
@@ -531,9 +605,10 @@ class NavRailButton(QPushButton):
         if collapsed and self._short_label:
             f = QFont(self.font())
             f.setPointSizeF(8.0)
-            f.setWeight(QFont.DemiBold)
+            f.setWeight(QFont.Bold if self._nav_tier == "primary" else QFont.DemiBold)
             text_h = int(math.ceil(QFontMetricsF(f).height()))
-            return max(34, 16 + 1 + text_h + 4)
+            base_icon = 19 if self._nav_tier == "primary" else 16
+            return max(34, base_icon + 1 + text_h + 4)
         fm = self.fontMetrics()
         icon_h = max(16, int(self.iconSize().height() or 18))
         return max(28, max(int(fm.height()), icon_h) + 8)
@@ -564,40 +639,110 @@ class NavRailButton(QPushButton):
     def leaveEvent(self, event) -> None:  # noqa: N802
         super().leaveEvent(event)
 
+    def _label_text_color(self) -> QColor:
+        if self.isChecked() or self._hover_t > 0.4:
+            return studio_theme.color("text")
+        if self._nav_tier == "primary":
+            c = studio_theme.color("text")
+            c.setAlpha(232)
+            return c
+        if self._nav_tier == "utility":
+            return studio_theme.color("subtle")
+        return studio_theme.color("muted")
+
+    def _scaled_icon_pixmap(self, icon_px: int) -> QPixmap:
+        ic = self.icon()
+        if ic.isNull():
+            return QPixmap()
+        pm = ic.pixmap(icon_px, icon_px)
+        if pm.isNull():
+            return pm
+        dpr = max(1.0, float(pm.devicePixelRatio() or 1.0))
+        indep_w = float(pm.width()) / dpr
+        if int(round(indep_w)) != icon_px:
+            icon_name = str(self.property("_icon_name") or "").strip()
+            if icon_name:
+                if self.isChecked():
+                    role = "accent" if self._nav_tier == "primary" else "text"
+                elif self._hover_t > 0.4:
+                    role = "text"
+                elif self._nav_tier == "utility":
+                    role = "subtle"
+                else:
+                    role = "muted"
+                pm = studio_theme.pixmap(icon_name, role=role, size=icon_px)
+            else:
+                target_px = max(1, int(round(float(icon_px) * dpr)))
+                pm = pm.scaled(target_px, target_px, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                pm.setDevicePixelRatio(dpr)
+        return pm
+
     def paintEvent(self, event) -> None:  # noqa: N802
+        tier = self._nav_tier
+        checked = self.isChecked()
+        is_dark = bool(studio_theme.is_dark)
+        r = QRectF(self.rect())
+
         p_bg = QPainter(self)
         p_bg.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self.rect())
         p_bg.setPen(Qt.NoPen)
-        if self.isChecked():
-            sel = QColor(studio_theme.token("sel"))
-            sel.setAlpha(240 if studio_theme.is_dark else 248)
-            p_bg.setBrush(sel)
-            p_bg.drawRoundedRect(r, 8.0, 8.0)
+        if checked:
+            if tier == "primary":
+                cap_r = r.adjusted(0.5, 0.5, -0.5, -0.5)
+                fill = QColor(studio_theme.token("card2"))
+                fill.setAlpha(248 if is_dark else 252)
+                rim = QColor(studio_theme.token("border_strong"))
+                rim.setAlpha(205 if is_dark else 175)
+                p_bg.setBrush(fill)
+                p_bg.setPen(QPen(rim, 1.0))
+                p_bg.drawRoundedRect(cap_r, 9.0, 9.0)
+                tint = QColor(studio_theme.token("accent"))
+                tint.setAlpha(14 if is_dark else 8)
+                p_bg.setPen(Qt.NoPen)
+                p_bg.setBrush(tint)
+                p_bg.drawRoundedRect(cap_r.adjusted(0.5, 0.5, -0.5, -0.5), 8.5, 8.5)
+                if is_dark and cap_r.width() > 18.0:
+                    p_bg.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+                    p_bg.drawLine(QPointF(cap_r.left() + 8.0, cap_r.top() + 0.8), QPointF(cap_r.right() - 8.0, cap_r.top() + 0.8))
+            elif tier == "secondary":
+                pill_r = r.adjusted(4.0, 1.0, -1.0, -1.0) if not self._collapsed else r.adjusted(2.0, 1.0, -2.0, -1.0)
+                sel = QColor(studio_theme.token("sel"))
+                sel.setAlpha(224 if is_dark else 238)
+                p_bg.setBrush(sel)
+                p_bg.drawRoundedRect(pill_r, 8.0, 8.0)
+            else:
+                util_r = r.adjusted(2.0, 1.0, -2.0, -1.0)
+                sel = QColor(studio_theme.token("sel"))
+                sel.setAlpha(185 if is_dark else 210)
+                p_bg.setBrush(sel)
+                p_bg.drawRoundedRect(util_r, 8.0, 8.0)
         elif self._hover_t > 0.01:
             hov = QColor(studio_theme.token("hover"))
-            hov.setAlpha(int(round(215 * self._hover_t)))
+            hov.setAlpha(int(round((220 if tier == "primary" else 185) * self._hover_t)))
+            hov_r = r.adjusted(4.0, 1.0, -1.0, -1.0) if (tier == "secondary" and not self._collapsed) else r.adjusted(0.5, 0.5, -0.5, -0.5)
             p_bg.setBrush(hov)
-            p_bg.drawRoundedRect(r, 8.0, 8.0)
+            p_bg.drawRoundedRect(hov_r, 9.0 if tier == "primary" else 8.0, 9.0 if tier == "primary" else 8.0)
         ch = getattr(self, "_console_hover", None)
         if ch is not None and (ch.hover_t > 0.005 or ch.pressed or ch.focused):
-            ch.paint(p_bg, QRectF(self.rect()), radius=8.0)
+            ch.paint(p_bg, QRectF(self.rect()), radius=9.0 if tier == "primary" else 8.0)
         p_bg.end()
 
-        # In Design #02 slim dock mode: derive vertical icon/caption layout from actual font metrics and button height.
+        # In slim 68px dock mode: derive vertical icon/caption layout from actual font metrics and tier.
         if self._collapsed and self._short_label:
             p_dock = QPainter(self)
             p_dock.setRenderHint(QPainter.Antialiasing, True)
             f = QFont(self.font())
             f.setPointSizeF(8.0)
-            f.setWeight(QFont.DemiBold if self.isChecked() else QFont.Normal)
+            if tier == "primary":
+                f.setWeight(QFont.Bold if checked else (QFont.DemiBold if self._hover_t > 0.4 else QFont.Medium))
+            else:
+                f.setWeight(QFont.DemiBold if checked else QFont.Normal)
             p_dock.setFont(f)
             fm = QFontMetricsF(f)
             text_h = float(math.ceil(fm.height()))
             avail_h = float(self.height())
-            icon_px = 18 if avail_h >= 42.0 else 16
-            ic = self.icon()
-            has_icon = not ic.isNull()
+            icon_px = self.dock_icon_size(avail_h, text_h)
+            has_icon = not self.icon().isNull()
             gap = 2.0 if avail_h >= (icon_px + text_h + 6.0) else 1.0
             show_text = avail_h >= ((icon_px + gap + text_h + 2.0) if has_icon else (text_h + 2.0))
             if has_icon and show_text:
@@ -610,13 +755,12 @@ class NavRailButton(QPushButton):
                 total_h = 0.0
             top_y = max(1.0, float(math.floor((avail_h - total_h) / 2.0)))
             if has_icon:
-                pm = ic.pixmap(icon_px, icon_px)
+                pm = self._scaled_icon_pixmap(icon_px)
                 ix = int(round((self.width() - icon_px) / 2.0))
                 iy = int(round(top_y if show_text else max(0.0, (avail_h - icon_px) / 2.0)))
                 p_dock.drawPixmap(ix, iy, pm)
             if show_text:
-                fg = studio_theme.color("text" if (self.isChecked() or self._hover_t > 0.4) else "muted")
-                p_dock.setPen(fg)
+                p_dock.setPen(self._label_text_color())
                 ty = (top_y + float(icon_px) + gap) if has_icon else top_y
                 th = min(text_h, max(0.0, avail_h - ty - 1.0))
                 p_dock.drawText(
@@ -625,8 +769,69 @@ class NavRailButton(QPushButton):
                     self._short_label,
                 )
             p_dock.end()
+        elif self._collapsed:
+            # Collapsed without short label: center tier-sized icon cleanly.
+            if not self.icon().isNull():
+                p_ic = QPainter(self)
+                p_ic.setRenderHint(QPainter.Antialiasing, True)
+                icon_px = self.dock_icon_size()
+                pm = self._scaled_icon_pixmap(icon_px)
+                ix = int(round((self.width() - icon_px) / 2.0))
+                iy = int(round((self.height() - icon_px) / 2.0))
+                p_ic.drawPixmap(ix, iy, pm)
+                p_ic.end()
         else:
-            super().paintEvent(event)
+            # Expanded 208px rail mode: crisp tier-indented icon + label with WCAG-safe typography.
+            p_exp = QPainter(self)
+            p_exp.setRenderHint(QPainter.Antialiasing, True)
+            left_x = float(11 + self.expanded_left_indent())
+            icon_px = 18 if tier == "primary" else 16
+            x_cur = left_x
+            if not self.icon().isNull():
+                pm = self._scaled_icon_pixmap(icon_px)
+                iy = int(round((self.height() - icon_px) / 2.0))
+                p_exp.drawPixmap(int(round(x_cur)), iy, pm)
+                x_cur += float(icon_px) + 9.0
+            label_txt = self.text().lstrip()
+            if label_txt:
+                f = QFont(self.font())
+                if tier == "primary":
+                    f.setWeight(QFont.Bold if checked else QFont.DemiBold)
+                else:
+                    f.setWeight(QFont.DemiBold if checked else QFont.Normal)
+                p_exp.setFont(f)
+                p_exp.setPen(self._label_text_color())
+                right_pad = 10.0
+                if self._badge_count > 0:
+                    b_txt = "99+" if self._badge_count > 99 else str(self._badge_count)
+                    bw = max(20.0, float(QFontMetrics(mono_font(8.0, bold=True)).horizontalAdvance(b_txt) + 12))
+                    right_pad = bw + (24.0 if self._live_playing else 14.0)
+                elif self._live_playing:
+                    right_pad = 22.0
+                avail_w = max(4.0, float(self.width()) - x_cur - right_pad)
+                shown = QFontMetricsF(f).elidedText(label_txt, Qt.ElideRight, avail_w)
+                p_exp.drawText(
+                    QRectF(x_cur, 0.0, avail_w, float(self.height())),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    shown,
+                )
+            p_exp.end()
+
+        if self._live_playing:
+            p_live = QPainter(self)
+            p_live.setRenderHint(QPainter.Antialiasing, True)
+            dot_r = self.live_indicator_rect()
+            live_col = QColor(studio_theme.token("ok"))
+            halo = QColor(live_col)
+            halo.setAlpha(54 if is_dark else 42)
+            p_live.setPen(Qt.NoPen)
+            p_live.setBrush(halo)
+            p_live.drawEllipse(dot_r.adjusted(-1.5, -1.5, 1.5, 1.5))
+            p_live.setBrush(live_col)
+            p_live.setPen(QPen(QColor(studio_theme.token("surface")), 1.0))
+            p_live.drawEllipse(dot_r)
+            p_live.end()
+
         if self._badge_count <= 0:
             return
         p = QPainter(self)
@@ -655,6 +860,99 @@ class NavRailButton(QPushButton):
             p.setPen(fg)
             p.drawText(br, Qt.AlignCenter, txt)
         p.end()
+
+
+class NavSectionHeader(QLabel):
+    """Left-rail section header: subtle muted group label (expanded) or centered 22x2 capsule divider (collapsed)."""
+
+    _DIVIDER_W: float = 22.0
+    _DIVIDER_H: float = 2.0
+
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        self._full_text: str = str(text or "").strip()
+        self._collapsed: bool = False
+        super().__init__(self._full_text, parent)
+        self.setObjectName("studioNavSectionHeader")
+        self.setProperty("role", "muted")
+        self.setProperty("collapsed", False)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        if self._full_text:
+            self.setAccessibleName(self._full_text)
+        self._apply_theme_style()
+        _bind_theme_changed(self, "_on_theme_changed")
+
+    @property
+    def collapsed(self) -> bool:
+        return self._collapsed
+
+    @property
+    def section_title(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = str(text or "").strip()
+        if self._full_text:
+            self.setAccessibleName(self._full_text)
+        super().setText("" if self._collapsed else self._full_text)
+        self._sync_metrics()
+        self.update()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        want = bool(collapsed)
+        self._collapsed = want
+        self.setProperty("collapsed", want)
+        super().setText("" if want else self._full_text)
+        self._sync_metrics()
+        self.update()
+
+    def divider_rect(self) -> QRectF:
+        """Return centered 22px x 2px rounded capsule divider geometry for collapsed 68px dock mode."""
+        return QRectF(
+            (float(self.width()) - self._DIVIDER_W) / 2.0,
+            (float(self.height()) - self._DIVIDER_H) / 2.0,
+            self._DIVIDER_W,
+            self._DIVIDER_H,
+        )
+
+    def _apply_theme_style(self) -> None:
+        scale = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100)))
+        f = QFont(self.font())
+        f.setPointSizeF(round(8.2 * scale / 100.0, 2))
+        f.setWeight(QFont.DemiBold)
+        self.setFont(f)
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, studio_theme.color("muted"))
+        self.setPalette(pal)
+        self._sync_metrics()
+
+    def _sync_metrics(self) -> None:
+        if self._collapsed:
+            self.setContentsMargins(0, 0, 0, 0)
+            self.setFixedHeight(10)
+        else:
+            self.setContentsMargins(11, 4, 8, 2)
+            fm = QFontMetrics(self.font())
+            self.setFixedHeight(max(22, int(fm.height()) + 6))
+        self.updateGeometry()
+
+    def _on_theme_changed(self) -> None:
+        self._apply_theme_style()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._collapsed:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            cap = QColor(studio_theme.token("muted"))
+            cap.setAlpha(165 if studio_theme.is_dark else 150)
+            p.setPen(Qt.NoPen)
+            p.setBrush(cap)
+            p.drawRoundedRect(self.divider_rect(), 1.0, 1.0)
+            p.end()
+            return
+        super().paintEvent(event)
 
 
 class StatusBadge(QLabel):

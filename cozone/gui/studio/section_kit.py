@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 import threading
+import warnings
 import weakref
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, Qt, Signal
@@ -12,12 +13,167 @@ from PySide6.QtGui import QImage, QImageReader
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from ...core.comic_models import ComicError, check_image, sideways
-from ..qthreads import disconnect_all
-from .theme import mono_font, studio_theme
+from ..qthreads import disconnect_all, release
+from .theme import (
+    TOKENS,
+    ensure_wcag_contrast,
+    mono_font,
+    resolve_studio_theme,
+    resolved_tokens,
+    studio_theme,
+)
+
+try:
+    import shiboken6 as _shiboken6
+except Exception:  # pragma: no cover - optional in non-Shiboken environments
+    _shiboken6 = None
 
 
 _READ = QIODevice.ReadOnly              # (looked up once, in the importing thread)
 _DECODE_LOCK = threading.Lock()         # serialize QBuffer/QImageReader across pool threads (PySide6/Shiboken safety)
+
+
+def is_qt_valid(obj: object) -> bool:
+    """Return True when ``obj`` is non-None and its underlying Qt C++ wrapper is still alive."""
+    if obj is None:
+        return False
+    if _shiboken6 is not None:
+        try:
+            return bool(_shiboken6.isValid(obj))
+        except TypeError:
+            return True
+        except Exception:
+            return False
+    return True
+
+
+def safe_disconnect(signal: object, slot: Callable | None = None) -> None:
+    """Disconnect a Qt signal cleanly, ignoring missing connections or deleted C++ senders."""
+    if signal is None:
+        return
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if slot is None:
+                signal.disconnect()
+            else:
+                signal.disconnect(slot)
+    except (RuntimeError, TypeError, AttributeError):
+        pass
+
+
+def cancel_and_release_workers(
+    workers: list,
+    *,
+    disconnect_fn: Callable | None = None,
+    release_fn: Callable | None = None,
+) -> int:
+    """Cancel, disconnect, and non-blockingly release all workers in ``workers``, clearing it in-place.
+
+    Returns the number of non-None workers handled.
+    """
+    if not workers:
+        return 0
+    snapshot = list(workers)
+    if hasattr(workers, "clear"):
+        workers.clear()
+    rel = release_fn if release_fn is not None else release
+    count = 0
+    for wk in snapshot:
+        if wk is None:
+            continue
+        count += 1
+        try:
+            if disconnect_fn is None:
+                done_sig = getattr(wk, "done", None)
+                if done_sig is not None:
+                    safe_disconnect(done_sig)
+            elif disconnect_fn is disconnect_all or disconnect_fn is safe_disconnect:
+                done_sig = getattr(wk, "done", None)
+                if done_sig is not None:
+                    disconnect_fn(done_sig)
+            else:
+                disconnect_fn(wk)
+        except Exception:
+            pass
+        try:
+            cancel_method = getattr(wk, "cancel", None)
+            if callable(cancel_method):
+                cancel_method()
+            else:
+                req_int = getattr(wk, "requestInterruption", None)
+                if callable(req_int):
+                    req_int()
+        except Exception:
+            pass
+        try:
+            rel(wk)
+        except Exception:
+            pass
+    return count
+
+
+def _resolve_theme_tokens(theme: object | None = None) -> dict[str, str]:
+    if theme is None:
+        return resolved_tokens(studio_theme.name, studio_theme.accent_key)
+    if isinstance(theme, str):
+        name = theme if theme in TOKENS else resolve_studio_theme(theme)
+        accent = studio_theme.accent_key if name == studio_theme.name else "cobalt"
+        return resolved_tokens(name, accent)
+    if isinstance(theme, Mapping):
+        base = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        base.update({str(k): str(v) for k, v in theme.items()})
+        return base
+    name = str(getattr(theme, "name", studio_theme.name) or studio_theme.name)
+    accent = str(getattr(theme, "accent_key", studio_theme.accent_key) or studio_theme.accent_key)
+    return resolved_tokens(name, accent)
+
+
+def build_menu_qss(theme: object | None = None) -> str:
+    """Return a token-driven, WCAG-verified QMenu stylesheet (zero #hex literals in source)."""
+    t = _resolve_theme_tokens(theme)
+    menu_bg = t["menu"]
+    sel_bg = t["hover"]
+    border_tok = t["border_strong"]
+    divider_tok = t["divider"]
+    text_fg = ensure_wcag_contrast(t["text"], menu_bg, min_ratio=4.5)
+    sel_fg = ensure_wcag_contrast(t["text"], sel_bg, min_ratio=4.5)
+    disabled_fg = ensure_wcag_contrast(t["muted"], menu_bg, min_ratio=4.5)
+    return (
+        f"QMenu {{ background: {menu_bg}; color: {text_fg}; "
+        f"border: 1px solid {border_tok}; border-radius: 8px; padding: 4px; }}\n"
+        f"QMenu::item {{ padding: 6px 14px; border-radius: 6px; }}\n"
+        f"QMenu::item:selected {{ background: {sel_bg}; color: {sel_fg}; }}\n"
+        f"QMenu::item:disabled {{ color: {disabled_fg}; }}\n"
+        f"QMenu::separator {{ height: 1px; background: {divider_tok}; margin: 4px 8px; }}"
+    )
+
+
+def build_thin_scrollbar_qss(
+    theme: object | None = None,
+    *,
+    thickness: int = 6,
+    scope: str = "",
+) -> str:
+    """Return a token-driven thin scrollbar stylesheet for vertical and horizontal scrollbars."""
+    t = _resolve_theme_tokens(theme)
+    size = max(4, min(12, int(thickness)))
+    radius = max(2, size // 2)
+    prefix = f"{scope.strip()} " if str(scope or "").strip() else ""
+    scroll_bg = t["scroll"]
+    scroll_hover = t["scroll_hover"]
+    return (
+        f"{prefix}QScrollBar:vertical {{ background: transparent; width: {size}px; margin: 0px; }}\n"
+        f"{prefix}QScrollBar::handle:vertical {{ background: {scroll_bg}; border-radius: {radius}px; min-height: 24px; }}\n"
+        f"{prefix}QScrollBar::handle:vertical:hover {{ background: {scroll_hover}; }}\n"
+        f"{prefix}QScrollBar::add-line:vertical, {prefix}QScrollBar::sub-line:vertical {{ height: 0px; width: 0px; }}\n"
+        f"{prefix}QScrollBar::add-page:vertical, {prefix}QScrollBar::sub-page:vertical {{ background: transparent; }}\n"
+        f"{prefix}QScrollBar:horizontal {{ background: transparent; height: {size}px; margin: 0px; }}\n"
+        f"{prefix}QScrollBar::handle:horizontal {{ background: {scroll_bg}; border-radius: {radius}px; min-width: 24px; }}\n"
+        f"{prefix}QScrollBar::handle:horizontal:hover {{ background: {scroll_hover}; }}\n"
+        f"{prefix}QScrollBar::add-line:horizontal, {prefix}QScrollBar::sub-line:horizontal {{ width: 0px; height: 0px; }}\n"
+        f"{prefix}QScrollBar::add-page:horizontal, {prefix}QScrollBar::sub-page:horizontal {{ background: transparent; }}"
+    )
 
 
 def error_text(error: object, fallback: str) -> str:

@@ -25,15 +25,18 @@ _DEFAULT_MIN_W = 300
 _DEFAULT_MIN_H = 170
 
 
-def _qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
+try:
+    from .motion import _qt_valid as _qt_valid
+except ImportError:  # pragma: no cover
+    def _qt_valid(obj: object) -> bool:
+        if obj is None:
+            return False
+        try:
+            from shiboken6 import isValid
 
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
+            return bool(isValid(obj))
+        except (ImportError, TypeError):
+            return True
 
 
 def _rgba_css(color: QColor, alpha: int) -> str:
@@ -67,6 +70,7 @@ class MiniPiPWindow(QWidget):
         self._gen_player_connected = None
         self._active = False
         self._pinned = True
+        self._toggling_pin = False
         self._shut = False
         self._theme_bound = False
         self._screen_signals_bound = False
@@ -656,10 +660,14 @@ class MiniPiPWindow(QWidget):
     def _on_pin_toggled(self, checked: bool) -> None:
         self._pinned = bool(checked)
         was_visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pinned)
-        if was_visible and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
-            self.show()
-            self.raise_()
+        self._toggling_pin = True
+        try:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pinned)
+            if was_visible and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                self.show()
+                self.raise_()
+        finally:
+            self._toggling_pin = False
 
     def _focus_alias_owner(self) -> str | None:
         ws = str(self._owner_ws or "").strip().lower()
@@ -749,6 +757,11 @@ class MiniPiPWindow(QWidget):
         p.setPen(QPen(rim_col, 1.0))
         p.drawRect(0, 0, self.width() - 1, self.height() - 1)
         p.end()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if not self._toggling_pin:
+            self._stop_internal_timers()
+        super().hideEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

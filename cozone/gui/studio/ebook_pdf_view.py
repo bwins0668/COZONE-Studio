@@ -11,6 +11,7 @@ import time
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QModelIndex, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QFont,
     QIcon,
@@ -64,6 +65,12 @@ from ...core.ebook_pdf_exporter import (
     validate_utf8_text_file,
 )
 from ..qthreads import FnWorker, disconnect_all, release
+from .ebook_widgets import (
+    _ensure_min_contrast,
+    _srgb_luminance,
+    _wcag_contrast,
+    contrast_ratio,
+)
 from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import PillSegment, StatusBadge, _bind_theme_changed
@@ -87,28 +94,6 @@ def _format_file_size(num_bytes: int) -> str:
     return f"{val / (1024.0 * 1024.0):.1f} MB"
 
 
-def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
-    """Compute WCAG 2.1 contrast ratio between two color strings."""
-
-    def _luminance(color_str: str) -> float:
-        col = QColor(color_str)
-        chans: list[float] = []
-        for ch in (col.redF(), col.greenF(), col.blueF()):
-            chans.append(ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4)
-        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
-
-    lum_a = _luminance(fg_hex)
-    lum_b = _luminance(bg_hex)
-    hi, lo = (lum_a, lum_b) if lum_a >= lum_b else (lum_b, lum_a)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _ensure_min_contrast(fg_hex: str, bg_hex: str, fallback_hex: str, *, min_ratio: float = 4.5) -> str:
-    if contrast_ratio(fg_hex, bg_hex) >= min_ratio:
-        return fg_hex
-    return fallback_hex
-
-
 def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = None) -> dict[str, str]:
     """Resolve dynamic PDF reader chrome and companion-pane color roles for a theme."""
     th = theme_key if theme_key in STUDIO_THEMES else studio_theme.name
@@ -128,6 +113,7 @@ def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = No
 
     sel_bg = t["sel"]
     sel_text = _ensure_min_contrast(t["text"], sel_bg, t["accent_fg"])
+    hover_text = _ensure_min_contrast(t["text"], t["hover"], chrome_text)
 
     input_bg = t["input"]
     input_text = _ensure_min_contrast(t["text"], input_bg, chrome_text)
@@ -165,6 +151,7 @@ def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = No
         "dock_text": dock_text,
         "dock_muted": dock_muted,
         "hover_bg": t["hover"],
+        "hover_text": hover_text,
         "pressed_bg": t["pressed"],
         "sel_bg": sel_bg,
         "sel_text": sel_text,
@@ -701,6 +688,9 @@ class PdfVectorCanvas(QAbstractScrollArea):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.modifiers() & Qt.AltModifier:
+            super().keyPressEvent(event)
+            return
         key = event.key()
         if key in (Qt.Key_Right, Qt.Key_PageDown) or (
             key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
@@ -783,6 +773,7 @@ class EbookPdfView(QWidget):
         self._page_text_cache: dict[int, str] = {}
         self._search_matches: list[tuple[int, int]] = []  # (page_idx, match_idx_on_page)
         self._search_cursor: int = -1
+        self._jump_back_stack: list[int] = []
 
         self._thumb_rendered: set[int] = set()
         self._thumb_queue: list[int] = []
@@ -1201,6 +1192,22 @@ class EbookPdfView(QWidget):
         self.btn_next_page.clicked.connect(self.next_page)
         bb.addWidget(self.btn_next_page)
 
+        self.btn_jump_back = QPushButton("回到上次页码", self.bottom_bar)
+        self.btn_jump_back.setObjectName("ebookPdfJumpBackBtn")
+        self.btn_jump_back.setProperty("pill", True)
+        self.btn_jump_back.setCursor(Qt.PointingHandCursor)
+        self.btn_jump_back.setToolTip("返回跳转前页码")
+        self.btn_jump_back.clicked.connect(self.jump_back_to_last_page)
+        self.btn_jump_back.hide()
+        bb.addWidget(self.btn_jump_back)
+
+        self.act_jump_back = QAction("回到上次页码", self)
+        self.act_jump_back.setShortcut("Alt+Left")
+        self.act_jump_back.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+        self.act_jump_back.setEnabled(False)
+        self.act_jump_back.triggered.connect(lambda _c=False: self.jump_back_to_last_page())
+        self.addAction(self.act_jump_back)
+
         self.page_slider = QSlider(Qt.Horizontal, self.bottom_bar)
         self.page_slider.setAccessibleName("PDF 页码进度")
         self.page_slider.setRange(0, 0)
@@ -1337,6 +1344,15 @@ class EbookPdfView(QWidget):
             f"QWidget#ebookPdfView QPushButton[pill=\"true\"]:disabled {{"
             f" color: {pal['disabled_fg']}; border-color: {pal['border']};"
             f" }}"
+            f"QFrame#ebookPdfBottomBar QPushButton#ebookPdfJumpBackBtn {{"
+            f" background: {pal['hover_bg']}; color: {pal['hover_text']};"
+            f" border: 1px solid {pal['border_strong']}; border-radius: 12px;"
+            f" padding: 4px 10px; font-weight: 500;"
+            f" }}"
+            f"QFrame#ebookPdfBottomBar QPushButton#ebookPdfJumpBackBtn:hover {{"
+            f" background: {pal['pressed_bg']}; color: {pal['chrome_text']};"
+            f" border-color: {pal['accent']};"
+            f" }}"
             f"QFrame#ebookPdfReflowPane QPushButton[pill=\"true\"] {{"
             f" color: {pal['reflow_muted']};"
             f" }}"
@@ -1414,6 +1430,14 @@ class EbookPdfView(QWidget):
     @property
     def page_count(self) -> int:
         return self._page_count
+
+    @property
+    def can_jump_back(self) -> bool:
+        return bool(self._jump_back_stack) and self._page_count > 0
+
+    @property
+    def last_jump_origin_page(self) -> int | None:
+        return self._jump_back_stack[-1] if self._jump_back_stack else None
 
     @property
     def view_mode(self) -> str:
@@ -1738,17 +1762,73 @@ class EbookPdfView(QWidget):
         if not self._thumb_queue:
             self._thumb_timer.stop()
 
+    def _record_jump_origin(self, origin_page: int) -> None:
+        if self._page_count <= 0:
+            return
+        origin = max(0, min(int(origin_page), self._page_count - 1))
+        if not self._jump_back_stack or self._jump_back_stack[-1] != origin:
+            self._jump_back_stack.append(origin)
+            if len(self._jump_back_stack) > 20:
+                del self._jump_back_stack[:-20]
+        self._sync_jump_back_ui()
+
+    def _sync_jump_back_ui(self) -> None:
+        if not hasattr(self, "btn_jump_back"):
+            return
+        has_origin = bool(self._jump_back_stack) and self._page_count > 0
+        self.btn_jump_back.setVisible(has_origin)
+        if hasattr(self, "act_jump_back"):
+            self.act_jump_back.setEnabled(has_origin)
+        if has_origin:
+            origin = self._jump_back_stack[-1]
+            self.btn_jump_back.setToolTip(f"返回第 {origin + 1} 页")
+        else:
+            self.btn_jump_back.setToolTip("返回跳转前页码")
+
+    def jump_to_toc_page(self, page_idx: int) -> None:
+        """Jump to a TOC/bookmark page while recording the previous page for quick return."""
+        self.go_to_page(page_idx, record_jump_origin=True)
+
+    jump_to_bookmark_page = jump_to_toc_page
+
+    def jump_back_to_last_page(self) -> bool:
+        """Return to the page before the most recent TOC/bookmark jump."""
+        if self._page_count <= 0:
+            self._jump_back_stack.clear()
+            self._sync_jump_back_ui()
+            return False
+        target: int | None = None
+        while self._jump_back_stack:
+            cand = max(0, min(int(self._jump_back_stack.pop()), self._page_count - 1))
+            if cand != self._current_page:
+                target = cand
+                break
+        self._sync_jump_back_ui()
+        if target is None:
+            return False
+        self.go_to_page(target, record_jump_origin=False)
+        return True
+
+    jump_back = jump_back_to_last_page
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key_Left and (event.modifiers() & Qt.AltModifier):
+            if self.jump_back_to_last_page():
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def _on_thumb_row_selected(self, row: int) -> None:
         if self._syncing_ui or row < 0 or row >= self._page_count:
             return
-        self.go_to_page(row)
+        self.go_to_page(row, record_jump_origin=(abs(row - self._current_page) >= 2))
 
     def _on_outline_index_clicked(self, index: QModelIndex) -> None:
         if not index.isValid() or self._bookmark_model is None or not HAS_QTPDF:
             return
         page_val = index.data(QPdfBookmarkModel.Role.Page)
         if isinstance(page_val, int) and 0 <= page_val < self._page_count:
-            self.go_to_page(page_val)
+            self.jump_to_toc_page(page_val)
 
     # ------------------------------------------------------------------ Page Navigation, Modes & Zoom
     def _on_canvas_page_step(self, delta: int) -> None:
@@ -1772,13 +1852,17 @@ class EbookPdfView(QWidget):
             return True
         return False
 
-    def go_to_page(self, page_idx: int) -> None:
+    def go_to_page(self, page_idx: int, *, record_jump_origin: bool = False) -> None:
         if self._page_count <= 0:
             self._current_page = 0
             self.page_lbl.setText("第 0 / 0 页")
+            self._sync_jump_back_ui()
             return
         clamped = max(0, min(int(page_idx), self._page_count - 1))
-        changed = clamped != self._current_page
+        prev_page = self._current_page
+        changed = clamped != prev_page
+        if record_jump_origin and changed:
+            self._record_jump_origin(prev_page)
         self._current_page = clamped
         self._render_gen += 1
 
@@ -2064,7 +2148,7 @@ class EbookPdfView(QWidget):
         target_page, _m = self._search_matches[self._search_cursor]
         self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
         self.search_match_lbl.show()
-        self.go_to_page(target_page)
+        self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
         return True
 
     def find_prev_match(self) -> bool:
@@ -2079,7 +2163,7 @@ class EbookPdfView(QWidget):
         target_page, _m = self._search_matches[self._search_cursor]
         self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
         self.search_match_lbl.show()
-        self.go_to_page(target_page)
+        self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
         return True
 
     # ------------------------------------------------------------------ Reflow Exports (TXT / EPUB / Current Page MD)
@@ -2441,11 +2525,13 @@ class EbookPdfView(QWidget):
         self._page_text_cache.clear()
         self._search_matches.clear()
         self._search_cursor = -1
+        self._jump_back_stack.clear()
         self._page_count = 0
         self._current_page = 0
         self._file_path = None
         self._book_id = ""
         self.thumb_list.clear()
+        self._sync_jump_back_ui()
 
     def shutdown(self) -> None:
         self.close_book()

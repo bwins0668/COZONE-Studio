@@ -126,6 +126,13 @@ class _Bridge(QObject):
 class StudioHost(QObject):
     """Owns Scheduler, Library, Subscriptions, BulkQueue, Health, Persistence, and Notices."""
 
+    _STATUS_ACTIVE_INTERVAL_MS = 1_000
+    _STATUS_IDLE_INTERVAL_MS = 30_000
+    _SAVE_ACTIVE_INTERVAL_MS = 3_000
+    _SAVE_IDLE_INTERVAL_MS = 30_000
+    _MAINTENANCE_ACTIVE_INTERVAL_MS = 60_000
+    _MAINTENANCE_IDLE_INTERVAL_MS = 300_000
+
     tasks_updated = Signal()
     task_changed = Signal(object)
     notices_changed = Signal()
@@ -146,8 +153,8 @@ class StudioHost(QObject):
         self._resume_restored = bool(resume_restored)
         self._exit_saved = False
         self._shut = False
-        self._tasks_dirty = False
-        self._progress_dirty = False
+        self._tasks_dirty_flag = False
+        self._progress_dirty_flag = False
         self._last_save_at = 0.0
         self._tasks_readonly = False
         self._tasks_lock_error = ""
@@ -161,6 +168,7 @@ class StudioHost(QObject):
         self._sub_done: set[str] = set()
         self._update_info: dict | None = None
         self._notifications: list[StudioNotice] = []
+        self._unread_notice_count_cache: int | None = 0
         self._next_notice_id = 1
         self._bulk_store: BulkQueue | None = None
         self._bulk_dispatcher: BulkDispatcher | None = None
@@ -169,7 +177,7 @@ class StudioHost(QObject):
         self._proxy_manager = None
         self._started_at = time.time()
         self._npolicy: NotifyPolicy | None = None
-        self._idle_status_settled = False
+        self._idle_status_settled_flag = False
         self._last_task_statuses: dict[str, str] = {}
         self._tasks_updated_pending = False
         self._settings_save_pending = False
@@ -242,15 +250,28 @@ class StudioHost(QObject):
         if self.s.restore_tasks:
             self._restore_tasks()
 
-        # Background timers
-        self._status_timer = QTimer(self, interval=1000, timeout=self._on_status_tick)
-        self._status_timer.start()
-        self._save_timer = QTimer(self, interval=3000, timeout=self._save_tasks)
-        self._save_timer.start()
-        self._auto_timer = QTimer(self, interval=60_000, timeout=self._auto_sub_tick)
-        self._auto_timer.start()
-        self._health_timer = QTimer(self, interval=60_000, timeout=self._health_tick)
-        self._health_timer.start()
+        # Background timers (coalesced & backed off when scheduler has 0 running/queued tasks)
+        self._status_timer = QTimer(self)
+        self._status_timer.setTimerType(Qt.CoarseTimer)
+        self._status_timer.setInterval(self._STATUS_ACTIVE_INTERVAL_MS)
+        self._status_timer.timeout.connect(self._on_status_tick)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setTimerType(Qt.CoarseTimer)
+        self._save_timer.setInterval(self._SAVE_ACTIVE_INTERVAL_MS)
+        self._save_timer.timeout.connect(self._save_tasks)
+
+        # Coalesce subscription auto-refresh into _health_timer's maintenance tick while keeping
+        # _auto_timer as a dormant QTimer attribute for backwards compatibility.
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setTimerType(Qt.VeryCoarseTimer)
+        self._auto_timer.setInterval(self._MAINTENANCE_IDLE_INTERVAL_MS)
+        self._auto_timer.timeout.connect(self._auto_sub_tick)
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setTimerType(Qt.VeryCoarseTimer)
+        self._health_timer.setInterval(self._MAINTENANCE_ACTIVE_INTERVAL_MS)
+        self._health_timer.timeout.connect(self._on_maintenance_tick)
 
         self._update_timer = QTimer(self)
         self._update_timer.setSingleShot(True)
@@ -258,6 +279,195 @@ class StudioHost(QObject):
         self._update_timer.timeout.connect(self.check_engine_updates)
         if self.s.check_updates:
             self._update_timer.start()
+
+        has_running, has_queued = self._scheduler_activity_flags()
+        if not has_running and not has_queued:
+            self._idle_status_settled_flag = True
+        self._sync_polling_cadence(has_running=has_running, has_queued=has_queued)
+
+    # ------------------------------------------------------------------ timer cadence & dirty flags
+    @property
+    def _tasks_dirty(self) -> bool:
+        return self._tasks_dirty_flag
+
+    @_tasks_dirty.setter
+    def _tasks_dirty(self, value: bool) -> None:
+        flag = bool(value)
+        self._tasks_dirty_flag = flag
+        if flag and not self._exit_saved and not self._shut:
+            self._arm_save_timer()
+
+    @property
+    def _progress_dirty(self) -> bool:
+        return self._progress_dirty_flag
+
+    @_progress_dirty.setter
+    def _progress_dirty(self, value: bool) -> None:
+        flag = bool(value)
+        self._progress_dirty_flag = flag
+        if flag and not self._exit_saved and not self._shut:
+            self._arm_save_timer()
+
+    @property
+    def _idle_status_settled(self) -> bool:
+        return self._idle_status_settled_flag
+
+    @_idle_status_settled.setter
+    def _idle_status_settled(self, value: bool) -> None:
+        flag = bool(value)
+        self._idle_status_settled_flag = flag
+        if not flag and not self._exit_saved and not self._shut:
+            self._arm_status_timer()
+
+    def _all_timers(self) -> tuple[QTimer, ...]:
+        timers: list[QTimer] = []
+        for attr in (
+            "_status_timer",
+            "_save_timer",
+            "_auto_timer",
+            "_health_timer",
+            "_update_timer",
+            "_tasks_updated_timer",
+            "_settings_save_timer",
+        ):
+            tmr = getattr(self, attr, None)
+            if tmr is not None:
+                timers.append(tmr)
+        return tuple(timers)
+
+    def _stop_all_timers(self) -> None:
+        for t in self._all_timers():
+            try:
+                if t.isActive():
+                    t.stop()
+            except (RuntimeError, TypeError):
+                _log.debug("停止后台定时器失败", exc_info=True)
+
+    def _scheduler_activity_flags(self) -> tuple[bool, bool]:
+        sched = getattr(self, "sched", None)
+        tasks = getattr(sched, "tasks", None) if sched is not None else None
+        if not tasks:
+            return False, False
+        has_running = False
+        has_queued = False
+        for t in list(tasks.values()):
+            st = getattr(t, "status", "")
+            if st == RUNNING:
+                has_running = True
+                if has_queued:
+                    break
+            elif st == QUEUED:
+                has_queued = True
+                if has_running:
+                    break
+        return has_running, has_queued
+
+    def _has_scheduled_subscriptions(self) -> bool:
+        subs = getattr(self, "subs", None)
+        if not subs:
+            return False
+        global_hours = int(getattr(self.s, "sub_auto_hours", 0) or 0)
+        for s in list(subs):
+            if getattr(s, "paused", False):
+                continue
+            hours = int(getattr(s, "interval_hours", 0) or global_hours or 0)
+            if hours > 0:
+                return True
+        return False
+
+    def _arm_status_timer(self) -> None:
+        tmr = getattr(self, "_status_timer", None)
+        if tmr is None or self._shut or self._exit_saved:
+            return
+        try:
+            if tmr.interval() != self._STATUS_ACTIVE_INTERVAL_MS:
+                tmr.setInterval(self._STATUS_ACTIVE_INTERVAL_MS)
+            if not tmr.isActive():
+                tmr.start()
+        except (RuntimeError, TypeError):
+            pass
+
+    def _arm_save_timer(self) -> None:
+        tmr = getattr(self, "_save_timer", None)
+        if tmr is None or self._shut or self._exit_saved:
+            return
+        try:
+            if tmr.interval() != self._SAVE_ACTIVE_INTERVAL_MS:
+                tmr.setInterval(self._SAVE_ACTIVE_INTERVAL_MS)
+            if not tmr.isActive():
+                tmr.start()
+        except (RuntimeError, TypeError):
+            pass
+
+    def _sync_polling_cadence(
+        self,
+        *,
+        has_running: bool | None = None,
+        has_queued: bool | None = None,
+    ) -> None:
+        if self._shut or self._exit_saved:
+            self._stop_all_timers()
+            return
+        if has_running is None or has_queued is None:
+            has_running, has_queued = self._scheduler_activity_flags()
+        has_active = bool(has_running or has_queued)
+
+        status_tmr = getattr(self, "_status_timer", None)
+        if status_tmr is not None:
+            try:
+                if has_active or not self._idle_status_settled_flag:
+                    if status_tmr.interval() != self._STATUS_ACTIVE_INTERVAL_MS:
+                        status_tmr.setInterval(self._STATUS_ACTIVE_INTERVAL_MS)
+                    if not status_tmr.isActive():
+                        status_tmr.start()
+                else:
+                    if status_tmr.isActive():
+                        status_tmr.stop()
+                    if status_tmr.interval() != self._STATUS_IDLE_INTERVAL_MS:
+                        status_tmr.setInterval(self._STATUS_IDLE_INTERVAL_MS)
+            except (RuntimeError, TypeError):
+                pass
+
+        save_tmr = getattr(self, "_save_timer", None)
+        if save_tmr is not None:
+            try:
+                if has_active or self._tasks_dirty_flag or self._progress_dirty_flag:
+                    if save_tmr.interval() != self._SAVE_ACTIVE_INTERVAL_MS:
+                        save_tmr.setInterval(self._SAVE_ACTIVE_INTERVAL_MS)
+                    if not save_tmr.isActive():
+                        save_tmr.start()
+                else:
+                    if save_tmr.isActive():
+                        save_tmr.stop()
+                    if save_tmr.interval() != self._SAVE_IDLE_INTERVAL_MS:
+                        save_tmr.setInterval(self._SAVE_IDLE_INTERVAL_MS)
+            except (RuntimeError, TypeError):
+                pass
+
+        auto_tmr = getattr(self, "_auto_timer", None)
+        if auto_tmr is not None:
+            try:
+                if auto_tmr.isActive():
+                    auto_tmr.stop()
+                if auto_tmr.interval() != self._MAINTENANCE_IDLE_INTERVAL_MS:
+                    auto_tmr.setInterval(self._MAINTENANCE_IDLE_INTERVAL_MS)
+            except (RuntimeError, TypeError):
+                pass
+
+        health_tmr = getattr(self, "_health_timer", None)
+        if health_tmr is not None:
+            try:
+                maint_ms = (
+                    self._MAINTENANCE_ACTIVE_INTERVAL_MS
+                    if (has_active or self._has_scheduled_subscriptions())
+                    else self._MAINTENANCE_IDLE_INTERVAL_MS
+                )
+                if health_tmr.interval() != maint_ms:
+                    health_tmr.setInterval(maint_ms)
+                if not health_tmr.isActive():
+                    health_tmr.start()
+            except (RuntimeError, TypeError):
+                pass
 
     # ------------------------------------------------------------------ library
     def _init_library(self) -> None:
@@ -1005,6 +1215,7 @@ class StudioHost(QObject):
             if self._tasks_readonly:
                 self._stage_readonly_delta()
             self._idle_status_settled = False
+            self._sync_polling_cadence()
             self.tasks_updated.emit()
             self.status_changed.emit()
             paused_map = self.sched.paused_platforms()
@@ -1078,6 +1289,7 @@ class StudioHost(QObject):
         if count:
             self._tasks_dirty = True
             self._idle_status_settled = False
+            self._sync_polling_cadence()
             self.tasks_updated.emit()
             self.status_changed.emit()
         return count
@@ -1146,13 +1358,43 @@ class StudioHost(QObject):
     def notifications(self) -> list[StudioNotice]:
         return list(self._notifications)
 
+    def _invalidate_unread_notice_cache(self) -> None:
+        self._unread_notice_count_cache = None
+
     def unread_notice_count(self) -> int:
-        return sum(1 for n in self._notifications if not n.read)
+        cached = self._unread_notice_count_cache
+        if cached is not None:
+            return cached
+        count = sum(1 for n in self._notifications if not n.read)
+        self._unread_notice_count_cache = count
+        return count
+
+    def mark_notice_read(self, notice_id: int) -> bool:
+        changed = False
+        for n in self._notifications:
+            if n.id == notice_id:
+                if not n.read:
+                    n.read = True
+                    changed = True
+                break
+        if changed:
+            self._invalidate_unread_notice_cache()
+            self.notices_changed.emit()
+        return changed
 
     def mark_all_notices_read(self) -> None:
         for n in self._notifications:
             n.read = True
+        self._invalidate_unread_notice_cache()
         self.notices_changed.emit()
+
+    def clear_notices(self) -> int:
+        removed = len(self._notifications)
+        self._notifications.clear()
+        self._invalidate_unread_notice_cache()
+        if removed:
+            self.notices_changed.emit()
+        return removed
 
     def notify(self, text: str, *, title: str = "COZONE", level: str = "info",
                actions: list[tuple[str, Callable[[], None]]] | None = None, key: str = "") -> None:
@@ -1166,6 +1408,7 @@ class StudioHost(QObject):
                     existing.read = False
                     if actions is not None:
                         existing.actions = list(actions)
+                    self._invalidate_unread_notice_cache()
                     self.notices_changed.emit()
                     return
         n = StudioNotice(
@@ -1180,6 +1423,7 @@ class StudioHost(QObject):
         self._notifications.insert(0, n)
         if len(self._notifications) > 200:
             self._notifications = self._notifications[:200]
+        self._invalidate_unread_notice_cache()
         self.notices_changed.emit()
 
     def _dismiss_notice_by_key(self, key: str) -> None:
@@ -1188,20 +1432,23 @@ class StudioHost(QObject):
         before = len(self._notifications)
         self._notifications = [n for n in self._notifications if n.key != key]
         if len(self._notifications) != before:
+            self._invalidate_unread_notice_cache()
             self.notices_changed.emit()
 
     def _on_status_tick(self) -> None:
         if self._exit_saved:
             return
-        tasks = list(self.sched.tasks.values())
-        running = any(t.status == RUNNING for t in tasks)
-        speed = float(self.sched.total_speed() or 0.0)
-        if not running and speed <= 0.0:
-            if self._idle_status_settled:
+        has_running, has_queued = self._scheduler_activity_flags()
+        speed = float(self.sched.total_speed() or 0.0) if (has_running or not self._idle_status_settled_flag) else 0.0
+        if not has_running and speed <= 0.0:
+            if self._idle_status_settled_flag:
+                self._sync_polling_cadence(has_running=has_running, has_queued=has_queued)
                 return
-            self._idle_status_settled = True
+            self._idle_status_settled_flag = True
+            self._sync_polling_cadence(has_running=has_running, has_queued=has_queued)
         else:
-            self._idle_status_settled = False
+            self._idle_status_settled_flag = False
+            self._sync_polling_cadence(has_running=has_running, has_queued=has_queued)
         self.status_changed.emit()
 
     def _schedule_tasks_updated(self) -> None:
@@ -1248,6 +1495,8 @@ class StudioHost(QObject):
             self.s.save()
         except (OSError, ValueError, TypeError):
             _log.debug("延迟保存设置失败", exc_info=True)
+        if not self._exit_saved and not self._shut:
+            self._sync_polling_cadence()
 
     def _on_task_changed(self, st: TaskState) -> None:
         if self._exit_saved:
@@ -1263,6 +1512,7 @@ class StudioHost(QObject):
             self._progress_dirty = True
         else:
             self._tasks_dirty = True
+        self._sync_polling_cadence()
         try:
             self._record_subscription_run(st)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -1497,9 +1747,18 @@ class StudioHost(QObject):
 
         if added:
             self._idle_status_settled = False
+            self._sync_polling_cadence()
             self.tasks_updated.emit()
             self.subscriptions_changed.emit()
         return added
+
+    def _on_maintenance_tick(self) -> None:
+        if self._exit_saved or self._shut:
+            return
+        if self._has_scheduled_subscriptions():
+            self._auto_sub_tick()
+        self._health_tick()
+        self._sync_polling_cadence()
 
     def _auto_sub_tick(self) -> None:
         if self._exit_saved:
@@ -1551,6 +1810,8 @@ class StudioHost(QObject):
             except (OSError, ValueError, KeyError, TypeError):
                 _log.debug("写入健康探测结果失败", exc_info=True)
         self._health_thread = None
+        if not self._exit_saved and not self._shut:
+            self._sync_polling_cadence()
 
     # ------------------------------------------------------------------ persistence & shutdown
     def _load_waits(self) -> dict:
@@ -1903,6 +2164,8 @@ class StudioHost(QObject):
             self._progress_dirty = False
             self._last_save_at = now
             self._stage_readonly_delta()
+            if not self._exit_saved and not self._shut:
+                self._sync_polling_cadence()
             return
 
         if self._exit_saved and not force:
@@ -1983,9 +2246,13 @@ class StudioHost(QObject):
 
         if prev_arch_err or prev_save_err:
             self._emit_persistence_state()
+        if not self._exit_saved and not self._shut:
+            self._sync_polling_cadence()
 
     def _save_tasks(self, force: bool = False) -> None:
         self.save_tasks(force=force)
+        if not self._exit_saved and not self._shut:
+            self._sync_polling_cadence()
 
     def proxy_manager(self):
         if self._proxy_manager is None:
@@ -2005,24 +2272,13 @@ class StudioHost(QObject):
         return self._proxy_manager
 
     def shutdown(self) -> None:
+        self._stop_all_timers()
         if self._exit_saved:
             return
         self._shut = True
         self._exit_saved = True
         self._tasks_updated_pending = False
-        for t in (
-            self._status_timer,
-            self._save_timer,
-            self._auto_timer,
-            self._health_timer,
-            self._update_timer,
-            self._tasks_updated_timer,
-            self._settings_save_timer,
-        ):
-            try:
-                t.stop()
-            except (RuntimeError, TypeError):
-                _log.debug("停止后台定时器失败", exc_info=True)
+        self._stop_all_timers()
         for sig, slot in (
             (self.bridge.changed, self._on_task_changed),
             (self.bridge.update_info, self._on_update_info),
@@ -2035,6 +2291,10 @@ class StudioHost(QObject):
             (self.bridge.health, self._on_sched_health),
             (self.bridge.library_changed, self._on_bridge_library_changed),
             (self.bridge.toast, self._on_bridge_toast),
+            (self._status_timer.timeout, self._on_status_tick),
+            (self._save_timer.timeout, self._save_tasks),
+            (self._auto_timer.timeout, self._auto_sub_tick),
+            (self._health_timer.timeout, self._on_maintenance_tick),
             (self._update_timer.timeout, self.check_engine_updates),
             (self._tasks_updated_timer.timeout, self._flush_tasks_updated),
             (self._settings_save_timer.timeout, self._flush_debounced_settings),
@@ -2090,3 +2350,4 @@ class StudioHost(QObject):
                 close_fn()
             except (sqlite3.Error, OSError, RuntimeError):
                 _log.debug("关闭本地媒体库失败", exc_info=True)
+        self._stop_all_timers()

@@ -339,6 +339,32 @@ def verify_pe_installer(path: Path) -> None:
 _check_installer = verify_pe_installer
 
 
+def verify_setup_size_limit(path: Path, max_setup_mb: float | None) -> dict[str, object] | None:
+    """Enforce an optional maximum size ceiling (in MiB, 1 MiB = 1024*1024 bytes) on a Windows Setup EXE."""
+    if max_setup_mb is None:
+        return None
+    limit_mb = float(max_setup_mb)
+    if limit_mb <= 0:
+        raise ReleaseGateError(f"--max-setup-mb 必须为正数，收到: {max_setup_mb!r}")
+    if not path.is_file():
+        raise ReleaseGateError(f"缺少安装程序，无法校验体积上限: {path}")
+    size_bytes = path.stat().st_size
+    size_mb = size_bytes / (1024.0 * 1024.0)
+    limit_bytes = int(round(limit_mb * 1024.0 * 1024.0))
+    if size_bytes > limit_bytes:
+        raise ReleaseGateError(
+            f"安装程序体积超限 ({path.name}): 实际 {size_mb:.2f} MB ({size_bytes} bytes) "
+            f"> 上限 {limit_mb:.2f} MB ({limit_bytes} bytes)"
+        )
+    return {
+        "file": path.name,
+        "size_bytes": size_bytes,
+        "size_mb": round(size_mb, 2),
+        "max_setup_mb": round(limit_mb, 2),
+        "within_limit": True,
+    }
+
+
 def verify_no_windows_zip_packages(
     directory: Path,
     *,
@@ -598,6 +624,15 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         ):
             if prev_leak in text:
                 raise ReleaseGateError(f"外测说明仍残留旧版 1.0.9 检查要求: {prev_leak}")
+    if _version_tuple(ver) >= (1, 1, 5):
+        for prev_114 in (
+            "确认当前显示的版本号为 `1.1.4`",
+            '输出 JSON 中版本为 `"1.1.4"`',
+            "版本号（`1.1.4`）",
+            "COZONE-Setup-win64-v1.1.4.exe",
+        ):
+            if prev_114 in text:
+                raise ReleaseGateError(f"外测说明仍残留旧版 1.1.4 检查要求: {prev_114}")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),
@@ -887,9 +922,12 @@ def verify_manifest_with_app_updater(
     release_dir: Path,
     version: str,
     variants: Sequence[str],
+    max_setup_mb: float | None = None,
 ) -> dict[str, str]:
     """Parse ``manifest_path`` using ``cozone.core.app_updater`` and verify exact version/variant hashes."""
     ver = validate_version_str(version)
+    if max_setup_mb is not None and float(max_setup_mb) <= 0:
+        raise ReleaseGateError(f"--max-setup-mb 必须为正数，收到: {max_setup_mb!r}")
     if _version_tuple(ver) >= (1, 0, 9):
         verify_no_windows_zip_packages(
             release_dir,
@@ -951,6 +989,8 @@ def verify_manifest_with_app_updater(
             raise ReleaseGateError(f"清单引用的发行包不存在: {zpath}")
         if name.endswith(".exe"):
             _check_installer(zpath)
+            if max_setup_mb is not None:
+                verify_setup_size_limit(zpath, max_setup_mb)
         actual = sha256_file(zpath)
         recorded = (parsed.get(name) or parsed[name.lower()]).lower()
         if actual != recorded:
@@ -1408,9 +1448,12 @@ def verify_delivery_package(
     variants: Sequence[str] = ("full",),
     strict_payload: bool | None = None,
     companion_sha256: str | None = None,
+    max_setup_mb: float | None = None,
 ) -> dict[str, object]:
     """End-to-end postflight verification of ``release/SHA256SUMS-win64.txt``, portable pack dir, and shortcut."""
     ver = validate_version_str(version)
+    if max_setup_mb is not None and float(max_setup_mb) <= 0:
+        raise ReleaseGateError(f"--max-setup-mb 必须为正数，收到: {max_setup_mb!r}")
     src_root = source_root.resolve()
     release_dir = src_root / "release"
     win_manifest = release_dir / WIN_MANIFEST_NAME
@@ -1419,6 +1462,7 @@ def verify_delivery_package(
         release_dir=release_dir,
         version=ver,
         variants=variants,
+        max_setup_mb=max_setup_mb,
     )
 
     pdir = pack_dir.resolve()
@@ -1442,6 +1486,9 @@ def verify_delivery_package(
             if not req.is_file():
                 raise ReleaseGateError(f"向导安装目录缺少必选文件: {req}")
         _check_installer(pdir / full_name)
+        if max_setup_mb is not None:
+            verify_setup_size_limit(pdir / full_name, max_setup_mb)
+        setup_size_bytes = (pdir / full_name).stat().st_size
         digest = sha256_file(pdir / full_name)
         if digest != release_hashes[full_name]:
             raise ReleaseGateError("桌面安装包与构建清单 SHA-256 不一致")
@@ -1578,6 +1625,9 @@ def verify_delivery_package(
             "pack_dir": str(pdir),
             "installer": full_name,
             "installer_sha256": digest,
+            "installer_size_bytes": setup_size_bytes,
+            "installer_size_mb": round(setup_size_bytes / (1024.0 * 1024.0), 2),
+            "max_setup_mb": round(float(max_setup_mb), 2) if max_setup_mb is not None else None,
             "installer_files": len(payload),
             "strict_payload_checked": True,
             "runtime_executables": runtime_executables,
@@ -1859,6 +1909,34 @@ def run_self_test(version: str | None = None) -> dict[str, object]:
         _expect_fail("negative_installed_file_drift", _verify_all)
         installed_exe.write_bytes(orig_exe_bytes)
 
+        # 11. Setup EXE size ceiling gate (--max-setup-mb positive + negative)
+        pos_size = verify_delivery_package(
+            version=ver,
+            source_root=src_root,
+            pack_dir=pack_dir,
+            install_root=install_root,
+            desktop_dir=desktop_dir,
+            strict_payload=True,
+            companion_sha256=comp_sha,
+            max_setup_mb=330.0,
+        )
+        if not pos_size.get("ok") or pos_size.get("max_setup_mb") != 330.0:
+            raise ReleaseGateError("self-test --max-setup-mb 正向校验未通过")
+        cases.append({"name": "positive_setup_size_within_limit", "passed": True})
+        _expect_fail(
+            "negative_oversized_setup_exe",
+            lambda: verify_delivery_package(
+                version=ver,
+                source_root=src_root,
+                pack_dir=pack_dir,
+                install_root=install_root,
+                desktop_dir=desktop_dir,
+                strict_payload=True,
+                companion_sha256=comp_sha,
+                max_setup_mb=0.0001,
+            ),
+        )
+
     return {
         "ok": True,
         "version": ver,
@@ -1911,6 +1989,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vman.add_argument("--variant", action="append", dest="variants", default=None)
     p_vman.add_argument("--platform", choices=("win64", "macos"), default="win64")
     p_vman.add_argument("--arch", action="append", dest="arches", default=None)
+    p_vman.add_argument(
+        "--max-setup-mb",
+        type=float,
+        default=None,
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 330 for v1.1.5)",
+    )
 
     p_del = sub.add_parser("verify-delivery", help="Verify delivered desktop package, manifest, and shortcut")
     p_del.add_argument("--version", required=True)
@@ -1921,6 +2005,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--no-install", action="store_true")
     p_del.add_argument("--variant", action="append", dest="variants", default=None)
     p_del.add_argument("--strict-payload", action="store_true", default=False)
+    p_del.add_argument(
+        "--max-setup-mb",
+        type=float,
+        default=None,
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 330 for v1.1.5)",
+    )
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 
     p_st = sub.add_parser("self-test", help="Run isolated positive and negative release gate self-tests")
@@ -1975,8 +2065,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     release_dir=rel_dir,
                     version=args.version,
                     variants=variants,
+                    max_setup_mb=args.max_setup_mb,
                 )
             res = {"version": validate_version_str(args.version), "platform": args.platform, "hashes": hashes}
+            if args.max_setup_mb is not None:
+                res["max_setup_mb"] = round(float(args.max_setup_mb), 2)
         elif args.cmd == "verify-delivery":
             variants = args.variants or ["full"]
             res = verify_delivery_package(
@@ -1988,6 +2081,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_install=bool(args.no_install),
                 variants=variants,
                 strict_payload=True if args.strict_payload else None,
+                max_setup_mb=args.max_setup_mb,
             )
         elif args.cmd == "self-test":
             res = run_self_test(version=getattr(args, "version", None))

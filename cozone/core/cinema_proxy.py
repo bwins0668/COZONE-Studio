@@ -29,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Iterator
+from typing import Iterable, Iterator
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 import weakref
 
@@ -690,6 +690,7 @@ class _RegisteredStream:
     access_seq: int = 0
     pin_gen: int = 0
     start_sec: float = 0.0
+    is_prewarm: bool = False
 
     @property
     def timeshift_ram_bytes(self) -> int:
@@ -702,6 +703,8 @@ class _RegisteredStream:
 
 _TIMESHIFT_MAX_SEGMENTS = 48
 _TIMESHIFT_MAX_BYTES = 64 * 1024 * 1024
+_STARTUP_BURST_SEGMENTS = 2
+_HEAD_PREFETCH_SEGMENTS = 3
 
 _AD_PATH_RE = re.compile(
     r"(?:^|/)(?:adjump|ads?|ad[-_]?insert|ad[-_]?break|advert|guanggao|promo|sponsor|commercial|preroll|midroll|postroll|ssai)(?:/|[._-])",
@@ -1369,6 +1372,12 @@ class LocalCinemaProxy:
         self._active_upstream_resps: dict[str, set[object]] = {}
         self._inflight_upstream_sockets: set[object] = set()
         self._inflight_upstream_by_token: dict[str, set[object]] = {}
+        self._prefetch_futures_by_token: dict[str, set[object]] = {}
+        self._prefetch_resps_by_token: dict[str, set[object]] = {}
+        self._prefetch_socks_by_token: dict[str, set[object]] = {}
+        self._burst_pending_by_root: dict[str, int] = {}
+        self._burst_deferred_by_root: dict[str, list[tuple[_RegisteredStream, list[str], int]]] = {}
+        self._active_stream_root: str = ""
         self._active_remux_by_token: dict[str, set[object]] = {}
         self._server: _TrackedProxyHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1386,7 +1395,8 @@ class LocalCinemaProxy:
         # so a URL that once returned a live media playlist can never hit the meta cache again.
         self._live_meta_keys: OrderedDict[str, None] = OrderedDict()
         self._prefetch_inflight: set[str] = set()
-        self._prefetch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-hls-prefetch")
+        self._burst_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="og-hls-burst")
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="og-hls-prefetch")
         self._prefetch_pool_shutdown: bool = False
         self._seg_hits = 0
         self._seg_misses = 0
@@ -1442,6 +1452,8 @@ class LocalCinemaProxy:
         """Release prefetched TS segment memory when Cinema playback is paused or backgrounded."""
         with self._lock:
             self._prefetch_inflight.clear()
+            self._burst_pending_by_root.clear()
+            self._burst_deferred_by_root.clear()
         self._seg_cache.clear()
 
     @property
@@ -1449,16 +1461,28 @@ class LocalCinemaProxy:
         return self._server is not None and self.port > 0
 
     @contextmanager
-    def _upstream_request_ctx(self, token: str):
+    def _upstream_request_ctx(
+        self,
+        token: str,
+        *,
+        is_prefetch: bool = False,
+        prefetch_gen: int | None = None,
+    ):
         prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
         prev_token = getattr(_UPSTREAM_CTX, "token", "")
+        prev_prefetch = getattr(_UPSTREAM_CTX, "is_prefetch", False)
+        prev_gen = getattr(_UPSTREAM_CTX, "prefetch_gen", None)
         _UPSTREAM_CTX.proxy = self
         _UPSTREAM_CTX.token = str(token or "")
+        _UPSTREAM_CTX.is_prefetch = bool(is_prefetch)
+        _UPSTREAM_CTX.prefetch_gen = prefetch_gen
         try:
             yield
         finally:
             _UPSTREAM_CTX.proxy = prev_proxy
             _UPSTREAM_CTX.token = prev_token
+            _UPSTREAM_CTX.is_prefetch = prev_prefetch
+            _UPSTREAM_CTX.prefetch_gen = prev_gen
 
     def _get_http_session(
         self,
@@ -1587,12 +1611,16 @@ class LocalCinemaProxy:
                 pass
 
     def _is_token_or_proxy_cancelled(self, token: str = "") -> bool:
+        is_prefetch = bool(getattr(_UPSTREAM_CTX, "is_prefetch", False))
+        expected_gen = getattr(_UPSTREAM_CTX, "prefetch_gen", None)
         with self._lock:
             if self._stopping:
                 return True
             if token:
                 reg = self._streams.get(token)
                 if reg is None or reg.cancelled:
+                    return True
+                if is_prefetch and expected_gen is not None and reg.prefetch_gen != expected_gen:
                     return True
                 if reg.root_token:
                     root_reg = self._streams.get(reg.root_token)
@@ -1604,6 +1632,8 @@ class LocalCinemaProxy:
         if sock is None:
             return False
         tok = str(token or getattr(_UPSTREAM_CTX, "token", "") or "")
+        is_prefetch = bool(getattr(_UPSTREAM_CTX, "is_prefetch", False))
+        expected_gen = getattr(_UPSTREAM_CTX, "prefetch_gen", None)
         with self._lock:
             if self._stopping:
                 return False
@@ -1611,11 +1641,15 @@ class LocalCinemaProxy:
                 reg = self._streams.get(tok)
                 if reg is None or reg.cancelled:
                     return False
+                if is_prefetch and expected_gen is not None and reg.prefetch_gen != expected_gen:
+                    return False
                 if reg.root_token:
                     root_reg = self._streams.get(reg.root_token)
                     if root_reg is not None and root_reg.cancelled:
                         return False
                 self._inflight_upstream_by_token.setdefault(tok, set()).add(sock)
+                if is_prefetch:
+                    self._prefetch_socks_by_token.setdefault(tok, set()).add(sock)
             self._inflight_upstream_sockets.add(sock)
             return True
 
@@ -1630,11 +1664,21 @@ class LocalCinemaProxy:
                     bucket.discard(sock)
                     if not bucket:
                         self._inflight_upstream_by_token.pop(token, None)
+                pbucket = self._prefetch_socks_by_token.get(token)
+                if pbucket is not None:
+                    pbucket.discard(sock)
+                    if not pbucket:
+                        self._prefetch_socks_by_token.pop(token, None)
             for tok_k, bucket in list(self._inflight_upstream_by_token.items()):
                 if sock in bucket:
                     bucket.discard(sock)
                     if not bucket:
                         self._inflight_upstream_by_token.pop(tok_k, None)
+            for tok_k, pbucket in list(self._prefetch_socks_by_token.items()):
+                if sock in pbucket:
+                    pbucket.discard(sock)
+                    if not pbucket:
+                        self._prefetch_socks_by_token.pop(tok_k, None)
 
     def _is_handler_server_active(self, handler: object | None) -> bool:
         srv = getattr(handler, "server", None)
@@ -1718,7 +1762,14 @@ class LocalCinemaProxy:
                 if not bucket:
                     self._active_client_sockets.pop(token, None)
 
-    def _register_upstream_resp(self, token: str, resp: object | None) -> bool:
+    def _register_upstream_resp(
+        self,
+        token: str,
+        resp: object | None,
+        *,
+        is_prefetch: bool = False,
+        prefetch_gen: int | None = None,
+    ) -> bool:
         if not token or resp is None:
             return False
         with self._lock:
@@ -1727,11 +1778,15 @@ class LocalCinemaProxy:
             reg = self._streams.get(token)
             if reg is None or reg.cancelled:
                 return False
+            if is_prefetch and prefetch_gen is not None and reg.prefetch_gen != prefetch_gen:
+                return False
             if reg.root_token:
                 root_reg = self._streams.get(reg.root_token)
                 if root_reg is not None and root_reg.cancelled:
                     return False
             self._active_upstream_resps.setdefault(token, set()).add(resp)
+            if is_prefetch:
+                self._prefetch_resps_by_token.setdefault(token, set()).add(resp)
             return True
 
     def _unregister_upstream_resp(self, token: str, resp: object | None) -> None:
@@ -1743,6 +1798,140 @@ class LocalCinemaProxy:
                 bucket.discard(resp)
                 if not bucket:
                     self._active_upstream_resps.pop(token, None)
+            pbucket = self._prefetch_resps_by_token.get(token)
+            if pbucket is not None:
+                pbucket.discard(resp)
+                if not pbucket:
+                    self._prefetch_resps_by_token.pop(token, None)
+
+    def _track_prefetch_future(self, token: str, fut: object | None) -> None:
+        if not token or fut is None or not hasattr(fut, "cancel"):
+            return
+        with self._lock:
+            if self._stopping:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+                return
+            self._prefetch_futures_by_token.setdefault(token, set()).add(fut)
+        add_cb = getattr(fut, "add_done_callback", None)
+        if callable(add_cb):
+            def _cleanup(f, tok=token) -> None:
+                with self._lock:
+                    bucket = self._prefetch_futures_by_token.get(tok)
+                    if bucket is not None:
+                        bucket.discard(f)
+                        if not bucket:
+                            self._prefetch_futures_by_token.pop(tok, None)
+
+            try:
+                add_cb(_cleanup)
+            except Exception:
+                pass
+
+    def _pop_prefetch_resources_locked(
+        self,
+        tokens: Iterable[str],
+        *,
+        bump_gen: bool = True,
+    ) -> tuple[list[object], list[object], list[object]]:
+        tok_set = {str(t) for t in tokens if t}
+        if not tok_set:
+            return [], [], []
+        roots: set[str] = set()
+        futures: list[object] = []
+        socks: list[object] = []
+        resps: list[object] = []
+        for tok in tok_set:
+            reg = self._streams.get(tok)
+            if reg is not None:
+                if bump_gen:
+                    reg.prefetch_gen += 1
+                roots.add(reg.root_token or tok)
+            else:
+                roots.add(tok)
+            futures.extend(self._prefetch_futures_by_token.pop(tok, ()))
+            psocks = self._prefetch_socks_by_token.pop(tok, ())
+            if psocks:
+                all_tok_socks = self._inflight_upstream_by_token.get(tok)
+                for s in psocks:
+                    self._inflight_upstream_sockets.discard(s)
+                    if all_tok_socks is not None:
+                        all_tok_socks.discard(s)
+                    socks.append(s)
+                if all_tok_socks is not None and not all_tok_socks:
+                    self._inflight_upstream_by_token.pop(tok, None)
+            presps = self._prefetch_resps_by_token.pop(tok, ())
+            if presps:
+                all_tok_resps = self._active_upstream_resps.get(tok)
+                for r in presps:
+                    if all_tok_resps is not None:
+                        all_tok_resps.discard(r)
+                    resps.append(r)
+                if all_tok_resps is not None and not all_tok_resps:
+                    self._active_upstream_resps.pop(tok, None)
+        for r_tok in roots:
+            self._burst_pending_by_root.pop(r_tok, None)
+            self._burst_deferred_by_root.pop(r_tok, None)
+        if self._prefetch_inflight:
+            for ckey in list(self._prefetch_inflight):
+                prefix = ckey.split("|", 1)[0]
+                if prefix in tok_set:
+                    self._prefetch_inflight.discard(ckey)
+        return futures, socks, resps
+
+    def _abort_prefetch_resources(
+        self,
+        futures: list[object],
+        socks: list[object],
+        resps: list[object],
+    ) -> None:
+        for fut in futures:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        if socks:
+            self._abort_unique_sockets(socks)
+        for resp in resps:
+            self._abort_upstream_response(resp)
+
+    def abort_superseded_prefetches(
+        self,
+        keep_token_or_url: str = "",
+        *,
+        preserve_pinned: bool = False,
+    ) -> int:
+        """Immediately cancel queued futures & abort active upstream prefetch sockets of superseded streams."""
+        raw = str(keep_token_or_url or "").strip()
+        keep_tok = self._extract_token(raw) if raw else ""
+        with self._lock:
+            keep_reg = self._streams.get(keep_tok) if keep_tok else None
+            keep_root = (keep_reg.root_token or keep_tok) if keep_reg is not None else keep_tok
+            protected_roots: set[str] = set()
+            if keep_root:
+                protected_roots.add(keep_root)
+            if preserve_pinned:
+                protected_roots.update(self._pinned_roots)
+            superseded_tokens: set[str] = set()
+            candidate_tokens = (
+                set(self._streams.keys())
+                | set(self._prefetch_futures_by_token.keys())
+                | set(self._prefetch_socks_by_token.keys())
+                | set(self._prefetch_resps_by_token.keys())
+                | set(self._burst_pending_by_root.keys())
+                | set(self._burst_deferred_by_root.keys())
+            )
+            for tok in candidate_tokens:
+                reg = self._streams.get(tok)
+                r_root = (reg.root_token or tok) if reg is not None else tok
+                if r_root in protected_roots or tok in protected_roots:
+                    continue
+                superseded_tokens.add(tok)
+            futures, socks, resps = self._pop_prefetch_resources_locked(superseded_tokens, bump_gen=True)
+        self._abort_prefetch_resources(futures, socks, resps)
+        return len(superseded_tokens)
 
     def _register_remux_session(self, token: str, session: object) -> bool:
         with self._lock:
@@ -1812,6 +2001,7 @@ class LocalCinemaProxy:
         token = self._extract_token(token_or_url)
         if not token:
             return ""
+        was_prewarm = False
         with self._lock:
             reg = self._streams.get(token)
             if reg is None or reg.cancelled:
@@ -1820,11 +2010,13 @@ class LocalCinemaProxy:
             root_reg = self._streams.get(root)
             if root_reg is not None and root_reg.cancelled:
                 return ""
+            was_prewarm = bool(reg.is_prewarm or (root_reg is not None and root_reg.is_prewarm))
             self._pin_gen += 1
             gen = self._pin_gen
             self._pin_counts[root] = self._pin_counts.get(root, 0) + 1
             self._pin_generations[root] = gen
             self._pinned_roots.add(root)
+            self._active_stream_root = root
             now = time.monotonic()
             self._access_seq += 1
             seq = self._access_seq
@@ -1834,7 +2026,10 @@ class LocalCinemaProxy:
                     t_reg.last_access_ts = now
                     t_reg.access_seq = seq
                     t_reg.pin_gen = gen
-            return root
+                    t_reg.is_prewarm = False
+        if was_prewarm:
+            self.abort_superseded_prefetches(root, preserve_pinned=True)
+        return root
 
     def unpin_stream(
         self,
@@ -1882,6 +2077,11 @@ class LocalCinemaProxy:
             inflight_socks: list[object] = []
             up_resps: list[object] = []
             remux_list: list[object] = []
+            prefetch_futs, prefetch_socks, prefetch_resps = self._pop_prefetch_resources_locked(
+                tree, bump_gen=False
+            )
+            inflight_socks.extend(prefetch_socks)
+            up_resps.extend(prefetch_resps)
             for tok in tree:
                 self._clear_pin_locked(tok)
                 reg = self._streams.get(tok)
@@ -1899,6 +2099,11 @@ class LocalCinemaProxy:
                 for rmx in tok_remux:
                     self._remux_sessions.discard(rmx)
                     remux_list.append(rmx)
+        for fut in prefetch_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -1924,6 +2129,11 @@ class LocalCinemaProxy:
             inflight_socks: list[object] = []
             up_resps: list[object] = []
             remux_list: list[object] = []
+            prefetch_futs, prefetch_socks, prefetch_resps = self._pop_prefetch_resources_locked(
+                tree, bump_gen=False
+            )
+            inflight_socks.extend(prefetch_socks)
+            up_resps.extend(prefetch_resps)
             for tok in tree:
                 if cancel_stream:
                     self._clear_pin_locked(tok)
@@ -1943,6 +2153,11 @@ class LocalCinemaProxy:
                 for rmx in tok_remux:
                     self._remux_sessions.discard(rmx)
                     remux_list.append(rmx)
+        for fut in prefetch_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -1958,6 +2173,16 @@ class LocalCinemaProxy:
             self._pinned_roots.clear()
             self._pin_counts.clear()
             self._pin_generations.clear()
+            self._active_stream_root = ""
+            self._burst_pending_by_root.clear()
+            self._burst_deferred_by_root.clear()
+            self._prefetch_inflight.clear()
+            prefetch_futs: list[object] = [
+                f for bucket in self._prefetch_futures_by_token.values() for f in bucket
+            ]
+            self._prefetch_futures_by_token.clear()
+            self._prefetch_socks_by_token.clear()
+            self._prefetch_resps_by_token.clear()
             for reg in self._streams.values():
                 reg.cancelled = True
                 reg.prefetch_gen += 1
@@ -1977,6 +2202,11 @@ class LocalCinemaProxy:
             remux_list = list(self._remux_sessions)
             self._remux_sessions.clear()
             self._active_remux_by_token.clear()
+        for fut in prefetch_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -1996,8 +2226,14 @@ class LocalCinemaProxy:
                 or self._prefetch_pool_shutdown
                 or getattr(self._prefetch_pool, "_shutdown", False)
             ):
-                self._prefetch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-hls-prefetch")
-                self._prefetch_pool_shutdown = False
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="og-hls-prefetch")
+            if (
+                self._burst_pool is None
+                or self._prefetch_pool_shutdown
+                or getattr(self._burst_pool, "_shutdown", False)
+            ):
+                self._burst_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="og-hls-burst")
+            self._prefetch_pool_shutdown = False
             proxy_ref = self
 
             class _Handler(BaseHTTPRequestHandler):
@@ -2166,6 +2402,8 @@ class LocalCinemaProxy:
                 candidates.extend(self._server.active_worker_threads())
             if self._prefetch_pool is not None:
                 candidates.extend(list(getattr(self._prefetch_pool, "_threads", ())))
+            if self._burst_pool is not None:
+                candidates.extend(list(getattr(self._burst_pool, "_threads", ())))
             candidates.extend(list(self._draining_threads))
             for srv in list(self._draining_servers):
                 candidates.extend(srv.active_worker_threads())
@@ -2195,8 +2433,17 @@ class LocalCinemaProxy:
         self._thread = None
         sessions = list(self._sessions.values())
         self._sessions.clear()
-        pool = self._prefetch_pool
+        pools = [p for p in (self._prefetch_pool, self._burst_pool) if p is not None]
         self._prefetch_pool_shutdown = True
+        self._active_stream_root = ""
+        self._burst_pending_by_root.clear()
+        self._burst_deferred_by_root.clear()
+        prefetch_futs: list[object] = [
+            f for bucket in self._prefetch_futures_by_token.values() for f in bucket
+        ]
+        self._prefetch_futures_by_token.clear()
+        self._prefetch_socks_by_token.clear()
+        self._prefetch_resps_by_token.clear()
         for reg in self._streams.values():
             reg.cancelled = True
             reg.prefetch_gen += 1
@@ -2227,7 +2474,7 @@ class LocalCinemaProxy:
         self._meta_cache.clear()
         self._seg_cache.clear()
         self._prune_draining_locked()
-        return srv, srv_thread, pool, sessions, client_socks, inflight_socks, up_resps, remux_list
+        return srv, srv_thread, pools, prefetch_futs, sessions, client_socks, inflight_socks, up_resps, remux_list
 
     def stop(self) -> None:
         """Fast non-blocking teardown (<50ms): closes listening socket immediately and reaps resources."""
@@ -2235,7 +2482,8 @@ class LocalCinemaProxy:
             (
                 srv,
                 srv_thread,
-                pool,
+                pools,
+                prefetch_futs,
                 sessions,
                 client_socks,
                 inflight_socks,
@@ -2246,18 +2494,23 @@ class LocalCinemaProxy:
                 self._draining_servers.add(srv)
             if srv_thread is not None and srv_thread.is_alive():
                 self._draining_threads.add(srv_thread)
-            if pool is not None:
-                self._draining_pools.add(pool)
+            for p_obj in pools:
+                self._draining_pools.add(p_obj)
         if srv is not None:
             srv.close_listening_socket_now()
+        for fut in prefetch_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
-        try:
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
-        except (RuntimeError, OSError):
-            _log.debug("prefetch pool shutdown failed", exc_info=True)
+        for p_obj in pools:
+            try:
+                p_obj.shutdown(wait=False, cancel_futures=True)
+            except (RuntimeError, OSError):
+                _log.debug("prefetch pool shutdown failed", exc_info=True)
         if srv is not None or sessions or remux_list:
             def _reap(_srv=srv, _sessions=sessions, _remux=remux_list) -> None:
                 for rmx in _remux:
@@ -2295,7 +2548,8 @@ class LocalCinemaProxy:
             (
                 srv,
                 srv_thread,
-                pool,
+                pools,
+                prefetch_futs,
                 sessions,
                 client_socks,
                 inflight_socks,
@@ -2306,8 +2560,8 @@ class LocalCinemaProxy:
                 self._draining_servers.add(srv)
             if srv_thread is not None and srv_thread.is_alive():
                 self._draining_threads.add(srv_thread)
-            if pool is not None:
-                self._draining_pools.add(pool)
+            for p_obj in pools:
+                self._draining_pools.add(p_obj)
             servers_to_close = list(self._draining_servers)
             pools_to_close = list(self._draining_pools)
 
@@ -2318,7 +2572,12 @@ class LocalCinemaProxy:
             except (OSError, RuntimeError):
                 _log.debug("close listening socket failed during shutdown", exc_info=True)
 
-        # 2. Abort all active client/upstream sockets, responses, remux pipes & pooled HTTP sessions
+        # 2. Cancel queued prefetch futures and abort all active client/upstream sockets, responses & sessions
+        for fut in prefetch_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2333,14 +2592,14 @@ class LocalCinemaProxy:
             except (OSError, requests.RequestException, RuntimeError):
                 _log.debug("close pooled http session failed during shutdown", exc_info=True)
 
-        # 3. Cancel pending futures and signal all prefetch pool workers to exit
+        # 3. Cancel pending futures and signal all prefetch & burst pool workers to exit
         for p_obj in pools_to_close:
             try:
                 p_obj.shutdown(wait=False, cancel_futures=True)
             except (RuntimeError, OSError):
                 _log.debug("prefetch pool shutdown failed during shutdown", exc_info=True)
 
-        # 4. Deterministically join all owned threads (server loop, HTTP workers, prefetch pool, reapers)
+        # 4. Deterministically join all owned threads (server loop, HTTP workers, prefetch/burst pools, reapers)
         current = threading.current_thread()
         while True:
             alive = [t for t in self._collect_owned_alive_threads() if t is not current]
@@ -2355,14 +2614,23 @@ class LocalCinemaProxy:
                 if rem <= 0.0:
                     break
                 th.join(timeout=min(per_thread, rem))
-            # Sweep any sockets that raced right before stopping flag settled
+            # Sweep any sockets/futures that raced right before stopping flag settled
             with self._lock:
+                extra_futs = [f for b in self._prefetch_futures_by_token.values() for f in b]
+                self._prefetch_futures_by_token.clear()
+                self._prefetch_socks_by_token.clear()
+                self._prefetch_resps_by_token.clear()
                 extra_socks = list(self._all_client_sockets) + list(self._inflight_upstream_sockets)
                 self._all_client_sockets.clear()
                 self._inflight_upstream_sockets.clear()
                 self._inflight_upstream_by_token.clear()
                 extra_resps = [r for b in self._active_upstream_resps.values() for r in b]
                 self._active_upstream_resps.clear()
+            for fut in extra_futs:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
             if extra_socks:
                 self._abort_unique_sockets(extra_socks)
             for r in extra_resps:
@@ -2447,6 +2715,16 @@ class LocalCinemaProxy:
                 break
             evicted.cancelled = True
             evicted.prefetch_gen += 1
+            ev_futs, ev_psocks, ev_presps = self._pop_prefetch_resources_locked(
+                (evict_key,), bump_gen=False
+            )
+            for fut in ev_futs:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+            evict_socks.extend(ev_psocks)
+            evict_resps.extend(ev_presps)
             if evicted.root_token:
                 parent_reg = self._streams.get(evicted.root_token)
                 if parent_reg is not None:
@@ -2509,6 +2787,7 @@ class LocalCinemaProxy:
                 root_token=root,
                 access_seq=self._access_seq,
                 pin_gen=self._pin_generations.get(root, 0),
+                is_prewarm=bool(parent_reg.is_prewarm or root_reg.is_prewarm),
             )
             evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=root)
             self._streams[child_token] = child_reg
@@ -2550,6 +2829,9 @@ class LocalCinemaProxy:
             trusted_proxy=trusted,
             root_token=str(root_token or ""),
         )
+        superseded_futs: list[object] = []
+        superseded_socks: list[object] = []
+        superseded_resps: list[object] = []
         with self._lock:
             self._access_seq += 1
             reg.access_seq = self._access_seq
@@ -2558,9 +2840,29 @@ class LocalCinemaProxy:
             evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=eff_root)
             self._streams[token] = reg
             if clear_seg_cache:
+                self._active_stream_root = eff_root
+                superseded_tokens: set[str] = set()
+                candidate_tokens = (
+                    set(self._streams.keys())
+                    | set(self._prefetch_futures_by_token.keys())
+                    | set(self._prefetch_socks_by_token.keys())
+                    | set(self._prefetch_resps_by_token.keys())
+                    | set(self._burst_pending_by_root.keys())
+                    | set(self._burst_deferred_by_root.keys())
+                )
+                for tok in candidate_tokens:
+                    s_reg = self._streams.get(tok)
+                    s_root = (s_reg.root_token or tok) if s_reg is not None else tok
+                    if tok == token or s_root == eff_root:
+                        continue
+                    superseded_tokens.add(tok)
+                superseded_futs, superseded_socks, superseded_resps = self._pop_prefetch_resources_locked(
+                    superseded_tokens, bump_gen=True
+                )
                 self._prefetch_inflight.clear()
         self._abort_evicted_resources(evict_socks, evict_resps, evict_remux)
         if clear_seg_cache:
+            self._abort_prefetch_resources(superseded_futs, superseded_socks, superseded_resps)
             self._seg_cache.clear()
             self._close_all_remux()
         fname = _proxy_filename(reg.url)
@@ -2819,6 +3121,11 @@ class LocalCinemaProxy:
             client_socks: list[object] = []
             inflight_socks: list[object] = []
             up_resps: list[object] = []
+            remux_futs, remux_psocks, remux_presps = self._pop_prefetch_resources_locked(
+                tree_tokens, bump_gen=False
+            )
+            inflight_socks.extend(remux_psocks)
+            up_resps.extend(remux_presps)
             for tok in tree_tokens:
                 self._clear_pin_locked(tok)
                 reg = self._streams.get(tok)
@@ -2832,6 +3139,11 @@ class LocalCinemaProxy:
                 for s in tok_inflight:
                     self._inflight_upstream_sockets.discard(s)
                     inflight_socks.append(s)
+        for fut in remux_futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -3014,26 +3326,32 @@ class LocalCinemaProxy:
         reg = self._get_stream(token)
         if reg is None or not self.running:
             return proxy_url
+        with self._lock:
+            reg.is_prewarm = True
+            start_gen = reg.prefetch_gen
 
-        def _prewarm_job(r_obj: _RegisteredStream = reg) -> None:
+        def _prewarm_job(r_obj: _RegisteredStream = reg, init_gen: int = start_gen) -> None:
+            cur_gen = init_gen
             try:
-                if r_obj.cancelled:
+                if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                     return
                 sess = self._get_http_session(
                     r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
                 )
                 cur_u = r_obj.url
                 for _hop in range(2):
-                    if r_obj.cancelled:
+                    if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                         return
                     hdrs = _strip_cross_origin_auth_headers(
                         {"User-Agent": _DEFAULT_UA, **r_obj.headers},
                         r_obj.url,
                         cur_u,
                     )
-                    with self._upstream_request_ctx(r_obj.token):
+                    with self._upstream_request_ctx(r_obj.token, is_prefetch=True, prefetch_gen=cur_gen):
                         resp = sess.get(cur_u, headers=hdrs, timeout=(6.0, 12.0), stream=True, allow_redirects=True)
-                    if not self._register_upstream_resp(r_obj.token, resp):
+                    if not self._register_upstream_resp(
+                        r_obj.token, resp, is_prefetch=True, prefetch_gen=cur_gen
+                    ):
                         try:
                             resp.close()
                         except (OSError, ValueError, requests.RequestException):
@@ -3060,7 +3378,7 @@ class LocalCinemaProxy:
                             return
                         buf = bytearray()
                         for ch in resp.iter_content(chunk_size=32768):
-                            if r_obj.cancelled:
+                            if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                                 return
                             if ch:
                                 buf.extend(ch)
@@ -3073,7 +3391,7 @@ class LocalCinemaProxy:
                             resp.close()
                         except (OSError, ValueError, requests.RequestException):
                             _log.debug("close prewarm response failed", exc_info=True)
-                    if r_obj.cancelled:
+                    if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                         return
                     if (r_obj.public_only or r_obj.is_live) and "#EXT-X-STREAM-INF" in text:
                         text = _prune_live_master_playlist(text)
@@ -3124,7 +3442,7 @@ class LocalCinemaProxy:
                         stats_out=ad_stats,
                         validate_public=r_obj.public_only,
                     )
-                    if has_drm:
+                    if has_drm or r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                         return
                     m_map = _MAP_URI_RE.search(text)
                     if m_map:
@@ -3171,6 +3489,8 @@ class LocalCinemaProxy:
                                     root_reg.seg_index = dict(r_obj.seg_index)
                         if kind == "live":
                             with self._lock:
+                                if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
+                                    return
                                 r_obj.prefetch_gen += 1
                                 gen = r_obj.prefetch_gen
                             targets = ([r_obj.init_map_url] if r_obj.init_map_url else []) + segs[-2:]
@@ -3182,6 +3502,8 @@ class LocalCinemaProxy:
                         cur_u = child_pl[0]
                         child_reg = self._register_child_stream(r_obj, cur_u)
                         r_obj = child_reg
+                        with self._lock:
+                            cur_gen = r_obj.prefetch_gen
                     else:
                         return
             except (OSError, ValueError, requests.RequestException) as exc:
@@ -3191,24 +3513,79 @@ class LocalCinemaProxy:
                         self._sync_health_to_root_locked(r_obj, manifest_error=str(exc)[:240])
 
         try:
-            self._prefetch_pool.submit(_prewarm_job)
+            fut = self._prefetch_pool.submit(_prewarm_job)
+            self._track_prefetch_future(reg.token, fut)
         except RuntimeError:
             _log.debug("prewarm submit skipped after pool shutdown", exc_info=True)
         return proxy_url
 
-    def _schedule_prefetch_urls(self, reg: _RegisteredStream, targets: list[str], gen: int) -> None:
-        if not targets or not self.running:
+    def _flush_deferred_burst_locked(self, root: str) -> list[tuple[_RegisteredStream, list[str], int]]:
+        rem = self._burst_pending_by_root.get(root, 0) - 1
+        if rem > 0:
+            self._burst_pending_by_root[root] = rem
+            return []
+        self._burst_pending_by_root.pop(root, None)
+        return self._burst_deferred_by_root.pop(root, [])
+
+    def _submit_prefetch_targets(
+        self,
+        reg: _RegisteredStream,
+        targets: list[str],
+        gen: int,
+        *,
+        priority: bool = False,
+        track_burst_root: str = "",
+        deferred_bg: list[str] | None = None,
+    ) -> None:
+        if not self.running or reg.cancelled:
             return
+        dedup_targets: list[str] = []
+        seen_t: set[str] = set()
         for next_u in targets:
-            ckey = f"{reg.token}|{next_u}"
-            if self._seg_cache.get(ckey, ttl=120.0) is not None:
-                continue
-            with self._lock:
-                if ckey in self._prefetch_inflight or reg.token not in self._streams or reg.prefetch_gen != gen:
+            if next_u and next_u not in seen_t:
+                seen_t.add(next_u)
+                dedup_targets.append(next_u)
+
+        to_submit: list[tuple[str, str]] = []
+        immediate_bg: list[str] = []
+        with self._lock:
+            if self._stopping or reg.cancelled or reg.token not in self._streams or reg.prefetch_gen != gen:
+                return
+            for next_u in dedup_targets:
+                ckey = f"{reg.token}|{next_u}"
+                if ckey in self._prefetch_inflight:
+                    continue
+                if self._seg_cache.get(ckey, ttl=120.0) is not None:
                     continue
                 self._prefetch_inflight.add(ckey)
+                to_submit.append((next_u, ckey))
+            if track_burst_root:
+                if to_submit:
+                    self._burst_pending_by_root[track_burst_root] = (
+                        self._burst_pending_by_root.get(track_burst_root, 0) + len(to_submit)
+                    )
+                    if deferred_bg:
+                        self._burst_deferred_by_root.setdefault(track_burst_root, []).append(
+                            (reg, list(deferred_bg), gen)
+                        )
+                elif deferred_bg:
+                    if self._burst_pending_by_root.get(track_burst_root, 0) > 0:
+                        self._burst_deferred_by_root.setdefault(track_burst_root, []).append(
+                            (reg, list(deferred_bg), gen)
+                        )
+                    else:
+                        immediate_bg = list(deferred_bg)
 
-            def _fetch_job(u=next_u, k=ckey, r_obj=reg, g=gen) -> None:
+        target_pool = self._burst_pool if priority else self._prefetch_pool
+        for next_u, ckey in to_submit:
+            def _fetch_job(
+                u=next_u,
+                k=ckey,
+                r_obj=reg,
+                g=gen,
+                b_root=track_burst_root,
+            ) -> None:
+                deferred_to_run: list[tuple[_RegisteredStream, list[str], int]] = []
                 try:
                     if r_obj.cancelled or r_obj.prefetch_gen != g:
                         return
@@ -3221,12 +3598,14 @@ class LocalCinemaProxy:
                         u,
                     )
                     live_edge = r_obj.is_live or r_obj.public_only
-                    with self._upstream_request_ctx(r_obj.token):
+                    with self._upstream_request_ctx(r_obj.token, is_prefetch=True, prefetch_gen=g):
                         resp = sess.get(
                             u, headers=hdrs, timeout=(4.0, 10.0) if live_edge else (6.0, 15.0),
                             stream=True, allow_redirects=True,
                         )
-                    if not self._register_upstream_resp(r_obj.token, resp):
+                    if not self._register_upstream_resp(
+                        r_obj.token, resp, is_prefetch=True, prefetch_gen=g
+                    ):
                         try:
                             resp.close()
                         except (OSError, ValueError, requests.RequestException):
@@ -3261,38 +3640,116 @@ class LocalCinemaProxy:
                 finally:
                     with self._lock:
                         self._prefetch_inflight.discard(k)
+                        if b_root:
+                            deferred_to_run = self._flush_deferred_burst_locked(b_root)
+                if deferred_to_run and self.running and not self._stopping:
+                    for d_reg, d_targets, d_gen in deferred_to_run:
+                        if not d_reg.cancelled and d_reg.prefetch_gen == d_gen:
+                            self._schedule_prefetch_urls(d_reg, d_targets, d_gen)
 
             try:
-                self._prefetch_pool.submit(_fetch_job)
+                fut = target_pool.submit(_fetch_job)
+                self._track_prefetch_future(reg.token, fut)
             except RuntimeError:
                 _log.debug("prefetch submit skipped after pool shutdown", exc_info=True)
+                deferred_fallback: list[tuple[_RegisteredStream, list[str], int]] = []
                 with self._lock:
                     self._prefetch_inflight.discard(ckey)
+                    if track_burst_root:
+                        deferred_fallback = self._flush_deferred_burst_locked(track_burst_root)
+                if deferred_fallback and self.running and not self._stopping:
+                    for d_reg, d_targets, d_gen in deferred_fallback:
+                        if not d_reg.cancelled and d_reg.prefetch_gen == d_gen:
+                            self._schedule_prefetch_urls(d_reg, d_targets, d_gen)
+
+        if immediate_bg and not reg.cancelled and self.running and not self._stopping:
+            self._schedule_prefetch_urls(reg, immediate_bg, gen)
+
+    def _schedule_prefetch_urls(self, reg: _RegisteredStream, targets: list[str], gen: int) -> None:
+        if not targets or not self.running or reg.cancelled:
+            return
+        self._submit_prefetch_targets(reg, targets, gen, priority=False)
 
     def _schedule_prefetch(self, reg: _RegisteredStream, current_seg_url: str) -> None:
         """Seek-aware lookahead prefetcher so FFmpeg reads upcoming chunks from RAM in <1ms.
 
-        VOD warms 4 segments ahead; live only the next 2 unplayed chunks of the current window.
+        VOD warms 4 segments ahead (prioritizing the first 2 segments on startup/far-seek burst
+        before the background prefetch queue); live only the next 2 unplayed chunks of the current window.
         """
         idx = reg.seg_index.get(current_seg_url)
-        if idx is None or not self.running:
+        if idx is None or not self.running or reg.cancelled:
             return
+        root = reg.root_token or reg.token
+        stale_futs: list[object] = []
+        stale_socks: list[object] = []
+        stale_resps: list[object] = []
+        far_seek = False
+        deferred_only = False
         with self._lock:
-            # If user seeked far from previous segment, bump generation so stale prefetch jobs abort cleanly
-            if reg.last_seg_idx >= 0 and abs(idx - reg.last_seg_idx) > 3:
-                reg.prefetch_gen += 1
+            burst_active = self._burst_pending_by_root.get(root, 0) > 0
+            # Abort superseded head/prior prefetches immediately when user seeks far (or jumps past head on resume)
+            if (reg.last_seg_idx >= 0 and abs(idx - reg.last_seg_idx) > 3) or (
+                not reg.is_live and burst_active and idx >= _STARTUP_BURST_SEGMENTS
+            ):
+                far_seek = True
+                stale_futs, stale_socks, stale_resps = self._pop_prefetch_resources_locked(
+                    (reg.token,), bump_gen=True
+                )
+            elif not reg.is_live and burst_active and idx < _STARTUP_BURST_SEGMENTS:
+                # Startup burst for first 2 segments is still in-flight: queue later lookahead behind it
+                tail = reg.segments[max(idx + 1, _STARTUP_BURST_SEGMENTS) : idx + 5]
+                if tail:
+                    self._burst_deferred_by_root.setdefault(root, []).append((reg, list(tail), reg.prefetch_gen))
+                deferred_only = True
             reg.last_seg_idx = idx
             gen = reg.prefetch_gen
-        targets = reg.segments[idx + 1 : idx + 3] if reg.is_live else reg.segments[idx + 1 : idx + 5]
-        self._schedule_prefetch_urls(reg, targets, gen)
+        if far_seek:
+            self._abort_prefetch_resources(stale_futs, stale_socks, stale_resps)
+        if deferred_only:
+            return
+        if reg.is_live:
+            self._schedule_prefetch_urls(reg, reg.segments[idx + 1 : idx + 3], gen)
+            return
+        if far_seek:
+            burst_targets = reg.segments[idx + 1 : idx + 1 + _STARTUP_BURST_SEGMENTS]
+            bg_targets = reg.segments[idx + 1 + _STARTUP_BURST_SEGMENTS : idx + 5]
+            self._submit_prefetch_targets(
+                reg,
+                burst_targets,
+                gen,
+                priority=not reg.is_prewarm,
+                track_burst_root=root,
+                deferred_bg=bg_targets,
+            )
+            return
+        self._schedule_prefetch_urls(reg, reg.segments[idx + 1 : idx + 5], gen)
 
     def _prewarm_head_segments(self, reg: _RegisteredStream) -> None:
-        """Immediately prewarm the first 3 head segments upon manifest parse to cut time-to-first-frame."""
-        if not reg.segments or not self.running:
+        """Prioritize first 2 media segments (+ fMP4 init map) in startup burst before background prefetch queue."""
+        if not reg.segments or not self.running or reg.cancelled:
             return
+        root = reg.root_token or reg.token
+        burst_targets: list[str] = []
+        if reg.init_map_url:
+            burst_targets.append(reg.init_map_url)
+        for seg_u in reg.segments[:_STARTUP_BURST_SEGMENTS]:
+            if seg_u and seg_u not in burst_targets:
+                burst_targets.append(seg_u)
+        burst_set = set(burst_targets)
+        bg_targets = [
+            u for u in reg.segments[_STARTUP_BURST_SEGMENTS:_HEAD_PREFETCH_SEGMENTS] if u and u not in burst_set
+        ]
         with self._lock:
             gen = reg.prefetch_gen
-        self._schedule_prefetch_urls(reg, reg.segments[:3], gen)
+            use_priority = not reg.is_prewarm
+        self._submit_prefetch_targets(
+            reg,
+            burst_targets,
+            gen,
+            priority=use_priority,
+            track_burst_root=root,
+            deferred_bg=bg_targets,
+        )
 
     def _record_live_playlist_segments(self, reg: _RegisteredStream, text: str, base_url: str) -> None:
         """Append seen live media segments into the bounded 48-segment / 64 MB RAM timeshift ring."""
@@ -3548,6 +4005,13 @@ class LocalCinemaProxy:
         if reg.cancelled:
             handler.close_connection = True
             return
+        if reg.is_prewarm:
+            with self._lock:
+                reg.is_prewarm = False
+                if reg.root_token:
+                    root_reg = self._streams.get(reg.root_token)
+                    if root_reg is not None:
+                        root_reg.is_prewarm = False
         is_m3u8_hint = (
             req_fname.endswith(".m3u8")
             or ".m3u8" in urlsplit(target_url).path.lower()
@@ -3603,7 +4067,8 @@ class LocalCinemaProxy:
                         self._seg_hits += 1
                         self._sync_health_to_root_locked(reg, reset_seg_err=True)
                     payload, ctype = hit
-                    self._schedule_prefetch(reg, target_url)
+                    if not reg.cancelled:
+                        self._schedule_prefetch(reg, target_url)
                     rng_hdr = (handler.headers.get("Range") or "").strip()
                     total_len = len(payload)
                     start_b = 0

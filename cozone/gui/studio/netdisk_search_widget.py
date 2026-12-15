@@ -1,13 +1,18 @@
 """Studio Netdisk Aggregation Search Workspace & Source/Channel Manager Dialog."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import csv
 from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from PySide6.QtCore import QObject, SIGNAL, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -97,6 +102,248 @@ from .netdisk_sources_dialog import (
 )
 
 _RESULTS_EXPORT_SCHEMA = "cozone.netdisk-results.v1"
+
+QUICK_PROVIDER_PILLS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("quark", "夸克"),
+    ("aliyun", "阿里"),
+    ("baidu", "百度"),
+    ("xunlei", "迅雷"),
+    ("uc", "UC"),
+)
+_QUICK_PROVIDER_KEYS: frozenset[str] = frozenset(k for k, _ in QUICK_PROVIDER_PILLS)
+
+_NORM_TITLE_PREFIX_RE = re.compile(
+    r"^(?:\s*[\[\【(（]\s*(?:夸克|阿里|百度|迅雷|uc|123|蓝奏|城通|天翼|移动|网盘|云盘|资源|分享|转发|更新|直链|免登)[^\]】)）]{0,8}[\]】)）]\s*)+",
+    re.I,
+)
+_NORM_TITLE_CODE_RE = re.compile(
+    r"(?:[\s(\[【（,，·•\-_|]*?(?:提取码|访问码|密码|口令|pwd)\s*[:：=\s]*[0-9a-zA-Z]{4,8}[\)\]】）]*)+$",
+    re.I,
+)
+_NORM_TITLE_NOISE_RE = re.compile(r"[\[\]【】()（）《》<>·•\-_|/:：,，。!！?？\s]+")
+_LANZOU_MIRROR_RE = re.compile(r"(?:^|\.)(?:lanzou[a-z]?|lanzn|woozooo)\.(?:com|cn|net)$", re.I)
+_ALI_MIRROR_RE = re.compile(r"(?:^|\.)(?:aliyundrive|alipan)\.com$", re.I)
+_PAN123_MIRROR_RE = re.compile(r"(?:^|\.)(?:123pan|123865|123684|123912)\.(?:com|cn)$", re.I)
+_UC_MIRROR_RE = re.compile(r"(?:^|\.)(?:drive|fast)\.uc\.cn$", re.I)
+_BAIDU_INIT_RE = re.compile(r"^/share/init$", re.I)
+_URL_IDENTITY_PARAMS: frozenset[str] = frozenset({
+    "surl", "id", "shareid", "share_id", "fid", "file_id", "link_id", "f", "d", "k", "uk",
+})
+_VALIDITY_PREF_ORDER: dict[str, int] = {
+    VALIDITY_UNKNOWN: 0,
+    VALIDITY_CHALLENGE: 1,
+    VALIDITY_VALID: 2,
+    VALIDITY_EXPIRED: 2,
+}
+_VALIDITY_QUALITY_ORDER: dict[str, int] = {
+    VALIDITY_EXPIRED: 0,
+    VALIDITY_CHALLENGE: 1,
+    VALIDITY_UNKNOWN: 2,
+    VALIDITY_VALID: 3,
+}
+_TIER_QUALITY_ORDER: dict[str, int] = {"L4": 0, "L3": 1, "": 1, "L2": 2, "L1": 3}
+
+
+def normalize_netdisk_url(url: str, platform: str = "") -> str:
+    """Return a canonical normalized URL key across netdisk mirror domains, schemes, and tracking params."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    clean = strip_code_fragment(raw)
+    plat = str(platform or "").strip().lower()
+    if plat == "bt" or clean.lower().startswith("magnet:"):
+        m = re.search(r"xt=urn:btih:([0-9a-zA-Z]{32,40})", clean, re.I)
+        if m:
+            return f"bt:{m.group(1).lower()}"
+        return f"bt:{clean.lower()}"
+    sp = urlsplit(clean if "://" in clean else f"https://{clean}")
+    host = (sp.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = re.sub(r"/{2,}", "/", sp.path).rstrip("/")
+    raw_q = parse_qsl(sp.query, keep_blank_values=False)
+    q_pairs: list[tuple[str, str]] = []
+    if host == "pan.baidu.com" and _BAIDU_INIT_RE.match(path):
+        surl = next((v.strip() for k, v in raw_q if k.lower() == "surl" and v.strip()), "")
+        if surl:
+            path = f"/s/{surl if surl.startswith('1') else '1' + surl}"
+            raw_q = [(k, v) for k, v in raw_q if k.lower() != "surl"]
+    for k, v in raw_q:
+        kl = k.lower()
+        if kl in _URL_IDENTITY_PARAMS and v.strip():
+            q_pairs.append((kl, v.strip()))
+    q_pairs.sort()
+    q_suffix = f"?{urlencode(q_pairs)}" if q_pairs else ""
+    frag = (sp.fragment or "").strip()
+    frag_suffix = ""
+    if frag.startswith("/"):
+        frag_base = frag.split("?", 1)[0].rstrip("/")
+        if frag_base and frag_base.lower() not in ("/", "/list/share"):
+            frag_suffix = f"#{frag_base}"
+    if host and (path or q_suffix or frag_suffix):
+        if _LANZOU_MIRROR_RE.search(host):
+            host = "lanzou"
+        elif _ALI_MIRROR_RE.search(host):
+            host = "alipan"
+        elif _PAN123_MIRROR_RE.search(host):
+            host = "pan123"
+        elif _UC_MIRROR_RE.search(host):
+            host = "uc"
+        return f"{plat}:{host}{path}{q_suffix}{frag_suffix}"
+    return f"{plat}:{hashlib.sha256(clean.encode('utf-8')).hexdigest()[:24]}"
+
+
+def normalize_netdisk_title(title: str, *, url: str = "") -> str:
+    """Normalize a netdisk hit title for cross-source deduplication (case/width/punctuation insensitive)."""
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    clean_u = strip_code_fragment(str(url or "").strip())
+    if raw == str(url or "").strip() or (clean_u and raw == clean_u):
+        return ""
+    stripped = _NORM_TITLE_CODE_RE.sub("", raw).strip()
+    stripped = _NORM_TITLE_PREFIX_RE.sub("", stripped).strip()
+    if not stripped:
+        stripped = raw
+    norm = unicodedata.normalize("NFKC", stripped).casefold()
+    return _NORM_TITLE_NOISE_RE.sub(" ", norm).strip()
+
+
+def _hit_sources_tuple(*hits: NetdiskHit) -> tuple[str, ...]:
+    tags: list[str] = []
+    for h in hits:
+        for s in h.sources:
+            if s:
+                tags.append(s)
+        own = h.source_name or h.source_id
+        if own:
+            tags.append(own)
+    return tuple(dict.fromkeys(tags))
+
+
+def _merge_same_url_hits(prev: NetdiskHit, cur: NetdiskHit) -> NetdiskHit:
+    srcs = _hit_sources_tuple(prev, cur)
+    prev_url = strip_code_fragment(prev.url)
+    cur_url = strip_code_fragment(cur.url)
+    url = prev_url
+    if "#/list/share" in cur_url and "#/list/share" not in prev_url:
+        url = cur_url
+    title = prev.title
+    if (not title or title == prev.url or title == prev_url) and cur.title and cur.title != cur.url:
+        title = cur.title
+    elif len(cur.title) > len(title) and len(title) < 16 and cur.title != cur.url:
+        title = cur.title
+    password = _resolve_hit_password(prev) or _resolve_hit_password(cur)
+    date_text = (
+        max(prev.date_text, cur.date_text)
+        if (prev.date_text and cur.date_text)
+        else (prev.date_text or cur.date_text)
+    )
+    updated_ts = max(prev.updated_ts or 0.0, cur.updated_ts or 0.0) or None
+    size_bytes = prev.size_bytes if prev.size_bytes is not None else cur.size_bytes
+    size_text = prev.size_text or cur.size_text
+    formats = tuple(dict.fromkeys((*prev.formats, *cur.formats)))[:6]
+    category = prev.category or cur.category
+    if prev.verified_at > cur.verified_at and prev.validity != VALIDITY_UNKNOWN:
+        validity, v_reason, v_at = prev.validity, prev.validity_reason, prev.verified_at
+    elif cur.verified_at > prev.verified_at and cur.validity != VALIDITY_UNKNOWN:
+        validity, v_reason, v_at = cur.validity, cur.validity_reason, cur.verified_at
+    elif _VALIDITY_PREF_ORDER.get(cur.validity, 0) > _VALIDITY_PREF_ORDER.get(prev.validity, 0):
+        validity, v_reason, v_at = cur.validity, cur.validity_reason, cur.verified_at
+    else:
+        validity = prev.validity
+        v_reason = prev.validity_reason or cur.validity_reason
+        v_at = max(prev.verified_at, cur.verified_at)
+    tier = prev.availability_tier or cur.availability_tier
+    return _dc_replace(
+        prev,
+        url=url,
+        title=title,
+        password=password,
+        date_text=date_text,
+        updated_ts=updated_ts,
+        size_bytes=size_bytes,
+        size_text=size_text,
+        formats=formats,
+        category=category,
+        validity=validity,
+        validity_reason=v_reason,
+        verified_at=v_at,
+        availability_tier=tier,
+        sources=srcs,
+    )
+
+
+def _hit_quality_key(hit: NetdiskHit) -> tuple:
+    return (
+        _VALIDITY_QUALITY_ORDER.get(hit.validity, 1),
+        _TIER_QUALITY_ORDER.get(hit.availability_tier, 1),
+        1 if _resolve_hit_password(hit) else 0,
+        1 if hit.size_bytes is not None else 0,
+        hit.updated_ts or 0.0,
+        len(hit.title or ""),
+    )
+
+
+def deduplicate_netdisk_hits(hits: Iterable[NetdiskHit]) -> list[NetdiskHit]:
+    """Deduplicate normalized URL and (platform, normalized_title) pairs in O(N) across aggregated sources.
+
+    Preserves all configured source provenance in ``hit.sources`` and keeps distinct platforms separate
+    (cross-platform mirrors are grouped on demand via grouped view). Never transplants a passcode from
+    one URL onto a different URL.
+    """
+    url_order: list[NetdiskHit] = []
+    by_url: dict[str, int] = {}
+    for raw_hit in hits or ():
+        if not raw_hit.url:
+            continue
+        code = _resolve_hit_password(raw_hit)
+        clean_url = strip_code_fragment(raw_hit.url)
+        hit = (
+            _dc_replace(raw_hit, url=clean_url, password=code)
+            if (clean_url != raw_hit.url or code != (raw_hit.password or ""))
+            else raw_hit
+        )
+        uk = normalize_netdisk_url(hit.url, hit.platform)
+        if uk in by_url:
+            idx = by_url[uk]
+            url_order[idx] = _merge_same_url_hits(url_order[idx], hit)
+        else:
+            by_url[uk] = len(url_order)
+            srcs = _hit_sources_tuple(hit)
+            url_order.append(_dc_replace(hit, sources=srcs) if srcs != hit.sources else hit)
+
+    out: list[NetdiskHit] = []
+    by_plat_title: dict[tuple[str, str], int] = {}
+    for hit in url_order:
+        nt = normalize_netdisk_title(hit.title, url=hit.url)
+        if len(nt.replace(" ", "")) < 4:
+            out.append(hit)
+            continue
+        pt_key = (hit.platform, nt)
+        if pt_key not in by_plat_title:
+            by_plat_title[pt_key] = len(out)
+            out.append(hit)
+            continue
+        idx = by_plat_title[pt_key]
+        prev = out[idx]
+        if _hit_quality_key(hit) > _hit_quality_key(prev):
+            winner, loser = hit, prev
+        else:
+            winner, loser = prev, hit
+        merged_sources = _hit_sources_tuple(winner, loser)
+        out[idx] = _dc_replace(
+            winner,
+            sources=merged_sources,
+            size_bytes=winner.size_bytes if winner.size_bytes is not None else loser.size_bytes,
+            size_text=winner.size_text or loser.size_text,
+            date_text=winner.date_text or loser.date_text,
+            updated_ts=winner.updated_ts if winner.updated_ts is not None else loser.updated_ts,
+            formats=tuple(dict.fromkeys((*winner.formats, *loser.formats)))[:6],
+            category=winner.category or loser.category,
+        )
+    return out
 
 
 def _retire_widget(w: QWidget | None) -> None:
@@ -255,12 +502,17 @@ class NetdiskSearchWidget(QWidget):
         self._search_worker: FnWorker | None = None
         self._verify_worker: FnWorker | None = None
         self._auto_probe_worker: FnWorker | None = None
+        self._platform_counts: dict[str, int] = {}
+        self._tiered_cap: LocalNetdiskCapability | None = None
         self._closed = False
         self._partial_hits_ready.connect(self._on_partial_hits, Qt.QueuedConnection)
         self._probe_item_ready.connect(self._on_probe_item, Qt.QueuedConnection)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
+        if self._embedded_in_discover:
+            lay.setContentsMargins(0, 6, 0, 6)
+        else:
+            lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
         # Row 1: Elevated Search Bar (visually hidden when embedded inside DiscoverHubPage)
@@ -342,27 +594,34 @@ class NetdiskSearchWidget(QWidget):
         lay.addWidget(self._history_bar)
         self._refresh_history_chips()
 
-        # Row 2: Flat Platform Filter Chips (left) + Hairline Divider + Distinct Ghost Tool Buttons (right)
+        # Row 2: Crisp Provider Quick-Filter Pills (全部 / 夸克 / 阿里 / 百度 / 迅雷 / UC) + Distinct Ghost Tools
         plat_row = QHBoxLayout()
         plat_row.setContentsMargins(0, 0, 0, 0)
         plat_row.setSpacing(8)
         pills_host = QWidget(self)
-        pills_flow = FlowLayout(pills_host, margin=0, spacing=4)
+        pills_host.setObjectName("netdiskQuickProviderBar")
+        self._quick_provider_bar = pills_host
+        pills_flow = FlowLayout(pills_host, margin=0, spacing=6)
         self._plat_base_labels: dict[str, str] = {
-            "all": "全部网盘",
-            **{p: NETDISK_LABELS[p] for p in ALL_NETDISK_FILTER_PLATFORMS},
+            **{k: lbl for k, lbl in QUICK_PROVIDER_PILLS},
+            **{p: NETDISK_LABELS[p] for p in ALL_NETDISK_FILTER_PLATFORMS if p not in _QUICK_PROVIDER_KEYS},
         }
         self._plat_buttons: dict[str, QPushButton] = {}
-        for key, label in self._plat_base_labels.items():
+        self.quick_provider_buttons: dict[str, QPushButton] = {}
+        for key, label in QUICK_PROVIDER_PILLS:
             btn = QPushButton(label, pills_host)
-            btn.setProperty("tier", "subtle")
+            btn.setObjectName(f"netdiskQuickPill_{key}")
+            btn.setProperty("pill", True)
             btn.setFixedHeight(26)
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.setCursor(Qt.PointingHandCursor)
+            tip = "查看全部网盘结果" if key == "all" else f"仅看{NETDISK_LABELS.get(key, label)}结果"
+            btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, k=key: self._select_platform_filter(k))
             pills_flow.addWidget(btn)
             self._plat_buttons[key] = btn
+            self.quick_provider_buttons[key] = btn
         plat_row.addWidget(pills_host, 1)
 
         row_div = QFrame(self)
@@ -510,6 +769,32 @@ class NetdiskSearchWidget(QWidget):
         self.local_filter.textChanged.connect(lambda _t="": (self._refresh_adv_filter_badge(), self._render_table()))
         dim_row.addWidget(self.local_filter, 1)
         adv_lay.addLayout(dim_row)
+
+        extra_plat_row = QHBoxLayout()
+        extra_plat_row.setContentsMargins(0, 0, 0, 0)
+        extra_plat_row.setSpacing(6)
+        extra_plat_lbl = QLabel("更多网盘", adv_card)
+        extra_plat_lbl.setProperty("role", "muted")
+        extra_plat_row.addWidget(extra_plat_lbl, 0, Qt.AlignTop)
+        extra_host = QWidget(adv_card)
+        extra_host.setObjectName("netdiskExtraProviderBar")
+        extra_flow = FlowLayout(extra_host, margin=0, spacing=4)
+        for pkey in ALL_NETDISK_FILTER_PLATFORMS:
+            if pkey in _QUICK_PROVIDER_KEYS:
+                continue
+            plabel = NETDISK_LABELS[pkey]
+            ebtn = QPushButton(plabel, extra_host)
+            ebtn.setProperty("pill", True)
+            ebtn.setFixedHeight(24)
+            ebtn.setCheckable(True)
+            ebtn.setChecked(False)
+            ebtn.setCursor(Qt.PointingHandCursor)
+            ebtn.setToolTip(f"仅看{plabel}结果")
+            ebtn.clicked.connect(lambda _c=False, k=pkey: self._select_platform_filter(k))
+            extra_flow.addWidget(ebtn)
+            self._plat_buttons[pkey] = ebtn
+        extra_plat_row.addWidget(extra_host, 1)
+        adv_lay.addLayout(extra_plat_row)
 
         self.adv_filter_drawer = CollapsibleSection(adv_card, self, expanded=False)
         lay.addWidget(self.adv_filter_drawer)
@@ -661,6 +946,8 @@ class NetdiskSearchWidget(QWidget):
         if self._date_filter != "all":
             cnt += 1
         if self._validity_filter != "hide_expired":
+            cnt += 1
+        if self._selected_platform not in _QUICK_PROVIDER_KEYS:
             cnt += 1
         if hasattr(self, "local_filter") and self.local_filter.text().strip():
             cnt += 1
@@ -874,15 +1161,10 @@ class NetdiskSearchWidget(QWidget):
         return detect_local_capability(query_baidu_quota=False)
 
     def _prepare_ranked_hits(self, hits) -> list[NetdiskHit]:
-        normalized: list[NetdiskHit] = []
-        for h in hits or ():
-            code = _resolve_hit_password(h)
-            if code and code != (h.password or ""):
-                normalized.append(_dc_replace(h, password=code))
-            else:
-                normalized.append(h)
+        deduped = deduplicate_netdisk_hits(hits)
         cap = self._local_capability()
-        tiered = apply_availability_tiers(normalized, cap)
+        tiered = apply_availability_tiers(deduped, cap)
+        self._tiered_cap = cap
         ranked = list(rank_netdisk_hits(tiered, source_scores=self._health.source_scores(), capability=cap))
         val_order = {VALIDITY_VALID: 0, VALIDITY_UNKNOWN: 1, VALIDITY_CHALLENGE: 2, VALIDITY_EXPIRED: 3}
         tier_order = {"L1": 0, "L2": 1, "L3": 2, "": 2, "L4": 4}
@@ -896,15 +1178,26 @@ class NetdiskSearchWidget(QWidget):
         )
         return ranked
 
+    def set_hits(self, hits: Iterable[NetdiskHit]) -> list[NetdiskHit]:
+        """Deduplicate, rank, and render an aggregated batch of netdisk hits."""
+        self._all_hits = self._prepare_ranked_hits(hits)
+        self._render_table()
+        return list(self._all_hits)
+
+    def provider_hit_counts(self) -> dict[str, int]:
+        """Return live per-provider hit counts for the active non-platform filter set."""
+        return dict(self._platform_counts)
+
     def _toggle_grouped_view(self, checked: bool) -> None:
         self._grouped_view = bool(checked)
         self._refresh_adv_filter_badge()
         self._render_table()
 
     def _select_platform_filter(self, key: str) -> None:
-        self._selected_platform = key
+        self._selected_platform = key if key in self._plat_buttons else "all"
         for k, b in self._plat_buttons.items():
-            b.setChecked(k == key)
+            b.setChecked(k == self._selected_platform)
+        self._refresh_adv_filter_badge()
         self._render_table()
 
     def _active_proxy(self) -> str | None:
@@ -1197,6 +1490,10 @@ class NetdiskSearchWidget(QWidget):
         self._size_filter = "all"
         self._date_filter = "all"
         self._validity_filter = "hide_expired"
+        if self._selected_platform not in _QUICK_PROVIDER_KEYS:
+            self._selected_platform = "all"
+            for k, b in self._plat_buttons.items():
+                b.setChecked(k == "all")
         self._sort_col = -1
         self._refresh_adv_filter_badge()
         self._render_table()
@@ -1221,18 +1518,35 @@ class NetdiskSearchWidget(QWidget):
         self._view_expired_btn.setVisible(bool(dead_hits))
         self._expired_bar.show()
 
-    def _update_platform_counts(self) -> None:
-        base_rows = filter_and_sort_netdisk_hits(
-            self._all_hits,
-            self._build_filter_options(include_platform=False),
-        )
+    def _update_platform_counts(self, base_rows: list[NetdiskHit] | tuple[NetdiskHit, ...] | None = None) -> dict[str, int]:
+        if base_rows is None:
+            base_rows = filter_and_sort_netdisk_hits(
+                self._all_hits,
+                self._build_filter_options(include_platform=False),
+            )
         counts: dict[str, int] = {"all": len(base_rows)}
         for h in base_rows:
             counts[h.platform] = counts.get(h.platform, 0) + 1
+        self._platform_counts = counts
         for key, btn in self._plat_buttons.items():
             base = self._plat_base_labels.get(key, key)
             c = counts.get(key, 0)
             btn.setText(f"{base} ({c})" if c > 0 else base)
+        return counts
+
+    def _copy_hit_passcode(self, hit: NetdiskHit) -> str:
+        """Extract any share passcode (pwd), copy it to clipboard, and emit a gentle confirmation."""
+        code = _resolve_hit_password(hit)
+        if not code:
+            return ""
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+        msg = f"已复制提取码 {code}"
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(msg)
+        self.status_message.emit(msg)
+        return code
 
     def _on_cell_clicked(self, row: int, col: int) -> None:
         it0 = self.table.item(row, 0)
@@ -1241,20 +1555,24 @@ class NetdiskSearchWidget(QWidget):
         hit = it0.data(Qt.UserRole)
         grp = it0.data(Qt.UserRole + 1)
         if col == 2 and isinstance(hit, NetdiskHit):
-            code = _resolve_hit_password(hit)
-            if code:
-                cb = QApplication.clipboard()
-                if cb is not None:
-                    cb.setText(code)
-                self.status_message.emit(f"已复制提取码：{code}")
+            self._copy_hit_passcode(hit)
         elif col == 3 and self._grouped_view and isinstance(grp, NetdiskHitGroup) and len(grp.hits) > 1:
             self.inspect_group_requested.emit(grp)
 
     def _render_table(self) -> None:
-        self._update_platform_counts()
+        if self._all_hits:
+            cap = self._local_capability()
+            if self._tiered_cap != cap or any(not h.availability_tier for h in self._all_hits):
+                self._all_hits = list(apply_availability_tiers(self._all_hits, cap))
+                self._tiered_cap = cap
+        base_rows = list(filter_and_sort_netdisk_hits(self._all_hits, self._build_filter_options(include_platform=False)))
+        self._update_platform_counts(base_rows)
         self._update_expired_bar()
-        self._all_hits = apply_availability_tiers(self._all_hits, self._local_capability()) if self._all_hits else []
-        rows = list(filter_and_sort_netdisk_hits(self._all_hits, self._build_filter_options(include_platform=True)))
+        if self._selected_platform == "all":
+            rows = base_rows
+        else:
+            sel_plat = self._selected_platform
+            rows = [h for h in base_rows if h.platform == sel_plat]
         self._visible_hits = rows
         self._visible_groups = list(group_netdisk_hits(rows)) if self._grouped_view else []
 
@@ -1337,19 +1655,21 @@ class NetdiskSearchWidget(QWidget):
         suffix = "（含提取码）" if has_codes else ""
         self.status_message.emit(f"已复制 {len(sel)} 条网盘链接{suffix}到剪贴板")
 
+    def open_share_link(self, hit: NetdiskHit) -> NetdiskHit:
+        """Open a netdisk share link, automatically copying any extracted passcode with gentle confirmation."""
+        norm = _normalize_hit_for_handoff(hit)
+        if norm.password:
+            self._copy_hit_passcode(norm)
+        self.open_in_sniff_with_code.emit(norm.url, norm.password)
+        self.open_in_sniff_requested.emit(norm.url)
+        return norm
+
     def _open_selected_in_sniff(self) -> None:
         sel = self.selected_hits()
         if not sel:
             self.status_message.emit("选择要在内置浏览器中打开的结果")
             return
-        first = _normalize_hit_for_handoff(sel[0])
-        if first.password:
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setText(first.password)
-            self.status_message.emit(f"已在工坊打开（提取码 {first.password} 已复制到剪贴板）")
-        self.open_in_sniff_with_code.emit(first.url, first.password)
-        self.open_in_sniff_requested.emit(first.url)
+        self.open_share_link(sel[0])
 
     def _handoff_selected_thunder(self, *, copy_only: bool = False) -> None:
         sel = self.selected_hits()
@@ -1369,7 +1689,10 @@ class NetdiskSearchWidget(QWidget):
             self.status_message.emit("已复制 thunder:// 迅雷专用链接到剪贴板")
             return
         err = open_in_thunder(first.url)
-        self.status_message.emit(err or "已交给系统迅雷客户端打开")
+        if not err and _resolve_hit_password(first):
+            self._copy_hit_passcode(first)
+        else:
+            self.status_message.emit(err or "已交给系统迅雷客户端打开")
 
     def _emit_cross_search(self, target_tab: str) -> None:
         kw = self.keyword.text().strip()

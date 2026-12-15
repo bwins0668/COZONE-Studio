@@ -1666,7 +1666,7 @@ class DiscoverHubPage(QWidget):
             )
             sn_b = QPushButton("工坊打开", card)
             sn_b.setProperty("tier", "ghost")
-            sn_b.clicked.connect(lambda _c=False, h=hit: self.open_in_sniff_with_code.emit(h.url, h.password))
+            sn_b.clicked.connect(lambda _c=False, h=hit: self._open_netdisk_hit_in_workshop(h))
             row.addWidget(dl_b)
             row.addWidget(cp_b)
             row.addWidget(sn_b)
@@ -1674,6 +1674,17 @@ class DiscoverHubPage(QWidget):
             cl.addLayout(row)
             lay.addWidget(card)
         self.inspect_requested.emit(f"同组网盘镜像对比（{len(getattr(grp, 'hits', ()))} 链）", panel)
+
+    def _open_netdisk_hit_in_workshop(self, hit) -> None:
+        from .netdisk_search_widget import _normalize_hit_for_handoff
+
+        norm = _normalize_hit_for_handoff(hit)
+        if norm.password:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(norm.password)
+            self._host.toast_requested.emit(f"已复制提取码 {norm.password}")
+        self.open_in_sniff_with_code.emit(norm.url, norm.password)
 
     def _on_netdisk_pick_files(self, hit) -> None:
         from PySide6.QtWidgets import QDialog
@@ -1810,10 +1821,15 @@ class DiscoverHubPage(QWidget):
         for hit in hits:
             if hit.platform == "xunlei" and hit.validity != "expired":
                 def open_in_workshop(h=hit):
+                    from .netdisk_search_widget import _normalize_hit_for_handoff
+
+                    norm = _normalize_hit_for_handoff(h)
                     clipboard = QApplication.clipboard()
                     if clipboard is not None:
-                        clipboard.setText(h.password or h.url)
-                    self.open_in_sniff_with_code.emit(h.url, h.password)
+                        clipboard.setText(norm.password or norm.url)
+                    if norm.password:
+                        self._host.toast_requested.emit(f"已复制提取码 {norm.password}")
+                    self.open_in_sniff_with_code.emit(norm.url, norm.password)
 
                 title = hit.title if hit.title and hit.title != hit.url else "迅雷云盘分享"
                 if len(hits) == 1:

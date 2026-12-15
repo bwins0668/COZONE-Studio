@@ -36,6 +36,26 @@ from .section_kit import ElidedLabel
 from .theme import studio_theme
 from .widgets import EmptyState, _bind_theme_changed, apply_studio_chrome
 
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+    )
+except ImportError:  # fallback before canonical theme WCAG helpers are present
+    _theme_ensure_wcag_contrast = None  # type: ignore[assignment]
+    _theme_relative_luminance = None  # type: ignore[assignment]
+    _theme_wcag_contrast_ratio = None  # type: ignore[assignment]
+
+try:
+    from .section_kit import (
+        is_qt_valid as _kit_is_qt_valid,
+        safe_disconnect as _kit_safe_disconnect,
+    )
+except ImportError:  # fallback before canonical section_kit lifecycle helpers are present
+    _kit_is_qt_valid = None  # type: ignore[assignment]
+    _kit_safe_disconnect = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from PySide6.QtWebEngineCore import QWebEngineProfile
 
@@ -73,6 +93,9 @@ def redact_log_text(text: str) -> str:
 
 
 def _relative_luminance(color: QColor) -> float:
+    if _theme_relative_luminance is not None:
+        return float(_theme_relative_luminance(color))
+
     def _lin(c: float) -> float:
         return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
 
@@ -80,6 +103,8 @@ def _relative_luminance(color: QColor) -> float:
 
 
 def _contrast_ratio(fg: QColor, bg: QColor) -> float:
+    if _theme_wcag_contrast_ratio is not None:
+        return float(_theme_wcag_contrast_ratio(fg, bg))
     l1 = _relative_luminance(fg)
     l2 = _relative_luminance(bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
@@ -89,6 +114,12 @@ def _contrast_ratio(fg: QColor, bg: QColor) -> float:
 def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
     """Return ``fg`` nudged minimally toward dark/light ink if needed to satisfy ``min_ratio``."""
     out = QColor(fg)
+    if _theme_ensure_wcag_contrast is not None:
+        res = _theme_ensure_wcag_contrast(out, bg, min_ratio=min_ratio)
+        res_col = res if isinstance(res, QColor) else QColor(res)
+        if res_col.alpha() != out.alpha():
+            res_col.setAlpha(out.alpha())
+        return res_col
     if _contrast_ratio(out, bg) >= min_ratio:
         return out
     bg_lum = _relative_luminance(bg)
@@ -336,6 +367,9 @@ def _is_frozen_lite() -> bool:
 
 
 def _safe_disconnect(signal: Any, slot: Any = None) -> None:
+    if _kit_safe_disconnect is not None:
+        _kit_safe_disconnect(signal, slot)
+        return
     if signal is None:
         return
     try:
@@ -586,6 +620,8 @@ def make_vhub_profile(parent: QObject | None = None) -> "QWebEngineProfile | Non
 def _is_valid_qobject(obj: Any) -> bool:
     if obj is None:
         return False
+    if _kit_is_qt_valid is not None:
+        return bool(_kit_is_qt_valid(obj))
     try:
         from shiboken6 import isValid
 

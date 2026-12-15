@@ -69,6 +69,10 @@ _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
 _INFINITE_SCROLL_THRESHOLD = 0.78
 _MAX_EMPTY_APPEND_STREAK = 2
+_BACK_TO_TOP_VIEWPORTS = 2.0
+SCROLL_STATUS_MORE = "向下滚动自动加载更多"
+SCROLL_STATUS_ALL_LOADED = "已加载全部内容"
+LOCAL_DIRECT_PLAY_BADGE = "本地直放"
 _RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _RESOLVE_WATCHDOG_MS = 16_000
 _DEFAULT_PAGE_SIZE = 48
@@ -928,8 +932,10 @@ class DbP5VodSection(DbSectionPage):
         self._catalog_seq: int = 0
         self._append_worker: FnWorker | None = None
         self._append_seq: int = 0
+        self._append_target_page: int = 0
         self._append_query_sig: tuple[str, str] | None = None
         self._empty_append_streak: int = 0
+        self._cached_card_keys: set[str] = set()
         self._account_worker: FnWorker | None = None
         self._account_seq: int = 0
         self._stream_seq: int = 0
@@ -1237,6 +1243,7 @@ class DbP5VodSection(DbSectionPage):
 
         self.card_model = VhubCardModel(self)
         self.card_delegate = VhubCardDelegate(self.body_stack)
+        self.card_delegate.set_providers(site_label_provider=self.cached_badge_for_item)
         self.card_view = VhubCardView(self.card_model, self.card_delegate, self.body_stack)
         self.card_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.card_view.clicked.connect(self._on_card_clicked)
@@ -1275,6 +1282,17 @@ class DbP5VodSection(DbSectionPage):
         pager_row = QHBoxLayout()
         pager_row.setContentsMargins(0, 0, 0, 0)
         pager_row.setSpacing(6)
+
+        self.scroll_status_pill = QLabel("", self)
+        self.scroll_status_pill.setObjectName("dbP5ScrollStatusPill")
+        self.scroll_status_pill.setTextFormat(Qt.PlainText)
+        self.scroll_status_pill.setProperty("scrollState", "more")
+        self.scroll_status_pill.setFixedHeight(26)
+        self.scroll_status_pill.setAlignment(Qt.AlignCenter)
+        self.scroll_status_pill.setAccessibleName("加载状态")
+        self.scroll_status_pill.hide()
+        pager_row.addWidget(self.scroll_status_pill, 0, Qt.AlignVCenter)
+
         pager_row.addStretch(1)
 
         self.pager = Pager(self)
@@ -1306,6 +1324,20 @@ class DbP5VodSection(DbSectionPage):
         pager_row.addWidget(self.page_jump_btn, 0, Qt.AlignVCenter)
 
         pager_row.addStretch(1)
+
+        self.back_to_top_btn = QPushButton("回到顶部", self)
+        self.back_to_top_btn.setObjectName("dbP5BackToTopBtn")
+        self.back_to_top_btn.setProperty("tier", "subtle")
+        self.back_to_top_btn.setAutoDefault(False)
+        self.back_to_top_btn.setFixedHeight(28)
+        self.back_to_top_btn.setIconSize(QSize(13, 13))
+        self.back_to_top_btn.setCursor(Qt.PointingHandCursor)
+        self.back_to_top_btn.setToolTip("返回列表顶部")
+        self.back_to_top_btn.setAccessibleName("回到顶部")
+        self.back_to_top_btn.clicked.connect(self._on_back_to_top)
+        self.back_to_top_btn.hide()
+        pager_row.addWidget(self.back_to_top_btn, 0, Qt.AlignVCenter)
+
         root.addLayout(pager_row)
 
     # ------------------------------------------------------------------ theme
@@ -1320,6 +1352,7 @@ class DbP5VodSection(DbSectionPage):
         hov_c = studio_theme.color("hover")
         acc_c = studio_theme.color("accent")
         acc_hov_c = studio_theme.color("accent_hover")
+        acc_bg_c = studio_theme.color("accent_bg")
         menu_c = studio_theme.color("menu")
         border_tok = t("border")
         cap_bg_c = card2_c if studio_theme.is_dark else card_c
@@ -1335,6 +1368,7 @@ class DbP5VodSection(DbSectionPage):
         text_hov_c = _ensure_wcag_contrast(studio_theme.color("text"), hov_c, 4.5)
         text_menu_c = _ensure_wcag_contrast(studio_theme.color("text"), menu_c, 4.5)
         text_cap_c = _ensure_wcag_contrast(studio_theme.color("text"), cap_bg_c, 4.5)
+        text_acc_bg_c = _ensure_wcag_contrast(studio_theme.color("text"), acc_bg_c, 4.5)
         pri_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), acc_c, 4.5)
         pri_hov_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), acc_hov_c, 4.5)
 
@@ -1411,6 +1445,20 @@ class DbP5VodSection(DbSectionPage):
             f"QWidget#dbP5Pager QPushButton {{"
             f" background: transparent; color: {text_bg_c.name()}; border: none; padding: 0px 8px; }}"
             f"QWidget#dbP5Pager QPushButton:hover {{ background: {hov_c.name()}; color: {text_hov_c.name()}; border-radius: 6px; }}"
+            f"QLabel#dbP5ScrollStatusPill {{"
+            f" background: {card_c.name()}; color: {muted_card_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 13px; padding: 0px 11px; font-weight: 500; }}"
+            f"QLabel#dbP5ScrollStatusPill[scrollState=\"loading\"] {{"
+            f" background: {acc_bg_c.name()}; color: {text_acc_bg_c.name()};"
+            f" border: 1px solid {acc_c.name()}; font-weight: 600; }}"
+            f"QLabel#dbP5ScrollStatusPill[scrollState=\"end\"] {{"
+            f" background: {card2_c.name()}; color: {muted_card2_c.name()};"
+            f" border: 1px solid {border_tok}; }}"
+            f"QPushButton#dbP5BackToTopBtn {{"
+            f" background: {card2_c.name()}; color: {text_card2_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 14px; padding: 0px 11px; font-weight: 500; }}"
+            f"QPushButton#dbP5BackToTopBtn:hover {{"
+            f" background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
             f"QFrame#studioEmptyState QLabel {{ color: {text_bg_c.name()}; background: transparent; }}"
             f"QFrame#studioEmptyState QLabel[role=\"muted\"] {{ color: {muted_bg_c.name()}; }}"
             f"QFrame#studioEmptyState QPushButton {{"
@@ -1447,6 +1495,9 @@ class DbP5VodSection(DbSectionPage):
         )
         self._cache_queue_btn.setIcon(
             studio_theme.icon("list", "text", 13, color_override=text_card2_c.name())
+        )
+        self.back_to_top_btn.setIcon(
+            studio_theme.icon("chevron_up", "text", 13, color_override=text_card2_c.name())
         )
         if self._ctx_menu is not None:
             try:
@@ -1644,6 +1695,8 @@ class DbP5VodSection(DbSectionPage):
             )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state_line.set("", retry=False)
+            self._sync_scroll_status_pill()
+            self._sync_back_to_top_visibility()
 
         self.card_view.sync_animation_state()
 
@@ -1761,6 +1814,10 @@ class DbP5VodSection(DbSectionPage):
         self._cache_badge_timer.stop()
         self._close_context_menu()
         super().hideEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_back_to_top_visibility()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
@@ -2068,6 +2125,7 @@ class DbP5VodSection(DbSectionPage):
     # ------------------------------------------------------------------ catalog loading
     def _cancel_append_load(self) -> None:
         self._append_seq += 1
+        self._append_target_page = 0
         self._append_query_sig = None
         wk = self._append_worker
         self._append_worker = None
@@ -2075,6 +2133,7 @@ class DbP5VodSection(DbSectionPage):
             disconnect_all(wk.done)
             wk.cancel()
             release(wk)
+        self._sync_scroll_status_pill()
 
     def _cancel_catalog_load(self) -> None:
         self._cancel_append_load()
@@ -2103,6 +2162,8 @@ class DbP5VodSection(DbSectionPage):
 
         self.body_stack.setCurrentWidget(self.skeleton)
         self.state_line.set("正在加载片库…", retry=False)
+        self._sync_scroll_status_pill()
+        self._sync_back_to_top_visibility()
 
         def _work(stop: Callable[[], bool]) -> Any:
             if stop():
@@ -2178,6 +2239,8 @@ class DbP5VodSection(DbSectionPage):
             )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state_line.set(f"加载失败：{msg}", retry=True)
+            self._sync_scroll_status_pill()
+            self._sync_back_to_top_visibility()
             return
 
         acct_info, catalog_page, total_pages, total_count = res
@@ -2225,6 +2288,8 @@ class DbP5VodSection(DbSectionPage):
                 )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.state_line.set(f"{_MODE_LABELS.get(mode, '全部片库')} · 第 {self._page} 页 · 共 0 条", retry=False)
+            self._sync_scroll_status_pill()
+            self._sync_back_to_top_visibility()
             return
 
         self.card_model.set_items(items)
@@ -2236,9 +2301,71 @@ class DbP5VodSection(DbSectionPage):
             f"{mode_lbl} · 第 {self._page}/{self._total_pages} 页 · 当前 {len(items)} 条（共 {self._total_count} 条）",
             retry=False,
         )
+        self._sync_scroll_status_pill()
+        self._sync_back_to_top_visibility()
         self._want_covers()
 
     # ------------------------------------------------------------------ automatic infinite scroll
+    def _sync_scroll_status_pill(self) -> None:
+        if self._db_section_shut:
+            return
+        pill = getattr(self, "scroll_status_pill", None)
+        if pill is None:
+            return
+        if self.body_stack.currentWidget() is not self.card_view or self.card_model.rowCount() <= 0:
+            pill.setText("")
+            pill.hide()
+            return
+        if self._append_worker is not None:
+            next_page = max(2, int(self._append_target_page or (max(1, int(self._page or 1)) + 1)))
+            text = f"正在加载第 {next_page} 页…"
+            state = "loading"
+        elif self._has_next:
+            text = SCROLL_STATUS_MORE
+            state = "more"
+        else:
+            text = SCROLL_STATUS_ALL_LOADED
+            state = "end"
+        pill.setText(text)
+        if pill.property("scrollState") != state:
+            pill.setProperty("scrollState", state)
+            st = pill.style()
+            if st is not None:
+                st.unpolish(pill)
+                st.polish(pill)
+        pill.show()
+
+    def _back_to_top_threshold_px(self) -> int:
+        vp_h = int(self.card_view.viewport().height())
+        if vp_h <= 0:
+            vp_h = max(200, int(self.card_view.height()))
+        return max(1, int(round(vp_h * _BACK_TO_TOP_VIEWPORTS)))
+
+    def _sync_back_to_top_visibility(self) -> bool:
+        if self._db_section_shut:
+            return False
+        btn = getattr(self, "back_to_top_btn", None)
+        if btn is None:
+            return False
+        show = False
+        if (
+            self.body_stack.currentWidget() is self.card_view
+            and self.card_model.rowCount() > 0
+        ):
+            sb = self.card_view.verticalScrollBar()
+            if int(sb.maximum()) > 0 and int(sb.value()) >= self._back_to_top_threshold_px():
+                show = True
+        btn.setVisible(show)
+        return show
+
+    def _on_back_to_top(self) -> None:
+        if self._db_section_shut:
+            return
+        self.card_view.scrollToTop()
+        self.card_view.verticalScrollBar().setValue(0)
+        self._sync_back_to_top_visibility()
+        self._want_covers()
+        self.card_view.setFocus()
     def _maybe_trigger_infinite_scroll(self, *, force_at_boundary: bool = False) -> bool:
         if (
             self._db_section_shut
@@ -2274,6 +2401,7 @@ class DbP5VodSection(DbSectionPage):
         query = self._query
         self._append_seq += 1
         seq = self._append_seq
+        self._append_target_page = next_page
         self._append_query_sig = (mode, query)
 
         mode_lbl = _MODE_LABELS.get(mode, "全部片库")
@@ -2304,6 +2432,7 @@ class DbP5VodSection(DbSectionPage):
 
         worker = FnWorker(_work, abandon=True)
         self._append_worker = worker
+        self._sync_scroll_status_pill()
         QObject.connect(
             worker,
             SIGNAL("done(PyObject,PyObject)"),
@@ -2337,12 +2466,14 @@ class DbP5VodSection(DbSectionPage):
             or self.body_stack.currentWidget() is not self.card_view
         ):
             return
+        self._append_target_page = 0
         self._append_query_sig = None
 
         if err is not None or res is None:
             msg = redact_log_text(str(err or "加载下一页失败"))
             self._retry_action = self._start_append_next_page
             self.state_line.set(f"加载下一页失败：{msg}", retry=True)
+            self._sync_scroll_status_pill()
             return
 
         catalog_page, total_pages, total_count = res
@@ -2410,6 +2541,8 @@ class DbP5VodSection(DbSectionPage):
             )
         else:
             self.state_line.set(f"{mode_lbl} · 已加载全部 {total_loaded} 条", retry=False)
+        self._sync_scroll_status_pill()
+        self._sync_back_to_top_visibility()
         self._want_covers()
 
     # ------------------------------------------------------------------ DPR-aware cover queue
@@ -2483,6 +2616,7 @@ class DbP5VodSection(DbSectionPage):
     def _on_cards_scrolled(self, *_args) -> None:
         if not self._db_section_shut:
             self._scroll_cover_timer.start(_SCROLL_COVER_THROTTLE_MS)
+            self._sync_back_to_top_visibility()
             self._maybe_trigger_infinite_scroll()
 
     def _on_scroll_cover_timeout(self) -> None:
@@ -2492,6 +2626,7 @@ class DbP5VodSection(DbSectionPage):
     def _on_card_metrics_changed(self, *_args) -> None:
         if not self._db_section_shut and self.isVisible():
             self._scroll_cover_timer.start(0)
+            self._sync_back_to_top_visibility()
 
     # ------------------------------------------------------------------ local cache & offline download
     def _cache_manager(self) -> Any:
@@ -2592,8 +2727,21 @@ class DbP5VodSection(DbSectionPage):
             return None
         return _is_valid_local_media_file(found)
 
+    def cached_badge_for_item(self, item: Any) -> str:
+        """Return ``'本地直放'`` badge label when ``item`` is cached locally."""
+        if item is None or not self._cached_card_keys:
+            return ""
+        vid = str(getattr(item, "video_id", "") or "").strip()
+        url = str(getattr(item, "url", "") or "").strip()
+        if (
+            (vid and (vid in self._cached_card_keys or f"{KEY}:{vid}" in self._cached_card_keys))
+            or (url and url in self._cached_card_keys)
+        ):
+            return LOCAL_DIRECT_PLAY_BADGE
+        return ""
+
     def refresh_cache_badges(self) -> set[str]:
-        """Synchronize '已缓存' badges onto the card grid and update active queue count."""
+        """Synchronize '已缓存' and '本地直放' badges onto the card grid and update active queue count."""
         if self._db_section_shut:
             return set()
         mgr = self._cache_manager()
@@ -2622,6 +2770,8 @@ class DbP5VodSection(DbSectionPage):
                     url = str(getattr(item, "url", "") or "").strip()
                     if url:
                         cached_keys.add(url)
+        keys_changed = cached_keys != self._cached_card_keys
+        self._cached_card_keys = set(cached_keys)
         applied = False
         for target in (self.card_view, self.card_model):
             setter = getattr(target, "set_cached_keys", None)
@@ -2631,7 +2781,7 @@ class DbP5VodSection(DbSectionPage):
                     applied = True
                 except Exception:  # noqa: BLE001
                     pass
-        if applied:
+        if applied or keys_changed:
             try:
                 self.card_view.viewport().update()
             except RuntimeError:
@@ -3488,6 +3638,9 @@ class DbP5VodSection(DbSectionPage):
 
 __all__ = [
     "KEY",
+    "LOCAL_DIRECT_PLAY_BADGE",
+    "SCROLL_STATUS_ALL_LOADED",
+    "SCROLL_STATUS_MORE",
     "DbP5AccountDialog",
     "DbP5VodSection",
     "mount_p5vod_section",

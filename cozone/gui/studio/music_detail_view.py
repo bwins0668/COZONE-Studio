@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from .motion import ShimmerSkeleton
 from .skeleton_views import retire_layout_widget
+from . import theme as _theme_mod
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
 
@@ -39,9 +40,26 @@ _ART_SCRIM_PEARL: str = TOKENS["obsidian"]["accent"]
 _ART_SCRIM_PLATINUM: str = TOKENS["obsidian"]["accent_pressed"]
 
 
+def _qss_label(color: str) -> str:
+    return f"color: {color}; background: transparent; border: none;"
+
+
+def _ensure_fg_contrast(fg: str, bg: str, *, min_ratio: float = 4.5) -> str:
+    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
+    if callable(fn):
+        try:
+            res = fn(fg, bg, min_ratio=min_ratio)
+            return res.name() if isinstance(res, QColor) else str(res)
+        except Exception:
+            pass
+    return fg
+
+
 def _primary_fg() -> str:
     """Foreground color matching theme.py QPushButton[tier='primary'] across all 4 themes."""
-    return studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+    bg = studio_theme.token("text")
+    fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+    return _ensure_fg_contrast(fg, bg, min_ratio=4.5)
 
 
 def _normalize_quality_tier(tier: str) -> str:
@@ -340,7 +358,7 @@ class _TrackRowButton(QFrame):
         self.setFixedHeight(42)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setContentsMargins(12, 4, 12, 4)
         lay.setSpacing(8)
 
         self._num_lbl = QLabel(number_label, self)
@@ -389,9 +407,10 @@ class _TrackRowButton(QFrame):
     def refresh_theme(self) -> None:
         text_c = studio_theme.token("text")
         muted_c = studio_theme.token("muted")
-        self._title_lbl.setStyleSheet(f"color: {text_c}; background: transparent; border: none;")
-        self._num_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
-        self._dur_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
+        self._title_lbl.setStyleSheet(_qss_label(text_c))
+        muted_qss = _qss_label(muted_c)
+        self._num_lbl.setStyleSheet(muted_qss)
+        self._dur_lbl.setStyleSheet(muted_qss)
         if self._spec_lbl is not None:
             self._spec_lbl.setStyleSheet(
                 f"color: {text_c}; "
@@ -485,7 +504,7 @@ class AlbumDetailView(QWidget):
         self._unbind_theme: Any = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(12, 6, 12, 8)
         root.setSpacing(10)
 
         # Top navigation strip
@@ -521,7 +540,7 @@ class AlbumDetailView(QWidget):
 
         body = QWidget(scroll)
         body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(0, 0, 4, 16)
+        body_lay.setContentsMargins(0, 2, 6, 16)
         body_lay.setSpacing(12)
 
         # Hero Card
@@ -782,24 +801,23 @@ class AlbumDetailView(QWidget):
     def apply_theme(self, *_args) -> None:
         text_c = studio_theme.token("text")
         muted_c = studio_theme.token("muted")
+        text_qss = _qss_label(text_c)
+        muted_qss = _qss_label(muted_c)
         self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
         self.play_highest_btn.setIcon(
             studio_theme.icon("play", size=14, color_override=_primary_fg())
         )
-        self.title_lbl.setStyleSheet(f"color: {text_c}; background: transparent; border: none;")
-        self.artist_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
-        self.breadcrumb_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
-        self.track_count_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
+        self.title_lbl.setStyleSheet(text_qss)
+        for lbl in (self.artist_lbl, self.breadcrumb_lbl, self.track_count_lbl):
+            lbl.setStyleSheet(muted_qss)
         self.telemetry_frame.setStyleSheet(
             f"QFrame {{ background: {studio_theme.token('input')}; "
             f"border: 1px solid {studio_theme.token('border')}; border-radius: 10px; }}"
         )
-        cap_qss = f"border: none; background: transparent; color: {muted_c};"
         for cap_lbl in self._telemetry_captions:
-            cap_lbl.setStyleSheet(cap_qss)
-        val_qss = f"border: none; background: transparent; color: {text_c};"
+            cap_lbl.setStyleSheet(muted_qss)
         for val_lbl in self._telemetry_labels.values():
-            val_lbl.setStyleSheet(val_qss)
+            val_lbl.setStyleSheet(text_qss)
         self._apply_status_theme()
         for row in self._track_rows:
             try:

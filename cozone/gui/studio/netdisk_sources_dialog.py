@@ -62,6 +62,13 @@ from ...core.netdisk_source_health import (
     sync_remote_netdisk_feed,
 )
 from ..qthreads import FnWorker, disconnect_all, release
+from .discover_admission import (
+    _ensure_wcag_fg as _ensure_wcag_fg,
+    _relative_luminance as _relative_luminance,
+    _srgb_luminance as _srgb_luminance,
+    _theme_table_bg_hexes as _theme_table_bg_hexes,
+    _wcag_contrast as _wcag_contrast,
+)
 from .theme import mono_font, platform_accent, studio_theme
 from .widgets import (
     StatusBadge,
@@ -84,49 +91,6 @@ _KIND_LABELS = {
     "rss_atom_web": "RSS / Atom 订阅汇总",
     "discourse_api": "Discourse 社区 JSON",
 }
-
-def _srgb_luminance(color: QColor) -> float:
-    rgb = (color.red() / 255.0, color.green() / 255.0, color.blue() / 255.0)
-    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
-    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
-
-
-def _wcag_contrast(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _srgb_luminance(fg), _srgb_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _theme_table_bg_hexes() -> tuple[str, ...]:
-    return (
-        studio_theme.token("surface"),
-        studio_theme.token("card"),
-        studio_theme.token("card2"),
-    )
-
-
-def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | None = None, *, min_ratio: float = 4.6) -> QColor:
-    """Calibrate *fg_hex* toward theme primary text only when needed to satisfy WCAG AA >= 4.5:1."""
-    fg = QColor(fg_hex)
-    bgs = [QColor(b) for b in (bg_hexes if bg_hexes is not None else _theme_table_bg_hexes()) if b]
-    if not bgs or all(_wcag_contrast(fg, bg) >= min_ratio for bg in bgs):
-        return fg
-    anchor = QColor(studio_theme.token("text"))
-    lo, hi = 0.0, 1.0
-    best = anchor
-    for _ in range(12):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(fg.red() + (anchor.red() - fg.red()) * mid)),
-            int(round(fg.green() + (anchor.green() - fg.green()) * mid)),
-            int(round(fg.blue() + (anchor.blue() - fg.blue()) * mid)),
-        )
-        if all(_wcag_contrast(cand, bg) >= min_ratio for bg in bgs):
-            best = cand
-            hi = mid
-        else:
-            lo = mid
-    return best
 
 
 def _resolved_hit_code(hit: NetdiskHit) -> str:

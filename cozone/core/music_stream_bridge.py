@@ -13,6 +13,7 @@ Bridges HiResAlbumDetail (from cnhires / HiResSiteTemplate) into:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import base64
@@ -37,7 +38,7 @@ import requests
 
 from ..engines.netdisk import NetdiskFile, NetdiskHttp, pwd_from_query, text_unpack_pwd
 from . import archive_extract, cue_sheet, netdisk_preview, router
-from .audio_quality import AudioQuality
+from .audio_quality import AudioQuality, MAX_BIT_DEPTH, MAX_SAMPLE_RATE
 from .hires_site_template import HiResAlbumDetail, HiResNetdiskMirror
 
 LOSSLESS_AUDIO_EXTS: frozenset[str] = frozenset(("dsf", "dff", "flac", "wav", "ape", "alac", "aiff", "aif"))
@@ -81,6 +82,10 @@ _MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
 _MAX_SLICE_BYTES = 512 * 1024 * 1024
 MAX_ROLLING_CACHE_BYTES = 384 * 1024 * 1024
 MAX_ROLLING_CACHE_TRACKS = 12
+MAX_INMEM_CHUNK_BUFFER_BYTES = 16 * 1024 * 1024
+MAX_INMEM_SINGLE_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_PROBE_BUFFER_BYTES = 512 * 1024
+MAX_ZIP_MEMBER_READ_BYTES = 8 * 1024 * 1024
 _DEFAULT_UNPACK_PASSWORDS: tuple[str, ...] = ("cndsd.com", "cnhires.com", "cnhifi.net", "cnhifi")
 _NAT_SPLIT_RE = re.compile(r"(\d+)")
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
@@ -92,6 +97,7 @@ _ACTIVE_TEMP_PATHS: set[Path] = set()
 _log = logging.getLogger("cozone.music_stream_bridge")
 _BUSY_WINERRORS = (5, 32, 33)
 _FULL_WINERRORS = (39, 112)
+_CUE_FILE_LINE_RE = re.compile(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))\s+.*$', re.I)
 _CUE_INDEX_LINE_RE = re.compile(r"^\s*INDEX\s+(\d{1,2})\s+(\d{1,4}):(\d{1,2}):(\d{1,2})\s*$", re.I)
 _CUE_TRACK_LINE_RE = re.compile(r"^\s*TRACK\s+(\d{1,3})\s+([A-Z0-9/_-]+)\s*$", re.I)
 _BINARY_MAGIC_PREFIXES: tuple[bytes, ...] = (
@@ -113,6 +119,150 @@ _CORRUPT_AUDIO_TEXT_PREFIXES: tuple[bytes, ...] = (
     b'{"errno"',
     b'{"code"',
 )
+
+
+class BoundedChunkBuffer:
+    """Thread-safe in-memory chunk buffer with a strict LRU byte cap.
+
+    Guarantees ``total_bytes <= max_bytes`` across arbitrarily long lossless
+    listening sessions by rejecting oversized chunks and evicting least-recently
+    used entries on insertion or cap resize.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int = MAX_INMEM_CHUNK_BUFFER_BYTES,
+        *,
+        max_entry_bytes: int = MAX_INMEM_SINGLE_CHUNK_BYTES,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._max_bytes = max(0, int(max_bytes))
+        self._max_entry_bytes = max(0, min(self._max_bytes, int(max_entry_bytes)))
+        self._entries: OrderedDict[str, tuple[bytes, dict[str, str]]] = OrderedDict()
+        self._total_bytes: int = 0
+        self._hits: int = 0
+        self._misses: int = 0
+        self._evictions: int = 0
+        self._oversize_rejects: int = 0
+
+    @property
+    def max_bytes(self) -> int:
+        with self._lock:
+            return self._max_bytes
+
+    @property
+    def max_entry_bytes(self) -> int:
+        with self._lock:
+            return self._max_entry_bytes
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    @property
+    def entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def __len__(self) -> int:
+        return self.entry_count
+
+    def get(self, key: str) -> tuple[bytes, dict[str, str]] | None:
+        if not key:
+            return None
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                self._misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            data, meta = hit
+            return data, dict(meta)
+
+    def put(self, key: str, data: bytes | bytearray, meta: dict[str, str] | None = None) -> bool:
+        if not key:
+            return False
+        raw = bytes(data)
+        size = len(raw)
+        clean_meta = {str(k): str(v) for k, v in (meta or {}).items()}
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes = max(0, self._total_bytes - len(old[0]))
+            if self._max_bytes <= 0 or size > self._max_bytes or size > self._max_entry_bytes:
+                self._oversize_rejects += 1
+                return False
+            self._entries[key] = (raw, clean_meta)
+            self._total_bytes += size
+            while self._total_bytes > self._max_bytes and self._entries:
+                _ev_k, (ev_data, _ev_meta) = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - len(ev_data))
+                self._evictions += 1
+            return True
+
+    def remove(self, key: str) -> bool:
+        if not key:
+            return False
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is None:
+                return False
+            self._total_bytes = max(0, self._total_bytes - len(old[0]))
+            return True
+
+    def resize(self, max_bytes: int, *, max_entry_bytes: int | None = None) -> int:
+        with self._lock:
+            self._max_bytes = max(0, int(max_bytes))
+            if max_entry_bytes is None:
+                self._max_entry_bytes = min(self._max_entry_bytes, self._max_bytes)
+            else:
+                self._max_entry_bytes = max(0, min(self._max_bytes, int(max_entry_bytes)))
+            evicted = 0
+            for k in list(self._entries.keys()):
+                if len(self._entries[k][0]) > self._max_entry_bytes:
+                    ev_data, _ = self._entries.pop(k)
+                    self._total_bytes = max(0, self._total_bytes - len(ev_data))
+                    self._evictions += 1
+                    evicted += 1
+            while self._total_bytes > self._max_bytes and self._entries:
+                _ev_k, (ev_data, _ev_meta) = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - len(ev_data))
+                self._evictions += 1
+                evicted += 1
+            return evicted
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "total_bytes": self._total_bytes,
+                "max_bytes": self._max_bytes,
+                "max_entry_bytes": self._max_entry_bytes,
+                "entry_count": len(self._entries),
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "oversize_rejects": self._oversize_rejects,
+            }
+
+
+_CHUNK_BUFFER_CACHE = BoundedChunkBuffer()
+
+
+def get_chunk_buffer_stats() -> dict[str, int]:
+    """Return current telemetry for the shared bounded in-memory chunk buffer."""
+    return _CHUNK_BUFFER_CACHE.stats()
+
+
+def clear_chunk_buffer_cache() -> None:
+    """Release all cached in-memory range chunks immediately."""
+    _CHUNK_BUFFER_CACHE.clear()
 
 
 class ArchiveParseError(ValueError):
@@ -479,10 +629,43 @@ def decode_cue_bytes_detected(raw: bytes) -> tuple[str, str]:
     )
 
 
-def _probe_audio_bytes_duration_ms(head: bytes) -> int:
-    """Extract exact PCM duration in milliseconds from a FLAC STREAMINFO or WAV RIFF header."""
-    if not head or len(head) < 26:
-        return 0
+def _normalize_audio_codec_from_ext(ext_or_name: str) -> str:
+    ext = _ext_of(ext_or_name) if "." in str(ext_or_name or "") else str(ext_or_name or "").strip().lower().lstrip(".")
+    if ext in ("dsf", "dff", "dsd"):
+        return "dsd"
+    if ext in ("aif", "aiff"):
+        return "aiff"
+    return ext
+
+
+def _extract_cue_file_codec(text: str) -> str:
+    for raw_line in str(text or "").splitlines():
+        m = _CUE_FILE_LINE_RE.match(raw_line)
+        if m:
+            fname = str(m.group(1) or m.group(2) or "").strip()
+            codec = _normalize_audio_codec_from_ext(fname)
+            if codec:
+                return codec
+    return ""
+
+
+def _probe_audio_bytes_info(head: bytes, *, ext_hint: str = "") -> dict[str, object]:
+    """Extract codec, sample_rate, bit_depth, channels and duration_ms from lossless headers.
+
+    Supports FLAC STREAMINFO, WAV RIFF/WAVE, DSF, DFF (DSDIFF), and APE (Monkey's Audio).
+    """
+    info: dict[str, object] = {
+        "codec": _normalize_audio_codec_from_ext(ext_hint),
+        "sample_rate": 0,
+        "bit_depth": 0,
+        "channels": 0,
+        "duration_ms": 0,
+    }
+    if not head or len(head) < 16:
+        if info["codec"] == "dsd":
+            info["bit_depth"] = 1
+        return info
+
     pos = 0
     if head[:3] == b"ID3" and len(head) >= 10:
         sz = (
@@ -492,7 +675,10 @@ def _probe_audio_bytes_duration_ms(head: bytes) -> int:
             | (head[9] & 0x7F)
         )
         pos = 10 + sz
+
+    # 1. FLAC STREAMINFO
     if pos + 42 <= len(head) and head[pos : pos + 4] == b"fLaC":
+        info["codec"] = "flac"
         bpos = pos + 4
         for _ in range(8):
             if bpos + 4 > len(head):
@@ -503,16 +689,23 @@ def _probe_audio_bytes_duration_ms(head: bytes) -> int:
             if btype == 0 and blen >= 18 and bpos + 22 <= len(head):
                 packed = int.from_bytes(head[bpos + 14 : bpos + 22], "big")
                 sample_rate = (packed >> 44) & 0xFFFFF
+                channels = ((packed >> 41) & 0x7) + 1
+                bit_depth = ((packed >> 36) & 0x1F) + 1
                 total_samples = packed & 0xFFFFFFFFF
+                info["sample_rate"] = int(sample_rate)
+                info["channels"] = int(channels)
+                info["bit_depth"] = int(bit_depth)
                 if sample_rate > 0 and total_samples > 0:
-                    return int(round((total_samples * 1000.0) / float(sample_rate)))
-                return 0
+                    info["duration_ms"] = int(round((total_samples * 1000.0) / float(sample_rate)))
+                return info
             bpos += 4 + blen
             if is_last:
                 break
-        return 0
+        return info
 
+    # 2. WAV RIFF/WAVE
     if len(head) >= 44 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        info["codec"] = "wav"
         cpos = 12
         byte_rate = 0
         data_size = 0
@@ -520,31 +713,98 @@ def _probe_audio_bytes_duration_ms(head: bytes) -> int:
             cid = head[cpos : cpos + 4]
             csz = struct.unpack_from("<I", head, cpos + 4)[0]
             if cid == b"fmt " and csz >= 16 and cpos + 24 <= len(head):
-                _fmt, _ch, sr, br, block_align, _bps = struct.unpack_from("<HHIIHH", head, cpos + 8)
+                _fmt, ch, sr, br, block_align, bps = struct.unpack_from("<HHIIHH", head, cpos + 8)
+                info["channels"] = int(ch)
+                info["sample_rate"] = int(sr)
+                info["bit_depth"] = int(bps)
                 byte_rate = int(br) if br > 0 else int(sr * block_align)
             elif cid == b"data" and csz > 0:
                 data_size = int(csz)
             if byte_rate > 0 and data_size > 0:
-                return int(round((data_size * 1000.0) / float(byte_rate)))
+                info["duration_ms"] = int(round((data_size * 1000.0) / float(byte_rate)))
+                return info
             if csz <= 0:
                 break
             cpos += 8 + csz + (csz & 1)
-    return 0
+        return info
+
+    # 3. DSF (DSD Stream File)
+    if len(head) >= 72 and head[:4] == b"DSD " and head[28:32] == b"fmt ":
+        ch = int(struct.unpack_from("<I", head, 52)[0])
+        sr = int(struct.unpack_from("<I", head, 56)[0])
+        bps = int(struct.unpack_from("<I", head, 60)[0]) or 1
+        sample_count = int(struct.unpack_from("<Q", head, 64)[0])
+        info["codec"] = "dsd"
+        info["channels"] = ch
+        info["sample_rate"] = sr
+        info["bit_depth"] = bps
+        if sr > 0 and sample_count > 0:
+            info["duration_ms"] = int(round((sample_count * 1000.0) / float(sr)))
+        return info
+
+    # 4. DFF (DSDIFF)
+    if len(head) >= 24 and head[:4] == b"FRM8" and head[12:16] == b"DSD ":
+        info["codec"] = "dsd"
+        info["bit_depth"] = 1
+        fs_idx = head.find(b"FS  ", 16)
+        if fs_idx >= 0 and fs_idx + 16 <= len(head):
+            info["sample_rate"] = int(struct.unpack_from(">I", head, fs_idx + 12)[0])
+        return info
+
+    # 5. APE (Monkey's Audio)
+    if len(head) >= 32 and head[:4] == b"MAC ":
+        info["codec"] = "ape"
+        ver = int(struct.unpack_from("<H", head, 4)[0])
+        if ver >= 3980 and len(head) >= 52:
+            desc_bytes = int(struct.unpack_from("<I", head, 8)[0])
+            hdr_off = desc_bytes if (32 <= desc_bytes <= len(head) - 24) else 52
+            if hdr_off + 24 <= len(head):
+                _comp, _flags, blocks_per_frame, final_blocks, total_frames, bps, ch, sr = struct.unpack_from(
+                    "<HHIIIHHI", head, hdr_off
+                )
+                info["bit_depth"] = int(bps)
+                info["channels"] = int(ch)
+                info["sample_rate"] = int(sr)
+                if sr > 0 and total_frames > 0:
+                    total_samples = (total_frames - 1) * blocks_per_frame + final_blocks
+                    if total_samples > 0:
+                        info["duration_ms"] = int(round((total_samples * 1000.0) / float(sr)))
+        else:
+            _comp, flags, ch, sr = struct.unpack_from("<HHHI", head, 6)
+            info["channels"] = int(ch)
+            info["sample_rate"] = int(sr)
+            info["bit_depth"] = 24 if (flags & 0x08) else (8 if (flags & 0x01) else 16)
+        return info
+
+    if info["codec"] == "dsd" and not info["bit_depth"]:
+        info["bit_depth"] = 1
+    return info
 
 
-def probe_audio_duration_ms(audio_path: Path | str | None) -> int:
-    """Fast stdlib header probe returning exact duration in ms for FLAC/WAV images (0 if unknown)."""
+def probe_audio_header_info(audio_path: Path | str | None) -> dict[str, object]:
+    """Fast stdlib header probe returning codec/sample_rate/bit_depth/channels/duration_ms."""
     if not audio_path:
-        return 0
+        return {"codec": "", "sample_rate": 0, "bit_depth": 0, "channels": 0, "duration_ms": 0}
     p = Path(audio_path)
+    ext_hint = _ext_of(p.name)
     if not p.is_file():
-        return 0
+        return _probe_audio_bytes_info(b"", ext_hint=ext_hint)
     try:
         with open(p, "rb") as fh:
             head = fh.read(16384)
     except OSError:
-        return 0
-    return _probe_audio_bytes_duration_ms(head)
+        return _probe_audio_bytes_info(b"", ext_hint=ext_hint)
+    return _probe_audio_bytes_info(head, ext_hint=ext_hint)
+
+
+def _probe_audio_bytes_duration_ms(head: bytes) -> int:
+    """Extract exact PCM/DSD duration in milliseconds from a lossless audio header."""
+    return int(_probe_audio_bytes_info(head).get("duration_ms") or 0)
+
+
+def probe_audio_duration_ms(audio_path: Path | str | None) -> int:
+    """Fast stdlib header probe returning exact duration in ms for lossless images (0 if unknown)."""
+    return int(probe_audio_header_info(audio_path).get("duration_ms") or 0)
 
 
 def cue_timecode_to_ms(mm: int | str, ss: int | str | None = None, ff: int | str | None = None) -> int:
@@ -647,12 +907,25 @@ def parse_virtual_cue_tracks(
     sheet, enc = parse_cue_bytes_strict(raw_bytes, cue_path=cue_path, total_duration_ms=eff_total_ms)
     if eff_audio is None and sheet.audio_path is not None and sheet.audio_path.is_file():
         eff_audio = sheet.audio_path.resolve()
+    audio_info = probe_audio_header_info(eff_audio) if eff_audio is not None else {
+        "codec": "",
+        "sample_rate": 0,
+        "bit_depth": 0,
+        "channels": 0,
+        "duration_ms": 0,
+    }
     if eff_total_ms is None and eff_audio is not None and sheet.tracks and sheet.tracks[-1].end_ms is None:
-        probed = probe_audio_duration_ms(eff_audio)
+        probed = int(audio_info.get("duration_ms") or 0)
         if probed > sheet.tracks[-1].start_ms:
             eff_total_ms = probed
             text_decoded, _ = decode_cue_bytes_detected(raw_bytes)
             sheet = cue_sheet.parse_cue_text(text_decoded, cue_path=cue_path, total_duration_ms=eff_total_ms)
+    if not audio_info.get("codec"):
+        try:
+            text_for_codec, _ = decode_cue_bytes_detected(raw_bytes)
+            audio_info["codec"] = _extract_cue_file_codec(text_for_codec)
+        except ArchiveParseError:
+            pass
 
     cue_str = str(sheet.cue_path) if sheet.cue_path is not None else (str(cue_path) if cue_path is not None else "")
     tracks_out: list[dict[str, object]] = []
@@ -686,6 +959,9 @@ def parse_virtual_cue_tracks(
         "performer": sheet.performer,
         "cue_path": cue_str,
         "audio_path": str(eff_audio) if eff_audio is not None else "",
+        "codec": str(audio_info.get("codec") or ""),
+        "sample_rate": int(audio_info.get("sample_rate") or 0),
+        "bit_depth": int(audio_info.get("bit_depth") or 0),
         "total_duration_ms": int(eff_total_ms or (tracks_out[-1]["end_ms"] if tracks_out else 0) or 0),
         "tracks": tracks_out,
     }
@@ -743,11 +1019,28 @@ def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]
     }
 
 
-def _read_zip_member_bytes(zf: zipfile.ZipFile, info: zipfile.ZipInfo, passwords: Sequence[str]) -> bytes:
-    """Read a ZIP member supporting plain, ZipCrypto, and WinZip AES-128/192/256 encryption."""
+def _read_zip_member_bytes(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    passwords: Sequence[str],
+    *,
+    max_bytes: int = MAX_ZIP_MEMBER_READ_BYTES,
+) -> bytes:
+    """Read a ZIP member supporting plain, ZipCrypto, and WinZip AES-128/192/256 with a strict byte cap."""
+    cap = max(4096, int(max_bytes or MAX_ZIP_MEMBER_READ_BYTES))
+    if int(getattr(info, "file_size", 0) or 0) > cap:
+        raise ArchiveParseError("corrupt_archive", f"压缩包条目体积超过安全读取上限（{info.filename}）")
+
+    def _bounded_open_read(pwd_bytes: bytes | None = None) -> bytes:
+        with zf.open(info, "r", pwd=pwd_bytes) as fh:
+            data = fh.read(cap + 1)
+        if len(data) > cap:
+            raise ArchiveParseError("corrupt_archive", f"压缩包条目解压后超出安全读取上限（{info.filename}）")
+        return data
+
     encrypted = bool(info.flag_bits & 0x1)
     if not encrypted:
-        return zf.read(info)
+        return _bounded_open_read(None)
     if info.compress_type == 99:
         for pwd in passwords:
             try:
@@ -762,10 +1055,12 @@ def _read_zip_member_bytes(zf: zipfile.ZipFile, info: zipfile.ZipInfo, passwords
                     )
                     target = out_dir / Path(info.filename).name
                     if target.is_file():
-                        return target.read_bytes()
+                        with open(target, "rb") as fh:
+                            return fh.read(cap)
                     for cand in out_dir.rglob("*"):
                         if cand.is_file() and cand.name.casefold() == Path(info.filename).name.casefold():
-                            return cand.read_bytes()
+                            with open(cand, "rb") as fh:
+                                return fh.read(cap)
             except ValueError as exc:
                 if "密码" in str(exc) or "HMAC" in str(exc) or "加密" in str(exc):
                     continue
@@ -777,7 +1072,7 @@ def _read_zip_member_bytes(zf: zipfile.ZipFile, info: zipfile.ZipInfo, passwords
         )
     for pwd in passwords:
         try:
-            return zf.read(info, pwd=pwd.encode("utf-8"))
+            return _bounded_open_read(pwd.encode("utf-8"))
         except (RuntimeError, zipfile.BadZipFile):
             continue
     raise ArchiveParseError(
@@ -819,11 +1114,23 @@ def inspect_local_archive_or_cue(
             return inspect_local_archive_or_cue(cue_files[0], passwords=passwords, stop=stop)
         audios = _scan_extracted_audio(path)
         if audios:
+            first_info = probe_audio_header_info(audios[0])
             return {
                 "kind": "directory",
                 "encoding": "",
+                "audio_path": str(audios[0]),
+                "codec": str(first_info.get("codec") or _normalize_audio_codec_from_ext(audios[0].name)),
+                "sample_rate": int(first_info.get("sample_rate") or 0),
+                "bit_depth": int(first_info.get("bit_depth") or 0),
                 "tracks": [
-                    {"index": i + 1, "title": p.stem, "name": p.name, "ext": _ext_of(p.name), "duration_sec": 0}
+                    {
+                        "index": i + 1,
+                        "title": p.stem,
+                        "name": p.name,
+                        "ext": _ext_of(p.name),
+                        "local_path": str(p),
+                        "duration_sec": int(round(probe_audio_duration_ms(p) / 1000.0)),
+                    }
                     for i, p in enumerate(audios)
                 ],
             }
@@ -870,24 +1177,53 @@ def inspect_local_archive_or_cue(
             if cue_infos:
                 cue_raw = _read_zip_member_bytes(zf, cue_infos[0], cand_pwds)
                 probed_zip_ms: int | None = None
-                if len(audio_infos) == 1 and not (audio_infos[0].flag_bits & 0x1):
-                    try:
-                        with zf.open(audio_infos[0], "r") as afh:
-                            dur_cand = _probe_audio_bytes_duration_ms(afh.read(16384))
-                            if dur_cand > 0:
-                                probed_zip_ms = dur_cand
-                    except (OSError, RuntimeError, zipfile.BadZipFile):
-                        probed_zip_ms = None
+                zip_audio_info: dict[str, object] = {}
+                if audio_infos:
+                    primary_audio = audio_infos[0]
+                    zip_audio_info = _probe_audio_bytes_info(b"", ext_hint=_ext_of(primary_audio.filename))
+                    if not (primary_audio.flag_bits & 0x1):
+                        try:
+                            with zf.open(primary_audio, "r") as afh:
+                                zip_audio_info = _probe_audio_bytes_info(
+                                    afh.read(16384),
+                                    ext_hint=_ext_of(primary_audio.filename),
+                                )
+                                dur_cand = int(zip_audio_info.get("duration_ms") or 0)
+                                if len(audio_infos) == 1 and dur_cand > 0:
+                                    probed_zip_ms = dur_cand
+                        except (OSError, RuntimeError, zipfile.BadZipFile):
+                            probed_zip_ms = None
                 parsed_cue = parse_virtual_cue_tracks(cue_raw, total_duration_ms=probed_zip_ms)
                 parsed_cue["kind"] = "zip_cue"
                 parsed_cue["archive_path"] = str(path)
+                if zip_audio_info.get("codec"):
+                    parsed_cue["codec"] = str(zip_audio_info["codec"])
+                if int(zip_audio_info.get("sample_rate") or 0) > 0:
+                    parsed_cue["sample_rate"] = int(zip_audio_info["sample_rate"])
+                if int(zip_audio_info.get("bit_depth") or 0) > 0:
+                    parsed_cue["bit_depth"] = int(zip_audio_info["bit_depth"])
                 return parsed_cue
 
             if audio_infos:
                 audio_infos.sort(key=lambda i: _natural_key(i.filename))
+                first_ai = audio_infos[0]
+                zip_audio_info = _probe_audio_bytes_info(b"", ext_hint=_ext_of(first_ai.filename))
+                if not (first_ai.flag_bits & 0x1):
+                    try:
+                        with zf.open(first_ai, "r") as afh:
+                            zip_audio_info = _probe_audio_bytes_info(
+                                afh.read(16384),
+                                ext_hint=_ext_of(first_ai.filename),
+                            )
+                    except (OSError, RuntimeError, zipfile.BadZipFile):
+                        pass
                 return {
                     "kind": "zip_audio",
                     "encoding": "",
+                    "archive_path": str(path),
+                    "codec": str(zip_audio_info.get("codec") or _normalize_audio_codec_from_ext(first_ai.filename)),
+                    "sample_rate": int(zip_audio_info.get("sample_rate") or 0),
+                    "bit_depth": int(zip_audio_info.get("bit_depth") or 0),
                     "tracks": [
                         {
                             "index": idx + 1,
@@ -1228,12 +1564,24 @@ def _default_range_get(
     proxy: str | None = None,
     stop=None,
     max_bytes: int = _MAX_CD_BYTES,
+    use_chunk_cache: bool = True,
+    chunk_buffer: BoundedChunkBuffer | None = None,
 ) -> tuple[bytes, dict[str, str]]:
     req_headers = dict(headers)
     req_headers["Range"] = range_header
     read_to = max(2.0, min(float(timeout or 10.0), 10.0))
     deadline = time.monotonic() + max(4.0, min(read_to + 4.0, 14.0))
     cap = max(1024, int(max_bytes or _MAX_CD_BYTES))
+    buf_cache = chunk_buffer if chunk_buffer is not None else _CHUNK_BUFFER_CACHE
+    cache_key = ""
+    if use_chunk_cache and buf_cache.max_bytes > 0:
+        auth_sig = f"{req_headers.get('Cookie', '')}|{req_headers.get('Authorization', '')}"
+        cache_key = hashlib.sha256(f"{url}|{range_header}|{proxy or ''}|{auth_sig}".encode("utf-8", "ignore")).hexdigest()
+        cached = buf_cache.get(cache_key)
+        if cached is not None:
+            c_bytes, c_hdrs = cached
+            if len(c_bytes) <= cap:
+                return c_bytes, c_hdrs
     sess = _make_http_session(proxy)
     try:
         with sess.get(url, headers=req_headers, stream=True, timeout=(5.0, read_to)) as resp:
@@ -1255,9 +1603,14 @@ def _default_range_get(
                 if not chunk:
                     continue
                 if len(buf) + len(chunk) > cap:
+                    buf.clear()
                     raise ValueError("远程 ZIP Range 响应体积超过安全上限")
                 buf.extend(chunk)
-            return bytes(buf), norm_hdrs
+            payload = bytes(buf)
+            buf.clear()
+            if cache_key and resp.status_code == 206 and payload:
+                buf_cache.put(cache_key, payload, norm_hdrs)
+            return payload, norm_hdrs
     finally:
         sess.close()
 
@@ -2079,14 +2432,17 @@ def _download_range_parallel(
                 if total_len <= 0 and m_cr.group(3) != "*":
                     total_len = max(0, int(m_cr.group(3)) - start)
             first_buf = bytearray()
+            probe_mem_cap = min(max_total_bytes, max(first_len + 65536, MAX_PROBE_BUFFER_BYTES))
             for chunk in resp.iter_content(chunk_size=32 * 1024):
                 _check_stop(stop)
                 if not chunk:
                     continue
-                first_buf.extend(chunk)
-                if len(first_buf) > max(first_len + 65536, max_total_bytes):
+                if len(first_buf) + len(chunk) > probe_mem_cap:
+                    first_buf.clear()
                     raise ValueError("远程 Range 分片体积异常")
+                first_buf.extend(chunk)
             if expect_sig and not bytes(first_buf).startswith(expect_sig):
+                first_buf.clear()
                 raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
             if known_slice > 0 and len(first_buf) > known_slice:
                 del first_buf[known_slice:]
@@ -2096,7 +2452,9 @@ def _download_range_parallel(
 
     if total_len <= 0:
         if len(first_buf) < first_len:
-            _atomic_write_bytes(out_path, bytes(first_buf), expect_sig=expect_sig)
+            raw_small = bytes(first_buf)
+            first_buf.clear()
+            _atomic_write_bytes(out_path, raw_small, expect_sig=expect_sig)
             return written_box[0]
         # Server returned 206 with unknown total length (bytes 0-262143/* or missing Content-Range)
         # AND filled the entire 256 KB probe window -> stream remainder sequentially into temp, then os.replace.
@@ -2106,6 +2464,7 @@ def _download_range_parallel(
             try:
                 with open(stage_path, "wb") as out_fh:
                     out_fh.write(first_buf)
+                    first_buf.clear()
                     _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
                     sess_rem = _make_http_session(proxy)
                     try:
@@ -2171,9 +2530,12 @@ def _download_range_parallel(
         return written_box[0]
 
     if written_box[0] >= total_len:
-        _atomic_write_bytes(out_path, bytes(first_buf[:total_len]), expect_sig=expect_sig)
+        raw_fit = bytes(first_buf[:total_len])
+        first_buf.clear()
+        _atomic_write_bytes(out_path, raw_fit, expect_sig=expect_sig)
         return written_box[0]
     if total_len > max_total_bytes:
+        first_buf.clear()
         raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
 
     # Step 2: Build remaining segments for up to 16 parallel HTTP Range workers
@@ -2202,6 +2564,7 @@ def _download_range_parallel(
         try:
             with open(stage_path, "w+b") as out_fh:
                 out_fh.write(first_buf)
+                first_buf.clear()
                 out_fh.truncate(total_len)
 
                 def _fetch_segment(seg_idx: int, s_off: int, e_off: int, sess_reuse: requests.Session | None = None) -> tuple[bool, bool]:
@@ -2424,6 +2787,7 @@ def unpack_single_zip_track_via_range(
                         raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
                     _atomic_write_bytes(slice_path, data, expect_sig=_LFH_SIG, min_bytes=30)
                     written = len(data)
+                    data = b""
                 else:
                     written = _download_range_parallel(
                         [url, *mirror_urls],
@@ -3353,6 +3717,7 @@ def resolve_cue_virtual_track_audition(
         )
     audio_p = Path(local_audio).resolve()
     ext = _ext_of(audio_p.name)
+    probed_info = probe_audio_header_info(audio_p)
     force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
     stream_url = (
         _register_with_cinema_proxy(cinema_proxy, str(audio_p), headers={}, force_ffmpeg_wav=True, ext=ext)
@@ -3363,6 +3728,20 @@ def resolve_cue_virtual_track_audition(
     end_ms = max(0, int(chosen.get("end_ms") or 0))
     dur_ms = max(0, end_ms - start_ms) if end_ms > start_ms else 0
     dur_s = int(chosen.get("duration_sec") or chosen.get("duration_s") or (round(dur_ms / 1000.0) if dur_ms > 0 else 0))
+    base_q = _quality_for_ext(ext)
+    sr_val = int(probed_info.get("sample_rate") or 0)
+    bd_val = int(probed_info.get("bit_depth") or 0)
+    safe_sr = sr_val if (1 <= sr_val <= MAX_SAMPLE_RATE) else base_q.sample_rate
+    safe_bd = bd_val if (1 <= bd_val <= MAX_BIT_DEPTH) else base_q.bit_depth
+    quality = AudioQuality(
+        codec=str(probed_info.get("codec") or base_q.codec),
+        container=base_q.container,
+        sample_rate=safe_sr,
+        bit_depth=safe_bd,
+        lossless=base_q.lossless,
+        label=base_q.label,
+        verified=bool(sr_val or bd_val),
+    )
     return {
         "mode": "cue_virtual_lossless",
         "encoding": str(parsed.get("encoding") or ""),
@@ -3379,7 +3758,10 @@ def resolve_cue_virtual_track_audition(
         "duration_s": dur_s,
         "track": chosen,
         "cue_tracks": cue_tracks,
-        "quality": _quality_for_ext(ext),
+        "quality": quality,
+        "sample_rate": sr_val,
+        "bit_depth": bd_val,
+        "codec": str(probed_info.get("codec") or base_q.codec),
         "force_ffmpeg_wav": force_wav,
     }
 
@@ -3388,17 +3770,23 @@ __all__ = [
     "ALL_AUDIO_EXTS",
     "ARCHIVE_EXTS",
     "ArchiveParseError",
+    "BoundedChunkBuffer",
     "DEFAULT_PLATFORM_ORDER",
     "FFMPEG_WAV_TRANSCODE_EXTS",
     "LOSSLESS_AUDIO_EXTS",
     "LOSSY_AUDIO_EXTS",
+    "MAX_INMEM_CHUNK_BUFFER_BYTES",
+    "MAX_INMEM_SINGLE_CHUNK_BYTES",
+    "MAX_PROBE_BUFFER_BYTES",
     "MAX_ROLLING_CACHE_BYTES",
     "MAX_ROLLING_CACHE_TRACKS",
     "classify_parse_failure",
+    "clear_chunk_buffer_cache",
     "cue_timecode_to_ms",
     "decode_cue_bytes_detected",
     "default_hires_cache_dir",
     "expand_extracted_cue_chapters",
+    "get_chunk_buffer_stats",
     "has_netdisk_auth",
     "inspect_local_archive_or_cue",
     "inspect_remote_zip_tracks",
@@ -3407,6 +3795,7 @@ __all__ = [
     "prefetch_next_hires_track",
     "prepare_auto_download",
     "probe_audio_duration_ms",
+    "probe_audio_header_info",
     "progressive_unpack_first_track",
     "prune_hires_rolling_cache",
     "resolve_cue_virtual_track_audition",

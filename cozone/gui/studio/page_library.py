@@ -108,6 +108,7 @@ from .library_lightbox import (
 )
 from .library_model import (
     _PAGE_SIZE as _PAGE_SIZE,
+    _ROLE_FILE_EXISTS as _ROLE_FILE_EXISTS,
     _ROLE_ROW as _ROLE_ROW,
     _ROLE_THUMB_STATE as _ROLE_THUMB_STATE,
     _TILE_H as _TILE_H,
@@ -537,6 +538,14 @@ class LibraryPage(QWidget):
         self.multi_select_btn.toggled.connect(self._toggle_multi_select)
         self.page_header.add_action(self.multi_select_btn)
 
+        self.clean_missing_btn = QPushButton("清理失效记录", gallery)
+        self.clean_missing_btn.setObjectName("libraryCleanMissingBtn")
+        self.clean_missing_btn.setProperty("pill", True)
+        self.clean_missing_btn.setCursor(Qt.PointingHandCursor)
+        self.clean_missing_btn.setToolTip("清理缺失文件的索引记录")
+        self.clean_missing_btn.clicked.connect(lambda: self.clean_missing_records())
+        self.page_header.add_action(self.clean_missing_btn)
+
         # Compatibility buttons consolidated into "工具 ▾" menu to avoid 8-button header clutter
         self.select_all_btn = QPushButton("全选", gallery)
         self.select_all_btn.clicked.connect(self._toggle_select_all)
@@ -563,6 +572,7 @@ class LibraryPage(QWidget):
         tools_menu.addAction("全选 / 取消全选", self._toggle_select_all)
         tools_menu.addAction("全部标为已看", self._mark_all_seen)
         tools_menu.addAction("重建作品库索引", self._rescan)
+        tools_menu.addAction("清理失效记录", self.clean_missing_records)
         tools_menu.addSeparator()
         tools_menu.addAction("整理范围与标签…", lambda: self.open_organize("filtered"))
         tools_menu.addAction("导出所选 / 全部…", self._export_selected)
@@ -606,10 +616,12 @@ class LibraryPage(QWidget):
         filter_row.addWidget(self.tag_cb)
 
         self.sort_cb = QComboBox(gallery)
-        self.sort_cb.addItem("发布时间", None)
-        self.sort_cb.addItem("下载时间", "added")
-        self.sort_cb.addItem("文件大小", "size")
-        self.sort_cb.addItem("作者名称", "author")
+        self.sort_cb.setObjectName("librarySortCombo")
+        self.sort_cb.setToolTip("切换作品排序方式")
+        self.sort_cb.addItem("按最近添加", "added")
+        self.sort_cb.addItem("按文件大小", "size")
+        self.sort_cb.addItem("按发布时间", None)
+        self.sort_cb.addItem("按作者名称", "author")
         self.sort_cb.currentIndexChanged.connect(self.refresh)
         filter_row.addWidget(self.sort_cb)
 
@@ -919,6 +931,61 @@ class LibraryPage(QWidget):
         self.delegate.set_tile_width(int(width))
         self.view.doItemsLayout()
         self.view.viewport().update()
+
+    def set_sort_mode(self, mode: str | None) -> bool:
+        """Select a sort order ('added', 'size', 'date'/None, 'author') on sort_cb and refresh."""
+        target = None if mode in (None, "", "date") else str(mode)
+        idx = self.sort_cb.findData(target)
+        if idx < 0:
+            return False
+        if self.sort_cb.currentIndex() == idx:
+            self.refresh()
+        else:
+            self.sort_cb.setCurrentIndex(idx)
+        return True
+
+    def clean_missing_records(self) -> dict[str, int]:
+        """Safely prune DB records whose local files no longer exist on disk without ever deleting real files."""
+        zero = {"items": 0, "files": 0, "cleaned": 0}
+        if self._shut or self.lib is None:
+            if not self._shut:
+                self._host.toast_requested.emit("清理失败：作品库未连接")
+            return zero
+        if self._op is not None:
+            self._host.toast_requested.emit("当前有后台操作正在进行，请稍候再试")
+            return zero
+        try:
+            all_ids = self.lib.item_ids()
+            files_map = self.lib.files_of_items(all_ids) if all_ids else {}
+            missing_paths: list[str] = []
+            for flist in files_map.values():
+                for frow in flist:
+                    fpath = str(frow.get("path") or "")
+                    if fpath and not os.path.isfile(fpath):
+                        missing_paths.append(fpath)
+            if not missing_paths:
+                self.model.invalidate_exists_cache()
+                self._host.toast_requested.emit("未发现失效记录，本地文件均正常")
+                return zero
+            res = self.lib.forget_files(missing_paths)
+            removed_items = int((res or {}).get("items", 0) or 0)
+            removed_files = int((res or {}).get("files", 0) or 0)
+            cleaned = removed_items if removed_items > 0 else removed_files
+        except Exception as exc:  # noqa: BLE001
+            self._host.toast_requested.emit(f"清理失效记录失败：{exc}")
+            return zero
+        self.model.invalidate_exists_cache()
+        self._populate_filter_combos()
+        self.refresh()
+        if removed_items > 0:
+            self._host.toast_requested.emit(
+                f"已清理 {removed_items} 条失效记录（{removed_files} 个缺失文件索引），本地文件未受影响"
+            )
+        else:
+            self._host.toast_requested.emit(
+                f"已清理 {removed_files} 条失效文件索引，本地文件未受影响"
+            )
+        return {"items": removed_items, "files": removed_files, "cleaned": cleaned}
 
     def _reset_filters(self) -> None:
         self.search_edit.clear()
@@ -1244,7 +1311,7 @@ class LibraryPage(QWidget):
             self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
         self.new_btn.setText(f"新内容 ({n_new})")
         self.seen_all_btn.setEnabled(n_new > 0)
-        tot_bytes = int(stats.get("bytes") or 0)
+        tot_bytes = int(stats.get("bytes") or stats.get("size") or 0)
         tot_files = int(stats.get("files") or 0)
         self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {fmt_bytes(tot_bytes)}", "accent")
         self._update_bulk_bar()
@@ -1467,6 +1534,7 @@ class LibraryPage(QWidget):
         last_row = min(total_rows - 1, first_row + cols * vis_rows)
         self.model.set_visible_row_range(first_row, last_row, overscan=max(6, cols * 2))
         self.model.set_defer_thumb_requests(False)
+        self.model.probe_visible_existence_async()
 
     def showEvent(self, event) -> None:  # noqa: N802
         # Defer ThumbLoader thread wakeup during synchronous showEvent (< 16ms frame budget)
@@ -2190,6 +2258,7 @@ class LibraryPage(QWidget):
                     rename_cached(moved_pairs)
             except Exception:
                 pass
+            self.model.invalidate_exists_cache()
             self.refresh()
             self._host.toast_requested.emit(msg or "目录已重命名")
             return True, msg or "目录已重命名"
@@ -2445,6 +2514,7 @@ class LibraryPage(QWidget):
                         self._host.toast_requested.emit(f"已导出 {copied_n} 个文件{tail}")
                 else:
                     self._host.toast_requested.emit("操作已完成")
+            self.model.invalidate_exists_cache()
             self.refresh()
         except RuntimeError:
             return

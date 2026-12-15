@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QFont,
+    QFontMetrics,
     QPainter,
     QPen,
 )
@@ -69,11 +70,17 @@ if TYPE_CHECKING:
 
 SHELF_SCOPE_ITEMS: tuple[tuple[str, str], ...] = (
     ("all", "全部"),
-    ("reading", "在读"),
-    ("offline", "已离线"),
+    ("reading", "阅读中"),
+    ("unread", "未读"),
     ("local", "本地导入"),
-    ("fav", "收藏"),
 )
+
+_SHELF_SCOPE_TIPS: dict[str, str] = {
+    "all": "查看全部藏书",
+    "reading": "查看阅读中书籍",
+    "unread": "查看未读书籍",
+    "local": "查看本地导入书籍",
+}
 
 SHELF_FORMAT_ITEMS: tuple[tuple[str, str], ...] = (
     ("all", "全部格式"),
@@ -159,6 +166,67 @@ def _is_reading_book(book: dict[str, Any]) -> bool:
     return False
 
 
+def _is_unread_book(book: dict[str, Any]) -> bool:
+    pct = float(book.get("progress_pct") or 0.0)
+    if pct > 0.0:
+        return False
+    return not _is_reading_book(book)
+
+
+def _has_reading_history(book: dict[str, Any]) -> bool:
+    updated_at = float(book.get("progress_updated_at") or 0.0)
+    if updated_at > 0.0:
+        return True
+    pct = float(book.get("progress_pct") or 0.0)
+    if pct > 0.0:
+        return True
+    if int(book.get("chapter_index") or 0) > 0 or int(book.get("page_index") or 0) > 0:
+        return True
+    if int(book.get("reading_seconds") or 0) > 0:
+        return True
+    if str(book.get("status") or "").strip().lower() == "reading":
+        return True
+    last_opened = float(book.get("last_opened_at") or 0.0)
+    added = float(book.get("added_at") or 0.0)
+    if last_opened > 0.0 and added > 0.0 and (last_opened - added) > 1.0:
+        return True
+    return False
+
+
+def _last_read_timestamp(book: dict[str, Any]) -> float:
+    updated_at = float(book.get("progress_updated_at") or 0.0)
+    if updated_at > 0.0:
+        return updated_at
+    last_opened = float(book.get("last_opened_at") or 0.0)
+    added = float(book.get("added_at") or 0.0)
+    if last_opened > 0.0 and (added <= 0.0 or (last_opened - added) > 1.0):
+        return last_opened
+    return 0.0
+
+
+def format_relative_read_time(ts: float, *, now: float | None = None) -> str:
+    """Format a UNIX epoch timestamp into compact Chinese relative last-read copy."""
+    raw_ts = float(ts or 0.0)
+    if raw_ts <= 0.0:
+        return "刚刚阅读"
+    ref_now = time.time() if now is None else float(now)
+    delta = max(0.0, ref_now - raw_ts)
+    if delta < 60.0:
+        return "刚刚"
+    if delta < 3600.0:
+        return f"{int(delta // 60)} 分钟前"
+    if delta < 86400.0:
+        return f"{int(delta // 3600)} 小时前"
+    if delta < 7 * 86400.0:
+        return f"{int(delta // 86400)} 天前"
+    if delta < 30 * 86400.0:
+        return f"{int(delta // (7 * 86400))} 周前"
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(raw_ts))
+    except (OSError, OverflowError, ValueError):
+        return "较早阅读"
+
+
 def _matches_format_filter(book: dict[str, Any], fmt_key: str) -> bool:
     key = str(fmt_key or "all").strip().lower()
     if not key or key == "all":
@@ -184,6 +252,8 @@ def _matches_scope_filter(book: dict[str, Any], scope_key: str) -> bool:
         return True
     if key == "reading":
         return _is_reading_book(book)
+    if key == "unread":
+        return _is_unread_book(book)
     if key == "offline":
         return _is_fully_offline(book)
     if key == "local":
@@ -274,7 +344,7 @@ class EbookShelfGridCard(QFrame):
         self._console_hover = attach_console_hover(self, radius=12.0)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
 
         cov_row = QHBoxLayout()
@@ -366,7 +436,7 @@ class EbookShelfGridCard(QFrame):
         self.update()
 
     def _elide_labels(self) -> None:
-        avail = max(96, self.width() - 22)
+        avail = max(96, self.width() - 26)
         t_fm = self.title_label.fontMetrics()
         a_fm = self.author_label.fontMetrics()
         self.title_label.setText(t_fm.elidedText(self._raw_title, Qt.ElideRight, avail))
@@ -472,6 +542,237 @@ class EbookShelfGridCard(QFrame):
         p.end()
 
 
+class _ContinueReadingBanner(QFrame):
+    """Top quick-resume card displaying the most recently read book, progress %, and relative time."""
+
+    resume_requested = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        cover_pool: AsyncCoverPool,
+        store: Any | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ebookShelfContinueBanner")
+        self._cover_pool = cover_pool
+        self._store = store
+        self._book: dict[str, Any] | None = None
+        self._raw_title: str = ""
+        self._raw_time: str = ""
+
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._console_hover = attach_console_hover(self, radius=12.0)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 10, 16, 10)
+        lay.setSpacing(12)
+
+        self.cover_widget = EbookCoverWidget(self, size=(40, 56), radius=5.0)
+        self.cover_widget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.cover_widget, 0, Qt.AlignVCenter)
+
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(5)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+
+        self.eyebrow_badge = StatusBadge("继续阅读", role="accent", parent=self)
+        self.eyebrow_badge.setObjectName("ebookContinueEyebrow")
+        top_row.addWidget(self.eyebrow_badge, 0, Qt.AlignVCenter)
+
+        self.title_label = QLabel("", self)
+        self.title_label.setObjectName("ebookContinueTitle")
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.title_label.setProperty("role", "strong")
+        tf = QFont(self.title_label.font())
+        tf.setWeight(QFont.Weight.DemiBold)
+        self.title_label.setFont(tf)
+        self.title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        top_row.addWidget(self.title_label, 1, Qt.AlignVCenter)
+        info_col.addLayout(top_row)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(10)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setObjectName("ebookContinueProgressBar")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(5)
+        self.progress_bar.setFixedWidth(84)
+        meta_row.addWidget(self.progress_bar, 0, Qt.AlignVCenter)
+
+        self.progress_label = QLabel("已读 0%", self)
+        self.progress_label.setObjectName("ebookContinueProgress")
+        self.progress_label.setTextFormat(Qt.PlainText)
+        self.progress_label.setProperty("role", "muted")
+        self.progress_label.setFont(mono_font(8.5))
+        self.progress_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        meta_row.addWidget(self.progress_label, 0, Qt.AlignVCenter)
+
+        self.time_label = QLabel("", self)
+        self.time_label.setObjectName("ebookContinueTime")
+        self.time_label.setTextFormat(Qt.PlainText)
+        self.time_label.setProperty("role", "muted")
+        self.time_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        meta_row.addWidget(self.time_label, 1, Qt.AlignVCenter)
+        info_col.addLayout(meta_row)
+
+        lay.addLayout(info_col, 1)
+
+        self.resume_btn = QPushButton("继续阅读", self)
+        self.resume_btn.setObjectName("ebookContinueResumeBtn")
+        self.resume_btn.setProperty("tier", "primary")
+        self.resume_btn.setCursor(Qt.PointingHandCursor)
+        self.resume_btn.setMinimumHeight(32)
+        self.resume_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.resume_btn.setToolTip("继续上次阅读")
+        self.resume_btn.clicked.connect(self._emit_resume)
+        lay.addWidget(self.resume_btn, 0, Qt.AlignVCenter)
+
+        _bind_theme_changed(self, "_apply_theme")
+        self._apply_theme()
+        self._sync_button_metrics()
+
+    @property
+    def book_id(self) -> str:
+        return str((self._book or {}).get("book_id") or "")
+
+    def book(self) -> dict[str, Any] | None:
+        return dict(self._book) if self._book is not None else None
+
+    def set_book(self, book: dict[str, Any] | None, *, now: float | None = None) -> None:
+        if not isinstance(book, dict) or not str(book.get("book_id") or "").strip():
+            self._book = None
+            self._raw_title = ""
+            self._raw_time = ""
+            self.setVisible(False)
+            return
+
+        self._book = dict(book)
+        self._raw_title = str(book.get("title") or "未命名书籍")
+        pct = max(0.0, min(100.0, float(book.get("progress_pct") or 0.0)))
+        pct_int = int(round(pct))
+        self.progress_bar.setValue(pct_int)
+        self.progress_label.setText(f"已读 {pct_int}%")
+
+        rel_time = format_relative_read_time(_last_read_timestamp(book), now=now)
+        self._raw_time = f"上次阅读 · {rel_time}"
+
+        cover_payload = dict(book)
+        cover_payload["offline"] = _is_fully_offline(book)
+        self._cover_pool.bind_widget(self.cover_widget, cover_payload, store=self._store)
+
+        self._sync_button_metrics()
+        self._elide_labels()
+        self.setVisible(True)
+        self.update()
+
+    def _emit_resume(self) -> None:
+        bid = self.book_id
+        if bid:
+            self.resume_requested.emit(bid)
+
+    def _sync_button_metrics(self) -> None:
+        if not is_qt_valid(self):
+            return
+        bf = QFont(self.resume_btn.font())
+        bf.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(bf)
+        icon_extra = (self.resume_btn.iconSize().width() + 8) if not self.resume_btn.icon().isNull() else 0
+        # Guarantee >= 12px balanced horizontal padding on each side even under 150% DPI
+        self.resume_btn.setMinimumWidth(fm.horizontalAdvance(self.resume_btn.text()) + icon_extra + 28)
+        self.resume_btn.setMinimumHeight(max(32, fm.height() + 12))
+
+    def _elide_labels(self) -> None:
+        if not is_qt_valid(self):
+            return
+        fallback_center = max(140, self.width() - 40 - self.resume_btn.sizeHint().width() - 68)
+        title_avail = self.title_label.width() if self.title_label.width() > 24 else max(
+            80, fallback_center - self.eyebrow_badge.sizeHint().width() - 8
+        )
+        time_avail = self.time_label.width() if self.time_label.width() > 24 else max(
+            64, fallback_center - self.progress_bar.width() - self.progress_label.sizeHint().width() - 20
+        )
+        self.title_label.setText(
+            self.title_label.fontMetrics().elidedText(self._raw_title, Qt.ElideRight, max(48, title_avail))
+        )
+        self.time_label.setText(
+            self.time_label.fontMetrics().elidedText(self._raw_time, Qt.ElideRight, max(40, time_avail))
+        )
+
+    def _apply_theme(self) -> None:
+        if not is_qt_valid(self):
+            return
+        pri_fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("surface")
+        self.resume_btn.setIcon(studio_theme.icon("play", "accent_fg", 13, color_override=pri_fg))
+        text_c = studio_theme.token("text")
+        muted_c = studio_theme.token("muted")
+        track_c = studio_theme.token("track")
+        acc_c = studio_theme.token("accent")
+        self.setStyleSheet(
+            f"QFrame#ebookShelfContinueBanner QLabel[role=\"strong\"] {{ color: {text_c}; background: transparent; }}"
+            f" QFrame#ebookShelfContinueBanner QLabel[role=\"muted\"] {{ color: {muted_c}; background: transparent; }}"
+            f" QFrame#ebookShelfContinueBanner QProgressBar {{ background: {track_c}; border: none; border-radius: 2px; }}"
+            f" QFrame#ebookShelfContinueBanner QProgressBar::chunk {{ background: {acc_c}; border-radius: 2px; }}"
+            f" QPushButton#ebookContinueResumeBtn {{ padding: 5px 14px; }}"
+        )
+        self._sync_button_metrics()
+        self.cover_widget.update()
+        self.eyebrow_badge.update()
+        self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide_labels()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_button_metrics()
+        self._elide_labels()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_button_metrics()
+            self._elide_labels()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.book_id:
+            self._emit_resume()
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w, h = float(self.width()), float(self.height())
+        if w <= 4.0 or h <= 4.0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        radius = float(studio_theme.metric("card_r"))
+
+        fill = QColor(studio_theme.token("card"))
+        border_col = QColor(studio_theme.token("border_strong"))
+        p.setBrush(fill)
+        p.setPen(QPen(border_col, 1.0))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), radius, radius)
+
+        acc = QColor(studio_theme.token("accent"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(acc)
+        p.drawRoundedRect(QRectF(3.0, 11.0, 3.0, max(12.0, h - 22.0)), 1.5, 1.5)
+
+        ch = getattr(self, "_console_hover", None)
+        if ch is not None and (ch.hover_t > 0.005 or ch.pressed or ch.focused):
+            ch.paint(p, QRectF(0.0, 0.0, w, h), radius=radius)
+        p.end()
+
+
 class _ShelfDropBar(QFrame):
     """Calm drag-and-drop import strip for local ebook files and folders."""
 
@@ -484,7 +785,7 @@ class _ShelfDropBar(QFrame):
         self._drag_active = False
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 7, 10, 7)
+        lay.setContentsMargins(12, 7, 12, 7)
         lay.setSpacing(8)
 
         self.icon_label = QLabel(self)
@@ -679,12 +980,27 @@ class EbookShelfSection(QWidget):
 
         left_lay.addLayout(header_row)
 
+        self.continue_banner = _ContinueReadingBanner(
+            cover_pool=self._cover_pool,
+            store=self._store,
+            parent=self.left_pane,
+        )
+        self.continue_banner.resume_requested.connect(self._on_continue_banner_resume)
+        self.continue_banner.setVisible(False)
+        left_lay.addWidget(self.continue_banner)
+
         toolbar_row = QHBoxLayout()
         toolbar_row.setContentsMargins(0, 0, 0, 0)
         toolbar_row.setSpacing(8)
 
         self.scope_segment = PillSegment(list(SHELF_SCOPE_ITEMS), self.left_pane)
+        self.scope_segment.setProperty("shelfScopePills", True)
         self.scope_segment.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.scope_buttons: dict[str, QPushButton] = self.scope_segment._buttons
+        for sc_key, sc_btn in self.scope_buttons.items():
+            tip = _SHELF_SCOPE_TIPS.get(sc_key, "")
+            if tip:
+                sc_btn.setToolTip(tip)
         self.scope_segment.changed.connect(self._on_scope_segment_changed)
         toolbar_row.addWidget(self.scope_segment)
 
@@ -712,7 +1028,7 @@ class EbookShelfSection(QWidget):
         self.search_box.setObjectName("cinemaSearchBox")
         self.search_box.setMinimumWidth(116)
         sb_lay = QHBoxLayout(self.search_box)
-        sb_lay.setContentsMargins(9, 0, 6, 0)
+        sb_lay.setContentsMargins(12, 0, 12, 0)
         sb_lay.setSpacing(6)
         self.search_icon_lbl = QLabel(self.search_box)
         self.search_icon_lbl.setFixedSize(14, 14)
@@ -1039,7 +1355,11 @@ class EbookShelfSection(QWidget):
         cell_hover_border = studio_theme.token("accent")
         cell_fg = studio_theme.token("text")
 
-        self.setStyleSheet(f"QWidget#ebookShelfSection {{ background: {bg_c}; }}")
+        self.setStyleSheet(
+            f"QWidget#ebookShelfSection {{ background: {bg_c}; }}"
+            f" QFrame#studioSegmentBox[shelfScopePills=\"true\"] QPushButton {{ padding: 5px 14px; }}"
+        )
+        self._sync_pill_metrics()
         self.inspector_card.setStyleSheet(
             f"""
             QFrame#ebookShelfInspector {{
@@ -1114,6 +1434,7 @@ class EbookShelfSection(QWidget):
         self._all_books = normalized_rows
         self._books_by_id = by_id
         self._batch_checked_ids.intersection_update(by_id.keys())
+        self._refresh_continue_banner()
 
         explicit_id = str(select_book_id or "").strip()
         if explicit_id and explicit_id in by_id:
@@ -1669,6 +1990,32 @@ class EbookShelfSection(QWidget):
 
     # ------------------------------------------------------------------ Inspector & Toolbar Actions
 
+    def _find_most_recent_read_book(self) -> dict[str, Any] | None:
+        candidates = [b for b in self._all_books if _has_reading_history(b)]
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda b: (
+                _last_read_timestamp(b),
+                float(b.get("progress_pct") or 0.0),
+                float(b.get("last_opened_at") or 0.0),
+            ),
+            reverse=True,
+        )
+        return candidates[0]
+
+    def _refresh_continue_banner(self) -> None:
+        recent = self._find_most_recent_read_book()
+        self.continue_banner.set_book(recent)
+
+    def _on_continue_banner_resume(self, book_id: str) -> None:
+        bid = str(book_id or "").strip()
+        if not bid:
+            return
+        if bid in self._books_by_id:
+            self._set_selected_book(bid, sync_views=True)
+        self.open_book_requested.emit(bid, -1)
+
     def _on_continue_reading_clicked(self) -> None:
         if self._selected_book_id:
             self.open_book_requested.emit(self._selected_book_id, -1)
@@ -1909,7 +2256,33 @@ class EbookShelfSection(QWidget):
         act_rm.setEnabled(has_book)
         act_rm.triggered.connect(self._on_remove_book_clicked)
 
+    def _sync_pill_metrics(self) -> None:
+        if not is_qt_valid(self):
+            return
+        for seg in (self.scope_segment, self.view_segment):
+            for btn in seg._buttons.values():
+                bf = QFont(btn.font())
+                bf.setWeight(QFont.Weight.DemiBold)
+                fm = QFontMetrics(bf)
+                txt_w = fm.horizontalAdvance(btn.text().strip())
+                icon_extra = (btn.iconSize().width() + 6) if not btn.icon().isNull() else 0
+                # Reserve >= 12px balanced horizontal padding on each side (28px total) for 150% DPI
+                btn.setMinimumWidth(txt_w + icon_extra + 28)
+                btn.setMinimumHeight(max(28, fm.height() + 10))
+        for action_btn in (self.import_btn, self.batch_export_btn, self.more_btn, self.drop_bar.folder_btn):
+            if not is_qt_valid(action_btn):
+                continue
+            bf = QFont(action_btn.font())
+            bf.setWeight(QFont.Weight.DemiBold)
+            fm = QFontMetrics(bf)
+            txt_w = fm.horizontalAdvance(action_btn.text().strip())
+            icon_extra = (action_btn.iconSize().width() + 8) if not action_btn.icon().isNull() else 0
+            action_btn.setMinimumWidth(txt_w + icon_extra + 24)
+        if hasattr(self, "continue_banner") and is_qt_valid(self.continue_banner):
+            self.continue_banner._sync_button_metrics()
+
     def _sync_responsive_layout(self) -> None:
+        self._sync_pill_metrics()
         left_w = self._effective_left_width()
         insp_w = self._effective_inspector_width()
 
@@ -1917,8 +2290,12 @@ class EbookShelfSection(QWidget):
         self.import_btn.setVisible(not narrow_left)
         self.batch_export_btn.setVisible(not narrow_left)
         self.more_btn.setVisible(narrow_left)
-        self.scope_segment.setVisible(not narrow_left)
-        self.scope_combo.setVisible(narrow_left)
+
+        scope_need = max(240, self.scope_segment.sizeHint().width())
+        fmt_need = max(98, self.format_combo.sizeHint().width())
+        narrow_scope = left_w < (scope_need + fmt_need + 156)
+        self.scope_segment.setVisible(not narrow_scope)
+        self.scope_combo.setVisible(narrow_scope)
 
         narrow_insp = insp_w < 340
         self.cache_btn.setVisible((not narrow_insp) and self._current_book_wants_cache)
@@ -1932,6 +2309,11 @@ class EbookShelfSection(QWidget):
         new_cols = self._effective_grid_columns()
         if new_cols != self._active_grid_cols and self._visible_books:
             self._rebuild_grid_cards(self._visible_books, self._selected_book_id)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_responsive_layout()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1978,4 +2360,5 @@ __all__ = [
     "SHELF_FORMAT_ITEMS",
     "SHELF_SCOPE_ITEMS",
     "SHELF_VIEW_ITEMS",
+    "format_relative_read_time",
 ]

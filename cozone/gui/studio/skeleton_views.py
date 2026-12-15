@@ -30,7 +30,16 @@ from .motion import (
     MOTION_MICRO,
     MOTION_STANDARD,
     _ClockBinding,
+    _WindowMotionGuard,
+    _bind_clock_policy,
+    _bind_widget_theme,
+    _contrast_color,
+    _ensure_contrast,
     _qt_valid,
+    _rel_luminance,
+    _wcag_contrast,
+    _widget_window_inactive,
+    _widget_window_minimized,
     animate_property,
     animate_variant,
     bind_frame_clock,
@@ -56,31 +65,6 @@ __all__ = [
     "clear_layout_safely",
     "retire_layout_widget",
 ]
-
-
-def _rel_luminance(col: QColor) -> float:
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
-
-
-def _wcag_contrast(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _contrast_color(fg: QColor, bg: QColor, *, min_ratio: float = 4.5, fallback: QColor | None = None) -> QColor:
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
-        return fg
-    if fallback is not None and fallback.isValid() and bg.isValid() and _wcag_contrast(fallback, bg) >= min_ratio:
-        return fallback
-    light = QColor(255, 255, 255)
-    dark = QColor(9, 9, 11)
-    if not bg.isValid():
-        return fg if fg.isValid() else light
-    return light if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark
 
 
 def retire_layout_widget(widget: QWidget | None, layout: QLayout | None = None) -> None:
@@ -196,7 +180,10 @@ class StudioSkeletonView(QWidget):
                 view._on_timer_tick()
 
         self._timer.timeout.connect(_weak_timeout)
-        self._unbind_theme = self._bind_theme()
+        self._win_guard: _WindowMotionGuard | None = _WindowMotionGuard(
+            self, self._stop_motion, self._sync_motion_state
+        )
+        self._unbind_theme = _bind_widget_theme(self, lambda w: (w._sync_motion_state(), w.update()))
         self._update_minimum_size()
 
     @property
@@ -256,70 +243,7 @@ class StudioSkeletonView(QWidget):
     def _bind_policy(self, clk) -> None:
         if self._policy_unbind is not None or clk is None:
             return
-        policy = getattr(clk, "policy", None)
-        sig = getattr(policy, "changed", None)
-        if sig is None:
-            return
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                sig.disconnect(_on_policy)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_policy(*_args) -> None:
-            view = ref()
-            if view is None or not _qt_valid(view):
-                _unbind()
-                return
-            try:
-                view._sync_motion_state()
-                view.update()
-            except RuntimeError:
-                _unbind()
-
-        try:
-            sig.connect(_on_policy)
-            self._policy_unbind = _unbind
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _bind_theme(self) -> Callable[[], None]:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            view = ref()
-            if view is None or not _qt_valid(view):
-                _unbind()
-                return
-            try:
-                view._sync_motion_state()
-                view.update()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-        return _unbind
+        self._policy_unbind = _bind_clock_policy(self, clk, lambda w: (w._sync_motion_state(), w.update()))
 
     def _stop_motion(self) -> None:
         if self._clock_binding is not None:
@@ -333,7 +257,12 @@ class StudioSkeletonView(QWidget):
         clk = window_frame_clock(self)
         if clk is not None:
             self._bind_policy(clk)
-        if not self.isVisible() or not motion_enabled(self):
+        if (
+            not self.isVisible()
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
+            or not motion_enabled(self)
+        ):
             self._stop_motion()
             return
         if clk is not None:
@@ -350,14 +279,26 @@ class StudioSkeletonView(QWidget):
                 self._timer.start()
 
     def _on_timer_tick(self) -> None:
-        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+        if (
+            not _qt_valid(self)
+            or not self.isVisible()
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
+            or not motion_enabled(self)
+        ):
             self._stop_motion()
             return
         self._phase = ((time.perf_counter() - self._t0) / self._period_sec) % 1.0
         self.update()
 
     def _on_frame_tick(self, now: float) -> None:
-        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+        if (
+            not _qt_valid(self)
+            or not self.isVisible()
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
+            or not motion_enabled(self)
+        ):
             self._stop_motion()
             return
         self._phase = (now / self._period_sec) % 1.0
@@ -365,6 +306,13 @@ class StudioSkeletonView(QWidget):
 
     def shutdown(self) -> None:
         self._stop_motion()
+        guard = self._win_guard
+        self._win_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except Exception:
+                pass
         binding = self._clock_binding
         self._clock_binding = None
         if binding is not None:
@@ -388,10 +336,21 @@ class StudioSkeletonView(QWidget):
                 self.shutdown()
             elif etype == QEvent.Type.HideToParent:
                 self._stop_motion()
+            elif etype == QEvent.Type.ParentChange:
+                if self._win_guard is not None:
+                    self._win_guard.rebind()
+                self._sync_motion_state()
+            elif etype == QEvent.Type.WindowStateChange:
+                if _widget_window_minimized(self):
+                    self._stop_motion()
+                else:
+                    self._sync_motion_state()
         return super().event(ev)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if self._win_guard is not None:
+            self._win_guard.rebind()
         self._sync_motion_state()
         self.update()
 
@@ -814,7 +773,10 @@ class WaveProgressStrip(QWidget):
                 strip._on_timer_tick()
 
         self._timer.timeout.connect(_weak_tick)
-        self._unbind_theme = self._bind_theme()
+        self._win_guard: _WindowMotionGuard | None = _WindowMotionGuard(
+            self, self._stop_motion, self._sync_motion_state
+        )
+        self._unbind_theme = _bind_widget_theme(self, self._on_theme_changed)
         self.setMaximumHeight(0)
         self.hide()
 
@@ -1049,74 +1011,16 @@ class WaveProgressStrip(QWidget):
     def _bind_policy(self, clk) -> None:
         if self._policy_unbind is not None or clk is None:
             return
-        policy = getattr(clk, "policy", None)
-        sig = getattr(policy, "changed", None)
-        if sig is None:
-            return
-        ref = weakref.ref(self)
-        bound = [True]
+        self._policy_unbind = _bind_clock_policy(self, clk, lambda w: (w._sync_motion_state(), w.update()))
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                sig.disconnect(_on_policy)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_policy(*_args) -> None:
-            strip = ref()
-            if strip is None or not _qt_valid(strip):
-                _unbind()
-                return
-            try:
-                strip._sync_motion_state()
-                strip.update()
-            except RuntimeError:
-                _unbind()
-
-        try:
-            sig.connect(_on_policy)
-            self._policy_unbind = _unbind
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _bind_theme(self) -> Callable[[], None]:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            strip = ref()
-            if strip is None or not _qt_valid(strip):
-                _unbind()
-                return
-            try:
-                if strip.isVisible() and not strip._collapsing:
-                    th = strip._expanded_height()
-                    strip.setMinimumHeight(th)
-                    strip.setMaximumHeight(th)
-                strip._sync_motion_state()
-                strip.update()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-        return _unbind
+    @staticmethod
+    def _on_theme_changed(strip: WaveProgressStrip) -> None:
+        if strip.isVisible() and not strip._collapsing:
+            th = strip._expanded_height()
+            strip.setMinimumHeight(th)
+            strip.setMaximumHeight(th)
+        strip._sync_motion_state()
+        strip.update()
 
     def _stop_motion(self) -> None:
         if self._clock_binding is not None:
@@ -1134,6 +1038,8 @@ class WaveProgressStrip(QWidget):
             not self.isVisible()
             or self._collapsing
             or self._phase_state in ("idle", "completed")
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
             or not motion_enabled(self)
         ):
             self._stop_motion()
@@ -1156,6 +1062,8 @@ class WaveProgressStrip(QWidget):
             not _qt_valid(self)
             or not self.isVisible()
             or self._phase_state in ("idle", "completed")
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
             or not motion_enabled(self)
         ):
             self._stop_motion()
@@ -1168,6 +1076,8 @@ class WaveProgressStrip(QWidget):
             not _qt_valid(self)
             or not self.isVisible()
             or self._phase_state in ("idle", "completed")
+            or _widget_window_minimized(self)
+            or _widget_window_inactive(self)
             or not motion_enabled(self)
         ):
             self._stop_motion()
@@ -1178,6 +1088,13 @@ class WaveProgressStrip(QWidget):
     def shutdown(self) -> None:
         stop_animations_for(self, recursive=False)
         self._stop_motion()
+        guard = self._win_guard
+        self._win_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except Exception:
+                pass
         binding = self._clock_binding
         self._clock_binding = None
         if binding is not None:
@@ -1201,10 +1118,21 @@ class WaveProgressStrip(QWidget):
                 self.shutdown()
             elif etype == QEvent.Type.HideToParent:
                 self._stop_motion()
+            elif etype == QEvent.Type.ParentChange:
+                if self._win_guard is not None:
+                    self._win_guard.rebind()
+                self._sync_motion_state()
+            elif etype == QEvent.Type.WindowStateChange:
+                if _widget_window_minimized(self):
+                    self._stop_motion()
+                else:
+                    self._sync_motion_state()
         return super().event(ev)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if self._win_guard is not None:
+            self._win_guard.rebind()
         self._sync_motion_state()
         self.update()
 
@@ -1213,6 +1141,7 @@ class WaveProgressStrip(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self, recursive=False)
         self._stop_motion()
         super().closeEvent(event)
 

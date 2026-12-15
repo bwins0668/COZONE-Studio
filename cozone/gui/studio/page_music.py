@@ -103,6 +103,8 @@ from .motion import ShimmerSkeleton
 from .music_detail_view import _safe_paint_console_hover
 from .page_cnhifi import CnHifiStandalonePage
 from .search_history_bar import SearchHistoryBar
+from . import section_kit as _section_kit
+from . import theme as _theme_mod
 from .theme import mono_font, studio_theme
 from .widgets import FlowLayout, PillSegment, StudioCard, _bind_theme_changed
 
@@ -276,9 +278,11 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _sanitize_session_cover_url(raw_url: str) -> str:
+def _sanitize_http_url(raw_url: str, *, reject_ephemeral: bool = False) -> str:
     url = str(raw_url or "").strip()
     if not url or not url.lower().startswith(("http://", "https://")):
+        return ""
+    if reject_ephemeral and _is_ephemeral_url(url):
         return ""
     try:
         sp = urlsplit(url)
@@ -288,15 +292,17 @@ def _sanitize_session_cover_url(raw_url: str) -> str:
         return ""
     if not sp.query:
         return urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
-    kept = []
-    for k, v in parse_qsl(sp.query, keep_blank_values=True):
-        low = k.lower()
-        if low in _SENSITIVE_QUERY_KEYS or any(
-            sub in low for sub in ("token", "cookie", "secret", "vkey", "sig")
-        ):
-            continue
-        kept.append((k, v))
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(sp.query, keep_blank_values=True)
+        if k.lower() not in _SENSITIVE_QUERY_KEYS
+        and not any(sub in k.lower() for sub in ("token", "cookie", "secret", "vkey", "sig"))
+    ]
     return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(kept), ""))
+
+
+def _sanitize_session_cover_url(raw_url: str) -> str:
+    return _sanitize_http_url(raw_url, reject_ephemeral=False)
 
 
 def _is_ephemeral_url(raw_url: str) -> bool:
@@ -325,26 +331,7 @@ def _is_volatile_cache_path(path_str: str) -> bool:
 
 
 def _sanitize_public_audio_url(raw_url: str) -> str:
-    url = str(raw_url or "").strip()
-    if not url or not url.lower().startswith(("http://", "https://")) or _is_ephemeral_url(url):
-        return ""
-    try:
-        sp = urlsplit(url)
-    except ValueError:
-        return ""
-    if not sp.hostname or sp.username or sp.password:
-        return ""
-    if not sp.query:
-        return urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
-    kept = []
-    for k, v in parse_qsl(sp.query, keep_blank_values=True):
-        low = k.lower()
-        if low in _SENSITIVE_QUERY_KEYS or any(
-            sub in low for sub in ("token", "cookie", "secret", "vkey", "sig")
-        ):
-            continue
-        kept.append((k, v))
-    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(kept), ""))
+    return _sanitize_http_url(raw_url, reject_ephemeral=True)
 
 
 def _sanitize_cnhifi_ref(ref: dict[str, Any] | None, tr: _MusicQueueTrack | None = None) -> dict[str, Any]:
@@ -384,6 +371,74 @@ def _sanitize_cnhifi_ref(ref: dict[str, Any] | None, tr: _MusicQueueTrack | None
         "spec_badge": spec_badge,
         "duration_s": duration_s,
     }
+
+
+def _hydrate_cnhifi_ref(
+    raw_ref: Any,
+    *,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    cover_url: str = "",
+    spec_badge: str = "",
+    duration_s: int = 0,
+) -> dict[str, Any]:
+    ref = _sanitize_cnhifi_ref(raw_ref if isinstance(raw_ref, dict) else None)
+    for k, val in (("title", title), ("artist", artist), ("album", album), ("spec_badge", spec_badge)):
+        if val and not ref.get(k):
+            ref[k] = val
+    if cover_url and not ref.get("cover_url"):
+        ref["cover_url"] = _sanitize_session_cover_url(cover_url)
+    if duration_s and not ref.get("duration_s"):
+        ref["duration_s"] = max(0, int(duration_s))
+    return ref
+
+
+def _codec_from_spec(spec_badge: str) -> str:
+    up = str(spec_badge or "").upper()
+    return "DSD" if "DSD" in up else ("WAV" if "WAV" in up else "FLAC")
+
+
+def _make_btn(
+    text: str,
+    parent: QWidget,
+    *,
+    tier: str = "",
+    pill: bool = False,
+    height: int = 0,
+    fixed_size: tuple[int, int] | None = None,
+    icon: QIcon | None = None,
+    icon_size: int = 0,
+    checkable: bool = False,
+    checked: bool = False,
+    enabled: bool = True,
+    on_click: Any = None,
+    on_toggle: Any = None,
+) -> QPushButton:
+    btn = QPushButton(text, parent)
+    if tier:
+        btn.setProperty("tier", tier)
+    if pill:
+        btn.setProperty("pill", True)
+    if height > 0:
+        btn.setFixedHeight(height)
+    if fixed_size is not None:
+        btn.setFixedSize(fixed_size[0], fixed_size[1])
+    if icon is not None:
+        btn.setIcon(icon)
+    if icon_size > 0:
+        btn.setIconSize(QSize(icon_size, icon_size))
+    if checkable:
+        btn.setCheckable(True)
+        btn.setChecked(checked)
+    if not enabled:
+        btn.setEnabled(False)
+    btn.setCursor(Qt.PointingHandCursor)
+    if callable(on_click):
+        btn.clicked.connect(on_click)
+    if callable(on_toggle):
+        btn.toggled.connect(on_toggle)
+    return btn
 
 
 def _format_lrc_timestamp(ms: int) -> str:
@@ -514,27 +569,34 @@ _AUDIO_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 
-def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
-    try:
-        st = os.stat(path, follow_symlinks=follow_symlinks)
-    except OSError:
-        return None
-    if not st.st_ino:
-        return None
-    return (int(st.st_dev), int(st.st_ino))
+# Delegate file-identity & owned-temp helpers to durable with safe fallback (aliases preserved).
+_durable_file_identity = getattr(_durable, "file_identity", None) or getattr(_durable, "_file_identity", None)
+if callable(_durable_file_identity):
+    _file_identity = _durable_file_identity
+else:
+    def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+        try:
+            st = os.stat(path, follow_symlinks=follow_symlinks)
+        except OSError:
+            return None
+        return (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
 
 
-def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return
-    if expected_ident is not None and st.st_ino and (int(st.st_dev), int(st.st_ino)) != expected_ident:
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+_durable_unlink_if_owned = getattr(_durable, "unlink_if_owned", None) or getattr(_durable, "_unlink_if_owned", None)
+if callable(_durable_unlink_if_owned):
+    _unlink_if_owned = _durable_unlink_if_owned
+else:
+    def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return
+        if expected_ident is not None and st.st_ino and (int(st.st_dev), int(st.st_ino)) != expected_ident:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _describe_fs_error(exc: OSError) -> str:
@@ -589,53 +651,38 @@ def _atomic_write_bytes_owned(
     protected_paths: Iterable[Path | str] = (),
     forbid_audio_overwrite: bool = False,
 ) -> Path:
-    """Write ``data`` to ``dest`` atomically via a same-dir owned temp file + flush/fsync + os.replace."""
+    """Write ``data`` to ``dest`` atomically via durable.atomic_export_bytes (with safe fallback)."""
     target = Path(os.fspath(dest))
-    if forbid_audio_overwrite or protected_paths:
-        _guard_lyrics_export_target(target, protected_paths=protected_paths)
+    prot_tuple = tuple(protected_paths)
+    if forbid_audio_overwrite or prot_tuple:
+        _guard_lyrics_export_target(target, protected_paths=prot_tuple)
     payload = bytes(data)
     if require_non_empty and not payload:
         raise ValueError("导出内容为空，已中止写入")
 
+    export_fn = getattr(_durable, "atomic_export_bytes", None)
+    if callable(export_fn):
+        def _validate(tmp_p: Path) -> None:
+            if require_non_empty and os.stat(tmp_p, follow_symlinks=False).st_size <= 0:
+                raise ValueError("临时文件为空，已中止提交")
+            if forbid_audio_overwrite or prot_tuple:
+                _guard_lyrics_export_target(target, protected_paths=prot_tuple)
+
+        return export_fn(target, payload, validator=_validate, retries=0, max_wait=0.0)
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(raw_tmp)
-    owned_ident: tuple[int, int] | None = None
+    owned_ident = _file_identity(tmp_path, follow_symlinks=False)
     committed = False
     try:
-        try:
-            st0 = os.fstat(fd)
-            if st0.st_ino:
-                owned_ident = (int(st0.st_dev), int(st0.st_ino))
-        except OSError:
-            owned_ident = _file_identity(tmp_path, follow_symlinks=False)
-
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(payload)
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError as exc:
-                if exc.errno not in (
-                    errno.EINVAL,
-                    getattr(errno, "ENOTSUP", errno.EINVAL),
-                    getattr(errno, "EOPNOTSUPP", errno.EINVAL),
-                ):
-                    raise
-
-        st_after = os.stat(tmp_path, follow_symlinks=False)
-        if owned_ident is not None and st_after.st_ino and (int(st_after.st_dev), int(st_after.st_ino)) != owned_ident:
-            raise OSError(errno.EEXIST, "临时文件在提交前已被外部替换", os.fspath(tmp_path))
-        if require_non_empty and st_after.st_size <= 0:
-            raise ValueError("临时文件为空，已中止提交")
-        if forbid_audio_overwrite or protected_paths:
-            _guard_lyrics_export_target(target, protected_paths=protected_paths)
-
+            os.fsync(fh.fileno())
+        if forbid_audio_overwrite or prot_tuple:
+            _guard_lyrics_export_target(target, protected_paths=prot_tuple)
         os.replace(tmp_path, target)
         committed = True
         return target
@@ -667,13 +714,87 @@ def _atomic_write_text_owned(
     )
 
 
+def _ensure_fg_contrast(fg: str, bg: str, *, min_ratio: float = 4.5) -> str:
+    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
+    if callable(fn):
+        try:
+            res = fn(fg, bg, min_ratio=min_ratio)
+            return res.name() if isinstance(res, QColor) else str(res)
+        except Exception:
+            pass
+    return fg
+
+
 def _primary_btn_colors() -> tuple[str, str, str, str]:
     """Return (bg, fg, hover, pressed) derived dynamically from active studio_theme tokens."""
     bg = studio_theme.token("text")
-    fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+    fg_raw = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+    fg = _ensure_fg_contrast(fg_raw, bg, min_ratio=4.5)
     hover = studio_theme.token("console_rim") if studio_theme.is_dark else studio_theme.token("muted")
     pressed = studio_theme.token("muted")
     return (bg, fg, hover, pressed)
+
+
+def _qss_label(color: str) -> str:
+    return f"color: {color}; background: transparent; border: none;"
+
+
+def _qss_round_btn(
+    size: int,
+    radius: int,
+    *,
+    bg: str = "transparent",
+    border: str = "none",
+    fg: str = "",
+    hover_bg: str = "",
+    hover_border: str = "",
+    pressed_bg: str = "",
+) -> str:
+    fg_part = f" color: {fg};" if fg else ""
+    parts = [
+        f"QPushButton {{ padding: 0px; min-width: {size}px; max-width: {size}px; "
+        f"min-height: {size}px; max-height: {size}px; border: {border}; "
+        f"border-radius: {radius}px; background: {bg};{fg_part} }}"
+    ]
+    if hover_bg or hover_border:
+        h_rules = []
+        if hover_bg:
+            h_rules.append(f"background: {hover_bg};")
+        if hover_border:
+            h_rules.append(f"border-color: {hover_border};")
+        parts.append(f"QPushButton:hover {{ {' '.join(h_rules)} }}")
+    if pressed_bg:
+        parts.append(f"QPushButton:pressed {{ background: {pressed_bg}; }}")
+    return "".join(parts)
+
+
+def _qss_slider(track: str, accent: str) -> str:
+    return (
+        f"QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {track}; }}"
+        f"QSlider::sub-page:horizontal {{ height: 4px; border-radius: 2px; background: {accent}; }}"
+        f"QSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; "
+        f"background: {accent}; border: none; }}"
+    )
+
+
+def _qss_list_widget(text: str, muted: str, hover: str, sel: str, *, active_accent: str = "") -> str:
+    if active_accent:
+        return (
+            "QListWidget { background: transparent; border: none; }"
+            f"QListWidget::item {{ color: {muted}; padding: 5px 8px; border-radius: 6px; }}"
+            f"QListWidget::item:disabled {{ color: {muted}; background: transparent; }}"
+            f"QListWidget::item:hover {{ color: {text}; background: {hover}; }}"
+            f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
+            f"{{ color: {text}; background: {sel}; border-left: 3px solid {active_accent}; font-weight: 700; }}"
+        )
+    return (
+        "QListWidget { background: transparent; border: none; }"
+        "QListWidget::item { padding: 5px 8px; border-radius: 6px; }"
+        f"QListWidget::item:disabled {{ color: {muted}; }}"
+        f"QListWidget::item:hover {{ background: {hover}; color: {text}; }}"
+        f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
+        f"{{ background: {sel}; color: {text}; }}"
+    )
 
 
 def _safe_icon(
@@ -764,16 +885,7 @@ def _paint_pearl_disc(painter: QPainter, rect: QRectF, *, seed: str = "") -> Non
 
 
 def _make_pearl_disc_pixmap(size: int, seed: str = "") -> QPixmap:
-    pix = QPixmap(size, size)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    clip = QPainterPath()
-    clip.addRoundedRect(QRectF(0, 0, size, size), 8.0, 8.0)
-    p.setClipPath(clip)
-    _paint_pearl_disc(p, QRectF(0, 0, size, size), seed=seed)
-    p.end()
-    return pix
+    return _make_rounded_cover_pixmap(None, size=size, radius=8.0, seed=seed, draw_border=False)
 
 
 _PREFETCH_REMAINING_FAST_MS = 8000
@@ -781,8 +893,43 @@ _PREFETCH_REMAINING_PROG_MS = 12000
 _PREFETCH_PROGRESS_RATIO = 0.85
 _PREFETCH_TRACK_CACHE_MAX = 12
 _PREFETCH_TRACK_TTL_S = 300.0
+_LYRIC_MANUAL_SCROLL_GRACE_S = 3.5
+_QUEUE_ITEM_INVALID_ROLE = Qt.UserRole + 2
 _PEARL_ICON_CACHE: OrderedDict[tuple[int, int, str], QIcon] = OrderedDict()
 _PEARL_ICON_CACHE_MAX = 32
+
+
+def _make_rounded_cover_pixmap(
+    pix: QPixmap | None,
+    *,
+    size: int,
+    radius: float = 6.0,
+    seed: str = "",
+    draw_border: bool = False,
+) -> QPixmap:
+    out = QPixmap(size, size)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    rect = QRectF(0.0, 0.0, float(size), float(size))
+    clip = QPainterPath()
+    clip.addRoundedRect(rect, radius, radius)
+    p.setClipPath(clip)
+    if pix is not None and not pix.isNull():
+        scaled = pix.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        sx = max(0, (scaled.width() - size) // 2)
+        sy = max(0, (scaled.height() - size) // 2)
+        p.drawPixmap(out.rect(), scaled, scaled.rect().adjusted(sx, sy, -sx, -sy))
+    else:
+        _paint_pearl_disc(p, rect, seed=seed)
+    if draw_border:
+        p.setClipping(False)
+        p.setPen(QPen(QColor(studio_theme.token("border")), 0.9))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+    p.end()
+    return out
 
 
 def _make_rounded_cover_icon(pix: QPixmap | None, *, size: int = 34, seed: str = "") -> QIcon:
@@ -796,28 +943,7 @@ def _make_rounded_cover_icon(pix: QPixmap | None, *, size: int = 34, seed: str =
         if cached_ic is not None and not cached_ic.isNull():
             _PEARL_ICON_CACHE.move_to_end(cache_key)
             return cached_ic
-    out = QPixmap(size, size)
-    out.fill(Qt.transparent)
-    p = QPainter(out)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-    rect = QRectF(0.0, 0.0, float(size), float(size))
-    clip = QPainterPath()
-    clip.addRoundedRect(rect, 6.0, 6.0)
-    p.setClipPath(clip)
-    if has_pix and pix is not None:
-        scaled = pix.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        sx = max(0, (scaled.width() - size) // 2)
-        sy = max(0, (scaled.height() - size) // 2)
-        p.drawPixmap(out.rect(), scaled, scaled.rect().adjusted(sx, sy, -sx, -sy))
-    else:
-        _paint_pearl_disc(p, rect, seed=seed)
-    p.setClipping(False)
-    p.setPen(QPen(QColor(studio_theme.token("border")), 0.9))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
-    p.end()
-    icon = QIcon(out)
+    icon = QIcon(_make_rounded_cover_pixmap(pix, size=size, radius=6.0, seed=seed, draw_border=True))
     if cache_key is not None:
         _PEARL_ICON_CACHE[cache_key] = icon
         while len(_PEARL_ICON_CACHE) > _PEARL_ICON_CACHE_MAX:
@@ -857,6 +983,8 @@ class _MusicQueueTrack:
     cue_start_ms: int = 0
     cue_end_ms: int = 0
     cue_track_index: int = 0
+    playback_invalid: bool = False
+    invalid_reason: str = ""
 
     def to_favorite_dict(self) -> dict[str, Any]:
         src = str(
@@ -922,9 +1050,49 @@ class _PrefetchedTrackEntry:
     created_at: float = field(default_factory=time.monotonic)
 
 
+def _is_queue_track_invalid(tr: _MusicQueueTrack | None) -> bool:
+    """Return True when a queued track is marked unplayable or points to a missing/empty source."""
+    if tr is None:
+        return True
+    if bool(getattr(tr, "playback_invalid", False)):
+        return True
+    local_p = str(getattr(tr, "local_path", "") or "").strip()
+    url_s = str(getattr(tr, "url", "") or "").strip()
+    src = str(getattr(tr, "source", "") or "").strip().lower()
+    if local_p:
+        try:
+            if not Path(local_p).is_file():
+                return True
+        except OSError:
+            return True
+        return False
+    if url_s:
+        if url_s.lower().startswith("file:"):
+            try:
+                loc = QUrl(url_s).toLocalFile()
+                return not (loc and Path(loc).is_file())
+            except Exception:
+                return True
+        return False
+    if src == "local":
+        return True
+    if tr.free_track is not None:
+        return False
+    if src == "cnhifi":
+        ref = tr.cnhifi_ref if isinstance(tr.cnhifi_ref, dict) else {}
+        return not bool(str(ref.get("album_url") or "").strip() or str(ref.get("item_id") or "").strip())
+    return True
+
+
 def _widget_alive(widget: Any) -> bool:
     if widget is None or getattr(widget, "_shut", False):
         return False
+    valid_fn = getattr(_section_kit, "is_qt_valid", None)
+    if callable(valid_fn):
+        try:
+            return bool(valid_fn(widget))
+        except Exception:
+            pass
     try:
         from shiboken6 import isValid
 
@@ -987,10 +1155,10 @@ def _admit_via_host(host_obj: Any, payload: str, *, expected_count: int = 1, **k
     return (0, 0, ["无法解析调度器入队回执"])
 
 
-def _scale_cover_image(img: QImage, *, dpr: float = 1.0) -> QImage:
+def _scale_cover_image(img: QImage, *, dpr: float = 1.0, base_px: int = _COVER_DRAW) -> QImage:
     """Center-crop and scale a cover QImage off the GUI thread."""
     clamped_dpr = max(1.0, min(2.0, float(dpr or 1.0)))
-    sz = max(1, int(round(_COVER_DRAW * clamped_dpr)))
+    sz = max(1, int(round(max(1, int(base_px)) * clamped_dpr)))
     scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
     if scaled.width() != sz or scaled.height() != sz:
         sx = max(0, (scaled.width() - sz) // 2)
@@ -1496,6 +1664,9 @@ class MusicHubPage(QWidget):
         self._lrc_dragging: bool = False
         self._lrc_drag_row: int = -1
         self._lrc_press_row: int = -1
+        self._lrc_manual_scroll_until: float = 0.0
+        self._lrc_manual_scroll_pending_resync: bool = False
+        self._lrc_programmatic_scroll: bool = False
         self._last_release_seek: tuple[int, float] = (-1, 0.0)
         self._last_lyric_seek_ms: int = -1
         self._active_media_source_key: str = ""
@@ -1557,7 +1728,7 @@ class MusicHubPage(QWidget):
 
         if hasattr(self, "_root_layout"):
             if narrow:
-                self._root_layout.setContentsMargins(10, 8, 10, 8)
+                self._root_layout.setContentsMargins(12, 8, 12, 8)
                 self._root_layout.setSpacing(8)
             else:
                 self._root_layout.setContentsMargins(18, 12, 18, 10)
@@ -1598,7 +1769,7 @@ class MusicHubPage(QWidget):
         if hasattr(self, "bottom_bar"):
             self._bottom_bar_row.setSpacing(6 if narrow else 10)
             self._bottom_btn_row.setSpacing(6 if narrow else 10)
-            self.bottom_bar.body_layout().setContentsMargins(10 if narrow else 14, 6 if narrow else 8, 10 if narrow else 14, 6 if narrow else 8)
+            self.bottom_bar.body_layout().setContentsMargins(12 if narrow else 14, 6 if narrow else 8, 12 if narrow else 14, 6 if narrow else 8)
             if hasattr(self, "bar_lyric_box"):
                 if ultra_narrow:
                     self.bar_lyric_box.hide()
@@ -1635,6 +1806,7 @@ class MusicHubPage(QWidget):
     def _recolor_list_widgets(self) -> None:
         text_col = QColor(studio_theme.token("text"))
         muted_col = QColor(studio_theme.token("muted"))
+        err_col = QColor(studio_theme.token("err"))
         for lw in (getattr(self, "fav_list", None), getattr(self, "lib_list", None), getattr(self, "queue_list", None)):
             if lw is None:
                 continue
@@ -1643,7 +1815,12 @@ class MusicHubPage(QWidget):
                 if it is None:
                     continue
                 is_placeholder = it.flags() == Qt.NoItemFlags
-                it.setForeground(muted_col if is_placeholder else text_col)
+                if is_placeholder:
+                    it.setForeground(muted_col)
+                elif bool(it.data(_QUEUE_ITEM_INVALID_ROLE)):
+                    it.setForeground(err_col)
+                else:
+                    it.setForeground(text_col)
 
     def apply_theme(self, *_args) -> None:
         """Bind all music hub widgets, icons, sliders, lyrics & table brushes to active studio_theme tokens."""
@@ -1661,19 +1838,19 @@ class MusicHubPage(QWidget):
         track = studio_theme.token("track")
         accent = studio_theme.token("accent")
 
-        if self._search_icon_action is not None:
-            self._search_icon_action.setIcon(_safe_icon("search", "muted", 14))
-        if self._lib_search_icon_action is not None:
-            self._lib_search_icon_action.setIcon(_safe_icon("search", "muted", 14))
-
-        if hasattr(self, "back_discover_btn"):
-            self.back_discover_btn.setIcon(_safe_icon("chevron_left", "text", 14))
-        if hasattr(self, "play_all_btn"):
-            self.play_all_btn.setIcon(_safe_icon("play", size=14, color_override=pri_fg))
-        if hasattr(self, "batch_dl_btn"):
-            self.batch_dl_btn.setIcon(_safe_icon("download", "text", 14))
-        if hasattr(self, "fav_play_all_btn"):
-            self.fav_play_all_btn.setIcon(_safe_icon("play", size=14, color_override=pri_fg))
+        for act in (self._search_icon_action, self._lib_search_icon_action):
+            if act is not None:
+                act.setIcon(_safe_icon("search", "muted", 14))
+        for attr, icon_args in (
+            ("back_discover_btn", ("chevron_left", "text", 14, None)),
+            ("play_all_btn", ("play", "text", 14, pri_fg)),
+            ("batch_dl_btn", ("download", "text", 14, None)),
+            ("fav_play_all_btn", ("play", "text", 14, pri_fg)),
+        ):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                name, role, sz, ov = icon_args
+                btn.setIcon(_safe_icon(name, role, sz, color_override=ov))
 
         self._recolor_track_table_rows()
         self._recolor_list_widgets()
@@ -1686,14 +1863,7 @@ class MusicHubPage(QWidget):
                 f"QTableWidget::item:hover {{ background: {hover}; color: {text}; }}"
             )
 
-        list_qss = (
-            f"QListWidget {{ background: transparent; color: {text}; border: none; }}"
-            f"QListWidget::item {{ color: {text}; padding: 5px 8px; border-radius: 6px; }}"
-            f"QListWidget::item:disabled {{ color: {muted}; }}"
-            f"QListWidget::item:hover {{ background: {hover}; color: {text}; }}"
-            f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
-            f"{{ background: {sel}; color: {text}; }}"
-        )
+        list_qss = _qss_list_widget(text, muted, hover, sel)
         for attr in ("fav_list", "lib_list", "queue_list"):
             lw = getattr(self, attr, None)
             if lw is not None:
@@ -1705,131 +1875,81 @@ class MusicHubPage(QWidget):
                 f"border: 1px solid {border}; padding: 5px 14px; border-radius: 8px;"
             )
 
-        slider_qss = (
-            f"QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {track}; }}"
-            f"QSlider::sub-page:horizontal {{ height: 4px; border-radius: 2px; background: {accent}; }}"
-            f"QSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; "
-            f"background: {accent}; border: none; }}"
-        )
-        if hasattr(self, "stage_pos_slider"):
-            self.stage_pos_slider.setStyleSheet(slider_qss)
-        if hasattr(self, "pos_slider"):
-            self.pos_slider.setStyleSheet(slider_qss)
-        if hasattr(self, "vol_slider"):
-            self.vol_slider.setStyleSheet(slider_qss)
+        slider_qss = _qss_slider(track, accent)
+        for attr in ("stage_pos_slider", "pos_slider", "vol_slider"):
+            sl = getattr(self, attr, None)
+            if sl is not None:
+                sl.setStyleSheet(slider_qss)
 
-        ghost_circle_qss = (
-            "QPushButton { padding: 0px; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;"
-            f" border: 1px solid {border}; border-radius: 17px; background: transparent; }}"
-            f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
-            f"QPushButton:pressed {{ background: {pressed}; }}"
+        ghost_circle_qss = _qss_round_btn(
+            32, 17, border=f"1px solid {border}", hover_bg=hover, hover_border=border_strong, pressed_bg=pressed
         )
-        if hasattr(self, "stage_prev_btn"):
-            self.stage_prev_btn.setStyleSheet(ghost_circle_qss)
-            self.stage_prev_btn.setIcon(_safe_icon("skip_back", "text", 16))
-        if hasattr(self, "stage_next_btn"):
-            self.stage_next_btn.setStyleSheet(ghost_circle_qss)
-            self.stage_next_btn.setIcon(_safe_icon("skip_forward", "text", 16))
-        if hasattr(self, "prev_btn"):
-            self.prev_btn.setStyleSheet(ghost_circle_qss)
-            self.prev_btn.setIcon(_safe_icon("skip_back", "text", 16))
-        if hasattr(self, "next_btn"):
-            self.next_btn.setStyleSheet(ghost_circle_qss)
-            self.next_btn.setIcon(_safe_icon("skip_forward", "text", 16))
+        for attr, icon_name in (
+            ("stage_prev_btn", "skip_back"),
+            ("stage_next_btn", "skip_forward"),
+            ("prev_btn", "skip_back"),
+            ("next_btn", "skip_forward"),
+        ):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setStyleSheet(ghost_circle_qss)
+                btn.setIcon(_safe_icon(icon_name, "text", 16))
 
-        play_icon_name = "pause" if self._playing_flag else "play"
-        play_ic = _safe_icon(play_icon_name, size=18, color_override=pri_fg)
-        if hasattr(self, "stage_play_btn"):
-            self.stage_play_btn.setStyleSheet(
-                "QPushButton { padding: 0px; min-width: 42px; max-width: 42px; min-height: 42px; max-height: 42px;"
-                f" border: none; border-radius: 21px; background: {pri_bg}; }}"
-                f"QPushButton:hover {{ background: {pri_hover}; }}"
-                f"QPushButton:pressed {{ background: {pri_pressed}; }}"
-            )
-            self.stage_play_btn.setIcon(play_ic)
-        if hasattr(self, "play_btn"):
-            self.play_btn.setStyleSheet(
-                "QPushButton { padding: 0px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;"
-                f" border: none; border-radius: 20px; background: {pri_bg}; }}"
-                f"QPushButton:hover {{ background: {pri_hover}; }}"
-                f"QPushButton:pressed {{ background: {pri_pressed}; }}"
-            )
-            self.play_btn.setIcon(play_ic)
+        play_ic = _safe_icon("pause" if self._playing_flag else "play", size=18, color_override=pri_fg)
+        for attr, sz, rad in (("stage_play_btn", 42, 21), ("play_btn", 40, 20)):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setStyleSheet(_qss_round_btn(sz, rad, bg=pri_bg, hover_bg=pri_hover, pressed_bg=pri_pressed))
+                btn.setIcon(play_ic)
 
         if hasattr(self, "mode_btn"):
             self.mode_btn.setStyleSheet(
-                "QPushButton { padding: 0px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"
-                f" border: 1px solid {border}; border-radius: 16px; background: transparent; color: {text}; }}"
-                f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
-                f"QPushButton:pressed {{ background: {pressed}; }}"
+                _qss_round_btn(
+                    30, 16, border=f"1px solid {border}", fg=text, hover_bg=hover, hover_border=border_strong, pressed_bg=pressed
+                )
             )
             self._update_play_mode_ui()
 
         if hasattr(self, "fav_btn"):
-            self.fav_btn.setStyleSheet(
-                "QPushButton { padding: 0px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"
-                " border: none; border-radius: 15px; background: transparent; }"
-                f"QPushButton:hover {{ background: {hover}; }}"
-            )
+            self.fav_btn.setStyleSheet(_qss_round_btn(30, 15, hover_bg=hover))
             self._update_fav_button_visual(self._current_is_fav)
 
-        icon_btn_qss = (
-            "QPushButton { padding: 0px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"
-            f" border: 1px solid {border}; border-radius: 8px; background: transparent; }}"
-            f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
-            f"QPushButton:pressed {{ background: {pressed}; }}"
+        icon_btn_qss = _qss_round_btn(
+            30, 8, border=f"1px solid {border}", hover_bg=hover, hover_border=border_strong, pressed_bg=pressed
         )
-        if hasattr(self, "bar_dl_btn"):
-            self.bar_dl_btn.setStyleSheet(icon_btn_qss)
-            self.bar_dl_btn.setIcon(_safe_icon("download", "text", 15))
-        if hasattr(self, "stage_btn"):
-            self.stage_btn.setStyleSheet(icon_btn_qss)
-            self.stage_btn.setIcon(_safe_icon("lyrics", "text", 15, fallback="music"))
+        for attr, icon_name, fallback in (("bar_dl_btn", "download", "music"), ("stage_btn", "lyrics", "music")):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setStyleSheet(icon_btn_qss)
+                btn.setIcon(_safe_icon(icon_name, "text", 15, fallback=fallback))
 
         if hasattr(self, "lrc_list"):
-            self.lrc_list.setStyleSheet(
-                "QListWidget { background: transparent; border: none; }"
-                f"QListWidget::item {{ color: {muted}; padding: 5px 8px; border-radius: 6px; }}"
-                f"QListWidget::item:disabled {{ color: {muted}; background: transparent; }}"
-                f"QListWidget::item:hover {{ color: {text}; background: {hover}; }}"
-                f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
-                f"{{ color: {text}; background: {sel}; border-left: 3px solid {accent}; font-weight: 700; }}"
-            )
+            self.lrc_list.setStyleSheet(_qss_list_widget(text, muted, hover, sel, active_accent=accent))
 
         if hasattr(self, "bar_lyric_box"):
             self.bar_lyric_box.setStyleSheet(
                 "QFrame { background: transparent; border: none; border-radius: 8px; }"
                 f"QFrame:hover {{ background: {hover}; border: none; }}"
             )
-        if hasattr(self, "bar_title_lbl"):
-            self.bar_title_lbl.setStyleSheet(f"color: {text}; background: transparent; border: none;")
-        if hasattr(self, "bar_sub_lbl"):
-            self.bar_sub_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "pos_lbl"):
-            self.pos_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "dur_lbl"):
-            self.dur_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "stage_pos_lbl"):
-            self.stage_pos_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "stage_dur_lbl"):
-            self.stage_dur_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "bar_lyric_lbl"):
-            self.bar_lyric_lbl.setStyleSheet(f"color: {text}; background: transparent; border: none;")
-        if hasattr(self, "bar_lyric_next_lbl"):
-            self.bar_lyric_next_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
-        if hasattr(self, "lrc_offset_lbl"):
-            self.lrc_offset_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        text_lbl_qss = _qss_label(text)
+        muted_lbl_qss = _qss_label(muted)
+        for attr in ("bar_title_lbl", "bar_lyric_lbl"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(text_lbl_qss)
+        for attr in ("bar_sub_lbl", "pos_lbl", "dur_lbl", "stage_pos_lbl", "stage_dur_lbl", "bar_lyric_next_lbl", "lrc_offset_lbl"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(muted_lbl_qss)
 
         self._refresh_active_track_cover(force=True)
         self._refresh_track_table_covers(force_placeholder=True)
+        for attr in ("stage_cover", "visualizer", "bottom_bar"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.update()
         if hasattr(self, "album_grid"):
             self.album_grid.viewport().update()
-        if hasattr(self, "stage_cover"):
-            self.stage_cover.update()
-        if hasattr(self, "visualizer"):
-            self.visualizer.update()
-        if hasattr(self, "bottom_bar"):
-            self.bottom_bar.update()
 
     _apply_theme = apply_theme
 
@@ -2199,34 +2319,200 @@ class MusicHubPage(QWidget):
             pass
 
     def _apply_restored_track_ui(self, tr: _MusicQueueTrack) -> None:
-        fm_title = QFontMetrics(self.bar_title_lbl.font())
-        self.bar_title_lbl.setText(fm_title.elidedText(tr.title, Qt.ElideRight, 180))
-        self.bar_title_lbl.setVisible(bool(tr.title))
-        sub = f"{tr.artist or '未知歌手'} · {tr.spec_badge}"
-        fm_sub = QFontMetrics(self.bar_sub_lbl.font())
-        self.bar_sub_lbl.setText(fm_sub.elidedText(sub, Qt.ElideRight, 180))
-
-        dur_txt = fmt_ms(tr.duration_s * 1000) if tr.duration_s > 0 else "0:00"
-        self.dur_lbl.setText(dur_txt)
-        if hasattr(self, "stage_dur_lbl"):
-            self.stage_dur_lbl.setText(dur_txt)
-
-        self.stage_title_lbl.setText(tr.title)
-        self.stage_artist_lbl.setText(f"{tr.artist or '未知歌手'} · {tr.album}" if tr.album else (tr.artist or ""))
-        self.stage_telemetry_lbl.show()
-        self.stage_telemetry_lbl.setText(f"{tr.source_label or '在线音乐'} · {tr.spec_badge} · {tr.codec}")
-
-        try:
-            is_fav = bool(self._library_store.is_favorite(tr.track_id))
-        except Exception:
-            is_fav = False
-        self._update_fav_button_visual(is_fav)
-
-        self._refresh_active_track_cover()
-        self._set_lyrics_lines(tr.lrc_lines)
-        if 0 <= self._queue_index < self.queue_list.count():
-            self.queue_list.setCurrentRow(self._queue_index)
+        self._update_now_playing_metadata(tr, restored=True)
         self._set_playing_ui(False)
+
+    _SESSION_SRC_LABELS: dict[str, str] = {
+        "qq": "QQ音乐",
+        "tx": "QQ音乐",
+        "wy": "网易云",
+        "kw": "酷我",
+        "kg": "酷狗",
+        "podcast": "播客",
+        "local": "本地曲库",
+        "cnhifi": "CNHiFi 母带",
+    }
+
+    def _entry_to_queue_track(self, entry: dict[str, Any], *, from_session: bool) -> _MusicQueueTrack | None:
+        title = str(entry.get("title") or ("" if from_session else "未命名歌曲")).strip()
+        if not title:
+            return None
+        artist = str(entry.get("artist") or "").strip()
+        album = str(entry.get("album") or "").strip()
+        source = str(entry.get("source") or "").strip().lower()
+        raw_id = str(entry.get("song_id" if from_session else "rid") or "").strip()
+        try:
+            dur_sec = max(0, int(entry.get("duration_sec" if from_session else "duration_s") or 0))
+        except (TypeError, ValueError):
+            dur_sec = 0
+        raw_cover = str(entry.get("cover_url") or "")
+        cover_url = _sanitize_session_cover_url(raw_cover)
+        src_lbl = (
+            self._SESSION_SRC_LABELS.get(source, "在线音乐")
+            if from_session
+            else str(entry.get("source_label") or self._SESSION_SRC_LABELS.get(source, "在线"))
+        )
+
+        if source == "cnhifi":
+            c_ref = _hydrate_cnhifi_ref(
+                entry.get("cnhifi_ref"),
+                title=title,
+                artist=artist,
+                album=album,
+                cover_url=cover_url,
+                spec_badge=str(entry.get("quality_hint") or "HI-RES"),
+                duration_s=dur_sec,
+            )
+            spec_b = str(c_ref.get("spec_badge") or "HI-RES")
+            item_id = str(c_ref.get("item_id") or raw_id or "")
+            t_idx = int(c_ref.get("track_index") or 0)
+            fallback_tid = f"cnhifi:{item_id}:{t_idx}" if item_id else f"cnhifi:{hashlib.sha1(title.encode('utf-8')).hexdigest()[:12]}"
+            tid = fallback_tid if from_session else str(entry.get("track_id") or fallback_tid)
+            return _MusicQueueTrack(
+                track_id=tid,
+                title=str(entry.get("title") or c_ref.get("title") or "未命名歌曲"),
+                artist=artist or str(c_ref.get("artist") or ""),
+                album=album or str(c_ref.get("album") or ""),
+                url="",
+                local_path="",
+                cover_url=c_ref.get("cover_url") or cover_url,
+                source="cnhifi",
+                source_label="CNHiFi 母带" if from_session else str(entry.get("source_label") or "CNHiFi 母带"),
+                spec_badge=spec_b,
+                codec=_codec_from_spec(spec_b),
+                duration_s=max(0, dur_sec or int(c_ref.get("duration_s") or 0)),
+                mode_label="CNHiFi · 待续播" if from_session else "CNHiFi · 收藏",
+                quality_tier=self._preferred_quality,
+                free_track=None,
+                cnhifi_ref=c_ref,
+            )
+
+        if source == "podcast":
+            pub_url = _sanitize_public_audio_url(str(entry.get("url") or ""))
+            if from_session and not pub_url:
+                return None
+            tid = (
+                (f"podcast:{raw_id}" if raw_id else f"podcast:{hashlib.sha1(pub_url.encode('utf-8')).hexdigest()[:12]}")
+                if from_session
+                else str(entry.get("track_id") or "")
+            )
+            return _MusicQueueTrack(
+                track_id=tid,
+                title=title if from_session else str(entry.get("title") or "未命名播客"),
+                artist=artist,
+                album=album,
+                url=pub_url,
+                local_path="",
+                cover_url=cover_url,
+                source="podcast",
+                source_label="播客" if from_session else str(entry.get("source_label") or "播客"),
+                spec_badge="PODCAST",
+                codec="MP3",
+                duration_s=dur_sec,
+                mode_label="播客 · 待续播" if from_session else "播客直连",
+                quality_tier="exhigh",
+                free_track=None,
+            )
+
+        raw_local = str(entry.get("local_path") or "").strip()
+        local_path = "" if _is_volatile_cache_path(raw_local) else raw_local
+        if from_session and source == "local":
+            if not local_path or not Path(local_path).is_file():
+                return None
+            ext_up = (Path(local_path).suffix.lstrip(".") or "FLAC").upper()
+            cue_p = str(entry.get("cue_path") or "").strip()
+            cue_s = max(0, int(entry.get("cue_start_ms") or 0))
+            cue_e = max(0, int(entry.get("cue_end_ms") or 0))
+            cue_idx = max(0, int(entry.get("cue_track_index") or 0))
+            tid = f"local:{hashlib.sha1(f'{local_path}|{cue_s}|{cue_e}'.encode('utf-8', 'ignore')).hexdigest()[:16]}"
+            return _MusicQueueTrack(
+                track_id=tid,
+                title=title,
+                artist=artist,
+                album=album,
+                local_path=local_path,
+                cover_url=cover_url,
+                source="local",
+                source_label="本地曲库",
+                spec_badge=f"{ext_up} CUE" if cue_p else ext_up,
+                codec=ext_up,
+                duration_s=dur_sec,
+                mode_label="本地曲库 · 待续播",
+                quality_tier=self._preferred_quality,
+                free_track=None,
+                cue_path=cue_p,
+                cue_start_ms=cue_s,
+                cue_end_ms=cue_e,
+                cue_track_index=cue_idx,
+            )
+
+        norm_src = "qq" if source == "tx" else (source if source in ("qq", "wy", "kw", "kg") else ("qq" if from_session else source))
+        rid = raw_id if (not from_session or source in ("qq", "tx", "wy", "kw", "kg")) else ""
+        free_tr: FreeMusicTrack | None = None
+        if from_session:
+            tid = f"{source}:{raw_id}" if (source and raw_id) else (raw_id or f"{norm_src}:{title}")
+            free_tr = FreeMusicTrack(
+                track_id=tid,
+                source=norm_src,
+                rid=rid,
+                title=title,
+                artist=artist,
+                album=album,
+                duration_s=dur_sec,
+                cover_url=cover_url,
+                source_label=src_lbl,
+                quality_hint=_quality_short_for_tier(self._preferred_quality),
+            )
+            return _MusicQueueTrack(
+                track_id=tid,
+                title=title,
+                artist=artist,
+                album=album,
+                url="",
+                cover_url=cover_url,
+                source=source or norm_src,
+                source_label=src_lbl,
+                spec_badge=_quality_short_for_tier(self._preferred_quality),
+                codec="FLAC" if self._preferred_quality in ("lossless", "hires") else "MP3",
+                duration_s=dur_sec,
+                mode_label=f"{src_lbl} · 待续播",
+                quality_tier=self._preferred_quality,
+                free_track=free_tr,
+            )
+
+        if not local_path and norm_src in ("qq", "wy", "kw", "kg") and rid:
+            free_tr = FreeMusicTrack(
+                track_id=str(entry.get("track_id") or f"{source}:{rid}"),
+                source=norm_src,
+                rid=rid,
+                title=str(entry.get("title") or ""),
+                artist=artist,
+                album=album,
+                duration_s=dur_sec,
+                cover_url=raw_cover,
+                source_label=str(entry.get("source_label") or "QQ音乐"),
+                quality_hint=str(entry.get("quality_hint") or "FLAC"),
+            )
+        return _MusicQueueTrack(
+            track_id=str(entry.get("track_id") or ""),
+            title=title,
+            artist=artist,
+            album=album,
+            url="" if (free_tr is not None or local_path) else _sanitize_public_audio_url(str(entry.get("url") or "")),
+            local_path=local_path,
+            cover_url=raw_cover,
+            source=source or ("local" if local_path else ""),
+            source_label=str(entry.get("source_label") or ("本地曲库" if local_path else "在线")),
+            spec_badge=str(entry.get("quality_hint") or _quality_short_for_tier(self._preferred_quality)),
+            duration_s=dur_sec,
+            mode_label="本地无损" if local_path else "我的收藏",
+            quality_tier=self._preferred_quality,
+            free_track=free_tr,
+            cue_path=str(entry.get("cue_path") or ""),
+            cue_start_ms=max(0, int(entry.get("cue_start_ms") or 0)),
+            cue_end_ms=max(0, int(entry.get("cue_end_ms") or 0)),
+            cue_track_index=max(0, int(entry.get("cue_track_index") or 0)),
+        )
 
     def _restore_last_session(self) -> bool:
         path = self._session_file_path()
@@ -2241,165 +2527,13 @@ class MusicHubPage(QWidget):
         raw_queue = data.get("queue")
         if not isinstance(raw_queue, list) or not raw_queue:
             return False
-        src_labels = {
-            "qq": "QQ音乐",
-            "tx": "QQ音乐",
-            "wy": "网易云",
-            "kw": "酷我",
-            "kg": "酷狗",
-            "podcast": "播客",
-            "local": "本地曲库",
-            "cnhifi": "CNHiFi 母带",
-        }
         restored: list[_MusicQueueTrack] = []
         for entry in raw_queue[:200]:
             if not isinstance(entry, dict):
                 continue
-            title = str(entry.get("title") or "").strip()
-            if not title:
-                continue
-            artist = str(entry.get("artist") or "").strip()
-            album = str(entry.get("album") or "").strip()
-            source = str(entry.get("source") or "").strip().lower()
-            song_id = str(entry.get("song_id") or "").strip()
-            try:
-                dur_sec = max(0, int(entry.get("duration_sec") or 0))
-            except (TypeError, ValueError):
-                dur_sec = 0
-            cover_url = _sanitize_session_cover_url(str(entry.get("cover_url") or ""))
-            src_lbl = src_labels.get(source, "在线音乐")
-
-            if source == "local":
-                loc = str(entry.get("local_path") or "").strip()
-                if not loc or _is_volatile_cache_path(loc) or not Path(loc).is_file():
-                    continue
-                ext_up = (Path(loc).suffix.lstrip(".") or "FLAC").upper()
-                cue_p = str(entry.get("cue_path") or "").strip()
-                cue_s = max(0, int(entry.get("cue_start_ms") or 0))
-                cue_e = max(0, int(entry.get("cue_end_ms") or 0))
-                cue_idx = max(0, int(entry.get("cue_track_index") or 0))
-                tid = f"local:{hashlib.sha1(f'{loc}|{cue_s}|{cue_e}'.encode('utf-8', 'ignore')).hexdigest()[:16]}"
-                restored.append(
-                    _MusicQueueTrack(
-                        track_id=tid,
-                        title=title,
-                        artist=artist,
-                        album=album,
-                        local_path=loc,
-                        cover_url=cover_url,
-                        source="local",
-                        source_label="本地曲库",
-                        spec_badge=f"{ext_up} CUE" if cue_p else ext_up,
-                        codec=ext_up,
-                        duration_s=dur_sec,
-                        mode_label="本地曲库 · 待续播",
-                        quality_tier=self._preferred_quality,
-                        free_track=None,
-                        cue_path=cue_p,
-                        cue_start_ms=cue_s,
-                        cue_end_ms=cue_e,
-                        cue_track_index=cue_idx,
-                    )
-                )
-                continue
-
-            if source == "podcast":
-                pub_url = _sanitize_public_audio_url(str(entry.get("url") or ""))
-                if not pub_url:
-                    continue
-                tid = f"podcast:{song_id}" if song_id else f"podcast:{hashlib.sha1(pub_url.encode('utf-8')).hexdigest()[:12]}"
-                restored.append(
-                    _MusicQueueTrack(
-                        track_id=tid,
-                        title=title,
-                        artist=artist,
-                        album=album,
-                        url=pub_url,
-                        cover_url=cover_url,
-                        source="podcast",
-                        source_label="播客",
-                        spec_badge="PODCAST",
-                        codec="MP3",
-                        duration_s=dur_sec,
-                        mode_label="播客 · 待续播",
-                        quality_tier="exhigh",
-                        free_track=None,
-                    )
-                )
-                continue
-
-            if source == "cnhifi":
-                raw_ref = entry.get("cnhifi_ref") if isinstance(entry.get("cnhifi_ref"), dict) else {}
-                c_ref = _sanitize_cnhifi_ref(raw_ref)
-                if not c_ref.get("title"):
-                    c_ref["title"] = title
-                if not c_ref.get("artist"):
-                    c_ref["artist"] = artist
-                if not c_ref.get("album"):
-                    c_ref["album"] = album
-                if not c_ref.get("cover_url") and cover_url:
-                    c_ref["cover_url"] = cover_url
-                if not c_ref.get("duration_s") and dur_sec:
-                    c_ref["duration_s"] = dur_sec
-                spec_b = str(c_ref.get("spec_badge") or "HI-RES")
-                item_id = str(c_ref.get("item_id") or song_id or "")
-                t_idx = int(c_ref.get("track_index") or 0)
-                tid = f"cnhifi:{item_id}:{t_idx}" if item_id else f"cnhifi:{hashlib.sha1(title.encode('utf-8')).hexdigest()[:12]}"
-                restored.append(
-                    _MusicQueueTrack(
-                        track_id=tid,
-                        title=title,
-                        artist=artist,
-                        album=album,
-                        url="",
-                        local_path="",
-                        cover_url=c_ref.get("cover_url") or cover_url,
-                        source="cnhifi",
-                        source_label="CNHiFi 母带",
-                        spec_badge=spec_b,
-                        codec="DSD" if "DSD" in spec_b.upper() else ("WAV" if "WAV" in spec_b.upper() else "FLAC"),
-                        duration_s=dur_sec,
-                        mode_label="CNHiFi · 待续播",
-                        quality_tier=self._preferred_quality,
-                        free_track=None,
-                        cnhifi_ref=c_ref,
-                    )
-                )
-                continue
-
-            norm_src = "qq" if source == "tx" else (source if source in ("qq", "wy", "kw", "kg") else "qq")
-            rid = song_id if source in ("qq", "tx", "wy", "kw", "kg") else ""
-            tid = f"{source}:{song_id}" if (source and song_id) else (song_id or f"{norm_src}:{title}")
-            free_tr = FreeMusicTrack(
-                track_id=tid,
-                source=norm_src,
-                rid=rid,
-                title=title,
-                artist=artist,
-                album=album,
-                duration_s=dur_sec,
-                cover_url=cover_url,
-                source_label=src_lbl,
-                quality_hint=_quality_short_for_tier(self._preferred_quality),
-            )
-            restored.append(
-                _MusicQueueTrack(
-                    track_id=tid,
-                    title=title,
-                    artist=artist,
-                    album=album,
-                    url="",
-                    cover_url=cover_url,
-                    source=source or norm_src,
-                    source_label=src_lbl,
-                    spec_badge=_quality_short_for_tier(self._preferred_quality),
-                    codec="FLAC" if self._preferred_quality in ("lossless", "hires") else "MP3",
-                    duration_s=dur_sec,
-                    mode_label=f"{src_lbl} · 待续播",
-                    quality_tier=self._preferred_quality,
-                    free_track=free_tr,
-                )
-            )
+            item = self._entry_to_queue_track(entry, from_session=True)
+            if item is not None:
+                restored.append(item)
         if not restored:
             return False
         pm = str(data.get("play_mode") or "").strip()
@@ -2490,6 +2624,22 @@ class MusicHubPage(QWidget):
             self._cancel_and_release(self._lyrics_worker)
             self._lyrics_worker = None
 
+    def _is_current_track_target(
+        self,
+        *,
+        seq: int,
+        expected_seq: int,
+        idx: int,
+        expected_track: _MusicQueueTrack,
+        expected_identity: tuple[Any, ...],
+    ) -> bool:
+        if not _widget_alive(self) or seq != expected_seq or idx != self._queue_index:
+            return False
+        cur = self._active_track()
+        if cur is None or cur is not expected_track:
+            return False
+        return self._track_identity_key(cur) == expected_identity
+
     def _is_current_resolve_target(
         self,
         *,
@@ -2498,12 +2648,13 @@ class MusicHubPage(QWidget):
         expected_track: _MusicQueueTrack,
         expected_identity: tuple[Any, ...],
     ) -> bool:
-        if not _widget_alive(self) or seq != self._resolve_seq or idx != self._queue_index:
-            return False
-        cur = self._active_track()
-        if cur is None or cur is not expected_track:
-            return False
-        return self._track_identity_key(cur) == expected_identity
+        return self._is_current_track_target(
+            seq=seq,
+            expected_seq=self._resolve_seq,
+            idx=idx,
+            expected_track=expected_track,
+            expected_identity=expected_identity,
+        )
 
     def _is_current_lyrics_target(
         self,
@@ -2513,16 +2664,18 @@ class MusicHubPage(QWidget):
         expected_track: _MusicQueueTrack,
         expected_identity: tuple[Any, ...],
     ) -> bool:
-        if not _widget_alive(self) or seq != self._lyrics_seq or idx != self._queue_index:
-            return False
-        cur = self._active_track()
-        if cur is None or cur is not expected_track:
-            return False
-        return self._track_identity_key(cur) == expected_identity
+        return self._is_current_track_target(
+            seq=seq,
+            expected_seq=self._lyrics_seq,
+            idx=idx,
+            expected_track=expected_track,
+            expected_identity=expected_identity,
+        )
 
     def shutdown(self) -> None:
         self._save_last_session()
         self._shut = True
+        self._clear_lyric_manual_scroll_grace()
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
         self._invalidate_active_playback_requests()
@@ -2590,15 +2743,14 @@ class MusicHubPage(QWidget):
         if cb is not None:
             cb(res, err)
 
-    def _spawn_stream_worker(self, fn, on_done) -> FnWorker:
-        """Dedicated abandon=True channel for active audio stream resolution."""
-        self._cancel_and_release(self._stream_worker)
+    def _spawn_channel_worker(self, slot_attr: str, fn, on_done) -> FnWorker:
+        self._cancel_and_release(getattr(self, slot_attr, None))
         worker = FnWorker(fn, abandon=True)
-        self._stream_worker = worker
+        setattr(self, slot_attr, worker)
 
         def _handle(res, err, wk=worker):
-            if self._stream_worker is wk:
-                self._stream_worker = None
+            if getattr(self, slot_attr, None) is wk:
+                setattr(self, slot_attr, None)
             try:
                 release(wk)
             except Exception:
@@ -2610,90 +2762,26 @@ class MusicHubPage(QWidget):
         worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
         worker.start()
         return worker
+
+    def _spawn_stream_worker(self, fn, on_done) -> FnWorker:
+        """Dedicated abandon=True channel for active audio stream resolution."""
+        return self._spawn_channel_worker("_stream_worker", fn, on_done)
 
     def _spawn_prefetch_worker(self, fn, on_done) -> FnWorker:
         """Dedicated abandon=True background channel for silent next-track stream/cover/lyrics pre-buffering."""
-        self._cancel_and_release(self._prefetch_worker)
-        worker = FnWorker(fn, abandon=True)
-        self._prefetch_worker = worker
-
-        def _handle(res, err, wk=worker):
-            if self._prefetch_worker is wk:
-                self._prefetch_worker = None
-            try:
-                release(wk)
-            except Exception:
-                pass
-            if not wk.cancelled and _widget_alive(self):
-                on_done(res, err)
-
-        self._worker_callbacks[worker] = _handle
-        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
-        worker.start()
-        return worker
+        return self._spawn_channel_worker("_prefetch_worker", fn, on_done)
 
     def _spawn_search_worker(self, fn, on_done) -> FnWorker:
         """Dedicated abandon=True channel for browse/search/playlist/podcast loading."""
-        self._cancel_and_release(self._search_worker)
-        worker = FnWorker(fn, abandon=True)
-        self._search_worker = worker
-
-        def _handle(res, err, wk=worker):
-            if self._search_worker is wk:
-                self._search_worker = None
-            try:
-                release(wk)
-            except Exception:
-                pass
-            if not wk.cancelled and _widget_alive(self):
-                on_done(res, err)
-
-        self._worker_callbacks[worker] = _handle
-        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
-        worker.start()
-        return worker
+        return self._spawn_channel_worker("_search_worker", fn, on_done)
 
     def _spawn_discover_worker(self, fn, on_done) -> FnWorker:
         """Dedicated abandon=True channel for SWR discover card loading/refresh."""
-        self._cancel_and_release(self._discover_worker)
-        worker = FnWorker(fn, abandon=True)
-        self._discover_worker = worker
-
-        def _handle(res, err, wk=worker):
-            if self._discover_worker is wk:
-                self._discover_worker = None
-            try:
-                release(wk)
-            except Exception:
-                pass
-            if not wk.cancelled and _widget_alive(self):
-                on_done(res, err)
-
-        self._worker_callbacks[worker] = _handle
-        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
-        worker.start()
-        return worker
+        return self._spawn_channel_worker("_discover_worker", fn, on_done)
 
     def _spawn_lyrics_worker(self, fn, on_done) -> FnWorker:
         """Dedicated channel for synced lyrics — NEVER cancelled by stream/search/cover workers."""
-        self._cancel_and_release(self._lyrics_worker)
-        worker = FnWorker(fn, abandon=True)
-        self._lyrics_worker = worker
-
-        def _handle(res, err, wk=worker):
-            if self._lyrics_worker is wk:
-                self._lyrics_worker = None
-            try:
-                release(wk)
-            except Exception:
-                pass
-            if not wk.cancelled and _widget_alive(self):
-                on_done(res, err)
-
-        self._worker_callbacks[worker] = _handle
-        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
-        worker.start()
-        return worker
+        return self._spawn_channel_worker("_lyrics_worker", fn, on_done)
 
     def _spawn_cover_worker(self, fn, on_done) -> FnWorker | None:
         """Bounded pool (up to 4 concurrent FnWorkers with abandon=False) for album covers."""
@@ -2778,12 +2866,14 @@ class MusicHubPage(QWidget):
         row1.setSpacing(6)
         self._source_buttons: dict[str, QPushButton] = {}
         for key, label in SOURCE_PILLS:
-            btn = QPushButton(label, top_card)
-            btn.setCheckable(True)
-            btn.setChecked(key == self._active_source)
-            btn.setProperty("pill", True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, k=key: self._select_source(k))
+            btn = _make_btn(
+                label,
+                top_card,
+                pill=True,
+                checkable=True,
+                checked=(key == self._active_source),
+                on_click=lambda _c=False, k=key: self._select_source(k),
+            )
             row1.addWidget(btn)
             self._source_buttons[key] = btn
 
@@ -2798,10 +2888,7 @@ class MusicHubPage(QWidget):
         self.search_input.returnPressed.connect(lambda: self._run_discover_search(self.search_input.text()))
         row1.addWidget(self.search_input, 1)
 
-        self.search_btn = QPushButton("搜索", top_card)
-        self.search_btn.setProperty("tier", "primary")
-        self.search_btn.setCursor(Qt.PointingHandCursor)
-        self.search_btn.clicked.connect(lambda: self._run_discover_search(self.search_input.text()))
+        self.search_btn = _make_btn("搜索", top_card, tier="primary", on_click=lambda: self._run_discover_search(self.search_input.text()))
         row1.addWidget(self.search_btn)
 
         # Kept mounted & hidden for backward compatibility; quality selection is unified in bottom_bar.quality_combo.
@@ -2813,12 +2900,14 @@ class MusicHubPage(QWidget):
         row2 = FlowLayout(spacing=6)
         self._cat_buttons: dict[str, QPushButton] = {}
         for key, label in CATEGORY_CHIPS:
-            btn = QPushButton(label, top_card)
-            btn.setCheckable(True)
-            btn.setChecked(key == self._active_category)
-            btn.setProperty("pill", True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, k=key: self._select_category(k))
+            btn = _make_btn(
+                label,
+                top_card,
+                pill=True,
+                checkable=True,
+                checked=(key == self._active_category),
+                on_click=lambda _c=False, k=key: self._select_category(k),
+            )
             row2.addWidget(btn)
             self._cat_buttons[key] = btn
         top_card.body_layout().addLayout(row2)
@@ -2881,12 +2970,14 @@ class MusicHubPage(QWidget):
         hrow = QHBoxLayout()
         hrow.setSpacing(10)
 
-        self.back_discover_btn = QPushButton("返回推荐", head_card)
-        self.back_discover_btn.setProperty("pill", True)
-        self.back_discover_btn.setIcon(_safe_icon("chevron_left", "text", 14))
-        self.back_discover_btn.setIconSize(QSize(14, 14))
-        self.back_discover_btn.setCursor(Qt.PointingHandCursor)
-        self.back_discover_btn.clicked.connect(self._return_to_discover_grid)
+        self.back_discover_btn = _make_btn(
+            "返回推荐",
+            head_card,
+            pill=True,
+            icon=_safe_icon("chevron_left", "text", 14),
+            icon_size=14,
+            on_click=self._return_to_discover_grid,
+        )
         hrow.addWidget(self.back_discover_btn)
 
         info_box = QVBoxLayout()
@@ -2903,29 +2994,27 @@ class MusicHubPage(QWidget):
         info_box.addWidget(self.tracklist_sub_lbl)
         hrow.addLayout(info_box, 1)
 
-        self.play_all_btn = QPushButton("播放全部", head_card)
-        self.play_all_btn.setProperty("tier", "primary")
-        self.play_all_btn.setIcon(_safe_icon("play", size=14, color_override=_primary_btn_colors()[1]))
-        self.play_all_btn.setIconSize(QSize(14, 14))
-        self.play_all_btn.setCursor(Qt.PointingHandCursor)
-        self.play_all_btn.clicked.connect(self._on_play_all_tracklist)
-        hrow.addWidget(self.play_all_btn)
-
-        self.batch_dl_btn = QPushButton("批量下载当前音质", head_card)
-        self.batch_dl_btn.setProperty("pill", True)
-        self.batch_dl_btn.setIcon(_safe_icon("download", "text", 14))
-        self.batch_dl_btn.setIconSize(QSize(14, 14))
-        self.batch_dl_btn.setCursor(Qt.PointingHandCursor)
-        self.batch_dl_btn.clicked.connect(self._on_batch_download_tracklist)
-        hrow.addWidget(self.batch_dl_btn)
-
-        self.retry_dl_btn = QPushButton("重试失败下载", head_card)
-        self.retry_dl_btn.setProperty("pill", True)
-        self.retry_dl_btn.setCursor(Qt.PointingHandCursor)
+        self.play_all_btn = _make_btn(
+            "播放全部",
+            head_card,
+            tier="primary",
+            icon=_safe_icon("play", size=14, color_override=_primary_btn_colors()[1]),
+            icon_size=14,
+            on_click=self._on_play_all_tracklist,
+        )
+        self.batch_dl_btn = _make_btn(
+            "批量下载当前音质",
+            head_card,
+            pill=True,
+            icon=_safe_icon("download", "text", 14),
+            icon_size=14,
+            on_click=self._on_batch_download_tracklist,
+        )
+        self.retry_dl_btn = _make_btn("重试失败下载", head_card, pill=True, on_click=self.retry_failed_downloads)
         self.retry_dl_btn.setToolTip("重新尝试上一次入队失败或解析失败的下载项")
         self.retry_dl_btn.hide()
-        self.retry_dl_btn.clicked.connect(self.retry_failed_downloads)
-        hrow.addWidget(self.retry_dl_btn)
+        for b in (self.play_all_btn, self.batch_dl_btn, self.retry_dl_btn):
+            hrow.addWidget(b)
 
         head_card.body_layout().addLayout(hrow)
         tl.addWidget(head_card)
@@ -3062,36 +3151,39 @@ class MusicHubPage(QWidget):
             elif et == QEvent.Leave:
                 self.album_delegate.set_hover_state(-1, None)
                 self.album_grid.viewport().update()
-        elif hasattr(self, "lrc_list") and obj is self.lrc_list.viewport() and self._lrc_lines:
-            if et == QEvent.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.LeftButton:
-                row = self._lyric_row_at_viewport_y(event.position().y())
-                if row >= 0:
-                    self._lrc_dragging = True
-                    self._lrc_press_row = row
-                    self._lrc_drag_row = row
-                    self.lrc_list.setCurrentRow(row)
-            elif et == QEvent.MouseMove and self._lrc_dragging:
-                row = self._lyric_row_at_viewport_y(event.position().y())
-                if row >= 0 and row != self._lrc_drag_row:
-                    self._lrc_drag_row = row
-                    self._active_lrc_idx = row
-                    self.lrc_list.setCurrentRow(row)
-                    self._update_bar_lyrics_at(row)
-                    preview_rel = max(0, int(self._lrc_lines[row].time_ms) + int(self._lrc_offset_ms))
-                    ptxt = fmt_ms(preview_rel)
-                    self.pos_lbl.setText(ptxt)
-                    if hasattr(self, "stage_pos_lbl"):
-                        self.stage_pos_lbl.setText(ptxt)
-            elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
-                if self._lrc_dragging:
-                    self._lrc_dragging = False
+        elif hasattr(self, "lrc_list") and obj in (self.lrc_list, self.lrc_list.viewport()) and self._lrc_lines:
+            if et == QEvent.Wheel:
+                self._arm_lyric_manual_scroll_grace()
+            elif obj is self.lrc_list.viewport():
+                if et == QEvent.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.LeftButton:
                     row = self._lyric_row_at_viewport_y(event.position().y())
-                    if row < 0:
-                        row = self._lrc_drag_row
-                    self._lrc_drag_row = -1
-                    if 0 <= row < len(self._lrc_lines):
-                        self._last_release_seek = (row, time.monotonic())
-                        self.seek_to_lyric_row(row)
+                    if row >= 0:
+                        self._lrc_dragging = True
+                        self._lrc_press_row = row
+                        self._lrc_drag_row = row
+                        self._sync_lyric_list_to_row(row, center=False)
+                elif et == QEvent.MouseMove and self._lrc_dragging:
+                    row = self._lyric_row_at_viewport_y(event.position().y())
+                    if row >= 0 and row != self._lrc_drag_row:
+                        self._lrc_drag_row = row
+                        self._active_lrc_idx = row
+                        self._sync_lyric_list_to_row(row, center=False)
+                        self._update_bar_lyrics_at(row)
+                        preview_rel = max(0, int(self._lrc_lines[row].time_ms) + int(self._lrc_offset_ms))
+                        ptxt = fmt_ms(preview_rel)
+                        self.pos_lbl.setText(ptxt)
+                        if hasattr(self, "stage_pos_lbl"):
+                            self.stage_pos_lbl.setText(ptxt)
+                elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+                    if self._lrc_dragging:
+                        self._lrc_dragging = False
+                        row = self._lyric_row_at_viewport_y(event.position().y())
+                        if row < 0:
+                            row = self._lrc_drag_row
+                        self._lrc_drag_row = -1
+                        if 0 <= row < len(self._lrc_lines):
+                            self._last_release_seek = (row, time.monotonic())
+                            self.seek_to_lyric_row(row)
         elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
             jump_targets = tuple(
                 getattr(self, name, None)
@@ -3539,13 +3631,7 @@ class MusicHubPage(QWidget):
                 img = QImage.fromData(raw)
                 if img.isNull():
                     return None
-                sz = max(1, int(round(max(_COVER_DRAW, 240) * target_dpr)))
-                scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                if scaled.width() != sz or scaled.height() != sz:
-                    sx = max(0, (scaled.width() - sz) // 2)
-                    sy = max(0, (scaled.height() - sz) // 2)
-                    scaled = scaled.copy(sx, sy, min(sz, scaled.width()), min(sz, scaled.height()))
-                return (scaled, target_dpr)
+                return (_scale_cover_image(img, dpr=target_dpr, base_px=max(_COVER_DRAW, 240)), target_dpr)
             except Exception:
                 return None
 
@@ -4526,22 +4612,32 @@ class MusicHubPage(QWidget):
         quality_tier = str(data.get("quality_tier") or self._preferred_quality)
         detail = data.get("album_detail")
         pref_plats = tuple(str(p) for p in (data.get("preferred_platforms") or ()) if str(p or "").strip())
-        cnhifi_ref = _sanitize_cnhifi_ref(data.get("cnhifi_ref") if isinstance(data.get("cnhifi_ref"), dict) else None)
-        if not cnhifi_ref.get("title"):
-            cnhifi_ref["title"] = title
-        if not cnhifi_ref.get("artist"):
-            cnhifi_ref["artist"] = artist
-        if not cnhifi_ref.get("album"):
-            cnhifi_ref["album"] = album
-        if not cnhifi_ref.get("spec_badge"):
-            cnhifi_ref["spec_badge"] = spec
-        if not cnhifi_ref.get("cover_url") and cover_url:
-            cnhifi_ref["cover_url"] = _sanitize_session_cover_url(cover_url)
-        if not cnhifi_ref.get("duration_s") and dur_s:
-            cnhifi_ref["duration_s"] = dur_s
+        cnhifi_ref = _hydrate_cnhifi_ref(
+            data.get("cnhifi_ref"),
+            title=title,
+            artist=artist,
+            album=album,
+            cover_url=cover_url,
+            spec_badge=spec,
+            duration_s=dur_s,
+        )
 
         bit_depth = 24 if "24" in spec or "HI-RES" in spec.upper() else 16
         sample_rate = 96000 if "96" in spec else (192000 if "192" in spec else 48000)
+
+        def _make_cnhifi_item(**kw: Any) -> _MusicQueueTrack:
+            return _MusicQueueTrack(
+                cover_url=cover_url,
+                source="cnhifi",
+                source_label="CNHiFi 母带",
+                codec=codec,
+                bit_depth=bit_depth,
+                sample_rate=sample_rate,
+                quality_tier=quality_tier,
+                cnhifi_detail=detail,
+                cnhifi_preferred_platforms=pref_plats,
+                **kw,
+            )
 
         cue_tracks = data.get("cue_tracks")
         if isinstance(cue_tracks, list) and len(cue_tracks) >= 1:
@@ -4549,36 +4645,24 @@ class MusicHubPage(QWidget):
             cue_queue: list[_MusicQueueTrack] = []
             for ci, ch in enumerate(cue_tracks):
                 ch_title = str(ch.get("title") or f"Track {ci + 1:02d}")
-                ch_artist = str(ch.get("performer") or artist)
-                ch_album = str(ch.get("album") or album)
                 ch_local = str(ch.get("local_path") or eff_local or cache_local)
                 ch_start = max(0, int(ch.get("start_ms") or 0))
                 ch_end = max(0, int(ch.get("end_ms") or 0))
                 ch_dur = max(0, int(ch.get("duration_s") or ((ch_end - ch_start) // 1000 if ch_end > ch_start else 0)))
-                ch_ref = dict(cnhifi_ref)
-                ch_ref.update({"track_index": ci, "title": ch_title, "duration_s": ch_dur})
+                ch_ref = {**cnhifi_ref, "track_index": ci, "title": ch_title, "duration_s": ch_dur}
                 cue_queue.append(
-                    _MusicQueueTrack(
+                    _make_cnhifi_item(
                         track_id=f"cnhifi:{cnhifi_ref.get('item_id') or 'cue'}:cue:{ci}",
                         title=ch_title,
-                        artist=ch_artist,
-                        album=ch_album,
+                        artist=str(ch.get("performer") or artist),
+                        album=str(ch.get("album") or album),
                         url=eff_url if is_http else "",
                         local_path="" if is_http else ch_local,
                         cache_local_path=ch_local,
-                        cover_url=cover_url,
-                        source="cnhifi",
-                        source_label="CNHiFi 母带",
                         spec_badge=f"{spec} CUE",
-                        codec=codec,
-                        bit_depth=bit_depth,
-                        sample_rate=sample_rate,
                         duration_s=ch_dur,
                         mode_label="CNHiFi CUE 分轨",
-                        quality_tier=quality_tier,
                         cnhifi_ref=ch_ref,
-                        cnhifi_detail=detail,
-                        cnhifi_preferred_platforms=pref_plats,
                         cue_path=str(ch.get("cue_path") or data.get("cue_path") or ""),
                         cue_start_ms=ch_start,
                         cue_end_ms=ch_end,
@@ -4601,14 +4685,8 @@ class MusicHubPage(QWidget):
                     t_spec = str(entry.get("spec_badge") or spec)
                     raw_ref = entry.get("cnhifi_ref") if isinstance(entry.get("cnhifi_ref"), dict) else cnhifi_ref
                 else:
-                    t_title = str(entry or f"Track {idx_i + 1:02d}")
-                    t_dur = 0
-                    t_spec = spec
-                    raw_ref = cnhifi_ref
-                t_ref = _sanitize_cnhifi_ref(raw_ref)
-                t_ref["track_index"] = idx_i
-                t_ref["title"] = t_title
-                t_ref["duration_s"] = t_dur
+                    t_title, t_dur, t_spec, raw_ref = str(entry or f"Track {idx_i + 1:02d}"), 0, spec, cnhifi_ref
+                t_ref = {**_sanitize_cnhifi_ref(raw_ref), "track_index": idx_i, "title": t_title, "duration_s": t_dur}
                 is_clicked = idx_i == clicked_idx
                 item_id = str(t_ref.get("item_id") or "")
                 tid = (
@@ -4617,7 +4695,7 @@ class MusicHubPage(QWidget):
                     else f"cnhifi:{hashlib.sha1(f'{album}|{idx_i}|{t_title}'.encode('utf-8')).hexdigest()[:12]}"
                 )
                 album_queue.append(
-                    _MusicQueueTrack(
+                    _make_cnhifi_item(
                         track_id=tid,
                         title=title if is_clicked else t_title,
                         artist=artist,
@@ -4625,19 +4703,10 @@ class MusicHubPage(QWidget):
                         url=eff_url if is_clicked else "",
                         local_path=eff_local if is_clicked else "",
                         cache_local_path=cache_local if is_clicked else "",
-                        cover_url=cover_url,
-                        source="cnhifi",
-                        source_label="CNHiFi 母带",
                         spec_badge=spec if is_clicked else t_spec,
-                        codec=codec,
-                        bit_depth=bit_depth,
-                        sample_rate=sample_rate,
                         duration_s=dur_s if (is_clicked and dur_s > 0) else t_dur,
                         mode_label="CNHiFi 直连" if is_clicked else "CNHiFi · 待播",
-                        quality_tier=quality_tier,
                         cnhifi_ref=t_ref,
-                        cnhifi_detail=detail,
-                        cnhifi_preferred_platforms=pref_plats,
                         cue_path=str(data.get("cue_path") or "") if is_clicked else "",
                         cue_start_ms=max(0, int(data.get("cue_start_ms") or 0)) if is_clicked else 0,
                         cue_end_ms=max(0, int(data.get("cue_end_ms") or 0)) if is_clicked else 0,
@@ -4654,7 +4723,7 @@ class MusicHubPage(QWidget):
             if item_id
             else f"cnhifi:{hashlib.sha1(eff_url.encode('utf-8')).hexdigest()[:12]}"
         )
-        qt_item = _MusicQueueTrack(
+        qt_item = _make_cnhifi_item(
             track_id=tid,
             title=title,
             artist=artist,
@@ -4662,19 +4731,10 @@ class MusicHubPage(QWidget):
             url=eff_url,
             local_path=eff_local,
             cache_local_path=cache_local,
-            cover_url=cover_url,
-            source="cnhifi",
-            source_label="CNHiFi 母带",
             spec_badge=spec,
-            codec=codec,
-            bit_depth=bit_depth,
-            sample_rate=sample_rate,
             duration_s=dur_s,
             mode_label="CNHiFi 直连",
-            quality_tier=quality_tier,
             cnhifi_ref=cnhifi_ref,
-            cnhifi_detail=detail,
-            cnhifi_preferred_platforms=pref_plats,
             cue_path=str(data.get("cue_path") or ""),
             cue_start_ms=max(0, int(data.get("cue_start_ms") or 0)),
             cue_end_ms=max(0, int(data.get("cue_end_ms") or 0)),
@@ -4731,6 +4791,32 @@ class MusicHubPage(QWidget):
 
     # ── Section 2: 正在播放 (music_player) ───────────────────────────────────
 
+    def _make_chromeless_list(self, parent: QWidget) -> QListWidget:
+        lw = QListWidget(parent)
+        lw.setProperty("chromeless", True)
+        lw.setFrameShape(QFrame.NoFrame)
+        lw.viewport().setAutoFillBackground(False)
+        lw.installEventFilter(self)
+        return lw
+
+    def _build_seek_bar_row(self, parent: QWidget, on_released) -> tuple[QHBoxLayout, QLabel, QSlider, QLabel]:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        pos_lbl = QLabel("0:00", parent)
+        pos_lbl.setFont(mono_font(7.8))
+        pos_lbl.setProperty("role", "muted")
+        slider = QSlider(Qt.Horizontal, parent)
+        slider.setRange(0, 1000)
+        slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        slider.sliderReleased.connect(on_released)
+        dur_lbl = QLabel("0:00", parent)
+        dur_lbl.setFont(mono_font(7.8))
+        dur_lbl.setProperty("role", "muted")
+        row.addWidget(pos_lbl)
+        row.addWidget(slider, 1)
+        row.addWidget(dur_lbl)
+        return row, pos_lbl, slider, dur_lbl
+
     def _build_player_section(self) -> None:
         page = QWidget(self.stack)
         lay = QHBoxLayout(page)
@@ -4772,59 +4858,27 @@ class MusicHubPage(QWidget):
         stage_lay.addWidget(self.visualizer)
 
         # Inline transport & seek controls for the dedicated Now Playing stage (bottom_bar is hidden here)
-        stage_prog = QHBoxLayout()
-        stage_prog.setSpacing(6)
-        self.stage_pos_lbl = QLabel("0:00", stage_card)
-        self.stage_pos_lbl.setFont(mono_font(7.8))
-        self.stage_pos_lbl.setProperty("role", "muted")
-        stage_prog.addWidget(self.stage_pos_lbl)
-
-        self.stage_pos_slider = QSlider(Qt.Horizontal, stage_card)
-        self.stage_pos_slider.setRange(0, 1000)
-        self.stage_pos_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
-        self.stage_pos_slider.sliderReleased.connect(self._on_stage_seek_released)
-        stage_prog.addWidget(self.stage_pos_slider, 1)
-
-        self.stage_dur_lbl = QLabel("0:00", stage_card)
-        self.stage_dur_lbl.setFont(mono_font(7.8))
-        self.stage_dur_lbl.setProperty("role", "muted")
-        stage_prog.addWidget(self.stage_dur_lbl)
+        stage_prog, self.stage_pos_lbl, self.stage_pos_slider, self.stage_dur_lbl = self._build_seek_bar_row(
+            stage_card, self._on_stage_seek_released
+        )
         stage_lay.addLayout(stage_prog)
 
         stage_ctrl_row = QHBoxLayout()
         stage_ctrl_row.setSpacing(12)
         stage_ctrl_row.addStretch(1)
-        self.stage_prev_btn = QPushButton("", stage_card)
-        self.stage_prev_btn.setFixedSize(34, 34)
-        self.stage_prev_btn.setCursor(Qt.PointingHandCursor)
+        self.stage_prev_btn = _make_btn("", stage_card, fixed_size=(34, 34), icon_size=16, on_click=self.prev_track)
         self.stage_prev_btn.setToolTip("上一首")
-        self.stage_prev_btn.setIconSize(QSize(16, 16))
-        self.stage_prev_btn.clicked.connect(self.prev_track)
-        stage_ctrl_row.addWidget(self.stage_prev_btn)
-
-        self.stage_play_btn = QPushButton("", stage_card)
-        self.stage_play_btn.setFixedSize(42, 42)
-        self.stage_play_btn.setCursor(Qt.PointingHandCursor)
+        self.stage_play_btn = _make_btn("", stage_card, fixed_size=(42, 42), icon_size=18, on_click=self.toggle_play)
         self.stage_play_btn.setToolTip("播放 / 暂停（Space）")
-        self.stage_play_btn.setIconSize(QSize(18, 18))
-        self.stage_play_btn.clicked.connect(self.toggle_play)
-        stage_ctrl_row.addWidget(self.stage_play_btn)
-
-        self.stage_next_btn = QPushButton("", stage_card)
-        self.stage_next_btn.setFixedSize(34, 34)
-        self.stage_next_btn.setCursor(Qt.PointingHandCursor)
+        self.stage_next_btn = _make_btn("", stage_card, fixed_size=(34, 34), icon_size=16, on_click=self.next_track)
         self.stage_next_btn.setToolTip("下一首")
-        self.stage_next_btn.setIconSize(QSize(16, 16))
-        self.stage_next_btn.clicked.connect(self.next_track)
-        stage_ctrl_row.addWidget(self.stage_next_btn)
+        for b in (self.stage_prev_btn, self.stage_play_btn, self.stage_next_btn):
+            stage_ctrl_row.addWidget(b)
         stage_ctrl_row.addStretch(1)
         stage_lay.addLayout(stage_ctrl_row)
 
-        self.cue_split_btn = QPushButton("无损分轨导出", stage_card)
-        self.cue_split_btn.setProperty("pill", True)
-        self.cue_split_btn.setCursor(Qt.PointingHandCursor)
+        self.cue_split_btn = _make_btn("无损分轨导出", stage_card, pill=True, on_click=self._export_current_cue_track)
         self.cue_split_btn.setToolTip("导出当前 CUE 分轨为独立无损")
-        self.cue_split_btn.clicked.connect(self._export_current_cue_track)
         self.cue_split_btn.hide()
         stage_lay.addWidget(self.cue_split_btn, 0, Qt.AlignHCenter)
 
@@ -4839,55 +4893,32 @@ class MusicHubPage(QWidget):
         lrc_top = FlowLayout(spacing=6)
         lrc_head = QLabel("同步歌词", lrc_card)
         lrc_head.setProperty("role", "section")
-        lrc_head.setFixedHeight(24)
+        lrc_head.setFixedHeight(28)
         lrc_head.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         lrc_top.addWidget(lrc_head)
 
-        self.lrc_offset_minus_btn = QPushButton("-0.5s", lrc_card)
-        self.lrc_offset_minus_btn.setProperty("tier", "ghost")
-        self.lrc_offset_minus_btn.setFixedHeight(24)
-        self.lrc_offset_minus_btn.setCursor(Qt.PointingHandCursor)
+        self.lrc_offset_minus_btn = _make_btn("-0.5s", lrc_card, tier="ghost", height=28, on_click=lambda: self._shift_lyrics_offset(-500))
         self.lrc_offset_minus_btn.setToolTip("歌词提前 0.5 秒")
-        self.lrc_offset_minus_btn.clicked.connect(lambda: self._shift_lyrics_offset(-500))
         lrc_top.addWidget(self.lrc_offset_minus_btn)
 
         self.lrc_offset_lbl = QLabel("0.0s", lrc_card)
         self.lrc_offset_lbl.setFont(mono_font(7.6))
         self.lrc_offset_lbl.setProperty("role", "muted")
-        self.lrc_offset_lbl.setFixedHeight(24)
+        self.lrc_offset_lbl.setFixedHeight(28)
         self.lrc_offset_lbl.setAlignment(Qt.AlignCenter)
         lrc_top.addWidget(self.lrc_offset_lbl)
 
-        self.lrc_offset_plus_btn = QPushButton("+0.5s", lrc_card)
-        self.lrc_offset_plus_btn.setProperty("tier", "ghost")
-        self.lrc_offset_plus_btn.setFixedHeight(24)
-        self.lrc_offset_plus_btn.setCursor(Qt.PointingHandCursor)
+        self.lrc_offset_plus_btn = _make_btn("+0.5s", lrc_card, tier="ghost", height=28, on_click=lambda: self._shift_lyrics_offset(500))
         self.lrc_offset_plus_btn.setToolTip("歌词延后 0.5 秒")
-        self.lrc_offset_plus_btn.clicked.connect(lambda: self._shift_lyrics_offset(500))
-        lrc_top.addWidget(self.lrc_offset_plus_btn)
-
-        self.lrc_bilingual_btn = QPushButton("双语", lrc_card)
-        self.lrc_bilingual_btn.setCheckable(True)
-        self.lrc_bilingual_btn.setChecked(True)
-        self.lrc_bilingual_btn.setProperty("pill", True)
-        self.lrc_bilingual_btn.setFixedHeight(24)
-        self.lrc_bilingual_btn.setCursor(Qt.PointingHandCursor)
+        self.lrc_bilingual_btn = _make_btn("双语", lrc_card, pill=True, height=28, checkable=True, checked=True, on_toggle=self._toggle_lyrics_bilingual)
         self.lrc_bilingual_btn.setToolTip("切换显示双语翻译")
-        self.lrc_bilingual_btn.toggled.connect(self._toggle_lyrics_bilingual)
-        lrc_top.addWidget(self.lrc_bilingual_btn)
-
-        self.lrc_export_btn = QPushButton("导出 .lrc", lrc_card)
-        self.lrc_export_btn.setProperty("tier", "ghost")
-        self.lrc_export_btn.setFixedHeight(24)
-        self.lrc_export_btn.setCursor(Qt.PointingHandCursor)
+        self.lrc_export_btn = _make_btn("导出 .lrc", lrc_card, tier="ghost", height=28, on_click=self._on_export_lyrics_clicked)
         self.lrc_export_btn.setToolTip("导出同步歌词文件")
-        self.lrc_export_btn.clicked.connect(self._on_export_lyrics_clicked)
-        lrc_top.addWidget(self.lrc_export_btn)
+        for b in (self.lrc_offset_plus_btn, self.lrc_bilingual_btn, self.lrc_export_btn):
+            lrc_top.addWidget(b)
         lrc_card.body_layout().addLayout(lrc_top)
 
-        self.lrc_list = QListWidget(lrc_card)
-        self.lrc_list.setProperty("chromeless", True)
-        self.lrc_list.setFrameShape(QFrame.NoFrame)
+        self.lrc_list = self._make_chromeless_list(lrc_card)
         self.lrc_list.setCursor(Qt.PointingHandCursor)
         self.lrc_list.setMouseTracking(True)
         self.lrc_list.viewport().setMouseTracking(True)
@@ -4896,29 +4927,34 @@ class MusicHubPage(QWidget):
         init_lrc.setData(Qt.UserRole, None)
         self.lrc_list.addItem(init_lrc)
         self.lrc_list.itemClicked.connect(self._on_lyric_item_clicked)
+        lrc_sb = self.lrc_list.verticalScrollBar()
+        lrc_sb.sliderPressed.connect(self._on_lyric_user_scrolled)
+        lrc_sb.sliderMoved.connect(self._on_lyric_user_scrolled)
+        lrc_sb.actionTriggered.connect(self._on_lyric_user_scrolled)
         self.lrc_list.viewport().installEventFilter(self)
-        self.lrc_list.installEventFilter(self)
         lrc_card.body_layout().addWidget(self.lrc_list, 1)
         right_col.addWidget(lrc_card, 6)
 
         q_card = StudioCard(page, padding=(14, 12, 14, 12), spacing=6)
-        qh = QHBoxLayout()
+        self._queue_card = q_card
+        qh = FlowLayout(spacing=6)
         q_head = QLabel("播放队列", q_card)
         q_head.setProperty("role", "section")
+        q_head.setFixedHeight(28)
+        q_head.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         qh.addWidget(q_head)
-        qh.addStretch(1)
-        clear_q_btn = QPushButton("清空", q_card)
-        clear_q_btn.setProperty("tier", "ghost")
-        clear_q_btn.setCursor(Qt.PointingHandCursor)
-        clear_q_btn.clicked.connect(self._clear_queue)
-        qh.addWidget(clear_q_btn)
+
+        self.queue_locate_btn = _make_btn("定位当前", q_card, tier="ghost", height=28, enabled=False, on_click=self.locate_current_queue_track)
+        self.queue_locate_btn.setToolTip("滚至正在播放曲目")
+        self.queue_prune_btn = _make_btn("移除无效项", q_card, tier="ghost", height=28, enabled=False, on_click=self.remove_invalid_queue_items)
+        self.queue_prune_btn.setToolTip("清理失效曲目")
+        self.queue_clear_btn = _make_btn("清空", q_card, tier="ghost", height=28, on_click=self._clear_queue)
+        self.queue_clear_btn.setToolTip("清空播放队列")
+        for b in (self.queue_locate_btn, self.queue_prune_btn, self.queue_clear_btn):
+            qh.addWidget(b)
         q_card.body_layout().addLayout(qh)
 
-        self.queue_list = QListWidget(q_card)
-        self.queue_list.setProperty("chromeless", True)
-        self.queue_list.setFrameShape(QFrame.NoFrame)
-        self.queue_list.viewport().setAutoFillBackground(False)
-        self.queue_list.installEventFilter(self)
+        self.queue_list = self._make_chromeless_list(q_card)
         self.queue_list.itemDoubleClicked.connect(lambda _it: self._play_queue_index(self.queue_list.currentRow()))
         q_card.body_layout().addWidget(self.queue_list, 1)
         right_col.addWidget(q_card, 4)
@@ -4926,8 +4962,110 @@ class MusicHubPage(QWidget):
         lay.addLayout(right_col, 5)
         self.stack.addWidget(page)
 
+    @staticmethod
+    def _is_queue_track_invalid(tr: _MusicQueueTrack | None) -> bool:
+        return _is_queue_track_invalid(tr)
+
+    def _sync_queue_action_buttons(self) -> None:
+        has_items = bool(self._queue)
+        has_active = 0 <= self._queue_index < len(self._queue)
+        if hasattr(self, "queue_locate_btn"):
+            self.queue_locate_btn.setEnabled(has_active)
+        if hasattr(self, "queue_prune_btn"):
+            self.queue_prune_btn.setEnabled(has_items)
+
+    def _format_queue_row_text(self, idx: int, tr: _MusicQueueTrack, *, invalid: bool) -> str:
+        base = f"{idx + 1:02d}. {tr.title} — {tr.artist or tr.spec_badge}"
+        return f"{base} [已失效]" if invalid else base
+
+    def _mark_queue_track_invalid(self, idx: int, reason: str = "") -> None:
+        if not (0 <= idx < len(self._queue)):
+            return
+        tr = self._queue[idx]
+        tr.playback_invalid = True
+        if reason:
+            tr.invalid_reason = str(reason).strip()
+        if hasattr(self, "queue_list") and 0 <= idx < self.queue_list.count():
+            it = self.queue_list.item(idx)
+            if it is not None:
+                it.setText(self._format_queue_row_text(idx, tr, invalid=True))
+                it.setData(_QUEUE_ITEM_INVALID_ROLE, True)
+                it.setForeground(QColor(studio_theme.token("err")))
+        self._sync_queue_action_buttons()
+
+    def locate_current_queue_track(self) -> bool:
+        """Select and center-scroll the playback queue list directly to the active track."""
+        if not (0 <= self._queue_index < len(self._queue)) or not hasattr(self, "queue_list"):
+            self._emit_toast("当前没有正在播放的曲目")
+            return False
+        if self._queue_index >= self.queue_list.count():
+            self._rebuild_queue_list()
+        if not (0 <= self._queue_index < self.queue_list.count()):
+            self._emit_toast("当前没有正在播放的曲目")
+            return False
+        self.queue_list.setCurrentRow(self._queue_index)
+        item = self.queue_list.item(self._queue_index)
+        if item is not None:
+            item.setSelected(True)
+            self.queue_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        return True
+
+    def remove_invalid_queue_items(self) -> int:
+        """Remove broken or unplayable tracks from the playback queue cleanly."""
+        if not self._queue:
+            self._sync_queue_action_buttons()
+            self._emit_toast("播放队列为空")
+            return 0
+        active_tr = self._active_track()
+        old_idx = self._queue_index
+        valid_tracks = [tr for tr in self._queue if not self._is_queue_track_invalid(tr)]
+        removed = len(self._queue) - len(valid_tracks)
+        if removed <= 0:
+            self._sync_queue_action_buttons()
+            self._emit_toast("队列中暂无无效曲目")
+            return 0
+        if not valid_tracks:
+            self._clear_queue()
+            self._emit_toast(f"已移除 {removed} 首无效曲目，队列已清空")
+            return removed
+
+        new_active_idx = next((i for i, tr in enumerate(valid_tracks) if tr is active_tr), -1)
+        if new_active_idx >= 0:
+            self._queue = valid_tracks
+            self._queue_index = new_active_idx
+            self._rebuild_queue_list()
+            if 0 <= self._queue_index < self.queue_list.count():
+                self.queue_list.setCurrentRow(self._queue_index)
+            self._save_last_session()
+            self._sync_add_current_track_ui()
+            self._emit_toast(f"已移除 {removed} 首无效曲目")
+            return removed
+
+        # Active track itself was invalid: stop broken playback safely and align to nearest valid track.
+        self._invalidate_active_playback_requests()
+        self._user_paused_or_stopped = True
+        self._stopped_naturally = False
+        release_media_focus("music")
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
+        self._queue = valid_tracks
+        self._queue_index = max(0, min(old_idx if old_idx >= 0 else 0, len(valid_tracks) - 1))
+        self._active_media_source_key = ""
+        self._cue_advance_guard = None
+        self._restored_unloaded = True
+        self._rebuild_queue_list()
+        self._apply_restored_track_ui(self._queue[self._queue_index])
+        self._save_last_session()
+        self._sync_add_current_track_ui()
+        self._emit_toast(f"已移除 {removed} 首无效曲目")
+        return removed
+
     def _clear_queue(self) -> None:
         self._invalidate_active_playback_requests()
+        self._clear_lyric_manual_scroll_grace()
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
         release_media_focus("music")
@@ -5000,12 +5138,14 @@ class MusicHubPage(QWidget):
         self.fav_stats_lbl.setProperty("role", "section")
         fh.addWidget(self.fav_stats_lbl)
         fh.addStretch(1)
-        self.fav_play_all_btn = QPushButton("播放全部收藏", fav_top)
-        self.fav_play_all_btn.setProperty("tier", "primary")
-        self.fav_play_all_btn.setIcon(_safe_icon("play", size=14, color_override=_primary_btn_colors()[1]))
-        self.fav_play_all_btn.setIconSize(QSize(14, 14))
-        self.fav_play_all_btn.setCursor(Qt.PointingHandCursor)
-        self.fav_play_all_btn.clicked.connect(self._on_play_all_favorites)
+        self.fav_play_all_btn = _make_btn(
+            "播放全部收藏",
+            fav_top,
+            tier="primary",
+            icon=_safe_icon("play", size=14, color_override=_primary_btn_colors()[1]),
+            icon_size=14,
+            on_click=self._on_play_all_favorites,
+        )
         fh.addWidget(self.fav_play_all_btn)
         fav_top.body_layout().addLayout(fh)
 
@@ -5022,33 +5162,14 @@ class MusicHubPage(QWidget):
         self.playlist_combo.currentIndexChanged.connect(self._on_playlist_combo_changed)
         pl_row.addWidget(self.playlist_combo)
 
-        self.pl_new_btn = QPushButton("新建歌单", fav_top)
-        self.pl_new_btn.setProperty("pill", True)
-        self.pl_new_btn.setCursor(Qt.PointingHandCursor)
-        self.pl_new_btn.clicked.connect(self._on_create_playlist_clicked)
-        pl_row.addWidget(self.pl_new_btn)
-
-        self.pl_add_cur_btn = QPushButton("加入当前曲", fav_top)
-        self.pl_add_cur_btn.setProperty("pill", True)
-        self.pl_add_cur_btn.setCursor(Qt.PointingHandCursor)
+        self.pl_new_btn = _make_btn("新建歌单", fav_top, pill=True, on_click=self._on_create_playlist_clicked)
+        self.pl_add_cur_btn = _make_btn("加入当前曲", fav_top, pill=True, on_click=self._on_add_current_to_playlist_clicked)
         self.pl_add_cur_btn.setToolTip("当前未播放曲目，请先播放或选择一首歌曲")
-        self.pl_add_cur_btn.clicked.connect(self._on_add_current_to_playlist_clicked)
-        pl_row.addWidget(self.pl_add_cur_btn)
-
-        self.pl_remove_track_btn = QPushButton("移除选中", fav_top)
-        self.pl_remove_track_btn.setProperty("tier", "ghost")
-        self.pl_remove_track_btn.setCursor(Qt.PointingHandCursor)
+        self.pl_remove_track_btn = _make_btn("移除选中", fav_top, tier="ghost", enabled=False, on_click=self.remove_selected_track_from_current_list)
         self.pl_remove_track_btn.setToolTip("从当前列表中明确移除选中的曲目")
-        self.pl_remove_track_btn.setEnabled(False)
-        self.pl_remove_track_btn.clicked.connect(self.remove_selected_track_from_current_list)
-        pl_row.addWidget(self.pl_remove_track_btn)
-
-        self.pl_delete_btn = QPushButton("删除歌单", fav_top)
-        self.pl_delete_btn.setProperty("tier", "ghost")
-        self.pl_delete_btn.setCursor(Qt.PointingHandCursor)
-        self.pl_delete_btn.setEnabled(False)
-        self.pl_delete_btn.clicked.connect(self.delete_selected_playlist)
-        pl_row.addWidget(self.pl_delete_btn)
+        self.pl_delete_btn = _make_btn("删除歌单", fav_top, tier="ghost", enabled=False, on_click=self.delete_selected_playlist)
+        for b in (self.pl_new_btn, self.pl_add_cur_btn, self.pl_remove_track_btn, self.pl_delete_btn):
+            pl_row.addWidget(b)
         fav_top.body_layout().addLayout(pl_row)
 
         self.pl_cur_hint_lbl = QLabel("当前未播放曲目", fav_top)
@@ -5061,11 +5182,7 @@ class MusicHubPage(QWidget):
         fav_list_lay = QVBoxLayout(fav_list_wrap)
         fav_list_lay.setContentsMargins(0, 0, 0, 0)
         fav_list_lay.setSpacing(0)
-        self.fav_list = QListWidget(fav_list_wrap)
-        self.fav_list.setProperty("chromeless", True)
-        self.fav_list.setFrameShape(QFrame.NoFrame)
-        self.fav_list.viewport().setAutoFillBackground(False)
-        self.fav_list.installEventFilter(self)
+        self.fav_list = self._make_chromeless_list(fav_list_wrap)
         self.fav_list.itemDoubleClicked.connect(self._on_favorite_item_activated)
         self.fav_list.itemSelectionChanged.connect(self._sync_fav_remove_button)
         self.fav_list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -5093,22 +5210,11 @@ class MusicHubPage(QWidget):
         self.lib_search.textChanged.connect(lambda _t: self._refresh_library_table())
         row.addWidget(self.lib_search, 1)
 
-        self.lib_hires_btn = QPushButton("仅看 Hi-Res", top_card)
-        self.lib_hires_btn.setCheckable(True)
-        self.lib_hires_btn.setProperty("pill", True)
-        self.lib_hires_btn.clicked.connect(lambda: self._refresh_library_table())
-        row.addWidget(self.lib_hires_btn)
-
-        self.lib_add_dir_btn = QPushButton("添加音乐目录…", top_card)
-        self.lib_add_dir_btn.setProperty("pill", True)
-        self.lib_add_dir_btn.clicked.connect(self._on_add_music_folder)
-        row.addWidget(self.lib_add_dir_btn)
-
-        self.lib_scan_btn = QPushButton("扫描本地无损目录", top_card)
-        self.lib_scan_btn.setProperty("tier", "primary")
-        self.lib_scan_btn.setCursor(Qt.PointingHandCursor)
-        self.lib_scan_btn.clicked.connect(self._on_scan_local_library)
-        row.addWidget(self.lib_scan_btn)
+        self.lib_hires_btn = _make_btn("仅看 Hi-Res", top_card, pill=True, checkable=True, on_click=lambda: self._refresh_library_table())
+        self.lib_add_dir_btn = _make_btn("添加音乐目录…", top_card, pill=True, on_click=self._on_add_music_folder)
+        self.lib_scan_btn = _make_btn("扫描本地无损目录", top_card, tier="primary", on_click=self._on_scan_local_library)
+        for b in (self.lib_hires_btn, self.lib_add_dir_btn, self.lib_scan_btn):
+            row.addWidget(b)
         top_card.body_layout().addLayout(row)
 
         self.lib_stats_lbl = QLabel("本地曲库：0 首曲目", top_card)
@@ -5120,11 +5226,7 @@ class MusicHubPage(QWidget):
         list_lay = QVBoxLayout(list_wrap)
         list_lay.setContentsMargins(0, 0, 0, 0)
         list_lay.setSpacing(0)
-        self.lib_list = QListWidget(list_wrap)
-        self.lib_list.setProperty("chromeless", True)
-        self.lib_list.setFrameShape(QFrame.NoFrame)
-        self.lib_list.viewport().setAutoFillBackground(False)
-        self.lib_list.installEventFilter(self)
+        self.lib_list = self._make_chromeless_list(list_wrap)
         self.lib_list.itemDoubleClicked.connect(self._on_library_item_activated)
         list_lay.addWidget(self.lib_list, 1)
         ll.addWidget(list_wrap, 1)
@@ -5382,95 +5484,9 @@ class MusicHubPage(QWidget):
         self._sync_add_current_track_ui()
 
     def _favorite_dict_to_queue_item(self, d: dict) -> _MusicQueueTrack:
-        raw_local = str(d.get("local_path") or "").strip()
-        local_path = "" if _is_volatile_cache_path(raw_local) else raw_local
-        source = str(d.get("source") or "").strip().lower()
-        rid = str(d.get("rid") or "").strip()
-        if source == "cnhifi":
-            c_ref = _sanitize_cnhifi_ref(d.get("cnhifi_ref") if isinstance(d.get("cnhifi_ref"), dict) else None)
-            if not c_ref.get("title"):
-                c_ref["title"] = str(d.get("title") or "未命名歌曲")
-            if not c_ref.get("artist"):
-                c_ref["artist"] = str(d.get("artist") or "")
-            if not c_ref.get("album"):
-                c_ref["album"] = str(d.get("album") or "")
-            if not c_ref.get("spec_badge"):
-                c_ref["spec_badge"] = str(d.get("quality_hint") or "HI-RES")
-            if not c_ref.get("duration_s"):
-                c_ref["duration_s"] = max(0, int(d.get("duration_s") or 0))
-            spec_b = str(c_ref.get("spec_badge") or "HI-RES")
-            return _MusicQueueTrack(
-                track_id=str(d.get("track_id") or f"cnhifi:{c_ref.get('item_id', '')}:{c_ref.get('track_index', 0)}"),
-                title=str(d.get("title") or c_ref.get("title") or "未命名歌曲"),
-                artist=str(d.get("artist") or c_ref.get("artist") or ""),
-                album=str(d.get("album") or c_ref.get("album") or ""),
-                url="",
-                local_path="",
-                cover_url=_sanitize_session_cover_url(str(d.get("cover_url") or c_ref.get("cover_url") or "")),
-                source="cnhifi",
-                source_label=str(d.get("source_label") or "CNHiFi 母带"),
-                spec_badge=spec_b,
-                codec="DSD" if "DSD" in spec_b.upper() else ("WAV" if "WAV" in spec_b.upper() else "FLAC"),
-                duration_s=max(0, int(d.get("duration_s") or c_ref.get("duration_s") or 0)),
-                mode_label="CNHiFi · 收藏",
-                quality_tier=self._preferred_quality,
-                free_track=None,
-                cnhifi_ref=c_ref,
-            )
-        if source == "podcast":
-            pub_url = _sanitize_public_audio_url(str(d.get("url") or ""))
-            return _MusicQueueTrack(
-                track_id=str(d.get("track_id") or ""),
-                title=str(d.get("title") or "未命名播客"),
-                artist=str(d.get("artist") or ""),
-                album=str(d.get("album") or ""),
-                url=pub_url,
-                local_path="",
-                cover_url=_sanitize_session_cover_url(str(d.get("cover_url") or "")),
-                source="podcast",
-                source_label=str(d.get("source_label") or "播客"),
-                spec_badge="PODCAST",
-                codec="MP3",
-                duration_s=max(0, int(d.get("duration_s") or 0)),
-                mode_label="播客直连",
-                quality_tier="exhigh",
-                free_track=None,
-            )
-        norm_src = "qq" if source == "tx" else source
-        free_tr = None
-        if not local_path and norm_src in ("qq", "wy", "kw", "kg") and rid:
-            free_tr = FreeMusicTrack(
-                track_id=str(d.get("track_id") or f"{source}:{rid}"),
-                source=norm_src,
-                rid=rid,
-                title=str(d.get("title") or ""),
-                artist=str(d.get("artist") or ""),
-                album=str(d.get("album") or ""),
-                duration_s=int(d.get("duration_s") or 0),
-                cover_url=str(d.get("cover_url") or ""),
-                source_label=str(d.get("source_label") or "QQ音乐"),
-                quality_hint=str(d.get("quality_hint") or "FLAC"),
-            )
-        return _MusicQueueTrack(
-            track_id=str(d.get("track_id") or ""),
-            title=str(d.get("title") or "未命名歌曲"),
-            artist=str(d.get("artist") or ""),
-            album=str(d.get("album") or ""),
-            url="" if (free_tr is not None or local_path) else _sanitize_public_audio_url(str(d.get("url") or "")),
-            local_path=local_path,
-            cover_url=str(d.get("cover_url") or ""),
-            source=source or ("local" if local_path else ""),
-            source_label=str(d.get("source_label") or ("本地曲库" if local_path else "在线")),
-            spec_badge=str(d.get("quality_hint") or _quality_short_for_tier(self._preferred_quality)),
-            duration_s=int(d.get("duration_s") or 0),
-            mode_label="本地无损" if local_path else "我的收藏",
-            quality_tier=self._preferred_quality,
-            free_track=free_tr,
-            cue_path=str(d.get("cue_path") or ""),
-            cue_start_ms=max(0, int(d.get("cue_start_ms") or 0)),
-            cue_end_ms=max(0, int(d.get("cue_end_ms") or 0)),
-            cue_track_index=max(0, int(d.get("cue_track_index") or 0)),
-        )
+        res = self._entry_to_queue_track(d, from_session=False)
+        assert res is not None
+        return res
 
     def _on_favorite_item_activated(self, item: QListWidgetItem) -> None:
         d = item.data(Qt.UserRole)
@@ -5630,12 +5646,8 @@ class MusicHubPage(QWidget):
         info_col.addWidget(self.bar_sub_lbl)
         row.addLayout(info_col, 2)
 
-        self.fav_btn = QPushButton("", self.bottom_bar)
-        self.fav_btn.setFixedSize(30, 30)
-        self.fav_btn.setCursor(Qt.PointingHandCursor)
+        self.fav_btn = _make_btn("", self.bottom_bar, fixed_size=(30, 30), icon_size=16, on_click=self._on_toggle_favorite_current)
         self.fav_btn.setToolTip("收藏到我喜欢的音乐")
-        self.fav_btn.setIconSize(QSize(16, 16))
-        self.fav_btn.clicked.connect(self._on_toggle_favorite_current)
         row.addWidget(self.fav_btn)
 
         # Center: Playback Mode + Crisp Circular Vector Transport Controls + Progress Slider
@@ -5646,58 +5658,23 @@ class MusicHubPage(QWidget):
         self._bottom_btn_row = btn_row
         btn_row.addStretch(1)
 
-        self.mode_btn = QPushButton("", self.bottom_bar)
-        self.mode_btn.setFixedSize(32, 32)
-        self.mode_btn.setCursor(Qt.PointingHandCursor)
+        self.mode_btn = _make_btn("", self.bottom_bar, fixed_size=(32, 32), icon_size=15, on_click=self.cycle_play_mode)
         self.mode_btn.setFont(mono_font(7.0, bold=True))
-        self.mode_btn.setIconSize(QSize(15, 15))
-        self.mode_btn.clicked.connect(self.cycle_play_mode)
         self._update_play_mode_ui()
-        btn_row.addWidget(self.mode_btn)
-
-        self.prev_btn = QPushButton("", self.bottom_bar)
-        self.prev_btn.setFixedSize(34, 34)
-        self.prev_btn.setCursor(Qt.PointingHandCursor)
+        self.prev_btn = _make_btn("", self.bottom_bar, fixed_size=(34, 34), icon_size=16, on_click=self.prev_track)
         self.prev_btn.setToolTip("上一首")
-        self.prev_btn.setIconSize(QSize(16, 16))
-        self.prev_btn.clicked.connect(self.prev_track)
-        btn_row.addWidget(self.prev_btn)
-
-        self.play_btn = QPushButton("", self.bottom_bar)
-        self.play_btn.setFixedSize(40, 40)
-        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn = _make_btn("", self.bottom_bar, fixed_size=(40, 40), icon_size=18, on_click=self.toggle_play)
         self.play_btn.setToolTip("播放 / 暂停（Space）")
-        self.play_btn.setIconSize(QSize(18, 18))
-        self.play_btn.clicked.connect(self.toggle_play)
-        btn_row.addWidget(self.play_btn)
-
-        self.next_btn = QPushButton("", self.bottom_bar)
-        self.next_btn.setFixedSize(34, 34)
-        self.next_btn.setCursor(Qt.PointingHandCursor)
+        self.next_btn = _make_btn("", self.bottom_bar, fixed_size=(34, 34), icon_size=16, on_click=self.next_track)
         self.next_btn.setToolTip("下一首")
-        self.next_btn.setIconSize(QSize(16, 16))
-        self.next_btn.clicked.connect(self.next_track)
-        btn_row.addWidget(self.next_btn)
+        for b in (self.mode_btn, self.prev_btn, self.play_btn, self.next_btn):
+            btn_row.addWidget(b)
         btn_row.addStretch(1)
         ctrl_col.addLayout(btn_row)
 
-        prog_row = QHBoxLayout()
-        prog_row.setSpacing(6)
-        self.pos_lbl = QLabel("0:00", self.bottom_bar)
-        self.pos_lbl.setFont(mono_font(7.8))
-        self.pos_lbl.setProperty("role", "muted")
-        prog_row.addWidget(self.pos_lbl)
-
-        self.pos_slider = QSlider(Qt.Horizontal, self.bottom_bar)
-        self.pos_slider.setRange(0, 1000)
-        self.pos_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
-        self.pos_slider.sliderReleased.connect(self._on_seek_released)
-        prog_row.addWidget(self.pos_slider, 1)
-
-        self.dur_lbl = QLabel("0:00", self.bottom_bar)
-        self.dur_lbl.setFont(mono_font(7.8))
-        self.dur_lbl.setProperty("role", "muted")
-        prog_row.addWidget(self.dur_lbl)
+        prog_row, self.pos_lbl, self.pos_slider, self.dur_lbl = self._build_seek_bar_row(
+            self.bottom_bar, self._on_seek_released
+        )
         ctrl_col.addLayout(prog_row)
         row.addLayout(ctrl_col, 3)
 
@@ -5738,20 +5715,11 @@ class MusicHubPage(QWidget):
         self.quality_combo.setMinimumWidth(106)
         row.addWidget(self.quality_combo)
 
-        self.bar_dl_btn = QPushButton("", self.bottom_bar)
-        self.bar_dl_btn.setFixedSize(32, 32)
-        self.bar_dl_btn.setCursor(Qt.PointingHandCursor)
+        self.bar_dl_btn = _make_btn("", self.bottom_bar, fixed_size=(32, 32), icon_size=15, on_click=self._download_current_track)
         self.bar_dl_btn.setToolTip("下载曲目")
-        self.bar_dl_btn.setIconSize(QSize(15, 15))
-        self.bar_dl_btn.clicked.connect(self._download_current_track)
-        row.addWidget(self.bar_dl_btn)
-
-        self.stage_btn = QPushButton("", self.bottom_bar)
-        self.stage_btn.setFixedSize(32, 32)
-        self.stage_btn.setCursor(Qt.PointingHandCursor)
+        self.stage_btn = _make_btn("", self.bottom_bar, fixed_size=(32, 32), icon_size=15, on_click=lambda: self.set_section("music_player"))
         self.stage_btn.setToolTip("打开正在播放")
-        self.stage_btn.setIconSize(QSize(15, 15))
-        self.stage_btn.clicked.connect(lambda: self.set_section("music_player"))
+        row.addWidget(self.bar_dl_btn)
         row.addWidget(self.stage_btn)
 
         self.vol_slider = QSlider(Qt.Horizontal, self.bottom_bar)
@@ -6249,21 +6217,8 @@ class MusicHubPage(QWidget):
         start_ms = max(0, int(tr.cue_start_ms or 0))
         if tr.local_path:
             src_key = f"file:{Path(tr.local_path).resolve()}"
-            if (
-                tr.cue_path
-                and self._player is not None
-                and self._active_media_source_key == src_key
-            ):
-                self._user_paused_or_stopped = False
-                self._stopped_naturally = False
-                self._claim_music_focus()
-                try:
-                    self._player.setPosition(start_ms)
-                    self._player.play()
-                    self._set_playing_ui(True)
-                    return
-                except Exception:
-                    pass
+            if self._try_cue_in_place_seek(tr, src_key, start_ms):
+                return
             self._start_media_source(QUrl.fromLocalFile(tr.local_path), resume_ms=start_ms, autoplay=True, source_key=src_key)
             self._maybe_prefetch_next_cnhifi(idx)
             return
@@ -6275,23 +6230,24 @@ class MusicHubPage(QWidget):
             return
         if tr.url:
             src_key = f"url:{tr.url}"
-            if (
-                tr.cue_path
-                and self._player is not None
-                and self._active_media_source_key == src_key
-            ):
-                self._user_paused_or_stopped = False
-                self._stopped_naturally = False
-                self._claim_music_focus()
-                try:
-                    self._player.setPosition(start_ms)
-                    self._player.play()
-                    self._set_playing_ui(True)
-                    return
-                except Exception:
-                    pass
+            if self._try_cue_in_place_seek(tr, src_key, start_ms):
+                return
             self._start_media_source(QUrl(tr.url), resume_ms=start_ms, autoplay=True, source_key=src_key)
             self._maybe_prefetch_next_cnhifi(idx)
+
+    def _try_cue_in_place_seek(self, tr: _MusicQueueTrack, src_key: str, start_ms: int) -> bool:
+        if not (tr.cue_path and self._player is not None and self._active_media_source_key == src_key):
+            return False
+        self._user_paused_or_stopped = False
+        self._stopped_naturally = False
+        self._claim_music_focus()
+        try:
+            self._player.setPosition(start_ms)
+            self._player.play()
+            self._set_playing_ui(True)
+            return True
+        except Exception:
+            return False
 
     def _maybe_prefetch_next_cnhifi(self, current_idx: int) -> None:
         if not (0 <= current_idx < len(self._queue)):
@@ -6366,6 +6322,7 @@ class MusicHubPage(QWidget):
                 return
             if err or not outcome:
                 msg = f"CNHiFi 切歌解析失败：{err or '暂无可用流'}"
+                self._mark_queue_track_invalid(idx, msg)
                 self.bar_sub_lbl.setText(msg)
                 self.stage_telemetry_lbl.show()
                 self.stage_telemetry_lbl.setText(msg)
@@ -6378,12 +6335,15 @@ class MusicHubPage(QWidget):
             play_url = stream_url or local_path
             if not play_url:
                 msg = f"CNHiFi 切歌受限：{res.get('reason') or '请检查网盘登录状态'}"
+                self._mark_queue_track_invalid(idx, msg)
                 self.bar_sub_lbl.setText(msg)
                 self._emit_toast(msg)
                 self._set_playing_ui(False)
                 return
             use_http = stream_url.lower().startswith(("http://", "https://"))
             cur = self._queue[idx]
+            cur.playback_invalid = False
+            cur.invalid_reason = ""
             cur.url = play_url
             cur.local_path = "" if use_http else local_path
             cur.cache_local_path = local_path
@@ -6474,6 +6434,7 @@ class MusicHubPage(QWidget):
                 return
             if err or not isinstance(res, ResolvedStream) or not res.url:
                 msg = f"播放解析失败：{err or '暂无可用音源'}"
+                self._mark_queue_track_invalid(idx, msg)
                 self.bar_sub_lbl.setText(msg)
                 self.stage_telemetry_lbl.show()
                 self.stage_telemetry_lbl.setText(msg)
@@ -6481,6 +6442,8 @@ class MusicHubPage(QWidget):
                 self._set_playing_ui(False)
                 return
             cur = self._queue[idx]
+            cur.playback_invalid = False
+            cur.invalid_reason = ""
             cur.url = res.url
             cur.quality_tier = res.actual_quality or quality
             cur.spec_badge = res.badge_text or _quality_label_for_tier(cur.quality_tier)
@@ -6507,6 +6470,10 @@ class MusicHubPage(QWidget):
         self._user_paused_or_stopped = not bool(autoplay)
         self._stopped_naturally = False
         self._active_media_source_key = source_key or qurl.toString()
+        cur_tr = self._active_track()
+        if cur_tr is not None and cur_tr.playback_invalid:
+            cur_tr.playback_invalid = False
+            cur_tr.invalid_reason = ""
         if autoplay:
             self._claim_music_focus()
         if self._ensure_player() and self._player is not None:
@@ -6526,7 +6493,7 @@ class MusicHubPage(QWidget):
                 pass
         self._set_playing_ui(bool(autoplay))
 
-    def _update_now_playing_metadata(self, tr: _MusicQueueTrack) -> None:
+    def _update_now_playing_metadata(self, tr: _MusicQueueTrack, *, restored: bool = False) -> None:
         fm_title = QFontMetrics(self.bar_title_lbl.font())
         self.bar_title_lbl.setText(fm_title.elidedText(tr.title, Qt.ElideRight, 180))
         self.bar_title_lbl.setVisible(bool(tr.title))
@@ -6538,15 +6505,21 @@ class MusicHubPage(QWidget):
         self.stage_artist_lbl.setText(f"{tr.artist or '未知歌手'} · {tr.album}" if tr.album else (tr.artist or ""))
         self.stage_telemetry_lbl.show()
         self.stage_telemetry_lbl.setText(f"{tr.source_label or '在线音乐'} · {tr.spec_badge} · {tr.codec}")
-        if hasattr(self, "cue_split_btn"):
+        if not restored and hasattr(self, "cue_split_btn"):
             self.cue_split_btn.setVisible(bool(tr.cue_path and (tr.cache_local_path or tr.local_path)))
 
-        eff_dur = self._effective_duration_ms()
-        if eff_dur > 0:
-            dur_txt = fmt_ms(eff_dur)
+        if restored:
+            dur_txt = fmt_ms(tr.duration_s * 1000) if tr.duration_s > 0 else "0:00"
             self.dur_lbl.setText(dur_txt)
             if hasattr(self, "stage_dur_lbl"):
                 self.stage_dur_lbl.setText(dur_txt)
+        else:
+            eff_dur = self._effective_duration_ms()
+            if eff_dur > 0:
+                dur_txt = fmt_ms(eff_dur)
+                self.dur_lbl.setText(dur_txt)
+                if hasattr(self, "stage_dur_lbl"):
+                    self.stage_dur_lbl.setText(dur_txt)
 
         try:
             is_fav = bool(self._library_store.is_favorite(tr.track_id))
@@ -6555,24 +6528,25 @@ class MusicHubPage(QWidget):
         self._update_fav_button_visual(is_fav)
 
         self._refresh_active_track_cover()
-        if tr.cover_url:
-            if tr.cover_url.startswith(("http://", "https://")):
-                if not self._cover_cache.has_mem(tr.cover_url):
-                    if tr.source not in ("local", "podcast") and tr.title:
-                        self._prefetch_track_covers([tr])
-                    else:
-                        self._prefetch_covers([tr.cover_url])
-            else:
-                self._prefetch_local_cover(tr.cover_url)
-        elif tr.source not in ("local", "podcast"):
-            self._prefetch_track_covers([tr])
-
-        self._lyrics_loading = bool(
-            not tr.lrc_lines and not tr.lyrics_resolved and tr.source != "podcast" and (tr.local_path or tr.title)
-        )
+        if not restored:
+            if tr.cover_url:
+                if tr.cover_url.startswith(("http://", "https://")):
+                    if not self._cover_cache.has_mem(tr.cover_url):
+                        if tr.source not in ("local", "podcast") and tr.title:
+                            self._prefetch_track_covers([tr])
+                        else:
+                            self._prefetch_covers([tr.cover_url])
+                else:
+                    self._prefetch_local_cover(tr.cover_url)
+            elif tr.source not in ("local", "podcast"):
+                self._prefetch_track_covers([tr])
+            self._lyrics_loading = bool(
+                not tr.lrc_lines and not tr.lyrics_resolved and tr.source != "podcast" and (tr.local_path or tr.title)
+            )
         self._set_lyrics_lines(tr.lrc_lines)
         if 0 <= self._queue_index < self.queue_list.count():
             self.queue_list.setCurrentRow(self._queue_index)
+        self._sync_queue_action_buttons()
 
     def _refresh_active_track_cover(self, *, force: bool = False) -> None:
         if not (0 <= self._queue_index < len(self._queue)):
@@ -6589,23 +6563,7 @@ class MusicHubPage(QWidget):
         if not force and self._bar_cover_cache_key == bar_key:
             return
         self._bar_cover_cache_key = bar_key
-        if cov is not None and not cov.isNull():
-            rounded = QPixmap(46, 46)
-            rounded.fill(Qt.transparent)
-            p = QPainter(rounded)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            clip = QPainterPath()
-            clip.addRoundedRect(QRectF(0, 0, 46, 46), 8.0, 8.0)
-            p.setClipPath(clip)
-            scaled = cov.scaled(46, 46, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            sx = max(0, (scaled.width() - 46) // 2)
-            sy = max(0, (scaled.height() - 46) // 2)
-            p.drawPixmap(rounded.rect(), scaled, scaled.rect().adjusted(sx, sy, -sx, -sy))
-            p.end()
-            self.bar_cover_lbl.setPixmap(rounded)
-        else:
-            self.bar_cover_lbl.setPixmap(_make_pearl_disc_pixmap(46, tr.title))
+        self.bar_cover_lbl.setPixmap(_make_rounded_cover_pixmap(cov, size=46, radius=8.0, seed=tr.title))
 
     def _display_lyric_text(self, raw_text: str) -> str:
         text = str(raw_text or "").strip()
@@ -6644,11 +6602,47 @@ class MusicHubPage(QWidget):
         self.bar_lyric_lbl.setText(fm1.elidedText(cur_line, Qt.ElideRight, max_w))
         self.bar_lyric_next_lbl.setText(fm2.elidedText(nxt_line or "—", Qt.ElideRight, max_w))
 
+    def is_lyric_manual_scroll_active(self) -> bool:
+        """Return True while the 3.5-second manual lyric browse grace window is active."""
+        return bool(self._lrc_manual_scroll_until > 0.0 and time.monotonic() < self._lrc_manual_scroll_until)
+
+    def _arm_lyric_manual_scroll_grace(self, *, duration_s: float = _LYRIC_MANUAL_SCROLL_GRACE_S) -> None:
+        if not self._lrc_lines:
+            return
+        self._lrc_manual_scroll_until = time.monotonic() + max(0.0, float(duration_s))
+        self._lrc_manual_scroll_pending_resync = True
+
+    def _clear_lyric_manual_scroll_grace(self) -> None:
+        self._lrc_manual_scroll_until = 0.0
+        self._lrc_manual_scroll_pending_resync = False
+
+    def _on_lyric_user_scrolled(self, *_args) -> None:
+        if not self._lrc_programmatic_scroll and self._lrc_lines:
+            self._arm_lyric_manual_scroll_grace()
+
+    def _sync_lyric_list_to_row(self, row: int, *, center: bool = True, select: bool = False) -> None:
+        if not hasattr(self, "lrc_list") or not (0 <= row < self.lrc_list.count()):
+            return
+        prev = self._lrc_programmatic_scroll
+        self._lrc_programmatic_scroll = True
+        try:
+            if self.lrc_list.currentRow() != row:
+                self.lrc_list.setCurrentRow(row)
+            item = self.lrc_list.item(row)
+            if item is not None:
+                if select:
+                    item.setSelected(True)
+                if center:
+                    self.lrc_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        finally:
+            self._lrc_programmatic_scroll = prev
+
     def _set_lyrics_lines(self, lines: list[LrcLine]) -> None:
         self._lrc_lines = list(lines or ())
         self._active_lrc_idx = -1
         self._lrc_dragging = False
         self._lrc_drag_row = -1
+        self._clear_lyric_manual_scroll_grace()
         self.lrc_list.clear()
         if self._lrc_lines:
             self._lyrics_loading = False
@@ -6665,7 +6659,7 @@ class MusicHubPage(QWidget):
                 idx = 0
             self._active_lrc_idx = idx
             if 0 <= idx < self.lrc_list.count():
-                self.lrc_list.setCurrentRow(idx)
+                self._sync_lyric_list_to_row(idx, center=False)
             self._update_bar_lyrics_at(idx)
         else:
             msg = "正在匹配同步歌词…" if self._lyrics_loading else "纯音乐 / 暂无匹配歌词"
@@ -6682,19 +6676,14 @@ class MusicHubPage(QWidget):
         it = self.lrc_list.item(row)
         if it is not None and it.data(Qt.UserRole) is None and self.lrc_list.count() != len(self._lrc_lines):
             return None
+        self._clear_lyric_manual_scroll_grace()
         target_rel = max(0, int(self._lrc_lines[row].time_ms) + int(self._lrc_offset_ms))
         cue_base = 0
         if 0 <= self._queue_index < len(self._queue):
             cue_base = max(0, int(self._queue[self._queue_index].cue_start_ms or 0))
         target_abs = cue_base + target_rel
         self._active_lrc_idx = row
-        if 0 <= row < self.lrc_list.count():
-            if self.lrc_list.currentRow() != row:
-                self.lrc_list.setCurrentRow(row)
-            cur_it = self.lrc_list.item(row)
-            if cur_it is not None:
-                cur_it.setSelected(True)
-                self.lrc_list.scrollToItem(cur_it, QAbstractItemView.PositionAtCenter)
+        self._sync_lyric_list_to_row(row, center=True, select=True)
         self._update_bar_lyrics_at(row)
 
         pos_txt = fmt_ms(target_rel)
@@ -6747,8 +6736,8 @@ class MusicHubPage(QWidget):
             if idx >= 0:
                 self._active_lrc_idx = idx
                 self._update_bar_lyrics_at(idx)
-                if 0 <= idx < self.lrc_list.count():
-                    self.lrc_list.setCurrentRow(idx)
+                if 0 <= idx < self.lrc_list.count() and not self.is_lyric_manual_scroll_active():
+                    self._sync_lyric_list_to_row(idx, center=False)
 
     def _toggle_lyrics_bilingual(self, checked: bool) -> None:
         self._lrc_bilingual = bool(checked)
@@ -6887,8 +6876,17 @@ class MusicHubPage(QWidget):
         self._queue_gen += 1
         self._invalidate_prefetch_state(clear_cache=True)
         self.queue_list.clear()
+        text_col = QColor(studio_theme.token("text"))
+        err_col = QColor(studio_theme.token("err"))
         for idx, tr in enumerate(self._queue):
-            self.queue_list.addItem(f"{idx + 1:02d}. {tr.title} — {tr.artist or tr.spec_badge}")
+            invalid = self._is_queue_track_invalid(tr)
+            item = QListWidgetItem(self._format_queue_row_text(idx, tr, invalid=invalid))
+            item.setData(_QUEUE_ITEM_INVALID_ROLE, invalid)
+            item.setForeground(err_col if invalid else text_col)
+            self.queue_list.addItem(item)
+        if 0 <= self._queue_index < self.queue_list.count():
+            self.queue_list.setCurrentRow(self._queue_index)
+        self._sync_queue_action_buttons()
 
     def _set_playing_ui(self, playing: bool) -> None:
         self._playing_flag = bool(playing)
@@ -7004,6 +7002,8 @@ class MusicHubPage(QWidget):
                 )
                 return
         msg = f"播放异常：{error_string or '请切换音质或重试'}"
+        if 0 <= self._queue_index < len(self._queue):
+            self._mark_queue_track_invalid(self._queue_index, error_string or msg)
         self.bar_sub_lbl.setText(msg)
         self._set_playing_ui(False)
 
@@ -7060,11 +7060,10 @@ class MusicHubPage(QWidget):
             if idx != self._active_lrc_idx and idx >= 0:
                 self._active_lrc_idx = idx
                 self._update_bar_lyrics_at(idx)
-            if 0 <= idx < self.lrc_list.count() and self.lrc_list.currentRow() != idx:
-                self.lrc_list.setCurrentRow(idx)
-                item = self.lrc_list.item(idx)
-                if item is not None:
-                    self.lrc_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+            if 0 <= idx < self.lrc_list.count() and not self.is_lyric_manual_scroll_active():
+                if self.lrc_list.currentRow() != idx or self._lrc_manual_scroll_pending_resync:
+                    self._lrc_manual_scroll_pending_resync = False
+                    self._sync_lyric_list_to_row(idx, center=True)
 
         if dur > 0:
             self._maybe_prefetch_next_track(rel_pos, dur)

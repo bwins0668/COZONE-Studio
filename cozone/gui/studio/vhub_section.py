@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 import weakref
 
-from PySide6.QtCore import QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -55,8 +55,21 @@ from .motion import motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .section_kit import Pager, PictureQueue, StateLine
 from .theme import studio_theme
-from .vhub_browser import VhubCookieJar, VhubGateDialog, _ensure_wcag_contrast, make_vhub_profile, webengine_available
+from .vhub_browser import (
+    VhubCookieJar,
+    VhubGateDialog,
+    _ensure_wcag_contrast,
+    _is_valid_qobject,
+    make_vhub_profile,
+    redact_log_text,
+    webengine_available,
+)
 from .vhub_player_bridge import VhubPlayerBridge
+
+try:
+    from .section_kit import safe_disconnect as _safe_disconnect
+except ImportError:  # fallback before canonical section_kit safe_disconnect is present
+    from .vhub_browser import _safe_disconnect
 from .vhub_widgets import (
     HOVER_PREVIEW_DELAY_MS,
     VhubCardDelegate,
@@ -83,6 +96,7 @@ _CATALOG_CACHE_TTL_S = 300.0
 _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
 _INFINITE_SCROLL_THRESHOLD = 0.78
+_MAX_EMPTY_APPEND_STREAK = 2
 _HOVER_PRERESOLVE_DELAY_MS = 400
 _RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _FEDERATED_MAX_WORKERS = 16
@@ -160,12 +174,16 @@ class VhubSection(DbSectionPage):
         self._catalog_seq: int = 0
         self._catalog_req_id: str = ""
         self._append_gen: int = 0
+        self._append_loader_gen: int = 0
         self._append_worker: FnWorker | None = None
+        self._append_cancel_ev: threading.Event | None = None
         self._append_loader: VhubCatalogLoader | None = None
         self._append_req_id: str = ""
         self._append_target_page: int = 0
         self._append_target_site: str = ""
         self._append_target_sig: tuple[str, str, int, str] | None = None
+        self._empty_append_streak: int = 0
+        self._cover_gen: int = 0
         self._fed_worker: FnWorker | None = None
         self._fed_cancel_ev: threading.Event | None = None
         self._federated_active: bool = False
@@ -447,6 +465,8 @@ class VhubSection(DbSectionPage):
         self.card_view.verticalScrollBar().valueChanged.connect(self._on_cards_scrolled)
         self.card_view.metrics_changed.connect(self._on_card_metrics_changed)
         self.card_model.modelReset.connect(self.stop_hover_preview)
+        self.card_view.installEventFilter(self)
+        self.card_view.viewport().installEventFilter(self)
 
         self.empty_state = EmptyState(
             "暂无视频",
@@ -481,10 +501,7 @@ class VhubSection(DbSectionPage):
             if not bound[0]:
                 return
             bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+            _safe_disconnect(studio_theme.theme_changed, _on_theme)
 
         def _on_theme(_name: str = "") -> None:
             w = ref()
@@ -823,7 +840,7 @@ class VhubSection(DbSectionPage):
         if was_loading:
             self._interrupted_catalog_query = self._current_query_sig()
         self.stop_hover_preview()
-        self._scroll_cover_timer.stop()
+        self._cancel_stale_covers(prune_caches=False)
         self._cancel_hover_preresolve()
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
@@ -899,7 +916,7 @@ class VhubSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 pass
         self.stop_hover_preview()
-        self._scroll_cover_timer.stop()
+        self._cancel_stale_covers(prune_caches=True)
         self._cancel_hover_preresolve()
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
@@ -907,13 +924,22 @@ class VhubSection(DbSectionPage):
         self._clear_catalog_cache()
         self._search_history.clear()
         self._refresh_search_history_bar()
+        cv = getattr(self, "card_view", None)
+        if cv is not None and _is_valid_qobject(cv):
+            try:
+                cv.removeEventFilter(self)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+            vp = cv.viewport()
+            if vp is not None and _is_valid_qobject(vp):
+                try:
+                    vp.removeEventFilter(self)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
         store = self._cookie_store_hooked
         self._cookie_store_hooked = None
         if store is not None:
-            try:
-                store.cookieAdded.disconnect(self._on_profile_cookie_added)
-            except (RuntimeError, TypeError, AttributeError):
-                pass
+            _safe_disconnect(getattr(store, "cookieAdded", None), self._on_profile_cookie_added)
         for obj in (
             self._hover_preview,
             self.catalog_loader,
@@ -1033,6 +1059,11 @@ class VhubSection(DbSectionPage):
                         pass
             self._profile = None
 
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        super().leaveEvent(event)
+
     def hideEvent(self, event) -> None:  # noqa: N802
         self._close_context_menu()
         self.stop_hover_preview()
@@ -1044,6 +1075,40 @@ class VhubSection(DbSectionPage):
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
         super().closeEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if not self._db_section_shut:
+            cv = getattr(self, "card_view", None)
+            vp = cv.viewport() if cv is not None else None
+            if cv is not None and watched in (cv, vp):
+                etype = event.type()
+                if etype == QEvent.Wheel:
+                    self.stop_hover_preview()
+                    self._cancel_hover_preresolve()
+                    ad = event.angleDelta().y() if hasattr(event, "angleDelta") else 0
+                    pd = event.pixelDelta().y() if hasattr(event, "pixelDelta") else 0
+                    if ad < 0 or pd < 0:
+                        sb = cv.verticalScrollBar()
+                        maximum = int(sb.maximum())
+                        val = int(sb.value())
+                        if (
+                            maximum <= 0
+                            or val >= max(0, maximum - 2)
+                            or float(val) >= float(maximum) * _INFINITE_SCROLL_THRESHOLD
+                        ):
+                            self._maybe_trigger_infinite_scroll(force_at_boundary=True)
+                elif etype == QEvent.KeyPress:
+                    key = event.key() if hasattr(event, "key") else 0
+                    if key in (Qt.Key_PageDown, Qt.Key_Down, Qt.Key_End):
+                        sb = cv.verticalScrollBar()
+                        maximum = int(sb.maximum())
+                        val = int(sb.value())
+                        if maximum <= 0 or val >= max(0, maximum - 2):
+                            self._maybe_trigger_infinite_scroll(force_at_boundary=True)
+                elif etype in (QEvent.Leave, QEvent.HoverLeave, QEvent.Hide):
+                    self.stop_hover_preview()
+                    self._cancel_hover_preresolve()
+        return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         event.accept()
@@ -1158,6 +1223,7 @@ class VhubSection(DbSectionPage):
             self.card_model.set_items(())
         self._displayed_query_sig = None
         self._displayed_cached_at = None
+        self._cancel_stale_covers(prune_caches=True)
 
     def _format_cache_state_text(
         self,
@@ -1248,6 +1314,9 @@ class VhubSection(DbSectionPage):
         if key not in self.source_bar.source_keys():
             return
         self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_stale_covers(prune_caches=False)
+        self._empty_append_streak = 0
         self._federated_active = False
         self._fast_maccms_only = False
         if self._current_key != key or (self._displayed_query_sig is not None and self._displayed_query_sig[0] != key):
@@ -1338,6 +1407,9 @@ class VhubSection(DbSectionPage):
 
     def _on_category_changed(self, key: str) -> None:
         self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_stale_covers(prune_caches=False)
+        self._empty_append_streak = 0
         self._federated_active = False
         self._fast_maccms_only = False
         self._category = str(key or "")
@@ -1355,6 +1427,9 @@ class VhubSection(DbSectionPage):
         if not key:
             return
         self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_stale_covers(prune_caches=False)
+        self._empty_append_streak = 0
         self._federated_active = False
         self._fast_maccms_only = False
         self._category = key
@@ -1570,9 +1645,14 @@ class VhubSection(DbSectionPage):
 
     def _cancel_append_load(self) -> None:
         self._append_gen += 1
+        self._append_loader_gen = self._append_gen
         self._append_target_page = 0
         self._append_target_site = ""
         self._append_target_sig = None
+        ev = self._append_cancel_ev
+        self._append_cancel_ev = None
+        if ev is not None:
+            ev.set()
         wk = self._append_worker
         self._append_worker = None
         if wk is not None:
@@ -1657,8 +1737,10 @@ class VhubSection(DbSectionPage):
 
     def _load_catalog(self, *, force_refresh: bool = False) -> None:
         self._interrupted_catalog_query = None
+        self._empty_append_streak = 0
         self.stop_hover_preview()
         self._cancel_hover_preresolve()
+        self._cancel_stale_covers(prune_caches=False)
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
@@ -1896,9 +1978,7 @@ class VhubSection(DbSectionPage):
         cancel_ev = threading.Event()
         self._fed_cancel_ev = cancel_ev
 
-        self.card_model.set_items(())
-        self._displayed_query_sig = None
-        self._displayed_cached_at = None
+        self._clear_displayed_cards()
         self.pager.set(1, False)
         self.body_stack.setCurrentWidget(self.skeleton)
         self.state.show()
@@ -2254,7 +2334,7 @@ class VhubSection(DbSectionPage):
         self._want_covers()
 
     # ------------------------------------------------------------------ automatic infinite scroll
-    def _maybe_trigger_infinite_scroll(self) -> None:
+    def _maybe_trigger_infinite_scroll(self, *, force_at_boundary: bool = False) -> bool:
         if (
             self._db_section_shut
             or not self.isVisible()
@@ -2266,29 +2346,48 @@ class VhubSection(DbSectionPage):
             or self.body_stack.currentWidget() is not self.card_view
             or self.card_model.rowCount() <= 0
         ):
-            return
-        sb = self.card_view.verticalScrollBar()
-        maximum = int(sb.maximum())
-        if maximum <= 0:
-            return
-        if float(sb.value()) < float(maximum) * _INFINITE_SCROLL_THRESHOLD:
-            return
+            return False
+        if not force_at_boundary:
+            sb = self.card_view.verticalScrollBar()
+            maximum = int(sb.maximum())
+            if maximum <= 0:
+                return False
+            if float(sb.value()) < float(maximum) * _INFINITE_SCROLL_THRESHOLD:
+                return False
+        return self._start_append_next_page()
+
+    def _start_append_next_page(self) -> bool:
+        if (
+            self._db_section_shut
+            or not self.isVisible()
+            or self._federated_active
+            or not self._has_next
+            or self._catalog_req_id
+            or self._append_worker is not None
+            or self._append_req_id
+            or self.body_stack.currentWidget() is not self.card_view
+            or self.card_model.rowCount() <= 0
+        ):
+            return False
 
         adapter = self._current_adapter()
         if adapter is None:
-            return
-        next_page = self._page + 1
+            return False
+        next_page = max(1, int(self._page or 1)) + 1
         site_key = self._current_key
         cat = self._category
         qry = self._query
         cache_key = self._catalog_cache_key(site_key, cat, next_page, qry)
         cached = self._get_cached_catalog(cache_key)
         if cached is not None and cached.items:
+            self._append_target_page = next_page
+            self._append_target_site = site_key
+            self._append_target_sig = cache_key
             self._apply_appended_page(site_key, next_page, cached)
-            return
+            return True
 
         if getattr(adapter, "requires_webengine_catalog", False) and not webengine_available():
-            return
+            return False
 
         base_url = (
             adapter.build_search_url(qry, page=next_page)
@@ -2302,15 +2401,18 @@ class VhubSection(DbSectionPage):
         self._append_target_page = next_page
         self._append_target_site = site_key
         self._append_target_sig = cache_key
+        self.state.show()
+        self.state.set(f"正在加载第 {next_page} 页…", retry=False)
 
         if getattr(adapter, "requires_webengine_catalog", False) and not cookies:
             if self._append_loader is None:
                 loader = VhubCatalogLoader(self)
                 loader.loaded.connect(self._on_append_loader_loaded)
                 loader.failed.connect(self._on_append_loader_failed)
-                loader.challenge_required.connect(self._on_append_loader_failed)
+                loader.challenge_required.connect(self._on_append_loader_challenge)
                 self._append_loader = loader
             profile, _ = self._ensure_web_context()
+            self._append_loader_gen = gen
             self._append_req_id = self._append_loader.load_async(
                 adapter,
                 category=cat,
@@ -2319,12 +2421,18 @@ class VhubSection(DbSectionPage):
                 profile=profile,
                 cookies=cookies,
             )
-            return
+            return True
+
+        cancel_ev = threading.Event()
+        self._append_cancel_ev = cancel_ev
 
         def _work(stop: Callable[[], bool]) -> VhubCatalogPage | None:
-            if stop():
+            def _is_stopped() -> bool:
+                return bool(cancel_ev.is_set() or stop() or self._db_section_shut or gen != self._append_gen)
+
+            if _is_stopped():
                 return None
-            return adapter.fetch_catalog(category=cat, page=next_page, query=qry, cookies=cookies, stop=stop)
+            return adapter.fetch_catalog(category=cat, page=next_page, query=qry, cookies=cookies, stop=_is_stopped)
 
         worker = FnWorker(_work, abandon=True)
         self._append_worker = worker
@@ -2338,6 +2446,18 @@ class VhubSection(DbSectionPage):
             Qt.QueuedConnection,
         )
         worker.start()
+        return True
+
+    def _handle_append_failure(self, error: Any) -> None:
+        self._append_target_page = 0
+        self._append_target_site = ""
+        self._append_target_sig = None
+        if self._db_section_shut or self._federated_active or self.body_stack.currentWidget() is not self.card_view:
+            return
+        msg = redact_log_text(str(error or "加载下一页失败"))
+        self._retry_action = self._start_append_next_page
+        self.state.show()
+        self.state.set(f"加载下一页失败：{msg}", retry=True)
 
     def _on_append_worker_done(
         self,
@@ -2350,24 +2470,70 @@ class VhubSection(DbSectionPage):
     ) -> None:
         if self._append_worker is worker:
             self._append_worker = None
+            self._append_cancel_ev = None
             disconnect_all(worker.done)
             release(worker)
-        if gen != self._append_gen or self._db_section_shut or error is not None or result is None:
+        if gen != self._append_gen or self._db_section_shut:
+            return
+        if (
+            self._federated_active
+            or site_key != self._current_key
+            or self.body_stack.currentWidget() is not self.card_view
+            or (
+                self._append_target_sig is not None
+                and (
+                    self._append_target_sig[0] != self._current_key
+                    or self._append_target_sig[1] != self._category
+                    or self._append_target_sig[3] != self._query
+                )
+            )
+        ):
+            return
+        if error is not None or result is None:
+            self._handle_append_failure(error)
             return
         self._apply_appended_page(site_key, expected_page, result)
 
     def _on_append_loader_loaded(self, req_id: str, page_obj: Any) -> None:
-        if req_id != self._append_req_id or self._db_section_shut:
+        if (
+            not req_id
+            or req_id != self._append_req_id
+            or self._append_loader_gen != self._append_gen
+            or self._db_section_shut
+        ):
             return
         self._append_req_id = ""
         self._apply_appended_page(self._append_target_site, self._append_target_page, page_obj)
 
-    def _on_append_loader_failed(self, req_id: str, *_args) -> None:
-        if req_id == self._append_req_id:
-            self._append_req_id = ""
+    def _on_append_loader_failed(self, req_id: str, *args) -> None:
+        if (
+            not req_id
+            or req_id != self._append_req_id
+            or self._append_loader_gen != self._append_gen
+            or self._db_section_shut
+        ):
+            return
+        self._append_req_id = ""
+        self._handle_append_failure(args[0] if args else "加载下一页失败")
+
+    def _on_append_loader_challenge(self, req_id: str, *_args) -> None:
+        if (
+            not req_id
+            or req_id != self._append_req_id
+            or self._append_loader_gen != self._append_gen
+            or self._db_section_shut
+        ):
+            return
+        self._append_req_id = ""
+        self._handle_append_failure("需要完成站点验证")
 
     def _apply_appended_page(self, site_key: str, expected_page: int, page_obj: Any) -> None:
-        if self._db_section_shut or self._federated_active or site_key != self._current_key:
+        if (
+            self._db_section_shut
+            or self._federated_active
+            or site_key != self._current_key
+            or self.body_stack.currentWidget() is not self.card_view
+        ):
             return
         if self._append_target_sig is not None and (
             self._append_target_sig[0] != self._current_key
@@ -2376,6 +2542,8 @@ class VhubSection(DbSectionPage):
         ):
             return
         self._append_target_sig = None
+        self._append_target_page = 0
+        self._append_target_site = ""
         if not isinstance(page_obj, VhubCatalogPage):
             raw_page = VhubCatalogPage(
                 site_key=str(getattr(page_obj, "site_key", "") or site_key).strip(),
@@ -2430,16 +2598,34 @@ class VhubSection(DbSectionPage):
                 seen_keys.add(pk)
             added.append(item)
 
+        sb = self.card_view.verticalScrollBar()
+        prev_scroll = int(sb.value())
         if added:
+            self._empty_append_streak = 0
             self.card_model.append_items(added)
+            if int(sb.value()) != prev_scroll:
+                sb.setValue(prev_scroll)
             self.refresh_cache_badges()
+        else:
+            self._empty_append_streak += 1
+
         self._page = actual_page
-        self._has_next = bool(filtered_page.has_next and bool(added))
+        raw_has_next = bool(filtered_page.has_next)
+        if not raw_page.items or self._empty_append_streak >= _MAX_EMPTY_APPEND_STREAK:
+            self._has_next = False
+        else:
+            self._has_next = raw_has_next
+
         self._displayed_query_sig = self._current_query_sig()
         self._displayed_cached_at = None
+        self._retry_action = self._load_catalog
         self.pager.set(self._page, self._has_next)
+        total_loaded = self.card_model.rowCount()
         self.state.show()
-        self.state.set(f"{self.card_model.rowCount()} 条 · 第 {self._page} 页", retry=False)
+        if self._has_next:
+            self.state.set(f"已加载至第 {self._page} 页 · 当前 {total_loaded} 条", retry=False)
+        else:
+            self.state.set(f"已加载全部 {total_loaded} 条 · 第 {self._page} 页", retry=False)
         self._want_covers()
 
     def _on_catalog_challenge(self, req_id: str, url: str, kind: str) -> None:
@@ -2569,6 +2755,21 @@ class VhubSection(DbSectionPage):
         self.state.hide()
 
     # ------------------------------------------------------------------ DPR-aware cover queue
+    def _cancel_stale_covers(self, *, prune_caches: bool = False) -> None:
+        """Cancel queued and in-flight cover decode jobs and optionally prune stale caches."""
+        self._cover_gen += 1
+        self._scroll_cover_timer.stop()
+        want_fn = getattr(self.covers, "want", None)
+        if callable(want_fn):
+            try:
+                want_fn([], keep=set())
+            except Exception:  # noqa: BLE001
+                pass
+        if prune_caches:
+            keep_urls = self.card_model.active_cover_urls()
+            self.card_model.prune_covers(keep_urls)
+            self.card_delegate.prune_pixmap_cache(keep_urls)
+
     def _fetch_cover(self, key: Any, stop: Callable[[], bool]) -> bytes:
         if isinstance(key, tuple) and len(key) == 2:
             url, hdr_pairs = key
@@ -2737,10 +2938,12 @@ class VhubSection(DbSectionPage):
     def _on_cover_ready(self, key: Any) -> None:
         if self._db_section_shut:
             return
+        cover_url = key[0] if isinstance(key, tuple) else str(key)
+        if not self.card_model.has_cover_url(cover_url):
+            return
         img = self.covers.image(key)
         if img is None:
             return
-        cover_url = key[0] if isinstance(key, tuple) else str(key)
         self.card_model.set_cover_image(cover_url, img, animate=motion_enabled(self.card_view))
         self.card_view.notify_cover_arrived()
 

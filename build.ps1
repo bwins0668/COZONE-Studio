@@ -339,6 +339,13 @@ function Invoke-PyInstaller([string]$dist, [string]$work) {
     }
 }
 
+function Format-InstallerSizeSummary([string]$setupExe, [double]$unpackedMb, [double]$installerMb) {
+    $ratioPct = if ($unpackedMb -gt 0) { ($installerMb / $unpackedMb) * 100.0 } else { 0.0 }
+    $savedPct = if ($unpackedMb -gt 0) { (1.0 - ($installerMb / $unpackedMb)) * 100.0 } else { 0.0 }
+    return ("Setup EXE: {0}  (unpacked dist: {1:N1} MB -> installer: {2:N1} MB, ratio: {3:N1}%, saved: {4:N1}%)" -f `
+        $setupExe, $unpackedMb, $installerMb, $ratioPct, $savedPct)
+}
+
 function Build-Variant([string]$name, [bool]$lite) {
     $env:OG_LITE = $(if ($lite) { "1" } else { "0" })
     $suffix = $(if ($Tag) { "-$Tag" } else { "" })
@@ -428,7 +435,8 @@ function Build-Variant([string]$name, [bool]$lite) {
     if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
         throw "Expected Windows Setup EXE was not produced: $setupExe"
     }
-    Write-Host ("Setup EXE: {0}  ({1:N1} MB)" -f $setupExe, ((Get-Item -LiteralPath $setupExe).Length / 1MB))
+    $setupMb = (Get-Item -LiteralPath $setupExe).Length / 1MB
+    Write-Host (Format-InstallerSizeSummary -setupExe $setupExe -unpackedMb $size -installerMb $setupMb)
 }
 
 if ($Full) { Build-Variant "full" $false }

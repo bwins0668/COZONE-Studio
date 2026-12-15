@@ -32,3 +32,9 @@ htmlcov/
 # build output outside the repo is in %LOCALAPPDATA%\Temp\og\release; old in-repo artefacts:
 COZONE-win64-*.zip
 scratch/
+
+# workspace bloat / partial downloads
+docs/handoff/
+docs/notes/
+/Microsoft/
+*.part

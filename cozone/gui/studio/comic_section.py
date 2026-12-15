@@ -2381,8 +2381,10 @@ class ComicSection(DbSectionPage):
             self.stack.setCurrentWidget(self.reader)
             read_page = self._read_chapter_page if self._read_chapters else self._browse_chapter_page
             read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
+            next_ch = self._neighbour(at, 1, read_list)
             has_prev = self._neighbour(at, -1, read_list) is not None or (item.source != "local" and read_page > 1)
-            has_next = self._neighbour(at, 1, read_list) is not None or (item.source != "local" and read_has_next)
+            has_next = next_ch is not None or (item.source != "local" and read_has_next)
+            next_title = next_ch.title if next_ch is not None else ""
             self._opening_chapter = True
             try:
                 self.reader.open(
@@ -2399,6 +2401,7 @@ class ComicSection(DbSectionPage):
                     can_cache=(item.source != "local"),
                     is_cached=(item.source != "local"),
                     is_caching=False,
+                    next_chapter_title=next_title,
                 )
             finally:
                 self._opening_chapter = False
@@ -2764,8 +2767,10 @@ class ComicSection(DbSectionPage):
             self.stack.setCurrentWidget(self.reader)
             read_page = self._read_chapter_page if self._read_chapters else self._browse_chapter_page
             read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
+            next_ch = self._neighbour(at, 1, read_list)
             has_prev = self._neighbour(at, -1, read_list) is not None or (item.source != "local" and read_page > 1)
-            has_next = self._neighbour(at, 1, read_list) is not None or (item.source != "local" and read_has_next)
+            has_next = next_ch is not None or (item.source != "local" and read_has_next)
+            next_title = next_ch.title if next_ch is not None else ""
             actual_cached = (
                 item.source != "local"
                 and (ready or self._resolve_offline_chapter(item.source, item.id, actual_chapter.id) is not None)
@@ -2791,6 +2796,7 @@ class ComicSection(DbSectionPage):
                     can_cache=(item.source != "local"),
                     is_cached=actual_cached,
                     is_caching=actual_caching,
+                    next_chapter_title=next_title,
                 )
             finally:
                 self._opening_chapter = False

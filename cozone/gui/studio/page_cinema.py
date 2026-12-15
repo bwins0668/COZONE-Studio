@@ -21,8 +21,8 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -130,6 +130,11 @@ _CINEMA_MEDIA_KEY_ACTIONS: dict[int, str] = {
 
 _EP_CHUNK_SIZE = 30
 _CACHE_TIMEOUT_SECONDS = 600.0
+_SERIES_EP_RE = re.compile(
+    r"(?:第\s*(\d{1,4})\s*[集话話期]|(?:^|[\s_\-.])(?:s\d{1,2})?e(?:p)?\s*(\d{1,4})(?:\b|$)|^\s*0*(\d{1,4})\s*$)",
+    re.I,
+)
+_TRAILER_EP_MARKERS: tuple[str, ...] = ("预告", "先导", "花絮", "彩蛋", "特辑", "PV", "pv", "CM")
 
 
 def _poster_request_headers(url: str) -> dict[str, str]:
@@ -171,6 +176,10 @@ class CinemaHubPage(QWidget):
         self._provider_categories: list[CinemaCategory] = []
         self._vertical_buttons: dict[str, QPushButton] = {}
         self._weekday_buttons: dict[int, QPushButton] = {}
+        self._curated_sub_buttons: dict[str, QPushButton] = {}
+        self._active_ep_btn: QPushButton | None = None
+        self._continue_thumb_labels: dict[str, list[tuple[QLabel, int, int]]] = {}
+        self._watchlist_thumb_labels: dict[str, list[tuple[QLabel, int, int]]] = {}
         self._current_category = "all"
         self._current_page = 1
         self._current_keyword = ""
@@ -429,10 +438,12 @@ class CinemaHubPage(QWidget):
 
         content = QWidget(self._discover_scroll)
         self._discover_scroll.setWidget(content)
+        self._discover_content = content
 
         lay = QVBoxLayout(content)
-        lay.setContentsMargins(0, 0, 8, 18)
+        lay.setContentsMargins(14, 6, 12, 18)
         lay.setSpacing(8)
+        self._discover_content_lay = lay
 
         # Design #02 Signature: Panoramic Cinematic Hero Stage (scrolls smoothly out of view as you browse!)
         self.hero_banner = _CinemaHeroBanner(
@@ -520,7 +531,7 @@ class CinemaHubPage(QWidget):
             "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
         )
         self.cat_flow = QHBoxLayout(cat_bar)
-        self.cat_flow.setContentsMargins(0, 4, 0, 4)
+        self.cat_flow.setContentsMargins(2, 4, 2, 4)
         self.cat_flow.setSpacing(6)
         self.cat_flow.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._category_group = QButtonGroup(self)
@@ -540,6 +551,17 @@ class CinemaHubPage(QWidget):
             self.sort_combo.addItem(lbl, val)
         self.sort_combo.currentIndexChanged.connect(self._apply_discover_filters)
         cat_row.addWidget(self.sort_combo)
+
+        self.reset_filters_btn = QPushButton("重置筛选", content)
+        self.reset_filters_btn.setObjectName("cinemaResetFiltersBtn")
+        self.reset_filters_btn.setProperty("tier", "ghost")
+        self.reset_filters_btn.setProperty("pill", True)
+        self.reset_filters_btn.setFixedHeight(32)
+        self.reset_filters_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_filters_btn.setToolTip("恢复默认筛选条件")
+        self.reset_filters_btn.clicked.connect(self.reset_discover_filters)
+        self.reset_filters_btn.hide()
+        cat_row.addWidget(self.reset_filters_btn)
         lay.addLayout(cat_row)
 
         # Render the 8 expanded Cinema verticals immediately (精选热榜 / 电影 / 剧集 / 动漫·新番周历 / 纪录片·人文 / 综艺·演唱会 / 体育·赛事 / 短剧专区)
@@ -578,6 +600,7 @@ class CinemaHubPage(QWidget):
         cs_lay.setSpacing(6)
         cs_lbl = QLabel("豆瓣榜单：", self._curated_sub_bar)
         cs_lbl.setProperty("role", "muted")
+        self._curated_sub_lbl = cs_lbl
         cs_lay.addWidget(cs_lbl)
         self._curated_sub_group = QButtonGroup(self)
         self._curated_sub_group.setExclusive(True)
@@ -595,6 +618,7 @@ class CinemaHubPage(QWidget):
             sb.setCursor(Qt.PointingHandCursor)
             sb.clicked.connect(lambda _c=False, sf=sf_id: self._select_curated_sub_feed(sf))
             self._curated_sub_group.addButton(sb)
+            self._curated_sub_buttons[sf_id] = sb
             cs_lay.addWidget(sb)
         cs_lay.addStretch(1)
         self._curated_sub_bar.setVisible(self._is_curated_douban_active())
@@ -621,13 +645,22 @@ class CinemaHubPage(QWidget):
         self._continue_bar.setStyleSheet("QFrame { background: transparent; border: none; }")
         cbl = QHBoxLayout(self._continue_bar)
         cbl.setContentsMargins(0, 2, 0, 2)
-        cbl.setSpacing(10)
+        cbl.setSpacing(8)
         cw_lbl = QLabel("继续观看", self._continue_bar)
         cw_lbl.setProperty("role", "section")
         cbl.addWidget(cw_lbl)
         self._continue_cards_lay = QHBoxLayout()
         self._continue_cards_lay.setSpacing(8)
         cbl.addLayout(self._continue_cards_lay, 1)
+        self.manage_history_btn = QPushButton("管理历史", self._continue_bar)
+        self.manage_history_btn.setObjectName("cinemaManageHistoryBtn")
+        self.manage_history_btn.setProperty("tier", "ghost")
+        self.manage_history_btn.setProperty("pill", True)
+        self.manage_history_btn.setFixedHeight(26)
+        self.manage_history_btn.setCursor(Qt.PointingHandCursor)
+        self.manage_history_btn.setToolTip("管理观看历史")
+        self.manage_history_btn.clicked.connect(self.open_history_manager)
+        cbl.addWidget(self.manage_history_btn, 0, Qt.AlignVCenter)
         self._continue_bar.hide()
         lay.addWidget(self._continue_bar)
 
@@ -986,7 +1019,7 @@ class CinemaHubPage(QWidget):
     def _build_watchlist_view(self) -> None:
         page = QWidget(self.sub_stack)
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(14, 6, 12, 12)
         lay.setSpacing(7)
 
         hdr = QHBoxLayout()
@@ -1016,12 +1049,13 @@ class CinemaHubPage(QWidget):
         lay.addLayout(hdr)
 
         tabs = QTabWidget(page)
+        self._watchlist_tabs = tabs
         wl_scroll = QScrollArea(tabs)
         wl_scroll.setWidgetResizable(True)
         wl_scroll.setFrameShape(QFrame.NoFrame)
         self._wl_wrap = QWidget(wl_scroll)
         self._wl_lay = QVBoxLayout(self._wl_wrap)
-        self._wl_lay.setContentsMargins(4, 8, 4, 8)
+        self._wl_lay.setContentsMargins(12, 8, 12, 8)
         self._wl_lay.setSpacing(8)
         wl_scroll.setWidget(self._wl_wrap)
         tabs.addTab(wl_scroll, "我的追剧单")
@@ -1031,7 +1065,7 @@ class CinemaHubPage(QWidget):
         hist_scroll.setFrameShape(QFrame.NoFrame)
         self._hist_wrap = QWidget(hist_scroll)
         self._hist_lay = QVBoxLayout(self._hist_wrap)
-        self._hist_lay.setContentsMargins(4, 8, 4, 8)
+        self._hist_lay.setContentsMargins(12, 8, 12, 8)
         self._hist_lay.setSpacing(8)
         hist_scroll.setWidget(self._hist_wrap)
         tabs.addTab(hist_scroll, "观看历史（断点续播）")
@@ -1042,6 +1076,10 @@ class CinemaHubPage(QWidget):
 
     def _build_sources_view(self) -> None:
         self.sources_panel = CinemaSourcesPanel(self._host, self.sub_stack)
+        src_lay = self.sources_panel.layout()
+        if src_lay is not None:
+            src_lay.setContentsMargins(14, 6, 12, 12)
+        self._page_sources = self.sources_panel
         self.sources_panel.sources_changed.connect(self._on_sources_updated)
         self.sources_panel.toast_requested.connect(self._flash_toast)
         self.sub_stack.addWidget(self.sources_panel)
@@ -1087,6 +1125,46 @@ class CinemaHubPage(QWidget):
             return
         want_activate = (not bool(os.environ.get("PYTEST_CURRENT_TEST"))) if activate is None else bool(activate)
         win.present(activate=want_activate)
+
+    def has_active_playback_or_item(self) -> bool:
+        """Return True if Cinema currently has an active player window/session or loaded item."""
+        if getattr(self, "_shut", False):
+            return False
+        if self._cur_item is not None:
+            return True
+        if self._is_player_window_active() or self._is_pip_active():
+            return True
+        player = getattr(self, "player", None)
+        if player is not None:
+            try:
+                if bool(player.is_playing()):
+                    return True
+            except RuntimeError:
+                return False
+        return False
+
+    def activate_or_resume_playback(self) -> bool:
+        """Raise standalone player window if active/loaded, else resume latest meaningful watch history."""
+        if getattr(self, "_shut", False):
+            return False
+        if self.has_active_playback_or_item():
+            self._sync_watch_placeholder()
+            self.show_player_window(activate=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+            return True
+        all_hist = self._store.list_history(limit=80)
+        self._rebuild_history_cache(all_hist)
+        latest = self._latest_meaningful_history_entry(all_hist)
+        if latest is None:
+            return False
+        self._resume_history_entry(latest)
+        return True
+
+    def open_history_manager(self) -> None:
+        """Jump straight to the Watch History management tab."""
+        self.set_section("cinema_watchlist")
+        tabs = getattr(self, "_watchlist_tabs", None)
+        if tabs is not None and tabs.count() > 1:
+            tabs.setCurrentIndex(1)
 
     def _sync_watch_placeholder(self) -> None:
         if not hasattr(self, "_watch_placeholder_title_lbl"):
@@ -1462,6 +1540,8 @@ class CinemaHubPage(QWidget):
             self._player_win.set_drawer_open(want)
         elif hasattr(self, "_watch_side"):
             self._watch_side.setVisible(want)
+        if want:
+            QTimer.singleShot(0, self, self._scroll_active_episode_into_view)
 
     def _toggle_fullscreen_drawer(self) -> None:
         self._set_drawer_open(not self._fs_drawer_open)
@@ -1542,6 +1622,7 @@ class CinemaHubPage(QWidget):
         self._current_keyword = ""
         self.search_edit.clear()
         self._sync_discover_heading()
+        self._sync_reset_filters_button()
         if self._loaded_once:
             self._reload_catalog()
 
@@ -1669,6 +1750,8 @@ class CinemaHubPage(QWidget):
         self._current_vertical = vid
         self._current_page = 1
         self._current_keyword = ""
+        if vid in ("curated", "anime"):
+            self._current_category = "all"
         self._sync_discover_heading()
         btn = self._vertical_buttons.get(vid)
         if btn is not None and not btn.isChecked():
@@ -1677,6 +1760,7 @@ class CinemaHubPage(QWidget):
             self._anime_weekday_bar.setVisible(vid == "anime")
         if hasattr(self, "_curated_sub_bar"):
             self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+        self._sync_reset_filters_button()
 
         if vid in ("curated", "anime"):
             self._load_curated_vertical(vid)
@@ -1686,6 +1770,7 @@ class CinemaHubPage(QWidget):
         mapped_cat = match_vertical_provider_category(vid, self._provider_categories)
         if mapped_cat:
             self._current_category = mapped_cat
+            self._sync_reset_filters_button()
             self._reload_catalog()
         else:
             self._load_curated_vertical(vid)
@@ -1698,6 +1783,7 @@ class CinemaHubPage(QWidget):
         wb = self._weekday_buttons.get(wd)
         if wb is not None and not wb.isChecked():
             wb.setChecked(True)
+        self._sync_reset_filters_button()
         if self._current_vertical != "anime":
             self.select_vertical("anime")
         else:
@@ -1705,6 +1791,10 @@ class CinemaHubPage(QWidget):
 
     def _select_curated_sub_feed(self, sub_feed: str) -> None:
         self._curated_sub_feed = str(sub_feed or "all")
+        sb = self._curated_sub_buttons.get(self._curated_sub_feed)
+        if sb is not None and not sb.isChecked():
+            sb.setChecked(True)
+        self._sync_reset_filters_button()
         if self._current_vertical != "curated":
             self.select_vertical("curated")
         else:
@@ -1763,7 +1853,84 @@ class CinemaHubPage(QWidget):
         self._current_page = 1
         self._current_keyword = ""
         self._sync_discover_heading()
+        self._sync_reset_filters_button()
         self._reload_catalog()
+
+    def _has_active_discover_filters(self) -> bool:
+        yr = self.year_combo.currentData() if hasattr(self, "year_combo") else "all"
+        sr = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "default"
+        kw = str(getattr(self, "_current_keyword", "") or "").strip()
+        edit_kw = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
+        return bool(
+            (yr and yr != "all")
+            or (sr and sr != "default")
+            or self._current_vertical != "curated"
+            or self._current_category != "all"
+            or self._curated_sub_feed != "all"
+            or self._current_weekday != 0
+            or kw
+            or edit_kw
+        )
+
+    def _sync_reset_filters_button(self) -> None:
+        btn = getattr(self, "reset_filters_btn", None)
+        if btn is not None:
+            btn.setVisible(self._has_active_discover_filters())
+
+    def reset_discover_filters(self) -> None:
+        """Reset year, sort, category/vertical, sub-feed, weekday & search keyword back to defaults."""
+        need_reload = bool(
+            self._current_keyword
+            or self._current_vertical != "curated"
+            or self._current_category != "all"
+            or self._curated_sub_feed != "all"
+            or self._current_weekday != 0
+        )
+        if hasattr(self, "year_combo"):
+            self.year_combo.blockSignals(True)
+            idx_all = self.year_combo.findData("all")
+            self.year_combo.setCurrentIndex(idx_all if idx_all >= 0 else 0)
+            self.year_combo.blockSignals(False)
+        if hasattr(self, "sort_combo"):
+            self.sort_combo.blockSignals(True)
+            idx_def = self.sort_combo.findData("default")
+            self.sort_combo.setCurrentIndex(idx_def if idx_def >= 0 else 0)
+            self.sort_combo.blockSignals(False)
+        if hasattr(self, "search_edit"):
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+            self._clear_search_action.setVisible(False)
+            self.search_btn.setText("搜索")
+            self.search_btn.setToolTip("搜索影片（Enter）")
+
+        self._current_keyword = ""
+        self._current_category = "all"
+        self._current_vertical = "curated"
+        self._curated_sub_feed = "all"
+        self._current_weekday = 0
+        self._current_page = 1
+
+        curated_btn = self._vertical_buttons.get("curated")
+        if curated_btn is not None:
+            curated_btn.setChecked(True)
+        sub_all = self._curated_sub_buttons.get("all")
+        if sub_all is not None:
+            sub_all.setChecked(True)
+        wd_all = self._weekday_buttons.get(0)
+        if wd_all is not None:
+            wd_all.setChecked(True)
+        if hasattr(self, "_anime_weekday_bar"):
+            self._anime_weekday_bar.setVisible(False)
+        if hasattr(self, "_curated_sub_bar"):
+            self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+        self._sync_discover_heading()
+        self._sync_reset_filters_button()
+
+        if need_reload:
+            self._load_curated_vertical("curated")
+        else:
+            self._apply_discover_filters()
 
     def _on_grid_height_changed(self, h: int) -> None:
         if hasattr(self, "_grid_stack") and self._grid_stack.currentWidget() is self.grid_view:
@@ -1825,6 +1992,7 @@ class CinemaHubPage(QWidget):
         return out
 
     def _apply_discover_filters(self, *_args) -> None:
+        self._sync_reset_filters_button()
         if not self._raw_discover_items:
             return
         filtered = self._filter_sort_items(self._raw_discover_items)
@@ -2192,10 +2360,13 @@ class CinemaHubPage(QWidget):
             self._sync_discover_heading()
             if hasattr(self, "_curated_sub_bar"):
                 self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+            self._sync_reset_filters_button()
             if self._current_vertical == "curated":
                 self._load_curated_vertical("curated")
             else:
                 self._reload_catalog()
+        else:
+            self._sync_reset_filters_button()
 
     def _on_search_text_changed(self, text: str) -> None:
         has_text = bool(text.strip())
@@ -2206,12 +2377,14 @@ class CinemaHubPage(QWidget):
         else:
             self.search_btn.setText("搜索")
             self.search_btn.setToolTip("搜索影片（Enter）")
+        self._sync_reset_filters_button()
 
     def _on_search_submitted(self) -> None:
         kw = self.search_edit.text().strip()
         if not kw:
             self._current_keyword = ""
             self._sync_discover_heading()
+            self._sync_reset_filters_button()
             if self._current_vertical == "curated":
                 self._load_curated_vertical("curated")
             else:
@@ -2231,6 +2404,7 @@ class CinemaHubPage(QWidget):
         self._current_keyword = kw
         self._raw_discover_items = []
         self._sync_discover_heading()
+        self._sync_reset_filters_button()
         self._loading_more = False
         self._has_more_pages = False
         if hasattr(self, "_discover_scroll"):
@@ -2393,6 +2567,7 @@ class CinemaHubPage(QWidget):
                 pix = QPixmap.fromImage(img)
                 pix.setDevicePixelRatio(max(1.0, min(2.0, float(dpr or 1.0))))
                 self._poster_cache.put(url, pix, raw_bytes=raw)
+            self._refresh_thumb_labels_for_url(url)
             self._schedule_grid_repaint(poster_url=url)
         else:
             self._poster_cache.mark_failed(url)
@@ -3144,10 +3319,39 @@ class CinemaHubPage(QWidget):
                 self._clear_layout_widgets(sub_lay)
 
     def _clear_episodes(self) -> None:
+        self._active_ep_btn = None
         self._clear_layout_widgets(self._ep_flow)
         self._clear_layout_widgets(self._ep_chunk_flow)
+        if hasattr(self, "_ep_holder"):
+            self._ep_holder.setMinimumHeight(0)
         self._ep_chunk_bar.hide()
         self.ep_filter_edit.hide()
+
+    def _scroll_active_episode_into_view(self) -> bool:
+        if getattr(self, "_shut", False):
+            return False
+        btn = getattr(self, "_active_ep_btn", None)
+        scroll = getattr(self, "_ep_scroll", None)
+        if btn is None or scroll is None:
+            return False
+        try:
+            holder = getattr(self, "_ep_holder", None)
+            if holder is not None:
+                vp = scroll.viewport()
+                vp_w = vp.width() if (vp is not None and vp.width() > 0) else scroll.width()
+                if vp_w > 0 and holder.layout() is not None:
+                    holder.layout().activate()
+                    want_h = holder.layout().heightForWidth(vp_w)
+                    if want_h > 0:
+                        holder.setMinimumHeight(want_h)
+                        vp_h = vp.height() if vp is not None else 0
+                        holder.resize(vp_w, max(vp_h, want_h))
+                        holder.layout().activate()
+            scroll.ensureWidgetVisible(btn, 12, 24)
+            return True
+        except RuntimeError:
+            self._active_ep_btn = None
+            return False
 
     def _toggle_ep_order(self) -> None:
         self._ep_reversed = not self._ep_reversed
@@ -3166,8 +3370,11 @@ class CinemaHubPage(QWidget):
             self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
 
     def _render_episode_buttons(self, route: PlayRoute, *, active_idx: int) -> None:
+        self._active_ep_btn = None
         self._clear_layout_widgets(self._ep_flow)
         self._clear_layout_widgets(self._ep_chunk_flow)
+        if hasattr(self, "_ep_holder"):
+            self._ep_holder.setMinimumHeight(0)
         total = len(route.episodes)
         self.ep_hint_lbl.setText(f"选集（共 {total} 集）")
         self.ep_filter_edit.setVisible(total > 20)
@@ -3207,8 +3414,12 @@ class CinemaHubPage(QWidget):
             cached_fp = self._has_local_cache(self._cur_item, ep) if self._cur_item is not None else None
             label = ("✓ " if cached_fp is not None else "") + ep.name[:11]
             btn = QPushButton(label, self._ep_holder)
-            btn.setProperty("tier", "primary" if idx == active_idx else "ghost")
+            is_active = idx == active_idx
+            btn.setProperty("tier", "primary" if is_active else "ghost")
             btn.setProperty("pill", True)
+            if is_active:
+                btn.setObjectName("cinemaActiveEpBtn")
+                self._active_ep_btn = btn
             btn.setMinimumWidth(68)
             btn.setFixedHeight(30)
             btn.setCursor(Qt.PointingHandCursor)
@@ -3222,6 +3433,12 @@ class CinemaHubPage(QWidget):
             btn.clicked.connect(lambda _c=False, ei=idx: self._start_episode(self._cur_route_idx, ei, resume_ms=0))
             self._ep_flow.addWidget(btn)
             btn.show()
+        if hasattr(self, "_ep_holder"):
+            self._ep_holder.updateGeometry()
+        if self._active_ep_btn is not None:
+            if hasattr(self, "_ep_scroll") and self._ep_scroll.isVisible():
+                self._scroll_active_episode_into_view()
+            QTimer.singleShot(0, self, self._scroll_active_episode_into_view)
 
     def _sync_active_pip_title(self, title: str) -> None:
         if not title:
@@ -3920,21 +4137,176 @@ class CinemaHubPage(QWidget):
             child.setCursor(Qt.PointingHandCursor)
             child.installEventFilter(flt)
 
-    def _make_thumb_label(self, poster_url: str, parent: QWidget, w: int = 44, h: int = 60) -> QLabel:
-        lbl = QLabel(parent)
-        lbl.setFixedSize(w, h)
-        lbl.setAlignment(Qt.AlignCenter)
-        lbl.setStyleSheet(
-            f"background: {studio_theme.token('card2')}; color: {studio_theme.token('muted')}; border-radius: 6px;"
-        )
+    def _render_rounded_thumb(self, pix: QPixmap, w: int, h: int, radius: float = 6.0) -> QPixmap:
+        dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0)))
+        tw = max(1, int(round(w * dpr)))
+        th = max(1, int(round(h * dpr)))
+        cropped = _scale_crop_qimage(pix.toImage(), tw, th)
+        out = QPixmap(tw, th)
+        out.fill(Qt.transparent)
+        painter = QPainter(out)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform, True)
+        rect = QRectF(0.0, 0.0, float(tw), float(th))
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius * dpr, radius * dpr)
+        painter.setClipPath(path)
+        painter.drawImage(rect, cropped)
+        painter.setClipping(False)
+        pen = QPen(studio_theme.color("border"), max(1.0, dpr * 0.75))
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        inset = max(0.5, dpr * 0.5)
+        border_path = QPainterPath()
+        border_path.addRoundedRect(rect.adjusted(inset, inset, -inset, -inset), radius * dpr, radius * dpr)
+        painter.drawPath(border_path)
+        painter.end()
+        out.setDevicePixelRatio(dpr)
+        return out
+
+    def _apply_thumb_visual(self, lbl: QLabel, poster_url: str, w: int, h: int) -> bool:
+        card2_bg = studio_theme.token("card2")
+        muted_col = studio_theme.token("muted")
+        border_col = studio_theme.token("border")
         pix = self._poster_cache.get(poster_url) if poster_url else None
         if pix is not None and not pix.isNull():
-            lbl.setPixmap(pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+            rounded = self._render_rounded_thumb(pix, w, h, radius=6.0)
+            lbl.setStyleSheet("QLabel { background: transparent; border: none; padding: 0px; }")
+            lbl.setText("")
+            lbl.setPixmap(rounded)
+            lbl.setProperty("thumbState", "poster")
+            return True
+        lbl.setStyleSheet(
+            f"QLabel {{ background: {card2_bg}; color: {muted_col}; border: 1px solid {border_col}; border-radius: 6px; }}"
+        )
+        icon_px = max(14, min(18, w // 2))
+        emblem = studio_theme.icon("film", "muted", icon_px).pixmap(QSize(icon_px, icon_px))
+        if not emblem.isNull():
+            lbl.setText("")
+            lbl.setPixmap(emblem)
         else:
+            lbl.setPixmap(QPixmap())
             lbl.setText("影")
-            if poster_url:
-                self._request_poster(poster_url)
+        lbl.setProperty("thumbState", "emblem")
+        return False
+
+    def _make_thumb_label(
+        self,
+        poster_url: str,
+        parent: QWidget,
+        w: int = 44,
+        h: int = 60,
+        *,
+        bucket: str = "watchlist",
+        object_name: str = "",
+    ) -> QLabel:
+        lbl = QLabel(parent)
+        if object_name:
+            lbl.setObjectName(object_name)
+        lbl.setFixedSize(w, h)
+        lbl.setAlignment(Qt.AlignCenter)
+        clean_url = str(poster_url or "").strip()
+        lbl.setProperty("posterUrl", clean_url)
+        loaded = self._apply_thumb_visual(lbl, clean_url, w, h)
+        if clean_url:
+            reg = self._continue_thumb_labels if bucket == "continue" else self._watchlist_thumb_labels
+            reg.setdefault(clean_url, []).append((lbl, w, h))
+            if not loaded:
+                self._request_poster(clean_url)
         return lbl
+
+    def _refresh_thumb_labels_for_url(self, url: str) -> None:
+        if not url or getattr(self, "_shut", False):
+            return
+        for reg in (self._continue_thumb_labels, self._watchlist_thumb_labels):
+            entries = reg.get(url)
+            if not entries:
+                continue
+            alive: list[tuple[QLabel, int, int]] = []
+            for lbl, w, h in entries:
+                try:
+                    self._apply_thumb_visual(lbl, url, w, h)
+                    alive.append((lbl, w, h))
+                except RuntimeError:
+                    continue
+            if alive:
+                reg[url] = alive
+            else:
+                reg.pop(url, None)
+
+    @staticmethod
+    def _is_low_signal_history_entry(entry: WatchHistoryEntry) -> bool:
+        pos = max(0, int(entry.position_ms or 0))
+        dur = max(0, int(entry.duration_ms or 0))
+        _lbl, pct = format_resume_badge(entry.episode_name, pos, dur)
+        return pos < 15_000 and pct < 2
+
+    @classmethod
+    def _latest_meaningful_history_entry(cls, entries: Sequence[WatchHistoryEntry]) -> WatchHistoryEntry | None:
+        for h in entries:
+            if not cls._is_low_signal_history_entry(h) and (h.title or h.episode_url):
+                return h
+        return None
+
+    @classmethod
+    def _select_continue_history(cls, entries: Sequence[WatchHistoryEntry], *, limit: int = 4) -> list[WatchHistoryEntry]:
+        meaningful = [h for h in entries if not cls._is_low_signal_history_entry(h)]
+        if meaningful:
+            return meaningful[:limit]
+        return list(entries[:limit])
+
+    def _series_episode_number_for_entry(self, entry: WatchHistoryEntry) -> int | None:
+        matched: CinemaItem | None = None
+        if self._cur_item is not None and self._cur_item.key == entry.item_key:
+            matched = self._cur_item
+        else:
+            for it in self._raw_discover_items:
+                if it.key == entry.item_key:
+                    matched = it
+                    break
+        max_eps = max((len(r.episodes) for r in matched.routes), default=0) if matched is not None else 0
+
+        raw_name = str(entry.episode_name or "").strip()
+        parsed_num: int | None = None
+        if raw_name and not any(tok in raw_name for tok in _TRAILER_EP_MARKERS):
+            m = _SERIES_EP_RE.search(raw_name)
+            if m:
+                for grp in m.groups():
+                    if grp is not None:
+                        try:
+                            val = int(grp)
+                            if val > 0:
+                                parsed_num = val
+                            break
+                        except ValueError:
+                            pass
+
+        ep_idx = max(0, int(entry.episode_index or 0))
+        if max_eps == 1 and ep_idx <= 0 and parsed_num is None:
+            return None
+        if max_eps > 1:
+            if parsed_num is not None:
+                if ep_idx + 1 < max_eps or parsed_num < max_eps:
+                    return parsed_num
+                return None
+            if ep_idx + 1 < max_eps:
+                return ep_idx + 1
+            return None
+        if parsed_num is not None:
+            return parsed_num
+        if ep_idx > 0:
+            return ep_idx + 1
+        return None
+
+    def _format_continue_progress_label(self, entry: WatchHistoryEntry) -> tuple[str, int]:
+        resume_lbl_txt, pct = format_resume_badge(entry.episode_name, entry.position_ms, entry.duration_ms)
+        if pct >= 96:
+            ep_num = self._series_episode_number_for_entry(entry)
+            if ep_num is not None:
+                return f"看至第{ep_num}集 · 可续下一集", pct
+        if not resume_lbl_txt:
+            ep_fallback = (entry.episode_name or "续播")[:10]
+            resume_lbl_txt = f"{ep_fallback} · 已看 0%"
+        return resume_lbl_txt, pct
 
     def _delete_history_item(self, item_key: str) -> None:
         self._store.delete_history(item_key)
@@ -3944,10 +4316,11 @@ class CinemaHubPage(QWidget):
     def _refresh_continue_bar(self) -> None:
         if not hasattr(self, "_continue_cards_lay"):
             return
+        self._continue_thumb_labels.clear()
         self._clear_layout_widgets(self._continue_cards_lay)
         all_hist = self._store.list_history(limit=80)
         self._rebuild_history_cache(all_hist)
-        hist = all_hist[:4]
+        hist = self._select_continue_history(all_hist, limit=4)
         if not hist:
             self._continue_bar.hide()
             return
@@ -3983,17 +4356,23 @@ class CinemaHubPage(QWidget):
             card.setObjectName("cinemaContinueCard")
             card.setStyleSheet(card_qss)
             card.setFixedHeight(66)
-            card.setMinimumWidth(212)
-            card.setMaximumWidth(284)
+            card.setMinimumWidth(200)
+            card.setMaximumWidth(276)
             cl = QHBoxLayout(card)
             cl.setContentsMargins(8, 6, 8, 6)
             cl.setSpacing(8)
-            cl.addWidget(self._make_thumb_label(h.poster_url, card, w=34, h=50))
+            cl.addWidget(
+                self._make_thumb_label(
+                    h.poster_url,
+                    card,
+                    w=36,
+                    h=52,
+                    bucket="continue",
+                    object_name="cinemaContinueThumb",
+                )
+            )
 
-            resume_lbl_txt, pct = format_resume_badge(h.episode_name, h.position_ms, h.duration_ms)
-            if not resume_lbl_txt:
-                ep_fallback = (h.episode_name or "续播")[:10]
-                resume_lbl_txt = f"{ep_fallback} · 已看 0%"
+            resume_lbl_txt, pct = self._format_continue_progress_label(h)
             info_col = QVBoxLayout()
             info_col.setContentsMargins(0, 1, 0, 1)
             info_col.setSpacing(2)
@@ -4117,6 +4496,7 @@ class CinemaHubPage(QWidget):
 
     def _refresh_watchlist_views(self) -> None:
         flt = self.wl_filter_edit.text().strip().lower() if hasattr(self, "wl_filter_edit") else ""
+        self._watchlist_thumb_labels.clear()
         self._clear_layout_widgets(self._wl_lay)
         entries = self._store.list_watchlist()
         self._watchlist_keys_cache = {e.item_key for e in entries}
@@ -4472,6 +4852,9 @@ class CinemaHubPage(QWidget):
     def shutdown(self) -> None:
         self._flush_pending_prefs()
         self._shut = True
+        self._active_ep_btn = None
+        self._continue_thumb_labels.clear()
+        self._watchlist_thumb_labels.clear()
         release_media_focus("cinema")
         self._unhook_player_media_state()
         self._req_gen += 1

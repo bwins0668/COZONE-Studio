@@ -1,8 +1,10 @@
 """Studio dialog for checking, downloading, and installing COZONE app updates."""
 from __future__ import annotations
 
+import math
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +43,7 @@ from ...core.app_updater import (
 )
 from ..guards import settle_default
 from ..qthreads import FnWorker, disconnect_all, release
+from . import theme as _theme_mod
 from .theme import mono_font, studio_theme
 from .widgets import (
     StatusBadge,
@@ -51,6 +54,12 @@ from .widgets import (
 )
 
 _INSTALLER_READY_TICKS = 150  # x 200 ms: the installer window must appear within 30 s
+_UPDATE_STAGES: tuple[tuple[str, str], ...] = (
+    ("download", "下载安装包"),
+    ("verify", "校验 SHA-256"),
+    ("launch", "启动安装向导"),
+)
+_STAGE_INDEX: dict[str, int] = {key: idx for idx, (key, _label) in enumerate(_UPDATE_STAGES)}
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，关闭窗口将立即取消并清理临时文件。"
 _NON_RESUMABLE_ERR_TOKENS = (
     "SHA-256",
@@ -84,25 +93,139 @@ def _fmt_size(size_bytes: int) -> str:
     return f"{n} B"
 
 
-def _relative_luminance(color: QColor) -> float:
+def _fmt_speed(bytes_per_sec: float) -> str:
+    bps = float(bytes_per_sec or 0.0)
+    if not math.isfinite(bps) or bps <= 0.0:
+        return ""
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{max(1, int(round(bps)))} B/s"
+
+
+def _fmt_eta(seconds: float) -> str:
+    val = float(seconds or 0.0)
+    if not math.isfinite(val) or val <= 0.0:
+        return ""
+    sec = max(1, int(round(val)))
+    if sec < 60:
+        return f"约剩 {sec} 秒"
+    if sec < 3600:
+        mins, rem_s = divmod(sec, 60)
+        return f"约剩 {mins} 分" if rem_s == 0 else f"约剩 {mins} 分 {rem_s} 秒"
+    hours, rem = divmod(sec, 3600)
+    mins = rem // 60
+    return f"约剩 {hours} 小时" if mins == 0 else f"约剩 {hours} 小时 {mins} 分"
+
+
+class _DownloadSpeedTracker:
+    """EMA download throughput and human-readable ETA estimator."""
+
+    def __init__(
+        self,
+        *,
+        alpha: float = 0.25,
+        min_sample_dt: float = 0.05,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._alpha = max(0.05, min(0.95, float(alpha)))
+        self._min_sample_dt = max(0.001, float(min_sample_dt))
+        self._clock = clock
+        self._last_bytes = 0
+        self._last_time: float | None = None
+        self._ema_bps = 0.0
+
+    @property
+    def ema_bps(self) -> float:
+        return self._ema_bps
+
+    def reset(self, initial_bytes: int = 0, *, now: float | None = None) -> None:
+        self._last_bytes = max(0, int(initial_bytes or 0))
+        self._last_time = self._clock() if now is None else float(now)
+        self._ema_bps = 0.0
+
+    def update(
+        self,
+        done_bytes: int,
+        total_bytes: int = 0,
+        *,
+        now: float | None = None,
+    ) -> tuple[float, float | None]:
+        done = max(0, int(done_bytes or 0))
+        total = max(0, int(total_bytes or 0))
+        ts = self._clock() if now is None else float(now)
+        if self._last_time is None or done < self._last_bytes:
+            self._last_bytes = done
+            self._last_time = ts
+            self._ema_bps = 0.0
+            return 0.0, None
+        delta_b = done - self._last_bytes
+        delta_t = ts - self._last_time
+        if delta_b > 0 and delta_t >= self._min_sample_dt:
+            inst_bps = delta_b / delta_t
+            if self._ema_bps <= 0.0:
+                self._ema_bps = inst_bps
+            else:
+                self._ema_bps = self._alpha * inst_bps + (1.0 - self._alpha) * self._ema_bps
+            self._last_bytes = done
+            self._last_time = ts
+        eta_s = (total - done) / self._ema_bps if (self._ema_bps > 0.0 and total > done) else None
+        return self._ema_bps, eta_s
+
+    def format_metrics(
+        self,
+        done_bytes: int,
+        total_bytes: int = 0,
+        *,
+        now: float | None = None,
+    ) -> str:
+        bps, eta_s = self.update(done_bytes, total_bytes, now=now)
+        speed_txt = _fmt_speed(bps)
+        eta_txt = _fmt_eta(eta_s) if eta_s is not None else ""
+        return " · ".join(part for part in (speed_txt, eta_txt) if part)
+
+
+def _relative_luminance(color: QColor | str) -> float:
+    helper = getattr(_theme_mod, "relative_luminance", None)
+    if callable(helper):
+        return float(helper(color))
+    c = color if isinstance(color, QColor) else QColor(color)
+
     def _lin(ch: float) -> float:
         return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
 
-    return (
-        0.2126 * _lin(color.redF())
-        + 0.7152 * _lin(color.greenF())
-        + 0.0722 * _lin(color.blueF())
-    )
+    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
 
 
-def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
-    l1 = _relative_luminance(QColor(fg_hex))
-    l2 = _relative_luminance(QColor(bg_hex))
+def _contrast_ratio(fg_hex: str | QColor, bg_hex: str | QColor) -> float:
+    helper = getattr(_theme_mod, "wcag_contrast_ratio", None)
+    if callable(helper):
+        return float(helper(fg_hex, bg_hex))
+    l1 = _relative_luminance(fg_hex)
+    l2 = _relative_luminance(bg_hex)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _ensure_min_contrast(fg_hex: str, bg_hex: str, *, dark_bg: bool, minimum: float = 4.5) -> str:
+def _ensure_min_contrast(
+    fg_hex: str,
+    bg_hex: str,
+    *,
+    dark_bg: bool = False,
+    minimum: float = 4.5,
+) -> str:
+    helper = getattr(_theme_mod, "ensure_wcag_contrast", None)
+    if callable(helper):
+        resolved = helper(
+            fg_hex,
+            bg_hex,
+            min_ratio=minimum,
+            fallback_hex=studio_theme.token("text"),
+        )
+        res_hex = resolved.name() if isinstance(resolved, QColor) else str(resolved)
+        if _contrast_ratio(res_hex, bg_hex) >= minimum:
+            return res_hex
     if _contrast_ratio(fg_hex, bg_hex) >= minimum:
         return fg_hex
     candidate = QColor(fg_hex)
@@ -243,7 +366,14 @@ class AppUpdateDialog(QDialog):
         self._verified_sha256 = str(getattr(preloaded_info, "expected_sha256", "") or "").strip()
         self._sha256_verified = False
         self._resumed_offset_bytes = 0
+        self._speed_tracker = _DownloadSpeedTracker()
+        self._current_stage = ""
+        self._stage_failed = False
         self._applied_theme = studio_theme.name
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(1600)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_sha256_button)
         self._current_version = (
             preloaded_info.current_version if preloaded_info is not None else _APP_VERSION
         )
@@ -312,6 +442,16 @@ class AppUpdateDialog(QDialog):
         self.sha256_badge.setToolTip("安装包校验状态")
         self.sha256_badge.hide()
         sha_head_row.addWidget(self.sha256_badge, 0, Qt.AlignVCenter)
+
+        self.btn_copy_sha256 = QPushButton("复制摘要", self.sha256_frame)
+        self.btn_copy_sha256.setObjectName("appUpdateCopyShaBtn")
+        self.btn_copy_sha256.setToolTip("复制 SHA-256 摘要")
+        self.btn_copy_sha256.setCursor(Qt.PointingHandCursor)
+        self.btn_copy_sha256.setAutoDefault(False)
+        self.btn_copy_sha256.setDefault(False)
+        self.btn_copy_sha256.hide()
+        self.btn_copy_sha256.clicked.connect(self.copy_sha256)
+        sha_head_row.addWidget(self.btn_copy_sha256, 0, Qt.AlignVCenter)
         sha_lay.addLayout(sha_head_row)
 
         self.sha256_label = QLabel("SHA-256：--", self.sha256_frame)
@@ -337,6 +477,32 @@ class AppUpdateDialog(QDialog):
         self.notes_view.setReadOnly(True)
         self.notes_view.hide()
         self.notes_edit = self.notes_view  # alias for test compatibility
+
+        # Clear 3-stage update pipeline strip: 下载安装包 -> 校验 SHA-256 -> 启动安装向导
+        self.stage_frame = QFrame(self)
+        self.stage_frame.setObjectName("appUpdateStageStrip")
+        stage_lay = QHBoxLayout(self.stage_frame)
+        stage_lay.setContentsMargins(0, 2, 0, 2)
+        stage_lay.setSpacing(6)
+        self._stage_labels: dict[str, QLabel] = {}
+        self._stage_separators: list[QLabel] = []
+        for idx, (stage_key, stage_text) in enumerate(_UPDATE_STAGES):
+            if idx > 0:
+                sep = QLabel("→", self.stage_frame)
+                sep.setTextFormat(Qt.PlainText)
+                self._stage_separators.append(sep)
+                stage_lay.addWidget(sep, 0, Qt.AlignVCenter)
+            lbl = QLabel(stage_text, self.stage_frame)
+            lbl.setTextFormat(Qt.PlainText)
+            lbl.setObjectName(f"appUpdateStage_{stage_key}")
+            self._stage_labels[stage_key] = lbl
+            stage_lay.addWidget(lbl, 0, Qt.AlignVCenter)
+        stage_lay.addStretch(1)
+        self.stage_download_label = self._stage_labels["download"]
+        self.stage_verify_label = self._stage_labels["verify"]
+        self.stage_launch_label = self._stage_labels["launch"]
+        self.stage_frame.hide()
+        root.addWidget(self.stage_frame)
 
         # Progress & status
         self.progress_bar = QProgressBar(self)
@@ -459,8 +625,11 @@ class AppUpdateDialog(QDialog):
         err_fg = _ensure_min_contrast(studio_theme.token("err"), err_bg, dark_bg=is_dark)
         ok_bg = studio_theme.token("ok_bg")
         ok_fg = _ensure_min_contrast(studio_theme.token("ok"), ok_bg, dark_bg=is_dark)
-        pri_fg = studio_theme.token("bg" if is_dark else "surface")
+        accent_bg = studio_theme.token("accent_bg")
         accent = studio_theme.token("accent")
+        stage_active_fg = _ensure_min_contrast(accent, accent_bg, dark_bg=is_dark)
+        stage_muted_fg = _ensure_min_contrast(studio_theme.token("muted"), card2, dark_bg=is_dark)
+        pri_fg = studio_theme.token("bg" if is_dark else "surface")
         track = studio_theme.token("track")
         return {
             "theme": studio_theme.name,
@@ -477,6 +646,9 @@ class AppUpdateDialog(QDialog):
             "err_fg": err_fg,
             "ok_bg": ok_bg,
             "ok_fg": ok_fg,
+            "accent_bg": accent_bg,
+            "stage_active_fg": stage_active_fg,
+            "stage_muted_fg": stage_muted_fg,
             "pri_fg": pri_fg,
             "accent": accent,
             "track": track,
@@ -509,6 +681,20 @@ class AppUpdateDialog(QDialog):
         )
         self.sha256_title_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
         self.sha256_label.setStyleSheet(f"color: {c['sha_fg']}; background: transparent;")
+        self.btn_copy_sha256.setStyleSheet(
+            f"QPushButton#appUpdateCopyShaBtn {{"
+            f" color: {c['text']};"
+            f" background: {c['card']};"
+            f" border: 1px solid {c['border_strong']};"
+            f" border-radius: 6px;"
+            f" padding: 2px 8px;"
+            f" font-size: 8.5pt;"
+            f"}}"
+            f"QPushButton#appUpdateCopyShaBtn:hover {{"
+            f" border-color: {c['accent']};"
+            f"}}"
+        )
+        self._refresh_stage_styles(c)
 
         self.error_panel.setStyleSheet(
             f"QFrame#appUpdateErrorPanel {{"
@@ -543,6 +729,7 @@ class AppUpdateDialog(QDialog):
         self.btn_check.setIconSize(ico_sz)
         self.btn_cancel.setIcon(studio_theme.icon("x", "text", 14))
         self.btn_cancel.setIconSize(ico_sz)
+        self._sync_copy_button_icon(copied=self._copy_reset_timer.isActive())
 
         self.latest_badge._apply()
         self.sha256_badge._apply()
@@ -583,6 +770,67 @@ class AppUpdateDialog(QDialog):
     def _has_selected_asset(self) -> bool:
         return has_installable_asset(self._info)
 
+    def _sync_copy_button_icon(self, *, copied: bool = False) -> None:
+        icon_name = "check" if copied else "copy"
+        icon_role = "ok" if copied else "text"
+        self.btn_copy_sha256.setIcon(studio_theme.icon(icon_name, icon_role, 12))
+        self.btn_copy_sha256.setIconSize(QSize(12, 12))
+
+    def _reset_copy_sha256_button(self) -> None:
+        self.btn_copy_sha256.setText("复制摘要")
+        self._sync_copy_button_icon(copied=False)
+
+    def copy_sha256(self) -> bool:
+        """Copy the verified SHA-256 digest to the system clipboard with brief feedback."""
+        digest = self._verified_sha256.strip()
+        if not digest:
+            return False
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(digest)
+        self.btn_copy_sha256.setText("已复制")
+        self._sync_copy_button_icon(copied=True)
+        if not self._closed:
+            self._copy_reset_timer.start()
+        return True
+
+    def current_stage(self) -> str:
+        return self._current_stage
+
+    def set_update_stage(self, stage: str, *, failed: bool = False) -> None:
+        """Update the 3-step pipeline indicator (download -> verify -> launch -> done)."""
+        clean = str(stage or "").strip().lower()
+        if clean not in ("", "download", "verify", "launch", "done"):
+            clean = ""
+        self._current_stage = clean
+        self._stage_failed = bool(failed)
+        self._refresh_stage_styles()
+
+    def _refresh_stage_styles(self, tokens: dict[str, str] | None = None) -> None:
+        c = tokens if tokens is not None else self.theme_palette_tokens()
+        cur = self._current_stage
+        cur_idx = len(_UPDATE_STAGES) if cur == "done" else _STAGE_INDEX.get(cur, -1)
+        for sep in self._stage_separators:
+            sep.setStyleSheet(f"color: {c['muted']}; background: transparent; font-size: 8.5pt;")
+        for idx, (stage_key, stage_text) in enumerate(_UPDATE_STAGES):
+            lbl = self._stage_labels[stage_key]
+            if cur_idx >= 0 and idx < cur_idx:
+                lbl.setText(f"✓ {stage_text}")
+                fg, bg, bd, weight = c["ok_fg"], c["ok_bg"], c["border"], "600"
+            elif cur_idx == idx:
+                lbl.setText(stage_text)
+                if self._stage_failed:
+                    fg, bg, bd, weight = c["err_fg"], c["err_bg"], c["err_fg"], "600"
+                else:
+                    fg, bg, bd, weight = c["stage_active_fg"], c["accent_bg"], c["accent"], "600"
+            else:
+                lbl.setText(stage_text)
+                fg, bg, bd, weight = c["stage_muted_fg"], c["card2"], c["border"], "500"
+            lbl.setStyleSheet(
+                f"color: {fg}; background: {bg}; border: 1px solid {bd};"
+                f" border-radius: 6px; padding: 2px 8px; font-size: 8.5pt; font-weight: {weight};"
+            )
+
     def _sync_sha256_badge(self) -> None:
         if self._sha256_verified:
             self.sha256_badge.set_badge("SHA-256 校验通过", "ok")
@@ -599,6 +847,12 @@ class AppUpdateDialog(QDialog):
         else:
             self.sha256_badge.set_badge("待校验", "muted")
             self.sha256_badge.setVisible(False)
+        can_copy = bool(self._sha256_verified and self._verified_sha256.strip())
+        if not can_copy and self._copy_reset_timer.isActive():
+            self._copy_reset_timer.stop()
+            self._reset_copy_sha256_button()
+        self.btn_copy_sha256.setVisible(can_copy)
+        self.btn_copy_sha256.setEnabled(can_copy)
 
     def _update_sha256_display(self) -> None:
         digest = self._verified_sha256.strip()
@@ -644,6 +898,8 @@ class AppUpdateDialog(QDialog):
         self.shortcut_check.setEnabled(not self._running())
         self.variant_row_widget.hide()
         self.notes_view.hide()
+        show_stages = bool((has_update and self._has_selected_asset()) or self._applying() or handoff)
+        self.stage_frame.setVisible(show_stages)
         self.progress_bar.setVisible(self._checking() or self._applying() or handoff)
         can_install = not self._running() and has_update and self._has_selected_asset()
         self.btn_install.setEnabled(can_install)
@@ -682,6 +938,8 @@ class AppUpdateDialog(QDialog):
         self._last_apply_failed = False
         self._sha256_verified = False
         self._resumed_offset_bytes = 0
+        self._speed_tracker.reset(0)
+        self.set_update_stage("")
         self._verified_sha256 = str(getattr(info, "expected_sha256", "") or "").strip()
         self._clear_error_diagnostics()
 
@@ -751,6 +1009,8 @@ class AppUpdateDialog(QDialog):
         self._verified_sha256 = ""
         self._sha256_verified = False
         self._resumed_offset_bytes = 0
+        self._speed_tracker.reset(0)
+        self.set_update_stage("")
         self._update_sha256_display()
         self._update_location_hint(None)
         self._last_apply_failed = False
@@ -782,6 +1042,8 @@ class AppUpdateDialog(QDialog):
         self._sha256_verified = False
         partial_bytes = inspect_partial_download(self._info, self._staging_root)
         self._resumed_offset_bytes = partial_bytes
+        self._speed_tracker.reset(partial_bytes)
+        self.set_update_stage("download")
         self._clear_error_diagnostics()
         total_bytes = int(self._info.full_asset_size or 0)
         if partial_bytes > 0 and total_bytes > 0:
@@ -834,9 +1096,11 @@ class AppUpdateDialog(QDialog):
             self._detach_worker()
         cleanup_partial_downloads(self._staging_root)
         self._resumed_offset_bytes = 0
+        self._speed_tracker.reset(0)
         self._sha256_verified = False
         if was_applying and not self._closed:
             self._last_apply_failed = True
+            self.set_update_stage("")
             self.latest_badge.set_badge("已取消", "warn")
             self._sync_sha256_badge()
             self.status_label.setText("已取消更新，临时下载文件已清理。")
@@ -877,6 +1141,8 @@ class AppUpdateDialog(QDialog):
         if self._closed or self._cancel_event.is_set():
             return
         self._resumed_offset_bytes = max(0, int(offset_bytes or 0))
+        self._speed_tracker.reset(self._resumed_offset_bytes)
+        self.set_update_stage("download")
         if self._resumed_offset_bytes > 0:
             self.latest_badge.set_badge("断点续传", "accent")
             if total_bytes > 0:
@@ -891,18 +1157,35 @@ class AppUpdateDialog(QDialog):
         if self._closed or self._cancel_event.is_set():
             return
         val = max(0, min(100, int(pct)))
+        text_msg = str(msg or "")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(val)
-        is_resuming = self._resumed_offset_bytes > 0 or ("续传" in str(msg or ""))
-        if is_resuming and total_bytes > 0 and done_bytes > 0:
+        is_verifying = "校验" in text_msg and "SHA256SUMS" not in text_msg
+        is_launching = ("启动" in text_msg or "就绪" in text_msg) and val >= 95
+        if is_launching:
+            self.set_update_stage("launch")
+        elif is_verifying:
+            self.set_update_stage("verify")
+        else:
+            self.set_update_stage("download")
+        metrics = ""
+        if not is_verifying and not is_launching and done_bytes > 0:
+            metrics = self._speed_tracker.format_metrics(done_bytes, total_bytes)
+        suffix = f" · {metrics}" if metrics else ""
+        is_resuming = self._resumed_offset_bytes > 0 or ("续传" in text_msg)
+        if is_verifying:
+            self.status_label.setText(f"{text_msg} ({val}%)")
+        elif is_resuming and total_bytes > 0 and done_bytes > 0:
             self.latest_badge.set_badge("断点续传", "accent")
             self.status_label.setText(
-                f"已续传 {_fmt_size(done_bytes)} / 总计 {_fmt_size(total_bytes)} ({val}%)"
+                f"已续传 {_fmt_size(done_bytes)} / 总计 {_fmt_size(total_bytes)} ({val}%){suffix}"
             )
         elif total_bytes > 0 and done_bytes > 0:
-            self.status_label.setText(f"{msg} {val}% ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)})")
-        elif msg:
-            self.status_label.setText(f"{msg} ({val}%)")
+            self.status_label.setText(
+                f"{text_msg} {val}% ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)}){suffix}"
+            )
+        elif text_msg:
+            self.status_label.setText(f"{text_msg} ({val}%)")
 
     def _on_download_ready(self, staged_dir: Path) -> None:
         # Disconnecting a cancelled worker cannot retract an already queued signal.
@@ -915,6 +1198,7 @@ class AppUpdateDialog(QDialog):
         self._sha256_verified = True
         self.latest_badge.set_badge("已校验", "ok")
         self._sync_sha256_badge()
+        self.set_update_stage("launch")
         if is_windows_setup(self._info):
             self._start_setup(Path(staged_dir))
             return
@@ -933,6 +1217,7 @@ class AppUpdateDialog(QDialog):
             return apply_staged_update(installer, version=version, create_shortcut=shortcut)
 
         self._detach_worker()
+        self.set_update_stage("launch")
         self.status_label.setText("正在复核安装包并启动安装程序，请稍候…")
         handoff_worker = FnWorker(handoff)
         self._worker = handoff_worker
@@ -949,6 +1234,7 @@ class AppUpdateDialog(QDialog):
             self._finish_and_quit()
             return
         self._last_apply_failed = True
+        self.set_update_stage("launch", failed=True)
         self.latest_badge.set_badge("启动失败", "err")
         self.status_label.setText("安装程序未启动，当前版本仍可使用。请重新检查或重试下载。")
         self._set_error_diagnostics(
@@ -1015,6 +1301,7 @@ class AppUpdateDialog(QDialog):
     def _finish_and_quit(self) -> None:
         self._installer_proc = None
         self._detach_worker()
+        self.set_update_stage("done")
         self.progress_bar.setValue(100)
         self.accept()
         if callable(self._request_app_quit):
@@ -1049,6 +1336,7 @@ class AppUpdateDialog(QDialog):
         part_bytes = 0 if is_integrity_err else inspect_partial_download(self._info, self._staging_root)
         self._last_apply_failed = True
         self._sha256_verified = False
+        self.set_update_stage("verify" if is_integrity_err else "download", failed=True)
         self.latest_badge.set_badge("更新失败", "err")
         if is_integrity_err:
             self.sha256_badge.set_badge("校验未通过", "err")
@@ -1086,6 +1374,8 @@ class AppUpdateDialog(QDialog):
     # ------------------------------------------------------------------ close guards
     def _cancel_and_cleanup_for_close(self) -> None:
         self._closed = True
+        if self._copy_reset_timer.isActive():
+            self._copy_reset_timer.stop()
         timer = getattr(self, "_installer_timer", None)
         if timer is not None:
             timer.stop()
@@ -1107,6 +1397,12 @@ class AppUpdateDialog(QDialog):
             return
         self._cancel_and_cleanup_for_close()
         super().done(result)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._copy_reset_timer.isActive():
+            self._copy_reset_timer.stop()
+            self._reset_copy_sha256_button()
+        super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._worker_mode == "handoff":

@@ -58,6 +58,12 @@ from PySide6.QtWidgets import (
 from ...core import settings as _settings
 from ...core.ebook_ast import ANNOTATION_COLORS
 from ..qthreads import FnWorker, disconnect_all, release
+from .ebook_widgets import (
+    _ensure_min_contrast,
+    _srgb_luminance,
+    _wcag_contrast,
+    contrast_ratio,
+)
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import EmptyState, PillSegment, StatusBadge, _bind_theme_changed
 
@@ -67,26 +73,38 @@ def _rgb_hex(r: int, g: int, b: int) -> str:
     return QColor(int(r), int(g), int(b)).name()
 
 
-def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
-    """Compute WCAG 2.1 contrast ratio between two color strings."""
-
-    def _luminance(color_str: str) -> float:
-        col = QColor(color_str)
-        chans: list[float] = []
-        for ch in (col.redF(), col.greenF(), col.blueF()):
-            chans.append(ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4)
-        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
-
-    lum_a = _luminance(fg_hex)
-    lum_b = _luminance(bg_hex)
-    hi, lo = (lum_a, lum_b) if lum_a >= lum_b else (lum_b, lum_a)
-    return (hi + 0.05) / (lo + 0.05)
+READING_CHARS_PER_MIN = 450
 
 
-def _ensure_min_contrast(fg_hex: str, bg_hex: str, fallback_hex: str, *, min_ratio: float = 4.5) -> str:
-    if contrast_ratio(fg_hex, bg_hex) >= min_ratio:
-        return fg_hex
-    return fallback_hex
+def estimate_remaining_minutes(
+    remaining_chars: int | None,
+    *,
+    chars_per_min: int = READING_CHARS_PER_MIN,
+) -> int | None:
+    """Estimate remaining reading minutes from character count (~450 chars/min), or None if unknown."""
+    if remaining_chars is None:
+        return None
+    chars = int(remaining_chars)
+    if chars <= 0:
+        return None
+    speed = max(1, int(chars_per_min or READING_CHARS_PER_MIN))
+    return max(1, int(math.ceil(float(chars) / float(speed))))
+
+
+def format_reader_footer_status(
+    page_num: int,
+    page_total: int,
+    book_pct: float,
+    eta_minutes: int | None = None,
+) -> str:
+    """Format footer reading telemetry as '本章 X/Y · 全书 Z% · 约剩 N 分钟' (omitting ETA if unknown)."""
+    p_total = max(1, int(page_total or 1))
+    p_cur = max(1, min(int(page_num or 1), p_total))
+    pct_clamped = max(0.0, min(100.0, float(book_pct or 0.0)))
+    base = f"本章 {p_cur}/{p_total} · 全书 {pct_clamped:.0f}%"
+    if eta_minutes is not None and int(eta_minutes) > 0:
+        return f"{base} · 约剩 {int(eta_minutes)} 分钟"
+    return base
 
 
 PAPER_THEMES: dict[str, dict[str, str]] = {
@@ -626,8 +644,32 @@ def _populate_chapter_text_document(
     return body_start, full_plain
 
 
+def _recolor_document_foreground(
+    doc: QTextDocument,
+    fg_hex: str,
+    muted_hex: str,
+    *,
+    empty_placeholder: str = "本章暂无正文内容。",
+) -> None:
+    """Update text foreground ink in-place for instant paper preview without reflowing or altering highlights."""
+    plain = doc.toPlainText()
+    if not plain:
+        return
+    ink = QColor(muted_hex if plain.strip() == empty_placeholder else fg_hex)
+    cur = QTextCursor(doc)
+    cur.beginEditBlock()
+    cur.select(QTextCursor.SelectionType.Document)
+    fmt = QTextCharFormat()
+    fmt.setForeground(ink)
+    cur.mergeCharFormat(fmt)
+    cur.endEditBlock()
+
+
 class _PaperSwatchButton(QPushButton):
-    """Clickable paper theme pill swatch for the bottom reader bar."""
+    """Clickable paper theme pill swatch for the bottom reader bar with non-blocking hover preview."""
+
+    preview_entered = Signal(str)
+    preview_left = Signal(str)
 
     def __init__(self, theme_key: str, label: str, parent: QWidget | None = None):
         super().__init__(label, parent)
@@ -650,10 +692,18 @@ class _PaperSwatchButton(QPushButton):
         self.updateGeometry()
         self.update()
 
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.preview_entered.emit(self.theme_key)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.preview_left.emit(self.theme_key)
+        super().leaveEvent(event)
+
     def sizeHint(self) -> QSize:  # noqa: N802
         fm = QFontMetrics(self._swatch_font())
         text_w = max(fm.horizontalAdvance(self.text()), self.fontMetrics().horizontalAdvance(self.text()))
-        w = max(64, int(text_w) + 28)
+        w = max(60, int(text_w) + 26)
         h = max(26, int(fm.height()) + 10)
         return QSize(w, h)
 
@@ -727,6 +777,7 @@ class DualSpreadCanvas(QWidget):
         self._paragraphs: list[str] = []
         self._annotations: list = []
         self._theme_key: str = _default_paper_for_studio_theme(studio_theme.name)
+        self._preview_theme_key: str | None = None
         self._font_family: str = "Microsoft YaHei"
         self._font_px: int = 17
         self._spread_left_page: int = 0
@@ -750,6 +801,21 @@ class DualSpreadCanvas(QWidget):
     @property
     def left_page_index(self) -> int:
         return self._spread_left_page
+
+    @property
+    def active_paper_theme(self) -> str:
+        return self._preview_theme_key or self._theme_key
+
+    def set_preview_theme(self, theme_key: str | None) -> None:
+        """Apply an instant paper color preview without repaginating or altering the reading offset."""
+        norm = _normalize_paper_key(theme_key) if theme_key else ""
+        target = norm or None
+        if target == self._preview_theme_key:
+            return
+        self._preview_theme_key = target
+        spec = _paper_spec(self.active_paper_theme)
+        _recolor_document_foreground(self._doc, spec["fg"], spec["muted"])
+        self.update()
 
     def text_document(self) -> QTextDocument:
         return self._doc
@@ -862,6 +928,7 @@ class DualSpreadCanvas(QWidget):
         self._paragraphs = list(paragraphs or [])
         self._annotations = list(annotations or [])
         self._theme_key = _normalize_paper_key(theme_key) or "obsidian"
+        self._preview_theme_key = None
         self._font_family = str(font_family or "Microsoft YaHei")
         self._font_px = max(12, min(32, int(font_px)))
         self._sel_anchor = -1
@@ -882,6 +949,7 @@ class DualSpreadCanvas(QWidget):
         norm_key = _normalize_paper_key(theme_key)
         if norm_key:
             self._theme_key = norm_key
+        self._preview_theme_key = None
         self._font_family = str(font_family or self._font_family)
         self._font_px = max(12, min(32, int(font_px)))
         if annotations is not None:
@@ -1065,7 +1133,7 @@ class DualSpreadCanvas(QWidget):
             cur.setPosition(max(self._sel_anchor, self._sel_pos), QTextCursor.MoveMode.KeepAnchor)
             sel.cursor = cur
             fmt = QTextCharFormat()
-            is_dark = _is_dark_paper(self._theme_key)
+            is_dark = _is_dark_paper(self.active_paper_theme)
             sel_bg = QColor(spec["fg"])
             sel_bg.setAlpha(65 if is_dark else 42)
             fmt.setBackground(sel_bg)
@@ -1078,8 +1146,9 @@ class DualSpreadCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         if self._book_rect.isEmpty():
             self._compute_geometry()
-        spec = _paper_spec(self._theme_key)
-        is_dark = _is_dark_paper(self._theme_key)
+        active_key = self.active_paper_theme
+        spec = _paper_spec(active_key)
+        is_dark = _is_dark_paper(active_key)
         shell_is_dark = bool(studio_theme.is_dark)
 
         p = QPainter(self)
@@ -1287,6 +1356,7 @@ class EbookReflowView(QWidget):
     progress_changed = Signal(float)
     annotation_added = Signal(object)
     export_error = Signal(str)
+    paper_preview_changed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1317,6 +1387,7 @@ class EbookReflowView(QWidget):
         self._effective_mode: str = "dual"
         self._paper_locked: bool = False
         self._paper_theme: str = _default_paper_for_studio_theme(studio_theme.name)
+        self._preview_paper_theme: str | None = None
         self._banner_level: str = "info"
         self._last_export_error: str = ""
         self._font_label: str = "微软雅黑"
@@ -1398,9 +1469,9 @@ class EbookReflowView(QWidget):
         # Font & size controls: A-, size label, A+, font combo
         self.btn_font_dec = QPushButton("A-", self.toolbar_card)
         self.btn_font_dec.setProperty("pill", True)
-        self.btn_font_dec.setMinimumWidth(44)
+        self.btn_font_dec.setMinimumWidth(36)
         self.btn_font_dec.setCursor(Qt.PointingHandCursor)
-        self.btn_font_dec.setToolTip("减小字号")
+        self.btn_font_dec.setToolTip("减小字号 (Ctrl+-)")
         self.btn_font_dec.clicked.connect(lambda: self.set_font_size(self._font_px - 1))
         tb.addWidget(self.btn_font_dec)
 
@@ -1408,15 +1479,17 @@ class EbookReflowView(QWidget):
         self.font_size_lbl.setFont(mono_font(9.0, bold=True))
         self.font_size_lbl.setAlignment(Qt.AlignCenter)
         self.font_size_lbl.setFixedWidth(40)
+        self.font_size_lbl.setToolTip("正文字号")
         tb.addWidget(self.font_size_lbl)
 
         self.btn_font_inc = QPushButton("A+", self.toolbar_card)
         self.btn_font_inc.setProperty("pill", True)
-        self.btn_font_inc.setMinimumWidth(44)
+        self.btn_font_inc.setMinimumWidth(36)
         self.btn_font_inc.setCursor(Qt.PointingHandCursor)
-        self.btn_font_inc.setToolTip("增大字号")
+        self.btn_font_inc.setToolTip("增大字号 (Ctrl+=)")
         self.btn_font_inc.clicked.connect(lambda: self.set_font_size(self._font_px + 1))
         tb.addWidget(self.btn_font_inc)
+        self._sync_font_control_bounds()
 
         self.font_combo = QComboBox(self.toolbar_card)
         self.font_combo.setAccessibleName("正文字体")
@@ -1757,8 +1830,8 @@ class EbookReflowView(QWidget):
         self.bottom_bar.setObjectName("ebookReflowBottomBar")
         self.bottom_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         bb = QHBoxLayout(self.bottom_bar)
-        bb.setContentsMargins(14, 8, 14, 8)
-        bb.setSpacing(10)
+        bb.setContentsMargins(12, 7, 12, 7)
+        bb.setSpacing(6)
 
         self.btn_prev_chapter = QPushButton("上一章", self.bottom_bar)
         self.btn_prev_chapter.setProperty("pill", True)
@@ -1776,15 +1849,18 @@ class EbookReflowView(QWidget):
 
         self.progress_slider = QSlider(Qt.Horizontal, self.bottom_bar)
         self.progress_slider.setAccessibleName("章节阅读进度")
+        self.progress_slider.setMinimumWidth(44)
         self.progress_slider.setRange(0, 100)
         self.progress_slider.setValue(0)
         self.progress_slider.sliderReleased.connect(self._on_slider_released)
         self.progress_slider.valueChanged.connect(self._on_slider_value_changed)
         bb.addWidget(self.progress_slider, 1)
 
-        self.progress_lbl = QLabel("0 / 0 章 · 0%", self.bottom_bar)
-        self.progress_lbl.setFont(mono_font(9.0))
-        self.progress_lbl.setMinimumWidth(125)
+        self.progress_lbl = QLabel("未打开书籍", self.bottom_bar)
+        pf = QFont(self.font())
+        pf.setPointSizeF(8.8)
+        self.progress_lbl.setFont(pf)
+        self.progress_lbl.setMinimumWidth(108)
         bb.addWidget(self.progress_lbl)
 
         self.theme_swatches: dict[str, _PaperSwatchButton] = {}
@@ -1792,8 +1868,23 @@ class EbookReflowView(QWidget):
             sw = _PaperSwatchButton(tkey, PAPER_THEMES[tkey]["label"], self.bottom_bar)
             sw.setChecked(tkey == self._paper_theme)
             sw.clicked.connect(lambda _c=False, k=tkey: self.set_paper_theme(k))
+            sw.preview_entered.connect(self.preview_paper_theme)
+            sw.preview_left.connect(lambda _k: self.clear_paper_preview())
             bb.addWidget(sw)
             self.theme_swatches[tkey] = sw
+
+        self.btn_eyecare_preset = _PaperSwatchButton(
+            "eye_green",
+            EXTRA_PAPER_PRESETS["eye_green"]["label"],
+            self.bottom_bar,
+        )
+        self.btn_eyecare_preset.setObjectName("ebookEyecarePresetBtn")
+        self.btn_eyecare_preset.setToolTip("护眼绿预览")
+        self.btn_eyecare_preset.setChecked(self._paper_theme == "eye_green")
+        self.btn_eyecare_preset.clicked.connect(self._on_eyecare_preset_clicked)
+        self.btn_eyecare_preset.preview_entered.connect(self.preview_paper_theme)
+        self.btn_eyecare_preset.preview_left.connect(lambda _k: self.clear_paper_preview())
+        bb.addWidget(self.btn_eyecare_preset)
 
         root.addWidget(self.bottom_bar, 0)
 
@@ -1839,6 +1930,14 @@ class EbookReflowView(QWidget):
     @property
     def paper_preset_locked(self) -> bool:
         return self._paper_locked
+
+    @property
+    def previewing_paper_theme(self) -> str | None:
+        return self._preview_paper_theme
+
+    @property
+    def estimated_remaining_minutes(self) -> int | None:
+        return estimate_remaining_minutes(self._estimate_remaining_chapter_chars())
 
     @property
     def last_export_error(self) -> str:
@@ -1925,6 +2024,8 @@ class EbookReflowView(QWidget):
             f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; color: {pal['hover_text']}; }}"
             f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:checked {{ background: {pri_bg}; color: {pri_fg}; "
             f"border-color: {pri_bg}; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:disabled {{ color: {pal['disabled_fg']}; "
+            f"border-color: {pal['border']}; }}"
             f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"] {{ background: {pri_bg}; color: {pri_fg}; "
             f"border: 1px solid {pri_bg}; border-radius: 8px; font-weight: 600; }}"
             f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"]:hover {{ background: {pri_hover}; }}"
@@ -1991,12 +2092,16 @@ class EbookReflowView(QWidget):
         scale = max(90, min(120, int(getattr(studio_theme, "scale_pct", 100) or 100)))
         self.font_size_lbl.setFont(mono_font(round(9.0 * scale / 100.0, 2), bold=True))
         self.font_size_lbl.setFixedWidth(max(40, self.font_size_lbl.fontMetrics().horizontalAdvance("30px") + 10))
-        self.progress_lbl.setFont(mono_font(round(9.0 * scale / 100.0, 2)))
-        self.progress_lbl.setMinimumWidth(
-            max(125, self.progress_lbl.fontMetrics().horizontalAdvance("第 99/99 章 · 100%") + 10)
-        )
+        btn_font_w = max(36, self.btn_font_inc.fontMetrics().horizontalAdvance("A+") + 16)
+        self.btn_font_dec.setMinimumWidth(btn_font_w)
+        self.btn_font_inc.setMinimumWidth(btn_font_w)
+        pf = QFont(self.font())
+        pf.setPointSizeF(round(8.8 * scale / 100.0, 2))
+        self.progress_lbl.setFont(pf)
+        self._sync_progress_label_width(self.progress_lbl.text())
         for sw in self.theme_swatches.values():
             sw._sync_metrics()
+        self.btn_eyecare_preset._sync_metrics()
         self._sync_drawer_width()
         self.drawer_tabs.update()
         self.mode_segment.update()
@@ -2011,8 +2116,10 @@ class EbookReflowView(QWidget):
                 for k, sw in self.theme_swatches.items():
                     sw.setChecked(k == self._paper_theme)
                     sw.update()
+                self.btn_eyecare_preset.setChecked(self._paper_theme == "eye_green")
+                self.btn_eyecare_preset.update()
 
-        self._apply_paper_chrome()
+        self._apply_paper_chrome(self._preview_paper_theme or self._paper_theme)
         if paper_changed:
             anchor = self._current_char_offset() if self._has_open_book() else 0
             anns = self._chapter_annotations(self._current_chapter_idx)
@@ -2109,8 +2216,8 @@ class EbookReflowView(QWidget):
         groups: list[tuple[str, list[QWidget]]] = [
             ("toc", [self.btn_toc]),
             ("bookmark", [self.btn_bookmark]),
-            ("badge", [self.status_badge]),
             ("font_size", [self.btn_font_dec, self.font_size_lbl, self.btn_font_inc]),
+            ("badge", [self.status_badge]),
             ("font_family", [self.font_combo]),
             ("export", [self.btn_export]),
         ]
@@ -2164,8 +2271,39 @@ class EbookReflowView(QWidget):
             self.btn_more.setVisible(bool(folded))
 
         show_swatches = "theme" not in folded
-        for sw in self.theme_swatches.values():
-            sw.setVisible(show_swatches)
+        if show_swatches and self._has_open_book():
+            bb_base = (
+                24
+                + self._widget_width_need(self.btn_prev_chapter)
+                + self._widget_width_need(self.btn_next_chapter)
+                + self.progress_slider.minimumWidth()
+                + self._widget_width_need(self.progress_lbl)
+                + 6 * 8
+            )
+            sw_total = sum(self._widget_width_need(sw) for sw in self.theme_swatches.values())
+            eye_need = self._widget_width_need(self.btn_eyecare_preset)
+            if bb_base + sw_total + eye_need > tb_w:
+                if bb_base + sw_total <= tb_w:
+                    for sw in self.theme_swatches.values():
+                        sw.setVisible(True)
+                    self.btn_eyecare_preset.setVisible(False)
+                    folded.add("theme")
+                    self.btn_more.setVisible(True)
+                else:
+                    show_swatches = False
+                    folded.add("theme")
+                    self.btn_more.setVisible(True)
+                    for sw in self.theme_swatches.values():
+                        sw.setVisible(False)
+                    self.btn_eyecare_preset.setVisible(False)
+            else:
+                for sw in self.theme_swatches.values():
+                    sw.setVisible(True)
+                self.btn_eyecare_preset.setVisible(True)
+        else:
+            for sw in self.theme_swatches.values():
+                sw.setVisible(show_swatches)
+            self.btn_eyecare_preset.setVisible(show_swatches)
 
         self._folded_toolbar_groups = folded
         self._update_elided_title()
@@ -2374,7 +2512,10 @@ class EbookReflowView(QWidget):
         for k, sw in self.theme_swatches.items():
             sw.setChecked(k == self._paper_theme)
             sw.update()
+        self.btn_eyecare_preset.setChecked(self._paper_theme == "eye_green")
+        self.btn_eyecare_preset.update()
         self.font_size_lbl.setText(f"{self._font_px}px")
+        self._sync_font_control_bounds()
         self._apply_paper_chrome()
 
     def _resolve_initial_position(
@@ -3553,14 +3694,28 @@ class EbookReflowView(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
+        mods = event.modifiers()
+        if mods & Qt.ControlModifier:
+            if key in (Qt.Key_Plus, Qt.Key_Equal):
+                self.set_font_size(self._font_px + 1)
+                event.accept()
+                return
+            if key == Qt.Key_Minus:
+                self.set_font_size(self._font_px - 1)
+                event.accept()
+                return
+            if key == Qt.Key_0:
+                self.set_font_size(17)
+                event.accept()
+                return
         if key in (Qt.Key_Right, Qt.Key_PageDown) or (
-            key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
+            key == Qt.Key_Space and not (mods & Qt.ShiftModifier)
         ):
             self.next_page()
             event.accept()
             return
         if key in (Qt.Key_Left, Qt.Key_PageUp) or (
-            key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)
+            key == Qt.Key_Space and (mods & Qt.ShiftModifier)
         ):
             self.prev_page()
             event.accept()
@@ -3635,6 +3790,42 @@ class EbookReflowView(QWidget):
         followed = _default_paper_for_studio_theme(studio_theme.name)
         self.set_paper_theme(followed, lock=False)
 
+    def _on_eyecare_preset_clicked(self) -> None:
+        if self._paper_theme == "eye_green" and self._paper_locked:
+            self.set_paper_follow_theme(True)
+        else:
+            self.set_paper_theme("eye_green", lock=True)
+
+    def _apply_live_paper_preview(self, target_key: str) -> None:
+        spec = _paper_spec(target_key)
+        self._apply_paper_chrome(target_key)
+        self.spread_canvas.set_preview_theme(target_key if target_key != self._paper_theme else None)
+        sb = self.single_browser.verticalScrollBar()
+        saved_scroll = sb.value()
+        self._restoring_view += 1
+        try:
+            _recolor_document_foreground(self.single_browser.document(), spec["fg"], spec["muted"])
+            sb.setValue(saved_scroll)
+        finally:
+            self._restoring_view -= 1
+
+    def preview_paper_theme(self, theme_key: str) -> None:
+        """Instantly preview a paper/eye-care preset without blocking text flow, reflowing, or persisting."""
+        resolved = _normalize_paper_key(theme_key)
+        if not resolved or resolved == self._preview_paper_theme:
+            return
+        self._preview_paper_theme = resolved
+        self._apply_live_paper_preview(resolved)
+        self.paper_preview_changed.emit(resolved)
+
+    def clear_paper_preview(self) -> None:
+        """Exit paper/eye-care instant preview and restore the committed paper theme without reflow."""
+        if self._preview_paper_theme is None:
+            return
+        self._preview_paper_theme = None
+        self._apply_live_paper_preview(self._paper_theme)
+        self.paper_preview_changed.emit("")
+
     def set_paper_theme(self, theme_key: str, *, lock: bool = True) -> None:
         raw = str(theme_key or "").strip().lower()
         if raw in ("", "auto", "follow", "system"):
@@ -3644,11 +3835,14 @@ class EbookReflowView(QWidget):
         if not resolved:
             return
         anchor = self._current_char_offset() if self._has_open_book() else 0
+        self._preview_paper_theme = None
         self._paper_theme = resolved
         self._paper_locked = bool(lock)
         for k, sw in self.theme_swatches.items():
             sw.setChecked(k == resolved)
             sw.update()
+        self.btn_eyecare_preset.setChecked(resolved == "eye_green")
+        self.btn_eyecare_preset.update()
         self._apply_paper_chrome()
         if self._paper_locked and self._store is not None and hasattr(self._store, "set_pref"):
             try:
@@ -3673,8 +3867,8 @@ class EbookReflowView(QWidget):
                 anns,
             )
 
-    def _apply_paper_chrome(self) -> None:
-        spec = _paper_spec(self._paper_theme)
+    def _apply_paper_chrome(self, theme_key: str | None = None) -> None:
+        spec = _paper_spec(theme_key or self._paper_theme)
         stage_bg = studio_theme.token("bg")
         self.single_container.setStyleSheet(f"QFrame#ebookSingleStage {{ background: {stage_bg}; }}")
         self.single_paper_card.setStyleSheet(
@@ -3688,13 +3882,21 @@ class EbookReflowView(QWidget):
         )
         self.spread_canvas.update()
 
+    def _sync_font_control_bounds(self) -> None:
+        if hasattr(self, "btn_font_dec"):
+            self.btn_font_dec.setEnabled(self._font_px > 12)
+        if hasattr(self, "btn_font_inc"):
+            self.btn_font_inc.setEnabled(self._font_px < 30)
+
     def set_font_size(self, size_px: int) -> None:
         clamped = max(12, min(30, int(size_px)))
         if clamped == self._font_px:
+            self._sync_font_control_bounds()
             return
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._font_px = clamped
         self.font_size_lbl.setText(f"{self._font_px}px")
+        self._sync_font_control_bounds()
         if self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("reader_font_px", str(self._font_px))
@@ -4368,17 +4570,80 @@ class EbookReflowView(QWidget):
         pct = ((float(self._current_chapter_idx) + within) / float(total_ch)) * 100.0
         return round(max(0.0, min(99.4, pct)), 1)
 
+    def _current_chapter_page_position(self) -> tuple[int, int]:
+        if self._effective_mode == "dual":
+            total = max(1, self.spread_canvas.total_pages)
+            cur = max(1, min(self.spread_canvas.left_page_index + 1, total))
+            return cur, total
+        if self._effective_mode == "single":
+            total = max(1, len(self._single_pages))
+            cur = max(1, min(self._current_page_idx + 1, total))
+            return cur, total
+        total = max(1, len(self._single_pages))
+        if self._is_at_chapter_end():
+            return total, total
+        cur = max(1, min(self._single_page_for_offset(self._current_char_offset()) + 1, total))
+        return cur, total
+
+    def _current_chapter_total_chars(self) -> int | None:
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is None:
+            return None
+        paras = _extract_paragraphs(ch)
+        if paras:
+            chars = sum(len(re.sub(r"\s+", "", p)) for p in paras)
+            if chars > 0:
+                return chars
+        wc = int(getattr(ch, "word_count", 0) or 0)
+        return wc if wc > 0 else None
+
+    def _estimate_remaining_chapter_chars(self) -> int | None:
+        total_chars = self._current_chapter_total_chars()
+        if total_chars is None or total_chars <= 0:
+            return None
+        if self._effective_mode == "dual":
+            full_len = len(self.spread_canvas.text_document().toPlainText())
+            cur_off = self.spread_canvas.offset_for_page(self.spread_canvas.left_page_index)
+        elif self._effective_mode == "single":
+            full_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
+            idx = max(0, min(self._current_page_idx, len(self._single_page_offsets) - 1))
+            cur_off = self._single_page_offsets[idx] if self._single_page_offsets else 0
+        else:
+            full_len = len(self.single_browser.document().toPlainText())
+            cur_off = self._current_char_offset()
+            if cur_off <= 0 and self._scroll_ratio > 0.0 and full_len > 0:
+                cur_off = int(round(self._scroll_ratio * full_len))
+        frac = max(0.0, min(1.0, float(cur_off) / float(full_len))) if full_len > 0 else 0.0
+        return max(1, int(round(float(total_chars) * (1.0 - frac))))
+
+    def _sync_progress_label_width(self, text: str) -> None:
+        if not hasattr(self, "progress_lbl"):
+            return
+        need = max(108, self.progress_lbl.fontMetrics().horizontalAdvance(str(text or "")) + 8)
+        prev = self.progress_lbl.minimumWidth()
+        if need != prev:
+            self.progress_lbl.setMinimumWidth(need)
+            if need > prev and self.width() > 0 and self._has_open_book():
+                self._sync_toolbar_overflow()
+
     def _update_progress_ui(self) -> None:
         total_ch = len(self._chapter_titles)
         if total_ch <= 0 or not self._has_open_book():
             self.progress_lbl.setText("未打开书籍")
+            self.progress_lbl.setToolTip("")
+            self._sync_progress_label_width("未打开书籍")
             return
         pct = self._compute_progress_pct()
         self._syncing_ui = True
         self.progress_slider.setRange(0, max(1, total_ch - 1))
         self.progress_slider.setValue(self._current_chapter_idx)
         self._syncing_ui = False
-        self.progress_lbl.setText(f"第 {self._current_chapter_idx + 1}/{total_ch} 章 · {pct:.0f}%")
+        page_cur, page_total = self._current_chapter_page_position()
+        eta_min = estimate_remaining_minutes(self._estimate_remaining_chapter_chars())
+        status_text = format_reader_footer_status(page_cur, page_total, pct, eta_min)
+        self.progress_lbl.setText(status_text)
+        self.progress_lbl.setToolTip(f"第 {self._current_chapter_idx + 1}/{total_ch} 章")
+        self._sync_progress_label_width(status_text)
         self.btn_prev_chapter.setEnabled(self._current_chapter_idx > 0)
         self.btn_next_chapter.setEnabled(self._current_chapter_idx + 1 < total_ch)
         self.progress_changed.emit(pct)
@@ -4389,7 +4654,14 @@ class EbookReflowView(QWidget):
         total_ch = len(self._chapter_titles)
         idx = max(0, min(int(val), total_ch - 1))
         pct = min(99.4, ((idx + 1) / max(1, total_ch)) * 100.0) if idx + 1 < total_ch else 100.0
-        self.progress_lbl.setText(f"第 {idx + 1}/{total_ch} 章 · {pct:.0f}%")
+        if idx == self._current_chapter_idx:
+            page_cur, page_total = self._current_chapter_page_position()
+            eta_min = estimate_remaining_minutes(self._estimate_remaining_chapter_chars())
+            txt = format_reader_footer_status(page_cur, page_total, pct, eta_min)
+        else:
+            txt = f"第 {idx + 1}/{total_ch} 章 · 全书 {pct:.0f}%"
+        self.progress_lbl.setText(txt)
+        self._sync_progress_label_width(txt)
 
     def _on_slider_released(self) -> None:
         if not self._chapter_titles:
@@ -4484,6 +4756,8 @@ class EbookReflowView(QWidget):
             self._current_page_idx = 0
             self._scroll_ratio = 0.0
             self._anchor_char_offset = 0
+            self._preview_paper_theme = None
+            self.spread_canvas.set_preview_theme(None)
             self._last_chapter_turn_cached = False
             self._last_chapter_turn_ms = 0.0
             self._single_pages = [[]]
@@ -4505,10 +4779,14 @@ class EbookReflowView(QWidget):
 
 
 __all__ = [
+    "EXTRA_PAPER_PRESETS",
     "PAPER_THEMES",
     "HIGHLIGHT_PALETTE",
+    "READING_CHARS_PER_MIN",
     "DualSpreadCanvas",
     "EbookReflowView",
     "contrast_ratio",
+    "estimate_remaining_minutes",
+    "format_reader_footer_status",
     "reflow_shell_palette",
 ]

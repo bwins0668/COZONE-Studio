@@ -249,14 +249,21 @@ class _OwnedTempHandle:
         self.committed = False
 
 
-def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> Optional[tuple[int, int]]:
+def file_identity(path: str | Path, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``path`` or ``None`` when missing, inaccessible, or lacking an inode."""
+    if path is None or path == "":
+        return None
     try:
-        st = os.stat(path, follow_symlinks=follow_symlinks)
-    except OSError:
+        st = os.stat(os.fspath(path), follow_symlinks=follow_symlinks)
+    except (OSError, ValueError, TypeError):
         return None
     if not st.st_ino:
         return None
-    return (st.st_dev, st.st_ino)
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> Optional[tuple[int, int]]:
+    return file_identity(path, follow_symlinks=follow_symlinks)
 
 
 def _canonical_parent_and_name(path: Path | str) -> tuple[str, str]:
@@ -305,17 +312,51 @@ def _assert_not_protected(target: Path, protected_list: list[Path]) -> None:
             raise PermissionError(errno.EACCES, f"拒绝覆盖受保护的目标文件: {target}", os.fspath(target))
 
 
+def unlink_if_owned(
+    path: str | Path,
+    expected_id: tuple[int, int] | None,
+    *,
+    require_empty: bool = False,
+    forbidden_id: tuple[int, int] | None = None,
+) -> bool:
+    """Unlink ``path`` (without following symlinks) only if its ``(st_dev, st_ino)`` still matches ``expected_id``.
+
+    Returns ``True`` when the file was actually unlinked, or ``False`` when missing, replaced by another inode,
+    matching ``forbidden_id``, non-empty (when ``require_empty=True``), or unlinking failed with ``OSError``.
+    """
+    if path is None or path == "":
+        return False
+    try:
+        raw_path = os.fspath(path)
+        st = os.stat(raw_path, follow_symlinks=False)
+    except (OSError, ValueError, TypeError):
+        return False
+    cur_id: tuple[int, int] | None = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
+    if expected_id is not None:
+        try:
+            exp = (int(expected_id[0]), int(expected_id[1]))
+        except (TypeError, ValueError, IndexError):
+            return False
+        if cur_id is None or cur_id != exp:
+            return False
+    if forbidden_id is not None and cur_id is not None:
+        try:
+            forb = (int(forbidden_id[0]), int(forbidden_id[1]))
+        except (TypeError, ValueError, IndexError):
+            forb = None
+        if forb is not None and cur_id == forb:
+            return False
+    if require_empty and st.st_size != 0:
+        return False
+    try:
+        os.unlink(raw_path)
+        return True
+    except OSError:
+        return False
+
+
 def _unlink_if_owned(path: Path, expected_ident: Optional[tuple[int, int]]) -> None:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return
-    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+    unlink_if_owned(path, expected_ident)
 
 
 def _verify_owned_temp(handle: _OwnedTempHandle) -> None:
@@ -675,6 +716,6 @@ class WriteHealth:
 
 __all__ = ["SOURCES", "BAK_SUFFIX", "BAD_SUFFIX", "GUI_RETRIES", "GUI_MAX_WAIT", "BACKGROUND_RETRIES",
            "BACKGROUND_MAX_WAIT", "READ_RETRIES", "READ_MAX_WAIT", "atomic_write_text", "atomic_export_bytes",
-           "atomic_export_text", "atomic_write_json", "fsync_replace", "read_json",
+           "atomic_export_text", "atomic_write_json", "file_identity", "unlink_if_owned", "fsync_replace", "read_json",
            "ReadResult", "set_aside", "quarantine_corrupt_sqlite", "WriteHealth", "bak_path", "tmp_path", "is_busy",
            "is_full", "describe"]

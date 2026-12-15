@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from . import legacy_names as _legacy_names
@@ -20,6 +22,9 @@ MUSIC_DB_FILENAME = "music_library.db"
 LIVE_PREFS_FILENAME = "live-prefs.json"
 
 DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 1500
+DEFAULT_CACHE_TTL_S = 5.0
+ACCIDENTAL_VIDEO_MIN_POSITION_MS = 15_000
+ACCIDENTAL_VIDEO_MIN_PROGRESS_PCT = 2.0
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
@@ -215,6 +220,68 @@ class ResumeEntry:
         }
 
 
+def is_accidental_video_click(entry: ResumeEntry) -> bool:
+    """Return True if a non-explicit video entry looks like an accidental sub-2% click (<15s and <2%)."""
+    if not isinstance(entry, ResumeEntry):
+        return False
+    if entry.workspace != "cinema":
+        return False
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if payload.get("explicit") or payload.get("explicit_resume") or payload.get("pinned") or payload.get("manual"):
+        return False
+    if "position_ms" in payload and payload.get("position_ms") is not None:
+        pos_ms = max(0.0, _finite_float(payload.get("position_ms"), 0.0))
+    elif "position_s" in payload and payload.get("position_s") is not None:
+        pos_ms = max(0.0, _finite_float(payload.get("position_s"), 0.0) * 1000.0)
+    else:
+        pos_ms = max(0.0, _finite_float(entry.position_value, 0.0) * 1000.0)
+    if pos_ms >= ACCIDENTAL_VIDEO_MIN_POSITION_MS:
+        return False
+    if "progress_pct" in payload and payload.get("progress_pct") is not None:
+        pct = max(0.0, min(100.0, _finite_float(payload.get("progress_pct"), 0.0)))
+    else:
+        if "duration_ms" in payload and payload.get("duration_ms") is not None:
+            dur_ms = max(0.0, _finite_float(payload.get("duration_ms"), 0.0))
+        elif "duration_s" in payload and payload.get("duration_s") is not None:
+            dur_ms = max(0.0, _finite_float(payload.get("duration_s"), 0.0) * 1000.0)
+        else:
+            dur_ms = 0.0
+        pct = (pos_ms / dur_ms) * 100.0 if dur_ms > 0.0 else 0.0
+    return pct < ACCIDENTAL_VIDEO_MIN_PROGRESS_PCT
+
+
+def _select_top_resume_entries(
+    entries: tuple[ResumeEntry, ...] | list[ResumeEntry],
+    *,
+    limit: int,
+    per_workspace_limit: int,
+) -> list[ResumeEntry]:
+    cap = max(0, int(limit))
+    if cap == 0 or not entries:
+        return []
+    ws_cap = max(1, min(12, int(per_workspace_limit)))
+    meaningful: list[ResumeEntry] = []
+    accidental: list[ResumeEntry] = []
+    ws_meaningful_counts: dict[str, int] = {}
+    ws_accidental_counts: dict[str, int] = {}
+    for entry in entries:
+        if entry.workspace not in PUBLIC_RESUME_WORKSPACES or not entry.title or is_private_portal_entry(entry):
+            continue
+        if is_accidental_video_click(entry):
+            c = ws_accidental_counts.get(entry.workspace, 0)
+            if c < ws_cap:
+                ws_accidental_counts[entry.workspace] = c + 1
+                accidental.append(entry)
+        else:
+            c = ws_meaningful_counts.get(entry.workspace, 0)
+            if c < ws_cap:
+                ws_meaningful_counts[entry.workspace] = c + 1
+                meaningful.append(entry)
+    if meaningful:
+        return meaningful[:cap]
+    return accidental[:cap]
+
+
 def _has_valid_sqlite_header(db_path: Path) -> bool:
     try:
         if not db_path.is_file():
@@ -244,16 +311,29 @@ def _query_readonly_sqlite(
     fn: Callable[[sqlite3.Connection], list[ResumeEntry]],
     *,
     busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    errors: list[bool] | None = None,
 ) -> list[ResumeEntry]:
     if db_path.name.lower() in _FORBIDDEN_DB_FILENAMES:
         return []
+    try:
+        exists = db_path.is_file()
+    except OSError:
+        if errors is not None:
+            errors.append(True)
+        return []
+    if not exists:
+        return []
     if not _has_valid_sqlite_header(db_path):
+        if errors is not None:
+            errors.append(True)
         return []
     conn: sqlite3.Connection | None = None
     try:
         conn = _open_readonly_sqlite_uri(db_path, busy_timeout_ms=busy_timeout_ms)
         return fn(conn)
     except (sqlite3.Error, OSError, ValueError, TypeError, LookupError):
+        if errors is not None:
+            errors.append(True)
         return []
     finally:
         if conn is not None:
@@ -280,19 +360,29 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
         cur.close()
 
 
-def _read_bounded_json_dict(path: Path) -> tuple[dict[str, Any] | None, float]:
+def _read_bounded_json_dict(
+    path: Path,
+    *,
+    errors: list[bool] | None = None,
+) -> tuple[dict[str, Any] | None, float]:
     try:
         if not path.is_file():
             return None, 0.0
         st = path.stat()
         if st.st_size <= 0 or st.st_size > _MAX_JSON_BYTES:
+            if errors is not None:
+                errors.append(True)
             return None, 0.0
         raw = path.read_bytes()
         data = json.loads(raw.decode("utf-8-sig"))
         if not isinstance(data, dict):
+            if errors is not None:
+                errors.append(True)
             return None, 0.0
         return data, _finite_float(st.st_mtime, 0.0)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        if errors is not None:
+            errors.append(True)
         return None, 0.0
 
 
@@ -366,16 +456,28 @@ def _resolve_default_local_dir() -> Path:
 class GlobalResumeHub:
     """Read-only, zero-side-effect aggregator of recent progress across public Studio workspaces."""
 
+    _DEFAULT_CACHE_PER_WS_LIMIT = 6
+    _MAX_RECORDED_PER_SCOPE = 32
+    _MAX_SCOPES = 16
+
     def __init__(
         self,
         app_data_dir: Path | str | None = None,
         *,
         local_data_dir: Path | str | None = None,
         busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+        cache_ttl_s: float = DEFAULT_CACHE_TTL_S,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._app_data_dir = Path(app_data_dir) if app_data_dir is not None else None
         self._local_data_dir = Path(local_data_dir) if local_data_dir is not None else None
         self._busy_timeout_ms = max(100, int(busy_timeout_ms or DEFAULT_SQLITE_BUSY_TIMEOUT_MS))
+        self._cache_ttl_s = max(0.0, _finite_float(cache_ttl_s, DEFAULT_CACHE_TTL_S))
+        self._clock: Callable[[], float] = clock if callable(clock) else time.monotonic
+        self._cache_lock = threading.RLock()
+        self._snapshot_cache: dict[tuple[str, str], tuple[float, int, tuple[ResumeEntry, ...]]] = {}
+        self._recorded: dict[tuple[str, str], dict[tuple[str, str], ResumeEntry]] = {}
+        self._removed: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
     def app_data_dir(self) -> Path:
         if self._app_data_dir is not None:
@@ -387,11 +489,105 @@ class GlobalResumeHub:
             return self._local_data_dir
         return _resolve_default_local_dir()
 
-    def list_cinema_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+    def _scope_key(self) -> tuple[str, str]:
+        return (str(self.app_data_dir()), str(self.local_data_dir()))
+
+    def invalidate(self) -> None:
+        """Invalidate the in-memory snapshot cache so the next ``list_recent()`` reloads from disk."""
+        with self._cache_lock:
+            self._snapshot_cache.clear()
+
+    def clear_cache(self) -> None:
+        """Alias for :meth:`invalidate`."""
+        self.invalidate()
+
+    def record(self, entry: ResumeEntry, *, explicit: bool = False) -> bool:
+        """Record an in-memory resume entry (zero disk writes) and invalidate the snapshot cache."""
+        if not isinstance(entry, ResumeEntry) or not entry.title or is_private_portal_entry(entry):
+            return False
+        target = entry
+        if explicit:
+            payload = dict(entry.payload)
+            payload["explicit"] = True
+            target = ResumeEntry(
+                workspace=entry.workspace,
+                item_id=entry.item_id,
+                title=entry.title,
+                subtitle=entry.subtitle,
+                progress_label=entry.progress_label,
+                position_value=entry.position_value,
+                updated_at=entry.updated_at,
+                payload=payload,
+            )
+            if is_private_portal_entry(target):
+                return False
+        scope = self._scope_key()
+        key = (target.workspace, target.item_id)
+        with self._cache_lock:
+            if len(self._recorded) >= self._MAX_SCOPES and scope not in self._recorded:
+                self._recorded.clear()
+                self._removed.clear()
+            rec_map = self._recorded.setdefault(scope, {})
+            rec_map[key] = target
+            if len(rec_map) > self._MAX_RECORDED_PER_SCOPE:
+                ranked = sorted(rec_map.items(), key=lambda kv: (-kv[1].updated_at, kv[0]))[: self._MAX_RECORDED_PER_SCOPE]
+                self._recorded[scope] = dict(ranked)
+            rem_set = self._removed.get(scope)
+            if rem_set is not None:
+                rem_set.discard(key)
+            self._snapshot_cache.pop(scope, None)
+        return True
+
+    def remove(self, workspace_or_entry: str | ResumeEntry, item_id: str | None = None) -> bool:
+        """Remove/hide a resume entry in memory (zero disk writes) and invalidate the snapshot cache."""
+        if isinstance(workspace_or_entry, ResumeEntry):
+            ws = workspace_or_entry.workspace.strip().lower()
+            iid = workspace_or_entry.item_id.strip()
+        else:
+            ws = str(workspace_or_entry or "").strip().lower()
+            iid = str(item_id or "").strip()
+        if not ws or not iid:
+            return False
+        scope = self._scope_key()
+        key = (ws, iid)
+        with self._cache_lock:
+            rec_map = self._recorded.get(scope)
+            if rec_map is not None:
+                rec_map.pop(key, None)
+            self._removed.setdefault(scope, set()).add(key)
+            self._snapshot_cache.pop(scope, None)
+        return True
+
+    def clear(self, workspace: str | None = None) -> None:
+        """Clear in-memory recorded/removed state and invalidate the snapshot cache (zero disk writes)."""
+        scope = self._scope_key()
+        ws_filter = str(workspace or "").strip().lower()
+        with self._cache_lock:
+            if not ws_filter:
+                self._recorded.pop(scope, None)
+                self._removed.pop(scope, None)
+            else:
+                rec_map = self._recorded.get(scope)
+                if rec_map is not None:
+                    for k in [k for k in rec_map if k[0] == ws_filter]:
+                        rec_map.pop(k, None)
+                rem_set = self._removed.get(scope)
+                if rem_set is not None:
+                    for k in [k for k in rem_set if k[0] == ws_filter]:
+                        rem_set.discard(k)
+            self._snapshot_cache.pop(scope, None)
+
+    def _read_cinema_candidates(
+        self,
+        *,
+        limit: int = 3,
+        errors: list[bool] | None = None,
+    ) -> list[ResumeEntry]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
         db_path = self.app_data_dir() / CINEMA_DB_FILENAME
+        scan_limit = max(cap * 4, 16)
 
         def _read(conn: sqlite3.Connection) -> list[ResumeEntry]:
             cols = _table_columns(conn, "watch_history")
@@ -423,13 +619,14 @@ class GlobalResumeHub:
                 f"SELECT {', '.join(select_cols)} FROM watch_history "
                 f"WHERE LENGTH(TRIM(title)) > 0 ORDER BY {order_col} DESC LIMIT ?"
             )
-            cur = conn.execute(sql, (cap * 2,))
+            cur = conn.execute(sql, (scan_limit,))
             try:
                 rows = cur.fetchall()
             finally:
                 cur.close()
 
-            out: list[ResumeEntry] = []
+            meaningful: list[ResumeEntry] = []
+            accidental: list[ResumeEntry] = []
             for row in rows:
                 r = dict(row)
                 title = _clean_text(r.get("title"), max_len=120)
@@ -458,6 +655,7 @@ class GlobalResumeHub:
                     dur_ms = max(0, _safe_int(r.get("duration_ms"), 0))
                     dur_s = round(dur_ms / 1000.0, 3)
 
+                progress_pct = round(min(100.0, (pos_ms / dur_ms) * 100.0), 2) if dur_ms > 0 else 0.0
                 ep_idx = max(0, _safe_int(r.get("episode_index"), 0))
                 ep_name = _clean_text(r.get("episode_name"), max_len=64)
                 route_name = _clean_text(r.get("route_name"), max_len=48)
@@ -487,6 +685,7 @@ class GlobalResumeHub:
                     "duration_ms": dur_ms,
                     "position_s": round(pos_s, 3),
                     "duration_s": round(dur_s, 3),
+                    "progress_pct": progress_pct,
                     "target_page": "cinema_watch",
                 }
                 entry = ResumeEntry(
@@ -500,14 +699,34 @@ class GlobalResumeHub:
                     payload=payload,
                 )
                 if not is_private_portal_entry(entry):
-                    out.append(entry)
-                    if len(out) >= cap:
+                    if is_accidental_video_click(entry):
+                        if len(accidental) < cap:
+                            accidental.append(entry)
+                    else:
+                        if len(meaningful) < cap:
+                            meaningful.append(entry)
+                    if len(meaningful) >= cap:
                         break
-            return out
+            return meaningful + accidental
 
-        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms)
+        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms, errors=errors)
 
-    def list_ebook_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+    def list_cinema_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        candidates = self._read_cinema_candidates(limit=cap)
+        meaningful = [e for e in candidates if not is_accidental_video_click(e)]
+        if meaningful:
+            return meaningful[:cap]
+        return candidates[:cap]
+
+    def _read_ebook_recent(
+        self,
+        *,
+        limit: int = 3,
+        errors: list[bool] | None = None,
+    ) -> list[ResumeEntry]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
@@ -670,7 +889,10 @@ class GlobalResumeHub:
                         break
             return out
 
-        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms)
+        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms, errors=errors)
+
+    def list_ebook_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+        return self._read_ebook_recent(limit=limit)
 
     def _entry_from_music_session_dict(self, data: dict[str, Any], fallback_ts: float) -> ResumeEntry | None:
         raw_queue = data.get("queue")
@@ -768,7 +990,12 @@ class GlobalResumeHub:
         )
         return None if is_private_portal_entry(entry) else entry
 
-    def _read_music_db_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+    def _read_music_db_recent(
+        self,
+        *,
+        limit: int = 3,
+        errors: list[bool] | None = None,
+    ) -> list[ResumeEntry]:
         db_path = self.app_data_dir() / MUSIC_DB_FILENAME
 
         def _read(conn: sqlite3.Connection) -> list[ResumeEntry]:
@@ -930,9 +1157,14 @@ class GlobalResumeHub:
                             break
             return results
 
-        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms)
+        return _query_readonly_sqlite(db_path, _read, busy_timeout_ms=self._busy_timeout_ms, errors=errors)
 
-    def list_music_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+    def _read_music_recent(
+        self,
+        *,
+        limit: int = 3,
+        errors: list[bool] | None = None,
+    ) -> list[ResumeEntry]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
@@ -940,7 +1172,7 @@ class GlobalResumeHub:
         seen_keys: set[str] = set()
 
         session_path = self.app_data_dir() / MUSIC_SESSION_FILENAME
-        sdata, smtime = _read_bounded_json_dict(session_path)
+        sdata, smtime = _read_bounded_json_dict(session_path, errors=errors)
         if sdata is not None:
             se = self._entry_from_music_session_dict(sdata, smtime)
             if se is not None:
@@ -948,7 +1180,7 @@ class GlobalResumeHub:
                 seen_keys.add(f"{se.title.lower()}|{se.item_id.lower()}")
 
         if len(collected) < cap:
-            for dbe in self._read_music_db_recent(limit=cap):
+            for dbe in self._read_music_db_recent(limit=cap, errors=errors):
                 dedup_k = f"{dbe.title.lower()}|{dbe.item_id.lower()}"
                 if dedup_k in seen_keys:
                     continue
@@ -960,6 +1192,9 @@ class GlobalResumeHub:
         collected.sort(key=lambda e: (-e.updated_at, e.item_id))
         return collected[:cap]
 
+    def list_music_recent(self, *, limit: int = 3) -> list[ResumeEntry]:
+        return self._read_music_recent(limit=limit)
+
     def _resolve_live_prefs_path(self) -> Path:
         app_cand = self.app_data_dir() / LIVE_PREFS_FILENAME
         if self._app_data_dir is not None and app_cand.is_file():
@@ -969,12 +1204,17 @@ class GlobalResumeHub:
             return loc_cand
         return app_cand
 
-    def list_live_recent(self, *, limit: int = 2) -> list[ResumeEntry]:
+    def _read_live_recent(
+        self,
+        *,
+        limit: int = 2,
+        errors: list[bool] | None = None,
+    ) -> list[ResumeEntry]:
         cap = max(0, int(limit))
         if cap == 0:
             return []
         prefs_path = self._resolve_live_prefs_path()
-        prefs, pmtime = _read_bounded_json_dict(prefs_path)
+        prefs, pmtime = _read_bounded_json_dict(prefs_path, errors=errors)
         if prefs is None:
             return []
 
@@ -1020,23 +1260,39 @@ class GlobalResumeHub:
         )
         return [] if is_private_portal_entry(entry) else [entry]
 
-    def list_recent(self, *, limit: int = 3, per_workspace_limit: int = 3) -> list[ResumeEntry]:
-        """Aggregate and rank recent resume entries across public Studio workspaces."""
-        cap = max(0, int(limit))
-        if cap == 0:
-            return []
-        ws_cap = max(1, min(12, int(per_workspace_limit)))
-        merged: list[ResumeEntry] = []
+    def list_live_recent(self, *, limit: int = 2) -> list[ResumeEntry]:
+        return self._read_live_recent(limit=limit)
+
+    def _build_snapshot(self, *, per_workspace_limit: int) -> tuple[tuple[ResumeEntry, ...], bool]:
+        errors: list[bool] = []
+        scope = self._scope_key()
+        with self._cache_lock:
+            recorded_copy = dict(self._recorded.get(scope, ()))
+            removed_copy = set(self._removed.get(scope, ()))
+
+        by_key: dict[tuple[str, str], ResumeEntry] = {}
         for batch in (
-            self.list_cinema_recent(limit=ws_cap),
-            self.list_ebook_recent(limit=ws_cap),
-            self.list_music_recent(limit=ws_cap),
-            self.list_live_recent(limit=min(2, ws_cap)),
+            self._read_cinema_candidates(limit=per_workspace_limit, errors=errors),
+            self._read_ebook_recent(limit=per_workspace_limit, errors=errors),
+            self._read_music_recent(limit=per_workspace_limit, errors=errors),
+            self._read_live_recent(limit=min(2, per_workspace_limit), errors=errors),
         ):
             for entry in batch:
                 if entry.workspace in PUBLIC_RESUME_WORKSPACES and entry.title and not is_private_portal_entry(entry):
-                    merged.append(entry)
+                    key = (entry.workspace, entry.item_id)
+                    if key in removed_copy:
+                        continue
+                    prev = by_key.get(key)
+                    if prev is None or entry.updated_at >= prev.updated_at:
+                        by_key[key] = entry
 
+        for key, entry in recorded_copy.items():
+            if key in removed_copy:
+                continue
+            if entry.workspace in PUBLIC_RESUME_WORKSPACES and entry.title and not is_private_portal_entry(entry):
+                by_key[key] = entry
+
+        merged = list(by_key.values())
         merged.sort(
             key=lambda e: (
                 -e.updated_at,
@@ -1044,7 +1300,39 @@ class GlobalResumeHub:
                 e.item_id,
             )
         )
-        return merged[:cap]
+        return tuple(merged), bool(errors)
+
+    def list_recent(
+        self,
+        *,
+        limit: int = 3,
+        per_workspace_limit: int = 3,
+        use_cache: bool = True,
+    ) -> list[ResumeEntry]:
+        """Aggregate and rank recent resume entries across public Studio workspaces."""
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        ws_cap = max(1, min(12, int(per_workspace_limit)))
+        scope = self._scope_key()
+        ttl = self._cache_ttl_s
+        if use_cache and ttl > 0.0:
+            now = self._clock()
+            with self._cache_lock:
+                cached = self._snapshot_cache.get(scope)
+                if cached is not None:
+                    cached_at, cached_ws_cap, raw_entries = cached
+                    if cached_ws_cap >= ws_cap and (now - cached_at) < ttl:
+                        return _select_top_resume_entries(raw_entries, limit=cap, per_workspace_limit=ws_cap)
+
+        fetch_cap = max(ws_cap, self._DEFAULT_CACHE_PER_WS_LIMIT) if (use_cache and ttl > 0.0) else ws_cap
+        raw_entries, had_errors = self._build_snapshot(per_workspace_limit=fetch_cap)
+        if use_cache and ttl > 0.0 and not had_errors:
+            with self._cache_lock:
+                if len(self._snapshot_cache) >= self._MAX_SCOPES and scope not in self._snapshot_cache:
+                    self._snapshot_cache.clear()
+                self._snapshot_cache[scope] = (self._clock(), fetch_cap, raw_entries)
+        return _select_top_resume_entries(raw_entries, limit=cap, per_workspace_limit=ws_cap)
 
     def latest(self) -> ResumeEntry | None:
         rows = self.list_recent(limit=1, per_workspace_limit=1)
@@ -1060,7 +1348,10 @@ def shared_global_resume_hub() -> GlobalResumeHub:
 
 
 __all__ = [
+    "ACCIDENTAL_VIDEO_MIN_POSITION_MS",
+    "ACCIDENTAL_VIDEO_MIN_PROGRESS_PCT",
     "CINEMA_DB_FILENAME",
+    "DEFAULT_CACHE_TTL_S",
     "DEFAULT_SQLITE_BUSY_TIMEOUT_MS",
     "EBOOK_DB_FILENAME",
     "GlobalResumeHub",
@@ -1070,6 +1361,7 @@ __all__ = [
     "PUBLIC_RESUME_WORKSPACES",
     "ResumeEntry",
     "format_duration_seconds",
+    "is_accidental_video_click",
     "is_private_portal_entry",
     "shared_global_resume_hub",
 ]

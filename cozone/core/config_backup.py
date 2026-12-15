@@ -1,6 +1,7 @@
 """Complete Redacted Configuration Capsule (v1.0 Schema 3 backup, inspection & restore)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
 import errno
@@ -16,7 +17,7 @@ import sqlite3
 import stat
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, Iterable
 from urllib.parse import parse_qsl, quote as _url_quote, urlencode, urlsplit, urlunsplit
 import zipfile
 
@@ -565,6 +566,18 @@ def _strip_user_profile_path(raw_path: str, *, root: Path | None = None) -> str:
     return norm.lstrip("/")
 
 
+def _has_embedded_secret(text: str) -> bool:
+    return bool(_BEARER_VALUE_RE.search(text) or _JWT_RE.search(text) or _KNOWN_SECRET_PREFIX_RE.search(text))
+
+
+def _sanitize_http_url(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    sp = urlsplit(s)
+    return _strip_url_secrets(s) if sp.scheme.lower() in ("http", "https") else ""
+
+
 def _strip_url_secrets(
     url: str,
     *,
@@ -608,7 +621,7 @@ def _strip_url_secrets(
                     continue
             elif kl in _SENSITIVE_QUERY_KEYS or _is_sensitive_key_name(kl):
                 continue
-            elif _BEARER_VALUE_RE.search(v) or _JWT_RE.search(v) or _KNOWN_SECRET_PREFIX_RE.search(v):
+            elif _has_embedded_secret(v):
                 continue
             kept.append((k, v))
         clean_query = urlencode(kept, doseq=True, safe="{}" if preserve_braces else "")
@@ -623,9 +636,7 @@ def _sanitize_header_mapping(raw_headers: dict) -> dict[str, Any]:
         kl = ks.lower()
         if not ks or kl in _EBOOK_SENSITIVE_SOURCE_KEYS or _is_sensitive_key_name(kl):
             continue
-        if isinstance(hv, str) and (
-            _BEARER_VALUE_RE.search(hv) or _JWT_RE.search(hv) or _KNOWN_SECRET_PREFIX_RE.search(hv)
-        ):
+        if isinstance(hv, str) and _has_embedded_secret(hv):
             continue
         cleaned[ks] = copy.deepcopy(hv)
     return cleaned
@@ -663,7 +674,7 @@ def _sanitize_ebook_url(raw_url: str) -> str:
             if sub_h:
                 clean_opt[ks] = sub_h
         elif isinstance(ov, str):
-            if _BEARER_VALUE_RE.search(ov) or _JWT_RE.search(ov) or _KNOWN_SECRET_PREFIX_RE.search(ov):
+            if _has_embedded_secret(ov):
                 continue
             clean_opt[ks] = _strip_url_secrets(ov, preserve_braces=True) if "://" in ov else ov
         elif isinstance(ov, dict):
@@ -704,7 +715,7 @@ def _sanitize_custom_ebook_source(raw: dict, *, root: Path | None = None) -> dic
             continue
         if isinstance(v, str):
             sv = v.strip()
-            if _BEARER_VALUE_RE.search(sv) or _JWT_RE.search(sv) or _KNOWN_SECRET_PREFIX_RE.search(sv):
+            if _has_embedded_secret(sv):
                 if "://" in sv:
                     out[ks] = _sanitize_ebook_url(sv)
                 continue
@@ -730,7 +741,7 @@ def _sanitize_custom_ebook_source(raw: dict, *, root: Path | None = None) -> dic
                     if sub is not None:
                         cleaned_list.append(sub)
                 elif isinstance(item, str):
-                    if _BEARER_VALUE_RE.search(item) or _JWT_RE.search(item):
+                    if _has_embedded_secret(item):
                         continue
                     cleaned_list.append(_sanitize_ebook_url(item) if "://" in item else item)
                 else:
@@ -922,10 +933,10 @@ def _redact_music_track_dict(raw: dict) -> dict:
         if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or kl in _EPHEMERAL_MEDIA_KEYS or _is_sensitive_key_name(kl):
             continue
         if kl in ("cover_url", "pic_url", "artwork_url"):
-            if isinstance(v, str) and v.strip():
-                sp = urlsplit(v.strip())
-                if sp.scheme.lower() in ("http", "https"):
-                    out[ks] = _strip_url_secrets(v)
+            if isinstance(v, str):
+                safe_u = _sanitize_http_url(v)
+                if safe_u:
+                    out[ks] = safe_u
             continue
         if kl == "url":
             # Never keep local paths or ephemeral signed stream URLs in music track snapshots.
@@ -946,8 +957,7 @@ def _redact_music_last_session(data: dict) -> dict:
         elif kl in ("current", "active_track", "track") and isinstance(v, dict):
             cleaned[ks] = _redact_music_track_dict(v)
         elif kl == "cover_url" and isinstance(v, str):
-            sp = urlsplit(v.strip())
-            cleaned[ks] = _strip_url_secrets(v) if sp.scheme.lower() in ("http", "https") else ""
+            cleaned[ks] = _sanitize_http_url(v)
         else:
             cleaned[ks] = copy.deepcopy(v)
     return cleaned
@@ -1126,8 +1136,12 @@ def _reject_reparse_path(path: Path, *, context: str = "路径") -> Path:
     return path
 
 
+def _is_safe_regular_file(path: Path) -> bool:
+    return not _is_reparse_or_link(path) and not _has_reparse_ancestor(path) and path.is_file()
+
+
 def _read_json(path: Path) -> dict | list | None:
-    if _is_reparse_or_link(path) or _has_reparse_ancestor(path) or not path.is_file():
+    if not _is_safe_regular_file(path):
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -1283,6 +1297,49 @@ def _connect_sqlite_readonly(db_path: Path, *, busy_timeout_ms: int = _SQLITE_BU
     return conn
 
 
+@contextmanager
+def _readonly_sqlite_snapshot(db_path: Path):
+    conn = _connect_sqlite_readonly(db_path)
+    try:
+        _sql_exec_close(conn, "BEGIN")
+        yield conn
+    finally:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        conn.close()
+
+
+def _export_sanitized_kv_prefs(
+    conn: sqlite3.Connection,
+    table: str,
+    *,
+    root: Path,
+    include_sensitive: bool,
+) -> dict[str, str]:
+    prefs: dict[str, str] = {}
+    try:
+        pref_rows = _sql_exec_close(conn, f"SELECT key, value FROM {table} ORDER BY key ASC")
+    except sqlite3.Error:
+        return prefs
+    for pr in pref_rows:
+        pk = str(pr["key"] or "").strip()
+        pv = str(pr["value"] or "")
+        if not pk or _is_sensitive_key_name(pk):
+            continue
+        if not include_sensitive:
+            if _has_embedded_secret(pv):
+                continue
+            if pv.strip().lower().startswith(("http://", "https://")):
+                pv = _strip_url_secrets(pv)
+            elif _USER_PROFILE_PREFIX_RE.match(pv) or _WINDOWS_DRIVE_PREFIX_RE.match(pv):
+                pv = _strip_user_profile_path(pv, root=root)
+        prefs[pk] = pv
+    return prefs
+
+
 def _remove_sqlite_sidecars(db_path: Path) -> None:
     for suf in _SQLITE_SIDECAR_SUFFIXES:
         side = Path(f"{db_path}{suf}")
@@ -1291,7 +1348,7 @@ def _remove_sqlite_sidecars(db_path: Path) -> None:
 
 
 def _seed_staged_db_from_existing(target_db: Path, staged_db: Path) -> None:
-    if _is_reparse_or_link(target_db) or _has_reparse_ancestor(target_db) or not target_db.is_file():
+    if not _is_safe_regular_file(target_db):
         return
     src_conn: sqlite3.Connection | None = None
     dst_conn: sqlite3.Connection | None = None
@@ -1398,6 +1455,37 @@ def _restore_file_from_backup(backup_path: Path, dst: Path) -> None:
         _durable._sync(fh.fileno())
 
 
+def _restore_or_unlink(snap: Path | None, dst: Path) -> None:
+    if snap is not None and snap.is_file():
+        try:
+            _restore_file_from_backup(snap, dst)
+        except OSError:
+            pass
+    else:
+        try:
+            if os.path.lexists(dst):
+                os.unlink(dst)
+        except OSError:
+            pass
+
+
+def _run_staged_import(
+    root: Path,
+    context: str,
+    stage_fn: Callable[[Path], tuple[int, list[_StagedTarget]]],
+) -> int:
+    _reject_reparse_path(root, context=context)
+    root.mkdir(parents=True, exist_ok=True)
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    try:
+        count, staged = stage_fn(stage_dir)
+        if staged:
+            _commit_staged_targets(staged, stage_dir / "_rollback")
+        return count
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path) -> None:
     """Atomically commit staged JSON and SQLite DB files with full rollback (including WAL/SHM sidecars)."""
     rollback_dir.mkdir(parents=True, exist_ok=True)
@@ -1465,44 +1553,19 @@ def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path
                         except OSError:
                             pass
             else:
-                snap_main = rec.backups.get("")
-                if snap_main is not None and snap_main.is_file():
-                    try:
-                        _restore_file_from_backup(snap_main, rec.dst)
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        if os.path.lexists(rec.dst):
-                            os.unlink(rec.dst)
-                    except OSError:
-                        pass
-                bak_p = _durable.bak_path(rec.dst)
-                snap_bak = rec.backups.get(_durable.BAK_SUFFIX)
-                if snap_bak is not None and snap_bak.is_file():
-                    try:
-                        _restore_file_from_backup(snap_bak, bak_p)
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        if os.path.lexists(bak_p):
-                            os.unlink(bak_p)
-                    except OSError:
-                        pass
+                _restore_or_unlink(rec.backups.get(""), rec.dst)
+                _restore_or_unlink(rec.backups.get(_durable.BAK_SUFFIX), _durable.bak_path(rec.dst))
         raise
 
 
 def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
     _reject_reparse_path(root, context="影院配置目录")
     db_path = root / CINEMA_DB_FILENAME
-    if _is_reparse_or_link(db_path) or _has_reparse_ancestor(db_path) or not db_path.is_file():
+    if not _is_safe_regular_file(db_path):
         return None
     result: dict[str, list[dict]] = {}
     try:
-        conn = _connect_sqlite_readonly(db_path)
-        try:
-            _sql_exec_close(conn, "BEGIN")
+        with _readonly_sqlite_snapshot(db_path) as conn:
             for table, cols in _CINEMA_TABLES.items():
                 order_clause = " ORDER BY item_key ASC" if "item_key" in cols else ""
                 try:
@@ -1518,13 +1581,6 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
                                 rec[uk] = _strip_url_secrets(rec[uk])
                     items.append(rec)
                 result[table] = items
-        finally:
-            try:
-                if conn.in_transaction:
-                    conn.rollback()
-            except sqlite3.Error:
-                pass
-            conn.close()
     except sqlite3.Error:
         return None
     if not any(result.values()):
@@ -1579,16 +1635,12 @@ def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _
 def _import_cinema_state(root: Path, data: dict) -> int:
     if not isinstance(data, dict):
         return 0
-    _reject_reparse_path(root, context="影院配置目录")
-    root.mkdir(parents=True, exist_ok=True)
-    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
-    try:
-        count, staged = _stage_cinema_state(root, stage_dir, data)
-        if staged is not None:
-            _commit_staged_targets([staged], stage_dir / "_rollback")
-        return count
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _stage(stage_dir: Path) -> tuple[int, list[_StagedTarget]]:
+        cnt, st = _stage_cinema_state(root, stage_dir, data)
+        return cnt, ([st] if st is not None else [])
+
+    return _run_staged_import(root, "影院配置目录", _stage)
 
 
 def _sanitize_playlist_dict(raw: dict) -> dict | None:
@@ -1603,8 +1655,7 @@ def _sanitize_playlist_dict(raw: dict) -> dict | None:
         if kl in ("tracks", "items", "songs") and isinstance(v, list):
             cleaned[ks] = [_redact_music_track_dict(t) for t in v if isinstance(t, dict)]
         elif kl == "cover_url" and isinstance(v, str) and v.strip():
-            sp = urlsplit(v.strip())
-            cleaned[ks] = _strip_url_secrets(v) if sp.scheme.lower() in ("http", "https") else ""
+            cleaned[ks] = _sanitize_http_url(v)
         else:
             cleaned[ks] = copy.deepcopy(v)
     return cleaned if cleaned else None
@@ -1618,11 +1669,9 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
     prefs: dict[str, str] = {}
     playlists: list[dict[str, Any]] = []
 
-    if not _is_reparse_or_link(db_path) and not _has_reparse_ancestor(db_path) and db_path.is_file():
+    if _is_safe_regular_file(db_path):
         try:
-            conn = _connect_sqlite_readonly(db_path)
-            try:
-                _sql_exec_close(conn, "BEGIN")
+            with _readonly_sqlite_snapshot(db_path) as conn:
                 try:
                     fav_rows = _sql_exec_close(
                         conn,
@@ -1702,13 +1751,6 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                             sp = _sanitize_playlist_dict(row_dict)
                             if sp is not None:
                                 playlists.append(sp)
-            finally:
-                try:
-                    if conn.in_transaction:
-                        conn.rollback()
-                except sqlite3.Error:
-                    pass
-                conn.close()
         except sqlite3.Error:
             pass
 
@@ -1879,21 +1921,16 @@ def _stage_music_library_state(
 def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist_file: bool = False) -> int:
     if not isinstance(data, dict):
         return 0
-    _reject_reparse_path(root, context="音乐配置目录")
-    root.mkdir(parents=True, exist_ok=True)
-    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
-    try:
-        count, staged = _stage_music_library_state(
+    return _run_staged_import(
+        root,
+        "音乐配置目录",
+        lambda stage_dir: _stage_music_library_state(
             root,
             stage_dir,
             data,
             has_separate_playlist_file=has_separate_playlist_file,
-        )
-        if staged:
-            _commit_staged_targets(staged, stage_dir / "_rollback")
-        return count
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        ),
+    )
 
 
 def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
@@ -1904,11 +1941,9 @@ def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) 
     tables_data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in _EBOOK_TABLES}
     reader_prefs: dict[str, str] = {}
 
-    if not _is_reparse_or_link(db_path) and not _has_reparse_ancestor(db_path) and db_path.is_file():
+    if _is_safe_regular_file(db_path):
         try:
-            conn = _connect_sqlite_readonly(db_path)
-            try:
-                _sql_exec_close(conn, "BEGIN")
+            with _readonly_sqlite_snapshot(db_path) as conn:
                 ebook_orders: dict[str, str] = {
                     "books": "book_id ASC",
                     "reading_progress": "book_id ASC",
@@ -1950,30 +1985,9 @@ def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) 
                         items.append(rec)
                     tables_data[table] = items
 
-                try:
-                    pref_rows = _sql_exec_close(conn, "SELECT key, value FROM reader_prefs ORDER BY key ASC")
-                except sqlite3.Error:
-                    pref_rows = []
-                for pr in pref_rows:
-                    pk = str(pr["key"] or "").strip()
-                    pv = str(pr["value"] or "")
-                    if not pk or _is_sensitive_key_name(pk):
-                        continue
-                    if not include_sensitive:
-                        if _BEARER_VALUE_RE.search(pv) or _JWT_RE.search(pv) or _KNOWN_SECRET_PREFIX_RE.search(pv):
-                            continue
-                        if pv.strip().lower().startswith(("http://", "https://")):
-                            pv = _strip_url_secrets(pv)
-                        elif _USER_PROFILE_PREFIX_RE.match(pv) or _WINDOWS_DRIVE_PREFIX_RE.match(pv):
-                            pv = _strip_user_profile_path(pv, root=root)
-                    reader_prefs[pk] = pv
-            finally:
-                try:
-                    if conn.in_transaction:
-                        conn.rollback()
-                except sqlite3.Error:
-                    pass
-                conn.close()
+                reader_prefs = _export_sanitized_kv_prefs(
+                    conn, "reader_prefs", root=root, include_sensitive=include_sensitive
+                )
         except sqlite3.Error:
             pass
 
@@ -2373,30 +2387,23 @@ def _stage_ebook_library_state(
 def _import_ebook_library_state(root: Path, data: dict) -> int:
     if not isinstance(data, dict):
         return 0
-    _reject_reparse_path(root, context="电子书配置目录")
-    root.mkdir(parents=True, exist_ok=True)
-    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
-    try:
-        count, staged = _stage_ebook_library_state(root, stage_dir, data)
-        if staged:
-            _commit_staged_targets(staged, stage_dir / "_rollback")
-        return count
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+    return _run_staged_import(
+        root,
+        "电子书配置目录",
+        lambda stage_dir: _stage_ebook_library_state(root, stage_dir, data),
+    )
 
 
 def _export_comic_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
     """Snapshot comic shelf, reading progress & non-sensitive prefs from comic_state.db (read-only URI)."""
     _reject_reparse_path(root, context="漫画配置目录")
     db_path = root / COMIC_STATE_DB_FILENAME
-    if _is_reparse_or_link(db_path) or _has_reparse_ancestor(db_path) or not db_path.is_file():
+    if not _is_safe_regular_file(db_path):
         return None
     tables_data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in _COMIC_TABLES}
     prefs: dict[str, str] = {}
     try:
-        conn = _connect_sqlite_readonly(db_path)
-        try:
-            _sql_exec_close(conn, "BEGIN")
+        with _readonly_sqlite_snapshot(db_path) as conn:
             for table, cols in _COMIC_TABLES.items():
                 ord_sql = " ORDER BY source ASC, id ASC" if ("source" in cols and "id" in cols) else ""
                 try:
@@ -2418,30 +2425,7 @@ def _export_comic_state(root: Path, *, include_sensitive: bool = False) -> dict 
                     items.append(rec)
                 tables_data[table] = items
 
-            try:
-                pref_rows = _sql_exec_close(conn, "SELECT key, value FROM prefs ORDER BY key ASC")
-            except sqlite3.Error:
-                pref_rows = []
-            for pr in pref_rows:
-                pk = str(pr["key"] or "").strip()
-                pv = str(pr["value"] or "")
-                if not pk or _is_sensitive_key_name(pk):
-                    continue
-                if not include_sensitive:
-                    if _BEARER_VALUE_RE.search(pv) or _JWT_RE.search(pv) or _KNOWN_SECRET_PREFIX_RE.search(pv):
-                        continue
-                    if pv.strip().lower().startswith(("http://", "https://")):
-                        pv = _strip_url_secrets(pv)
-                    elif _USER_PROFILE_PREFIX_RE.match(pv) or _WINDOWS_DRIVE_PREFIX_RE.match(pv):
-                        pv = _strip_user_profile_path(pv, root=root)
-                prefs[pk] = pv
-        finally:
-            try:
-                if conn.in_transaction:
-                    conn.rollback()
-            except sqlite3.Error:
-                pass
-            conn.close()
+            prefs = _export_sanitized_kv_prefs(conn, "prefs", root=root, include_sensitive=include_sensitive)
     except sqlite3.Error:
         return None
     if not any(tables_data.values()) and not prefs:
@@ -2564,16 +2548,12 @@ def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _S
 def _import_comic_state(root: Path, data: dict) -> int:
     if not isinstance(data, dict):
         return 0
-    _reject_reparse_path(root, context="漫画配置目录")
-    root.mkdir(parents=True, exist_ok=True)
-    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
-    try:
-        count, staged = _stage_comic_state(root, stage_dir, data)
-        if staged is not None:
-            _commit_staged_targets([staged], stage_dir / "_rollback")
-        return count
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _stage(stage_dir: Path) -> tuple[int, list[_StagedTarget]]:
+        cnt, st = _stage_comic_state(root, stage_dir, data)
+        return cnt, ([st] if st is not None else [])
+
+    return _run_staged_import(root, "漫画配置目录", _stage)
 
 
 def _task_record_id(rec: dict) -> str:
@@ -2808,6 +2788,25 @@ def _count_section_items(fname: str, data: Any) -> int:
     return 0
 
 
+def _validate_dict_table_section(
+    fname: str,
+    data: Any,
+    *,
+    list_tables: Iterable[str] = (),
+    dict_keys: Iterable[str] = (),
+) -> None:
+    if not isinstance(data, dict):
+        raise ValueError(f"{fname} 格式无效：必须是 JSON 对象")
+    for tbl in list_tables:
+        if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
+            raise ValueError(f"{fname} 表 {tbl} 必须是数组")
+        if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
+            raise ValueError(f"{fname} 表 {tbl} 行必须是对象")
+    for map_k in dict_keys:
+        if map_k in data and data[map_k] is not None and not isinstance(data[map_k], dict):
+            raise ValueError(f"{fname} {map_k} 必须是对象")
+
+
 def _validate_and_normalize_bundle(
     bundle: Any,
     *,
@@ -2847,13 +2846,7 @@ def _validate_and_normalize_bundle(
                 raise ValueError("settings.json 格式无效：必须是 JSON 对象")
             validated.append((fname, _redact_settings(data, strip_machine_paths=False)))
         elif fname == _CINEMA_STATE_VIRTUAL:
-            if not isinstance(data, dict):
-                raise ValueError("cinema_state.json 格式无效：必须是 JSON 对象")
-            for tbl in _CINEMA_TABLES:
-                if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
-                    raise ValueError(f"cinema_state.json 表 {tbl} 必须是数组")
-                if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
-                    raise ValueError(f"cinema_state.json 表 {tbl} 行必须是对象")
+            _validate_dict_table_section(fname, data, list_tables=_CINEMA_TABLES)
             validated.append((fname, data))
         elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
             if not isinstance(data, dict):
@@ -2866,27 +2859,15 @@ def _validate_and_normalize_bundle(
                 raise ValueError("music_library_state.json prefs 必须是对象")
             validated.append((fname, data))
         elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
-            if not isinstance(data, dict):
-                raise ValueError("ebook_library_state.json 格式无效：必须是 JSON 对象")
-            for tbl in (*_EBOOK_TABLES.keys(), "custom_sources"):
-                if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
-                    raise ValueError(f"ebook_library_state.json 表 {tbl} 必须是数组")
-                if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
-                    raise ValueError(f"ebook_library_state.json 表 {tbl} 行必须是对象")
-            for map_k in ("reader_prefs", "source_enabled"):
-                if map_k in data and data[map_k] is not None and not isinstance(data[map_k], dict):
-                    raise ValueError(f"ebook_library_state.json {map_k} 必须是对象")
+            _validate_dict_table_section(
+                fname,
+                data,
+                list_tables=(*_EBOOK_TABLES.keys(), "custom_sources"),
+                dict_keys=("reader_prefs", "source_enabled"),
+            )
             validated.append((fname, copy.deepcopy(data)))
         elif fname == _COMIC_STATE_VIRTUAL:
-            if not isinstance(data, dict):
-                raise ValueError("comic_state.json 格式无效：必须是 JSON 对象")
-            for tbl in _COMIC_TABLES:
-                if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
-                    raise ValueError(f"comic_state.json 表 {tbl} 必须是数组")
-                if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
-                    raise ValueError(f"comic_state.json 表 {tbl} 行必须是对象")
-            if "prefs" in data and data["prefs"] is not None and not isinstance(data["prefs"], dict):
-                raise ValueError("comic_state.json prefs 必须是对象")
+            _validate_dict_table_section(fname, data, list_tables=_COMIC_TABLES, dict_keys=("prefs",))
             validated.append((fname, copy.deepcopy(data)))
         elif fname == TASKS_SNAPSHOT_FILENAME:
             if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
@@ -3103,37 +3084,19 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
                             row["url"] = _strip_url_secrets(row["url"])
             bundle["files"][fname] = data
 
-    cinema_state = _export_cinema_state(root, include_sensitive=include_sensitive)
-    if cinema_state is not None:
-        bundle["files"][_CINEMA_STATE_VIRTUAL] = cinema_state
-    else:
-        fallback_cs = _read_json(root / _CINEMA_STATE_VIRTUAL)
-        if isinstance(fallback_cs, dict):
-            bundle["files"][_CINEMA_STATE_VIRTUAL] = fallback_cs
-
-    music_lib_state = _export_music_library_state(root, include_sensitive=include_sensitive)
-    if music_lib_state is not None:
-        bundle["files"][_MUSIC_LIBRARY_STATE_VIRTUAL] = music_lib_state
-    else:
-        fallback_ms = _read_json(root / _MUSIC_LIBRARY_STATE_VIRTUAL)
-        if isinstance(fallback_ms, dict):
-            bundle["files"][_MUSIC_LIBRARY_STATE_VIRTUAL] = fallback_ms
-
-    ebook_lib_state = _export_ebook_library_state(root, include_sensitive=include_sensitive)
-    if ebook_lib_state is not None:
-        bundle["files"][_EBOOK_LIBRARY_STATE_VIRTUAL] = ebook_lib_state
-    else:
-        fallback_eb = _read_json(root / _EBOOK_LIBRARY_STATE_VIRTUAL)
-        if isinstance(fallback_eb, dict):
-            bundle["files"][_EBOOK_LIBRARY_STATE_VIRTUAL] = fallback_eb
-
-    comic_state = _export_comic_state(root, include_sensitive=include_sensitive)
-    if comic_state is not None:
-        bundle["files"][_COMIC_STATE_VIRTUAL] = comic_state
-    else:
-        fallback_cm = _read_json(root / _COMIC_STATE_VIRTUAL)
-        if isinstance(fallback_cm, dict):
-            bundle["files"][_COMIC_STATE_VIRTUAL] = fallback_cm
+    for virtual_name, exporter in (
+        (_CINEMA_STATE_VIRTUAL, _export_cinema_state),
+        (_MUSIC_LIBRARY_STATE_VIRTUAL, _export_music_library_state),
+        (_EBOOK_LIBRARY_STATE_VIRTUAL, _export_ebook_library_state),
+        (_COMIC_STATE_VIRTUAL, _export_comic_state),
+    ):
+        exported_state = exporter(root, include_sensitive=include_sensitive)
+        if exported_state is not None:
+            bundle["files"][virtual_name] = exported_state
+        else:
+            fallback_state = _read_json(root / virtual_name)
+            if isinstance(fallback_state, dict):
+                bundle["files"][virtual_name] = fallback_state
 
     tasks_snapshot, export_summary = _export_tasks_snapshot(root, include_sensitive=include_sensitive)
     if tasks_snapshot is not None:
@@ -3360,8 +3323,6 @@ def export_migration_capsule(
     """Export a portable Full Migration Capsule as a ``.zip`` archive or ``.json`` file via atomic replace."""
     dest = _reject_reparse_path(Path(dest_path), context="导出目标路径")
     bundle = export_config_bundle(base_dir=base_dir, include_sensitive=include_sensitive)
-    if not include_sensitive:
-        validate_export_bundle(bundle)
     if dest.suffix.lower() == ".zip":
         sorted_files = sorted(bundle["files"].keys())
         section_counts = {k: _count_section_items(k, bundle["files"][k]) for k in sorted_files}

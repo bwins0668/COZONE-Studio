@@ -56,7 +56,7 @@ from .db_detail_sections import ensure_wcag_fg
 from .javdb_auth_panel import _clean_single_line, _make_button
 from .javdb_web_bridge import redact_portal_text
 from .motion import motion_enabled
-from .theme import studio_theme
+from .theme import TOKENS, studio_theme
 from .widgets import _bind_theme_changed, polish_studio_dialog, style_dialog_buttons
 
 _log = logging.getLogger(__name__)
@@ -371,6 +371,7 @@ class JavdbLoginDialog(QDialog):
         cookie_verifier: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._closing = False
         self.setObjectName("javdbAccountLoginDialog")
         self.setWindowTitle("登录官方账号")
         self.setModal(True)
@@ -392,13 +393,13 @@ class JavdbLoginDialog(QDialog):
         self._captcha_movie: QMovie | None = None
         self._spinner: QVariantAnimation | None = None
         self._busy = False
-        self._closing = False
         self._pending_mode = "password"
         self._pending_username = ""
         self._pending_device_uuid = ""
         self._unbind_theme: Any = None
 
         root = QVBoxLayout(self)
+        self._root_layout = root
         polish_studio_dialog(
             self,
             root,
@@ -409,6 +410,7 @@ class JavdbLoginDialog(QDialog):
         )
 
         mode_row = QHBoxLayout()
+        self._mode_row = mode_row
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(6)
         self.mode_password_btn = _make_button(
@@ -416,7 +418,7 @@ class JavdbLoginDialog(QDialog):
         )
         self.mode_password_btn.setCheckable(True)
         self.mode_password_btn.setChecked(True)
-        self.mode_password_btn.setFixedHeight(28)
+        self.mode_password_btn.setMinimumHeight(28)
         self.mode_password_btn.setToolTip("使用账号和密码登录")
         self.mode_password_btn.clicked.connect(lambda: self.set_login_mode("password"))
 
@@ -425,7 +427,7 @@ class JavdbLoginDialog(QDialog):
         )
         self.mode_token_btn.setCheckable(True)
         self.mode_token_btn.setChecked(False)
-        self.mode_token_btn.setFixedHeight(28)
+        self.mode_token_btn.setMinimumHeight(28)
         self.mode_token_btn.setToolTip("使用官方访问令牌登录")
         self.mode_token_btn.clicked.connect(lambda: self.set_login_mode("token"))
 
@@ -434,7 +436,7 @@ class JavdbLoginDialog(QDialog):
         )
         self.mode_cookie_btn.setCheckable(True)
         self.mode_cookie_btn.setChecked(False)
-        self.mode_cookie_btn.setFixedHeight(28)
+        self.mode_cookie_btn.setMinimumHeight(28)
         self.mode_cookie_btn.setToolTip("粘贴浏览器 Cookie 登录")
         self.mode_cookie_btn.clicked.connect(lambda: self.set_login_mode("cookie"))
 
@@ -447,6 +449,7 @@ class JavdbLoginDialog(QDialog):
         card = QFrame(self)
         card.setObjectName("studioSurfaceCard")
         card_outer = QVBoxLayout(card)
+        self._card_outer = card_outer
         card_outer.setContentsMargins(14, 10, 14, 10)
         card_outer.setSpacing(0)
         root.addWidget(card)
@@ -454,8 +457,12 @@ class JavdbLoginDialog(QDialog):
         self._password_panel = QWidget(card)
         self._password_panel.setObjectName("javdbPasswordPanel")
         card_form = QFormLayout(self._password_panel)
+        self._card_form = card_form
         card_form.setContentsMargins(0, 0, 0, 0)
-        card_form.setSpacing(6)
+        card_form.setHorizontalSpacing(10)
+        card_form.setVerticalSpacing(8)
+        card_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        card_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.username_edit = QLineEdit(self._password_panel)
         self.username_edit.setObjectName("javdbAccountField")
@@ -486,6 +493,7 @@ class JavdbLoginDialog(QDialog):
         self._captcha_row = QWidget(self._password_panel)
         self._captcha_row.setObjectName("javdbCaptchaRow")
         captcha_layout = QHBoxLayout(self._captcha_row)
+        self._captcha_layout = captcha_layout
         captcha_layout.setContentsMargins(0, 0, 0, 0)
         captcha_layout.setSpacing(6)
 
@@ -544,8 +552,12 @@ class JavdbLoginDialog(QDialog):
         self._token_panel = QWidget(card)
         self._token_panel.setObjectName("javdbTokenPanel")
         token_form = QFormLayout(self._token_panel)
+        self._token_form = token_form
         token_form.setContentsMargins(0, 0, 0, 0)
-        token_form.setSpacing(6)
+        token_form.setHorizontalSpacing(10)
+        token_form.setVerticalSpacing(8)
+        token_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        token_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.token_edit = QLineEdit(self._token_panel)
         self.token_edit.setObjectName("javdbTokenField")
@@ -575,6 +587,7 @@ class JavdbLoginDialog(QDialog):
         self._cookie_panel = QWidget(card)
         self._cookie_panel.setObjectName("javdbCookiePanel")
         cookie_layout = QVBoxLayout(self._cookie_panel)
+        self._cookie_layout = cookie_layout
         cookie_layout.setContentsMargins(0, 0, 0, 0)
         cookie_layout.setSpacing(6)
 
@@ -631,6 +644,7 @@ class JavdbLoginDialog(QDialog):
         self._upgrade_bar = QWidget(self)
         self._upgrade_bar.setObjectName("javdbUpgradeActions")
         upgrade_layout = QHBoxLayout(self._upgrade_bar)
+        self._upgrade_layout = upgrade_layout
         upgrade_layout.setContentsMargins(0, 0, 0, 0)
         upgrade_layout.setSpacing(6)
 
@@ -677,6 +691,7 @@ class JavdbLoginDialog(QDialog):
         root.addWidget(divider)
 
         btn_row = QHBoxLayout()
+        self._btn_row = btn_row
         btn_row.setSpacing(8)
         self.web_login_btn = _make_button(
             self, "内置网页登录", object_name="javdbWebLoginBtn", pill=True
@@ -845,11 +860,86 @@ class JavdbLoginDialog(QDialog):
             return
         self.web_login_requested.emit()
 
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if (
+            not getattr(self, "_closing", False)
+            and hasattr(self, "_card_form")
+            and event is not None
+            and event.type() == QEvent.Type.FontChange
+        ):
+            self._apply_hidpi_spacing()
+
+    def _hidpi_scale(self) -> float:
+        raw_pct = int(getattr(studio_theme, "scale_pct", 100) or 100)
+        ui_scale = max(100, min(150, raw_pct)) / 100.0
+        try:
+            dpr = float(self.devicePixelRatioF() or 1.0)
+        except Exception:
+            dpr = 1.0
+        dpr_scale = min(1.35, 1.0 + (dpr - 1.0) * 0.4) if dpr >= 1.4 else 1.0
+        fm_h = max(12, self.fontMetrics().height())
+        fm_scale = 1.0 if fm_h <= 18 else min(1.5, fm_h / 16.0)
+        return max(ui_scale, dpr_scale, fm_scale)
+
+    def _apply_hidpi_spacing(self) -> None:
+        """Scale form margins, row spacing, and control heights cleanly for 100%-150% HiDPI."""
+        if self._closing:
+            return
+        scale = self._hidpi_scale()
+        hi = scale > 1.05
+
+        def _dp(base: int) -> int:
+            return base if not hi else max(base, int(round(base * scale)))
+
+        self._root_layout.setContentsMargins(_dp(18), _dp(12), _dp(18), _dp(12))
+        self._root_layout.setSpacing(_dp(8))
+        self._mode_row.setSpacing(_dp(6))
+        self._card_outer.setContentsMargins(_dp(14), _dp(10), _dp(14), _dp(10))
+        self._card_form.setHorizontalSpacing(_dp(10))
+        self._card_form.setVerticalSpacing(_dp(8))
+        self._token_form.setHorizontalSpacing(_dp(10))
+        self._token_form.setVerticalSpacing(_dp(8))
+        self._cookie_layout.setSpacing(_dp(6))
+        self._captcha_layout.setSpacing(_dp(6))
+        self._upgrade_layout.setSpacing(_dp(6))
+        self._btn_row.setSpacing(_dp(8))
+
+        mode_h = _dp(28)
+        for btn in (self.mode_password_btn, self.mode_token_btn, self.mode_cookie_btn):
+            btn.setMinimumHeight(mode_h)
+            btn.setMaximumHeight(max(mode_h + 10, 48))
+
+        field_h = _dp(32)
+        self.username_edit.setMinimumHeight(field_h)
+        self.password_edit.setMinimumHeight(field_h)
+        self.token_edit.setMinimumHeight(field_h)
+        self.captcha_edit.setMinimumHeight(_dp(34))
+        self.captcha_refresh_btn.setMinimumHeight(field_h)
+
+        cap_scale = min(scale, 1.35)
+        self.captcha_image_label.setFixedSize(
+            int(round(128 * cap_scale)),
+            int(round(42 * cap_scale)),
+        )
+        self.cookie_input.setMinimumHeight(_dp(76))
+        self.cookie_input.setMaximumHeight(_dp(110))
+
+        action_h = _dp(28)
+        for btn in (self.upgrade_web_login_btn, self.switch_cookie_btn, self.switch_token_btn):
+            btn.setMinimumHeight(action_h)
+
     def apply_theme(self) -> None:
         """Apply 4-theme WCAG AA (>= 4.5:1) styling across all dialog surfaces and controls."""
         if self._closing:
             return
+        self._apply_hidpi_spacing()
         t = studio_theme.token
+        scale = self._hidpi_scale()
+        f12 = max(11, int(round(12 * scale)))
+        f13 = max(12, int(round(13 * scale)))
+        pad_x = max(10, int(round(10 * scale)))
+        pad_y = max(4, int(round(4 * scale)))
         bg = t("bg")
         card = t("card")
         card2 = t("card2")
@@ -867,40 +957,43 @@ class JavdbLoginDialog(QDialog):
         muted_card = ensure_wcag_fg(t("muted"), card, min_ratio=5.0)
         ok_card = ensure_wcag_fg(t("ok"), card, min_ratio=5.2)
         err_bg_fg = ensure_wcag_fg(t("err"), bg, min_ratio=5.2)
-        pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
-        pri_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
-        pri_hover = "#e4e4e7" if studio_theme.is_dark else "#27272a"
+        pri_bg = t("accent")
+        pri_fg = ensure_wcag_fg(t("accent_fg"), pri_bg, min_ratio=5.0)
+        pri_hover = t("accent_hover")
+        captcha_bg = TOKENS["alabaster"]["bg"]
+        captcha_fg = ensure_wcag_fg(TOKENS["alabaster"]["text"], captcha_bg, min_ratio=5.5)
 
         self.setStyleSheet(
             f"QDialog#javdbAccountLoginDialog {{ background: {bg}; color: {text_bg}; }}"
             f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}"
-            f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; }}"
+            f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; font-size: {f12}px; }}"
             f"QWidget#javdbPasswordPanel, QWidget#javdbTokenPanel, QWidget#javdbCookiePanel {{ background: transparent; }}"
             f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField,"
             f" QLineEdit#javdbCaptchaField, QLineEdit#javdbTokenField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
-            f" border-radius: 8px; padding: 4px 10px; }}"
+            f" border-radius: 8px; padding: {pad_y}px {pad_x}px; font-size: {f13}px; }}"
             f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus,"
             f" QLineEdit#javdbCaptchaField:focus, QLineEdit#javdbTokenField:focus {{"
-            f" border: 1px solid {t('accent')}; }}"
+            f" border: 1px solid {pri_bg}; }}"
             f"QLabel#javdbCaptchaPreview {{"
-            f" background: #f8fafc; color: #18181b; border: 1px solid {border_strong};"
-            f" border-radius: 8px; font-size: 12px; font-weight: 600; }}"
+            f" background: {captcha_bg}; color: {captcha_fg}; border: 1px solid {border_strong};"
+            f" border-radius: 8px; font-size: {f12}px; font-weight: 600; }}"
             f"QPlainTextEdit#javdbCookieField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
-            f" border-radius: 8px; padding: 6px 8px; }}"
-            f"QPlainTextEdit#javdbCookieField:focus {{ border: 1px solid {t('accent')}; }}"
-            f"QCheckBox#javdbRememberPwd {{ color: {text_card}; spacing: 8px; background: transparent; }}"
-            f"QLabel#javdbSavedHint {{ color: {ok_card}; background: transparent; }}"
-            f"QLabel#javdbTokenHint, QLabel#javdbCookieHint {{ color: {muted_card}; background: transparent; }}"
-            f"QLabel#javdbCookieLabel {{ color: {text_card}; background: transparent; }}"
-            f"QLabel#javdbLoginBusy {{ color: {muted_bg}; background: transparent; }}"
-            f"QLabel#javdbAccountFeedback {{ color: {err_bg_fg}; font-weight: 600; background: transparent; }}"
-            f"QLabel#javdbLoginFootnote {{ color: {muted_bg}; background: transparent; }}"
+            f" border-radius: 8px; padding: {max(6, pad_y + 2)}px {max(8, pad_x - 2)}px; font-size: {f12}px; }}"
+            f"QPlainTextEdit#javdbCookieField:focus {{ border: 1px solid {pri_bg}; }}"
+            f"QCheckBox#javdbRememberPwd {{ color: {text_card}; spacing: {max(8, int(round(8 * scale)))}px;"
+            f" background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbSavedHint {{ color: {ok_card}; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbTokenHint, QLabel#javdbCookieHint {{ color: {muted_card}; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbCookieLabel {{ color: {text_card}; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbLoginBusy {{ color: {muted_bg}; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbAccountFeedback {{ color: {err_bg_fg}; font-weight: 600; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbLoginFootnote {{ color: {muted_bg}; background: transparent; font-size: {f12}px; }}"
             f"QFrame#studioDialogDivider {{ background: {divider}; border: none; }}"
             f"QPushButton#javdbModePasswordBtn, QPushButton#javdbModeTokenBtn, QPushButton#javdbModeCookieBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
-            f" border-radius: 8px; padding: 0px 12px; font-weight: 500; }}"
+            f" border-radius: 8px; padding: 0px {max(12, pad_x + 2)}px; font-weight: 500; font-size: {f12}px; }}"
             f"QPushButton#javdbModePasswordBtn:hover, QPushButton#javdbModeTokenBtn:hover,"
             f" QPushButton#javdbModeCookieBtn:hover {{ background: {hover}; }}"
             f"QPushButton#javdbModePasswordBtn:checked, QPushButton#javdbModeTokenBtn:checked,"
@@ -908,14 +1001,14 @@ class JavdbLoginDialog(QDialog):
             f" background: {pri_bg}; color: {pri_fg}; border: 1px solid {pri_bg}; font-weight: 600; }}"
             f"QPushButton#javdbConfirmAccountLogin, QPushButton#javdbUpgradeWebLoginBtn {{"
             f" background: {pri_bg}; color: {pri_fg}; border: none; border-radius: 8px;"
-            f" font-weight: 600; padding: 0px 12px; }}"
+            f" font-weight: 600; padding: 0px {max(12, pad_x + 2)}px; font-size: {f12}px; }}"
             f"QPushButton#javdbConfirmAccountLogin:hover, QPushButton#javdbUpgradeWebLoginBtn:hover {{"
             f" background: {pri_hover}; }}"
             f"QPushButton#javdbCancelAccountLogin, QPushButton#javdbWebLoginBtn,"
             f" QPushButton#javdbCaptchaRefreshBtn,"
             f" QPushButton#javdbSwitchToCookieBtn, QPushButton#javdbSwitchToTokenBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
-            f" border-radius: 8px; padding: 0px 10px; }}"
+            f" border-radius: 8px; padding: 0px {pad_x}px; font-size: {f12}px; }}"
             f"QPushButton#javdbCancelAccountLogin:hover, QPushButton#javdbWebLoginBtn:hover,"
             f" QPushButton#javdbCaptchaRefreshBtn:hover,"
             f" QPushButton#javdbSwitchToCookieBtn:hover, QPushButton#javdbSwitchToTokenBtn:hover {{"

@@ -198,6 +198,8 @@ def _prune_verified_setups() -> None:
         for k in stale:
             _verified_setups.pop(k, None)
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GH_DIGEST_SHA256_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 _TAG_URL_RE = re.compile(r"/releases/tag/([^\"/?#\s]+)")
 _ASSET_HREF_RE = re.compile(r'href="(/[^"]*/releases/download/[^"]+)"')
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -433,11 +435,60 @@ def _extract_response_parts(resp: Any, fallback_url: str) -> tuple[int, str, byt
     return status, final_url, raw, text, headers
 
 
+def _close_quietly(obj: Any) -> None:
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def _fsync_quietly(fh: Any) -> None:
+    fh.flush()
+    try:
+        os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def _normalize_safe_version(raw: str, *, err_prefix: str = "无效版本号") -> str:
+    ver = str(raw or "").strip().lstrip("vV").strip()
+    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
+        raise AppUpdateError(f"{err_prefix}: {raw!r}")
+    return ver
+
+
+def _resolve_current_exe(current_exe: Path | str | None, *, resolve: bool = False) -> Path | None:
+    if current_exe is not None:
+        p = Path(current_exe)
+    elif getattr(sys, "frozen", False):
+        p = Path(sys.executable)
+    else:
+        return None
+    return p.resolve() if resolve else p
+
+
+def _fetch_response_parts(
+    url: str,
+    *,
+    proxy: str | None = None,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+    fetcher: Callable[..., Any] | None = None,
+) -> tuple[int, str, bytes, str, dict[str, str]]:
+    if fetcher is not None:
+        resp = _call_custom_fetcher(fetcher, url, proxy=proxy, timeout=timeout, headers=headers)
+    else:
+        resp = _http_get_validated(url, proxy=proxy, timeout=timeout, headers=headers)
+    try:
+        return _extract_response_parts(resp, url)
+    finally:
+        _close_quietly(resp)
+
+
 # ====================================================================== asset selection & release checking
 
 
 def _is_lite_asset_name(low_name: str) -> bool:
-    return "-lite-" in low_name or low_name.endswith("-lite.zip") or low_name.endswith("-lite.dmg") or "lite" in low_name
+    return "lite" in low_name
 
 
 def is_windows_setup(info: AppReleaseInfo) -> bool:
@@ -657,9 +708,7 @@ def _build_release_info(
     machine: str | None = None,
 ) -> AppReleaseInfo:
     clean_tag = str(tag_name or "").strip()
-    version = clean_tag.lstrip("vV").strip()
-    if not version or not _SAFE_VERSION_RE.fullmatch(version):
-        raise AppUpdateError(f"发布版本号非法或缺失: {clean_tag!r}")
+    version = _normalize_safe_version(clean_tag, err_prefix="发布版本号非法或缺失")
 
     windows = str(sys_platform if sys_platform is not None else sys.platform).lower() != "darwin"
     setup_name = f"COZONE-Setup-win64-v{version}.exe"
@@ -681,9 +730,10 @@ def _build_release_info(
     if windows and full_url:
         digest = next((a.get("digest") for a in assets if a.get("name") == full_name), None)
         if digest:
-            if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(digest)):
+            m_dig = _GH_DIGEST_SHA256_RE.fullmatch(str(digest))
+            if not m_dig:
                 raise AppUpdateError("GitHub 发布资产摘要格式无效")
-            expected = str(digest)[7:].lower()
+            expected = m_dig.group(1).lower()
     info = AppReleaseInfo(
         version=version,
         tag_name=clean_tag,
@@ -718,17 +768,13 @@ def _check_via_web_fallback(
     machine: str | None = None,
 ) -> AppReleaseInfo:
     headers = {"Accept": "text/html,application/xhtml+xml"}
-    if fetcher is not None:
-        resp = _call_custom_fetcher(fetcher, RELEASES_WEB_URL, proxy=proxy, timeout=timeout, headers=headers)
-    else:
-        resp = _http_get_validated(RELEASES_WEB_URL, proxy=proxy, timeout=timeout, headers=headers)
-
-    try:
-        status, final_url, _raw, html_text, _hdrs = _extract_response_parts(resp, RELEASES_WEB_URL)
-    finally:
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            close_fn()
+    status, final_url, _raw, html_text, _hdrs = _fetch_response_parts(
+        RELEASES_WEB_URL,
+        proxy=proxy,
+        timeout=timeout,
+        headers=headers,
+        fetcher=fetcher,
+    )
 
     if status >= 400:
         raise AppUpdateError(f"GitHub 发布页请求失败 (HTTP {status})")
@@ -745,17 +791,13 @@ def _check_via_web_fallback(
         raise AppUpdateError("无法从 GitHub 发布页解析最新版本号")
 
     expanded_url = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{urllib.parse.quote(tag_name, safe='')}"
-    if fetcher is not None:
-        exp_resp = _call_custom_fetcher(fetcher, expanded_url, proxy=proxy, timeout=timeout, headers=headers)
-    else:
-        exp_resp = _http_get_validated(expanded_url, proxy=proxy, timeout=timeout, headers=headers)
-
-    try:
-        exp_status, _exp_final, _exp_raw, exp_html, _exp_hdrs = _extract_response_parts(exp_resp, expanded_url)
-    finally:
-        close_fn = getattr(exp_resp, "close", None)
-        if callable(close_fn):
-            close_fn()
+    exp_status, _exp_final, _exp_raw, exp_html, _exp_hdrs = _fetch_response_parts(
+        expanded_url,
+        proxy=proxy,
+        timeout=timeout,
+        headers=headers,
+        fetcher=fetcher,
+    )
 
     if exp_status >= 400:
         raise AppUpdateError(f"GitHub 资源列表请求失败 (HTTP {exp_status})")
@@ -794,18 +836,13 @@ def _check_latest_release_once(
     machine: str | None,
 ) -> AppReleaseInfo:
     api_headers = {"Accept": "application/vnd.github+json"}
-
-    if fetcher is not None:
-        resp = _call_custom_fetcher(fetcher, RELEASES_API_URL, proxy=proxy, timeout=timeout, headers=api_headers)
-    else:
-        resp = _http_get_validated(RELEASES_API_URL, proxy=proxy, timeout=timeout, headers=api_headers)
-
-    try:
-        status, _final_url, _raw, text, _hdrs = _extract_response_parts(resp, RELEASES_API_URL)
-    finally:
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            close_fn()
+    status, _final_url, _raw, text, _hdrs = _fetch_response_parts(
+        RELEASES_API_URL,
+        proxy=proxy,
+        timeout=timeout,
+        headers=api_headers,
+        fetcher=fetcher,
+    )
 
     if status in (403, 429):
         log.info("GitHub API rate-limited (HTTP %s); falling back to releases web page", status)
@@ -928,11 +965,7 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
     try:
         with tmp.open("wb") as fh:
             fh.write(data)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            _fsync_quietly(fh)
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -1133,10 +1166,10 @@ def _download_to_part_once(
     non_resumable_failure = False
     restart_full_download = False
     try:
-        if isinstance(resp, (bytes, bytearray)):
+        if isinstance(resp, (bytes, bytearray, str)):
             _remove_part_files(part)
             hasher = hashlib.sha256()
-            data = bytes(resp)
+            data = resp.encode("utf-8") if isinstance(resp, str) else bytes(resp)
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
             if max_bytes > 0 and len(data) > max_bytes:
@@ -1146,32 +1179,7 @@ def _download_to_part_once(
                 if data:
                     fh.write(data)
                     hasher.update(data)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            done = len(data)
-            if on_chunk:
-                on_chunk(done, done or expected_size)
-        elif isinstance(resp, str):
-            _remove_part_files(part)
-            hasher = hashlib.sha256()
-            data = resp.encode("utf-8")
-            if callable(cancel_check) and cancel_check():
-                raise AppUpdateError("已取消更新")
-            if max_bytes > 0 and len(data) > max_bytes:
-                non_resumable_failure = True
-                raise AppUpdateError(f"安装包体积超出安全限制: {len(data)} 字节")
-            with part.open("wb") as fh:
-                if data:
-                    fh.write(data)
-                    hasher.update(data)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
+                _fsync_quietly(fh)
             done = len(data)
             if on_chunk:
                 on_chunk(done, done or expected_size)
@@ -1294,61 +1302,48 @@ def _download_to_part_once(
                                 raise
                         if not restart_full_download:
                             done = resume_offset
-                            if allow_resume:
-                                _write_part_meta(
-                                    part,
-                                    {
-                                        "url": url,
-                                        "etag": resp_etag or str(saved_meta.get("etag") or ""),
-                                        "total_size": total,
-                                        "expected_sha256": want_sha,
-                                    },
-                                )
-                            if callable(on_resume):
-                                on_resume(resume_offset, total)
-                            if on_chunk:
-                                on_chunk(done, total)
                     else:
                         hasher = hashlib.sha256()
                         done = 0
-                        if allow_resume:
-                            _write_part_meta(
-                                part,
-                                {
-                                    "url": url,
-                                    "etag": resp_etag,
-                                    "total_size": total,
-                                    "expected_sha256": want_sha,
-                                },
-                            )
 
                 if not restart_full_download:
+                    if allow_resume:
+                        _write_part_meta(
+                            part,
+                            {
+                                "url": url,
+                                "etag": (resp_etag or str(saved_meta.get("etag") or "")) if use_append else resp_etag,
+                                "total_size": total,
+                                "expected_sha256": want_sha,
+                            },
+                        )
+                    if use_append:
+                        if callable(on_resume):
+                            on_resume(resume_offset, total)
+                        if on_chunk:
+                            on_chunk(done, total)
+
                     file_mode = "ab" if use_append else "wb"
                     streamed_this_req = 0
                     iter_content = getattr(resp, "iter_content", None)
-                    with part.open(file_mode) as fh:
+
+                    def _iter_stream_chunks():
                         if callable(iter_content):
-                            for chunk in iter_content(chunk_size=_CHUNK_BYTES):
+                            yield from iter_content(chunk_size=_CHUNK_BYTES)
+                        else:
+                            while True:
+                                buf = resp.read(_CHUNK_BYTES)
+                                if not buf:
+                                    break
+                                yield buf
+
+                    with part.open(file_mode) as fh:
+                        if callable(iter_content) or hasattr(resp, "read"):
+                            for chunk in _iter_stream_chunks():
                                 if callable(cancel_check) and cancel_check():
                                     raise AppUpdateError("已取消更新")
                                 if not chunk:
                                     continue
-                                if max_bytes > 0 and done + len(chunk) > max_bytes:
-                                    non_resumable_failure = True
-                                    raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
-                                fh.write(chunk)
-                                hasher.update(chunk)
-                                done += len(chunk)
-                                streamed_this_req += len(chunk)
-                                if on_chunk:
-                                    on_chunk(done, total)
-                        elif hasattr(resp, "read"):
-                            while True:
-                                if callable(cancel_check) and cancel_check():
-                                    raise AppUpdateError("已取消更新")
-                                chunk = resp.read(_CHUNK_BYTES)
-                                if not chunk:
-                                    break
                                 if max_bytes > 0 and done + len(chunk) > max_bytes:
                                     non_resumable_failure = True
                                     raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
@@ -1374,11 +1369,7 @@ def _download_to_part_once(
                             streamed_this_req += len(raw)
                             if on_chunk:
                                 on_chunk(done, total or done)
-                        fh.flush()
-                        try:
-                            os.fsync(fh.fileno())
-                        except OSError:
-                            pass
+                        _fsync_quietly(fh)
 
                     if expected_stream_bytes > 0 and streamed_this_req != expected_stream_bytes:
                         if streamed_this_req > expected_stream_bytes:
@@ -1408,9 +1399,7 @@ def _download_to_part_once(
             raise
         raise AppUpdateError(f"下载传输中断: {exc}") from exc
     finally:
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            close_fn()
+        _close_quietly(resp)
 
     _remove_part_files(part)
     return _download_to_part_once(
@@ -1921,9 +1910,7 @@ def download_and_stage_release(
     Rejects missing checksum manifests, SHA-256 mismatch, 0-byte files, invalid PE headers, legacy Windows
     ``.zip`` assets, untrusted hosts/repos, and downgrades (unless ``allow_downgrade=True``).
     """
-    ver = str(info.version or "").strip().lstrip("vV")
-    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
-        raise AppUpdateError(f"无效的目标版本号: {info.version!r}")
+    ver = _normalize_safe_version(info.version, err_prefix="无效的目标版本号")
 
     cur_ver = str(
         current_version if current_version is not None else (info.current_version or _APP_VERSION)
@@ -2026,7 +2013,7 @@ def download_and_stage_release(
         raise AppUpdateError(f"SHA256SUMS 校验清单中未找到 {safe_name} 的校验值")
     if info.expected_sha256:
         hint_sha = str(info.expected_sha256).strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", hint_sha):
+        if not _SHA256_HEX_RE.fullmatch(hint_sha):
             raise AppUpdateError("发布资产摘要格式无效")
         if hint_sha != expected_sha256:
             raise AppUpdateError("SHA256SUMS 校验清单与发布资产摘要不一致，已拒绝安装")
@@ -2286,6 +2273,30 @@ def _safe_preserved_relpath(raw: str) -> Path | None:
     return Path(*parts)
 
 
+def _copy_preserved_files(
+    src_root: Path,
+    dst_root: Path,
+    preserved_files: Iterable[str],
+    *,
+    overwrite: bool = True,
+) -> list[str]:
+    copied: list[str] = []
+    for raw_rel in preserved_files:
+        rel_p = _safe_preserved_relpath(raw_rel)
+        if rel_p is None:
+            continue
+        src_file = src_root / rel_p
+        if src_file.is_symlink() or not src_file.is_file():
+            continue
+        dst_file = dst_root / rel_p
+        if not overwrite and dst_file.exists():
+            continue
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        copied.append(rel_p.as_posix())
+    return copied
+
+
 def transactional_swap_install_dir(
     staged_dir: Path,
     target_dir: Path,
@@ -2329,17 +2340,7 @@ def transactional_swap_install_dir(
         shutil.copytree(staged, target)
 
         if moved_old:
-            for raw_rel in preserved_files:
-                rel_p = _safe_preserved_relpath(raw_rel)
-                if rel_p is None:
-                    continue
-                src_file = rollback_dir / rel_p
-                if src_file.is_symlink() or not src_file.is_file():
-                    continue
-                dst_file = target / rel_p
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_file, dst_file)
-                preserved_copied.append(rel_p.as_posix())
+            preserved_copied.extend(_copy_preserved_files(rollback_dir, target, preserved_files, overwrite=True))
 
         exe_file = target / "COZONE.exe"
         if exe_file.is_symlink() or not exe_file.is_file():
@@ -2595,13 +2596,7 @@ def planned_update_target(
     """Where ``apply_staged_update`` will put ``version`` (no side effects), for the update dialog."""
     ver = str(version or "").strip().lstrip("vV")
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
-    cur: Path | None
-    if current_exe is not None:
-        cur = Path(current_exe)
-    elif getattr(sys, "frozen", False):
-        cur = Path(sys.executable)
-    else:
-        cur = None
+    cur = _resolve_current_exe(current_exe, resolve=False)
     if plat == "darwin":
         target_app = _resolve_macos_target_app(cur)
         return {"mode": "macos", "target_dir": target_app, "target_exe": target_app}
@@ -2655,19 +2650,11 @@ def prepare_gui_install(
     """Write the install plan beside the staged copy; return its path (no files are replaced here)."""
     from .update_install import InstallPlan, validate_plan, write_plan
 
-    ver = str(version or "").strip().lstrip("vV")
-    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
-        raise AppUpdateError(f"无效版本号: {version!r}")
+    ver = _normalize_safe_version(version)
     staged = Path(staged_cozone_dir).resolve()
     if not staged.is_dir() or not (staged / "COZONE.exe").is_file():
         raise AppUpdateError(f"更新暂存目录无效或缺少主程序：{staged}，请重新下载更新")
-    cur: Path | None
-    if current_exe is not None:
-        cur = Path(current_exe).resolve()
-    elif getattr(sys, "frozen", False):
-        cur = Path(sys.executable).resolve()
-    else:
-        cur = None
+    cur = _resolve_current_exe(current_exe, resolve=True)
     target = planned_update_target(ver, current_exe=cur, sys_platform="win32")
     desk = _desktop.desktop_dir()
     plan = InstallPlan(
@@ -2824,9 +2811,7 @@ def apply_staged_update(
     - Windows staged directory: preserves transactional swap + PowerShell helper script compatibility.
     - macOS: generates and launches the ``.sh`` helper for ``.app`` or ``.dmg``.
     """
-    ver = str(version or "").strip().lstrip("vV")
-    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
-        raise AppUpdateError(f"无效版本号: {version!r}")
+    ver = _normalize_safe_version(version)
 
     wait_pid = int(pid) if pid is not None else os.getpid()
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
@@ -2846,13 +2831,7 @@ def apply_staged_update(
         if not (is_dmg or is_app):
             raise AppUpdateError(f"更新暂存目录无效或缺少 COZONE.app / DMG：{staged}，请重新下载更新")
 
-        cur_exe_ref: Path | str | None
-        if current_exe is not None:
-            cur_exe_ref = current_exe
-        elif getattr(sys, "frozen", False):
-            cur_exe_ref = sys.executable
-        else:
-            cur_exe_ref = None
+        cur_exe_ref = _resolve_current_exe(current_exe, resolve=False)
 
         default_bundle = (
             "COZONE-Lite.app"
@@ -2909,7 +2888,7 @@ def apply_staged_update(
         registered_sha = _lookup_verified_setup(staged)
         if expected_sha256 is not None:
             passed_sha = str(expected_sha256).strip().lower()
-            if not re.fullmatch(r"[0-9a-f]{64}", passed_sha):
+            if not _SHA256_HEX_RE.fullmatch(passed_sha):
                 raise AppUpdateError("期望的 SHA-256 校验值格式无效")
             if registered_sha is not None and registered_sha.lower() != passed_sha:
                 raise AppUpdateError("安装包 SHA-256 与当前进程已校验记录不一致，已拒绝启动")
@@ -2919,20 +2898,13 @@ def apply_staged_update(
                 raise AppUpdateError("安装包未经当前进程校验，拒绝启动安装程序（请重新下载更新）")
             want_sha = registered_sha.lower()
 
-        _validate_pe_executable(staged)
         actual_sha = _sha256_and_validate_pe_file(staged, max_bytes=_MAX_SETUP_BYTES)
         if actual_sha != want_sha:
             raise AppUpdateError(
                 f"安装包在启动前被篡改或损坏 (SHA-256 校验失败): 期望 {want_sha[:16]}…，实际 {actual_sha[:16]}…"
             )
 
-        cur_exe: Path | None
-        if current_exe is not None:
-            cur_exe = Path(current_exe).resolve()
-        elif getattr(sys, "frozen", False):
-            cur_exe = Path(sys.executable).resolve()
-        else:
-            cur_exe = None
+        cur_exe = _resolve_current_exe(current_exe, resolve=True)
 
         target_plan = planned_update_target(
             ver,
@@ -2989,13 +2961,7 @@ def apply_staged_update(
     if not staged.is_dir() or not (staged / "COZONE.exe").is_file():
         raise AppUpdateError(f"更新暂存目录无效或缺少主程序：{staged}，请重新下载更新")
 
-    cur_exe: Path | None
-    if current_exe is not None:
-        cur_exe = Path(current_exe).resolve()
-    elif getattr(sys, "frozen", False):
-        cur_exe = Path(sys.executable).resolve()
-    else:
-        cur_exe = None
+    cur_exe = _resolve_current_exe(current_exe, resolve=True)
 
     script_path = staged.parent / f"apply_update_v{ver}.ps1"
     launched = False
@@ -3012,15 +2978,7 @@ def apply_staged_update(
         if not dry_run:
             transactional_swap_install_dir(staged, target_dir)
             if cur_exe is not None and cur_exe.parent.is_dir() and cur_exe.parent.resolve() != target_dir.resolve():
-                for raw_rel in PRESERVED_INSTALL_CUSTOM_FILES:
-                    rel_p = _safe_preserved_relpath(raw_rel)
-                    if rel_p is None:
-                        continue
-                    src_f = cur_exe.parent / rel_p
-                    dst_f = target_dir / rel_p
-                    if not src_f.is_symlink() and src_f.is_file() and not dst_f.exists():
-                        dst_f.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src_f, dst_f)
+                _copy_preserved_files(cur_exe.parent, target_dir, PRESERVED_INSTALL_CUSTOM_FILES, overwrite=False)
 
         script_text = _build_standard_ps1(
             wait_pid=wait_pid,

@@ -853,6 +853,21 @@ def _exec_fetch_one_ro(conn: sqlite3.Connection, sql: str) -> Any:
         cur.close()
 
 
+def _close_sqlite_quietly(conn: sqlite3.Connection | None) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _file_size_or_zero(path: Path) -> int:
+    try:
+        return int(path.stat().st_size) if path.is_file() else 0
+    except OSError:
+        return 0
+
+
 def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
     conn: sqlite3.Connection | None = None
     try:
@@ -887,24 +902,12 @@ def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
         if "locked" in msg or "busy" in msg:
             return "busy", ""
         return f"error: {err_name}", ""
-    except sqlite3.DatabaseError as exc:
-        err_name = type(exc).__name__
-        del exc
-        return f"error: {err_name}", ""
-    except OSError as exc:
+    except (sqlite3.DatabaseError, OSError) as exc:
         err_name = type(exc).__name__
         del exc
         return f"error: {err_name}", ""
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-
-
-def _quick_check_sqlite_readonly(db_path: Path) -> str:
-    return _inspect_sqlite_readonly(db_path)[0]
+        _close_sqlite_quietly(conn)
 
 
 def _file_intact_binary(path: Path) -> bool:
@@ -1268,18 +1271,9 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         exists = db_path.is_file()
         wal_exists = wal_path.is_file()
         shm_exists = shm_path.is_file()
-        try:
-            db_bytes = int(db_path.stat().st_size) if exists else 0
-        except OSError:
-            db_bytes = 0
-        try:
-            wal_bytes = int(wal_path.stat().st_size) if wal_exists else 0
-        except OSError:
-            wal_bytes = 0
-        try:
-            shm_bytes = int(shm_path.stat().st_size) if shm_exists else 0
-        except OSError:
-            shm_bytes = 0
+        db_bytes = _file_size_or_zero(db_path) if exists else 0
+        wal_bytes = _file_size_or_zero(wal_path) if wal_exists else 0
+        shm_bytes = _file_size_or_zero(shm_path) if shm_exists else 0
         quarantined = [name for name in dir_names if _is_quarantine_name(name, filename)]
         qc, journal_mode = _inspect_sqlite_readonly(db_path) if exists else ("missing", "")
         databases[filename] = {
@@ -1309,11 +1303,9 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         for entry in bt_health.values():
             if not isinstance(entry, dict):
                 continue
-            try:
-                if float(entry.get("cool_until", 0.0) or 0.0) > ts:
-                    bt_breaker_open_count += 1
-            except (TypeError, ValueError):
-                continue
+            cool_until = _finite_float(entry.get("cool_until"))
+            if cool_until is not None and cool_until > ts:
+                bt_breaker_open_count += 1
 
     proxy_dpapi = (
         base / "proxy" / "subscriptions.dpapi"
@@ -1366,10 +1358,7 @@ def checkpoint_subsystem_databases(root: Path | None = None) -> dict[str, Any]:
             continue
         checked += 1
         wal_path = Path(f"{db_path}-wal")
-        try:
-            before_wal = int(wal_path.stat().st_size) if wal_path.is_file() else 0
-        except OSError:
-            before_wal = 0
+        before_wal = _file_size_or_zero(wal_path)
         conn: sqlite3.Connection | None = None
         ok = False
         mode_used = "TRUNCATE"
@@ -1390,15 +1379,8 @@ def checkpoint_subsystem_databases(root: Path | None = None) -> dict[str, Any]:
             err_text = f"{type(exc).__name__}: {exc}"[:120]
             del exc
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
-        try:
-            after_wal = int(wal_path.stat().st_size) if wal_path.is_file() else 0
-        except OSError:
-            after_wal = 0
+            _close_sqlite_quietly(conn)
+        after_wal = _file_size_or_zero(wal_path)
         reclaimed = max(0, before_wal - after_wal)
         reclaimed_wal_bytes += reclaimed
         results[filename] = {
@@ -1565,9 +1547,10 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
             budget = int(CAPTURE_CAP)
             for f in _capture_files(root):            # already values-free; scrubbed like every text anyway
                 text = _read_text(f)
-                if not text or len(text.encode("utf-8")) > budget:
+                raw_len = len(text.encode("utf-8")) if text else 0
+                if not raw_len or raw_len > budget:
                     continue
-                budget -= len(text.encode("utf-8"))
+                budget -= raw_len
                 try:
                     rel = f.relative_to(root).as_posix()
                 except ValueError:

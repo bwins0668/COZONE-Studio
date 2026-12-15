@@ -37,6 +37,32 @@ from .motion import motion_enabled
 from .theme import mono_font, platform_accent, studio_theme
 from .widgets import _bind_theme_changed, paint_checkbox_indicator
 
+try:
+    from .section_kit import is_qt_valid as _is_qt_valid
+except ImportError:
+    def _is_qt_valid(obj: object) -> bool:
+        if obj is None:
+            return False
+        try:
+            from shiboken6 import isValid
+
+            return bool(isValid(obj))
+        except (ImportError, TypeError):
+            return True
+
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _theme_relative_luminance,
+        srgb_channel_to_linear as _theme_srgb_channel,
+        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+    )
+except ImportError:
+    _theme_ensure_wcag_contrast = None
+    _theme_relative_luminance = None
+    _theme_srgb_channel = None
+    _theme_wcag_contrast_ratio = None
+
 
 _PAGE_SIZE = 160
 _TILE_W = 196
@@ -44,8 +70,12 @@ _TILE_IMG_H = 148
 _TILE_H = 212
 _ROLE_ROW = Qt.UserRole
 _ROLE_THUMB_STATE = Qt.UserRole + 1
+_ROLE_FILE_EXISTS = Qt.UserRole + 2
 _FIRST_SCREEN_ROWS = 24
 _DEFERRED_REQ_BATCH = 12
+_EXISTS_PROBE_BATCH = 64
+_EXISTS_CACHE_MAX = 2048
+_EXISTS_CACHE_TTL_SEC = 30.0
 _FRAME_PIX_BUDGET = 12
 _FRAME_BUDGET_MS = 4.0
 WINDOWS_CREATE_NO_WINDOW = 0x08000000
@@ -234,6 +264,12 @@ class StudioLibraryModel(QAbstractListModel):
         self._ffprobe_exe: str | None = None
         self._ffmpeg_retried: set[str] = set()
         self._fallback_workers: list[FnWorker] = []
+        self._exists_cache: OrderedDict[str, tuple[bool, float]] = OrderedDict()
+        self._exists_cache_max: int = _EXISTS_CACHE_MAX
+        self._exists_cache_ttl: float = _EXISTS_CACHE_TTL_SEC
+        self._exists_pending: set[str] = set()
+        self._exists_queue: OrderedDict[str, None] = OrderedDict()
+        self._exists_workers: list[FnWorker] = []
         self.batched_data_changed_emits: int = 0
         self.deferred_request_count: int = 0
 
@@ -245,35 +281,48 @@ class StudioLibraryModel(QAbstractListModel):
         self._thumb_batch_timer.setInterval(16)
         self._thumb_batch_timer.timeout.connect(self._flush_ready_thumbs_frame)
 
+        self._exists_probe_timer = QTimer(self)
+        self._exists_probe_timer.setSingleShot(True)
+        self._exists_probe_timer.setInterval(32)
+        self._exists_probe_timer.timeout.connect(self._dispatch_exists_probe_batch)
+
+    def _cancel_worker_list(self, workers: list[FnWorker]) -> None:
+        active = list(workers)
+        workers.clear()
+        for wk in active:
+            try:
+                wk.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(wk.done)
+            except Exception:
+                pass
+            try:
+                release(wk)
+            except Exception:
+                pass
+
     def _cancel_fallback_workers(self) -> None:
-        active = list(self._fallback_workers)
-        self._fallback_workers.clear()
-        for fb_wk in active:
-            try:
-                fb_wk.cancel()
-            except Exception:
-                pass
-            try:
-                disconnect_all(fb_wk.done)
-            except Exception:
-                pass
-            try:
-                release(fb_wk)
-            except Exception:
-                pass
+        self._cancel_worker_list(self._fallback_workers)
 
     def _reset_async_queues(self) -> None:
         self._deferred_requests.clear()
         self._ready_queue.clear()
         self._dirty_thumb_rows.clear()
         self._ffmpeg_retried.clear()
+        self._exists_queue.clear()
+        self._exists_pending.clear()
         self._frame_req_sent = 0
         self._frame_pix_converted = 0
         if self._defer_req_timer.isActive():
             self._defer_req_timer.stop()
         if self._thumb_batch_timer.isActive():
             self._thumb_batch_timer.stop()
+        if self._exists_probe_timer.isActive():
+            self._exists_probe_timer.stop()
         self._cancel_fallback_workers()
+        self._cancel_worker_list(self._exists_workers)
 
     def shutdown(self) -> None:
         self._reset_async_queues()
@@ -292,8 +341,140 @@ class StudioLibraryModel(QAbstractListModel):
         if self._defer_all_requests:
             if self._defer_req_timer.isActive():
                 self._defer_req_timer.stop()
-        elif self._deferred_requests and not self._defer_req_timer.isActive():
-            self._defer_req_timer.start()
+            if self._exists_probe_timer.isActive():
+                self._exists_probe_timer.stop()
+        else:
+            if self._deferred_requests and not self._defer_req_timer.isActive():
+                self._defer_req_timer.start()
+            if self._exists_queue and not self._exists_probe_timer.isActive():
+                self._exists_probe_timer.start()
+
+    def cached_file_exists(self, path: str, *, schedule_probe: bool = False) -> bool | None:
+        """Return cached local-file existence without performing any synchronous filesystem I/O."""
+        key = str(path or "").strip()
+        if not key:
+            return None
+        now = time.monotonic()
+        hit = self._exists_cache.get(key)
+        if hit is not None:
+            exists, ts = hit
+            if (now - ts) <= self._exists_cache_ttl:
+                self._exists_cache.move_to_end(key)
+                return exists
+        if schedule_probe and not self._defer_all_requests and key not in self._exists_pending:
+            if key not in self._exists_queue:
+                self._exists_queue[key] = None
+            if not self._exists_probe_timer.isActive():
+                self._exists_probe_timer.start()
+        return None
+
+    def set_file_exists_cached(self, path: str, exists: bool) -> None:
+        """Record a probed local-file existence result in the bounded LRU cache."""
+        key = str(path or "").strip()
+        if not key:
+            return
+        self._exists_cache[key] = (bool(exists), time.monotonic())
+        self._exists_cache.move_to_end(key)
+        while len(self._exists_cache) > self._exists_cache_max:
+            self._exists_cache.popitem(last=False)
+
+    def invalidate_exists_cache(self, paths=None) -> None:
+        """Invalidate cached existence entries (all or selected paths) after cleanup/rescan/rename."""
+        if paths is None:
+            self._exists_cache.clear()
+            self._exists_queue.clear()
+            return
+        for raw in paths:
+            k = str(raw or "").strip()
+            if k:
+                self._exists_cache.pop(k, None)
+                self._exists_queue.pop(k, None)
+
+    def probe_visible_existence_async(self) -> int:
+        """Queue uncached visible rows for off-paint-path background existence verification."""
+        if self._defer_all_requests or not self.rows:
+            return 0
+        lo, hi = self._visible_range
+        start = max(0, min(lo, len(self.rows) - 1))
+        end = max(start, min(hi, len(self.rows) - 1))
+        queued = 0
+        for row_idx in range(start, end + 1):
+            p = str(self.rows[row_idx].get("first_file") or "").strip()
+            if not p or p in self._exists_pending or p in self._exists_queue:
+                continue
+            if self.cached_file_exists(p, schedule_probe=False) is None:
+                self._exists_queue[p] = None
+                queued += 1
+        if self._exists_queue and not self._exists_probe_timer.isActive():
+            self._exists_probe_timer.start()
+        return queued
+
+    def _dispatch_exists_probe_batch(self) -> None:
+        if self._defer_all_requests or not self._exists_queue:
+            return
+        batch: list[str] = []
+        while self._exists_queue and len(batch) < _EXISTS_PROBE_BATCH:
+            p, _ = self._exists_queue.popitem(last=False)
+            if p not in self._exists_pending:
+                self._exists_pending.add(p)
+                batch.append(p)
+        if not batch:
+            return
+
+        def _work(stop):
+            results: list[tuple[str, bool]] = []
+            for p in batch:
+                if stop():
+                    break
+                try:
+                    ok = bool(os.path.exists(p))
+                except OSError:
+                    ok = False
+                results.append((p, ok))
+            return results
+
+        wk = FnWorker(_work, abandon=True)
+        self._exists_workers.append(wk)
+        wk.done.connect(
+            lambda res, _err, paths=batch, w=wk: self._on_exists_probe_done(paths, res, w),
+            Qt.QueuedConnection,
+        )
+        wk.start()
+
+    def _on_exists_probe_done(self, batch: list[str], result: object, wk: FnWorker) -> None:
+        if wk in self._exists_workers:
+            self._exists_workers.remove(wk)
+        release(wk)
+        for p in batch:
+            self._exists_pending.discard(p)
+        if not _is_qt_valid(self):
+            return
+        changed_paths: set[str] = set()
+        if isinstance(result, list):
+            for p, ok in result:
+                prev = self._exists_cache.get(p)
+                prev_val = prev[0] if prev is not None else None
+                self.set_file_exists_cached(p, ok)
+                if prev_val is not bool(ok) and (not ok or prev_val is False):
+                    changed_paths.add(p)
+        if changed_paths and self.rows:
+            dirty_rows = [
+                idx
+                for idx, row in enumerate(self.rows)
+                if str(row.get("first_file") or "").strip() in changed_paths
+            ]
+            if dirty_rows:
+                roles = [_ROLE_FILE_EXISTS]
+                run_start = run_end = dirty_rows[0]
+                for row_idx in dirty_rows[1:]:
+                    if row_idx <= run_end + 2:
+                        run_end = row_idx
+                    else:
+                        self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+                        run_start = run_end = row_idx
+                self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+        if self._exists_queue and not self._defer_all_requests and not self._exists_probe_timer.isActive():
+            self._exists_probe_timer.start()
 
     def _rebuild_id_index(self) -> None:
         self._id_to_row = {int(r.get("id") or 0): i for i, r in enumerate(self.rows)}
@@ -370,6 +551,7 @@ class StudioLibraryModel(QAbstractListModel):
         self._pix_loaded_at.clear()
         self._pending.clear()
         self._failed.clear()
+        self._exists_cache.clear()
         self._reset_async_queues()
 
     def canFetchMore(self, parent: QModelIndex = QModelIndex()) -> bool:
@@ -440,6 +622,11 @@ class StudioLibraryModel(QAbstractListModel):
             if key in self._failed:
                 return "failed"
             return "none"
+        if role == _ROLE_FILE_EXISTS:
+            return self.cached_file_exists(
+                str(r.get("first_file") or ""),
+                schedule_probe=not self._defer_all_requests,
+            )
         if role == Qt.ToolTipRole:
             author = author_label(r)
             plat = _label_platform(r.get("platform") or "")
@@ -490,7 +677,9 @@ class StudioLibraryModel(QAbstractListModel):
         if not isinstance(row, dict):
             return False
         src = thumb_source(row)
-        if not src or kind_of(src) != "video" or not os.path.isfile(src):
+        if not src or kind_of(src) != "video":
+            return False
+        if self.cached_file_exists(src, schedule_probe=False) is False:
             return False
         if find_ffmpeg() is not None and self._ffmpeg_exe is None:
             return False
@@ -503,7 +692,7 @@ class StudioLibraryModel(QAbstractListModel):
         eff_ffprobe = self._ffprobe_exe
 
         def _work(stop):
-            if stop():
+            if stop() or not os.path.isfile(src):
                 return None
             return extract_video_thumbnail_ffmpeg(
                 src,
@@ -617,32 +806,28 @@ class StudioLibraryModel(QAbstractListModel):
             self._thumb_batch_timer.start()
 
 
-def _is_qt_valid(obj: object) -> bool:
-    if obj is None:
-        return False
-    try:
-        from shiboken6 import isValid
-
-        return bool(isValid(obj))
-    except (ImportError, TypeError):
-        return True
-
-
 def _srgb_channel(channel_8bit: int) -> float:
+    if _theme_srgb_channel is not None:
+        return float(_theme_srgb_channel(int(channel_8bit)))
     c = max(0.0, min(1.0, float(channel_8bit) / 255.0))
     return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def _relative_luminance(color: QColor) -> float:
+def _relative_luminance(color: QColor | str) -> float:
+    if _theme_relative_luminance is not None:
+        return float(_theme_relative_luminance(color))
+    col = color if isinstance(color, QColor) else QColor(str(color or ""))
     return (
-        0.2126 * _srgb_channel(color.red())
-        + 0.7152 * _srgb_channel(color.green())
-        + 0.0722 * _srgb_channel(color.blue())
+        0.2126 * _srgb_channel(col.red())
+        + 0.7152 * _srgb_channel(col.green())
+        + 0.0722 * _srgb_channel(col.blue())
     )
 
 
-def contrast_ratio(fg: QColor, bg: QColor) -> float:
+def contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
     """Return WCAG 2.1 contrast ratio between two opaque colors (1.0 .. 21.0)."""
+    if _theme_wcag_contrast_ratio is not None:
+        return float(_theme_wcag_contrast_ratio(fg, bg))
     l1 = _relative_luminance(fg)
     l2 = _relative_luminance(bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
@@ -685,6 +870,21 @@ def _ensure_contrast(
         return base
     target = QColor(fallback_target)
     target.setAlpha(255)
+    if _theme_ensure_wcag_contrast is not None:
+        try:
+            delegated = _theme_ensure_wcag_contrast(
+                base,
+                backgrounds,
+                min_ratio=min_ratio,
+                fallback_hex=target.name(),
+            )
+            out = delegated if isinstance(delegated, QColor) else QColor(str(delegated))
+            if out.isValid():
+                out.setAlpha(255)
+                if all(contrast_ratio(out, bg) >= min_ratio for bg in backgrounds):
+                    return out
+        except TypeError:
+            pass
     lo, hi = 0.0, 1.0
     best = target
     for _ in range(14):
@@ -1062,6 +1262,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
 
         pix = index.data(Qt.DecorationRole)
         thumb_state = index.data(_ROLE_THUMB_STATE)
+        file_exists = index.data(_ROLE_FILE_EXISTS)
         plat = str(r.get("platform") or "")
         accent_brush = self._platform_brush(plat, pal)
         fm = QFontMetrics(option.font)
@@ -1106,6 +1307,8 @@ class StudioLibraryDelegate(QStyledItemDelegate):
             painter.setFont(mono_font(8.3))
             painter.setPen(pal.muted)
             sub_txt = f"{_label_platform(plat)} · {r.get('n_files', 0)} 文件 · {fmt_bytes(int(r.get('size') or 0))}"
+            if file_exists is False:
+                sub_txt += " · 文件缺失"
             tags = tag_list(r)
             if tags:
                 sub_txt += "  " + " ".join(f"#{t}" for t in tags[:3])
@@ -1172,6 +1375,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
 
         # Bottom-right media duration/format pill on thumbnail
         m_badge = _format_media_badge(r)
+        mb_w = 0
         if m_badge:
             mb_f = mono_font(7.6, bold=True)
             mb_fm = QFontMetrics(mb_f)
@@ -1184,6 +1388,22 @@ class StudioLibraryDelegate(QStyledItemDelegate):
             painter.setPen(pal.badge_fg)
             painter.setFont(mb_f)
             painter.drawText(mb_r, Qt.AlignCenter, mb_fm.elidedText(m_badge, Qt.ElideRight, max(20, mb_w - 8)))
+
+        # Bottom-left missing-file indicator (pure cached state, zero sync os.path.exists during paint)
+        if file_exists is False:
+            miss_txt = "文件缺失"
+            miss_f = mono_font(7.6, bold=True)
+            miss_fm = QFontMetrics(miss_f)
+            miss_w = min(max(44, img_rect.width() - 16), max(48, miss_fm.horizontalAdvance(miss_txt) + 12))
+            miss_x = img_rect.left() + (40 if hovered else 6)
+            miss_r = QRect(miss_x, img_rect.bottom() - 24, miss_w, 18)
+            if not m_badge or miss_r.right() + 4 < (img_rect.right() - mb_w - 6):
+                painter.setPen(pal.badge_border_pen)
+                painter.setBrush(pal.badge_brush)
+                painter.drawRoundedRect(QRectF(miss_r), 6, 6)
+                painter.setPen(pal.badge_fg)
+                painter.setFont(miss_f)
+                painter.drawText(miss_r, Qt.AlignCenter, miss_txt)
 
         # Top-left vector star pill
         srect = self._star_rect(card)

@@ -480,7 +480,7 @@ class NetEasePublicSession:
 # ---------------------------------------------------------------------------
 
 PUBLIC_POOL_CONNECTIONS: int = 24
-PUBLIC_POOL_MAXSIZE: int = 24
+PUBLIC_POOL_MAXSIZE: int = 48
 MAX_POOLED_HOST_SESSIONS: int = 128
 DEFAULT_PUBLIC_USER_AGENT: str = _BILI_AGENT
 
@@ -530,15 +530,23 @@ def _build_pooled_http_session(
 ) -> requests.Session:
     session = requests.Session()
     session.trust_env = False
+    session.verify = True
     session.headers.update(
         {
             "User-Agent": user_agent or DEFAULT_PUBLIC_USER_AGENT,
             "Connection": "keep-alive",
         }
     )
-    adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
+    http_adapter = HTTPAdapter(
+        pool_connections=PUBLIC_POOL_CONNECTIONS,
+        pool_maxsize=PUBLIC_POOL_MAXSIZE,
+    )
+    https_adapter = HTTPAdapter(
+        pool_connections=PUBLIC_POOL_CONNECTIONS,
+        pool_maxsize=PUBLIC_POOL_MAXSIZE,
+    )
+    session.mount("http://", http_adapter)
+    session.mount("https://", https_adapter)
     clean_proxy = str(proxy or "").strip()
     if clean_proxy:
         session.proxies = {"http": clean_proxy, "https": clean_proxy}
@@ -561,7 +569,7 @@ def get_public_http_session(
         existing = _PUBLIC_HTTP_SESSIONS.get(cache_key)
         if existing is not None:
             _PUBLIC_HTTP_SESSIONS.move_to_end(cache_key)
-            if user_agent:
+            if user_agent and existing.headers.get("User-Agent") != user_agent:
                 existing.headers["User-Agent"] = user_agent
             return existing
         session = _build_pooled_http_session(proxy=proxy_key or None, user_agent=user_agent)
@@ -737,7 +745,13 @@ def pooled_public_request(
     detect_empty_shell: bool = True,
 ) -> requests.Response:
     """Execute a Keep-Alive pooled HTTP request with optional ``SourceHealthRouter`` telemetry."""
-    session = get_public_http_session(url, proxy=proxy, user_agent=user_agent)
+    session = get_public_http_session(url, proxy=proxy)
+    req_headers = dict(headers) if headers else None
+    if user_agent:
+        if req_headers is None:
+            req_headers = {"User-Agent": user_agent}
+        elif not any(str(k).lower() == "user-agent" for k in req_headers):
+            req_headers["User-Agent"] = user_agent
     with track_source_timing(
         namespace,
         source_id,
@@ -747,7 +761,7 @@ def pooled_public_request(
         response = session.request(
             str(method or "GET").upper(),
             url,
-            headers=headers,
+            headers=req_headers,
             params=params,
             data=data,
             timeout=timeout,

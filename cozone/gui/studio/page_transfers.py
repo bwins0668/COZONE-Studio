@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyleOptionViewItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -61,7 +62,7 @@ from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, P
 from ...core.settings import LOGIN_PLATFORMS
 from ...core.task_display import ACTION_STATUSES, label as status_label, platform_text
 from ...core.task_results import ResultOwnerRef
-from ...core.task_state import is_expired_direct_link_task
+from ...core.task_state import format_human_error_hint, is_expired_direct_link_task
 from ..login_dialog import LoginBrowser
 from ..result_probe_controller import ResultProbeController
 from ..result_reveal_controller import ResultRevealController
@@ -92,37 +93,48 @@ from .transfers_model import (
 )
 
 
-def _is_qt_valid(widget: QObject | None) -> bool:
-    if widget is None:
-        return False
-    try:
-        from shiboken6 import isValid
-
-        return bool(isValid(widget))
-    except (ImportError, TypeError):
-        try:
-            _ = widget.objectName()
-            return True
-        except RuntimeError:
+try:
+    from .section_kit import is_qt_valid as _is_qt_valid
+except ImportError:
+    def _is_qt_valid(widget: QObject | None) -> bool:
+        if widget is None:
             return False
+        try:
+            from shiboken6 import isValid
+
+            return bool(isValid(widget))
+        except (ImportError, TypeError):
+            try:
+                _ = widget.objectName()
+                return True
+            except RuntimeError:
+                return False
 
 
-def _relative_luminance(col: QColor | str) -> float:
-    c = col if isinstance(col, QColor) else QColor(str(col))
+try:
+    from .theme import (
+        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+        relative_luminance as _relative_luminance,
+        wcag_contrast_ratio as _wcag_contrast_ratio,
+    )
+except ImportError:
+    _theme_ensure_wcag_contrast = None
 
-    def _chan(v: int) -> float:
-        s = max(0.0, min(1.0, v / 255.0))
-        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+    def _relative_luminance(col: QColor | str) -> float:
+        c = col if isinstance(col, QColor) else QColor(str(col))
 
-    return 0.2126 * _chan(c.red()) + 0.7152 * _chan(c.green()) + 0.0722 * _chan(c.blue())
+        def _chan(v: int) -> float:
+            s = max(0.0, min(1.0, v / 255.0))
+            return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
 
+        return 0.2126 * _chan(c.red()) + 0.7152 * _chan(c.green()) + 0.0722 * _chan(c.blue())
 
-def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    if l1 < l2:
-        l1, l2 = l2, l1
-    return (l1 + 0.05) / (l2 + 0.05)
+    def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+        l1 = _relative_luminance(fg)
+        l2 = _relative_luminance(bg)
+        if l1 < l2:
+            l1, l2 = l2, l1
+        return (l1 + 0.05) / (l2 + 0.05)
 
 
 def _alpha_blend_color(fg: QColor | str, alpha_255: int, bg: QColor | str) -> QColor:
@@ -136,28 +148,182 @@ def _alpha_blend_color(fg: QColor | str, alpha_255: int, bg: QColor | str) -> QC
     )
 
 
+_WCAG_FG_CACHE: dict[tuple[int, str, tuple[str, ...], float], str] = {}
+
+
 def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | list[str], min_ratio: float = 4.5) -> str:
     """Guarantee *fg_hex* achieves >= *min_ratio* WCAG contrast against every background in *bg_hexes*."""
-    bgs = [QColor(b) for b in bg_hexes if b]
-    fg = QColor(fg_hex)
-    if not bgs:
-        return fg.name()
-    if all(_wcag_contrast_ratio(fg, b) >= min_ratio for b in bgs):
-        return fg.name()
-    avg_lum = sum(_relative_luminance(b) for b in bgs) / float(len(bgs))
-    poles = (QColor("#ffffff"), QColor("#09090b")) if avg_lum < 0.42 else (QColor("#09090b"), QColor("#ffffff"))
-    for target in poles:
-        for step in range(1, 37):
-            t = step / 36.0
-            cand = QColor(
-                int(round(fg.red() + (target.red() - fg.red()) * t)),
-                int(round(fg.green() + (target.green() - fg.green()) * t)),
-                int(round(fg.blue() + (target.blue() - fg.blue()) * t)),
+    bgs_tuple = tuple(str(b) for b in bg_hexes if b)
+    fg_str = fg_hex.name() if isinstance(fg_hex, QColor) else str(fg_hex)
+    if not bgs_tuple:
+        return QColor(fg_str).name()
+    ratio_f = float(min_ratio)
+    delegate_fn = _theme_ensure_wcag_contrast
+    cache_key = (id(delegate_fn), fg_str, bgs_tuple, round(ratio_f, 4))
+    cached = _WCAG_FG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if delegate_fn is not None:
+        res = delegate_fn(fg_str, bgs_tuple, min_ratio=ratio_f)
+        out = res.name() if isinstance(res, QColor) else str(res)
+    else:
+        bgs = [QColor(b) for b in bgs_tuple]
+        fg = QColor(fg_str)
+        if all(_wcag_contrast_ratio(fg, b) >= ratio_f for b in bgs):
+            out = fg.name()
+        else:
+            avg_lum = sum(_relative_luminance(b) for b in bgs) / float(len(bgs))
+            light_pole = QColor(255, 255, 255)
+            dark_pole = QColor(9, 9, 11)
+            poles = (light_pole, dark_pole) if avg_lum < 0.42 else (dark_pole, light_pole)
+            out = ""
+            for target in poles:
+                for step in range(1, 37):
+                    t = step / 36.0
+                    cand = QColor(
+                        int(round(fg.red() + (target.red() - fg.red()) * t)),
+                        int(round(fg.green() + (target.green() - fg.green()) * t)),
+                        int(round(fg.blue() + (target.blue() - fg.blue()) * t)),
+                    )
+                    if all(_wcag_contrast_ratio(cand, b) >= ratio_f for b in bgs):
+                        out = cand.name()
+                        break
+                if out:
+                    break
+            if not out:
+                best_pole = max(poles, key=lambda p: min(_wcag_contrast_ratio(p, b) for b in bgs))
+                out = best_pole.name()
+    if len(_WCAG_FG_CACHE) >= 512:
+        _WCAG_FG_CACHE.clear()
+    _WCAG_FG_CACHE[cache_key] = out
+    return out
+
+
+def _format_task_eta(st: TaskState) -> str:
+    """Format concise remaining ETA for an active RUNNING task, or '' when indeterminate."""
+    if st is None or st.status != RUNNING:
+        return ""
+    secs: int | None = None
+    xfer_eta = getattr(st, "xfer_eta", None)
+    if isinstance(xfer_eta, (int, float)) and not isinstance(xfer_eta, bool) and 0 < xfer_eta < 604800:
+        secs = int(round(xfer_eta))
+    else:
+        xfer_tot = float(getattr(st, "xfer_total", 0) or 0)
+        xfer_done = float(getattr(st, "xfer_done", 0) or 0)
+        xfer_down = float(getattr(st, "xfer_down", 0.0) or 0.0)
+        if xfer_tot > xfer_done >= 0 and xfer_down > 0:
+            est = (xfer_tot - xfer_done) / xfer_down
+            if 0 < est < 604800:
+                secs = int(round(est))
+        else:
+            cur_tot = float(getattr(st, "cur_total", 0) or 0)
+            cur_done = float(getattr(st, "cur_done", 0) or 0)
+            speed = float(getattr(st, "speed", 0.0) or 0.0)
+            if cur_tot > cur_done >= 0 and speed > 0:
+                est = (cur_tot - cur_done) / speed
+                if 0 < est < 604800:
+                    secs = int(round(est))
+    if secs is None or secs <= 0:
+        return ""
+    if secs < 60:
+        return f"剩余 {secs}s"
+    if secs < 3600:
+        return f"剩余 {secs // 60}m {secs % 60:02d}s"
+    return f"剩余 {secs // 3600}h {(secs % 3600) // 60:02d}m"
+
+
+class _IncrementalStudioTransferModel(StudioTransferModel):
+    """StudioTransferModel subclass adding O(N) zero-reset in-place diff refresh & ETA tracking."""
+
+    def __init__(self, host_obj, parent=None):
+        super().__init__(host_obj, parent)
+        self._last_filter_key: str = self._filter
+        self._last_search_key: str = self._search
+        self._last_order_sig: tuple = ()
+        self._in_place_refresh_count: int = 0
+        self._full_reset_count: int = 0
+
+    @staticmethod
+    def _task_sig(st: TaskState) -> tuple:
+        return (
+            st.status,
+            int(getattr(st, "ok", 0) or 0),
+            int(getattr(st, "fail", 0) or 0),
+            int(getattr(st, "skip", 0) or 0),
+            int(getattr(st, "total", 0) or 0),
+            str(getattr(st, "message", "") or ""),
+            str(getattr(st, "cur_name", "") or ""),
+            int(getattr(st, "cur_done", 0) or 0),
+            int(getattr(st, "cur_total", 0) or 0),
+            round(float(getattr(st, "speed", 0.0) or 0.0), 1),
+            int(getattr(st, "xfer_done", 0) or 0),
+            int(getattr(st, "xfer_total", 0) or 0),
+            round(float(getattr(st, "xfer_down", 0.0) or 0.0), 1),
+            getattr(st, "xfer_eta", None),
+            str(getattr(st, "login_problem", "") or ""),
+            str(getattr(st, "folder", "") or ""),
+            int(getattr(st, "order", 0) or 0),
+            str(getattr(st, "error_kind", "") or ""),
+            str(getattr(st, "error_reason", "") or ""),
+        )
+
+    def _emit_in_place_updates(self, tasks_map: dict[str, TaskState]) -> None:
+        prev_sigs = self._row_sigs
+        rows = self._rows
+        run_start: int | None = None
+        for row_idx, st in enumerate(rows):
+            tid = st.id
+            cur = tasks_map.get(tid)
+            if cur is not None and cur is not st:
+                rows[row_idx] = cur
+                st = cur
+            new_sig = self._task_sig(st)
+            if prev_sigs.get(tid) != new_sig:
+                prev_sigs[tid] = new_sig
+                if run_start is None:
+                    run_start = row_idx
+            elif run_start is not None:
+                self.dataChanged.emit(self.index(run_start, 0), self.index(row_idx - 1, 0))
+                run_start = None
+        if run_start is not None and rows:
+            self.dataChanged.emit(self.index(run_start, 0), self.index(len(rows) - 1, 0))
+
+    def rebuild(self, tasks: list[TaskState] | None = None) -> bool:
+        """Incrementally sync task rows; returns True only when a full model reset occurred."""
+        tasks_map = self._host.sched.tasks
+        task_list = list(tasks_map.values()) if tasks is None else tasks
+        cur_order_sig = tuple(
+            (
+                st.id,
+                st.status,
+                st.login_problem,
+                st.order,
+                st.ended,
+                st.started,
             )
-            if all(_wcag_contrast_ratio(cand, b) >= min_ratio for b in bgs):
-                return cand.name()
-    best_pole = max(poles, key=lambda p: min(_wcag_contrast_ratio(p, b) for b in bgs))
-    return best_pole.name()
+            for st in task_list
+        )
+        # Ultra-fast O(N) in-place diff when task ordering keys & active filter haven't changed (search empty).
+        if (
+            self._rows
+            and not self._search
+            and self._filter == self._last_filter_key
+            and self._search == self._last_search_key
+            and cur_order_sig == self._last_order_sig
+        ):
+            self._emit_in_place_updates(tasks_map)
+            self._in_place_refresh_count += 1
+            return False
+
+        did_reset = super().rebuild()
+        self._last_filter_key = self._filter
+        self._last_search_key = self._search
+        self._last_order_sig = cur_order_sig
+        if did_reset:
+            self._full_reset_count += 1
+        else:
+            self._in_place_refresh_count += 1
+        return did_reset
 
 
 class _TransfersStatusBadge(StatusBadge):
@@ -370,10 +536,25 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
             meta_x = ch_r.right() + 8.0
 
         muted_on_bg = QColor(_ensure_wcag_fg(studio_theme.token("muted"), (bg_hex,), 4.5))
-        base_meta = st.message or f"{platform_text(st)} · 完成 {st.ok} 个文件"
+        is_error_row = st.status in (FAILED, NEED_LOGIN, NEED_VERIFY) or st.login_problem in (NEED_LOGIN, NEED_VERIFY)
+        meta_fg_col = muted_on_bg
         if is_plat_paused:
             base_meta = f"{platform_text(st)} 当前全局暂停 · 点击右侧「恢复平台」开始下载"
-        pct_txt = f"{int(pct)}%" if (st.status == RUNNING or pct > 0) else ""
+        elif is_error_row:
+            raw_err_msg = str(getattr(st, "message", "") or "")
+            hint_msg = format_human_error_hint(raw_err_msg) if raw_err_msg else ""
+            base_meta = hint_msg or raw_err_msg or f"{platform_text(st)} · {status_label(st)}"
+            err_tok = "err" if st.status == FAILED else "warn"
+            meta_fg_col = QColor(_ensure_wcag_fg(studio_theme.token(err_tok), (bg_hex,), 4.5))
+        else:
+            base_meta = st.message or f"{platform_text(st)} · 完成 {st.ok} 个文件"
+        eta_txt = _format_task_eta(st) if st.status == RUNNING else ""
+        if st.status == RUNNING:
+            pct_txt = f"{eta_txt} · {int(pct)}%" if eta_txt else f"{int(pct)}%"
+        elif pct > 0:
+            pct_txt = f"{int(pct)}%"
+        else:
+            pct_txt = ""
         pct_w = 0.0
         if pct_txt:
             f_pct = mono_font(8.2, bold=True)
@@ -383,7 +564,7 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
             painter.drawText(QRectF(text_right - pct_w, meta_y, pct_w, 18), Qt.AlignVCenter | Qt.AlignRight, pct_txt)
 
         painter.setFont(option.font)
-        painter.setPen(muted_on_bg)
+        painter.setPen(meta_fg_col)
         meta_r = QRectF(meta_x, meta_y, max(40.0, text_right - meta_x - pct_w - 6.0), 18)
         painter.drawText(
             meta_r,
@@ -417,17 +598,25 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
 
         zone = self._hover_zone if (hovered and self._hover_row == index.row()) else ""
         show_subtle = hovered or selected
+        show_folder_inline = has_folder and (show_subtle or is_error_row)
 
-        if has_folder and show_subtle:
+        if show_folder_inline:
             f_r = self._folder_rect(card)
             painter.save()
             f_hov = zone == "folder"
-            f_bg = studio_theme.token("hover") if f_hov else bg_hex
             if f_hov:
+                f_bg = studio_theme.token("hover")
                 painter.setBrush(QColor(f_bg))
-                painter.setPen(Qt.NoPen)
+                painter.setPen(QPen(QColor(studio_theme.token("accent")), 1.0))
                 painter.drawRoundedRect(f_r, 8.0, 8.0)
-            f_col = _ensure_wcag_fg(studio_theme.token("accent" if f_hov else "muted"), (f_bg,), 4.5)
+            elif is_error_row:
+                f_bg = studio_theme.token("card2")
+                painter.setBrush(QColor(f_bg))
+                painter.setPen(QPen(QColor(studio_theme.token("border_strong")), 1.0))
+                painter.drawRoundedRect(f_r, 8.0, 8.0)
+            else:
+                f_bg = bg_hex
+            f_col = _ensure_wcag_fg(studio_theme.token("accent" if f_hov else ("text" if is_error_row else "muted")), (f_bg,), 4.5)
             f_pix = studio_theme.pixmap("folder", color_override=f_col, size=14)
             if not f_pix.isNull():
                 painter.drawPixmap(int(round(f_r.center().x() - 7)), int(round(f_r.center().y() - 7)), 14, 14, f_pix)
@@ -505,6 +694,31 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
             painter.restore()
 
         painter.restore()
+
+    def helpEvent(self, event, view, option: QStyleOptionViewItem, index: QModelIndex) -> bool:  # noqa: N802
+        if event is not None and index.isValid():
+            st: TaskState | None = index.data(Qt.UserRole)
+            if st is not None:
+                card = QRectF(option.rect).adjusted(6, 4, -6, -4)
+                pos = QPointF(event.pos())
+                tip = ""
+                if self._has_folder_btn(st) and self._folder_rect(card).contains(pos):
+                    tip = "打开目录"
+                elif self._cta_rect(card).contains(pos):
+                    mdl_host = getattr(index.model(), "_host", None)
+                    sched = getattr(mdl_host, "sched", None)
+                    paused_map = sched.paused_platforms() if sched is not None else {}
+                    _, act_lbl = _primary_action_info(st, paused_map)
+                    tip = act_lbl
+                elif self._log_rect(card).contains(pos):
+                    tip = "查看详情"
+                elif self._del_rect(card).contains(pos):
+                    tip = "移除任务"
+                if tip:
+                    QToolTip.showText(event.globalPos(), tip, view)
+                    return True
+                QToolTip.hideText()
+        return super().helpEvent(event, view, option, index)
 
 
 class TransfersPage(QWidget):
@@ -706,7 +920,22 @@ class TransfersPage(QWidget):
         self._bulk_dirty = False
         self._paused_banner_sig: tuple | None = None
         self._diag_banner_sig: tuple | None = None
+        self._diag_input_sig: tuple | None = None
         self._last_task_struct_sig: tuple | None = None
+        self._last_counts_sig: tuple | None = None
+        self._last_filter_labels: dict[str, str] = {}
+        self._last_empty_sig: tuple | None = None
+        self._last_bulk_bar_sig: tuple | None = None
+        self._recorded_historical_done: set[tuple] = set()
+        self._bulk_row_order: list[str] = []
+        self._bulk_row_widgets: dict[str, dict] = {}
+        self._bulk_in_place_updates: int = 0
+        self._bulk_full_rebuilds: int = 0
+        self._arch_row_order: list[str] = []
+        self._arch_row_widgets: dict[str, dict] = {}
+        self._arch_kpi_cards: tuple[KpiMetricCard, KpiMetricCard, KpiMetricCard] | None = None
+        self._arch_in_place_updates: int = 0
+        self._arch_full_rebuilds: int = 0
         self._progress_refresh_timer = QTimer(self, singleShot=True, interval=100, timeout=self.refresh)
         self._arch_load_gen: int = 0
         self._arch_worker = None
@@ -837,11 +1066,13 @@ class TransfersPage(QWidget):
 
         # 0: Queue ListView + Calm EmptyState stack
         self.queue_stack = QStackedWidget(self.stack)
-        self.model = StudioTransferModel(self._host, self)
+        self.model = _IncrementalStudioTransferModel(self._host, self)
         self.list_view = QListView(self.queue_stack)
         self.list_view.setModel(self.model)
         self.list_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list_view.setMouseTracking(True)
+        self.list_view.setResizeMode(QListView.Adjust)
+        self.list_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list_view.setFrameShape(QFrame.NoFrame)
         self.list_view.setStyleSheet("QListView { background: transparent; border: none; }")
         self.delegate = _ThemedStudioTaskDelegate(self.list_view)
@@ -1088,10 +1319,10 @@ class TransfersPage(QWidget):
         err_bg_hex = studio_theme.token("err_bg")
 
         is_dark = studio_theme.is_dark
-        pri_bg = "#ffffff" if is_dark else "#09090b"
-        pri_hover = "#e4e4e7" if is_dark else "#27272a"
-        pri_pressed = "#d4d4d8" if is_dark else "#18181b"
-        pri_fg = _ensure_wcag_fg("#09090b" if is_dark else "#ffffff", (pri_bg, pri_hover, pri_pressed), 4.5)
+        pri_bg = studio_theme.token("accent")
+        pri_hover = studio_theme.token("accent_hover")
+        pri_pressed = studio_theme.token("accent_pressed")
+        pri_fg = _ensure_wcag_fg(studio_theme.token("accent_fg"), (pri_bg, pri_hover, pri_pressed), 4.5)
 
         all_surfaces = (bg_hex, surface_hex, card_hex, card2_hex, input_hex, hover_hex, sel_hex)
         text_fg = _ensure_wcag_fg(studio_theme.token("text"), all_surfaces, 4.5)
@@ -1130,6 +1361,7 @@ class TransfersPage(QWidget):
             ("task_card_title_on_card", text_fg, card_hex),
             ("task_card_title_on_sel", text_fg, sel_hex),
             ("task_card_meta_on_card", muted_fg, card_hex),
+            ("task_error_hint_on_card", err_on_surface, card_hex),
             ("task_badge_ok", ok_on_badge, ok_bg_hex),
             ("task_badge_warn", warn_on_badge, warn_bg_hex),
             ("task_badge_err", err_on_badge, err_bg_hex),
@@ -1148,6 +1380,7 @@ class TransfersPage(QWidget):
             ("archive_kpi_accent_on_surface", accent_on_surface, surface_hex),
             ("archive_row_text_on_card", text_fg, card_hex),
             ("inspector_text_on_surface", text_fg, surface_hex),
+            ("inspector_error_hint_on_surface", err_on_surface, surface_hex),
             ("inspector_unpack_primary_btn", pri_fg, pri_bg),
             ("inspector_unpack_checkbox_on_surface", text_fg, surface_hex),
             ("inspector_log_text_on_input", text_fg, input_hex),
@@ -1409,10 +1642,15 @@ class TransfersPage(QWidget):
         self._sync_queue_empty()
         self.refresh_counts()
 
-    def _sync_queue_empty(self) -> None:
-        if self.model.rowCount() == 0:
-            total_tasks = len(self._host.sched.tasks)
-            if total_tasks > 0:
+    def _sync_queue_empty(self, total_tasks: int | None = None) -> None:
+        is_empty = self.model.rowCount() == 0
+        has_any = (len(self._host.sched.tasks) > 0) if total_tasks is None else (total_tasks > 0)
+        sig = (is_empty, has_any) if is_empty else (False, False)
+        if sig == self._last_empty_sig:
+            return
+        self._last_empty_sig = sig
+        if is_empty:
+            if has_any:
                 self.queue_empty_state.set_content(
                     "当前筛选条件下无匹配任务",
                     "可以清空搜索框或切回「全部」查看其余队列任务。",
@@ -1468,11 +1706,13 @@ class TransfersPage(QWidget):
         else:
             self._sync_shimmer_state()
 
-    def _task_structure_sig(self) -> tuple:
-        return tuple(
-            (tid, st.status, getattr(st, "login_problem", ""), int(getattr(st, "order", 0) or 0))
-            for tid, st in self._host.sched.tasks.items()
-        )
+    def _task_structure_sig(self, tasks: list[TaskState] | None = None) -> tuple:
+        if tasks is None:
+            return tuple(
+                (tid, st.status, st.login_problem, st.order)
+                for tid, st in self._host.sched.tasks.items()
+            )
+        return tuple((st.id, st.status, st.login_problem, st.order) for st in tasks)
 
     def _on_tasks_updated(self) -> None:
         if self._shut:
@@ -1492,7 +1732,7 @@ class TransfersPage(QWidget):
                 self._progress_refresh_timer.stop()
             self._sync_shimmer_state(0)
             return
-        struct_sig = self._task_structure_sig()
+        struct_sig = self._task_structure_sig(cur_tasks)
         if struct_sig != self._last_task_struct_sig:
             if self._progress_refresh_timer.isActive():
                 self._progress_refresh_timer.stop()
@@ -1516,16 +1756,20 @@ class TransfersPage(QWidget):
     def refresh(self) -> None:
         if self._shut:
             return
-        self._observe_batch_state(list(self._host.sched.tasks.values()))
+        tasks = list(self._host.sched.tasks.values())
+        self._observe_batch_state(tasks)
         if self._progress_refresh_timer.isActive():
             self._progress_refresh_timer.stop()
         self._refresh_dirty = False
         self._paused_dirty = False
-        self._last_task_struct_sig = self._task_structure_sig()
-        sel_ids = {st.id for st in self._selected_tasks()}
-        did_reset = self.model.rebuild()
+        self._last_task_struct_sig = self._task_structure_sig(tasks)
+
+        sm = self.list_view.selectionModel()
+        has_sel = sm is not None and sm.hasSelection()
+        sel_ids = {st.id for st in self._selected_tasks()} if has_sel else None
+
+        did_reset = self.model.rebuild(tasks)
         if did_reset and sel_ids and self.model.rowCount() > 0:
-            sm = self.list_view.selectionModel()
             sm.blockSignals(True)
             sel = QItemSelection()
             for r in range(self.model.rowCount()):
@@ -1538,14 +1782,17 @@ class TransfersPage(QWidget):
             sm.blockSignals(False)
             if self.isVisible():
                 self.list_view.viewport().update()
-        elif sel_ids and self.model.rowCount() > 0:
-            pass
-        self._sync_queue_empty()
-        self.refresh_counts()
-        self._refresh_paused_banner()
-        self._refresh_diag_banner()
+        self._sync_queue_empty(total_tasks=len(tasks))
+        self.refresh_counts(tasks)
+        self._refresh_paused_banner(tasks)
+        self._refresh_diag_banner(tasks)
         self._update_bulk_bar()
-        self._sync_shimmer_state()
+        running_n = (
+            self._last_counts_sig[2]
+            if self._last_counts_sig is not None
+            else sum(1 for t in tasks if t.status == RUNNING)
+        )
+        self._sync_shimmer_state(running_n)
 
     def _retry_task_ids(self, task_ids: list[str]) -> None:
         n = self._host.retry_tasks(task_ids)
@@ -1563,31 +1810,56 @@ class TransfersPage(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _refresh_diag_banner(self) -> None:
+    def _refresh_diag_banner(self, tasks: list[TaskState] | None = None) -> None:
         if not hasattr(self, "diag_banner"):
             return
         if self.stack.currentIndex() != 0:
             sig: tuple = ("hidden_tab",)
+            self._diag_input_sig = sig
             if sig == self._diag_banner_sig:
                 return
             self._diag_banner_sig = sig
             self._clear_diag_actions()
             self.diag_banner.hide()
             return
-        ts = list(self._host.sched.tasks.values())
-        auth_tasks = [
-            t for t in ts
-            if t.status in (NEED_LOGIN, NEED_VERIFY) or t.login_problem in (NEED_LOGIN, NEED_VERIFY)
-        ]
-        failed_tasks = [t for t in ts if t.status == FAILED and t not in auth_tasks]
+        ts = list(self._host.sched.tasks.values()) if tasks is None else tasks
+        auth_tasks: list[TaskState] = []
+        failed_tasks: list[TaskState] = []
+        for t in ts:
+            if t.status in (NEED_LOGIN, NEED_VERIFY) or t.login_problem in (NEED_LOGIN, NEED_VERIFY):
+                auth_tasks.append(t)
+            elif t.status == FAILED:
+                failed_tasks.append(t)
         if not auth_tasks and not failed_tasks:
             sig = ("empty",)
+            self._diag_input_sig = sig
             if sig == self._diag_banner_sig:
                 return
             self._diag_banner_sig = sig
             self._clear_diag_actions()
             self.diag_banner.hide()
             return
+
+        input_sig = (
+            "active",
+            tuple((t.id, t.status, t.login_problem, t.spec.platform, t.spec.url) for t in auth_tasks),
+            tuple(
+                (
+                    t.id,
+                    t.spec.platform,
+                    t.message,
+                    t.error_kind,
+                    t.error_reason,
+                    t.cur_name,
+                    t.folder,
+                    t.spec.out_dir,
+                )
+                for t in failed_tasks
+            ),
+        )
+        if input_sig == self._diag_input_sig:
+            return
+        self._diag_input_sig = input_sig
 
         _NETDISK_PLATS = ALL_NETDISK_SET
         dead_tasks = []
@@ -1619,10 +1891,13 @@ class TransfersPage(QWidget):
             parts.append(f"{len(expired_direct_tasks)} 项直链签名过期可换链续传")
         if dead_tasks:
             parts.append(f"{len(dead_tasks)} 项网盘分享可能已失效")
-        if retry_tasks and len(retry_tasks) > len(expired_direct_tasks):
-            parts.append(f"{len(retry_tasks) - len(expired_direct_tasks)} 项网络/解析失败可重试")
-        elif retry_tasks and not expired_direct_tasks:
-            parts.append(f"{len(retry_tasks)} 项网络/解析失败可重试")
+        plain_retry_tasks = [t for t in retry_tasks if t not in expired_direct_tasks]
+        if plain_retry_tasks:
+            if len(plain_retry_tasks) == 1:
+                single_hint = format_human_error_hint(getattr(plain_retry_tasks[0], "message", "") or "")
+                parts.append(single_hint or "1 项网络/解析失败可重试")
+            else:
+                parts.append(f"{len(plain_retry_tasks)} 项网络/解析失败可重试")
 
         first_auth = auth_tasks[0] if auth_tasks else None
         auth_sig = (
@@ -1638,6 +1913,11 @@ class TransfersPage(QWidget):
                 dead_kw = ""
         expired_ids = tuple(t.id for t in expired_direct_tasks)
         retry_ids = tuple(t.id for t in retry_tasks)
+        folder_task = next(
+            (t for t in (*failed_tasks, *auth_tasks) if str(getattr(t, "folder", "") or getattr(t.spec, "out_dir", "") or "").strip()),
+            None,
+        )
+        folder_task_id = folder_task.id if folder_task is not None else ""
         sig = (
             "shown",
             len(auth_tasks),
@@ -1648,6 +1928,7 @@ class TransfersPage(QWidget):
             dead_kw,
             expired_ids,
             retry_ids,
+            folder_task_id,
         )
         if sig == self._diag_banner_sig:
             return
@@ -1700,6 +1981,14 @@ class TransfersPage(QWidget):
             ids = list(retry_ids)
             btn_retry.clicked.connect(lambda _c=False, tids=ids: self._retry_task_ids(tids))
             self._diag_actions_row.addWidget(btn_retry)
+
+        if folder_task is not None:
+            btn_folder = QPushButton("打开目录", self.diag_banner)
+            btn_folder.setProperty("tier", "ghost")
+            btn_folder.setCursor(Qt.PointingHandCursor)
+            btn_folder.setToolTip("打开输出目录")
+            btn_folder.clicked.connect(lambda _c=False, task=folder_task: self._open_task_folder(task))
+            self._diag_actions_row.addWidget(btn_folder)
 
         self.diag_banner.show()
 
@@ -1802,11 +2091,25 @@ class TransfersPage(QWidget):
         self.refresh()
         return detail
 
-    def _refresh_paused_banner(self) -> None:
+    def _refresh_paused_banner(self, tasks: list[TaskState] | None = None) -> None:
         sched = self._host.sched
         paused_global = bool(sched.paused)
         paused_plats = dict(sched.paused_platforms() or {})
-        ts = list(sched.tasks.values())
+        if not paused_global and not paused_plats:
+            clear_sig = ("clear",)
+            if self._paused_banner_sig == clear_sig:
+                return
+            self._paused_banner_sig = clear_sig
+            while self._resume_plat_row.count():
+                it = self._resume_plat_row.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            self.pause_banner.hide()
+            return
+        ts = list(sched.tasks.values()) if tasks is None else tasks
         single_allow = set(getattr(sched, "_platform_single_allow", ()) or ())
         running_n = sum(1 for t in ts if t.status == RUNNING)
         queued_n = sum(
@@ -1841,9 +2144,6 @@ class TransfersPage(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-        if not paused_global and not paused_plats:
-            self.pause_banner.hide()
-            return
         parts = []
         if paused_global:
             if paused_mode == "queue_only" or running_n > 0:
@@ -1873,17 +2173,34 @@ class TransfersPage(QWidget):
             b.show()
         self.pause_banner.show()
 
-    def refresh_counts(self) -> None:
-        ts = list(self._host.sched.tasks.values())
-        attn = sum(1 for t in ts if t.status in ACTION_STATUSES or t.login_problem in (NEED_LOGIN, NEED_VERIFY))
-        run = sum(1 for t in ts if t.status == RUNNING)
-        q = sum(1 for t in ts if t.status in (QUEUED, PAUSED))
-        done = sum(1 for t in ts if t.status in (DONE, CANCELED))
-        self.filter_seg.set_label("all", f"全部 ({len(ts)})")
-        self.filter_seg.set_label("attention", f"需处理 ({attn})")
-        self.filter_seg.set_label("running", f"下载中 ({run})")
-        self.filter_seg.set_label("queued", f"排队 ({q})")
-        self.filter_seg.set_label("done", f"已完成 ({done})")
+    def refresh_counts(self, tasks: list[TaskState] | None = None) -> None:
+        ts = list(self._host.sched.tasks.values()) if tasks is None else tasks
+        attn = run = q = done = 0
+        for t in ts:
+            st = t.status
+            if st in ACTION_STATUSES or t.login_problem in (NEED_LOGIN, NEED_VERIFY):
+                attn += 1
+            if st == RUNNING:
+                run += 1
+            elif st in (QUEUED, PAUSED):
+                q += 1
+            elif st in (DONE, CANCELED):
+                done += 1
+        counts_sig = (len(ts), attn, run, q, done)
+        if counts_sig == self._last_counts_sig:
+            return
+        self._last_counts_sig = counts_sig
+        new_labels = {
+            "all": f"全部 ({len(ts)})",
+            "attention": f"需处理 ({attn})",
+            "running": f"下载中 ({run})",
+            "queued": f"排队 ({q})",
+            "done": f"已完成 ({done})",
+        }
+        for key, lbl in new_labels.items():
+            if self._last_filter_labels.get(key) != lbl:
+                self._last_filter_labels[key] = lbl
+                self.filter_seg.set_label(key, lbl)
 
     def _selected_tasks(self) -> list[TaskState]:
         out = []
@@ -1936,19 +2253,24 @@ class TransfersPage(QWidget):
         self.list_view.viewport().update()
 
     def _update_bulk_bar(self) -> None:
-        sel = self._selected_tasks()
+        sm = self.list_view.selectionModel()
+        sel_n = len(self._selected_tasks()) if (sm is not None and sm.hasSelection()) else 0
         in_queue = self.stack.currentIndex() == 0
         multi_on = hasattr(self, "multi_select_btn") and self.multi_select_btn.isChecked()
-        show = in_queue and (len(sel) >= 1 or multi_on)
+        n = self.model.rowCount()
+        sig = (in_queue, sel_n, multi_on, n)
+        if sig == self._last_bulk_bar_sig:
+            return
+        self._last_bulk_bar_sig = sig
+        show = in_queue and (sel_n >= 1 or multi_on)
         self.bulk_bar.setVisible(show)
         if show:
-            if sel:
-                self.sel_count_lbl.setText(f"已选中 {len(sel)} 个任务")
+            if sel_n:
+                self.sel_count_lbl.setText(f"已选中 {sel_n} 个任务")
             else:
                 self.sel_count_lbl.setText("多选模式 · 点击任务卡片或左侧复选框勾选")
         if hasattr(self, "select_all_btn"):
-            n = self.model.rowCount()
-            self.select_all_btn.setText("取消全选" if n > 0 and len(sel) >= n else "全选")
+            self.select_all_btn.setText("取消全选" if n > 0 and sel_n >= n else "全选")
 
     def _pause_selected(self) -> None:
         sel = self._selected_tasks()
@@ -2183,6 +2505,28 @@ class TransfersPage(QWidget):
         url_lbl.setProperty("role", "muted")
         lay.addWidget(url_lbl)
 
+        if st.status in (FAILED, NEED_LOGIN, NEED_VERIFY) or st.login_problem in (NEED_LOGIN, NEED_VERIFY):
+            human_hint = format_human_error_hint(getattr(st, "message", "") or "") or status_label(st)
+            diag_box = QFrame(panel)
+            diag_box.setObjectName("studioSurfaceCard")
+            dbox_lay = QVBoxLayout(diag_box)
+            dbox_lay.setContentsMargins(10, 8, 10, 8)
+            dbox_lay.setSpacing(6)
+            dbox_head = QHBoxLayout()
+            dbox_head.setContentsMargins(0, 0, 0, 0)
+            dbox_head.setSpacing(6)
+            dbox_badge = _TransfersStatusBadge("故障诊断", "err" if st.status == FAILED else "warn", diag_box)
+            dbox_head.addWidget(dbox_badge)
+            dbox_head.addStretch(1)
+            dbox_lay.addLayout(dbox_head)
+            hint_lbl = QLabel(human_hint, diag_box)
+            hint_lbl.setObjectName("transfersErrorHintLbl")
+            hint_lbl.setWordWrap(True)
+            hint_lbl.setTextFormat(Qt.PlainText)
+            hint_lbl.setProperty("role", "err" if st.status == FAILED else "warn")
+            dbox_lay.addWidget(hint_lbl)
+            lay.addWidget(diag_box)
+
         # Inline netdisk access code quick-fix (flat section with hairline divider)
         if st.spec.platform in ALL_NETDISK_SET:
             _add_divider()
@@ -2211,8 +2555,12 @@ class TransfersPage(QWidget):
         row1 = QHBoxLayout()
         row1.setSpacing(6)
         r_btn = QPushButton("重试", panel)
+        r_btn.setObjectName("transfersInspectorRetryBtn")
+        r_btn.setToolTip("重试该任务")
         r_btn.clicked.connect(lambda _c=False, task=st: (self._host.retry_tasks([task.id]), self.refresh()))
         o_btn = QPushButton("打开目录", panel)
+        o_btn.setObjectName("transfersInspectorOpenDirBtn")
+        o_btn.setToolTip("打开输出目录")
         o_btn.clicked.connect(lambda: self._on_row_action(st, "folder"))
         del_btn = QPushButton("移除", panel)
         del_btn.setProperty("tier", "danger")
@@ -2372,6 +2720,7 @@ class TransfersPage(QWidget):
         lay.addLayout(log_head)
 
         log_box = QPlainTextEdit(panel)
+        log_box.setObjectName("transfersInspectorLogBox")
         log_box.setReadOnly(True)
         log_box.setMinimumHeight(240)
         raw_lines = [f"[{tm}] [{lvl}] {msg}" for tm, lvl, msg in list(getattr(st, "logs", ()) or ())]
@@ -3165,15 +3514,34 @@ class TransfersPage(QWidget):
 
     def _observe_batch_state(self, tasks: list[TaskState]) -> None:
         refs, _hist_paths, _proc = TransfersPage._ensure_post_batch_state(self)
+        done_seen = getattr(self, "_recorded_historical_done", None)
+        if done_seen is None:
+            done_seen = set()
+            self._recorded_historical_done = done_seen
         for t in tasks:
             tkey = TransfersPage._task_key(t)
-            if t.status in (RUNNING, QUEUED):
-                ref = ResultOwnerRef.capture(t)
+            st_val = t.status
+            if st_val in (RUNNING, QUEUED):
                 prev = refs.get(tkey)
                 if prev is None or prev[0].state is not t or prev[0].spec is not t.spec:
-                    refs[tkey] = (ref, TransfersPage._task_attempt_signature(t))
-            elif t.status == DONE and tkey not in refs:
-                TransfersPage._record_historical_done_task(self, t)
+                    refs[tkey] = (ResultOwnerRef.capture(t), TransfersPage._task_attempt_signature(t))
+            elif st_val == DONE and tkey not in refs:
+                hist = getattr(t, "result_history", None)
+                recs = getattr(hist, "records", ()) or () if hist is not None else ()
+                done_sig = (
+                    tkey,
+                    id(t),
+                    id(t.spec),
+                    str(getattr(t, "folder", "") or ""),
+                    str(getattr(t, "cur_name", "") or ""),
+                    len(recs),
+                    recs[-1].path if recs else "",
+                )
+                if done_sig not in done_seen:
+                    TransfersPage._record_historical_done_task(self, t)
+                    if len(done_seen) >= 4096:
+                        done_seen.clear()
+                    done_seen.add(done_sig)
 
     def _evaluate_batch_transition(self, tasks: list[TaskState]) -> list[TaskState]:
         refs, _hist_paths, proc_keys = TransfersPage._ensure_post_batch_state(self)
@@ -3480,24 +3848,8 @@ class TransfersPage(QWidget):
         self.refresh_bulk()
 
     def refresh_bulk(self) -> None:
-        self._bulk_checks.clear()
-        while self.bulk_lay.count():
-            it = self.bulk_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
         batches = self._host.bulk_batches()
         self._bulk_top_bar.setVisible(bool(batches))
-        if not batches:
-            self._bulk_selected_ids.clear()
-            empty = QLabel("暂无批次，可在采集页导入 TXT 或 CSV", self.bulk_host)
-            empty.setProperty("role", "muted")
-            self.bulk_lay.addWidget(empty)
-            empty.show()
-            self.bulk_lay.addStretch(1)
-            return
         status_map = {
             "importing": "导入中",
             "ready": "排队运行",
@@ -3506,9 +3858,75 @@ class TransfersPage(QWidget):
             "canceled": "已取消",
             "interrupted": "导入中断",
         }
+        has_store = self._host._bulk_store is not None
+        if batches:
+            new_order: list[str] = []
+            new_action_sigs: dict[str, tuple] = {}
+            for b in batches:
+                bid = str(b.get("id") or "")
+                status = str(b.get("status") or "")
+                claimed = int(b.get("claimed", 0) or 0)
+                has_failed = int(b.get("failed", 0) or 0) > 0
+                del_lbl = "删除批次" if (claimed == 0 and status not in ("importing", "ready")) else "取消并删除"
+                new_order.append(bid)
+                new_action_sigs[bid] = (status, has_failed, del_lbl, has_store)
+            if (
+                new_order == self._bulk_row_order
+                and len(new_order) == len(self._bulk_row_widgets)
+                and all(
+                    (entry := self._bulk_row_widgets.get(bid)) is not None
+                    and _is_qt_valid(entry["card"])
+                    and entry["action_sig"] == new_action_sigs[bid]
+                    for bid in new_order
+                )
+            ):
+                for b in batches:
+                    bid = str(b.get("id") or "")
+                    status = str(b.get("status") or "")
+                    entry = self._bulk_row_widgets[bid]
+                    new_title = f"{b.get('name') or bid} · {status_map.get(status, status)}"
+                    if entry["title_lbl"].text() != new_title:
+                        entry["title_lbl"].setText(new_title)
+                    new_cnt = (
+                        f"总计 {b.get('total', 0)} · 待处理 {b.get('pending', 0)} · 进行中 {b.get('claimed', 0)} · "
+                        f"完成 {b.get('done', 0)} · 失败 {b.get('failed', 0)}"
+                    )
+                    if entry["cnt_lbl"].text() != new_cnt:
+                        entry["cnt_lbl"].setText(new_cnt)
+                    want_checked = bid in self._bulk_selected_ids
+                    if entry["cb"].isChecked() != want_checked:
+                        entry["cb"].blockSignals(True)
+                        entry["cb"].setChecked(want_checked)
+                        entry["cb"].blockSignals(False)
+                self._bulk_in_place_updates += 1
+                self._sync_bulk_selection_ui()
+                return
+
+        self._bulk_checks.clear()
+        self._bulk_row_order = []
+        self._bulk_row_widgets.clear()
+        self._bulk_full_rebuilds += 1
+        while self.bulk_lay.count():
+            it = self.bulk_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if not batches:
+            self._bulk_selected_ids.clear()
+            empty = QLabel("暂无批次，可在采集页导入 TXT 或 CSV", self.bulk_host)
+            empty.setProperty("role", "muted")
+            self.bulk_lay.addWidget(empty)
+            empty.show()
+            self.bulk_lay.addStretch(1)
+            return
         for b in batches:
             bid = str(b.get("id") or "")
             status = str(b.get("status") or "")
+            claimed = int(b.get("claimed", 0) or 0)
+            has_failed = int(b.get("failed", 0) or 0) > 0
+            del_lbl = "删除批次" if (claimed == 0 and status not in ("importing", "ready")) else "取消并删除"
             card = StudioCard(self.bulk_host)
             cl = card.body_layout()
             top = QHBoxLayout()
@@ -3517,10 +3935,10 @@ class TransfersPage(QWidget):
             cb.toggled.connect(lambda checked, i=bid: self._on_bulk_check(i, checked))
             self._bulk_checks[bid] = cb
             top.addWidget(cb)
-            top.addWidget(QLabel(f"{b.get('name') or bid} · {status_map.get(status, status)}", card))
+            title_lbl = QLabel(f"{b.get('name') or bid} · {status_map.get(status, status)}", card)
+            top.addWidget(title_lbl)
             top.addStretch(1)
-            if self._host._bulk_store is not None:
-                claimed = int(b.get("claimed", 0) or 0)
+            if has_store:
                 if status == "ready":
                     p_btn = QPushButton("暂停", card)
                     p_btn.clicked.connect(lambda _c=False, i=bid: self._host.pause_bulk_batch(i))
@@ -3530,7 +3948,7 @@ class TransfersPage(QWidget):
                     r_btn.setProperty("tier", "primary")
                     r_btn.clicked.connect(lambda _c=False, i=bid: self._host.resume_bulk_batch(i))
                     top.addWidget(r_btn)
-                if int(b.get("failed", 0) or 0) > 0:
+                if has_failed:
                     rt_btn = QPushButton("重试失败", card)
                     rt_btn.clicked.connect(lambda _c=False, i=bid: self._host.retry_bulk_batch(i))
                     top.addWidget(rt_btn)
@@ -3538,7 +3956,6 @@ class TransfersPage(QWidget):
                     c_btn = QPushButton("取消批次", card)
                     c_btn.clicked.connect(lambda _c=False, i=bid: self._host.cancel_bulk_batch(i))
                     top.addWidget(c_btn)
-                del_lbl = "删除批次" if (claimed == 0 and status not in ("importing", "ready")) else "取消并删除"
                 del_btn = QPushButton(del_lbl, card)
                 del_btn.setProperty("tier", "ghost")
                 del_btn.clicked.connect(lambda _c=False, i=bid: self._host.delete_bulk_batch(i))
@@ -3553,6 +3970,14 @@ class TransfersPage(QWidget):
             cl.addWidget(cnt_lbl)
             self.bulk_lay.addWidget(card)
             card.show()
+            self._bulk_row_order.append(bid)
+            self._bulk_row_widgets[bid] = {
+                "card": card,
+                "cb": cb,
+                "title_lbl": title_lbl,
+                "cnt_lbl": cnt_lbl,
+                "action_sig": (status, has_failed, del_lbl, has_store),
+            }
         self.bulk_lay.addStretch(1)
         self._sync_bulk_selection_ui()
 
@@ -3693,7 +4118,69 @@ class TransfersPage(QWidget):
         self._render_archive_rows(list(rows or ()), set(existing_folders or ()))
 
     def _render_archive_rows(self, rows: list, existing_folders: set[str]) -> None:
+        self._arch_top_bar.setVisible(bool(rows))
+        if rows:
+            from collections import Counter as _Counter
+
+            plat_cnt = _Counter(
+                (r.get("spec") or {}).get("platform", "unknown")
+                for r in rows
+                if isinstance(r, dict)
+            )
+            free_n = sum(plat_cnt.get(k, 0) for k in ("lanzou", "ctfile", "gofile", "pixeldrain", "mediafire"))
+            top_p = plat_cnt.most_common(1)[0] if plat_cnt else None
+            top_name = (PF.label(top_p[0]) if PF.is_known(top_p[0]) else top_p[0]) if top_p else "—"
+            top_note = f"{top_p[1]} 项归档" if top_p else "暂无记录"
+
+            visible_rows = rows[:60]
+            new_order: list[str] = []
+            row_specs: list[tuple[str, str, str, str, tuple[str, str]]] = []
+            for row in visible_rows:
+                spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+                url = str(spec.get("url", "") or "")
+                plat = str(spec.get("platform", "unknown") or "unknown")
+                folder = str(row.get("folder") or "").strip()
+                rkey = archive_record_key(row)
+                has_folder = folder if (folder and folder in existing_folders) else ""
+                lbl_txt = f"[{PF.label(plat) if PF.is_known(plat) else plat}] {row.get('cur_name') or url}"
+                new_order.append(rkey)
+                row_specs.append((rkey, url, has_folder, lbl_txt, (url, has_folder)))
+
+            if (
+                new_order == self._arch_row_order
+                and self._arch_kpi_cards is not None
+                and all(_is_qt_valid(k) for k in self._arch_kpi_cards)
+                and len(new_order) == len(self._arch_row_widgets)
+                and all(
+                    (entry := self._arch_row_widgets.get(rkey)) is not None
+                    and _is_qt_valid(entry["card"])
+                    and entry["action_sig"] == act_sig
+                    for rkey, _url, _hf, _txt, act_sig in row_specs
+                )
+            ):
+                k_total, k_free, k_top = self._arch_kpi_cards
+                k_total.set_value(str(len(rows)), "本地已完成/结束记录")
+                k_free.set_value(str(free_n), "蓝奏 / 城通 / 海外直连")
+                k_top.set_value(top_name, top_note)
+                for rkey, _url, _hf, lbl_txt, _act_sig in row_specs:
+                    entry = self._arch_row_widgets[rkey]
+                    if entry["lbl"].text() != lbl_txt:
+                        entry["lbl"].setText(lbl_txt)
+                    want_checked = rkey in self._arch_selected_keys
+                    if entry["cb"].isChecked() != want_checked:
+                        entry["cb"].blockSignals(True)
+                        entry["cb"].setChecked(want_checked)
+                        entry["cb"].blockSignals(False)
+                self._arch_in_place_updates += 1
+                self._restyle_kpi_cards()
+                self._sync_archive_selection_ui()
+                return
+
         self._arch_checks.clear()
+        self._arch_row_order = []
+        self._arch_row_widgets.clear()
+        self._arch_kpi_cards = None
+        self._arch_full_rebuilds += 1
         while self.arch_lay.count():
             it = self.arch_lay.takeAt(0)
             w = it.widget()
@@ -3701,7 +4188,6 @@ class TransfersPage(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-        self._arch_top_bar.setVisible(bool(rows))
         if not rows:
             self._arch_selected_keys.clear()
             empty = QLabel("暂无已归档的历史任务", self.arch_host)
@@ -3710,33 +4196,20 @@ class TransfersPage(QWidget):
             empty.show()
             self.arch_lay.addStretch(1)
             return
-        # P2 Lightweight Download Stats Banner Card
-        from collections import Counter as _Counter
-
-        plat_cnt = _Counter(
-            (r.get("spec") or {}).get("platform", "unknown")
-            for r in rows
-            if isinstance(r, dict)
-        )
-        free_n = sum(plat_cnt.get(k, 0) for k in ("lanzou", "ctfile", "gofile", "pixeldrain", "mediafire"))
-        top_p = plat_cnt.most_common(1)[0] if plat_cnt else None
-        top_name = (PF.label(top_p[0]) if PF.is_known(top_p[0]) else top_p[0]) if top_p else "—"
-        top_note = f"{top_p[1]} 项归档" if top_p else "暂无记录"
         kpi_wrap = QWidget(self.arch_host)
         kpi_row = QHBoxLayout(kpi_wrap)
         kpi_row.setContentsMargins(0, 0, 0, 2)
         kpi_row.setSpacing(10)
-        kpi_row.addWidget(KpiMetricCard("累计归档任务", str(len(rows)), "本地已完成/结束记录", role="text", parent=kpi_wrap), 1)
-        kpi_row.addWidget(KpiMetricCard("免登直下通道", str(free_n), "蓝奏 / 城通 / 海外直连", role="ok", parent=kpi_wrap), 1)
-        kpi_row.addWidget(KpiMetricCard("归档最多的平台", top_name, top_note, role="accent", parent=kpi_wrap), 1)
+        k_total = KpiMetricCard("累计归档任务", str(len(rows)), "本地已完成/结束记录", role="text", parent=kpi_wrap)
+        k_free = KpiMetricCard("免登直下通道", str(free_n), "蓝奏 / 城通 / 海外直连", role="ok", parent=kpi_wrap)
+        k_top = KpiMetricCard("归档最多的平台", top_name, top_note, role="accent", parent=kpi_wrap)
+        kpi_row.addWidget(k_total, 1)
+        kpi_row.addWidget(k_free, 1)
+        kpi_row.addWidget(k_top, 1)
+        self._arch_kpi_cards = (k_total, k_free, k_top)
         self.arch_lay.addWidget(kpi_wrap)
         kpi_wrap.show()
-        for row in rows[:60]:
-            spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
-            url = spec.get("url", "")
-            plat = spec.get("platform", "unknown")
-            folder = str(row.get("folder") or "").strip()
-            rkey = archive_record_key(row)
+        for rkey, url, has_folder, lbl_txt, act_sig in row_specs:
             card = StudioCard(self.arch_host, padding=(12, 8, 12, 8), spacing=4)
             hl = QHBoxLayout()
             cb = QCheckBox(card)
@@ -3744,14 +4217,15 @@ class TransfersPage(QWidget):
             cb.toggled.connect(lambda checked, k=rkey: self._on_arch_check(k, checked))
             self._arch_checks[rkey] = cb
             hl.addWidget(cb)
-            hl.addWidget(QLabel(f"[{PF.label(plat) if PF.is_known(plat) else plat}] {row.get('cur_name') or url}", card), 1)
+            row_lbl = QLabel(lbl_txt, card)
+            hl.addWidget(row_lbl, 1)
             if url:
                 re_b = QPushButton("重新下载", card)
                 re_b.clicked.connect(lambda _c=False, u=url: self._requeue_archived_url(u))
                 hl.addWidget(re_b)
-            if folder and folder in existing_folders:
+            if has_folder:
                 open_b = QPushButton("打开目录", card)
-                open_b.clicked.connect(lambda _c=False, f=folder: QDesktopServices.openUrl(QUrl.fromLocalFile(f)))
+                open_b.clicked.connect(lambda _c=False, f=has_folder: QDesktopServices.openUrl(QUrl.fromLocalFile(f)))
                 hl.addWidget(open_b)
             del_b = QPushButton("删除", card)
             del_b.setProperty("tier", "ghost")
@@ -3760,6 +4234,13 @@ class TransfersPage(QWidget):
             card.body_layout().addLayout(hl)
             self.arch_lay.addWidget(card)
             card.show()
+            self._arch_row_order.append(rkey)
+            self._arch_row_widgets[rkey] = {
+                "card": card,
+                "cb": cb,
+                "lbl": row_lbl,
+                "action_sig": act_sig,
+            }
         self.arch_lay.addStretch(1)
         self._restyle_kpi_cards()
         self._sync_archive_selection_ui()

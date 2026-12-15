@@ -13,7 +13,7 @@ import time
 from typing import Any
 import weakref
 
-from PySide6.QtCore import QObject, QRectF, Qt, QUrl, SIGNAL, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -47,6 +47,7 @@ from .theme import (
     DENSITY_LABELS,
     THEME_LABELS,
     UI_SCALES,
+    format_shortcut_display,
     studio_theme,
 )
 from .widgets import (
@@ -65,6 +66,274 @@ from .widgets import (
 
 def app_dir() -> Path:
     return _settings_mod.app_dir()
+
+
+def cache_dir() -> Path:
+    return _settings_mod.cache_dir()
+
+
+_POSTER_CACHE_SUBDIRS: tuple[str, ...] = (
+    "thumbs",
+    "cinema_posters",
+    "poster_cache",
+    "cover_cache",
+    "ebook_covers",
+    "live-logos",
+)
+_EPG_CACHE_SUBDIRS: tuple[str, ...] = ("epg_cache",)
+_EPG_CACHE_FILES: tuple[str, ...] = ("live-epg-cache.json", "cinema_resolve_cache.json")
+_STREAM_TEMP_SUBDIRS: tuple[str, ...] = (
+    "stream_cache",
+    "media_temp",
+    "probe_tmp",
+    "temp_cache",
+    "ebook_cache",
+)
+DISPOSABLE_CACHE_SUBDIRS: tuple[str, ...] = (
+    _POSTER_CACHE_SUBDIRS + _EPG_CACHE_SUBDIRS + _STREAM_TEMP_SUBDIRS
+)
+_PROTECTED_USER_SUFFIXES: tuple[str, ...] = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".bin",
+    ".bak",
+)
+_PROTECTED_USER_EXACT: frozenset[str] = frozenset(
+    {
+        "settings.json",
+        "tasks.json",
+        "tasks_readonly_delta.json",
+        "tasks_archive.jsonl",
+        "subscriptions.json",
+        "browser_bridge.json",
+        "password_vault.json",
+        "automation_rules.json",
+        "search_history.json",
+    }
+)
+_QUICK_FILTER_PRESETS: tuple[str, ...] = ("代理", "下载目录", "主题", "缓存", "快捷键")
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(attrs & 0x0400)
+    except OSError:
+        return False
+
+
+def _is_protected_user_file(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _PROTECTED_USER_EXACT:
+        return True
+    if any(name.endswith(sfx) for sfx in _PROTECTED_USER_SUFFIXES):
+        return True
+    if name.startswith("tasks") and name.endswith(".json"):
+        return True
+    if name.startswith(("settings.json", "subscriptions.json", "browser_bridge.json")):
+        return True
+    if any(part.lower() == "cookies" for part in path.parts):
+        return True
+    return False
+
+
+def _is_same_or_inside(base: Path, target: Path) -> bool:
+    try:
+        b = os.path.normcase(os.path.realpath(str(base)))
+        t = os.path.normcase(os.path.realpath(str(target)))
+        return b == t or os.path.commonpath([b, t]) == b
+    except (ValueError, OSError):
+        return False
+
+
+def _dedup_cache_paths(paths: list[Path], exclude_dirs: tuple[Path, ...] = ()) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    clean_excludes = [p for p in exclude_dirs if str(p).strip()]
+    for p in paths:
+        if _is_reparse_or_symlink(p):
+            continue
+        if any(_is_same_or_inside(ex, p) or _is_same_or_inside(p, ex) for ex in clean_excludes):
+            continue
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _disposable_cache_targets(
+    base_app_dir: Path | None = None,
+    base_cache_dir: Path | None = None,
+    *,
+    exclude_dirs: tuple[Path, ...] = (),
+) -> dict[str, list[Path]]:
+    app_root = Path(base_app_dir) if base_app_dir is not None else app_dir()
+    croot = Path(base_cache_dir) if base_cache_dir is not None else cache_dir()
+    roots = [app_root]
+    if os.path.normcase(os.path.abspath(str(croot))) != os.path.normcase(os.path.abspath(str(app_root))):
+        roots.append(croot)
+
+    poster_paths = [r / sub for r in roots for sub in _POSTER_CACHE_SUBDIRS]
+    epg_paths = [r / sub for r in roots for sub in _EPG_CACHE_SUBDIRS] + [
+        r / fn for r in roots for fn in _EPG_CACHE_FILES
+    ]
+    stream_paths = [r / sub for r in roots for sub in _STREAM_TEMP_SUBDIRS]
+    return {
+        "poster": _dedup_cache_paths(poster_paths, exclude_dirs),
+        "epg": _dedup_cache_paths(epg_paths, exclude_dirs),
+        "stream_temp": _dedup_cache_paths(stream_paths, exclude_dirs),
+    }
+
+
+def _scan_disposable_target(target: Path) -> tuple[int, int]:
+    if not os.path.lexists(target) or _is_reparse_or_symlink(target):
+        return 0, 0
+    if target.is_file():
+        if _is_protected_user_file(target):
+            return 0, 0
+        try:
+            return int(target.stat().st_size), 1
+        except OSError:
+            return 0, 0
+    if not target.is_dir():
+        return 0, 0
+    total_bytes = 0
+    file_count = 0
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d.lower() != "cookies" and not _is_reparse_or_symlink(cur_dir / d)
+        ]
+        for fn in filenames:
+            fp = cur_dir / fn
+            if _is_reparse_or_symlink(fp) or _is_protected_user_file(fp):
+                continue
+            try:
+                total_bytes += int(fp.stat().st_size)
+                file_count += 1
+            except OSError:
+                continue
+    return total_bytes, file_count
+
+
+def scan_disposable_cache_footprint(
+    base_app_dir: Path | None = None,
+    base_cache_dir: Path | None = None,
+    *,
+    exclude_dirs: tuple[Path, ...] = (),
+) -> dict[str, Any]:
+    """Measure disposable thumbnail/poster/EPG/stream cache footprint without touching user data."""
+    targets = _disposable_cache_targets(base_app_dir, base_cache_dir, exclude_dirs=exclude_dirs)
+    cat_bytes: dict[str, int] = {}
+    total_files = 0
+    for cat_key, paths in targets.items():
+        b_sum = 0
+        for p in paths:
+            b, cnt = _scan_disposable_target(p)
+            b_sum += b
+            total_files += cnt
+        cat_bytes[cat_key] = b_sum
+    total_bytes = sum(cat_bytes.values())
+    return {
+        "poster_bytes": cat_bytes["poster"],
+        "epg_bytes": cat_bytes["epg"],
+        "stream_temp_bytes": cat_bytes["stream_temp"],
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "file_count": total_files,
+    }
+
+
+def _purge_disposable_target(target: Path, errors: list[str]) -> tuple[int, int]:
+    if not os.path.lexists(target) or _is_reparse_or_symlink(target):
+        return 0, 0
+    if target.is_file():
+        if _is_protected_user_file(target):
+            return 0, 0
+        try:
+            sz = int(target.stat().st_size)
+            target.unlink()
+            return sz, 1
+        except OSError as exc:
+            errors.append(f"{target.name}: {exc}")
+            return 0, 0
+    if not target.is_dir():
+        return 0, 0
+    freed = 0
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d.lower() != "cookies" and not _is_reparse_or_symlink(cur_dir / d)
+        ]
+        for fn in filenames:
+            fp = cur_dir / fn
+            if _is_reparse_or_symlink(fp) or _is_protected_user_file(fp):
+                continue
+            try:
+                sz = int(fp.stat().st_size)
+                fp.unlink()
+                freed += sz
+                removed += 1
+            except OSError as exc:
+                errors.append(f"{fp.name}: {exc}")
+    for dirpath, dirnames, _filenames in os.walk(target, topdown=False, followlinks=False):
+        cur_dir = Path(dirpath)
+        for dn in dirnames:
+            dp = cur_dir / dn
+            if _is_reparse_or_symlink(dp):
+                continue
+            try:
+                if not any(dp.iterdir()):
+                    dp.rmdir()
+            except OSError:
+                pass
+    return freed, removed
+
+
+def purge_disposable_caches(
+    base_app_dir: Path | None = None,
+    base_cache_dir: Path | None = None,
+    *,
+    exclude_dirs: tuple[Path, ...] = (),
+) -> dict[str, Any]:
+    """Safely delete ONLY disposable poster/cover/EPG/stream temp caches.
+
+    NEVER touches ``.db``, ``settings.json``, ``tasks*.json``, ``subscriptions.json``,
+    ``browser_bridge.json``, cookies, or user downloads.
+    """
+    targets = _disposable_cache_targets(base_app_dir, base_cache_dir, exclude_dirs=exclude_dirs)
+    errors: list[str] = []
+    cat_freed: dict[str, int] = {}
+    total_freed = 0
+    total_removed = 0
+    for cat_key, paths in targets.items():
+        cf = 0
+        for p in paths:
+            fb, fc = _purge_disposable_target(p, errors)
+            cf += fb
+            total_freed += fb
+            total_removed += fc
+        cat_freed[cat_key] = cf
+    return {
+        "freed_bytes": total_freed,
+        "freed_mb": round(total_freed / (1024 * 1024), 2),
+        "removed_files": total_removed,
+        "categories": cat_freed,
+        "errors": errors,
+    }
 
 
 _MIXED_QUALITY_DATA = -1
@@ -110,6 +379,7 @@ class _HealthCell(QFrame):
 
 def _make_card_title(text: str, parent: QWidget) -> QLabel:
     lbl = QLabel(text, parent)
+    lbl.setProperty("card_title", True)
     f = QFont(lbl.font())
     f.setWeight(QFont.Weight.DemiBold)
     lbl.setFont(f)
@@ -138,15 +408,19 @@ class ControlCenterPage(QWidget):
         self._last_subsystem_health: dict | None = None
         self._last_source_pool_health: dict[str, Any] | None = None
         self._section_pages: dict[str, QWidget] = {}
+        self._section_scrolls: dict[str, QScrollArea] = {}
+        self._last_scrolled_card_ref: weakref.ref[QWidget] | None = None
+        self._last_temp_cache_stats: dict[str, Any] | None = None
+        self._quick_filter_chips: dict[str, QPushButton] = {}
         self._draft: Settings = self._clone_settings(self._host.s)
         self._draft_ui_baseline: dict[str, Any] = {}
         self._committed_ui_baseline: dict[str, Any] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 14)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
-        # Unified Studio 3.5 Header (replaces cramped header + double save CTA)
+        # Unified Header (single row: title + segment tabs + reset action)
         self.sub_seg = PillSegment(
             [
                 ("general", "常规与外观"),
@@ -159,16 +433,6 @@ class ControlCenterPage(QWidget):
         self.sub_seg.changed.connect(self._on_user_tab_selected)
 
         self.page_header = StudioPageHeader("控制中心", segment=self.sub_seg, parent=self)
-        self.search_box = QLineEdit(self)
-        self.search_box.setAccessibleName("搜索设置")
-        self.search_box.setClearButtonEnabled(True)
-        self.search_box.setFixedWidth(256)
-        self._search_icon_action = self.search_box.addAction(
-            studio_theme.icon("search", "subtle", 14),
-            QLineEdit.LeadingPosition,
-        )
-        self.search_box.textChanged.connect(self._on_search)
-        self.page_header.add_action(self.search_box)
 
         self.reset_defaults_btn = QPushButton("恢复默认", self)
         self.reset_defaults_btn.setProperty("tier", "ghost")
@@ -185,6 +449,54 @@ class ControlCenterPage(QWidget):
         self.save_btn.clicked.connect(self.save_settings)
         self.save_btn.hide()
         root.addWidget(self.page_header)
+
+        # Quick-Filter Bar at the top of ControlCenterPage ("搜索设置项")
+        self.quick_filter_bar = QFrame(self)
+        self.quick_filter_bar.setObjectName("studioSurfaceCard")
+        qf_lay = QHBoxLayout(self.quick_filter_bar)
+        qf_lay.setContentsMargins(14, 8, 14, 8)
+        qf_lay.setSpacing(8)
+
+        self.search_label = QLabel("搜索设置项", self.quick_filter_bar)
+        self.search_label.setObjectName("controlQuickSearchLbl")
+        self.search_label.setProperty("role", "strong")
+        qf_lay.addWidget(self.search_label)
+
+        self.search_box = QLineEdit(self.quick_filter_bar)
+        self.search_box.setObjectName("controlQuickSearchBox")
+        self.search_box.setAccessibleName("搜索设置项")
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.setMinimumWidth(196)
+        self.search_box.setMaximumWidth(276)
+        self.search_box.setToolTip("输入关键词筛选设置项")
+        self._search_icon_action = self.search_box.addAction(
+            studio_theme.icon("search", "subtle", 14),
+            QLineEdit.LeadingPosition,
+        )
+        self.search_box.textChanged.connect(self._on_search)
+        self.search_box.installEventFilter(self)
+        self.search_label.setBuddy(self.search_box)
+        qf_lay.addWidget(self.search_box, 1)
+
+        for idx, preset_kw in enumerate(_QUICK_FILTER_PRESETS):
+            chip = QPushButton(preset_kw, self.quick_filter_bar)
+            chip.setObjectName(f"controlQuickChip_{idx}")
+            chip.setCheckable(True)
+            chip.setProperty("pill", True)
+            chip.setMinimumHeight(28)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setToolTip(f"筛选{preset_kw}设置")
+            chip.clicked.connect(lambda _c=False, kw=preset_kw: self._on_quick_chip_clicked(kw))
+            qf_lay.addWidget(chip)
+            self._quick_filter_chips[preset_kw] = chip
+
+        qf_lay.addStretch(1)
+        self.search_status_lbl = QLabel("", self.quick_filter_bar)
+        self.search_status_lbl.setObjectName("controlSearchStatusLbl")
+        self.search_status_lbl.setProperty("role", "muted")
+        self.search_status_lbl.hide()
+        qf_lay.addWidget(self.search_status_lbl)
+        root.addWidget(self.quick_filter_bar)
 
         self._tabs: dict[str, QPushButton] = dict(self.sub_seg._buttons)
         self.stack = FadeSlideStack(self)
@@ -206,6 +518,7 @@ class ControlCenterPage(QWidget):
             sc.setWidgetResizable(True)
             sc.setFrameShape(QFrame.NoFrame)
             sc.setWidget(outer_page)
+            self._section_scrolls[key] = sc
             self.stack.addWidget(sc)
         root.addWidget(self.stack, 1)
 
@@ -535,14 +848,92 @@ class ControlCenterPage(QWidget):
         if idx >= 0:
             self.accent_combo.setCurrentIndex(idx)
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is getattr(self, "search_box", None) and event.type() == QEvent.Type.KeyPress:
+            if getattr(event, "key", lambda: None)() == Qt.Key_Escape and self.search_box.text():
+                self.search_box.clear()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _on_quick_chip_clicked(self, keyword: str) -> None:
+        cur = self.search_box.text().strip().lstrip("!").strip()
+        if cur.lower() == keyword.lower():
+            self.search_box.clear()
+        else:
+            self.search_box.setText(keyword)
+            self.search_box.setFocus(Qt.OtherFocusReason)
+
+    def _sync_quick_filter_chips(self, active_q: str) -> None:
+        for kw, chip in getattr(self, "_quick_filter_chips", {}).items():
+            want = bool(active_q) and active_q == kw.lower()
+            chip.blockSignals(True)
+            chip.setChecked(want)
+            chip.blockSignals(False)
+
+    def _card_title_text(self, card: QWidget) -> str:
+        titles: list[str] = []
+        for lbl in card.findChildren(QLabel):
+            if bool(lbl.property("card_title")):
+                txt = (lbl.text() or "").strip()
+                if txt:
+                    titles.append(txt)
+        return " ".join(titles).lower()
+
     def _card_search_text(self, card: QWidget) -> str:
         chunks: list[str] = []
+        extra_kw = str(card.property("search_keywords") or "").strip()
+        if extra_kw:
+            chunks.append(extra_kw)
+        acc = (card.accessibleName() or "").strip()
+        if acc:
+            chunks.append(acc)
         for cls in (QLabel, QCheckBox, QPushButton):
             for w in card.findChildren(cls):
                 txt = (w.text() or "").strip()
                 if txt:
                     chunks.append(txt)
+        for cb in card.findChildren(QComboBox):
+            for i in range(cb.count()):
+                txt = (cb.itemText(i) or "").strip()
+                if txt:
+                    chunks.append(txt)
         return " ".join(chunks).lower()
+
+    def _scroll_to_card(self, tab_key: str, card: QWidget | None) -> None:
+        sc = self._section_scrolls.get(tab_key)
+        page = self._section_pages.get(tab_key)
+        if sc is None:
+            return
+        if card is None:
+            self._last_scrolled_card_ref = None
+            sc.verticalScrollBar().setValue(0)
+            return
+        self._last_scrolled_card_ref = weakref.ref(card)
+        if page is not None and page.layout() is not None:
+            page.layout().activate()
+        inner = sc.widget()
+        if inner is not None:
+            if inner.layout() is not None:
+                inner.layout().activate()
+            inner.adjustSize()
+        sc.ensureWidgetVisible(card, 16, 24)
+        self_ref = weakref.ref(self)
+        sc_ref = weakref.ref(sc)
+        card_ref = weakref.ref(card)
+
+        def _deferred_scroll() -> None:
+            owner = self_ref()
+            scroll_area = sc_ref()
+            target = card_ref()
+            if owner is None or getattr(owner, "_shut", False) or scroll_area is None or target is None:
+                return
+            try:
+                if target.isVisible():
+                    scroll_area.ensureWidgetVisible(target, 16, 24)
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _deferred_scroll)
 
     def _on_search(self, text: str) -> None:
         raw_q = (text or "").strip().lower()
@@ -555,6 +946,7 @@ class ControlCenterPage(QWidget):
             "engines": "引擎与 BT",
             "health": "清理与健康",
         }
+        self._sync_quick_filter_chips(clean_q)
         target_section = _SECTION_SEARCH_ALIASES.get(clean_q) or _SECTION_SEARCH_ALIASES.get(compact_q)
         if target_section is not None:
             for key in ("general", "network", "engines", "health"):
@@ -570,11 +962,19 @@ class ControlCenterPage(QWidget):
             self.stack.setVisible(True)
             if hasattr(self, "search_empty"):
                 self.search_empty.setVisible(False)
+            if hasattr(self, "search_status_lbl"):
+                self.search_status_lbl.setText(f"已定位「{base_labels[target_section]}」")
+                self.search_status_lbl.show()
             self.select_tab(target_section)
+            self._scroll_to_card(target_section, None)
             return
 
         q = clean_q
+        tokens = [tok for tok in q.split() if tok]
         first_match_tab: str | None = None
+        first_match_card: StudioCard | None = None
+        title_match_tab: str | None = None
+        title_match_card: StudioCard | None = None
         total_hits = 0
         for key in ("general", "network", "engines", "health"):
             page = self._section_pages.get(key)
@@ -583,9 +983,10 @@ class ControlCenterPage(QWidget):
             cards = page.findChildren(StudioCard)
             tab_hits = 0
             for c in cards:
-                matched = (not q) or (q in self._card_search_text(c))
+                hay = self._card_search_text(c) if tokens else ""
+                matched = (not tokens) or all(tok in hay for tok in tokens)
                 c.setVisible(matched)
-                hit = bool(q) and matched
+                hit = bool(tokens) and matched
                 if c.property("search_hit") != hit:
                     c.setProperty("search_hit", hit)
                     c.style().unpolish(c)
@@ -593,18 +994,40 @@ class ControlCenterPage(QWidget):
                 if matched:
                     tab_hits += 1
                     total_hits += 1
+                    if tokens:
+                        if first_match_tab is None:
+                            first_match_tab = key
+                            first_match_card = c
+                        if title_match_tab is None:
+                            title_hay = self._card_title_text(c)
+                            if title_hay and all(tok in title_hay for tok in tokens):
+                                title_match_tab = key
+                                title_match_card = c
             if q:
                 self.sub_seg.set_label(key, f"{base_labels[key]} ({tab_hits})")
             else:
                 self.sub_seg.set_label(key, base_labels[key])
-            if q and tab_hits > 0 and first_match_tab is None:
-                first_match_tab = key
         no_match = bool(q) and total_hits == 0
         self.stack.setVisible(not no_match)
         if hasattr(self, "search_empty"):
             self.search_empty.setVisible(no_match)
-        if first_match_tab is not None:
-            self.select_tab(first_match_tab)
+        if hasattr(self, "search_status_lbl"):
+            if not q:
+                self.search_status_lbl.setText("")
+                self.search_status_lbl.hide()
+            elif no_match:
+                self.search_status_lbl.setText("无匹配项")
+                self.search_status_lbl.show()
+            else:
+                self.search_status_lbl.setText(f"匹配 {total_hits} 项")
+                self.search_status_lbl.show()
+        chosen_tab = title_match_tab or first_match_tab
+        chosen_card = title_match_card if title_match_tab is not None else first_match_card
+        if chosen_tab is not None:
+            self.select_tab(chosen_tab)
+            self._scroll_to_card(chosen_tab, chosen_card)
+        elif not q:
+            self._last_scrolled_card_ref = None
 
     # ------------------------------------------------------------------ pages
     def _build_general(self) -> QWidget:
@@ -617,8 +1040,10 @@ class ControlCenterPage(QWidget):
         h.setProperty("role", "section")
         lay.addWidget(h)
 
-        # Visual Theme Swatch & Accent Dot Picker Card (Studio 3.5)
+        # Visual Theme Swatch & Accent Dot Picker Card
         c_vis = StudioCard(w, padding=(18, 16, 18, 16), spacing=12)
+        c_vis.setObjectName("controlThemeCard")
+        c_vis.setProperty("search_keywords", "外观 主题 配色 强调色 深色 浅色 暗色 亮色 动效 theme")
         cl_vis = c_vis.body_layout()
         cl_vis.addWidget(_make_card_title("外观主题", c_vis))
         sw_row = QHBoxLayout()
@@ -676,6 +1101,8 @@ class ControlCenterPage(QWidget):
         lay.addWidget(h2)
 
         c1 = StudioCard(w)
+        c1.setObjectName("controlDownloadDirCard")
+        c1.setProperty("search_keywords", "下载目录 保存目录 路径 文件夹 界面密度 字号缩放 磁盘 保留空间 订阅 归档 托盘 开机自启")
         cl1 = c1.body_layout()
         cl1.addWidget(_make_card_title("下载目录", c1))
         dir_sub = QLabel("目标盘有旧作者目录时，更改后可迁移作品库索引。", c1)
@@ -801,8 +1228,55 @@ class ControlCenterPage(QWidget):
             cl1.addWidget(cb)
         lay.addWidget(c1)
 
+        # Keyboard Shortcuts Reference Card
+        c_keys = StudioCard(w)
+        c_keys.setObjectName("controlShortcutsCard")
+        c_keys.setProperty("search_keywords", "快捷键 键盘 热键 命令面板 搜索 工作台 帮助 shortcut")
+        cl_keys = c_keys.body_layout()
+        keys_head = QHBoxLayout()
+        keys_head.addWidget(_make_card_title("快捷键", c_keys))
+        keys_head.addStretch(1)
+        self.open_shortcuts_btn = QPushButton("查看快捷键指引", c_keys)
+        self.open_shortcuts_btn.setObjectName("controlOpenShortcutsBtn")
+        self.open_shortcuts_btn.setProperty("tier", "ghost")
+        self.open_shortcuts_btn.setCursor(Qt.PointingHandCursor)
+        self.open_shortcuts_btn.setToolTip("打开快捷键指引浮层")
+        self.open_shortcuts_btn.clicked.connect(self._open_shortcuts_guide)
+        keys_head.addWidget(self.open_shortcuts_btn)
+        cl_keys.addLayout(keys_head)
+        keys_sub = QLabel("常用全局与工作台快捷键一览，随时按 F1 可唤出浮层指引。", c_keys)
+        keys_sub.setProperty("role", "muted")
+        keys_sub.setWordWrap(True)
+        cl_keys.addWidget(keys_sub)
+        keys_grid = QGridLayout()
+        keys_grid.setSpacing(8)
+        shortcut_rows = (
+            ("Ctrl+K", "打开命令面板与快速跳转"),
+            ("Ctrl+F", "聚焦当前页搜索框"),
+            ("Ctrl+Shift+1~5", "切换五大主工作台"),
+            ("F1 / Esc", "快捷键指引 / 关闭浮层"),
+        )
+        for idx, (seq_txt, desc_txt) in enumerate(shortcut_rows):
+            cell = _HealthCell(c_keys)
+            rl = QHBoxLayout(cell)
+            rl.setContentsMargins(10, 6, 10, 6)
+            rl.setSpacing(8)
+            k_lbl = QLabel(format_shortcut_display(seq_txt), cell)
+            k_lbl.setProperty("mono", True)
+            k_lbl.setProperty("role", "strong")
+            d_lbl = QLabel(desc_txt, cell)
+            d_lbl.setProperty("role", "muted")
+            rl.addWidget(k_lbl)
+            rl.addStretch(1)
+            rl.addWidget(d_lbl)
+            keys_grid.addWidget(cell, idx // 2, idx % 2)
+        cl_keys.addLayout(keys_grid)
+        lay.addWidget(c_keys)
+
         # Chrome / Edge Companion Extension Bridge Card (v0.60)
         c_ext = StudioCard(w)
+        c_ext.setObjectName("controlExtensionCard")
+        c_ext.setProperty("search_keywords", "浏览器扩展 伴侣 桥接 chrome edge cookie")
         cl_ext = c_ext.body_layout()
         ext_head = QHBoxLayout()
         ext_head.addWidget(_make_card_title("浏览器扩展", c_ext))
@@ -838,6 +1312,8 @@ class ControlCenterPage(QWidget):
 
         # P3-1 Opt-in LAN Phone Remote Companion Card (v0.61)
         c_lan = StudioCard(w)
+        c_lan.setObjectName("controlLanRemoteCard")
+        c_lan.setProperty("search_keywords", "手机遥控 二维码 扫码 局域网 lan pin")
         cl_lan = c_lan.body_layout()
         lan_head = QHBoxLayout()
         lan_head.addWidget(_make_card_title("手机遥控", c_lan))
@@ -883,7 +1359,10 @@ class ControlCenterPage(QWidget):
         lay.addWidget(h)
 
         c1 = StudioCard(w)
+        c1.setObjectName("controlProxySpeedCard")
+        c1.setProperty("search_keywords", "代理 全局代理 系统代理 clash 限速 下载速度 并发 分片 定时段 proxy")
         cl1 = c1.body_layout()
+        cl1.addWidget(_make_card_title("代理与限速", c1))
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(10)
@@ -960,6 +1439,8 @@ class ControlCenterPage(QWidget):
         lay.addWidget(c1)
 
         c2 = StudioCard(w)
+        c2.setObjectName("controlPlatformProxyCard")
+        c2.setProperty("search_keywords", "分平台代理 代理 端口 直连 自定义 proxy")
         cl2 = c2.body_layout()
         cl2.addWidget(_make_card_title("分平台代理", c2))
         self._proxy_combos: dict[str, QComboBox] = {}
@@ -1005,7 +1486,10 @@ class ControlCenterPage(QWidget):
         lay.addWidget(h)
 
         c1 = StudioCard(w)
+        c1.setObjectName("controlEnginePolicyCard")
+        c1.setProperty("search_keywords", "画质 清晰度 单文件上限 youtube 编码 节奏 instagram")
         cl1 = c1.body_layout()
+        cl1.addWidget(_make_card_title("画质与抓取节奏", c1))
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(10)
@@ -1147,6 +1631,14 @@ class ControlCenterPage(QWidget):
         dlg.exec()
         dlg.deleteLater()
 
+    def _open_shortcuts_guide(self) -> None:
+        win = self.window()
+        toggle_fn = getattr(win, "_toggle_quick_help", None) if win is not None else None
+        if callable(toggle_fn):
+            toggle_fn()
+        elif hasattr(self._host, "toast_requested"):
+            self._host.toast_requested.emit("按 F1 可随时打开或关闭快捷键指引")
+
     def _build_health(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -1157,8 +1649,89 @@ class ControlCenterPage(QWidget):
         h.setProperty("role", "section")
         lay.addWidget(h)
 
-        # Toolchain Capability Pills Card (Studio 7.0)
+        # Disposable Cache Slimmer & Windows NTFS LZX Disk Optimizer Card
+        c_slim = StudioCard(w)
+        c_slim.setObjectName("tempCacheSlimCard")
+        c_slim.setProperty(
+            "search_keywords",
+            "临时缓存瘦身 临时缓存 缓存 清理临时缓存 缩略图 海报 封面 epg 流媒体 磁盘瘦身 lzx 空间",
+        )
+        self.temp_cache_card = c_slim
+        cl_slim = c_slim.body_layout()
+        slim_top = QHBoxLayout()
+        slim_top.addWidget(_make_card_title("临时缓存瘦身", c_slim))
+        slim_top.addStretch(1)
+        self.slimmer_scan_btn = QPushButton("扫描占用", c_slim)
+        self.slimmer_scan_btn.setProperty("tier", "ghost")
+        self.slimmer_scan_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_scan_btn.setToolTip("扫描目录与缓存占用")
+        self.slimmer_scan_btn.clicked.connect(self._scan_storage_footprint)
+        self.slimmer_lzx_btn = QPushButton("LZX 压缩运行目录", c_slim)
+        self.slimmer_lzx_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_lzx_btn.setToolTip("无损压缩安装目录")
+        self.slimmer_lzx_btn.clicked.connect(self._compress_install_lzx)
+        slim_top.addWidget(self.slimmer_scan_btn)
+        slim_top.addWidget(self.slimmer_lzx_btn)
+        cl_slim.addLayout(slim_top)
+
+        self.temp_cache_row = _HealthCell(c_slim)
+        self.temp_cache_row.setObjectName("tempCacheOverviewRow")
+        tc_row_lay = QHBoxLayout(self.temp_cache_row)
+        tc_row_lay.setContentsMargins(12, 10, 12, 10)
+        tc_row_lay.setSpacing(12)
+
+        tc_info = QVBoxLayout()
+        tc_info.setContentsMargins(0, 0, 0, 0)
+        tc_info.setSpacing(3)
+        tc_head = QHBoxLayout()
+        tc_head.setContentsMargins(0, 0, 0, 0)
+        tc_head.setSpacing(8)
+        tc_row_title = QLabel("可清理临时缓存", self.temp_cache_row)
+        tc_row_title.setProperty("role", "strong")
+        self.temp_cache_size_lbl = QLabel("0.00 MB", self.temp_cache_row)
+        self.temp_cache_size_lbl.setObjectName("tempCacheFootprintLbl")
+        self.temp_cache_size_lbl.setProperty("mono", True)
+        self.temp_cache_size_lbl.setProperty("role", "strong")
+        self.temp_cache_badge = StatusBadge("已精简", "ok", self.temp_cache_row)
+        tc_head.addWidget(tc_row_title)
+        tc_head.addWidget(self.temp_cache_size_lbl)
+        tc_head.addWidget(self.temp_cache_badge)
+        tc_head.addStretch(1)
+        tc_info.addLayout(tc_head)
+
+        self.temp_cache_detail_lbl = QLabel(
+            "缩略图与海报 0.00 MB · EPG 0.00 MB · 流媒体与临时 0.00 MB",
+            self.temp_cache_row,
+        )
+        self.temp_cache_detail_lbl.setObjectName("tempCacheDetailLbl")
+        self.temp_cache_detail_lbl.setProperty("role", "muted")
+        self.temp_cache_detail_lbl.setWordWrap(True)
+        tc_info.addWidget(self.temp_cache_detail_lbl)
+        tc_row_lay.addLayout(tc_info, 1)
+
+        self.slimmer_purge_btn = QPushButton("清理临时缓存", self.temp_cache_row)
+        self.slimmer_purge_btn.setObjectName("tempCacheCleanBtn")
+        self.slimmer_purge_btn.setProperty("tier", "primary")
+        self.slimmer_purge_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_purge_btn.setToolTip("仅清理海报和临时缓存")
+        self.slimmer_purge_btn.clicked.connect(self._purge_ephemeral_caches)
+        self.temp_cache_clean_btn = self.slimmer_purge_btn
+        tc_row_lay.addWidget(self.slimmer_purge_btn, 0, Qt.AlignVCenter)
+        cl_slim.addWidget(self.temp_cache_row)
+
+        self.slimmer_summary_lbl = QLabel(
+            "仅清理缩略图、海报、EPG 与流媒体临时缓存，保留数据库、设置、任务、订阅与下载文件。",
+            c_slim,
+        )
+        self.slimmer_summary_lbl.setProperty("role", "muted")
+        self.slimmer_summary_lbl.setWordWrap(True)
+        cl_slim.addWidget(self.slimmer_summary_lbl)
+        lay.addWidget(c_slim)
+        self.refresh_temp_cache_overview()
+
+        # Toolchain Capability Pills Card
         c_tc = StudioCard(w)
+        c_tc.setProperty("search_keywords", "本机工具 ffmpeg yt-dlp gallery-dl aria2c webengine")
         cl_tc = c_tc.body_layout()
         cl_tc.addWidget(_make_card_title("本机工具", c_tc))
         tc_host = QWidget(c_tc)
@@ -1254,35 +1827,6 @@ class ControlCenterPage(QWidget):
         self.clean_summary_lbl.setWordWrap(True)
         cl1.addWidget(self.clean_summary_lbl)
         lay.addWidget(c1)
-
-        # App Slimmer & Windows NTFS LZX Disk Optimizer Card (v0.84)
-        c_slim = StudioCard(w)
-        cl_slim = c_slim.body_layout()
-        slim_top = QHBoxLayout()
-        slim_top.addWidget(_make_card_title("磁盘瘦身", c_slim))
-        slim_top.addStretch(1)
-        self.slimmer_scan_btn = QPushButton("扫描占用", c_slim)
-        self.slimmer_scan_btn.setCursor(Qt.PointingHandCursor)
-        self.slimmer_scan_btn.clicked.connect(self._scan_storage_footprint)
-        self.slimmer_purge_btn = QPushButton("清理临时缓存", c_slim)
-        self.slimmer_purge_btn.setCursor(Qt.PointingHandCursor)
-        self.slimmer_purge_btn.clicked.connect(self._purge_ephemeral_caches)
-        self.slimmer_lzx_btn = QPushButton("LZX 压缩运行目录", c_slim)
-        self.slimmer_lzx_btn.setProperty("tier", "primary")
-        self.slimmer_lzx_btn.setCursor(Qt.PointingHandCursor)
-        self.slimmer_lzx_btn.clicked.connect(self._compress_install_lzx)
-        slim_top.addWidget(self.slimmer_scan_btn)
-        slim_top.addWidget(self.slimmer_purge_btn)
-        slim_top.addWidget(self.slimmer_lzx_btn)
-        cl_slim.addLayout(slim_top)
-        self.slimmer_summary_lbl = QLabel(
-            "查看占用与缓存明细并支持 LZX 无损压缩；清理保留下载文件、作品库、Cookie 与设置。",
-            c_slim,
-        )
-        self.slimmer_summary_lbl.setProperty("role", "muted")
-        self.slimmer_summary_lbl.setWordWrap(True)
-        cl_slim.addWidget(self.slimmer_summary_lbl)
-        lay.addWidget(c_slim)
 
         # P3-3 Exact Duplicate Large-File Scanner Card (v0.61)
         c_dup = StudioCard(w)
@@ -2227,9 +2771,41 @@ class ControlCenterPage(QWidget):
             )
         return cleared
 
+    def _protected_user_dirs(self) -> tuple[Path, ...]:
+        dirs: list[Path] = []
+        s = getattr(self._host, "s", None)
+        for attr in ("out_dir", "bt_dir"):
+            raw = str(getattr(s, attr, "") or "").strip() if s is not None else ""
+            if raw:
+                dirs.append(Path(raw))
+        return tuple(dirs)
+
+    def refresh_temp_cache_overview(self) -> dict[str, Any]:
+        stats = scan_disposable_cache_footprint(exclude_dirs=self._protected_user_dirs())
+        self._last_temp_cache_stats = stats
+        total_mb = float(stats["total_mb"])
+        poster_mb = stats["poster_bytes"] / (1024 * 1024)
+        epg_mb = stats["epg_bytes"] / (1024 * 1024)
+        stream_mb = stats["stream_temp_bytes"] / (1024 * 1024)
+        if hasattr(self, "temp_cache_size_lbl"):
+            self.temp_cache_size_lbl.setText(f"{total_mb:.2f} MB")
+        if hasattr(self, "temp_cache_detail_lbl"):
+            self.temp_cache_detail_lbl.setText(
+                f"缩略图与海报 {poster_mb:.2f} MB · EPG {epg_mb:.2f} MB · 流媒体与临时 {stream_mb:.2f} MB"
+            )
+        if hasattr(self, "temp_cache_badge"):
+            if total_mb >= 50.0:
+                self.temp_cache_badge.set_badge("建议清理", "warn")
+            elif stats["total_bytes"] > 0:
+                self.temp_cache_badge.set_badge("可清理", "accent")
+            else:
+                self.temp_cache_badge.set_badge("已精简", "ok")
+        return stats
+
     def _scan_storage_footprint(self) -> None:
         self.slimmer_scan_btn.setEnabled(False)
         self.slimmer_summary_lbl.setText("正在扫描运行目录与缓存…")
+        self.refresh_temp_cache_overview()
 
         def _work(_stop):
             from ...core.app_slimmer import scan_storage_footprint
@@ -2258,14 +2834,12 @@ class ControlCenterPage(QWidget):
                 self.slimmer_summary_lbl.setText(f"扫描占用失败：{err}")
                 return
             self._last_storage_report = report
-            ephemeral = report.ephemeral_total_bytes
+            stats = self.refresh_temp_cache_overview()
             saved = report.install_saved_bytes
             self.slimmer_summary_lbl.setText(
                 f"运行目录：逻辑 {fmt_bytes(report.install_logical_bytes)} / 实占磁盘 {fmt_bytes(report.install_disk_bytes)}"
                 f"（已压缩节省 {fmt_bytes(saved)}）｜"
-                f"可清理缓存 {fmt_bytes(ephemeral)}"
-                f"（海报 {fmt_bytes(report.poster_cache_bytes)} · EPG {fmt_bytes(report.epg_cache_bytes)} · "
-                f"临时 {fmt_bytes(report.media_temp_bytes)} · 更新暂存 {fmt_bytes(report.update_staging_bytes)}）"
+                f"临时缓存 {stats['total_mb']:.2f} MB"
                 f"｜WebEngine 缓存 {fmt_bytes(report.webengine_cache_bytes)}"
             )
         except RuntimeError:
@@ -2273,12 +2847,13 @@ class ControlCenterPage(QWidget):
 
     def _purge_ephemeral_caches(self) -> None:
         self.slimmer_purge_btn.setEnabled(False)
-        self.slimmer_summary_lbl.setText("正在清理海报、EPG、媒体和更新缓存…")
+        self.slimmer_summary_lbl.setText("正在清理缩略图、海报、EPG 与流媒体临时缓存…")
+        excluded = self._protected_user_dirs()
+        cur_app = app_dir()
+        cur_cache = cache_dir()
 
         def _work(_stop):
-            from ...core.app_slimmer import purge_ephemeral_caches
-
-            return purge_ephemeral_caches()
+            return purge_disposable_caches(cur_app, cur_cache, exclude_dirs=excluded)
 
         w = FnWorker(_work)
         self._workers.add(w)
@@ -2299,12 +2874,20 @@ class ControlCenterPage(QWidget):
         try:
             self.slimmer_purge_btn.setEnabled(True)
             if err or not isinstance(res, dict):
-                self.slimmer_summary_lbl.setText(f"清理冗余缓存失败：{err}")
+                self.slimmer_summary_lbl.setText(f"清理临时缓存失败：{err}")
                 return
             freed = int(res.get("freed_bytes") or 0)
+            freed_mb = float(res.get("freed_mb") or 0.0)
             removed = int(res.get("removed_files") or 0)
-            self.slimmer_summary_lbl.setText(f"已清理 {removed} 个临时缓存文件，释放 {fmt_bytes(freed)} 空间。")
-            self._host.toast_requested.emit(f"已释放 {fmt_bytes(freed)} 冗余缓存")
+            self.refresh_temp_cache_overview()
+            if removed > 0:
+                self.slimmer_summary_lbl.setText(
+                    f"已清理 {removed} 个临时缓存文件，释放 {freed_mb:.2f} MB（{fmt_bytes(freed)}）空间。"
+                )
+                self._host.toast_requested.emit(f"已释放 {freed_mb:.2f} MB 临时缓存")
+            else:
+                self.slimmer_summary_lbl.setText("当前没有可清理的临时缓存，数据库、设置与下载文件未受影响。")
+                self._host.toast_requested.emit("当前无临时缓存需要清理")
         except RuntimeError:
             pass
 
@@ -3019,6 +3602,7 @@ class ControlCenterPage(QWidget):
             bt_cap = {**bt_cap, "settings_enabled": False, "built_in_bt_download": False, "state": "disabled"}
         bt_txt = bt_policy.bt_status_summary(bt_cap)
         self.kernel_lbl.setText(" · ".join(v_parts + [bt_txt]))
+        self.refresh_temp_cache_overview()
         self._refresh_toolchain_pills()
         self.refresh_source_pool_health()
         self.refresh_subsystem_health()
@@ -3100,3 +3684,6 @@ class ControlCenterPage(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
         except RuntimeError:                         # the page was closed while the worker ran
             pass
+
+
+PageControlCenter = ControlCenterPage

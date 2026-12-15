@@ -50,6 +50,9 @@ try:
 except Exception:  # noqa: BLE001
     shiboken6 = None  # type: ignore[assignment]
 
+from . import motion as _studio_motion_mod
+from . import section_kit as _section_kit_mod
+from . import theme as _studio_theme_mod
 from .db_section import (
     DbSectionProvider,
     call_section_enter,
@@ -62,7 +65,7 @@ from .db_section import (
     section_has_native_surface,
 )
 from .motion import FadeSlideStack, WindowThemeVeil, animate_variant, motion_enabled
-from .theme import studio_theme
+from .theme import studio_icon, studio_theme
 from .widgets import PillSegment
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,18 @@ def _last_section() -> str:
 def _qt_valid(obj: Any) -> bool:
     if obj is None:
         return False
+    kit_fn = getattr(_section_kit_mod, "is_qt_valid", None)
+    if callable(kit_fn):
+        try:
+            return bool(kit_fn(obj))
+        except Exception:  # noqa: BLE001
+            return False
+    motion_fn = getattr(_studio_motion_mod, "_qt_valid", None)
+    if callable(motion_fn):
+        try:
+            return bool(motion_fn(obj))
+        except Exception:  # noqa: BLE001
+            return False
     if shiboken6 is not None:
         try:
             return bool(shiboken6.isValid(obj))
@@ -288,6 +303,7 @@ class DbPortalBar(QFrame):
         self.cache_btn = QPushButton("本地缓存", self)
         self.cache_btn.setObjectName("dbPortalCacheBtn")
         self.cache_btn.setProperty("tier", "ghost")
+        self.cache_btn.setProperty("activeBadge", False)
         self.cache_btn.setFixedHeight(30)
         self.cache_btn.setIconSize(QSize(13, 13))
         self.cache_btn.setCursor(Qt.PointingHandCursor)
@@ -307,20 +323,43 @@ class DbPortalBar(QFrame):
 
         self.refresh_icons()
 
+    def cache_active_count(self) -> int:
+        """Return the currently displayed active cache download count."""
+        return self._cache_active_count
+
+    def _cache_btn_icon(self) -> Any:
+        if self._cache_active_count > 0:
+            badge_fg = _portal_ensure_wcag(
+                studio_theme.token("accent"),
+                studio_theme.token("accent_bg"),
+                4.5,
+            )
+            return studio_icon("download", badge_fg, 13)
+        return studio_theme.icon("download", "muted", 13)
+
     def refresh_icons(self) -> None:
         """Refresh top-bar monochrome SVG icons for the active theme."""
         self.cache_dir_btn.setIcon(studio_theme.icon("folder", "muted", 13))
-        badge_role = "accent" if self._cache_active_count > 0 else "muted"
-        self.cache_btn.setIcon(studio_theme.icon("download", badge_role, 13))
+        self.cache_btn.setIcon(self._cache_btn_icon())
         self.exit_btn.setIcon(studio_theme.icon("x", "muted", 13))
 
     def set_cache_active_count(self, count: int) -> None:
         """Update the local cache button badge count without widening the left drag area."""
         n = max(0, int(count or 0))
+        expected_text = f"本地缓存 ({n})" if n > 0 else "本地缓存"
+        want_badge = n > 0
+        if (
+            n == self._cache_active_count
+            and self.cache_btn.text() == expected_text
+            and self.cache_btn.property("activeBadge") is want_badge
+        ):
+            return
         self._cache_active_count = n
-        self.cache_btn.setText(f"本地缓存 ({n})" if n > 0 else "本地缓存")
-        self.cache_btn.setProperty("activeBadge", n > 0)
-        self.cache_btn.setIcon(studio_theme.icon("download", "accent" if n > 0 else "muted", 13))
+        self.cache_btn.setText(expected_text)
+        self.cache_btn.setProperty("activeBadge", want_badge)
+        self.cache_btn.setToolTip(f"本地缓存：{n} 项下载中" if want_badge else "打开本地缓存管理")
+        self.cache_btn.setAccessibleName(f"本地缓存 ({n} 项下载中)" if want_badge else "本地缓存")
+        self.cache_btn.setIcon(self._cache_btn_icon())
         st = self.cache_btn.style()
         if st is not None:
             st.unpolish(self.cache_btn)
@@ -376,6 +415,7 @@ class DbPortalOverlay(QWidget):
         self._syncing_splitter: bool = False
         self._cache_dialog: QWidget | None = None
         self._unbind_cache_listener: Callable[[], None] | None = None
+        self._last_badge_count: int = -1
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -451,12 +491,15 @@ class DbPortalOverlay(QWidget):
             self._on_cache_active_count_changed(mgr.active_count())
             ref = weakref.ref(self)
 
-            def _on_mgr_event(_event: str, _payload: Any) -> None:
+            def _on_mgr_event(event: str, _payload: Any) -> None:
                 overlay = ref()
                 if overlay is None or getattr(overlay, "_closing", False):
                     return
                 try:
-                    overlay._cache_count_signal.emit(int(mgr.active_count()))
+                    cnt = int(mgr.active_count())
+                    if event == "task_progress" and cnt == overlay._last_badge_count:
+                        return
+                    overlay._cache_count_signal.emit(cnt)
                 except RuntimeError:
                     pass
 
@@ -477,10 +520,25 @@ class DbPortalOverlay(QWidget):
     def _on_cache_active_count_changed(self, count: int) -> None:
         if self._closing or not _qt_valid(self) or not _qt_valid(getattr(self, "portal_bar", None)):
             return
+        n = max(0, int(count or 0))
+        self._last_badge_count = n
         try:
-            self.portal_bar.set_cache_active_count(count)
+            self.portal_bar.set_cache_active_count(n)
         except RuntimeError:
             pass
+
+    def refresh_cache_badge(self) -> int:
+        """Synchronize the top-bar local cache badge with the live active download count."""
+        if self._closing or not _qt_valid(self):
+            return 0
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            cnt = int(shared_portal_cache_manager().active_count())
+        except Exception:  # noqa: BLE001
+            return 0
+        self._on_cache_active_count_changed(cnt)
+        return cnt
 
     def _notify_cache_dir_changed(self, chosen_dir: str) -> None:
         if self._closing or not _qt_valid(self):
@@ -539,6 +597,7 @@ class DbPortalOverlay(QWidget):
             dlg.directory_changed.connect(self._notify_cache_dir_changed)
             self._cache_dialog = dlg
         dlg.set_section_filter(str(section_key or ""))
+        self.refresh_cache_badge()
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -1022,12 +1081,7 @@ class DbPortalOverlay(QWidget):
             self.setObjectName("dbPortal")
         self._apply_theme()
         self._bind_cache_manager()
-        try:
-            from ...core.db_cache_manager import shared_portal_cache_manager
-
-            self._on_cache_active_count_changed(shared_portal_cache_manager().active_count())
-        except Exception:  # noqa: BLE001
-            pass
+        self.refresh_cache_badge()
         self._reveal_open()
         if was_parked:
             active = self._sections.get(self._active_key)
@@ -1433,42 +1487,72 @@ def close_portal(studio: QWidget) -> None:
 # --------------------------------------------------------------------------- QSS
 
 
-def _portal_rel_lum(col: QColor) -> float:
+def _relative_luminance(col: QColor | str) -> float:
+    fn = getattr(_studio_theme_mod, "relative_luminance", None)
+    if callable(fn):
+        return float(fn(col))
+    c = col if isinstance(col, QColor) else QColor(str(col or ""))
+    if not c.isValid():
+        return 0.0
+
     def _lin(ch: float) -> float:
         return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
 
-    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
+    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
 
 
-def _portal_contrast(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _portal_rel_lum(fg), _portal_rel_lum(bg)
+def _contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    fn = getattr(_studio_theme_mod, "wcag_contrast_ratio", None)
+    if callable(fn):
+        return float(fn(fg, bg))
+    l1, l2 = _relative_luminance(fg), _relative_luminance(bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float = 4.5) -> QColor:
+    out = QColor(fg) if isinstance(fg, QColor) else QColor(str(fg or ""))
+    bg_c = QColor(bg) if isinstance(bg, QColor) else QColor(str(bg or ""))
+    if not out.isValid() or not bg_c.isValid():
+        return out
+    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
+    if callable(fn):
+        res = fn(out, bg_c, min_ratio=min_ratio)
+        return res if isinstance(res, QColor) else QColor(str(res))
+    if _contrast_ratio(out, bg_c) >= min_ratio:
+        return out
+    target = QColor(0, 0, 0) if _relative_luminance(bg_c) >= 0.179 else QColor(255, 255, 255)
+    lo, hi = 0.0, 1.0
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(out.red() + (target.red() - out.red()) * mid)),
+            int(round(out.green() + (target.green() - out.green()) * mid)),
+            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
+            out.alpha(),
+        )
+        if _contrast_ratio(cand, bg_c) >= min_ratio:
+            hi = mid
+        else:
+            lo = mid
+    return QColor(
+        int(round(out.red() + (target.red() - out.red()) * hi)),
+        int(round(out.green() + (target.green() - out.green()) * hi)),
+        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
+        out.alpha(),
+    )
+
+
+_portal_rel_lum = _relative_luminance
+_portal_contrast = _contrast_ratio
 
 
 def _portal_ensure_wcag(fg_tok: str, bg_tok: str, min_ratio: float = 4.5) -> str:
     fg = QColor(fg_tok)
     bg = QColor(bg_tok)
-    if not fg.isValid() or not bg.isValid() or _portal_contrast(fg, bg) >= min_ratio:
+    if not fg.isValid() or not bg.isValid():
         return fg.name() if fg.isValid() else fg_tok
-    target = QColor(0, 0, 0) if _portal_rel_lum(bg) >= 0.179 else QColor(255, 255, 255)
-    lo, hi = 0.0, 1.0
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(fg.red() + (target.red() - fg.red()) * mid)),
-            int(round(fg.green() + (target.green() - fg.green()) * mid)),
-            int(round(fg.blue() + (target.blue() - fg.blue()) * mid)),
-        )
-        if _portal_contrast(cand, bg) >= min_ratio:
-            hi = mid
-        else:
-            lo = mid
-    return QColor(
-        int(round(fg.red() + (target.red() - fg.red()) * hi)),
-        int(round(fg.green() + (target.green() - fg.green()) * hi)),
-        int(round(fg.blue() + (target.blue() - fg.blue()) * hi)),
-    ).name()
+    return _ensure_wcag_contrast(fg, bg, min_ratio).name()
 
 
 def _portal_qss() -> str:

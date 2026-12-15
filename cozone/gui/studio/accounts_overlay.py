@@ -33,6 +33,12 @@ from ...core.platform_groups import LOGIN_PROMPT_NETDISK_KEYS
 from ...core.settings import LOGIN_PLATFORMS, CookieChoice
 from ..login_dialog import LoginBrowser, confirm_logout, is_logged_in, logout, webengine_available
 from ..qthreads import FnWorker, disconnect_all, release
+from .search_history_bar import (
+    _contrast_ratio,
+    _ensure_min_contrast,
+    _rel_luminance,
+    _wcag_contrast,
+)
 from .theme import apply_windows_titlebar, studio_theme
 from .widgets import (
     KpiMetricCard,
@@ -119,32 +125,9 @@ def _sanitize_cookie_tooltip(detail_text: str) -> str:
     return "\n".join(lines)
 
 
-def _luminance(c: QColor) -> float:
-    def _ch(v: int) -> float:
-        x = v / 255.0
-        return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _ch(c.red()) + 0.7152 * _ch(c.green()) + 0.0722 * _ch(c.blue())
-
-
-def _contrast_ratio(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _luminance(fg), _luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _ensure_min_contrast(fg_hex: str, bg_hex: str, *, minimum: float = 4.5) -> str:
-    fg = QColor(fg_hex)
-    bg = QColor(bg_hex)
-    if _contrast_ratio(fg, bg) >= minimum:
-        return fg.name()
-    bg_dark = _luminance(bg) < 0.35
-    cur = QColor(fg)
-    for _ in range(10):
-        cur = cur.lighter(115) if bg_dark else cur.darker(115)
-        if _contrast_ratio(cur, bg) >= minimum:
-            return cur.name()
-    return studio_theme.token("text")
+_luminance = _rel_luminance
+# Shared WCAG helpers (_rel_luminance, _wcag_contrast, _contrast_ratio, _ensure_min_contrast)
+# are imported from .search_history_bar (which delegates to .theme when available).
 
 
 def _probe_dpapi_account_store(path: Path, *, kind: str) -> tuple[str, str]:

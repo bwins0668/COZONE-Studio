@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Callable
@@ -46,11 +47,15 @@ except Exception:  # noqa: BLE001
     shiboken6 = None  # type: ignore[assignment]
 
 from ...core.db_cache_manager import (
+    SECTION_FILTER_ALIASES,
     SECTION_SUBFOLDERS,
     PortalCacheManager,
     PortalCacheTask,
     shared_portal_cache_manager,
 )
+from . import motion as _studio_motion_mod
+from . import section_kit as _section_kit_mod
+from . import theme as _studio_theme_mod
 from .skeleton_views import clear_layout_safely
 from .theme import (
     DARK_THEMES,
@@ -76,8 +81,16 @@ _SECTION_FILTER_ITEMS: list[tuple[str, str]] = [
     ("vhub", "聚合视频"),
     ("p5vod", "精选专线"),
     ("comic", "漫画"),
+    ("detail", "详情"),
 ]
 _VALID_SECTION_FILTERS: frozenset[str] = frozenset(k for k, _ in _SECTION_FILTER_ITEMS)
+_SECTION_ALIAS_TO_FILTER: dict[str, str] = {
+    alias: canon
+    for canon, aliases in SECTION_FILTER_ALIASES.items()
+    for alias in aliases
+}
+
+_LOW_DISK_WARN_BYTES = 2 * (1024 ** 3)
 
 _STATUS_FILTER_ITEMS: list[tuple[str, str]] = [
     ("all", "全部"),
@@ -107,6 +120,18 @@ _REFRESH_COALESCE_MS = 60
 def _qt_valid(obj: Any) -> bool:
     if obj is None:
         return False
+    kit_fn = getattr(_section_kit_mod, "is_qt_valid", None)
+    if callable(kit_fn):
+        try:
+            return bool(kit_fn(obj))
+        except Exception:  # noqa: BLE001
+            return False
+    motion_fn = getattr(_studio_motion_mod, "_qt_valid", None)
+    if callable(motion_fn):
+        try:
+            return bool(motion_fn(obj))
+        except Exception:  # noqa: BLE001
+            return False
     if shiboken6 is not None:
         try:
             return bool(shiboken6.isValid(obj))
@@ -115,26 +140,43 @@ def _qt_valid(obj: Any) -> bool:
     return True
 
 
-def _relative_luminance(color: QColor) -> float:
+def _relative_luminance(color: QColor | str) -> float:
+    fn = getattr(_studio_theme_mod, "relative_luminance", None)
+    if callable(fn):
+        return float(fn(color))
+    c = color if isinstance(color, QColor) else QColor(str(color or ""))
+    if not c.isValid():
+        return 0.0
+
     def _lin(ch: float) -> float:
         return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
 
-    return 0.2126 * _lin(color.redF()) + 0.7152 * _lin(color.greenF()) + 0.0722 * _lin(color.blueF())
+    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
 
 
-def _contrast_ratio(fg: QColor, bg: QColor) -> float:
+def _contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    fn = getattr(_studio_theme_mod, "wcag_contrast_ratio", None)
+    if callable(fn):
+        return float(fn(fg, bg))
     l1 = _relative_luminance(fg)
     l2 = _relative_luminance(bg)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
+def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float = 4.5) -> QColor:
     """Nudge ``fg`` minimally toward black or white ink so WCAG contrast >= ``min_ratio``."""
-    out = QColor(fg)
-    if _contrast_ratio(out, bg) >= min_ratio:
+    out = QColor(fg) if isinstance(fg, QColor) else QColor(str(fg or ""))
+    bg_c = QColor(bg) if isinstance(bg, QColor) else QColor(str(bg or ""))
+    if not out.isValid() or not bg_c.isValid():
         return out
-    bg_lum = _relative_luminance(bg)
+    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
+    if callable(fn):
+        res = fn(out, bg_c, min_ratio=min_ratio)
+        return res if isinstance(res, QColor) else QColor(str(res))
+    if _contrast_ratio(out, bg_c) >= min_ratio:
+        return out
+    bg_lum = _relative_luminance(bg_c)
     target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
     lo, hi = 0.0, 1.0
     for _ in range(14):
@@ -145,7 +187,7 @@ def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QCo
             int(round(out.blue() + (target.blue() - out.blue()) * mid)),
             out.alpha(),
         )
-        if _contrast_ratio(cand, bg) >= min_ratio:
+        if _contrast_ratio(cand, bg_c) >= min_ratio:
             hi = mid
         else:
             lo = mid
@@ -155,6 +197,38 @@ def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QCo
         int(round(out.blue() + (target.blue() - out.blue()) * hi)),
         out.alpha(),
     )
+
+
+def _query_disk_free_bytes(path: str | Path) -> int | None:
+    """Query target drive free disk space via ``shutil.disk_usage`` with safe fallback."""
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    try:
+        cur = Path(raw)
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        usage = shutil.disk_usage(cur)
+        free_raw = getattr(usage, "free", None)
+        if free_raw is None and isinstance(usage, (tuple, list)) and len(usage) >= 3:
+            free_raw = usage[2]
+        if free_raw is None:
+            return None
+        free_val = int(free_raw)
+        return free_val if free_val >= 0 else None
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _format_disk_free_text(free_bytes: int | None) -> str:
+    """Format free disk bytes cleanly as ``可用空间 XX.X GB`` (or fallback when unavailable)."""
+    if free_bytes is None or free_bytes < 0:
+        return "可用空间 未知"
+    gb = float(free_bytes) / float(1024 ** 3)
+    return f"可用空间 {gb:.1f} GB"
 
 
 def _format_bytes(num_bytes: float) -> str:
@@ -270,8 +344,11 @@ def open_path_in_explorer(path: str | Path) -> bool:
     raw = str(path or "").strip()
     if not raw:
         return False
-    target = Path(os.path.normpath(raw))
-    if not target.exists():
+    try:
+        target = Path(os.path.normpath(raw))
+        if not target.exists():
+            return False
+    except OSError:
         return False
     if _is_headless_platform():
         return True
@@ -292,9 +369,12 @@ def open_path_in_explorer(path: str | Path) -> bool:
             return True
         except OSError:
             pass
-    folder = target if target.is_dir() else target.parent
-    if folder.is_dir():
-        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+    try:
+        folder = target if target.is_dir() else target.parent
+        if folder.is_dir():
+            return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+    except Exception:  # noqa: BLE001
+        return False
     return False
 
 
@@ -504,13 +584,25 @@ class PortalCacheDialog(QDialog):
         self.output_dir_label = _ElidedTextLabel(
             self.settings_card,
             elide_mode=Qt.ElideMiddle,
-            min_width=140,
+            min_width=120,
         )
         self.output_dir_label.setObjectName("dbCacheOutputDirLabel")
         self.output_dir_label.setFixedHeight(30)
         self.output_dir_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.output_dir_label.setFont(mono_font(8.8))
         dir_row.addWidget(self.output_dir_label, 1)
+
+        self.disk_space_label = QLabel("可用空间 未知", self.settings_card)
+        self.disk_space_label.setObjectName("dbCacheDiskSpaceLabel")
+        self.disk_space_label.setTextFormat(Qt.PlainText)
+        self.disk_space_label.setFixedHeight(30)
+        self.disk_space_label.setAlignment(Qt.AlignVCenter | Qt.AlignCenter)
+        self.disk_space_label.setFont(mono_font(8.4))
+        self.disk_space_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.disk_space_label.setProperty("lowSpace", False)
+        self.disk_space_label.setToolTip("目标磁盘可用空间")
+        self.disk_space_label.setAccessibleName("目标磁盘可用空间")
+        dir_row.addWidget(self.disk_space_label)
 
         self.pick_dir_btn = QPushButton("选择目录", self.settings_card)
         self.pick_dir_btn.setObjectName("dbCachePickDirBtn")
@@ -839,6 +931,12 @@ class PortalCacheDialog(QDialog):
             f"QLabel#dbCacheOutputDirLabel {{"
             f" background: {inp_c.name()}; color: {text_inp_c.name()};"
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 10px; }}"
+            f"QLabel#dbCacheDiskSpaceLabel {{"
+            f" background: {card2_c.name()}; color: {muted_card2_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 9px; font-weight: 500; }}"
+            f"QLabel#dbCacheDiskSpaceLabel[lowSpace=\"true\"] {{"
+            f" background: {warn_bg_c.name()}; color: {warn_badge_fg_c.name()};"
+            f" border: 1px solid {border_strong_tok}; font-weight: 600; }}"
             f"QLabel {{ color: {text_bg_c.name()}; background: transparent; }}"
             f"QLabel[role=\"muted\"] {{ color: {muted_bg_c.name()}; }}"
             f"QFrame#dbCacheSettingsCard QLabel, QFrame#dbCacheTaskRow QLabel, QFrame#dbCacheEmptyCard QLabel {{"
@@ -918,6 +1016,8 @@ class PortalCacheDialog(QDialog):
     def set_section_filter(self, section_key: str) -> None:
         key = str(section_key or "").strip().lower()
         if key not in _VALID_SECTION_FILTERS:
+            key = _SECTION_ALIAS_TO_FILTER.get(key, "")
+        if key not in _VALID_SECTION_FILTERS:
             key = ""
         self._section_filter = key
         self.section_segment.set_current(key, emit=False)
@@ -940,10 +1040,24 @@ class PortalCacheDialog(QDialog):
         self._sync_settings_ui()
         self._rebuild_task_rows()
 
+    def _refresh_disk_space(self, target_dir: str | Path) -> None:
+        free_bytes = _query_disk_free_bytes(target_dir)
+        text = _format_disk_free_text(free_bytes)
+        low = free_bytes is not None and free_bytes < _LOW_DISK_WARN_BYTES
+        self.disk_space_label.setText(text)
+        self.disk_space_label.setAccessibleName(text)
+        if self.disk_space_label.property("lowSpace") is not low:
+            self.disk_space_label.setProperty("lowSpace", low)
+            st = self.disk_space_label.style()
+            if st is not None:
+                st.unpolish(self.disk_space_label)
+                st.polish(self.disk_space_label)
+
     def _sync_settings_ui(self) -> None:
         cfg = self._manager.get_settings()
         eff_dir = str(self._manager.effective_output_dir())
         self.output_dir_label.set_full(eff_dir)
+        self._refresh_disk_space(eff_dir)
 
         for widget in (
             self.organize_check,
@@ -972,12 +1086,24 @@ class PortalCacheDialog(QDialog):
 
     def _rebuild_task_rows(self) -> None:
         all_tasks = list(self._manager.list_tasks())
-        filtered_tasks = list(
-            self._manager.list_tasks(
-                section_key=self._section_filter,
-                status_filter=self._status_filter,
+        alias_keys = SECTION_FILTER_ALIASES.get(self._section_filter)
+        if alias_keys is not None and not isinstance(self._manager, PortalCacheManager):
+            status_rows = list(
+                self._manager.list_tasks(
+                    section_key="",
+                    status_filter=self._status_filter,
+                )
             )
-        )
+            filtered_tasks = [
+                t for t in status_rows if str(t.section_key or "").strip().lower() in alias_keys
+            ]
+        else:
+            filtered_tasks = list(
+                self._manager.list_tasks(
+                    section_key=self._section_filter,
+                    status_filter=self._status_filter,
+                )
+            )
 
         active_cnt = sum(1 for t in all_tasks if t.status in ("queued", "running"))
         paused_cnt = sum(1 for t in all_tasks if t.status == "paused")
@@ -1006,7 +1132,7 @@ class PortalCacheDialog(QDialog):
             elay.setSpacing(6)
             title_msg = "暂无本地缓存任务" if not all_tasks else "当前筛选下没有缓存任务"
             sub_msg = (
-                "可在聚合视频、精选专线或漫画页面点击缓存按钮，文件将保存到上方缓存目录。"
+                "可在聚合视频、精选专线、漫画或详情页点击缓存按钮，文件将保存到上方缓存目录。"
                 if not all_tasks
                 else "请切换板块或状态筛选条件，查看其它本地缓存任务。"
             )
@@ -1138,9 +1264,9 @@ class PortalCacheDialog(QDialog):
             )
             bottom.addWidget(open_btn)
 
-            reveal_btn = self._make_row_btn("打开目录", "dbCacheRowRevealBtn", "在文件夹中定位", row)
+            reveal_btn = self._make_row_btn("定位文件", "dbCacheRowRevealBtn", "在文件夹中定位", row)
             reveal_btn.clicked.connect(
-                lambda _c=False, out=task.output_path: open_path_in_explorer(out)
+                lambda _c=False, out=task.output_path: self._on_reveal_task_output(out)
             )
             bottom.addWidget(reveal_btn)
 
@@ -1177,8 +1303,28 @@ class PortalCacheDialog(QDialog):
         if not chosen:
             return
         self.output_dir_label.set_full(chosen)
+        self._refresh_disk_space(chosen)
         self.directory_changed.emit(chosen)
         self.refresh_now()
+
+    def _on_reveal_task_output(self, output_path: str) -> bool:
+        raw = str(output_path or "").strip()
+        if raw and open_path_in_explorer(raw):
+            return True
+        if raw:
+            try:
+                parent = Path(os.path.normpath(raw)).parent
+                if parent.is_dir() and open_path_in_explorer(parent):
+                    return True
+            except OSError:
+                pass
+        try:
+            fallback_dir = self._manager.effective_output_dir()
+            if fallback_dir.is_dir():
+                return bool(open_path_in_explorer(fallback_dir))
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _on_open_directory(self) -> None:
         target = self._manager.effective_output_dir()
@@ -1267,8 +1413,8 @@ class PortalCacheDialog(QDialog):
                     t.section_key, t.source_key, t.item_id, t.output_path
                 )
             )
-            act_dir = menu.addAction("打开所在目录")
-            act_dir.triggered.connect(lambda _c=False, p=task.output_path: open_path_in_explorer(p))
+            act_dir = menu.addAction("定位文件")
+            act_dir.triggered.connect(lambda _c=False, p=task.output_path: self._on_reveal_task_output(p))
             menu.addSeparator()
         act_rm_rec = menu.addAction("仅移除记录")
         act_rm_rec.triggered.connect(lambda _c=False, tid=task_id: self._on_remove_task(tid, delete_files=False))

@@ -44,12 +44,15 @@ CLOCK_EPSILON: float = 1e-6
 DEFAULT_EWMA_ALPHA: float = 0.35
 DEFAULT_EXPLORATION_EWMA_MS: float = 450.0
 DEFAULT_COOLDOWN_SECONDS: float = 15.0 * 60.0  # 900.0s (15 minutes)
+DEFAULT_MAX_COOLDOWN_MULTIPLIER: float = 4.0   # 4x cap = 3600.0s (60 minutes)
+DEFAULT_SLOW_LATENCY_MS: float = 1500.0        # slow-source demotion threshold
 DEFAULT_HARD_FAIL_THRESHOLD: int = 2
 DEFAULT_SAVE_INTERVAL_S: float = 0.25
 DEFAULT_EMPTY_SHELL_MAX_BYTES: int = 24
 MAX_TRACKED_SOURCES_PER_NAMESPACE: int = 1024
 
 HARD_FAILURE_STATUS_CODES: frozenset[int] = frozenset({403, 404, 410})
+TIMEOUT_STATUS_CODES: frozenset[int] = frozenset({408, 504, 522, 524})
 
 _MIN_LATENCY_MS: float = 1.0
 _MAX_LATENCY_MS: float = 60_000.0
@@ -217,6 +220,7 @@ class _SourceRecord:
     last_status: int = 0
     cooldown_until: float = 0.0
     trip_count: int = 0
+    consecutive_trips: int = 0
     updated_at: float = 0.0
 
     @property
@@ -256,6 +260,7 @@ class _SourceRecord:
             "last_status": int(self.last_status),
             "cooldown_until": round(self.cooldown_until, 6),
             "trip_count": int(self.trip_count),
+            "consecutive_trips": int(self.consecutive_trips),
             "updated_at": round(self.updated_at, 3),
         }
 
@@ -280,6 +285,11 @@ class _SourceRecord:
             cooldown_until = min(raw_cd, now + max_cooldown)
         else:
             cooldown_until = 0.0
+        trip_count = _clamp_int(raw.get("trip_count"), 0)
+        if "consecutive_trips" in raw:
+            consecutive_trips = _clamp_int(raw.get("consecutive_trips"), 0, high=10_000)
+        else:
+            consecutive_trips = min(trip_count, 10) if cooldown_until > 0.0 else 0
         return cls(
             ewma_ms=ewma_ms,
             ewma_initialized=ewma_init,
@@ -292,7 +302,8 @@ class _SourceRecord:
             soft_fail_streak=_clamp_int(raw.get("soft_fail_streak"), 0, high=10_000),
             last_status=_clamp_int(raw.get("last_status"), 0, low=0, high=999),
             cooldown_until=cooldown_until,
-            trip_count=_clamp_int(raw.get("trip_count"), 0),
+            trip_count=trip_count,
+            consecutive_trips=consecutive_trips,
             updated_at=_clamp_float(raw.get("updated_at"), 0.0, low=0.0, high=1e12),
         )
 
@@ -308,6 +319,8 @@ class SourceHealthRouter:
         ewma_alpha: float = DEFAULT_EWMA_ALPHA,
         exploration_ewma_ms: float = DEFAULT_EXPLORATION_EWMA_MS,
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        max_cooldown_multiplier: float = DEFAULT_MAX_COOLDOWN_MULTIPLIER,
+        slow_latency_ms: float = DEFAULT_SLOW_LATENCY_MS,
         hard_fail_threshold: int = DEFAULT_HARD_FAIL_THRESHOLD,
         save_interval_s: float = DEFAULT_SAVE_INTERVAL_S,
         default_namespace: str = "cinema",
@@ -320,6 +333,11 @@ class SourceHealthRouter:
             _MAX_LATENCY_MS, max(_MIN_LATENCY_MS, float(exploration_ewma_ms))
         )
         self._cooldown_seconds: float = max(1.0, float(cooldown_seconds))
+        self._max_cooldown_multiplier: float = max(1.0, float(max_cooldown_multiplier))
+        self._max_cooldown_seconds: float = self._cooldown_seconds * self._max_cooldown_multiplier
+        self._slow_latency_ms: float = min(
+            _MAX_LATENCY_MS, max(_MIN_LATENCY_MS, float(slow_latency_ms))
+        )
         self._hard_fail_threshold: int = max(1, int(hard_fail_threshold))
         self._save_interval_s: float = max(0.0, float(save_interval_s))
         self._default_namespace: str = normalize_namespace(default_namespace)
@@ -397,7 +415,7 @@ class SourceHealthRouter:
                             rec = _SourceRecord.from_dict(
                                 raw_rec,
                                 now=now,
-                                max_cooldown=self._cooldown_seconds * 2.0,
+                                max_cooldown=self._max_cooldown_seconds,
                             )
                             if rec is None:
                                 healed_needed = True
@@ -489,6 +507,20 @@ class SourceHealthRouter:
         for victim in ns_keys[:overflow]:
             self._records.pop(victim, None)
 
+    def cooldown_duration_for_trip(self, consecutive_trips: int) -> float:
+        """Return cooldown seconds for the N-th consecutive trip.
+
+        Applies ``1x`` on trips 1-2 (preserving the v1.1.0 half-open 2nd-trip contract)
+        and exponential ``2x / 4x`` backoff starting at trip 3, capped at
+        ``max_cooldown_multiplier * cooldown_seconds`` (default ``4 * DEFAULT_COOLDOWN_SECONDS``).
+        """
+        trips = max(1, int(consecutive_trips))
+        if trips <= 2:
+            mult = 1.0
+        else:
+            mult = min(self._max_cooldown_multiplier, float(2 ** min(trips - 2, 16)))
+        return min(self._max_cooldown_seconds, self._cooldown_seconds * mult)
+
     def record_outcome(
         self,
         namespace: str,
@@ -501,7 +533,7 @@ class SourceHealthRouter:
         error: BaseException | str | None = None,
         connection_refused: bool = False,
     ) -> dict[str, Any]:
-        """Record an exchange outcome and update EWMA latency & half-open circuit state."""
+        """Record an exchange outcome and update EWMA latency & exponential half-open circuit state."""
         self._ensure_loaded()
         ns = normalize_namespace(namespace, default=self._default_namespace)
         skey = sanitize_source_key(source_id)
@@ -519,7 +551,7 @@ class SourceHealthRouter:
         force_save = False
 
         explicit_refused = bool(connection_refused or _is_explicit_connection_refused(error))
-        is_hard_status = code in HARD_FAILURE_STATUS_CODES
+        is_hard_status = code in HARD_FAILURE_STATUS_CODES or code in TIMEOUT_STATUS_CODES
         is_transport_fail = (not ok and not empty_payload) and (
             code <= 0 or _is_hard_transport_error(error) or explicit_refused
         )
@@ -544,10 +576,16 @@ class SourceHealthRouter:
                     rec.ewma_ms = (1.0 - self._alpha) * rec.ewma_ms + self._alpha * sample_ms
                 rec.ok_count = min(_MAX_COUNTER, rec.ok_count + 1)
                 rec.total_count = min(_MAX_COUNTER, rec.total_count + 1)
-                if was_cooling or was_half_open or rec.consecutive_hard_failures > 0:
+                if (
+                    was_cooling
+                    or was_half_open
+                    or rec.consecutive_hard_failures > 0
+                    or rec.consecutive_trips > 0
+                ):
                     force_save = True
                 rec.consecutive_hard_failures = 0
                 rec.soft_fail_streak = 0
+                rec.consecutive_trips = 0
                 rec.cooldown_until = 0.0
                 rec.last_status = code if code > 0 else 200
                 rec.updated_at = now
@@ -570,7 +608,7 @@ class SourceHealthRouter:
                 rec.last_status = code if code > 0 else (200 if empty_payload else 0)
                 rec.updated_at = now
             else:
-                # Hard failure: 403 / 404 / 410 / ConnectionError / ReadTimeout / ConnectionRefused.
+                # Hard failure: 403 / 404 / 410 / timeout 408/504/522/524 / transport error / refused.
                 rec.total_count = min(_MAX_COUNTER, rec.total_count + 1)
                 rec.hard_fail_count = min(_MAX_COUNTER, rec.hard_fail_count + 1)
                 rec.consecutive_hard_failures = min(10_000, rec.consecutive_hard_failures + 1)
@@ -591,8 +629,9 @@ class SourceHealthRouter:
                     or rec.consecutive_hard_failures >= self._hard_fail_threshold
                 )
                 if should_trip:
-                    rec.cooldown_until = now + self._cooldown_seconds
                     rec.trip_count = min(_MAX_COUNTER, rec.trip_count + 1)
+                    rec.consecutive_trips = min(10_000, rec.consecutive_trips + 1)
+                    rec.cooldown_until = now + self.cooldown_duration_for_trip(rec.consecutive_trips)
                     force_save = True
 
             self._mutation_seq += 1
@@ -622,12 +661,88 @@ class SourceHealthRouter:
             return self._exploration_ewma_ms + orig_idx * 0.5
         fail_ratio = 1.0 - rec.success_rate
         score = rec.ewma_ms
+        if rec.ewma_ms >= self._slow_latency_ms:
+            score += 500.0 + (rec.ewma_ms - self._slow_latency_ms) * 0.5
         score += fail_ratio * 1500.0
         score += rec.soft_fail_streak * 600.0
         score += rec.consecutive_hard_failures * 900.0
         if rec.is_half_open(now):
             score += 800.0
         return score + orig_idx * 0.01
+
+    def _classify_candidates(
+        self,
+        candidates: list[str],
+        resolved_ns: str | None,
+        now: float,
+    ) -> tuple[
+        list[tuple[float, int, str]],
+        list[tuple[float, int, str]],
+        list[tuple[float, int, str]],
+        list[tuple[float, int, str]],
+        list[tuple[tuple[int, int, float, float, int], float, int, str]],
+    ]:
+        """Single-pass fast-path classification of mirror candidates.
+
+        Key sanitization runs outside ``self._lock`` to keep lock hold time minimal
+        under high concurrent search concurrency.
+        """
+        sanitized = [(idx, sid, sanitize_source_key(sid)) for idx, sid in enumerate(candidates)]
+        proven_healthy: list[tuple[float, int, str]] = []
+        unexplored: list[tuple[float, int, str]] = []
+        slow_healthy: list[tuple[float, int, str]] = []
+        degraded_or_half_open: list[tuple[float, int, str]] = []
+        cooling: list[tuple[tuple[int, int, float, float, int], float, int, str]] = []
+
+        slow_threshold = self._slow_latency_ms
+        default_ns = self._default_namespace
+
+        with self._lock:
+            records = self._records
+            fallback_latest: dict[str, _SourceRecord] | None = None
+            if resolved_ns is None and records:
+                fallback_latest = {}
+                for (rec_ns, rec_skey), rec_item in records.items():
+                    if rec_ns == default_ns:
+                        fallback_latest[rec_skey] = rec_item
+                    else:
+                        prev = fallback_latest.get(rec_skey)
+                        if prev is None:
+                            fallback_latest[rec_skey] = rec_item
+                        elif (default_ns, rec_skey) not in records and rec_item.updated_at >= prev.updated_at:
+                            fallback_latest[rec_skey] = rec_item
+
+            for idx, sid, skey in sanitized:
+                if not skey:
+                    rec = None
+                elif resolved_ns is not None:
+                    rec = records.get((resolved_ns, skey))
+                else:
+                    rec = fallback_latest.get(skey) if fallback_latest is not None else None
+
+                if rec is None or rec.total_count <= 0:
+                    unexplored.append((self._exploration_ewma_ms + idx * 0.5, idx, sid))
+                    continue
+                if rec.is_cooling(now):
+                    fallback_key = (
+                        0 if rec.ok_count > 0 else 1,
+                        rec.consecutive_hard_failures,
+                        round(rec.ewma_ms * (2.0 - rec.success_rate), 3),
+                        rec.cooldown_until,
+                        idx,
+                    )
+                    cooling.append((fallback_key, self._routing_score(rec, now, idx), idx, sid))
+                    continue
+                score = self._routing_score(rec, now, idx)
+                if rec.state_at(now) == "healthy":
+                    if rec.ewma_ms >= slow_threshold:
+                        slow_healthy.append((score, idx, sid))
+                    else:
+                        proven_healthy.append((score, idx, sid))
+                else:
+                    degraded_or_half_open.append((score, idx, sid))
+
+        return proven_healthy, unexplored, slow_healthy, degraded_or_half_open, cooling
 
     def _resolve_sources_and_namespace(
         self,
@@ -670,9 +785,10 @@ class SourceHealthRouter:
         """Split *source_ids* into ``(wave1_fast, wave2_deep)`` without mutating inputs.
 
         * **Wave-1 (Fast lane)**: up to ``fast_k`` sources combining Top-K lowest-EWMA
-          proven healthy sources with a gentle exploration quota for unprobed new sources.
-        * **Wave-2 (Deep lane)**: remaining non-cooling sources ordered by health score.
-        * **All-cooling fallback**: when every candidate is inside its 15-minute cooldown
+          proven fast healthy sources with a gentle exploration quota for unprobed new sources.
+        * **Wave-2 (Deep lane)**: remaining non-cooling sources (overflow fast/new, slow-latency
+          demoted healthy mirrors, and degraded/half-open recovery probes) ordered by health score.
+        * **All-cooling fallback**: when every candidate is inside its active cooldown
           and ``include_cooling_if_all_tripped`` is ``True``, the single best recovery
           candidate is released in Wave-1 to prevent empty results.
         """
@@ -684,53 +800,36 @@ class SourceHealthRouter:
         k = max(0, int(fast_k))
         now = self._now()
 
-        proven_healthy: list[tuple[float, int, str]] = []
-        unexplored: list[tuple[float, int, str]] = []
-        degraded_or_half_open: list[tuple[float, int, str]] = []
-        cooling: list[tuple[tuple[int, float, float, int], str]] = []
+        proven_healthy, unexplored, slow_healthy, degraded_or_half_open, cooling = (
+            self._classify_candidates(candidates, resolved_ns, now)
+        )
 
-        with self._lock:
-            for idx, sid in enumerate(candidates):
-                skey = sanitize_source_key(sid)
-                rec = self._lookup_record_locked(skey, resolved_ns) if skey else None
-                if rec is None or rec.total_count <= 0:
-                    unexplored.append((self._routing_score(None, now, idx), idx, sid))
-                    continue
-                if rec.is_cooling(now):
-                    # Rank cooling fallback candidates: higher historical success, closer expiry, lower EWMA.
-                    fallback_key = (
-                        0 if rec.ok_count > 0 else 1,
-                        rec.consecutive_hard_failures,
-                        round(rec.ewma_ms * (2.0 - rec.success_rate), 3),
-                        rec.cooldown_until,
-                        idx,
-                    )
-                    cooling.append((fallback_key, sid))
-                    continue
-                score = self._routing_score(rec, now, idx)
-                if rec.state_at(now) == "healthy":
-                    proven_healthy.append((score, idx, sid))
-                else:
-                    degraded_or_half_open.append((score, idx, sid))
-
-        active_total = len(proven_healthy) + len(unexplored) + len(degraded_or_half_open)
+        active_total = (
+            len(proven_healthy)
+            + len(unexplored)
+            + len(slow_healthy)
+            + len(degraded_or_half_open)
+        )
         if active_total == 0:
             if include_cooling_if_all_tripped and cooling and k > 0:
                 cooling.sort(key=lambda item: item[0])
-                return [cooling[0][1]], []
+                return [cooling[0][3]], []
             return [], []
 
         proven_healthy.sort(key=lambda item: (item[0], item[1]))
         unexplored.sort(key=lambda item: (item[0], item[1]))
+        slow_healthy.sort(key=lambda item: (item[0], item[1]))
         degraded_or_half_open.sort(key=lambda item: (item[0], item[1]))
 
         if k <= 0:
             healthy_and_new = sorted(proven_healthy + unexplored, key=lambda item: (item[0], item[1]))
-            all_active = [sid for _score, _idx, sid in healthy_and_new + degraded_or_half_open]
+            all_active = [
+                sid for _score, _idx, sid in healthy_and_new + slow_healthy + degraded_or_half_open
+            ]
             return [], all_active
 
-        # Reserve a gentle exploration slice when proven sources would otherwise crowd out all new sources,
-        # while still letting additional unexplored sources beat sluggish proven sources naturally by score.
+        # Reserve a gentle exploration slice when proven fast sources would otherwise crowd out all new sources,
+        # while still letting additional unexplored sources beat sluggish sources naturally by score.
         if proven_healthy and unexplored and k >= 3:
             min_explore = min(len(unexplored), max(1, k // 3))
         elif not proven_healthy and unexplored:
@@ -748,8 +847,15 @@ class SourceHealthRouter:
 
         wave1_entries = selected_primary + reserved_explore
 
-        # If Wave-1 still has capacity, fill from degraded / half-open probes.
+        # If Wave-1 still has capacity, fill from slow healthy sources first, then degraded/half-open probes.
         slots_left = k - len(wave1_entries)
+        if slots_left > 0 and slow_healthy:
+            wave1_entries.extend(slow_healthy[:slots_left])
+            rem_slow = slow_healthy[slots_left:]
+            slots_left = k - len(wave1_entries)
+        else:
+            rem_slow = slow_healthy
+
         if slots_left > 0 and degraded_or_half_open:
             wave1_entries.extend(degraded_or_half_open[:slots_left])
             rem_degraded = degraded_or_half_open[slots_left:]
@@ -757,7 +863,7 @@ class SourceHealthRouter:
             rem_degraded = degraded_or_half_open
 
         wave1_entries.sort(key=lambda item: (item[0], item[1]))
-        wave2_entries = overflow_blended + rem_degraded
+        wave2_entries = overflow_blended + rem_slow + rem_degraded
 
         wave1 = [sid for _score, _idx, sid in wave1_entries]
         wave2 = [sid for _score, _idx, sid in wave2_entries]
@@ -771,29 +877,63 @@ class SourceHealthRouter:
         namespace: str | None = None,
         include_cooling: bool = False,
     ) -> list[str]:
-        """Return *source_ids* ordered from healthiest/fastest to slowest."""
-        w1, w2 = self.split_waves(
-            source_ids,
-            _sources,
-            namespace=namespace,
-            fast_k=1_000_000,
-            include_cooling_if_all_tripped=include_cooling,
-        )
-        ranked = w1 + w2
-        if not include_cooling:
-            return ranked
+        """Return *source_ids* ordered from healthiest/fastest to slowest in a single pass."""
+        self._ensure_loaded()
         candidates, resolved_ns = self._resolve_sources_and_namespace(source_ids, _sources, namespace)
-        present = set(ranked)
-        cooling_tail: list[tuple[float, int, str]] = []
+        if not candidates:
+            return []
+
         now = self._now()
-        with self._lock:
-            for idx, sid in enumerate(candidates):
-                if sid in present:
-                    continue
-                rec = self._lookup_record_locked(sanitize_source_key(sid), resolved_ns)
-                cooling_tail.append((self._routing_score(rec, now, idx), idx, sid))
-        cooling_tail.sort(key=lambda item: (item[0], item[1]))
-        return ranked + [sid for _s, _i, sid in cooling_tail]
+        proven_healthy, unexplored, slow_healthy, degraded_or_half_open, cooling = (
+            self._classify_candidates(candidates, resolved_ns, now)
+        )
+
+        primary = sorted(proven_healthy + unexplored, key=lambda item: (item[0], item[1]))
+        slow_healthy.sort(key=lambda item: (item[0], item[1]))
+        degraded_or_half_open.sort(key=lambda item: (item[0], item[1]))
+
+        ranked = [sid for _score, _idx, sid in primary + slow_healthy + degraded_or_half_open]
+        if not include_cooling or not cooling:
+            return ranked
+
+        if not ranked:
+            cooling.sort(key=lambda item: item[0])
+            best_sid = cooling[0][3]
+            rest = sorted(cooling[1:], key=lambda item: (item[1], item[2]))
+            return [best_sid] + [sid for _fk, _score, _idx, sid in rest]
+
+        cooling.sort(key=lambda item: (item[1], item[2]))
+        return ranked + [sid for _fk, _score, _idx, sid in cooling]
+
+    def filter_active_sources(
+        self,
+        namespace: str,
+        source_ids: Iterable[str],
+        *,
+        include_cooling_if_all_tripped: bool = True,
+    ) -> tuple[list[str], list[str]]:
+        """Fast-path split returning ``(active_ranked, bypassed_cooling)`` in one lock pass."""
+        self._ensure_loaded()
+        candidates, resolved_ns = self._resolve_sources_and_namespace(namespace, source_ids, None)
+        if not candidates:
+            return [], []
+
+        now = self._now()
+        proven_healthy, unexplored, slow_healthy, degraded_or_half_open, cooling = (
+            self._classify_candidates(candidates, resolved_ns, now)
+        )
+
+        primary = sorted(proven_healthy + unexplored, key=lambda item: (item[0], item[1]))
+        slow_healthy.sort(key=lambda item: (item[0], item[1]))
+        degraded_or_half_open.sort(key=lambda item: (item[0], item[1]))
+        active = [sid for _score, _idx, sid in primary + slow_healthy + degraded_or_half_open]
+
+        if not active and include_cooling_if_all_tripped and cooling:
+            cooling.sort(key=lambda item: item[0])
+            return [cooling[0][3]], [sid for _fk, _score, _idx, sid in cooling[1:]]
+
+        bypassed = [sid for _fk, _score, _idx, sid in cooling]
+        return active, bypassed
 
     def reset_circuit(
         self,
@@ -819,10 +959,12 @@ class SourceHealthRouter:
                     rec.cooldown_until > 0.0
                     or rec.consecutive_hard_failures > 0
                     or rec.soft_fail_streak > 0
+                    or rec.consecutive_trips > 0
                 ):
                     rec.cooldown_until = 0.0
                     rec.consecutive_hard_failures = 0
                     rec.soft_fail_streak = 0
+                    rec.consecutive_trips = 0
                     rec.updated_at = now
                     reset_count += 1
             if reset_count > 0:
@@ -835,6 +977,11 @@ class SourceHealthRouter:
     def _format_metrics_locked(self, rec: _SourceRecord, now: float) -> dict[str, Any]:
         state = rec.state_at(now)
         rem = max(0.0, rec.cooldown_until - now) if state == "cooling" else 0.0
+        mult = (
+            round(self.cooldown_duration_for_trip(rec.consecutive_trips) / self._cooldown_seconds, 2)
+            if rec.consecutive_trips > 0
+            else 1.0
+        )
         return {
             "ewma_ms": round(rec.ewma_ms, 2),
             "success_rate": round(rec.success_rate, 4),
@@ -849,6 +996,9 @@ class SourceHealthRouter:
             "cooldown_until": rec.cooldown_until,
             "cooldown_remaining_s": round(rem, 3),
             "trip_count": rec.trip_count,
+            "consecutive_trips": rec.consecutive_trips,
+            "cooldown_multiplier": mult,
+            "slow": bool(rec.total_count > 0 and rec.ewma_ms >= self._slow_latency_ms),
             "state": state,
         }
 
@@ -868,16 +1018,72 @@ class SourceHealthRouter:
 
     def circuit_state(self, namespace: str, source_id: str) -> str:
         """Return ``'unseen'``, ``'healthy'``, ``'degraded'``, ``'cooling'``, or ``'half_open'``."""
-        metrics = self.get_source_metrics(namespace, source_id)
-        if metrics is None:
+        self._ensure_loaded()
+        ns = normalize_namespace(namespace, default=self._default_namespace)
+        skey = sanitize_source_key(source_id)
+        if not skey:
             return "unseen"
-        return str(metrics["state"])
+        now = self._now()
+        with self._lock:
+            rec = self._records.get((ns, skey))
+            if rec is None:
+                return "unseen"
+            return rec.state_at(now)
 
     def is_cooling(self, namespace: str, source_id: str) -> bool:
-        return self.circuit_state(namespace, source_id) == "cooling"
+        self._ensure_loaded()
+        ns = normalize_namespace(namespace, default=self._default_namespace)
+        skey = sanitize_source_key(source_id)
+        if not skey:
+            return False
+        now = self._now()
+        with self._lock:
+            rec = self._records.get((ns, skey))
+            return bool(rec is not None and rec.is_cooling(now))
+
+    def should_bypass(self, namespace: str, source_id: str) -> bool:
+        """Fast-path O(1) check returning ``True`` when a cooling source should be bypassed immediately."""
+        return self.is_cooling(namespace, source_id)
 
     def is_half_open(self, namespace: str, source_id: str) -> bool:
-        return self.circuit_state(namespace, source_id) == "half_open"
+        self._ensure_loaded()
+        ns = normalize_namespace(namespace, default=self._default_namespace)
+        skey = sanitize_source_key(source_id)
+        if not skey:
+            return False
+        now = self._now()
+        with self._lock:
+            rec = self._records.get((ns, skey))
+            return bool(rec is not None and rec.is_half_open(now))
+
+    def get_ewma_ms(self, namespace: str, source_id: str) -> float:
+        """Return tracked EWMA latency in milliseconds, or ``0.0`` if unseen."""
+        self._ensure_loaded()
+        ns = normalize_namespace(namespace, default=self._default_namespace)
+        skey = sanitize_source_key(source_id)
+        if not skey:
+            return 0.0
+        with self._lock:
+            rec = self._records.get((ns, skey))
+            if rec is None or rec.total_count <= 0:
+                return 0.0
+            return float(rec.ewma_ms)
+
+    def score_source(self, namespace: str, source_id: str) -> float:
+        """Return fast-path mirror routing score (lower is better; ``math.inf`` when cooling)."""
+        self._ensure_loaded()
+        ns = normalize_namespace(namespace, default=self._default_namespace)
+        skey = sanitize_source_key(source_id)
+        if not skey:
+            return self._exploration_ewma_ms
+        now = self._now()
+        with self._lock:
+            rec = self._records.get((ns, skey))
+            if rec is None or rec.total_count <= 0:
+                return self._exploration_ewma_ms
+            if rec.is_cooling(now):
+                return math.inf
+            return self._routing_score(rec, now, 0)
 
     def snapshot_summary(self, namespace: str | None = None) -> dict[str, Any]:
         """Return a thread-safe structured telemetry summary across workspaces."""
@@ -956,9 +1162,12 @@ __all__ = [
     "DEFAULT_EWMA_ALPHA",
     "DEFAULT_EXPLORATION_EWMA_MS",
     "DEFAULT_HARD_FAIL_THRESHOLD",
+    "DEFAULT_MAX_COOLDOWN_MULTIPLIER",
     "DEFAULT_SAVE_INTERVAL_S",
+    "DEFAULT_SLOW_LATENCY_MS",
     "HARD_FAILURE_STATUS_CODES",
     "TELEMETRY_FILENAME",
+    "TIMEOUT_STATUS_CODES",
     "WORKSPACE_NAMESPACES",
     "SourceHealthRouter",
     "is_empty_shell_payload",
