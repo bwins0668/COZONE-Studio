@@ -42,45 +42,24 @@ from ...core.path_preview import describe_path
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...engines.netdisk import text_pwd
 from ..task_model import fmt_bytes
+from ..theme import _luminance as _rel_luminance, contrast as _wcag_contrast
 from .motion import _qt_valid, animate_property, attach_console_hover, motion_enabled, spring_curve, stop_animations_for
 from .search_history_bar import SearchHistoryBar
 from .theme import format_shortcut_display, mono_font, studio_theme
 from .widgets import PlatformAvatar, StatusBadge, _bind_theme_changed, attach_elevation
 
-
-def _rel_luminance(col: QColor) -> float:
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
-
-
-def _wcag_contrast(fg: QColor, bg: QColor) -> float:
-    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
+_CONTRAST_FALLBACK_TOKENS: tuple[str, ...] = ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
 
 
 def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallback_hex: str = "") -> str:
-    fg = QColor(fg_hex)
-    bg = QColor(bg_hex)
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
-        return fg.name()
-    if fallback_hex:
-        fb = QColor(fallback_hex)
-        if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
-            return fb.name()
-    candidates = [
-        QColor(studio_theme.token(tok))
-        for tok in ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
-    ]
-    valid_cands = [c for c in candidates if c.isValid()]
+    fg, bg = QColor(fg_hex), QColor(bg_hex)
     if not bg.isValid():
-        if fg.isValid():
-            return fg.name()
-        return valid_cands[0].name() if valid_cands else studio_theme.token("text")
-    best = max(valid_cands, key=lambda c: _wcag_contrast(c, bg))
-    return best.name()
+        return fg.name() if fg.isValid() else studio_theme.token("text")
+    for cand in (fg, QColor(fallback_hex) if fallback_hex else QColor()):
+        if cand.isValid() and _wcag_contrast(cand, bg) >= min_ratio:
+            return cand.name()
+    valid = [c for tok in _CONTRAST_FALLBACK_TOKENS if (c := QColor(studio_theme.token(tok))).isValid()]
+    return max(valid, key=lambda c: _wcag_contrast(c, bg)).name() if valid else studio_theme.token("text")
 
 
 def _measure_text_height(font: QFont, sample: str = "粘贴下载链接中文Agqy0123") -> int:
@@ -1360,7 +1339,14 @@ class WorkspaceSwitcherPopover(QFrame):
         host = self.parentWidget()
         if not _qt_valid(host) or not _qt_valid(self._anchor):
             return
-        pos = self._anchor.mapTo(host, QPoint(0, self._anchor.height() + 6))
+        if self._anchor.isVisible():
+            pos = self._anchor.mapTo(host, QPoint(0, self._anchor.height() + 6))
+        else:
+            anchor_parent = self._anchor.parentWidget()
+            if _qt_valid(anchor_parent) and anchor_parent.isVisible():
+                pos = anchor_parent.mapTo(host, QPoint(12, anchor_parent.height() + 6))
+            else:
+                pos = QPoint(12, 54)
         max_w = max(280, host.width() - 24)
         w = min(464, max(min(380, max_w), max_w))
         w = min(w, max_w)
@@ -1445,10 +1431,12 @@ class WorkspaceSwitcherPopover(QFrame):
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         if ev.type() == QEvent.MouseButtonPress and self.isVisible() and isinstance(obj, QWidget):
-            eff_anchor = self._effective_anchor()
-            in_anchor = eff_anchor is not None and (obj is eff_anchor or eff_anchor.isAncestorOf(obj))
-            in_base = _qt_valid(self._anchor) and (obj is self._anchor or self._anchor.isAncestorOf(obj))
-            if not (obj is self or self.isAncestorOf(obj) or in_anchor or in_base):
+            in_anchor = (
+                _qt_valid(self._anchor)
+                and not self._anchor.isHidden()
+                and (obj is self._anchor or self._anchor.isAncestorOf(obj))
+            )
+            if not (obj is self or self.isAncestorOf(obj) or in_anchor):
                 self.dismiss()
         elif ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape and self.isVisible():
             self.dismiss()
@@ -1551,6 +1539,7 @@ class OmniBar(QWidget):
         ws_lay.addWidget(chev)
 
         self.workspace_btn.setMinimumWidth(84)
+        self.workspace_btn.setVisible(not bool(self._nav_rail_visible))
         lay.addWidget(self.workspace_btn, 0, Qt.AlignVCenter)
 
         ver = QLabel(f"v{__version__}", self)
@@ -1858,7 +1847,7 @@ class OmniBar(QWidget):
             _measure_text_height(brand_font, "电子书影院Agqy"),
             _measure_text_height(self._brand_title.font(), "电子书影院Agqy"),
         )
-        self._brand_title.setMinimumHeight(title_th + 2)
+        self._brand_title.setFixedHeight(title_th + 2)
         ws_h = max(34, title_th + 12)
         self.workspace_btn.setFixedHeight(ws_h)
         ws_min_w = max(84, QFontMetrics(brand_font).horizontalAdvance(self._brand_title.text() or "电子书") + 50)
@@ -2000,12 +1989,17 @@ class OmniBar(QWidget):
 
     def set_nav_rail_visible(self, visible: bool) -> None:
         self._nav_rail_visible = bool(visible)
-        show_chev = not self._nav_rail_visible
+        show_fallback = not self._nav_rail_visible
+        if hasattr(self, "workspace_btn"):
+            self.workspace_btn.setVisible(show_fallback)
         if hasattr(self, "_brand_chev"):
-            self._brand_chev.setVisible(show_chev)
+            self._brand_chev.setVisible(show_fallback)
         self._sync_metrics_layout()
-        if show_chev:
+        if show_fallback:
             self._refresh_workspace_chevron(self.workspace_btn.isChecked())
+        if self._root_lay is not None:
+            self._root_lay.activate()
+        self.updateGeometry()
 
     def _refresh_workspace_chevron(self, opened: bool = False) -> None:
         if hasattr(self, "_brand_chev"):
@@ -2019,9 +2013,12 @@ class OmniBar(QWidget):
     def is_drag_region(self, local_pos: QPoint) -> bool:
         """True when ``local_pos`` hits empty OmniBar header space or non-interactive brand labels."""
         child = self.childAt(local_pos)
-        if child is not None and (child is self.workspace_btn or self.workspace_btn.isAncestorOf(child)):
-            return False
-        return child is None or isinstance(child, QLabel)
+        if child is None or child.isHidden():
+            return True
+        ws_btn = getattr(self, "workspace_btn", None)
+        if ws_btn is not None and (child is ws_btn or ws_btn.isAncestorOf(child)):
+            return ws_btn.isHidden()
+        return isinstance(child, QLabel)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if self._frameless and event.button() == Qt.LeftButton:
