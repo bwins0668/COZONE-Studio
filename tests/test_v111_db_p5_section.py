@@ -1002,3 +1002,225 @@ def test_section_filters_trial_badge_items_defense_in_depth(
         sec.close()
         sec.deleteLater()
         _flush_qt(qapp)
+
+
+def test_infinite_scroll_scrollbar_threshold_appends_pages_dedups_and_filters_trial(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeP5Client()
+
+    def _paged_fetch(*, mode="all", keyword="", page=1, page_size=48, stop=None):
+        del keyword, stop
+        client.catalog_calls.append({"mode": mode, "page": page, "page_size": page_size})
+        if page == 1:
+            items = tuple(
+                VhubVideoItem(
+                    site_key="p5vod",
+                    video_id=f"p1-{i}",
+                    title=f"第一页正片 #{i + 1}",
+                    url=f"https://route1.example.test/video/p1-{i}",
+                    cover_url=f"https://img.example.test/p1_{i}.png",
+                    duration="20:00",
+                    badge="68币",
+                )
+                for i in range(12)
+            )
+            return VhubCatalogPage(site_key="p5vod", items=items, page=1, has_next=True), 2, 24
+        if page == 2:
+            items = (
+                # Duplicate of page 1 item -> must be deduped
+                VhubVideoItem(
+                    site_key="p5vod",
+                    video_id="p1-0",
+                    title="重复条目",
+                    url="https://route1.example.test/video/p1-0",
+                    cover_url="https://img.example.test/p1_0.png",
+                    duration="20:00",
+                    badge="68币",
+                ),
+                # Trial item -> must be filtered out
+                VhubVideoItem(
+                    site_key="p5vod",
+                    video_id="p2-trial",
+                    title="试看条目",
+                    url="https://route1.example.test/video/p2-trial",
+                    cover_url="https://img.example.test/p2_trial.png",
+                    duration="15:00",
+                    badge="试看",
+                ),
+                *[
+                    VhubVideoItem(
+                        site_key="p5vod",
+                        video_id=f"p2-{i}",
+                        title=f"第二页正片 #{i + 1}",
+                        url=f"https://route1.example.test/video/p2-{i}",
+                        cover_url=f"https://img.example.test/p2_{i}.png",
+                        duration="25:00",
+                        badge="免费" if i % 2 == 0 else "58币",
+                    )
+                    for i in range(6)
+                ],
+            )
+            return VhubCatalogPage(site_key="p5vod", items=items, page=2, has_next=False), 2, 18
+        return VhubCatalogPage(site_key="p5vod", items=(), page=page, has_next=False), 2, 18
+
+    monkeypatch.setattr(client, "fetch_catalog", _paged_fetch)
+    bridge, _played, _events = _make_intercepted_bridge(monkeypatch)
+    sec = DbP5VodSection(client=client, player_bridge=bridge)
+    sec.resize(640, 380)
+    sec.show()
+    try:
+        sec.on_enter()
+        assert _wait_until(qapp, lambda: sec.body_stack.currentWidget() is sec.card_view and sec.card_model.rowCount() == 12)
+        _flush_qt(qapp)
+
+        sb = sec.card_view.verticalScrollBar()
+        assert sb.maximum() > 0, "Expected vertical overflow for 12 cards in 640x380 view"
+        target_scroll = max(1, int(sb.maximum() * 0.85))
+        sb.setValue(target_scroll)
+        # Must remain on card_view (no skeleton flash) while appending page 2
+        assert sec.body_stack.currentWidget() is sec.card_view
+        assert _wait_until(qapp, lambda: sec.card_model.rowCount() == 18 and sec._append_worker is None)
+
+        shown = sec.card_model.items()
+        assert len(shown) == 18
+        assert all(it.badge != "试看" for it in shown)
+        assert len({it.video_id for it in shown}) == 18
+        assert sec._page == 2
+        assert sec.pager.page == 2
+        assert sec._has_next is False
+        assert sb.value() > 0
+        assert "已加载全部 18 条" in sec.state_line.label.text()
+
+        # Scrolling to the very bottom after has_next=False triggers zero extra fetches
+        calls_at_end = len(client.catalog_calls)
+        sb.setValue(sb.maximum())
+        _flush_qt(qapp)
+        assert len(client.catalog_calls) == calls_at_end
+    finally:
+        sec.shutdown()
+        sec.close()
+        sec.deleteLater()
+        _flush_qt(qapp)
+
+
+def test_infinite_scroll_underfilled_viewport_wheel_pull_and_error_preserves_cards(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    client = _FakeP5Client()
+    fail_page_3 = {"enabled": True}
+    page_gate: dict[str, threading.Event | None] = {"ev": None}
+    page_started = threading.Event()
+
+    def _fetch(*, mode="all", keyword="", page=1, page_size=48, stop=None):
+        del keyword
+        client.catalog_calls.append({"mode": mode, "page": page, "page_size": page_size})
+        if mode == "all" and page == 4:
+            page_started.set()
+            ev = page_gate["ev"]
+            if ev is not None:
+                while not ev.wait(0.02):
+                    if callable(stop) and stop():
+                        return VhubCatalogPage(site_key="p5vod", items=(), page=page, has_next=False), 4, 16
+        if mode == "all" and page == 3 and fail_page_3["enabled"]:
+            raise RuntimeError("模拟网络抖动")
+        items = tuple(
+            VhubVideoItem(
+                site_key="p5vod",
+                video_id=f"{mode}-p{page}-{i}",
+                title=f"{mode.upper()} 第{page}页 #{i + 1}",
+                url=f"https://route1.example.test/video/{mode}-p{page}-{i}",
+                cover_url=f"https://img.example.test/{mode}_{page}_{i}.png",
+                duration="18:00",
+                badge="免费" if mode == "free" else "58币",
+            )
+            for i in range(4)
+        )
+        return VhubCatalogPage(site_key="p5vod", items=items, page=page, has_next=(page < 4)), 4, 16
+
+    monkeypatch.setattr(client, "fetch_catalog", _fetch)
+    bridge, _played, _events = _make_intercepted_bridge(monkeypatch)
+    sec = DbP5VodSection(client=client, player_bridge=bridge)
+    sec.resize(1360, 900)
+    sec.show()
+    try:
+        sec.on_enter()
+        assert _wait_until(qapp, lambda: sec.body_stack.currentWidget() is sec.card_view and sec.card_model.rowCount() == 4)
+        _flush_qt(qapp)
+
+        # Even when viewport is underfilled (maximum == 0), downward wheel pull loads page 2
+        sb = sec.card_view.verticalScrollBar()
+        assert sb.maximum() == 0
+        pos = QPointF(sec.card_view.viewport().rect().center())
+        gpos = QPointF(sec.card_view.viewport().mapToGlobal(sec.card_view.viewport().rect().center()))
+        wheel_down = QWheelEvent(
+            pos,
+            gpos,
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(sec.card_view.viewport(), wheel_down)
+        assert _wait_until(qapp, lambda: sec.card_model.rowCount() == 8 and sec._append_worker is None)
+        assert sec._page == 2
+
+        # Page 3 append failure preserves already-loaded 8 cards and offers inline retry
+        wheel_down2 = QWheelEvent(
+            pos,
+            gpos,
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(sec.card_view.viewport(), wheel_down2)
+        assert _wait_until(qapp, lambda: sec._append_worker is None and "加载下一页失败" in sec.state_line.label.text())
+        assert sec.body_stack.currentWidget() is sec.card_view
+        assert sec.card_model.rowCount() == 8
+        assert sec.state_line.button.isVisible()
+
+        # Retry recovers page 3 smoothly (8 -> 12)
+        fail_page_3["enabled"] = False
+        sec.state_line.button.click()
+        assert _wait_until(qapp, lambda: sec.card_model.rowCount() == 12 and sec._append_worker is None)
+        assert sec._page == 3
+
+        # Switching mode while page 4 append is in flight cancels stale append without leaking cards
+        gate = threading.Event()
+        page_gate["ev"] = gate
+        wheel_down3 = QWheelEvent(
+            pos,
+            gpos,
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(sec.card_view.viewport(), wheel_down3)
+        assert _wait_until(qapp, lambda: page_started.is_set())
+        sec.mode_seg.set_current("free", emit=True)
+        gate.set()
+        assert _wait_until(
+            qapp,
+            lambda: sec._catalog_worker is None
+            and sec._append_worker is None
+            and sec.card_model.rowCount() == 4
+            and all(it.video_id.startswith("free-") for it in sec.card_model.items()),
+        )
+    finally:
+        sec.shutdown()
+        sec.close()
+        sec.deleteLater()
+        _flush_qt(qapp)

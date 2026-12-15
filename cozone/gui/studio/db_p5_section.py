@@ -17,7 +17,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -67,6 +67,8 @@ _MODE_ITEMS: list[tuple[str, str]] = [
 _MODE_LABELS: dict[str, str] = {key: label for key, label in _MODE_ITEMS}
 _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
+_INFINITE_SCROLL_THRESHOLD = 0.78
+_MAX_EMPTY_APPEND_STREAK = 2
 _RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _RESOLVE_WATCHDOG_MS = 16_000
 _DEFAULT_PAGE_SIZE = 48
@@ -924,6 +926,10 @@ class DbP5VodSection(DbSectionPage):
 
         self._catalog_worker: FnWorker | None = None
         self._catalog_seq: int = 0
+        self._append_worker: FnWorker | None = None
+        self._append_seq: int = 0
+        self._append_query_sig: tuple[str, str] | None = None
+        self._empty_append_streak: int = 0
         self._account_worker: FnWorker | None = None
         self._account_seq: int = 0
         self._stream_seq: int = 0
@@ -1240,6 +1246,8 @@ class DbP5VodSection(DbSectionPage):
             self.card_view.download_requested.connect(self._on_card_download_requested)
         if hasattr(self.card_view, "card_context_menu_requested"):
             self.card_view.card_context_menu_requested.connect(self._on_card_context_menu)
+        self.card_view.installEventFilter(self)
+        self.card_view.viewport().installEventFilter(self)
 
         self.empty_state = EmptyState(
             "暂无视频",
@@ -1773,6 +1781,35 @@ class DbP5VodSection(DbSectionPage):
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         event.accept()
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if not self._db_section_shut:
+            cv = getattr(self, "card_view", None)
+            vp = cv.viewport() if cv is not None else None
+            if cv is not None and watched in (cv, vp):
+                etype = event.type()
+                if etype == QEvent.Wheel:
+                    ad = event.angleDelta().y() if hasattr(event, "angleDelta") else 0
+                    pd = event.pixelDelta().y() if hasattr(event, "pixelDelta") else 0
+                    if ad < 0 or pd < 0:
+                        sb = cv.verticalScrollBar()
+                        maximum = int(sb.maximum())
+                        val = int(sb.value())
+                        if (
+                            maximum <= 0
+                            or val >= max(0, maximum - 2)
+                            or float(val) >= float(maximum) * _INFINITE_SCROLL_THRESHOLD
+                        ):
+                            self._maybe_trigger_infinite_scroll(force_at_boundary=True)
+                elif etype == QEvent.KeyPress:
+                    key = event.key() if hasattr(event, "key") else 0
+                    if key in (Qt.Key_PageDown, Qt.Key_Down, Qt.Key_End):
+                        sb = cv.verticalScrollBar()
+                        maximum = int(sb.maximum())
+                        val = int(sb.value())
+                        if maximum <= 0 or val >= max(0, maximum - 2):
+                            self._maybe_trigger_infinite_scroll(force_at_boundary=True)
+        return super().eventFilter(watched, event)
+
     # ------------------------------------------------------------------ toolbar & account handlers
     def open_account_dialog(self) -> DbP5AccountDialog:
         client = self._ensure_client()
@@ -2029,7 +2066,18 @@ class DbP5VodSection(DbSectionPage):
             self._empty_action()
 
     # ------------------------------------------------------------------ catalog loading
+    def _cancel_append_load(self) -> None:
+        self._append_seq += 1
+        self._append_query_sig = None
+        wk = self._append_worker
+        self._append_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
     def _cancel_catalog_load(self) -> None:
+        self._cancel_append_load()
         self._catalog_seq += 1
         wk = self._catalog_worker
         self._catalog_worker = None
@@ -2043,6 +2091,7 @@ class DbP5VodSection(DbSectionPage):
             return
         del force_refresh  # always fetches fresh catalog page
         self._interrupted_query = None
+        self._empty_append_streak = 0
         self._cancel_catalog_load()
         client = self._ensure_client()
 
@@ -2189,6 +2238,180 @@ class DbP5VodSection(DbSectionPage):
         )
         self._want_covers()
 
+    # ------------------------------------------------------------------ automatic infinite scroll
+    def _maybe_trigger_infinite_scroll(self, *, force_at_boundary: bool = False) -> bool:
+        if (
+            self._db_section_shut
+            or not self._has_next
+            or self._catalog_worker is not None
+            or self._append_worker is not None
+            or self.body_stack.currentWidget() is not self.card_view
+            or self.card_model.rowCount() <= 0
+        ):
+            return False
+        if not force_at_boundary:
+            sb = self.card_view.verticalScrollBar()
+            maximum = int(sb.maximum())
+            if maximum <= 0:
+                return False
+            if float(sb.value()) < float(maximum) * _INFINITE_SCROLL_THRESHOLD:
+                return False
+        return self._start_append_next_page()
+
+    def _start_append_next_page(self) -> bool:
+        if (
+            self._db_section_shut
+            or not self._has_next
+            or self._catalog_worker is not None
+            or self._append_worker is not None
+            or self.body_stack.currentWidget() is not self.card_view
+            or self.card_model.rowCount() <= 0
+        ):
+            return False
+        client = self._ensure_client()
+        next_page = max(1, int(self._page or 1)) + 1
+        mode = self._mode
+        query = self._query
+        self._append_seq += 1
+        seq = self._append_seq
+        self._append_query_sig = (mode, query)
+
+        mode_lbl = _MODE_LABELS.get(mode, "全部片库")
+        self.state_line.set(f"{mode_lbl} · 正在加载第 {next_page} 页…", retry=False)
+
+        def _work(stop: Callable[[], bool]) -> Any:
+            if stop():
+                return None
+            raw = client.fetch_catalog(
+                mode=mode,
+                keyword=query,
+                page=next_page,
+                page_size=_DEFAULT_PAGE_SIZE,
+                stop=stop,
+            )
+            if stop():
+                return None
+            if isinstance(raw, tuple) and len(raw) == 3:
+                catalog_page, total_pages, total_count = raw
+            elif isinstance(raw, tuple) and len(raw) == 2:
+                catalog_page, total_pages = raw
+                total_count = len(getattr(catalog_page, "items", ()) or ())
+            else:
+                catalog_page = raw
+                total_pages = max(1, next_page + (1 if getattr(catalog_page, "has_next", False) else 0))
+                total_count = len(getattr(catalog_page, "items", ()) or ())
+            return (catalog_page, int(total_pages or 1), int(total_count or 0))
+
+        worker = FnWorker(_work, abandon=True)
+        self._append_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=worker, s=seq, m=mode, q=query, p=next_page: self._on_append_done(
+                wk, s, m, q, p, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+        return True
+
+    def _on_append_done(
+        self,
+        worker: FnWorker,
+        seq: int,
+        mode: str,
+        query: str,
+        req_page: int,
+        res: Any,
+        err: Any,
+    ) -> None:
+        if self._append_worker is worker:
+            self._append_worker = None
+        disconnect_all(worker.done)
+        release(worker)
+        if (
+            self._db_section_shut
+            or seq != self._append_seq
+            or (self._mode, self._query) != (mode, query)
+            or self.body_stack.currentWidget() is not self.card_view
+        ):
+            return
+        self._append_query_sig = None
+
+        if err is not None or res is None:
+            msg = redact_log_text(str(err or "加载下一页失败"))
+            self._retry_action = self._start_append_next_page
+            self.state_line.set(f"加载下一页失败：{msg}", retry=True)
+            return
+
+        catalog_page, total_pages, total_count = res
+        raw_items = list(getattr(catalog_page, "items", ()) or ())
+        filtered = [it for it in raw_items if not _is_p5_trial_item(it)]
+
+        existing = self.card_model.items()
+        seen_ids = {
+            str(getattr(it, "video_id", "") or "").strip()
+            for it in existing
+            if str(getattr(it, "video_id", "") or "").strip()
+        }
+        seen_urls = {
+            str(getattr(it, "url", "") or "").strip()
+            for it in existing
+            if str(getattr(it, "url", "") or "").strip()
+        }
+        added: list[Any] = []
+        for it in filtered:
+            vid = str(getattr(it, "video_id", "") or "").strip()
+            url = str(getattr(it, "url", "") or "").strip()
+            if (vid and vid in seen_ids) or (url and url in seen_urls):
+                continue
+            if vid:
+                seen_ids.add(vid)
+            if url:
+                seen_urls.add(url)
+            added.append(it)
+
+        sb = self.card_view.verticalScrollBar()
+        prev_scroll = int(sb.value())
+        if added:
+            self._empty_append_streak = 0
+            self.card_model.append_items(added)
+            if int(sb.value()) != prev_scroll:
+                sb.setValue(prev_scroll)
+            self.refresh_cache_badges()
+        else:
+            self._empty_append_streak += 1
+
+        actual_page = max(self._page + 1, int(getattr(catalog_page, "page", req_page) or req_page))
+        self._page = actual_page
+        raw_has_next = bool(getattr(catalog_page, "has_next", False))
+        if not raw_items or self._empty_append_streak >= _MAX_EMPTY_APPEND_STREAK:
+            self._has_next = False
+        else:
+            self._has_next = raw_has_next
+
+        self._total_pages = max(self._total_pages, self._page + (1 if self._has_next else 0), int(total_pages or 1))
+        total_loaded = self.card_model.rowCount()
+        self._total_count = max(total_loaded, self._total_count, int(total_count or 0))
+
+        self.page_spin.blockSignals(True)
+        self.page_spin.setValue(self._page)
+        self.page_spin.blockSignals(False)
+        self.pager.set(self._page, self._has_next)
+        if self._total_pages > 1:
+            self.pager.label.setText(f"第 {self._page} / {self._total_pages} 页")
+
+        mode_lbl = _MODE_LABELS.get(mode, "全部片库")
+        if self._has_next:
+            self.state_line.set(
+                f"{mode_lbl} · 已加载至第 {self._page}/{self._total_pages} 页 · 当前 {total_loaded} 条（共 {self._total_count} 条）",
+                retry=False,
+            )
+        else:
+            self.state_line.set(f"{mode_lbl} · 已加载全部 {total_loaded} 条", retry=False)
+        self._want_covers()
+
     # ------------------------------------------------------------------ DPR-aware cover queue
     def _fetch_cover(self, key: Any, stop: Callable[[], bool]) -> bytes:
         client = self._client
@@ -2260,6 +2483,7 @@ class DbP5VodSection(DbSectionPage):
     def _on_cards_scrolled(self, *_args) -> None:
         if not self._db_section_shut:
             self._scroll_cover_timer.start(_SCROLL_COVER_THROTTLE_MS)
+            self._maybe_trigger_infinite_scroll()
 
     def _on_scroll_cover_timeout(self) -> None:
         if not self._db_section_shut and self.isVisible():
