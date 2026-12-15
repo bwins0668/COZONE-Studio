@@ -8,7 +8,7 @@ import sys
 import weakref
 
 from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -52,6 +52,85 @@ _SHORTCUT_BADGE_RE = re.compile(
     re.IGNORECASE,
 )
 _WORD_SEP_CHARS = frozenset(" ·/+-_()[]|:·，、")
+_WORKSPACE_EXACT_LABELS: frozenset[str] = frozenset({
+    "影院",
+    "直播",
+    "音乐",
+    "采集工作区",
+    "电子书",
+})
+_SUBVIEW_EXACT_LABELS: frozenset[str] = frozenset({
+    "采集",
+    "全网搜源",
+    "网页嗅探",
+    "传输",
+    "订阅追更",
+    "作品库",
+    "热映片库",
+    "在线播放",
+    "追剧与历史",
+    "免登片源",
+    "频道热播",
+    "我的收藏",
+    "源管理",
+    "在线音乐",
+    "CNHiFi 专区",
+    "正在播放",
+    "本地与收藏",
+    "聚合书城",
+    "离线书架",
+    "正在阅读",
+    "书源与导出",
+})
+_SUBVIEW_PREFIXES: tuple[str, ...] = (
+    "影院 · ",
+    "直播 · ",
+    "音乐 · ",
+    "采集 · ",
+    "电子书 · ",
+)
+_WS_SHORTCUT_RE = re.compile(r"^\s*(?:Ctrl\+Shift\+|⌘⇧)[1-5]\s*$", re.IGNORECASE)
+_SUBVIEW_SHORTCUT_RE = re.compile(r"^\s*(?:Ctrl\+|⌘)[1-6]\s*$", re.IGNORECASE)
+
+
+def _srgb_linear(ch: int) -> float:
+    s = max(0.0, min(1.0, float(ch) / 255.0))
+    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+
+def _wcag_contrast(fg: QColor, bg: QColor) -> float:
+    l1 = 0.2126 * _srgb_linear(fg.red()) + 0.7152 * _srgb_linear(fg.green()) + 0.0722 * _srgb_linear(fg.blue())
+    l2 = 0.2126 * _srgb_linear(bg.red()) + 0.7152 * _srgb_linear(bg.green()) + 0.0722 * _srgb_linear(bg.blue())
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _pick_wcag_token(fg_role: str, bg_role: str, *, fallback_role: str = "text", min_ratio: float = 4.5) -> str:
+    fg_tok = studio_theme.token(fg_role)
+    bg_tok = studio_theme.token(bg_role)
+    if _wcag_contrast(QColor(fg_tok), QColor(bg_tok)) >= min_ratio:
+        return fg_tok
+    return studio_theme.token(fallback_role)
+
+
+def classify_command_entry(label: str, hint: str = "") -> tuple[str, str, str]:
+    """Classify a command entry into ``(tier, group_label, badge_text)`` for two-tier palette display."""
+    lbl = str(label or "").strip()
+    h = str(hint or "").strip()
+    if lbl.startswith(("取消 · ", "确认清空 · ")):
+        return ("confirm", "确认操作", "")
+    if lbl.startswith(("@ ", "# ", "! ", "? ")):
+        return ("semantic", "快捷检索", "")
+    if lbl in _WORKSPACE_EXACT_LABELS or _WS_SHORTCUT_RE.match(h):
+        return ("workspace", "工作区", "工作区")
+    if (
+        lbl.startswith(_SUBVIEW_PREFIXES)
+        or lbl in _SUBVIEW_EXACT_LABELS
+        or _SUBVIEW_SHORTCUT_RE.match(h)
+        or h.startswith(_SUBVIEW_PREFIXES)
+    ):
+        return ("subview", "子视图", "子视图")
+    return ("utility", "工具与设置", "工具")
 
 # Pure-stdlib lightweight keyword & pinyin/acronym alias table for core Chinese terms.
 KEYWORD_ALIASES: Mapping[str, tuple[str, ...]] = {
@@ -743,6 +822,8 @@ class GlobalCommandPalette(QFrame):
         self._entries: list[tuple[str, str, Callable[[], None]]] = []
         self._row_btns: list[QPushButton] = []
         self._hint_labels: list[QLabel] = []
+        self._group_headers: list[QLabel] = []
+        self._tier_badges: list[QLabel] = []
         self._selected_idx: int = 0
         self._pending_confirm: tuple[str, CommandCallback] | None = None
         self._prior_focus_ref: weakref.ReferenceType[QWidget] | None = None
@@ -799,6 +880,10 @@ class GlobalCommandPalette(QFrame):
             for ht in list(self._hint_labels):
                 if ht.objectName() == "studioShortcutPill":
                     self._style_shortcut_pill(ht)
+            for hdr in list(self._group_headers):
+                self._style_group_header(hdr)
+            for badge in list(self._tier_badges):
+                self._style_tier_badge(badge, str(badge.property("palette_tier") or "utility"))
             self._list_wrap.update()
             self.update()
         except RuntimeError:
@@ -997,7 +1082,8 @@ class GlobalCommandPalette(QFrame):
         self._scrim.setGeometry(0, 0, p.width(), p.height())
         w = min(640, max(380, p.width() - 72))
         content_rows = max(1, len(self._entries))
-        est_list_h = min(340, content_rows * 38 + 12)
+        header_h = len(getattr(self, "_group_headers", ())) * 22
+        est_list_h = min(340, content_rows * 38 + header_h + 12)
         h = max(220, min(470, est_list_h + 104))
         self.setGeometry((p.width() - w) // 2, 68, w, h)
 
@@ -1213,10 +1299,45 @@ class GlobalCommandPalette(QFrame):
         pill_lbl.setFont(mono_font(8.5))
         bg = studio_theme.token("card2")
         bd = studio_theme.token("qss_border")
-        fg = studio_theme.token("muted")
+        fg = _pick_wcag_token("muted", "card2", fallback_role="text")
         pill_lbl.setStyleSheet(
             f"QLabel#studioShortcutPill {{ background: {bg}; border: 1px solid {bd}; "
             f"color: {fg}; border-radius: 6px; padding: 1px 6px; }}"
+        )
+
+    def _style_group_header(self, hdr_lbl: QLabel) -> None:
+        hdr_lbl.setObjectName("studioPaletteGroupHeader")
+        f = QFont(hdr_lbl.font())
+        f.setPointSizeF(8.2)
+        f.setWeight(QFont.DemiBold)
+        hdr_lbl.setFont(f)
+        fg = _pick_wcag_token("muted", "card", fallback_role="text")
+        hdr_lbl.setStyleSheet(
+            f"QLabel#studioPaletteGroupHeader {{ background: transparent; color: {fg}; "
+            f"padding: 4px 10px 1px 10px; }}"
+        )
+
+    def _style_tier_badge(self, badge_lbl: QLabel, tier: str) -> None:
+        badge_lbl.setObjectName("studioPaletteTierBadge")
+        f = QFont(badge_lbl.font())
+        f.setPointSizeF(8.0)
+        f.setWeight(QFont.DemiBold if tier == "workspace" else QFont.Normal)
+        badge_lbl.setFont(f)
+        if tier == "workspace":
+            bg = studio_theme.token("accent_bg")
+            fg = _pick_wcag_token("accent", "accent_bg", fallback_role="text")
+            bd = studio_theme.token("border_strong")
+        elif tier == "subview":
+            bg = studio_theme.token("card2")
+            fg = _pick_wcag_token("muted", "card2", fallback_role="text")
+            bd = studio_theme.token("qss_border")
+        else:
+            bg = studio_theme.token("surface")
+            fg = _pick_wcag_token("subtle", "surface", fallback_role="muted")
+            bd = studio_theme.token("qss_border")
+        badge_lbl.setStyleSheet(
+            f"QLabel#studioPaletteTierBadge {{ background: {bg}; border: 1px solid {bd}; "
+            f"color: {fg}; border-radius: 5px; padding: 1px 6px; }}"
         )
 
     def _render_entry_rows(
@@ -1233,15 +1354,50 @@ class GlobalCommandPalette(QFrame):
         self._entries.clear()
         self._row_btns.clear()
         self._hint_labels.clear()
-        for row_idx, (label, hint, fn) in enumerate(matched):
+        self._group_headers.clear()
+        self._tier_badges.clear()
+
+        classified = [classify_command_entry(label, hint) for label, hint, _fn in matched]
+        show_groups = self._pending_confirm is None and any(
+            tier in ("workspace", "subview") for tier, _grp, _badge in classified
+        )
+        last_group = ""
+
+        for row_idx, ((label, hint, fn), (tier, group_label, badge_text)) in enumerate(zip(matched, classified)):
+            if show_groups and group_label and group_label != last_group:
+                hdr = QLabel(group_label, self._list_wrap)
+                hdr.setProperty("palette_group", tier)
+                hdr.setFocusPolicy(Qt.NoFocus)
+                self._style_group_header(hdr)
+                self._list_lay.addWidget(hdr)
+                self._group_headers.append(hdr)
+                last_group = group_label
+
             self._entries.append((label, hint, fn))
             btn = QPushButton(self._list_wrap)
             btn.setProperty("tier", "ghost")
             btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 8px; }")
             btn.setCursor(Qt.PointingHandCursor)
             lay = QHBoxLayout(btn)
-            lay.setContentsMargins(10, 6, 10, 6)
+            left_pad = 18 if (show_groups and tier == "subview") else 10
+            lay.setContentsMargins(left_pad, 5, 10, 5)
+            lay.setSpacing(8)
+
+            if show_groups and badge_text:
+                badge = QLabel(badge_text, btn)
+                badge.setProperty("palette_tier", tier)
+                self._style_tier_badge(badge, tier)
+                lay.addWidget(badge)
+                self._tier_badges.append(badge)
+
             lbl = QLabel(label, btn)
+            if tier == "workspace":
+                lbl.setProperty("role", "strong")
+                lf = QFont(lbl.font())
+                lf.setWeight(QFont.DemiBold)
+                lbl.setFont(lf)
+            else:
+                lbl.setProperty("role", "body")
             ht = QLabel(hint, btn)
             ht.setProperty("role", "muted")
             if _is_shortcut_badge(hint):
@@ -1254,6 +1410,8 @@ class GlobalCommandPalette(QFrame):
             btn.installEventFilter(self)
             btn.setProperty("_cmd_idx", row_idx)
             btn.setProperty("_cmd_hint", hint)
+            btn.setProperty("_cmd_tier", tier)
+            btn.setProperty("_cmd_group", group_label)
             self._list_lay.addWidget(btn)
             self._row_btns.append(btn)
             self._hint_labels.append(ht)
