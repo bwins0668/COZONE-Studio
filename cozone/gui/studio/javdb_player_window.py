@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import weakref
 
-from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -62,6 +64,7 @@ _CONTROLS_IDLE_MS = 2500
 _QUEUE_SYNC_CAP = 30
 _QUEUE_BATCH_SIZE = 24
 _GEOMETRY_KEY = "db_player/geometry"
+_GEOMETRY_RECT_KEY = "db_player/geometry_rect"
 _ONTOP_KEY = "db_player/on_top"
 _NUMBER_RE = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+$")
 _SAFE_WIN_TITLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$")
@@ -166,6 +169,26 @@ def _plain(text: str, parent: QWidget, role: str = "", *, wrap: bool = False) ->
     if role:
         lbl.setProperty("role", role)
     return lbl
+
+
+def _parse_geometry_rect(raw: object) -> QRect | None:
+    """Parse a persisted ``x,y,w,h`` integer rectangle string, returning None if malformed."""
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        x, y, w, h = (int(p) for p in parts)
+    except ValueError:
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return QRect(x, y, w, h)
+
+
+def _format_geometry_rect(rect: QRect) -> str:
+    return f"{int(rect.left())},{int(rect.top())},{int(rect.width())},{int(rect.height())}"
 
 
 def clamp_window_rect_to_screens(
@@ -296,6 +319,7 @@ class _PanelSection(QWidget):
         self.header.setProperty("tier", "ghost")
         self.header.setProperty("panelHeader", True)
         self.header.setAutoDefault(False)
+        self.header.setFocusPolicy(Qt.NoFocus)
         self.header.setCursor(Qt.PointingHandCursor)
         self.header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.header.setMinimumWidth(0)
@@ -424,7 +448,9 @@ class JavdbPlayerWindow(QWidget):
         self._docked_portal_ref: Callable[[], object | None] = lambda: None
         self._undocked_geometry: QRect | None = None
         self._undocked_on_top = False
+        self._pre_fullscreen_geometry: QRect | None = None
         self._screen_hooked_handle: object | None = None
+        self._screen_signals_bound = False
         self._controls_auto_hidden = False
         self._controls_idle_timer = QTimer(self)
         self._controls_idle_timer.setSingleShot(True)
@@ -770,6 +796,7 @@ class JavdbPlayerWindow(QWidget):
             sec.body.addWidget(rows)
             self._rows[sec] = rl
         self.panel.setWidget(inner)
+        self.panel.installEventFilter(self)
         self.splitter.addWidget(self.panel)
 
     def _configure_player(self) -> None:
@@ -1000,6 +1027,10 @@ class JavdbPlayerWindow(QWidget):
             rects.insert(0, fallback_rect)
         return rects, fallback_rect
 
+    def clamp_to_available_screen(self, candidate: QRect | None = None) -> QRect | None:
+        """Clamp *candidate* (or current geometry) onto an available screen without overflow."""
+        return self._clamp_to_available_screen(candidate)
+
     def _clamp_to_available_screen(self, candidate: QRect | None = None) -> QRect | None:
         """Clamp *candidate* (or current window geometry) onto active screen availableGeometry()."""
         if self.is_docked_in_portal or self._fullscreen or self.isMaximized():
@@ -1027,7 +1058,20 @@ class JavdbPlayerWindow(QWidget):
         return clamped
 
     def _hook_screen_changes(self) -> None:
-        if self._shut or not self.isWindow():
+        if self._shut:
+            return
+        if not self._screen_signals_bound:
+            app = QGuiApplication.instance()
+            if app is not None:
+                for sig_name in ("screenRemoved", "primaryScreenChanged"):
+                    sig = getattr(app, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.connect(self._on_window_screen_changed)
+                        except (AttributeError, RuntimeError, TypeError):
+                            pass
+                self._screen_signals_bound = True
+        if not self.isWindow():
             return
         handle = self.windowHandle()
         if handle is None or handle is self._screen_hooked_handle:
@@ -1047,10 +1091,19 @@ class JavdbPlayerWindow(QWidget):
     def _load_window_state(self) -> None:
         try:
             st = self._ui_settings()
+            restored = False
             geo = st.value(_GEOMETRY_KEY)
-            if geo is not None and self.restoreGeometry(geo):
-                self._placed = True
-                self._clamp_to_available_screen()
+            if isinstance(geo, (QByteArray, bytes, bytearray)) and len(geo) > 0:
+                ba = geo if isinstance(geo, QByteArray) else QByteArray(bytes(geo))
+                if self.restoreGeometry(ba):
+                    restored = True
+                    self._placed = True
+                    self._clamp_to_available_screen()
+            if not restored:
+                fallback_rect = _parse_geometry_rect(st.value(_GEOMETRY_RECT_KEY))
+                if fallback_rect is not None:
+                    self._placed = True
+                    self._clamp_to_available_screen(fallback_rect)
             if str(st.value(_ONTOP_KEY, "")).lower() in ("1", "true"):
                 self._undocked_on_top = True
                 self.ontop_btn.setChecked(True)
@@ -1063,8 +1116,32 @@ class JavdbPlayerWindow(QWidget):
             return
         try:
             st = self._ui_settings()
-            if not self._fullscreen and self.isWindow():
+            if not self._fullscreen and self.isWindow() and not self.isMinimized():
+                if self.isMaximized():
+                    normal_rect = self.normalGeometry()
+                    if normal_rect.isValid():
+                        rects, fb = self._available_screen_rects()
+                        safe_rect = clamp_window_rect_to_screens(
+                            normal_rect, rects, fallback_rect=fb, min_size=MIN_SIZE
+                        )
+                        st.setValue(_GEOMETRY_RECT_KEY, _format_geometry_rect(safe_rect))
+                else:
+                    clamped = self._clamp_to_available_screen() or self.geometry()
+                    if clamped.isValid():
+                        st.setValue(_GEOMETRY_RECT_KEY, _format_geometry_rect(clamped))
                 st.setValue(_GEOMETRY_KEY, self.saveGeometry())
+            elif self._fullscreen and self._pre_fullscreen_geometry is not None and self._pre_fullscreen_geometry.isValid():
+                rects, fb = self._available_screen_rects()
+                safe_rect = clamp_window_rect_to_screens(
+                    self._pre_fullscreen_geometry, rects, fallback_rect=fb, min_size=MIN_SIZE
+                )
+                st.setValue(_GEOMETRY_RECT_KEY, _format_geometry_rect(safe_rect))
+            elif self.is_docked_in_portal and self._undocked_geometry is not None and self._undocked_geometry.isValid():
+                rects, fb = self._available_screen_rects()
+                safe_rect = clamp_window_rect_to_screens(
+                    self._undocked_geometry, rects, fallback_rect=fb, min_size=MIN_SIZE
+                )
+                st.setValue(_GEOMETRY_RECT_KEY, _format_geometry_rect(safe_rect))
             on_top_flag = self._undocked_on_top if self.is_docked_in_portal else self.on_top
             st.setValue(_ONTOP_KEY, "1" if on_top_flag else "0")
             st.sync()
@@ -1604,10 +1681,23 @@ class JavdbPlayerWindow(QWidget):
         if not self._fullscreen:
             self._show_controls_chrome(restart_timer=False)
 
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev is not None and ev.type() == QEvent.ShortcutOverride and self._handle_shortcut_override(ev):
+            return True
+        return super().event(ev)
+
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         etype = event.type()
-        if etype == QEvent.KeyPress and self._handle_portal_media_key(event):
+        if etype == QEvent.ShortcutOverride and self._handle_shortcut_override(event):
             return True
+        if etype == QEvent.KeyPress:
+            if self._handle_portal_media_key(event):
+                return True
+            if self._handle_player_shortcut_key(event):
+                return True
+        elif etype == QEvent.KeyRelease:
+            if self._handle_player_shortcut_release(event):
+                return True
         if etype in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.Wheel, QEvent.Enter):
             if not self._fullscreen and self._controls_auto_hidden:
                 self._show_controls_chrome(restart_timer=False)
@@ -2183,9 +2273,17 @@ class JavdbPlayerWindow(QWidget):
                 portal._set_docked_fullscreen(entering)
         elif entering:
             self._was_maximized = self.isMaximized()
+            base_rect = self.normalGeometry() if self._was_maximized else self.geometry()
+            if base_rect.isValid():
+                self._pre_fullscreen_geometry = QRect(base_rect)
             self.showFullScreen()
         elif not self._closing and self.isVisible():
-            self.showMaximized() if self._was_maximized else self.showNormal()
+            if self._was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+                if self._pre_fullscreen_geometry is not None and self._pre_fullscreen_geometry.isValid():
+                    self._clamp_to_available_screen(self._pre_fullscreen_geometry)
         self.player.next_ep_btn.setVisible(self.has_queue_next())
         self._sync_dock_ui()
         self._sync_panel()
@@ -2241,20 +2339,113 @@ class JavdbPlayerWindow(QWidget):
         event.accept()
         return True
 
-    def keyPressEvent(self, event) -> None:  # noqa: N802
+    def _shortcut_input_focused(self) -> bool:
+        if QApplication.activePopupWidget() is not None:
+            return True
+        fw = QApplication.focusWidget()
+        return isinstance(fw, (QLineEdit, QPlainTextEdit, QComboBox))
+
+    def _handle_shortcut_override(self, event) -> bool:
+        if self._shut or self._closing or not self.isVisible():
+            return False
+        if self._shortcut_input_focused():
+            return False
         key = event.key()
-        if key == Qt.Key_Escape:
-            if self.help_card.isVisible():
-                self.help_card.dismiss()
-            elif self._fullscreen:
-                self.player.exit_fullscreen()
-            elif self.is_docked_in_portal:
-                self.close()
-            event.accept()                      # never closes standalone window, never reaches the portal
-            return
+        mods = event.modifiers()
+        if key == Qt.Key_Escape and mods == Qt.NoModifier:
+            event.accept()
+            return True
+        if self.help_card.isVisible():
+            return False
+        if mods == Qt.NoModifier and key in (Qt.Key_Space, Qt.Key_F, Qt.Key_Left, Qt.Key_Right):
+            event.accept()
+            return True
+        if mods == Qt.ShiftModifier and key in (Qt.Key_Left, Qt.Key_Right):
+            event.accept()
+            return True
+        return False
+
+    def _handle_escape_key(self, event) -> bool:
+        if self.help_card.isVisible():
+            self.help_card.dismiss()
+        elif hasattr(self, "sleep_menu") and self.sleep_menu is not None and self.sleep_menu.isVisible():
+            self.sleep_menu.hide()
+        elif self._fullscreen:
+            self.player.exit_fullscreen()
+        elif self.is_docked_in_portal:
+            self.close()
+        event.accept()                      # never closes standalone window, never reaches the portal
+        return True
+
+    def _handle_player_shortcut_key(self, event) -> bool:
+        if self._shut or self._closing or not self.isVisible():
+            return False
+        key = event.key()
+        mods = event.modifiers()
+        if key == Qt.Key_Escape and mods == Qt.NoModifier:
+            return self._handle_escape_key(event)
+        if self.help_card.isVisible() or self._shortcut_input_focused():
+            return False
+        if key == Qt.Key_Space and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._media_toggle_play()
+            event.accept()
+            return True
+        if key == Qt.Key_F and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.player.toggle_fullscreen()
+            event.accept()
+            return True
+        if key == Qt.Key_Left and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.player.seek_relative(-10_000)
+                self._last_pos_ms = self.player.current_position_ms()
+            event.accept()
+            return True
+        if key == Qt.Key_Left and mods == Qt.ShiftModifier:
+            if not event.isAutoRepeat():
+                self.player.seek_relative(-3_000)
+                self._last_pos_ms = self.player.current_position_ms()
+            event.accept()
+            return True
+        if key == Qt.Key_Right and mods == Qt.ShiftModifier:
+            if not event.isAutoRepeat():
+                self.player.seek_relative(3_000)
+                self._last_pos_ms = self.player.current_position_ms()
+            event.accept()
+            return True
+        if key == Qt.Key_Right and mods == Qt.NoModifier:
+            handler = getattr(self.player, "_handle_player_key_press", None)
+            if callable(handler):
+                handler(event)
+            elif not event.isAutoRepeat():
+                self.player.seek_relative(10_000)
+                self._last_pos_ms = self.player.current_position_ms()
+            event.accept()
+            return True
+        return False
+
+    def _handle_player_shortcut_release(self, event) -> bool:
+        if self._shut or self._closing:
+            return False
+        if event.key() == Qt.Key_Right and not event.isAutoRepeat():
+            handler = getattr(self.player, "_handle_player_key_release", None)
+            if callable(handler) and handler(event):
+                self._last_pos_ms = self.player.current_position_ms()
+                return True
+        return False
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
         if self._handle_portal_media_key(event):
             return
+        if self._handle_player_shortcut_key(event):
+            return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._handle_player_shortcut_release(event):
+            return
+        super().keyReleaseEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -2309,11 +2500,30 @@ class JavdbPlayerWindow(QWidget):
                 release_media_focus("portal")
             self._controls_idle_timer.stop()
             self._controls_auto_hidden = False
+            boost_tmr = getattr(self.player, "_boost_hold_timer", None)
+            if boost_tmr is not None:
+                try:
+                    boost_tmr.stop()
+                except RuntimeError:
+                    pass
+            if getattr(self.player, "_right_key_down", False):
+                self.player._right_key_down = False
             self._clear_toasts()
             self._save_progress()
-            if self._fullscreen:
+            was_fullscreen = self._fullscreen
+            if was_fullscreen:
                 self.player.exit_fullscreen()
+                if self.isWindow() and self.isFullScreen():
+                    self.showNormal()
+                if (
+                    not self._was_maximized
+                    and self._pre_fullscreen_geometry is not None
+                    and self._pre_fullscreen_geometry.isValid()
+                    and not self.is_docked_in_portal
+                ):
+                    self._clamp_to_available_screen(self._pre_fullscreen_geometry)
             self._save_window_state()
+            self._pre_fullscreen_geometry = None
             if self.is_docked_in_portal:
                 self.undock_to_window(restore_window=False)
             if self._pip is not None:
@@ -2376,6 +2586,17 @@ class JavdbPlayerWindow(QWidget):
                 studio_theme.theme_changed.disconnect(self._apply_theme)
             except (RuntimeError, TypeError):
                 pass
+        if self._screen_signals_bound:
+            self._screen_signals_bound = False
+            app = QGuiApplication.instance()
+            if app is not None:
+                for sig_name in ("screenRemoved", "primaryScreenChanged"):
+                    sig = getattr(app, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect(self._on_window_screen_changed)
+                        except (AttributeError, RuntimeError, TypeError):
+                            pass
         self.transform.shutdown()
         self.host.shutdown()
         self.ab.shutdown()

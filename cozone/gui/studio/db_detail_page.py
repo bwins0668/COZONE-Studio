@@ -27,6 +27,7 @@ States: ``page.state`` is "loading" | "error" | "content"; ``page.error_kind`` i
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 import weakref
 from collections.abc import Callable
 
@@ -51,8 +52,10 @@ from .db_detail_sections import (
     ClickableFrame,
     ClickableLabel,
     CoverLabel,
+    DetailToastPill,
     ElidedLabel,
     FoldSection,
+    LOCAL_CACHE_BADGE_TEXT,
     MemImages,
     as_float as _as_float,
     as_int as _as_int,
@@ -217,6 +220,7 @@ class DbDetailPage(QWidget):
     request_cross_portal_search = Signal(str)  # clean catalog code (e.g. "DEMO-101")
     detail_loaded = Signal(object, object) # (movie_id, raw_detail_payload)
     context_changed = Signal()             # context_snapshot() has new content
+    copy_toast_shown = Signal(str)         # toast copy text for copy/link confirmations
 
     _SECTION_ORDER = (
         "dbDetailHeader", "dbDetailGallery", "dbDetailMeta", "dbDetailMagnets",
@@ -225,7 +229,8 @@ class DbDetailPage(QWidget):
 
     def __init__(self, client, movie_id, parent: QWidget | None = None, *, item=None,
                  image_fetcher: Callable[[str], bytes] | None = None,
-                 load_ui: bool = True) -> None:
+                 load_ui: bool = True,
+                 cached_path: str | Path | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("dbDetailPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -250,7 +255,10 @@ class DbDetailPage(QWidget):
         self._loaded_sections: set[str] = set()
         self._can_play = True
         self._play_busy = False
+        self._local_cache_path = ""
         self._full = False
+        self._meta_keys: list[QLabel] = []
+        self._copy_restore_timers: list[QTimer] = []
         self._reviews: list = []
         self._review_page = 0
         self._review_has_more = False
@@ -274,6 +282,8 @@ class DbDetailPage(QWidget):
         self._build_ui()
         self._bind_theme()
         self._apply_qss()
+        if cached_path is not None:
+            self.set_local_cache_path(cached_path)
         if self._load_ui:
             self._reload()
         else:
@@ -302,6 +312,39 @@ class DbDetailPage(QWidget):
     def set_play_busy(self, busy: bool) -> None:
         self._play_busy = bool(busy)
         self._sync_play_btn()
+
+    @property
+    def local_cache_path(self) -> str:
+        return self._local_cache_path
+
+    @property
+    def is_locally_cached(self) -> bool:
+        return bool(self._local_cache_path)
+
+    def set_local_cache_path(self, path: str | Path | None) -> bool:
+        """Show or hide the instant local-cache badge when a verified cached video exists."""
+        raw = str(path or "").strip()
+        resolved = ""
+        if raw:
+            try:
+                p = Path(raw)
+                if p.is_file() and p.stat().st_size > 0:
+                    resolved = str(p)
+            except OSError:
+                resolved = ""
+        self._local_cache_path = resolved
+        if hasattr(self, "_cache_badge"):
+            self._cache_badge.setVisible(bool(resolved))
+        self._sync_play_btn()
+        return bool(resolved)
+
+    def flash_copy_toast(self, text: str, *, level: str = "ok") -> None:
+        """Show a non-blocking copy confirmation toast anchored over the detail panel."""
+        if self._closed or not hasattr(self, "_toast"):
+            return
+        self._toast.flash(text, level=level)
+        if self._toast.last_message:
+            self.copy_toast_shown.emit(self._toast.last_message)
 
     def set_nav_enabled(self, prev: bool, next: bool) -> None:  # noqa: A002 - the agreed seam
         self._prev_btn.setEnabled(bool(prev))
@@ -370,6 +413,16 @@ class DbDetailPage(QWidget):
         """Cancel every worker and let the panel go (call before dropping the widget)."""
         self._closed = True
         self._raw_detail = None
+        timers, self._copy_restore_timers = self._copy_restore_timers, []
+        for tmr in timers:
+            try:
+                tmr.stop()
+                tmr.deleteLater()
+            except RuntimeError:
+                pass
+        toast = getattr(self, "_toast", None)
+        if toast is not None:
+            toast.shutdown()
         self._drop_workers()
         self._images.shutdown()
         skel = getattr(self, "loading_skeleton", None)
@@ -395,6 +448,12 @@ class DbDetailPage(QWidget):
             e.accept()
             return
         super().keyPressEvent(e)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(e)
+        toast = getattr(self, "_toast", None)
+        if toast is not None and toast.isVisible():
+            toast.place()
 
     # ── UI construction ──
     def _build_ui(self) -> None:
@@ -431,6 +490,7 @@ class DbDetailPage(QWidget):
         self._stack.addWidget(scroll)
         root.addWidget(self._stack, 1)
         root.addWidget(self._build_actions())
+        self._toast = DetailToastPill(self)
 
     def _icon_btn(self, name: str, tip: str, signal) -> QPushButton:
         b = QPushButton()
@@ -460,6 +520,7 @@ class DbDetailPage(QWidget):
         self._back_btn.setAutoDefault(False)
         h.addWidget(self._back_btn)
         self._number_label = ElidedLabel("", "dbDetailNumber")
+        self._number_label.clicked.connect(self._copy_movie_number)
         hint = str(_field(self.item, "title") or "").strip()
         first_tok = hint.split(" ")[0] if hint else ""
         if "javdb" in first_tok.lower():
@@ -571,6 +632,22 @@ class DbDetailPage(QWidget):
         v.addWidget(self._title_label)
         self._meta_line = _plain("", "dbDetailMetaLine", wrap=True)
         v.addWidget(self._meta_line)
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        badge_row.setSpacing(6)
+        self._cache_badge = ClickableLabel(LOCAL_CACHE_BADGE_TEXT)
+        self._cache_badge.setObjectName("dbDetailCacheBadge")
+        self._cache_badge.setTextFormat(Qt.PlainText)
+        self._cache_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._cache_badge.setCursor(Qt.PointingHandCursor)
+        self._cache_badge.setToolTip("已缓存本地，可直接播放")
+        self._cache_badge.setAccessibleName("已本地缓存，可直接播放")
+        self._cache_badge.clicked.connect(lambda: self.request_play.emit(self.movie_id))
+        self._cache_badge.hide()
+        self.local_cache_badge = self._cache_badge
+        badge_row.addWidget(self._cache_badge)
+        badge_row.addStretch(1)
+        v.addLayout(badge_row)
         v.addStretch(1)
         box.addWidget(texts, 1)
         return frame
@@ -620,6 +697,7 @@ class DbDetailPage(QWidget):
         key = QLabel(title)
         key.setObjectName("dbDetailKey")
         key.setFixedWidth(60)
+        self._meta_keys.append(key)
         h.addWidget(key, 0, Qt.AlignTop)
         h.addWidget(val, 1)
         return row
@@ -804,12 +882,19 @@ class DbDetailPage(QWidget):
             self.request_cross_portal_search.emit(code)
 
     def _sync_play_btn(self) -> None:
-        self._play_btn.setText("正在解析播放源…" if self._play_busy else "在线播放")
-        self._play_btn.setEnabled(self._can_play and not self._play_busy)
+        has_local = bool(self._local_cache_path)
+        playable = self._can_play or has_local
+        if self._play_busy:
+            self._play_btn.setText("正在解析播放源…")
+        elif has_local:
+            self._play_btn.setText("本地直放")
+        else:
+            self._play_btn.setText("在线播放")
+        self._play_btn.setEnabled(playable and not self._play_busy)
         self._queue_btn.setEnabled(self._play_btn.isEnabled())
         self._cross_search_btn.setEnabled(bool(self.current_movie_code()))
-        hint = "" if self._can_play else "该影片暂不支持在线播放"
-        self._play_btn.setToolTip(hint)
+        hint = "" if playable else "该影片暂不支持在线播放"
+        self._play_btn.setToolTip("直接播放本地缓存视频" if (has_local and not self._play_busy) else hint)
         self._play_hint.setText(hint)
         self._play_hint.setVisible(bool(hint))
 
@@ -1037,7 +1122,8 @@ class DbDetailPage(QWidget):
         self._number = text("number") or text("number_letter")
         self._title = text("title") or text("origin_title")
         self._number_label.setText(self._number or "—")
-        self._number_label.setToolTip(self._number)
+        self._number_label.set_clickable(bool(self._number))
+        self._number_label.setToolTip("点击复制番号" if self._number else "")
         self._title_label.setText(self._title or "未命名影片")
 
         self._cover_url = text("cover_url") or text("thumb_url")
@@ -1294,10 +1380,18 @@ class DbDetailPage(QWidget):
         info.setSpacing(8)
         info.addWidget(ElidedLabel(" · ".join(x for x in bits if x), "dbDetailMagnetMeta"), 1)
         for on, text, name in ((_field(m, "cnsub"), "中字", "dbDetailChipSub"),
-                               (_field(m, "hd"), "高清", "dbDetailChipHd"),
-                               (_field(m, "pikpak_url"), "PikPak", "dbDetailChipPikpak")):
+                               (_field(m, "hd"), "高清", "dbDetailChipHd")):
             if on:
                 info.addWidget(_plain(text, name))
+        pikpak_url = str(_field(m, "pikpak_url") or "").strip()
+        if pikpak_url:
+            pk = ClickableLabel("PikPak")
+            pk.setObjectName("dbDetailChipPikpak")
+            pk.setTextFormat(Qt.PlainText)
+            pk.setCursor(Qt.PointingHandCursor)
+            pk.setToolTip("复制网盘链接")
+            pk.clicked.connect(lambda u=pikpak_url: self._copy_link(u, "已复制网盘链接"))
+            info.addWidget(pk)
         v.addLayout(info)
         uri = str(_field(m, "magnet_uri") or "").strip()
         acts = QHBoxLayout()
@@ -1312,6 +1406,7 @@ class DbDetailPage(QWidget):
         copy = QPushButton("复制")
         copy.setObjectName("dbDetailCopyBtn")
         copy.setCursor(Qt.PointingHandCursor)
+        copy.setToolTip("复制磁力链接")
         copy.setEnabled(bool(uri))
         copy.setProperty("magnet_uri", uri)
         copy.clicked.connect(lambda _c=False, btn=copy, u=uri: self._copy_magnet(btn, u))
@@ -1319,19 +1414,57 @@ class DbDetailPage(QWidget):
         v.addLayout(acts)
         return item
 
+    def _copy_movie_number(self) -> None:
+        code = self._number or self.current_movie_code()
+        if not code:
+            return
+        QApplication.clipboard().setText(code)
+        self.flash_copy_toast(f"已复制番号 {code}", level="ok")
+
+    def _copy_link(self, url: str, toast_text: str) -> None:
+        clean = str(url or "").strip()
+        if not clean:
+            return
+        QApplication.clipboard().setText(clean)
+        self.flash_copy_toast(toast_text, level="ok")
+
     def _copy_magnet(self, btn: QPushButton, uri: str) -> None:
         if not uri:
             return
         QApplication.clipboard().setText(uri)
         btn.setText("已复制 ✓")
+        btn.setProperty("copied", True)
+        st = btn.style()
+        if st is not None:
+            st.unpolish(btn)
+            st.polish(btn)
+        self.flash_copy_toast("已复制磁力链接", level="ok")
+
+        tmr = QTimer(self)
+        tmr.setSingleShot(True)
+        self._copy_restore_timers.append(tmr)
 
         def _restore() -> None:
+            if tmr in self._copy_restore_timers:
+                self._copy_restore_timers.remove(tmr)
+            try:
+                tmr.deleteLater()
+            except RuntimeError:
+                pass
+            if self._closed:
+                return
             try:
                 btn.setText("复制")
+                btn.setProperty("copied", False)
+                bst = btn.style()
+                if bst is not None:
+                    bst.unpolish(btn)
+                    bst.polish(btn)
             except RuntimeError:
                 pass
 
-        QTimer.singleShot(1500, _restore)
+        tmr.timeout.connect(_restore)
+        tmr.start(1500)
 
     def _list_card(self, rl) -> QFrame:
         card = QFrame()
@@ -1461,7 +1594,8 @@ class DbDetailPage(QWidget):
     def _build_stylesheet(self) -> str:
         t = studio_theme.token
         r = studio_theme.metric("card_r")
-        scale = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        scale = max(85, min(150, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        ok_fg = ensure_wcag_fg(t("ok"), t("ok_bg"), min_ratio=5.5)
 
         def _px(base: int) -> int:
             return max(9, int(round(base * scale)))
@@ -1580,6 +1714,11 @@ class DbDetailPage(QWidget):
                 color: {t('accent_fg')}; background-color: {t('accent')};
                 border: none; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
             }}
+            QLabel#dbDetailCacheBadge {{
+                color: {ok_fg}; background-color: {t('ok_bg')};
+                border: 1px solid {t('border')}; border-radius: 9px;
+                padding: 2px 10px; font-size: {f11}px; font-weight: 600;
+            }}
             QLabel#dbDetailCover {{
                 background-color: transparent; border: none;
             }}
@@ -1683,6 +1822,10 @@ class DbDetailPage(QWidget):
             QPushButton#dbDetailCopyBtn:hover {{
                 background-color: {t('hover')}; border: 1px solid {t('qss_border_strong')};
             }}
+            QPushButton#dbDetailCopyBtn[copied="true"] {{
+                color: {ok_fg}; background-color: {t('ok_bg')};
+                border: 1px solid {t('border_strong')};
+            }}
             QPushButton#dbDetailSendBtn:disabled, QPushButton#dbDetailQueueBtn:disabled,
             QPushButton#dbDetailCrossSearchBtn:disabled,
             QPushButton#dbDetailWantBtn:disabled, QPushButton#dbDetailWatchedBtn:disabled,
@@ -1695,6 +1838,13 @@ class DbDetailPage(QWidget):
 
     def _apply_qss(self, *_args) -> None:
         self.setStyleSheet(self._build_stylesheet())
+        scale = max(100, min(150, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        key_w = 60 if scale <= 1.05 else max(60, int(round(62 * scale)))
+        for key_lbl in self._meta_keys:
+            try:
+                key_lbl.setFixedWidth(key_w)
+            except RuntimeError:
+                pass
         self._error_icon.setPixmap(studio_theme.pixmap("alert", "warn", 28))
         play_fg = ensure_wcag_fg(studio_theme.token("accent_fg"), studio_theme.token("accent"))
         self._play_btn.setIcon(studio_theme.icon("play", size=13, color_override=play_fg))
@@ -1705,6 +1855,8 @@ class DbDetailPage(QWidget):
             btn.setIcon(studio_theme.icon(icon, "muted", 15))
         for sec in self._folds.values():
             sec.refresh_icon()
+        if hasattr(self, "_toast"):
+            self._toast.apply_theme()
         if hasattr(self, "loading_skeleton"):
             self.loading_skeleton.update()
         self._cover_label.update()

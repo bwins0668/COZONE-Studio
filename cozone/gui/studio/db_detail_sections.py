@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QDateTime, QObject, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QDateTime, QObject, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -39,6 +39,7 @@ FETCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 FOLD_HEADER_H = 44
 FOLD_DEFAULTS = {"meta": False, "magnets": True, "reviews": False, "lists": False, "related": False}
 FOLD_STATE: dict[str, bool] = {}      # this process only, never saved
+LOCAL_CACHE_BADGE_TEXT = "已本地缓存 · 本地直放"
 
 
 # ── duck-type and format helpers ────────────────────────────────────────────
@@ -170,7 +171,7 @@ def build_detail_section_qss(section_object_name: str = "") -> str:
     """Build WCAG AA (>= 4.5:1) stylesheet for detail fold sections, tables, badges, and source rows."""
     t = studio_theme.token
     r = studio_theme.metric("card_r")
-    scale = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+    scale = max(85, min(150, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
 
     def _px(base: int) -> int:
         return max(9, int(round(base * scale)))
@@ -264,6 +265,11 @@ def build_detail_section_qss(section_object_name: str = "") -> str:
             color: {pikpak_fg}; background-color: {accent};
             border: none; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
         }}
+        QLabel#dbDetailCacheBadge {{
+            color: {hd_fg}; background-color: {ok_bg};
+            border: 1px solid {border}; border-radius: 9px;
+            padding: 2px 10px; font-size: {f11}px; font-weight: 600;
+        }}
         QFrame#dbDetailMagnetItem, QFrame#dbDetailReviewItem, QFrame#dbDetailListCard {{
             background-color: transparent;
             border: none; border-bottom: 1px solid {divider}; border-radius: 0px;
@@ -288,6 +294,9 @@ def build_detail_section_qss(section_object_name: str = "") -> str:
         QPushButton#dbDetailSendBtn:hover, QPushButton#dbDetailMoreBtn:hover,
         QPushButton#dbDetailMagnetsMoreBtn:hover, QPushButton#dbDetailCopyBtn:hover {{
             background-color: {hover}; border: 1px solid {border_strong};
+        }}
+        QPushButton#dbDetailCopyBtn[copied="true"] {{
+            color: {hd_fg}; background-color: {ok_bg}; border: 1px solid {border_strong};
         }}
     """
 
@@ -427,13 +436,27 @@ _MUTED_ELIDED_NAMES = frozenset({
 class ElidedLabel(QLabel):
     """One line that gives way to its neighbours and ends in … when it does not fit."""
 
+    clicked = Signal()
+
     def __init__(self, text: str, name: str) -> None:
         super().__init__(text)
+        self._clickable = False
         self.setTextFormat(Qt.PlainText)
         self.setObjectName(name)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
+
+    def set_clickable(self, enabled: bool) -> None:
+        self._clickable = bool(enabled)
+        self.setCursor(Qt.PointingHandCursor if self._clickable else Qt.ArrowCursor)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802 - Qt override
+        if self._clickable and e.button() == Qt.LeftButton:
+            e.accept()
+            self.clicked.emit()
+            return
+        super().mousePressEvent(e)
 
     def apply_theme(self) -> None:
         """Sync foreground palette color with WCAG >= 4.5:1 across all 4 studio themes."""
@@ -531,6 +554,131 @@ class _FoldHeader(QPushButton):
         super().keyPressEvent(e)
 
 
+class DetailToastPill(QFrame):
+    """Compact non-blocking copy/action confirmation toast for DbDetailPage (zero shadow, 4-theme WCAG AA)."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("dbDetailToast")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._level = "ok"
+        self._last_message = ""
+        self._closed = False
+        self._unbind_theme: Callable[[], None] | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(6)
+
+        self._icon = QLabel(self)
+        self._icon.setObjectName("dbDetailToastIcon")
+        self._icon.setFixedSize(14, 14)
+        self._icon.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self._icon)
+
+        self._text = QLabel("", self)
+        self._text.setObjectName("dbDetailToastText")
+        self._text.setTextFormat(Qt.PlainText)
+        self._text.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        lay.addWidget(self._text, 1)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+        self.hide()
+
+    @property
+    def last_message(self) -> str:
+        return self._last_message
+
+    def apply_theme(self) -> None:
+        if self._closed:
+            return
+        t = studio_theme.token
+        scale = max(85, min(150, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        f12 = max(10, int(round(12 * scale)))
+        if self._level == "warn":
+            bg = t("warn_bg")
+            fg = ensure_wcag_fg(t("warn"), bg, min_ratio=5.2)
+            icon_name = "alert"
+        elif self._level == "err":
+            bg = t("err_bg")
+            fg = ensure_wcag_fg(t("err"), bg, min_ratio=5.2)
+            icon_name = "alert"
+        elif self._level == "info":
+            bg = t("card2")
+            fg = ensure_wcag_fg(t("text"), bg, min_ratio=5.2)
+            icon_name = "info"
+        else:
+            bg = t("ok_bg")
+            fg = ensure_wcag_fg(t("ok"), bg, min_ratio=5.2)
+            icon_name = "check"
+        border = t("border_strong")
+        self.setStyleSheet(
+            f"QFrame#dbDetailToast {{ background-color: {bg}; border: 1px solid {border};"
+            f" border-radius: 10px; }}"
+            f"QLabel#dbDetailToastIcon {{ background: transparent; border: none; }}"
+            f"QLabel#dbDetailToastText {{ color: {fg}; font-size: {f12}px; font-weight: 600;"
+            f" background: transparent; border: none; }}"
+        )
+        self._icon.setPixmap(studio_theme.icon(icon_name, size=14, color_override=fg).pixmap(QSize(14, 14)))
+        self.update()
+
+    def flash(self, text: str, *, duration_ms: int = 1800, level: str = "ok") -> None:
+        if self._closed:
+            return
+        clean = redact_portal_text(str(text or "")).strip()
+        if not clean:
+            return
+        self._level = level if level in ("ok", "info", "warn", "err") else "ok"
+        self._last_message = clean
+        self._text.setText(clean)
+        self.apply_theme()
+        self.adjustSize()
+        self.place()
+        self.show()
+        self.raise_()
+        self._hide_timer.start(max(400, int(duration_ms)))
+
+    def place(self) -> None:
+        host = self.parentWidget()
+        if host is None or self._closed:
+            return
+        max_w = max(120, host.width() - 28)
+        hint = self.sizeHint()
+        w = min(max_w, max(120, hint.width() + 4))
+        h = max(30, hint.height())
+        actions = host.findChild(QWidget, "dbDetailActions")
+        bottom_margin = 14
+        if actions is not None and actions.isVisible():
+            bottom_margin = max(14, actions.height() + 12)
+        x = max(14, (host.width() - w) // 2)
+        y = max(52, host.height() - bottom_margin - h)
+        self.setGeometry(x, y, w, h)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        try:
+            self._hide_timer.stop()
+        except RuntimeError:
+            pass
+        unbind = self._unbind_theme
+        self._unbind_theme = None
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
+        try:
+            self.hide()
+        except RuntimeError:
+            pass
+
+
 class FoldSection(QFrame):
     """Header line (chevron, title, summary) over a height-animated body; the state is per process."""
 
@@ -580,6 +728,9 @@ class FoldSection(QFrame):
 
     def apply_theme(self) -> None:
         """Re-apply WCAG-verified 4-theme QSS, chevron icon, and elided summary palette."""
+        scale = max(100, min(150, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        header_h = FOLD_HEADER_H if scale <= 1.05 else int(round(FOLD_HEADER_H * scale))
+        self.header.setFixedHeight(header_h)
         self.setStyleSheet(build_detail_section_qss(self.objectName()))
         self.refresh_icon()
         self.summary_label.apply_theme()

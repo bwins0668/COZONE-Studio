@@ -264,6 +264,7 @@ class JavdbSectionPage(DbSectionPage):
         self.setFocusPolicy(Qt.StrongFocus)
 
         root = QVBoxLayout(self)
+        self._root_layout = root
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
@@ -330,6 +331,9 @@ class JavdbSectionPage(DbSectionPage):
             f"QLabel#dbDetailChip {{ color: {chip_fg}; background-color: {card2}; }}"
             f"QLabel#dbDetailChipSub {{ color: {sub_fg}; background-color: {warn_bg}; }}"
             f"QLabel#dbDetailChipHd {{ color: {hd_fg}; background-color: {ok_bg}; }}"
+            f"QLabel#dbDetailCacheBadge {{ color: {hd_fg}; background-color: {ok_bg}; border: 1px solid {border}; }}"
+            f'QPushButton#dbDetailCopyBtn[copied="true"] {{ color: {hd_fg}; background-color: {ok_bg};'
+            f" border: 1px solid {border_strong}; }}"
             f"QLabel#dbDetailChipPikpak {{ color: {play_fg}; background-color: {accent}; }}"
             f"QLabel#dbDetailNotice {{ color: {notice_fg}; background-color: {card2}; }}"
             f'QLabel#dbDetailNotice[level="warn"] {{ color: {notice_warn_fg}; background-color: {warn_bg}; }}'
@@ -357,6 +361,12 @@ class JavdbSectionPage(DbSectionPage):
             elided.apply_theme()
         for cover in page.findChildren(CoverLabel):
             cover.apply_theme()
+        toast = getattr(page, "_toast", None)
+        if toast is not None and callable(getattr(toast, "apply_theme", None)):
+            try:
+                toast.apply_theme()
+            except RuntimeError:
+                pass
 
     def _hook_detail_page_theme(self, page: DbDetailPage) -> None:
         orig_apply = page._apply_qss
@@ -369,11 +379,39 @@ class JavdbSectionPage(DbSectionPage):
         page._apply_qss = _wrapped_apply  # type: ignore[method-assign]
         self._apply_detail_page_theme(page)
 
+    def _hidpi_scale(self) -> float:
+        raw_pct = int(getattr(studio_theme, "scale_pct", 100) or 100)
+        ui_scale = max(100, min(150, raw_pct)) / 100.0
+        try:
+            dpr = float(self.devicePixelRatioF() or 1.0)
+        except Exception:
+            dpr = 1.0
+        dpr_scale = min(1.35, 1.0 + (dpr - 1.0) * 0.4) if dpr >= 1.4 else 1.0
+        return max(ui_scale, dpr_scale)
+
+    def _apply_hidpi_spacing(self) -> None:
+        """Scale workspace margins, layout spacing, and splitter handle cleanly for 100%-150% HiDPI."""
+        scale = self._hidpi_scale()
+        hi = scale > 1.05
+        margin = 10 if not hi else min(16, int(round(10 * scale)))
+        spacing = 8 if not hi else min(14, int(round(8 * scale)))
+        handle = 6 if not hi else min(8, int(round(6 * scale)))
+        if hasattr(self, "_root_layout") and self._root_layout is not None:
+            self._root_layout.setContentsMargins(margin, margin, margin, margin)
+            self._root_layout.setSpacing(spacing)
+        if hasattr(self, "_splitter") and self._splitter is not None:
+            self._splitter.setHandleWidth(handle)
+
     def apply_theme(self) -> None:
         """Apply 4-theme WCAG AA (>= 4.5:1) palette across workspace chrome, wall, and detail panel."""
         if self._db_section_shut:
             return
+        self._apply_hidpi_spacing()
         t = studio_theme.token
+        scale = self._hidpi_scale()
+        f12 = max(11, int(round(12 * scale)))
+        pad_x = 8 if scale <= 1.05 else max(8, int(round(8 * scale)))
+        pad_y = 2 if scale <= 1.05 else max(3, int(round(3 * scale)))
         bg = t("bg")
         card2 = t("card2")
         divider = t("divider")
@@ -384,9 +422,10 @@ class JavdbSectionPage(DbSectionPage):
             f"QWidget#dbJavdbSection, QWidget#javdbDetailHost {{ background-color: {bg}; color: {text_bg}; }}"
             f"QSplitter#javdbBrowseSplitter::handle {{ background-color: {divider}; }}"
             f"QSplitter#javdbBrowseSplitter::handle:hover {{ background-color: {border_strong}; }}"
-            f"QLabel#javdbSessionHint {{ color: {muted_bg}; background: transparent; }}"
-            f"QLabel#javdbStatus {{ color: {muted_bg}; background: transparent; }}"
-            f"QComboBox#javdbProxyMode {{ color: {ensure_wcag_fg(t('text'), card2)}; }}"
+            f"QLabel#javdbSessionHint {{ color: {muted_bg}; background: transparent; font-size: {f12}px; }}"
+            f"QLabel#javdbStatus {{ color: {muted_bg}; background: transparent; font-size: {f12}px; }}"
+            f"QComboBox#javdbProxyMode {{ color: {ensure_wcag_fg(t('text'), card2)};"
+            f" padding: {pad_y}px {pad_x}px; font-size: {f12}px; }}"
         )
         ctrl = self._controller
         if ctrl is not None and not ctrl._closed:
@@ -573,10 +612,12 @@ class JavdbSectionPage(DbSectionPage):
         self._drop_detail_page()
         ctrl._cancel_detail_play()
         self._detail_item = item or _item_for_movie_id(movie_id)
+        cached_path = ctrl._find_local_cached_video(movie_id, self._detail_item)
         try:
             detail_page = DbDetailPage(
                 client, movie_id, self._detail_host,
                 item=self._detail_item, image_fetcher=ctrl._fetch_poster_bytes,
+                cached_path=cached_path,
             )
         except Exception as exc:  # a broken page must never be a silent black view
             _log_step("detail", "open", False, f"{type(exc).__name__}: {exc}")
@@ -1416,8 +1457,69 @@ class _JavdbWorkspaceController(QObject):
     def _detail_page(self) -> DbDetailPage | None:
         return getattr(self.surface, "_detail_page", None)
 
+    def _find_local_cached_video(
+        self,
+        movie_id: str,
+        item_or_detail: object = None,
+    ) -> Path | None:
+        """Look up a verified non-empty local cached video for *movie_id* without writing to disk."""
+        if self._closed:
+            return None
+        try:
+            from ...core.db_cache_manager import shared_portal_cache_manager
+
+            mgr = shared_portal_cache_manager()
+        except Exception:  # noqa: BLE001
+            return None
+        find_fn = getattr(mgr, "find_cached_path", None)
+        if not callable(find_fn):
+            return None
+
+        cand_ids: list[str] = []
+        raw_mid = str(movie_id or "").strip()
+        if raw_mid:
+            cand_ids.append(raw_mid)
+        if item_or_detail is not None:
+            for raw_val in (
+                getattr(item_or_detail, "vod_id", ""),
+                getattr(item_or_detail, "key", ""),
+                extract_clean_movie_code(item_or_detail, fallback_number=raw_mid),
+            ):
+                tok = str(raw_val or "").strip()
+                if tok and tok not in cand_ids:
+                    cand_ids.append(tok)
+                if ":" in tok:
+                    tail = tok.rsplit(":", 1)[-1].strip()
+                    if tail and tail not in cand_ids:
+                        cand_ids.append(tail)
+        source_keys: list[str] = [_SECTION_KEY]
+        src_attr = str(getattr(item_or_detail, "source_id", "") or "").strip()
+        if src_attr and src_attr not in source_keys:
+            source_keys.append(src_attr)
+
+        for src_key in source_keys:
+            for cid in cand_ids:
+                try:
+                    found = find_fn(_SECTION_KEY, src_key, cid)
+                except Exception:  # noqa: BLE001
+                    continue
+                if found is not None:
+                    p = Path(found)
+                    try:
+                        if p.is_file() and p.stat().st_size > 0:
+                            return p
+                    except OSError:
+                        continue
+        return None
+
     def _on_detail_page_loaded(self, movie_id: object, payload: object) -> None:
         self._cache_detail_payload(movie_id, payload)
+        page = self._detail_page()
+        if page is not None and not page.is_locally_cached:
+            mid = str(movie_id or "").strip()
+            found = self._find_local_cached_video(mid, payload)
+            if found is not None:
+                page.set_local_cache_path(found)
 
     def _cache_detail_payload(self, movie_id: object, payload: object) -> None:
         mid = str(movie_id or "").strip()
@@ -1679,6 +1781,13 @@ class _JavdbWorkspaceController(QObject):
             )
             if outcome == "already_cached":
                 msg, lvl = "已缓存到本地", "ok"
+                page = self._detail_page()
+                if page is not None:
+                    cid = str(ctx.get("item_id") or "").strip()
+                    if cid and str(page.movie_id) == cid:
+                        found = self._find_local_cached_video(cid)
+                        if found is not None:
+                            page.set_local_cache_path(found)
             elif outcome == "already_queued":
                 msg, lvl = "已在缓存队列", "info"
             else:
@@ -1855,11 +1964,18 @@ class _JavdbWorkspaceController(QObject):
     def _play_movie_from_detail_page(self, movie_id: str) -> None:
         if self._closed:
             return
+        shown = getattr(self.surface, "_detail_item", None)
+        if movie_id:
+            cached = self._find_local_cached_video(movie_id, shown)
+            if cached is not None and self.open_cached_item(_SECTION_KEY, movie_id, str(cached)):
+                page = self._detail_page()
+                if page is not None and str(page.movie_id) == movie_id and not page.is_locally_cached:
+                    page.set_local_cache_path(cached)
+                return
         if not self._api_available() or not movie_id:
             _log_step("play", "request", False, "api client unavailable or empty movie id")
             self._notify("官方接口未就绪，请返回目录后重试", "err")
             return
-        shown = getattr(self.surface, "_detail_item", None)
         self._resolve_and_play(shown if _movie_id_of(shown) == movie_id else _item_for_movie_id(movie_id))
 
     def _resolve_and_play(self, item: CinemaItem) -> None:
