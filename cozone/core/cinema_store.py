@@ -24,6 +24,7 @@ CINEMA_DB_FILENAME = "cinema_state.db"
 SQLITE_BUSY_TIMEOUT_MS = 5000
 _LOCK_RETRY_TIMEOUT_SEC = 5.0
 _MAX_META_CACHE_ENTRIES = 4096
+_HISTORY_CACHE_MIN_FETCH = 128
 
 _T = TypeVar("_T")
 
@@ -283,13 +284,45 @@ class CinemaStore:
             self.db_path = self._dir / CINEMA_DB_FILENAME
 
         self._lock = threading.RLock()
+        self._db_key = os.path.normcase(os.path.abspath(str(self.db_path)))
         self._conn: sqlite3.Connection | None = None
         self._closed = False
         self.last_quarantined_path: Path | None = None
         self._meta_cache: OrderedDict[str, dict | None] = OrderedDict()
+        self._history_cache: tuple[WatchHistoryEntry, ...] | None = None
+        self._history_cache_limit: int = 0
+        self._history_cache_complete: bool = False
+        self._watchlist_cache: tuple[WatchlistEntry, ...] | None = None
+        self._watchlist_keys_cache: frozenset[str] | None = None
+        self._updates_count_cache: int | None = None
         with _STORES_LOCK:
             _LIVE_CINEMA_STORES.add(self)
         self._ensure_schema()
+
+    def _invalidate_history_cache_locked(self) -> None:
+        self._history_cache = None
+        self._history_cache_limit = 0
+        self._history_cache_complete = False
+
+    def _invalidate_watchlist_cache_locked(self) -> None:
+        self._watchlist_cache = None
+        self._watchlist_keys_cache = None
+        self._updates_count_cache = None
+
+    def _invalidate_all_caches_locked(self) -> None:
+        self._invalidate_history_cache_locked()
+        self._invalidate_watchlist_cache_locked()
+        self._meta_cache.clear()
+
+    def _invalidate_peer_caches(self, *, history: bool = False, watchlist: bool = False) -> None:
+        with _STORES_LOCK:
+            peers = [st for st in _LIVE_CINEMA_STORES if st is not self and st._db_key == self._db_key]
+        for peer in peers:
+            with peer._lock:
+                if history:
+                    peer._invalidate_history_cache_locked()
+                if watchlist:
+                    peer._invalidate_watchlist_cache_locked()
 
     def _open_raw_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
@@ -397,7 +430,7 @@ class CinemaStore:
         _retry_locked_op(conn, _create_tables)
 
     def _quarantine_and_log_locked(self, exc: BaseException) -> Path | None:
-        self._meta_cache.clear()
+        self._invalidate_all_caches_locked()
         quarantined = quarantine_corrupt_sqlite(self.db_path)
         self.last_quarantined_path = quarantined
         if quarantined is not None:
@@ -554,7 +587,12 @@ class CinemaStore:
                     params,
                 )
 
-        self._run_locked(_op)
+        with self._lock:
+            try:
+                self._run_locked(_op)
+            finally:
+                self._invalidate_history_cache_locked()
+        self._invalidate_peer_caches(history=True)
 
     def get_progress(self, item_key: str) -> WatchHistoryEntry | None:
         row = self._run_locked(
@@ -634,28 +672,47 @@ class CinemaStore:
 
     def list_history(self, limit: int = 60) -> list[WatchHistoryEntry]:
         lim = max(1, int(limit))
-        rows = self._run_locked(
-            lambda conn: _query_all(
-                conn,
-                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
-                (lim,),
+        with self._lock:
+            cached = self._history_cache
+            if cached is not None and (self._history_cache_complete or lim <= self._history_cache_limit):
+                return list(cached[:lim])
+            fetch_lim = max(lim, _HISTORY_CACHE_MIN_FETCH)
+            rows = self._run_locked(
+                lambda conn: _query_all(
+                    conn,
+                    "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
+                    (fetch_lim,),
+                )
             )
-        )
-        return [WatchHistoryEntry(**dict(r)) for r in rows]
+            entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
+            self._history_cache = entries
+            self._history_cache_limit = fetch_lim
+            self._history_cache_complete = len(entries) < fetch_lim
+            return list(entries[:lim])
 
     def delete_history(self, item_key: str) -> None:
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM watch_history WHERE item_key = ?", (item_key,))
 
-        self._run_locked(_op)
+        with self._lock:
+            try:
+                self._run_locked(_op)
+            finally:
+                self._invalidate_history_cache_locked()
+        self._invalidate_peer_caches(history=True)
 
     def clear_all_history(self) -> None:
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM watch_history")
 
-        self._run_locked(_op)
+        with self._lock:
+            try:
+                self._run_locked(_op)
+            finally:
+                self._invalidate_history_cache_locked()
+        self._invalidate_peer_caches(history=True)
 
     def get_series_prefs(self, item_key: str = "_global_") -> dict[str, object]:
         key = str(item_key or "_global_").strip() or "_global_"
@@ -939,6 +996,7 @@ class CinemaStore:
     def close(self) -> None:
         """Flush SQLite WAL and close the persistent connection deterministically."""
         with self._lock:
+            self._invalidate_all_caches_locked()
             conn = self._conn
             self._conn = None
             self._closed = True
@@ -953,6 +1011,9 @@ class CinemaStore:
             pass
 
     def is_in_watchlist(self, item_key: str) -> bool:
+        with self._lock:
+            if self._watchlist_keys_cache is not None:
+                return item_key in self._watchlist_keys_cache
         row = self._run_locked(
             lambda conn: _query_one(conn, "SELECT 1 FROM watchlist WHERE item_key = ?", (item_key,))
         )
@@ -1008,21 +1069,39 @@ class CinemaStore:
                 )
                 return True
 
-        return self._run_locked(_op)
+        with self._lock:
+            try:
+                added = self._run_locked(_op)
+            finally:
+                self._invalidate_watchlist_cache_locked()
+        self._invalidate_peer_caches(watchlist=True)
+        return added
 
     def list_watchlist(self) -> list[WatchlistEntry]:
-        rows = self._run_locked(
-            lambda conn: _query_all(
-                conn,
-                "SELECT * FROM watchlist ORDER BY has_update DESC, added_at DESC",
+        with self._lock:
+            cached = self._watchlist_cache
+            if cached is not None:
+                return list(cached)
+            rows = self._run_locked(
+                lambda conn: _query_all(
+                    conn,
+                    "SELECT * FROM watchlist ORDER BY has_update DESC, added_at DESC",
+                )
             )
-        )
-        out: list[WatchlistEntry] = []
-        for r in rows:
-            d = dict(r)
-            d["has_update"] = bool(d.get("has_update"))
-            out.append(WatchlistEntry(**d))
-        return out
+            out: list[WatchlistEntry] = []
+            updates = 0
+            for r in rows:
+                d = dict(r)
+                has_upd = bool(d.get("has_update"))
+                d["has_update"] = has_upd
+                if has_upd:
+                    updates += 1
+                out.append(WatchlistEntry(**d))
+            entries = tuple(out)
+            self._watchlist_cache = entries
+            self._watchlist_keys_cache = frozenset(e.item_key for e in entries)
+            self._updates_count_cache = updates
+            return list(entries)
 
     def mark_update(self, item_key: str, latest_remarks: str) -> bool:
         now = time.time()
@@ -1042,7 +1121,13 @@ class CinemaStore:
                 )
                 return changed
 
-        return self._run_locked(_op)
+        with self._lock:
+            try:
+                changed = self._run_locked(_op)
+            finally:
+                self._invalidate_watchlist_cache_locked()
+        self._invalidate_peer_caches(watchlist=True)
+        return changed
 
     def clear_update_flag(self, item_key: str) -> None:
         def _op(conn: sqlite3.Connection) -> None:
@@ -1053,10 +1138,24 @@ class CinemaStore:
                     (item_key,),
                 )
 
-        self._run_locked(_op)
+        with self._lock:
+            try:
+                self._run_locked(_op)
+            finally:
+                self._invalidate_watchlist_cache_locked()
+        self._invalidate_peer_caches(watchlist=True)
 
     def count_updates(self) -> int:
-        row = self._run_locked(
-            lambda conn: _query_one(conn, "SELECT COUNT(*) AS n FROM watchlist WHERE has_update = 1")
-        )
-        return int(row["n"]) if row else 0
+        with self._lock:
+            if self._updates_count_cache is not None:
+                return self._updates_count_cache
+            if self._watchlist_cache is not None:
+                cnt = sum(1 for e in self._watchlist_cache if e.has_update)
+                self._updates_count_cache = cnt
+                return cnt
+            row = self._run_locked(
+                lambda conn: _query_one(conn, "SELECT COUNT(*) AS n FROM watchlist WHERE has_update = 1")
+            )
+            cnt = int(row["n"]) if row else 0
+            self._updates_count_cache = cnt
+            return cnt
