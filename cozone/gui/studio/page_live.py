@@ -148,6 +148,7 @@ DEFAULT_FAILOVER_TIMEOUT_SEC = 3.5
 PROBE_FLUSH_MS = 400
 BG_HEALTH_REFRESH_MS = 180_000
 BG_HEALTH_BATCH = 8
+MAX_RECENT_CHANNELS = 24
 _FEATURED_KEYS = frozenset(ch.key for ch in FEATURED_LIVE_CHANNELS)
 _PRIORITY_CHANNEL_RE = re.compile(
     r"(?:cctv|cgtn|央视|卫视|翡翠|明珠|港台|凤凰|tvbs|民视|民視|台视|台視|中视|中視|华视|華視|东森|東森|三立|中天|澳视|澳視|nhk|cna|bbc|cnn)",
@@ -349,6 +350,8 @@ class _LazyChannelRow(VirtualChannelRow):
         tooltip_fn,
         epg_now: str = "",
         epg_progress: float = -1.0,
+        epg_start_ts: float = 0.0,
+        epg_stop_ts: float = 0.0,
         logo_bytes: bytes | None = None,
         logo_url: str = "",
         requires_proxy: bool = False,
@@ -367,6 +370,8 @@ class _LazyChannelRow(VirtualChannelRow):
         object.__setattr__(self, "_tooltip_cache", None)
         object.__setattr__(self, "epg_now", epg_now)
         object.__setattr__(self, "epg_progress", epg_progress)
+        object.__setattr__(self, "epg_start_ts", float(epg_start_ts or 0.0))
+        object.__setattr__(self, "epg_stop_ts", float(epg_stop_ts or 0.0))
         object.__setattr__(self, "logo_bytes", logo_bytes)
         object.__setattr__(self, "logo_url", logo_url)
         object.__setattr__(self, "requires_proxy", requires_proxy)
@@ -457,7 +462,7 @@ class _LiveStagePlaceholder(QFrame):
         btn_row.addStretch(1)
         self.action_btn = QPushButton("选择地区频道源", self)
         self.action_btn.setProperty("tier", "primary")
-        self.action_btn.setFixedHeight(30)
+        self.action_btn.setMinimumHeight(30)
         self.action_btn.setCursor(Qt.PointingHandCursor)
         if callable(on_action):
             self.action_btn.clicked.connect(on_action)
@@ -606,6 +611,10 @@ class LiveHubPage(QWidget):
         self._media_info = ""
         self._failure_message = ""
         self._pip_keep_alive = False
+        self._page_hidden = False
+        self._epg_refresh_pending_on_show = False
+        self._resume_watchdog_on_show = False
+        self._recent_channel_ids: list[str] = []
         self._syncing_nav_mode = False
         self._live_empty_mode = "no_channels"
         self._epg_refresh_timer = QTimer(self)
@@ -624,13 +633,14 @@ class LiveHubPage(QWidget):
 
         root = QVBoxLayout(self)
         self._root_layout = root
-        root.setContentsMargins(14, 6, 14, 8)
-        root.setSpacing(5)
+        root.setContentsMargins(16, 8, 16, 10)
+        root.setSpacing(6)
 
         # ---- Compact single-line header (maximizes EPG list & player height) ----
         self._header = StudioPageHeader("全球电视直播", "", eyebrow="")
         self._header.title_lbl.setProperty("role", "section")
-        self._header.setFixedHeight(26)
+        self._header.setMinimumHeight(26)
+        self._header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         root.addWidget(self._header)
 
         self._notice = QLabel(
@@ -656,20 +666,20 @@ class LiveHubPage(QWidget):
 
         # Left Dock: Tab 0 = Channel EPG List (default), Tab 1 = Official Pilot & Directory Cards + M3U Import
         self._directory = QWidget(splitter)
-        self._directory.setMinimumWidth(320)
-        self._directory.setMaximumWidth(450)
+        self._directory.setMinimumWidth(340)
+        self._directory.setMaximumWidth(500)
         left_lay = QVBoxLayout(self._directory)
-        left_lay.setContentsMargins(0, 0, 8, 0)
+        left_lay.setContentsMargins(0, 0, 10, 0)
         left_lay.setSpacing(8)
 
         tab_row = QHBoxLayout()
         tab_row.setSpacing(6)
         self._epg_tab_btn = self._button("频道列表", primary=True, parent=self._directory)
-        self._epg_tab_btn.setFixedHeight(30)
+        self._epg_tab_btn.setMinimumHeight(30)
         self._epg_tab_btn.setIconSize(QSize(14, 14))
         self._epg_tab_btn.clicked.connect(lambda: self._switch_side_tab(0))
         self._dir_tab_btn = self._button("来源与官方台", parent=self._directory)
-        self._dir_tab_btn.setFixedHeight(30)
+        self._dir_tab_btn.setMinimumHeight(30)
         self._dir_tab_btn.setIconSize(QSize(14, 14))
         self._dir_tab_btn.clicked.connect(lambda: self._switch_side_tab(1))
         tab_row.addWidget(self._epg_tab_btn, 1)
@@ -711,7 +721,7 @@ class LiveHubPage(QWidget):
         self.search_edit.editingFinished.connect(self._commit_live_search_history)
         search_row.addWidget(self.search_edit, 1)
         self.global_search_btn = self._button("搜全库", parent=epg_page)
-        self.global_search_btn.setFixedHeight(30)
+        self.global_search_btn.setMinimumHeight(30)
         self.global_search_btn.clicked.connect(self.search_all_catalogs)
         search_row.addWidget(self.global_search_btn)
         epg_lay.addLayout(search_row)
@@ -759,9 +769,32 @@ class LiveHubPage(QWidget):
         self._filter_row.addWidget(self.availability_combo, 1)
         epg_lay.addLayout(self._filter_row)
 
+        self._quick_filter_bar = QWidget(epg_page)
+        self._quick_filter_bar.setObjectName("studioLiveQuickFilterBar")
+        qf_lay = QHBoxLayout(self._quick_filter_bar)
+        qf_lay.setContentsMargins(0, 0, 0, 0)
+        qf_lay.setSpacing(8)
+        self.recent_filter_pill = self._button("最近常看", parent=self._quick_filter_bar)
+        self.recent_filter_pill.setObjectName("studioLiveRecentPill")
+        self.recent_filter_pill.setProperty("pill", True)
+        self.recent_filter_pill.setCheckable(True)
+        self.recent_filter_pill.setMinimumHeight(28)
+        self.recent_filter_pill.setIcon(_theme_icon("history", "muted", 13, fallback="timer"))
+        self.recent_filter_pill.setIconSize(QSize(13, 13))
+        self.recent_filter_pill.setToolTip("筛选最近收看的频道")
+        self.recent_filter_pill.toggled.connect(self._on_recent_filter_toggled)
+        qf_lay.addWidget(self.recent_filter_pill, 0)
+        self.recent_count_lbl = QLabel("", self._quick_filter_bar)
+        self.recent_count_lbl.setProperty("role", "muted")
+        self.recent_count_lbl.hide()
+        qf_lay.addWidget(self.recent_count_lbl, 0)
+        qf_lay.addStretch(1)
+        epg_lay.addWidget(self._quick_filter_bar)
+
         self.channel_count_lbl = QLabel("当前可选 0 个 · 尚未加载频道源", epg_page)
         self.channel_count_lbl.setObjectName("studioLiveCountBadge")
         self.channel_count_lbl.setProperty("role", "muted")
+        self.channel_count_lbl.setWordWrap(True)
         epg_lay.addWidget(self.channel_count_lbl)
 
         self.loading_pulse_bar = LoadingPulseBar(epg_page, height=3)
@@ -769,10 +802,10 @@ class LiveHubPage(QWidget):
         epg_lay.addWidget(self.loading_pulse_bar)
 
         self.channel_list_stack = QStackedWidget(epg_page)
-        self.channel_list_stack.setMinimumHeight(240)
+        self.channel_list_stack.setMinimumHeight(180)
         self._channel_model = _LazyChannelListModel(self)
         self.channel_list = VirtualChannelListView(self.channel_list_stack, shared_model=self._channel_model)
-        self.channel_list.setMinimumHeight(240)
+        self.channel_list.setMinimumHeight(180)
         self.channel_list.itemClicked.connect(self._play_list_item)
         self.channel_list.itemDoubleClicked.connect(self._play_list_item)
         self.channel_list.favorite_toggled.connect(self._toggle_row_favorite)
@@ -807,7 +840,7 @@ class LiveHubPage(QWidget):
         self._policy_panel = QFrame(epg_page)
         self._policy_panel.setObjectName("studioLivePolicyPanel")
         policy_grid = QGridLayout(self._policy_panel)
-        policy_grid.setContentsMargins(8, 6, 8, 6)
+        policy_grid.setContentsMargins(10, 8, 10, 8)
         policy_grid.setHorizontalSpacing(10)
         policy_grid.setVerticalSpacing(4)
         self.auto_failover_check = QCheckBox("自动换台", self._policy_panel)
@@ -834,18 +867,18 @@ class LiveHubPage(QWidget):
         self._policy_toggle_btn = self._button("播放策略", parent=epg_page)
         self._policy_toggle_btn.setProperty("pill", True)
         self._policy_toggle_btn.setCheckable(True)
-        self._policy_toggle_btn.setFixedHeight(30)
+        self._policy_toggle_btn.setMinimumHeight(30)
         self._policy_toggle_btn.setIconSize(QSize(13, 13))
         self._policy_toggle_btn.setToolTip("展开或收起播放策略")
         self._policy_toggle_btn.toggled.connect(self._toggle_policy_panel)
         play_row.addWidget(self._policy_toggle_btn)
         play_row.addStretch(1)
         self.play_btn = self._button("播放", primary=True, parent=epg_page)
-        self.play_btn.setFixedHeight(30)
+        self.play_btn.setMinimumHeight(30)
         self.play_btn.clicked.connect(self.play_selected)
         play_row.addWidget(self.play_btn)
         self.stop_btn = self._button("停止", parent=epg_page)
-        self.stop_btn.setFixedHeight(30)
+        self.stop_btn.setMinimumHeight(30)
         self.stop_btn.clicked.connect(self.stop_playback)
         play_row.addWidget(self.stop_btn)
         epg_lay.addLayout(play_row)
@@ -886,7 +919,7 @@ class LiveHubPage(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll_content = QWidget(scroll)
         scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(0, 0, 4, 0)
+        scroll_layout.setContentsMargins(2, 0, 6, 0)
         scroll_layout.setSpacing(8)
         scroll.setWidget(scroll_content)
         dir_lay.addWidget(scroll, 1)
@@ -908,27 +941,28 @@ class LiveHubPage(QWidget):
         player_panel = QWidget(splitter)
         player_panel.setMinimumWidth(460)
         player_layout = QVBoxLayout(player_panel)
-        player_layout.setContentsMargins(0, 0, 0, 0)
+        self._player_layout = player_layout
+        player_layout.setContentsMargins(6, 0, 0, 0)
         player_layout.setSpacing(6)
 
         # Lightweight non-blocking top failover notice & all-failed recovery bar
         self.failover_banner = QFrame(player_panel)
         self.failover_banner.setObjectName("studioLiveFailoverBanner")
         fb_lay = QHBoxLayout(self.failover_banner)
-        fb_lay.setContentsMargins(12, 6, 10, 6)
+        fb_lay.setContentsMargins(12, 8, 12, 8)
         fb_lay.setSpacing(8)
         self.failover_banner_lbl = QLabel("", self.failover_banner)
         self.failover_banner_lbl.setWordWrap(True)
         self.failover_banner_lbl.setProperty("role", "strong")
         fb_lay.addWidget(self.failover_banner_lbl, 1)
         self.failover_reprobe_btn = self._button("重新测速", primary=True, parent=self.failover_banner)
-        self.failover_reprobe_btn.setFixedHeight(24)
+        self.failover_reprobe_btn.setMinimumHeight(26)
         self.failover_reprobe_btn.setToolTip("重新测速当前频道源")
         self.failover_reprobe_btn.clicked.connect(self.reprobe_and_recover_station)
         self.failover_reprobe_btn.hide()
         fb_lay.addWidget(self.failover_reprobe_btn, 0)
         self.failover_dismiss_btn = self._button("关闭", parent=self.failover_banner)
-        self.failover_dismiss_btn.setFixedHeight(24)
+        self.failover_dismiss_btn.setMinimumHeight(26)
         self.failover_dismiss_btn.setToolTip("关闭提示")
         self.failover_dismiss_btn.clicked.connect(self._hide_failover_banner)
         fb_lay.addWidget(self.failover_dismiss_btn, 0)
@@ -977,7 +1011,7 @@ class LiveHubPage(QWidget):
         self._fs_drawer = QFrame(self.stage)
         self._fs_drawer.setObjectName("studioLiveFsDrawer")
         fsd_lay = QVBoxLayout(self._fs_drawer)
-        fsd_lay.setContentsMargins(10, 10, 10, 10)
+        fsd_lay.setContentsMargins(12, 10, 12, 10)
         fsd_lay.setSpacing(6)
         fsd_hdr = QHBoxLayout()
         fsd_title = QLabel("频道列表", self._fs_drawer)
@@ -1016,27 +1050,28 @@ class LiveHubPage(QWidget):
         self.stage_panel = QFrame(player_panel)
         self.stage_panel.setObjectName("studioSurfaceCard")
         panel_layout = QVBoxLayout(self.stage_panel)
-        panel_layout.setContentsMargins(12, 8, 12, 8)
-        panel_layout.setSpacing(5)
+        panel_layout.setContentsMargins(14, 10, 14, 10)
+        panel_layout.setSpacing(6)
 
         head_row = QHBoxLayout()
         head_row.setSpacing(8)
         self.stop_back_btn = self._button("‹ 停止返回", parent=self.stage_panel)
         self.stop_back_btn.setObjectName("liveStopBackBtn")
-        self.stop_back_btn.setFixedHeight(26)
+        self.stop_back_btn.setMinimumHeight(26)
         self.stop_back_btn.setToolTip("停止直播并返回")
         self.stop_back_btn.clicked.connect(self.stop_playback)
         self.stop_back_btn.hide()
         head_row.addWidget(self.stop_back_btn)
         self.stage_title = QLabel(self.stage_panel)
         self.stage_title.setProperty("role", "strong")
-        head_row.addWidget(self.stage_title)
-        head_row.addStretch(1)
+        self.stage_title.setWordWrap(True)
+        head_row.addWidget(self.stage_title, 0)
         self.status_lbl = QLabel(self.stage_panel)
         self.status_lbl.setProperty("role", "muted")
-        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.status_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        head_row.addWidget(self.status_lbl, 2)
+        head_row.addWidget(self.status_lbl, 1)
         panel_layout.addLayout(head_row)
 
         self.stage_detail = QLabel(self.stage_panel)
@@ -1048,10 +1083,11 @@ class LiveHubPage(QWidget):
         self.epg_panel = QFrame(self.stage_panel)
         self.epg_panel.setObjectName("studioLiveEpgPanel")
         epg_panel_lay = QVBoxLayout(self.epg_panel)
-        epg_panel_lay.setContentsMargins(0, 6, 0, 2)
+        epg_panel_lay.setContentsMargins(2, 8, 2, 4)
         epg_panel_lay.setSpacing(4)
         self.epg_now_lbl = QLabel(f"正在播出 · {NO_EPG_TEXT}", self.epg_panel)
         self.epg_now_lbl.setProperty("role", "strong")
+        self.epg_now_lbl.setWordWrap(True)
         epg_panel_lay.addWidget(self.epg_now_lbl)
         self.epg_progress_bar = _EpgProgressBar(self.epg_panel)
         epg_panel_lay.addWidget(self.epg_progress_bar)
@@ -1060,30 +1096,31 @@ class LiveHubPage(QWidget):
         epg_next_row.setSpacing(8)
         self.epg_next_lbl = QLabel("接下来 · 暂无后续节目", self.epg_panel)
         self.epg_next_lbl.setProperty("role", "muted")
+        self.epg_next_lbl.setWordWrap(True)
         epg_next_row.addWidget(self.epg_next_lbl, 1)
         self.epg_remind_btn = self._button("预约提醒 / 录制", parent=self.epg_panel)
         self.epg_remind_btn.setProperty("pill", True)
-        self.epg_remind_btn.setFixedHeight(24)
+        self.epg_remind_btn.setMinimumHeight(26)
         self.epg_remind_btn.setToolTip("提醒或录制下一档节目")
         self.epg_remind_btn.clicked.connect(self._on_epg_remind_clicked)
         epg_next_row.addWidget(self.epg_remind_btn, 0)
         self.live_rec_cancel_btn = self._button("取消录制", parent=self.epg_panel)
         self.live_rec_cancel_btn.setProperty("pill", True)
-        self.live_rec_cancel_btn.setFixedHeight(24)
+        self.live_rec_cancel_btn.setMinimumHeight(26)
         self.live_rec_cancel_btn.setToolTip("取消当前正在进行的录制")
         self.live_rec_cancel_btn.clicked.connect(lambda _c=False: self.cancel_scheduled_recording())
         self.live_rec_cancel_btn.hide()
         epg_next_row.addWidget(self.live_rec_cancel_btn, 0)
         self.live_rec_open_dir_btn = self._button("打开目录", parent=self.epg_panel)
         self.live_rec_open_dir_btn.setProperty("pill", True)
-        self.live_rec_open_dir_btn.setFixedHeight(24)
+        self.live_rec_open_dir_btn.setMinimumHeight(26)
         self.live_rec_open_dir_btn.setToolTip("打开录制文件所在目录")
         self.live_rec_open_dir_btn.clicked.connect(lambda _c=False: self.open_last_recording_dir())
         self.live_rec_open_dir_btn.hide()
         epg_next_row.addWidget(self.live_rec_open_dir_btn, 0)
         self.live_rec_retry_btn = self._button("重试录制", parent=self.epg_panel)
         self.live_rec_retry_btn.setProperty("pill", True)
-        self.live_rec_retry_btn.setFixedHeight(24)
+        self.live_rec_retry_btn.setMinimumHeight(26)
         self.live_rec_retry_btn.setToolTip("重新启动上一次直播录制")
         self.live_rec_retry_btn.clicked.connect(lambda _c=False: self.retry_last_recording())
         self.live_rec_retry_btn.hide()
@@ -1095,7 +1132,7 @@ class LiveHubPage(QWidget):
         self.channel_detail_card = QFrame(self.stage_panel)
         self.channel_detail_card.setObjectName("studioLiveDetailCard")
         detail_lay = QHBoxLayout(self.channel_detail_card)
-        detail_lay.setContentsMargins(0, 5, 0, 2)
+        detail_lay.setContentsMargins(2, 6, 2, 2)
         detail_lay.setSpacing(12)
         metric_font = mono_font(8.5)
         self.detail_res_lbl = QLabel("分辨率：--", self.channel_detail_card)
@@ -1117,34 +1154,34 @@ class LiveHubPage(QWidget):
         self.stage_actions = QHBoxLayout()
         self.stage_actions.setSpacing(6)
         self.first_available_btn = self._button("播放首个可用", primary=True, parent=self.stage_panel)
-        self.first_available_btn.setFixedHeight(28)
+        self.first_available_btn.setMinimumHeight(28)
         self.first_available_btn.clicked.connect(self.play_first_available)
         self.reprobe_btn = self._button("测速刷新", parent=self.stage_panel)
         self.reprobe_btn.setProperty("pill", True)
-        self.reprobe_btn.setFixedHeight(28)
+        self.reprobe_btn.setMinimumHeight(28)
         self.reprobe_btn.clicked.connect(self.reprobe_channels)
         self.show_all_btn = self._button("显示全部", parent=self.stage_panel)
-        self.show_all_btn.setFixedHeight(28)
+        self.show_all_btn.setMinimumHeight(28)
         self.show_all_btn.clicked.connect(self.show_all_channels)
         self.next_available_btn = self._button("换源或换台", primary=True, parent=self.stage_panel)
-        self.next_available_btn.setFixedHeight(28)
+        self.next_available_btn.setMinimumHeight(28)
         self.next_available_btn.clicked.connect(self.play_next_available)
         self.retry_btn = self._button("重试", parent=self.stage_panel)
         self.retry_btn.setProperty("pill", True)
-        self.retry_btn.setFixedHeight(28)
+        self.retry_btn.setMinimumHeight(28)
         self.retry_btn.clicked.connect(self.retry_current)
         self.favorite_btn = self._button("收藏频道", parent=self.stage_panel)
         self.favorite_btn.setProperty("pill", True)
-        self.favorite_btn.setFixedHeight(28)
+        self.favorite_btn.setMinimumHeight(28)
         self.favorite_btn.clicked.connect(self.toggle_current_favorite)
         self.resume_last_btn = self._button("恢复上次频道", parent=self.stage_panel)
         self.resume_last_btn.setProperty("pill", True)
-        self.resume_last_btn.setFixedHeight(28)
+        self.resume_last_btn.setMinimumHeight(28)
         self.resume_last_btn.setToolTip("恢复上次收看的频道")
         self.resume_last_btn.clicked.connect(lambda _c=False: self.restore_last_watched_channel(auto_play=True))
         self.resume_last_btn.hide()
         self.diagnostic_btn = self._button("复制诊断", parent=self.stage_panel)
-        self.diagnostic_btn.setFixedHeight(28)
+        self.diagnostic_btn.setMinimumHeight(28)
         self.diagnostic_btn.clicked.connect(self.copy_diagnostics)
         for button in (
             self.first_available_btn, self.resume_last_btn, self.reprobe_btn, self.show_all_btn,
@@ -1157,10 +1194,11 @@ class LiveHubPage(QWidget):
         player_layout.addWidget(self.stage_panel, 0)
 
         self._splitter = splitter
-        splitter.setSizes((370, 820))
+        splitter.setSizes((380, 820))
         self._sync_region_chips(DEFAULT_LIVE_SOURCE_KEY)
         prefs = self._load_prefs()
         self._hydrate_last_watched_from_prefs(prefs)
+        self._hydrate_recent_channels_from_prefs(prefs)
         self.live_proxy_check.blockSignals(True)
         self.live_proxy_check.setChecked(bool(prefs.get("use_live_proxy", False)))
         self.live_proxy_check.blockSignals(False)
@@ -1173,6 +1211,7 @@ class LiveHubPage(QWidget):
         self._sync_live_proxy_ui()
         studio_theme.theme_changed.connect(self._refresh_theme_icons)
         self._refresh_theme_icons()
+        self._sync_dpi_control_heights()
         self._update_stage_panel()
 
     def _load_prefs(self) -> dict:
@@ -1258,7 +1297,7 @@ class LiveHubPage(QWidget):
         self._apply_stage_theme_styles()
         if not self._closed:
             self.failover_banner.show()
-            if not all_failed:
+            if not all_failed and not self._page_hidden:
                 self._failover_banner_timer.start()
 
     def _hide_failover_banner(self) -> None:
@@ -1279,7 +1318,7 @@ class LiveHubPage(QWidget):
         if hasattr(self, "_policy_panel"):
             self._policy_panel.setVisible(bool(checked) and not self._fullscreen)
         if hasattr(self, "loading_pulse_bar"):
-            self.loading_pulse_bar.setVisible((not active) and self._is_loading_catalog)
+            self.loading_pulse_bar.setVisible((not self._fullscreen) and self._is_loading_catalog)
         if hasattr(self, "_policy_toggle_btn"):
             role = "accent_fg" if checked else "muted"
             self._policy_toggle_btn.setIcon(_theme_icon("sliders", role, 13, fallback="settings"))
@@ -1328,6 +1367,19 @@ class LiveHubPage(QWidget):
             )
             if hasattr(self, "failover_banner_lbl"):
                 self.failover_banner_lbl.setStyleSheet(f"color: {text_col}; background: transparent; border: none;")
+        if hasattr(self, "recent_filter_pill"):
+            border_col = studio_theme.token("border")
+            hover_col = studio_theme.token("hover")
+            accent_col = studio_theme.token("accent")
+            accent_bg = studio_theme.token("accent_bg")
+            self.recent_filter_pill.setStyleSheet(
+                f"#studioLiveRecentPill {{ background: {card2}; color: {text_col}; "
+                f"border: 1px solid {border_col}; border-radius: 14px; "
+                f"padding: 4px 12px; font-weight: 500; }}"
+                f"#studioLiveRecentPill:hover {{ background: {hover_col}; border-color: {border_strong}; }}"
+                f"#studioLiveRecentPill:checked {{ background: {accent_bg}; color: {accent_col}; "
+                f"border: 1px solid {accent_col}; font-weight: 600; }}"
+            )
 
     def _refresh_theme_icons(self, *_args) -> None:
         if self._closed:
@@ -1343,6 +1395,9 @@ class LiveHubPage(QWidget):
         if hasattr(self, "_policy_toggle_btn"):
             pol_role = "accent_fg" if self._policy_toggle_btn.isChecked() else "muted"
             self._policy_toggle_btn.setIcon(_theme_icon("sliders", pol_role, 13, fallback="settings"))
+        if hasattr(self, "recent_filter_pill"):
+            rec_role = "accent" if self.recent_filter_pill.isChecked() else "muted"
+            self.recent_filter_pill.setIcon(_theme_icon("history", rec_role, 13, fallback="timer"))
         if hasattr(self, "_fs_close_btn"):
             self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
         feat_chip = self._region_chips.get("featured") if hasattr(self, "_region_chips") else None
@@ -1356,6 +1411,52 @@ class LiveHubPage(QWidget):
         for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
             if lv is not None:
                 lv.viewport().update()
+        self._sync_dpi_control_heights()
+
+    def _sync_dpi_control_heights(self) -> None:
+        """Ensure buttons and header never clip vertically when OS/app DPI scales above 100%."""
+        if getattr(self, "_closed", False):
+            return
+        if hasattr(self, "_header"):
+            hdr_h = max(26, self._header.sizeHint().height())
+            self._header.setMinimumHeight(hdr_h)
+        targets = (
+            ("_epg_tab_btn", 30),
+            ("_dir_tab_btn", 30),
+            ("global_search_btn", 30),
+            ("recent_filter_pill", 28),
+            ("_policy_toggle_btn", 30),
+            ("play_btn", 30),
+            ("stop_btn", 30),
+            ("failover_reprobe_btn", 26),
+            ("failover_dismiss_btn", 26),
+            ("stop_back_btn", 26),
+            ("epg_remind_btn", 26),
+            ("live_rec_cancel_btn", 26),
+            ("live_rec_open_dir_btn", 26),
+            ("live_rec_retry_btn", 26),
+            ("first_available_btn", 28),
+            ("reprobe_btn", 28),
+            ("show_all_btn", 28),
+            ("next_available_btn", 28),
+            ("retry_btn", 28),
+            ("favorite_btn", 28),
+            ("resume_last_btn", 28),
+            ("diagnostic_btn", 28),
+        )
+        for attr, base_h in targets:
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setMinimumHeight(max(base_h, btn.sizeHint().height()))
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() in {
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.PaletteChange,
+        }:
+            self._sync_dpi_control_heights()
 
     def _on_hide_dead_toggled(self, checked: bool) -> None:
         try:
@@ -1377,8 +1478,99 @@ class LiveHubPage(QWidget):
         self.live_nav_mode_changed.emit(self._current_live_nav_mode())
 
     def _on_availability_changed(self, _index: int = -1) -> None:
+        if (
+            hasattr(self, "recent_filter_pill")
+            and self.recent_filter_pill.isChecked()
+            and (self.availability_combo.currentData() or "all") != "all"
+        ):
+            self.recent_filter_pill.blockSignals(True)
+            self.recent_filter_pill.setChecked(False)
+            self.recent_filter_pill.blockSignals(False)
+            self._sync_recent_pill_ui()
         self._apply_filters()
         self._emit_live_nav_mode()
+
+    @staticmethod
+    def _sanitize_recent_ids(raw_ids) -> list[str]:
+        if not isinstance(raw_ids, (list, tuple)):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            if not isinstance(item, str):
+                continue
+            key = item.strip()
+            if not key or len(key) > 256 or "://" in key or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(key)
+            if len(cleaned) >= MAX_RECENT_CHANNELS:
+                break
+        return cleaned
+
+    def _hydrate_recent_channels_from_prefs(self, prefs: dict | None = None) -> None:
+        if self._prefs_path is None and not self._auto_probe:
+            self._sync_recent_pill_ui()
+            return
+        data = prefs if isinstance(prefs, dict) else self._load_prefs()
+        self._recent_channel_ids = self._sanitize_recent_ids(data.get("recent_channel_ids"))
+        self._sync_recent_pill_ui()
+
+    def _sync_recent_pill_ui(self) -> None:
+        if hasattr(self, "recent_filter_pill"):
+            rec_role = "accent" if self.recent_filter_pill.isChecked() else "muted"
+            self.recent_filter_pill.setIcon(_theme_icon("history", rec_role, 13, fallback="timer"))
+        if hasattr(self, "recent_count_lbl"):
+            cnt = len(self._recent_channel_ids)
+            if cnt > 0:
+                self.recent_count_lbl.setText(f"已看 {cnt} 台")
+                self.recent_count_lbl.show()
+            else:
+                self.recent_count_lbl.setText("")
+                self.recent_count_lbl.hide()
+
+    def recent_channel_ids(self) -> tuple[str, ...]:
+        """Return recently tuned channel IDs ordered from most to least recent."""
+        return tuple(self._recent_channel_ids)
+
+    def is_recent_filter_active(self) -> bool:
+        return bool(hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked())
+
+    def set_recent_filter_active(self, active: bool) -> None:
+        if hasattr(self, "recent_filter_pill"):
+            self.recent_filter_pill.setChecked(bool(active))
+
+    def _on_recent_filter_toggled(self, checked: bool) -> None:
+        if checked and hasattr(self, "availability_combo") and (self.availability_combo.currentData() or "all") != "all":
+            idx = self.availability_combo.findData("all")
+            if idx >= 0:
+                self.availability_combo.blockSignals(True)
+                self.availability_combo.setCurrentIndex(idx)
+                self.availability_combo.blockSignals(False)
+        self._sync_recent_pill_ui()
+        self.channel_list.reset_browsing_anchor()
+        self._apply_filters(preserve_scroll=False)
+        self._emit_live_nav_mode()
+
+    def _record_recent_channel(self, channel: LiveChannel | None) -> None:
+        if channel is None:
+            return
+        anchor = self._failover_anchor_channel
+        rec_key = (
+            str(anchor.key)
+            if (anchor is not None and anchor in self._channels and channel not in self._channels)
+            else str(getattr(channel, "key", "") or "")
+        ).strip()
+        if not rec_key or len(rec_key) > 256 or "://" in rec_key:
+            return
+        updated = [rec_key] + [k for k in self._recent_channel_ids if k != rec_key]
+        self._recent_channel_ids = updated[:MAX_RECENT_CHANNELS]
+        self._sync_recent_pill_ui()
+        if self._prefs_path is not None or self._auto_probe:
+            try:
+                self._save_prefs({"recent_channel_ids": list(self._recent_channel_ids)})
+            except Exception:
+                pass
 
     def _switch_side_tab(self, index: int) -> None:
         idx = 1 if index else 0
@@ -1482,6 +1674,28 @@ class LiveHubPage(QWidget):
         super().showEvent(event)
         if self._closed:
             return
+        self._page_hidden = False
+        self._resume_epg_reminders_on_show()
+        if self._has_active_recorders():
+            if not self._rec_monitor_timer.isActive():
+                self._rec_monitor_timer.start()
+            self._poll_active_recorders()
+        if self._resume_watchdog_on_show:
+            self._resume_watchdog_on_show = False
+            if (
+                self._is_current_playback()
+                and not self._is_paused
+                and not self._station_all_failed
+            ):
+                now_mono = monotonic()
+                self._attempt_started_at = now_mono
+                self._watchdog_last_progress_at = now_mono
+                self._failover_watchdog.setInterval(self._compute_watchdog_interval_ms())
+                if not self._failover_watchdog.isActive():
+                    self._failover_watchdog.start()
+        if self._epg_refresh_pending_on_show and self._channels:
+            self._epg_refresh_pending_on_show = False
+            self._epg_refresh_timer.start()
         if self._auto_probe:
             if not self._bg_health_timer.isActive():
                 self._bg_health_timer.start()
@@ -1495,7 +1709,7 @@ class LiveHubPage(QWidget):
             self.restore_last_watched_channel(auto_play=False)
 
     def _run_deferred_seed_load(self) -> None:
-        if self._closed or self._channels:
+        if self._closed or self._page_hidden or self._channels:
             self._set_catalog_loading(False)
             return
         prefs = self._load_prefs()
@@ -1537,7 +1751,7 @@ class LiveHubPage(QWidget):
         card = QFrame(parent)
         card.setObjectName("studioSurfaceCard")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(4)
         return card
 
@@ -1709,11 +1923,11 @@ class LiveHubPage(QWidget):
             lbl.setProperty("role", "strong")
             row.addWidget(lbl, 1)
             load_b = self._button("加载", primary=True, parent=card)
-            load_b.setFixedHeight(26)
+            load_b.setMinimumHeight(26)
             load_b.clicked.connect(lambda _c=False, src=item.to_live_source(): self.load_source(src))
             row.addWidget(load_b)
             del_b = self._button("删除", parent=card)
-            del_b.setFixedHeight(26)
+            del_b.setMinimumHeight(26)
             del_b.clicked.connect(lambda _c=False, k=item.key: self._remove_custom_source(k))
             row.addWidget(del_b)
             cl.addLayout(row)
@@ -1728,6 +1942,8 @@ class LiveHubPage(QWidget):
         self._syncing_nav_mode = True
         try:
             self._switch_side_tab(0)
+            if hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked():
+                self.recent_filter_pill.setChecked(False)
             if self.availability_combo.currentData() == "favorite":
                 self.availability_combo.setCurrentIndex(0)
         finally:
@@ -1738,6 +1954,11 @@ class LiveHubPage(QWidget):
         self._syncing_nav_mode = True
         try:
             self._switch_side_tab(0)
+            if hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked():
+                self.recent_filter_pill.blockSignals(True)
+                self.recent_filter_pill.setChecked(False)
+                self.recent_filter_pill.blockSignals(False)
+                self._sync_recent_pill_ui()
             idx = self.availability_combo.findData("favorite")
             if idx >= 0:
                 self.availability_combo.setCurrentIndex(idx)
@@ -2180,10 +2401,13 @@ class LiveHubPage(QWidget):
     def _on_epg_refreshed(self) -> None:
         if self._closed or not self._channels:
             return
+        if self._page_hidden:
+            self._epg_refresh_pending_on_show = True
+            return
         self._epg_refresh_timer.start()
 
     def _flush_epg_refresh(self) -> None:
-        if self._closed or not self._channels:
+        if self._closed or self._page_hidden or not self._channels:
             return
         self._apply_filters(preserve_scroll=True, preserve_order=True)
 
@@ -2318,10 +2542,13 @@ class LiveHubPage(QWidget):
         keyword = self.search_edit.text().strip().casefold()
         country = self.country_combo.currentData() or ""
         category = self.category_combo.currentData() or ""
+        recent_active = self.is_recent_filter_active()
+        recent_rank = {k: idx for idx, k in enumerate(self._recent_channel_ids)} if recent_active else {}
         filtered = [
             item for item in self._channels
             if (not country or item.country == country)
             and (not category or _normalize_category(item.category, item.name) == category)
+            and (not recent_active or item.key in recent_rank)
             and (
                 not keyword
                 or keyword in " ".join((
@@ -2335,7 +2562,7 @@ class LiveHubPage(QWidget):
             and self._matches_availability(item)
         ]
         # Preserve visible ordering during background refreshes while user is scrolling/browsing;
-        # otherwise apply availability-first ordering while preserving relative order inside same rank.
+        # otherwise apply recency order (when recent filter active) or availability-first ordering.
         keep_order = bool(
             (
                 preserve_order
@@ -2348,8 +2575,13 @@ class LiveHubPage(QWidget):
             existing_part = [ch for ch in filtered if ch.key in prev_pos]
             existing_part.sort(key=lambda ch: prev_pos[ch.key])
             appended_part = [ch for ch in filtered if ch.key not in prev_pos]
-            appended_part.sort(key=self._channel_sort_key)
+            if recent_active:
+                appended_part.sort(key=lambda ch: recent_rank.get(ch.key, 9999))
+            else:
+                appended_part.sort(key=self._channel_sort_key)
             filtered = existing_part + appended_part
+        elif recent_active:
+            filtered.sort(key=lambda ch: recent_rank.get(ch.key, 9999))
         else:
             filtered.sort(key=self._channel_sort_key)
         self._visible_channels = filtered
@@ -2386,6 +2618,8 @@ class LiveHubPage(QWidget):
             snap = self.epg_service.get_snapshot(channel)
             epg_now = snap.now_playing.title if snap.now_playing is not None else ""
             epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+            epg_start_ts = snap.now_playing.start_ts if snap.now_playing is not None else 0.0
+            epg_stop_ts = snap.now_playing.stop_ts if snap.now_playing is not None else 0.0
             logo_url = str(snap.logo_url or "")
             logo_bytes = logo_getter(logo_url) if logo_url else None
             if (
@@ -2428,6 +2662,8 @@ class LiveHubPage(QWidget):
                     tooltip_fn=self._channel_tooltip,
                     epg_now=epg_now,
                     epg_progress=epg_progress,
+                    epg_start_ts=epg_start_ts,
+                    epg_stop_ts=epg_stop_ts,
                     logo_bytes=logo_bytes,
                     logo_url=logo_url,
                     requires_proxy=needs_proxy,
@@ -2522,7 +2758,7 @@ class LiveHubPage(QWidget):
             if ok:
                 self._last_record_retry_ctx = {"kind": "manual"}
                 self._sync_recording_action_buttons(outcome="recording")
-                if not self._closed:
+                if not self._closed and not self._page_hidden:
                     self._rec_monitor_timer.start()
             return ok
 
@@ -2819,10 +3055,13 @@ class LiveHubPage(QWidget):
         self._is_paused = False
         self._failover_watchdog.setInterval(self._compute_watchdog_interval_ms())
         if not self._closed:
-            self._failover_watchdog.start()
+            if self._page_hidden:
+                self._resume_watchdog_on_show = True
+            else:
+                self._failover_watchdog.start()
 
     def _on_failover_watchdog_tick(self) -> None:
-        if self._closed or self._station_all_failed or not self._is_current_playback():
+        if self._closed or self._page_hidden or self._station_all_failed or not self._is_current_playback():
             self._failover_watchdog.stop()
             return
         now = monotonic()
@@ -2927,9 +3166,12 @@ class LiveHubPage(QWidget):
                 f"正在连接「{channel.name}」…" if started else f"无法启动「{channel.name}」播放。"
             )
         if started:
+            self._record_recent_channel(channel)
             self._arm_failover_watchdog()
             self._hook_player_media_state()
             claim_media_focus("live", self.pause_if_playing)
+            if self.is_recent_filter_active():
+                self._apply_filters(preserve_scroll=True, preserve_order=False)
             try:
                 win = self.window()
             except RuntimeError:
@@ -2976,6 +3218,7 @@ class LiveHubPage(QWidget):
             self._set_status("无法打开内嵌官方页面，可用完整版或外部浏览器。")
             self._update_stage_panel()
             return
+        self._record_recent_channel(channel)
         self._set_status(f"已打开「{channel.name}」官方页面，登录、合约、付费和地区限制以官方说明为准。")
         self._update_stage_panel()
 
@@ -3033,7 +3276,7 @@ class LiveHubPage(QWidget):
             return ""
 
     def _on_channel_hovered(self, channel: LiveChannel | None) -> None:
-        if self._closed or channel is None:
+        if self._closed or self._page_hidden or channel is None:
             return
         self._hover_prewarm_target = channel
         self._hover_prewarm_timer.start()
@@ -3041,6 +3284,8 @@ class LiveHubPage(QWidget):
     def _fire_hover_prewarm(self) -> None:
         target = self._hover_prewarm_target
         self._hover_prewarm_target = None
+        if self._closed or self._page_hidden:
+            return
         if target is not None and target is not self._current_channel:
             self.prewarm_channel(target)
 
@@ -3218,6 +3463,7 @@ class LiveHubPage(QWidget):
             expires_at=now + 600, verified_at=now, **values,
         ))
         self._record_last_watched_snapshot(channel, now)
+        self._record_recent_channel(channel)
         self._failure_message = ""
         self._startup_latency = now_mono - self._play_started_at if self._play_started_at else 0.0
         self._apply_filters(preserve_scroll=True, preserve_order=True)
@@ -3571,6 +3817,8 @@ class LiveHubPage(QWidget):
         self._keypad_timer.stop()
         if hasattr(self, "_keypad_osd"):
             self._keypad_osd.hide()
+        if self._closed or self._page_hidden:
+            return
         if buf.isdigit():
             self.jump_to_channel_number(int(buf))
 
@@ -3625,6 +3873,8 @@ class LiveHubPage(QWidget):
         return super().event(ev)
 
     def _handle_keypad_key(self, event) -> bool:
+        if self._closed or self._page_hidden:
+            return False
         if self._is_text_input_focused():
             return False
         if event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
@@ -3749,7 +3999,8 @@ class LiveHubPage(QWidget):
             "program": prog,
             "record": bool(record),
         }
-        timer.start(delay_ms)
+        if not self._closed and not self._page_hidden:
+            timer.start(delay_ms)
         mode_txt = "预约自动录制" if record else "预约提醒"
         slot = prog.format_slot()
         self._set_status(f"已设置{mode_txt}：「{target.name}」{slot} {prog.title}".strip())
@@ -3820,7 +4071,7 @@ class LiveHubPage(QWidget):
             recorder.start()
             self._scheduled_recorders.append(recorder)
             self._sync_recording_action_buttons(outcome="recording")
-            if not self._closed:
+            if not self._closed and not self._page_hidden:
                 self._rec_monitor_timer.start()
             self._set_status(f"预约录制已启动：「{channel.name}」{prog.title} -> {out_path.name}")
             if prog.stop_ts > self._now():
@@ -3907,7 +4158,7 @@ class LiveHubPage(QWidget):
         return False
 
     def _poll_active_recorders(self) -> None:
-        if self._closed:
+        if self._closed or self._page_hidden:
             self._rec_monitor_timer.stop()
             return
         for rec in list(self._scheduled_recorders):
@@ -4101,7 +4352,7 @@ class LiveHubPage(QWidget):
     def _start_probe(self, *, force: bool = False) -> None:
         self._cancel_probe()
         direct_channels = [ch for ch in self._channels if ch.source_type in {"hls", "stream"}]
-        if not direct_channels or self._closed:
+        if not direct_channels or self._closed or self._page_hidden:
             return
         if not force:
             # Never re-probe channels whose cached verdict is still valid.
@@ -4207,6 +4458,7 @@ class LiveHubPage(QWidget):
         if (
             not self._auto_probe
             or not self.isVisible()
+            or self._page_hidden
             or self._closed
             or self._probe_workers
             or not self._channels
@@ -4252,6 +4504,8 @@ class LiveHubPage(QWidget):
         if (
             not self._auto_probe
             or self._closed
+            or self._page_hidden
+            or not self.isVisible()
             or self._probe_workers
             or not self._visible_channels
             or getattr(self.channel_list, "_programmatic_scroll", False)
@@ -4260,7 +4514,14 @@ class LiveHubPage(QWidget):
         self._viewport_probe_timer.start()
 
     def _probe_viewport_unknowns(self) -> None:
-        if not self._auto_probe or self._closed or self._probe_workers or not self._visible_channels:
+        if (
+            not self._auto_probe
+            or self._closed
+            or self._page_hidden
+            or not self.isVisible()
+            or self._probe_workers
+            or not self._visible_channels
+        ):
             return
         total = len(self._visible_channels)
         vp = self.channel_list.viewport()
@@ -4349,11 +4610,28 @@ class LiveHubPage(QWidget):
         self.category_combo.setCurrentIndex(0)
         self._apply_filters()
 
+    def _clear_sub_filters_keep_recent(self) -> None:
+        if hasattr(self, "_side_stack") and self._side_stack.currentIndex() != 0:
+            self._switch_side_tab(0)
+        if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
+            self.hide_dead_check.blockSignals(True)
+            self.hide_dead_check.setChecked(False)
+            self.hide_dead_check.blockSignals(False)
+        self.search_edit.clear()
+        self.country_combo.setCurrentIndex(0)
+        self.category_combo.setCurrentIndex(0)
+        self._apply_filters()
+
     def show_all_channels(self) -> None:
         self._syncing_nav_mode = True
         try:
             if hasattr(self, "_side_stack") and self._side_stack.currentIndex() != 0:
                 self._switch_side_tab(0)
+            if hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked():
+                self.recent_filter_pill.blockSignals(True)
+                self.recent_filter_pill.setChecked(False)
+                self.recent_filter_pill.blockSignals(False)
+                self._sync_recent_pill_ui()
             if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
                 self.hide_dead_check.blockSignals(True)
                 self.hide_dead_check.setChecked(False)
@@ -4373,6 +4651,8 @@ class LiveHubPage(QWidget):
             self.show_sources_view()
         elif mode == "filtered_favorites":
             self._clear_sub_filters_keep_favorites()
+        elif mode == "filtered_recent":
+            self._clear_sub_filters_keep_recent()
         else:
             self.show_all_channels()
 
@@ -4393,9 +4673,11 @@ class LiveHubPage(QWidget):
 
         total = len(self._channels)
         visible = len(self._visible_channels)
+        recent_active = self.is_recent_filter_active()
         if hasattr(self, "channel_count_lbl"):
             if total > 0:
-                self.channel_count_lbl.setText(f"当前可选 {visible} 个 · 共 {total} 个频道")
+                prefix = "最近常看" if recent_active else "当前可选"
+                self.channel_count_lbl.setText(f"{prefix} {visible} 个 · 共 {total} 个频道")
                 self.channel_count_lbl.setProperty("role", "strong" if visible == 0 else "muted")
             else:
                 self.channel_count_lbl.setText("当前可选 0 个 · 尚未加载频道源")
@@ -4420,6 +4702,8 @@ class LiveHubPage(QWidget):
 
         avail_mode = str(self.availability_combo.currentData() or "all") if hasattr(self, "availability_combo") else "all"
         fav_total = sum(1 for ch in self._channels if self.health_store.is_favorite(ch.key))
+        recent_set = set(self._recent_channel_ids)
+        recent_in_catalog = sum(1 for ch in self._channels if ch.key in recent_set)
         kw = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
         cat_data = str(self.category_combo.currentData() or "") if hasattr(self, "category_combo") else ""
         cat_label = self.category_combo.currentText().strip() if cat_data else ""
@@ -4433,6 +4717,20 @@ class LiveHubPage(QWidget):
             act = "选择地区频道源"
             sec = ""
             icon = "tv"
+        elif recent_active and recent_in_catalog == 0:
+            self._live_empty_mode = "empty_recent"
+            title = "暂无最近常看记录"
+            sub = f"当前可选 0 个 · 共 {total} 个频道可浏览，播放任意频道后会自动记录"
+            act = "浏览全部频道"
+            sec = ""
+            icon = "history"
+        elif recent_active:
+            self._live_empty_mode = "filtered_recent"
+            title = "当前筛选下没有匹配的最近常看频道"
+            sub = f"当前可选 0 个 · 最近常看 {recent_in_catalog} 个 / 共 {total} 个频道"
+            act = "查看全部最近常看"
+            sec = "浏览全部频道"
+            icon = "history"
         elif avail_mode == "favorite" and fav_total == 0:
             self._live_empty_mode = "empty_favorites"
             title = "还没有收藏频道"
@@ -4691,6 +4989,7 @@ class LiveHubPage(QWidget):
         for widget in (
             self._header, self._directory, self.channel_list,
             self.source_region_combo, self.search_edit, self.country_combo, self.category_combo, self.availability_combo,
+            self._quick_filter_bar, self.recent_filter_pill,
             self.auto_failover_check, self.hide_dead_check, self.live_proxy_check, self.audio_only_check,
             self.play_btn, self.stop_btn,
         ):
@@ -4705,8 +5004,10 @@ class LiveHubPage(QWidget):
         self._region_bar.hide()
         self.status_lbl.setVisible(not active)
         self.stage_panel.setVisible(not active)
-        self._root_layout.setContentsMargins(0, 0, 0, 0) if active else self._root_layout.setContentsMargins(14, 6, 14, 8)
-        self._root_layout.setSpacing(0 if active else 5)
+        self._root_layout.setContentsMargins(0, 0, 0, 0) if active else self._root_layout.setContentsMargins(16, 8, 16, 10)
+        self._root_layout.setSpacing(0 if active else 6)
+        if hasattr(self, "_player_layout"):
+            self._player_layout.setContentsMargins(0, 0, 0, 0) if active else self._player_layout.setContentsMargins(6, 0, 0, 0)
         player = self._player
         if player is not None:
             if hasattr(player, "set_fullscreen_state") and player.is_fullscreen != active:
@@ -4871,17 +5172,80 @@ class LiveHubPage(QWidget):
                     except RuntimeError:
                         pass
 
+    def _all_page_timers(self) -> tuple[QTimer, ...]:
+        """Return all named LiveHubPage QTimers plus any scheduled EPG reminder timers."""
+        timers: list[QTimer] = [
+            self._probe_timer,
+            self._hover_prewarm_timer,
+            self._bg_health_timer,
+            self._viewport_probe_timer,
+            self._seed_load_timer,
+            self._keypad_timer,
+            self._rec_monitor_timer,
+            self._failover_watchdog,
+            self._failover_banner_timer,
+            self._epg_refresh_timer,
+        ]
+        for entry in self._epg_reminders.values():
+            tmr = entry.get("timer")
+            if isinstance(tmr, QTimer):
+                timers.append(tmr)
+        return tuple(timers)
+
+    def _has_active_recorders(self) -> bool:
+        if any(getattr(r, "active", False) for r in self._scheduled_recorders):
+            return True
+        player = self._player
+        return bool(player is not None and getattr(player, "_recorder", None) is not None)
+
+    def _stop_all_ui_timers(self) -> None:
+        for tmr in self._all_page_timers():
+            try:
+                tmr.stop()
+            except RuntimeError:
+                pass
+
+    def _resume_epg_reminders_on_show(self) -> None:
+        if not self._epg_reminders or self._closed:
+            return
+        now = self._now()
+        expired_keys: list[str] = []
+        for rem_key, entry in list(self._epg_reminders.items()):
+            prog = entry.get("program")
+            tmr = entry.get("timer")
+            if prog is None or tmr is None:
+                expired_keys.append(rem_key)
+                continue
+            stop_ts = float(getattr(prog, "stop_ts", 0.0) or 0.0)
+            start_ts = float(getattr(prog, "start_ts", 0.0) or 0.0)
+            if stop_ts > 0.0 and stop_ts <= now:
+                expired_keys.append(rem_key)
+                continue
+            delay_ms = max(0, min(2_147_483_647, int(round((start_ts - now) * 1000))))
+            try:
+                if not tmr.isActive():
+                    tmr.start(delay_ms)
+            except RuntimeError:
+                expired_keys.append(rem_key)
+        for rem_key in expired_keys:
+            self._cancel_epg_reminder(rem_key, silent=True)
+
     def hideEvent(self, event) -> None:  # noqa: N802
-        self._seed_load_timer.stop()
-        self._failover_watchdog.stop()
-        self._failover_banner_timer.stop()
-        self._hover_prewarm_timer.stop()
+        self._page_hidden = True
+        if self._seed_load_timer.isActive() and not self._channels:
+            self._seed_loaded = False
+        if self._epg_refresh_timer.isActive():
+            self._epg_refresh_pending_on_show = True
+        has_pip = self._has_active_pip()
+        if has_pip and (self._failover_watchdog.isActive() or (self._is_current_playback() and not self._is_paused)):
+            self._resume_watchdog_on_show = True
+        else:
+            self._resume_watchdog_on_show = False
+        self._keypad_buffer = ""
         self._hover_prewarm_target = None
-        self._epg_refresh_timer.stop()
-        self._bg_health_timer.stop()
-        self._viewport_probe_timer.stop()
+        self._stop_all_ui_timers()
         self._cancel_load()
-        if not self._has_active_pip():
+        if not has_pip:
             self.stop_playback()
         self._cancel_probe()
         self._dismiss_transient_popups()
@@ -4893,18 +5257,15 @@ class LiveHubPage(QWidget):
         if self._closed:
             return
         self._closed = True
+        self._page_hidden = True
+        self._epg_refresh_pending_on_show = False
+        self._resume_watchdog_on_show = False
         self._unhook_player_media_state()
         release_media_focus("live")
-        self._seed_load_timer.stop()
-        self._failover_watchdog.stop()
-        self._failover_banner_timer.stop()
-        self._keypad_timer.stop()
-        self._epg_refresh_timer.stop()
-        self._stop_scheduled_recorders()
-        self._hover_prewarm_timer.stop()
+        self._keypad_buffer = ""
         self._hover_prewarm_target = None
-        self._bg_health_timer.stop()
-        self._viewport_probe_timer.stop()
+        self._stop_all_ui_timers()
+        self._stop_scheduled_recorders()
         if hasattr(self, "loading_pulse_bar"):
             self.loading_pulse_bar.shutdown()
         self._dismiss_transient_popups()

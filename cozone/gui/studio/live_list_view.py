@@ -39,6 +39,8 @@ class VirtualChannelRow:
     tooltip: str
     epg_now: str = ""
     epg_progress: float = -1.0
+    epg_start_ts: float = 0.0
+    epg_stop_ts: float = 0.0
     logo_bytes: bytes | None = None
     requires_proxy: bool = False
     line_count: int = 1
@@ -199,6 +201,8 @@ def _row_visual_equal(a: VirtualChannelRow, b: VirtualChannelRow) -> bool:
         and a.is_active == b.is_active
         and a.epg_now == b.epg_now
         and a.epg_progress == b.epg_progress
+        and getattr(a, "epg_start_ts", 0.0) == getattr(b, "epg_start_ts", 0.0)
+        and getattr(a, "epg_stop_ts", 0.0) == getattr(b, "epg_stop_ts", 0.0)
         and a.logo_bytes == b.logo_bytes
         and a.requires_proxy == b.requires_proxy
         and a.line_count == b.line_count
@@ -347,6 +351,12 @@ class LiveChannelDelegate(QStyledItemDelegate):
         badge_4k_fg = _ensure_min_contrast(studio_theme.color("accent"), badge_4k_bg, 4.6)
         sources_bg = QColor(active_bg if not is_dark else card2_bg)
         sources_fg = _ensure_min_contrast(studio_theme.color("accent"), sources_bg, 4.7)
+        track_col = studio_theme.color("track")
+        epg_progress_fill = _ensure_min_contrast_all(
+            studio_theme.color("accent"),
+            (*all_row_bgs, track_col),
+            4.6,
+        )
 
         pal = {
             "row_bg": row_bg,
@@ -364,7 +374,9 @@ class LiveChannelDelegate(QStyledItemDelegate):
             "num_fg": num_fg,
             "monogram_fg": monogram_fg,
             "star_inactive_fg": epg_empty_fg,
-            "track": studio_theme.color("track"),
+            "track": track_col,
+            "epg_progress_track": track_col,
+            "epg_progress_fill": epg_progress_fill,
             "dot_ok": fast_fg,
             "dot_reachable": epg_fg,
             "dot_dead": slow_fg,
@@ -523,6 +535,31 @@ class LiveChannelDelegate(QStyledItemDelegate):
         while len(self._logo_cache) > self.MAX_LOGO_CACHE:
             self._logo_cache.popitem(last=False)
         return None if stored.isNull() else stored
+
+    @staticmethod
+    def resolve_epg_progress(row: VirtualChannelRow, *, now_ts: float | None = None) -> float:
+        """Compute elapsed EPG progress in [0.0, 1.0] from start/end timestamps or explicit ratio, else -1.0."""
+        start_ts = float(getattr(row, "epg_start_ts", 0.0) or 0.0)
+        stop_ts = float(getattr(row, "epg_stop_ts", 0.0) or 0.0)
+        if start_ts > 0.0 and stop_ts > start_ts:
+            now = time.time() if now_ts is None else float(now_ts)
+            return max(0.0, min(1.0, (now - start_ts) / (stop_ts - start_ts)))
+        explicit = float(getattr(row, "epg_progress", -1.0))
+        if 0.0 <= explicit <= 1.0:
+            return explicit
+        return -1.0
+
+    @staticmethod
+    def epg_progress_bar_rect(option_rect: QRect, metrics: RowLayoutMetrics) -> QRect:
+        """Return the bottom 2px EPG progress bar geometry aligned with the channel text column."""
+        inner = option_rect.adjusted(2, 1, -2, -1)
+        star_left = inner.right() - metrics.star_width
+        num_right = inner.left() + 14 + metrics.num_width - 1
+        tile_right = num_right + 4 + metrics.tile_width - 1
+        text_left = tile_right + 6
+        bar_w = max(40, star_left - 6 - text_left)
+        bar_y = option_rect.top() + metrics.progress_top
+        return QRect(text_left, bar_y, bar_w, metrics.progress_height)
 
     def sizeHint(self, option, _index) -> QSize:  # noqa: N802
         font = option.font if option is not None else None
@@ -738,17 +775,21 @@ class LiveChannelDelegate(QStyledItemDelegate):
         elided_sub = QFontMetrics(metrics.epg_font).elidedText(sub_text, Qt.ElideRight, epg_rect.width())
         painter.drawText(epg_rect, Qt.AlignVCenter | Qt.AlignLeft, elided_sub)
 
-        # Bottom 2px hairline progress bar when 0.0 <= row.epg_progress <= 1.0
-        if 0.0 <= row.epg_progress <= 1.0:
-            bar_w = max(40, star_rect.left() - 6 - text_left)
-            bar_y = option.rect.top() + metrics.progress_top
+        # Bottom subtle 2px elapsed EPG program progress bar when start/end timestamps or progress are available
+        epg_prog = self.resolve_epg_progress(row)
+        if 0.0 <= epg_prog <= 1.0:
+            bar_rect = self.epg_progress_bar_rect(option.rect, metrics)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(pal["track"])
-            painter.drawRoundedRect(QRect(text_left, bar_y, bar_w, metrics.progress_height), 1, 1)
-            fill_w = int(round(bar_w * row.epg_progress))
+            painter.setBrush(pal["epg_progress_track"])
+            painter.drawRoundedRect(bar_rect, 1, 1)
+            fill_w = int(round(bar_rect.width() * epg_prog))
             if fill_w > 0:
-                painter.setBrush(pal["accent"])
-                painter.drawRoundedRect(QRect(text_left, bar_y, max(2, fill_w), metrics.progress_height), 1, 1)
+                painter.setBrush(pal["epg_progress_fill"])
+                painter.drawRoundedRect(
+                    QRect(bar_rect.x(), bar_rect.y(), min(bar_rect.width(), max(2, fill_w)), bar_rect.height()),
+                    1,
+                    1,
+                )
 
         painter.restore()
 
