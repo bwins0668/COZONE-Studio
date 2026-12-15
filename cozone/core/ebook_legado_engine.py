@@ -16,10 +16,12 @@ import hashlib
 import html
 from html.parser import HTMLParser
 import http.cookiejar
+import inspect
 import ipaddress
 import json
 import re
 import socket
+import sys
 import threading
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -107,6 +109,9 @@ MAX_DOM_NODES = 160_000
 MAX_DOM_DEPTH = 128
 MAX_TOC_PAGES = 30
 MAX_CHAPTER_SUBPAGES = 12
+WIN32_CREATE_NO_WINDOW = 0x08000000
+ALLOW_EXTERNAL_JS_SUBPROCESS = False
+ZERO_VISIBLE_SUBPROCESS_WINDOW = True
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -129,7 +134,9 @@ _P_AUTOCLOSE_TRIGGERS: frozenset[str] = frozenset({
 _FORBIDDEN_HOST_SUFFIXES: tuple[str, ...] = (
     ".localhost", ".local", ".internal", ".arpa", ".home", ".lan",
 )
-_JS_BLOCK_RE = re.compile(r"<js>.*?</js>", re.IGNORECASE | re.DOTALL)
+_JS_BLOCK_RE = re.compile(r"<\s*js\b[^>]*>.*?(?:<\s*/\s*js\s*>|$)", re.IGNORECASE | re.DOTALL)
+_AT_JS_RE = re.compile(r"@js\s*:", re.IGNORECASE)
+_SCRIPT_SCHEME_RE = re.compile(r"^\s*(?:javascript|vbscript)\s*:", re.IGNORECASE)
 _META_CHARSET_RE = re.compile(
     br"""<meta\b[^>]*?charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""",
     re.IGNORECASE,
@@ -248,6 +255,56 @@ class LegadoChapterRef:
     index: int
     title: str
     url: str
+
+
+def _accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kw_name:
+            return True
+    return False
+
+
+def hidden_subprocess_kwargs(
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    existing_flags: int = 0,
+    target_fn: Any = None,
+) -> dict[str, Any]:
+    """Enforce ``CREATE_NO_WINDOW`` + hidden ``STARTUPINFO`` for any Windows external helper call.
+
+    ``ebook_legado_engine`` itself is strictly pure-Python and never executes JS or spawns
+    subprocesses; this helper enforces the zero-visible-window invariant for any future or
+    downstream helper invocation while staying compatible with narrow test mocks.
+    """
+    out: dict[str, Any] = dict(kwargs or {})
+    merged = int(out.pop("creationflags", 0) or 0) | int(existing_flags or 0)
+    if sys.platform == "win32":
+        import subprocess as _sp
+
+        no_win_flag = int(getattr(_sp, "CREATE_NO_WINDOW", WIN32_CREATE_NO_WINDOW))
+        merged |= no_win_flag
+        if target_fn is None or _accepts_kwarg(target_fn, "creationflags"):
+            out["creationflags"] = merged
+        if target_fn is None or _accepts_kwarg(target_fn, "startupinfo"):
+            si_cls = getattr(_sp, "STARTUPINFO", None)
+            if callable(si_cls):
+                si = out.get("startupinfo")
+                if si is None:
+                    si = si_cls()
+                startf_use = int(getattr(_sp, "STARTF_USESHOWWINDOW", 0x00000001))
+                sw_hide = int(getattr(_sp, "SW_HIDE", 0))
+                si.dwFlags = int(getattr(si, "dwFlags", 0) or 0) | startf_use
+                si.wShowWindow = sw_hide
+                out["startupinfo"] = si
+        if "stdin" not in out and (target_fn is None or _accepts_kwarg(target_fn, "stdin")):
+            out["stdin"] = _sp.DEVNULL
+    elif merged and (target_fn is None or _accepts_kwarg(target_fn, "creationflags")):
+        out["creationflags"] = merged
+    return out
 
 
 def _check_cancel(cancel: Callable[[], bool] | None) -> None:
@@ -2202,14 +2259,15 @@ def _json_val_to_str(val: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def _strip_untrusted_js(rule: str) -> str:
-    """Strip any `<js>...</js>` or `@js:...` segments — never execute untrusted JS."""
+    """Strip any `<js>...</js>`, `@js:...`, or `javascript:` segments — never execute untrusted JS."""
     if not rule:
         return ""
     cleaned = _JS_BLOCK_RE.sub("", rule).strip()
-    low = cleaned.lower()
-    js_pos = low.find("@js:")
-    if js_pos >= 0:
-        cleaned = cleaned[:js_pos].strip()
+    m_at = _AT_JS_RE.search(cleaned)
+    if m_at is not None:
+        cleaned = cleaned[: m_at.start()].strip()
+    if _SCRIPT_SCHEME_RE.match(cleaned):
+        return ""
     return cleaned
 
 

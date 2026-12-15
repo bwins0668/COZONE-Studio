@@ -60,8 +60,13 @@ MAX_CUSTOM_SOURCES = 500
 HEALTH_TTL_SECONDS = 86400
 DEFAULT_SEARCH_MAX_WORKERS = 24
 WAVE1_SOURCE_COUNT = 6
-WAVE1_HEADSTART_S = 0.04
-FAST_SEARCH_BUDGET_S = 1.85
+WAVE_A_SOURCE_COUNT = 8
+WAVE_A_TIMEOUT_S = 2.2
+WAVE_B_TIMEOUT_S = 4.5
+WAVE_A_LOW_LATENCY_MS = 1200.0
+WAVE_A_HEADSTART_S = 0.04
+WAVE1_HEADSTART_S = WAVE_A_HEADSTART_S
+FAST_SEARCH_BUDGET_S = 2.2
 FAST_BROWSE_BUDGET_S = 1.85
 FAST_CONNECT_TIMEOUT_S = 1.05
 FAST_READ_TIMEOUT_S = 1.75
@@ -70,6 +75,8 @@ PARTIAL_FIRST_DEADLINE_S = 0.075
 PARTIAL_MIN_FIRST_HITS = 4
 COOLDOWN_BASE_SECONDS = 180.0
 COOLDOWN_HTTP_404_SECONDS = 360.0
+DOMAIN_COOLDOWN_SECONDS = 600.0
+DOMAIN_COOLDOWN_FAIL_THRESHOLD = 2
 COOLDOWN_MAX_SECONDS = 1800.0
 DISCOVER_CACHE_FILENAME = "ebook_discover_cache.json"
 DISCOVER_CACHE_TTL_SECONDS = 1800
@@ -319,6 +326,21 @@ _PROVIDER_ALIAS: dict[str, str] = {
 def _mono() -> float:
     fn = getattr(time, "monotonic", None)
     return float(fn()) if callable(fn) else float(time.perf_counter())
+
+
+def _canonical_domain(url_or_host: str) -> str:
+    """Extract canonical lowercase domain (without ``www.`` prefix) for domain-level cooldowns."""
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    return host.removeprefix("www.")
 
 
 def _make_cancel_fn(cancel):
@@ -2607,6 +2629,10 @@ class EbookHubService:
         self._source_fail_streak: dict[str, int] = {}
         self._source_cooldown_until: dict[str, float] = {}
         self._source_last_error: dict[str, str] = {}
+        self._source_domains: dict[str, str] = {}
+        self._domain_fail_streak: dict[str, int] = {}
+        self._domain_cooldown_until: dict[str, float] = {}
+        self._domain_last_error: dict[str, str] = {}
         self._discover_cache_sig: tuple[int, int] | None = (-1, -1)
         self._discover_cache_entries: dict[str, dict] = {}
         self._bg_refresh_inflight: set[str] = set()
@@ -2738,6 +2764,50 @@ class EbookHubService:
                     self._opds_sig = o_sig
                     self._reload_opds_providers_locked(app_dir, o_sig)
 
+            self._refresh_source_domains_locked()
+
+    def _refresh_source_domains_locked(self) -> None:
+        domains: dict[str, str] = {}
+        for cfg in self._all_legado_configs_locked():
+            sid = str(cfg.get("source_id") or "").strip()
+            dom = _canonical_domain(str(cfg.get("bookSourceUrl") or ""))
+            if sid and dom:
+                domains[sid] = dom
+        for sid, prov in self._public_providers.items():
+            homepage = str(getattr(getattr(prov, "info", None), "homepage", "") or "")
+            dom = _canonical_domain(homepage)
+            if sid and dom:
+                domains[sid] = dom
+        for sid, (_row, prov) in self._opds_providers.items():
+            dom = _canonical_domain(str(getattr(prov, "feed_url", "") or ""))
+            if sid and dom:
+                domains[sid] = dom
+        self._source_domains = domains
+
+    def _source_domain_locked(self, sid: str) -> str:
+        dom = self._source_domains.get(sid, "")
+        if dom:
+            return dom
+        for cfg in self._all_legado_configs_locked():
+            if cfg.get("source_id") == sid:
+                dom = _canonical_domain(str(cfg.get("bookSourceUrl") or ""))
+                if dom:
+                    self._source_domains[sid] = dom
+                return dom
+        prov = self._public_providers.get(sid)
+        if prov is not None:
+            dom = _canonical_domain(str(getattr(getattr(prov, "info", None), "homepage", "") or ""))
+            if dom:
+                self._source_domains[sid] = dom
+            return dom
+        opds_entry = self._opds_providers.get(sid)
+        if opds_entry is not None:
+            dom = _canonical_domain(str(getattr(opds_entry[1], "feed_url", "") or ""))
+            if dom:
+                self._source_domains[sid] = dom
+            return dom
+        return ""
+
     def _init_public_providers_locked(self) -> None:
         pfetch = self._provider_fetch
         providers: dict[str, object] = {}
@@ -2858,6 +2928,8 @@ class EbookHubService:
         *,
         cancel_fn=None,
         deadline_mono: float | None = None,
+        connect_timeout: float = FAST_CONNECT_TIMEOUT_S,
+        read_timeout: float = FAST_READ_TIMEOUT_S,
     ):
         engine = self._make_legado_engine(source_cfg)
         if (
@@ -2866,9 +2938,11 @@ class EbookHubService:
             and getattr(engine, "_fetch_fn", None) is None
             and type(engine).__name__ == "LegadoSourceEngine"
         ):
+            eff_read = max(0.3, float(read_timeout))
+            eff_conn = min(max(0.25, float(connect_timeout)), eff_read)
             engine._fetch_fn = _make_interactive_legado_fetch_fn(
-                connect_timeout=FAST_CONNECT_TIMEOUT_S,
-                read_timeout=FAST_READ_TIMEOUT_S,
+                connect_timeout=eff_conn,
+                read_timeout=eff_read,
                 cancel_fn=cancel_fn,
                 deadline_mono=deadline_mono,
             )
@@ -2891,6 +2965,7 @@ class EbookHubService:
         timed_out: bool = False,
         http_status: int = 0,
         error_reason: str = "",
+        domain: str = "",
     ) -> None:
         if not sid:
             return
@@ -2907,6 +2982,7 @@ class EbookHubService:
 
         now_mono = _mono()
         with self._lock:
+            dom = _canonical_domain(domain) if domain else self._source_domain_locked(sid)
             prev = self._source_latency_ema.get(sid)
             if prev is None:
                 ema = sample
@@ -2918,54 +2994,133 @@ class EbookHubService:
                 self._source_fail_streak.pop(sid, None)
                 self._source_cooldown_until.pop(sid, None)
                 self._source_last_error.pop(sid, None)
+                if dom:
+                    self._domain_fail_streak.pop(dom, None)
+                    self._domain_cooldown_until.pop(dom, None)
+                    self._domain_last_error.pop(dom, None)
             else:
                 streak = min(10, self._source_fail_streak.get(sid, 0) + 1)
                 self._source_fail_streak[sid] = streak
-                if int(http_status) in (404, 410, 403, 451) or error_reason == "antibot_challenge":
-                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_HTTP_404_SECONDS * streak)
+                is_4xx_or_ab = int(http_status) in (404, 410, 403, 451) or error_reason == "antibot_challenge"
+                if is_4xx_or_ab:
                     reason = error_reason or f"http_{int(http_status)}"
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_HTTP_404_SECONDS * streak)
                 elif timed_out:
-                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * max(1, streak))
                     reason = error_reason or "timeout"
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * max(1, streak))
                 else:
-                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * streak)
                     reason = error_reason or (f"http_{int(http_status)}" if http_status else "transport_error")
+                    cd_s = min(COOLDOWN_MAX_SECONDS, COOLDOWN_BASE_SECONDS * streak)
+
+                domain_until = 0.0
+                if dom:
+                    d_streak = min(10, self._domain_fail_streak.get(dom, 0) + 1)
+                    self._domain_fail_streak[dom] = d_streak
+                    self._domain_last_error[dom] = reason
+                    if d_streak >= DOMAIN_COOLDOWN_FAIL_THRESHOLD:
+                        mult = d_streak - DOMAIN_COOLDOWN_FAIL_THRESHOLD + 1
+                        dom_cd_s = min(COOLDOWN_MAX_SECONDS, DOMAIN_COOLDOWN_SECONDS * mult)
+                        domain_until = max(
+                            self._domain_cooldown_until.get(dom, 0.0),
+                            now_mono + dom_cd_s,
+                        )
+                        self._domain_cooldown_until[dom] = domain_until
+
+                if streak >= DOMAIN_COOLDOWN_FAIL_THRESHOLD:
+                    mult = streak - DOMAIN_COOLDOWN_FAIL_THRESHOLD + 1
+                    cd_s = max(cd_s, min(COOLDOWN_MAX_SECONDS, DOMAIN_COOLDOWN_SECONDS * mult))
+
                 self._source_cooldown_until[sid] = max(
                     self._source_cooldown_until.get(sid, 0.0),
                     now_mono + cd_s,
+                    domain_until,
                 )
                 self._source_last_error[sid] = reason
 
+    def _domain_cooldown_remaining_locked(self, dom: str, now_mono: float) -> float:
+        if not dom:
+            return 0.0
+        until = self._domain_cooldown_until.get(dom, 0.0)
+        if until <= 0.0:
+            return 0.0
+        if now_mono >= until:
+            self._domain_cooldown_until.pop(dom, None)
+            return 0.0
+        return until - now_mono
+
+    def is_domain_in_cooldown(self, domain_or_url: str) -> bool:
+        """Return True if ``domain_or_url`` is under automatic 10-minute domain cooldown."""
+        dom = _canonical_domain(domain_or_url)
+        if not dom:
+            return False
+        now_mono = _mono()
+        with self._lock:
+            return self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+
+    def get_domain_cooldown_remaining(self, domain_or_url: str) -> float:
+        """Return remaining automatic cooldown seconds for ``domain_or_url`` (0.0 if active/healthy)."""
+        dom = _canonical_domain(domain_or_url)
+        if not dom:
+            return 0.0
+        now_mono = _mono()
+        with self._lock:
+            return round(self._domain_cooldown_remaining_locked(dom, now_mono), 2)
+
+    def get_domain_runtime_metrics(self, domain_or_url: str) -> dict[str, Any]:
+        """Return failure streak and automatic 10-minute cooldown state for ``domain_or_url``."""
+        dom = _canonical_domain(domain_or_url)
+        now_mono = _mono()
+        with self._lock:
+            rem = self._domain_cooldown_remaining_locked(dom, now_mono)
+            return {
+                "domain": dom,
+                "fail_streak": self._domain_fail_streak.get(dom, 0) if dom else 0,
+                "in_cooldown": rem > 0.0,
+                "cooldown_remaining_s": round(rem, 2),
+                "last_error": self._domain_last_error.get(dom, "") if dom else "",
+            }
+
     def is_source_in_cooldown(self, source_id: str) -> bool:
-        """Return True if ``source_id`` is currently demoted in the circuit-breaker cooldown queue."""
+        """Return True if ``source_id`` or its domain is currently in circuit-breaker cooldown."""
         sid = self._canonical_source_id(source_id)
         if not sid:
             return False
+        now_mono = _mono()
         with self._lock:
             until = self._source_cooldown_until.get(sid, 0.0)
-            if until <= 0.0:
-                return False
-            if _mono() >= until:
-                self._source_cooldown_until.pop(sid, None)
-                return False
-            return True
+            src_active = False
+            if until > 0.0:
+                if now_mono >= until:
+                    self._source_cooldown_until.pop(sid, None)
+                else:
+                    src_active = True
+            dom = self._source_domain_locked(sid)
+            dom_active = self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+            return src_active or dom_active
 
     def get_source_runtime_metrics(self, source_id: str) -> dict[str, Any]:
-        """Return EWMA latency, fail streak, and circuit-breaker cooldown state for ``source_id``."""
+        """Return EWMA latency, fail streak, and source/domain cooldown state for ``source_id``."""
         sid = self._canonical_source_id(source_id)
         now_mono = _mono()
         with self._lock:
             until = self._source_cooldown_until.get(sid, 0.0)
-            rem = max(0.0, until - now_mono) if until > now_mono else 0.0
-            if until > 0.0 and rem <= 0.0:
+            src_rem = max(0.0, until - now_mono) if until > now_mono else 0.0
+            if until > 0.0 and src_rem <= 0.0:
                 self._source_cooldown_until.pop(sid, None)
+            dom = self._source_domain_locked(sid)
+            dom_rem = self._domain_cooldown_remaining_locked(dom, now_mono)
+            eff_rem = max(src_rem, dom_rem)
             return {
                 "source_id": sid,
+                "domain": dom,
                 "ema_ms": self._source_latency_ema.get(sid),
                 "fail_streak": self._source_fail_streak.get(sid, 0),
-                "in_cooldown": rem > 0.0,
-                "cooldown_remaining_s": round(rem, 2),
-                "last_error": self._source_last_error.get(sid, ""),
+                "domain_fail_streak": self._domain_fail_streak.get(dom, 0) if dom else 0,
+                "in_cooldown": eff_rem > 0.0,
+                "domain_in_cooldown": dom_rem > 0.0,
+                "cooldown_remaining_s": round(eff_rem, 2),
+                "domain_cooldown_remaining_s": round(dom_rem, 2),
+                "last_error": self._source_last_error.get(sid, "") or (self._domain_last_error.get(dom, "") if dom else ""),
             }
 
     def _source_exec_sort_key_locked(
@@ -2976,9 +3131,12 @@ class EbookHubService:
         preset_latency_ms: int | None = None,
         default_ms: float = 1800.0,
     ) -> tuple[int, float, int]:
+        now_mono = _mono()
         fails = self._source_fail_streak.get(sid, 0)
         cooldown_until = self._source_cooldown_until.get(sid, 0.0)
-        in_cooldown = cooldown_until > _mono()
+        dom = self._source_domain_locked(sid)
+        dom_cooling = self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+        in_cooldown = (cooldown_until > now_mono) or dom_cooling
         hl = self._health_state.get(sid)
         hl_status = str(hl.get("status") or "").lower() if isinstance(hl, dict) else ""
         hl_lat = hl.get("latency_ms") if isinstance(hl, dict) else None
@@ -2999,6 +3157,160 @@ class EbookHubService:
         elif fails == 1 or hl_status == "degraded":
             tier = 1
         return (tier, score_ms, -int(weight))
+
+    @staticmethod
+    def _partition_ranked_search_waves(
+        ranked_entries: list[tuple[tuple[int, float, int], str, Any, str, bool]],
+        *,
+        target_sid: str = "",
+        wave_a_limit: int = WAVE_A_SOURCE_COUNT,
+        low_latency_ms: float = WAVE_A_LOW_LATENCY_MS,
+    ) -> tuple[list[tuple[str, Any, str]], list[tuple[str, Any, str]], list[str]]:
+        """Split ranked sources into (wave_a_fast, wave_b_slow, cooldown_skipped_sids).
+
+        - Healthy low-latency sources (tier == 0 and score_ms <= low_latency_ms) run first in Wave-A.
+        - Slower healthy / degraded / single-fail probe sources run concurrently in Wave-B.
+        - Domains under automatic 10-minute cooldown are skipped during federated searches (never deleted),
+          falling back to Wave-B probes only if every configured source is cooling or explicitly targeted.
+        """
+        cap_a = max(1, int(wave_a_limit or WAVE_A_SOURCE_COUNT))
+        lat_cap = max(50.0, float(low_latency_ms or WAVE_A_LOW_LATENCY_MS))
+
+        cooldown_skipped: list[str] = []
+        active_entries: list[tuple[tuple[int, float, int], str, Any, str, bool]] = []
+        for entry in ranked_entries:
+            if not target_sid and entry[4]:
+                cooldown_skipped.append(entry[3])
+            else:
+                active_entries.append(entry)
+
+        if not active_entries and ranked_entries:
+            active_entries = list(ranked_entries)
+            cooldown_skipped = []
+
+        wave_a: list[tuple[str, Any, str]] = []
+        wave_a_sids: set[str] = set()
+
+        fast_healthy = [e for e in active_entries if e[0][0] == 0 and e[0][1] <= lat_cap]
+        fast_legado = [e for e in fast_healthy if e[1] == "legado"]
+        fast_public = [e for e in fast_healthy if e[1] == "public"]
+
+        if fast_legado and fast_public:
+            pub_reserve = min(2, max(1, cap_a // 3), len(fast_public))
+            leg_quota = max(1, cap_a - pub_reserve)
+            for e in fast_legado[:leg_quota]:
+                wave_a.append((e[1], e[2], e[3]))
+                wave_a_sids.add(e[3])
+            for e in fast_public[:pub_reserve]:
+                if e[3] not in wave_a_sids:
+                    wave_a.append((e[1], e[2], e[3]))
+                    wave_a_sids.add(e[3])
+        for e in fast_healthy:
+            if len(wave_a) >= cap_a:
+                break
+            if e[3] not in wave_a_sids:
+                wave_a.append((e[1], e[2], e[3]))
+                wave_a_sids.add(e[3])
+
+        # Fallback only if zero low-latency healthy sources exist (e.g. brand-new cold pool without latency hints)
+        if not wave_a:
+            fallback_cap = min(cap_a, WAVE1_SOURCE_COUNT)
+            non_cool = [e for e in active_entries if e[0][0] < 3]
+            fb_legado = [e for e in non_cool if e[1] == "legado"]
+            fb_public = [e for e in non_cool if e[1] == "public"]
+            if fb_legado and fb_public:
+                for e in fb_legado[: max(1, fallback_cap - 2)]:
+                    wave_a.append((e[1], e[2], e[3]))
+                    wave_a_sids.add(e[3])
+                for e in fb_public[: max(1, fallback_cap - len(wave_a))]:
+                    if e[3] not in wave_a_sids:
+                        wave_a.append((e[1], e[2], e[3]))
+                        wave_a_sids.add(e[3])
+            for e in non_cool:
+                if len(wave_a) >= fallback_cap:
+                    break
+                if e[3] not in wave_a_sids:
+                    wave_a.append((e[1], e[2], e[3]))
+                    wave_a_sids.add(e[3])
+            if not wave_a:
+                for e in active_entries[:fallback_cap]:
+                    wave_a.append((e[1], e[2], e[3]))
+                    wave_a_sids.add(e[3])
+
+        wave_b: list[tuple[str, Any, str]] = [
+            (e[1], e[2], e[3]) for e in active_entries if e[3] not in wave_a_sids
+        ]
+        return wave_a, wave_b, cooldown_skipped
+
+    def plan_search_waves(
+        self,
+        *,
+        source_id: str = "",
+        wave_a_limit: int = WAVE_A_SOURCE_COUNT,
+        low_latency_ms: float = WAVE_A_LOW_LATENCY_MS,
+    ) -> dict[str, list[str]]:
+        """Inspect tiered Wave-A / Wave-B / domain-cooldown scheduling for enabled search sources."""
+        self._ensure_loaded()
+        target_sid = self._canonical_source_id(source_id)
+        spec_weight_by_id = {row[0]: int(row[6]) for row in _ALL_PUBLIC_PROVIDER_SPECS}
+        now_mono = _mono()
+        ranked_entries: list[tuple[tuple[int, float, int], str, Any, str, bool]] = []
+        with self._lock:
+            for cfg in self._all_legado_configs_locked():
+                sid = cfg["source_id"]
+                if target_sid and sid != target_sid:
+                    continue
+                if not self._is_enabled_locked(sid, bool(cfg.get("enabled", True))):
+                    continue
+                if not str(cfg.get("searchUrl") or "").strip():
+                    continue
+                skey = self._source_exec_sort_key_locked(
+                    sid,
+                    weight=int(c_w if (c_w := cfg.get("weight")) is not None else 50),
+                    preset_latency_ms=cfg.get("preset_latency_ms", cfg.get("latency_ms")),
+                )
+                dom = self._source_domain_locked(sid)
+                dom_cool = self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+                ranked_entries.append((skey, "legado", cfg, sid, dom_cool))
+            if self._include_public:
+                for sid, *_ in _ALL_PUBLIC_PROVIDER_SPECS:
+                    if target_sid and sid != target_sid:
+                        continue
+                    if sid in self._public_providers and self._is_enabled_locked(sid, True):
+                        skey = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=spec_weight_by_id.get(sid, 75),
+                            preset_latency_ms=_OPEN_CATALOG_PRESET_LATENCY_MS.get(sid),
+                            default_ms=950.0,
+                        )
+                        dom = self._source_domain_locked(sid)
+                        dom_cool = self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+                        ranked_entries.append((skey, "public", sid, sid, dom_cool))
+                for sid, (row, _) in self._opds_providers.items():
+                    if target_sid and sid != target_sid:
+                        continue
+                    if self._is_enabled_locked(sid, bool(row.get("enabled", True))):
+                        skey = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=65,
+                            preset_latency_ms=None,
+                            default_ms=1100.0,
+                        )
+                        dom = self._source_domain_locked(sid)
+                        dom_cool = self._domain_cooldown_remaining_locked(dom, now_mono) > 0.0
+                        ranked_entries.append((skey, "public", sid, sid, dom_cool))
+        ranked_entries.sort(key=lambda entry: entry[0])
+        wave_a, wave_b, skipped = self._partition_ranked_search_waves(
+            ranked_entries,
+            target_sid=target_sid,
+            wave_a_limit=wave_a_limit,
+            low_latency_ms=low_latency_ms,
+        )
+        return {
+            "wave_a": [sid for _, _, sid in wave_a],
+            "wave_b": [sid for _, _, sid in wave_b],
+            "cooldown_skipped": skipped,
+        }
 
     @staticmethod
     def _discover_cache_key(cat_key: str, target_sid: str, page: int) -> str:
@@ -3541,6 +3853,7 @@ class EbookHubService:
         per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.0
 
         legado_tasks: list[tuple[int, dict, str, str]] = []
+        now_browse_mono = _mono()
         with self._lock:
             enabled_legado = [
                 cfg
@@ -3548,6 +3861,17 @@ class EbookHubService:
                 if self._is_enabled_locked(cfg["source_id"], bool(cfg.get("enabled", True)))
                 and (not target_sid or cfg["source_id"] == target_sid)
             ]
+            if not target_sid:
+                non_dom_cooled = [
+                    cfg
+                    for cfg in enabled_legado
+                    if self._domain_cooldown_remaining_locked(
+                        self._source_domain_locked(cfg["source_id"]), now_browse_mono
+                    )
+                    <= 0.0
+                ]
+                if non_dom_cooled:
+                    enabled_legado = non_dom_cooled
             enabled_legado.sort(
                 key=lambda c: self._source_exec_sort_key_locked(
                     c["source_id"],
@@ -3958,8 +4282,10 @@ class EbookHubService:
         cancel=None,
         on_partial: Callable[[list[dict], dict[str, int], int, int], None] | None = None,
         fast_budget_s: float | None = None,
+        wave_a_timeout_s: float = WAVE_A_TIMEOUT_S,
+        wave_b_timeout_s: float = WAVE_B_TIMEOUT_S,
     ) -> dict:
-        """Fan out search concurrently across enabled Legado sources and public-domain providers."""
+        """Fan out tiered Wave-A (fast healthy) / Wave-B (slower) search concurrently across enabled sources."""
         t0 = time.perf_counter()
         cancel_fn = _make_cancel_fn(cancel)
         cleaned_query = " ".join(str(query or "").replace("\x00", "").split())
@@ -3972,15 +4298,18 @@ class EbookHubService:
         safe_page = max(1, int(page or 1))
         pool_workers = max(1, min(int(max_workers or DEFAULT_SEARCH_MAX_WORKERS), 24))
 
+        eff_wave_a_to = max(0.3, float(wave_a_timeout_s or WAVE_A_TIMEOUT_S))
+        eff_wave_b_to = max(eff_wave_a_to, float(wave_b_timeout_s or WAVE_B_TIMEOUT_S))
         effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=FAST_SEARCH_BUDGET_S)
         deadline_mono = (_mono() + effective_budget) if effective_budget is not None else None
-        per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.5
 
         spec_weight_by_id = {row[0]: int(row[6]) for row in _ALL_PUBLIC_PROVIDER_SPECS}
         legado_targets: list[dict] = []
         public_targets: list[str] = []
         legado_keys: dict[str, tuple[int, float, int]] = {}
         public_keys: dict[str, tuple[int, float, int]] = {}
+        domain_cooled_sids: set[str] = set()
+        now_plan_mono = _mono()
 
         with self._lock:
             for cfg in self._all_legado_configs_locked():
@@ -3997,6 +4326,9 @@ class EbookHubService:
                     weight=int(c_w if (c_w := cfg.get("weight")) is not None else 50),
                     preset_latency_ms=cfg.get("preset_latency_ms", cfg.get("latency_ms")),
                 )
+                dom = self._source_domain_locked(sid)
+                if self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0:
+                    domain_cooled_sids.add(sid)
 
             if self._include_public:
                 for sid, *_ in _ALL_PUBLIC_PROVIDER_SPECS:
@@ -4010,6 +4342,9 @@ class EbookHubService:
                             preset_latency_ms=_OPEN_CATALOG_PRESET_LATENCY_MS.get(sid),
                             default_ms=950.0,
                         )
+                        dom = self._source_domain_locked(sid)
+                        if self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0:
+                            domain_cooled_sids.add(sid)
                 for sid, (row, _) in self._opds_providers.items():
                     if target_sid and sid != target_sid:
                         continue
@@ -4021,17 +4356,28 @@ class EbookHubService:
                             preset_latency_ms=None,
                             default_ms=1100.0,
                         )
+                        dom = self._source_domain_locked(sid)
+                        if self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0:
+                            domain_cooled_sids.add(sid)
 
             # Rank fast healthy sources first via EWMA latency & cooldown tier (never delete sources)
             legado_targets.sort(key=lambda c: legado_keys[c["source_id"]])
             public_targets.sort(key=lambda sid: public_keys[sid])
 
-        total_tasks = len(legado_targets) + len(public_targets)
-        if total_tasks == 0:
+        total_configured = len(legado_targets) + len(public_targets)
+        if total_configured == 0:
             return {
                 "items": [],
                 "source_counts": {},
                 "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+                "wave_schedule": {
+                    "wave_a": [],
+                    "wave_b": [],
+                    "cooldown_skipped": [],
+                    "wave_a_timeout_s": eff_wave_a_to,
+                    "wave_b_timeout_s": eff_wave_b_to,
+                    "wave_a_elapsed_ms": 0,
+                },
             }
 
         source_counts: dict[str, int] = {
@@ -4076,53 +4422,68 @@ class EbookHubService:
             merged_now.sort(key=_relevance_key)
             return merged_now
 
-        # Two-Wave schedule:
-        # - Wave-1 (Top-6 fastest healthy non-cooldown sources) runs first with zero queue contention
-        # - Wave-2 dispatches remaining healthy sources, followed by tier=3 cooldown stragglers at the tail
-        all_ranked: list[tuple[tuple[int, float, int], str, Any, str]] = [
-            *((legado_keys[cfg["source_id"]], "legado", cfg, cfg["source_id"]) for cfg in legado_targets),
-            *((public_keys[sid], "public", sid, sid) for sid in public_targets),
+        # Tiered Two-Wave schedule:
+        # - Wave-A: healthy low-latency sources run first with timeout=2.2s and zero queue contention
+        # - Wave-B: slower / degraded / single-fail probe sources dispatch concurrently right behind Wave-A
+        # - Repeatedly failing domains (>= 2 consecutive failures) are bypassed automatically for 10 minutes
+        all_ranked: list[tuple[tuple[int, float, int], str, Any, str, bool]] = [
+            *(
+                (legado_keys[cfg["source_id"]], "legado", cfg, cfg["source_id"], cfg["source_id"] in domain_cooled_sids)
+                for cfg in legado_targets
+            ),
+            *(
+                (public_keys[sid], "public", sid, sid, sid in domain_cooled_sids)
+                for sid in public_targets
+            ),
         ]
         all_ranked.sort(key=lambda entry: entry[0])
 
-        wave1_tasks: list[tuple[str, Any]] = []
-        wave1_sids: set[str] = set()
-        healthy_legado = [e for e in all_ranked if e[1] == "legado" and e[0][0] == 0]
-        healthy_public = [e for e in all_ranked if e[1] == "public" and e[0][0] == 0]
-        if healthy_legado and healthy_public:
-            for e in healthy_legado[:4]:
-                wave1_tasks.append((e[1], e[2]))
-                wave1_sids.add(e[3])
-            for e in healthy_public[: max(1, WAVE1_SOURCE_COUNT - len(wave1_tasks))]:
-                if e[3] not in wave1_sids:
-                    wave1_tasks.append((e[1], e[2]))
-                    wave1_sids.add(e[3])
-        for e in all_ranked:
-            if len(wave1_tasks) >= WAVE1_SOURCE_COUNT:
-                break
-            if e[0][0] < 3 and e[3] not in wave1_sids:
-                wave1_tasks.append((e[1], e[2]))
-                wave1_sids.add(e[3])
-        if not wave1_tasks:
-            for e in all_ranked[:WAVE1_SOURCE_COUNT]:
-                wave1_tasks.append((e[1], e[2]))
-                wave1_sids.add(e[3])
-
-        wave2_tasks: list[tuple[str, Any]] = [
-            (e[1], e[2]) for e in all_ranked if e[3] not in wave1_sids
-        ]
+        wave_a_tasks, wave_b_tasks, cooldown_skipped = self._partition_ranked_search_waves(
+            all_ranked,
+            target_sid=target_sid,
+            wave_a_limit=WAVE_A_SOURCE_COUNT,
+            low_latency_ms=WAVE_A_LOW_LATENCY_MS,
+        )
+        wave_a_sids = [sid for _, _, sid in wave_a_tasks]
+        wave_b_sids = [sid for _, _, sid in wave_b_tasks]
+        total_tasks = len(wave_a_tasks) + len(wave_b_tasks)
 
         wave_cancel_ev = threading.Event()
         effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
         started_at: dict[str, float] = {}
+        recorded_sids: set[str] = set()
         started_lock = threading.Lock()
         finished_sids: set[str] = set()
         responded_count = 0
+        wave_a_done_count = 0
+        wave_a_elapsed_ms: int | None = None
         search_start_mono = _mono()
         last_partial_ts = search_start_mono
         last_partial_hits = -1
         last_partial_responded = -1
         first_partial_sent = False
+
+        def _mark_recorded(sid: str) -> None:
+            with started_lock:
+                recorded_sids.add(sid)
+
+        def _resolve_wave_timeout(wave: str, in_cd: bool) -> tuple[float, float | None]:
+            if wave == "A":
+                base_to = eff_wave_a_to
+                if deadline_mono is not None and effective_budget is not None and effective_budget < base_to:
+                    eff_to = min(base_to, max(0.25, deadline_mono - _mono()))
+                else:
+                    eff_to = base_to
+                wave_dl = _mono() + eff_to
+                eff_dl = min(deadline_mono, wave_dl) if deadline_mono is not None else wave_dl
+                return eff_to, eff_dl
+
+            base_to = min(eff_wave_b_to, 1.15) if in_cd else eff_wave_b_to
+            if deadline_mono is not None:
+                rem = max(0.25, deadline_mono - _mono())
+                eff_to = min(base_to, rem)
+                return eff_to, deadline_mono
+            return base_to, None
 
         def _maybe_emit_partial(*, force: bool = False) -> None:
             nonlocal last_partial_ts, last_partial_hits, last_partial_responded, first_partial_sent
@@ -4141,6 +4502,7 @@ class EbookHubService:
                 if (
                     total_raw_hits >= PARTIAL_MIN_FIRST_HITS
                     or (now - search_start_mono) >= PARTIAL_FIRST_DEADLINE_S
+                    or (len(wave_a_tasks) > 0 and wave_a_done_count >= len(wave_a_tasks))
                 ):
                     should_emit = True
             elif not should_emit and (now - last_partial_ts) >= PARTIAL_EMIT_INTERVAL_S and responded_count > 0:
@@ -4158,7 +4520,7 @@ class EbookHubService:
             except Exception as exc:
                 _log.debug("并发检索 on_partial 回调跳过: %s", exc)
 
-        def _search_legado(cfg: dict) -> tuple[str, list[dict]]:
+        def _search_legado(cfg: dict, wave: str) -> tuple[str, list[dict]]:
             sid = cfg["source_id"]
             if effective_cancel():
                 return sid, []
@@ -4167,11 +4529,13 @@ class EbookHubService:
                 started_at[sid] = t_start
             try:
                 in_cd = self.is_source_in_cooldown(sid)
-                src_to = min(per_source_timeout, 1.15) if in_cd else per_source_timeout
+                src_to, task_dl = _resolve_wave_timeout(wave, in_cd)
                 engine = self._make_interactive_legado_engine(
                     cfg,
                     cancel_fn=effective_cancel,
-                    deadline_mono=deadline_mono,
+                    deadline_mono=task_dl,
+                    connect_timeout=min(FAST_CONNECT_TIMEOUT_S, src_to),
+                    read_timeout=src_to,
                 )
                 hits = engine.search(
                     cleaned_query,
@@ -4187,6 +4551,7 @@ class EbookHubService:
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
                 err_code = int(getattr(engine, "last_status_code", 0) or 0)
                 err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                _mark_recorded(sid)
                 if err_code >= 400 or err_kind == "antibot_challenge":
                     self._record_source_timing(
                         sid,
@@ -4207,6 +4572,7 @@ class EbookHubService:
                         or isinstance(exc, TimeoutError)
                         or "timeout" in type(exc).__name__.lower()
                     )
+                    _mark_recorded(sid)
                     self._record_source_timing(
                         sid,
                         (time.perf_counter() - t_start) * 1000.0,
@@ -4216,18 +4582,15 @@ class EbookHubService:
                     )
                 raise
 
-        def _search_public(sid: str) -> tuple[str, list[dict]]:
+        def _search_public(sid: str, wave: str) -> tuple[str, list[dict]]:
             if effective_cancel():
                 return sid, []
             t_start = time.perf_counter()
             with started_lock:
                 started_at[sid] = t_start
             try:
-                rem_to = per_source_timeout
-                if deadline_mono is not None:
-                    rem_to = min(FAST_READ_TIMEOUT_S, max(0.3, deadline_mono - _mono()))
-                if self.is_source_in_cooldown(sid):
-                    rem_to = min(rem_to, 1.15)
+                in_cd = self.is_source_in_cooldown(sid)
+                rem_to, _ = _resolve_wave_timeout(wave, in_cd)
                 out = self._query_single_public_provider(
                     sid,
                     cleaned_query,
@@ -4236,6 +4599,7 @@ class EbookHubService:
                     timeout=rem_to,
                     cancel_fn=effective_cancel,
                 )
+                _mark_recorded(sid)
                 self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
                 return sid, out
             except Exception as exc:
@@ -4245,6 +4609,7 @@ class EbookHubService:
                         or isinstance(exc, TimeoutError)
                         or "timeout" in type(exc).__name__.lower()
                     )
+                    _mark_recorded(sid)
                     self._record_source_timing(
                         sid,
                         (time.perf_counter() - t_start) * 1000.0,
@@ -4255,30 +4620,33 @@ class EbookHubService:
                 raise
 
         pool = ThreadPoolExecutor(
-            max_workers=min(pool_workers, total_tasks),
+            max_workers=max(1, min(pool_workers, total_tasks)),
             thread_name_prefix="ebook-search",
         )
         try:
-            fut_to_sid: dict[Any, str] = {}
+            fut_to_meta: dict[Any, tuple[str, str]] = {}
 
-            def _submit_wave(wave: list[tuple[str, Any]]) -> set[Any]:
+            def _submit_wave(wave_items: list[tuple[str, Any, str]], wave_tag: str) -> set[Any]:
                 submitted: set[Any] = set()
-                for kind, task_payload in wave:
+                for kind, task_payload, sid in wave_items:
                     if kind == "legado":
-                        fut = pool.submit(_search_legado, task_payload)
-                        fut_to_sid[fut] = task_payload["source_id"]
+                        fut = pool.submit(_search_legado, task_payload, wave_tag)
                     else:
-                        fut = pool.submit(_search_public, task_payload)
-                        fut_to_sid[fut] = task_payload
+                        fut = pool.submit(_search_public, task_payload, wave_tag)
+                    fut_to_meta[fut] = (sid, wave_tag)
                     submitted.add(fut)
                 return submitted
 
             def _drain_completed(done_futs: set[Any]) -> None:
-                nonlocal responded_count
+                nonlocal responded_count, wave_a_done_count, wave_a_elapsed_ms
                 for fut in done_futs:
-                    sid = fut_to_sid[fut]
+                    sid, wave_tag = fut_to_meta[fut]
                     finished_sids.add(sid)
                     responded_count += 1
+                    if wave_tag == "A":
+                        wave_a_done_count += 1
+                        if wave_a_elapsed_ms is None and wave_a_done_count >= len(wave_a_tasks):
+                            wave_a_elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
                     try:
                         _, cards = fut.result()
                         source_counts[sid] = len(cards)
@@ -4288,25 +4656,25 @@ class EbookHubService:
                         source_counts[sid] = 0
                         cards_by_source[sid] = []
 
-            # Wave-1: Top-6 fastest healthy sources get priority headstart
-            pending = _submit_wave(wave1_tasks)
-            if wave2_tasks and pending and not _is_cancelled(cancel_fn):
-                headstart_s = WAVE1_HEADSTART_S
+            # Wave-A: Healthy low-latency sources get immediate priority headstart with timeout=2.2s
+            pending = _submit_wave(wave_a_tasks, "A")
+            if wave_b_tasks and pending and not _is_cancelled(cancel_fn):
+                headstart_s = WAVE_A_HEADSTART_S
                 if deadline_mono is not None:
                     headstart_s = min(headstart_s, max(0.01, (deadline_mono - _mono()) * 0.18))
-                done_w1, pending = futures_wait(
+                done_wa, pending = futures_wait(
                     pending,
                     timeout=headstart_s,
                     return_when=FIRST_COMPLETED,
                 )
-                if done_w1:
-                    _drain_completed(done_w1)
+                if done_wa:
+                    _drain_completed(done_wa)
                     _maybe_emit_partial(force=False)
 
-            # Wave-2: Fan out remaining sources (with cooldown stragglers strictly at the tail)
-            if wave2_tasks and not _is_cancelled(cancel_fn):
+            # Wave-B: Dispatch slower sources concurrently right behind Wave-A
+            if wave_b_tasks and not _is_cancelled(cancel_fn):
                 if deadline_mono is None or _mono() < deadline_mono:
-                    pending.update(_submit_wave(wave2_tasks))
+                    pending.update(_submit_wave(wave_b_tasks, "B"))
 
             while pending:
                 if _is_cancelled(cancel_fn):
@@ -4340,17 +4708,26 @@ class EbookHubService:
                     unfinished = [
                         (sid, (now_pc - st) * 1000.0)
                         for sid, st in started_at.items()
-                        if sid not in finished_sids
+                        if sid not in finished_sids and sid not in recorded_sids
                     ]
                 for sid, dt_ms in unfinished:
                     self._record_source_timing(sid, dt_ms, ok=False, timed_out=True)
             pool.shutdown(wait=False, cancel_futures=True)
 
         merged = _build_merged_snapshot()
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         return {
             "items": merged,
             "source_counts": source_counts,
-            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "elapsed_ms": elapsed_ms,
+            "wave_schedule": {
+                "wave_a": wave_a_sids,
+                "wave_b": wave_b_sids,
+                "cooldown_skipped": cooldown_skipped,
+                "wave_a_timeout_s": eff_wave_a_to,
+                "wave_b_timeout_s": eff_wave_b_to,
+                "wave_a_elapsed_ms": wave_a_elapsed_ms if wave_a_elapsed_ms is not None else elapsed_ms,
+            },
         }
 
     @staticmethod
@@ -4916,6 +5293,7 @@ class EbookHubService:
                 )
                 dt_ms = int(round((time.perf_counter() - t0) * 1000))
                 count = len(cards)
+                self._record_source_timing(sid, dt_ms, ok=True)
                 return sid, {
                     "source_id": sid,
                     "name": disp_name,
@@ -4927,6 +5305,13 @@ class EbookHubService:
                     "checked_at": time.time(),
                 }
             except Exception as exc:
+                self._record_source_timing(
+                    sid,
+                    (time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    timed_out=isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower(),
+                    error_reason=type(exc).__name__,
+                )
                 return sid, {
                     "source_id": sid,
                     "name": disp_name,
@@ -5113,9 +5498,15 @@ def shared_ebook_hub() -> EbookHubService:
 
 
 __all__ = [
+    "DOMAIN_COOLDOWN_FAIL_THRESHOLD",
+    "DOMAIN_COOLDOWN_SECONDS",
     "EbookHubService",
     "LEGADO_DEFAULT_FORMATS",
     "MAX_CUSTOM_IMPORT_BYTES",
     "MAX_CUSTOM_SOURCES",
+    "WAVE_A_LOW_LATENCY_MS",
+    "WAVE_A_SOURCE_COUNT",
+    "WAVE_A_TIMEOUT_S",
+    "WAVE_B_TIMEOUT_S",
     "shared_ebook_hub",
 ]
