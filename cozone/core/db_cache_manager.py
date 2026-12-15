@@ -48,7 +48,12 @@ SECTION_SUBFOLDERS: dict[str, str] = {
     "vhub": "聚合视频",
     "p5vod": "精选专线",
     "comic": "漫画",
+    "detail": "详情",
     "javdb": "影库视频",
+}
+
+SECTION_FILTER_ALIASES: dict[str, frozenset[str]] = {
+    "detail": frozenset({"detail", "javdb"}),
 }
 
 _STATE_SCHEMA_VERSION = 1
@@ -592,6 +597,30 @@ def resolve_default_cache_dir() -> Path:
     return Path(settings.app_dir()) / "portal_cache"
 
 
+def query_free_disk_bytes(path: str | Path) -> int | None:
+    """Return free bytes on the filesystem backing ``path`` (walking up missing parents), or ``None``."""
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    try:
+        cur = Path(raw)
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        usage = shutil.disk_usage(cur)
+        free_raw = getattr(usage, "free", None)
+        if free_raw is None and isinstance(usage, (tuple, list)) and len(usage) >= 3:
+            free_raw = usage[2]
+        if free_raw is None:
+            return None
+        free_val = int(free_raw)
+        return free_val if free_val >= 0 else None
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 class PortalCacheManager:
     """Thread-safe local download & offline cache manager for portal video and comic sections."""
 
@@ -735,6 +764,10 @@ class PortalCacheManager:
             return Path(configured)
         return resolve_default_cache_dir()
 
+    def effective_free_disk_bytes(self, custom_dir: str = "") -> int | None:
+        """Return free disk bytes on the drive backing the effective cache directory."""
+        return query_free_disk_bytes(self.effective_output_dir(custom_dir))
+
     @staticmethod
     def _snapshot(task: PortalCacheTask) -> PortalCacheTask:
         return replace(task, headers=dict(task.headers))
@@ -750,7 +783,11 @@ class PortalCacheManager:
         with self._lock:
             items = [self._snapshot(t) for t in self._tasks.values()]
         if sec and sec != "all":
-            items = [t for t in items if t.section_key.lower() == sec]
+            alias_keys = SECTION_FILTER_ALIASES.get(sec)
+            if alias_keys is not None:
+                items = [t for t in items if t.section_key.lower() in alias_keys]
+            else:
+                items = [t for t in items if t.section_key.lower() == sec]
         if sf and sf != "all":
             if sf == "active":
                 items = [t for t in items if t.status in {"queued", "running", "paused"}]
@@ -2931,7 +2968,9 @@ __all__ = [
     "PortalCacheManager",
     "PortalCacheSettings",
     "PortalCacheTask",
+    "SECTION_FILTER_ALIASES",
     "SECTION_SUBFOLDERS",
+    "query_free_disk_bytes",
     "reset_shared_portal_cache_manager",
     "resolve_default_cache_dir",
     "shared_portal_cache_manager",
