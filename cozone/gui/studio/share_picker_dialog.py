@@ -5,7 +5,6 @@ from collections import defaultdict
 import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, SIGNAL, Qt, Signal
-from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -25,6 +24,12 @@ from PySide6.QtWidgets import (
 from ...core.netdisk_preview import SharePreview, list_share_files
 from ..qthreads import FnWorker, release
 from ..task_model import fmt_bytes
+from .page_sniff import (
+    _contrast_ratio,
+    _ensure_wcag_fg,
+    _rel_luminance,
+    _set_label_fg,
+)
 from .theme import apply_windows_titlebar, studio_theme
 from .widgets import (
     EmptyState,
@@ -69,52 +74,6 @@ _RES_P_RE = re.compile(r"(?<!\d)(2160|1440|1080|720|480)p(?![a-z0-9])", re.I)
 _RES_4K_RE = re.compile(r"(?<![a-z0-9])(?:4k|uhd)(?![a-z0-9])", re.I)
 _RES_DIM_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\d)", re.I)
 _AD_SMALL_BYTES = 64 * 1024
-
-
-def _rel_luminance(hex_color: str) -> float:
-    c = QColor(hex_color)
-    rgb = (c.redF(), c.greenF(), c.blueF())
-    lin = tuple(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb)
-    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
-
-
-def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
-    l1, l2 = _rel_luminance(fg_hex), _rel_luminance(bg_hex)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...], min_ratio: float = 4.5) -> str:
-    if all(_contrast_ratio(fg_hex, bg) >= min_ratio for bg in bg_hexes):
-        return QColor(fg_hex).name()
-    bg_dark = _rel_luminance(bg_hexes[0]) < 0.5
-    target = QColor("#ffffff" if bg_dark else "#09090b")
-    base = QColor(fg_hex)
-    lo, hi = 0.0, 1.0
-    best = target
-    for _ in range(16):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(base.red() + (target.red() - base.red()) * mid)),
-            int(round(base.green() + (target.green() - base.green()) * mid)),
-            int(round(base.blue() + (target.blue() - base.blue()) * mid)),
-        )
-        if all(_contrast_ratio(cand.name(), bg) >= min_ratio for bg in bg_hexes):
-            best = cand
-            hi = mid
-        else:
-            lo = mid
-    return best.name()
-
-
-def _set_label_fg(label: QLabel | None, hex_color: str) -> None:
-    if label is None:
-        return
-    pal = label.palette()
-    col = QColor(hex_color)
-    pal.setColor(QPalette.ColorRole.WindowText, col)
-    pal.setColor(QPalette.ColorRole.Text, col)
-    label.setPalette(pal)
 
 
 def _display_file_path(f) -> str:

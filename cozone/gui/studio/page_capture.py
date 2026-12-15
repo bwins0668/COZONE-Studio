@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 
 from PySide6.QtCore import QObject, QSettings, SIGNAL, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
@@ -58,6 +59,133 @@ _QUEUE_STATUS_ORDER = {
 }
 
 _MAGNET_CODE_KEYS = frozenset({"bt", "github", "huggingface", "sites"})
+
+_NOISE_STOP = (
+    r"(?:https?://|magnet:\?|ed2k://|thunder://|flashget://|qqdl://|"
+    r"提取码|访问码|提取密码|访问密码|密码|口令|pwd\s*=|code\s*=)"
+)
+_NOISE_TAIL = rf"(?:(?!{_NOISE_STOP})[^\n\r，。！？,!])"
+_NOISE_SPAN = rf"(?:(?!{_NOISE_STOP})[^\n\r])"
+_SHARE_COPY_NOISE_RE = re.compile(
+    rf"(?:"
+    rf"(?:长按)?复制(?:这段|此段|本段|以上|上面|下面|此)?(?:话|内容|文字|条消息|消息|链接|口令)"
+    rf"{_NOISE_SPAN}{{0,48}}?打开{_NOISE_TAIL}{{0,36}}"
+    rf"(?:[，,\s]*(?:操作更方便哦?|即可查看|直接观看|点击链接即可保存)[！!。]?)?"
+    rf"|(?:长按)?复制(?:这段|此段|本段|此)(?:话|内容|文字|条消息|消息|链接|口令){_NOISE_TAIL}{{0,36}}"
+    rf"|--+\s*来自{_NOISE_SPAN}{{1,40}}?(?:网盘|App|APP|分享){_NOISE_TAIL}{{0,20}}"
+    rf"|打开(?:「[^」\n\r]{{1,20}}」|【[^】\n\r]{{1,20}}】|{_NOISE_TAIL}{{1,16}}?(?:App|APP|客户端))"
+    rf"{_NOISE_TAIL}{{0,24}}?(?:即可查看|直接观看|搜索|操作更方便哦?){_NOISE_TAIL}{{0,16}}"
+    rf"|点击链接即可保存[。！!？?]?"
+    rf"|通过网盘分享的文件[：:]{_NOISE_TAIL}{{0,80}}"
+    rf"|我用{_NOISE_TAIL}{{1,16}}?网盘分享了{_NOISE_TAIL}{{1,48}}"
+    rf")",
+    re.IGNORECASE,
+)
+
+
+def _has_share_copy_noise(raw_text: str) -> bool:
+    return bool(_SHARE_COPY_NOISE_RE.search(str(raw_text or "")))
+
+
+def _strip_share_copy_noise(raw_text: str) -> str:
+    """Strip social/chat share copy boilerplate while preserving every URL and passcode."""
+    text = str(raw_text or "")
+    if not text.strip():
+        return ""
+    stripped = _SHARE_COPY_NOISE_RE.sub(" ", text)
+    cleaned_lines: list[str] = []
+    for ln in stripped.splitlines():
+        compact = ln.strip(" \t\r，。！？,!；;")
+        if compact:
+            cleaned_lines.append(compact)
+    return "\n".join(cleaned_lines)
+
+
+def extract_smart_paste_links(raw_text: str) -> list[tuple[str, str]]:
+    """Strip chat/social copy noise and pair each extracted URL with its share passcode."""
+    raw = str(raw_text or "")
+    if not raw.strip():
+        return []
+    cleaned = _strip_share_copy_noise(raw)
+    if not cleaned.strip():
+        return []
+
+    from ...core.share_extract import deobfuscate_share_text, extract_share_records
+    from ...engines.netdisk import pwd_from_query
+
+    norm = deobfuscate_share_text(cleaned)
+    records = extract_share_records(cleaned)
+    if not records:
+        return []
+
+    ranges: list[tuple[int, int]] = [
+        rec.text_range if rec.text_range is not None else (0, 0) for rec in records
+    ]
+    dedup_index: dict[str, int] = {}
+    out: list[tuple[str, str]] = []
+    consumed_gaps: set[int] = set()
+
+    for idx, rec in enumerate(records):
+        url = str(rec.url or "").strip()
+        if not url:
+            continue
+        s_i, e_i = ranges[idx]
+        has_next = idx + 1 < len(ranges) and ranges[idx + 1][0] >= e_i
+        next_s = ranges[idx + 1][0] if has_next else len(norm)
+        prev_e = ranges[idx - 1][1] if idx > 0 and ranges[idx - 1][1] <= s_i else 0
+
+        pwd = pwd_from_query(url) or pwd_from_query(rec.raw_url)
+        if not pwd and e_i <= next_s:
+            tail = norm[e_i:next_s]
+            if has_next and "\n" in tail:
+                # Keep text on the next URL's own line reserved for that next URL
+                tail = tail.rsplit("\n", 1)[0]
+            tail_lines = tail.splitlines()
+            scoped_tail = "\n".join(tail_lines[:3]) if tail_lines else tail
+            tail_pwd = text_pwd(scoped_tail)
+            if tail_pwd:
+                pwd = tail_pwd
+                consumed_gaps.add(idx)
+
+        if not pwd and prev_e <= s_i:
+            pre = norm[prev_e:s_i]
+            if idx > 0 and (idx - 1) in consumed_gaps:
+                pre = pre.rsplit("\n", 1)[-1] if "\n" in pre else ""
+            else:
+                pre_lines = pre.splitlines()
+                pre = "\n".join(pre_lines[-2:]) if pre_lines else pre
+            pre_pwd = text_pwd(pre)
+            if pre_pwd:
+                pwd = pre_pwd
+
+        if not pwd and len(records) == 1 and rec.access_code:
+            pwd = str(rec.access_code).strip()
+
+        if url in dedup_index:
+            prev_i = dedup_index[url]
+            if pwd and not out[prev_i][1]:
+                out[prev_i] = (url, pwd)
+            continue
+        dedup_index[url] = len(out)
+        out.append((url, pwd))
+    return out
+
+
+def format_smart_paste_links(pairs: list[tuple[str, str]]) -> str:
+    """Format extracted (url, passcode) pairs into clean paste lines."""
+    from ...engines.netdisk import pwd_from_query
+
+    lines: list[str] = []
+    for url, pwd in pairs:
+        u = str(url or "").strip()
+        p = str(pwd or "").strip()
+        if not u:
+            continue
+        if p and not pwd_from_query(u):
+            lines.append(f"{u} 提取码: {p}")
+        else:
+            lines.append(u)
+    return "\n".join(lines)
 
 
 class _DropTextEdit(QPlainTextEdit):
@@ -147,6 +275,13 @@ class CapturePage(QWidget):
         self._probe_timer = QTimer(self, singleShot=True, interval=420, timeout=self._start_intent_probe)
         self._queue_refresh_timer = QTimer(self, singleShot=True, interval=120, timeout=self._refresh_right_dock)
         self._last_clip = ""
+        self._last_clip_sig: tuple[tuple[str, str], ...] = ()
+        self._seen_clip_sigs: set[tuple[tuple[str, str], ...]] = set()
+        self._dismissed_inline_noise_sig: str = ""
+        self._pending_smart_paste: list[tuple[str, str]] = []
+        self._pending_smart_mode: str = ""
+        self._smart_paste_raw_backup: str = ""
+        self._smart_paste_prompt_count: int = 0
         self._yt_sub_choice = None
         self._yt_sub_url = ""
         self._auto_pwd = ""
@@ -242,6 +377,47 @@ class CapturePage(QWidget):
         self.link_edit.textChanged.connect(self._on_link_text_changed)
         QShortcut(QKeySequence("Ctrl+Return"), self.link_edit, self.submit_capture, context=Qt.WidgetShortcut)
         ll.addWidget(self.link_edit)
+
+        # Non-intrusive inline chip confirmation bar for cleaned share-text extraction
+        self.smart_paste_bar = QFrame(links_w)
+        self.smart_paste_bar.setObjectName("smartPasteChipBar")
+        self.smart_paste_bar.setFrameShape(QFrame.NoFrame)
+        sp_lay = QHBoxLayout(self.smart_paste_bar)
+        sp_lay.setContentsMargins(2, 2, 2, 2)
+        sp_lay.setSpacing(6)
+        self.smart_paste_badge = StatusBadge("剪贴板提取", "accent", self.smart_paste_bar)
+        self.smart_paste_lbl = QLabel("", self.smart_paste_bar)
+        self.smart_paste_lbl.setProperty("role", "muted")
+        self.smart_paste_lbl.setWordWrap(True)
+        self.smart_paste_apply_btn = QPushButton("填入链接", self.smart_paste_bar)
+        self.smart_paste_apply_btn.setProperty("tier", "primary")
+        self.smart_paste_apply_btn.setProperty("pill", True)
+        self.smart_paste_apply_btn.setFixedHeight(26)
+        self.smart_paste_apply_btn.setCursor(Qt.PointingHandCursor)
+        self.smart_paste_apply_btn.setToolTip("填入清理后的链接与提取码")
+        self.smart_paste_apply_btn.clicked.connect(self.apply_smart_paste)
+        self.smart_paste_restore_btn = QPushButton("还原原文", self.smart_paste_bar)
+        self.smart_paste_restore_btn.setProperty("tier", "ghost")
+        self.smart_paste_restore_btn.setProperty("pill", True)
+        self.smart_paste_restore_btn.setFixedHeight(26)
+        self.smart_paste_restore_btn.setCursor(Qt.PointingHandCursor)
+        self.smart_paste_restore_btn.setToolTip("恢复未清理的原始粘贴内容")
+        self.smart_paste_restore_btn.clicked.connect(self.restore_smart_paste_raw)
+        self.smart_paste_restore_btn.hide()
+        self.smart_paste_dismiss_btn = QPushButton("忽略", self.smart_paste_bar)
+        self.smart_paste_dismiss_btn.setProperty("tier", "ghost")
+        self.smart_paste_dismiss_btn.setProperty("pill", True)
+        self.smart_paste_dismiss_btn.setFixedHeight(26)
+        self.smart_paste_dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.smart_paste_dismiss_btn.setToolTip("收起本次提取确认条")
+        self.smart_paste_dismiss_btn.clicked.connect(self.dismiss_smart_paste)
+        sp_lay.addWidget(self.smart_paste_badge, 0, Qt.AlignVCenter)
+        sp_lay.addWidget(self.smart_paste_lbl, 1, Qt.AlignVCenter)
+        sp_lay.addWidget(self.smart_paste_apply_btn, 0, Qt.AlignVCenter)
+        sp_lay.addWidget(self.smart_paste_restore_btn, 0, Qt.AlignVCenter)
+        sp_lay.addWidget(self.smart_paste_dismiss_btn, 0, Qt.AlignVCenter)
+        self.smart_paste_bar.hide()
+        ll.addWidget(self.smart_paste_bar)
 
         # Enhanced Live Link Pre-Flight Inspector (flat hairline section, zero nested box border)
         self.recog_frame = QFrame(links_w)
@@ -878,6 +1054,20 @@ class CapturePage(QWidget):
                 self._queue_idle_icon.setPixmap(studio_theme.pixmap("inbox", "muted", 18))
             except RuntimeError:
                 pass
+        for attr in (
+            "smart_paste_bar",
+            "smart_paste_badge",
+            "smart_paste_apply_btn",
+            "smart_paste_restore_btn",
+            "smart_paste_dismiss_btn",
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                st = w.style()
+                if st is not None:
+                    st.unpolish(w)
+                    st.polish(w)
+                w.update()
         self._sync_pause_btn_icon()
 
     def _sync_pause_btn_icon(self) -> None:
@@ -1457,6 +1647,11 @@ class CapturePage(QWidget):
                 self._cancel_intent_probe()
             if self._batch_probe_worker is not None:
                 self._cancel_batch_probe()
+            if self._pending_smart_mode == "pasted":
+                self._pending_smart_paste = []
+                self._pending_smart_mode = ""
+                self._smart_paste_raw_backup = ""
+                self.smart_paste_bar.hide()
         self._update_line_count_badge()
         self._preview_timer.start()
 
@@ -1680,19 +1875,121 @@ class CapturePage(QWidget):
         except Exception:
             pass
 
+    def _surface_smart_paste_chip(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        mode: str,
+        raw_backup: str = "",
+    ) -> None:
+        if not pairs or self._shut:
+            return
+        n_links = len(pairs)
+        n_pwds = sum(1 for _u, p in pairs if p)
+        pwd_note = f" · 含 {n_pwds} 个提取码" if n_pwds else ""
+        if mode == "clipboard":
+            self.smart_paste_badge.set_badge("剪贴板提取", "accent")
+            self.smart_paste_lbl.setText(f"检测到 {n_links} 条分享链接{pwd_note}")
+            self.smart_paste_apply_btn.setText("填入链接")
+            self.smart_paste_apply_btn.show()
+            self.smart_paste_restore_btn.hide()
+            self.smart_paste_dismiss_btn.setText("忽略")
+        elif mode == "cleanup":
+            self.smart_paste_badge.set_badge("提取确认", "accent")
+            self.smart_paste_lbl.setText(f"已从分享文案提取 {n_links} 条链接{pwd_note}")
+            self.smart_paste_apply_btn.setText("清理并填入")
+            self.smart_paste_apply_btn.show()
+            self.smart_paste_restore_btn.hide()
+            self.smart_paste_dismiss_btn.setText("忽略")
+        else:
+            self.smart_paste_badge.set_badge("已清理粘贴", "ok")
+            self.smart_paste_lbl.setText(f"已提取 {n_links} 条链接{pwd_note}")
+            self.smart_paste_apply_btn.hide()
+            self.smart_paste_restore_btn.setVisible(bool(raw_backup))
+            self.smart_paste_dismiss_btn.setText("收起")
+        self._pending_smart_paste = list(pairs)
+        self._pending_smart_mode = mode
+        self._smart_paste_raw_backup = raw_backup
+        self._smart_paste_prompt_count += 1
+        self.smart_paste_bar.show()
+
+    def apply_smart_paste(self) -> int:
+        """Apply pending smart-extracted (url, passcode) pairs into link_edit without modal popups."""
+        pairs = list(self._pending_smart_paste)
+        mode = self._pending_smart_mode
+        if not pairs:
+            self.smart_paste_bar.hide()
+            return 0
+        if mode == "cleanup":
+            block = format_smart_paste_links(pairs)
+            self._pending_smart_paste = []
+            self._pending_smart_mode = ""
+            self._smart_paste_raw_backup = ""
+            self.smart_paste_bar.hide()
+            self.link_edit.setPlainText(block)
+            self._refresh_analysis()
+            return len(pairs)
+        cur = self.link_edit.toPlainText().strip()
+        fresh = [(u, p) for u, p in pairs if u not in cur]
+        block = format_smart_paste_links(fresh)
+        self._pending_smart_paste = []
+        self._pending_smart_mode = ""
+        self._smart_paste_raw_backup = ""
+        self.smart_paste_bar.hide()
+        if block:
+            self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
+            self._refresh_analysis()
+            self._host.toast_requested.emit(f"已填入 {len(fresh)} 条提取链接")
+            return len(fresh)
+        return 0
+
+    def restore_smart_paste_raw(self) -> None:
+        raw_backup = self._smart_paste_raw_backup
+        self._pending_smart_paste = []
+        self._pending_smart_mode = ""
+        self._smart_paste_raw_backup = ""
+        self.smart_paste_bar.hide()
+        if raw_backup:
+            self._dismissed_inline_noise_sig = raw_backup.strip()
+            self.link_edit.setPlainText(raw_backup)
+            self._refresh_analysis()
+
+    def dismiss_smart_paste(self) -> None:
+        if self._pending_smart_mode == "clipboard" and self._pending_smart_paste:
+            sig = tuple(self._pending_smart_paste)
+            self._last_clip_sig = sig
+            self._seen_clip_sigs.add(sig)
+        elif self._pending_smart_mode == "cleanup":
+            self._dismissed_inline_noise_sig = self.link_edit.toPlainText().strip()
+        self._pending_smart_paste = []
+        self._pending_smart_mode = ""
+        self._smart_paste_raw_backup = ""
+        self.smart_paste_bar.hide()
+
     def _on_clipboard_changed(self) -> None:
-        if not self.clip_watch_cb.isChecked():
+        if self._shut or not self.clip_watch_cb.isChecked():
             return
         text = (QGuiApplication.clipboard().text() or "").strip()
         if not text or text == self._last_clip:
             return
+        pairs = extract_smart_paste_links(text)
+        if not pairs:
+            self._last_clip = text
+            return
+        sig = tuple(pairs)
+        if sig == self._last_clip_sig or sig in self._seen_clip_sigs:
+            self._last_clip = text
+            return
         self._last_clip = text
-        info = self._host.analyse_text(text)
-        if info["count"] > 0:
-            cur = self.link_edit.toPlainText().strip()
-            if text not in cur:
-                self.link_edit.setPlainText((cur + "\n" + text).strip() if cur else text)
-                self._host.toast_requested.emit(f"已粘贴 {info['count']} 个链接")
+        self._last_clip_sig = sig
+        if len(self._seen_clip_sigs) >= 64:
+            self._seen_clip_sigs.clear()
+        self._seen_clip_sigs.add(sig)
+        cur = self.link_edit.toPlainText()
+        fresh = [(u, p) for u, p in pairs if u not in cur]
+        if not fresh:
+            return
+        self._surface_smart_paste_chip(fresh, mode="clipboard")
 
     def paste_clipboard(self) -> None:
         cb = QGuiApplication.clipboard()
@@ -1711,6 +2008,18 @@ class CapturePage(QWidget):
             self._host.toast_requested.emit("剪贴板没有可用的文本、链接或二维码")
             return
         cur = self.link_edit.toPlainText().strip()
+        pairs = extract_smart_paste_links(txt)
+        if pairs and _has_share_copy_noise(txt):
+            clean_block = format_smart_paste_links(pairs)
+            raw_backup = (cur + "\n" + txt).strip() if cur else txt
+            merged = (cur + "\n" + clean_block).strip() if cur else clean_block
+            self._last_clip = txt
+            self._last_clip_sig = tuple(pairs)
+            self._seen_clip_sigs.add(self._last_clip_sig)
+            self._dismissed_inline_noise_sig = ""
+            self.link_edit.setPlainText(merged)
+            self._surface_smart_paste_chip(pairs, mode="pasted", raw_backup=raw_backup)
+            return
         self.link_edit.setPlainText((cur + "\n" + txt).strip() if cur else txt)
 
     def handle_dropped_image(self, image) -> int:
@@ -1803,6 +2112,11 @@ class CapturePage(QWidget):
             self.preadmit_badge.hide()
             self.batch_probe_btn.hide()
             self._reset_batch_probe_ui()
+            if self._pending_smart_mode != "clipboard":
+                self._pending_smart_paste = []
+                self._pending_smart_mode = ""
+                self._smart_paste_raw_backup = ""
+                self.smart_paste_bar.hide()
             self.recog_collapsible.set_expanded(False)
             if not self.recog_collapsible.isVisible():
                 self.recog_frame.hide()
@@ -1945,6 +2259,23 @@ class CapturePage(QWidget):
                     self._probe_timer.start()
                     self._sync_probe_loading_ui()
             self._refresh_preadmit_health(cands)
+            if (
+                _has_share_copy_noise(text)
+                and text != self._dismissed_inline_noise_sig
+                and self._pending_smart_mode not in ("clipboard", "pasted")
+            ):
+                pairs = extract_smart_paste_links(text)
+                if pairs and format_smart_paste_links(pairs) != text:
+                    if not (
+                        self._pending_smart_mode == "cleanup"
+                        and self._pending_smart_paste == pairs
+                        and not self.smart_paste_bar.isHidden()
+                    ):
+                        self._surface_smart_paste_chip(pairs, mode="cleanup")
+            elif self._pending_smart_mode == "cleanup" and not _has_share_copy_noise(text):
+                self._pending_smart_paste = []
+                self._pending_smart_mode = ""
+                self.smart_paste_bar.hide()
         self.recog_frame.show()
         self.recog_collapsible.set_expanded(True)
 
@@ -2459,6 +2790,11 @@ class CapturePage(QWidget):
             self._cancel_intent_probe()
             self._reset_probe_detail()
             self._reset_batch_probe_ui()
+            self._pending_smart_paste = []
+            self._pending_smart_mode = ""
+            self._smart_paste_raw_backup = ""
+            self._dismissed_inline_noise_sig = ""
+            self.smart_paste_bar.hide()
             self.recog_frame.hide()
             self._refresh_right_dock()
             self._host.toast_requested.emit(
