@@ -397,6 +397,101 @@ def error_class(msg: str) -> str:
     return s[:60]
 
 
+_HUMAN_ERR_ENOSPC_RE = re.compile(
+    r"\benospc\b|\[(?:errno\s*28|winerror\s*(?:112|39))\]|no\s+space\s+left(?:\s+on\s+device)?|"
+    r"not\s+enough\s+space\s+on\s+the\s+disk|disk\s*(?:is\s+)?full|database\s+or\s+disk\s+is\s+full|"
+    r"磁盘空间不足|空间不足|低于保留空间",
+    re.I,
+)
+_HUMAN_ERR_PERM_RE = re.compile(
+    r"\b(?:permissionerror|eacces|eperm|erofs)\b|\[(?:errno\s*(?:13|1|30)|winerror\s*(?:5|32))\]|"
+    r"permission\s+(?:denied|error)|access\s+is\s+denied|read-only\s+file\s+system|"
+    r"没有写入权限|无写入权限|权限不足|只读文件系统|文件被占用",
+    re.I,
+)
+_HUMAN_ERR_401_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|code)\s*[:=]?\s*401\b|^\s*401\b|"
+    r"\b401\s*(?:unauthorized|error|:|：|$)|\bunauthorized\b|login_expired|login\s+required|"
+    r"not\s+logged\s+in|cookie\s*(?:已)?失效|登录(?:状态)?已失效|需要登录)",
+    re.I,
+)
+_HUMAN_ERR_403_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|code)\s*[:=]?\s*403\b|^\s*403\b|"
+    r"\b403\s*(?:forbidden|error|:|：|$)|\bforbidden\b|访问受限|拒绝访问|拒绝匿名访问)",
+    re.I,
+)
+_HUMAN_ERR_404_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|code)\s*[:=]?\s*404\b|^\s*404\b|"
+    r"\b404\s*(?:not\s+found|error|:|：|$)|\bnot\s+found\b|video\s+unavailable|"
+    r"resource\s+(?:deleted|removed)|does\s+not\s+exist|不存在|已删除|分享已取消|分享已失效|链接已失效)",
+    re.I,
+)
+_HUMAN_ERR_429_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|code)\s*[:=]?\s*429\b|^\s*429\b|"
+    r"\b429\s*(?:too\s+many|rate|error|:|：|$)|too\s+many\s+requests|rate[\s_-]*limit|"
+    r"throttl(?:ed|ing)|请求过于频繁|触发限流|频次受限|风控)",
+    re.I,
+)
+_HUMAN_ERR_SSL_RE = re.compile(
+    r"\bsslerror\b|ssl\s*:\s*|certificate_verify_failed|certificate\s+verify\s+failed|ssl_error|"
+    r"wrong_version_number|self[- ]signed\s+certificate|unable\s+to\s+get\s+local\s+issuer|"
+    r"tls\s*(?:handshake|error|alert)|ssl\s*(?:handshake|error|证书|握手)|"
+    r"\bssl\b.{0,24}\b(?:fail(?:ed|ure)?|error|cert(?:ificate)?|verify|verification|eof|handshake)\b|"
+    r"证书验证失败|证书校验失败|证书错误",
+    re.I,
+)
+_HUMAN_ERR_TIMEOUT_RE = re.compile(
+    r"\b(?:timed\s*out|timeout|readtimeout|connecttimeout|etimedout|timeouterror)\b|"
+    r"\[(?:winerror\s*10060|errno\s*110)\]|(?:连接|请求|读取|响应|网络)超时",
+    re.I,
+)
+_HUMAN_ERR_NET_RE = re.compile(
+    r"\b(?:proxyerror|connectionerror|connectionrefusederror|connectionreseterror|remotedisconnected|"
+    r"nameresolutionerror)\b|unable\s+to\s+connect\s+to\s+proxy|connection\s+(?:refused|reset|aborted|closed)|"
+    r"getaddrinfo\s+failed|failed\s+to\s+resolve|name\s+or\s+service\s+not\s+known|network\s+is\s+unreachable|"
+    r"\[(?:winerror|errno)\s*(?:10051|10054|10061|10065)\]|连接被(?:重置|拒绝)|网络不可用|代理连接失败",
+    re.I,
+)
+_HUMAN_ERR_5XX_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error|code)\s*[:=]?\s*50[0234]\b|^\s*50[0234]\b|"
+    r"\b50[0234]\s*(?:bad\s+gateway|service\s+unavailable|gateway\s+timeout|internal\s+server|error|:|：|$)|"
+    r"bad\s+gateway|service\s+unavailable|gateway\s+timeout|internal\s+server\s+error)",
+    re.I,
+)
+
+_HUMAN_ERROR_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (_HUMAN_ERR_ENOSPC_RE, "磁盘空间不足，请清理后重试"),
+    (_HUMAN_ERR_PERM_RE, "目录无写入权限或文件被占用，请检查保存路径权限后重试"),
+    (_HUMAN_ERR_401_RE, "登录凭据已失效，可更新站点凭据后重试"),
+    (_HUMAN_ERR_403_RE, "访问受限，可更新站点凭据后重试"),
+    (_HUMAN_ERR_404_RE, "目标资源不存在或已失效，请确认链接有效性"),
+    (_HUMAN_ERR_429_RE, "请求过于频繁触发限流，请稍候再试"),
+    (_HUMAN_ERR_SSL_RE, "SSL 证书校验失败，建议检查系统时间或代理设置后重试"),
+    (_HUMAN_ERR_TIMEOUT_RE, "连接超时，建议检查代理或直接重试"),
+    (_HUMAN_ERR_NET_RE, "网络连接异常，建议检查网络或代理设置后重试"),
+    (_HUMAN_ERR_5XX_RE, "目标站点服务暂时异常，建议稍后重试"),
+)
+
+
+def format_human_error_hint(raw_error: str) -> str:
+    """Translate raw transfer/network/OS errors into concise actionable Chinese hints.
+
+    Raw error details are never mutated and remain intact for logs and diagnostics.
+    """
+    text = str(raw_error or "").strip()
+    if not text:
+        return ""
+    for pattern, hint in _HUMAN_ERROR_RULES:
+        if pattern.search(text):
+            return hint
+    scrubbed = redact_sensitive_text(text)
+    first_line = next((ln.strip() for ln in scrubbed.splitlines() if ln.strip()), "")
+    compact = _ERR_WS.sub(" ", first_line).strip()
+    if len(compact) > 96:
+        return compact[:95].rstrip() + "…"
+    return compact
+
+
 @dataclass
 class TaskState:
     spec: TaskSpec
