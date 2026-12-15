@@ -672,10 +672,25 @@ def test_random_guest_and_balance_refresh_buttons(qapp: QApplication, section_en
     assert _wait_until(qapp, lambda: client.guest_calls == 1 and "游客_G001" in sec.account_label.text())
     assert "余额 15 币" in sec.account_label.text()
 
+    # The guest action also fires a catalog reload (reload_catalog=True) whose
+    # late completion rewrites state_line. Settle both workers and the final
+    # catalog status text BEFORE the balance phase, so that write cannot race
+    # the balance message under any scheduling (pre-existing async-ordering
+    # flake, visible when several GUI test modules share one process).
+    def _account_and_catalog_settled() -> bool:
+        text = sec.state_line.label.text()
+        return (
+            sec._account_worker is None
+            and sec._catalog_worker is None
+            and text.startswith("全部片库")
+        )
+
+    assert _wait_until(qapp, _account_and_catalog_settled, timeout_s=6.0)
+
     client.next_refresh_coin = 95
     sec.balance_btn.click()
     assert _wait_until(qapp, lambda: client.refresh_calls >= 1 and "余额 95 币" in sec.account_label.text())
-    assert "95" in sec.state_line.label.text()
+    assert _wait_until(qapp, lambda: "95" in sec.state_line.label.text(), timeout_s=6.0)
 
 
 def test_account_dialog_open_switch_delete_and_zero_auto_popup(qapp: QApplication, section_env) -> None:

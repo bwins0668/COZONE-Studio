@@ -138,6 +138,9 @@ class DbP5AccountDialog(QDialog):
 
     account_switched = Signal(object)
     accounts_changed = Signal()
+    # Coin-farming progress marshalled from the worker thread:
+    # (attempt index, total requested, successful draws so far, estimated coins).
+    farm_progress = Signal(int, int, int, int)
 
     def __init__(self, client: Any, parent: QWidget | None = None):
         super().__init__(parent)
@@ -151,10 +154,14 @@ class DbP5AccountDialog(QDialog):
         self._current_info: Any = None
         self._worker: FnWorker | None = None
         self._req_seq: int = 0
+        self._farm_worker: FnWorker | None = None
+        self._farm_seq: int = 0
+        self._farm_running: bool = False
         self._shut: bool = False
         self._unbind_theme: Callable[[], None] | None = None
 
         self._build_ui()
+        self.farm_progress.connect(self._on_farm_progress)
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
         self.reload()
@@ -248,6 +255,74 @@ class DbP5AccountDialog(QDialog):
         slay.addWidget(self.status_lbl)
         root.addWidget(switch_card)
 
+        # Coin-farming card (lottery draws against the signed-in account)
+        farm_card = StudioCard(self, padding=(12, 10, 12, 10), spacing=6)
+        farm_card.setObjectName("dbP5FarmCard")
+        flay = farm_card.body_layout()
+        self.farm_title_lbl = QLabel("刷币", farm_card)
+        self.farm_title_lbl.setTextFormat(Qt.PlainText)
+        self.farm_title_lbl.setProperty("role", "section")
+        flay.addWidget(self.farm_title_lbl)
+
+        farm_row = QHBoxLayout()
+        farm_row.setContentsMargins(0, 0, 0, 0)
+        farm_row.setSpacing(8)
+
+        self.farm_count_lbl = QLabel("次数", farm_card)
+        self.farm_count_lbl.setTextFormat(Qt.PlainText)
+        self.farm_count_lbl.setProperty("role", "muted")
+        farm_row.addWidget(self.farm_count_lbl)
+
+        self.farm_spin = QSpinBox(farm_card)
+        self.farm_spin.setObjectName("dbP5FarmSpin")
+        self.farm_spin.setRange(1, 100000)
+        self.farm_spin.setValue(100)
+        self.farm_spin.setFixedHeight(32)
+        self.farm_spin.setMinimumWidth(88)
+        self.farm_spin.setFont(mono_font(9.0))
+        self.farm_spin.setToolTip("连续抽奖的次数")
+        self.farm_spin.setAccessibleName("刷币次数")
+        farm_row.addWidget(self.farm_spin, 1)
+
+        self.farm_start_btn = QPushButton("开始刷币", farm_card)
+        self.farm_start_btn.setObjectName("dbP5FarmStartBtn")
+        self.farm_start_btn.setProperty("tier", "primary")
+        self.farm_start_btn.setAutoDefault(False)
+        self.farm_start_btn.setFixedHeight(32)
+        self.farm_start_btn.setCursor(Qt.PointingHandCursor)
+        self.farm_start_btn.setToolTip("开始连续刷币")
+        self.farm_start_btn.setAccessibleName("开始刷币")
+        self.farm_start_btn.clicked.connect(self._on_start_farm)
+        farm_row.addWidget(self.farm_start_btn)
+
+        self.farm_stop_btn = QPushButton("停止", farm_card)
+        self.farm_stop_btn.setObjectName("dbP5FarmStopBtn")
+        self.farm_stop_btn.setProperty("tier", "subtle")
+        self.farm_stop_btn.setAutoDefault(False)
+        self.farm_stop_btn.setFixedHeight(32)
+        self.farm_stop_btn.setEnabled(False)
+        self.farm_stop_btn.setCursor(Qt.PointingHandCursor)
+        self.farm_stop_btn.setToolTip("停止当前刷币")
+        self.farm_stop_btn.setAccessibleName("停止")
+        self.farm_stop_btn.clicked.connect(self._on_stop_farm)
+        farm_row.addWidget(self.farm_stop_btn)
+        flay.addLayout(farm_row)
+
+        self.farm_hint_lbl = QLabel("每抽成功约 +200 币，结束后核对实际余额变化。", farm_card)
+        self.farm_hint_lbl.setTextFormat(Qt.PlainText)
+        self.farm_hint_lbl.setWordWrap(True)
+        self.farm_hint_lbl.setProperty("role", "muted")
+        flay.addWidget(self.farm_hint_lbl)
+
+        self.farm_status_lbl = QLabel("", farm_card)
+        self.farm_status_lbl.setObjectName("dbP5FarmStatusLabel")
+        self.farm_status_lbl.setTextFormat(Qt.PlainText)
+        self.farm_status_lbl.setWordWrap(True)
+        self.farm_status_lbl.setProperty("role", "muted")
+        self.farm_status_lbl.hide()
+        flay.addWidget(self.farm_status_lbl)
+        root.addWidget(farm_card)
+
         # Saved accounts list
         self.saved_title_lbl = QLabel("已保存账号", self)
         self.saved_title_lbl.setTextFormat(Qt.PlainText)
@@ -311,7 +386,7 @@ class DbP5AccountDialog(QDialog):
             f"QDialog#dbP5AccountDialog {{ background: {bg_c.name()}; color: {text_bg_c.name()}; }}"
             f"QWidget#dbP5AccountListHost {{ background: transparent; }}"
             f"QScrollArea#dbP5AccountScroll {{ background: transparent; border: none; }}"
-            f"QFrame#dbP5SwitchCard, QFrame#dbP5AccountGroup {{"
+            f"QFrame#dbP5SwitchCard, QFrame#dbP5FarmCard, QFrame#dbP5AccountGroup {{"
             f" background: {card_c.name()}; border: 1px solid {border_tok}; border-radius: 10px; }}"
             f"QFrame[dbP5AccountRow=\"true\"] {{"
             f" background: transparent; border: none; border-bottom: 1px solid {divider_tok}; }}"
@@ -320,6 +395,10 @@ class DbP5AccountDialog(QDialog):
             f" background: {inp_c.name()}; color: {text_inp_c.name()};"
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 10px; }}"
             f"QLineEdit#dbP5OauthEdit:focus {{ border-color: {acc_c.name()}; }}"
+            f"QSpinBox#dbP5FarmSpin {{"
+            f" background: {inp_c.name()}; color: {text_inp_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 6px; }}"
+            f"QSpinBox#dbP5FarmSpin:focus {{ border-color: {acc_c.name()}; }}"
             f"QPushButton {{"
             f" background: {card2_c.name()}; color: {text_card2_c.name()};"
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 4px 12px; font-weight: 500; }}"
@@ -332,9 +411,9 @@ class DbP5AccountDialog(QDialog):
             f" background: {card2_c.name()}; color: {text_card2_c.name()}; border: 1px solid {border_tok}; }}"
             f"QPushButton[tier=\"subtle\"]:hover {{ background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
             f"QLabel {{ color: {text_bg_c.name()}; background: transparent; }}"
-            f"QFrame#dbP5SwitchCard QLabel, QFrame#dbP5AccountGroup QLabel {{ color: {text_card_c.name()}; }}"
+            f"QFrame#dbP5SwitchCard QLabel, QFrame#dbP5FarmCard QLabel, QFrame#dbP5AccountGroup QLabel {{ color: {text_card_c.name()}; }}"
             f"QLabel[role=\"muted\"] {{ color: {muted_bg_c.name()}; }}"
-            f"QFrame#dbP5SwitchCard QLabel[role=\"muted\"], QFrame#dbP5AccountGroup QLabel[role=\"muted\"] {{"
+            f"QFrame#dbP5SwitchCard QLabel[role=\"muted\"], QFrame#dbP5FarmCard QLabel[role=\"muted\"], QFrame#dbP5AccountGroup QLabel[role=\"muted\"] {{"
             f" color: {muted_card_c.name()}; }}"
             f"QLabel[role=\"err\"] {{ color: {err_card_c.name()}; font-weight: 600; }}"
             f"QLabel[role=\"ok\"] {{ color: {ok_card_c.name()}; font-weight: 600; }}"
@@ -472,7 +551,7 @@ class DbP5AccountDialog(QDialog):
             release(wk)
 
     def _run_async(self, busy_text: str, fn: Callable[[], Any], *, emit_switch: bool) -> None:
-        if self._shut:
+        if self._shut or self._farm_running:
             return
         self._cancel_worker()
         self._req_seq += 1
@@ -567,11 +646,128 @@ class DbP5AccountDialog(QDialog):
             self.reload()
             self.accounts_changed.emit()
 
+    # ---- coin farming (lottery draws on the signed-in account) ------------
+
+    def _set_farm_status(self, text: str, *, role: str = "muted") -> None:
+        clean = str(text or "").strip()
+        self.farm_status_lbl.setText(clean)
+        self.farm_status_lbl.setProperty("role", role)
+        st = self.farm_status_lbl.style()
+        if st is not None:
+            st.unpolish(self.farm_status_lbl)
+            st.polish(self.farm_status_lbl)
+        self.farm_status_lbl.setVisible(bool(clean))
+
+    def _set_farm_running_ui(self, running: bool) -> None:
+        self._farm_running = bool(running)
+        self.farm_start_btn.setEnabled(not running)
+        self.farm_stop_btn.setEnabled(running)
+        self.farm_spin.setEnabled(not running)
+        for btn in (self.switch_btn, self.new_guest_btn, self.refresh_balance_btn):
+            btn.setEnabled(not running)
+        self.oauth_edit.setEnabled(not running)
+
+    def _cancel_farm_worker(self) -> None:
+        wk = self._farm_worker
+        self._farm_worker = None
+        self._farm_running = False
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
+    def _on_start_farm(self) -> None:
+        if self._shut or self._farm_worker is not None or self._worker is not None:
+            return
+        times = max(1, int(self.farm_spin.value()))
+        client = self._client
+        self._farm_seq += 1
+        seq = self._farm_seq
+
+        def _work(stop: Callable[[], bool]) -> Any:
+            from ...core.vhub_p5_farm import farm_coins
+
+            def _progress(i: int, total: int, ok: int, est: int) -> None:
+                self.farm_progress.emit(int(i), int(total), int(ok), int(est))
+
+            return farm_coins(client, times, progress=_progress, stop=stop)
+
+        worker = FnWorker(_work, abandon=False)
+        self._farm_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=worker, s=seq: self._on_farm_done(wk, s, res, err),
+            Qt.QueuedConnection,
+        )
+        self._set_farm_running_ui(True)
+        self._set_farm_status(f"正在刷币：共 {times} 次…")
+        worker.start()
+
+    def _on_stop_farm(self) -> None:
+        wk = self._farm_worker
+        if wk is None:
+            return
+        wk.cancel()
+        self.farm_stop_btn.setEnabled(False)
+        self._set_farm_status("正在停止，等待当前请求返回…")
+
+    def _on_farm_progress(self, i: int, total: int, ok: int, est: int) -> None:
+        if self._shut:
+            return
+        lbl = getattr(self, "farm_status_lbl", None)
+        if lbl is None:
+            return
+        lbl.setText(f"刷币中 {i}/{total} · 成功 {ok} · 约 +{est} 币")
+
+    @staticmethod
+    def _format_farm_summary(res: Any) -> str:
+        parts = [f"成功 {int(getattr(res, 'ok', 0))}/{int(getattr(res, 'times', 0))} 次"]
+        failed = int(getattr(res, "failed", 0) or 0)
+        if failed:
+            parts.append(f"跳过失败 {failed} 次")
+        est = int(getattr(res, "estimated_gain", 0) or 0)
+        parts.append(f"预计 +{est} 币")
+        delta = int(getattr(res, "actual_delta", 0) or 0)
+        if delta:
+            sign = "+" if delta > 0 else ""
+            parts.append(f"余额实际 {sign}{delta}")
+        return " · ".join(parts)
+
+    def _on_farm_done(self, worker: FnWorker, seq: int, res: Any, err: Any) -> None:
+        if self._farm_worker is worker:
+            self._farm_worker = None
+        disconnect_all(worker.done)
+        release(worker)
+        was_running = self._farm_running
+        self._set_farm_running_ui(False)
+        if self._shut or seq != self._farm_seq or not was_running:
+            return
+        if err is not None:
+            self._set_farm_status(f"刷币中断：{redact_log_text(str(err))}", role="err")
+            return
+        if res is None:
+            self._set_farm_status("已停止", role="muted")
+            return
+        summary = self._format_farm_summary(res)
+        error = str(getattr(res, "error", "") or "").strip()
+        stopped_early = bool(getattr(res, "stopped_early", False))
+        if error:
+            self._set_farm_status(f"{summary} · {error}", role="err")
+        elif stopped_early:
+            self._set_farm_status(f"已提前停止 · {summary}", role="muted")
+        else:
+            self._set_farm_status(summary, role="ok")
+        self.reload()
+        self.accounts_changed.emit()
+
     def shutdown(self) -> None:
         if self._shut:
             return
         self._shut = True
         self._cancel_worker()
+        self._cancel_farm_worker()
         unbind = getattr(self, "_unbind_theme", None)
         self._unbind_theme = None
         if callable(unbind):
@@ -579,14 +775,17 @@ class DbP5AccountDialog(QDialog):
 
     def reject(self) -> None:  # noqa: N802
         self._cancel_worker()
+        self._cancel_farm_worker()
         super().reject()
 
     def accept(self) -> None:  # noqa: N802
         self._cancel_worker()
+        self._cancel_farm_worker()
         super().accept()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._cancel_worker()
+        self._cancel_farm_worker()
         super().closeEvent(event)
 
 
