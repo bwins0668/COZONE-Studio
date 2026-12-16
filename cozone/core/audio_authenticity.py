@@ -1331,12 +1331,46 @@ def _sanitize_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     if not headers:
         return clean
     for key, value in headers.items():
+        if value is None:
+            continue
         k = str(key or "").strip()
-        v = str(value or "").strip()
-        if not k or any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
+        v = str(value).strip()
+        if not k or ":" in k or any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
             continue
         clean[k] = v
     return clean
+
+
+def format_ffmpeg_http_headers(headers: Mapping[str, str] | None) -> str:
+    """Format HTTP headers for FFmpeg ``-headers`` while blocking CR/LF injection."""
+    if not headers:
+        return ""
+    lines: list[str] = []
+    for raw_k, raw_v in headers.items():
+        if not raw_k or raw_v is None:
+            continue
+        k = (
+            str(raw_k)
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\x00", "")
+            .replace(":", "")
+            .strip()
+        )
+        v = str(raw_v).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+        if k:
+            lines.append(f"{k}: {v}\r\n")
+    return "".join(lines)
+
+
+def _build_ffmpeg_header_args(
+    source_is_url: bool,
+    http_headers: Mapping[str, str] | None,
+) -> list[str]:
+    if not source_is_url or not http_headers:
+        return []
+    blob = format_ffmpeg_http_headers(http_headers)
+    return ["-headers", blob] if blob else []
 
 
 def _parse_total_length(status: int, resp_headers: Mapping[str, str]) -> int:
@@ -1504,6 +1538,7 @@ def probe_remote_stream_header(
     url: str,
     *,
     headers: dict[str, str] | None = None,
+    http_headers: dict[str, str] | None = None,
     proxy: str = "",
     timeout: float = DEFAULT_REMOTE_PROBE_TIMEOUT,
     http_range_get=None,
@@ -1522,7 +1557,12 @@ def probe_remote_stream_header(
         deadline=deadline if http_range_get is None else None,
     )
 
-    req_headers = _sanitize_headers(headers)
+    merged_headers: dict[str, str] = {}
+    if headers:
+        merged_headers.update(headers)
+    if http_headers:
+        merged_headers.update(http_headers)
+    req_headers = _sanitize_headers(merged_headers)
     req_headers["Range"] = f"bytes=0-{MAX_REMOTE_PROBE_BYTES - 1}"
     req_headers.setdefault("User-Agent", _USER_AGENT)
     req_headers["Accept-Encoding"] = "identity"
@@ -1938,6 +1978,7 @@ def verify_lossless_authenticity(
     *,
     sample_duration_s: float = DEFAULT_SAMPLE_DURATION_S,
     cancel=None,
+    http_headers: dict[str, str] | None = None,
 ) -> AuthenticityReport:
     """Measure multi-band spectral energy and EBU R128 loudness via bundled FFmpeg 7.1.
 
@@ -1959,7 +2000,14 @@ def verify_lossless_authenticity(
     if is_url:
         validated_url = validate_public_http_url(src_text, resolve_dns=True)
         src_arg = validated_url
-        spec = probe_remote_stream_header(validated_url, timeout=DEFAULT_REMOTE_PROBE_TIMEOUT)
+        if http_headers:
+            spec = probe_remote_stream_header(
+                validated_url,
+                headers=http_headers,
+                timeout=DEFAULT_REMOTE_PROBE_TIMEOUT,
+            )
+        else:
+            spec = probe_remote_stream_header(validated_url, timeout=DEFAULT_REMOTE_PROBE_TIMEOUT)
     else:
         normalized = src_text.replace("\\", "/")
         if normalized.startswith("//") and re.match(r"^//\?/[a-zA-Z]:/", normalized) is None:
@@ -1993,13 +2041,14 @@ def verify_lossless_authenticity(
     is_dsd = spec.is_dsd
 
     proto_args = ["-protocol_whitelist", "http,https,tcp,tls,crypto"] if is_url else ["-protocol_whitelist", "file,pipe"]
+    header_args = _build_ffmpeg_header_args(is_url, http_headers)
 
     # If header parser didn't learn sample_rate/codec (e.g. non-faststart M4A or rare container),
     # do a tiny FFmpeg stream-header probe first.
     if sample_rate <= 0 or not codec:
         probe_cmd = [
             ffmpeg_exe, "-hide_banner", "-nostdin", "-v", "info",
-            *proto_args, "-t", "0.05", "-i", src_arg, "-vn", "-sn", "-dn", "-f", "null", "-",
+            *proto_args, *header_args, "-t", "0.05", "-i", src_arg, "-vn", "-sn", "-dn", "-f", "null", "-",
         ]
         rc_p, stderr_p = _run_ffmpeg_cancellable(probe_cmd, timeout=10.0, cancel=cancel)
         ff_codec, ff_sr, ff_depth = _parse_ffmpeg_stream_info(stderr_p)
@@ -2036,6 +2085,7 @@ def verify_lossless_authenticity(
     cmd = [
         ffmpeg_exe, "-hide_banner", "-nostdin", "-v", "info",
         *proto_args,
+        *header_args,
         "-t", f"{duration:.3f}",
         "-i", src_arg,
         "-vn", "-sn", "-dn",
@@ -2089,6 +2139,7 @@ __all__ = [
     "REPLAYGAIN_CLAMP_DB",
     "REPLAYGAIN_REFERENCE_LUFS",
     "StreamTechnicalSpec",
+    "format_ffmpeg_http_headers",
     "format_spec_badge",
     "inspect_header_bytes",
     "probe_remote_stream_header",

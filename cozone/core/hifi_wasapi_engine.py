@@ -54,8 +54,11 @@ VALID_WASAPI_MODES: tuple[str, ...] = (
     "qt_multimedia",
 )
 
+# Passive lowercase tokens used ONLY to identify connected OS USB DAC hardware.
+# Never use these tokens as fallback UI labels when no matching device is connected.
 USB_DAC_KEYWORDS: tuple[str, ...] = (
     "xduoo",
+    "ta-22",
     "xmos",
     "usb audio",
     "dac",
@@ -178,6 +181,7 @@ _HNS_PER_MS = 10_000
 
 _USB_DAC_PATTERNS: tuple[str, ...] = (
     "xduoo",
+    "ta-22",
     "xmos",
     "es9038",
     "fiio",

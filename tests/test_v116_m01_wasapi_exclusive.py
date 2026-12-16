@@ -541,6 +541,7 @@ def test_negotiate_exclusive_format_follows_xmos_es9038_fallback_ladder() -> Non
     [
         ("2- xDuoo USB Audio", True),
         ("xDuoo TA-22", True),
+        ("TA-22 Balanced USB", True),
         ("XMOS XS1 Audio 2.0", True),
         ("Generic USB Audio Device", True),
         ("HiFi Desktop DAC", True),
@@ -1029,3 +1030,40 @@ def test_host_readonly_enumerate_hifi_endpoints_zero_crash_and_no_log_leak(
         assert ep.display_name not in caplog.text
         if ep.device_id:
             assert ep.device_id not in caplog.text
+
+
+def test_neutral_fallback_telemetry_never_hardcodes_hardware_models() -> None:
+    """Passive USB DAC tokens identify real OS devices only; never used as fallback labels."""
+    assert "xduoo" in wasapi.USB_DAC_KEYWORDS
+    assert "ta-22" in wasapi.USB_DAC_KEYWORDS
+    assert all(tok == tok.lower() for tok in wasapi.USB_DAC_KEYWORDS)
+
+    # Endpoint with blank friendly name gets neutral Chinese fallback, never a brand model.
+    backend = _MockWasapiBackend(
+        [("{generic-out}", "", True)],
+        lambda _id, trk: _MockAudioClient(tracker=trk, supported_formats={(48000, 24, 32)}),
+    )
+    endpoints = wasapi.enumerate_hifi_endpoints(probe_exclusive_rates=True, backend=backend)
+    assert len(endpoints) == 1
+    assert endpoints[0].display_name == "音频输出设备"
+    assert endpoints[0].is_usb_dac is False
+    for forbidden in ("HD 490", "490 PRO", "TA-22", "xDuoo"):
+        assert forbidden.lower() not in endpoints[0].display_name.lower()
+
+    # Idle / unavailable player reports neutral empty device_label and inactive telemetry.
+    unavailable = _MockWasapiBackend([], lambda *_: None, available=False)
+    player = wasapi.WasapiExclusivePlayer(backend=unavailable)
+    idle_tel = player.telemetry()
+    assert idle_tel.active is False
+    assert idle_tel.bit_perfect is False
+    assert idle_tel.device_label == ""
+    assert player.position_ms() == 0
+
+    assert player.open("", 48000, 24, 2, exclusive=True) is False
+    fail_tel = player.telemetry()
+    assert fail_tel.active is False
+    assert fail_tel.bit_perfect is False
+    assert fail_tel.device_label == ""
+    for forbidden in ("HD 490", "490 PRO", "TA-22", "xDuoo"):
+        assert forbidden.lower() not in fail_tel.device_label.lower()
+        assert forbidden.lower() not in fail_tel.fallback_reason.lower()
