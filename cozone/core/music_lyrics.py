@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import html
 import json
@@ -19,6 +20,7 @@ import math
 import re
 import threading
 import time
+from typing import Any, overload
 import unicodedata
 from urllib.parse import urlencode
 
@@ -39,10 +41,12 @@ _CACHE_MAX = 256
 _MISS_TTL_S = 120.0
 _HIT_TTL_S = 1800.0
 _BILINGUAL_TOLERANCE_MS = 150
+_DEFAULT_BILINGUAL_TOLERANCE_MS = 350
 
 _DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
 _QQ_MID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
 _JSONP_RE = re.compile(r"^\s*[A-Za-z0-9_$.]+\((.*)\)\s*;?\s*$", re.S)
+_PRECISE_LRC_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d+))?\]")
 _ENHANCED_WORD_TAG_RE = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
 _SEPARATORS_RE = re.compile(r"[\W_]+", re.UNICODE)
 _BRACKET_NOISE_RE = re.compile(r"\s*[\(\[（【《][^)\]）】》]{1,48}[\)\]）】》]\s*", re.UNICODE)
@@ -214,53 +218,181 @@ def _decode_maybe_base64_lrc(raw: str) -> str:
     return html.unescape(text)
 
 
-def merge_bilingual_lrc(
-    main_lines: list[LrcLine],
-    trans_lines: list[LrcLine],
+def _parse_precise_lrc_lines(raw: str) -> list[LrcLine]:
+    """Parse LRC text with millisecond-precise ``[mm:ss.xxx]`` validation.
+
+    Gracefully skips malformed timestamps (e.g. seconds >= 60, negative values,
+    non-numeric tags, unclosed brackets, metadata headers, and blank lines).
+    Supports multi-timestamp lines, NetEase/QQ HTML entities, and enhanced word tags.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    decoded = _decode_maybe_base64_lrc(raw)
+    if not decoded:
+        return []
+
+    entries: list[LrcLine] = []
+    for raw_line in decoded.splitlines():
+        matches = list(_PRECISE_LRC_TAG_RE.finditer(raw_line))
+        if not matches:
+            continue
+        valid_times: list[int] = []
+        for match in matches:
+            mins = int(match.group(1))
+            secs = int(match.group(2))
+            if mins < 0 or secs < 0 or secs >= 60:
+                continue
+            frac = match.group(3)
+            if not frac:
+                ms = 0
+            elif len(frac) == 1:
+                ms = int(frac) * 100
+            elif len(frac) == 2:
+                ms = int(frac) * 10
+            else:
+                ms = int(frac[:3])
+            valid_times.append((mins * 60 + secs) * 1000 + ms)
+        if not valid_times:
+            continue
+        lyric = _PRECISE_LRC_TAG_RE.sub("", raw_line)
+        lyric = _clean_enhanced_word_tags(lyric)
+        if not lyric:
+            continue
+        for time_ms in valid_times:
+            entries.append(LrcLine(time_ms=time_ms, text=lyric))
+
+    entries.sort(key=lambda item: item.time_ms)
+    return entries
+
+
+def _align_bilingual_lines(
+    main_lines: Sequence[LrcLine],
+    trans_lines: Sequence[LrcLine],
     *,
-    tolerance_ms: int = _BILINGUAL_TOLERANCE_MS,
-) -> list[LrcLine]:
-    """Merge matching translation LRC lines into main lines as ``orig\\ntrans``."""
-    if not main_lines or not trans_lines:
-        return list(main_lines)
+    tolerance_ms: int,
+) -> list[tuple[int, str, str]]:
+    """Align original and translated LRC entries via exact match then closest-pair tolerance."""
+    clean_main: list[LrcLine] = []
+    for item in main_lines:
+        txt = str(getattr(item, "text", "") or "").strip()
+        if not txt:
+            continue
+        clean_main.append(LrcLine(time_ms=int(item.time_ms), text=txt))
+    if not clean_main:
+        return []
 
     clean_trans: list[LrcLine] = []
     for item in trans_lines:
-        txt = str(item.text or "").strip()
+        txt = str(getattr(item, "text", "") or "").strip()
         if not txt or txt in ("//", "/", "-"):
             continue
-        clean_trans.append(LrcLine(time_ms=item.time_ms, text=txt))
+        clean_trans.append(LrcLine(time_ms=int(item.time_ms), text=txt))
     if not clean_trans:
-        return list(main_lines)
+        return [(line.time_ms, line.text, "") for line in clean_main]
 
-    exact_map: dict[int, str] = {}
-    for item in clean_trans:
-        exact_map.setdefault(item.time_ms, item.text)
+    eff_tol = max(0, int(tolerance_ms))
+    exact_buckets: dict[int, list[int]] = {}
+    exact_fallback: dict[int, str] = {}
+    for t_idx, cand in enumerate(clean_trans):
+        exact_buckets.setdefault(cand.time_ms, []).append(t_idx)
+        exact_fallback.setdefault(cand.time_ms, cand.text)
 
-    used_indices: set[int] = set()
-    merged: list[LrcLine] = []
-    for line in main_lines:
-        m_text = str(line.text or "").strip()
-        t_text = exact_map.get(line.time_ms, "")
-        if not t_text:
-            best_idx = -1
-            best_diff = tolerance_ms + 1
-            for idx, cand in enumerate(clean_trans):
-                if idx in used_indices:
+    matched: dict[int, str] = {}
+    used_trans: set[int] = set()
+
+    # Pass 1: exact millisecond timestamp matches take priority and reserve their translation line.
+    for m_idx, line in enumerate(clean_main):
+        bucket = exact_buckets.get(line.time_ms)
+        if bucket:
+            t_idx = bucket.pop(0)
+            used_trans.add(t_idx)
+            matched[m_idx] = clean_trans[t_idx].text
+        elif line.time_ms in exact_fallback:
+            matched[m_idx] = exact_fallback[line.time_ms]
+
+    # Pass 2: optimal closest-pair matching within tolerance_ms for remaining unmatched lines.
+    if eff_tol > 0 and len(matched) < len(clean_main) and len(used_trans) < len(clean_trans):
+        candidates: list[tuple[int, int, int]] = []
+        for m_idx, line in enumerate(clean_main):
+            if m_idx in matched:
+                continue
+            for t_idx, cand in enumerate(clean_trans):
+                if t_idx in used_trans:
                     continue
                 diff = abs(cand.time_ms - line.time_ms)
-                if diff <= tolerance_ms and diff < best_diff:
-                    best_diff = diff
-                    best_idx = idx
-            if best_idx >= 0:
-                used_indices.add(best_idx)
-                t_text = clean_trans[best_idx].text
+                if diff <= eff_tol:
+                    candidates.append((diff, m_idx, t_idx))
+        candidates.sort()
+        for _diff, m_idx, t_idx in candidates:
+            if m_idx in matched or t_idx in used_trans:
+                continue
+            matched[m_idx] = clean_trans[t_idx].text
+            used_trans.add(t_idx)
 
-        if t_text and t_text.casefold() != m_text.casefold():
-            merged.append(LrcLine(time_ms=line.time_ms, text=f"{m_text}\n{t_text}"))
-        else:
-            merged.append(line)
-    return merged
+    aligned: list[tuple[int, str, str]] = []
+    for m_idx, line in enumerate(clean_main):
+        t_text = matched.get(m_idx, "")
+        if t_text and t_text.casefold() == line.text.casefold():
+            t_text = ""
+        aligned.append((line.time_ms, line.text, t_text))
+    return aligned
+
+
+@overload
+def merge_bilingual_lrc(
+    original_lrc: str,
+    translation_lrc: str = "",
+    *,
+    tolerance_ms: int = _DEFAULT_BILINGUAL_TOLERANCE_MS,
+) -> list[dict[str, Any]]: ...
+
+
+@overload
+def merge_bilingual_lrc(
+    original_lrc: Sequence[LrcLine],
+    translation_lrc: Sequence[LrcLine],
+    *,
+    tolerance_ms: int = _BILINGUAL_TOLERANCE_MS,
+) -> list[LrcLine]: ...
+
+
+def merge_bilingual_lrc(
+    original_lrc: str | Sequence[LrcLine] | None,
+    translation_lrc: str | Sequence[LrcLine] | None = "",
+    *,
+    tolerance_ms: int = _DEFAULT_BILINGUAL_TOLERANCE_MS,
+) -> list[dict[str, Any]] | list[LrcLine]:
+    """Align original + translated synced LRC lyrics (NetEase ``tlyric`` / QQ ``trans``).
+
+    - String mode (``original_lrc: str, translation_lrc: str``): parses millisecond-precise
+      ``[mm:ss.xxx]`` timestamps and returns ``[{"time_ms": int, "text": str, "translation": str}]``.
+    - Backward-compatible sequence mode (``list[LrcLine], list[LrcLine]``): returns
+      ``list[LrcLine]`` with matched translations merged as ``orig\\ntrans``.
+    """
+    if isinstance(original_lrc, str) or (
+        original_lrc is None and isinstance(translation_lrc, (str, type(None)))
+    ):
+        main_lines = _parse_precise_lrc_lines(original_lrc or "")
+        if not main_lines:
+            return []
+        trans_lines = _parse_precise_lrc_lines(
+            translation_lrc if isinstance(translation_lrc, str) else ""
+        )
+        aligned = _align_bilingual_lines(main_lines, trans_lines, tolerance_ms=tolerance_ms)
+        return [
+            {"time_ms": time_ms, "text": orig_text, "translation": trans_text}
+            for time_ms, orig_text, trans_text in aligned
+        ]
+
+    main_seq = list(original_lrc or ())
+    trans_seq = list(translation_lrc or ()) if not isinstance(translation_lrc, str) else []
+    if not main_seq or not trans_seq:
+        return main_seq
+    aligned = _align_bilingual_lines(main_seq, trans_seq, tolerance_ms=tolerance_ms)
+    return [
+        LrcLine(time_ms=time_ms, text=f"{orig_text}\n{trans_text}" if trans_text else orig_text)
+        for time_ms, orig_text, trans_text in aligned
+    ]
 
 
 def _fetch_netease_lrc(rid: str, deadline: float, *, proxy: str | None = None) -> list[LrcLine]:
@@ -282,7 +414,7 @@ def _fetch_netease_lrc(rid: str, deadline: float, *, proxy: str | None = None) -
     if isinstance(trans_raw, str) and trans_raw.strip():
         trans_lines = parse_lrc_text(html.unescape(trans_raw))
         if trans_lines:
-            return merge_bilingual_lrc(main_lines, trans_lines)
+            return merge_bilingual_lrc(main_lines, trans_lines, tolerance_ms=_BILINGUAL_TOLERANCE_MS)
     return main_lines
 
 
@@ -305,7 +437,7 @@ def _fetch_qq_lrc(rid: str, deadline: float, *, proxy: str | None = None) -> lis
     if isinstance(trans_raw, str) and trans_raw.strip():
         trans_lines = parse_lrc_text(_decode_maybe_base64_lrc(trans_raw))
         if trans_lines:
-            return merge_bilingual_lrc(main_lines, trans_lines)
+            return merge_bilingual_lrc(main_lines, trans_lines, tolerance_ms=_BILINGUAL_TOLERANCE_MS)
     return main_lines
 
 
