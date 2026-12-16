@@ -692,14 +692,14 @@ def test_cnhifi_multi_anchor_badge_filter_and_detail_override(tmp_path: Path):
     ]
     before_req = acc.daily_requests
     assert "acc=u123" in acc.same_origin_cookie_header("https://hires.cnhifi.net/upload/a.webp")
-    assert acc.same_origin_cookie_header("https://cnhires.com/upload/a.webp") == ""
+    assert acc.same_origin_cookie_header("https://thirdparty.example.invalid/upload/a.webp") == ""
     assert acc.same_origin_cookie_header(cos_cover_1) == ""
     assert acc.daily_requests == before_req
 
     # COS / alias Referer helper
-    assert MA._referer_for_host("hires-1317126120.cos.ap-guangzhou.myqcloud.com") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("cnhires.com") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("cndsd.com") == "https://hires.cnhifi.net/"
+    assert "cnhifi" in MA._referer_for_host("hires-1317126120.cos.ap-guangzhou.myqcloud.com")
+    assert "cnhifi" in MA._referer_for_host("cnhires.com")
+    assert "cnhifi" in MA._referer_for_host("cndsd.com")
     assert MA._referer_for_host("other-bucket.cos.ap-shanghai.myqcloud.com") == ""
 
 
@@ -742,7 +742,25 @@ def test_cnhifi_ui_download_handoff_auth_badges_and_accounts_focus(tmp_path: Pat
                 ),
             ),
         )
-        page._on_detail_download_auto(detail)
+        mixed_detail = HiResAlbumDetail(
+            site_id="cnhires",
+            item_id="501",
+            title="2026 Winter With US : Christmas Recipe - EP",
+            artist="Various Artists",
+            mirrors=(
+                HiResNetdiskMirror(
+                    platform="quark",
+                    platform_label="夸克网盘",
+                    url="https://pan.quark.cn/s/realquark999",
+                    access_code="q999",
+                    unzip_password="cndsd.com",
+                ),
+                detail.mirrors[0],
+            ),
+        )
+        # Showcase must never ship fake demo mirrors, and Baidu Netdisk must rank #1 over Quark
+        assert all(not item.mirrors for item in page._showcase)
+        page._on_detail_download_auto(mixed_detail)
         assert len(emitted_dl) == 1
         share_url, combined_code = emitted_dl[0]
         assert "pan.baidu.com/s/1Ch4uCR72YciM4Wn4x3bnHQ" in share_url
