@@ -1629,9 +1629,10 @@ def select_preferred_hifi_endpoint(
 class _PcmRingBuffer:
     """Bounded, lock-protected circular byte buffer for PCM/DoP streaming."""
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(self, capacity: int, *, frame_bytes: int = 1) -> None:
         if capacity <= 0:
             raise ValueError("Ring buffer capacity must be positive")
+        self._frame_bytes = max(1, int(frame_bytes))
         self._buf = bytearray(capacity)
         self._capacity = capacity
         self._head = 0
@@ -1656,21 +1657,24 @@ class _PcmRingBuffer:
 
     def write(self, data: bytes | bytearray | memoryview, *, timeout: float = 0.0) -> int:
         view = memoryview(data)
-        total = len(view)
-        if total == 0:
+        fb = self._frame_bytes
+        total = (len(view) // fb) * fb
+        if total <= 0:
             return 0
         deadline = time.monotonic() + timeout if timeout > 0 else 0.0
         with self._cond:
-            while self._size >= self._capacity and not self._closed:
+            avail = ((self._capacity - self._size) // fb) * fb
+            while avail <= 0 and not self._closed:
                 if timeout <= 0:
                     return 0
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return 0
                 self._cond.wait(timeout=remaining)
+                avail = ((self._capacity - self._size) // fb) * fb
             if self._closed:
                 return 0
-            to_write = min(total, self._capacity - self._size)
+            to_write = min(total, avail)
             first = min(to_write, self._capacity - self._tail)
             self._buf[self._tail : self._tail + first] = view[:first]
             second = to_write - first
@@ -1751,7 +1755,7 @@ class WasapiExclusivePlayer:
         self,
         *,
         backend: Any = None,
-        ring_buffer_ms: float = 500.0,
+        ring_buffer_ms: float = 800.0,
         buffer_duration_ms: float = 20.0,
     ) -> None:
         self._backend = backend if backend is not None else Win32WasapiBackend()
@@ -2307,7 +2311,7 @@ class WasapiExclusivePlayer:
                 buffer_frames * 4,
                 int((sample_rate * self._ring_buffer_ms) / 1000.0),
             )
-            ring = _PcmRingBuffer(ring_frames * frame_bytes)
+            ring = _PcmRingBuffer(ring_frames * frame_bytes, frame_bytes=frame_bytes)
             buffer_ms = round((buffer_frames * 1000.0) / float(sample_rate), 2)
 
             hr_start = audio_client.start()

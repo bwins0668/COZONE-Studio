@@ -28,8 +28,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -251,8 +253,56 @@ def _is_dsd_source(source: HiFiTrackSource) -> bool:
     return Path(base).suffix in DSD_EXTENSIONS
 
 
-def _probe_local_header(uri: str) -> tuple[int, int, int, int] | None:
-    """Fast pure-Python header probe for local WAV/FLAC files.
+_FFMPEG_AUDIO_STREAM_RE = re.compile(
+    r"Audio:.*?,\s*(\d{4,7})\s*Hz\s*,\s*([^,\r\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _probe_local_header_ffmpeg(path: Path, ffmpeg_exe: str = "") -> tuple[int, int, int, int] | None:
+    """Fast local audio header probe via bundled FFmpeg stderr for non-WAV/FLAC formats."""
+    exe = ffmpeg_exe or resolve_bundled_ffmpeg()
+    if not exe:
+        return None
+    creationflags = _WIN32_CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-nostdin", "-i", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=1.5,
+            creationflags=creationflags,
+            check=False,
+        )
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    m = _FFMPEG_AUDIO_STREAM_RE.search(stderr_txt)
+    if not m:
+        return None
+    sr = int(m.group(1))
+    ch_tok = m.group(2).strip().lower()
+    if "mono" in ch_tok or ch_tok == "1 channels":
+        ch = 1
+    elif "stereo" in ch_tok or ch_tok == "2 channels":
+        ch = 2
+    else:
+        m_ch = re.search(r"(\d+)\s*channels?", ch_tok)
+        ch = max(1, min(8, int(m_ch.group(1)))) if m_ch else 2
+    bps = 24 if any(tok in stderr_txt.lower() for tok in ("s24", "s32", "flt", "dbl")) else 16
+    dur_ms = 0
+    m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+)(?:\.(\d+))?", stderr_txt)
+    if m_dur:
+        hh, mm, ss = int(m_dur.group(1)), int(m_dur.group(2)), int(m_dur.group(3))
+        frac = m_dur.group(4) or "0"
+        ms_part = int(round(float(f"0.{frac}") * 1000.0))
+        dur_ms = ((hh * 3600) + (mm * 60) + ss) * 1000 + ms_part
+    return (sr, bps, ch, dur_ms) if sr >= 8000 else None
+
+
+def _probe_local_header(uri: str, *, ffmpeg_exe: str = "") -> tuple[int, int, int, int] | None:
+    """Fast pure-Python header probe for local WAV/FLAC files, with FFmpeg fallback for others.
 
     Returns ``(sample_rate, bit_depth, channels, duration_ms)`` or ``None``.
     """
@@ -322,6 +372,8 @@ def _probe_local_header(uri: str) -> tuple[int, int, int, int] | None:
                     return (sr, bps, ch, dur_ms)
     except OSError:
         return None
+    if path.suffix.lower() not in DSD_EXTENSIONS:
+        return _probe_local_header_ffmpeg(path, ffmpeg_exe=ffmpeg_exe)
     return None
 
 
@@ -504,6 +556,197 @@ def scale_pcm_buffer(data: bytes, gain: float, sample_format: str = "pcm_s32le")
     return out_i.tobytes()
 
 
+def convert_pcm_for_wasapi_format(
+    data: bytes,
+    *,
+    input_format: str = "pcm_s32le",
+    container_bits: int = 32,
+    valid_bits: int = 32,
+    is_float: bool = False,
+    dop_active: bool = False,
+) -> bytes:
+    """Pack 4-byte ``pcm_s32le``/``pcm_f32le`` (or 24-in-32 DoP) into the exact WASAPI hardware container.
+
+    Prevents container-width and float/int mismatches (e.g. writing 32-bit ``s32le``
+    into a 16-bit ``s16le`` WASAPI Exclusive buffer, which would interpret low 16 bits
+    as full-scale white noise).
+    """
+    if not data:
+        return b""
+    usable = (len(data) // 4) * 4
+    if usable <= 0:
+        return b""
+    raw = data[:usable]
+    n_samples = usable // 4
+
+    if dop_active:
+        if is_float or container_bits not in (24, 32):
+            raise ValueError(
+                f"DoP transport strictly requires 24-bit or 32-bit integer container, "
+                f"got container_bits={container_bits} is_float={is_float}"
+            )
+        if container_bits == 32:
+            return raw
+        mv = memoryview(raw)
+        out24 = bytearray(n_samples * 3)
+        out24[0::3] = mv[1::4]
+        out24[1::3] = mv[2::4]
+        out24[2::3] = mv[3::4]
+        return bytes(out24)
+
+    if is_float:
+        if container_bits != 32:
+            raise ValueError(f"Unsupported IEEE float container_bits: {container_bits}")
+        if input_format == "pcm_f32le":
+            src_f = array.array("f")
+            src_f.frombytes(raw)
+            if sys.byteorder != "little":
+                src_f.byteswap()
+            dst_f = array.array(
+                "f",
+                (0.0 if not math.isfinite(s) else max(-1.0, min(1.0, s)) for s in src_f),
+            )
+            if sys.byteorder != "little":
+                dst_f.byteswap()
+            return dst_f.tobytes()
+        src_i = array.array("i")
+        src_i.frombytes(raw)
+        if sys.byteorder != "little":
+            src_i.byteswap()
+        inv = 1.0 / 2147483648.0
+        dst_f = array.array("f", (max(-1.0, min(1.0, s * inv)) for s in src_i))
+        if sys.byteorder != "little":
+            dst_f.byteswap()
+        return dst_f.tobytes()
+
+    if container_bits not in (16, 24, 32):
+        raise ValueError(f"Unsupported PCM container_bits: {container_bits}")
+
+    # Normalize float32 input to int32 first when outputting integer PCM.
+    if input_format == "pcm_f32le":
+        src_f = array.array("f")
+        src_f.frombytes(raw)
+        if sys.byteorder != "little":
+            src_f.byteswap()
+        if container_bits == 16:
+            dst_h = array.array(
+                "h",
+                (
+                    0
+                    if not math.isfinite(s)
+                    else max(-32768, min(32767, int(round(max(-1.0, min(1.0, s)) * 32767.0))))
+                    for s in src_f
+                ),
+            )
+            if sys.byteorder != "little":
+                dst_h.byteswap()
+            return dst_h.tobytes()
+        src_i = array.array(
+            "i",
+            (
+                0
+                if not math.isfinite(s)
+                else max(-2147483648, min(2147483392, int(round(max(-1.0, min(1.0, s)) * 2147483392.0))))
+                for s in src_f
+            ),
+        )
+    else:
+        src_i = array.array("i")
+        src_i.frombytes(raw)
+        if sys.byteorder != "little":
+            src_i.byteswap()
+
+    if container_bits == 16:
+        dst_h = array.array(
+            "h",
+            (max(-32768, min(32767, (s + 0x8000) >> 16)) for s in src_i),
+        )
+        if sys.byteorder != "little":
+            dst_h.byteswap()
+        return dst_h.tobytes()
+
+    if container_bits == 24:
+        rounded_i = array.array(
+            "i",
+            (max(-2147483648, min(2147483392, s + 0x80)) for s in src_i),
+        )
+        if sys.byteorder != "little":
+            rounded_i.byteswap()
+        mv = memoryview(rounded_i.tobytes())
+        out24 = bytearray(n_samples * 3)
+        out24[0::3] = mv[1::4]
+        out24[1::3] = mv[2::4]
+        out24[2::3] = mv[3::4]
+        return bytes(out24)
+
+    # container_bits == 32 (24-in-32 MSB-aligned or full 32-bit PCM)
+    if valid_bits == 24:
+        rounded_i = array.array(
+            "i",
+            (max(-2147483648, min(2147483392, s + 0x80)) & ~0xFF for s in src_i),
+        )
+        if sys.byteorder != "little":
+            rounded_i.byteswap()
+        return rounded_i.tobytes()
+
+    if input_format == "pcm_s32le":
+        return raw
+    if sys.byteorder != "little":
+        src_i.byteswap()
+    return src_i.tobytes()
+
+
+def apply_soft_fade_in(
+    data: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    sample_format: str = "pcm_s32le",
+    ramp_ms: float = 25.0,
+) -> bytes:
+    """Apply a short linear fade-in ramp to eliminate DAC start/seek transient clicks."""
+    if not data or sample_rate <= 0 or channels <= 0 or ramp_ms <= 0.0:
+        return data
+    frame_bytes = channels * 4
+    total_frames = len(data) // frame_bytes
+    if total_frames <= 1:
+        return data
+    ramp_frames = min(total_frames, max(16, int(round(sample_rate * ramp_ms / 1000.0))))
+    ramp_bytes = ramp_frames * frame_bytes
+    head = data[:ramp_bytes]
+    tail = data[ramp_bytes:]
+
+    if sample_format == "pcm_f32le":
+        src_f = array.array("f")
+        src_f.frombytes(head)
+        if sys.byteorder != "little":
+            src_f.byteswap()
+        inv_r = 1.0 / float(ramp_frames)
+        for frame_idx in range(ramp_frames):
+            g = frame_idx * inv_r
+            base = frame_idx * channels
+            for ch in range(channels):
+                v = src_f[base + ch]
+                src_f[base + ch] = 0.0 if not math.isfinite(v) else max(-1.0, min(1.0, v * g))
+        if sys.byteorder != "little":
+            src_f.byteswap()
+        return src_f.tobytes() + tail
+
+    src_i = array.array("i")
+    src_i.frombytes(head)
+    if sys.byteorder != "little":
+        src_i.byteswap()
+    inv_r = 1.0 / float(ramp_frames)
+    for frame_idx in range(ramp_frames):
+        g = frame_idx * inv_r
+        base = frame_idx * channels
+        for ch in range(channels):
+            src_i[base + ch] = max(-2147483648, min(2147483647, int(round(src_i[base + ch] * g))))
+    if sys.byteorder != "little":
+        src_i.byteswap()
+    return src_i.tobytes() + tail
+
+
 def _lazy_import_wasapi_engine() -> Any:
     try:
         from cozone.core import hifi_wasapi_engine
@@ -539,6 +782,9 @@ class _ActiveSink:
         dop_active: bool = False,
         fallback_reason: str = "",
         handles_volume_natively: bool = False,
+        hw_container_bits: int = 32,
+        hw_valid_bits: int = 32,
+        hw_is_float: bool = False,
     ) -> None:
         self.backend = backend
         self.transport_mode = transport_mode
@@ -551,21 +797,56 @@ class _ActiveSink:
         self.dop_active = dop_active
         self.fallback_reason = fallback_reason
         self.handles_volume_natively = handles_volume_natively
+        self.hw_container_bits = int(hw_container_bits or 32)
+        self.hw_valid_bits = int(hw_valid_bits or self.hw_container_bits)
+        self.hw_is_float = bool(hw_is_float)
         self._closed = False
 
     def format_key(self) -> tuple[int, int, str, bool]:
         return (self.sample_rate, self.channels, self.sample_format, self.dop_active)
 
+    def _needs_hw_pack(self) -> bool:
+        if self.dop_active:
+            return self.hw_is_float or self.hw_container_bits != 32
+        if self.hw_is_float:
+            return True
+        if self.hw_container_bits != 32:
+            return True
+        if self.hw_valid_bits == 24:
+            return True
+        return self.sample_format != "pcm_s32le"
+
     def write_pcm(self, data: bytes) -> int:
         if self._closed or not data:
             return 0
+        in_frame_bytes = max(4, self.channels * 4)
+        n_frames = len(data) // in_frame_bytes
+        if n_frames <= 0:
+            return 0
+        aligned_in = data[: n_frames * in_frame_bytes]
+        hw_frame_bytes = max(2, self.channels * max(1, self.hw_container_bits // 8))
+        if self._needs_hw_pack():
+            payload = convert_pcm_for_wasapi_format(
+                aligned_in,
+                input_format=self.sample_format,
+                container_bits=self.hw_container_bits,
+                valid_bits=self.hw_valid_bits,
+                is_float=self.hw_is_float,
+                dop_active=self.dop_active,
+            )
+        else:
+            payload = aligned_in
+
         fn = getattr(self.backend, "write_pcm_frames", None)
         if callable(fn):
-            return int(fn(data))
-        fn_w = getattr(self.backend, "write", None)
-        if callable(fn_w):
-            return int(fn_w(data))
-        return 0
+            hw_written = int(fn(payload))
+        else:
+            fn_w = getattr(self.backend, "write", None)
+            hw_written = int(fn_w(payload)) if callable(fn_w) else 0
+        if hw_written <= 0:
+            return 0
+        accepted_frames = min(n_frames, hw_written // hw_frame_bytes)
+        return accepted_frames * in_frame_bytes
 
     def set_volume(self, vol: float) -> None:
         if self._closed:
@@ -954,7 +1235,7 @@ class _PreparedTrackStream:
         self._dop_info: Any = None
         self._dop_iter: Iterator[tuple[bytes, Any]] | None = None
 
-        probed = _probe_local_header(source.source_uri)
+        probed = _probe_local_header(source.source_uri, ffmpeg_exe=ffmpeg_exe)
         src_rate = int(source.sample_rate or 0)
         src_bits = int(source.bit_depth or 0)
         src_ch = int(source.channels or 0)
@@ -1738,38 +2019,55 @@ class HiFiPlaybackController(QObject):
         if not callable(open_fn):
             return (None, "WASAPI 独占后端缺少 open 接口")
 
-        bit_depth_arg = 24 if stream.dop_active else stream.bit_depth
+        requested_bits = 24 if stream.dop_active else stream.bit_depth
+        bit_depth_candidates: list[int] = [requested_bits]
+        if (
+            self._wasapi_factory is None
+            and not stream.dop_active
+            and not self._config.unity_volume_0db
+            and requested_bits < 24
+        ):
+            # Prefer 24-in-32/32-bit container on Hi-Res DACs for higher digital volume headroom
+            # while still falling back cleanly to 16-bit PCM (with exact s32le->s16le packing).
+            bit_depth_candidates = [24, requested_bits]
+
+        bit_depth_arg = bit_depth_candidates[0]
         opened = False
         reason = ""
-        try:
-            opened = bool(
-                open_fn(
-                    self._config.preferred_device_id,
-                    stream.output_sample_rate,
-                    bit_depth_arg,
-                    channels=stream.channels,
-                    exclusive=True,
-                    dop_mode=stream.dop_active,
-                )
-            )
-        except TypeError:
+        for cand_bits in bit_depth_candidates:
+            bit_depth_arg = cand_bits
+            reason = ""
             try:
                 opened = bool(
                     open_fn(
                         self._config.preferred_device_id,
                         stream.output_sample_rate,
                         bit_depth_arg,
-                        stream.channels,
-                        True,
-                        stream.dop_active,
+                        channels=stream.channels,
+                        exclusive=True,
+                        dop_mode=stream.dop_active,
                     )
                 )
+            except TypeError:
+                try:
+                    opened = bool(
+                        open_fn(
+                            self._config.preferred_device_id,
+                            stream.output_sample_rate,
+                            bit_depth_arg,
+                            stream.channels,
+                            True,
+                            stream.dop_active,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    opened = False
+                    reason = f"WASAPI 独占打开失败：{exc}"
             except Exception as exc:  # noqa: BLE001
                 opened = False
                 reason = f"WASAPI 独占打开失败：{exc}"
-        except Exception as exc:  # noqa: BLE001
-            opened = False
-            reason = f"WASAPI 独占打开失败：{exc}"
+            if opened:
+                break
 
         wtel = None
         tel_fn = getattr(player, "telemetry", None)
@@ -1795,18 +2093,30 @@ class HiFiPlaybackController(QObject):
         device_label = str(getattr(wtel, "device_label", "") or "") if wtel is not None else ""
         bp_capable = bool(getattr(wtel, "bit_perfect", True)) if wtel is not None else True
         handles_vol = callable(getattr(player, "set_volume", None)) or callable(getattr(player, "setVolume", None))
+        neg = getattr(player, "negotiated_format", None)
+        if neg is not None:
+            hw_container_bits = int(getattr(neg, "container_bits", 32) or 32)
+            hw_valid_bits = int(getattr(neg, "bit_depth", hw_container_bits) or hw_container_bits)
+            hw_is_float = bool(getattr(neg, "is_float", False))
+        else:
+            hw_container_bits = 32
+            hw_valid_bits = 32
+            hw_is_float = False
         sink = _ActiveSink(
             player,
             transport_mode="wasapi_exclusive",
             bit_perfect_capable=bp_capable,
             device_label=device_label,
             sample_rate=stream.output_sample_rate,
-            bit_depth=bit_depth_arg,
+            bit_depth=hw_valid_bits if neg is not None else bit_depth_arg,
             channels=stream.channels,
             sample_format=stream.sample_format,
             dop_active=stream.dop_active,
             fallback_reason="",
             handles_volume_natively=handles_vol,
+            hw_container_bits=hw_container_bits,
+            hw_valid_bits=hw_valid_bits,
+            hw_is_float=hw_is_float,
         )
         return (sink, "")
 
@@ -2346,6 +2656,12 @@ class HiFiPlaybackController(QObject):
         stop_ev = self._stop_event
         frames_written = int(round(initial_offset_ms * stream.output_sample_rate / 1000.0))
         last_emitted_pos = initial_offset_ms
+        needs_soft_fade = (
+            self._wasapi_factory is None
+            and self._sink_factory is None
+            and not stream.dop_active
+            and not self._config.unity_volume_0db
+        )
 
         try:
             while not stop_ev.is_set():
@@ -2356,6 +2672,15 @@ class HiFiPlaybackController(QObject):
 
                 chunk = stream.read_chunk()
                 if chunk:
+                    if needs_soft_fade:
+                        chunk = apply_soft_fade_in(
+                            chunk,
+                            sample_rate=stream.output_sample_rate,
+                            channels=stream.channels,
+                            sample_format=stream.sample_format,
+                            ramp_ms=25.0,
+                        )
+                        needs_soft_fade = False
                     written = self._write_chunk_to_sink(sink, stream, chunk, stop_ev)
                     if stop_ev.is_set():
                         break
@@ -2502,7 +2827,9 @@ __all__ = [
     "SUPPORTED_HIFI_EXTENSIONS",
     "VALID_SAMPLE_FORMATS",
     "active_ffmpeg_process_count",
+    "apply_soft_fade_in",
     "build_ffmpeg_decode_command",
+    "convert_pcm_for_wasapi_format",
     "format_ffmpeg_http_headers",
     "resolve_bundled_ffmpeg",
     "scale_pcm_buffer",

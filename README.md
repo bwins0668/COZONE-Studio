@@ -1,6 +1,6 @@
-# COZONE v1.1.7（Windows / macOS）
+# COZONE v1.1.8（Windows / macOS）
 
-当前版本：**v1.1.7**。
+当前版本：**v1.1.8**。
 
 COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -23,15 +23,15 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.1.7.exe` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎，采用 LZMA2 Ultra64 固实压缩大幅缩减安装包体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.1.7.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.1.7.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.1.8.exe` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎，采用 LZMA2 Ultra64 固实压缩大幅缩减安装包体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.1.8.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.1.8.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.1.7.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v117-external-test.md](docs/v117-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.1.8.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v118-external-test.md](docs/v118-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,11 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.1.8
+
+- **紧急修复：彻底根治音乐播放白噪音/满幅爆音问题**：修复在线音乐因附带默认请求头被误路由至 `WASAPI Exclusive` 独占引擎，以及 `HiFiPlaybackController` 将 FFmpeg 32-bit `pcm_s32le` 裸字节直接写入 16-bit / 24-bit 打包硬件 DAC 容器导致满幅白噪音的严重缺陷；新增按硬件实际协商容器位深（16-bit PCM、24-bit 打包、24-in-32、32-bit PCM 与 32-bit IEEE Float，含 NaN/Inf 静音防护与 DoP 位数门禁）精确封包的 `convert_pcm_for_wasapi_format`，并在硬件开流阶段加入 25ms 软淡入保护消除 DAC 启停爆音。
+- **在线播放回退与音量/静音/暂停同步闭环**：在线 HTTP/HTTPS 音乐回归 Qt FFmpeg `QMediaPlayer` 完整网络缓冲管线（仅在确需 `Referer`/`Cookie`/`Authorization` 时自动经本地回环代理透传请求头）；`HiFiPlaybackController` 实例化、切歌开播前与静音切换均强制同步界面音量滑块，彻底杜绝独占模式以 0 dBFS 满音量突发开播；同步修复 `WASAPI` 环形缓冲帧对齐与独占播放期间播放/暂停按钮失效问题。
 
 ### v1.1.7
 

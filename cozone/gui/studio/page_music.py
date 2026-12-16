@@ -2483,10 +2483,24 @@ class MusicHubPage(QWidget):
     def set_preferred_quality(self, tier: str) -> None:
         self._on_quality_tier_selected(tier, re_resolve_active=True)
 
+    def _hifi_controller_is_playing(self) -> bool:
+        ctrl = self._hifi_controller
+        if ctrl is None:
+            return False
+        attr = getattr(ctrl, "is_playing", False)
+        return bool(attr() if callable(attr) else attr)
+
+    def _effective_linear_volume(self) -> float:
+        if self.is_muted():
+            return 0.0
+        slider = getattr(self, "vol_slider", None)
+        raw = int(slider.value()) if slider is not None else 80
+        return max(0.0, min(1.0, raw / 100.0))
+
     def is_playing(self) -> bool:
         if self._hifi_active and self._hifi_controller is not None:
             try:
-                return bool(self._hifi_controller.is_playing)
+                return self._hifi_controller_is_playing()
             except Exception:
                 pass
         if self._player is not None:
@@ -2521,7 +2535,7 @@ class MusicHubPage(QWidget):
         playing = bool(self._playing_flag)
         if self._hifi_active and self._hifi_controller is not None:
             try:
-                if self._hifi_controller.is_playing:
+                if self._hifi_controller_is_playing():
                     playing = True
                     self._hifi_controller.pause()
             except Exception:
@@ -2589,14 +2603,18 @@ class MusicHubPage(QWidget):
     def toggle_mute(self) -> bool:
         want_muted = not self.is_muted()
         self._muted = want_muted
+        target_vol = 0.0 if want_muted else max(0.0, min(1.0, self.vol_slider.value() / 100.0))
+        if self._hifi_controller is not None:
+            try:
+                self._hifi_controller.set_volume(target_vol)
+            except Exception:
+                pass
         if self._audio_output is not None:
             try:
                 if hasattr(self._audio_output, "setMuted"):
                     self._audio_output.setMuted(want_muted)
                 else:
-                    self._audio_output.setVolume(
-                        0.0 if want_muted else max(0.0, min(1.0, self.vol_slider.value() / 100.0))
-                    )
+                    self._audio_output.setVolume(target_vol)
             except Exception:
                 pass
         return self._muted
@@ -2624,7 +2642,7 @@ class MusicHubPage(QWidget):
             return
         if self._hifi_active and self._hifi_controller is not None:
             try:
-                if self._hifi_controller.is_playing:
+                if self._hifi_controller_is_playing():
                     self._user_paused_or_stopped = True
                     self._stopped_naturally = False
                     self._hifi_controller.pause()
@@ -7631,8 +7649,30 @@ class MusicHubPage(QWidget):
             self._hifi_active = False
 
         if self._ensure_player() and self._player is not None:
+            play_qurl = qurl
+            if (
+                eff_headers
+                and qurl.scheme().lower() in ("http", "https")
+                and qurl.host().lower() not in ("127.0.0.1", "localhost")
+                and any(
+                    k.lower() in ("referer", "cookie", "authorization", "origin") and str(v or "").strip()
+                    for k, v in eff_headers.items()
+                )
+            ):
+                try:
+                    from ...core.bilibili_music_provider import ensure_bili_header_proxy_url
+
+                    proxied = ensure_bili_header_proxy_url(
+                        qurl.toString(),
+                        eff_headers,
+                        proxy=self._music_proxy(),
+                    )
+                    if proxied:
+                        play_qurl = QUrl(proxied)
+                except Exception:
+                    play_qurl = qurl
             try:
-                self._player.setSource(qurl)
+                self._player.setSource(play_qurl)
                 if self._pending_seek_ms > 0 and self._player.duration() > 0:
                     target = self._pending_seek_ms
                     self._pending_seek_ms = 0
@@ -9541,6 +9581,7 @@ class MusicHubPage(QWidget):
     def _ensure_hifi_controller(self) -> HiFiPlaybackController:
         if self._hifi_controller is None:
             ctrl = HiFiPlaybackController(self, config=self._build_hifi_pipeline_config())
+            ctrl.set_volume(self._effective_linear_volume())
             ctrl.position_changed.connect(self._on_hifi_position_changed)
             ctrl.duration_changed.connect(self._on_hifi_duration_changed)
             ctrl.state_changed.connect(self._on_hifi_state_changed)
@@ -9566,8 +9607,6 @@ class MusicHubPage(QWidget):
             return True
         if local_p and Path(local_p).is_file():
             return True
-        if bool(getattr(tr, "http_headers", None)) and qurl.scheme().lower() in ("http", "https"):
-            return True
         return False
 
     def _try_play_via_hifi_engine(
@@ -9582,6 +9621,7 @@ class MusicHubPage(QWidget):
         try:
             ctrl = self._ensure_hifi_controller()
             ctrl.configure(self._build_hifi_pipeline_config())
+            ctrl.set_volume(self._effective_linear_volume())
             uri = str(tr.local_path or tr.cache_local_path or qurl.toLocalFile() or qurl.toString() or "").strip()
             if not uri:
                 return False
@@ -9903,7 +9943,15 @@ class MusicHubPage(QWidget):
         if tr is not None and (tr.is_dsd or tr.dsd_rate_label or str(tr.codec or "").upper() == "DSD"):
             dsd_lbl = tr.dsd_rate_label or "DSD64"
         mode = str(self._hifi_telemetry.get("transport_mode") or prefs.transport_mode or "wasapi_exclusive")
-        bit_perfect = bool(mode == "wasapi_exclusive" and dsp_bypass and (self._hifi_active or tr is not None))
+        eff_mode = mode if (self._hifi_active or tr is None) else (
+            "qt_multimedia" if mode == "qt_multimedia" else "wasapi_shared_hifi"
+        )
+        bit_perfect = bool(
+            self._hifi_active
+            and mode == "wasapi_exclusive"
+            and dsp_bypass
+            and self._hifi_telemetry.get("bit_perfect", True)
+        )
 
         if pill is not None and _widget_alive(pill):
             if tr is not None and tr.playback_invalid:
@@ -9921,7 +9969,7 @@ class MusicHubPage(QWidget):
                 )
             else:
                 pill.set_signal_state(
-                    "dop" if (dsd_lbl and prefs.dop_enabled) else mode,
+                    "dop" if (dsd_lbl and prefs.dop_enabled) else eff_mode,
                     bit_perfect,
                     sample_rate=sr,
                     bit_depth=bd,
