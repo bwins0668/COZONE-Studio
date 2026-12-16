@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 from typing import Any, Sequence
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
@@ -185,7 +186,7 @@ def _safe_tooltip(text: str, default: str) -> str:
 def _load_genre_catalog() -> tuple[tuple[MatrixFamilyEntry, ...], tuple[MatrixGenreEntry, ...]]:
     """Lazy-import ALL_24_GENRES & GENRE_FAMILIES from music_genre_taxonomy with exact fallback."""
     try:
-        from ...core import music_genre_taxonomy as _tax  # type: ignore[import-not-found]
+        _tax = importlib.import_module("cozone.core.music_genre_taxonomy")
     except Exception:
         return GENRE_FAMILIES_FALLBACK, ALL_24_GENRES_FALLBACK
 
