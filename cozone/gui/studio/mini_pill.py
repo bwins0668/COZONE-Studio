@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 import weakref
 
@@ -48,6 +49,39 @@ from .motion import (
 )
 from .theme import mono_font, studio_theme
 from .widgets import _BackdropScrim, _bind_theme_changed, attach_elevation
+
+
+_RAW_PLAYBACK_ERROR_RE = re.compile(
+    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|CnhifiAccountError|"
+    r"RuntimeError|ValueError|OSError|TimeoutError|ConnectionError)\s*:",
+    re.IGNORECASE,
+)
+_FAILED_PLAYBACK_TEXT_RE = re.compile(
+    r"(?:播放解析失败|播放异常|切歌解析失败|暂无可用音源|PlaybackError)",
+    re.IGNORECASE,
+)
+
+
+def _is_raw_playback_error(text: str) -> bool:
+    txt = str(text or "").strip()
+    if not txt:
+        return False
+    return bool(_RAW_PLAYBACK_ERROR_RE.search(txt) or _FAILED_PLAYBACK_TEXT_RE.search(txt))
+
+
+def _is_invalid_resume_hint(entry: ResumeEntry) -> bool:
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if (
+        bool(payload.get("playback_invalid"))
+        or bool(payload.get("invalid"))
+        or bool(payload.get("failed"))
+        or str(payload.get("status") or "").strip().lower() in ("error", "failed", "invalid")
+    ):
+        return True
+    return any(
+        _is_raw_playback_error(field)
+        for field in (entry.title, entry.subtitle, entry.progress_label)
+    )
 
 
 def _measure_text_height(font: QFont, sample: str = "中文下载Agqy0123456789") -> int:
@@ -384,6 +418,9 @@ class MiniFloatingPill(QFrame):
         if not _qt_valid(self):
             return
         clean = " ".join(str(badge_text or "").split()).strip()
+        if _is_raw_playback_error(clean):
+            clean = ""
+            bit_perfect = False
         if len(clean) > 28:
             clean = clean[:27].rstrip() + "…"
         self._hifi_badge_text = clean
@@ -397,6 +434,7 @@ class MiniFloatingPill(QFrame):
                 )
             else:
                 self.hifi_badge.setToolTip("")
+                self.hifi_badge.hide()
         self._sync_metrics_layout()
         self.update()
 
@@ -683,32 +721,65 @@ class MiniFloatingPill(QFrame):
             p.drawLine(QPointF(rad, 1.6), QPointF(r.width() - rad, 1.6))
         p.end()
 
-    def set_now_playing_hint(self, title: str = "", *, playing: bool | None = None) -> None:
-        """Explicit music playback state; callers should pass playing=False on pause/stop.
+    def _clear_hifi_badge_internal(self) -> None:
+        self._hifi_badge_text = ""
+        self._hifi_bit_perfect = False
+        if _qt_valid(self.hifi_badge):
+            self.hifi_badge.setText("")
+            self.hifi_badge.setProperty("bitPerfect", False)
+            self.hifi_badge.setToolTip("")
+            self.hifi_badge.hide()
+
+    def set_now_playing_hint(self, title: str = "", *, playing: bool | None = None, error: bool = False) -> None:
+        """Explicit music playback state; callers should pass playing=False on pause/stop/error.
 
         playing=None keeps legacy call sites working by inferring state from title
-        (empty title means stopped), but the state is stored explicitly: a paused track that
-        still reports a title is never rendered as 正在播放. Stopping clears the music state.
+        (empty title means stopped), but the state is stored explicitly: a paused or failed
+        track is never rendered as 正在播放, raw PlaybackError strings are never surfaced,
+        and stopping/failing always clears any stale HiFi badge.
         """
-        clean = str(title or "").strip()
+        if not _qt_valid(self):
+            return
+        clean = " ".join(str(title or "").split()).strip()
+        if error or _is_raw_playback_error(clean):
+            playing = False
+            clean = ""
         if playing is None:
             playing = bool(clean)
-        was_playing = self._music_playing
-        self._music_playing = bool(playing)
+        self._music_playing = bool(playing) and bool(clean)
         self._music_title = clean if self._music_playing else ""
-        if was_playing and not self._music_playing:
-            self._hifi_badge_text = ""
-            self._hifi_bit_perfect = False
-            if _qt_valid(self.hifi_badge):
-                self.hifi_badge.setText("")
-                self.hifi_badge.setProperty("bitPerfect", False)
-                self.hifi_badge.setToolTip("")
+        if not self._music_playing:
+            self._clear_hifi_badge_internal()
+            if self._resume_hint is not None and _is_invalid_resume_hint(self._resume_hint):
+                self._resume_hint = None
+        self._status_ready = True
+        self._refresh_status()
+
+    def set_music_standby(self, *, clear_music_resume: bool = False) -> None:
+        """Immediately return the pill's music surface to calm standby without stale badges."""
+        if not _qt_valid(self):
+            return
+        self._music_playing = False
+        self._music_title = ""
+        self._clear_hifi_badge_internal()
+        if self._resume_hint is not None:
+            if (clear_music_resume and self._resume_hint.workspace == "music") or _is_invalid_resume_hint(
+                self._resume_hint
+            ):
+                self._resume_hint = None
+        self._status_ready = True
         self._refresh_status()
 
     def set_resume_hint(self, entry: ResumeEntry | None) -> bool:
-        """Bind an optional public-workspace resume entry for idle pill hint (rejects private portals)."""
-        if entry is None or not isinstance(entry, ResumeEntry) or is_private_portal_entry(entry):
+        """Bind an optional public-workspace resume entry for idle pill hint (rejects private portals & errors)."""
+        if (
+            entry is None
+            or not isinstance(entry, ResumeEntry)
+            or is_private_portal_entry(entry)
+            or _is_invalid_resume_hint(entry)
+        ):
             self._resume_hint = None
+            self._status_ready = True
             self._refresh_status()
             return False
         self._resume_hint = entry
