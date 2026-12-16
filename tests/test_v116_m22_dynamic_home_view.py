@@ -9,8 +9,9 @@ import time
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeyEvent, QMouseEvent, QPixmap
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -26,11 +27,13 @@ from PySide6.QtWidgets import (
 from cozone.core.free_music_hub import FreePlaylistCard
 from cozone.gui.studio import motion as M
 from cozone.gui.studio.motion import ShimmerSkeleton
+from cozone.gui.studio.music_genre_matrix import MusicGenreMatrixWidget
 from cozone.gui.studio.music_home_view import (
     HOME_SECTION_SPACING,
     HiFiShowcaseItem,
     MusicDynamicHomeView,
 )
+from cozone.gui.studio.music_shelf_cards import MusicCardGridSection, card_surface_palette
 from cozone.gui.studio.theme import (
     STUDIO_THEMES,
     ensure_wcag_contrast,
@@ -42,7 +45,20 @@ from tests import qt_helpers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOME_VIEW_PATH = REPO_ROOT / "cozone" / "gui" / "studio" / "music_home_view.py"
+GENRE_MATRIX_PATH = REPO_ROOT / "cozone" / "gui" / "studio" / "music_genre_matrix.py"
+SHELF_CARDS_PATH = REPO_ROOT / "cozone" / "gui" / "studio" / "music_shelf_cards.py"
 HEX_LITERAL_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+BANNED_MODEL_BRANDING_RE = re.compile(
+    "|".join(
+        (
+            "HD" + r"\s*490",
+            "490" + r"\s*PRO",
+            "TA-" + "22",
+            "x" + "Duoo",
+        )
+    ),
+    re.IGNORECASE,
+)
 
 
 @pytest.fixture(scope="module")
@@ -195,7 +211,7 @@ def _mount_five_preview_layers(view: MusicDynamicHomeView) -> tuple[QWidget, QWi
     for_you = _ThemedPreviewBand(
         "猜你喜欢 · 私人 HiFi 雷达与每日 30 首",
         "基于近期收听记录与无损偏好的专属推荐歌架",
-        ("私人 HiFi 雷达 FM", "每日私享 30 首", "HD 490 PRO 声场试音"),
+        ("私人 HiFi 雷达 FM", "每日私享 30 首", "高解析声场试音"),
         min_height=168,
         object_name="m22ForYouPreview",
     )
@@ -404,7 +420,7 @@ def test_m22_hifi_action_buttons_and_status_summary(app: QApplication) -> None:
         assert len(hifi_hits) == 1
         assert len(cnhifi_hits) == 1
 
-        custom_status = "WASAPI 独占 · 24bit/96kHz · HD 490 PRO 声学配置已激活"
+        custom_status = "WASAPI 独占 · 24bit/96kHz · 开放式监听声学配置已激活"
         view.set_hifi_status_summary(custom_status)
         assert view.hifi_section.status_summary_label.text() == custom_status
 
@@ -479,38 +495,54 @@ def test_m22_hifi_showcase_cards_update_and_click_signals(app: QApplication) -> 
 
 
 # ---------------------------------------------------------------------------
-# 6. Layer 5 active genre filter indicator & "清除筛选" signal
+# 6. Layer 5 inline genre-filter result header, radio CTA & reset chip
 # ---------------------------------------------------------------------------
 def test_m22_active_genre_banner_and_clear_filter_signal(app: QApplication) -> None:
     view = MusicDynamicHomeView()
     try:
         cleared: list[int] = []
+        radios: list[str] = []
         view.clear_genre_filter_requested.connect(lambda: cleared.append(1))
+        view.genre_radio_requested.connect(radios.append)
 
         view.resize(1120, 720)
         view.show()
         _flush(app)
 
         assert view.active_genre_label == ""
+        assert view.active_genre_playlist_count is None
         assert not view.charts_header.genre_filter_bar.isVisible()
         assert "巅峰榜单" in view.charts_header.charts_title_label.text()
+        assert "榜单与甄选歌单" in view.charts_header.charts_title_label.text()
 
-        view.set_active_genre_banner("爵士与蓝调")
+        view.set_active_genre_banner("K-Pop 韩流", playlist_count=6, genre_id="kpop")
         _flush(app)
-        assert view.active_genre_label == "爵士与蓝调"
+        assert view.active_genre_label == "K-Pop 韩流"
+        assert view.active_genre_id == "kpop"
+        assert view.active_genre_playlist_count == 6
         assert view.charts_header.genre_filter_bar.isVisible()
-        assert "爵士与蓝调" in view.charts_header.active_genre_pill.text()
-        assert "爵士与蓝调" in view.charts_header.charts_title_label.text()
-        assert view.charts_header.clear_filter_btn.text() == "清除筛选"
+        assert view.charts_header.active_genre_pill.text() == "当前曲风：K-Pop 韩流 · 6 个精选歌单"
+        assert "K-Pop 韩流" in view.charts_header.charts_title_label.text()
+        assert view.charts_header.genre_radio_btn.text() == "开启曲风无损电台"
+        assert view.charts_header.clear_filter_btn.text() == "显示全部"
 
+        view.charts_header.genre_radio_btn.click()
         view.charts_header.clear_filter_btn.click()
         _flush(app)
+        assert radios == ["kpop"]
         assert len(cleared) == 1
+
+        view.set_genre_playlist_count(8)
+        _flush(app)
+        assert view.active_genre_playlist_count == 8
+        assert view.charts_header.active_genre_pill.text() == "当前曲风：K-Pop 韩流 · 8 个精选歌单"
 
         view.set_charts_title("全球飙升榜 · 无损歌单", "实时同步多平台无损榜单")
         view.set_active_genre_banner("")
         _flush(app)
         assert view.active_genre_label == ""
+        assert view.active_genre_id == ""
+        assert view.active_genre_playlist_count is None
         assert not view.charts_header.genre_filter_bar.isVisible()
         assert view.charts_header.charts_title_label.text() == "全球飙升榜 · 无损歌单"
         assert view.charts_header.charts_subtitle_label.text() == "实时同步多平台无损榜单"
@@ -554,7 +586,7 @@ def test_m22_responsive_resize_zero_horizontal_overflow(app: QApplication, size:
                 },
             ]
         )
-        view.set_active_genre_banner("发烧人声与器乐")
+        view.set_active_genre_banner("发烧人声与器乐", playlist_count=6)
         view.resize(*size)
         view.show()
         _flush(app)
@@ -570,7 +602,9 @@ def test_m22_responsive_resize_zero_horizontal_overflow(app: QApplication, size:
         for w in (
             view.hifi_section.hifi_console_btn,
             view.hifi_section.cnhifi_btn,
+            view.charts_header.genre_filter_bar,
             view.charts_header.active_genre_pill,
+            view.charts_header.genre_radio_btn,
             view.charts_header.clear_filter_btn,
             *view.hifi_section.showcase_cards,
         ):
@@ -579,6 +613,15 @@ def test_m22_responsive_resize_zero_horizontal_overflow(app: QApplication, size:
             assert tl.x() + w.width() <= vp_w + 1, (
                 f"{w.objectName()} overflowed right edge at {size}: right={tl.x() + w.width()} > vp_w={vp_w}"
             )
+
+        # Inline filter bar controls must never overlap each other
+        bar = view.charts_header.genre_filter_bar
+        r_pill = QRect(view.charts_header.active_genre_pill.mapTo(bar, QPoint(0, 0)), view.charts_header.active_genre_pill.size())
+        r_radio = QRect(view.charts_header.genre_radio_btn.mapTo(bar, QPoint(0, 0)), view.charts_header.genre_radio_btn.size())
+        r_clear = QRect(view.charts_header.clear_filter_btn.mapTo(bar, QPoint(0, 0)), view.charts_header.clear_filter_btn.size())
+        assert r_pill.intersected(r_radio).isEmpty(), f"Pill/radio overlap at {size}: {r_pill} vs {r_radio}"
+        assert r_pill.intersected(r_clear).isEmpty(), f"Pill/clear overlap at {size}: {r_pill} vs {r_clear}"
+        assert r_radio.intersected(r_clear).isEmpty(), f"Radio/clear overlap at {size}: {r_radio} vs {r_clear}"
     finally:
         view.shutdown()
         view.close()
@@ -659,14 +702,18 @@ def test_m22_four_theme_wcag_contrast_gte_4_5(app: QApplication, theme_name: str
         assert wcag_contrast_ratio(c_spec_fg, c_spec_bg) >= 4.5
 
         charts_qss = view.charts_header.styleSheet()
+        _, bar_bg = _extract_block_colors(charts_qss, "QFrame#musicHomeGenreFilterBar")
         ch_title_fg, _ = _extract_block_colors(charts_qss, "QLabel#musicHomeChartsTitle")
         ch_sub_fg, _ = _extract_block_colors(charts_qss, "QLabel#musicHomeChartsSubtitle")
         pill_fg, pill_bg = _extract_block_colors(charts_qss, "QLabel#musicHomeActiveGenrePill")
+        radio_fg, radio_bg = _extract_block_colors(charts_qss, "QPushButton#musicHomeGenreRadioBtn")
         clr_fg, clr_bg = _extract_block_colors(charts_qss, "QPushButton#musicHomeClearFilterBtn")
-        assert ch_title_fg and ch_sub_fg and pill_fg and pill_bg and clr_fg and clr_bg
+        assert bar_bg and ch_title_fg and ch_sub_fg and pill_fg and pill_bg
+        assert radio_fg and radio_bg and clr_fg and clr_bg
         assert wcag_contrast_ratio(ch_title_fg, root_bg) >= 4.5
         assert wcag_contrast_ratio(ch_sub_fg, root_bg) >= 4.5
         assert wcag_contrast_ratio(pill_fg, pill_bg) >= 4.5
+        assert wcag_contrast_ratio(radio_fg, radio_bg) >= 4.5
         assert wcag_contrast_ratio(clr_fg, clr_bg) >= 4.5
 
         skel_qss = view.skeleton_band.styleSheet()
@@ -742,7 +789,7 @@ def test_m22_150_dpi_scaled_font_zero_vertical_clipping(app: QApplication) -> No
         app.setFont(big_font)
         view.setFont(big_font)
         view.apply_theme("obsidian")
-        view.set_active_genre_banner("古典交响")
+        view.set_active_genre_banner("古典交响", playlist_count=6)
         view.resize(1240, 820)
         view.show()
         _flush(app)
@@ -752,11 +799,15 @@ def test_m22_150_dpi_scaled_font_zero_vertical_clipping(app: QApplication) -> No
             view.hifi_section.cnhifi_btn,
             view.hifi_section.eyebrow_label,
             view.charts_header.active_genre_pill,
+            view.charts_header.genre_radio_btn,
             view.charts_header.clear_filter_btn,
         ):
             fm = QFontMetrics(widget.font())
             assert widget.height() >= fm.height() + 4, (
                 f"Vertical clipping on {widget.objectName()}: h={widget.height()} < fm.h+4={fm.height() + 4}"
+            )
+            assert widget.contentsRect().height() >= fm.height(), (
+                f"Contents height clipping on {widget.objectName()}: ch={widget.contentsRect().height()} < fm.h={fm.height()}"
             )
 
         for card in view.hifi_section.showcase_cards:
@@ -817,8 +868,8 @@ def test_m22_render_flagship_screenshots_obsidian_and_alabaster(app: QApplicatio
         view = MusicDynamicHomeView()
         try:
             _mount_five_preview_layers(view)
-            view.set_hifi_status_summary("WASAPI 独占 · 24bit/192kHz · HD 490 PRO 声场试音就绪")
-            view.set_active_genre_banner("爵士与蓝调")
+            view.set_hifi_status_summary("WASAPI 独占 · 24bit/192kHz · 高解析声场试音就绪")
+            view.set_active_genre_banner("爵士与蓝调", playlist_count=6)
             view.resize(1280, 1080)
             view.show()
             _flush(app, ticks=6)
@@ -851,3 +902,219 @@ def test_m22_render_flagship_screenshots_obsidian_and_alabaster(app: QApplicatio
 
     assert luminances["obsidian"] < 0.20, f"Obsidian render unexpectedly bright: {luminances['obsidian']:.3f}"
     assert luminances["alabaster"] > 0.70, f"Alabaster render unexpectedly dark: {luminances['alabaster']:.3f}"
+
+
+# ---------------------------------------------------------------------------
+# 15. Inline genre-filter banner live sync with MusicGenreMatrixWidget & Shelf
+# ---------------------------------------------------------------------------
+def test_m22_inline_genre_filter_live_matrix_and_shelf_refresh(app: QApplication) -> None:
+    view = MusicDynamicHomeView()
+    matrix = MusicGenreMatrixWidget(expanded=True)
+    shelf = MusicCardGridSection(layout_mode="grid", cover_side=176, auto_height=True)
+    try:
+        all_cards = [
+            FreePlaylistCard(
+                card_id=f"all_{idx}",
+                source="qq",
+                title=f"全站热歌精选歌单 {idx + 1}",
+                subtitle="多平台实时热榜",
+                category="hot",
+                badge="热榜",
+            )
+            for idx in range(8)
+        ]
+        kpop_cards = [
+            FreePlaylistCard(
+                card_id=f"kpop_{idx}",
+                source="qq",
+                title=f"K-Pop 韩流精选歌单 {idx + 1}",
+                subtitle="首尔热单与舞台主打无损合集",
+                category="kpop",
+                badge="K-Pop",
+            )
+            for idx in range(5)
+        ]
+
+        shelf.set_cards(all_cards)
+        matrix_radios: list[str] = []
+        matrix.genre_radio_requested.connect(matrix_radios.append)
+        matrix.genre_selected.connect(lambda gid: shelf.set_cards(kpop_cards if gid == "kpop" else all_cards))
+
+        view.set_genre_widget(matrix)
+        view.set_charts_widget(shelf)
+        view.resize(1120, 760)
+        view.show()
+        _flush(app)
+
+        assert not view.charts_header.genre_filter_bar.isVisible()
+
+        # Click K-Pop card directly inside MusicGenreMatrixWidget
+        kpop_card = matrix.card_for_genre("kpop")
+        assert kpop_card is not None
+        QTest.mouseClick(kpop_card, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(18, 18))
+        _flush(app)
+
+        assert view.active_genre_id == "kpop"
+        assert view.active_genre_label == "K-Pop 韩流"
+        assert view.active_genre_playlist_count == 5
+        assert view.charts_header.genre_filter_bar.isVisible()
+        assert view.charts_header.active_genre_pill.text() == "当前曲风：K-Pop 韩流 · 5 个精选歌单"
+        assert view.charts_header.genre_radio_btn.text() == "开启曲风无损电台"
+        assert view.charts_header.clear_filter_btn.text() == "显示全部"
+
+        # Inline filter header sits directly above the filtered playlist shelf
+        bar_y = view.charts_header.genre_filter_bar.mapTo(view._scroll_content, QPoint(0, 0)).y()
+        bar_bot = bar_y + view.charts_header.genre_filter_bar.height()
+        shelf_y = shelf.mapTo(view._scroll_content, QPoint(0, 0)).y()
+        assert bar_bot <= shelf_y + 4
+
+        # Filtered shelf refreshed cleanly with zero vertical clipping
+        assert shelf.model.rowCount() == 5
+        last_idx = shelf.model.index(4, 0)
+        last_rect = shelf.view.visualRect(last_idx)
+        assert last_rect.isValid()
+        assert last_rect.bottom() <= shelf.view.viewport().height() + 2
+
+        # When only genre_matrix.genre_radio_requested is wired (as in MusicHubPage),
+        # clicking inline "开启曲风无损电台" forwards "kpop" seamlessly!
+        view.charts_header.genre_radio_btn.click()
+        _flush(app)
+        assert matrix_radios == ["kpop"]
+
+        # When view.genre_radio_requested has a direct listener, it emits without double-triggering matrix
+        view_radios: list[str] = []
+        view.genre_radio_requested.connect(view_radios.append)
+        view.charts_header.genre_radio_btn.click()
+        _flush(app)
+        assert view_radios == ["kpop"]
+        assert matrix_radios == ["kpop"]
+
+        # Clicking "显示全部" when unconnected clears filter & matrix selection cleanly
+        view.charts_header.clear_filter_btn.click()
+        _flush(app)
+        assert view.active_genre_label == ""
+        assert view.active_genre_id == ""
+        assert matrix.active_genre() == ""
+        assert not view.charts_header.genre_filter_bar.isVisible()
+    finally:
+        view.shutdown()
+        view.close()
+        view.deleteLater()
+        _flush(app)
+
+
+# ---------------------------------------------------------------------------
+# 16. 4-theme switching & narrow 940x620 layout with Matrix + ShelfCards
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("theme_name", STUDIO_THEMES)
+def test_m22_four_theme_switching_with_matrix_and_shelf_cards_at_940x620(
+    app: QApplication,
+    theme_name: str,
+) -> None:
+    view = MusicDynamicHomeView()
+    matrix = MusicGenreMatrixWidget(expanded=False)
+    shelf = MusicCardGridSection("榜单与甄选歌单", "无损精选", layout_mode="grid", cover_side=176, auto_height=True)
+    try:
+        cards = [
+            FreePlaylistCard(
+                card_id=f"c_{i}",
+                source="wy",
+                title=f"韩流与都市精选歌单 {i + 1}",
+                subtitle="FLAC 无损精选曲目",
+                category="kpop",
+                badge="Hi-Res",
+            )
+            for i in range(6)
+        ]
+        shelf.set_cards(cards)
+        view.set_genre_widget(matrix)
+        view.set_charts_widget(shelf)
+        view.set_active_genre_banner("K-Pop 韩流", playlist_count=6, genre_id="kpop")
+        view.resize(940, 620)
+        view.show()
+        _flush(app)
+
+        # Explicit 4-theme switch propagates to HomeView, GenreMatrix, and MusicCardGridSection
+        view.apply_theme(theme_name)
+        _flush(app)
+        assert view._theme_name == theme_name
+        assert matrix.palette_tokens()["theme_key"] == theme_name
+        assert shelf.delegate._theme_name == theme_name
+
+        # Verify shelf card palette contrast >= 4.5:1 for this theme
+        pal = card_surface_palette(theme_name)
+        assert wcag_contrast_ratio(pal["title_fg"], pal["card_bg"]) >= 4.5
+        assert wcag_contrast_ratio(pal["sub_fg"], pal["card_bg"]) >= 4.5
+        assert wcag_contrast_ratio(pal["play_fg"], pal["play_bg"]) >= 4.5
+
+        # Verify zero horizontal overflow at narrow 940x620
+        vp_w = view.scroll_area.viewport().width()
+        assert view._scroll_content.width() <= vp_w
+        for widget in (
+            matrix,
+            shelf,
+            view.charts_header.genre_filter_bar,
+            view.charts_header.active_genre_pill,
+            view.charts_header.genre_radio_btn,
+            view.charts_header.clear_filter_btn,
+        ):
+            tl = widget.mapTo(view.scroll_area.viewport(), QPoint(0, 0))
+            assert tl.x() >= 0, f"{widget.objectName()} clipped left on {theme_name}"
+            assert tl.x() + widget.width() <= vp_w + 1, f"{widget.objectName()} overflowed right on {theme_name}"
+
+        # Verify zero vertical clipping & zero overlap in inline filter bar
+        bar = view.charts_header.genre_filter_bar
+        for ctrl in (
+            view.charts_header.active_genre_pill,
+            view.charts_header.genre_radio_btn,
+            view.charts_header.clear_filter_btn,
+        ):
+            assert ctrl.contentsRect().height() >= QFontMetrics(ctrl.font()).height()
+        rects = [
+            QRect(ctrl.mapTo(bar, QPoint(0, 0)), ctrl.size())
+            for ctrl in (
+                view.charts_header.active_genre_pill,
+                view.charts_header.genre_radio_btn,
+                view.charts_header.clear_filter_btn,
+            )
+        ]
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                assert rects[i].intersected(rects[j]).isEmpty(), f"Overlap on {theme_name}: {rects[i]} vs {rects[j]}"
+    finally:
+        view.shutdown()
+        view.close()
+        view.deleteLater()
+        _flush(app)
+
+
+# ---------------------------------------------------------------------------
+# 17. Zero hardware model branding & zero #hex QSS across all 3 modules + test
+# ---------------------------------------------------------------------------
+def test_m22_zero_hardware_model_branding_and_clean_qss_across_all_modules() -> None:
+    checked_paths = (
+        HOME_VIEW_PATH,
+        GENRE_MATRIX_PATH,
+        SHELF_CARDS_PATH,
+        Path(__file__).resolve(),
+    )
+    brand_hits: list[str] = []
+    for path in checked_paths:
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if BANNED_MODEL_BRANDING_RE.search(line):
+                brand_hits.append(f"{path.name}:{lineno}: {line.strip()}")
+    assert not brand_hits, "Hardcoded hardware model strings found:\n" + "\n".join(brand_hits)
+
+    for src_path in (HOME_VIEW_PATH, GENRE_MATRIX_PATH, SHELF_CARDS_PATH):
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        hex_hits = [
+            f"{src_path.name}:{node.lineno}: {node.value!r}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and HEX_LITERAL_RE.search(node.value)
+        ]
+        assert not hex_hits, "Hardcoded #hex color literals found:\n" + "\n".join(hex_hits)
+

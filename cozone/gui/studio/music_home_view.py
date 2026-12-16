@@ -4,9 +4,20 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import importlib
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractItemModel,
+    QCoreApplication,
+    QEvent,
+    QMetaMethod,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -21,11 +32,13 @@ from PySide6.QtGui import (
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QBoxLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QListView,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -120,18 +133,37 @@ def _resolve_theme_state(theme_key: str | None = None) -> tuple[str, dict[str, s
     return name, tokens, name in DARK_THEMES
 
 
-def _wcag_fg(fg: str, bg: str, *, min_ratio: float = 4.5) -> str:
+def _wcag_fg(fg: str, bg: str | Sequence[str], *, min_ratio: float = 4.5) -> str:
     """Return a WCAG-verified foreground token string against ``bg``."""
     return str(ensure_wcag_contrast(fg, bg, min_ratio=min_ratio))
+
+
+def _scaled_home_font(
+    base: QFont,
+    *,
+    scale: float = 1.0,
+    min_pt: float = 8.0,
+    weight: QFont.Weight | None = None,
+) -> QFont:
+    """Scale ``base`` proportionally for DPI-safe typography without tiny or clipped labels."""
+    font = QFont(base)
+    pt = float(base.pointSizeF())
+    if pt <= 0.0:
+        px = int(base.pixelSize())
+        pt = px * 0.75 if px > 0 else 9.5
+    font.setPointSizeF(round(max(min_pt, pt * scale), 2))
+    if weight is not None:
+        font.setWeight(weight)
+    return font
 
 
 def _primary_button_palette(tokens: dict[str, str], is_dark: bool) -> tuple[str, str, str, str]:
     """Derive primary CTA (bg, fg, hover_bg, pressed_bg) purely from semantic tokens with >= 4.5:1 contrast."""
     bg = tokens["text"]
-    fg_seed = tokens["bg"] if is_dark else tokens["card"]
-    fg = _wcag_fg(fg_seed, bg, min_ratio=4.5)
     hover_col = lerp_color(QColor(bg), QColor(tokens["muted"]), 0.16 if is_dark else 0.14)
     pressed_col = lerp_color(QColor(bg), QColor(tokens["muted"]), 0.28 if is_dark else 0.24)
+    fg_seed = tokens["bg"] if is_dark else tokens["card"]
+    fg = _wcag_fg(fg_seed, (bg, hover_col.name(), pressed_col.name()), min_ratio=4.5)
     return bg, fg, hover_col.name(), pressed_col.name()
 
 
@@ -445,15 +477,16 @@ class _HiFiShowcaseCard(QFrame):
 
     def _sync_metrics(self) -> None:
         fm_b = QFontMetrics(self.badge_label.font())
+        fm_sp = QFontMetrics(self.spec_label.font())
         fm_t = QFontMetrics(self.title_label.font())
         fm_s = QFontMetrics(self.subtitle_label.font())
-        self.badge_label.setMinimumHeight(max(20, fm_b.height() + 6))
+        self.badge_label.setMinimumHeight(max(22, fm_b.height() + 8))
         if self.spec_label.isVisible():
-            self.spec_label.setMinimumHeight(max(20, fm_b.height() + 6))
+            self.spec_label.setMinimumHeight(max(22, fm_sp.height() + 8))
         self.title_label.setFixedHeight(fm_t.lineSpacing() + 4)
         self.subtitle_label.setFixedHeight(fm_s.lineSpacing() + 4)
         min_h = max(
-            78,
+            80,
             24 + self.badge_label.minimumHeight() + self.title_label.height() + self.subtitle_label.height() + 10,
         )
         self.setMinimumHeight(min_h)
@@ -482,8 +515,8 @@ class _HiFiShowcaseCard(QFrame):
         pressed_bg = tokens["pressed"]
         border = tokens["border"]
         border_strong = tokens["border_strong"]
-        title_fg = _wcag_fg(tokens["text"], card_bg, min_ratio=4.5)
-        sub_fg = _wcag_fg(tokens["muted"], card_bg, min_ratio=4.5)
+        title_fg = _wcag_fg(tokens["text"], (card_bg, hover_bg), min_ratio=4.5)
+        sub_fg = _wcag_fg(tokens["muted"], (card_bg, hover_bg), min_ratio=4.5)
         badge_bg = tokens["accent_bg"]
         badge_fg = _wcag_fg(tokens["accent"], badge_bg, min_ratio=4.5)
         spec_bg = tokens["card"]
@@ -787,7 +820,7 @@ class _HiFiShowcaseSection(QFrame):
         sec_btn_bg = tokens["card2"]
         sec_btn_hover = tokens["hover"]
         sec_btn_pressed = tokens["pressed"]
-        sec_btn_fg = _wcag_fg(tokens["text"], sec_btn_bg, min_ratio=4.5)
+        sec_btn_fg = _wcag_fg(tokens["text"], (sec_btn_bg, sec_btn_hover, sec_btn_pressed), min_ratio=4.5)
 
         self.setStyleSheet(
             f"QFrame#musicHomeHiFiSection {{"
@@ -856,7 +889,7 @@ class _HiFiShowcaseSection(QFrame):
         self.hifi_console_btn.setMinimumHeight(btn_min_h)
         self.cnhifi_btn.setMinimumHeight(btn_min_h)
         fm_ey = QFontMetrics(self.eyebrow_label.font())
-        self.eyebrow_label.setMinimumHeight(max(22, fm_ey.height() + 6))
+        self.eyebrow_label.setMinimumHeight(max(24, fm_ey.height() + 8))
 
         for card in self._card_widgets:
             if is_qt_valid(card):
@@ -885,10 +918,42 @@ class _HiFiShowcaseSection(QFrame):
         p.end()
 
 
+class _InlineGenreFilterBar(QFrame):
+    """Crisp inline genre-filter result header bar with a subtle left accent stripe."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("musicHomeGenreFilterBar")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._accent_color = QColor(studio_theme.token("accent"))
+
+    def set_accent_color(self, color_token: str) -> None:
+        self._accent_color = QColor(color_token)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        w = float(self.width())
+        h = float(self.height())
+        if w < 32.0 or h < 20.0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        stripe = QPainterPath()
+        stripe.addRoundedRect(QRectF(4.0, 8.0, 3.0, max(10.0, h - 16.0)), 1.5, 1.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._accent_color)
+        p.drawPath(stripe)
+        p.end()
+
+
 class _ChartsSectionHeader(QFrame):
-    """Layer 5 dynamic title + active genre filter indicator & clear-filter pill."""
+    """Layer 5 dynamic title + inline genre-filter result header (count, radio CTA & reset chip)."""
 
     clear_genre_filter_requested = Signal()
+    genre_radio_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -897,13 +962,19 @@ class _ChartsSectionHeader(QFrame):
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
-        self._base_title: str = "巅峰榜单 · 精选歌单"
+        self._base_title: str = "巅峰榜单与甄选歌单"
         self._base_subtitle: str = "多源热榜与无损精选歌单聚合"
         self._active_genre_label: str = ""
+        self._active_genre_id: str = ""
+        self._playlist_count: int | None = None
+        self._full_pill_text: str = ""
+        self._last_avail_w: int = 1080
+        self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        self._is_dark: bool = studio_theme.is_dark
 
-        self._layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
-        self._layout.setContentsMargins(2, 0, 2, 0)
-        self._layout.setSpacing(12)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(2, 0, 2, 0)
+        self._root_layout.setSpacing(10)
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
@@ -913,101 +984,237 @@ class _ChartsSectionHeader(QFrame):
         self.charts_title_label.setObjectName("musicHomeChartsTitle")
         self.charts_title_label.setMinimumWidth(0)
         self.charts_title_label.setWordWrap(True)
-        t_font = QFont(self.font())
-        t_font.setPointSizeF(13.2)
-        t_font.setWeight(QFont.Weight.Bold)
-        self.charts_title_label.setFont(t_font)
         text_col.addWidget(self.charts_title_label)
 
         self.charts_subtitle_label = QLabel(self._base_subtitle, self)
         self.charts_subtitle_label.setObjectName("musicHomeChartsSubtitle")
         self.charts_subtitle_label.setMinimumWidth(0)
         self.charts_subtitle_label.setWordWrap(True)
-        s_font = QFont(self.font())
-        s_font.setPointSizeF(9.0)
-        self.charts_subtitle_label.setFont(s_font)
         text_col.addWidget(self.charts_subtitle_label)
 
-        self._layout.addLayout(text_col, 1)
+        self._root_layout.addLayout(text_col)
 
-        self.genre_filter_bar = QWidget(self)
-        self.genre_filter_bar.setObjectName("musicHomeGenreFilterBar")
-        self.genre_filter_bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        fb_lay = QHBoxLayout(self.genre_filter_bar)
-        fb_lay.setContentsMargins(0, 0, 0, 0)
-        fb_lay.setSpacing(8)
+        # Inline genre-filter result header directly above the playlist shelf
+        self.genre_filter_bar = _InlineGenreFilterBar(self)
+        self._filter_bar_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.genre_filter_bar)
+        self._filter_bar_layout.setContentsMargins(14, 10, 14, 10)
+        self._filter_bar_layout.setSpacing(10)
+
+        self._pill_row = QHBoxLayout()
+        self._pill_row.setContentsMargins(0, 0, 0, 0)
+        self._pill_row.setSpacing(8)
 
         self.active_genre_pill = QLabel("", self.genre_filter_bar)
         self.active_genre_pill.setObjectName("musicHomeActiveGenrePill")
-        p_font = QFont(self.font())
-        p_font.setPointSizeF(8.8)
-        p_font.setWeight(QFont.Weight.DemiBold)
-        self.active_genre_pill.setFont(p_font)
-        fb_lay.addWidget(self.active_genre_pill)
+        self.active_genre_pill.setMinimumWidth(0)
+        self.active_genre_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._pill_row.addWidget(self.active_genre_pill, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._pill_row.addStretch(1)
+        self._filter_bar_layout.addLayout(self._pill_row, 1)
 
-        self.clear_filter_btn = QPushButton("清除筛选", self.genre_filter_bar)
+        self._filter_actions_wrap = QWidget(self.genre_filter_bar)
+        self._filter_actions_wrap.setObjectName("musicHomeGenreFilterActions")
+        self._filter_actions_wrap.setMinimumWidth(0)
+        self._filter_actions_wrap.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        actions_lay = QHBoxLayout(self._filter_actions_wrap)
+        actions_lay.setContentsMargins(0, 0, 0, 0)
+        actions_lay.setSpacing(8)
+
+        self.genre_radio_btn = QPushButton("开启曲风无损电台", self._filter_actions_wrap)
+        self.genre_radio_btn.setObjectName("musicHomeGenreRadioBtn")
+        self.genre_radio_btn.setProperty("tier", "primary")
+        self.genre_radio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.genre_radio_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.genre_radio_btn.setToolTip("开启当前曲风无损电台")
+        self.genre_radio_btn.setAccessibleName("开启当前曲风无损电台")
+        self.genre_radio_btn.setIconSize(QSize(14, 14))
+        self.genre_radio_btn.clicked.connect(self._on_genre_radio_clicked)
+        actions_lay.addWidget(self.genre_radio_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.clear_filter_btn = QPushButton("显示全部", self._filter_actions_wrap)
         self.clear_filter_btn.setObjectName("musicHomeClearFilterBtn")
         self.clear_filter_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_filter_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.clear_filter_btn.setToolTip("清除曲风筛选")
+        self.clear_filter_btn.setAccessibleName("显示全部歌单")
         self.clear_filter_btn.setIconSize(QSize(13, 13))
         self.clear_filter_btn.clicked.connect(self.clear_genre_filter_requested.emit)
-        fb_lay.addWidget(self.clear_filter_btn)
+        actions_lay.addWidget(self.clear_filter_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self._filter_bar_layout.addWidget(self._filter_actions_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
         self.genre_filter_bar.setVisible(False)
-        self._layout.addWidget(self.genre_filter_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._root_layout.addWidget(self.genre_filter_bar)
+
+        self._sync_fonts_and_metrics()
 
     @property
     def active_genre_label(self) -> str:
         return self._active_genre_label
 
+    @property
+    def active_genre_id(self) -> str:
+        return self._active_genre_id
+
+    @property
+    def playlist_count(self) -> int | None:
+        return self._playlist_count
+
+    def _on_genre_radio_clicked(self) -> None:
+        target = self._active_genre_id or self._active_genre_label
+        if target:
+            self.genre_radio_requested.emit(target)
+
     def set_titles(self, title: str, subtitle: str = "") -> None:
-        clean_title = str(title or "").strip() or "巅峰榜单 · 精选歌单"
+        clean_title = str(title or "").strip() or "巅峰榜单与甄选歌单"
         self._base_title = clean_title
         if subtitle is not None and str(subtitle).strip():
             self._base_subtitle = str(subtitle).strip()
         self._sync_copy()
 
-    def set_active_genre(self, genre_label: str) -> None:
-        self._active_genre_label = str(genre_label or "").strip()
+    def set_active_genre(
+        self,
+        genre_label: str,
+        *,
+        playlist_count: int | None = None,
+        genre_id: str | None = None,
+    ) -> None:
+        clean_label = str(genre_label or "").strip()
+        self._active_genre_label = clean_label
+        if not clean_label:
+            self._active_genre_id = ""
+            self._playlist_count = None
+        else:
+            if genre_id is not None:
+                self._active_genre_id = str(genre_id or "").strip()
+            if playlist_count is not None:
+                self._playlist_count = max(0, int(playlist_count))
+            else:
+                self._playlist_count = None
+        self._sync_copy()
+
+    def set_playlist_count(self, playlist_count: int | None) -> None:
+        if not self._active_genre_label:
+            self._playlist_count = None
+            return
+        self._playlist_count = None if playlist_count is None else max(0, int(playlist_count))
         self._sync_copy()
 
     def _sync_copy(self) -> None:
         if self._active_genre_label:
-            self.charts_title_label.setText(f"{self._active_genre_label} · 精选榜单与歌单")
+            self.charts_title_label.setText(f"{self._active_genre_label} · 榜单与甄选歌单")
             self.charts_subtitle_label.setText(f"已按曲风筛选「{self._active_genre_label}」相关榜单与无损歌单")
-            self.active_genre_pill.setText(f"曲风：{self._active_genre_label}")
+            if self._playlist_count is not None:
+                self._full_pill_text = f"当前曲风：{self._active_genre_label} · {self._playlist_count} 个精选歌单"
+            else:
+                self._full_pill_text = f"当前曲风：{self._active_genre_label}"
+            self.active_genre_pill.setText(self._full_pill_text)
             self.genre_filter_bar.setVisible(True)
+            self._sync_filter_bar_layout(self._last_avail_w)
         else:
             self.charts_title_label.setText(self._base_title)
             self.charts_subtitle_label.setText(self._base_subtitle)
+            self._full_pill_text = ""
             self.active_genre_pill.setText("")
             self.genre_filter_bar.setVisible(False)
+        self.updateGeometry()
 
-    def update_responsive_width(self, available_width: int) -> None:
+    def _sync_fonts_and_metrics(self) -> None:
+        base = self.font()
+        t_font = _scaled_home_font(base, scale=1.35, min_pt=12.5, weight=QFont.Weight.Bold)
+        s_font = _scaled_home_font(base, scale=0.94, min_pt=8.8, weight=QFont.Weight.Normal)
+        p_font = _scaled_home_font(base, scale=0.95, min_pt=8.8, weight=QFont.Weight.DemiBold)
+        r_font = _scaled_home_font(base, scale=0.94, min_pt=8.8, weight=QFont.Weight.DemiBold)
+        c_font = _scaled_home_font(base, scale=0.94, min_pt=8.8, weight=QFont.Weight.DemiBold)
+
+        self.charts_title_label.setFont(t_font)
+        self.charts_subtitle_label.setFont(s_font)
+        self.active_genre_pill.setFont(p_font)
+        self.genre_radio_btn.setFont(r_font)
+        self.clear_filter_btn.setFont(c_font)
+
+        fm_t = QFontMetrics(t_font)
+        fm_s = QFontMetrics(s_font)
+        fm_p = QFontMetrics(p_font)
+        fm_r = QFontMetrics(r_font)
+        fm_c = QFontMetrics(c_font)
+
+        self.charts_title_label.setMinimumHeight(fm_t.height() + 4)
+        self.charts_subtitle_label.setMinimumHeight(fm_s.height() + 4)
+
+        control_h = max(30, fm_p.height() + 14, fm_r.height() + 14, fm_c.height() + 14)
+        self.active_genre_pill.setMinimumHeight(control_h)
+        self.genre_radio_btn.setMinimumHeight(control_h)
+        self.clear_filter_btn.setMinimumHeight(control_h)
+
+        self.genre_radio_btn.setMinimumWidth(fm_r.horizontalAdvance(self.genre_radio_btn.text()) + 46)
+        self.clear_filter_btn.setMinimumWidth(fm_c.horizontalAdvance(self.clear_filter_btn.text()) + 40)
+        self._sync_filter_bar_layout(self._last_avail_w)
+
+    def _sync_filter_bar_layout(self, available_width: int) -> None:
+        avail = max(280, int(available_width))
+        self._last_avail_w = avail
+
+        fm_p = QFontMetrics(self.active_genre_pill.font())
+        pill_sample = self._full_pill_text or "当前曲风：发烧人声与器乐 · 8 个精选歌单"
+        pill_w = fm_p.horizontalAdvance(pill_sample) + 32
+        radio_w = max(self.genre_radio_btn.minimumWidth(), self.genre_radio_btn.sizeHint().width())
+        clear_w = max(self.clear_filter_btn.minimumWidth(), self.clear_filter_btn.sizeHint().width())
+        actions_w = radio_w + clear_w + 16
+        needed_one_row = pill_w + actions_w + 48
+
         want_dir = (
             QBoxLayout.Direction.TopToBottom
-            if available_width < _NARROW_CHARTS_BREAKPOINT
+            if avail < max(_NARROW_CHARTS_BREAKPOINT - 100, needed_one_row)
             else QBoxLayout.Direction.LeftToRight
         )
-        if self._layout.direction() != want_dir:
-            self._layout.setDirection(want_dir)
+        if self._filter_bar_layout.direction() != want_dir:
+            self._filter_bar_layout.setDirection(want_dir)
+            self._filter_bar_layout.setStretch(0, 0 if want_dir == QBoxLayout.Direction.TopToBottom else 1)
 
-    def apply_theme(self, tokens: dict[str, str], _is_dark: bool) -> None:
+        if self._full_pill_text:
+            max_pill_w = max(140, avail - 36) if want_dir == QBoxLayout.Direction.TopToBottom else max(140, avail - actions_w - 48)
+            avail_text_w = max(96, max_pill_w - 28)
+            if fm_p.horizontalAdvance(self._full_pill_text) > avail_text_w:
+                self.active_genre_pill.setText(fm_p.elidedText(self._full_pill_text, Qt.TextElideMode.ElideRight, avail_text_w))
+            else:
+                self.active_genre_pill.setText(self._full_pill_text)
+
+    def update_responsive_width(self, available_width: int) -> None:
+        self._sync_filter_bar_layout(available_width)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._sync_fonts_and_metrics()
+
+    def apply_theme(self, tokens: dict[str, str], is_dark: bool) -> None:
+        self._tokens = dict(tokens)
+        self._is_dark = bool(is_dark)
+
         bg = tokens["bg"]
+        bar_bg = tokens["card"]
         title_fg = _wcag_fg(tokens["text"], bg, min_ratio=4.5)
         sub_fg = _wcag_fg(tokens["muted"], bg, min_ratio=4.5)
         pill_bg = tokens["accent_bg"]
         pill_fg = _wcag_fg(tokens["accent"], pill_bg, min_ratio=4.5)
+
+        radio_bg, radio_fg, radio_hover, radio_pressed = _primary_button_palette(tokens, is_dark)
+
         btn_bg = tokens["card2"]
         btn_hover = tokens["hover"]
         btn_pressed = tokens["pressed"]
-        btn_fg = _wcag_fg(tokens["text"], btn_bg, min_ratio=4.5)
+        btn_fg = _wcag_fg(tokens["text"], (btn_bg, btn_hover, btn_pressed), min_ratio=4.5)
         border = tokens["border_strong"]
 
         self.setStyleSheet(
-            f"QFrame#musicHomeChartsHeader, QWidget#musicHomeGenreFilterBar {{"
+            f"QFrame#musicHomeChartsHeader, QWidget#musicHomeGenreFilterActions {{"
             f"  background: transparent;"
             f"  border: none;"
+            f"}}"
+            f"QFrame#musicHomeGenreFilterBar {{"
+            f"  background: {bar_bg};"
+            f"  border: 1px solid {border};"
+            f"  border-radius: 12px;"
             f"}}"
             f"QLabel#musicHomeChartsTitle {{"
             f"  color: {title_fg};"
@@ -1026,12 +1233,28 @@ class _ChartsSectionHeader(QFrame):
             f"  border-radius: 13px;"
             f"  padding: 4px 12px;"
             f"}}"
+            f"QPushButton#musicHomeGenreRadioBtn {{"
+            f"  background: {radio_bg};"
+            f"  color: {radio_fg};"
+            f"  border: 1px solid {radio_bg};"
+            f"  border-radius: 13px;"
+            f"  padding: 5px 13px;"
+            f"  font-weight: 600;"
+            f"}}"
+            f"QPushButton#musicHomeGenreRadioBtn:hover {{"
+            f"  background: {radio_hover};"
+            f"  border-color: {radio_hover};"
+            f"}}"
+            f"QPushButton#musicHomeGenreRadioBtn:pressed {{"
+            f"  background: {radio_pressed};"
+            f"  border-color: {radio_pressed};"
+            f"}}"
             f"QPushButton#musicHomeClearFilterBtn {{"
             f"  background: {btn_bg};"
             f"  color: {btn_fg};"
             f"  border: 1px solid {border};"
             f"  border-radius: 13px;"
-            f"  padding: 4px 12px;"
+            f"  padding: 5px 12px;"
             f"  font-weight: 600;"
             f"}}"
             f"QPushButton#musicHomeClearFilterBtn:hover {{"
@@ -1041,11 +1264,10 @@ class _ChartsSectionHeader(QFrame):
             f"  background: {btn_pressed};"
             f"}}"
         )
+        self.genre_filter_bar.set_accent_color(tokens["accent"])
+        self.genre_radio_btn.setIcon(studio_icon("radio", radio_fg, size=14))
         self.clear_filter_btn.setIcon(studio_icon("x", btn_fg, size=13))
-        fm_p = QFontMetrics(self.active_genre_pill.font())
-        pill_h = max(28, fm_p.height() + 10)
-        self.active_genre_pill.setMinimumHeight(pill_h)
-        self.clear_filter_btn.setMinimumHeight(pill_h)
+        self._sync_fonts_and_metrics()
 
 
 class _HomeHydrationSkeleton(QFrame):
@@ -1133,6 +1355,7 @@ class MusicDynamicHomeView(QWidget):
     open_hifi_console_requested = Signal()
     open_cnhifi_requested = Signal()
     clear_genre_filter_requested = Signal()
+    genre_radio_requested = Signal(str)
     showcase_card_clicked = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1146,6 +1369,10 @@ class MusicDynamicHomeView(QWidget):
         self._theme_name: str = studio_theme.name
         self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
         self._is_dark: bool = studio_theme.is_dark
+        self._active_genre_id: str = ""
+        self._explicit_playlist_count: int | None = None
+        self._connected_genre_widget: QWidget | None = None
+        self._connected_charts_model: QAbstractItemModel | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1211,7 +1438,8 @@ class MusicDynamicHomeView(QWidget):
         charts_lay.setSpacing(12)
 
         self._charts_header = _ChartsSectionHeader(self._charts_section)
-        self._charts_header.clear_genre_filter_requested.connect(self.clear_genre_filter_requested.emit)
+        self._charts_header.clear_genre_filter_requested.connect(self._on_clear_genre_filter_clicked)
+        self._charts_header.genre_radio_requested.connect(self._on_inline_genre_radio_clicked)
         charts_lay.addWidget(self._charts_header)
 
         self._charts_slot = _LayerSlotHost("musicHomeChartsSlot", self._charts_section)
@@ -1266,11 +1494,232 @@ class MusicDynamicHomeView(QWidget):
     def active_genre_label(self) -> str:
         return self._charts_header.active_genre_label
 
+    @property
+    def active_genre_id(self) -> str:
+        return self._active_genre_id
+
+    @property
+    def active_genre_playlist_count(self) -> int | None:
+        return self._charts_header.playlist_count
+
     def is_loading(self) -> bool:
         return bool(self._loading)
 
     def section_spacing(self) -> int:
         return int(self._layers_layout.spacing())
+
+    # ------------------------------------------------------------------
+    # Internal Genre-Matrix & Charts-Shelf live sync helpers
+    # ------------------------------------------------------------------
+    def _disconnect_genre_widget_hooks(self) -> None:
+        prev = self._connected_genre_widget
+        self._connected_genre_widget = None
+        if prev is None or not is_qt_valid(prev):
+            return
+        sig = getattr(prev, "genre_selected", None)
+        if sig is not None:
+            try:
+                sig.disconnect(self._on_mounted_genre_selected)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _disconnect_charts_model_hooks(self) -> None:
+        prev = self._connected_charts_model
+        self._connected_charts_model = None
+        if prev is None or not is_qt_valid(prev):
+            return
+        for sig_name in ("modelReset", "rowsInserted", "rowsRemoved"):
+            sig = getattr(prev, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect(self._on_charts_model_changed)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _find_charts_model(self, widget: QWidget | None) -> QAbstractItemModel | None:
+        if widget is None or not is_qt_valid(widget):
+            return None
+        direct_model = getattr(widget, "model", None)
+        if isinstance(direct_model, QAbstractItemModel):
+            return direct_model
+        if isinstance(widget, QAbstractItemView):
+            m = widget.model()
+            if isinstance(m, QAbstractItemModel):
+                return m
+        view_attr = getattr(widget, "view", None)
+        if isinstance(view_attr, QAbstractItemView):
+            m = view_attr.model()
+            if isinstance(m, QAbstractItemModel):
+                return m
+        for view_child in widget.findChildren(QAbstractItemView):
+            m = view_child.model()
+            if isinstance(m, QAbstractItemModel):
+                return m
+        return None
+
+    def _infer_charts_playlist_count(self) -> int | None:
+        model = self._connected_charts_model
+        if model is not None and is_qt_valid(model):
+            try:
+                return max(0, int(model.rowCount()))
+            except RuntimeError:
+                pass
+        charts = self.charts_widget
+        if charts is None or not is_qt_valid(charts):
+            return None
+        found = self._find_charts_model(charts)
+        if found is not None and is_qt_valid(found):
+            try:
+                return max(0, int(found.rowCount()))
+            except RuntimeError:
+                pass
+        cards_fn = getattr(charts, "cards", None)
+        if callable(cards_fn):
+            try:
+                return max(0, len(cards_fn()))
+            except Exception:
+                return None
+        return None
+
+    def _resolve_genre_label_for_id(self, genre_id: str) -> str:
+        gid = str(genre_id or "").strip()
+        if not gid:
+            return ""
+        gw = self.genre_widget
+        if gw is not None and is_qt_valid(gw):
+            title_fn = getattr(gw, "genre_title", None)
+            if callable(title_fn):
+                resolved = str(title_fn(gid) or "").strip()
+                if resolved:
+                    return resolved
+            card_fn = getattr(gw, "card_for_genre", None)
+            if callable(card_fn):
+                card = card_fn(gid)
+                spec = getattr(card, "spec", None) if card is not None else None
+                title = str(getattr(spec, "title_zh", "") or "").strip()
+                if title:
+                    return title
+        try:
+            tax = importlib.import_module("cozone.core.music_genre_taxonomy")
+            by_id = getattr(tax, "GENRE_BY_ID", None)
+            if isinstance(by_id, Mapping) and gid in by_id:
+                title = str(getattr(by_id[gid], "title_zh", "") or "").strip()
+                if title:
+                    return title
+        except Exception:
+            pass
+        return gid
+
+    def _resolve_genre_id_for_label(self, genre_label: str) -> str:
+        label = str(genre_label or "").strip()
+        if not label:
+            return ""
+        gw = self.genre_widget
+        if gw is not None and is_qt_valid(gw):
+            id_fn = getattr(gw, "genre_id_for_title", None)
+            if callable(id_fn):
+                found = str(id_fn(label) or "").strip()
+                if found:
+                    return found
+            active_fn = getattr(gw, "active_genre", None)
+            if callable(active_fn):
+                cur_gid = str(active_fn() or "").strip()
+                if cur_gid and self._resolve_genre_label_for_id(cur_gid) == label:
+                    return cur_gid
+            gids_fn = getattr(gw, "genre_ids", None)
+            card_fn = getattr(gw, "card_for_genre", None)
+            if callable(gids_fn) and callable(card_fn):
+                for gid in gids_fn():
+                    card = card_fn(gid)
+                    spec = getattr(card, "spec", None) if card is not None else None
+                    if spec is not None and str(getattr(spec, "title_zh", "") or "").strip() == label:
+                        return str(gid)
+        try:
+            tax = importlib.import_module("cozone.core.music_genre_taxonomy")
+            for item in getattr(tax, "ALL_24_GENRES", ()) or ():
+                if str(getattr(item, "title_zh", "") or "").strip() == label:
+                    return str(getattr(item, "genre_id", "") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _refresh_charts_shelf_geometry(self) -> None:
+        charts = self.charts_widget
+        if charts is not None and is_qt_valid(charts):
+            sync_fn = getattr(charts, "_sync_layout_metrics", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn()
+                except Exception:
+                    pass
+            views: list[QListView] = []
+            if isinstance(charts, QListView):
+                views.append(charts)
+            else:
+                direct_v = getattr(charts, "view", None)
+                if isinstance(direct_v, QListView):
+                    views.append(direct_v)
+                else:
+                    views.extend(charts.findChildren(QListView))
+            for lv in views:
+                if is_qt_valid(lv):
+                    try:
+                        lv.doItemsLayout()
+                        lv.viewport().update()
+                    except RuntimeError:
+                        pass
+            charts.updateGeometry()
+        self._charts_header.updateGeometry()
+        self._charts_slot.updateGeometry()
+        self._charts_section.updateGeometry()
+        self._layers_host.updateGeometry()
+        self._scroll_content.updateGeometry()
+        self._sync_responsive_layout()
+
+    def _on_mounted_genre_selected(self, genre_id: str) -> None:
+        gid = str(genre_id or "").strip()
+        if not gid:
+            self.set_active_genre_banner("")
+            return
+        label = self._resolve_genre_label_for_id(gid)
+        count = self._infer_charts_playlist_count()
+        if count is None and self.active_genre_label == label and self._explicit_playlist_count is not None:
+            count = self._explicit_playlist_count
+        self.set_active_genre_banner(label, playlist_count=count, genre_id=gid)
+
+    def _on_charts_model_changed(self, *_args: Any) -> None:
+        if self.active_genre_label:
+            count = self._infer_charts_playlist_count()
+            self._explicit_playlist_count = None
+            self._charts_header.set_playlist_count(count)
+        self._refresh_charts_shelf_geometry()
+
+    def _on_inline_genre_radio_clicked(self, target: str) -> None:
+        clean_target = str(target or self._active_genre_id or self.active_genre_label).strip()
+        if not clean_target:
+            return
+        has_direct_listener = self.isSignalConnected(QMetaMethod.fromSignal(self.genre_radio_requested))
+        self.genre_radio_requested.emit(clean_target)
+        if not has_direct_listener:
+            gw = self.genre_widget
+            if gw is not None and is_qt_valid(gw):
+                radio_sig = getattr(gw, "genre_radio_requested", None)
+                if radio_sig is not None:
+                    radio_sig.emit(clean_target)
+
+    def _on_clear_genre_filter_clicked(self) -> None:
+        has_direct_listener = self.isSignalConnected(QMetaMethod.fromSignal(self.clear_genre_filter_requested))
+        self.clear_genre_filter_requested.emit()
+        if not has_direct_listener:
+            gw = self.genre_widget
+            if gw is not None and is_qt_valid(gw):
+                clear_fn = getattr(gw, "set_active_genre", None)
+                if callable(clear_fn):
+                    try:
+                        clear_fn("")
+                    except Exception:
+                        pass
+            self.set_active_genre_banner("")
 
     # ------------------------------------------------------------------
     # Public Slot Mount API
@@ -1285,7 +1734,22 @@ class MusicDynamicHomeView(QWidget):
 
     def set_genre_widget(self, widget: QWidget | None) -> None:
         """Mount or replace Layer 3 (6 大谱系 · 24 全曲风矩阵) at full content width."""
+        self._disconnect_genre_widget_hooks()
         self._genre_slot.set_widget(widget)
+        mounted = self.genre_widget
+        if mounted is not None and is_qt_valid(mounted):
+            sig = getattr(mounted, "genre_selected", None)
+            if sig is not None:
+                try:
+                    sig.connect(self._on_mounted_genre_selected)
+                    self._connected_genre_widget = mounted
+                except (RuntimeError, TypeError):
+                    pass
+            active_fn = getattr(mounted, "active_genre", None)
+            if callable(active_fn):
+                cur_gid = str(active_fn() or "").strip()
+                if cur_gid:
+                    self._active_genre_id = cur_gid
 
     def set_hifi_showcase_widget(self, widget: QWidget | None) -> None:
         """Mount a custom showcase body widget in Layer 4, or pass None to restore built-in showcase cards."""
@@ -1293,7 +1757,21 @@ class MusicDynamicHomeView(QWidget):
 
     def set_charts_widget(self, widget: QWidget | None) -> None:
         """Mount or replace Layer 5 (巅峰榜单 & 精选歌单矩阵) beneath the dynamic charts header."""
+        self._disconnect_charts_model_hooks()
         self._charts_slot.set_widget(widget)
+        mounted = self.charts_widget
+        model = self._find_charts_model(mounted)
+        if model is not None and is_qt_valid(model):
+            try:
+                model.modelReset.connect(self._on_charts_model_changed)
+                model.rowsInserted.connect(self._on_charts_model_changed)
+                model.rowsRemoved.connect(self._on_charts_model_changed)
+                self._connected_charts_model = model
+            except (RuntimeError, TypeError):
+                pass
+        if self.active_genre_label and self._explicit_playlist_count is None:
+            self._charts_header.set_playlist_count(self._infer_charts_playlist_count())
+        self._refresh_charts_shelf_geometry()
 
     # ------------------------------------------------------------------
     # Public HiFi Showcase, Filter Banner, Hydration & Scroll Controls
@@ -1307,9 +1785,49 @@ class MusicDynamicHomeView(QWidget):
         """Update the live HiFi acoustic path summary shown in Layer 4."""
         self._hifi_section.set_status_summary(text)
 
-    def set_active_genre_banner(self, genre_label: str) -> None:
-        """Show or clear the active genre filter indicator & clear-filter pill in Layer 5."""
-        self._charts_header.set_active_genre(genre_label)
+    def set_active_genre_banner(
+        self,
+        genre_label: str,
+        *,
+        playlist_count: int | None = None,
+        genre_id: str | None = None,
+    ) -> None:
+        """Show or clear the inline genre-filter result header above the Layer 5 shelf."""
+        clean_label = str(genre_label or "").strip()
+        if not clean_label:
+            self._active_genre_id = ""
+            self._explicit_playlist_count = None
+            self._charts_header.set_active_genre("", playlist_count=None, genre_id="")
+            self._refresh_charts_shelf_geometry()
+            return
+
+        if genre_id is not None and str(genre_id).strip():
+            resolved_gid = str(genre_id).strip()
+        elif self._active_genre_id and self._resolve_genre_label_for_id(self._active_genre_id) == clean_label:
+            resolved_gid = self._active_genre_id
+        else:
+            resolved_gid = self._resolve_genre_id_for_label(clean_label)
+        self._active_genre_id = resolved_gid
+
+        if playlist_count is not None:
+            resolved_count: int | None = max(0, int(playlist_count))
+            self._explicit_playlist_count = resolved_count
+        else:
+            self._explicit_playlist_count = None
+            resolved_count = self._infer_charts_playlist_count()
+
+        self._charts_header.set_active_genre(
+            clean_label,
+            playlist_count=resolved_count,
+            genre_id=resolved_gid,
+        )
+        self._refresh_charts_shelf_geometry()
+
+    def set_genre_playlist_count(self, count: int | None) -> None:
+        """Update the filtered playlist count shown in the inline genre-filter result header."""
+        self._explicit_playlist_count = None if count is None else max(0, int(count))
+        self._charts_header.set_playlist_count(self._explicit_playlist_count)
+        self._refresh_charts_shelf_geometry()
 
     def set_charts_title(self, title: str, subtitle: str = "") -> None:
         """Customize the Layer 5 default section title and subtitle."""
@@ -1379,7 +1897,9 @@ class MusicDynamicHomeView(QWidget):
                             fn()
 
     def shutdown(self) -> None:
-        """Stop skeleton animations and disconnect theme listeners safely."""
+        """Stop skeleton animations and disconnect theme and slot listeners safely."""
+        self._disconnect_genre_widget_hooks()
+        self._disconnect_charts_model_hooks()
         if is_qt_valid(self._skeleton_band):
             self._skeleton_band.shutdown()
         unbind = getattr(self, "_unbind_theme", None)
@@ -1416,6 +1936,12 @@ class MusicDynamicHomeView(QWidget):
         if watched is self.scroll_area.viewport() and event.type() == QEvent.Type.Resize:
             self._sync_responsive_layout()
         return super().eventFilter(watched, event)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._charts_header.setFont(self.font())
+            self._sync_responsive_layout()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()

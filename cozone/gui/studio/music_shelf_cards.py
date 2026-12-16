@@ -53,6 +53,7 @@ from .music_detail_view import _safe_paint_console_hover
 from .theme import (
     DARK_THEMES,
     ensure_wcag_contrast,
+    resolve_studio_theme,
     resolved_tokens,
     studio_font,
     studio_theme,
@@ -434,14 +435,23 @@ def layout_two_line_text(text: str, font: QFont, max_width: float) -> tuple[str,
     return (part1, part2)
 
 
-def _paint_pearl_cover_placeholder(painter: QPainter, rect: QRectF, *, seed: str = "") -> None:
+def _paint_pearl_cover_placeholder(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    seed: str = "",
+    theme_name: str | None = None,
+) -> None:
     """Paint a theme-adaptive monochrome vinyl cover placeholder (zero hardcoded hex)."""
+    tname = resolve_studio_theme(theme_name) if theme_name else studio_theme.name
+    tok = resolved_tokens(tname, studio_theme.accent_key)
+    is_dark = tname in DARK_THEMES
     h_val = sum(ord(c) for c in seed) % 4
-    base_top = QColor(studio_theme.token("card2"))
-    base_mid = QColor(studio_theme.token("card"))
-    base_bot = QColor(studio_theme.token("surface"))
+    base_top = QColor(tok["card2"])
+    base_mid = QColor(tok["card"])
+    base_bot = QColor(tok["surface"])
     shift = (100, 105, 96, 103)[h_val]
-    c0 = base_top.lighter(shift) if studio_theme.is_dark else base_top.darker(shift)
+    c0 = base_top.lighter(shift) if is_dark else base_top.darker(shift)
     grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
     grad.setColorAt(0.0, c0)
     grad.setColorAt(0.55, base_mid)
@@ -450,28 +460,28 @@ def _paint_pearl_cover_placeholder(painter: QPainter, rect: QRectF, *, seed: str
 
     cx, cy = rect.center().x(), rect.center().y()
     rad = min(rect.width(), rect.height()) * 0.33
-    text_col = QColor(studio_theme.token("text"))
-    muted_col = QColor(studio_theme.token("muted"))
+    text_col = QColor(tok["text"])
+    muted_col = QColor(tok["muted"])
     disc_fill = (
-        QColor(studio_theme.token("bg"))
-        if studio_theme.is_dark
-        else QColor(studio_theme.token("card2")).darker(110)
+        QColor(tok["bg"])
+        if is_dark
+        else QColor(tok["card2"]).darker(110)
     )
     outer_pen = QColor(text_col)
-    outer_pen.setAlpha(40 if studio_theme.is_dark else 54)
+    outer_pen.setAlpha(40 if is_dark else 54)
     painter.setPen(QPen(outer_pen, 1.0))
     painter.setBrush(disc_fill)
     painter.drawEllipse(QPointF(cx, cy), rad, rad)
 
     painter.setBrush(Qt.NoBrush)
     groove_pen = QColor(muted_col)
-    groove_pen.setAlpha(34 if studio_theme.is_dark else 48)
+    groove_pen.setAlpha(34 if is_dark else 48)
     painter.setPen(QPen(groove_pen, 0.9))
     for ratio in (0.78, 0.56, 0.36):
         painter.drawEllipse(QPointF(cx, cy), rad * ratio, rad * ratio)
 
     painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor(studio_theme.token("console_rim")))
+    painter.setBrush(QColor(tok["console_rim"]))
     painter.drawEllipse(QPointF(cx, cy), max(3.5, rad * 0.15), max(3.5, rad * 0.15))
     painter.setBrush(disc_fill)
     painter.drawEllipse(QPointF(cx, cy), max(1.4, rad * 0.055), max(1.4, rad * 0.055))
@@ -568,12 +578,17 @@ class MusicShelfCardDelegate(QStyledItemDelegate):
         self._hovered_row: int = -1
         self._cursor_pos: QPointF | None = None
         self._play_hovered: bool = False
+        self._theme_name: str | None = None
         self._pixmaps: dict[str, QPixmap] = {}
         self._metrics_cache: dict[tuple[Any, ...], tuple[CardLayoutMetrics, QFont, QFont, QFont]] = {}
 
     @property
     def cover_side(self) -> int:
         return self._cover_side
+
+    def set_theme_name(self, theme_name: str | None) -> None:
+        clean = str(theme_name or "").strip()
+        self._theme_name = resolve_studio_theme(clean) if clean else None
 
     def set_cover_side(self, cover_side: int) -> None:
         nxt = max(120, int(round(cover_side)))
@@ -767,7 +782,11 @@ class MusicShelfCardDelegate(QStyledItemDelegate):
         if card_rect.width() <= 8.0 or card_rect.height() <= 8.0:
             return
 
-        pal = card_surface_palette(hovered=hovered, play_hovered=play_hovered)
+        pal = card_surface_palette(
+            self._theme_name,
+            hovered=hovered,
+            play_hovered=play_hovered,
+        )
 
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -793,7 +812,12 @@ class MusicShelfCardDelegate(QStyledItemDelegate):
         if pix is not None and not pix.isNull():
             _draw_cover_pixmap(painter, cover_rect, pix)
         else:
-            _paint_pearl_cover_placeholder(painter, cover_rect, seed=fields["title"])
+            _paint_pearl_cover_placeholder(
+                painter,
+                cover_rect,
+                seed=fields["title"],
+                theme_name=self._theme_name,
+            )
 
         _draw_cover_edge_scrims(painter, cover_rect)
 
@@ -1026,6 +1050,7 @@ class MusicCardGridSection(QFrame):
         super().__init__(parent)
         self.setObjectName("musicCardGridSection")
         self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         self._layout_mode = self._normalize_mode(layout_mode)
@@ -1043,6 +1068,7 @@ class MusicCardGridSection(QFrame):
         # Header container (left-aligned to card 0 left inset = col_gap // 2)
         self.header_widget = QWidget(self)
         self.header_widget.setObjectName("musicShelfHeader")
+        self.header_widget.setMinimumWidth(0)
         self.header_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         h_lay = QHBoxLayout(self.header_widget)
         side_inset = COL_GAP // 2
@@ -1055,6 +1081,7 @@ class MusicCardGridSection(QFrame):
 
         self.title_label = QLabel(str(title or ""), self.header_widget)
         self.title_label.setObjectName("musicShelfTitle")
+        self.title_label.setMinimumWidth(0)
         self.title_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         tf = QFont(self.font())
         tf.setPointSizeF(max(12.0, _font_point_size(tf, 9.5) + 2.5))
@@ -1065,6 +1092,7 @@ class MusicCardGridSection(QFrame):
 
         self.subtitle_label = QLabel(str(subtitle or ""), self.header_widget)
         self.subtitle_label.setObjectName("musicShelfSubtitle")
+        self.subtitle_label.setMinimumWidth(0)
         self.subtitle_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         sf = QFont(self.font())
         sf.setPointSizeF(max(8.8, _font_point_size(sf, 9.5) - 0.5))
@@ -1218,6 +1246,8 @@ class MusicCardGridSection(QFrame):
 
     def _sync_layout_metrics(self) -> None:
         m = self.current_metrics()
+        self.title_label.setMinimumHeight(QFontMetrics(self.title_label.font()).height() + 2)
+        self.subtitle_label.setMinimumHeight(QFontMetrics(self.subtitle_label.font()).height() + 2)
         btn_fm = QFontMetrics(self.view_all_btn.font())
         self.view_all_btn.setMinimumHeight(max(28, btn_fm.height() + 10))
         cell_w = m.card_w + m.col_gap
@@ -1228,6 +1258,8 @@ class MusicCardGridSection(QFrame):
             self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             self.view.setGridSize(QSize(cell_w, m.card_h + 8))
             self.view.setFixedHeight(m.card_h + 20)
+            self.view.updateGeometry()
+            self.updateGeometry()
             return
 
         self.view.setWrapping(True)
@@ -1239,13 +1271,17 @@ class MusicCardGridSection(QFrame):
         self.view.setGridSize(QSize(cell_w, m.card_h + m.row_gap))
 
         if not self._auto_height:
-            self.view.setMinimumHeight(m.card_h + 12)
+            self.view.setMinimumHeight(m.card_h + 16)
             self.view.setMaximumHeight(16777215)
+            self.view.updateGeometry()
+            self.updateGeometry()
             return
 
         count = self.model.rowCount()
         if count <= 0:
             self.view.setFixedHeight(0)
+            self.view.updateGeometry()
+            self.updateGeometry()
             return
 
         vp_w = self.view.viewport().width()
@@ -1259,21 +1295,27 @@ class MusicCardGridSection(QFrame):
         rows = int(math.ceil(count / float(cols)))
         if self._max_rows > 0:
             rows = min(rows, self._max_rows)
-        target_h = rows * (m.card_h + m.row_gap) - m.row_gap + 12
-        self.view.setFixedHeight(max(m.card_h + 12, target_h))
+        target_h = rows * (m.card_h + m.row_gap) - m.row_gap + 16
+        self.view.setFixedHeight(max(m.card_h + 16, target_h))
+        self.view.updateGeometry()
         self.updateGeometry()
 
-    def apply_theme(self, _theme_name: str = "") -> None:
+    def apply_theme(self, theme_name: str = "") -> None:
         """Apply token-driven QSS with zero hardcoded hex colors and >= 4.5:1 contrast."""
-        bg = studio_theme.token("bg")
-        card2 = studio_theme.token("card2")
-        hover = studio_theme.token("hover")
-        border = studio_theme.token("border")
-        border_strong = studio_theme.token("border_strong")
+        explicit = str(theme_name or "").strip()
+        tname = resolve_studio_theme(explicit) if explicit else studio_theme.name
+        tok = resolved_tokens(tname, studio_theme.accent_key)
+        self.delegate.set_theme_name(tname if explicit else None)
 
-        title_fg = ensure_wcag_contrast(studio_theme.token("text"), bg, min_ratio=4.5)
-        sub_fg = ensure_wcag_contrast(studio_theme.token("muted"), bg, min_ratio=4.5)
-        btn_fg = ensure_wcag_contrast(studio_theme.token("text"), (card2, hover), min_ratio=4.5)
+        bg = tok["bg"]
+        card2 = tok["card2"]
+        hover = tok["hover"]
+        border = tok["border"]
+        border_strong = tok["border_strong"]
+
+        title_fg = ensure_wcag_contrast(tok["text"], bg, min_ratio=4.5)
+        sub_fg = ensure_wcag_contrast(tok["muted"], bg, min_ratio=4.5)
+        btn_fg = ensure_wcag_contrast(tok["text"], (card2, hover), min_ratio=4.5)
 
         self.setStyleSheet(
             "QFrame#musicCardGridSection { background: transparent; border: none; }"
@@ -1302,7 +1344,7 @@ class MusicCardGridSection(QFrame):
         self.strip_prev_btn.setIcon(studio_theme.icon("chevron_left", color_override=btn_fg, size=14))
         self.strip_next_btn.setIcon(studio_theme.icon("chevron_right", color_override=btn_fg, size=14))
 
-        sb_qss = _section_kit.build_thin_scrollbar_qss(scope="QListView#musicShelfListView")
+        sb_qss = _section_kit.build_thin_scrollbar_qss(tok, scope="QListView#musicShelfListView")
         self.view.setStyleSheet(
             "QListView#musicShelfListView { background: transparent; border: none; outline: none; }\n"
             "QListView#musicShelfListView::item { background: transparent; border: none; }\n"
