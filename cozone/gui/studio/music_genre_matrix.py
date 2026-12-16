@@ -394,6 +394,7 @@ class GenrePillCard(QFrame):
         self.title_label = QLabel(spec.title_zh, self)
         self.title_label.setObjectName("genreCardTitle")
         self.title_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.title_label.setMinimumWidth(0)
         self.title_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         self.title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         top_row.addWidget(self.title_label, 1)
@@ -415,6 +416,7 @@ class GenrePillCard(QFrame):
         self.subtitle_label = QLabel(spec.subtitle_zh, self)
         self.subtitle_label.setObjectName("genreCardSub")
         self.subtitle_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.subtitle_label.setMinimumWidth(0)
         self.subtitle_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         self.subtitle_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         bot_row.addWidget(self.subtitle_label, 1)
@@ -473,9 +475,9 @@ class GenrePillCard(QFrame):
 
         title_h = fm_title.height() + 4
         sub_h = fm_sub.height() + 4
-        badge_h = max(20, fm_badge.height() + 6)
+        badge_h = max(22, fm_badge.height() + 8)
         badge_w = fm_badge.horizontalAdvance(HIRES_BADGE_TEXT) + 14
-        btn_h = max(24, fm_btn.height() + 8)
+        btn_h = max(26, fm_btn.height() + 10)
         btn_w = fm_btn.horizontalAdvance(RADIO_BUTTON_TEXT) + 18
 
         self.title_label.setMinimumHeight(title_h)
@@ -648,6 +650,7 @@ class _WrappingTabHost(QWidget):
         h = self.heightForWidth(self.width())
         if self.minimumHeight() != h:
             self.setMinimumHeight(h)
+            self.updateGeometry()
 
 
 class _ResponsiveCardGridLayout(QLayout):
@@ -791,6 +794,7 @@ class _ResponsiveGridHost(QWidget):
         h = self.heightForWidth(w)
         if self.minimumHeight() != h:
             self.setMinimumHeight(h)
+            self.updateGeometry()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -842,10 +846,12 @@ class MusicGenreMatrixWidget(QFrame):
 
         self.header_title = QLabel("全曲风探索", self)
         self.header_title.setObjectName("genreHeaderTitle")
+        self.header_title.setMinimumWidth(0)
         header_text.addWidget(self.header_title)
 
         self.header_caption = QLabel(f"覆盖 {len(self._genres)} 种主流与发烧曲风，按流派筛选或直达无损电台", self)
         self.header_caption.setObjectName("genreHeaderCaption")
+        self.header_caption.setMinimumWidth(0)
         self.header_caption.setWordWrap(True)
         header_text.addWidget(self.header_caption)
 
@@ -1092,6 +1098,19 @@ class MusicGenreMatrixWidget(QFrame):
 
     def card_for_genre(self, genre_id: str) -> GenrePillCard | None:
         return self._cards.get(genre_id)
+
+    def genre_title(self, genre_id: str) -> str:
+        spec = self._genre_by_id.get(str(genre_id or "").strip())
+        return spec.title_zh if spec is not None else ""
+
+    def genre_id_for_title(self, title: str) -> str:
+        clean = str(title or "").strip()
+        if not clean:
+            return ""
+        for spec in self._genres:
+            if spec.title_zh == clean or spec.short_label == clean:
+                return spec.genre_id
+        return ""
 
     def tab_button(self, family_id: str) -> QPushButton | None:
         return self._tab_buttons.get(family_id)
