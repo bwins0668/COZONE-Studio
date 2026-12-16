@@ -1,4 +1,4 @@
-"""Open 24-bit archival Hi-Res discovery and HD 490 PRO x xDuoo TA-22 offline reference bench.
+"""Open 24-bit archival Hi-Res discovery and universal offline acoustic reference bench.
 
 Two self-contained capabilities with zero network or disk I/O on module import or construction:
 
@@ -13,7 +13,7 @@ Two self-contained capabilities with zero network or disk I/O on module import o
      :class:`OpenHiResTrack` items (with ``verified_header=False`` because remote metadata is
      never a verified local audio payload).
 
-2. :func:`ensure_hd490_reference_bench_tracks`
+2. :func:`ensure_acoustic_reference_bench_tracks`
    - Synthesizes four compact, mathematically pure **24-bit signed little-endian PCM WAV**
      (``pcm_s24le``) reference signals locally on demand using Python stdlib only
      (``array``, ``math``, ``struct``, ``wave``) and writes them atomically via
@@ -1345,7 +1345,7 @@ class OpenHiResArchiveProvider:
 
 
 # ==============================================================================
-# Part 2: HD 490 PRO x xDuoo TA-22 Offline 24-bit PCM Acoustic Reference Bench
+# Part 2: Universal Offline 24-bit PCM Acoustic Reference Bench
 # ==============================================================================
 
 
@@ -1435,13 +1435,13 @@ class Wav24Verification:
     hearing_safe: bool
 
 
-HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
+ACOUSTIC_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
     ReferenceTrackSpec(
-        track_id="hd490_lr_phase_imaging_96k",
-        filename="hd490_lr_phase_imaging_24bit_96khz.wav",
-        title="HD 490 PRO 左右声道相位与结像校准（24bit / 96kHz）",
+        track_id="ref_lr_phase_imaging_96k",
+        filename="ref_lr_phase_imaging_24bit_96khz.wav",
+        title="左右声道相位与居中结像校准（24bit / 96kHz）",
         subtitle="左声道识别 → 右声道识别 → 同相居中结像和弦（-18 dBFS 安全电平）",
-        purpose="确认 HD 490 PRO 平衡/单端线材左右声道与同相居中结像准确无反相。",
+        purpose="确认平衡/单端耳机线材左右声道分离度与同相居中结像准确无反相。",
         sample_rate=96000,
         bit_depth=24,
         channels=2,
@@ -1450,11 +1450,11 @@ HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
         signal_kind="lr_phase_imaging",
     ),
     ReferenceTrackSpec(
-        track_id="ta22_native_clock_192k",
-        filename="ta22_native_clock_passthrough_24bit_192khz.wav",
-        title="xDuoo TA-22 192kHz 原生时钟直通校验音（24bit / 192kHz）",
+        track_id="ref_native_clock_192k",
+        filename="ref_native_clock_passthrough_24bit_192khz.wav",
+        title="192kHz 原生高采样时钟直通校验（24bit / 192kHz）",
         subtitle="192kHz 原生 24-bit PCM 正弦基准音（-18 dBFS 安全电平）",
-        purpose="验证 WASAPI 独占输出时 xDuoo TA-22 OLED 面板准确切换并锁定至 192kHz。",
+        purpose="验证 WASAPI 独占输出时外置 USB DAC 时钟准确切换并锁定至 192kHz。",
         sample_rate=192000,
         bit_depth=24,
         channels=2,
@@ -1463,11 +1463,11 @@ HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
         signal_kind="clock_192k_tone",
     ),
     ReferenceTrackSpec(
-        track_id="hd490_subbass_earpad_sweep_96k",
-        filename="hd490_subbass_earpad_sweep_20_200hz_24bit_96khz.wav",
-        title="开放式大耳极低频延展与耳罩对比（20Hz–200Hz · 24bit / 96kHz）",
-        subtitle="20Hz–200Hz 对数缓扫频（-18 dBFS 安全电平 · Producing / Mixing 耳罩对比）",
-        purpose="对比 HD 490 PRO 制作（Producing）与混音（Mixing）耳罩在 20Hz–200Hz 的极低频量感与下潜差异。",
+        track_id="ref_subbass_sweep_96k",
+        filename="ref_subbass_sweep_20_200hz_24bit_96khz.wav",
+        title="20Hz–200Hz 开放式声场极低频对数扫频（24bit / 96kHz）",
+        subtitle="20Hz–200Hz 对数缓扫频（-18 dBFS 安全电平 · 极低频延展与耳罩对比）",
+        purpose="对比开放式与封闭式监听耳机及不同耳罩在 20Hz–200Hz 的极低频量感与下潜差异。",
         sample_rate=96000,
         bit_depth=24,
         channels=2,
@@ -1476,11 +1476,11 @@ HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
         signal_kind="subbass_sweep_20_200",
     ),
     ReferenceTrackSpec(
-        track_id="es9038q2m_black_background_96k",
-        filename="es9038q2m_black_background_dynamics_24bit_96khz.wav",
-        title="双 ES9038Q2M 高动态黑背景底噪测试（24bit / 96kHz）",
+        track_id="ref_black_background_96k",
+        filename="ref_black_background_dynamics_24bit_96khz.wav",
+        title="高动态极微弱细节与黑背景底噪解析（24bit / 96kHz）",
         subtitle="数字零底噪 + -60 dBFS 微动态脉冲 + -18 dBFS 基准瞬态脉冲",
-        purpose="检验双 ES9038Q2M 解码与电子管/晶体管耳放通路的黑背景静态底噪及高动态微弱细节解析。",
+        purpose="检验外置解码与电子管/晶体管耳放通路的黑背景静态底噪及高动态微弱细节解析。",
         sample_rate=96000,
         bit_depth=24,
         channels=2,
@@ -1489,6 +1489,8 @@ HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = (
         signal_kind="black_background_dynamics",
     ),
 )
+
+HD490_REFERENCE_SPECS: tuple[ReferenceTrackSpec, ...] = ACOUSTIC_REFERENCE_SPECS
 
 
 def _clamp_sample_int24(normalized_value: float) -> int:
@@ -1920,12 +1922,12 @@ def _validate_reference_wav_temp(tmp_path: Path, spec: ReferenceTrackSpec) -> No
         raise ValueError(f"音频文件头复核失败：{spec.track_id}")
 
 
-def ensure_hd490_reference_bench_tracks(
+def ensure_acoustic_reference_bench_tracks(
     cache_dir: Path | str,
     *,
     force_rebuild: bool = False,
 ) -> list[HiFiReferenceTrack]:
-    """Ensure all 4 HD 490 PRO x xDuoo TA-22 24-bit PCM WAV reference tracks exist in ``cache_dir``.
+    """Ensure all 4 universal 24-bit PCM WAV acoustic reference tracks exist in ``cache_dir``.
 
     - Synthesizes compact, mathematically pure 24-bit/96kHz and 24-bit/192kHz WAV files on demand.
     - Writes atomically via :func:`cozone.core.durable.atomic_export_bytes` (zero 0-byte remnants).
@@ -1936,7 +1938,7 @@ def ensure_hd490_reference_bench_tracks(
     root.mkdir(parents=True, exist_ok=True)
     tracks: list[HiFiReferenceTrack] = []
 
-    for spec in HD490_REFERENCE_SPECS:
+    for spec in ACOUSTIC_REFERENCE_SPECS:
         target = root / spec.filename
         if force_rebuild or not _is_valid_cached_reference_wav(target, spec):
             pcm = _synthesize_pcm_for_spec(spec)
@@ -1977,7 +1979,11 @@ def ensure_hd490_reference_bench_tracks(
     return tracks
 
 
+ensure_hd490_reference_bench_tracks = ensure_acoustic_reference_bench_tracks
+
+
 __all__ = [
+    "ACOUSTIC_REFERENCE_SPECS",
     "ALLOWED_HIRES_EXTENSIONS",
     "ARCHIVE_ORIGIN",
     "COLLECTION_PROFILES",
@@ -1993,6 +1999,7 @@ __all__ = [
     "REFERENCE_LEVEL_DBFS",
     "ReferenceTrackSpec",
     "Wav24Verification",
+    "ensure_acoustic_reference_bench_tracks",
     "ensure_hd490_reference_bench_tracks",
     "format_hires_spec_badge",
     "parse_hires_audio_hints",
