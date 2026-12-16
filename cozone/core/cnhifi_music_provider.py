@@ -1,11 +1,13 @@
-"""CNHiFi (hires.cnhifi.net) VIP Hi-Res music catalog & detail adapter.
+"""CNHiFi (www.cnhifi.com / hr.cnhifi.net / hires.cnhifi.net) Hi-Res catalog & Baidu-first detail adapter.
 
-Respects the site's anti-risk-control model:
-- Lazy search only when the user holds an active local VIP session.
+Supports both public live catalog/detail browsing (before VIP login) and
+authenticated VIP sessions with anti-risk-control safeguards:
+- Prioritizes Baidu Netdisk (``DEFAULT_CNHIFI_PLATFORM_ORDER[0] == "baidu"``).
 - Never batch-prefetches album detail pages; fetches ``/show/?id=...`` solely when
-  the user plays or opens download choices for one specific album.
+  the user opens or plays one specific album.
 - Separates APlayer audition MP3 streams (``availability='preview'``) from full
-  Hi-Res netdisk share packages (``format='netdisk'`` + extracted access/unzip codes).
+  Hi-Res netdisk share packages (``format='netdisk'`` + extracted access/unzip codes),
+  and marks VIP-gated extraction codes cleanly with ``vip_required=True``.
 """
 from __future__ import annotations
 
@@ -19,14 +21,23 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .audio_quality import AudioQuality
 from .cnhifi_account import (
+    ALIAS_HOSTS,
     CnhifiAccountError,
     DISPLAY_NAME,
+    MIRROR_ORIGINS,
     ORIGIN,
+    PUBLIC_ORIGIN,
     active_account,
     canonicalize_cnhires_url,
+    fetch_public_cnhifi_page,
     inspect_response_safety,
+    is_cnhifi_alias_host,
+    is_cnhifi_official_host,
 )
 from .music_providers import MusicProviderError, _check_cancel, _query_limit
+
+DEFAULT_CNHIFI_PLATFORM_ORDER: tuple[str, ...] = ("baidu", "quark", "115", "pan123", "aliyun")
+CNHIFI_VIP_NOTE = "登录 CNHiFi 账号即可自动获取百度网盘提取码"
 
 MAX_BODY_BYTES = 1024 * 1024
 MAX_NODES = 30000
@@ -52,6 +63,9 @@ _SCRIPT_INTEREST_MARKERS = (
     "aplayer",
     "audio",
     "pan.",
+    "115.com",
+    "115cdn.com",
+    "anxia.com",
     "123pan",
     "123684",
     "123865",
@@ -70,7 +84,7 @@ _APLAYER_URL_RE = re.compile(r"""url\s*:\s*(['"])(https?://[^'"]+)\1""", re.I)
 _APLAYER_NAME_RE = re.compile(r"""name\s*:\s*(['"])([^'"]{1,200})\1""", re.I)
 _DURATION_RE = re.compile(r"(?:\b|\(|\[|【)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\b|\)|\]|】)")
 _TRACK_LINE_RE = re.compile(
-    r"^\s*(?:(?:CD|DISC)\s*\d+\s*[-_.]?\s*)?0*(\d{1,3})\s*(?:[\.、:：\)\]]|\s+-\s+|\s*-\s+)(.+?)\s*$",
+    r"^\s*(?:(?:CD|DISC)\s*\d+\s*[-_.]?\s*)?0*(\d{1,3})\s*(?:[\.](?!\d)|[、:：\)\]]|\s+-\s+|\s*-\s+)(.+?)\s*$",
     re.I,
 )
 _TRACK_NOISE_RE = re.compile(
@@ -85,6 +99,10 @@ _NETDISK_HOST_MAP: dict[str, tuple[str, str]] = {
     "pan.baidu.com": ("baidu", "百度网盘"),
     "yun.baidu.com": ("baidu", "百度网盘"),
     "pan.quark.cn": ("quark", "夸克网盘"),
+    "115.com": ("115", "115网盘"),
+    "www.115.com": ("115", "115网盘"),
+    "115cdn.com": ("115", "115网盘"),
+    "anxia.com": ("115", "115网盘"),
     "pan.uc.cn": ("uc", "UC网盘"),
     "www.aliyundrive.com": ("aliyun", "阿里云盘"),
     "aliyundrive.com": ("aliyun", "阿里云盘"),
@@ -99,6 +117,20 @@ _NETDISK_HOST_MAP: dict[str, tuple[str, str]] = {
     "cloud.189.cn": ("cloud189", "天翼云盘"),
     "caiyun.139.com": ("cloud139", "移动云盘"),
 }
+_VIP_GATE_MARKERS: tuple[str, ...] = (
+    "当前级别没有下载权限",
+    "请先登录",
+    "login-required",
+    "登录后查看",
+    "登录后下载",
+    "登录后获取",
+    "会员专享下载",
+    "VIP专享下载",
+    "仅限VIP",
+    "升级VIP",
+    "VIP可见",
+)
+_VIP_MASKED_PWD_RE = re.compile(r"提取码[:：]?\s*(?:\*{2,}|请登录|登录可见|VIP)", re.I)
 _DIRECT_AUDIO_EXTS = ("flac", "wav", "mp3", "m4a", "aac", "ogg", "opus", "aiff", "ape")
 _EXT_MIMES = {
     "flac": "audio/flac",
@@ -1115,11 +1147,36 @@ def _netdisk_platform(url: str) -> tuple[str, str] | None:
     return None
 
 
-def _abs_url(href: str, origin: str = ORIGIN) -> str:
+def _platform_rank(platform: str, platform_order: tuple[str, ...] = DEFAULT_CNHIFI_PLATFORM_ORDER) -> int:
+    key = str(platform or "").strip().lower()
+    try:
+        return platform_order.index(key)
+    except ValueError:
+        return len(platform_order)
+
+
+def sort_cnhifi_mirrors(
+    mirrors: Iterable[Any],
+    *,
+    platform_order: tuple[str, ...] = DEFAULT_CNHIFI_PLATFORM_ORDER,
+) -> list[Any]:
+    """Stably rank CNHiFi netdisk mirrors with Baidu Netdisk (#1) prioritized."""
+    def _key(entry: Any) -> int:
+        if isinstance(entry, dict):
+            plat = str(entry.get("platform") or "")
+        else:
+            plat = str(getattr(entry, "platform", "") or "")
+        return _platform_rank(plat, platform_order)
+
+    return sorted(mirrors, key=_key)
+
+
+def _abs_url(href: str, origin: str = PUBLIC_ORIGIN) -> str:
     raw = str(href or "").strip()
     if not raw or raw.startswith(("#", "javascript:", "mailto:")):
         return ""
-    joined = urljoin(canonicalize_cnhires_url(origin).rstrip("/") + "/", raw)
+    base = canonicalize_cnhires_url(origin) or PUBLIC_ORIGIN
+    joined = urljoin(base.rstrip("/") + "/", raw)
     try:
         sp = urlsplit(joined)
         if sp.scheme in ("http", "https") and sp.hostname:
@@ -1129,8 +1186,23 @@ def _abs_url(href: str, origin: str = ORIGIN) -> str:
     return ""
 
 
+def _origin_from_url(url: str, fallback: str = PUBLIC_ORIGIN) -> str:
+    raw = str(url or "").strip()
+    if raw:
+        try:
+            sp = urlsplit(raw)
+            host = (sp.hostname or "").lower()
+            if sp.scheme.lower() in ("http", "https") and is_cnhifi_official_host(host):
+                if host == "cnhifi.com":
+                    host = "www.cnhifi.com"
+                return f"https://{host}"
+        except ValueError:
+            pass
+    return fallback
+
+
 def extract_cnhires_item_id(url: str) -> str:
-    """Canonicalize a cnhires.com / hires.cnhifi.net album URL and extract its validated item id."""
+    """Canonicalize a CNHiFi / CNHiRes album URL (or ``./show/?id=...``) and extract its validated item id."""
     canon = canonicalize_cnhires_url(url)
     if not canon:
         return ""
@@ -1138,11 +1210,65 @@ def extract_cnhires_item_id(url: str) -> str:
         sp = urlsplit(canon)
     except ValueError:
         return ""
-    if (sp.hostname or "").lower() != "hires.cnhifi.net":
+    host = (sp.hostname or "").lower()
+    if not (is_cnhifi_official_host(host) or is_cnhifi_alias_host(host)):
         return ""
     ids = parse_qs(sp.query).get("id") or []
     item_id = ids[0].strip() if ids else ""
     return item_id if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id) else ""
+
+
+def canonicalize_cnhifi_album_url(url: str, *, origin: str = PUBLIC_ORIGIN) -> str:
+    """Canonicalize any official CNHiFi / CNHiRes album URL or relative ``./show/?id=...`` link.
+
+    Accepts ``www.cnhifi.com``, ``cnhifi.com``, ``hr.cnhifi.net``, ``hires.cnhifi.net``,
+    ``cnhifi.net``, ``www.cnhifi.net``, ``cnhires.com``, ``www.cnhires.com``, and relative
+    ``./show/?id=...`` / ``/show/?id=...`` paths. Returns ``""`` for non-CNHiFi hosts or invalid IDs.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    item_id = extract_cnhires_item_id(raw)
+    if not item_id:
+        return ""
+    host = ""
+    if "://" in raw:
+        try:
+            host = (urlsplit(raw).hostname or "").lower()
+        except ValueError:
+            host = ""
+    elif not raw.startswith(("./", "/", "show/?", "show?")):
+        try:
+            host = (urlsplit("https://" + raw.lstrip("/")).hostname or "").lower()
+        except ValueError:
+            host = ""
+    if host in ("www.cnhifi.com", "cnhifi.com"):
+        target_origin = "https://www.cnhifi.com"
+    elif host == "hr.cnhifi.net":
+        target_origin = "https://hr.cnhifi.net"
+    else:
+        target_origin = _origin_from_url(origin, fallback=PUBLIC_ORIGIN)
+    return f"{target_origin}/show/?id={item_id}"
+
+
+def _detect_vip_download_gate(root: _Node, raw_text: str) -> bool:
+    """Detect whether the detail page gates Baidu/netdisk download links or extraction codes behind VIP login."""
+    if any(marker in raw_text for marker in _VIP_GATE_MARKERS):
+        return True
+    if _VIP_MASKED_PWD_RE.search(raw_text):
+        return True
+    for node in root.nodes():
+        cls = {c.lower() for c in node.classes()}
+        if "login-required" in cls or "downshow" in cls:
+            return True
+        if "download_btn" in cls or "download" in cls:
+            txt = node.text(limit=240)
+            if any(marker in txt for marker in _VIP_GATE_MARKERS):
+                return True
+            anchors = [a for a in node.nodes() if a.tag == "a"]
+            if anchors and all("/user/" in a.attrs.get("href", "").lower() for a in anchors):
+                return True
+    return False
 
 
 def _parse_duration_sec(text: str) -> tuple[int, str]:
@@ -1313,11 +1439,11 @@ def extract_detail_metadata(
     raw: bytes | str,
     item: CatalogItem | None = None,
     *,
-    origin: str = ORIGIN,
+    origin: str = PUBLIC_ORIGIN,
 ) -> dict[str, object]:
-    """Extract structured album metadata, tracklist, audition stream, and netdisk mirrors from detail HTML."""
+    """Extract structured album metadata, tracklist, audition stream, and Baidu-first netdisk mirrors."""
     raw_bytes = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
-    canon_origin = canonicalize_cnhires_url(origin) or ORIGIN
+    canon_origin = canonicalize_cnhires_url(origin) or PUBLIC_ORIGIN
     safety = inspect_response_safety(raw_bytes, endpoint="show")
     if safety in ("rate_limit", "captcha"):
         raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停获取详情。", code=safety)
@@ -1339,6 +1465,8 @@ def extract_detail_metadata(
             "audition_url": "",
             "unzip_password": "",
             "mirrors": [],
+            "vip_required": True,
+            "vip_note": CNHIFI_VIP_NOTE,
         }
 
     root, scripts, raw_text, og_image = _parse_html_doc(raw_bytes)
@@ -1377,6 +1505,19 @@ def extract_detail_metadata(
     description = desc_node.text(limit=1200) if desc_node is not None else ""
     m_rel = _RELEASE_RE.search(raw_text)
     release_info = re.sub(r"\s+", " ", m_rel.group(1)).strip() if m_rel else ""
+    if not release_info:
+        rel_parts: list[str] = []
+        for n in root.nodes():
+            if "xx2_item" in n.classes():
+                txt = n.text(limit=96)
+                for key in ("发布:", "发布：", "公司:", "公司：", "发行:"):
+                    if key in txt:
+                        val_part = txt.split(key, 1)[1].strip()
+                        if val_part:
+                            rel_parts.append(txt)
+                        break
+        if rel_parts:
+            release_info = " · ".join(rel_parts[:2])[:128]
 
     unzip_pwd = copy_node.attrs.get("value", "").strip()[:64] if copy_node is not None else ""
     if not unzip_pwd:
@@ -1390,7 +1531,8 @@ def extract_detail_metadata(
                 unzip_pwd = m_unzip.group(1).strip()
                 break
 
-    mirrors: list[dict[str, str]] = []
+    vip_gated = _detect_vip_download_gate(root, raw_text)
+    mirrors: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     from ..engines.netdisk import pwd_from_query, text_pwd, text_unpack_pwd
 
@@ -1414,7 +1556,8 @@ def extract_detail_metadata(
         plat, plat_label = nd
         anchor_txt = node.text(limit=120)
         pwd = pwd_from_query(href) or text_pwd(anchor_txt)
-        note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+        mirror_vip_req = bool(vip_gated and not pwd)
+        note_parts = [f"提取码 {pwd}" if pwd else (CNHIFI_VIP_NOTE if mirror_vip_req else "需核实是否免密")]
         if unzip_pwd:
             note_parts.append(f"默认解压密码 {unzip_pwd}")
         mirrors.append(
@@ -1425,6 +1568,7 @@ def extract_detail_metadata(
                 "access_code": pwd,
                 "unzip_password": unzip_pwd,
                 "note": " · ".join(note_parts),
+                "vip_required": mirror_vip_req,
             }
         )
 
@@ -1441,7 +1585,8 @@ def extract_detail_metadata(
             plat, plat_label = nd
             ctx_slice = script_body[max(0, m_su.start() - 60) : min(len(script_body), m_su.end() + 120)]
             pwd = pwd_from_query(href) or text_pwd(ctx_slice)
-            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            mirror_vip_req = bool(vip_gated and not pwd)
+            note_parts = [f"提取码 {pwd}" if pwd else (CNHIFI_VIP_NOTE if mirror_vip_req else "需核实是否免密")]
             if unzip_pwd:
                 note_parts.append(f"默认解压密码 {unzip_pwd}")
             mirrors.append(
@@ -1452,8 +1597,12 @@ def extract_detail_metadata(
                     "access_code": pwd,
                     "unzip_password": unzip_pwd,
                     "note": " · ".join(note_parts),
+                    "vip_required": mirror_vip_req,
                 }
             )
+
+    mirrors = sort_cnhifi_mirrors(mirrors)
+    vip_required = bool(vip_gated and (not mirrors or any(m.get("vip_required") for m in mirrors)))
 
     audition_url = ""
     for script_body in scripts:
@@ -1484,6 +1633,8 @@ def extract_detail_metadata(
         "audition_url": audition_url,
         "unzip_password": unzip_pwd,
         "mirrors": mirrors,
+        "vip_required": vip_required,
+        "vip_note": CNHIFI_VIP_NOTE if vip_required else "",
     }
 
 
@@ -1578,7 +1729,7 @@ _SRCSET_WIDTH_RE = re.compile(r"^(\d+)w$", re.I)
 _SRCSET_DENSITY_RE = re.compile(r"^(\d+(?:\.\d+)?)x$", re.I)
 _TITLE_CLASS_PRIORITY = ("zhuanji_title", "album_title", "details_name", "title", "name")
 _ARTIST_CLASS_PRIORITY = ("zhuanji_zz", "artist", "singer", "author", "from", "zz")
-_SPEC_CLASS_PRIORITY = ("bm", "biaoshi", "spec")
+_SPEC_CLASS_PRIORITY = ("bm", "inbm", "biaoshi", "spec")
 
 
 def _is_cnhifi_badge_image(url: str, img_node: _Node | None = None) -> bool:
@@ -1768,31 +1919,9 @@ def _is_list_wrapper(node: _Node) -> bool:
     return bool(tokens & set(_LIST_WRAPPER_HINTS))
 
 
-def _resolve_card_node(anchors: list[_Node], item_id: str, anchor_ids: dict[int, str]) -> _Node:
-    """Climb from the item's anchor(s) to the enclosing single-album card container."""
-    card = anchors[0]
-    # Include sibling anchors belonging to the exact same card via LCA when safe.
-    if len(anchors) > 1:
-        ancestors: list[_Node] = []
-        cur: _Node | None = anchors[0]
-        while cur is not None:
-            ancestors.append(cur)
-            cur = cur.parent
-        anc_set = {id(a): idx for idx, a in enumerate(ancestors)}
-        best_idx = 0
-        for other in anchors[1:]:
-            cur = other
-            while cur is not None and id(cur) not in anc_set:
-                cur = cur.parent
-            if cur is None:
-                continue
-            cand_idx = anc_set[id(cur)]
-            if cand_idx > best_idx and cur.tag not in ("root", "body", "html"):
-                if not _subtree_has_other_id(cur, item_id, anchor_ids):
-                    best_idx = cand_idx
-        card = ancestors[best_idx]
-
-    # Climb further to pick up sibling cover/title/spec wrappers inside the same card.
+def _resolve_single_anchor_card(anchor: _Node, item_id: str, anchor_ids: dict[int, str]) -> _Node:
+    """Climb from one item anchor to its enclosing single-album card container."""
+    card = anchor
     hops = 0
     while card.parent is not None and hops < 4:
         parent = card.parent
@@ -1807,8 +1936,60 @@ def _resolve_card_node(anchors: list[_Node], item_id: str, anchor_ids: dict[int,
     return card
 
 
+def _score_card_richness(card: _Node, origin: str) -> tuple[int, int]:
+    """Prefer rich cover cards (tuijian_item / cover + artist + title) over text-only ranking rows."""
+    score = 0
+    if "tuijian_item" in card.classes():
+        score += 100
+    for n in card.nodes():
+        cls = n.classes()
+        if "tuijian_item" in cls:
+            score += 60
+        if "zhuanji_title" in cls:
+            score += 40
+        if "zhuanji_zz" in cls:
+            score += 30
+        if "bm" in cls:
+            score += 15
+    _img, cov = _extract_best_cover_url(card, origin)
+    if cov:
+        score += 80
+    return (score, 1 if cov else 0)
+
+
+def _resolve_card_node(anchors: list[_Node], item_id: str, anchor_ids: dict[int, str], *, origin: str = PUBLIC_ORIGIN) -> _Node:
+    """Climb from the item's anchor(s) to the richest enclosing single-album card container."""
+    if len(anchors) == 1:
+        return _resolve_single_anchor_card(anchors[0], item_id, anchor_ids)
+
+    # First check whether sibling anchors actually belong to the same enclosing card (e.g. cover <a> + title <a>).
+    ancestors: list[_Node] = []
+    cur: _Node | None = anchors[0]
+    while cur is not None:
+        ancestors.append(cur)
+        cur = cur.parent
+    anc_set = {id(a): idx for idx, a in enumerate(ancestors)}
+    best_idx = 0
+    for other in anchors[1:]:
+        cur = other
+        while cur is not None and id(cur) not in anc_set:
+            cur = cur.parent
+        if cur is None:
+            continue
+        cand_idx = anc_set[id(cur)]
+        if cand_idx > best_idx and cur.tag not in ("root", "body", "html"):
+            if not _subtree_has_other_id(cur, item_id, anchor_ids):
+                best_idx = cand_idx
+    if best_idx > 0:
+        return _resolve_single_anchor_card(ancestors[best_idx], item_id, anchor_ids)
+
+    # Anchors live in separate page sections (e.g. top-10 text list + tuijian_item cover grid): pick the richest!
+    candidates = [_resolve_single_anchor_card(a, item_id, anchor_ids) for a in anchors]
+    return max(candidates, key=lambda c: _score_card_richness(c, origin))
+
+
 def _extract_card_title(card_node: _Node, card_anchors: list[_Node], cover_img: _Node | None) -> str:
-    exclude = frozenset(("vipzs",))
+    exclude = frozenset(("vipzs", "newlistxuh", "inbm"))
     for cls_name in _TITLE_CLASS_PRIORITY:
         for n in card_node.nodes():
             if cls_name in n.classes():
@@ -1826,7 +2007,7 @@ def _extract_card_title(card_node: _Node, card_anchors: list[_Node], cover_img: 
         if not _is_pseudo_title(cand_attr):
             return cand_attr
     for a in card_anchors:
-        cand_txt = a.text(limit=240, exclude_classes=frozenset(("vipzs", "img-badge", "bm")))
+        cand_txt = a.text(limit=240, exclude_classes=frozenset(("vipzs", "img-badge", "bm", "inbm", "newlistxuh")))
         if not _is_pseudo_title(cand_txt):
             return cand_txt
     if cover_img is not None and not _is_cnhifi_badge_image("", cover_img):
@@ -1838,13 +2019,13 @@ def _extract_card_title(card_node: _Node, card_anchors: list[_Node], cover_img: 
             alt = re.sub(r"\s+", " ", n.attrs.get("alt", "")).strip()[:240]
             if not _is_pseudo_title(alt):
                 return alt
-    fallback = card_node.text(limit=200, exclude_classes=frozenset(("vipzs", "img-badge", "bm")))
+    fallback = card_node.text(limit=200, exclude_classes=frozenset(("vipzs", "img-badge", "bm", "inbm", "newlistxuh")))
     return "" if _is_pseudo_title(fallback) else fallback
 
 
-def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> list[CatalogItem]:
-    """Extract CNHiFi search/browse album cards from authenticated HTML."""
-    canon_origin = canonicalize_cnhires_url(origin) or ORIGIN
+def parse_search_html(raw: bytes, *, query: str = "", origin: str = PUBLIC_ORIGIN) -> list[CatalogItem]:
+    """Extract CNHiFi search/browse album cards from public or authenticated HTML."""
+    canon_origin = canonicalize_cnhires_url(origin) or PUBLIC_ORIGIN
     safety = inspect_response_safety(raw, endpoint="search")
     if safety in ("rate_limit", "captcha"):
         raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停检索。", code=safety)
@@ -1863,7 +2044,7 @@ def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> l
 
     items: list[CatalogItem] = []
     for item_id, anchors in groups.items():
-        card_node = _resolve_card_node(anchors, item_id, anchor_ids)
+        card_node = _resolve_card_node(anchors, item_id, anchor_ids, origin=canon_origin)
         card_anchors = [n for n in card_node.nodes() if anchor_ids.get(id(n)) == item_id] or [anchors[0]]
 
         img_node, cover_url = _extract_best_cover_url(card_node, canon_origin)
@@ -1878,6 +2059,11 @@ def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> l
                 artist = artist_node.text(limit=128)
                 if artist:
                     break
+        if not artist and " - " in title:
+            left, right = title.split(" - ", 1)
+            if left.strip() and right.strip() and len(left.strip()) <= 64:
+                artist = left.strip()
+                title = right.strip()
 
         spec = ""
         for cls_name in _SPEC_CLASS_PRIORITY:
@@ -1902,7 +2088,7 @@ def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> l
 
         tier = "free" if is_free else "vip"
         parsed_spec = extract_cnhifi_audio_spec(title, spec)
-        desc_parts = [p for p in (spec, tier_label, "站内 Hi-Res 原盘网盘下载") if p]
+        desc_parts = [p for p in (spec, tier_label, "百度网盘 Hi-Res 原盘下载") if p]
         evidence = ["cnhifi:vip_catalog", f"cnhifi:tier:{tier}", f"cnhifi:spec_tier:{parsed_spec['spec_tier']}"]
         if spec:
             evidence.append(f"cnhifi:spec:{spec}")
@@ -1926,8 +2112,8 @@ def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> l
     return items
 
 
-def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) -> tuple[DownloadOption, ...]:
-    """Parse /show/?id=... into netdisk Hi-Res options and APlayer preview streams."""
+def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = PUBLIC_ORIGIN) -> tuple[DownloadOption, ...]:
+    """Parse /show/?id=... into Baidu-first netdisk Hi-Res options and APlayer preview streams."""
     safety = inspect_response_safety(raw, endpoint="show")
     if safety in ("rate_limit", "captcha"):
         raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停获取详情。", code=safety)
@@ -1940,7 +2126,8 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
                 title=item.title,
                 availability="needs_auth",
                 source_url=item.source_url,
-                note="CNHiFi 登录会话已失效，请在音乐工坊重新登录后重试。",
+                evidence=("cnhifi:vip_required", "netdisk_platform:baidu"),
+                note=CNHIFI_VIP_NOTE,
                 recording_id=item.item_id,
             ),
         )
@@ -1959,10 +2146,13 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
         if m_unzip:
             unzip_pwd = m_unzip.group(1).strip()
 
-    options: list[DownloadOption] = []
+    vip_gated = _detect_vip_download_gate(root, raw_text)
+    netdisk_entries: list[tuple[str, DownloadOption]] = []
+    direct_options: list[DownloadOption] = []
+    preview_options: list[DownloadOption] = []
     seen_urls: set[str] = set()
 
-    # 1. Extract Netdisk share links (primary lossless album delivery on cnhifi)
+    # 1. Extract Netdisk share links (primary lossless album delivery on CNHiFi — Baidu #1)
     for idx, node in enumerate(root.nodes()):
         if node.tag != "a":
             continue
@@ -1977,32 +2167,38 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
             plat, plat_label = nd
             anchor_txt = node.text(limit=120)
             pwd = pwd_from_query(href) or text_pwd(anchor_txt)
-            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            mirror_vip_req = bool(vip_gated and not pwd)
+            note_parts = [f"提取码 {pwd}" if pwd else (CNHIFI_VIP_NOTE if mirror_vip_req else "需核实是否免密")]
             if unzip_pwd:
                 note_parts.append(f"默认解压密码 {unzip_pwd}")
             ev = ["cnhifi:netdisk", f"netdisk_platform:{plat}"]
             if pwd:
                 ev.append(f"netdisk_pwd:{pwd}")
+            if mirror_vip_req:
+                ev.append("cnhifi:vip_required")
             if unzip_pwd:
                 ev.append(f"unzip_pwd:{unzip_pwd}")
             if spec:
                 ev.append(f"cnhifi:spec:{spec}")
-            options.append(
-                DownloadOption(
-                    provider_id=item.provider_id,
-                    item_id=item.item_id,
-                    option_id=f"netdisk-{plat}-{idx}",
-                    title=f"{plat_label} · {spec or album_title}"[:240],
-                    url=href,
-                    format="netdisk",
-                    mime="application/x-cozone-netdisk",
-                    quality=quality,
-                    availability="public",
-                    source_url=item.source_url,
-                    is_original=True,
-                    evidence=tuple(ev),
-                    note=" · ".join(note_parts),
-                    recording_id=item.item_id,
+            netdisk_entries.append(
+                (
+                    plat,
+                    DownloadOption(
+                        provider_id=item.provider_id,
+                        item_id=item.item_id,
+                        option_id=f"netdisk-{plat}-{idx}",
+                        title=f"{plat_label} · {spec or album_title}"[:240],
+                        url=href,
+                        format="netdisk",
+                        mime="application/x-cozone-netdisk",
+                        quality=quality,
+                        availability="public",
+                        source_url=item.source_url,
+                        is_original=True,
+                        evidence=tuple(ev),
+                        note=" · ".join(note_parts),
+                        recording_id=item.item_id,
+                    ),
                 )
             )
             continue
@@ -2012,7 +2208,7 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
         ext = next((e for e in _DIRECT_AUDIO_EXTS if path_low.endswith("." + e)), "")
         if ext and "/user/" not in path_low:
             seen_urls.add(href)
-            options.append(
+            direct_options.append(
                 DownloadOption(
                     provider_id=item.provider_id,
                     item_id=item.item_id,
@@ -2051,32 +2247,38 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
             plat, plat_label = nd
             ctx_slice = script_body[max(0, m_su.start() - 60) : min(len(script_body), m_su.end() + 120)]
             pwd = pwd_from_query(href) or text_pwd(ctx_slice)
-            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            mirror_vip_req = bool(vip_gated and not pwd)
+            note_parts = [f"提取码 {pwd}" if pwd else (CNHIFI_VIP_NOTE if mirror_vip_req else "需核实是否免密")]
             if unzip_pwd:
                 note_parts.append(f"默认解压密码 {unzip_pwd}")
             ev = ["cnhifi:netdisk", f"netdisk_platform:{plat}"]
             if pwd:
                 ev.append(f"netdisk_pwd:{pwd}")
+            if mirror_vip_req:
+                ev.append("cnhifi:vip_required")
             if unzip_pwd:
                 ev.append(f"unzip_pwd:{unzip_pwd}")
             if spec:
                 ev.append(f"cnhifi:spec:{spec}")
-            options.append(
-                DownloadOption(
-                    provider_id=item.provider_id,
-                    item_id=item.item_id,
-                    option_id=f"netdisk-js-{plat}-{script_idx}-{m_idx}",
-                    title=f"{plat_label} · {spec or album_title}"[:240],
-                    url=href,
-                    format="netdisk",
-                    mime="application/x-cozone-netdisk",
-                    quality=quality,
-                    availability="public",
-                    source_url=item.source_url,
-                    is_original=True,
-                    evidence=tuple(ev),
-                    note=" · ".join(note_parts),
-                    recording_id=item.item_id,
+            netdisk_entries.append(
+                (
+                    plat,
+                    DownloadOption(
+                        provider_id=item.provider_id,
+                        item_id=item.item_id,
+                        option_id=f"netdisk-js-{plat}-{script_idx}-{m_idx}",
+                        title=f"{plat_label} · {spec or album_title}"[:240],
+                        url=href,
+                        format="netdisk",
+                        mime="application/x-cozone-netdisk",
+                        quality=quality,
+                        availability="public",
+                        source_url=item.source_url,
+                        is_original=True,
+                        evidence=tuple(ev),
+                        note=" · ".join(note_parts),
+                        recording_id=item.item_id,
+                    ),
                 )
             )
 
@@ -2093,7 +2295,7 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
         track_name = m_name.group(2).strip() if m_name else album_title
         path_low = urlsplit(audition_url).path.lower()
         ext = next((e for e in _DIRECT_AUDIO_EXTS if path_low.endswith("." + e)), "mp3")
-        options.append(
+        preview_options.append(
             DownloadOption(
                 provider_id=item.provider_id,
                 item_id=item.item_id,
@@ -2107,7 +2309,27 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
                 source_url=item.source_url,
                 is_original=False,
                 evidence=("cnhifi:audition_stream", "source:preview_only"),
-                note="站内试听音轨（完整 Hi-Res 原盘请通过上方网盘选项下载）",
+                note="站内试听音轨（完整 Hi-Res 原盘请通过上方百度网盘选项下载）",
+                recording_id=item.item_id,
+            )
+        )
+
+    netdisk_entries.sort(key=lambda pair: _platform_rank(pair[0]))
+    options: list[DownloadOption] = [opt for _plat, opt in netdisk_entries]
+    options.extend(direct_options)
+    options.extend(preview_options)
+
+    if not netdisk_entries and not direct_options and vip_gated:
+        options.append(
+            DownloadOption(
+                provider_id=item.provider_id,
+                item_id=item.item_id,
+                option_id="needs-auth",
+                title=album_title,
+                availability="needs_auth",
+                source_url=item.source_url,
+                evidence=("cnhifi:vip_required", "netdisk_platform:baidu"),
+                note=CNHIFI_VIP_NOTE,
                 recording_id=item.item_id,
             )
         )
@@ -2129,28 +2351,39 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
 
 
 class CnhifiMusicProvider:
-    """User-authenticated CNHiFi Hi-Res music catalog & VIP netdisk source."""
+    """CNHiFi Hi-Res catalog & Baidu-first netdisk provider (supports public live browsing + VIP cookies)."""
 
     info = ProviderInfo(
         id="cnhifi_music",
         name=DISPLAY_NAME,
         kind="music",
-        homepage=ORIGIN + "/",
-        description="需登录本人账号；检索 Hi-Res WAV/FLAC/DSD 专辑并通过网盘原盘下载，内置串行限速与防风控保护。",
+        homepage=PUBLIC_ORIGIN + "/",
+        description="支持公开浏览 CNHiFi (www.cnhifi.com / hr.cnhifi.net) Hi-Res WAV/FLAC/DSD 母带专辑，百度网盘原盘优先；登录本人账号自动获取全部提取码。",
     )
 
-    def __init__(self, fetch=None, account=None, **config):
+    def __init__(self, fetch=None, account=None, *, allow_public_search: bool = False, **config):
         if config:
             raise MusicProviderError("CNHiFi 音乐源不接受外部自定义字段")
         if fetch is not None and not callable(fetch):
             raise MusicProviderError("CNHiFi 传输回调无效")
         self._fetch = fetch
         self._account = account
+        self._allow_public_search = bool(allow_public_search)
 
     def _active_account(self):
         return self._account if self._account is not None else active_account()
 
-    def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None) -> SearchPage:
+    def search(
+        self,
+        query,
+        *,
+        cursor="",
+        limit=25,
+        cancel=None,
+        timeout=25,
+        proxy=None,
+        allow_public: bool | None = None,
+    ) -> SearchPage:
         _check_cancel(cancel)
         query, limit = _query_limit(query, limit)
         if not query:
@@ -2158,25 +2391,32 @@ class CnhifiMusicProvider:
         if len(query) > 160:
             return SearchPage(self.info.id, warnings=("关键词过长，已跳过 CNHiFi 检索。",))
 
+        use_public = self._allow_public_search if allow_public is None else bool(allow_public)
         try:
             if self._fetch is not None:
                 resp = self._fetch("search", {"key": query}, cancel=cancel, timeout=timeout, proxy=proxy)
             else:
                 account = self._active_account()
-                if account is None or not account.logged_in:
-                    # Zero HTTP requests when user has not signed in to CNHiFi
+                if account is not None and account.logged_in:
+                    if account.cooldown_remaining > 0:
+                        mins = max(1, int((account.cooldown_remaining + 59) // 60))
+                        return SearchPage(
+                            self.info.id,
+                            warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过检索以保护账号。",),
+                        )
+                    resp = account.fetch("search", {"key": query}, cancel=cancel, timeout=timeout, proxy=proxy)
+                elif use_public:
+                    resp = fetch_public_cnhifi_page(
+                        "search", {"key": query}, mirrors=MIRROR_ORIGINS, cancel=cancel, timeout=timeout, proxy=proxy
+                    )
+                else:
+                    # Zero HTTP requests in background global MusicWorkspace search when unauthenticated
                     return SearchPage(
                         self.info.id,
-                        warnings=("CNHiFi（Hi-Res 会员库）尚未登录；点击「CNHiFi 账号」登录后可同步检索高解析原盘。",),
+                        warnings=("CNHiFi（母带库）尚未登录；点击「CNHiFi 账号」登录后可同步检索高解析原盘。",),
                     )
-                if account.cooldown_remaining > 0:
-                    mins = max(1, int((account.cooldown_remaining + 59) // 60))
-                    return SearchPage(
-                        self.info.id,
-                        warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过检索以保护账号。",),
-                    )
-                resp = account.fetch("search", {"key": query}, cancel=cancel, timeout=timeout, proxy=proxy)
-            items = parse_search_html(resp.body, query=query)
+            resp_origin = _origin_from_url(getattr(resp, "url", ""), fallback=PUBLIC_ORIGIN)
+            items = parse_search_html(resp.body, query=query, origin=resp_origin)
         except CnhifiAccountError as exc:
             return SearchPage(self.info.id, warnings=(str(exc),))
 
@@ -2193,7 +2433,7 @@ class CnhifiMusicProvider:
         timeout: float = 25,
         proxy=None,
     ) -> SearchPage:
-        """Browse CNHiRes / CNHiFi homepage or category shelf (requires active VIP login)."""
+        """Browse CNHiFi homepage or category shelf (works live publicly even before VIP login)."""
         _check_cancel(cancel)
         params: dict[str, object] = {}
         cat = str(category or "").strip()
@@ -2209,19 +2449,21 @@ class CnhifiMusicProvider:
                 resp = self._fetch("browse", params, cancel=cancel, timeout=timeout, proxy=proxy)
             else:
                 account = self._active_account()
-                if account is None or not account.logged_in:
-                    return SearchPage(
-                        self.info.id,
-                        warnings=("CNHiRes / CNHiFi（cnhires.com 会员库）尚未登录；登录后可浏览分类与最新上架原盘。",),
+                if account is not None and account.logged_in:
+                    if account.cooldown_remaining > 0:
+                        mins = max(1, int((account.cooldown_remaining + 59) // 60))
+                        return SearchPage(
+                            self.info.id,
+                            warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过浏览以保护账号。",),
+                        )
+                    resp = account.fetch("browse", params, cancel=cancel, timeout=timeout, proxy=proxy)
+                else:
+                    # Public live catalog browsing on www.cnhifi.com -> hr.cnhifi.net even before VIP login
+                    resp = fetch_public_cnhifi_page(
+                        "browse", params, mirrors=MIRROR_ORIGINS, cancel=cancel, timeout=timeout, proxy=proxy
                     )
-                if account.cooldown_remaining > 0:
-                    mins = max(1, int((account.cooldown_remaining + 59) // 60))
-                    return SearchPage(
-                        self.info.id,
-                        warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过浏览以保护账号。",),
-                    )
-                resp = account.fetch("browse", params, cancel=cancel, timeout=timeout, proxy=proxy)
-            items = parse_search_html(resp.body, query=cat)
+            resp_origin = _origin_from_url(getattr(resp, "url", ""), fallback=PUBLIC_ORIGIN)
+            items = parse_search_html(resp.body, query=cat, origin=resp_origin)
         except CnhifiAccountError as exc:
             return SearchPage(self.info.id, warnings=(str(exc),))
 
@@ -2237,29 +2479,92 @@ class CnhifiMusicProvider:
                 resp = self._fetch("show", {"id": item.item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
             else:
                 account = self._active_account()
-                if account is None or not account.logged_in:
-                    return (
-                        DownloadOption(
-                            provider_id=self.info.id,
-                            item_id=item.item_id,
-                            option_id="needs-auth",
-                            title=item.title,
-                            availability="needs_auth",
-                            source_url=item.source_url,
-                            note="CNHiFi 会员库需登录后获取网盘原盘链；请在上方「CNHiFi 账号」登录。",
-                            recording_id=item.item_id,
-                        ),
-                    )
-                resp = account.fetch("show", {"id": item.item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
-            return parse_detail_html(resp.body, item)
+                if account is not None and account.logged_in:
+                    resp = account.fetch("show", {"id": item.item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
+                else:
+                    try:
+                        resp = fetch_public_cnhifi_page(
+                            "show",
+                            {"id": item.item_id},
+                            mirrors=MIRROR_ORIGINS,
+                            cancel=cancel,
+                            timeout=timeout,
+                            proxy=proxy,
+                        )
+                    except CnhifiAccountError:
+                        return (
+                            DownloadOption(
+                                provider_id=self.info.id,
+                                item_id=item.item_id,
+                                option_id="needs-auth",
+                                title=item.title,
+                                availability="needs_auth",
+                                source_url=item.source_url,
+                                evidence=("cnhifi:vip_required", "netdisk_platform:baidu"),
+                                note=CNHIFI_VIP_NOTE,
+                                recording_id=item.item_id,
+                            ),
+                        )
+            resp_origin = _origin_from_url(getattr(resp, "url", ""), fallback=PUBLIC_ORIGIN)
+            return parse_detail_html(resp.body, item, origin=resp_origin)
         except CnhifiAccountError as exc:
             raise MusicProviderError(str(exc)) from None
+
+    def detail_metadata(
+        self,
+        item_or_id: CatalogItem | str,
+        *,
+        cancel=None,
+        timeout: float = 25,
+        proxy=None,
+    ) -> dict[str, object]:
+        """Fetch and parse full structured album metadata (works live publicly even before VIP login)."""
+        _check_cancel(cancel)
+        if isinstance(item_or_id, CatalogItem):
+            item: CatalogItem | None = item_or_id
+            item_id = item_or_id.item_id
+        else:
+            raw = str(item_or_id or "").strip()
+            item = None
+            item_id = extract_cnhires_item_id(raw) or raw
+        if not item_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id):
+            raise MusicProviderError("CNHiFi 专辑编号无效")
+        try:
+            if self._fetch is not None:
+                resp = self._fetch("show", {"id": item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
+            else:
+                account = self._active_account()
+                if account is not None and account.logged_in:
+                    resp = account.fetch("show", {"id": item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
+                else:
+                    resp = fetch_public_cnhifi_page(
+                        "show",
+                        {"id": item_id},
+                        mirrors=MIRROR_ORIGINS,
+                        cancel=cancel,
+                        timeout=timeout,
+                        proxy=proxy,
+                    )
+            resp_origin = _origin_from_url(getattr(resp, "url", ""), fallback=PUBLIC_ORIGIN)
+            meta = extract_detail_metadata(resp.body, item=item, origin=resp_origin)
+            if not meta.get("source_url"):
+                meta["source_url"] = f"{resp_origin}/show/?id={item_id}"
+            return meta
+        except CnhifiAccountError as exc:
+            raise MusicProviderError(str(exc)) from None
+
+
+CnHifiMusicProvider = CnhifiMusicProvider
 
 
 __all__ = [
     "AudiophileRadioStation",
     "BUILTIN_AUDIOPHILE_RADIOS",
+    "CNHIFI_VIP_NOTE",
+    "CnHifiMusicProvider",
     "CnhifiMusicProvider",
+    "DEFAULT_CNHIFI_PLATFORM_ORDER",
+    "canonicalize_cnhifi_album_url",
     "canonicalize_cnhires_url",
     "cnhifi_item_audio_spec",
     "cnhifi_item_spec_badge",
@@ -2273,4 +2578,5 @@ __all__ = [
     "parse_detail_html",
     "parse_search_html",
     "pick_backup_audiophile_radio",
+    "sort_cnhifi_mirrors",
 ]

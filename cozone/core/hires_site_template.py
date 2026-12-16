@@ -13,8 +13,18 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from .audio_quality import AudioQuality
-from .cnhifi_account import DISPLAY_NAME, ORIGIN, canonicalize_cnhires_url
-from .cnhifi_music_provider import extract_detail_metadata
+from .cnhifi_account import (
+    ALIAS_HOSTS,
+    DISPLAY_NAME,
+    MIRROR_ORIGINS,
+    PUBLIC_ORIGIN,
+    canonicalize_cnhires_url,
+)
+from .cnhifi_music_provider import (
+    DEFAULT_CNHIFI_PLATFORM_ORDER,
+    extract_detail_metadata,
+    sort_cnhifi_mirrors,
+)
 from .settings import app_dir, atomic_write_text
 
 TEMPLATES_FILENAME = "hires_templates.json"
@@ -74,9 +84,10 @@ class HiResNetdiskMirror:
     access_code: str = ""
     unzip_password: str = ""
     note: str = ""
+    vip_required: bool = False
 
-    def to_dict(self) -> dict[str, str]:
-        return {
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
             "platform": self.platform,
             "platform_label": self.platform_label,
             "url": self.url,
@@ -84,6 +95,9 @@ class HiResNetdiskMirror:
             "unzip_password": self.unzip_password,
             "note": self.note,
         }
+        if self.vip_required:
+            out["vip_required"] = True
+        return out
 
 
 @dataclass(frozen=True)
@@ -101,6 +115,8 @@ class HiResAlbumDetail:
     tracks: tuple[HiResTrack, ...] = ()
     audition_url: str = ""
     mirrors: tuple[HiResNetdiskMirror, ...] = ()
+    vip_required: bool = False
+    vip_note: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -127,6 +143,8 @@ class HiResAlbumDetail:
             "tracks": [t.to_dict() for t in self.tracks],
             "audition_url": self.audition_url,
             "mirrors": [m.to_dict() for m in self.mirrors],
+            "vip_required": bool(self.vip_required),
+            "vip_note": self.vip_note,
         }
 
 
@@ -143,6 +161,27 @@ class HiResSiteTemplateSpec:
     browse_path: str = "/"
     enabled: bool = True
     description: str = ""
+    fallback_mirrors: tuple[str, ...] = ()
+    primary_netdisk: str = "baidu"
+    preferred_netdisks: tuple[str, ...] = DEFAULT_CNHIFI_PLATFORM_ORDER
+    id_aliases: tuple[str, ...] = ()
+
+    @property
+    def site_id(self) -> str:
+        return self.id
+
+    @property
+    def base_url(self) -> str:
+        return self.origin
+
+    @property
+    def all_mirrors(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for cand in (self.origin, *self.fallback_mirrors):
+            clean = str(cand or "").strip().rstrip("/")
+            if clean and clean not in seen:
+                seen.append(clean)
+        return tuple(seen)
 
     def matches_host(self, url_or_host: str) -> bool:
         raw = str(url_or_host or "").strip()
@@ -155,18 +194,19 @@ class HiResSiteTemplateSpec:
             return False
         if not host:
             return False
-        origin_host = (urlsplit(self.origin).hostname or "").lower()
         known = {a.lower() for a in self.aliases if a}
-        if origin_host:
-            known.add(origin_host)
+        for mirror_url in self.all_mirrors:
+            mh = (urlsplit(mirror_url).hostname or "").lower()
+            if mh:
+                known.add(mh)
         return host in known
 
     def canonicalize_url(self, url_or_host: str) -> str:
         raw = str(url_or_host or "").strip()
         if not raw:
             return ""
-        if self.id == "cnhires":
-            return canonicalize_cnhires_url(raw)
+        if self.id in ("cnhires", "cnhifi"):
+            return canonicalize_cnhires_url(raw, origin=self.origin)
         if not self.matches_host(raw):
             return raw
         sp_origin = urlsplit(self.origin)
@@ -194,9 +234,14 @@ class HiResSiteTemplateSpec:
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
+            "id_aliases": list(self.id_aliases),
             "name": self.name,
             "aliases": list(self.aliases),
             "origin": self.origin,
+            "base_url": self.origin,
+            "fallback_mirrors": list(self.fallback_mirrors),
+            "primary_netdisk": self.primary_netdisk,
+            "preferred_netdisks": list(self.preferred_netdisks),
             "requires_vip_cookie": bool(self.requires_vip_cookie),
             "categories": [c.to_dict() for c in self.categories],
             "search_path": self.search_path,
@@ -216,7 +261,7 @@ class HiResSiteTemplateSpec:
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("模板缺少 name 字段")
-        origin = str(data.get("origin") or "").strip().rstrip("/")
+        origin = str(data.get("origin") or data.get("base_url") or "").strip().rstrip("/")
         sp = urlsplit(origin)
         if sp.scheme.lower() not in ("http", "https") or not sp.hostname:
             raise ValueError(f"模板 origin 必须为有效的 http(s) 地址: {origin!r}")
@@ -234,6 +279,31 @@ class HiResSiteTemplateSpec:
         if not isinstance(raw_cats, (list, tuple)):
             raise ValueError("categories 必须为分类对象列表")
         categories = tuple(HiResCategory.from_dict(c) for c in raw_cats)
+        raw_mirrors = data.get("fallback_mirrors") or ()
+        fallback_mirrors = tuple(
+            dict.fromkeys(
+                str(m).strip().rstrip("/")
+                for m in (raw_mirrors if isinstance(raw_mirrors, (list, tuple)) else ())
+                if isinstance(m, str) and urlsplit(str(m).strip()).scheme.lower() in ("http", "https")
+            )
+        )
+        raw_pref = data.get("preferred_netdisks") or DEFAULT_CNHIFI_PLATFORM_ORDER
+        preferred_netdisks = tuple(
+            dict.fromkeys(
+                str(p).strip().lower()
+                for p in (raw_pref if isinstance(raw_pref, (list, tuple)) else DEFAULT_CNHIFI_PLATFORM_ORDER)
+                if isinstance(p, str) and str(p).strip()
+            )
+        ) or DEFAULT_CNHIFI_PLATFORM_ORDER
+        primary_netdisk = str(data.get("primary_netdisk") or preferred_netdisks[0] or "baidu").strip().lower()
+        raw_id_aliases = data.get("id_aliases") or ()
+        id_aliases = tuple(
+            dict.fromkeys(
+                str(a).strip().lower()
+                for a in (raw_id_aliases if isinstance(raw_id_aliases, (list, tuple)) else ())
+                if isinstance(a, str) and _TEMPLATE_ID_RE.fullmatch(str(a).strip().lower())
+            )
+        )
         return cls(
             id=tid,
             name=name[:128],
@@ -246,31 +316,41 @@ class HiResSiteTemplateSpec:
             browse_path=str(data.get("browse_path") or "/").strip()[:256],
             enabled=bool(data.get("enabled", True)),
             description=str(data.get("description") or "").strip()[:512],
+            fallback_mirrors=fallback_mirrors,
+            primary_netdisk=primary_netdisk[:32],
+            preferred_netdisks=preferred_netdisks,
+            id_aliases=id_aliases,
         )
 
 
 CNHIRES_TEMPLATE = HiResSiteTemplateSpec(
     id="cnhires",
     name=DISPLAY_NAME,
-    aliases=("cnhires.com", "www.cnhires.com", "hires.cnhifi.net"),
-    origin=ORIGIN,
-    requires_vip_cookie=True,
+    aliases=ALIAS_HOSTS,
+    origin=PUBLIC_ORIGIN,
+    requires_vip_cookie=False,
     categories=(
         HiResCategory("latest", "最新上架", "/", ""),
-        HiResCategory("mandopop", "华语流行", "/?cat=mandopop", "华语"),
-        HiResCategory("audiophile", "经典发烧", "/?cat=audiophile", "发烧"),
-        HiResCategory("ost", "影视原声", "/?cat=ost", "原声"),
-        HiResCategory("global", "欧美日韩", "/?cat=global", "欧美"),
-        HiResCategory("hires24", "24Bit高解析", "/?cat=hires24", "24bit"),
-        HiResCategory("dsd", "DSD母带", "/?cat=dsd", "DSD"),
+        HiResCategory("hires24", "Hi-Res专辑库", "/hires/", "24bit"),
+        HiResCategory("dsd", "DSD & WAV母带", "/class/", "DSD"),
+        HiResCategory("free", "免费体验", "/free-audition/", "免费"),
+        HiResCategory("mandopop", "流行乐", "/hires/?keyworks=%E6%B5%81%E8%A1%8C%E4%B9%90", "流行"),
+        HiResCategory("classical", "古典乐", "/hires/?keyworks=%E5%8F%A4%E5%85%B8%E4%B9%90", "古典"),
+        HiResCategory("jazz", "爵士乐", "/hires/?keyworks=%E7%88%B5%E5%A3%AB%E4%B9%90", "爵士"),
+        HiResCategory("global", "欧美歌手", "/class/?ID=%E6%AC%A7%E7%BE%8E", "欧美"),
     ),
     search_path="/search/?key={query}",
     detail_path="/show/?id={id}",
     browse_path="/",
     enabled=True,
-    description="内置 CNHiRes / CNHiFi Hi-Res 母带音乐站模板，自动规范化 cnhires.com 至 hires.cnhifi.net，支持网盘提取码与解压密码提取。",
+    description="内置 CNHiFi Hi-Res 母带音乐站模板，优先连接 www.cnhifi.com / hr.cnhifi.net，百度网盘原盘优先，支持公开浏览及提取码与解压密码解析。",
+    fallback_mirrors=MIRROR_ORIGINS[1:],
+    primary_netdisk="baidu",
+    preferred_netdisks=DEFAULT_CNHIFI_PLATFORM_ORDER,
+    id_aliases=("cnhifi",),
 )
 
+CNHIFI_TEMPLATE = CNHIRES_TEMPLATE
 BUILTIN_TEMPLATES: tuple[HiResSiteTemplateSpec, ...] = (CNHIRES_TEMPLATE,)
 
 
@@ -302,6 +382,11 @@ class HiResTemplateStore:
                 spec = HiResSiteTemplateSpec.from_dict(row)
             except ValueError:
                 continue
+            if spec.id == CNHIRES_TEMPLATE.id and (
+                "www.cnhifi.com" not in spec.aliases or spec.origin == "https://hires.cnhifi.net"
+            ):
+                # Seamlessly migrate legacy v1.1.6 hires.cnhifi.net-only persisted built-in template
+                spec = HiResSiteTemplateSpec.from_dict({**CNHIRES_TEMPLATE.to_dict(), "enabled": spec.enabled})
             self._templates[spec.id] = spec
 
     def _save(self) -> None:
@@ -319,7 +404,16 @@ class HiResTemplateStore:
         return items
 
     def get(self, template_id: str) -> HiResSiteTemplateSpec | None:
-        return self._templates.get(str(template_id or "").strip().lower())
+        tid = str(template_id or "").strip().lower()
+        if not tid:
+            return None
+        direct = self._templates.get(tid)
+        if direct is not None:
+            return direct
+        for spec in self._templates.values():
+            if tid in spec.id_aliases:
+                return spec
+        return None
 
     def match_url(self, url_or_host: str) -> HiResSiteTemplateSpec | None:
         for spec in self._templates.values():
@@ -413,6 +507,10 @@ def parse_album_detail_with_template(
         for idx, t in enumerate(meta.get("tracks") or (), start=1)
         if str(t.get("title") or "").strip()
     )
+    raw_mirrors = sort_cnhifi_mirrors(
+        (m for m in (meta.get("mirrors") or ()) if str(m.get("url") or "").strip()),
+        platform_order=template.preferred_netdisks or DEFAULT_CNHIFI_PLATFORM_ORDER,
+    )
     mirrors = tuple(
         HiResNetdiskMirror(
             platform=str(m.get("platform") or ""),
@@ -421,11 +519,11 @@ def parse_album_detail_with_template(
             access_code=str(m.get("access_code") or ""),
             unzip_password=str(m.get("unzip_password") or ""),
             note=str(m.get("note") or ""),
+            vip_required=bool(m.get("vip_required", False)),
         )
-        for m in (meta.get("mirrors") or ())
-        if str(m.get("url") or "").strip()
+        for m in raw_mirrors
     )
-    item_id = str(getattr(item, "item_id", "") or "")
+    item_id = str(getattr(item, "item_id", "") or (item.get("id") if isinstance(item, dict) else "") or "")
     source_url = str(meta.get("source_url") or "")
     if source_url:
         source_url = template.canonicalize_url(source_url)
@@ -435,8 +533,8 @@ def parse_album_detail_with_template(
     return HiResAlbumDetail(
         site_id=template.id,
         item_id=item_id,
-        title=str(meta.get("title") or getattr(item, "title", "") or ""),
-        artist=str(meta.get("artist") or ""),
+        title=str(meta.get("title") or getattr(item, "title", "") or (item.get("title") if isinstance(item, dict) else "") or ""),
+        artist=str(meta.get("artist") or (item.get("artist") if isinstance(item, dict) else "") or ""),
         cover_url=str(meta.get("cover_url") or ""),
         source_url=source_url,
         spec_badge=str(meta.get("spec_badge") or ""),
@@ -446,11 +544,14 @@ def parse_album_detail_with_template(
         tracks=tracks,
         audition_url=str(meta.get("audition_url") or ""),
         mirrors=mirrors,
+        vip_required=bool(meta.get("vip_required", False)),
+        vip_note=str(meta.get("vip_note") or ""),
     )
 
 
 __all__ = [
     "BUILTIN_TEMPLATES",
+    "CNHIFI_TEMPLATE",
     "CNHIRES_TEMPLATE",
     "HiResAlbumDetail",
     "HiResCategory",
