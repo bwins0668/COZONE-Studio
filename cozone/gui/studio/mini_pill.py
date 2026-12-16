@@ -176,6 +176,8 @@ class MiniFloatingPill(QFrame):
         self._paused: bool = False
         self._music_title: str = ""
         self._music_playing: bool = False
+        self._hifi_badge_text: str = ""
+        self._hifi_bit_perfect: bool = False
         self._status_ready: bool = False
         self._speed_bps: float = 0.0
         self._running: int = 0
@@ -216,8 +218,24 @@ class MiniFloatingPill(QFrame):
         self.sub_lbl = QLabel("拖拽链接至此下载", self)
         self.sub_lbl.setProperty("role", "muted")
         self.sub_lbl.setAccessibleName("当前队列状态")
+        self.hifi_badge = QLabel("", self)
+        self.hifi_badge.setObjectName("studioMiniPillHifiBadge")
+        self.hifi_badge.setAccessibleName("HiFi 音质徽章")
+        self.hifi_badge.setAlignment(Qt.AlignCenter)
+        self.hifi_badge.setTextFormat(Qt.PlainText)
+        self.hifi_badge.setProperty("bitPerfect", False)
+        self.hifi_badge.hide()
+
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 0, 0, 0)
+        bot_row.setSpacing(6)
+        self._bottom_info_row = bot_row
+        bot_row.addWidget(self.sub_lbl, 0, Qt.AlignVCenter)
+        bot_row.addWidget(self.hifi_badge, 0, Qt.AlignVCenter)
+        bot_row.addStretch(1)
+
         info.addLayout(top_row)
-        info.addWidget(self.sub_lbl)
+        info.addLayout(bot_row)
         lay.addLayout(info, 1)
 
         btn_row = QHBoxLayout()
@@ -350,6 +368,90 @@ class MiniFloatingPill(QFrame):
         )
         return (badge_w, badge_h)
 
+    @property
+    def hifi_badge_text(self) -> str:
+        return self._hifi_badge_text
+
+    @property
+    def hifi_bit_perfect(self) -> bool:
+        return self._hifi_bit_perfect
+
+    def _hifi_badge_active(self) -> bool:
+        return bool(self._hifi_badge_text) and not self._drag_hover
+
+    def set_hifi_badge(self, badge_text: str = "", bit_perfect: bool = False) -> None:
+        """Display or clear the compact audiophile telemetry pill when lossless audio is playing."""
+        if not _qt_valid(self):
+            return
+        clean = " ".join(str(badge_text or "").split()).strip()
+        if len(clean) > 28:
+            clean = clean[:27].rstrip() + "…"
+        self._hifi_badge_text = clean
+        self._hifi_bit_perfect = bool(bit_perfect) and bool(clean)
+        if _qt_valid(self.hifi_badge):
+            self.hifi_badge.setText(clean)
+            self.hifi_badge.setProperty("bitPerfect", self._hifi_bit_perfect)
+            if clean:
+                self.hifi_badge.setToolTip(
+                    "HiFi 独占直通" if self._hifi_bit_perfect else "HiFi 无损音频输出"
+                )
+            else:
+                self.hifi_badge.setToolTip("")
+        self._sync_metrics_layout()
+        self.update()
+
+    def _apply_hifi_badge_style(self, ui_font: QFont | None = None) -> tuple[int, int]:
+        if not _qt_valid(self) or not _qt_valid(self.hifi_badge):
+            return (0, 0)
+        if not self._hifi_badge_active():
+            self.hifi_badge.hide()
+            return (0, 0)
+
+        lbl_txt = self._hifi_badge_text
+        upper = lbl_txt.upper()
+        if self._hifi_bit_perfect:
+            bg_tok, fg_tok, brd_tok = ("ok_bg", "ok", "ok")
+        elif "DSD" in upper or "SACD" in upper:
+            bg_tok, fg_tok, brd_tok = ("warn_bg", "warn", "border_strong")
+        else:
+            bg_tok, fg_tok, brd_tok = ("accent_bg", "accent", "border_strong")
+
+        bg_hex = studio_theme.token(bg_tok)
+        brd_hex = studio_theme.token(brd_tok)
+        fg_hex = _ensure_contrast(
+            studio_theme.token(fg_tok),
+            bg_hex,
+            min_ratio=4.5,
+            fallback_hex=studio_theme.token("text"),
+        )
+
+        if ui_font is None:
+            app = QApplication.instance()
+            ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+        hifi_pt = round(max(8.0, base_pt * 0.84), 1)
+        hifi_font = QFont(ui_font)
+        hifi_font.setPointSizeF(hifi_pt)
+        hifi_font.setWeight(QFont.Weight.DemiBold)
+        self.hifi_badge.setFont(hifi_font)
+
+        hifi_fm = QFontMetrics(hifi_font)
+        hifi_th = _measure_text_height(hifi_font, f"{lbl_txt} 独占直通无损母带96k/24bAgqy")
+        hifi_py = max(1, round(hifi_th * 0.14))
+        hifi_px = max(7, round(hifi_th * 0.44))
+        hifi_h = max(20, hifi_th + 2 * hifi_py + 4)
+        rad = hifi_h // 2
+        hifi_txt_w = max(hifi_fm.horizontalAdvance(lbl_txt), hifi_fm.boundingRect(lbl_txt).width())
+        hifi_w = max(52, hifi_txt_w + 2 * hifi_px + 8)
+        self.hifi_badge.setFixedSize(hifi_w, hifi_h)
+        self.hifi_badge.setStyleSheet(
+            f"QLabel#studioMiniPillHifiBadge {{ color: {fg_hex}; background: {bg_hex}; "
+            f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
+            f"padding: {hifi_py}px {hifi_px}px; }}"
+        )
+        self.hifi_badge.show()
+        return (hifi_w, hifi_h)
+
     def _sync_metrics_layout(
         self,
         *,
@@ -366,6 +468,8 @@ class MiniFloatingPill(QFrame):
         self.speed_lbl.setFont(speed_font)
         self.sub_lbl.setFont(ui_font)
         badge_w, badge_h = self._apply_badge_style(ui_font)
+        hifi_w, hifi_h = self._apply_hifi_badge_style(ui_font)
+        hifi_visible = hifi_w > 0 and hifi_h > 0
 
         base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
         dpi_k = max(1.0, min(2.2, base_pt / 9.5))
@@ -378,7 +482,8 @@ class MiniFloatingPill(QFrame):
         self.sub_lbl.setMinimumHeight(sub_h + 2)
 
         top_row_h = max(speed_h + 2, badge_h)
-        v_pad = max(7, round(max(top_row_h, sub_h) * 0.34))
+        bot_row_h = max(sub_h + 2, hifi_h if hifi_visible else 0)
+        v_pad = max(7, round(max(top_row_h, bot_row_h) * 0.34))
         left_pad = max(12, round(12.0 * (1.0 + (dpi_k - 1.0) * 0.72)))
         right_pad = max(10, round(10.0 * (1.0 + (dpi_k - 1.0) * 0.80)))
         root_gap = max(8, round(8.0 * (1.0 + (dpi_k - 1.0) * 0.72)))
@@ -388,11 +493,12 @@ class MiniFloatingPill(QFrame):
 
         self._info_lay.setSpacing(info_gap)
         self._top_info_row.setSpacing(top_gap)
+        self._bottom_info_row.setSpacing(top_gap)
         self._btn_row.setSpacing(btn_gap)
         self._root_lay.setSpacing(root_gap)
         self._root_lay.setContentsMargins(left_pad, v_pad, right_pad, v_pad)
 
-        pill_h = max(56, top_row_h + sub_h + 2 + info_gap + 2 * v_pad + 8)
+        pill_h = max(56, top_row_h + bot_row_h + info_gap + 2 * v_pad + 8)
         ring_sz = max(32, min(50, pill_h - 2 * v_pad))
         self.ring.setFixedSize(ring_sz, ring_sz)
 
@@ -424,12 +530,17 @@ class MiniFloatingPill(QFrame):
             speed_fm.horizontalAdvance("↓ 99.9 MB/s"),
         )
         top_w = speed_w + top_gap + badge_w + 4
-        sub_w = max(
+        cur_sub_w = max(
             sub_fm.horizontalAdvance(cur_sub),
             sub_fm.boundingRect(cur_sub).width(),
-            sub_fm.horizontalAdvance("2 进行 · 9 排队 · 99%"),
         )
-        text_w = max(top_w, sub_w)
+        sub_w_floor = sub_fm.horizontalAdvance("2 进行 · 9 排队 · 99%")
+        bot_w = (
+            max(sub_w_floor, cur_sub_w + top_gap + hifi_w + 4)
+            if hifi_visible
+            else max(cur_sub_w, sub_w_floor)
+        )
+        text_w = max(top_w, bot_w)
         text_to_btn_gap = max(12, round(14.0 * dpi_k))
         needed_w = left_pad + ring_sz + root_gap + text_w + text_to_btn_gap + (3 * btn_sz + 2 * btn_gap) + right_pad
         avail = self._target_screen_geometry()
@@ -445,18 +556,22 @@ class MiniFloatingPill(QFrame):
         if self.layout() is not None:
             self.layout().activate()
         checks: dict[str, bool] = {}
-        for key, lbl in (
+        label_pairs: list[tuple[str, QLabel]] = [
             ("speed_lbl", self.speed_lbl),
             ("state_badge", self.state_badge),
             ("sub_lbl", self.sub_lbl),
-        ):
+        ]
+        hifi_shown = _qt_valid(self.hifi_badge) and not self.hifi_badge.isHidden() and bool(self.hifi_badge.text().strip())
+        if hifi_shown:
+            label_pairs.append(("hifi_badge", self.hifi_badge))
+        for key, lbl in label_pairs:
             txt = lbl.text().strip()
             fm = QFontMetrics(lbl.font())
             req_h = max(fm.height(), fm.boundingRect(txt or "Ag").height())
             req_w = fm.horizontalAdvance(txt)
             checks[f"{key}_no_v_clip"] = lbl.contentsRect().height() >= req_h
             checks[f"{key}_no_h_clip"] = lbl.width() >= req_w
-        all_widgets = (
+        all_widgets: list[QWidget] = [
             self.ring,
             self.speed_lbl,
             self.state_badge,
@@ -464,7 +579,9 @@ class MiniFloatingPill(QFrame):
             self.pause_btn,
             self.restore_btn,
             self._close_btn,
-        )
+        ]
+        if hifi_shown:
+            all_widgets.append(self.hifi_badge)
         checks["children_contained"] = all(self.rect().contains(w.geometry()) for w in all_widgets)
         non_overlap = True
         for i, a in enumerate(all_widgets):
@@ -576,8 +693,16 @@ class MiniFloatingPill(QFrame):
         clean = str(title or "").strip()
         if playing is None:
             playing = bool(clean)
+        was_playing = self._music_playing
         self._music_playing = bool(playing)
         self._music_title = clean if self._music_playing else ""
+        if was_playing and not self._music_playing:
+            self._hifi_badge_text = ""
+            self._hifi_bit_perfect = False
+            if _qt_valid(self.hifi_badge):
+                self.hifi_badge.setText("")
+                self.hifi_badge.setProperty("bitPerfect", False)
+                self.hifi_badge.setToolTip("")
         self._refresh_status()
 
     def set_resume_hint(self, entry: ResumeEntry | None) -> bool:
@@ -881,6 +1006,9 @@ class MiniFloatingPill(QFrame):
         self._refresh_status(force=True)
         self.apply_theme()
         super().dropEvent(event)
+
+
+MiniPill = MiniFloatingPill
 
 
 _WORKSPACE_HELP_CONTEXT: dict[str, tuple[str, str, str]] = {
