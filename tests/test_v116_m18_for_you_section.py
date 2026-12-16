@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from cozone.gui.studio import music_for_you_section as MFY
 from cozone.gui.studio.music_for_you_section import MusicForYouSection, TASTE_FILTER_MODES
+from cozone.gui.studio.music_home_view import MusicDynamicHomeView
 from cozone.gui.studio.theme import (
     STUDIO_THEMES,
     resolved_tokens,
@@ -266,14 +267,18 @@ def test_m18_narrow_940x620_reflows_to_2_columns_and_restores_3_columns(app: QAp
 
 
 def test_m18_anchor_card_signals_emitted_from_buttons_and_cards(app: QApplication) -> None:
-    """Personal Radar FM, Daily 30, and HD 490 PRO bench cards emit their dedicated signals."""
+    """Personal Radar FM, Daily 30, and reference stage bench cards emit primary and compatibility signals."""
     sec = _make_section(app, width=1220, height=620, items=_sample_dict_items(9))
     radar_hits: list[bool] = []
     daily_hits: list[bool] = []
     bench_hits: list[bool] = []
+    ref_hits: list[bool] = []
+    compat_hits: list[bool] = []
     sec.start_personal_fm_requested.connect(lambda: radar_hits.append(True))
     sec.open_daily_mix_requested.connect(lambda: daily_hits.append(True))
     sec.open_audiophile_bench_requested.connect(lambda: bench_hits.append(True))
+    sec.reference_bench_requested.connect(lambda: ref_hits.append(True))
+    sec.hd490_bench_requested.connect(lambda: compat_hits.append(True))
     try:
         sec.radar_play_btn.click()
         sec.daily_open_btn.click()
@@ -281,6 +286,8 @@ def test_m18_anchor_card_signals_emitted_from_buttons_and_cards(app: QApplicatio
         assert len(radar_hits) == 1
         assert len(daily_hits) == 1
         assert len(bench_hits) == 1
+        assert len(ref_hits) == 1
+        assert len(compat_hits) == 1
 
         # Direct card activation signals also trigger cleanly
         sec.radar_card.activated.emit()
@@ -289,6 +296,8 @@ def test_m18_anchor_card_signals_emitted_from_buttons_and_cards(app: QApplicatio
         assert len(radar_hits) == 2
         assert len(daily_hits) == 2
         assert len(bench_hits) == 2
+        assert len(ref_hits) == 2
+        assert len(compat_hits) == 2
     finally:
         _cleanup_section(app, sec)
 
@@ -672,3 +681,282 @@ def test_m18_dual_theme_offscreen_render_visual_sanity(app: QApplication, tmp_pa
     studio_theme.apply("obsidian", app=app)
     assert luma_by_theme["obsidian"] < 65.0
     assert luma_by_theme["alabaster"] > 195.0
+
+
+def test_m18_zero_hardware_brand_copy_and_reference_stage_labels(app: QApplication) -> None:
+    """Reference bench card displays generic Hi-Res stage copy with zero hardware model names."""
+    forbidden = ("hd 490", "490 pro", "ta-22", "xduoo")
+
+    # 1. AST string-literal guard on music_for_you_section.py
+    src = MODULE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            low = node.value.lower()
+            for term in forbidden:
+                assert term not in low, f"Forbidden hardware string {term!r} found at line {node.lineno}: {node.value!r}"
+
+    # 2. Runtime visible text, tooltips, and accessible names
+    sec = _make_section(app, width=1260, height=830, items=_sample_dict_items(9))
+    try:
+        assert sec.bench_tag_pill.text() == "24bit 声场"
+        assert sec.bench_title_lbl.full_text() == "高解析声场试音"
+        assert sec.bench_sub_lbl.full_text() == "空间结像 · 高动态无损参考"
+
+        for playing in (False, True):
+            sec.set_radar_playing(playing)
+            app.processEvents()
+            for w in [sec, *sec.findChildren(QWidget)]:
+                texts = [w.toolTip(), w.accessibleName()]
+                if isinstance(w, (QLabel, QPushButton)):
+                    texts.append(w.text())
+                if hasattr(w, "full_text") and callable(w.full_text):
+                    texts.append(str(w.full_text()))
+                for txt in texts:
+                    low = str(txt or "").lower()
+                    for term in forbidden:
+                        assert term not in low, (
+                            f"Forbidden hardware label {term!r} on {w.objectName()!r}: {txt!r}"
+                        )
+    finally:
+        _cleanup_section(app, sec)
+
+
+def _assert_zero_card_and_tile_clipping(sec: MusicForYouSection, *, context: str) -> None:
+    sec_h = sec.height()
+    anch_h = sec._anchors_host.height()
+    grid_h = sec._grid_host.height()
+
+    for name, card in (
+        ("radar_card", sec.radar_card),
+        ("daily_mix_card", sec.daily_mix_card),
+        ("audiophile_card", sec.audiophile_card),
+    ):
+        assert card.isVisible(), f"{context}: {name} not visible"
+        assert card.geometry().bottom() <= sec_h, (
+            f"{context}: {name} geometry().bottom()={card.geometry().bottom()} > sec_h={sec_h}"
+        )
+        assert card.geometry().bottom() < anch_h, (
+            f"{context}: {name} geometry().bottom()={card.geometry().bottom()} >= anchors_h={anch_h}"
+        )
+        mapped_bot = card.mapTo(sec, QPoint(0, card.height())).y()
+        assert mapped_bot <= sec_h, f"{context}: {name} bottom in section={mapped_bot} > sec_h={sec_h}"
+        assert card.height() >= card.minimumSizeHint().height(), (
+            f"{context}: {name} height={card.height()} < minimumSizeHint={card.minimumSizeHint().height()}"
+        )
+        for child in card.findChildren(QWidget):
+            if isinstance(child, (QLabel, QPushButton)) and child.isVisible():
+                c_bot = child.mapTo(card, QPoint(0, child.height())).y()
+                assert c_bot <= card.height(), (
+                    f"{context}: {name}.{child.objectName()} clipped ({c_bot} > {card.height()})"
+                )
+
+    for idx, tile in enumerate(sec.visible_tiles()):
+        assert tile.geometry().bottom() <= sec_h, (
+            f"{context}: tile[{idx}] geometry().bottom()={tile.geometry().bottom()} > sec_h={sec_h}"
+        )
+        assert tile.geometry().bottom() < grid_h, (
+            f"{context}: tile[{idx}] geometry().bottom()={tile.geometry().bottom()} >= grid_h={grid_h}"
+        )
+        mapped_bot = tile.mapTo(sec, QPoint(0, tile.height())).y()
+        assert mapped_bot <= sec_h, f"{context}: tile[{idx}] bottom in section={mapped_bot} > sec_h={sec_h}"
+        assert tile.height() >= tile.minimumSizeHint().height(), (
+            f"{context}: tile[{idx}] height={tile.height()} < minimumSizeHint={tile.minimumSizeHint().height()}"
+        )
+        for child in tile.findChildren(QWidget):
+            if isinstance(child, (QLabel, QPushButton)) and child.isVisible():
+                c_bot = child.mapTo(tile, QPoint(0, child.height())).y()
+                assert c_bot <= tile.height(), (
+                    f"{context}: tile[{idx}].{child.objectName()} clipped ({c_bot} > {tile.height()})"
+                )
+
+
+@pytest.mark.parametrize(
+    ("win_w", "win_h"),
+    [(940, 620), (1100, 700), (1260, 830), (1440, 900)],
+)
+@pytest.mark.parametrize("font_pt", [9.5, 11.875, 14.25, 19.0])
+def test_m18_zero_left_column_and_grid_clipping_across_viewports_and_dpi(
+    app: QApplication,
+    win_w: int,
+    win_h: int,
+    font_pt: float,
+) -> None:
+    """All 3 anchor cards and all visible track tiles fit with zero clipping across 940-1440 and 100-200% DPI."""
+    items = _sample_dict_items(12)
+
+    # 1. Standalone section
+    sec = _make_section(app, width=win_w, height=win_h, items=items)
+    try:
+        f = QFont(sec.font())
+        f.setPointSizeF(font_pt)
+        sec.setFont(f)
+        sec.apply_theme("obsidian")
+        sec.resize(win_w, win_h)
+        for _ in range(3):
+            app.processEvents()
+        _assert_zero_card_and_tile_clipping(sec, context=f"standalone {win_w}x{win_h} @{font_pt}pt")
+    finally:
+        _cleanup_section(app, sec)
+
+    # 2. Mounted inside MusicDynamicHomeView scroll container
+    hv = MusicDynamicHomeView()
+    sec2 = MusicForYouSection(hv)
+    try:
+        sec2.set_date_badge(16, 12)
+        sec2.set_recommendations(items)
+        f = QFont(sec2.font())
+        f.setPointSizeF(font_pt)
+        hv.setFont(f)
+        sec2.setFont(f)
+        sec2.apply_theme("obsidian")
+        hv.set_for_you_widget(sec2)
+        hv.resize(win_w, win_h)
+        hv.show()
+        for _ in range(4):
+            app.processEvents()
+        _assert_zero_card_and_tile_clipping(sec2, context=f"home_view {win_w}x{win_h} @{font_pt}pt")
+    finally:
+        sec2.shutdown()
+        hv.shutdown()
+        hv.close()
+        hv.deleteLater()
+        qt_helpers.flush_deferred_deletes()
+        app.processEvents()
+
+
+def test_m18_dynamic_resize_and_partial_rows_preserve_zero_clipping(app: QApplication) -> None:
+    """Resizing 1260x830 <-> 940x620 inside MusicDynamicHomeView and partial/empty rows never clip left anchors."""
+    items = _sample_dict_items(12)
+    hv = MusicDynamicHomeView()
+    sec = MusicForYouSection(hv)
+    try:
+        sec.set_date_badge(16, 12)
+        hv.set_for_you_widget(sec)
+        hv.resize(1260, 830)
+        hv.show()
+        for _ in range(4):
+            app.processEvents()
+
+        # Empty recommendations: left column still has all 3 anchor cards unclipped
+        _assert_zero_card_and_tile_clipping(sec, context="home_view empty 1260x830")
+
+        # Partial (3 items -> 1 row) then full (12 items -> 3x3)
+        sec.set_recommendations(items[:3])
+        for _ in range(3):
+            app.processEvents()
+        _assert_zero_card_and_tile_clipping(sec, context="home_view 3-items 1260x830")
+
+        sec.set_recommendations(items)
+        for _ in range(3):
+            app.processEvents()
+        _assert_zero_card_and_tile_clipping(sec, context="home_view 9-items 1260x830")
+
+        # Dynamic transition desktop -> narrow 940x620 -> desktop 1260x830
+        hv.resize(940, 620)
+        for _ in range(4):
+            app.processEvents()
+        assert sec.grid_columns() == 2
+        _assert_zero_card_and_tile_clipping(sec, context="home_view resized 1260->940")
+
+        hv.resize(1260, 830)
+        for _ in range(4):
+            app.processEvents()
+        assert sec.grid_columns() == 3
+        _assert_zero_card_and_tile_clipping(sec, context="home_view resized 940->1260")
+    finally:
+        sec.shutdown()
+        hv.shutdown()
+        hv.close()
+        hv.deleteLater()
+        qt_helpers.flush_deferred_deletes()
+        app.processEvents()
+
+
+def test_m18_live_cover_hydration_set_track_cover_pixmap_and_vinyl_placeholder(app: QApplication) -> None:
+    """set_track_cover_pixmap hydrates tile artwork smoothly and replaces minimalist vinyl placeholder."""
+    # Verify _TrackCoverThumb paints minimalist vinyl emblem without drawText single-char boxes
+    src = MODULE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    thumb_cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_TrackCoverThumb"
+    )
+    for sub in ast.walk(thumb_cls):
+        if isinstance(sub, ast.Attribute) and sub.attr == "drawText":
+            raise AssertionError("_TrackCoverThumb must use minimalist vinyl placeholder, not drawText monograms")
+
+    items = _sample_dict_items(11)
+    sec = _make_section(app, width=1260, height=830, items=items)
+    try:
+        tile0 = sec.visible_tiles()[0]
+        assert tile0.cover.has_pixmap() is False
+        before_img = tile0.cover.grab().toImage()
+
+        # Minimalist vinyl placeholder should render multi-tone graphic pixels (not a flat solid box)
+        unique_colors = {
+            before_img.pixel(x, y)
+            for x in range(4, before_img.width() - 4, 4)
+            for y in range(4, before_img.height() - 4, 4)
+        }
+        assert len(unique_colors) >= 6
+
+        # Hydrate live HD cover via locked contract set_track_cover_pixmap(track_id, pixmap)
+        sec.set_track_cover_pixmap("t01", _make_cover_pixmap(1))
+        sec.set_track_cover_pixmap("t10", _make_cover_pixmap(10))
+        app.processEvents()
+        assert tile0.cover.has_pixmap() is True
+        after_img = tile0.cover.grab().toImage()
+        assert after_img != before_img
+
+        # Dislike tile 1 -> reserve track 't10' swaps in with pre-hydrated HD cover intact
+        sec.visible_tiles()[1].dislike_btn.click()
+        app.processEvents()
+        assert sec.visible_tiles()[1].track_id() == "t10"
+        assert sec.visible_tiles()[1].cover.has_pixmap() is True
+
+        # Passing None or null QPixmap gracefully reverts to minimalist vinyl placeholder
+        sec.set_track_cover_pixmap("t01", QPixmap())
+        app.processEvents()
+        assert tile0.cover.has_pixmap() is False
+    finally:
+        _cleanup_section(app, sec)
+
+
+@pytest.mark.parametrize("theme_name", STUDIO_THEMES)
+def test_m18_four_theme_offscreen_render_all_studio_themes(
+    app: QApplication,
+    theme_name: str,
+    tmp_path: Path,
+) -> None:
+    """All 4 Studio themes render crisp non-blank offscreen frames with vinyl placeholders + hydrated covers."""
+    items = _sample_dict_items(12)
+    sec = _make_section(app, width=1260, height=580, theme=theme_name, items=items)
+    try:
+        sec.apply_theme(theme_name)
+        for idx, it in enumerate(items[:5]):
+            sec.set_track_cover_pixmap(it["track_id"], _make_cover_pixmap(idx + 1))
+        app.processEvents()
+        _assert_zero_card_and_tile_clipping(sec, context=f"theme {theme_name}")
+
+        out_png = tmp_path / f"foryou_4theme_{theme_name}.png"
+        pm = sec.grab()
+        assert not pm.isNull()
+        assert pm.save(str(out_png), "PNG")
+        img = QImage(str(out_png))
+        assert img.width() >= 1200 and img.height() >= 400
+
+        samples = [
+            0.2126 * img.pixelColor(gx, gy).red()
+            + 0.7152 * img.pixelColor(gx, gy).green()
+            + 0.0722 * img.pixelColor(gx, gy).blue()
+            for gx in range(8, img.width(), 40)
+            for gy in range(8, img.height(), 40)
+        ]
+        avg_luma = sum(samples) / max(1, len(samples))
+        if theme_name in ("obsidian", "midnight"):
+            assert avg_luma < 80.0, f"{theme_name} unexpectedly bright: {avg_luma:.1f}"
+        else:
+            assert avg_luma > 185.0, f"{theme_name} unexpectedly dark: {avg_luma:.1f}"
+    finally:
+        studio_theme.apply("obsidian", app=app)
+        _cleanup_section(app, sec)

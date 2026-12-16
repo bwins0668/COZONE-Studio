@@ -1,4 +1,4 @@
-"""Personalized '猜你喜欢' HiFi smart shelf: Personal Radar FM, Daily 30, HD 490 PRO stage & 3x3 track rail."""
+"""Personalized '猜你喜欢' HiFi smart shelf: Personal Radar FM, Daily 30, Hi-Res Reference Stage & 3x3 track rail."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -97,6 +97,11 @@ class _TrackRecord:
     cover_url: str
     is_favorite: bool
     payload: Any
+
+
+def _font_line_h(fm: QFontMetrics) -> int:
+    """Return safe vertical glyph height covering ascent, descent and leading."""
+    return max(fm.height(), fm.lineSpacing())
 
 
 def _resolve_tokens_for(theme_key: str | None) -> tuple[str, dict[str, str], bool]:
@@ -225,7 +230,7 @@ class _ElidedTextLabel(QLabel):
 
     def _sync_metrics(self) -> None:
         fm = QFontMetrics(self.font())
-        min_h = max(16, fm.lineSpacing() + 3)
+        min_h = max(16, _font_line_h(fm) + 3)
         if self.minimumHeight() != min_h:
             self.setMinimumHeight(min_h)
 
@@ -457,7 +462,7 @@ class _CalendarDateBadge(QWidget):
 
 
 class _AcousticStageEmblem(QWidget):
-    """Custom painted open-back soundstage + headphone emblem for HD 490 PRO bench."""
+    """Custom painted open-back soundstage + headphone emblem for high-resolution reference bench."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -508,7 +513,7 @@ class _AcousticStageEmblem(QWidget):
 
 
 class _TrackCoverThumb(QWidget):
-    """Rounded square HD track cover with deterministic theme-adaptive placeholder artwork."""
+    """Rounded square HD track cover with refined minimalist vinyl disc + emblem placeholder."""
 
     clicked = Signal()
 
@@ -518,7 +523,6 @@ class _TrackCoverThumb(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self._pixmap: QPixmap | None = None
         self._seed_key: str = ""
-        self._monogram: str = "♪"
         self._hovered: bool = False
         self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
         self._is_dark: bool = studio_theme.is_dark
@@ -530,8 +534,6 @@ class _TrackCoverThumb(QWidget):
 
     def set_track_identity(self, track_id: str, title: str, pixmap: QPixmap | None = None) -> None:
         self._seed_key = f"{track_id}:{title}"
-        clean = str(title or "").strip()
-        self._monogram = clean[0].upper() if clean else "♪"
         self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
         self.update()
 
@@ -582,31 +584,88 @@ class _TrackCoverThumb(QWidget):
         else:
             digest = hashlib.sha1(self._seed_key.encode("utf-8", errors="ignore")).digest()
             slot = digest[0] % 3
-            bg_pair = (
-                (t["card2"], t["accent_bg"]),
-                (t["card2"], t["ok_bg"]),
-                (t["card2"], t["warn_bg"]),
+            palette = (
+                (t["card2"], t["accent_bg"], t["accent"]),
+                (t["card2"], t["ok_bg"], t["ok"]),
+                (t["card2"], t["warn_bg"], t["warn"]),
             )[slot]
+            sleeve_top, sleeve_bot, hub_tok = palette
+
+            # Soft gradient album sleeve backdrop
             grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            grad.setColorAt(0.0, QColor(bg_pair[0]))
-            grad.setColorAt(1.0, QColor(bg_pair[1]))
+            grad.setColorAt(0.0, QColor(sleeve_top))
+            grad.setColorAt(1.0, QColor(sleeve_bot))
             p.fillRect(rect, grad)
 
-            # Subtle geometric vinyl arcs
-            cx, cy = rect.center().x(), rect.center().y()
-            arc_c = QColor(t["muted"])
-            arc_c.setAlpha(48)
-            p.setPen(QPen(arc_c, 1.0))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), rect.width() * 0.36, rect.height() * 0.36)
+            # Subtle diagonal ambient highlight across sleeve corner
+            sheen = QLinearGradient(rect.topLeft(), QPointF(rect.center().x(), rect.bottom()))
+            sheen_c = QColor(t["text"] if self._is_dark else t["bg"])
+            sheen_c.setAlpha(18 if self._is_dark else 36)
+            sheen_clear = QColor(sheen_c)
+            sheen_clear.setAlpha(0)
+            sheen.setColorAt(0.0, sheen_c)
+            sheen.setColorAt(1.0, sheen_clear)
+            p.fillRect(rect, sheen)
 
-            fg_hex = ensure_wcag_contrast(t["text"], bg_pair[0], min_ratio=4.6)
-            f = QFont(self.font())
-            f.setPointSizeF(13.0)
-            f.setWeight(QFont.Weight.DemiBold)
-            p.setFont(f)
-            p.setPen(QColor(fg_hex))
-            p.drawText(rect, Qt.AlignCenter, self._monogram)
+            cx, cy = rect.center().x(), rect.center().y()
+            disc_r = min(rect.width(), rect.height()) * 0.37
+
+            # Minimalist vinyl record disc body
+            disc_fill = QColor(t["bg"]) if self._is_dark else QColor(t["text"])
+            disc_fill.setAlpha(232 if self._is_dark else 212)
+            disc_rim = QColor(t["border_strong"])
+            disc_rim.setAlpha(170)
+            p.setPen(QPen(disc_rim, 1.0))
+            p.setBrush(disc_fill)
+            p.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
+
+            # Concentric vinyl micro-grooves
+            groove = QColor(t["muted"])
+            groove.setAlpha(82 if self._is_dark else 72)
+            p.setPen(QPen(groove, 0.85))
+            p.setBrush(Qt.NoBrush)
+            for ratio in (0.79, 0.59):
+                p.drawEllipse(QPointF(cx, cy), disc_r * ratio, disc_r * ratio)
+
+            # Rotating specular sheen arcs on the vinyl surface
+            angle_offset = int(digest[1] % 50)
+            spec = QColor(t["text"] if self._is_dark else t["bg"])
+            spec.setAlpha(74 if self._is_dark else 86)
+            p.setPen(QPen(spec, 1.15, Qt.SolidLine, Qt.RoundCap))
+            arc_r = disc_r * 0.69
+            arc_box = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
+            p.drawArc(arc_box, (28 + angle_offset) * 16, 42 * 16)
+            p.drawArc(arc_box, (208 + angle_offset) * 16, 42 * 16)
+
+            # Center label hub + subtle emblem ring + spindle hole
+            hub_r = max(5.8, disc_r * 0.37)
+            hub_col = QColor(ensure_wcag_contrast(hub_tok, disc_fill.name(), min_ratio=4.6))
+            hub_col.setAlpha(228)
+            p.setPen(Qt.NoPen)
+            p.setBrush(hub_col)
+            p.drawEllipse(QPointF(cx, cy), hub_r, hub_r)
+
+            inner_ring = QColor(t["bg"] if self._is_dark else t["surface"])
+            inner_ring.setAlpha(155)
+            p.setPen(QPen(inner_ring, 0.85))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), hub_r * 0.66, hub_r * 0.66)
+
+            spindle_r = max(1.9, hub_r * 0.30)
+            p.setPen(Qt.NoPen)
+            p.setBrush(disc_fill)
+            p.drawEllipse(QPointF(cx, cy), spindle_r, spindle_r)
+
+            # Crisp minimalist tonearm accent in top-right sleeve corner
+            pivot = QPointF(rect.right() - 7.5, rect.top() + 7.5)
+            stylus = QPointF(cx + disc_r * 0.56, cy + disc_r * 0.24)
+            arm_col = QColor(t["muted"])
+            arm_col.setAlpha(165)
+            p.setPen(QPen(arm_col, 1.25, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(pivot, stylus)
+            p.setPen(Qt.NoPen)
+            p.setBrush(arm_col)
+            p.drawEllipse(pivot, 2.0, 2.0)
 
         if self._hovered:
             scrim = QColor(t["bg"])
@@ -860,7 +919,8 @@ class _ForYouTrackTile(QFrame):
             self.dislike_clicked.emit(self._record.track_id, self._record.payload)
 
     def _sync_heights(self) -> None:
-        base_pt = max(8.5, float(self.font().pointSizeF() or 9.5))
+        raw_pt = float(self.font().pointSizeF())
+        base_pt = max(8.5, raw_pt if raw_pt > 0.0 else 9.5)
         scale = base_pt / 9.5
 
         f_title = QFont(self.font())
@@ -886,18 +946,26 @@ class _ForYouTrackTile(QFrame):
         fm_badge = QFontMetrics(f_badge)
         fm_reason = QFontMetrics(f_reason)
 
-        title_h = max(18, fm_title.lineSpacing() + 3)
-        artist_h = max(16, fm_artist.lineSpacing() + 2)
-        pill_h = max(21, max(fm_badge.height(), fm_reason.height()) + 7)
+        title_h = max(18, _font_line_h(fm_title) + 3)
+        artist_h = max(16, _font_line_h(fm_artist) + 2)
+        pill_h = max(22, max(_font_line_h(fm_badge), _font_line_h(fm_reason)) + 7)
 
         self.title_lbl.setMinimumHeight(title_h)
         self.artist_lbl.setMinimumHeight(artist_h)
         self.quality_pill.setMinimumHeight(pill_h)
         self.reason_pill.setMinimumHeight(pill_h)
 
-        top_h = max(self.cover.height(), title_h + artist_h + 4)
-        total_h = top_h + pill_h + 26
-        self.setMinimumHeight(max(96, total_h))
+        top_h = max(self.cover.height(), title_h + artist_h + 2)
+        bottom_h = max(self.dislike_btn.height(), pill_h)
+        total_h = top_h + bottom_h + 27  # 18 margins + 2 border + 7 spacing
+        lay = self.layout()
+        if lay is not None:
+            lay.invalidate()
+            total_h = max(total_h, lay.minimumSize().height() + 2)
+        target_h = max(103, total_h)
+        if self.minimumHeight() != target_h:
+            self.setMinimumHeight(target_h)
+            self.updateGeometry()
 
     def _apply_heart_style(self) -> None:
         t = self._tokens
@@ -1036,6 +1104,8 @@ class MusicForYouSection(QFrame):
     start_personal_fm_requested = Signal()
     open_daily_mix_requested = Signal()
     open_audiophile_bench_requested = Signal()
+    reference_bench_requested = Signal()
+    hd490_bench_requested = Signal()
     track_play_requested = Signal(object)
     track_favorite_toggled = Signal(object)
     track_disliked = Signal(object)
@@ -1045,7 +1115,7 @@ class MusicForYouSection(QFrame):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("musicForYouSection")
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
         self._theme_key: str = studio_theme.name
         self._tokens: dict[str, str] = resolved_tokens(self._theme_key, studio_theme.accent_key)
@@ -1065,6 +1135,9 @@ class MusicForYouSection(QFrame):
         today = date.today()
         self._badge_day: int = today.day
         self._badge_month: int = today.month
+
+        self.open_audiophile_bench_requested.connect(self.reference_bench_requested.emit)
+        self.open_audiophile_bench_requested.connect(self.hd490_bench_requested.emit)
 
         self._build_ui()
         _bind_theme_changed(self, "apply_theme")
@@ -1267,6 +1340,7 @@ class MusicForYouSection(QFrame):
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(3)
+        info.addStretch(1)
 
         self.daily_date_pill = QLabel(f"{self._badge_day} 日精选", card)
         self.daily_date_pill.setObjectName("forYouDailyPill")
@@ -1281,6 +1355,7 @@ class MusicForYouSection(QFrame):
         self.daily_sub_lbl = _ElidedTextLabel("每日更新 · 高匹配度", card)
         self.daily_sub_lbl.setObjectName("forYouAnchorSub")
         info.addWidget(self.daily_sub_lbl)
+        info.addStretch(1)
         lay.addLayout(info, 1)
 
         self.daily_open_btn = QPushButton("", card)
@@ -1310,6 +1385,7 @@ class MusicForYouSection(QFrame):
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(3)
+        info.addStretch(1)
 
         self.bench_tag_pill = QLabel("24bit 声场", card)
         self.bench_tag_pill.setObjectName("forYouBenchPill")
@@ -1317,13 +1393,14 @@ class MusicForYouSection(QFrame):
         self.bench_tag_pill.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         info.addWidget(self.bench_tag_pill, 0, Qt.AlignLeft)
 
-        self.bench_title_lbl = _ElidedTextLabel("HD 490 PRO 声场试音", card)
+        self.bench_title_lbl = _ElidedTextLabel("高解析声场试音", card)
         self.bench_title_lbl.setObjectName("forYouAnchorTitle")
         info.addWidget(self.bench_title_lbl)
 
-        self.bench_sub_lbl = _ElidedTextLabel("高动态 24bit · 开放式大耳臻选", card)
+        self.bench_sub_lbl = _ElidedTextLabel("空间结像 · 高动态无损参考", card)
         self.bench_sub_lbl.setObjectName("forYouAnchorSub")
         info.addWidget(self.bench_sub_lbl)
+        info.addStretch(1)
         lay.addLayout(info, 1)
 
         self.bench_open_btn = QPushButton("", card)
@@ -1358,22 +1435,45 @@ class MusicForYouSection(QFrame):
         self._reserve_queue = normalized[_DESKTOP_PAGE_LIMIT:]
         self._refresh_grid()
 
-    def set_track_pixmap(self, track_id: str, pixmap: QPixmap | None) -> None:
-        """Bind or update HD rounded cover artwork for a recommended track."""
+    def set_track_cover_pixmap(self, track_id: str, pixmap: QPixmap | None) -> None:
+        """Bind or update live HD rounded cover artwork for a recommended track."""
         key = str(track_id or "").strip()
         if not key:
             return
-        if pixmap is not None and not pixmap.isNull():
-            self._pixmap_cache[key] = pixmap
+        valid_pm = pixmap if (isinstance(pixmap, QPixmap) and not pixmap.isNull()) else None
+        if valid_pm is not None:
+            self._pixmap_cache[key] = valid_pm
             self._pixmap_cache.move_to_end(key)
             while len(self._pixmap_cache) > _PIXMAP_CACHE_LIMIT:
                 self._pixmap_cache.popitem(last=False)
         else:
             self._pixmap_cache.pop(key, None)
 
+        matched = False
         for tile in self._tiles:
             if tile.track_id() == key:
-                tile.set_pixmap(self._pixmap_cache.get(key))
+                tile.set_pixmap(valid_pm)
+                matched = True
+
+        # Fallback: if caller passed a cover_url instead of track_id, bind matching record tiles
+        if not matched and key.startswith(("http://", "https://")):
+            for rec in (*self._page_records, *self._reserve_queue):
+                if rec.cover_url == key:
+                    if valid_pm is not None:
+                        self._pixmap_cache[rec.track_id] = valid_pm
+                        self._pixmap_cache.move_to_end(rec.track_id)
+                        while len(self._pixmap_cache) > _PIXMAP_CACHE_LIMIT:
+                            self._pixmap_cache.popitem(last=False)
+                    else:
+                        self._pixmap_cache.pop(rec.track_id, None)
+            for tile in self._tiles:
+                rec = tile.record()
+                if rec is not None and rec.cover_url == key:
+                    tile.set_pixmap(valid_pm)
+
+    def set_track_pixmap(self, track_id: str, pixmap: QPixmap | None) -> None:
+        """Backward-compatible alias for set_track_cover_pixmap."""
+        self.set_track_cover_pixmap(track_id, pixmap)
 
     def set_taste_summary(self, text: str) -> None:
         """Update the live taste status subtitle in the header."""
@@ -1594,24 +1694,27 @@ class MusicForYouSection(QFrame):
             f"}}"
         )
 
-    def _sync_typography_and_heights(self) -> None:
-        base_pt = max(8.5, float(self.font().pointSizeF() or 9.5))
+    def _sync_typography_and_heights(self, *, force_relayout: bool = False) -> None:
+        raw_pt = float(self.font().pointSizeF())
+        base_pt = max(8.5, raw_pt if raw_pt > 0.0 else 9.5)
         scale = base_pt / 9.5
 
         f_sec = QFont(self.font())
         f_sec.setPointSizeF(round(14.0 * scale, 1))
         f_sec.setWeight(QFont.Weight.Bold)
         self.title_lbl.setFont(f_sec)
-        self.title_lbl.setMinimumHeight(max(24, QFontMetrics(f_sec).lineSpacing() + 4))
+        sec_title_h = max(24, _font_line_h(QFontMetrics(f_sec)) + 4)
+        self.title_lbl.setMinimumHeight(sec_title_h)
 
         f_sub = QFont(self.font())
         f_sub.setPointSizeF(round(8.8 * scale, 1))
         self.subtitle_lbl.setFont(f_sub)
-        self.subtitle_lbl.setMinimumHeight(max(18, QFontMetrics(f_sub).lineSpacing() + 3))
+        sec_sub_h = max(18, _font_line_h(QFontMetrics(f_sub)) + 3)
+        self.subtitle_lbl.setMinimumHeight(sec_sub_h)
 
         f_chip = QFont(self.font())
         f_chip.setPointSizeF(round(8.6 * scale, 1))
-        chip_h = max(28, QFontMetrics(f_chip).height() + 10)
+        chip_h = max(28, _font_line_h(QFontMetrics(f_chip)) + 10)
         for btn in self._taste_buttons.values():
             btn.setFont(f_chip)
             btn.setMinimumHeight(chip_h)
@@ -1632,14 +1735,16 @@ class MusicForYouSection(QFrame):
         fm_atitle = QFontMetrics(f_atitle)
         fm_asub = QFontMetrics(f_asub)
         fm_apill = QFontMetrics(f_apill)
-        pill_h = max(20, fm_apill.height() + 6)
+        pill_h = max(21, _font_line_h(fm_apill) + 7)
+        atitle_h = max(19, _font_line_h(fm_atitle) + 3)
+        asub_h = max(16, _font_line_h(fm_asub) + 2)
 
         for lbl in (self.radar_title_lbl, self.daily_title_lbl, self.bench_title_lbl):
             lbl.setFont(f_atitle)
-            lbl.setMinimumHeight(max(19, fm_atitle.lineSpacing() + 3))
+            lbl.setMinimumHeight(atitle_h)
         for lbl in (self.radar_sub_lbl, self.daily_sub_lbl, self.bench_sub_lbl):
             lbl.setFont(f_asub)
-            lbl.setMinimumHeight(max(16, fm_asub.lineSpacing() + 2))
+            lbl.setMinimumHeight(asub_h)
         for pill in (self.radar_status_pill, self.daily_date_pill, self.bench_tag_pill):
             pill.setFont(f_apill)
             pill.setMinimumHeight(pill_h)
@@ -1648,20 +1753,114 @@ class MusicForYouSection(QFrame):
         f_rbtn.setPointSizeF(round(9.0 * scale, 1))
         f_rbtn.setWeight(QFont.Weight.DemiBold)
         self.radar_play_btn.setFont(f_rbtn)
-        rbtn_h = max(32, QFontMetrics(f_rbtn).height() + 12)
+        rbtn_h = max(32, _font_line_h(QFontMetrics(f_rbtn)) + 12)
         self.radar_play_btn.setMinimumHeight(rbtn_h)
 
-        anchor_text_h = pill_h + fm_atitle.lineSpacing() + fm_asub.lineSpacing() + 12
-        compact_anchor_h = max(84, anchor_text_h + 20)
-        radar_anchor_h = max(124, anchor_text_h + rbtn_h + 28)
-        if self._narrow_mode:
-            self.radar_card.setMinimumHeight(max(compact_anchor_h, radar_anchor_h - 6))
-            self.daily_mix_card.setMinimumHeight(compact_anchor_h)
-            self.audiophile_card.setMinimumHeight(compact_anchor_h)
+        # Ensure every track tile updates its font metrics before column harmonization
+        for tile in self._tiles:
+            tile._sync_heights()
+
+        info_h = pill_h + atitle_h + asub_h + 6  # 2 x 3px spacing inside info vbox
+        compact_anchor_h = max(88, 22 + max(52, info_h) + 2)
+        radar_anchor_h = max(132, 26 + max(64, info_h) + 9 + rbtn_h + 2)
+
+        # Verify against real Qt layout minimum sizes (margins + border + pill padding)
+        for card in (self.radar_card, self.daily_mix_card, self.audiophile_card):
+            clay = card.layout()
+            if clay is not None:
+                clay.invalidate()
+        if self.radar_card.layout() is not None:
+            radar_anchor_h = max(radar_anchor_h, self.radar_card.layout().minimumSize().height() + 2)
+        if self.daily_mix_card.layout() is not None:
+            compact_anchor_h = max(compact_anchor_h, self.daily_mix_card.layout().minimumSize().height() + 2)
+        if self.audiophile_card.layout() is not None:
+            compact_anchor_h = max(compact_anchor_h, self.audiophile_card.layout().minimumSize().height() + 2)
+
+        self._radar_min_h = radar_anchor_h
+        self._compact_min_h = compact_anchor_h
+        self._header_min_h_hint = (
+            sec_title_h + 2 + sec_sub_h + self._header_box.spacing() + chip_h
+            if self._narrow_mode
+            else max(sec_title_h + 2 + sec_sub_h, chip_h)
+        )
+        self._sync_section_heights(force_relayout=force_relayout)
+
+    def _sync_section_heights(self, *, force_relayout: bool = False) -> None:
+        """Harmonize left anchor column and right track grid minimum heights to prevent clipping."""
+        radar_h = getattr(self, "_radar_min_h", 132)
+        compact_h = getattr(self, "_compact_min_h", 88)
+
+        cap = self._visible_cap()
+        vis_n = min(len(self._page_records), cap)
+        cols = max(1, self._grid_cols)
+        if vis_n > 0:
+            active_rows = (vis_n + cols - 1) // cols
+            tile_min_h = max((tile.minimumHeight() for tile in self._tiles[:vis_n]), default=103)
+            grid_min_h = active_rows * tile_min_h + max(0, active_rows - 1) * self._track_grid.verticalSpacing()
         else:
-            self.radar_card.setMinimumHeight(radar_anchor_h)
-            self.daily_mix_card.setMinimumHeight(compact_anchor_h)
-            self.audiophile_card.setMinimumHeight(compact_anchor_h)
+            grid_min_h = max(110, self.empty_lbl.minimumHeight())
+
+        if self._narrow_mode:
+            row_anchor_h = max(radar_h, compact_h)
+            self.radar_card.setMinimumHeight(row_anchor_h)
+            self.daily_mix_card.setMinimumHeight(row_anchor_h)
+            self.audiophile_card.setMinimumHeight(row_anchor_h)
+            self._anchors_host.setMinimumHeight(row_anchor_h)
+            self._grid_host.setMinimumHeight(grid_min_h)
+            body_min_h = row_anchor_h + self._body_box.spacing() + grid_min_h
+            self._body_host.setMinimumHeight(body_min_h)
+        else:
+            self.radar_card.setMinimumHeight(radar_h)
+            self.daily_mix_card.setMinimumHeight(compact_h)
+            self.audiophile_card.setMinimumHeight(compact_h)
+            left_total = radar_h + compact_h * 2 + self._anchors_box.spacing() * 2
+            body_min_h = max(left_total, grid_min_h)
+            self._anchors_host.setMinimumHeight(body_min_h)
+            self._grid_host.setMinimumHeight(body_min_h)
+            self._body_host.setMinimumHeight(body_min_h)
+
+        # Header vertical requirement (including word-wrapped subtitle at current width)
+        margins = self._root_layout.contentsMargins()
+        header_h = max(
+            getattr(self, "_header_min_h_hint", 46),
+            self._header_wrap.minimumSizeHint().height(),
+            self._header_wrap.sizeHint().height(),
+        )
+        avail_w = self.width() - (margins.left() + margins.right() + 2)
+        if avail_w > 120 and self._header_wrap.hasHeightForWidth():
+            header_h = max(header_h, self._header_wrap.heightForWidth(avail_w))
+
+        sec_min_h = margins.top() + margins.bottom() + 2 + header_h + self._root_layout.spacing() + body_min_h
+        changed = sec_min_h != self.minimumHeight()
+        if changed:
+            self.setMinimumHeight(sec_min_h)
+
+        if changed or force_relayout:
+            for lay in (
+                self._header_box,
+                self._anchors_box,
+                self._track_grid,
+                self._grid_wrap,
+                self._body_box,
+                self._root_layout,
+            ):
+                lay.invalidate()
+            self._header_wrap.updateGeometry()
+            self._anchors_host.updateGeometry()
+            self._grid_host.updateGeometry()
+            self._body_host.updateGeometry()
+            self.updateGeometry()
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.updateGeometry()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        sh = super().sizeHint()
+        return QSize(sh.width(), max(sh.height(), self.minimumHeight()))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        msh = super().minimumSizeHint()
+        return QSize(msh.width(), max(msh.height(), self.minimumHeight()))
 
     # ------------------------------------------------------------------
     # Responsive Reflow & Grid Management
@@ -1674,8 +1873,12 @@ class MusicForYouSection(QFrame):
         self._grid_cols = 2 if narrow else 3
 
         if narrow:
+            self._root_layout.setContentsMargins(14, 12, 14, 12)
+            self._root_layout.setSpacing(10)
             self._header_box.setDirection(QBoxLayout.TopToBottom)
+            self._header_box.setSpacing(8)
             self._body_box.setDirection(QBoxLayout.TopToBottom)
+            self._body_box.setSpacing(10)
             self._anchors_box.setDirection(QBoxLayout.LeftToRight)
             self._anchors_host.setMinimumWidth(0)
             self._anchors_host.setMaximumWidth(16777215)
@@ -1683,15 +1886,19 @@ class MusicForYouSection(QFrame):
             self._anchors_box.setStretch(1, 1)
             self._anchors_box.setStretch(2, 1)
         else:
+            self._root_layout.setContentsMargins(16, 14, 16, 14)
+            self._root_layout.setSpacing(12)
             self._header_box.setDirection(QBoxLayout.LeftToRight)
+            self._header_box.setSpacing(10)
             self._body_box.setDirection(QBoxLayout.LeftToRight)
+            self._body_box.setSpacing(12)
             self._anchors_box.setDirection(QBoxLayout.TopToBottom)
             self._anchors_host.setMinimumWidth(298)
             self._anchors_host.setMaximumWidth(324)
             self._anchors_box.setStretch(0, 3)
             self._anchors_box.setStretch(1, 2)
             self._anchors_box.setStretch(2, 2)
-        self._sync_typography_and_heights()
+        self._sync_typography_and_heights(force_relayout=True)
 
     def _update_responsive_for_width(self, width: int) -> None:
         if width <= 0:
@@ -1700,6 +1907,8 @@ class MusicForYouSection(QFrame):
         if want_narrow != self._narrow_mode:
             self._apply_responsive_geometry(narrow=want_narrow)
             self._refresh_grid()
+        else:
+            self._sync_section_heights()
 
     def _refresh_grid(self) -> None:
         # Detach all tiles cleanly before re-laying into active column count
@@ -1727,6 +1936,7 @@ class MusicForYouSection(QFrame):
                 self._track_grid.addWidget(tile, idx // cols, idx % cols)
             else:
                 tile.setVisible(False)
+        self._sync_section_heights(force_relayout=True)
 
     # ------------------------------------------------------------------
     # Interaction Handlers
@@ -1801,7 +2011,9 @@ class MusicForYouSection(QFrame):
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() == QEvent.FontChange:
-            self._sync_typography_and_heights()
+            for tile in self._tiles:
+                tile.setFont(self.font())
+            self._sync_typography_and_heights(force_relayout=True)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
