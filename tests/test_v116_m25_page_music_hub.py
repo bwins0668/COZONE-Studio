@@ -44,8 +44,6 @@ from cozone.gui.studio.theme import STUDIO_THEMES, studio_theme
 from tests import qt_helpers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VERIFY_SCREENS_DIR = Path(r"D:\cozone-build\verify-116\screens")
-BRAIN_SCREENS_DIR = Path(r"C:\Users\lvgua\.gemini\antigravity\brain\273754b5-d04b-4616-9c6f-d4f9d48b1304")
 
 
 @pytest.fixture(scope="module")
@@ -1129,14 +1127,18 @@ def test_m25_18_render_offscreen_screenshots_obsidian_alabaster_and_hifi_console
         page.resize(1280, 820)
         app.processEvents()
 
-        VERIFY_SCREENS_DIR.mkdir(parents=True, exist_ok=True)
-        BRAIN_SCREENS_DIR.mkdir(parents=True, exist_ok=True)
+        out_dirs = [tmp_path / "screens"]
+        extra_dir = os.environ.get("COZONE_VERIFY_SCREENS_DIR", "").strip()
+        if extra_dir:
+            out_dirs.append(Path(extra_dir))
+        for d in out_dirs:
+            d.mkdir(parents=True, exist_ok=True)
 
         def _save_both(widget: QWidget, fname: str) -> QImage:
             app.processEvents()
             pix = widget.grab()
             assert not pix.isNull(), f"Null pixmap for {fname}"
-            for out_dir in (VERIFY_SCREENS_DIR, BRAIN_SCREENS_DIR):
+            for out_dir in out_dirs:
                 p = out_dir / fname
                 assert pix.save(str(p)), f"Failed to save {p}"
                 assert p.is_file() and p.stat().st_size > 8_000, f"Screenshot too small: {p}"

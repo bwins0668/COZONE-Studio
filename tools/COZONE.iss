@@ -1,7 +1,7 @@
 ﻿; Compile with tools\build_installer.ps1. Keep this AppId stable across versions
 ; and same-version repairs so the per-user uninstaller stays registered once.
 #ifndef CozoneVersion
-  #define CozoneVersion "1.1.5"
+  #define CozoneVersion "1.1.6"
 #endif
 #ifndef CozoneOutput
   #ifdef OutputDir

@@ -513,6 +513,7 @@ class _PeekBannerCard(QFrame):
         super().__init__(parent)
         self._side = "left" if side == "left" else "right"
         self.setObjectName("heroLeftPeek" if self._side == "left" else "heroRightPeek")
+        self.setProperty("ignore_overlap", True)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setToolTip("切换上一张" if self._side == "left" else "切换下一张")
@@ -1084,6 +1085,7 @@ class MusicHeroCarousel(QFrame):
 
         self._prev_btn = QPushButton("", self._stage)
         self._prev_btn.setObjectName("heroPrevBtn")
+        self._prev_btn.setProperty("ignore_overlap", True)
         self._prev_btn.setCursor(Qt.PointingHandCursor)
         self._prev_btn.setFixedSize(34, 34)
         self._prev_btn.setIconSize(QSize(16, 16))
@@ -1093,6 +1095,7 @@ class MusicHeroCarousel(QFrame):
 
         self._next_btn = QPushButton("", self._stage)
         self._next_btn.setObjectName("heroNextBtn")
+        self._next_btn.setProperty("ignore_overlap", True)
         self._next_btn.setCursor(Qt.PointingHandCursor)
         self._next_btn.setFixedSize(34, 34)
         self._next_btn.setIconSize(QSize(16, 16))
