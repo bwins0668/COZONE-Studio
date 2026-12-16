@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import functools
 import logging
+import re
 from typing import Any
 import weakref
 
@@ -30,6 +31,37 @@ logger = logging.getLogger(__name__)
 
 _SETTLE_DELAY_MS = 250
 _VOLUME_EPSILON = 1e-6
+
+_USB_DAC_SUBSTRINGS: tuple[str, ...] = (
+    "xduoo",
+    "xmos",
+    "usb audio",
+    "usb dac",
+    "es9038",
+    "es9039",
+    "ak4499",
+    "fiio",
+    "topping",
+    "smsl",
+    "s.m.s.l",
+    "ifi audio",
+    "chord",
+    "schiit",
+    "denafrips",
+    "gustard",
+    "singxer",
+    "shanling",
+    "hiby",
+    "cayin",
+    "questyle",
+    "moondrop",
+    "khadas",
+    "ta-22",
+    "ta22",
+    "uac2",
+)
+_USB_DAC_WORD_RE = re.compile(r"\b(?:dac|ifi|xmos)\b", re.IGNORECASE)
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
 def _is_alive(obj: Any) -> bool:
@@ -113,6 +145,77 @@ def _device_signature(device: Any) -> tuple[bytes, str] | None:
     return (_device_id_bytes(device), _device_description(device))
 
 
+def _device_id_to_str(id_bytes: bytes) -> str:
+    if not id_bytes:
+        return ""
+    try:
+        text = id_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return id_bytes.hex()
+    if "\x00" in text:
+        return id_bytes.hex()
+    return text
+
+
+def _is_usb_dac_label(name: str) -> bool:
+    if not name:
+        return False
+    lowered = name.casefold()
+    if any(token in lowered for token in _USB_DAC_SUBSTRINGS):
+        return True
+    return bool(_USB_DAC_WORD_RE.search(name))
+
+
+def _device_preferred_sample_rate(device: Any) -> int:
+    pref_fn = getattr(device, "preferredFormat", None)
+    if callable(pref_fn):
+        try:
+            fmt = pref_fn()
+            rate_fn = getattr(fmt, "sampleRate", None)
+            if callable(rate_fn):
+                rate = int(rate_fn())
+                if rate > 0:
+                    return rate
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    attr_rate = getattr(device, "preferred_sample_rate", None)
+    if attr_rate is not None:
+        try:
+            rate = int(attr_rate() if callable(attr_rate) else attr_rate)
+            if rate > 0:
+                return rate
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    max_fn = getattr(device, "maximumSampleRate", None)
+    if callable(max_fn):
+        try:
+            rate = int(max_fn())
+            if rate > 0:
+                return rate
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return 0
+
+
+def _list_audio_output_devices(devices_cls: Any = None) -> list[Any]:
+    cls = devices_cls if devices_cls is not None else _load_media_devices_class()
+    if cls is None:
+        return []
+    getter = getattr(cls, "audioOutputs", None)
+    if callable(getter):
+        try:
+            raw_list = getter()
+        except (RuntimeError, OSError):
+            return []
+        result: list[Any] = []
+        for dev in raw_list or ():
+            if not _device_is_null(dev):
+                result.append(dev)
+        return result
+    default_dev = _resolve_default_audio_output(cls)
+    return [default_dev] if default_dev is not None else []
+
+
 def _resolve_default_audio_output(devices_cls: Any = None) -> Any:
     cls = devices_cls if devices_cls is not None else _load_media_devices_class()
     if cls is None:
@@ -165,37 +268,26 @@ def _is_playing_state(player: Any, state: Any) -> bool:
     return playing is not None and state == playing
 
 
-def sync_audio_output_to_default(
-    audio_output: Any,
-    *,
-    default_device: Any = None,
-    devices_cls: Any = None,
-) -> bool:
-    """Switch ``audio_output`` to the current system default endpoint if it differs.
+def _apply_audio_device(audio_output: Any, target: Any) -> tuple[bool, bool]:
+    """Apply ``target`` to ``audio_output`` while preserving volume and mute state.
 
-    Returns ``True`` only when ``setDevice`` was invoked for a new non-null
-    default output device. Preserves existing volume and mute state across the
-    switch and omits device names from logs to avoid leaking personal headset
-    labels.
+    Returns ``(ok, changed)`` where ``ok`` is ``False`` on invalid/null inputs or
+    backend ``RuntimeError`` and ``changed`` is ``True`` only when ``setDevice``
+    was actually invoked for a differing device signature.
     """
     if not _supports_device_routing(audio_output):
-        return False
+        return (False, False)
 
-    target = (
-        default_device
-        if default_device is not None
-        else _resolve_default_audio_output(devices_cls)
-    )
     target_sig = _device_signature(target)
     if target_sig is None:
-        return False
+        return (False, False)
 
     try:
         current = audio_output.device()
     except RuntimeError:
-        return False
+        return (False, False)
     if _device_signature(current) == target_sig:
-        return False
+        return (True, False)
 
     prev_muted: bool | None = None
     prev_vol: float | None = None
@@ -215,7 +307,7 @@ def sync_audio_output_to_default(
     try:
         audio_output.setDevice(target)
     except RuntimeError:
-        return False
+        return (False, False)
 
     if prev_muted is not None:
         set_muted_fn = getattr(audio_output, "setMuted", None)
@@ -237,8 +329,37 @@ def sync_audio_output_to_default(
             except (RuntimeError, TypeError, ValueError):
                 pass
 
-    logger.debug("audio_routing: switched audio output to updated system default device")
-    return True
+    return (True, True)
+
+
+def sync_audio_output_to_default(
+    audio_output: Any,
+    *,
+    default_device: Any = None,
+    devices_cls: Any = None,
+) -> bool:
+    """Switch ``audio_output`` to the current system default endpoint if it differs.
+
+    Returns ``True`` only when ``setDevice`` was invoked for a new non-null
+    default output device. Skips outputs explicitly pinned to a dedicated device,
+    preserves existing volume and mute state across the switch, and omits device
+    names from logs to avoid leaking personal headset labels.
+    """
+    if not _supports_device_routing(audio_output):
+        return False
+    if is_audio_output_pinned(audio_output):
+        return False
+
+    target = (
+        default_device
+        if default_device is not None
+        else _resolve_default_audio_output(devices_cls)
+    )
+    ok, changed = _apply_audio_device(audio_output, target)
+    if ok and changed:
+        logger.debug("audio_routing: switched audio output to updated system default device")
+        return True
+    return False
 
 
 @dataclass
@@ -459,6 +580,8 @@ class _DefaultAudioOutputRouter(QObject):
         if audio is None or not _is_alive(audio):
             self.remove_token(token)
             return False
+        if is_audio_output_pinned(audio):
+            return False
         self._syncing_tokens.add(token)
         try:
             return sync_audio_output_to_default(
@@ -555,6 +678,209 @@ class _DefaultAudioOutputRouter(QObject):
 
 
 _router: _DefaultAudioOutputRouter | None = None
+_pinned_outputs: dict[int, tuple[weakref.ref[Any], bytes]] = {}
+
+
+def _prune_pinned_outputs() -> None:
+    dead = []
+    for obj_id, (ref, _dev_id) in list(_pinned_outputs.items()):
+        obj = ref()
+        if obj is None or not _is_alive(obj):
+            dead.append(obj_id)
+    for obj_id in dead:
+        _pinned_outputs.pop(obj_id, None)
+
+
+def _set_pinned_output(audio_output: Any, device_id_bytes: bytes | None) -> None:
+    _prune_pinned_outputs()
+    obj_id = id(audio_output)
+    if device_id_bytes is None:
+        entry = _pinned_outputs.get(obj_id)
+        if entry is not None and entry[0]() is audio_output:
+            _pinned_outputs.pop(obj_id, None)
+        return
+    try:
+        ref = weakref.ref(audio_output)
+    except TypeError:
+        return
+    _pinned_outputs[obj_id] = (ref, bytes(device_id_bytes))
+
+
+def is_audio_output_pinned(audio_output: Any) -> bool:
+    """Return ``True`` when ``audio_output`` is pinned to a dedicated output device."""
+    if not _is_alive(audio_output):
+        return False
+    obj_id = id(audio_output)
+    entry = _pinned_outputs.get(obj_id)
+    if entry is None:
+        return False
+    ref, _dev_id = entry
+    obj = ref()
+    if obj is not audio_output or not _is_alive(obj):
+        _pinned_outputs.pop(obj_id, None)
+        return False
+    return True
+
+
+def get_pinned_audio_device_id(audio_output: Any) -> bytes | None:
+    """Return the pinned device ID bytes for ``audio_output``, or ``None`` if unpinned."""
+    if not is_audio_output_pinned(audio_output):
+        return None
+    entry = _pinned_outputs.get(id(audio_output))
+    return entry[1] if entry is not None else None
+
+
+def list_output_devices_for_ui(*, devices_cls: Any = None) -> list[dict[str, Any]]:
+    """List available audio output endpoints for UI selection without logging device names."""
+    cls = devices_cls if devices_cls is not None else _load_media_devices_class()
+    if cls is None:
+        return []
+    devices = _list_audio_output_devices(cls)
+    default_dev = _resolve_default_audio_output(cls)
+    default_sig = _device_signature(default_dev)
+
+    items: list[dict[str, Any]] = []
+    for dev in devices:
+        id_bytes = _device_id_bytes(dev)
+        name = _device_description(dev)
+        if default_sig is not None:
+            is_default = _device_signature(dev) == default_sig
+        else:
+            is_default_fn = getattr(dev, "isDefault", None)
+            if callable(is_default_fn):
+                try:
+                    is_default = bool(is_default_fn())
+                except RuntimeError:
+                    is_default = False
+            else:
+                is_default = False
+        items.append(
+            {
+                "id": _device_id_to_str(id_bytes),
+                "id_bytes": id_bytes,
+                "name": name,
+                "is_default": is_default,
+                "is_usb_dac": _is_usb_dac_label(name),
+                "preferred_sample_rate": _device_preferred_sample_rate(dev),
+            }
+        )
+    return items
+
+
+def _parse_hex_bytes(text: str) -> bytes | None:
+    raw = text[4:] if text.lower().startswith("hex:") else text
+    if not raw or len(raw) % 2 != 0 or not _HEX_RE.match(raw):
+        return None
+    try:
+        return bytes.fromhex(raw)
+    except ValueError:
+        return None
+
+
+def find_audio_device_by_id(
+    device_id: str | bytes,
+    *,
+    devices_cls: Any = None,
+) -> Any:
+    """Resolve a matching ``QAudioDevice`` by raw bytes, UTF-8 string, or hex ID."""
+    if device_id is None:
+        return None
+
+    query_bytes: bytes | None = None
+    query_str: str = ""
+    query_hex_bytes: bytes | None = None
+
+    if isinstance(device_id, (bytes, bytearray, memoryview)):
+        query_bytes = bytes(device_id)
+        if not query_bytes:
+            return None
+    elif isinstance(device_id, str):
+        if not device_id or not device_id.strip():
+            return None
+        query_str = device_id
+        query_bytes = device_id.encode("utf-8", errors="ignore")
+        query_hex_bytes = _parse_hex_bytes(device_id.strip())
+    else:
+        data_fn = getattr(device_id, "data", None)
+        if callable(data_fn):
+            try:
+                raw = data_fn()
+                if isinstance(raw, (bytes, bytearray, memoryview)):
+                    query_bytes = bytes(raw)
+            except RuntimeError:
+                return None
+        if not query_bytes:
+            return None
+
+    devices = _list_audio_output_devices(devices_cls)
+    if not devices:
+        return None
+
+    # Pass 1: exact raw-byte, UTF-8 string, or hex-decoded match.
+    for dev in devices:
+        dev_bytes = _device_id_bytes(dev)
+        if query_bytes is not None and dev_bytes == query_bytes:
+            return dev
+        if query_hex_bytes is not None and dev_bytes == query_hex_bytes:
+            return dev
+        if query_str and _device_id_to_str(dev_bytes) == query_str:
+            return dev
+
+    # Pass 2: case-insensitive string fallback (handles Windows GUID casing).
+    if query_str:
+        folded = query_str.strip().casefold()
+        for dev in devices:
+            dev_bytes = _device_id_bytes(dev)
+            if _device_id_to_str(dev_bytes).casefold() == folded:
+                return dev
+            if dev_bytes.hex().casefold() == folded:
+                return dev
+
+    return None
+
+
+def pin_audio_output_device(
+    audio_output: Any,
+    device_id: str | bytes | None,
+    *,
+    devices_cls: Any = None,
+) -> bool:
+    """Pin ``audio_output`` to a dedicated endpoint so OS default changes do not override it.
+
+    Passing ``None`` or an empty string/bytes unpins ``audio_output`` and immediately
+    syncs it back to the current OS default device. Device names are never logged.
+    """
+    if not _supports_device_routing(audio_output):
+        return False
+
+    effective_cls = devices_cls
+    if effective_cls is None:
+        router = _router
+        if router is not None and not router._shut and _is_alive(router) and router._devices_cls is not None:
+            effective_cls = router._devices_cls
+
+    is_unpin = (
+        device_id is None
+        or (isinstance(device_id, str) and not device_id.strip())
+        or (isinstance(device_id, (bytes, bytearray, memoryview)) and len(device_id) == 0)
+    )
+    if is_unpin:
+        _set_pinned_output(audio_output, None)
+        sync_audio_output_to_default(audio_output, devices_cls=effective_cls)
+        logger.debug("audio_routing: unpinned audio output to follow system default")
+        return True
+
+    target = find_audio_device_by_id(device_id, devices_cls=effective_cls)
+    if target is None or _device_is_null(target):
+        return False
+
+    ok, _changed = _apply_audio_device(audio_output, target)
+    if not ok:
+        return False
+
+    _set_pinned_output(audio_output, _device_id_bytes(target))
+    logger.debug("audio_routing: pinned audio output to dedicated device")
+    return True
 
 
 def _get_or_create_router(*, devices_cls: Any = None) -> _DefaultAudioOutputRouter | None:
@@ -606,6 +932,7 @@ def sync_all_audio_outputs() -> int:
 def shutdown_audio_output_router() -> None:
     """Disconnect the shared ``QMediaDevices`` observer and release weak references."""
     global _router
+    _pinned_outputs.clear()
     router = _router
     _router = None
     if router is not None:
@@ -616,7 +943,12 @@ def shutdown_audio_output_router() -> None:
 
 
 __all__ = [
+    "find_audio_device_by_id",
     "follow_default_audio_output",
+    "get_pinned_audio_device_id",
+    "is_audio_output_pinned",
+    "list_output_devices_for_ui",
+    "pin_audio_output_device",
     "shutdown_audio_output_router",
     "sync_all_audio_outputs",
     "sync_audio_output_to_default",
