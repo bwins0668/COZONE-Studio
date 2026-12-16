@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from dataclasses import replace
 import errno
@@ -40,7 +40,12 @@ MAX_COVER_BYTES = 16 * 1024 * 1024
 MAX_REDIRECT_HOPS = 5
 STREAM_CHUNK_BYTES = 65536
 MIN_NOVEL_CHAPTER_WORDS = 120
+MIN_PROLOGUE_CHAPTER_WORDS = 20
 NOVEL_TOC_THRESHOLD = 5
+LIVE_PRIMARY_CHAPTER_TIMEOUT_S = 4.5
+ALT_HEAL_TIMEOUT_S = 3.5
+ALT_HEAL_MAX_WORKERS = 3
+PRIMARY_FAIL_STREAK_THRESHOLD = 2
 BATCH_PERSIST_SIZE = 8
 DEFAULT_PREFETCH_WINDOW = 3
 DEFAULT_MEMORY_CACHE_CAPACITY = 16
@@ -79,6 +84,9 @@ _CHAPTER_PREFIX_RE = re.compile(
     r"^\s*(?:正文\s*)?第\s*([零一二三四五六七八九十百千万〇两0-9]+)\s*[章节回卷集部篇]\s*(.*)$"
 )
 _LEADING_NUM_RE = re.compile(r"^\s*0*([0-9]{1,6})(?:[\s.、:：\-—_]+)(.+)$")
+_PROLOGUE_TITLE_RE = re.compile(
+    r"(?:序[章言篇]?|楔子|前言|引子|导读|内容简介|作品相关|说明|致读者)"
+)
 _VALIDATION_SUPPORTED_FORMATS = frozenset({"pdf", "epub", "txt", "mobi", "azw3", "djvu"})
 
 _TRIAL_MARKERS: tuple[str, ...] = (
@@ -181,6 +189,37 @@ def _check_cancel(cancel: Callable[[], bool] | threading.Event | Any | None) -> 
     fn = _coerce_cancel_fn(cancel)
     if fn is not None and fn():
         raise EbookStreamCancelled("电子书任务已取消")
+
+
+def _accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kw_name:
+            return True
+    return False
+
+
+def _call_fetch_chapter(
+    engine: Any,
+    url: str,
+    *,
+    index: int,
+    title: str,
+    cancel: Callable[[], bool] | None = None,
+    timeout: float | None = None,
+) -> ChapterNode | None:
+    fn = engine.fetch_chapter_content
+    kwargs: dict[str, Any] = {
+        "index": index,
+        "title": title,
+        "cancel": cancel,
+    }
+    if timeout is not None and _accepts_kwarg(fn, "timeout"):
+        kwargs["timeout"] = timeout
+    return fn(url, **kwargs)
 
 
 def _is_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -1173,6 +1212,8 @@ class EbookStreamSession:
         self._lock = threading.RLock()
         self._alt_lock = threading.Lock()
         self._alt_sources_cache: list[tuple[Any, list[Any]]] | None = None
+        self._primary_fail_streak: int = 0
+        self._preferred_alt_pair: tuple[Any, list[Any]] | None = None
         self._book_id: str = ""
         self._registered: bool = False
         self._generation_id: int = 0
@@ -1347,8 +1388,24 @@ class EbookStreamSession:
         ok, _reason = validate_chapter_body(node)
         if not ok:
             return True
-        if len(self.toc) > NOVEL_TOC_THRESHOLD and _chapter_word_count(node) < MIN_NOVEL_CHAPTER_WORDS:
-            return True
+        if len(self.toc) > NOVEL_TOC_THRESHOLD:
+            wc = _chapter_word_count(node)
+            if wc < MIN_NOVEL_CHAPTER_WORDS:
+                body = _chapter_plain_text(node)
+                if not is_trial_or_truncated_text(body):
+                    node_title = str(getattr(node, "title", "") or "").strip()
+                    toc_title = ""
+                    idx = getattr(node, "index", -1)
+                    if isinstance(idx, int) and 0 <= idx < len(self.toc):
+                        toc_title = str(getattr(self.toc[idx], "title", "") or "").strip()
+                    is_short_intro = (
+                        idx == 0
+                        or bool(_PROLOGUE_TITLE_RE.search(node_title))
+                        or bool(_PROLOGUE_TITLE_RE.search(toc_title))
+                    )
+                    if is_short_intro and wc >= MIN_PROLOGUE_CHAPTER_WORDS:
+                        return False
+                return True
         return False
 
     def _persist_chapter(self, book_id: str, node: ChapterNode) -> bool:
@@ -1474,6 +1531,149 @@ class EbookStreamSession:
             )
         return node
 
+    def _live_primary_timeout(self) -> float | None:
+        if getattr(self.engine, "_fetch_fn", None) is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+            return LIVE_PRIMARY_CHAPTER_TIMEOUT_S
+        return None
+
+    def _try_single_alt_source(
+        self,
+        alt_engine: Any,
+        candidates: list[Any],
+        *,
+        index: int,
+        ch_title: str,
+        pace: bool,
+        pace_interval_s: float | None,
+        cancel: Callable[[], bool] | None,
+        cancel_event: threading.Event | None,
+        timeout: float | None,
+    ) -> ChapterNode | None:
+        local_best: ChapterNode | None = None
+        local_best_wc = -1
+        for alt_ref in candidates:
+            _check_cancel(cancel)
+            if cancel_event is not None and cancel_event.is_set():
+                raise EbookStreamCancelled("电子书跨源修复已取消")
+            alt_url = str(getattr(alt_ref, "url", "") or "").strip()
+            if not alt_url:
+                continue
+            try:
+                with self._pacer.slot(
+                    alt_url,
+                    pace=pace,
+                    interval_s=pace_interval_s,
+                    cancel=cancel,
+                    cancel_event=cancel_event,
+                ):
+                    alt_fetched = _call_fetch_chapter(
+                        alt_engine,
+                        alt_url,
+                        index=index,
+                        title=ch_title,
+                        cancel=cancel,
+                        timeout=timeout,
+                    )
+                if alt_fetched is not None:
+                    healed = self._normalize_fetched_node(alt_fetched, index, ch_title, alt_url)
+                    if not _chapter_has_content(healed):
+                        continue
+                    valid_ok, _ = validate_chapter_body(healed)
+                    if not valid_ok:
+                        continue
+                    if not self._needs_healing(healed):
+                        return healed
+                    wc = _chapter_word_count(healed)
+                    if wc > local_best_wc:
+                        local_best_wc = wc
+                        local_best = healed
+            except EbookStreamCancelled:
+                raise
+            except Exception as exc:
+                if (cancel is not None and cancel()) or (cancel_event is not None and cancel_event.is_set()):
+                    raise EbookStreamCancelled("电子书跨源修复已取消") from exc
+                _log.debug("备用书源章节修复尝试失败 (%s): %s", ch_title, exc)
+        return local_best
+
+    def _race_alt_sources(
+        self,
+        matched_pairs: list[tuple[Any, list[Any], list[Any]]],
+        *,
+        index: int,
+        ch_title: str,
+        pace: bool,
+        pace_interval_s: float | None,
+        cancel: Callable[[], bool] | None,
+        cancel_event: threading.Event | None,
+        consider_candidate: Callable[[ChapterNode | None], bool],
+    ) -> tuple[ChapterNode | None, tuple[Any, list[Any]] | None]:
+        race_cancel_ev = threading.Event()
+
+        def _race_cancelled() -> bool:
+            return (
+                race_cancel_ev.is_set()
+                or self._closed
+                or self._stop_event.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+                or (cancel is not None and bool(cancel()))
+            )
+
+        def _worker(
+            alt_engine: Any,
+            alt_toc: list[Any],
+            candidates: list[Any],
+        ) -> tuple[ChapterNode | None, tuple[Any, list[Any]]]:
+            try:
+                node = self._try_single_alt_source(
+                    alt_engine,
+                    candidates,
+                    index=index,
+                    ch_title=ch_title,
+                    pace=pace,
+                    pace_interval_s=pace_interval_s,
+                    cancel=_race_cancelled,
+                    cancel_event=race_cancel_ev,
+                    timeout=ALT_HEAL_TIMEOUT_S,
+                )
+            except EbookStreamCancelled:
+                return None, (alt_engine, alt_toc)
+            return node, (alt_engine, alt_toc)
+
+        worker_count = max(1, min(ALT_HEAL_MAX_WORKERS, len(matched_pairs)))
+        executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ebook-heal")
+        try:
+            pending = {
+                executor.submit(_worker, alt_eng, alt_toc, cands)
+                for alt_eng, alt_toc, cands in matched_pairs
+            }
+            deadline = time.monotonic() + ALT_HEAL_TIMEOUT_S
+            while pending:
+                _check_cancel(cancel)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise EbookStreamCancelled("电子书跨源修复已取消")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                done, pending = wait(
+                    pending,
+                    timeout=min(remaining, 0.1),
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done:
+                    try:
+                        healed_node, pair = fut.result()
+                    except EbookStreamCancelled:
+                        continue
+                    except Exception as exc:
+                        _log.debug("备用书源并发修复失败 (%s): %s", ch_title, exc)
+                        continue
+                    if healed_node is not None and consider_candidate(healed_node):
+                        return healed_node, pair
+        finally:
+            race_cancel_ev.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+        return None, None
+
     def _fetch_and_heal_chapter(
         self,
         index: int,
@@ -1509,6 +1709,41 @@ class EbookStreamSession:
                 best_fallback = candidate
             return not self._needs_healing(candidate)
 
+        # If a healthy mirror was promoted after >= 2 consecutive primary failures, try it FIRST.
+        with self._lock:
+            pref_pair = self._preferred_alt_pair
+
+        tried_pref_pair: tuple[Any, list[Any]] | None = None
+        if pref_pair is not None:
+            pref_engine, pref_toc = pref_pair
+            tried_pref_pair = pref_pair
+            pref_candidates = [
+                ref_c
+                for ref_c in self._match_alternative_chapters(index, ch_title, pref_toc)
+                if str(getattr(ref_c, "url", "") or "").strip()
+            ]
+            pref_healed = (
+                self._try_single_alt_source(
+                    pref_engine,
+                    pref_candidates,
+                    index=index,
+                    ch_title=ch_title,
+                    pace=pace,
+                    pace_interval_s=pace_interval_s,
+                    cancel=cancel,
+                    cancel_event=cancel_event,
+                    timeout=ALT_HEAL_TIMEOUT_S,
+                )
+                if pref_candidates
+                else None
+            )
+            if pref_healed is not None and _consider_candidate(pref_healed):
+                return pref_healed
+            with self._lock:
+                if self._preferred_alt_pair is pref_pair:
+                    self._preferred_alt_pair = None
+
+        live_primary_timeout = self._live_primary_timeout()
         attempts = max(1, int(retries) + 1)
         for attempt in range(attempts):
             _check_cancel(cancel)
@@ -1525,15 +1760,19 @@ class EbookStreamSession:
                     cancel=cancel,
                     cancel_event=cancel_event,
                 ):
-                    fetched = self.engine.fetch_chapter_content(
+                    fetched = _call_fetch_chapter(
+                        self.engine,
                         ch_url,
                         index=index,
                         title=ch_title,
                         cancel=cancel,
+                        timeout=live_primary_timeout,
                     )
                 if fetched is not None:
                     normalized = self._normalize_fetched_node(fetched, index, ch_title, ch_url)
                     if _consider_candidate(normalized):
+                        with self._lock:
+                            self._primary_fail_streak = 0
                         return normalized
             except EbookStreamCancelled:
                 raise
@@ -1542,43 +1781,66 @@ class EbookStreamSession:
                     raise EbookStreamCancelled("电子书章节获取已取消") from exc
                 primary_error = exc
 
+        with self._lock:
+            self._primary_fail_streak += 1
+            streak_after_fail = self._primary_fail_streak
+
         # Cross-source chapter self-healing across alternative built-in sources
-        for alt_engine, alt_toc in self._get_alternative_sources():
+        alt_sources = [
+            pair
+            for pair in self._get_alternative_sources()
+            if tried_pref_pair is None
+            or not (pair[0] is tried_pref_pair[0] and pair[1] is tried_pref_pair[1])
+        ]
+        matched_pairs: list[tuple[Any, list[Any], list[Any]]] = []
+        for alt_engine, alt_toc in alt_sources:
             _check_cancel(cancel)
             if cancel_event is not None and cancel_event.is_set():
                 raise EbookStreamCancelled("电子书跨源修复已取消")
-            candidates = self._match_alternative_chapters(index, ch_title, alt_toc)
-            for alt_ref in candidates:
-                _check_cancel(cancel)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise EbookStreamCancelled("电子书跨源修复已取消")
-                alt_url = str(getattr(alt_ref, "url", "") or "")
-                if not alt_url:
-                    continue
-                try:
-                    with self._pacer.slot(
-                        alt_url,
-                        pace=pace,
-                        interval_s=pace_interval_s,
-                        cancel=cancel,
-                        cancel_event=cancel_event,
-                    ):
-                        alt_fetched = alt_engine.fetch_chapter_content(
-                            alt_url,
-                            index=index,
-                            title=ch_title,
-                            cancel=cancel,
-                        )
-                    if alt_fetched is not None:
-                        healed = self._normalize_fetched_node(alt_fetched, index, ch_title, alt_url)
-                        if _consider_candidate(healed):
-                            return healed
-                except EbookStreamCancelled:
-                    raise
-                except Exception as exc:
-                    if (cancel is not None and cancel()) or (cancel_event is not None and cancel_event.is_set()):
-                        raise EbookStreamCancelled("电子书跨源修复已取消") from exc
-                    _log.debug("备用书源章节修复尝试失败 (%s): %s", ch_title, exc)
+            candidates = [
+                ref_c
+                for ref_c in self._match_alternative_chapters(index, ch_title, alt_toc)
+                if str(getattr(ref_c, "url", "") or "").strip()
+            ]
+            if candidates:
+                matched_pairs.append((alt_engine, alt_toc, candidates))
+
+        healed_node: ChapterNode | None = None
+        winning_pair: tuple[Any, list[Any]] | None = None
+        if len(matched_pairs) == 1:
+            alt_eng, alt_toc_list, candidates = matched_pairs[0]
+            cand_node = self._try_single_alt_source(
+                alt_eng,
+                candidates,
+                index=index,
+                ch_title=ch_title,
+                pace=pace,
+                pace_interval_s=pace_interval_s,
+                cancel=cancel,
+                cancel_event=cancel_event,
+                timeout=ALT_HEAL_TIMEOUT_S,
+            )
+            if cand_node is not None and _consider_candidate(cand_node):
+                healed_node = cand_node
+                winning_pair = (alt_eng, alt_toc_list)
+        elif len(matched_pairs) > 1:
+            healed_node, winning_pair = self._race_alt_sources(
+                matched_pairs,
+                index=index,
+                ch_title=ch_title,
+                pace=pace,
+                pace_interval_s=pace_interval_s,
+                cancel=cancel,
+                cancel_event=cancel_event,
+                consider_candidate=_consider_candidate,
+            )
+
+        if healed_node is not None:
+            if winning_pair is not None and streak_after_fail >= PRIMARY_FAIL_STREAK_THRESHOLD:
+                with self._lock:
+                    if self._primary_fail_streak >= PRIMARY_FAIL_STREAK_THRESHOLD:
+                        self._preferred_alt_pair = winning_pair
+            return healed_node
 
         if best_fallback is not None:
             return best_fallback

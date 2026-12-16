@@ -23,6 +23,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -178,16 +179,20 @@ _HTML_SCRIPT_STYLE_STRIP_RE = re.compile(
     r"<(head|title|script|style|noscript)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-_ANTIBOT_HTML_STRONG_RE = re.compile(
-    r"/cdn-cgi/challenge-platform|/cdn-cgi/l/chk_jschl|"
+_ANTIBOT_HTML_ACTIVE_RE = re.compile(
+    r"/cdn-cgi/l/chk_jschl|"
     r"\bcf_chl_opt\b|\b_cf_chl_tk\b|window\._cf_chl|"
     r"\bcf-browser-verification\b|\bcf-challenge-running\b|\bcf-turnstile\b|"
-    r"challenges\.cloudflare\.com|"
     r"""id\s*=\s*["']challenge-form["']|"""
     r"""name\s*=\s*["'](?:jschl_vc|jschl_answer)["']|"""
     r"\bddos-guard\b|\bacw_sc__v2\b",
     re.IGNORECASE,
 )
+_ANTIBOT_HTML_PASSIVE_RE = re.compile(
+    r"/cdn-cgi/challenge-platform|challenges\.cloudflare\.com",
+    re.IGNORECASE,
+)
+_ANTIBOT_HTML_STRONG_RE = _ANTIBOT_HTML_ACTIVE_RE
 _ANTIBOT_TITLE_STRONG_RE = re.compile(
     r"just\s+a\s+moment|"
     r"attention\s+required!\s*\|\s*cloudflare|"
@@ -216,7 +221,7 @@ _ANTIBOT_TEXT_STRONG_RE = re.compile(
     r"please\s+stand\s+by,\s*while\s+we\s+are\s+checking\s+your\s+browser|"
     r"verify\s+you\s+are\s+human\s+by\s+completing\s+the\s+action|"
     r"just\s+a\s+moment\.\.\.|"
-    r"\bcf-browser-verification\b|\bcf_chl_opt\b|/cdn-cgi/challenge-platform|"
+    r"\bcf-browser-verification\b|\bcf_chl_opt\b|"
     r"正在检测您的浏览器|请完成安全验证|请完成人机验证|请开启\s*javascript|请启用\s*javascript|"
     r"系统检测到异常访问|网站防火墙(?:已)?拦截|访问频率过快.*验证|百度安全验证",
     re.IGNORECASE,
@@ -2427,7 +2432,7 @@ def _eval_single_list_rule(
 
     if rule.lower().startswith("@css:"):
         sel, attr = _split_css_selector_and_attr(rule)
-        nodes = select_css([dom_node], sel)
+        nodes = ([dom_node] if attr else []) if not sel.strip() else select_css([dom_node], sel)
         if attr:
             return [_extract_attr_from_node(n_item, attr) for n_item in nodes]
         return nodes
@@ -2624,7 +2629,7 @@ def _eval_single_string_list(
 
     if rule.lower().startswith("@css:"):
         sel, attr = _split_css_selector_and_attr(rule)
-        nodes = select_css([dom_node], sel)
+        nodes = ([dom_node] if attr else []) if not sel.strip() else select_css([dom_node], sel)
         ext = attr or "text"
         return [
             _extract_attr_from_node(n_item, ext, preserve_breaks=preserve_breaks)
@@ -2793,7 +2798,7 @@ def is_antibot_challenge_html(
     if not raw.strip():
         return True
 
-    if _ANTIBOT_HTML_STRONG_RE.search(raw):
+    if _ANTIBOT_HTML_ACTIVE_RE.search(raw):
         return True
 
     # Inspect <title> prefix for interstitial / error pages
@@ -2807,6 +2812,17 @@ def is_antibot_challenge_html(
     non_ws = re.sub(r"\s+", "", plain)
     if not non_ws:
         return True
+
+    # Passive Cloudflare JSD footer scripts (`/cdn-cgi/challenge-platform/scripts/jsd/main.js`,
+    # `challenges.cloudflare.com`) appear on real HTTP 200 pages; only reject when paired with a
+    # challenge HTTP status, an error/interstitial <title>, or a tiny visible body (< 350 chars).
+    if _ANTIBOT_HTML_PASSIVE_RE.search(raw):
+        if (
+            status_code in (403, 429, 503)
+            or (title_text and _ERROR_TITLE_SHELL_RE.search(title_text))
+            or len(non_ws) < 350
+        ):
+            return True
 
     if status_code in (403, 429, 503):
         server_hdr = hdrs.get("server", "").lower()
@@ -2838,8 +2854,15 @@ def is_invalid_chapter_content(content_text: str, content_html: str = "") -> tup
     raw_text = str(content_text or "")
     raw_html = str(content_html or "")
 
-    if raw_html and _ANTIBOT_HTML_STRONG_RE.search(raw_html):
+    if raw_html and _ANTIBOT_HTML_ACTIVE_RE.search(raw_html):
         return True, "检测到反爬或安全验证页面"
+
+    if raw_html:
+        m_title = _HTML_TITLE_RE.search(raw_html[:8192])
+        if m_title:
+            title_text = html.unescape(m_title.group(1)).strip()
+            if title_text and _ANTIBOT_TITLE_STRONG_RE.search(title_text):
+                return True, "检测到反爬或安全验证页面"
 
     effective_text = raw_text.strip()
     if not effective_text and raw_html:
@@ -2851,6 +2874,12 @@ def is_invalid_chapter_content(content_text: str, content_html: str = "") -> tup
 
     if _NON_WORD_ONLY_RE.match(non_ws):
         return True, "章节正文仅含无效符号"
+
+    if len(non_ws) < 350 and (
+        (raw_html and _ANTIBOT_HTML_PASSIVE_RE.search(raw_html))
+        or _ANTIBOT_HTML_PASSIVE_RE.search(effective_text)
+    ):
+        return True, "检测到反爬或安全验证页面"
 
     if len(non_ws) < 2000 and _ANTIBOT_TEXT_STRONG_RE.search(effective_text):
         return True, "检测到 Cloudflare 或反爬校验内容"
@@ -3500,6 +3529,8 @@ class LegadoSourceEngine:
 
         cur_ctx = first_ctx
         cur_url = first_url
+        toc_budget_s = max(float(timeout) * 2.0, 8.0)
+        toc_started = time.monotonic()
 
         for _page_idx in range(MAX_TOC_PAGES):
             _check_cancel(cancel)
@@ -3551,14 +3582,24 @@ class LegadoSourceEngine:
             if not pending_next_urls or (added_on_page == 0 and _page_idx > 0):
                 break
 
+            remaining_budget_s = toc_budget_s - (time.monotonic() - toc_started)
+            if remaining_budget_s <= 0.0:
+                break
+
             next_url = pending_next_urls.pop(0)
             visited_pages.add(_strip_fragment(next_url))
-            n_status, n_final, n_raw, n_headers, n_charset = self._request(
-                next_url,
-                extra_headers={"Referer": cur_url or referer},
-                timeout=timeout,
-                cancel=cancel,
-            )
+            page_timeout = min(max(0.05, float(timeout)), max(0.05, remaining_budget_s))
+            try:
+                n_status, n_final, n_raw, n_headers, n_charset = self._request(
+                    next_url,
+                    extra_headers={"Referer": cur_url or referer},
+                    timeout=page_timeout,
+                    cancel=cancel,
+                )
+            except InterruptedError:
+                raise
+            except Exception:
+                break
             if n_status >= 400 or not n_raw:
                 break
             visited_pages.add(_strip_fragment(n_final))
@@ -3618,8 +3659,14 @@ class LegadoSourceEngine:
             visited_urls.add(_strip_fragment(final_url))
 
             page_text = decode_response_bytes(raw, resp_headers, hint_charset=req_charset)
-            if is_antibot_challenge_html(page_text, resp_headers=resp_headers, status_code=status):
+            cf_mitigated = ""
+            for hk, hv in (resp_headers or {}).items():
+                if str(hk).lower() == "cf-mitigated":
+                    cf_mitigated = str(hv).strip().lower()
+                    break
+            if cf_mitigated == "challenge":
                 raise ValueError(f"章节页面触发反爬或错误页校验: {final_url or cur_target}")
+
             page_json = _try_parse_json(page_text)
             ctx: Any = page_json if page_json is not None else parse_html_dom(page_text)
             doc_root = ctx if isinstance(ctx, _HtmlNode) else None
@@ -3641,6 +3688,15 @@ class LegadoSourceEngine:
                 replace_regex=replace_regex,
                 is_subpage=(sub_idx > 0),
             )
+            sub_body = "\n\n".join(sub_paragraphs)
+            has_valid_sub = (
+                sum(len(p) for p in sub_paragraphs) >= 60
+                and not is_invalid_chapter_content(sub_body)[0]
+            )
+            if not has_valid_sub and is_antibot_challenge_html(
+                page_text, resp_headers=resp_headers, status_code=status
+            ):
+                raise ValueError(f"章节页面触发反爬或错误页校验: {final_url or cur_target}")
             all_paragraphs.extend(sub_paragraphs)
 
             if not next_content_rule:
