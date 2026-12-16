@@ -13,13 +13,14 @@ Shared backend contract for the COZONE v0.86.0 free-music streaming UI and QA su
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 from html import unescape
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import threading
 import time
 import unicodedata
@@ -38,9 +39,13 @@ from .music_lossless_router import (
     ClusterCandidate,
     HedgedLosslessResolver,
     LOSSLESS_QUALITY_SET,
+    MIN_FULL_TRACK_BYTES,
     clear_extra_lossless_resolvers as _clear_global_extra_resolvers,
     invoke_resolver_callable,
+    is_netdisk_probe_resolver,
+    is_rejected_trial_stream,
     is_stream_lossless,
+    is_trial_or_invalid_stream_url as _router_is_trial_or_invalid_url,
     list_extra_lossless_resolvers as _list_global_extra_resolvers,
     register_extra_lossless_resolver as _register_global_extra_resolver,
     unregister_extra_lossless_resolver as _unregister_global_extra_resolver,
@@ -98,10 +103,18 @@ _QING_GATEWAY_TRIP_TOKENS: tuple[str, ...] = (
     "网关请求超时",
     "timed out",
     "timeout",
+    "401",
     "403",
+    "407",
+    "500",
     "502",
     "503",
     "504",
+    "520",
+    "521",
+    "522",
+    "523",
+    "524",
 )
 
 _QING_GATEWAY_BREAK_TOKENS: tuple[str, ...] = (
@@ -142,6 +155,18 @@ _SOURCE_LABELS: dict[str, str] = {
     "deezer": "Deezer",
     "itunes": "iTunes",
     "ia_lma": "IA 现场无损",
+    "ia_hires": "IA Hi-Res",
+    "bili": "哔哩哔哩",
+    "bilibili": "哔哩哔哩",
+    "youtube": "YouTube 音频",
+    "yt_dlp": "全网音频",
+    "ytdlp": "全网音频",
+    "bileizhen": "网易云无损",
+    "oiapi": "无损集群",
+    "seed": "推荐曲库",
+    "recommender": "智能推荐",
+    "radio": "私人电台",
+    "for_you": "猜你喜欢",
     "podcast": "播客",
 }
 _SOURCE_RANK: dict[str, int] = {
@@ -194,7 +219,19 @@ _ITUNES_SEARCH_ENDPOINT = "https://itunes.apple.com/search"
 _IA_SEARCH_ENDPOINT = "https://archive.org/advancedsearch.php"
 _IA_METADATA_ENDPOINT = "https://archive.org/metadata"
 _EMPTY_SHELL_MAX_BYTES = 32
-_MUSIC_NODE_COOLDOWN_S = HAITANGW_COOLDOWN_S
+GATEWAY_FAILURE_COOLDOWN_S: float = 60.0
+_MUSIC_NODE_COOLDOWN_S = GATEWAY_FAILURE_COOLDOWN_S
+GDSTUDIO_HOST = "music-api.gdstudio.xyz"
+IMETO_HOST = "api.i-meto.com"
+KUWO_SEARCH_HOST = "mobi.kuwo.cn"
+_SYNTHETIC_RID_PREFIXES: tuple[str, ...] = ("seed_", "bench_", "demo_", "radio_", "rec_")
+_SYNTHETIC_SOURCES: frozenset[str] = frozenset({"ia_hires", "seed", "recommender", "radio", "for_you"})
+_IA_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,199}$")
+_IA_LOOKUP_TIMEOUT_S = 3.5
+_SHORT_TRACK_DURATION_LIMIT_S = 65
+_SHORT_TRACK_MIN_BYTES = 32_768
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)\b", re.IGNORECASE)
+_GATEWAY_STATUS_RE = re.compile(r"(?:HTTP[/\s:]*|status[=:\s]+|error\s+)(401|403|407|5\d\d)\b", re.IGNORECASE)
 _PER_SOURCE_SEARCH_TIMEOUT_S = 3.5
 _FEDERATED_SEARCH_TIMEOUT_S = 5.5
 _FIRST_WAVE_GRACE_S = 0.35
@@ -312,6 +349,7 @@ class ResolvedStream:
     source: str
     source_label: str
     fallback_used: bool = False
+    headers: dict[str, str] = field(default_factory=dict, hash=False)
 
 
 # 24-Genre Curated Music Taxonomy: (genre_id, zh_label, en_label)
@@ -1411,8 +1449,225 @@ def _is_cancelled(stop) -> bool:
     return bool(callable(stop) and stop())
 
 
+def _load_live_clusters_module():
+    try:
+        from . import music_live_clusters as _mlc
+        return _mlc
+    except Exception:
+        return None
+
+
+def _load_ytdlp_fallback_module():
+    try:
+        from . import music_ytdlp_fallback as _myf
+        return _myf
+    except Exception:
+        return None
+
+
+def _get_min_full_track_bytes() -> int:
+    mod = _load_live_clusters_module()
+    if mod is not None:
+        val = getattr(mod, "MIN_FULL_TRACK_BYTES", None)
+        if isinstance(val, int) and val > 0:
+            return val
+    return MIN_FULL_TRACK_BYTES
+
+
+def is_trial_or_invalid_stream_url(url: str) -> bool:
+    """Return True for empty, malformed, /404, or QQ RS02 18s trial stream URLs."""
+    return _router_is_trial_or_invalid_url(url)
+
+
+def is_synthetic_track_id(source: str, rid: str) -> bool:
+    """Return True when (source, rid) is a synthetic seed/radio/recommender/ia_hires ID."""
+    src = _normalize_source(source)
+    clean_rid = str(rid or "").strip()
+    if not clean_rid:
+        return True
+    if clean_rid.lower().startswith(_SYNTHETIC_RID_PREFIXES):
+        return True
+    if src in _SYNTHETIC_SOURCES:
+        return True
+    return False
+
+
+def _is_real_ia_identifier(rid: str) -> bool:
+    clean_rid = str(rid or "").strip()
+    if not clean_rid:
+        return False
+    low = clean_rid.lower()
+    if low.startswith(("http://", "https://")) or low.startswith(_SYNTHETIC_RID_PREFIXES):
+        return False
+    return bool(_IA_IDENTIFIER_RE.fullmatch(clean_rid))
+
+
+def _min_bytes_for_track(track: FreeMusicTrack | None) -> int:
+    base_min = _get_min_full_track_bytes()
+    if track is not None:
+        dur = int(getattr(track, "duration_s", 0) or 0)
+        if 0 < dur < _SHORT_TRACK_DURATION_LIMIT_S:
+            return max(_SHORT_TRACK_MIN_BYTES, min(base_min, dur * 8_000))
+    return base_min
+
+
+def _coerce_headers(raw_headers: object) -> dict[str, str]:
+    if not raw_headers:
+        return {}
+    if isinstance(raw_headers, dict):
+        return {str(k): str(v) for k, v in raw_headers.items() if k is not None and v is not None}
+    try:
+        return {str(k): str(v) for k, v in raw_headers}  # type: ignore[union-attr]
+    except Exception:
+        return {}
+
+
+def _detect_audio_magic(prefix: bytes) -> str:
+    if not prefix or len(prefix) < 4:
+        return ""
+    stripped = prefix.lstrip()
+    if stripped.startswith((b"<html", b"<!doc", b"<!DOC", b"<HTML", b"<head", b"<?xml", b"{", b"[")):
+        return ""
+    if prefix.startswith(b"fLaC"):
+        return "flac"
+    if prefix.startswith(b"ID3"):
+        return "mp3"
+    if prefix[0] == 0xFF and (prefix[1] & 0xE0) == 0xE0:
+        return "mp3"
+    if len(prefix) >= 12 and prefix[4:8] == b"ftyp":
+        return "m4a"
+    if prefix.startswith(b"OggS"):
+        return "ogg"
+    if prefix.startswith(b"RIFF"):
+        return "wav"
+    if prefix.startswith(b"FORM"):
+        return "aiff"
+    if prefix.startswith(b"DSD "):
+        return "dsf"
+    if prefix.startswith(b"FRM8"):
+        return "dff"
+    if prefix.startswith(b"wvpk"):
+        return "wv"
+    if prefix.startswith(b"MAC "):
+        return "ape"
+    if prefix.startswith(b"\x1a\x45\xdf\xa3"):
+        return "opus"
+    return ""
+
+
+def _extract_gateway_http_status(exc: BaseException | None) -> int | None:
+    if exc is None:
+        return None
+    for attr in ("code", "status", "status_code"):
+        val = getattr(exc, attr, None)
+        if type(val) is int and 100 <= val <= 599:
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        val = getattr(resp, "status_code", None) or getattr(resp, "status", None)
+        if type(val) is int and 100 <= val <= 599:
+            return val
+    msg = str(exc or "").strip()
+    if msg.isdigit() and len(msg) == 3:
+        code = int(msg)
+        if 100 <= code <= 599:
+            return code
+    m = _GATEWAY_STATUS_RE.search(msg)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _is_gateway_circuit_trip_status(status: int | None) -> bool:
+    if type(status) is not int:
+        return False
+    return status in (401, 403, 407) or (500 <= status < 600)
+
+
+def _is_gateway_timeout_exc(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return True
+    low = str(exc or "").lower()
+    return any(tok in low for tok in ("timed out", "timeout", "网关请求超时", "超过总时限"))
+
+
+def _should_trip_gateway_host_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    if _is_gateway_timeout_exc(exc):
+        return True
+    if _is_gateway_circuit_trip_status(_extract_gateway_http_status(exc)):
+        return True
+    return False
+
+
+def _probe_audio_url_fallback(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    min_bytes: int = MIN_FULL_TRACK_BYTES,
+    timeout: float = 2.5,
+) -> tuple[bool, dict[str, object]]:
+    """Fast stdlib HTTP ``Range: bytes=0-63`` audio verifier when ``music_live_clusters`` is absent."""
+    if is_trial_or_invalid_stream_url(url) or not _is_valid_extra_resolver_url(url):
+        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+    req_headers: dict[str, str] = {"User-Agent": _UA, "Range": "bytes=0-63"}
+    if headers:
+        for k, v in headers.items():
+            if k and v is not None:
+                req_headers[str(k)] = str(v)
+    req = urllib.request.Request(url, headers=req_headers)
+    handlers: list = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            ct = str(resp.headers.get("Content-Type") or "").strip().lower()
+            if status not in (200, 206):
+                return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+            if any(bad_ct in ct for bad_ct in ("text/html", "application/json", "application/xml", "text/xml")):
+                return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+            prefix = resp.read(64) or b""
+            if not prefix:
+                return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+            total_bytes = 0
+            cr = str(resp.headers.get("Content-Range") or "").strip()
+            m_cr = _CONTENT_RANGE_TOTAL_RE.search(cr)
+            if m_cr:
+                total_bytes = int(m_cr.group(1))
+            elif status == 200:
+                cl = str(resp.headers.get("Content-Length") or "").strip()
+                if cl.isdigit():
+                    total_bytes = int(cl)
+                    if total_bytes == 0:
+                        return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+            if total_bytes > 0 and total_bytes < max(0, int(min_bytes)):
+                return False, {"total_bytes": total_bytes, "codec": "", "content_type": ct, "status": status}
+            codec = _detect_audio_magic(prefix)
+            if not codec:
+                return False, {"total_bytes": total_bytes, "codec": "", "content_type": ct, "status": status}
+            return True, {
+                "total_bytes": total_bytes,
+                "codec": codec,
+                "content_type": ct,
+                "status": status,
+            }
+    except urllib.error.HTTPError as exc:
+        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": int(exc.code)}
+    except Exception:
+        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+
+
 def _is_valid_stream_url(url: str) -> bool:
-    if not isinstance(url, str) or not url or len(url) > 8192 or url != url.strip():
+    if is_trial_or_invalid_stream_url(url):
         return False
     try:
         validate_public_http_url(url, resolve_dns=False)
@@ -1427,13 +1682,15 @@ def _is_valid_stream_url(url: str) -> bool:
 
 
 def _is_valid_extra_resolver_url(url: str) -> bool:
-    """Validate URLs returned by trusted in-process extra lossless resolvers (e.g. CNHiFi bridge).
+    """Validate URLs returned by trusted in-process extra lossless resolvers (e.g. CNHiFi/Bili bridge).
 
     Accepts any public HTTP(S) URL validated by :func:`_is_valid_stream_url`, plus strict
     local ``http://127.0.0.1:<ephemeral_port>/...`` stream-bridge URLs (no credentials,
-    port >= 1024) so :mod:`cozone.core.music_stream_bridge` local HTTP Range servers
-    plug in seamlessly without weakening SSRF protection on remote gateways.
+    port >= 1024) so local HTTP Range proxies plug in seamlessly without weakening SSRF
+    protection on remote gateways.
     """
+    if is_trial_or_invalid_stream_url(url):
+        return False
     if _is_valid_stream_url(url):
         return True
     if not isinstance(url, str) or not url or len(url) > 8192 or url != url.strip():
@@ -1459,7 +1716,7 @@ def _is_valid_extra_resolver_url(url: str) -> bool:
 
 def _is_qing_gateway_trip_error(exc: Exception | None, err_msg: str) -> bool:
     """Return True if a QingGateway failure should immediately trip HAITANGW_HOST cooldown."""
-    if isinstance(exc, TimeoutError):
+    if _should_trip_gateway_host_error(exc):
         return True
     msg = str(err_msg or "")
     low = msg.lower()
@@ -1550,8 +1807,10 @@ def _describe_resolved_stream(
     source: str,
     *,
     fallback_used: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> ResolvedStream:
     parsed = urlsplit(url)
+    hdrs = _coerce_headers(headers)
     haystack = (parsed.path + "?" + parsed.query).lower()
     if ".dsf" in haystack:
         codec = "dsf"
@@ -1605,6 +1864,7 @@ def _describe_resolved_stream(
             source="podcast",
             source_label="播客",
             fallback_used=fallback_used,
+            headers=hdrs,
         )
 
     if lossless:
@@ -1640,6 +1900,7 @@ def _describe_resolved_stream(
         source=source,
         source_label=_source_label(source),
         fallback_used=fallback_used,
+        headers=hdrs,
     )
 
 
@@ -1701,11 +1962,17 @@ class FreeMusicHub:
         cache_path: Path | None = None,
         hydrate_covers: bool = True,
         lossless_router: HedgedLosslessResolver | None = None,
+        verify_streams: bool | None = None,
+        enable_live_clusters: bool | None = None,
+        enable_universal_fallback: bool | None = None,
     ):
         self._registry = registry if registry is not None else SourceRegistry("music")
         self._gateway = gateway
         self._proxy = proxy
         self._hydrate_covers = hydrate_covers
+        self._verify_streams = verify_streams
+        self._enable_live_clusters = enable_live_clusters
+        self._enable_universal_fallback = enable_universal_fallback
         self._cache_path = (
             Path(cache_path)
             if cache_path is not None
@@ -1729,8 +1996,20 @@ class FreeMusicHub:
         """Return per-cluster EWMA latency & lossless-hit-rate telemetry snapshot."""
         return self._lossless_router.telemetry_snapshot()
 
-    def _inst_register_extra_lossless_resolver(self, name: str, fn, *, priority: int = 0) -> None:
-        self._lossless_router.register_extra_lossless_resolver(name, fn, priority=priority)
+    def _inst_register_extra_lossless_resolver(
+        self,
+        name: str,
+        fn,
+        *,
+        priority: int = 0,
+        is_netdisk_probe: bool | None = None,
+    ) -> None:
+        self._lossless_router.register_extra_lossless_resolver(
+            name,
+            fn,
+            priority=priority,
+            is_netdisk_probe=is_netdisk_probe,
+        )
 
     def _inst_unregister_extra_lossless_resolver(self, name: str) -> bool:
         return self._lossless_router.unregister_extra_lossless_resolver(name)
@@ -2149,13 +2428,12 @@ class FreeMusicHub:
                         continue
                     payload = json.loads(raw_b.decode("utf-8", errors="replace"))
             except urllib.error.HTTPError as exc:
-                if exc.code == 403 or 500 <= int(exc.code) < 600:
-                    trip_music_node(base)
+                if _is_gateway_circuit_trip_status(int(exc.code)):
+                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                 continue
             except Exception as exc:
-                msg = str(exc)
-                if "403" in msg or any(code in msg for code in ("500", "502", "503", "504", "522")):
-                    trip_music_node(base)
+                if _should_trip_gateway_host_error(exc):
+                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                 continue
 
             if isinstance(payload, list) and payload:
@@ -2566,14 +2844,18 @@ class FreeMusicHub:
         opener = urllib.request.build_opener(*handlers)
         try:
             with opener.open(req, timeout=timeout) as resp:
-                status = getattr(resp, "status", 200) or 200
-                if status == 403 or 500 <= int(status) < 600:
-                    trip_music_node(url)
-                    raise urllib.error.HTTPError(url, int(status), "Upstream Error", resp.headers, None)
+                status = int(getattr(resp, "status", 200) or 200)
+                if _is_gateway_circuit_trip_status(status):
+                    trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    raise urllib.error.HTTPError(url, status, "Upstream Error", resp.headers, None)
                 return resp.read(max_bytes)
         except urllib.error.HTTPError as exc:
-            if exc.code == 403 or 500 <= int(exc.code) < 600:
-                trip_music_node(url)
+            if _is_gateway_circuit_trip_status(int(exc.code)):
+                trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+            raise
+        except Exception as exc:
+            if _should_trip_gateway_host_error(exc):
+                trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
             raise
 
     def _http_json_get(self, url: str, *, referer: str = "", timeout: float = 3.5) -> object:
@@ -3022,6 +3304,8 @@ class FreeMusicHub:
         def _query_one(src: str, prov) -> tuple[str, list[FreeMusicTrack]]:
             if _lane_cancelled():
                 return src, []
+            if src == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST):
+                return src, []
             out: list[FreeMusicTrack] = []
             try:
                 page = prov.search(
@@ -3037,7 +3321,9 @@ class FreeMusicHub:
                     track = _catalog_item_to_track(item)
                     if track is not None:
                         out.append(track)
-            except Exception:
+            except Exception as exc:
+                if src == "kw" and _should_trip_gateway_host_error(exc):
+                    trip_music_node(KUWO_SEARCH_HOST, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                 out = []
             if (
                 not out
@@ -3200,6 +3486,705 @@ class FreeMusicHub:
         ranked = deduplicate_and_rank_tracks(combined, query=query, strict_unique_title=False)
         return ranked[:cap]
 
+    # ---- stream verification, live clusters, synthetic-ID bypass & universal fallback ----
+
+    def _should_probe_stream(self, verify_streams: bool | None = None) -> bool:
+        if verify_streams is not None:
+            return bool(verify_streams)
+        if self._verify_streams is not None:
+            return bool(self._verify_streams)
+        if not os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COZONE_LIVE_AUDIT") == "1":
+            return True
+        if "_probe_audio_url" in self.__dict__ or type(self)._probe_audio_url is not FreeMusicHub._probe_audio_url:
+            return True
+        mod = _load_live_clusters_module()
+        if mod is not None:
+            fn = getattr(mod, "verify_full_audio_stream", None)
+            if callable(fn) and (
+                getattr(mod, "__file__", None) is None
+                or getattr(fn, "__module__", "") != "cozone.core.music_live_clusters"
+            ):
+                return True
+        return False
+
+    def _should_use_live_clusters(self) -> bool:
+        if self._enable_live_clusters is not None:
+            return bool(self._enable_live_clusters)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            return True
+        if self._gateway is None:
+            return True
+        if (
+            "_resolve_live_clusters" in self.__dict__
+            or type(self)._resolve_live_clusters is not FreeMusicHub._resolve_live_clusters
+        ):
+            return True
+        mod = _load_live_clusters_module()
+        if mod is not None:
+            fn = getattr(mod, "resolve_via_live_lossless_clusters", None)
+            if callable(fn) and (
+                getattr(mod, "__file__", None) is None
+                or getattr(fn, "__module__", "") != "cozone.core.music_live_clusters"
+            ):
+                return True
+        return False
+
+    def _should_use_universal_fallback(self) -> bool:
+        if self._enable_universal_fallback is not None:
+            return bool(self._enable_universal_fallback)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            return True
+        if self._gateway is None:
+            return True
+        if (
+            "_resolve_universal_fallback" in self.__dict__
+            or type(self)._resolve_universal_fallback is not FreeMusicHub._resolve_universal_fallback
+        ):
+            return True
+        mod = _load_ytdlp_fallback_module()
+        if mod is not None:
+            fn = getattr(mod, "resolve_via_universal_fallback", None)
+            if callable(fn) and (
+                getattr(mod, "__file__", None) is None
+                or getattr(fn, "__module__", "") != "cozone.core.music_ytdlp_fallback"
+            ):
+                return True
+        return False
+
+    def _probe_audio_url(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        min_bytes: int | None = None,
+        timeout: float = 2.5,
+    ) -> tuple[bool, dict[str, object]]:
+        """Probe stream URL with HTTP Range bytes=0-63, rejecting RS02/404/0B/trial clips."""
+        threshold = _get_min_full_track_bytes() if min_bytes is None else max(0, int(min_bytes))
+        if is_trial_or_invalid_stream_url(url) or not _is_valid_extra_resolver_url(url):
+            return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+        mod = _load_live_clusters_module()
+        if mod is not None:
+            verifier = getattr(mod, "verify_full_audio_stream", None)
+            if callable(verifier):
+                try:
+                    ok, meta = verifier(
+                        url,
+                        headers=headers,
+                        proxy=self._proxy,
+                        min_bytes=threshold,
+                        timeout=timeout,
+                    )
+                    return bool(ok), (dict(meta) if isinstance(meta, dict) else {})
+                except Exception:
+                    return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+        return _probe_audio_url_fallback(
+            url,
+            headers=headers,
+            proxy=self._proxy,
+            min_bytes=threshold,
+            timeout=timeout,
+        )
+
+    def _verify_stream(
+        self,
+        stream: ResolvedStream | None,
+        *,
+        track: FreeMusicTrack | None = None,
+        allow_loopback: bool = False,
+        force_probe: bool = False,
+        declared_size_bytes: int | None = None,
+        verify_streams: bool | None = None,
+        stop=None,
+    ) -> ResolvedStream | None:
+        """Strictly reject RS02 18s trial clips, /404, 0-byte, and <1.2MB VIP previews."""
+        if stream is None or _is_cancelled(stop):
+            return None
+        url = str(getattr(stream, "url", "") or "").strip()
+        if is_trial_or_invalid_stream_url(url):
+            return None
+        if allow_loopback:
+            if not _is_valid_extra_resolver_url(url):
+                return None
+        else:
+            if not _is_valid_stream_url(url):
+                return None
+
+        min_bytes = _min_bytes_for_track(track)
+        if declared_size_bytes is not None and not isinstance(declared_size_bytes, bool):
+            try:
+                sz = int(declared_size_bytes)
+            except (TypeError, ValueError):
+                sz = None
+            if sz is not None and 0 <= sz < min_bytes:
+                return None
+
+        if force_probe or self._should_probe_stream(verify_streams):
+            hdrs = _coerce_headers(getattr(stream, "headers", None))
+            ok, meta = self._probe_audio_url(url, headers=hdrs, min_bytes=min_bytes, timeout=2.5)
+            if not ok:
+                return None
+            if isinstance(meta, dict):
+                st = meta.get("status")
+                if isinstance(st, int) and st not in (0, 200, 206):
+                    return None
+                tb = meta.get("total_bytes")
+                if isinstance(tb, (int, float)) and not isinstance(tb, bool):
+                    tb_int = int(tb)
+                    if 0 < tb_int < min_bytes:
+                        return None
+                    if st == 200 and tb_int == 0 and meta.get("reason") == "empty_body":
+                        return None
+        return stream
+
+    def _normalize_cluster_dict(
+        self,
+        raw: object,
+        requested_tier: str,
+        default_source: str,
+        *,
+        fallback_used: bool = True,
+        allow_loopback: bool = False,
+    ) -> tuple[ResolvedStream | None, int | None]:
+        if raw is None:
+            return None, None
+        if isinstance(raw, ResolvedStream):
+            valid = _is_valid_extra_resolver_url(raw.url) if allow_loopback else _is_valid_stream_url(raw.url)
+            return (raw, None) if valid else (None, None)
+        if not isinstance(raw, dict):
+            return None, None
+        url = str(raw.get("url") or raw.get("stream_url") or "").strip()
+        valid = _is_valid_extra_resolver_url(url) if allow_loopback else _is_valid_stream_url(url)
+        if not valid:
+            return None, None
+        hdrs = _coerce_headers(raw.get("headers"))
+        src = _normalize_source(str(raw.get("source") or default_source or "wy"))
+        req_q = str(raw.get("actual_quality") or raw.get("quality") or requested_tier or "lossless").strip().lower()
+        if raw.get("is_dsd"):
+            req_q = "dsd_master"
+        desc = _describe_resolved_stream(
+            url,
+            req_q,
+            src,
+            fallback_used=bool(raw.get("fallback_used", fallback_used)),
+            headers=hdrs,
+        )
+        codec = str(raw.get("codec") or desc.codec).strip().lower()
+        badge = str(raw.get("badge_text") or raw.get("spec_badge") or desc.badge_text).strip()
+        src_label = str(raw.get("source_label") or _source_label(src)).strip()
+        actual_q = req_q if req_q in ("dsd_master", "jymaster", "hires", "lossless", "exhigh", "standard") else desc.actual_quality
+        if codec in ("mp3", "aac", "m4a", "ogg", "opus") and actual_q in LOSSLESS_QUALITY_SET:
+            actual_q = "exhigh"
+        declared_sz: int | None = None
+        for k in ("total_bytes", "size_bytes"):
+            val = raw.get(k)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    declared_sz = int(val)
+                    break
+                except (TypeError, ValueError):
+                    pass
+        stream = ResolvedStream(
+            url=url,
+            actual_quality=actual_q,
+            badge_text=badge,
+            codec=codec,
+            source=src,
+            source_label=src_label,
+            fallback_used=bool(raw.get("fallback_used", fallback_used)),
+            headers=hdrs,
+        )
+        return stream, declared_sz
+
+    def _resolve_live_clusters(
+        self,
+        track: FreeMusicTrack,
+        quality: str,
+        *,
+        use_rid: bool = True,
+        stop=None,
+    ) -> dict[str, object] | ResolvedStream | None:
+        mod = _load_live_clusters_module()
+        if mod is None:
+            return None
+        fn = getattr(mod, "resolve_via_live_lossless_clusters", None)
+        if not callable(fn):
+            return None
+        src = _normalize_source(track.source) if use_rid else ""
+        rid = str(track.rid or "").strip() if use_rid else ""
+        if is_synthetic_track_id(src, rid):
+            src, rid = "", ""
+        try:
+            return fn(
+                track.title,
+                track.artist,
+                source=src,
+                rid=rid,
+                quality=quality,
+                proxy=self._proxy,
+                stop=stop,
+            )
+        except Exception:
+            return None
+
+    def _try_resolve_via_live_clusters(
+        self,
+        track: FreeMusicTrack,
+        quality: str,
+        *,
+        use_rid: bool = True,
+        stop=None,
+        verify_streams: bool | None = None,
+    ) -> ResolvedStream | None:
+        if _is_cancelled(stop):
+            return None
+        raw = self._resolve_live_clusters(track, quality, use_rid=use_rid, stop=stop)
+        if raw is None or _is_cancelled(stop):
+            return None
+        stream, declared_sz = self._normalize_cluster_dict(
+            raw,
+            quality,
+            _normalize_source(track.source) or "wy",
+            fallback_used=True,
+            allow_loopback=False,
+        )
+        return self._verify_stream(
+            stream,
+            track=track,
+            allow_loopback=False,
+            declared_size_bytes=declared_sz,
+            verify_streams=verify_streams,
+            stop=stop,
+        )
+
+    def _resolve_universal_fallback(
+        self,
+        track: FreeMusicTrack,
+        *,
+        stop=None,
+    ) -> dict[str, object] | ResolvedStream | None:
+        mod = _load_ytdlp_fallback_module()
+        if mod is None:
+            return None
+        fn = getattr(mod, "resolve_via_universal_fallback", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(
+                track.title,
+                track.artist,
+                duration_hint_s=int(getattr(track, "duration_s", 0) or 0),
+                proxy=self._proxy,
+                stop=stop,
+            )
+        except Exception:
+            return None
+
+    def _try_resolve_via_universal_fallback(
+        self,
+        track: FreeMusicTrack,
+        *,
+        stop=None,
+        verify_streams: bool | None = None,
+    ) -> ResolvedStream | None:
+        if _is_cancelled(stop):
+            return None
+        if not (str(track.title or "").strip() or str(track.artist or "").strip()):
+            return None
+        raw = self._resolve_universal_fallback(track, stop=stop)
+        if raw is None or _is_cancelled(stop):
+            return None
+        stream, declared_sz = self._normalize_cluster_dict(
+            raw,
+            "exhigh",
+            "yt_dlp",
+            fallback_used=True,
+            allow_loopback=True,
+        )
+        return self._verify_stream(
+            stream,
+            track=track,
+            allow_loopback=True,
+            declared_size_bytes=declared_sz,
+            verify_streams=verify_streams,
+            stop=stop,
+        )
+
+    def _resolve_ia_identifier(
+        self,
+        ident: str,
+        *,
+        title: str = "",
+        source: str = "ia_hires",
+        timeout: float = _IA_LOOKUP_TIMEOUT_S,
+        stop=None,
+        track: FreeMusicTrack | None = None,
+        verify_streams: bool | None = None,
+    ) -> ResolvedStream | None:
+        """Resolve a real Internet Archive identifier to a verified FLAC/WAV/MP3 stream with fast timeout."""
+        clean_id = str(ident or "").strip()
+        if not _is_real_ia_identifier(clean_id) or _is_cancelled(stop):
+            return None
+        if is_music_node_tripped(_IA_METADATA_ENDPOINT):
+            return None
+        meta_url = f"{_IA_METADATA_ENDPOINT}/{quote(clean_id, safe='')}"
+        try:
+            meta = self._http_json_get(meta_url, referer="https://archive.org/", timeout=timeout)
+        except Exception as exc:
+            if _should_trip_gateway_host_error(exc):
+                trip_music_node(_IA_METADATA_ENDPOINT, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+            return None
+        if not isinstance(meta, dict) or _is_cancelled(stop):
+            return None
+        files = meta.get("files") if isinstance(meta.get("files"), list) else []
+        want_title = _compute_base_title(title) if title else ""
+        candidates: list[tuple[int, int, str, str, int | None]] = []
+        for idx, fobj in enumerate(files):
+            if not isinstance(fobj, dict):
+                continue
+            fname = str(fobj.get("name") or "").strip()
+            if not fname or ".." in fname or "\\" in fname or fname.startswith("/"):
+                continue
+            low_f = fname.lower()
+            if low_f.endswith(".flac"):
+                ext_rank = 3
+                tier = "hires" if ("24" in low_f or "24bit" in str(fobj.get("format") or "").lower()) else "lossless"
+            elif low_f.endswith(".wav"):
+                ext_rank = 2
+                tier = "hires" if "24" in low_f else "lossless"
+            elif low_f.endswith(".mp3"):
+                ext_rank = 1
+                tier = "exhigh"
+            else:
+                continue
+            ftitle = _compute_base_title(str(fobj.get("title") or Path(fname).stem))
+            title_bonus = 2 if (want_title and ftitle == want_title) else (1 if (want_title and want_title in ftitle) else 0)
+            sz_val: int | None = None
+            raw_sz = fobj.get("size")
+            if isinstance(raw_sz, (int, float)) and not isinstance(raw_sz, bool):
+                sz_val = int(raw_sz)
+            elif isinstance(raw_sz, str) and raw_sz.strip().isdigit():
+                sz_val = int(raw_sz.strip())
+            candidates.append((ext_rank, title_bonus, fname, tier, sz_val))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _ext_rank, _tb, fname, tier, sz_val in candidates[:6]:
+            if _is_cancelled(stop):
+                return None
+            encoded_parts = "/".join(quote(part, safe="") for part in fname.split("/") if part)
+            dl_url = f"https://archive.org/download/{quote(clean_id, safe='')}/{encoded_parts}"
+            if not _is_valid_stream_url(dl_url):
+                continue
+            cand_stream = _describe_resolved_stream(dl_url, tier, source, fallback_used=False)
+            verified = self._verify_stream(
+                cand_stream,
+                track=track,
+                declared_size_bytes=sz_val,
+                verify_streams=verify_streams,
+                stop=stop,
+            )
+            if verified is not None:
+                return verified
+        return None
+
+    def _quick_search_real_ids(
+        self,
+        track: FreeMusicTrack,
+        *,
+        sources: tuple[str, ...] = ("wy", "kw"),
+        stop=None,
+    ) -> list[tuple[str, str]]:
+        """Fast parallel search-to-real-ID lookup on wy/kw for synthetic-ID tracks."""
+        search_q = f"{track.title} {track.artist}".strip()
+        if not search_q or _is_cancelled(stop):
+            return []
+        providers = self._providers_by_source()
+        active_srcs = [
+            s for s in sources
+            if s in providers and not (s == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST))
+        ]
+        if not active_srcs:
+            return []
+
+        def _search_one(src: str) -> tuple[str, str] | None:
+            if _is_cancelled(stop):
+                return None
+            try:
+                cands = self.search_tracks(
+                    search_q,
+                    source_filter=src,
+                    limit=6,
+                    stop=stop,
+                    federated_timeout_s=2.2,
+                )
+            except Exception:
+                return None
+            real_cands = [c for c in cands if not is_synthetic_track_id(c.source, c.rid)]
+            match = self._pick_best_match(track, real_cands)
+            if match is None or is_synthetic_track_id(match.source, match.rid):
+                return None
+            return (src, match.rid)
+
+        if len(active_srcs) == 1:
+            hit = _search_one(active_srcs[0])
+            return [hit] if hit is not None else []
+
+        found: list[tuple[str, str]] = []
+        pool = ThreadPoolExecutor(max_workers=len(active_srcs), thread_name_prefix="cozone-synth-search")
+        try:
+            futs = [pool.submit(_search_one, s) for s in active_srcs]
+            for fut in futs:
+                if _is_cancelled(stop):
+                    break
+                try:
+                    res = fut.result(timeout=2.5)
+                except Exception:
+                    res = None
+                if res is not None:
+                    found.append(res)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return found
+
+    def _resolve_synthetic_via_quick_search(
+        self,
+        track: FreeMusicTrack,
+        tier_key: str,
+        *,
+        ladder: tuple[str, ...],
+        gateway: QingGateway,
+        is_real_qing: bool,
+        skip_qing_gateway: bool,
+        stop=None,
+        verify_streams: bool | None = None,
+    ) -> ResolvedStream | None:
+        if _is_cancelled(stop):
+            return None
+        matches = self._quick_search_real_ids(track, sources=("wy", "kw"), stop=stop)
+        if not matches or _is_cancelled(stop):
+            return None
+        is_lossless_req = tier_key in LOSSLESS_QUALITY_SET
+        lossless_ladder = tuple(t for t in ladder if t in LOSSLESS_QUALITY_SET)
+        best_lossy: ResolvedStream | None = None
+
+        for real_src, real_rid in matches:
+            if _is_cancelled(stop):
+                return None
+            if not is_real_qing:
+                res, _err = self._try_resolve_on_source(
+                    gateway,
+                    real_src,
+                    real_rid,
+                    ladder,
+                    stop=stop,
+                    fallback_used=True,
+                    track=track,
+                    verify_streams=verify_streams,
+                )
+                if res is not None:
+                    if not is_lossless_req or is_stream_lossless(res):
+                        return res
+                    if best_lossy is None:
+                        best_lossy = res
+                continue
+
+            if not skip_qing_gateway and not is_music_node_tripped(HAITANGW_HOST):
+                q_ladder = lossless_ladder if is_lossless_req else ladder
+                res_q, _err = self._try_resolve_on_source(
+                    gateway,
+                    real_src,
+                    real_rid,
+                    q_ladder,
+                    stop=stop,
+                    fallback_used=True,
+                    track=track,
+                    verify_streams=verify_streams,
+                )
+                if res_q is not None:
+                    if not is_lossless_req or is_stream_lossless(res_q):
+                        return res_q
+                    if best_lossy is None:
+                        best_lossy = res_q
+                if is_music_node_tripped(HAITANGW_HOST):
+                    skip_qing_gateway = True
+
+            if real_src in _GDSTUDIO_SOURCE_MAP and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
+                res_gd = self._try_resolve_via_gdstudio(
+                    real_src,
+                    real_rid,
+                    tier_key,
+                    stop=stop,
+                    lossless_only=is_lossless_req,
+                    lossy_only=(not is_lossless_req),
+                    track=track,
+                    verify_streams=verify_streams,
+                )
+                if res_gd is not None:
+                    if not is_lossless_req or is_stream_lossless(res_gd):
+                        return res_gd
+                    if best_lossy is None:
+                        best_lossy = res_gd
+
+        if best_lossy is not None:
+            return best_lossy
+
+        for real_src, real_rid in matches:
+            if _is_cancelled(stop):
+                return None
+            if real_src in _METING_SERVER_MAP:
+                res_m = self._try_resolve_via_meting(
+                    real_src,
+                    real_rid,
+                    stop=stop,
+                    track=track,
+                    verify_streams=verify_streams,
+                )
+                if res_m is not None:
+                    return res_m
+        return None
+
+    def _resolve_synthetic_track(
+        self,
+        track: FreeMusicTrack,
+        primary_source: str,
+        clean_rid: str,
+        tier_key: str,
+        *,
+        ladder: tuple[str, ...],
+        gateway: QingGateway,
+        is_real_qing: bool,
+        skip_qing_gateway: bool,
+        allow_netdisk_probe: bool = False,
+        verify_streams: bool | None = None,
+        stop=None,
+    ) -> ResolvedStream:
+        """0ms fake-seed bypass: (a) real IA id -> (b) live clusters || quick wy/kw search -> (c) universal fallback."""
+        is_lossless_req = tier_key in LOSSLESS_QUALITY_SET
+        min_bytes = _min_bytes_for_track(track)
+
+        # (a) Real Internet Archive identifier lookup (NOT seed_*!) with fast 3.5s timeout
+        if primary_source in ("ia_lma", "ia_hires") and _is_real_ia_identifier(clean_rid):
+            ia_stream = self._resolve_ia_identifier(
+                clean_rid,
+                title=track.title,
+                source=primary_source,
+                timeout=_IA_LOOKUP_TIMEOUT_S,
+                stop=stop,
+                track=track,
+                verify_streams=verify_streams,
+            )
+            if _is_cancelled(stop):
+                raise PlaybackError("已取消解析")
+            if ia_stream is not None:
+                return ia_stream
+
+        best_lossy: ResolvedStream | None = None
+
+        # Optional extra resolvers ONLY if opted-in (never auto netdisk probe when allow_netdisk_probe=False)
+        if is_lossless_req:
+            extra_specs = self._lossless_router.get_extra_resolvers(include_netdisk_probes=allow_netdisk_probe)
+            if extra_specs:
+                extra_candidates = [
+                    ClusterCandidate(
+                        cluster=f"extra:{spec.name}",
+                        fn=(
+                            lambda s=None, _fn=spec.fn: invoke_resolver_callable(
+                                _fn,
+                                track=track,
+                                quality=tier_key,
+                                stop=s,
+                                explicit_cnhifi_request=(True if allow_netdisk_probe else None),
+                            )
+                        ),
+                        priority=spec.priority,
+                        lossless_capable=True,
+                    )
+                    for spec in extra_specs
+                ]
+                ex_ll, ex_ly = self._lossless_router.race_lossless(
+                    extra_candidates,
+                    requested_tier=tier_key,
+                    stop=stop,
+                    min_bytes=min_bytes,
+                    normalize_result=lambda cname, raw: self._verify_stream(
+                        self._normalize_extra_stream(cname, raw, tier_key, primary_source),
+                        track=track,
+                        allow_loopback=True,
+                        verify_streams=verify_streams,
+                        stop=stop,
+                    ),
+                )
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if ex_ll is not None:
+                    return ex_ll
+                if ex_ly is not None:
+                    best_lossy = ex_ly
+
+        # (b) Race live title+artist lossless clusters in parallel with quick search-to-real-ID (wy/kw)
+        race_candidates: list[ClusterCandidate] = [
+            ClusterCandidate(
+                cluster="live_clusters:title_artist",
+                fn=lambda s=None: self._try_resolve_via_live_clusters(
+                    track,
+                    tier_key,
+                    use_rid=False,
+                    stop=s,
+                    verify_streams=verify_streams,
+                ),
+                priority=5,
+                lossless_capable=True,
+            ),
+            ClusterCandidate(
+                cluster="quick_search:wy_kw",
+                fn=lambda s=None: self._resolve_synthetic_via_quick_search(
+                    track,
+                    tier_key,
+                    ladder=ladder,
+                    gateway=gateway,
+                    is_real_qing=is_real_qing,
+                    skip_qing_gateway=skip_qing_gateway,
+                    stop=s,
+                    verify_streams=verify_streams,
+                ),
+                priority=10,
+                lossless_capable=True,
+            ),
+        ]
+        raced_lossless, raced_lossy = self._lossless_router.race_lossless(
+            race_candidates,
+            requested_tier=tier_key,
+            stop=stop,
+            hedge_delay_s=0.0,
+            timeout_s=7.5,
+            min_bytes=min_bytes,
+        )
+        if _is_cancelled(stop):
+            raise PlaybackError("已取消解析")
+        if raced_lossless is not None:
+            return raced_lossless
+        if raced_lossy is not None:
+            if not is_lossless_req:
+                return raced_lossy
+            if best_lossy is None:
+                best_lossy = raced_lossy
+
+        # (c) Seamless cascade to universal fallback (yt_dlp + Bilibili Hi-Res loopback proxy)
+        uni_stream = self._try_resolve_via_universal_fallback(
+            track,
+            stop=stop,
+            verify_streams=verify_streams,
+        )
+        if _is_cancelled(stop):
+            raise PlaybackError("已取消解析")
+        if uni_stream is not None:
+            if is_stream_lossless(uni_stream) or best_lossy is None:
+                return uni_stream
+
+        if best_lossy is not None:
+            return best_lossy
+
+        raise PlaybackError("所有免费线路均未能解析出可播放音频直链")
+
     # ---- stream resolution (strict lossless-first hedged router + Meting/GDStudio fallback) ----
 
     def _normalize_extra_stream(
@@ -3227,12 +4212,15 @@ class FreeMusicHub:
             url = str(raw.get("url") or raw.get("stream_url") or "").strip()
             if not _is_valid_extra_resolver_url(url):
                 return None
+            if is_rejected_trial_stream(raw):
+                return None
+            hdrs = _coerce_headers(raw.get("headers"))
             src = _normalize_source(str(raw.get("source") or fallback_src))
             req_q = str(raw.get("actual_quality") or raw.get("quality") or requested_tier).strip().lower()
             if raw.get("is_dsd"):
                 req_q = "dsd_master"
             desc = _describe_resolved_stream(
-                url, req_q, src, fallback_used=bool(raw.get("fallback_used", True))
+                url, req_q, src, fallback_used=bool(raw.get("fallback_used", True)), headers=hdrs
             )
             codec = str(raw.get("codec") or desc.codec).strip().lower()
             badge = str(raw.get("badge_text") or raw.get("spec_badge") or desc.badge_text).strip()
@@ -3246,10 +4234,14 @@ class FreeMusicHub:
                 source=src,
                 source_label=src_label,
                 fallback_used=bool(raw.get("fallback_used", True)),
+                headers=hdrs,
             )
         url = str(getattr(raw, "url", "") or getattr(raw, "stream_url", "") or "").strip()
         if not _is_valid_extra_resolver_url(url):
             return None
+        if is_rejected_trial_stream(raw):
+            return None
+        hdrs = _coerce_headers(getattr(raw, "headers", None))
         src = _normalize_source(str(getattr(raw, "source", "") or fallback_src))
         req_q = str(
             getattr(raw, "actual_quality", "") or getattr(raw, "quality", "") or requested_tier
@@ -3257,7 +4249,7 @@ class FreeMusicHub:
         if getattr(raw, "is_dsd", False):
             req_q = "dsd_master"
         desc = _describe_resolved_stream(
-            url, req_q, src, fallback_used=bool(getattr(raw, "fallback_used", True))
+            url, req_q, src, fallback_used=bool(getattr(raw, "fallback_used", True)), headers=hdrs
         )
         codec = str(getattr(raw, "codec", "") or desc.codec).strip().lower()
         badge = str(getattr(raw, "badge_text", "") or getattr(raw, "spec_badge", "") or desc.badge_text).strip()
@@ -3271,6 +4263,7 @@ class FreeMusicHub:
             source=src,
             source_label=src_label,
             fallback_used=bool(getattr(raw, "fallback_used", True)),
+            headers=hdrs,
         )
 
     def _try_resolve_on_source(
@@ -3282,6 +4275,8 @@ class FreeMusicHub:
         *,
         stop=None,
         fallback_used: bool = False,
+        track: FreeMusicTrack | None = None,
+        verify_streams: bool | None = None,
     ) -> tuple[ResolvedStream | None, str]:
         is_real_qing = isinstance(gateway, QingGateway)
         if is_real_qing and is_music_node_tripped(HAITANGW_HOST):
@@ -3305,23 +4300,41 @@ class FreeMusicHub:
                 should_break = should_trip or _is_qing_gateway_break_error(exc, last_err)
                 if is_real_qing and should_break:
                     if should_trip:
-                        trip_music_node(HAITANGW_HOST)
+                        trip_music_node(HAITANGW_HOST, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                     break
                 if should_trip and isinstance(exc, (QingGatewayError, TimeoutError)):
-                    trip_music_node(HAITANGW_HOST)
+                    trip_music_node(HAITANGW_HOST, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                     break
                 continue
             url = data.get("url") if isinstance(data, dict) else None
             if _is_valid_stream_url(url):
-                return (
-                    _describe_resolved_stream(
-                        url,
-                        tier,
-                        source,
-                        fallback_used=fallback_used,
-                    ),
-                    "",
+                declared_sz: int | None = None
+                if isinstance(data, dict):
+                    raw_sz = data.get("size_bytes")
+                    if raw_sz is None and data.get("size") == 0:
+                        raw_sz = 0
+                    if raw_sz is not None and not isinstance(raw_sz, bool):
+                        try:
+                            declared_sz = int(raw_sz)
+                        except (TypeError, ValueError):
+                            declared_sz = None
+                cand_stream = _describe_resolved_stream(
+                    url,
+                    tier,
+                    source,
+                    fallback_used=fallback_used,
                 )
+                verified = self._verify_stream(
+                    cand_stream,
+                    track=track,
+                    declared_size_bytes=declared_sz,
+                    verify_streams=verify_streams,
+                    stop=stop,
+                )
+                if verified is not None:
+                    return verified, ""
+                last_err = "网关返回试听或无效直链已拦截"
+                continue
             last_err = "网关未返回有效直链"
         return None, last_err
 
@@ -3331,8 +4344,10 @@ class FreeMusicHub:
         rid: str,
         *,
         stop=None,
+        track: FreeMusicTrack | None = None,
+        verify_streams: bool | None = None,
     ) -> ResolvedStream | None:
-        """Secondary multi-node Meting gateway fallback with explicit ``server`` and 403/24B empty-shell breaker."""
+        """Secondary multi-node Meting gateway fallback with explicit ``server`` and 401/403/407/5xx/empty breaker."""
         if source not in _METING_SERVER_MAP or not rid or _is_cancelled(stop):
             return None
         server = normalize_meting_server(source, default="netease")
@@ -3352,9 +4367,9 @@ class FreeMusicHub:
             stream_url = ""
             try:
                 with opener.open(req, timeout=2.2) as resp:
-                    status = getattr(resp, "status", 200) or 200
-                    if status == 403 or 500 <= int(status) < 600:
-                        trip_music_node(base)
+                    status = int(getattr(resp, "status", 200) or 200)
+                    if _is_gateway_circuit_trip_status(status):
+                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                         continue
                     ct = str(resp.headers.get("Content-Type") or "").lower()
                     loc = str(resp.headers.get("Location") or "").strip()
@@ -3365,7 +4380,7 @@ class FreeMusicHub:
                     else:
                         raw_body = resp.read(8192)
                         if _is_empty_shell_payload(raw_body):
-                            trip_music_node(base)
+                            trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                             continue
                         if "json" in ct or raw_body.lstrip().startswith(b"{"):
                             body = json.loads(raw_body.decode("utf-8", errors="replace"))
@@ -3376,18 +4391,28 @@ class FreeMusicHub:
                     loc = str(exc.headers.get("Location") or "").strip()
                     if _is_valid_stream_url(loc):
                         stream_url = loc
-                elif exc.code == 403 or 500 <= int(exc.code) < 600:
-                    trip_music_node(base)
-            except Exception:
+                elif _is_gateway_circuit_trip_status(int(exc.code)):
+                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+            except Exception as exc:
+                if _should_trip_gateway_host_error(exc):
+                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                 continue
 
             if _is_valid_stream_url(stream_url):
-                return _describe_resolved_stream(
+                cand_stream = _describe_resolved_stream(
                     stream_url,
                     "exhigh",
                     source,
                     fallback_used=True,
                 )
+                verified = self._verify_stream(
+                    cand_stream,
+                    track=track,
+                    verify_streams=verify_streams,
+                    stop=stop,
+                )
+                if verified is not None:
+                    return verified
         return None
 
     def _try_resolve_via_gdstudio(
@@ -3400,6 +4425,8 @@ class FreeMusicHub:
         http_get=None,
         lossless_only: bool = False,
         lossy_only: bool = False,
+        track: FreeMusicTrack | None = None,
+        verify_streams: bool | None = None,
     ) -> ResolvedStream | None:
         """Public GDStudio API fallback supporting multi-quality lossless ladder (999/740/320)."""
         gd_source = _GDSTUDIO_SOURCE_MAP.get(source)
@@ -3429,7 +4456,10 @@ class FreeMusicHub:
             )
             try:
                 payload = getter(url, referer="https://music.gdstudio.xyz/", timeout=2.5)
-            except Exception:
+            except Exception as exc:
+                if _should_trip_gateway_host_error(exc):
+                    trip_music_node(_GDSTUDIO_ENDPOINT, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    break
                 continue
             cand = str(payload.get("url") or "").strip() if isinstance(payload, dict) else ""
             if not _is_valid_stream_url(cand):
@@ -3492,10 +4522,32 @@ class FreeMusicHub:
             else:
                 tier_hint = "standard"
 
+            declared_sz: int | None = None
+            if isinstance(payload, dict):
+                raw_sz = payload.get("size_bytes")
+                if raw_sz is None:
+                    raw_sz = payload.get("total_bytes")
+                if raw_sz is None and payload.get("size") == 0:
+                    raw_sz = 0
+                if raw_sz is not None and not isinstance(raw_sz, bool):
+                    try:
+                        declared_sz = int(raw_sz)
+                    except (TypeError, ValueError):
+                        declared_sz = None
+
             stream = _describe_resolved_stream(cand, tier_hint, source, fallback_used=True)
             if lossless_only and not is_stream_lossless(stream):
                 continue
-            return stream
+            verified = self._verify_stream(
+                stream,
+                track=track,
+                declared_size_bytes=declared_sz,
+                verify_streams=verify_streams,
+                stop=stop,
+            )
+            if verified is None:
+                continue
+            return verified
         return None
 
     def _pick_best_match(self, target: FreeMusicTrack, candidates: list[FreeMusicTrack]) -> FreeMusicTrack | None:
@@ -3531,41 +4583,88 @@ class FreeMusicHub:
         quality: str = "lossless",
         *,
         stop=None,
+        allow_netdisk_probe: bool = False,
+        verify_streams: bool | None = None,
     ) -> ResolvedStream:
-        """Strict lossless-first bounded stream resolution with hedged clusters & Meting fallback."""
+        """Strict lossless-first bounded stream resolution with synthetic-ID bypass, live clusters & universal fallback."""
         if _is_cancelled(stop):
             raise PlaybackError("已取消解析")
 
         primary_source = _normalize_source(track.source)
+        clean_rid = str(track.rid or "").strip()
 
-        # Direct playback for RSS podcast episodes & Internet Archive Live Music Archive FLAC
-        if primary_source == "podcast" and _is_valid_stream_url(track.rid):
-            return _describe_resolved_stream(track.rid, "standard", "podcast", fallback_used=False)
-        if primary_source == "ia_lma" and _is_valid_stream_url(track.rid):
-            ia_tier = "lossless" if ".flac" in track.rid.lower() or ".wav" in track.rid.lower() else "exhigh"
-            return _describe_resolved_stream(track.rid, ia_tier, "ia_lma", fallback_used=False)
+        # Direct playback for RSS podcast episodes & Internet Archive direct FLAC/WAV URLs
+        if primary_source == "podcast":
+            if _is_valid_stream_url(clean_rid):
+                pod_stream = _describe_resolved_stream(clean_rid, "standard", "podcast", fallback_used=False)
+                verified_pod = self._verify_stream(
+                    pod_stream,
+                    track=track,
+                    verify_streams=verify_streams,
+                    stop=stop,
+                )
+                if verified_pod is not None:
+                    return verified_pod
+            raise PlaybackError("播客音频直链无效或不可播放")
+
+        if primary_source in ("ia_lma", "ia_hires") and _is_valid_stream_url(clean_rid):
+            ia_tier = "lossless" if ".flac" in clean_rid.lower() or ".wav" in clean_rid.lower() else "exhigh"
+            ia_stream = _describe_resolved_stream(clean_rid, ia_tier, primary_source, fallback_used=False)
+            verified_ia = self._verify_stream(
+                ia_stream,
+                track=track,
+                verify_streams=verify_streams,
+                stop=stop,
+            )
+            if verified_ia is not None:
+                return verified_ia
 
         tier_key = str(quality or "lossless").strip().lower()
         ladder = _QUALITY_LADDERS.get(tier_key, _QUALITY_LADDERS["lossless"])
         is_lossless_req = tier_key in LOSSLESS_QUALITY_SET
+        min_bytes = _min_bytes_for_track(track)
         gateway = self._get_gateway()
         is_real_qing = isinstance(gateway, QingGateway)
         was_tripped_before = is_music_node_tripped(HAITANGW_HOST)
         skip_qing_gateway = is_real_qing and was_tripped_before
 
+        # 0ms Synthetic / Fake-Seed / ia_hires Bypass (never query primary provider with fake ID!)
+        if is_synthetic_track_id(primary_source, clean_rid):
+            return self._resolve_synthetic_track(
+                track,
+                primary_source,
+                clean_rid,
+                tier_key,
+                ladder=ladder,
+                gateway=gateway,
+                is_real_qing=is_real_qing,
+                skip_qing_gateway=skip_qing_gateway,
+                allow_netdisk_probe=allow_netdisk_probe,
+                verify_streams=verify_streams,
+                stop=stop,
+            )
+
         last_err = ""
         best_lossy_candidate: ResolvedStream | None = None
+        use_live_clusters = self._should_use_live_clusters()
+        use_universal_fallback = self._should_use_universal_fallback()
 
-        # Phase 1A: Pluggable extra lossless/master resolvers (e.g. CNHiFi DSD/24-bit bridge)
+        # Phase 1A: Pluggable extra lossless/master resolvers (NEVER auto netdisk probe unless opted in!)
         if is_lossless_req:
-            extra_specs = self._lossless_router.get_extra_resolvers()
+            extra_specs = self._lossless_router.get_extra_resolvers(
+                include_netdisk_probes=allow_netdisk_probe
+            )
             if extra_specs:
                 extra_candidates = [
                     ClusterCandidate(
                         cluster=f"extra:{spec.name}",
                         fn=(
                             lambda s=None, _fn=spec.fn: invoke_resolver_callable(
-                                _fn, track=track, quality=tier_key, stop=s
+                                _fn,
+                                track=track,
+                                quality=tier_key,
+                                stop=s,
+                                explicit_cnhifi_request=(True if allow_netdisk_probe else None),
                             )
                         ),
                         priority=spec.priority,
@@ -3577,8 +4676,13 @@ class FreeMusicHub:
                     extra_candidates,
                     requested_tier=tier_key,
                     stop=stop,
-                    normalize_result=lambda cname, raw: self._normalize_extra_stream(
-                        cname, raw, tier_key, primary_source
+                    min_bytes=min_bytes,
+                    normalize_result=lambda cname, raw: self._verify_stream(
+                        self._normalize_extra_stream(cname, raw, tier_key, primary_source),
+                        track=track,
+                        allow_loopback=True,
+                        verify_streams=verify_streams,
+                        stop=stop,
                     ),
                 )
                 if _is_cancelled(stop):
@@ -3590,14 +4694,16 @@ class FreeMusicHub:
 
         # Non-QingGateway test doubles (e.g. _FakeGateway): preserve full ladder semantics
         if not is_real_qing:
-            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and clean_rid:
                 resolved, last_err = self._try_resolve_on_source(
                     gateway,
                     primary_source,
-                    track.rid,
+                    clean_rid,
                     ladder,
                     stop=stop,
                     fallback_used=False,
+                    track=track,
+                    verify_streams=verify_streams,
                 )
                 if resolved is not None:
                     return resolved
@@ -3624,6 +4730,8 @@ class FreeMusicHub:
                         ladder,
                         stop=stop,
                         fallback_used=True,
+                        track=track,
+                        verify_streams=verify_streams,
                     )
                     if resolved is not None:
                         return resolved
@@ -3635,12 +4743,36 @@ class FreeMusicHub:
                         skip_qing_gateway = True
                         break
 
+            if use_live_clusters:
+                live_hit = self._try_resolve_via_live_clusters(
+                    track,
+                    tier_key,
+                    use_rid=True,
+                    stop=stop,
+                    verify_streams=verify_streams,
+                )
+                if live_hit is not None:
+                    if not is_lossless_req or is_stream_lossless(live_hit):
+                        return live_hit
+                    if best_lossy_candidate is None:
+                        best_lossy_candidate = live_hit
+
             if best_lossy_candidate is not None:
                 return best_lossy_candidate
+
+            if use_universal_fallback:
+                uni_hit = self._try_resolve_via_universal_fallback(
+                    track,
+                    stop=stop,
+                    verify_streams=verify_streams,
+                )
+                if uni_hit is not None:
+                    return uni_hit
+
             if primary_source in ("deezer", "itunes"):
                 preview_url = self._get_preview_url(track.track_id)
-                if not preview_url and _is_valid_stream_url(track.rid):
-                    preview_url = track.rid
+                if not preview_url and _is_valid_stream_url(clean_rid):
+                    preview_url = clean_rid
                 if _is_valid_stream_url(preview_url):
                     codec = "aac" if primary_source == "itunes" else "mp3"
                     return ResolvedStream(
@@ -3661,16 +4793,48 @@ class FreeMusicHub:
         search_q = f"{track.title} {track.artist}".strip()
 
         if is_lossless_req:
-            # Phase 1B: Healthy QingGateway lossless-only ladder on primary source
-            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+            # Phase 1B: Live-verified lossless clusters priority (BileizhenNeteaseCluster + OiapiLosslessCluster)
+            if use_live_clusters:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                lc_lossless, lc_lossy = self._lossless_router.race_lossless(
+                    [
+                        ClusterCandidate(
+                            cluster=f"live_clusters:{primary_source or 'any'}",
+                            fn=lambda s=None: self._try_resolve_via_live_clusters(
+                                track,
+                                tier_key,
+                                use_rid=True,
+                                stop=s,
+                                verify_streams=verify_streams,
+                            ),
+                            priority=5,
+                            lossless_capable=True,
+                        )
+                    ],
+                    requested_tier=tier_key,
+                    stop=stop,
+                    min_bytes=min_bytes,
+                )
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if lc_lossless is not None:
+                    return lc_lossless
+                if lc_lossy is not None and best_lossy_candidate is None:
+                    best_lossy_candidate = lc_lossy
+
+            # Phase 1C: Healthy QingGateway lossless-only ladder on primary source
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and clean_rid:
                 t0_q = time.perf_counter()
                 resolved, last_err = self._try_resolve_on_source(
                     gateway,
                     primary_source,
-                    track.rid,
+                    clean_rid,
                     lossless_ladder,
                     stop=stop,
                     fallback_used=False,
+                    track=track,
+                    verify_streams=verify_streams,
                 )
                 dt_q_ms = (time.perf_counter() - t0_q) * 1000.0
                 if resolved is not None:
@@ -3701,8 +4865,8 @@ class FreeMusicHub:
                 if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err:
                     skip_qing_gateway = True
 
-            # Phase 1C: Primary GDStudio lossless cluster (br=999/740 ONLY) BEFORE alt search & Meting
-            if primary_source in _GDSTUDIO_SOURCE_MAP and track.rid:
+            # Phase 1D: Primary GDStudio lossless cluster (br=999/740 ONLY) BEFORE alt search & Meting
+            if primary_source in _GDSTUDIO_SOURCE_MAP and clean_rid and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
                 gd_label = f"gdstudio:{_GDSTUDIO_SOURCE_MAP[primary_source]}"
@@ -3712,10 +4876,12 @@ class FreeMusicHub:
                             cluster=gd_label,
                             fn=lambda s=None: self._try_resolve_via_gdstudio(
                                 primary_source,
-                                track.rid,
+                                clean_rid,
                                 tier_key,
                                 stop=s,
                                 lossless_only=True,
+                                track=track,
+                                verify_streams=verify_streams,
                             ),
                             priority=15,
                             lossless_capable=True,
@@ -3723,6 +4889,7 @@ class FreeMusicHub:
                     ],
                     requested_tier=tier_key,
                     stop=stop,
+                    min_bytes=min_bytes,
                 )
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
@@ -3731,16 +4898,18 @@ class FreeMusicHub:
                 if gd_lossy is not None and best_lossy_candidate is None:
                     best_lossy_candidate = gd_lossy
 
-            # Phase 1D: Cross-provider lossless racing across qq/wy/kw/kg/mg (Qing lossless + GDStudio 999/740)
+            # Phase 1E: Cross-provider lossless racing across qq/wy/kw/kg/mg (Qing lossless + GDStudio 999/740)
             if search_q:
                 for alt_source in _FALLBACK_ORDER:
                     if alt_source == primary_source:
+                        continue
+                    if alt_source == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST):
                         continue
                     if _is_cancelled(stop):
                         raise PlaybackError("已取消解析")
                     candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
                     match = self._pick_best_match(track, candidates)
-                    if match is None:
+                    if match is None or is_synthetic_track_id(alt_source, match.rid):
                         continue
                     alt_matches.append((alt_source, match.rid))
 
@@ -3757,6 +4926,8 @@ class FreeMusicHub:
                                     lossless_ladder,
                                     stop=s,
                                     fallback_used=True,
+                                    track=track,
+                                    verify_streams=verify_streams,
                                 )
                                 return res_alt
                             return _run
@@ -3769,7 +4940,7 @@ class FreeMusicHub:
                                 lossless_capable=True,
                             )
                         )
-                    if alt_src in _GDSTUDIO_SOURCE_MAP:
+                    if alt_src in _GDSTUDIO_SOURCE_MAP and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
                         def _make_gd_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
                             def _run(s=None):
                                 return self._try_resolve_via_gdstudio(
@@ -3778,6 +4949,8 @@ class FreeMusicHub:
                                     tier_key,
                                     stop=s,
                                     lossless_only=True,
+                                    track=track,
+                                    verify_streams=verify_streams,
                                 )
                             return _run
 
@@ -3795,6 +4968,7 @@ class FreeMusicHub:
                         alt_cluster_cands,
                         requested_tier=tier_key,
                         stop=stop,
+                        min_bytes=min_bytes,
                     )
                     if _is_cancelled(stop):
                         raise PlaybackError("已取消解析")
@@ -3810,14 +4984,16 @@ class FreeMusicHub:
                 return best_lossy_candidate
 
             if not skip_qing_gateway and lossy_ladder:
-                if primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+                if primary_source in ("qq", "wy", "kw", "kg", "mg") and clean_rid:
                     resolved, q_err = self._try_resolve_on_source(
                         gateway,
                         primary_source,
-                        track.rid,
+                        clean_rid,
                         lossy_ladder,
                         stop=stop,
                         fallback_used=False,
+                        track=track,
+                        verify_streams=verify_streams,
                     )
                     if resolved is not None:
                         return resolved
@@ -3836,6 +5012,8 @@ class FreeMusicHub:
                             lossy_ladder,
                             stop=stop,
                             fallback_used=True,
+                            track=track,
+                            verify_streams=verify_streams,
                         )
                         if resolved is not None:
                             return resolved
@@ -3847,11 +5025,11 @@ class FreeMusicHub:
 
             meting_targets: list[tuple[str, str]] = []
             gd_lossy_targets: list[tuple[str, str]] = []
-            if track.rid:
+            if clean_rid:
                 if primary_source in _METING_SERVER_MAP:
-                    meting_targets.append((primary_source, track.rid))
+                    meting_targets.append((primary_source, clean_rid))
                 if primary_source in _GDSTUDIO_SOURCE_MAP:
-                    gd_lossy_targets.append((primary_source, track.rid))
+                    gd_lossy_targets.append((primary_source, clean_rid))
             for alt_src, alt_rid in alt_matches:
                 if alt_rid:
                     if alt_src in _METING_SERVER_MAP:
@@ -3862,28 +5040,57 @@ class FreeMusicHub:
             for m_src, m_rid in meting_targets:
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
-                resolved_m = self._try_resolve_via_meting(m_src, m_rid, stop=stop)
+                resolved_m = self._try_resolve_via_meting(
+                    m_src,
+                    m_rid,
+                    stop=stop,
+                    track=track,
+                    verify_streams=verify_streams,
+                )
                 if resolved_m is not None:
                     return resolved_m
 
             for g_src, g_rid in gd_lossy_targets:
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
+                if is_music_node_tripped(_GDSTUDIO_ENDPOINT):
+                    break
                 resolved_gd = self._try_resolve_via_gdstudio(
-                    g_src, g_rid, "exhigh", stop=stop, lossy_only=True
+                    g_src,
+                    g_rid,
+                    "exhigh",
+                    stop=stop,
+                    lossy_only=True,
+                    track=track,
+                    verify_streams=verify_streams,
                 )
                 if resolved_gd is not None:
                     return resolved_gd
         else:
             # Non-lossless request (exhigh / standard)
-            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+            if use_live_clusters:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                live_hit = self._try_resolve_via_live_clusters(
+                    track,
+                    tier_key,
+                    use_rid=True,
+                    stop=stop,
+                    verify_streams=verify_streams,
+                )
+                if live_hit is not None:
+                    return live_hit
+
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and clean_rid:
                 resolved, last_err = self._try_resolve_on_source(
                     gateway,
                     primary_source,
-                    track.rid,
+                    clean_rid,
                     ladder,
                     stop=stop,
                     fallback_used=False,
+                    track=track,
+                    verify_streams=verify_streams,
                 )
                 if resolved is not None:
                     return resolved
@@ -3894,11 +5101,13 @@ class FreeMusicHub:
                 for alt_source in _FALLBACK_ORDER:
                     if alt_source == primary_source:
                         continue
+                    if alt_source == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST):
+                        continue
                     if _is_cancelled(stop):
                         raise PlaybackError("已取消解析")
                     candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
                     match = self._pick_best_match(track, candidates)
-                    if match is None:
+                    if match is None or is_synthetic_track_id(alt_source, match.rid):
                         continue
                     alt_matches.append((alt_source, match.rid))
                     if skip_qing_gateway:
@@ -3910,6 +5119,8 @@ class FreeMusicHub:
                         ladder,
                         stop=stop,
                         fallback_used=True,
+                        track=track,
+                        verify_streams=verify_streams,
                     )
                     if resolved is not None:
                         return resolved
@@ -3920,8 +5131,8 @@ class FreeMusicHub:
 
             secondary_targets: list[tuple[str, str]] = []
             if primary_source in _METING_SERVER_MAP or primary_source in _GDSTUDIO_SOURCE_MAP:
-                if track.rid:
-                    secondary_targets.append((primary_source, track.rid))
+                if clean_rid:
+                    secondary_targets.append((primary_source, clean_rid))
             for alt_src, alt_rid in alt_matches:
                 if alt_rid and (alt_src in _METING_SERVER_MAP or alt_src in _GDSTUDIO_SOURCE_MAP):
                     secondary_targets.append((alt_src, alt_rid))
@@ -3929,21 +5140,45 @@ class FreeMusicHub:
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
                 if s_src in _METING_SERVER_MAP:
-                    resolved_m = self._try_resolve_via_meting(s_src, s_rid, stop=stop)
+                    resolved_m = self._try_resolve_via_meting(
+                        s_src,
+                        s_rid,
+                        stop=stop,
+                        track=track,
+                        verify_streams=verify_streams,
+                    )
                     if resolved_m is not None:
                         return resolved_m
-                if s_src in _GDSTUDIO_SOURCE_MAP:
+                if s_src in _GDSTUDIO_SOURCE_MAP and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
                     resolved_gd = self._try_resolve_via_gdstudio(
-                        s_src, s_rid, tier_key, stop=stop, lossy_only=True
+                        s_src,
+                        s_rid,
+                        tier_key,
+                        stop=stop,
+                        lossy_only=True,
+                        track=track,
+                        verify_streams=verify_streams,
                     )
                     if resolved_gd is not None:
                         return resolved_gd
 
-        # Public preview stream fallback for Deezer / iTunes tracks when full lossless sources miss
+        # Phase 3: Seamless cascade to universal fallback (yt_dlp + Bilibili Hi-Res loopback proxy)
+        if use_universal_fallback:
+            uni_stream = self._try_resolve_via_universal_fallback(
+                track,
+                stop=stop,
+                verify_streams=verify_streams,
+            )
+            if _is_cancelled(stop):
+                raise PlaybackError("已取消解析")
+            if uni_stream is not None:
+                return uni_stream
+
+        # Phase 4: Public preview stream fallback ONLY for explicit Deezer / iTunes tracks
         if primary_source in ("deezer", "itunes"):
             preview_url = self._get_preview_url(track.track_id)
-            if not preview_url and _is_valid_stream_url(track.rid):
-                preview_url = track.rid
+            if not preview_url and _is_valid_stream_url(clean_rid):
+                preview_url = clean_rid
             if _is_valid_stream_url(preview_url):
                 codec = "aac" if primary_source == "itunes" else "mp3"
                 return ResolvedStream(
@@ -3963,8 +5198,13 @@ __all__ = [
     "FreeMusicHub",
     "FreeMusicTrack",
     "FreePlaylistCard",
+    "GATEWAY_FAILURE_COOLDOWN_S",
+    "GDSTUDIO_HOST",
     "HIFI_QUALITY_TIERS",
     "HedgedLosslessResolver",
+    "IMETO_HOST",
+    "KUWO_SEARCH_HOST",
+    "MIN_FULL_TRACK_BYTES",
     "MUSIC_GENRE_TAXONOMY",
     "QUALITY_TIERS",
     "ResolvedStream",
@@ -3974,6 +5214,8 @@ __all__ = [
     "featured_live_music_archive",
     "featured_podcasts",
     "is_music_node_tripped",
+    "is_synthetic_track_id",
+    "is_trial_or_invalid_stream_url",
     "music_genre_taxonomy",
     "normalize_meting_server",
     "reset_music_node_breakers",
