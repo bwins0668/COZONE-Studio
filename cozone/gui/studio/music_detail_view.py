@@ -1,9 +1,12 @@
 """In-app Hi-Res album detail view."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+import math
+import time
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core.music_lyrics import merge_bilingual_lrc
 from .motion import ShimmerSkeleton
 from .skeleton_views import retire_layout_widget
 from . import theme as _theme_mod
@@ -44,7 +48,12 @@ def _qss_label(color: str) -> str:
     return f"color: {color}; background: transparent; border: none;"
 
 
-def _ensure_fg_contrast(fg: str, bg: str, *, min_ratio: float = 4.5) -> str:
+def _ensure_fg_contrast(
+    fg: str,
+    bg: str | tuple[str, ...],
+    *,
+    min_ratio: float = 4.5,
+) -> str:
     fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
     if callable(fn):
         try:
@@ -53,6 +62,136 @@ def _ensure_fg_contrast(fg: str, bg: str, *, min_ratio: float = 4.5) -> str:
         except Exception:
             pass
     return fg
+
+
+def _is_reduced_motion_active(widget: QWidget | None = None) -> bool:
+    """Return True when theme, env, app property, or widget reduced-motion preference is active."""
+    if widget is not None and bool(getattr(widget, "_reduced_motion_override", False)):
+        return True
+    feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").strip().lower()
+    if bool(getattr(studio_theme, "reduced_motion", False)) or feel == "reduced":
+        return True
+    try:
+        from ..motion_policy import _FORCE_PROPERTY, _reduce_motion_env
+
+        if str(_reduce_motion_env() or "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+        app = QApplication.instance()
+        if app is not None:
+            prop = app.property(_FORCE_PROPERTY)
+            if prop is True or (type(prop) is int and prop == 1) or (
+                isinstance(prop, str) and prop.strip().lower() in ("1", "true", "yes", "on")
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _widget_window_is_minimized(widget: QWidget | None) -> bool:
+    if widget is None:
+        return False
+    try:
+        win = widget.window()
+        if win is not None:
+            return bool(win.windowState() & Qt.WindowMinimized)
+    except RuntimeError:
+        return False
+    return False
+
+
+def _fmt_lrc_timestamp(time_ms: int) -> str:
+    total_ms = max(0, int(time_ms))
+    total_s, ms = divmod(total_ms, 1000)
+    mins, secs = divmod(total_s, 60)
+    return f"{mins:02d}:{secs:02d}.{ms // 10:02d}"
+
+
+def _format_sample_rate_compact(sample_rate: int | float | str | None) -> str:
+    if sample_rate is None:
+        return ""
+    if isinstance(sample_rate, str):
+        clean = sample_rate.strip()
+        if not clean:
+            return ""
+        if any(ch.isalpha() for ch in clean):
+            return clean.replace(" kHz", "kHz").replace(" MHz", "MHz")
+        try:
+            sample_rate = float(clean)
+        except ValueError:
+            return clean
+    try:
+        sr_val = float(sample_rate)
+    except (TypeError, ValueError):
+        return ""
+    if sr_val <= 0:
+        return ""
+    if sr_val >= 1_000_000:
+        return f"{sr_val / 1_000_000.0:.2f}MHz"
+    khz = sr_val / 1000.0 if sr_val >= 1000 else sr_val
+    return f"{int(round(khz))}kHz" if abs(khz - round(khz)) < 0.05 else f"{khz:.1f}kHz"
+
+
+def _format_bit_depth_compact(bit_depth: int | float | str | None) -> str:
+    if bit_depth is None:
+        return ""
+    if isinstance(bit_depth, str):
+        clean = bit_depth.strip()
+        if not clean:
+            return ""
+        if "bit" in clean.lower():
+            return clean.replace(" bit", "bit").replace(" BIT", "bit")
+        try:
+            bit_depth = int(float(clean))
+        except ValueError:
+            return clean
+    try:
+        bd_i = int(round(float(bit_depth)))
+    except (TypeError, ValueError):
+        return ""
+    return f"{bd_i}bit" if bd_i > 0 else ""
+
+
+def _format_bitrate_compact(bitrate: int | float | str | None) -> str:
+    if bitrate is None:
+        return ""
+    if isinstance(bitrate, str):
+        clean = bitrate.strip()
+        if not clean:
+            return ""
+        if clean.isdigit():
+            val = int(clean)
+            kbps = int(round(val / 1000.0)) if val > 20000 else val
+            return f"{kbps} kbps" if kbps > 0 else ""
+        return clean
+    try:
+        br_val = float(bitrate)
+    except (TypeError, ValueError):
+        return ""
+    if br_val <= 0:
+        return ""
+    kbps = int(round(br_val / 1000.0)) if br_val > 20000 else int(round(br_val))
+    return f"{kbps} kbps" if kbps > 0 else ""
+
+
+def _format_dynamic_range_compact(dynamic_range: int | float | str | None) -> str:
+    if dynamic_range is None:
+        return ""
+    if isinstance(dynamic_range, str):
+        clean = dynamic_range.strip()
+        if not clean:
+            return ""
+        if clean.upper().startswith("DR"):
+            return clean.upper()
+        try:
+            dynamic_range = float(clean)
+        except ValueError:
+            return clean
+    try:
+        dr_i = int(round(float(dynamic_range)))
+    except (TypeError, ValueError):
+        return ""
+    return f"DR{dr_i}" if dr_i > 0 else ""
 
 
 def _primary_fg() -> str:
@@ -192,55 +331,542 @@ def _quality_telemetry_fields(detail: Any) -> dict[str, str]:
 def _badge_palette(spec_text: str) -> tuple[QColor, QColor]:
     upper = str(spec_text or "").upper()
     if any(tok in upper for tok in ("DSD", "DSF", "DFF", "SACD")):
-        fg = QColor(studio_theme.token("warn"))
-        bg = QColor(studio_theme.token("warn_bg"))
+        bg_hex = studio_theme.token("warn_bg")
+        fg_hex = _ensure_fg_contrast(studio_theme.token("warn"), bg_hex, min_ratio=4.55)
+        fg = QColor(fg_hex)
+        bg = QColor(bg_hex)
         bg.setAlpha(240)
         return fg, bg
     if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES")):
-        fg = QColor(studio_theme.token("text"))
-        bg = QColor(studio_theme.token("card2"))
+        bg_hex = studio_theme.token("card2")
+        fg_hex = _ensure_fg_contrast(studio_theme.token("text"), bg_hex, min_ratio=4.55)
+        fg = QColor(fg_hex)
+        bg = QColor(bg_hex)
         bg.setAlpha(240)
         return fg, bg
-    fg = QColor(studio_theme.token("text"))
-    bg = QColor(studio_theme.token("card"))
+    bg_hex = studio_theme.token("card")
+    fg_hex = _ensure_fg_contrast(studio_theme.token("text"), bg_hex, min_ratio=4.55)
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
     bg.setAlpha(240)
     return fg, bg
 
 
-class _AlbumCoverFrame(QWidget):
-    """Crisp Hi-Res album cover artwork widget with theme-adaptive vinyl disc & spec badge."""
+class HiFiSpecRibbon(QFrame):
+    """Clickable live audiophile signal pill ribbon for detail and now-playing headers."""
+
+    open_hifi_console_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setFixedSize(220, 220)
+        self.setObjectName("hifiSpecRibbon")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+        self._shut: bool = False
+        self._unbind_theme: Any = None
+        self._pill_buttons: list[QPushButton] = []
+        self._telemetry: dict[str, Any] = {
+            "bit_perfect": True,
+            "output_mode": "WASAPI 独占",
+            "sample_spec": "24bit / 96kHz",
+            "bitrate": "2864 kbps",
+            "dynamic_range": "DR13",
+            "device": "HD 490 PRO",
+            "extra_pills": (),
+        }
+        self._effective_colors: dict[str, str] = {}
+
+        self._flow = FlowLayout(self, spacing=6)
+        self._flow.setContentsMargins(8, 6, 8, 6)
+
+        self._rebuild_pills()
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
+
+    def telemetry(self) -> dict[str, Any]:
+        return dict(self._telemetry)
+
+    def pills(self) -> list[str]:
+        return [btn.text() for btn in self._pill_buttons]
+
+    def pill_buttons(self) -> list[QPushButton]:
+        return list(self._pill_buttons)
+
+    def effective_colors(self) -> dict[str, str]:
+        return dict(self._effective_colors)
+
+    def set_telemetry(
+        self,
+        *,
+        bit_perfect: bool | None = None,
+        output_mode: str | None = None,
+        sample_spec: str | None = None,
+        bit_depth: int | float | str | None = None,
+        sample_rate: int | float | str | None = None,
+        bitrate: int | float | str | None = None,
+        dynamic_range: int | float | str | None = None,
+        device: str | None = None,
+        codec: str | None = None,
+        extra_pills: Sequence[str] | None = None,
+    ) -> None:
+        """Update displayed live audiophile signal pills and refresh styling."""
+        if bit_perfect is not None:
+            self._telemetry["bit_perfect"] = bool(bit_perfect)
+        if output_mode is not None:
+            self._telemetry["output_mode"] = str(output_mode).strip()
+        if sample_spec is not None:
+            self._telemetry["sample_spec"] = str(sample_spec).strip()
+        elif bit_depth is not None or sample_rate is not None or codec is not None:
+            bd_s = _format_bit_depth_compact(bit_depth)
+            sr_s = _format_sample_rate_compact(sample_rate)
+            codec_s = str(codec or "").strip().upper()
+            if codec_s.startswith("DSD"):
+                self._telemetry["sample_spec"] = f"{codec_s} / {sr_s}" if sr_s else codec_s
+            elif bd_s and sr_s:
+                self._telemetry["sample_spec"] = f"{bd_s} / {sr_s}"
+            elif sr_s:
+                self._telemetry["sample_spec"] = sr_s
+            elif bd_s:
+                self._telemetry["sample_spec"] = bd_s
+            elif codec_s:
+                self._telemetry["sample_spec"] = codec_s
+        if bitrate is not None:
+            self._telemetry["bitrate"] = _format_bitrate_compact(bitrate)
+        if dynamic_range is not None:
+            self._telemetry["dynamic_range"] = _format_dynamic_range_compact(dynamic_range)
+        if device is not None:
+            self._telemetry["device"] = str(device).strip()
+        if extra_pills is not None:
+            self._telemetry["extra_pills"] = tuple(str(p).strip() for p in extra_pills if str(p).strip())
+
+        self._rebuild_pills()
+        self.apply_theme()
+
+    update_telemetry = set_telemetry
+
+    def set_from_detail(
+        self,
+        detail: Any,
+        *,
+        bit_perfect: bool | None = None,
+        output_mode: str | None = None,
+        dynamic_range: int | float | str | None = None,
+        device: str | None = None,
+    ) -> None:
+        """Populate ribbon pills from a HiResAlbumDetail or track telemetry object."""
+        tel = _quality_telemetry_fields(detail)
+        bd_s = _format_bit_depth_compact(tel.get("bit_depth"))
+        sr_s = _format_sample_rate_compact(tel.get("sample_rate"))
+        fmt_s = str(tel.get("format") or "").strip().upper()
+        if fmt_s.startswith("DSD"):
+            sample_spec = f"{fmt_s} / {sr_s}" if sr_s else fmt_s
+        elif bd_s and sr_s:
+            sample_spec = f"{bd_s} / {sr_s}"
+        else:
+            sample_spec = bd_s or sr_s or fmt_s or "24bit / 96kHz"
+
+        raw_dr = dynamic_range
+        if raw_dr is None:
+            raw_dr = getattr(detail, "dynamic_range", None) or getattr(detail, "dr", None)
+        if raw_dr is None and not self._telemetry.get("dynamic_range"):
+            raw_dr = "DR13"
+
+        raw_mode = output_mode if output_mode is not None else getattr(detail, "output_mode", None)
+        raw_dev = device if device is not None else getattr(detail, "output_device", None)
+
+        self.set_telemetry(
+            bit_perfect=bit_perfect,
+            output_mode=raw_mode,
+            sample_spec=sample_spec,
+            bitrate=tel.get("bitrate", ""),
+            dynamic_range=raw_dr,
+            device=raw_dev,
+        )
+
+    def _ordered_pill_specs(self) -> list[tuple[str, bool]]:
+        specs: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+
+        def _add(label: str, accent: bool = False) -> None:
+            clean = str(label or "").strip()
+            if not clean:
+                return
+            key = clean.casefold()
+            if key in seen:
+                return
+            seen.add(key)
+            specs.append((clean, accent))
+
+        if self._telemetry.get("bit_perfect"):
+            _add("Bit-Perfect", accent=True)
+        out_mode = str(self._telemetry.get("output_mode") or "").strip()
+        if out_mode:
+            _add(out_mode, accent=not specs)
+        _add(str(self._telemetry.get("sample_spec") or ""), accent=False)
+        _add(str(self._telemetry.get("bitrate") or ""), accent=False)
+        _add(str(self._telemetry.get("dynamic_range") or ""), accent=False)
+        _add(str(self._telemetry.get("device") or ""), accent=False)
+        for extra in self._telemetry.get("extra_pills") or ():
+            _add(str(extra), accent=False)
+        return specs
+
+    def _clear_pills(self) -> None:
+        while self._flow.count():
+            item = self._flow.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                retire_layout_widget(w, None)
+        self._pill_buttons.clear()
+
+    def _rebuild_pills(self) -> None:
+        self._clear_pills()
+        for label, is_accent in self._ordered_pill_specs():
+            btn = QPushButton(label, self)
+            btn.setFont(mono_font(8.0, bold=True))
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(24)
+            btn.setProperty("hifi_accent", bool(is_accent))
+            btn.setToolTip("打开 HiFi 音频控制台")
+            btn.clicked.connect(self.open_hifi_console_requested.emit)
+            self._flow.addWidget(btn)
+            self._pill_buttons.append(btn)
+
+    def apply_theme(self, *_args) -> None:
+        if self._shut:
+            return
+        frame_bg = studio_theme.token("input")
+        border = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        pill_bg = studio_theme.token("card2")
+        hover_bg = studio_theme.token("hover")
+        pressed_bg = studio_theme.token("pressed")
+        accent_bg = studio_theme.token("accent_bg")
+
+        pill_fg = _ensure_fg_contrast(
+            studio_theme.token("text"),
+            (pill_bg, hover_bg, pressed_bg),
+            min_ratio=4.55,
+        )
+        accent_fg = _ensure_fg_contrast(
+            studio_theme.token("accent"),
+            (accent_bg, hover_bg, pressed_bg),
+            min_ratio=4.55,
+        )
+        self._effective_colors = {
+            "bg": frame_bg,
+            "border": border,
+            "border_strong": border_strong,
+            "pill_bg": pill_bg,
+            "pill_fg": pill_fg,
+            "accent_pill_bg": accent_bg,
+            "accent_pill_fg": accent_fg,
+            "hover_bg": hover_bg,
+        }
+
+        self.setStyleSheet(
+            f"QFrame#hifiSpecRibbon {{ background: {frame_bg}; "
+            f"border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        accent_qss = (
+            f"QPushButton {{ background: {accent_bg}; color: {accent_fg}; "
+            f"border: 1px solid {border_strong}; border-radius: 12px; "
+            "padding: 2px 10px; }"
+            f"QPushButton:hover {{ background: {hover_bg}; border-color: {border_strong}; }}"
+            f"QPushButton:pressed {{ background: {pressed_bg}; }}"
+        )
+        normal_qss = (
+            f"QPushButton {{ background: {pill_bg}; color: {pill_fg}; "
+            f"border: 1px solid {border}; border-radius: 12px; "
+            "padding: 2px 10px; }"
+            f"QPushButton:hover {{ background: {hover_bg}; border-color: {border_strong}; }}"
+            f"QPushButton:pressed {{ background: {pressed_bg}; }}"
+        )
+        for btn in self._pill_buttons:
+            try:
+                btn.setStyleSheet(accent_qss if btn.property("hifi_accent") else normal_qss)
+            except RuntimeError:
+                pass
+        self.update()
+
+    _apply_theme = apply_theme
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.open_hifi_console_requested.emit()
+        super().mouseReleaseEvent(event)
+
+    def shutdown(self) -> None:
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        self._unbind_theme = None
+        try:
+            self._clear_pills()
+        except RuntimeError:
+            pass
+
+
+class HiFiCoverVinylWidget(QWidget):
+    """Artwork widget supporting smooth spinning vinyl presentation and HD square cover toggle.
+
+    Guarantees zero active timers whenever paused, hidden, minimized, in square mode,
+    or when reduced motion is enabled.
+    """
+
+    mode_changed = Signal(str)  # "vinyl" | "square"
+
+    _SPIN_INTERVAL_MS: int = 33
+    _SPIN_DEG_PER_SEC: float = 22.0
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        mode: str = "vinyl",
+        size: int = 220,
+        show_mode_toggle: bool = True,
+    ):
+        super().__init__(parent)
+        self._shut: bool = False
+        self._unbind_theme: Any = None
         self._pixmap: QPixmap | None = None
         self._title: str = ""
         self._artist: str = ""
         self._badge: str = ""
+        self._mode: str = "vinyl" if str(mode or "vinyl").strip().lower() == "vinyl" else "square"
+        self._playing: bool = False
+        self._reduced_motion_override: bool = False
+        self._angle_deg: float = 0.0
+        self._last_tick_ts: float = 0.0
+        self._spin_timer: QTimer | None = None
+        self._show_mode_toggle: bool = bool(show_mode_toggle)
+
+        side = max(128, int(size))
+        self.setFixedSize(side, side)
+
+        self.mode_toggle_btn = QPushButton(self)
+        self.mode_toggle_btn.setObjectName("hifiCoverModeToggle")
+        self.mode_toggle_btn.setFont(mono_font(7.6, bold=True))
+        self.mode_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.mode_toggle_btn.setToolTip("切换黑胶或封面视图")
+        self.mode_toggle_btn.clicked.connect(self.toggle_mode)
+        self.mode_toggle_btn.setVisible(self._show_mode_toggle)
+
+        self._sync_toggle_copy()
+        self._position_toggle_btn()
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str, *, emit: bool = False) -> None:
+        normalized = "vinyl" if str(mode or "").strip().lower() == "vinyl" else "square"
+        changed = normalized != self._mode
+        self._mode = normalized
+        self._sync_toggle_copy()
+        self._sync_spin_timer()
+        self.update()
+        if emit and changed:
+            self.mode_changed.emit(self._mode)
+
+    def toggle_mode(self) -> str:
+        nxt = "square" if self._mode == "vinyl" else "vinyl"
+        self.set_mode(nxt, emit=True)
+        return self._mode
+
+    def is_playing(self) -> bool:
+        return self._playing
+
+    def set_playing(self, playing: bool) -> None:
+        flag = bool(playing)
+        if self._playing != flag:
+            self._playing = flag
+            self.update()
+        self._sync_spin_timer()
+
+    def set_reduced_motion(self, reduced: bool) -> None:
+        self._reduced_motion_override = bool(reduced)
+        self._sync_spin_timer()
+
+    def refresh_motion_state(self) -> None:
+        """Re-evaluate reduced-motion and visibility state to sync spin timer immediately."""
+        self._sync_spin_timer()
+
+    def is_reduced_motion(self) -> bool:
+        return _is_reduced_motion_active(self)
+
+    def angle_deg(self) -> float:
+        return self._angle_deg
+
+    def is_spinning(self) -> bool:
+        if self._spin_timer is not None and not self._should_spin():
+            self._stop_spin_timer()
+            return False
+        return self._spin_timer is not None and self._spin_timer.isActive()
+
+    def active_timer_count(self) -> int:
+        count = 0
+        for timer in self.findChildren(QTimer):
+            try:
+                if timer.isActive():
+                    count += 1
+            except RuntimeError:
+                pass
+        return count
 
     def set_cover_size(self, px: int) -> None:
         side = max(128, int(px))
         if self.width() != side or self.height() != side:
             self.setFixedSize(side, side)
+            self._position_toggle_btn()
             self.update()
 
-    def set_artwork(self, pixmap: QPixmap | None, *, title: str = "", artist: str = "", badge: str = "") -> None:
+    def set_artwork(
+        self,
+        pixmap: QPixmap | None,
+        *,
+        title: str = "",
+        artist: str = "",
+        badge: str = "",
+    ) -> None:
         self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
         self._title = title
         self._artist = artist
         self._badge = badge
         self.update()
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+    def _sync_toggle_copy(self) -> None:
+        self.mode_toggle_btn.setText("封面" if self._mode == "vinyl" else "黑胶")
+        self._position_toggle_btn()
 
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, 14.0, 14.0)
-        p.setClipPath(clip)
+    def _position_toggle_btn(self) -> None:
+        if not self._show_mode_toggle:
+            return
+        btn_h = 22
+        fm = QFontMetrics(self.mode_toggle_btn.font())
+        btn_w = max(44, fm.horizontalAdvance(self.mode_toggle_btn.text()) + 16)
+        self.mode_toggle_btn.setFixedSize(btn_w, btn_h)
+        margin = 8
+        self.mode_toggle_btn.move(
+            max(margin, self.width() - btn_w - margin),
+            max(margin, self.height() - btn_h - margin),
+        )
 
+    def _should_spin(self) -> bool:
+        if self._shut:
+            return False
+        if self._mode != "vinyl" or not self._playing:
+            return False
+        if not self.isVisible() or _widget_window_is_minimized(self):
+            return False
+        if _is_reduced_motion_active(self):
+            return False
+        return True
+
+    def _stop_spin_timer(self) -> None:
+        timer = self._spin_timer
+        self._spin_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.setParent(None)
+                timer.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _sync_spin_timer(self) -> None:
+        if self._should_spin():
+            if self._spin_timer is None:
+                timer = QTimer(self)
+                timer.setTimerType(Qt.CoarseTimer)
+                timer.setInterval(self._SPIN_INTERVAL_MS)
+                timer.timeout.connect(self._on_spin_tick)
+                self._spin_timer = timer
+            if not self._spin_timer.isActive():
+                self._last_tick_ts = time.monotonic()
+                self._spin_timer.start()
+        else:
+            self._stop_spin_timer()
+
+    def _on_spin_tick(self) -> None:
+        if not self._should_spin():
+            self._stop_spin_timer()
+            return
+        now = time.monotonic()
+        dt = max(0.008, min(0.1, now - self._last_tick_ts)) if self._last_tick_ts > 0 else 0.033
+        self._last_tick_ts = now
+        self._angle_deg = (self._angle_deg + dt * self._SPIN_DEG_PER_SEC) % 360.0
+        self.update()
+
+    def apply_theme(self, *_args) -> None:
+        if self._shut:
+            return
+        bg = studio_theme.token("card2")
+        hover_bg = studio_theme.token("hover")
+        pressed_bg = studio_theme.token("pressed")
+        border = studio_theme.token("border_strong")
+        fg = _ensure_fg_contrast(
+            studio_theme.token("text"),
+            (bg, hover_bg, pressed_bg),
+            min_ratio=4.55,
+        )
+        self.mode_toggle_btn.setStyleSheet(
+            f"QPushButton#hifiCoverModeToggle {{ background: {bg}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 11px; padding: 1px 7px; }}"
+            f"QPushButton#hifiCoverModeToggle:hover {{ background: {hover_bg}; }}"
+            f"QPushButton#hifiCoverModeToggle:pressed {{ background: {pressed_bg}; }}"
+        )
+        self._sync_spin_timer()
+        self.update()
+
+    _apply_theme = apply_theme
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._position_toggle_btn()
+        self._sync_spin_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_spin_timer()
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_spin_timer()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_toggle_btn()
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._stop_spin_timer()
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        self._unbind_theme = None
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_spin_timer()
+        super().closeEvent(event)
+
+    def _paint_card_backdrop(self, p: QPainter, rect: QRectF) -> None:
+        c_top = QColor(studio_theme.token("card2"))
+        c_mid = QColor(studio_theme.token("card"))
+        c_bot = QColor(studio_theme.token("surface"))
+        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        grad.setColorAt(0.0, c_top)
+        grad.setColorAt(0.55, c_mid)
+        grad.setColorAt(1.0, c_bot)
+        p.fillRect(rect, grad)
+
+    def _paint_square_mode(self, p: QPainter, rect: QRectF) -> None:
         if self._pixmap is not None and not self._pixmap.isNull():
             scaled = self._pixmap.scaled(
                 int(rect.width() * self.devicePixelRatioF()),
@@ -252,71 +878,204 @@ class _AlbumCoverFrame(QWidget):
             sx = (scaled.width() / self.devicePixelRatioF() - rect.width()) / 2.0
             sy = (scaled.height() / self.devicePixelRatioF() - rect.height()) / 2.0
             p.drawPixmap(QPointF(rect.x() - sx, rect.y() - sy), scaled)
-        else:
-            c_top = QColor(studio_theme.token("card2"))
-            c_mid = QColor(studio_theme.token("card"))
-            c_bot = QColor(studio_theme.token("surface"))
-            grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            grad.setColorAt(0.0, c_top)
-            grad.setColorAt(0.55, c_mid)
-            grad.setColorAt(1.0, c_bot)
-            p.fillRect(rect, grad)
+            return
 
-            # Theme-adaptive monochrome vinyl disc motif (zero hardcoded hex / zero cyan)
-            side = min(rect.width(), rect.height())
-            disc_r = side * 0.285
-            cx, cy = rect.center().x(), rect.center().y() - side * 0.055
-            text_col = QColor(studio_theme.token("text"))
-            muted_col = QColor(studio_theme.token("muted"))
-            rim_col = QColor(studio_theme.token("console_rim"))
-            disc_fill = (
-                QColor(studio_theme.token("bg"))
-                if studio_theme.is_dark
-                else QColor(studio_theme.token("card2")).darker(108)
+        self._paint_card_backdrop(p, rect)
+        side = min(rect.width(), rect.height())
+        disc_r = side * 0.285
+        cx, cy = rect.center().x(), rect.center().y() - side * 0.055
+        text_col = QColor(studio_theme.token("text"))
+        muted_col = QColor(studio_theme.token("muted"))
+        rim_col = QColor(studio_theme.token("console_rim"))
+        disc_fill = (
+            QColor(studio_theme.token("bg"))
+            if studio_theme.is_dark
+            else QColor(studio_theme.token("card2")).darker(108)
+        )
+        outer_pen = QColor(text_col)
+        outer_pen.setAlpha(44 if studio_theme.is_dark else 58)
+        p.setPen(QPen(outer_pen, 1.0))
+        p.setBrush(disc_fill)
+        p.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
+        groove_pen = QColor(muted_col)
+        groove_pen.setAlpha(40 if studio_theme.is_dark else 54)
+        p.setPen(QPen(groove_pen, 1.0))
+        p.setBrush(Qt.NoBrush)
+        for ratio in (0.75, 0.56, 0.375):
+            p.drawEllipse(QPointF(cx, cy), disc_r * ratio, disc_r * ratio)
+        hub_pen = QColor(text_col)
+        hub_pen.setAlpha(140)
+        p.setPen(QPen(hub_pen, 1.0))
+        p.setBrush(rim_col)
+        p.drawEllipse(QPointF(cx, cy), max(6.0, disc_r * 0.16), max(6.0, disc_r * 0.16))
+        p.setPen(Qt.NoPen)
+        p.setBrush(disc_fill)
+        p.drawEllipse(QPointF(cx, cy), max(2.2, disc_r * 0.05), max(2.2, disc_r * 0.05))
+
+        p.setPen(text_col)
+        f = QFont(self.font())
+        f.setPointSizeF(9.8 if side >= 190 else 8.8)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        title_box = QRectF(12, rect.bottom() - 48, rect.width() - 24, 22)
+        p.drawText(
+            title_box,
+            Qt.AlignCenter,
+            fm.elidedText(self._title or "Hi-Res Master", Qt.ElideRight, int(title_box.width())),
+        )
+        p.setPen(muted_col)
+        f2 = QFont(self.font())
+        f2.setPointSizeF(8.3 if side >= 190 else 7.8)
+        p.setFont(f2)
+        fm2 = p.fontMetrics()
+        art_box = QRectF(12, rect.bottom() - 26, rect.width() - 24, 18)
+        p.drawText(
+            art_box,
+            Qt.AlignCenter,
+            fm2.elidedText(self._artist or "Lossless Audio", Qt.ElideRight, int(art_box.width())),
+        )
+
+    def _paint_vinyl_mode(self, p: QPainter, rect: QRectF) -> None:
+        self._paint_card_backdrop(p, rect)
+        side = min(rect.width(), rect.height())
+        cx, cy = rect.center().x(), rect.center().y()
+        disc_r = side * 0.42
+
+        text_col = QColor(studio_theme.token("text"))
+        muted_col = QColor(studio_theme.token("muted"))
+        rim_col = QColor(studio_theme.token("console_rim"))
+        disc_dark = (
+            QColor(studio_theme.token("bg"))
+            if studio_theme.is_dark
+            else QColor(studio_theme.token("text"))
+        )
+        disc_edge = QColor(studio_theme.token("border_strong"))
+
+        # Platter body
+        p.setPen(QPen(disc_edge, 1.4))
+        p.setBrush(disc_dark)
+        p.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
+
+        # Concentric micro-grooves
+        groove_c = QColor(rim_col)
+        groove_c.setAlpha(38 if studio_theme.is_dark else 48)
+        p.setPen(QPen(groove_c, 0.9))
+        p.setBrush(Qt.NoBrush)
+        for ratio in (0.93, 0.87, 0.81, 0.75):
+            p.drawEllipse(QPointF(cx, cy), disc_r * ratio, disc_r * ratio)
+
+        # Diagonal specular vinyl sheen arc
+        sheen_c = QColor(rim_col)
+        sheen_c.setAlpha(46 if studio_theme.is_dark else 38)
+        p.setPen(QPen(sheen_c, 2.0, Qt.SolidLine, Qt.RoundCap))
+        sheen_box = QRectF(cx - disc_r * 0.88, cy - disc_r * 0.88, disc_r * 1.76, disc_r * 1.76)
+        p.drawArc(sheen_box, 35 * 16, 48 * 16)
+        p.drawArc(sheen_box, 215 * 16, 48 * 16)
+
+        # Rotating inner artwork label
+        label_r = disc_r * 0.65
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(self._angle_deg)
+
+        label_rect = QRectF(-label_r, -label_r, label_r * 2.0, label_r * 2.0)
+        label_clip = QPainterPath()
+        label_clip.addEllipse(label_rect)
+        p.setClipPath(label_clip)
+
+        if self._pixmap is not None and not self._pixmap.isNull():
+            dpr = self.devicePixelRatioF()
+            scaled = self._pixmap.scaled(
+                max(1, int(math.ceil(label_rect.width() * dpr))),
+                max(1, int(math.ceil(label_rect.height() * dpr))),
+                Qt.KeepAspectRatioByExpanding,
+                Qt.SmoothTransformation,
             )
-            outer_pen = QColor(text_col)
-            outer_pen.setAlpha(44 if studio_theme.is_dark else 58)
-            p.setPen(QPen(outer_pen, 1.0))
-            p.setBrush(disc_fill)
-            p.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
-            groove_pen = QColor(muted_col)
-            groove_pen.setAlpha(40 if studio_theme.is_dark else 54)
-            p.setPen(QPen(groove_pen, 1.0))
-            p.setBrush(Qt.NoBrush)
-            for ratio in (0.75, 0.56, 0.375):
-                p.drawEllipse(QPointF(cx, cy), disc_r * ratio, disc_r * ratio)
-            hub_pen = QColor(text_col)
-            hub_pen.setAlpha(140)
-            p.setPen(QPen(hub_pen, 1.0))
-            p.setBrush(rim_col)
-            p.drawEllipse(QPointF(cx, cy), max(6.0, disc_r * 0.16), max(6.0, disc_r * 0.16))
-            p.setPen(Qt.NoPen)
-            p.setBrush(disc_fill)
-            p.drawEllipse(QPointF(cx, cy), max(2.2, disc_r * 0.05), max(2.2, disc_r * 0.05))
+            scaled.setDevicePixelRatio(dpr)
+            sx = (scaled.width() / dpr - label_rect.width()) / 2.0
+            sy = (scaled.height() / dpr - label_rect.height()) / 2.0
+            p.drawPixmap(QPointF(label_rect.x() - sx, label_rect.y() - sy), scaled)
+        else:
+            grad = QLinearGradient(label_rect.topLeft(), label_rect.bottomRight())
+            grad.setColorAt(0.0, QColor(studio_theme.token("accent_bg")))
+            grad.setColorAt(1.0, QColor(studio_theme.token("card2")))
+            p.fillRect(label_rect, grad)
 
-            p.setPen(text_col)
-            f = QFont(self.font())
-            f.setPointSizeF(9.8 if side >= 190 else 8.8)
-            f.setBold(True)
-            p.setFont(f)
+            fg_hex = _ensure_fg_contrast(
+                studio_theme.token("text"),
+                (studio_theme.token("accent_bg"), studio_theme.token("card2")),
+                min_ratio=4.55,
+            )
+            p.setPen(QColor(fg_hex))
+            lf = QFont(self.font())
+            lf.setPointSizeF(8.4 if side >= 190 else 7.4)
+            lf.setBold(True)
+            p.setFont(lf)
             fm = p.fontMetrics()
-            title_box = QRectF(12, rect.bottom() - 46, rect.width() - 24, 22)
+            top_txt = QRectF(-label_r * 0.8, -label_r * 0.66, label_r * 1.6, 20.0)
             p.drawText(
-                title_box,
+                top_txt,
                 Qt.AlignCenter,
-                fm.elidedText(self._title or "Hi-Res Master", Qt.ElideRight, int(title_box.width())),
+                fm.elidedText(self._title or "Hi-Res Vinyl", Qt.ElideRight, int(top_txt.width())),
             )
             p.setPen(muted_col)
-            f2 = QFont(self.font())
-            f2.setPointSizeF(8.3 if side >= 190 else 7.8)
-            p.setFont(f2)
+            lf2 = QFont(self.font())
+            lf2.setPointSizeF(7.2 if side >= 190 else 6.6)
+            p.setFont(lf2)
             fm2 = p.fontMetrics()
-            art_box = QRectF(12, rect.bottom() - 24, rect.width() - 24, 18)
+            bot_txt = QRectF(-label_r * 0.8, label_r * 0.24, label_r * 1.6, 18.0)
             p.drawText(
-                art_box,
+                bot_txt,
                 Qt.AlignCenter,
-                fm2.elidedText(self._artist or "Lossless Audio", Qt.ElideRight, int(art_box.width())),
+                fm2.elidedText(self._artist or "Lossless", Qt.ElideRight, int(bot_txt.width())),
             )
+
+        p.setClipping(False)
+        p.setPen(QPen(rim_col, 1.1))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(label_rect)
+
+        # Center spindle collar & hole
+        hub_r = max(6.5, disc_r * 0.13)
+        p.setPen(QPen(text_col, 0.9))
+        p.setBrush(rim_col)
+        p.drawEllipse(QPointF(0.0, 0.0), hub_r, hub_r)
+        p.setPen(Qt.NoPen)
+        p.setBrush(disc_dark)
+        p.drawEllipse(QPointF(0.0, 0.0), max(2.6, disc_r * 0.05), max(2.6, disc_r * 0.05))
+        p.restore()
+
+        # Subtle tonearm indicator (engaged when playing, parked when paused)
+        pivot = QPointF(rect.right() - 16.0, rect.top() + 18.0)
+        arm_angle_rad = math.radians(122.0 if self._playing else 104.0)
+        arm_len = side * 0.25
+        tip = QPointF(
+            pivot.x() + math.cos(arm_angle_rad) * arm_len,
+            pivot.y() + math.sin(arm_angle_rad) * arm_len,
+        )
+        arm_pen = QColor(rim_col)
+        arm_pen.setAlpha(180 if studio_theme.is_dark else 200)
+        p.setPen(QPen(arm_pen, 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(pivot, tip)
+        p.setPen(QPen(disc_edge, 1.0))
+        p.setBrush(rim_col)
+        p.drawEllipse(pivot, 5.0, 5.0)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 14.0, 14.0)
+        p.setClipPath(clip)
+
+        if self._mode == "vinyl":
+            self._paint_vinyl_mode(p, rect)
+        else:
+            self._paint_square_mode(p, rect)
 
         if self._badge:
             badge_text = self._badge[:20]
@@ -339,6 +1098,265 @@ class _AlbumCoverFrame(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(rect, 14.0, 14.0)
         p.end()
+
+
+# Backward-compatible alias for earlier callers/tests expecting _AlbumCoverFrame.
+_AlbumCoverFrame = HiFiCoverVinylWidget
+
+
+class _BilingualLyricRow(QFrame):
+    """Single clickable timestamped bilingual lyric row with WCAG >= 4.5:1 contrast across 4 themes."""
+
+    clicked = Signal(int)
+
+    def __init__(
+        self,
+        time_ms: int,
+        text: str,
+        translation: str = "",
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._time_ms = max(0, int(time_ms))
+        self._text = str(text or "").strip()
+        self._translation = str(translation or "").strip()
+        self._active = False
+        self._effective_colors: dict[str, str] = {}
+
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击跳转此句歌词")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(10)
+
+        self.time_lbl = QLabel(_fmt_lrc_timestamp(self._time_ms), self)
+        self.time_lbl.setFont(mono_font(8.0))
+        self.time_lbl.setProperty("role", "muted")
+        self.time_lbl.setFixedWidth(56)
+        self.time_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        lay.addWidget(self.time_lbl, 0, Qt.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+
+        self.orig_lbl = QLabel(self._text, self)
+        self.orig_lbl.setWordWrap(True)
+        self.orig_lbl.setMinimumWidth(0)
+        text_col.addWidget(self.orig_lbl)
+
+        self.trans_lbl: QLabel | None = None
+        if self._translation:
+            t_lbl = QLabel(self._translation, self)
+            t_lbl.setProperty("role", "muted")
+            t_lbl.setWordWrap(True)
+            t_lbl.setMinimumWidth(0)
+            tf = QFont(self.font())
+            tf.setPointSizeF(max(8.2, tf.pointSizeF() - 0.6))
+            t_lbl.setFont(tf)
+            self.trans_lbl = t_lbl
+            text_col.addWidget(t_lbl)
+
+        lay.addLayout(text_col, 1)
+        self.refresh_theme()
+
+    @property
+    def time_ms(self) -> int:
+        return self._time_ms
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def effective_colors(self) -> dict[str, str]:
+        return dict(self._effective_colors)
+
+    def set_active(self, active: bool) -> None:
+        flag = bool(active)
+        if self._active == flag:
+            return
+        self._active = flag
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        card_bg = studio_theme.token("card")
+        sel_bg = studio_theme.token("sel")
+        hover_bg = studio_theme.token("hover")
+        bg = sel_bg if self._active else card_bg
+        accent_bar = studio_theme.token("border_strong")
+
+        orig_fg = _ensure_fg_contrast(
+            studio_theme.token("text"),
+            (bg, card_bg, sel_bg, hover_bg),
+            min_ratio=4.55,
+        )
+        muted_fg = _ensure_fg_contrast(
+            studio_theme.token("muted"),
+            (bg, card_bg, sel_bg, hover_bg),
+            min_ratio=4.55,
+        )
+        self._effective_colors = {
+            "bg": bg,
+            "orig_fg": orig_fg,
+            "trans_fg": muted_fg,
+            "time_fg": muted_fg,
+        }
+
+        if self._active:
+            self.setStyleSheet(
+                f"QFrame {{ background: {sel_bg}; border: none; "
+                f"border-left: 3px solid {accent_bar}; border-radius: 8px; }}"
+            )
+        else:
+            self.setStyleSheet("QFrame { background: transparent; border: none; border-radius: 8px; }")
+
+        f = QFont(self.font())
+        f.setBold(self._active)
+        self.orig_lbl.setFont(f)
+        self.orig_lbl.setStyleSheet(_qss_label(orig_fg))
+        self.time_lbl.setStyleSheet(_qss_label(muted_fg))
+        if self.trans_lbl is not None:
+            self.trans_lbl.setStyleSheet(_qss_label(muted_fg))
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit(self._time_ms)
+        super().mouseReleaseEvent(event)
+
+
+class HiFiBilingualLyricsPanel(StudioCard):
+    """High-precision bilingual synced lyrics card with 4-theme WCAG >= 4.5:1 contrast."""
+
+    lyric_seek_requested = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent, padding=(14, 12, 14, 12), spacing=8)
+        self._shut: bool = False
+        self._unbind_theme: Any = None
+        self._rows: list[_BilingualLyricRow] = []
+        self._active_idx: int = -1
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        self.title_lbl = QLabel("双语同步歌词", self)
+        self.title_lbl.setProperty("role", "section")
+        head.addWidget(self.title_lbl)
+
+        self.count_lbl = QLabel("0 句", self)
+        self.count_lbl.setProperty("role", "muted")
+        head.addWidget(self.count_lbl)
+        head.addStretch(1)
+        self.body_layout().addLayout(head)
+
+        self._rows_box = QVBoxLayout()
+        self._rows_box.setContentsMargins(0, 0, 0, 0)
+        self._rows_box.setSpacing(2)
+        self.body_layout().addLayout(self._rows_box)
+
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
+
+    def lyric_rows(self) -> list[_BilingualLyricRow]:
+        return list(self._rows)
+
+    def active_index(self) -> int:
+        return self._active_idx
+
+    def _clear_rows(self) -> None:
+        while self._rows_box.count():
+            item = self._rows_box.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                retire_layout_widget(w, None)
+        self._rows.clear()
+        self._active_idx = -1
+
+    def set_bilingual_lrc(
+        self,
+        original_lrc: str,
+        translation_lrc: str = "",
+        *,
+        tolerance_ms: int = 350,
+    ) -> list[dict[str, Any]]:
+        merged = merge_bilingual_lrc(original_lrc, translation_lrc, tolerance_ms=tolerance_ms)
+        self.set_lyric_rows(merged)
+        return merged
+
+    def set_lyric_rows(self, rows: Sequence[dict[str, Any]]) -> None:
+        self._clear_rows()
+        for entry in rows or ():
+            if not isinstance(entry, dict):
+                continue
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                continue
+            time_ms = int(entry.get("time_ms") or 0)
+            trans = str(entry.get("translation") or "").strip()
+            row = _BilingualLyricRow(time_ms, text, trans, self)
+            row.clicked.connect(self.lyric_seek_requested.emit)
+            self._rows_box.addWidget(row)
+            self._rows.append(row)
+        self.count_lbl.setText(f"{len(self._rows)} 句")
+        if self._rows:
+            self.set_active_index(0)
+
+    def set_active_index(self, index: int) -> None:
+        if not self._rows:
+            self._active_idx = -1
+            return
+        idx = max(-1, min(int(index), len(self._rows) - 1))
+        self._active_idx = idx
+        for pos, row in enumerate(self._rows):
+            row.set_active(pos == idx)
+
+    def set_active_time_ms(self, position_ms: int) -> int:
+        if not self._rows:
+            return -1
+        pos = max(0, int(position_ms))
+        lo, hi = 0, len(self._rows) - 1
+        ans = -1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self._rows[mid].time_ms <= pos:
+                ans = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        self.set_active_index(ans)
+        return ans
+
+    def apply_theme(self, *_args) -> None:
+        if self._shut:
+            return
+        card_bg = studio_theme.token("card")
+        title_fg = _ensure_fg_contrast(studio_theme.token("text"), card_bg, min_ratio=4.55)
+        muted_fg = _ensure_fg_contrast(studio_theme.token("muted"), card_bg, min_ratio=4.55)
+        self.title_lbl.setStyleSheet(_qss_label(title_fg))
+        self.count_lbl.setStyleSheet(_qss_label(muted_fg))
+        for row in self._rows:
+            try:
+                row.refresh_theme()
+            except RuntimeError:
+                pass
+        self.update()
+
+    _apply_theme = apply_theme
+
+    def shutdown(self) -> None:
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        self._unbind_theme = None
+        try:
+            self._clear_rows()
+        except RuntimeError:
+            pass
 
 
 class _TrackRowButton(QFrame):
@@ -405,8 +1423,11 @@ class _TrackRowButton(QFrame):
         self._elide_title()
 
     def refresh_theme(self) -> None:
-        text_c = studio_theme.token("text")
-        muted_c = studio_theme.token("muted")
+        card_bg = studio_theme.token("card")
+        hover_bg = studio_theme.token("hover")
+        card2_bg = studio_theme.token("card2")
+        text_c = _ensure_fg_contrast(studio_theme.token("text"), (card_bg, hover_bg, card2_bg), min_ratio=4.5)
+        muted_c = _ensure_fg_contrast(studio_theme.token("muted"), (card_bg, hover_bg), min_ratio=4.5)
         self._title_lbl.setStyleSheet(_qss_label(text_c))
         muted_qss = _qss_label(muted_c)
         self._num_lbl.setStyleSheet(muted_qss)
@@ -414,7 +1435,7 @@ class _TrackRowButton(QFrame):
         if self._spec_lbl is not None:
             self._spec_lbl.setStyleSheet(
                 f"color: {text_c}; "
-                f"background: {studio_theme.token('card2')}; "
+                f"background: {card2_bg}; "
                 f"border: 1px solid {studio_theme.token('border')}; "
                 "padding: 2px 7px; border-radius: 5px;"
             )
@@ -480,6 +1501,8 @@ class AlbumDetailView(QWidget):
     audition_requested = Signal(object)                 # (detail,)
     quality_changed = Signal(str)                       # "exhigh" | "lossless" | "hires"
     open_accounts_requested = Signal(str)
+    open_hifi_console_requested = Signal()
+    lyric_seek_requested = Signal(int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -550,7 +1573,7 @@ class AlbumDetailView(QWidget):
         hero_row.setSpacing(16)
         self._hero_row = hero_row
 
-        self.cover_frame = _AlbumCoverFrame(hero_card)
+        self.cover_frame = HiFiCoverVinylWidget(hero_card, mode="vinyl", size=220)
         hero_row.addWidget(self.cover_frame, 0, Qt.AlignTop)
 
         meta_col = QVBoxLayout()
@@ -610,6 +1633,11 @@ class AlbumDetailView(QWidget):
             self._telemetry_captions.append(cap)
             self._telemetry_labels[key] = val
         meta_col.addWidget(self.telemetry_frame)
+
+        # Live HiFi Signal Spec Ribbon (clickable pills -> opens HiFi console)
+        self.hifi_ribbon = HiFiSpecRibbon(hero_card)
+        self.hifi_ribbon.open_hifi_console_requested.connect(self.open_hifi_console_requested.emit)
+        meta_col.addWidget(self.hifi_ribbon)
 
         # CNHiFi Quality Tier Selector
         q_row = QBoxLayout(QBoxLayout.LeftToRight)
@@ -705,7 +1733,15 @@ class AlbumDetailView(QWidget):
         mirrors_card.body_layout().addStretch(1)
         lower.addWidget(mirrors_card, 4)
 
-        body_lay.addLayout(lower, 1)
+        body_lay.addLayout(lower)
+
+        # Optional Bilingual Synced Lyrics section (shown when lyrics are populated)
+        self.lyrics_panel = HiFiBilingualLyricsPanel(body)
+        self.lyrics_panel.lyric_seek_requested.connect(self.lyric_seek_requested.emit)
+        self.lyrics_panel.hide()
+        body_lay.addWidget(self.lyrics_panel)
+        body_lay.addStretch(1)
+
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
         self._sync_quality_cta_copy()
@@ -752,6 +1788,11 @@ class AlbumDetailView(QWidget):
         except RuntimeError:
             pass
         self._pending_tracks.clear()
+        for child in (self.cover_frame, self.hifi_ribbon, self.lyrics_panel):
+            try:
+                child.shutdown()
+            except RuntimeError:
+                pass
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
@@ -766,12 +1807,16 @@ class AlbumDetailView(QWidget):
         self._mirror_style_refs.clear()
 
     def _apply_status_theme(self) -> None:
+        card_bg = studio_theme.token("card")
         if self._status_tone == "accent":
-            self.status_lbl.setStyleSheet(f"color: {studio_theme.token('text')};")
+            fg = _ensure_fg_contrast(studio_theme.token("text"), card_bg, min_ratio=4.55)
+            self.status_lbl.setStyleSheet(_qss_label(fg))
         elif self._status_tone == "err":
-            self.status_lbl.setStyleSheet(f"color: {studio_theme.token('err')};")
+            fg = _ensure_fg_contrast(studio_theme.token("err"), card_bg, min_ratio=4.55)
+            self.status_lbl.setStyleSheet(_qss_label(fg))
         else:
-            self.status_lbl.setStyleSheet(f"color: {studio_theme.token('muted')};")
+            fg = _ensure_fg_contrast(studio_theme.token("muted"), card_bg, min_ratio=4.55)
+            self.status_lbl.setStyleSheet(_qss_label(fg))
             self.status_lbl.setProperty("role", "muted")
 
     def _apply_mirror_card_theme(
@@ -829,7 +1874,9 @@ class AlbumDetailView(QWidget):
                 self._apply_mirror_card_theme(card, c_lbl, u_lbl, url_lbl)
             except RuntimeError:
                 pass
-        self.cover_frame.update()
+        self.hifi_ribbon.apply_theme()
+        self.lyrics_panel.apply_theme()
+        self.cover_frame.apply_theme()
         self.update()
 
     _apply_theme = apply_theme
@@ -878,6 +1925,34 @@ class AlbumDetailView(QWidget):
         self.status_lbl.setVisible(bool(text))
         self._apply_status_theme()
 
+    def set_playing(self, playing: bool) -> None:
+        """Toggle vinyl cover playback spin state (zero timers when paused/hidden/reduced)."""
+        self.cover_frame.set_playing(playing)
+
+    def set_hifi_telemetry(self, **kwargs: Any) -> None:
+        """Update live audiophile signal pills in the detail header ribbon."""
+        self.hifi_ribbon.set_telemetry(**kwargs)
+
+    def set_bilingual_lyrics(
+        self,
+        original_lrc: str,
+        translation_lrc: str = "",
+        *,
+        tolerance_ms: int = 350,
+    ) -> list[dict[str, Any]]:
+        """Parse, align, and display bilingual synced lyrics inside the detail view."""
+        merged = self.lyrics_panel.set_bilingual_lrc(
+            original_lrc,
+            translation_lrc,
+            tolerance_ms=tolerance_ms,
+        )
+        self.lyrics_panel.setVisible(bool(merged))
+        return merged
+
+    def set_active_lyric_time(self, position_ms: int) -> int:
+        """Highlight the active bilingual lyric row for ``position_ms``."""
+        return self.lyrics_panel.set_active_time_ms(position_ms)
+
     def set_detail(self, detail: Any, *, cover_pixmap: QPixmap | None = None, loading: bool = False) -> None:
         """Populate the in-app album detail view from a HiResAlbumDetail instance."""
         self._detail = detail
@@ -901,6 +1976,7 @@ class AlbumDetailView(QWidget):
         tel = _quality_telemetry_fields(detail)
         for k, lbl in self._telemetry_labels.items():
             lbl.setText(tel.get(k, "--"))
+        self.hifi_ribbon.set_from_detail(detail)
         self.breadcrumb_lbl.setText(f"{tel['source']} · 专辑详情")
         self.spec_badge_widget.setText(spec_badge)
         self.mirror_count_badge.setText(f"{len(mirrors)} 个原盘镜像")
