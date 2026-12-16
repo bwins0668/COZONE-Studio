@@ -789,7 +789,11 @@ def test_bridge_resolve_master_stream_cross_source_hedged_resolver_hook():
             "force_ffmpeg_wav": False,
         }
 
-    bridge = CDB.CnHifiDirectMasterBridge(provider=_CrossSourceProvider(), stream_resolver=_fake_stream_resolver)
+    bridge = CDB.CnHifiDirectMasterBridge(
+        provider=_CrossSourceProvider(),
+        stream_resolver=_fake_stream_resolver,
+        auto_probe_on_hub_play=True,
+    )
     hedged_cb = bridge.as_lossless_resolver()
 
     # Cross-source QQ track matches CNHiFi 24bit/192kHz master cleanly

@@ -15,7 +15,7 @@ CNHiFi (``hires.cnhifi.net``) into the unified Music Hall homepage, search, and
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import logging
 from pathlib import Path
@@ -45,6 +45,19 @@ DEFAULT_RESOLVE_TIMEOUT_S = 4.0
 DEFAULT_CACHE_TTL_S = 180.0
 DEFAULT_DETAIL_CACHE_TTL_S = 600.0
 DEFAULT_MAX_CACHE_ENTRIES = 64
+DEFAULT_CNHIFI_PLATFORM_ORDER: tuple[str, ...] = (
+    "baidu",
+    "quark",
+    "115",
+    "pan123",
+    "aliyun",
+    "uc",
+    "xunlei",
+    "cloud189",
+    "cloud139",
+    "lanzou",
+    "ctfile",
+)
 
 _DSD_BASE_RATE_HZ = 44100
 _DSD_MULTIPLIER_TO_RATE: dict[int, int] = {
@@ -748,6 +761,134 @@ def _is_valid_playable_url(url: str) -> bool:
     return False
 
 
+def _normalize_netdisk_platform(platform: str) -> str:
+    raw = str(platform or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in ("baidu", "baidupan", "pan.baidu.com", "百度", "百度网盘"):
+        return "baidu"
+    if raw in ("quark", "pan.quark.cn", "夸克", "夸克网盘"):
+        return "quark"
+    if raw in ("115", "pan115", "115pan", "115.com", "115网盘"):
+        return "115"
+    if raw in ("pan123", "123", "123pan", "123云盘"):
+        return "pan123"
+    if raw in ("aliyun", "alipan", "aliyundrive", "阿里云盘"):
+        return "aliyun"
+    return raw
+
+
+def _infer_mirror_platform(mirror: HiResNetdiskMirror) -> str:
+    plat = _normalize_netdisk_platform(getattr(mirror, "platform", ""))
+    if plat and plat != "netdisk":
+        return plat
+    host = (urlsplit(str(getattr(mirror, "url", "") or "")).hostname or "").lower()
+    if "baidu" in host:
+        return "baidu"
+    if "quark" in host:
+        return "quark"
+    if "115" in host:
+        return "115"
+    if "123" in host:
+        return "pan123"
+    if "ali" in host:
+        return "aliyun"
+    return plat
+
+
+def _is_netdisk_provider_cooled_down(provider: str) -> bool:
+    """Lazy-check ``music_stream_bridge.is_netdisk_provider_cooled_down(provider)`` safely."""
+    norm = _normalize_netdisk_platform(provider)
+    if not norm:
+        return False
+    checker = None
+    try:
+        from . import music_stream_bridge as _msb  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        _msb = None
+    if MSB is not None and MSB is not _msb:
+        checker = getattr(MSB, "is_netdisk_provider_cooled_down", None)
+    if not callable(checker) and _msb is not None:
+        checker = getattr(_msb, "is_netdisk_provider_cooled_down", None)
+    if not callable(checker) and MSB is not None:
+        checker = getattr(MSB, "is_netdisk_provider_cooled_down", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker(norm)
+    except Exception:  # noqa: BLE001
+        return False
+    if isinstance(res, (tuple, list)):
+        return bool(res[0]) if res else False
+    return bool(res)
+
+
+def _effective_preferred_platforms(
+    preferred_platforms: Iterable[str] = (),
+    *,
+    skip_cooled_down: bool = True,
+) -> tuple[str, ...]:
+    """Return CNHiFi netdisk platform preference order with ``baidu`` prioritized first."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in preferred_platforms or ():
+        plat = _normalize_netdisk_platform(str(raw or ""))
+        if not plat or plat in seen:
+            continue
+        if skip_cooled_down and _is_netdisk_provider_cooled_down(plat):
+            continue
+        seen.add(plat)
+        ordered.append(plat)
+    for plat in DEFAULT_CNHIFI_PLATFORM_ORDER:
+        if plat in seen:
+            continue
+        if skip_cooled_down and _is_netdisk_provider_cooled_down(plat):
+            continue
+        seen.add(plat)
+        ordered.append(plat)
+    return tuple(ordered)
+
+
+def _filter_and_order_mirrors(
+    mirrors: Iterable[HiResNetdiskMirror],
+    *,
+    preferred_platforms: Iterable[str] = (),
+) -> tuple[tuple[HiResNetdiskMirror, ...], tuple[str, ...], tuple[str, ...]]:
+    """Filter out cooled-down netdisk providers and sort active mirrors with Baidu first."""
+    effective_prefs = _effective_preferred_platforms(preferred_platforms, skip_cooled_down=True)
+    pref_idx = {plat: idx for idx, plat in enumerate(effective_prefs)}
+    active: list[tuple[int, int, HiResNetdiskMirror]] = []
+    skipped: list[str] = []
+    for pos, mirror in enumerate(mirrors or ()):
+        plat = _infer_mirror_platform(mirror)
+        if plat and _is_netdisk_provider_cooled_down(plat):
+            skipped.append(plat)
+            continue
+        rank = pref_idx.get(plat, len(pref_idx) + 100)
+        active.append((rank, pos, mirror))
+    active.sort(key=lambda row: (row[0], row[1]))
+    return tuple(row[2] for row in active), tuple(skipped), effective_prefs
+
+
+def _is_explicit_cnhifi_target(track: object) -> bool:
+    """Return True when *track* is an explicit CNHiFi object rather than a generic hub track."""
+    if isinstance(track, (HiResAlbumDetail, CnHifiMasterEntry)):
+        return True
+    if isinstance(track, CatalogItem):
+        return str(track.provider_id or "").strip().lower() in ("cnhifi_music", "cnhifi", "cnhires")
+    if isinstance(track, FreeMusicTrack):
+        return str(track.source or "").strip().lower() in ("cnhifi", "cnhires")
+    if isinstance(track, dict):
+        if isinstance(track.get("detail"), HiResAlbumDetail):
+            return True
+        src = str(track.get("source") or "").strip().lower()
+        if src in ("cnhifi", "cnhires"):
+            return True
+        if not src and str(track.get("entry_id") or track.get("item_id") or "").strip():
+            return True
+    return False
+
+
 def _detail_from_download_options(
     entry: CnHifiMasterEntry,
     options: Iterable[DownloadOption],
@@ -780,12 +921,15 @@ def _detail_from_download_options(
                     unzip_pwd = ev.split(":", 1)[1].strip()
                 elif ev.startswith("cnhifi:spec:") and not spec_badge:
                     spec_badge = ev.split("cnhifi:spec:", 1)[1].strip()
+            plat = _normalize_netdisk_platform(plat)
             if not plat:
                 host = (urlsplit(opt.url).hostname or "").lower()
                 if "baidu" in host:
                     plat = "baidu"
                 elif "quark" in host:
                     plat = "quark"
+                elif "115" in host:
+                    plat = "115"
                 elif "123" in host:
                     plat = "pan123"
                 elif "ali" in host:
@@ -817,6 +961,13 @@ def _detail_from_download_options(
     if not mirrors and not audition_url and direct_lossless is None:
         return None, None
 
+    pref_order = {p: i for i, p in enumerate(DEFAULT_CNHIFI_PLATFORM_ORDER)}
+    ordered_mirrors = tuple(
+        sorted(
+            mirrors,
+            key=lambda m: pref_order.get(_infer_mirror_platform(m), len(pref_order) + 100),
+        )
+    )
     detail = HiResAlbumDetail(
         site_id="cnhires",
         item_id=entry.entry_id,
@@ -827,7 +978,7 @@ def _detail_from_download_options(
         spec_badge=spec_badge,
         quality=quality,
         audition_url=audition_url,
-        mirrors=tuple(mirrors),
+        mirrors=ordered_mirrors,
     )
     return detail, direct_lossless
 
@@ -854,6 +1005,7 @@ class CnHifiDirectMasterBridge:
         download_fn: Callable | None = None,
         allow_audition_fallback: bool = False,
         include_offline_showcase: bool = True,
+        auto_probe_on_hub_play: bool = False,
     ) -> None:
         self._provider = provider if provider is not None else CnhifiMusicProvider()
         self._custom_provider = provider is not None
@@ -872,6 +1024,7 @@ class CnHifiDirectMasterBridge:
         self._download_fn = download_fn
         self._allow_audition_fallback = bool(allow_audition_fallback)
         self._include_offline_showcase = bool(include_offline_showcase)
+        self._auto_probe_on_hub_play = bool(auto_probe_on_hub_play)
 
         self._lock = threading.RLock()
         self._search_cache: OrderedDict[str, tuple[float, list[CnHifiMasterEntry]]] = OrderedDict()
@@ -882,10 +1035,20 @@ class CnHifiDirectMasterBridge:
         self._search_misses = 0
         self._resolve_hits = 0
         self._resolve_misses = 0
+        self._hub_probe_skips = 0
+        self._cooldown_skips = 0
 
     @property
     def provider(self):
         return self._provider
+
+    @property
+    def auto_probe_on_hub_play(self) -> bool:
+        return self._auto_probe_on_hub_play
+
+    @auto_probe_on_hub_play.setter
+    def auto_probe_on_hub_play(self, value: bool) -> None:
+        self._auto_probe_on_hub_play = bool(value)
 
     def is_configured(self) -> bool:
         """Return True when CNHiFi provider/hooks can serve live master lookups without blocking offline."""
@@ -923,6 +1086,8 @@ class CnHifiDirectMasterBridge:
                 "search_misses": self._search_misses,
                 "resolve_hits": self._resolve_hits,
                 "resolve_misses": self._resolve_misses,
+                "hub_probe_skips": self._hub_probe_skips,
+                "cooldown_skips": self._cooldown_skips,
             }
 
     def get_cached_entry(self, entry_id: str) -> CnHifiMasterEntry | None:
@@ -1388,10 +1553,16 @@ class CnHifiDirectMasterBridge:
         preferred_platforms: Iterable[str] = (),
         stop=None,
         timeout_s: float | None = None,
+        explicit_cnhifi_request: bool = False,
     ) -> CnHifiResolvedStream | None:
         """Resolve a playable ``music_stream_bridge`` stream / ``ResolvedStream`` for *track*, or ``None`` fast."""
         _ = quality
         if _is_stopped(stop) or track is None:
+            return None
+
+        if not (bool(explicit_cnhifi_request) or self._auto_probe_on_hub_play or _is_explicit_cnhifi_target(track)):
+            with self._lock:
+                self._hub_probe_skips += 1
             return None
 
         deadline = time.monotonic() + (
@@ -1493,10 +1664,28 @@ class CnHifiDirectMasterBridge:
                 self._resolve_misses += 1
             return None
 
-        if not detail.mirrors and not (self._allow_audition_fallback and detail.audition_url) and self._stream_resolver is None:
+        original_had_mirrors = bool(detail.mirrors)
+        active_mirrors, skipped_cooled, effective_prefs = _filter_and_order_mirrors(
+            detail.mirrors,
+            preferred_platforms=preferred_platforms,
+        )
+        if skipped_cooled:
+            with self._lock:
+                self._cooldown_skips += len(skipped_cooled)
+            _log.debug("CNHiFi bridge skipped cooled-down netdisk providers: %s", ",".join(skipped_cooled))
+
+        if original_had_mirrors and not active_mirrors and not (self._allow_audition_fallback and detail.audition_url):
             with self._lock:
                 self._resolve_misses += 1
             return None
+
+        if not active_mirrors and not (self._allow_audition_fallback and detail.audition_url) and self._stream_resolver is None:
+            with self._lock:
+                self._resolve_misses += 1
+            return None
+
+        if active_mirrors != detail.mirrors:
+            detail = replace(detail, mirrors=active_mirrors)
 
         # 3. Resolve playable HTTP Range / cached lossless URL via music_stream_bridge
         rem = deadline - time.monotonic()
@@ -1509,7 +1698,7 @@ class CnHifiDirectMasterBridge:
                     self._stream_resolver,
                     detail,
                     track_index=track_index,
-                    preferred_platforms=preferred_platforms,
+                    preferred_platforms=effective_prefs,
                     allow_audition_fallback=self._allow_audition_fallback,
                     settings=self._settings,
                     cinema_proxy=self._cinema_proxy,
@@ -1519,7 +1708,7 @@ class CnHifiDirectMasterBridge:
             return MSB.resolve_direct_hires_stream(
                 detail,
                 track_index=track_index,
-                preferred_platforms=preferred_platforms,
+                preferred_platforms=effective_prefs,
                 allow_audition_fallback=self._allow_audition_fallback,
                 settings=self._settings,
                 cinema_proxy=self._cinema_proxy,
@@ -1555,11 +1744,38 @@ class CnHifiDirectMasterBridge:
             self._resolve_misses += 1
         return None
 
-    def as_lossless_resolver(self) -> Callable[..., CnHifiResolvedStream | None]:
-        """Return a pluggable callback compatible with ``HedgedLosslessResolver.register_extra_lossless_resolver``."""
+    def as_lossless_resolver(
+        self,
+        *,
+        explicit_cnhifi_request: bool = False,
+    ) -> Callable[..., CnHifiResolvedStream | None]:
+        """Return a pluggable callback compatible with ``HedgedLosslessResolver.register_extra_lossless_resolver``.
 
-        def _resolver(track, quality: str = "hires", *, stop=None) -> CnHifiResolvedStream | None:
-            return self.resolve_master_stream(track, quality=quality, stop=stop)
+        Defaults to a zero-I/O no-op (returning ``None`` immediately) unless
+        ``auto_probe_on_hub_play=True`` on this bridge or ``explicit_cnhifi_request=True``
+        is supplied, guaranteeing normal Music Hall, 猜你喜欢, Search, and Radio playback
+        never trigger Baidu/Quark/115 netdisk probes.
+        """
+        bound_explicit = bool(explicit_cnhifi_request)
+
+        def _resolver(
+            track,
+            quality: str = "hires",
+            *,
+            stop=None,
+            explicit_cnhifi_request: bool = False,
+        ) -> CnHifiResolvedStream | None:
+            is_explicit = bound_explicit or bool(explicit_cnhifi_request)
+            if not is_explicit and not self._auto_probe_on_hub_play:
+                with self._lock:
+                    self._hub_probe_skips += 1
+                return None
+            return self.resolve_master_stream(
+                track,
+                quality=quality,
+                stop=stop,
+                explicit_cnhifi_request=is_explicit,
+            )
 
         return _resolver
 
@@ -1570,6 +1786,7 @@ __all__ = [
     "CnHifiMasterEntry",
     "CnHifiResolvedStream",
     "DEFAULT_CACHE_TTL_S",
+    "DEFAULT_CNHIFI_PLATFORM_ORDER",
     "DEFAULT_RESOLVE_TIMEOUT_S",
     "DEFAULT_SEARCH_TIMEOUT_S",
     "parse_master_spec_from_title",
