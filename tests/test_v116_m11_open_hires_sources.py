@@ -1,4 +1,4 @@
-"""Offline unit tests for M11 Open 24-bit Archival Hi-Res Sources & HD 490 PRO x TA-22 Reference Bench.
+"""Offline unit tests for M11 Open 24-bit Archival Hi-Res Sources & Universal Acoustic Reference Bench.
 
 HEARING SAFETY: Every WAV test inspects bytes/headers/samples on disk ONLY.
 Audio is NEVER played to real hardware.
@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 from urllib.parse import parse_qs, urlsplit
@@ -490,16 +491,37 @@ def test_cancelled_open_hires_search_stops_before_network():
 
 
 # ==============================================================================
-# Part 2: HD 490 PRO x xDuoo TA-22 Offline 24-bit PCM Reference Bench
+# Part 2: Universal Offline 24-bit PCM Acoustic Reference Bench
 # ==============================================================================
 
 
 EXPECTED_TITLES = [
-    "HD 490 PRO 左右声道相位与结像校准（24bit / 96kHz）",
-    "xDuoo TA-22 192kHz 原生时钟直通校验音（24bit / 192kHz）",
-    "开放式大耳极低频延展与耳罩对比（20Hz–200Hz · 24bit / 96kHz）",
-    "双 ES9038Q2M 高动态黑背景底噪测试（24bit / 96kHz）",
+    "左右声道相位与居中结像校准（24bit / 96kHz）",
+    "192kHz 原生高采样时钟直通校验（24bit / 192kHz）",
+    "20Hz–200Hz 开放式声场极低频对数扫频（24bit / 96kHz）",
+    "高动态极微弱细节与黑背景底噪解析（24bit / 96kHz）",
 ]
+
+_FORBIDDEN_MODEL_RE = re.compile(
+    r"HD\s*490|490\s*PRO|HD490|Sennheiser|TA-22|xDuoo|ES9038",
+    re.IGNORECASE,
+)
+
+
+def test_reference_bench_zero_model_branding_and_clean_aliases(tmp_path: Path):
+    assert H.ACOUSTIC_REFERENCE_SPECS is H.HD490_REFERENCE_SPECS
+    assert H.ensure_acoustic_reference_bench_tracks is H.ensure_hd490_reference_bench_tracks
+    assert len(H.ACOUSTIC_REFERENCE_SPECS) == 4
+
+    for spec in H.ACOUSTIC_REFERENCE_SPECS:
+        for text in (spec.track_id, spec.filename, spec.title, spec.subtitle, spec.purpose):
+            assert not _FORBIDDEN_MODEL_RE.search(text), f"Hardcoded hardware model copy in spec: {text!r}"
+
+    tracks = H.ensure_acoustic_reference_bench_tracks(tmp_path)
+    assert [t.title for t in tracks] == EXPECTED_TITLES
+    for track in tracks:
+        for text in (track.track_id, track.filename, track.title, track.subtitle, track.purpose):
+            assert not _FORBIDDEN_MODEL_RE.search(text), f"Hardcoded hardware model copy in track: {text!r}"
 
 
 def test_ensure_hd490_reference_bench_generates_all_4_valid_24bit_wavs(tmp_path: Path):

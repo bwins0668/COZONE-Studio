@@ -1,4 +1,4 @@
-"""Tests for HD 490 PRO + xDuoo TA-22 acoustic profiles, biquad math, and 64-bit FFmpeg DSP chains."""
+"""Tests for universal audiophile acoustic profiles, biquad math, and 64-bit FFmpeg DSP chains."""
 from __future__ import annotations
 
 import cmath
@@ -15,6 +15,7 @@ import pytest
 from cozone.core.hifi_dsp_profiles import (
     DEFAULT_PEQ_FREQS_HZ,
     HIFI_DSP_PRESETS,
+    HIFI_DSP_PRESET_ALIASES,
     HiFiDspConfig,
     HiFiDspPreset,
     PeqBand,
@@ -24,6 +25,7 @@ from cozone.core.hifi_dsp_profiles import (
     compute_frequency_response_curve,
     compute_safe_preamp_db,
     config_for_preset,
+    get_dsp_preset,
     get_hifi_dsp_preset,
     is_bit_perfect_bypass,
     list_hifi_dsp_presets,
@@ -73,6 +75,10 @@ def test_all_seven_presets_registered_and_copy_clean():
         r"极致|极速|高定|奢华|无缝|智能|一键|全新|沉浸|旗舰|专业级|影院级|主机级|赋能|打造|秒播|秒开|"
         r"丝滑|焕新|强大|轻松|畅享|畅听|闭环|顺手|无感|投喂|母带馆|剧院舞台"
     )
+    model_brand_re = re.compile(
+        r"HD\s*490|490\s*PRO|HD490|Sennheiser|TA-22|xDuoo|ES9038",
+        re.IGNORECASE,
+    )
     for pid in EXPECTED_PRESET_IDS:
         preset = get_hifi_dsp_preset(pid)
         assert isinstance(preset, HiFiDspPreset)
@@ -80,14 +86,66 @@ def test_all_seven_presets_registered_and_copy_clean():
         assert preset.name_zh.strip()
         assert preset.short_label.strip()
         assert preset.subtitle_zh.strip()
+        assert preset.headphone_model.strip()
+        assert preset.dac_amp_model.strip()
         assert preset.preamp_db <= 0.0
-        for text in (preset.name_zh, preset.short_label, preset.subtitle_zh):
+        for text in (
+            preset.name_zh,
+            preset.short_label,
+            preset.subtitle_zh,
+            preset.headphone_model,
+            preset.dac_amp_model,
+        ):
             assert not hype_re.search(text), f"Banned copy token in {pid}: {text!r}"
+            assert not model_brand_re.search(text), f"Hardcoded hardware model copy in {pid}: {text!r}"
 
     # Unknown or empty IDs safely fall back to Bit-Perfect bypass.
     assert get_hifi_dsp_preset("nonexistent_preset").preset_id == "bit_perfect_bypass"
     assert get_hifi_dsp_preset("").preset_id == "bit_perfect_bypass"
     assert get_hifi_dsp_preset(None).preset_id == "bit_perfect_bypass"
+    assert get_dsp_preset("nonexistent_preset").preset_id == "bit_perfect_bypass"
+
+
+def test_universal_preset_labels_and_clean_alias_compatibility():
+    bp = get_dsp_preset("bit_perfect_bypass")
+    assert bp.name_zh == "原音直通 · Bit-Perfect"
+    assert bp.subtitle_zh == "零 DSP 染色直出，配合外置解码耳放 0 dB 硬件直通"
+    assert bp.headphone_model == "通用开放式 / 封闭式监听耳机"
+    assert bp.dac_amp_model == "外置 USB DAC / 平衡解码耳放"
+
+    velour = get_dsp_preset("hd490_producing_ref")
+    assert velour.name_zh == "开放式监听 · 天鹅绒耳罩校准"
+    assert velour.subtitle_zh == "平直低频延展与精准声场结像，适合大编制与母带审听"
+    assert velour.headphone_model == "开放式高解析监听耳机（天鹅绒耳罩）"
+    assert velour.dac_amp_model == "平衡解码耳放 / USB DAC"
+
+    fabric = get_dsp_preset("hd490_mixing_pleasure")
+    assert fabric.name_zh == "开放式监听 · 织物耳罩均衡"
+    assert fabric.subtitle_zh == "清晰中高频瞬态与人声层次分离，适合混音参考与耐听鉴赏"
+    assert fabric.headphone_model == "开放式高解析监听耳机（织物耳罩）"
+    assert fabric.dac_amp_model == "平衡解码耳放 / USB DAC"
+
+    tube = get_dsp_preset("hd490_ta22_tube_synergy")
+    assert tube.name_zh == "电子管胆味 · 偶次谐波协同"
+    assert tube.subtitle_zh == "温和收敛高频毛刺并赋予润泽中频空气感，适配胆石混合放大"
+    assert tube.headphone_model == "高阻抗动圈 / 开放式监听耳机"
+    assert tube.dac_amp_model == "电子管前级 / 胆石混合解码耳放"
+
+    expected_aliases = {
+        "open_velour_ref": "hd490_producing_ref",
+        "open_fabric_studio": "hd490_mixing_pleasure",
+        "tube_hybrid_synergy": "hd490_ta22_tube_synergy",
+    }
+    assert HIFI_DSP_PRESET_ALIASES == expected_aliases
+    for alias, canonical in expected_aliases.items():
+        assert get_dsp_preset(alias) == get_hifi_dsp_preset(canonical)
+        assert get_hifi_dsp_preset(f"  {alias.upper()}  ").preset_id == canonical
+        assert config_for_preset(alias).preset_id == canonical
+        assert HiFiDspConfig(preset_id=alias).preset_id == canonical
+        assert HiFiDspConfig.from_dict({"preset_id": alias}).preset_id == canonical
+        assert build_ffmpeg_audio_filter_chain({"preset_id": alias}) == build_ffmpeg_audio_filter_chain(
+            {"preset_id": canonical}
+        )
 
 
 def test_bit_perfect_bypass_default_returns_empty_filter_chain():

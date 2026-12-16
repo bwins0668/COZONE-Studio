@@ -1,11 +1,11 @@
-"""HD 490 PRO + xDuoo TA-22 hardware acoustic profiles, pure-Python biquad math, and 64-bit FFmpeg DSP chain.
+"""Universal audiophile headphone & DAC acoustic profiles, pure-Python biquad math, and 64-bit FFmpeg DSP chain.
 
 This module uses only the Python 3.12 standard library (``math`` / ``dataclasses``).
 It provides:
 
-* Audiophile hardware calibration presets for Sennheiser HD 490 PRO (Producing velour
-  pads & Mixing fabric pads) paired with xDuoo TA-22 (Dual 12AU7 tube pre-amp +
-  Class-A buffer), plus a true zero-filter ``bit_perfect_bypass`` default.
+* Universal studio audiophile calibration presets for open-back velour/fabric monitoring
+  headphones and hybrid tube/solid-state headphone amplifiers, plus a true zero-filter
+  ``bit_perfect_bypass`` default.
 * Exact Audio-EQ-Cookbook (Robert Bristow-Johnson) biquad frequency response math for
   peaking, low-shelf, and high-shelf filters at 96 kHz (or any sample rate).
 * Automatic worst-case headroom calculation (``compute_safe_preamp_db``) so positive
@@ -45,6 +45,19 @@ _MAX_CUSTOM_BANDS = 32
 _ACTIVE_EPS_DB = 0.005
 _CURVE_DEFAULT_POINTS = 121
 _PREAMP_SCAN_POINTS = 241
+
+# Universal neutral preset aliases mapped onto stable internal preset keys
+# so legacy saved user configurations and clean aliases resolve identically.
+HIFI_DSP_PRESET_ALIASES: dict[str, str] = {
+    "open_velour_ref": "hd490_producing_ref",
+    "open_fabric_studio": "hd490_mixing_pleasure",
+    "tube_hybrid_synergy": "hd490_ta22_tube_synergy",
+}
+
+
+def _resolve_preset_key(preset_id: str | None) -> str:
+    key = str(preset_id or "").strip().lower()
+    return HIFI_DSP_PRESET_ALIASES.get(key, key)
 
 
 def _finite_float(value: Any, name: str) -> float:
@@ -184,7 +197,8 @@ class HiFiDspConfig:
     true_peak_guard: bool = True
 
     def __post_init__(self) -> None:
-        pid = str(self.preset_id or "bit_perfect_bypass").strip().lower() or "bit_perfect_bypass"
+        raw_pid = str(self.preset_id or "bit_perfect_bypass").strip().lower() or "bit_perfect_bypass"
+        pid = HIFI_DSP_PRESET_ALIASES.get(raw_pid, raw_pid)
         raw_bands = self.custom_bands or ()
         normalized_bands: list[PeqBand] = []
         for idx, item in enumerate(raw_bands):
@@ -245,7 +259,7 @@ class HiFiDspConfig:
         if not isinstance(data, Mapping):
             raise ValueError("HiFiDspConfig data must be a mapping or None")
 
-        raw_pid = str(data.get("preset_id", "bit_perfect_bypass") or "").strip().lower()
+        raw_pid = _resolve_preset_key(data.get("preset_id", "bit_perfect_bypass"))
         preset_id = raw_pid if raw_pid in HIFI_DSP_PRESETS else "bit_perfect_bypass"
 
         raw_bands = data.get("custom_bands", ())
@@ -445,13 +459,13 @@ def compute_safe_preamp_db(
 
 
 # ---------------------------------------------------------------------------
-# Built-in Audiophile Hardware Presets (HD 490 PRO + xDuoo TA-22)
+# Built-in Universal Audiophile Acoustic Presets
 # ---------------------------------------------------------------------------
 
-_HD490_PRODUCING_BANDS: tuple[PeqBand, ...] = (
+_OPEN_VELOUR_REF_BANDS: tuple[PeqBand, ...] = (
     PeqBand(32.0, 2.2, 0.71, "lowshelf"),     # Sub-bass extension
     PeqBand(65.0, -0.6, 1.40, "peaking"),     # Upper sub-bass tightening
-    PeqBand(135.0, -2.4, 1.10, "peaking"),    # Clean Producing-pad mid-bass bloom
+    PeqBand(135.0, -2.4, 1.10, "peaking"),    # Clean velour-pad mid-bass bloom
     PeqBand(310.0, -0.7, 1.50, "peaking"),    # Lower-mid transparency
     PeqBand(950.0, 0.5, 1.60, "peaking"),     # Midrange density continuity
     PeqBand(2100.0, 1.8, 1.80, "peaking"),    # Vocal clarity / ear-gain lift
@@ -461,7 +475,7 @@ _HD490_PRODUCING_BANDS: tuple[PeqBand, ...] = (
     PeqBand(11500.0, 1.1, 0.71, "highshelf"), # High-frequency air extension
 )
 
-_HD490_MIXING_BANDS: tuple[PeqBand, ...] = (
+_OPEN_FABRIC_STUDIO_BANDS: tuple[PeqBand, ...] = (
     PeqBand(35.0, 4.2, 0.71, "lowshelf"),     # Compensate open-back sub-bass roll-off
     PeqBand(85.0, 1.4, 1.20, "peaking"),      # Low-end punch & weight
     PeqBand(260.0, -0.5, 1.40, "peaking"),    # Preserve flat neutral lower-mid
@@ -472,10 +486,10 @@ _HD490_MIXING_BANDS: tuple[PeqBand, ...] = (
     PeqBand(12500.0, 0.6, 0.71, "highshelf"), # Subtle open-air shimmer
 )
 
-_HD490_TA22_TUBE_BANDS: tuple[PeqBand, ...] = (
+_TUBE_HYBRID_SYNERGY_BANDS: tuple[PeqBand, ...] = (
     PeqBand(34.0, 2.0, 0.71, "lowshelf"),     # Taut sub-bass foundation
-    PeqBand(160.0, -1.7, 1.20, "peaking"),    # Clean lower-mid stacking from dual 12AU7 warmth
-    PeqBand(420.0, -0.6, 1.50, "peaking"),    # Keep vocal chest transparent on Class-A buffer
+    PeqBand(160.0, -1.7, 1.20, "peaking"),    # Clean lower-mid stacking from tube preamp warmth
+    PeqBand(420.0, -0.6, 1.50, "peaking"),    # Keep vocal chest transparent on Class-A output stage
     PeqBand(2400.0, 1.2, 1.80, "peaking"),    # Crisp transient articulation
     PeqBand(5800.0, -0.9, 2.80, "peaking"),   # Smooth upper-treble transition
     PeqBand(12000.0, 1.4, 0.71, "highshelf"), # Open holographic stage & overtone air
@@ -506,11 +520,11 @@ _CUSTOM_PEQ_DEFAULT_BANDS: tuple[PeqBand, ...] = tuple(
 HIFI_DSP_PRESETS: dict[str, HiFiDspPreset] = {
     "bit_perfect_bypass": HiFiDspPreset(
         preset_id="bit_perfect_bypass",
-        name_zh="Bit-Perfect 纯净直通",
-        short_label="纯净直通",
-        subtitle_zh="零 DSP 染色直出，推荐配合 xDuoo TA-22 步进继电器音量与 0 dB 硬件直通",
-        headphone_model="Universal / Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 / USB DAC",
+        name_zh="原音直通 · Bit-Perfect",
+        short_label="原音直通",
+        subtitle_zh="零 DSP 染色直出，配合外置解码耳放 0 dB 硬件直通",
+        headphone_model="通用开放式 / 封闭式监听耳机",
+        dac_amp_model="外置 USB DAC / 平衡解码耳放",
         earpad_type="any",
         bypass_dsp=True,
         recommended_unity_0db=True,
@@ -520,53 +534,53 @@ HIFI_DSP_PRESETS: dict[str, HiFiDspPreset] = {
     ),
     "hd490_producing_ref": HiFiDspPreset(
         preset_id="hd490_producing_ref",
-        name_zh="HD 490 PRO · 天鹅绒制作耳罩（Producing Pads）",
-        short_label="HD 490 天鹅绒罩",
-        subtitle_zh="10 段声学校准：微补 32 Hz 极低频延伸，收敛 135 Hz 中低频暖胀，提亮人声解析并柔化 6.2 kHz 齿音",
-        headphone_model="Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 (ES9038Q2M + Dual 12AU7)",
+        name_zh="开放式监听 · 天鹅绒耳罩校准",
+        short_label="天鹅绒校准",
+        subtitle_zh="平直低频延展与精准声场结像，适合大编制与母带审听",
+        headphone_model="开放式高解析监听耳机（天鹅绒耳罩）",
+        dac_amp_model="平衡解码耳放 / USB DAC",
         earpad_type="producing_velour",
         bypass_dsp=False,
         recommended_unity_0db=True,
-        preamp_db=compute_safe_preamp_db(_HD490_PRODUCING_BANDS),
+        preamp_db=compute_safe_preamp_db(_OPEN_VELOUR_REF_BANDS),
         crossfeed_strength=0.0,
-        bands=_HD490_PRODUCING_BANDS,
+        bands=_OPEN_VELOUR_REF_BANDS,
     ),
     "hd490_mixing_pleasure": HiFiDspPreset(
         preset_id="hd490_mixing_pleasure",
-        name_zh="HD 490 PRO · 织物混音耳罩（Mixing Pads）",
-        short_label="HD 490 织物罩",
-        subtitle_zh="保留开放式监听平坦中频与结像定位，精准补偿 35 Hz 极低频滚降并柔化高频锐度",
-        headphone_model="Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 (ES9038Q2M + Dual 12AU7)",
+        name_zh="开放式监听 · 织物耳罩均衡",
+        short_label="织物监听",
+        subtitle_zh="清晰中高频瞬态与人声层次分离，适合混音参考与耐听鉴赏",
+        headphone_model="开放式高解析监听耳机（织物耳罩）",
+        dac_amp_model="平衡解码耳放 / USB DAC",
         earpad_type="mixing_fabric",
         bypass_dsp=False,
         recommended_unity_0db=True,
-        preamp_db=compute_safe_preamp_db(_HD490_MIXING_BANDS),
+        preamp_db=compute_safe_preamp_db(_OPEN_FABRIC_STUDIO_BANDS),
         crossfeed_strength=0.0,
-        bands=_HD490_MIXING_BANDS,
+        bands=_OPEN_FABRIC_STUDIO_BANDS,
     ),
     "hd490_ta22_tube_synergy": HiFiDspPreset(
         preset_id="hd490_ta22_tube_synergy",
-        name_zh="HD 490 PRO × xDuoo TA-22 胆味协同",
-        short_label="TA-22 胆味协同",
-        subtitle_zh="针对双 12AU7 电子管前级与甲类缓冲驱动 130Ω 负载调校：梳理 160 Hz 中低频堆叠，拓宽声场并配轻度交叉馈送",
-        headphone_model="Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 (Dual 12AU7 + Class-A Buffer)",
+        name_zh="电子管胆味 · 偶次谐波协同",
+        short_label="胆味协同",
+        subtitle_zh="温和收敛高频毛刺并赋予润泽中频空气感，适配胆石混合放大",
+        headphone_model="高阻抗动圈 / 开放式监听耳机",
+        dac_amp_model="电子管前级 / 胆石混合解码耳放",
         earpad_type="producing_velour",
         bypass_dsp=False,
         recommended_unity_0db=True,
-        preamp_db=compute_safe_preamp_db(_HD490_TA22_TUBE_BANDS),
+        preamp_db=compute_safe_preamp_db(_TUBE_HYBRID_SYNERGY_BANDS),
         crossfeed_strength=0.22,
-        bands=_HD490_TA22_TUBE_BANDS,
+        bands=_TUBE_HYBRID_SYNERGY_BANDS,
     ),
     "classical_wide_stage": HiFiDspPreset(
         preset_id="classical_wide_stage",
         name_zh="古典交响 · 宽声场",
         short_label="古典宽声场",
         subtitle_zh="保持管弦乐动态与厅堂空气感，适度延伸定音鼓下潜并开启轻度自然交叉馈送",
-        headphone_model="Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 / USB DAC",
+        headphone_model="开放式监听 / 宽声场高解析耳机",
+        dac_amp_model="平衡解码耳放 / USB DAC",
         earpad_type="mixing_fabric",
         bypass_dsp=False,
         recommended_unity_0db=True,
@@ -579,8 +593,8 @@ HIFI_DSP_PRESETS: dict[str, HiFiDspPreset] = {
         name_zh="发烧人声 · 近场润泽",
         short_label="发烧人声",
         subtitle_zh="突出人声口型密度与气声微动态，收敛 6.4 kHz 齿音刺激并保持背景宁静通透",
-        headphone_model="Sennheiser HD 490 PRO (130Ω)",
-        dac_amp_model="xDuoo TA-22 (Dual 12AU7)",
+        headphone_model="开放式 / 动圈高解析监听耳机",
+        dac_amp_model="平衡解码耳放 / 电子管前级",
         earpad_type="producing_velour",
         bypass_dsp=False,
         recommended_unity_0db=True,
@@ -593,8 +607,8 @@ HIFI_DSP_PRESETS: dict[str, HiFiDspPreset] = {
         name_zh="自定义 10 段参量均衡 (PEQ)",
         short_label="自定义 PEQ",
         subtitle_zh="31 Hz 至 16 kHz 十段参量自由调节，实时计算防削波安全前置衰减",
-        headphone_model="Custom / Sennheiser HD 490 PRO",
-        dac_amp_model="xDuoo TA-22 / USB DAC",
+        headphone_model="通用自定义监听耳机",
+        dac_amp_model="外置 USB DAC / 平衡解码耳放",
         earpad_type="custom",
         bypass_dsp=False,
         recommended_unity_0db=False,
@@ -611,9 +625,12 @@ def list_hifi_dsp_presets() -> list[HiFiDspPreset]:
 
 
 def get_hifi_dsp_preset(preset_id: str | None) -> HiFiDspPreset:
-    """Return preset by ID, safely falling back to ``bit_perfect_bypass`` if unknown."""
-    key = str(preset_id or "").strip().lower()
+    """Return preset by ID or universal alias, safely falling back to ``bit_perfect_bypass`` if unknown."""
+    key = _resolve_preset_key(preset_id)
     return HIFI_DSP_PRESETS.get(key, HIFI_DSP_PRESETS["bit_perfect_bypass"])
+
+
+get_dsp_preset = get_hifi_dsp_preset
 
 
 def _coerce_config(config: HiFiDspConfig | Mapping[str, Any] | None) -> HiFiDspConfig:
@@ -720,6 +737,7 @@ def build_ffmpeg_audio_filter_chain(config: HiFiDspConfig | Mapping[str, Any] | 
 __all__ = [
     "DEFAULT_PEQ_FREQS_HZ",
     "HIFI_DSP_PRESETS",
+    "HIFI_DSP_PRESET_ALIASES",
     "VALID_FILTER_TYPES",
     "HiFiDspConfig",
     "HiFiDspPreset",
@@ -730,6 +748,7 @@ __all__ = [
     "compute_frequency_response_curve",
     "compute_safe_preamp_db",
     "config_for_preset",
+    "get_dsp_preset",
     "get_hifi_dsp_preset",
     "is_bit_perfect_bypass",
     "list_hifi_dsp_presets",
