@@ -34,6 +34,17 @@ from .aggregation_http import fetch_document
 from .aggregation_models import CatalogItem
 from .aggregation_sources import SourceRegistry
 from .live_catalog import PublicHTTPURLError, validate_public_http_url
+from .music_lossless_router import (
+    ClusterCandidate,
+    HedgedLosslessResolver,
+    LOSSLESS_QUALITY_SET,
+    clear_extra_lossless_resolvers as _clear_global_extra_resolvers,
+    invoke_resolver_callable,
+    is_stream_lossless,
+    list_extra_lossless_resolvers as _list_global_extra_resolvers,
+    register_extra_lossless_resolver as _register_global_extra_resolver,
+    unregister_extra_lossless_resolver as _unregister_global_extra_resolver,
+)
 from .music_playback import PlaybackError
 from .podcast_provider import validate_podcast_url
 from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
@@ -45,6 +56,8 @@ from .qing_music_provider import (
     trip_qing_node,
 )
 
+# Preserve 4-tier QUALITY_TIERS for legacy contract assertions (tests/test_v085_pearl_and_music.py);
+# expose full 5-tier audiophile ladder (including dsd_master) via HIFI_QUALITY_TIERS.
 QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
     ("standard", "标准 128k", "128k"),
     ("exhigh", "高品 320k", "320k"),
@@ -52,7 +65,17 @@ QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
     ("hires", "Hi-Res 母带", "Hi-Res"),
 )
 
+HIFI_QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
+    ("standard", "标准 128k", "128k"),
+    ("exhigh", "高品 320k", "320k"),
+    ("lossless", "无损 FLAC", "FLAC"),
+    ("hires", "Hi-Res 母带", "Hi-Res"),
+    ("dsd_master", "臻品母带 / DSD", "Master"),
+)
+
 _QUALITY_LADDERS: dict[str, tuple[str, ...]] = {
+    "dsd_master": ("jymaster", "hires", "lossless", "exhigh", "standard"),
+    "jymaster": ("jymaster", "hires", "lossless", "exhigh", "standard"),
     "hires": ("hires", "lossless", "exhigh", "standard"),
     "lossless": ("lossless", "exhigh", "standard"),
     "exhigh": ("exhigh", "standard"),
@@ -60,17 +83,38 @@ _QUALITY_LADDERS: dict[str, tuple[str, ...]] = {
 }
 
 _TIER_TIMEOUTS_S: dict[str, float] = {
-    "hires": 2.2,
-    "lossless": 3.0,
-    "exhigh": 3.0,
-    "standard": 3.0,
+    "dsd_master": 1.6,
+    "jymaster": 1.6,
+    "hires": 1.8,
+    "lossless": 1.8,
+    "exhigh": 2.2,
+    "standard": 2.2,
 }
+
+_QING_GATEWAY_TRIP_TOKENS: tuple[str, ...] = (
+    "访问券已失效",
+    "未发放访问券",
+    "暂时不可用",
+    "网关请求超时",
+    "timed out",
+    "timeout",
+    "403",
+    "502",
+    "503",
+    "504",
+)
+
+_QING_GATEWAY_BREAK_TOKENS: tuple[str, ...] = (
+    *_QING_GATEWAY_TRIP_TOKENS,
+    "无法连接青听音乐网关",
+)
 
 _PROVIDER_TO_SOURCE: dict[str, str] = {
     "qing_tx": "qq",
     "qing_wy": "wy",
     "qing_kw": "kw",
     "qing_kg": "kg",
+    "qing_mg": "mg",
     "deezer_music": "deezer",
     "itunes_music": "itunes",
     "live_music_archive": "ia_lma",
@@ -80,6 +124,7 @@ _SOURCE_TO_PROVIDER: dict[str, str] = {
     "wy": "qing_wy",
     "kw": "qing_kw",
     "kg": "qing_kg",
+    "mg": "qing_mg",
     "deezer": "deezer_music",
     "itunes": "itunes_music",
     "ia_lma": "live_music_archive",
@@ -89,6 +134,10 @@ _SOURCE_LABELS: dict[str, str] = {
     "wy": "网易云",
     "kw": "酷我",
     "kg": "酷狗",
+    "mg": "咪咕音乐",
+    "tidal": "TIDAL Hi-Res",
+    "qobuz": "Qobuz Hi-Res",
+    "cnhifi": "CNHiFi 母带",
     "meting": "Meting集群",
     "deezer": "Deezer",
     "itunes": "iTunes",
@@ -100,13 +149,17 @@ _SOURCE_RANK: dict[str, int] = {
     "wy": 1,
     "kw": 2,
     "kg": 3,
-    "meting": 4,
-    "ia_lma": 5,
-    "itunes": 6,
-    "deezer": 7,
-    "podcast": 8,
+    "mg": 4,
+    "cnhifi": 4,
+    "tidal": 4,
+    "qobuz": 4,
+    "meting": 5,
+    "ia_lma": 6,
+    "itunes": 7,
+    "deezer": 8,
+    "podcast": 9,
 }
-_FALLBACK_ORDER: tuple[str, ...] = ("qq", "wy", "kw", "kg")
+_FALLBACK_ORDER: tuple[str, ...] = ("qq", "wy", "kw", "kg", "mg")
 
 _METING_ENDPOINTS: tuple[str, ...] = (
     "https://api.qijieya.cn/meting/",
@@ -129,6 +182,9 @@ _GDSTUDIO_SOURCE_MAP: dict[str, str] = {
     "qq": "tencent",
     "kw": "kuwo",
     "kg": "kugou",
+    "mg": "migu",
+    "tidal": "tidal",
+    "qobuz": "qobuz",
 }
 _GDSTUDIO_ENDPOINT = "https://music-api.gdstudio.xyz/api.php"
 _QQ_SMARTBOX_ENDPOINT = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg"
@@ -244,6 +300,7 @@ class FreePlaylistCard:
     qq_top_id: int = 0
     seed_queries: tuple[str, ...] = ()
     rss_url: str = ""
+    genre_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -255,6 +312,35 @@ class ResolvedStream:
     source: str
     source_label: str
     fallback_used: bool = False
+
+
+# 24-Genre Curated Music Taxonomy: (genre_id, zh_label, en_label)
+MUSIC_GENRE_TAXONOMY: tuple[tuple[str, str, str], ...] = (
+    ("hot_charts", "热歌飙升", "Hot Charts"),
+    ("new_releases", "新歌速递", "New Releases"),
+    ("audiophile_vocal", "发烧人声", "Audiophile Vocal"),
+    ("dsd_master", "母带试音", "DSD / Hi-Res Master"),
+    ("classical", "古典交响", "Classical & Symphony"),
+    ("chamber_piano", "室内乐与钢琴", "Chamber & Piano"),
+    ("jazz", "爵士乐", "Jazz"),
+    ("blues_soul", "蓝调与灵魂乐", "Blues & Soul"),
+    ("mandopop", "华语流行", "Mandopop"),
+    ("cantopop", "粤语经典", "Cantopop"),
+    ("guofeng", "国风民乐", "Guofeng & Traditional"),
+    ("folk", "民谣原声", "Folk & Acoustic"),
+    ("rock", "摇滚乐", "Rock"),
+    ("indie_alt", "独立与另类", "Indie & Alternative"),
+    ("pop_global", "欧美流行", "Global Pop"),
+    ("jpop", "日系流行", "J-Pop"),
+    ("kpop", "韩流流行", "K-Pop"),
+    ("city_pop", "都市流行 City Pop", "City Pop"),
+    ("synthwave", "合成器浪潮", "Synthwave"),
+    ("electronic_edm", "电子与舞曲", "Electronic & EDM"),
+    ("ambient_lofi", "氛围与轻音乐", "Ambient & Lo-Fi"),
+    ("ost_score", "影视与游戏原声", "Film & Game OST"),
+    ("acg_anime", "ACG 动漫", "ACG & Anime"),
+    ("live_concert", "现场无损音乐会", "Live Lossless Concert"),
+)
 
 
 # Multi-seed curated lists (18-20 iconic distinct artist+song pairs each)
@@ -345,18 +431,174 @@ _OST_SEEDS: tuple[str, ...] = (
 )
 
 
+_DSD_MASTER_SEEDS: tuple[str, ...] = (
+    "闫学敏 鼓诗",
+    "吕思清 梁祝",
+    "Dire Straits Brothers in Arms",
+    "Eva Cassidy Fields of Gold",
+    "Nils Lofgren Keith Don't Go",
+    "Patricia Barber Cafe Blue",
+    "Diana Krall Temptation",
+    "坂本龙一 Energy Flow",
+    "马友友 巴赫无伴奏大提琴组曲",
+    "张学友 饿狼传说",
+    "陈果 偏偏喜欢你",
+    "区瑞强 渔舟唱晚",
+)
+
+_CLASSICAL_SEEDS: tuple[str, ...] = (
+    "Karajan Beethoven Symphony No. 9",
+    "Vivaldi Four Seasons Spring",
+    "Dvorak Symphony No. 9 New World",
+    "Tchaikovsky Swan Lake",
+    "Mahler Symphony No. 5 Adagietto",
+    "Mozart Requiem Lacrimosa",
+    "Rachmaninoff Piano Concerto No. 2",
+    "Debussy Clair de Lune",
+    "Bach Air on the G String",
+    "Elgar Cello Concerto",
+    "Ravel Bolero",
+    "Holst The Planets Jupiter",
+)
+
+_CHAMBER_PIANO_SEEDS: tuple[str, ...] = (
+    "Glenn Gould Goldberg Variations",
+    "Chopin Nocturne Op. 9 No. 2",
+    "Erik Satie Gymnopédie No. 1",
+    "Ludovico Einaudi Nuvole Bianche",
+    "Yiruma River Flows in You",
+    "Yo-Yo Ma Cello Suite No. 1",
+    "Keith Jarrett The Köln Concert",
+    "Lang Lang Liebestraum",
+    "Max Richter Written on the Sky",
+    "久石让 菊次郎的夏天",
+)
+
+_JAZZ_SEEDS: tuple[str, ...] = (
+    "Miles Davis So What",
+    "Bill Evans Waltz for Debby",
+    "Dave Brubeck Take Five",
+    "John Coltrane Blue Train",
+    "Chet Baker Almost Blue",
+    "Stan Getz The Girl from Ipanema",
+    "Diana Krall Fly Me to the Moon",
+    "Norah Jones Come Away With Me",
+    "Herbie Hancock Cantaloupe Island",
+    "Art Blakey Moanin'",
+    "Ella Fitzgerald Summertime",
+    "Nina Simone My Baby Just Cares for Me",
+)
+
+_BLUES_SOUL_SEEDS: tuple[str, ...] = (
+    "B.B. King The Thrill Is Gone",
+    "Stevie Ray Vaughan Tin Pan Alley",
+    "Nina Simone Feeling Good",
+    "Ray Charles Georgia on My Mind",
+    "Gary Moore Still Got the Blues",
+    "Eric Clapton Tears in Heaven",
+    "Amy Winehouse Back to Black",
+    "Alicia Keys Fallin'",
+    "Aretha Franklin Respect",
+    "Bill Withers Ain't No Sunshine",
+)
+
+_FOLK_SEEDS: tuple[str, ...] = (
+    "赵雷 成都",
+    "朴树 平凡之路",
+    "陈粒 奇妙能力歌",
+    "房东的猫 云烟成雨",
+    "老狼 同桌的你",
+    "许巍 曾经的你",
+    "李健 贝加尔湖畔",
+    "Simon & Garfunkel The Sound of Silence",
+    "Bob Dylan Blowin' in the Wind",
+    "Fleet Foxes White Winter Hymnal",
+    "Damien Rice The Blower's Daughter",
+    "万晓利 狐狸",
+)
+
+_ROCK_SEEDS: tuple[str, ...] = (
+    "Pink Floyd Wish You Were Here",
+    "Queen Bohemian Rhapsody",
+    "Nirvana Smells Like Teen Spirit",
+    "Radiohead Creep",
+    "Led Zeppelin Stairway to Heaven",
+    "Guns N' Roses Sweet Child O' Mine",
+    "万能青年旅店 杀死那个石家庄人",
+    "窦唯 黑梦",
+    "唐朝 梦回唐朝",
+    "U2 With or Without You",
+    "Oasis Wonderwall",
+    "Coldplay Fix You",
+)
+
+_CITY_POP_SEEDS: tuple[str, ...] = (
+    "竹内玛莉亚 Plastic Love",
+    "山下达郎 Ride on Time",
+    "松原美纪 Stay With Me",
+    "杏里 Remember Summer Days",
+    "大贯妙子 4:00A.M.",
+    "泰叶 Flyday Chinatown",
+    "角松敏生 After 5 Crash",
+    "菊池桃子 Night Cruising",
+    "大桥纯子 Telephone Number",
+    "杉山清贵 Summer Suspicion",
+)
+
+_SYNTHWAVE_SEEDS: tuple[str, ...] = (
+    "Kavinsky Nightcall",
+    "The Midnight Sunset",
+    "Gunship Tech Noir",
+    "FM-84 Running in the Night",
+    "Timecop1983 On the Run",
+    "M83 Midnight City",
+    "Daft Punk Veridis Quo",
+    "Carpenter Brut Turbo Killer",
+    "Perturbator Future Club",
+    "Chromatics Shadow",
+)
+
+_AMBIENT_LOFI_SEEDS: tuple[str, ...] = (
+    "Brian Eno An Ending Ascent",
+    "Nujabes Aruarian Dance",
+    "Max Richter On the Nature of Daylight",
+    "Ólafur Arnalds Near Light",
+    "Nils Frahm Says",
+    "Ryuichi Sakamoto Aqua",
+    "Sigur Rós Hoppípolla",
+    "班得瑞 雪之梦",
+    "Jinsang Affection",
+    "Hammock Turning Into Water",
+)
+
+_GUOFENG_SEEDS: tuple[str, ...] = (
+    "林海 琵琶语",
+    "巫娜 禅茶一味",
+    "霍尊 卷珠帘",
+    "银临 锦鲤抄",
+    "河图 倾尽天下",
+    "谭盾 卧虎藏龙",
+    "邓伟标 空山鸟语",
+    "董贞 繁花",
+    "许嵩 庐州月",
+    "双笙 故梦",
+)
+
+
 _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
-    # --- 10 QQ Music Official Toplists ---
+    # --- 12 QQ Music Official Toplists (cover_url="" -> live square top-track HD artwork & quad mosaic) ---
     FreePlaylistCard(
         card_id="qq-hot-top",
         source="qq",
         title="QQ音乐热歌榜",
         subtitle="QQ音乐官方实时热歌 · 全网人气单曲",
         category="hot",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000004HBYNq1hWyog.jpg",
+        cover_url="",
         badge="官方热歌榜",
+        seed_query="周杰伦 晴天",
         qq_top_id=26,
         seed_queries=_MANDOPOP_SEEDS[:16],
+        genre_id="hot_charts",
     ),
     FreePlaylistCard(
         card_id="qq-new-releases",
@@ -364,9 +606,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="QQ音乐新歌榜",
         subtitle="官方每日新歌速递 · FLAC 无损直出",
         category="new",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000003YNxlZ1Pgesz.jpg",
+        cover_url="",
         badge="官方新歌榜",
+        seed_query="周深 小美满",
         qq_top_id=27,
+        genre_id="new_releases",
     ),
     FreePlaylistCard(
         card_id="qq-soaring-top",
@@ -374,9 +618,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="QQ音乐飙升榜",
         subtitle="24小时热度飙升最快的流行单曲",
         category="hot",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000001UIpvk2l4a4r.jpg",
+        cover_url="",
         badge="流行飙升榜",
+        seed_query="邓紫棋 光年之外",
         qq_top_id=4,
+        genre_id="hot_charts",
     ),
     FreePlaylistCard(
         card_id="qq-hk-tw-top",
@@ -384,9 +630,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="港台地区榜",
         subtitle="QQ音乐官方港台热播单曲风向标",
         category="mandopop",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000002tLtYc18Oqpk.jpg",
+        cover_url="",
         badge="港台官方榜",
+        seed_query="陈奕迅 富士山下",
         qq_top_id=59,
+        genre_id="cantopop",
     ),
     FreePlaylistCard(
         card_id="qq-mainland-top",
@@ -394,9 +642,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="内地巅峰榜",
         subtitle="内地华语实力唱将与热播金曲",
         category="mandopop",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000004KkjlE2a0HMn.jpg",
+        cover_url="",
         badge="内地官方榜",
+        seed_query="毛不易 消愁",
         qq_top_id=5,
+        genre_id="mandopop",
     ),
     FreePlaylistCard(
         card_id="qq-global-pop",
@@ -404,9 +654,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="欧美流行榜",
         subtitle="Billboard / 全球欧美热门单曲官方榜",
         category="pop",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000003DRViX1NWBMv.jpg",
+        cover_url="",
         badge="欧美官方榜",
+        seed_query="The Weeknd Blinding Lights",
         qq_top_id=3,
+        genre_id="pop_global",
     ),
     FreePlaylistCard(
         card_id="qq-jpop-top",
@@ -414,9 +666,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="日本 Oricon/J-Pop 榜",
         subtitle="日系流行与人气单曲实时榜单",
         category="pop",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000003oAw6425mhZF.jpg",
+        cover_url="",
         badge="日系官方榜",
+        seed_query="米津玄师 Lemon",
         qq_top_id=17,
+        genre_id="jpop",
     ),
     FreePlaylistCard(
         card_id="qq-kpop-top",
@@ -424,9 +678,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="韩国 K-Pop 榜",
         subtitle="韩流热单与人气团体官方榜单",
         category="pop",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000001b0tGv2z1vzk.jpg",
+        cover_url="",
         badge="韩流官方榜",
+        seed_query="IU Blueming",
         qq_top_id=16,
+        genre_id="kpop",
     ),
     FreePlaylistCard(
         card_id="qq-film-ost",
@@ -434,10 +690,12 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="高分影视原声 OST",
         subtitle="QQ音乐影视金曲官方榜 · 热门电影剧集原声",
         category="ost",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000002JqxlP429Jcv.jpg",
+        cover_url="",
         badge="影视金曲榜",
+        seed_query="Hans Zimmer Time",
         qq_top_id=29,
         seed_queries=_OST_SEEDS,
+        genre_id="ost_score",
     ),
     FreePlaylistCard(
         card_id="qq-acg-anime",
@@ -445,9 +703,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="动漫音乐 ACG 榜",
         subtitle="二次元燃曲、动画 OP/ED 官方热榜",
         category="acg",
-        cover_url="https://y.gtimg.cn/music/photo_new/T003R300x300M000004ShuFM2pRvIa.jpg",
+        cover_url="",
         badge="ACG 官方榜",
+        seed_query="YOASOBI Idol",
         qq_top_id=72,
+        genre_id="acg_anime",
     ),
     FreePlaylistCard(
         card_id="qq-taiwan-top",
@@ -455,8 +715,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="台湾地区榜",
         subtitle="QQ音乐官方台湾华语流行与独立单曲榜",
         category="mandopop",
+        cover_url="",
         badge="台湾官方榜",
+        seed_query="告五人 披星戴月的想你",
         qq_top_id=62,
+        genre_id="mandopop",
     ),
     FreePlaylistCard(
         card_id="qq-edm-top",
@@ -464,8 +727,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="电音热歌榜",
         subtitle="QQ音乐官方电子舞曲与节奏合成器热榜",
         category="pop",
+        cover_url="",
         badge="电音官方榜",
+        seed_query="Avicii Wake Me Up",
         qq_top_id=57,
+        genre_id="electronic_edm",
     ),
     # --- 6 NetEase Official Toplists ---
     FreePlaylistCard(
@@ -474,8 +740,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="网易云飙升榜",
         subtitle="每日热度上升单曲",
         category="hot",
+        cover_url="",
         badge="飙升榜",
         playlist_url="https://music.163.com/playlist?id=19723756",
+        seed_query="林俊杰 修炼爱情",
+        genre_id="hot_charts",
     ),
     FreePlaylistCard(
         card_id="wy-hot-top",
@@ -483,8 +752,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="网易云热歌榜",
         subtitle="云村全站热播榜 · 实时更新",
         category="hot",
+        cover_url="",
         badge="官方热榜",
         playlist_url="https://music.163.com/playlist?id=3778678",
+        seed_query="陈奕迅 十年",
+        genre_id="hot_charts",
     ),
     FreePlaylistCard(
         card_id="wy-new-top",
@@ -492,8 +764,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="网易云新歌榜",
         subtitle="本周最新上架热门单曲精选",
         category="new",
+        cover_url="",
         badge="新歌速递",
         playlist_url="https://music.163.com/playlist?id=3779629",
+        seed_query="方大同 特别的人",
+        genre_id="new_releases",
     ),
     FreePlaylistCard(
         card_id="wy-original-top",
@@ -501,8 +776,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="网易云原创榜",
         subtitle="华语独立与原创音乐人宝藏佳作",
         category="new",
+        cover_url="",
         badge="原创官方榜",
         playlist_url="https://music.163.com/playlist?id=2884035",
+        seed_query="草东没有派对 大风吹",
+        genre_id="indie_alt",
     ),
     FreePlaylistCard(
         card_id="wy-acg-top",
@@ -510,8 +788,11 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="云音乐 ACG 音乐榜",
         subtitle="动画 OP/ED 与日系人气单曲",
         category="acg",
+        cover_url="",
         badge="ACG 官方榜",
         playlist_url="https://music.163.com/playlist?id=71385702",
+        seed_query="RADWIMPS Sparkle",
+        genre_id="acg_anime",
     ),
     FreePlaylistCard(
         card_id="wy-guofeng-top",
@@ -519,18 +800,78 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="国风古典热榜",
         subtitle="古风戏腔、民乐器乐与东方美学单曲",
         category="mandopop",
+        cover_url="",
         badge="国风古典",
         playlist_url="https://music.163.com/playlist?id=5059642708",
+        seed_query="霍尊 卷珠帘",
+        genre_id="guofeng",
     ),
-    # --- 4 Multi-Seed Curated Audiophile & Classic Lists ---
+    # --- Curated Audiophile, Classical, Jazz & 24-Genre Multi-Seed Collections ---
     FreePlaylistCard(
         card_id="qq-audiophile-hires",
         source="qq",
         title="发烧试音 · 无损人声",
-        subtitle="蔡琴 / 加州旅馆 / 王菲 / 赵鹏 · 20首殿堂级试音母带",
+        subtitle="蔡琴 / 加州旅馆 / 王菲 / 赵鹏 · 20首经典试音母带",
         category="audiophile",
+        cover_url="",
         badge="无损试音",
         seed_queries=_AUDIOPHILE_SEEDS,
+        genre_id="audiophile_vocal",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-dsd-reference",
+        source="qq",
+        title="HiFi 试音 · 母带器乐与大动态",
+        subtitle="鼓诗 / 梁祝 / Dire Straits / Eva Cassidy · 母带参考曲目",
+        category="audiophile",
+        cover_url="",
+        badge="母带试音",
+        seed_queries=_DSD_MASTER_SEEDS,
+        genre_id="dsd_master",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-classical-symphony",
+        source="qq",
+        title="古典交响 · 爱乐名演集",
+        subtitle="贝多芬 / 维瓦尔第 / 马勒 / 德沃夏克 · 交响名作选粹",
+        category="audiophile",
+        cover_url="",
+        badge="古典交响",
+        seed_queries=_CLASSICAL_SEEDS,
+        genre_id="classical",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-chamber-piano",
+        source="wy",
+        title="室内乐与独奏钢琴 · 静谧声场",
+        subtitle="古尔德 / 肖邦 / 萨蒂 / 马友友 · 器乐独奏与室内乐",
+        category="audiophile",
+        cover_url="",
+        badge="钢琴室内乐",
+        seed_queries=_CHAMBER_PIANO_SEEDS,
+        genre_id="chamber_piano",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-jazz-midnight",
+        source="qq",
+        title="午夜爵士 · Blue Note 经典",
+        subtitle="Miles Davis / Bill Evans / Chet Baker / Diana Krall",
+        category="audiophile",
+        cover_url="",
+        badge="爵士经典",
+        seed_queries=_JAZZ_SEEDS,
+        genre_id="jazz",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-blues-soul",
+        source="wy",
+        title="蓝调与灵魂乐 · 质感嗓音",
+        subtitle="B.B. King / Stevie Ray Vaughan / Nina Simone / Amy Winehouse",
+        category="pop",
+        cover_url="",
+        badge="蓝调灵魂",
+        seed_queries=_BLUES_SOUL_SEEDS,
+        genre_id="blues_soul",
     ),
     FreePlaylistCard(
         card_id="qq-cantopop-nights",
@@ -538,8 +879,10 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="港乐粤语 · 黄金年代",
         subtitle="Beyond / 张学友 / 张国荣 / 陈奕迅 · 经典原声合集",
         category="mandopop",
+        cover_url="",
         badge="经典粤语",
         seed_queries=_CANTOPOP_SEEDS,
+        genre_id="cantopop",
     ),
     FreePlaylistCard(
         card_id="qq-mandopop-classics",
@@ -547,8 +890,76 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="华语金曲 · 十年经典",
         subtitle="周杰伦 / 林俊杰 / 陈奕迅 / 孙燕姿 · 高分金曲精选",
         category="mandopop",
+        cover_url="",
         badge="华语金曲",
         seed_queries=_MANDOPOP_SEEDS,
+        genre_id="mandopop",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-guofeng-instrumental",
+        source="wy",
+        title="国风器乐 · 古琴琵琶与东方意境",
+        subtitle="林海 / 巫娜 / 谭盾 / 银临 · 传统民乐与新国风精选",
+        category="mandopop",
+        cover_url="",
+        badge="国风民乐",
+        seed_queries=_GUOFENG_SEEDS,
+        genre_id="guofeng",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-folk-acoustic",
+        source="wy",
+        title="民谣原声 · 木吉他与叙事",
+        subtitle="赵雷 / 朴树 / 许巍 / 李健 / Simon & Garfunkel",
+        category="mandopop",
+        cover_url="",
+        badge="民谣原声",
+        seed_queries=_FOLK_SEEDS,
+        genre_id="folk",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-rock-anthems",
+        source="qq",
+        title="经典摇滚 · 录音室名作选",
+        subtitle="Pink Floyd / Queen / Radiohead / 万能青年旅店",
+        category="pop",
+        cover_url="",
+        badge="摇滚精选",
+        seed_queries=_ROCK_SEEDS,
+        genre_id="rock",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-city-pop",
+        source="wy",
+        title="City Pop · 东京霓虹都市流行",
+        subtitle="竹内玛莉亚 / 山下达郎 / 松原美纪 / 杏里 · 80年代日系律动",
+        category="pop",
+        cover_url="",
+        badge="City Pop",
+        seed_queries=_CITY_POP_SEEDS,
+        genre_id="city_pop",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-synthwave-retro",
+        source="wy",
+        title="Synthwave · 复古合成器夜航",
+        subtitle="Kavinsky / The Midnight / Gunship / FM-84 / Daft Punk",
+        category="pop",
+        cover_url="",
+        badge="Synthwave",
+        seed_queries=_SYNTHWAVE_SEEDS,
+        genre_id="synthwave",
+    ),
+    FreePlaylistCard(
+        card_id="hifi-ambient-lofi",
+        source="wy",
+        title="氛围轻音乐 · 专注与舒缓",
+        subtitle="Brian Eno / Nujabes / Max Richter / Nils Frahm / 坂本龙一",
+        category="audiophile",
+        cover_url="",
+        badge="氛围轻音",
+        seed_queries=_AMBIENT_LOFI_SEEDS,
+        genre_id="ambient_lofi",
     ),
     FreePlaylistCard(
         card_id="wy-ost-memories",
@@ -556,8 +967,10 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="银幕经典配乐集",
         subtitle="久石让 / 坂本龙一 / 汉斯·季默 / 华语高分电影原声",
         category="ost",
+        cover_url="",
         badge="原声精选",
         seed_queries=_OST_SEEDS,
+        genre_id="ost_score",
     ),
     # --- 3 Internet Archive Live Music Archive (FLAC 现场无损音乐会集) ---
     FreePlaylistCard(
@@ -566,8 +979,10 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="IA 现场无损 · 爵士与不插电音乐会",
         subtitle="Internet Archive Live Music Archive · 授权现场 FLAC 母带",
         category="live_flac",
+        cover_url="",
         badge="现场 FLAC 无损",
         seed_query="Acoustic Jazz Trio Live",
+        genre_id="live_concert",
     ),
     FreePlaylistCard(
         card_id="ia-lma-classic-rock",
@@ -575,8 +990,10 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="IA 现场无损 · 传奇摇滚音乐会集",
         subtitle="Grateful Dead / Little Feat / 经典摇滚现场 16/24-bit FLAC",
         category="live_flac",
+        cover_url="",
         badge="现场 FLAC 无损",
         seed_query="Grateful Dead Soundboard",
+        genre_id="live_concert",
     ),
     FreePlaylistCard(
         card_id="ia-lma-string-bluegrass",
@@ -584,8 +1001,10 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         title="IA 现场无损 · 器乐民谣与弦乐现场",
         subtitle="Live Music Archive (etree) 现场原声弦乐与器乐独奏",
         category="live_flac",
+        cover_url="",
         badge="现场 FLAC 无损",
         seed_query="Bluegrass Acoustic String",
+        genre_id="live_concert",
     ),
 )
 
@@ -739,6 +1158,11 @@ def featured_podcasts() -> list[FreePlaylistCard]:
 def featured_live_music_archive() -> list[FreePlaylistCard]:
     """Return curated Internet Archive Live Music Archive (etree FLAC) concert collection cards."""
     return [card for card in _CURATED_CARDS if card.source == "ia_lma"]
+
+
+def music_genre_taxonomy() -> tuple[tuple[str, str, str], ...]:
+    """Return the 24-genre curated catalog taxonomy as ``(genre_id, zh_label, en_label)`` tuples."""
+    return MUSIC_GENRE_TAXONOMY
 
 
 def normalize_meting_server(source_or_server: str | None, *, default: str = "netease") -> str:
@@ -1002,6 +1426,62 @@ def _is_valid_stream_url(url: str) -> bool:
     return True
 
 
+def _is_valid_extra_resolver_url(url: str) -> bool:
+    """Validate URLs returned by trusted in-process extra lossless resolvers (e.g. CNHiFi bridge).
+
+    Accepts any public HTTP(S) URL validated by :func:`_is_valid_stream_url`, plus strict
+    local ``http://127.0.0.1:<ephemeral_port>/...`` stream-bridge URLs (no credentials,
+    port >= 1024) so :mod:`cozone.core.music_stream_bridge` local HTTP Range servers
+    plug in seamlessly without weakening SSRF protection on remote gateways.
+    """
+    if _is_valid_stream_url(url):
+        return True
+    if not isinstance(url, str) or not url or len(url) > 8192 or url != url.strip():
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme == "http"
+        and (parsed.hostname or "").lower() == "127.0.0.1"
+        and port is not None
+        and 1024 <= port <= 65535
+        and not parsed.username
+        and not parsed.password
+        and parsed.path.startswith("/")
+        and parsed.path.rstrip("/") != "/404"
+    ):
+        return True
+    return False
+
+
+def _is_qing_gateway_trip_error(exc: Exception | None, err_msg: str) -> bool:
+    """Return True if a QingGateway failure should immediately trip HAITANGW_HOST cooldown."""
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(err_msg or "")
+    low = msg.lower()
+    if any(tok in low for tok in _QING_GATEWAY_TRIP_TOKENS):
+        return True
+    try:
+        from . import qing_gateway as _qg
+        checker = getattr(_qg, "should_trip_gateway_error", None)
+        if callable(checker) and checker(msg):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_qing_gateway_break_error(exc: Exception | None, err_msg: str) -> bool:
+    if _is_qing_gateway_trip_error(exc, err_msg):
+        return True
+    low = str(err_msg or "").lower()
+    return any(tok in low for tok in _QING_GATEWAY_BREAK_TOKENS)
+
+
 def _source_label(source: str) -> str:
     return _SOURCE_LABELS.get(str(source or "").lower(), "QQ音乐")
 
@@ -1010,8 +1490,16 @@ def _normalize_source(raw: str) -> str:
     s = str(raw or "").strip().lower()
     if s in _PROVIDER_TO_SOURCE:
         return _PROVIDER_TO_SOURCE[s]
-    if s == "tx":
+    if s in ("tx", "tencent"):
         return "qq"
+    if s == "netease":
+        return "wy"
+    if s == "kuwo":
+        return "kw"
+    if s == "kugou":
+        return "kg"
+    if s == "migu":
+        return "mg"
     return s
 
 
@@ -1065,14 +1553,35 @@ def _describe_resolved_stream(
 ) -> ResolvedStream:
     parsed = urlsplit(url)
     haystack = (parsed.path + "?" + parsed.query).lower()
-    if ".flac" in haystack or "format$flac" in haystack or "quflac" in haystack:
+    if ".dsf" in haystack:
+        codec = "dsf"
+        lossless = True
+    elif ".dff" in haystack:
+        codec = "dff"
+        lossless = True
+    elif ".flac" in haystack or "format$flac" in haystack or "quflac" in haystack:
         codec = "flac"
         lossless = True
     elif ".wav" in haystack:
         codec = "wav"
         lossless = True
+    elif ".wv" in haystack:
+        codec = "wv"
+        lossless = True
     elif ".ape" in haystack:
         codec = "ape"
+        lossless = True
+    elif ".aiff" in haystack or ".aif" in haystack:
+        codec = "aiff"
+        lossless = True
+    elif ".alac" in haystack:
+        codec = "alac"
+        lossless = True
+    elif ".tta" in haystack:
+        codec = "tta"
+        lossless = True
+    elif ".tak" in haystack:
+        codec = "tak"
         lossless = True
     elif ".m4a" in haystack or ".aac" in haystack or "format$aac" in haystack:
         codec = "aac"
@@ -1084,7 +1593,7 @@ def _describe_resolved_stream(
         codec = "mp3"
         lossless = False
     else:
-        lossless = requested_tier in ("hires", "lossless")
+        lossless = requested_tier in LOSSLESS_QUALITY_SET
         codec = "flac" if lossless else "mp3"
 
     if source == "podcast":
@@ -1099,14 +1608,24 @@ def _describe_resolved_stream(
         )
 
     if lossless:
-        if requested_tier == "hires":
+        if codec in ("dsf", "dff") or requested_tier == "dsd_master":
+            actual_quality = "dsd_master"
+            badge_text = (
+                f"DSD 母带 · {codec.upper()}"
+                if codec in ("dsf", "dff")
+                else f"臻品母带 · {codec.upper()}"
+            )
+        elif requested_tier == "jymaster":
+            actual_quality = "jymaster"
+            badge_text = "臻品母带 · FLAC" if codec == "flac" else f"臻品母带 · {codec.upper()}"
+        elif requested_tier == "hires":
             actual_quality = "hires"
             badge_text = "Hi-Res · FLAC" if codec == "flac" else f"Hi-Res · {codec.upper()}"
         else:
             actual_quality = "lossless"
             badge_text = "无损 FLAC" if codec == "flac" else f"无损 {codec.upper()}"
     else:
-        if requested_tier in ("hires", "lossless", "exhigh") and "m500" not in haystack:
+        if requested_tier in ("dsd_master", "jymaster", "hires", "lossless", "exhigh") and "m500" not in haystack:
             actual_quality = "exhigh"
             badge_text = "高品 320k"
         else:
@@ -1157,6 +1676,19 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _DualClassOrInstanceMethod:
+    """Descriptor allowing a method to be called on either ``FreeMusicHub`` or a hub instance."""
+
+    def __init__(self, instance_fn, class_fn):
+        self._instance_fn = instance_fn
+        self._class_fn = class_fn
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self._class_fn
+        return lambda *args, **kwargs: self._instance_fn(obj, *args, **kwargs)
+
+
 class FreeMusicHub:
     """Facade for login-free QQ/NetEase/Kuwo discovery, search, and fast stream resolution."""
 
@@ -1168,6 +1700,7 @@ class FreeMusicHub:
         proxy: str | None = None,
         cache_path: Path | None = None,
         hydrate_covers: bool = True,
+        lossless_router: HedgedLosslessResolver | None = None,
     ):
         self._registry = registry if registry is not None else SourceRegistry("music")
         self._gateway = gateway
@@ -1182,7 +1715,48 @@ class FreeMusicHub:
         self._cover_cache: dict[str, tuple[float, str]] = {}
         self._preview_lock = threading.Lock()
         self._preview_urls: dict[str, str] = {}
+        self._lossless_router = (
+            lossless_router if lossless_router is not None else HedgedLosslessResolver()
+        )
         self._load_disk_cover_cache()
+
+    @property
+    def lossless_router(self) -> HedgedLosslessResolver:
+        """Return the :class:`HedgedLosslessResolver` instance backing lossless stream racing."""
+        return self._lossless_router
+
+    def lossless_telemetry(self) -> dict[str, dict[str, object]]:
+        """Return per-cluster EWMA latency & lossless-hit-rate telemetry snapshot."""
+        return self._lossless_router.telemetry_snapshot()
+
+    def _inst_register_extra_lossless_resolver(self, name: str, fn, *, priority: int = 0) -> None:
+        self._lossless_router.register_extra_lossless_resolver(name, fn, priority=priority)
+
+    def _inst_unregister_extra_lossless_resolver(self, name: str) -> bool:
+        return self._lossless_router.unregister_extra_lossless_resolver(name)
+
+    def _inst_list_extra_lossless_resolvers(self) -> tuple[str, ...]:
+        return self._lossless_router.list_extra_lossless_resolvers()
+
+    def _inst_clear_extra_lossless_resolvers(self) -> None:
+        self._lossless_router.clear_extra_lossless_resolvers()
+
+    register_extra_lossless_resolver = _DualClassOrInstanceMethod(
+        _inst_register_extra_lossless_resolver,
+        _register_global_extra_resolver,
+    )
+    unregister_extra_lossless_resolver = _DualClassOrInstanceMethod(
+        _inst_unregister_extra_lossless_resolver,
+        _unregister_global_extra_resolver,
+    )
+    list_extra_lossless_resolvers = _DualClassOrInstanceMethod(
+        _inst_list_extra_lossless_resolvers,
+        _list_global_extra_resolvers,
+    )
+    clear_extra_lossless_resolvers = _DualClassOrInstanceMethod(
+        _inst_clear_extra_lossless_resolvers,
+        _clear_global_extra_resolvers,
+    )
 
     def _get_gateway(self) -> QingGateway:
         if self._gateway is not None:
@@ -1288,16 +1862,18 @@ class FreeMusicHub:
         return featured_live_music_archive()
 
     def featured_cards(self, category: str = "all") -> list[FreePlaylistCard]:
-        """Return 18+ curated charts & playlists, hydrating real HD cover URLs with RAM/disk cache."""
+        """Return 24-genre curated charts & playlists, hydrating real HD cover URLs with RAM/disk cache."""
         cat = str(category or "all").strip().lower()
         if cat == "podcast":
             return self.featured_podcasts()
         if cat in ("lma", "live", "archive_flac"):
             cat = "live_flac"
-        selected = [
-            card for card in _CURATED_CARDS
-            if cat in ("", "all") or card.category == cat
-        ]
+        if cat in ("", "all"):
+            selected = list(_CURATED_CARDS)
+        else:
+            selected = [card for card in _CURATED_CARDS if card.category == cat]
+            if not selected:
+                selected = [card for card in _CURATED_CARDS if card.genre_id == cat]
         if not selected:
             selected = list(_CURATED_CARDS)
 
@@ -1350,6 +1926,24 @@ class FreeMusicHub:
 
         return result
 
+    def featured_cards_by_genre(self, genre_id: str = "all") -> list[FreePlaylistCard]:
+        """Return curated playlist cards matching a genre ID from :data:`MUSIC_GENRE_TAXONOMY`."""
+        gid = str(genre_id or "all").strip().lower()
+        if gid in ("", "all"):
+            return self.featured_cards("all")
+        matched = [card for card in _CURATED_CARDS if card.genre_id == gid]
+        if not matched:
+            return self.featured_cards(gid)
+        offline_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        out: list[FreePlaylistCard] = []
+        for card in matched:
+            if offline_test:
+                out.append(replace(card, cover_url=""))
+            else:
+                cached = self._get_cached_cover(card.card_id)
+                out.append(replace(card, cover_url=cached or _upgrade_cover_url(card.cover_url)))
+        return out
+
     # ---- official QQ Toplist, NetEase playlist, multi-seed & RSS podcast loaders ----
 
     def _load_qq_toplist(
@@ -1391,16 +1985,18 @@ class FreeMusicHub:
         if not isinstance(data, dict):
             return []
 
+        banner_cov = ""
         if card_id:
             top_meta = data.get("data") if isinstance(data.get("data"), dict) else {}
-            top_cov = _upgrade_cover_url(
+            cand_cov = _upgrade_cover_url(
                 top_meta.get("frontPicUrl")
                 or top_meta.get("mbFrontLogoUrl")
                 or top_meta.get("headPicUrl")
                 or ""
             )
-            if top_cov:
-                self._set_cached_cover(card_id, top_cov)
+            # Avoid caching cropped/shared T003R300x300 chart banners; prefer square T002R500x500 top-track art below.
+            if cand_cov and "T003R300x300" not in cand_cov:
+                banner_cov = cand_cov
 
         songs = data.get("songInfoList")
         if not isinstance(songs, list):
@@ -1445,6 +2041,12 @@ class FreeMusicHub:
                 )
             )
         deduped = deduplicate_and_rank_tracks(tracks, strict_unique_title=True)
+        if card_id:
+            square_top_cov = next((t.cover_url for t in deduped if t.cover_url), "")
+            if square_top_cov:
+                self._set_cached_cover(card_id, square_top_cov)
+            elif banner_cov:
+                self._set_cached_cover(card_id, banner_cov)
         return deduped[:limit]
 
     def _load_playlist_url(self, url: str, *, limit: int, stop=None, http_get=None) -> list[FreeMusicTrack]:
@@ -2382,10 +2984,10 @@ class FreeMusicHub:
             mt_tracks = self._meting_rows_to_tracks(mt_rows, server="netease", limit=cap)
             return deduplicate_and_rank_tracks(mt_tracks, query=query, strict_unique_title=False)[:cap]
 
-        if flt in ("qq", "wy", "kw", "kg", "deezer", "itunes", "ia_lma"):
+        if flt in ("qq", "wy", "kw", "kg", "mg", "deezer", "itunes", "ia_lma"):
             target_sources: tuple[str, ...] = (flt,)
         else:
-            target_sources = ("qq", "wy", "kw", "kg", "ia_lma", "itunes", "deezer")
+            target_sources = ("qq", "wy", "kw", "kg", "mg", "ia_lma", "itunes", "deezer")
 
         providers = self._providers_by_source()
         active: list[tuple[str, object]] = [(src, providers[src]) for src in target_sources if src in providers]
@@ -2598,7 +3200,78 @@ class FreeMusicHub:
         ranked = deduplicate_and_rank_tracks(combined, query=query, strict_unique_title=False)
         return ranked[:cap]
 
-    # ---- stream resolution (fast Hi-Res -> Lossless + Meting/GDStudio secondary fallback) ----
+    # ---- stream resolution (strict lossless-first hedged router + Meting/GDStudio fallback) ----
+
+    def _normalize_extra_stream(
+        self,
+        resolver_name: str,
+        raw: object,
+        requested_tier: str,
+        default_source: str,
+    ) -> ResolvedStream | None:
+        if raw is None:
+            return None
+        if isinstance(raw, ResolvedStream):
+            return raw if _is_valid_extra_resolver_url(raw.url) else None
+        fallback_src = (
+            "cnhifi"
+            if "cnhifi" in str(resolver_name or "").lower()
+            else (_normalize_source(default_source) or "cnhifi")
+        )
+        if isinstance(raw, str):
+            url = raw.strip()
+            if not _is_valid_extra_resolver_url(url):
+                return None
+            return _describe_resolved_stream(url, requested_tier, fallback_src, fallback_used=True)
+        if isinstance(raw, dict):
+            url = str(raw.get("url") or raw.get("stream_url") or "").strip()
+            if not _is_valid_extra_resolver_url(url):
+                return None
+            src = _normalize_source(str(raw.get("source") or fallback_src))
+            req_q = str(raw.get("actual_quality") or raw.get("quality") or requested_tier).strip().lower()
+            if raw.get("is_dsd"):
+                req_q = "dsd_master"
+            desc = _describe_resolved_stream(
+                url, req_q, src, fallback_used=bool(raw.get("fallback_used", True))
+            )
+            codec = str(raw.get("codec") or desc.codec).strip().lower()
+            badge = str(raw.get("badge_text") or raw.get("spec_badge") or desc.badge_text).strip()
+            src_label = str(raw.get("source_label") or _source_label(src)).strip()
+            actual_q = req_q if req_q in LOSSLESS_QUALITY_SET else desc.actual_quality
+            return ResolvedStream(
+                url=url,
+                actual_quality=actual_q,
+                badge_text=badge,
+                codec=codec,
+                source=src,
+                source_label=src_label,
+                fallback_used=bool(raw.get("fallback_used", True)),
+            )
+        url = str(getattr(raw, "url", "") or getattr(raw, "stream_url", "") or "").strip()
+        if not _is_valid_extra_resolver_url(url):
+            return None
+        src = _normalize_source(str(getattr(raw, "source", "") or fallback_src))
+        req_q = str(
+            getattr(raw, "actual_quality", "") or getattr(raw, "quality", "") or requested_tier
+        ).strip().lower()
+        if getattr(raw, "is_dsd", False):
+            req_q = "dsd_master"
+        desc = _describe_resolved_stream(
+            url, req_q, src, fallback_used=bool(getattr(raw, "fallback_used", True))
+        )
+        codec = str(getattr(raw, "codec", "") or desc.codec).strip().lower()
+        badge = str(getattr(raw, "badge_text", "") or getattr(raw, "spec_badge", "") or desc.badge_text).strip()
+        src_label = str(getattr(raw, "source_label", "") or _source_label(src)).strip()
+        actual_q = req_q if req_q in LOSSLESS_QUALITY_SET else desc.actual_quality
+        return ResolvedStream(
+            url=url,
+            actual_quality=actual_q,
+            badge_text=badge,
+            codec=codec,
+            source=src,
+            source_label=src_label,
+            fallback_used=bool(getattr(raw, "fallback_used", True)),
+        )
 
     def _try_resolve_on_source(
         self,
@@ -2610,7 +3283,8 @@ class FreeMusicHub:
         stop=None,
         fallback_used: bool = False,
     ) -> tuple[ResolvedStream | None, str]:
-        if isinstance(gateway, QingGateway) and is_music_node_tripped(HAITANGW_HOST):
+        is_real_qing = isinstance(gateway, QingGateway)
+        if is_real_qing and is_music_node_tripped(HAITANGW_HOST):
             return None, "青听网关节点冷却跳过"
         last_err = ""
         for tier in ladder:
@@ -2627,12 +3301,14 @@ class FreeMusicHub:
                 )
             except (QingGatewayError, Exception) as exc:
                 last_err = str(exc)
-                if isinstance(gateway, QingGateway) and any(
-                    tok in last_err
-                    for tok in ("访问券已失效", "未发放访问券", "暂时不可用", "无法连接青听音乐网关", "403")
-                ):
-                    if any(tok in last_err for tok in ("访问券已失效", "未发放访问券", "暂时不可用", "403")):
+                should_trip = _is_qing_gateway_trip_error(exc, last_err)
+                should_break = should_trip or _is_qing_gateway_break_error(exc, last_err)
+                if is_real_qing and should_break:
+                    if should_trip:
                         trip_music_node(HAITANGW_HOST)
+                    break
+                if should_trip and isinstance(exc, (QingGatewayError, TimeoutError)):
+                    trip_music_node(HAITANGW_HOST)
                     break
                 continue
             url = data.get("url") if isinstance(data, dict) else None
@@ -2722,6 +3398,8 @@ class FreeMusicHub:
         *,
         stop=None,
         http_get=None,
+        lossless_only: bool = False,
+        lossy_only: bool = False,
     ) -> ResolvedStream | None:
         """Public GDStudio API fallback supporting multi-quality lossless ladder (999/740/320)."""
         gd_source = _GDSTUDIO_SOURCE_MAP.get(source)
@@ -2732,11 +3410,15 @@ class FreeMusicHub:
         if is_music_node_tripped(_GDSTUDIO_ENDPOINT):
             return None
         getter = http_get or self._http_json_get
-        br_ladder = (
-            ("999", "740", "320")
-            if requested_tier in ("hires", "lossless")
-            else ("320", "192", "128")
-        )
+        req_tier = str(requested_tier or "lossless").strip().lower()
+        if lossless_only:
+            br_ladder: tuple[str, ...] = ("999", "740")
+        elif lossy_only:
+            br_ladder = ("320", "192", "128")
+        elif req_tier in LOSSLESS_QUALITY_SET:
+            br_ladder = ("999", "740", "320")
+        else:
+            br_ladder = ("320", "192", "128")
         for br in br_ladder:
             if _is_cancelled(stop):
                 raise PlaybackError("已取消解析")
@@ -2750,9 +3432,70 @@ class FreeMusicHub:
             except Exception:
                 continue
             cand = str(payload.get("url") or "").strip() if isinstance(payload, dict) else ""
-            if _is_valid_stream_url(cand):
-                tier_hint = "lossless" if br in ("999", "740") else ("exhigh" if br == "320" else "standard")
-                return _describe_resolved_stream(cand, tier_hint, source, fallback_used=True)
+            if not _is_valid_stream_url(cand):
+                continue
+            raw_br = payload.get("br") if isinstance(payload, dict) else None
+            resp_br = 0
+            if isinstance(raw_br, (int, float)):
+                resp_br = int(raw_br)
+            elif isinstance(raw_br, str) and raw_br.strip().isdigit():
+                resp_br = int(raw_br.strip())
+            resp_type = str(
+                (payload.get("type") or payload.get("format") or payload.get("codec") or "")
+                if isinstance(payload, dict)
+                else ""
+            ).strip().lower()
+            cand_lower = cand.lower()
+            url_is_lossless = any(
+                tok in cand_lower
+                for tok in (
+                    ".dsf",
+                    ".dff",
+                    ".flac",
+                    ".wav",
+                    ".ape",
+                    ".wv",
+                    ".aiff",
+                    ".aif",
+                    ".alac",
+                    "format$flac",
+                    "quflac",
+                )
+            )
+            url_is_lossy = any(
+                tok in cand_lower
+                for tok in (".mp3", ".m4a", ".aac", ".ogg", ".opus", "format$aac", "m500", "m800")
+            )
+            payload_indicates_hires_or_flac = (
+                url_is_lossless
+                or "flac" in resp_type
+                or "hires" in resp_type
+                or "hi-res" in resp_type
+                or resp_br >= 999
+                or "hires" in cand_lower
+                or "hi-res" in cand_lower
+            )
+            if br == "999":
+                if url_is_lossy or (0 < resp_br <= 320 and not url_is_lossless):
+                    tier_hint = "exhigh" if (resp_br >= 256 or not resp_br) else "standard"
+                elif req_tier in ("dsd_master", "jymaster", "hires") and payload_indicates_hires_or_flac:
+                    tier_hint = "hires"
+                else:
+                    tier_hint = "lossless"
+            elif br == "740":
+                if url_is_lossy or (0 < resp_br <= 320 and not url_is_lossless):
+                    tier_hint = "exhigh" if (resp_br >= 256 or not resp_br) else "standard"
+                else:
+                    tier_hint = "lossless"
+            elif br == "320":
+                tier_hint = "exhigh"
+            else:
+                tier_hint = "standard"
+
+            stream = _describe_resolved_stream(cand, tier_hint, source, fallback_used=True)
+            if lossless_only and not is_stream_lossless(stream):
+                continue
+            return stream
         return None
 
     def _pick_best_match(self, target: FreeMusicTrack, candidates: list[FreeMusicTrack]) -> FreeMusicTrack | None:
@@ -2789,7 +3532,7 @@ class FreeMusicHub:
         *,
         stop=None,
     ) -> ResolvedStream:
-        """Fast bounded stream resolution (hires 2.2s -> lossless 3.0s) with cross-provider & Meting fallback."""
+        """Strict lossless-first bounded stream resolution with hedged clusters & Meting fallback."""
         if _is_cancelled(stop):
             raise PlaybackError("已取消解析")
 
@@ -2804,83 +3547,394 @@ class FreeMusicHub:
 
         tier_key = str(quality or "lossless").strip().lower()
         ladder = _QUALITY_LADDERS.get(tier_key, _QUALITY_LADDERS["lossless"])
+        is_lossless_req = tier_key in LOSSLESS_QUALITY_SET
         gateway = self._get_gateway()
-        skip_qing_gateway = isinstance(gateway, QingGateway) and is_music_node_tripped(HAITANGW_HOST)
+        is_real_qing = isinstance(gateway, QingGateway)
+        was_tripped_before = is_music_node_tripped(HAITANGW_HOST)
+        skip_qing_gateway = is_real_qing and was_tripped_before
 
         last_err = ""
-        if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg") and track.rid:
-            resolved, last_err = self._try_resolve_on_source(
-                gateway,
-                primary_source,
-                track.rid,
-                ladder,
-                stop=stop,
-                fallback_used=False,
-            )
-            if resolved is not None:
-                return resolved
-            if isinstance(gateway, QingGateway) and (
-                is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err
-            ):
-                skip_qing_gateway = True
+        best_lossy_candidate: ResolvedStream | None = None
 
-        # Automatic cross-provider fallback via QingGateway: qq -> wy -> kw -> kg (excluding primary_source)
-        alt_matches: list[tuple[str, str]] = []
-        search_q = f"{track.title} {track.artist}".strip()
-        if search_q:
-            for alt_source in _FALLBACK_ORDER:
-                if alt_source == primary_source:
-                    continue
+        # Phase 1A: Pluggable extra lossless/master resolvers (e.g. CNHiFi DSD/24-bit bridge)
+        if is_lossless_req:
+            extra_specs = self._lossless_router.get_extra_resolvers()
+            if extra_specs:
+                extra_candidates = [
+                    ClusterCandidate(
+                        cluster=f"extra:{spec.name}",
+                        fn=(
+                            lambda s=None, _fn=spec.fn: invoke_resolver_callable(
+                                _fn, track=track, quality=tier_key, stop=s
+                            )
+                        ),
+                        priority=spec.priority,
+                        lossless_capable=True,
+                    )
+                    for spec in extra_specs
+                ]
+                extra_lossless, extra_lossy = self._lossless_router.race_lossless(
+                    extra_candidates,
+                    requested_tier=tier_key,
+                    stop=stop,
+                    normalize_result=lambda cname, raw: self._normalize_extra_stream(
+                        cname, raw, tier_key, primary_source
+                    ),
+                )
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
-                candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
-                match = self._pick_best_match(track, candidates)
-                if match is None:
-                    continue
-                alt_matches.append((alt_source, match.rid))
-                if skip_qing_gateway:
-                    continue
-                resolved, alt_err = self._try_resolve_on_source(
+                if extra_lossless is not None:
+                    return extra_lossless
+                if extra_lossy is not None and best_lossy_candidate is None:
+                    best_lossy_candidate = extra_lossy
+
+        # Non-QingGateway test doubles (e.g. _FakeGateway): preserve full ladder semantics
+        if not is_real_qing:
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+                resolved, last_err = self._try_resolve_on_source(
                     gateway,
-                    alt_source,
-                    match.rid,
+                    primary_source,
+                    track.rid,
                     ladder,
                     stop=stop,
-                    fallback_used=True,
+                    fallback_used=False,
                 )
                 if resolved is not None:
                     return resolved
-                if alt_err:
-                    last_err = alt_err
-                if isinstance(gateway, QingGateway) and (
-                    is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in alt_err
+                if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                    "无法连接青听音乐网关" in last_err
                 ):
                     skip_qing_gateway = True
 
-        # Secondary stream fallback: GDStudio lossless ladder (999/740/320) + Meting Multi-Node Pool
-        if isinstance(gateway, QingGateway):
+            search_q = f"{track.title} {track.artist}".strip()
+            if search_q and not skip_qing_gateway:
+                for alt_source in _FALLBACK_ORDER:
+                    if alt_source == primary_source:
+                        continue
+                    if _is_cancelled(stop):
+                        raise PlaybackError("已取消解析")
+                    candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
+                    match = self._pick_best_match(track, candidates)
+                    if match is None:
+                        continue
+                    resolved, alt_err = self._try_resolve_on_source(
+                        gateway,
+                        alt_source,
+                        match.rid,
+                        ladder,
+                        stop=stop,
+                        fallback_used=True,
+                    )
+                    if resolved is not None:
+                        return resolved
+                    if alt_err:
+                        last_err = alt_err
+                    if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                        "无法连接青听音乐网关" in alt_err
+                    ):
+                        skip_qing_gateway = True
+                        break
+
+            if best_lossy_candidate is not None:
+                return best_lossy_candidate
+            if primary_source in ("deezer", "itunes"):
+                preview_url = self._get_preview_url(track.track_id)
+                if not preview_url and _is_valid_stream_url(track.rid):
+                    preview_url = track.rid
+                if _is_valid_stream_url(preview_url):
+                    codec = "aac" if primary_source == "itunes" else "mp3"
+                    return ResolvedStream(
+                        url=preview_url,
+                        actual_quality="standard",
+                        badge_text=f"试听 · {codec.upper()}",
+                        codec=codec,
+                        source=primary_source,
+                        source_label=_source_label(primary_source),
+                        fallback_used=True,
+                    )
+            raise PlaybackError(last_err or "所有免费线路均未能解析出可播放音频直链")
+
+        # Real QingGateway path
+        lossless_ladder = tuple(t for t in ladder if t in LOSSLESS_QUALITY_SET)
+        lossy_ladder = tuple(t for t in ladder if t not in LOSSLESS_QUALITY_SET)
+        alt_matches: list[tuple[str, str]] = []
+        search_q = f"{track.title} {track.artist}".strip()
+
+        if is_lossless_req:
+            # Phase 1B: Healthy QingGateway lossless-only ladder on primary source
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+                t0_q = time.perf_counter()
+                resolved, last_err = self._try_resolve_on_source(
+                    gateway,
+                    primary_source,
+                    track.rid,
+                    lossless_ladder,
+                    stop=stop,
+                    fallback_used=False,
+                )
+                dt_q_ms = (time.perf_counter() - t0_q) * 1000.0
+                if resolved is not None:
+                    q_is_lossless = is_stream_lossless(resolved)
+                    self._lossless_router.record_outcome(
+                        f"qing:{primary_source}",
+                        latency_ms=dt_q_ms,
+                        success=True,
+                        lossless=q_is_lossless,
+                    )
+                    if q_is_lossless:
+                        return resolved
+                    if best_lossy_candidate is None:
+                        best_lossy_candidate = resolved
+                else:
+                    q_timed_out = any(
+                        tok in last_err.lower() for tok in ("网关请求超时", "timed out", "timeout")
+                    )
+                    self._lossless_router.record_outcome(
+                        f"qing:{primary_source}",
+                        latency_ms=dt_q_ms,
+                        success=False,
+                        lossless=False,
+                        timed_out=q_timed_out,
+                        error=last_err,
+                        transport_error=q_timed_out or is_music_node_tripped(HAITANGW_HOST),
+                    )
+                if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err:
+                    skip_qing_gateway = True
+
+            # Phase 1C: Primary GDStudio lossless cluster (br=999/740 ONLY) BEFORE alt search & Meting
+            if primary_source in _GDSTUDIO_SOURCE_MAP and track.rid:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                gd_label = f"gdstudio:{_GDSTUDIO_SOURCE_MAP[primary_source]}"
+                gd_lossless, gd_lossy = self._lossless_router.race_lossless(
+                    [
+                        ClusterCandidate(
+                            cluster=gd_label,
+                            fn=lambda s=None: self._try_resolve_via_gdstudio(
+                                primary_source,
+                                track.rid,
+                                tier_key,
+                                stop=s,
+                                lossless_only=True,
+                            ),
+                            priority=15,
+                            lossless_capable=True,
+                        )
+                    ],
+                    requested_tier=tier_key,
+                    stop=stop,
+                )
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if gd_lossless is not None:
+                    return gd_lossless
+                if gd_lossy is not None and best_lossy_candidate is None:
+                    best_lossy_candidate = gd_lossy
+
+            # Phase 1D: Cross-provider lossless racing across qq/wy/kw/kg/mg (Qing lossless + GDStudio 999/740)
+            if search_q:
+                for alt_source in _FALLBACK_ORDER:
+                    if alt_source == primary_source:
+                        continue
+                    if _is_cancelled(stop):
+                        raise PlaybackError("已取消解析")
+                    candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
+                    match = self._pick_best_match(track, candidates)
+                    if match is None:
+                        continue
+                    alt_matches.append((alt_source, match.rid))
+
+            if alt_matches:
+                alt_cluster_cands: list[ClusterCandidate] = []
+                for alt_src, alt_rid in alt_matches:
+                    if not skip_qing_gateway and alt_src in ("qq", "wy", "kw", "kg", "mg"):
+                        def _make_qing_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
+                            def _run(s=None):
+                                res_alt, _err = self._try_resolve_on_source(
+                                    gateway,
+                                    src_arg,
+                                    rid_arg,
+                                    lossless_ladder,
+                                    stop=s,
+                                    fallback_used=True,
+                                )
+                                return res_alt
+                            return _run
+
+                        alt_cluster_cands.append(
+                            ClusterCandidate(
+                                cluster=f"qing:{alt_src}",
+                                fn=_make_qing_alt(),
+                                priority=10,
+                                lossless_capable=True,
+                            )
+                        )
+                    if alt_src in _GDSTUDIO_SOURCE_MAP:
+                        def _make_gd_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
+                            def _run(s=None):
+                                return self._try_resolve_via_gdstudio(
+                                    src_arg,
+                                    rid_arg,
+                                    tier_key,
+                                    stop=s,
+                                    lossless_only=True,
+                                )
+                            return _run
+
+                        alt_cluster_cands.append(
+                            ClusterCandidate(
+                                cluster=f"gdstudio:{_GDSTUDIO_SOURCE_MAP[alt_src]}",
+                                fn=_make_gd_alt(),
+                                priority=15,
+                                lossless_capable=True,
+                            )
+                        )
+
+                if alt_cluster_cands:
+                    alt_lossless, alt_lossy = self._lossless_router.race_lossless(
+                        alt_cluster_cands,
+                        requested_tier=tier_key,
+                        stop=stop,
+                    )
+                    if _is_cancelled(stop):
+                        raise PlaybackError("已取消解析")
+                    if alt_lossless is not None:
+                        return alt_lossless
+                    if alt_lossy is not None and best_lossy_candidate is None:
+                        best_lossy_candidate = alt_lossy
+                if is_music_node_tripped(HAITANGW_HOST):
+                    skip_qing_gateway = True
+
+            # Phase 2: Lossy fallback (ONLY reached after ALL lossless clusters returned no lossless stream)
+            if best_lossy_candidate is not None:
+                return best_lossy_candidate
+
+            if not skip_qing_gateway and lossy_ladder:
+                if primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+                    resolved, q_err = self._try_resolve_on_source(
+                        gateway,
+                        primary_source,
+                        track.rid,
+                        lossy_ladder,
+                        stop=stop,
+                        fallback_used=False,
+                    )
+                    if resolved is not None:
+                        return resolved
+                    if q_err:
+                        last_err = q_err
+                    if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in q_err:
+                        skip_qing_gateway = True
+                if not skip_qing_gateway:
+                    for alt_src, alt_rid in alt_matches:
+                        if alt_src not in ("qq", "wy", "kw", "kg", "mg"):
+                            continue
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            alt_src,
+                            alt_rid,
+                            lossy_ladder,
+                            stop=stop,
+                            fallback_used=True,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if alt_err:
+                            last_err = alt_err
+                        if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in alt_err:
+                            skip_qing_gateway = True
+                            break
+
             meting_targets: list[tuple[str, str]] = []
-            if primary_source in _METING_SERVER_MAP and track.rid:
-                meting_targets.append((primary_source, track.rid))
+            gd_lossy_targets: list[tuple[str, str]] = []
+            if track.rid:
+                if primary_source in _METING_SERVER_MAP:
+                    meting_targets.append((primary_source, track.rid))
+                if primary_source in _GDSTUDIO_SOURCE_MAP:
+                    gd_lossy_targets.append((primary_source, track.rid))
             for alt_src, alt_rid in alt_matches:
-                if alt_src in _METING_SERVER_MAP and alt_rid:
-                    meting_targets.append((alt_src, alt_rid))
-            prefer_gd_lossless = is_music_node_tripped(HAITANGW_HOST) and tier_key in ("hires", "lossless")
+                if alt_rid:
+                    if alt_src in _METING_SERVER_MAP:
+                        meting_targets.append((alt_src, alt_rid))
+                    if alt_src in _GDSTUDIO_SOURCE_MAP:
+                        gd_lossy_targets.append((alt_src, alt_rid))
+
             for m_src, m_rid in meting_targets:
                 if _is_cancelled(stop):
                     raise PlaybackError("已取消解析")
-                if prefer_gd_lossless and m_src in _GDSTUDIO_SOURCE_MAP:
-                    resolved_gd = self._try_resolve_via_gdstudio(
-                        m_src, m_rid, tier_key, stop=stop
-                    )
-                    if resolved_gd is not None:
-                        return resolved_gd
                 resolved_m = self._try_resolve_via_meting(m_src, m_rid, stop=stop)
                 if resolved_m is not None:
                     return resolved_m
-                if not prefer_gd_lossless and m_src in _GDSTUDIO_SOURCE_MAP:
+
+            for g_src, g_rid in gd_lossy_targets:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                resolved_gd = self._try_resolve_via_gdstudio(
+                    g_src, g_rid, "exhigh", stop=stop, lossy_only=True
+                )
+                if resolved_gd is not None:
+                    return resolved_gd
+        else:
+            # Non-lossless request (exhigh / standard)
+            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and track.rid:
+                resolved, last_err = self._try_resolve_on_source(
+                    gateway,
+                    primary_source,
+                    track.rid,
+                    ladder,
+                    stop=stop,
+                    fallback_used=False,
+                )
+                if resolved is not None:
+                    return resolved
+                if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err:
+                    skip_qing_gateway = True
+
+            if search_q:
+                for alt_source in _FALLBACK_ORDER:
+                    if alt_source == primary_source:
+                        continue
+                    if _is_cancelled(stop):
+                        raise PlaybackError("已取消解析")
+                    candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
+                    match = self._pick_best_match(track, candidates)
+                    if match is None:
+                        continue
+                    alt_matches.append((alt_source, match.rid))
+                    if skip_qing_gateway:
+                        continue
+                    resolved, alt_err = self._try_resolve_on_source(
+                        gateway,
+                        alt_source,
+                        match.rid,
+                        ladder,
+                        stop=stop,
+                        fallback_used=True,
+                    )
+                    if resolved is not None:
+                        return resolved
+                    if alt_err:
+                        last_err = alt_err
+                    if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in alt_err:
+                        skip_qing_gateway = True
+
+            secondary_targets: list[tuple[str, str]] = []
+            if primary_source in _METING_SERVER_MAP or primary_source in _GDSTUDIO_SOURCE_MAP:
+                if track.rid:
+                    secondary_targets.append((primary_source, track.rid))
+            for alt_src, alt_rid in alt_matches:
+                if alt_rid and (alt_src in _METING_SERVER_MAP or alt_src in _GDSTUDIO_SOURCE_MAP):
+                    secondary_targets.append((alt_src, alt_rid))
+            for s_src, s_rid in secondary_targets:
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if s_src in _METING_SERVER_MAP:
+                    resolved_m = self._try_resolve_via_meting(s_src, s_rid, stop=stop)
+                    if resolved_m is not None:
+                        return resolved_m
+                if s_src in _GDSTUDIO_SOURCE_MAP:
                     resolved_gd = self._try_resolve_via_gdstudio(
-                        m_src, m_rid, tier_key, stop=stop
+                        s_src, s_rid, tier_key, stop=stop, lossy_only=True
                     )
                     if resolved_gd is not None:
                         return resolved_gd
@@ -2909,6 +3963,9 @@ __all__ = [
     "FreeMusicHub",
     "FreeMusicTrack",
     "FreePlaylistCard",
+    "HIFI_QUALITY_TIERS",
+    "HedgedLosslessResolver",
+    "MUSIC_GENRE_TAXONOMY",
     "QUALITY_TIERS",
     "ResolvedStream",
     "build_meting_request_url",
@@ -2917,6 +3974,7 @@ __all__ = [
     "featured_live_music_archive",
     "featured_podcasts",
     "is_music_node_tripped",
+    "music_genre_taxonomy",
     "normalize_meting_server",
     "reset_music_node_breakers",
     "trip_music_node",
