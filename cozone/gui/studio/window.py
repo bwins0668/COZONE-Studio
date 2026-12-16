@@ -49,7 +49,7 @@ from .motion import (
     motion_enabled,
     sync_window_motion_policy,
 )
-from .omnibar import OmniBar
+from .omnibar import OmniBar, _has_raw_playback_error, is_cnhifi_url
 from .page_cinema import CinemaHubPage
 from .theme import apply_windows_titlebar, format_shortcut_display, mono_font, studio_theme
 from .widgets import (
@@ -1630,6 +1630,8 @@ class StudioWindow(QMainWindow):
                 pg.section_changed.connect(self._sync_music_nav_selection)
             if hasattr(pg, "music_state_changed"):
                 pg.music_state_changed.connect(self._refresh_mini_player)
+            if hasattr(pg, "playback_error"):
+                pg.playback_error.connect(lambda *_a: self._refresh_mini_player())
             if hasattr(pg, "hifi_telemetry_changed"):
                 pg.hifi_telemetry_changed.connect(lambda *_a: self._refresh_mini_player())
             if hasattr(pg, "open_accounts_requested"):
@@ -2070,10 +2072,21 @@ class StudioWindow(QMainWindow):
         self._refresh_nav_icons()
 
     def _search_in_music(self, keyword: str) -> None:
+        text = str(keyword or "").strip()
+        if is_cnhifi_url(text):
+            self.switch_workspace("music", target_page="music_cnhifi")
+            pg = self._ensure_music_page()
+            cnhifi_pg = getattr(pg, "cnhifi_page", None) if pg is not None else None
+            if cnhifi_pg is not None and hasattr(cnhifi_pg, "search_keyword"):
+                cnhifi_pg.search_keyword(text)
+                return
+            if pg is not None and hasattr(pg, "search_keyword"):
+                pg.search_keyword(text)
+            return
         self.switch_workspace("music", target_page="music_discover")
         pg = self._ensure_music_page()
         if pg is not None and hasattr(pg, "search_keyword"):
-            pg.search_keyword(keyword)
+            pg.search_keyword(text)
 
     def _open_music_radar(self) -> None:
         self.switch_workspace("music", target_page="music_discover")
@@ -2587,17 +2600,76 @@ class StudioWindow(QMainWindow):
             if self.mini_player.isHidden() != was_hidden:
                 self._apply_adaptive_rail_metrics()
 
+    @staticmethod
+    def _music_page_active_track(pg: object) -> object | None:
+        if pg is None:
+            return None
+        getter = getattr(pg, "_active_track", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                pass
+        queue = getattr(pg, "_queue", None)
+        idx = getattr(pg, "_queue_index", -1)
+        if isinstance(queue, (list, tuple)) and isinstance(idx, int) and 0 <= idx < len(queue):
+            return queue[idx]
+        return None
+
+    @classmethod
+    def _music_page_track_invalid(cls, pg: object) -> tuple[bool, str]:
+        tr = cls._music_page_active_track(pg)
+        if tr is None:
+            return (False, "")
+        tid = str(getattr(tr, "track_id", "") or "").strip()
+        invalid = bool(getattr(tr, "playback_invalid", False))
+        reason = str(getattr(tr, "invalid_reason", "") or "").strip()
+        return (invalid or _has_raw_playback_error(reason), tid)
+
+    def _sync_omnibar_music_state(
+        self,
+        *,
+        playing: bool,
+        title: str = "",
+        track_id: str = "",
+        invalid: bool = False,
+    ) -> None:
+        bar = getattr(self, "omnibar", None)
+        if bar is not None and hasattr(bar, "sync_music_playback_state"):
+            try:
+                bar.sync_music_playback_state(
+                    playing=playing,
+                    title=title,
+                    track_id=track_id,
+                    invalid=invalid,
+                )
+            except RuntimeError:
+                pass
+
     def _refresh_mini_player_inner(self) -> None:
         if self.page_music is not None:
             pg = self.page_music
             playing = bool(pg.is_playing()) if hasattr(pg, "is_playing") else False
             raw_sum = pg.current_track_summary() if hasattr(pg, "current_track_summary") else None
             title, sub, has_track, pct = "", "", False, 0.0
+            summary_invalid = False
+            track_invalid, track_id = self._music_page_track_invalid(pg)
             if isinstance(raw_sum, dict):
                 title = str(raw_sum.get("title") or "")
                 sub = str(raw_sum.get("sub") or raw_sum.get("artist") or "")
                 has_track = bool(raw_sum.get("has_track", bool(title)))
                 pct = float(raw_sum.get("progress_pct", 0.0) or 0.0)
+                if "playing" in raw_sum:
+                    playing = bool(raw_sum.get("playing"))
+                if not track_id:
+                    track_id = str(raw_sum.get("track_id") or raw_sum.get("item_id") or "").strip()
+                summary_invalid = (
+                    bool(raw_sum.get("playback_invalid"))
+                    or bool(raw_sum.get("invalid"))
+                    or bool(raw_sum.get("failed"))
+                    or bool(raw_sum.get("error"))
+                    or str(raw_sum.get("status") or "").strip().lower() in ("error", "failed", "invalid")
+                )
             elif isinstance(raw_sum, (tuple, list)):
                 if len(raw_sum) >= 4:
                     title, sub = str(raw_sum[0] or ""), str(raw_sum[1] or "")
@@ -2614,12 +2686,43 @@ class StudioWindow(QMainWindow):
             elif isinstance(raw_sum, str) and raw_sum.strip():
                 title = raw_sum.strip()
                 has_track = True
+
+            raw_error_in_copy = _has_raw_playback_error(title) or _has_raw_playback_error(sub)
+            is_invalid = track_invalid or summary_invalid or raw_error_in_copy
+            if is_invalid:
+                self.mini_player.set_track_state("", "", False, False, progress_pct=0.0)
+                if self._mini_pill is not None:
+                    if hasattr(self._mini_pill, "set_music_standby"):
+                        self._mini_pill.set_music_standby(clear_music_resume=True)
+                    else:
+                        self._mini_pill.set_now_playing_hint("", playing=False)
+                    self._sync_mini_pill_hifi_badge(False)
+                self._sync_omnibar_music_state(
+                    playing=False,
+                    title=title,
+                    track_id=track_id,
+                    invalid=True,
+                )
+                return
+
             if has_track:
                 on_music_ws = self._current_workspace == "music"
-                self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_ws), progress_pct=pct)
+                self.mini_player.set_track_state(
+                    title,
+                    sub,
+                    playing,
+                    bool(has_track and not on_music_ws),
+                    progress_pct=pct,
+                )
                 if self._mini_pill is not None:
-                    self._mini_pill.set_now_playing_hint(title if playing else "")
+                    self._mini_pill.set_now_playing_hint(title if playing else "", playing=playing)
                     self._sync_mini_pill_hifi_badge(playing)
+                self._sync_omnibar_music_state(
+                    playing=playing,
+                    title=title,
+                    track_id=track_id,
+                    invalid=False,
+                )
                 return
         disc = self._page_discover
         ws = disc.music_workspace() if disc is not None else None
@@ -2627,22 +2730,34 @@ class StudioWindow(QMainWindow):
         if player is None or not hasattr(player, "mini_state"):
             self.mini_player.set_track_state("", "", False, False, progress_pct=0.0)
             if self._mini_pill is not None:
-                self._mini_pill.set_now_playing_hint("")
+                self._mini_pill.set_now_playing_hint("", playing=False)
                 self._sync_mini_pill_hifi_badge(False)
+            self._sync_omnibar_music_state(playing=False, invalid=False)
             return
         if hasattr(player, "position_pct_changed") and getattr(self, "_mini_progress_player", None) is not player:
             self._mini_progress_player = player
             player.position_pct_changed.connect(self.mini_player.set_progress_pct)
         title, sub, playing, has_track = player.mini_state()
         pct = float(getattr(player, "progress_pct", 0.0) or 0.0)
+        if _has_raw_playback_error(title) or _has_raw_playback_error(sub):
+            self.mini_player.set_track_state("", "", False, False, progress_pct=0.0)
+            if self._mini_pill is not None:
+                if hasattr(self._mini_pill, "set_music_standby"):
+                    self._mini_pill.set_music_standby(clear_music_resume=True)
+                else:
+                    self._mini_pill.set_now_playing_hint("", playing=False)
+                self._sync_mini_pill_hifi_badge(False)
+            self._sync_omnibar_music_state(playing=False, title=str(title or ""), invalid=True)
+            return
         on_music_view = (
             self._current_workspace == "music"
             or (self._current_page == "discover" and disc is not None and disc.current_tab() == "music")
         )
         self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_view), progress_pct=pct)
         if self._mini_pill is not None:
-            self._mini_pill.set_now_playing_hint(title if playing else "")
+            self._mini_pill.set_now_playing_hint(title if playing else "", playing=bool(playing))
             self._sync_mini_pill_hifi_badge(False)
+        self._sync_omnibar_music_state(playing=bool(playing), title=str(title or ""), invalid=False)
 
     def _sync_mini_pill_hifi_badge(self, playing: bool) -> None:
         pill = self._mini_pill
@@ -2656,11 +2771,25 @@ class StudioWindow(QMainWindow):
                 pass
             return
         try:
+            track_invalid, _tid = self._music_page_track_invalid(pg)
+            if track_invalid:
+                pill.set_hifi_badge("", False)
+                return
             hifi_pill = getattr(pg, "hifi_pill", None)
             st = getattr(hifi_pill, "_signal_state", None)
             st = st if isinstance(st, dict) else {}
             tel = getattr(pg, "_hifi_telemetry", None)
             tel = tel if isinstance(tel, dict) else {}
+            if (
+                bool(st.get("error"))
+                or bool(st.get("standby"))
+                or ("active" in st and not bool(st.get("active")))
+                or ("playing" in st and not bool(st.get("playing")))
+                or bool(tel.get("error"))
+                or ("active" in tel and not bool(tel.get("active")))
+            ):
+                pill.set_hifi_badge("", False)
+                return
             sr = int(st.get("sample_rate") or tel.get("sample_rate") or 0)
             bd = int(st.get("bit_depth") or tel.get("bit_depth") or 0)
             dsd = str(st.get("dsd_label") or "").strip()
@@ -2688,6 +2817,9 @@ class StudioWindow(QMainWindow):
                 badge = src_fmt[:24]
             elif bp:
                 badge = "Bit-Perfect"
+            if _has_raw_playback_error(badge):
+                badge = ""
+                bp = False
             pill.set_hifi_badge(badge, bp and bool(badge))
         except (RuntimeError, TypeError, ValueError):
             pass
@@ -3792,13 +3924,13 @@ class StudioWindow(QMainWindow):
                 and first_url.lower().startswith(("http://", "https://"))
                 and (".m3u8" in first_url.lower() or ".m3u" in first_url.lower())
             )
-            is_cnhifi_url = ("hires.cnhifi.net" in low) or ("cnhires.com" in low)
+            is_cnhifi_link = is_cnhifi_url(q_raw) or is_cnhifi_url(first_url)
             is_music_share = (
                 not has_netdisk
                 and not has_bt
                 and not has_m3u
                 and (
-                    is_cnhifi_url
+                    is_cnhifi_link
                     or any(d in low for d in ("y.qq.com", "music.163.com", "kugou.com", "kuwo.cn", "music.apple.com", "open.spotify.com", "ximalaya.com", "xiaoyuzhoufm.com"))
                     or (first_url.lower().startswith(("http://", "https://")) and is_music_url(first_url))
                 )
@@ -3815,7 +3947,7 @@ class StudioWindow(QMainWindow):
                     lambda u=first_url: self._open_m3u_in_live(u),
                 ))
             elif is_music_share:
-                if is_cnhifi_url:
+                if is_cnhifi_link:
                     out.append((
                         "在 CNHiFi 母带专区打开专辑",
                         "CNHiFi 母带专辑与镜像",

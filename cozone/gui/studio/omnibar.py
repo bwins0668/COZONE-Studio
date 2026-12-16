@@ -1,7 +1,9 @@
 """Studio Top OmniBar, live IntentPopover, and quick status capsules."""
 from __future__ import annotations
 
+import re
 import sys
+from urllib.parse import urlsplit
 import weakref
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
@@ -74,9 +76,26 @@ def _scaled_mono_font(widget: QWidget, ratio: float = 0.90, *, bold: bool = Fals
         base_pt = 9.5 * max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
     return mono_font(round(max(7.8, base_pt * ratio), 2), bold=bold)
 
-_MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
+_CNHIFI_DOMAIN_MARKERS: tuple[str, ...] = (
+    "www.cnhifi.com",
+    "cnhifi.com",
+    "hr.cnhifi.net",
     "hires.cnhifi.net",
+    "cnhifi.net",
     "cnhires.com",
+)
+_CNHIFI_HOSTS: frozenset[str] = frozenset({
+    "www.cnhifi.com",
+    "cnhifi.com",
+    "hr.cnhifi.net",
+    "hires.cnhifi.net",
+    "www.cnhifi.net",
+    "cnhifi.net",
+    "cnhires.com",
+    "www.cnhires.com",
+})
+_MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
+    *_CNHIFI_DOMAIN_MARKERS,
     "cnhires",
     "cnhifi",
     "y.qq.com",
@@ -96,6 +115,92 @@ _MUSIC_AUDIO_MARKERS: tuple[str, ...] = (
     ".dsf",
     ".ape",
 )
+_RAW_PLAYBACK_ERROR_RE = re.compile(
+    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|CnhifiAccountError|"
+    r"RuntimeError|ValueError|OSError|TimeoutError|ConnectionError)\s*:",
+    re.IGNORECASE,
+)
+_FAILED_PLAYBACK_TEXT_RE = re.compile(
+    r"(?:播放解析失败|播放异常|切歌解析失败|暂无可用音源|PlaybackError)",
+    re.IGNORECASE,
+)
+_STALE_PLAYING_SEG_RE = re.compile(
+    r"(?:^|\s*[·|]\s*)(?:♪\s*)?(?:正在播放|播放中)(?=$|\s*[·|]\s*)"
+)
+
+
+def is_cnhifi_url(text: str) -> bool:
+    """Return True if *text* contains an official CNHiFi / CNHiRes mirror URL."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if not any(m in low for m in _CNHIFI_DOMAIN_MARKERS):
+        return False
+    urls = re.findall(r"https?://[^\s<>\"'\]\)]+", raw, flags=re.IGNORECASE)
+    if urls:
+        for u in urls:
+            try:
+                host = (urlsplit(u).hostname or "").strip().lower()
+            except ValueError:
+                host = ""
+            if host in _CNHIFI_HOSTS:
+                return True
+        return False
+    for tok in re.split(r"[\s,;，；]+", low):
+        cand = tok.strip("()[]<>\"'：: ")
+        if not cand:
+            continue
+        for sep in ("：", ":"):
+            if sep in cand and not cand.startswith(("http:", "https:")):
+                prefix, rest = cand.split(sep, 1)
+                if any(m in rest for m in _CNHIFI_DOMAIN_MARKERS):
+                    cand = rest.strip()
+                    break
+        try:
+            host = (urlsplit(f"https://{cand}").hostname or "").strip().lower()
+        except ValueError:
+            host = cand.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if host in _CNHIFI_HOSTS:
+            return True
+    return False
+
+
+def _has_raw_playback_error(text: str) -> bool:
+    txt = str(text or "").strip()
+    if not txt:
+        return False
+    return bool(_RAW_PLAYBACK_ERROR_RE.search(txt) or _FAILED_PLAYBACK_TEXT_RE.search(txt))
+
+
+def _sanitize_resume_copy(text: str) -> str:
+    txt = " ".join(str(text or "").split()).strip()
+    if not txt:
+        return ""
+    if _has_raw_playback_error(txt):
+        return ""
+    cleaned = _STALE_PLAYING_SEG_RE.sub("", txt).strip(" ·|-:：")
+    return cleaned
+
+
+def _is_invalid_resume_entry(entry: object) -> bool:
+    if not isinstance(entry, ResumeEntry):
+        return True
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if (
+        bool(payload.get("playback_invalid"))
+        or bool(payload.get("invalid"))
+        or bool(payload.get("failed"))
+        or str(payload.get("status") or "").strip().lower() in ("error", "failed", "invalid")
+    ):
+        return True
+    if _has_raw_playback_error(entry.title):
+        return True
+    if entry.workspace == "music" and (
+        _has_raw_playback_error(entry.subtitle) or _has_raw_playback_error(entry.progress_label)
+    ):
+        return True
+    return not bool(_sanitize_resume_copy(entry.title))
 
 
 def _friendly_platform_label(plat: str) -> str:
@@ -130,7 +235,7 @@ def is_music_url(text: str) -> bool:
     low = str(text or "").strip().lower()
     if not low:
         return False
-    return any(m in low for m in _MUSIC_DOMAIN_MARKERS) or any(m in low for m in _MUSIC_AUDIO_MARKERS)
+    return is_cnhifi_url(low) or any(m in low for m in _MUSIC_DOMAIN_MARKERS) or any(m in low for m in _MUSIC_AUDIO_MARKERS)
 
 
 def _is_music_route_target(text: str, cands) -> bool:
@@ -140,7 +245,7 @@ def _is_music_route_target(text: str, cands) -> bool:
     if any(getattr(c, "platform", "") in ALL_NETDISK_SET or getattr(c, "platform", "") == "bt" for c in (cands or ())):
         return False
     has_url = low.startswith(("http://", "https://")) or "http://" in low or "https://" in low
-    has_music_domain = any(m in low for m in _MUSIC_DOMAIN_MARKERS)
+    has_music_domain = is_cnhifi_url(low) or any(m in low for m in _MUSIC_DOMAIN_MARKERS)
     return has_url or has_music_domain
 
 
@@ -431,15 +536,17 @@ class IntentPopover(QFrame):
 
     @staticmethod
     def _format_resume_chip_label(entry: ResumeEntry, *, max_chars: int = 44) -> str:
-        sub_part = f"（{entry.subtitle}）" if entry.subtitle and entry.subtitle not in entry.title else ""
-        head = f"{entry.workspace_label} · {entry.title}{sub_part}"
+        clean_title = _sanitize_resume_copy(entry.title) or str(entry.title or "").strip()
+        clean_sub = _sanitize_resume_copy(entry.subtitle)
+        sub_part = f"（{clean_sub}）" if clean_sub and clean_sub not in clean_title else ""
+        head = f"{entry.workspace_label} · {clean_title}{sub_part}"
         if len(head) > max_chars:
             head = f"{head[: max(12, max_chars - 1)]}…"
-        prog = entry.progress_label
-        if prog and " · " in prog and entry.subtitle:
+        prog = _sanitize_resume_copy(entry.progress_label)
+        if prog and " · " in prog and clean_sub:
             p_head, p_tail = prog.split(" · ", 1)
             stem = p_head.rstrip("…").strip()
-            if stem and stem in entry.subtitle:
+            if stem and stem in clean_sub:
                 prog = p_tail
         return f"{head}  ·  {prog}" if prog else head
 
@@ -454,19 +561,21 @@ class IntentPopover(QFrame):
         clean = [
             e
             for e in (entries or ())
-            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e)
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
         ][:3]
         self._resume_entries = clean
         for idx, btn in enumerate(self._resume_chip_btns):
             if idx < len(clean):
                 entry = clean[idx]
+                safe_title = _sanitize_resume_copy(entry.title) or entry.title
+                safe_prog = _sanitize_resume_copy(entry.progress_label)
                 btn.setProperty("_resume_index", idx)
                 btn.setProperty("_resume_workspace", entry.workspace)
                 btn.setText(self._format_resume_chip_label(entry))
                 btn.setAccessibleName(
-                    f"继续{entry.workspace_label} {entry.title} {entry.progress_label}".strip()
+                    f"继续{entry.workspace_label} {safe_title} {safe_prog}".strip()
                 )
-                tip = f"继续{entry.workspace_label}：{entry.title}"
+                tip = f"继续{entry.workspace_label}：{safe_title}"
                 btn.setToolTip(tip if len(tip) <= 18 else f"{tip[:17]}…")
                 btn.setIcon(studio_theme.icon(entry.icon_name, "accent", 14))
                 btn.show()
@@ -845,18 +954,32 @@ class IntentPopover(QFrame):
         count = int(info.get("count", 0))
         plats = list(info.get("platforms") or ())
         if count == 0:
-            self.avatar.set_platform("unknown", "搜")
-            self.title_lbl.setText("未找到链接，可搜索关键词")
-            self.kind_badge.set_badge(f"{len(ALL_NETDISK_SET)}大网盘 / 磁力 / 电子书", "muted")
-            self.path_lbl.setText(f"关键词：{self._raw[:80]}")
-            self.pwd_edit.hide()
-            self.login_hint_btn.hide()
-            self.scrape_web_btn.hide()
-            self.open_music_btn.hide()
-            self.discover_netdisk_btn.show()
-            self.discover_btn.show()
-            self.discover_all_btn.show()
-            self.submit_btn.hide()
+            if is_cnhifi_url(self._raw):
+                self.avatar.set_platform("unknown", "音")
+                self.title_lbl.setText("识别到 CNHiFi 母带")
+                self.kind_badge.set_badge("音乐 / CNHiFi", "ok")
+                self.path_lbl.setText(f"链接：{self._raw[:80]}")
+                self.pwd_edit.hide()
+                self.login_hint_btn.hide()
+                self.scrape_web_btn.hide()
+                self.open_music_btn.show()
+                self.discover_netdisk_btn.hide()
+                self.discover_btn.hide()
+                self.discover_all_btn.hide()
+                self.submit_btn.hide()
+            else:
+                self.avatar.set_platform("unknown", "搜")
+                self.title_lbl.setText("未找到链接，可搜索关键词")
+                self.kind_badge.set_badge(f"{len(ALL_NETDISK_SET)}大网盘 / 磁力 / 电子书", "muted")
+                self.path_lbl.setText(f"关键词：{self._raw[:80]}")
+                self.pwd_edit.hide()
+                self.login_hint_btn.hide()
+                self.scrape_web_btn.hide()
+                self.open_music_btn.hide()
+                self.discover_netdisk_btn.show()
+                self.discover_btn.show()
+                self.discover_all_btn.show()
+                self.submit_btn.hide()
         else:
             self.discover_netdisk_btn.hide()
             self.discover_all_btn.hide()
@@ -874,11 +997,12 @@ class IntentPopover(QFrame):
             self._scrape_target = scrape_cand
             self.scrape_web_btn.setVisible(bool(scrape_cand))
             music_target = _is_music_route_target(self._raw, cands)
+            cnhifi_target = music_target and is_cnhifi_url(self._raw)
             self.open_music_btn.setVisible(music_target)
             self.submit_btn.setProperty("tier", "secondary" if music_target else "primary")
             self.submit_btn.style().unpolish(self.submit_btn)
             self.submit_btn.style().polish(self.submit_btn)
-            label = _friendly_platform_label(p0)
+            label = "CNHiFi 母带" if cnhifi_target and not PF.is_known(p0) else _friendly_platform_label(p0)
             short = PF.short(p0) if PF.is_known(p0) else ("音" if music_target else "网")
             self.avatar.set_platform(p0, short)
             if len(plats) > 1 or count > 1:
@@ -1479,6 +1603,7 @@ class OmniBar(QWidget):
         self._nav_rail_visible = True
         self._resume_hub: GlobalResumeHub | None = None
         self._resume_entries: list[ResumeEntry] = []
+        self._music_playing: bool = False
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 7, 10, 7)
@@ -2103,19 +2228,86 @@ class OmniBar(QWidget):
         return ()
 
     def _sync_resume_btn_copy(self) -> None:
+        valid = [
+            e
+            for e in self._resume_entries
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
+        ]
+        if len(valid) != len(self._resume_entries):
+            self._resume_entries = valid
         if not self._resume_entries:
+            self.resume_btn.setProperty("playing", False)
             self.resume_btn.setText("继续上次")
             self.resume_btn.setAccessibleName("继续上次进度")
+            self.resume_btn.setToolTip("继续上次进度")
             self.resume_btn.hide()
             return
         top = self._resume_entries[0]
-        short_t = top.title if len(top.title) <= 8 else f"{top.title[:7]}…"
+        clean_title = _sanitize_resume_copy(top.title) or "上次进度"
+        short_t = clean_title if len(clean_title) <= 8 else f"{clean_title[:7]}…"
+        self.resume_btn.setProperty("playing", False)
         self.resume_btn.setText("继续上次" if self._compact else f"继续 · {short_t}")
-        self.resume_btn.setAccessibleName(f"继续上次 {top.workspace_label} {top.title}")
+        self.resume_btn.setAccessibleName(f"继续上次 {top.workspace_label} {clean_title}")
+        self.resume_btn.setToolTip("继续上次进度")
         self.resume_btn.show()
 
+    def sync_music_playback_state(
+        self,
+        *,
+        playing: bool = False,
+        title: str = "",
+        track_id: str = "",
+        invalid: bool = False,
+    ) -> None:
+        """Keep the top resume chip free of stale playing badges or invalid/failed music entries."""
+        if not _qt_valid(self):
+            return
+        self._music_playing = bool(playing) and not bool(invalid)
+        clean_title = _sanitize_resume_copy(title)
+        raw_title = " ".join(str(title or "").split()).strip()
+        tid = str(track_id or "").strip()
+
+        filtered: list[ResumeEntry] = []
+        removed_ids: list[str] = []
+        for entry in self._resume_entries:
+            if not isinstance(entry, ResumeEntry) or is_private_portal_entry(entry) or _is_invalid_resume_entry(entry):
+                if isinstance(entry, ResumeEntry) and entry.workspace == "music" and entry.item_id:
+                    removed_ids.append(entry.item_id)
+                continue
+            if invalid and entry.workspace == "music":
+                e_title = _sanitize_resume_copy(entry.title)
+                matches_id = bool(tid and entry.item_id == tid)
+                matches_title = bool(
+                    (clean_title and e_title == clean_title)
+                    or (raw_title and entry.title.strip() == raw_title)
+                )
+                if matches_id or matches_title:
+                    if entry.item_id:
+                        removed_ids.append(entry.item_id)
+                    continue
+            filtered.append(entry)
+
+        if invalid and (tid or removed_ids):
+            hub = self._resume_hub or shared_global_resume_hub()
+            for rem_id in set(removed_ids + ([tid] if tid else [])):
+                try:
+                    hub.remove("music", rem_id)
+                except Exception:
+                    pass
+
+        self._resume_entries = filtered
+        self._sync_resume_btn_copy()
+        self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
+        if self.popover is not None and _qt_valid(self.popover):
+            self.popover.set_resume_entries(self._resume_entries)
+        self._sync_metrics_layout()
+
     def _emit_resume_entry(self, entry_obj: object) -> None:
-        if isinstance(entry_obj, (ResumeEntry, dict)) and not is_private_portal_entry(entry_obj):
+        if (
+            isinstance(entry_obj, (ResumeEntry, dict))
+            and not is_private_portal_entry(entry_obj)
+            and (not isinstance(entry_obj, ResumeEntry) or not _is_invalid_resume_entry(entry_obj))
+        ):
             self.resume_requested.emit(entry_obj)
 
     def _on_resume_btn_clicked(self) -> None:
@@ -2134,7 +2326,7 @@ class OmniBar(QWidget):
         entries = [
             e
             for e in hub.list_recent(limit=cap)
-            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e)
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
         ]
         self._resume_entries = entries
         self._sync_resume_btn_copy()
