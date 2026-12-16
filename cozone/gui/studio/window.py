@@ -924,6 +924,8 @@ class StudioWindow(QMainWindow):
             pg.music_state_changed.connect(self._on_discover_music_state_changed)
             if hasattr(pg, "music_search_requested"):
                 pg.music_search_requested.connect(self._search_in_music)
+            if hasattr(pg, "open_music_radar_requested"):
+                pg.open_music_radar_requested.connect(self._open_music_radar)
             self.stack.addWidget(pg)
             self._pages["discover"] = pg
             self._page_discover = pg
@@ -1628,6 +1630,8 @@ class StudioWindow(QMainWindow):
                 pg.section_changed.connect(self._sync_music_nav_selection)
             if hasattr(pg, "music_state_changed"):
                 pg.music_state_changed.connect(self._refresh_mini_player)
+            if hasattr(pg, "hifi_telemetry_changed"):
+                pg.hifi_telemetry_changed.connect(lambda *_a: self._refresh_mini_player())
             if hasattr(pg, "open_accounts_requested"):
                 pg.open_accounts_requested.connect(self.open_accounts)
             if hasattr(pg, "submitted"):
@@ -2070,6 +2074,15 @@ class StudioWindow(QMainWindow):
         pg = self._ensure_music_page()
         if pg is not None and hasattr(pg, "search_keyword"):
             pg.search_keyword(keyword)
+
+    def _open_music_radar(self) -> None:
+        self.switch_workspace("music", target_page="music_discover")
+        pg = self._ensure_music_page()
+        if pg is None:
+            return
+        start_fn = getattr(pg, "start_personal_fm", None) or getattr(pg, "_on_start_personal_fm", None)
+        if callable(start_fn):
+            start_fn()
 
     def _play_stream_in_cinema(self, url: str) -> None:
         target = str(url or "").strip()
@@ -2606,6 +2619,7 @@ class StudioWindow(QMainWindow):
                 self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_ws), progress_pct=pct)
                 if self._mini_pill is not None:
                     self._mini_pill.set_now_playing_hint(title if playing else "")
+                    self._sync_mini_pill_hifi_badge(playing)
                 return
         disc = self._page_discover
         ws = disc.music_workspace() if disc is not None else None
@@ -2614,6 +2628,7 @@ class StudioWindow(QMainWindow):
             self.mini_player.set_track_state("", "", False, False, progress_pct=0.0)
             if self._mini_pill is not None:
                 self._mini_pill.set_now_playing_hint("")
+                self._sync_mini_pill_hifi_badge(False)
             return
         if hasattr(player, "position_pct_changed") and getattr(self, "_mini_progress_player", None) is not player:
             self._mini_progress_player = player
@@ -2627,6 +2642,55 @@ class StudioWindow(QMainWindow):
         self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_view), progress_pct=pct)
         if self._mini_pill is not None:
             self._mini_pill.set_now_playing_hint(title if playing else "")
+            self._sync_mini_pill_hifi_badge(False)
+
+    def _sync_mini_pill_hifi_badge(self, playing: bool) -> None:
+        pill = self._mini_pill
+        if pill is None or not hasattr(pill, "set_hifi_badge"):
+            return
+        pg = self.page_music
+        if not playing or pg is None:
+            try:
+                pill.set_hifi_badge("", False)
+            except RuntimeError:
+                pass
+            return
+        try:
+            hifi_pill = getattr(pg, "hifi_pill", None)
+            st = getattr(hifi_pill, "_signal_state", None)
+            st = st if isinstance(st, dict) else {}
+            tel = getattr(pg, "_hifi_telemetry", None)
+            tel = tel if isinstance(tel, dict) else {}
+            sr = int(st.get("sample_rate") or tel.get("sample_rate") or 0)
+            bd = int(st.get("bit_depth") or tel.get("bit_depth") or 0)
+            dsd = str(st.get("dsd_label") or "").strip()
+            dop = bool(tel.get("dop_active", False))
+            bp = bool(st.get("bit_perfect", tel.get("bit_perfect", False)))
+            src_fmt = str(tel.get("source_format") or "").strip()
+            badge = ""
+            if dsd or dop:
+                badge = f"DoP {dsd.upper() if dsd else 'DSD64'}"
+            elif sr > 0 and bd > 0:
+                if sr >= 1000 and sr % 1000 == 0:
+                    rate_s = f"{sr // 1000}k"
+                elif sr >= 1000:
+                    rate_s = f"{sr / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+                else:
+                    rate_s = f"{sr}Hz"
+                spec = f"{bd}bit/{rate_s}"
+                if bp:
+                    badge = f"Bit-Perfect {spec}"
+                elif sr > 48000 or bd > 16:
+                    badge = f"Hi-Res {spec}"
+                else:
+                    badge = f"FLAC {spec}"
+            elif src_fmt and any(k in src_fmt.upper() for k in ("FLAC", "ALAC", "WAV", "DSD", "HI-RES", "24BIT", "16BIT", "APE")):
+                badge = src_fmt[:24]
+            elif bp:
+                badge = "Bit-Perfect"
+            pill.set_hifi_badge(badge, bp and bool(badge))
+        except (RuntimeError, TypeError, ValueError):
+            pass
 
     def _mini_toggle_play(self) -> None:
         if self.page_music is not None and hasattr(self.page_music, "toggle_play"):
