@@ -1,11 +1,15 @@
 """Unified Discover Hub: Magnet Resource Search + Netdisk + Music + Ebook Discovery."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import re
+import threading
 import uuid
 
-from PySide6.QtCore import Qt, QTimer, Signal
+import shiboken6
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -20,6 +24,11 @@ from PySide6.QtWidgets import (
 
 from ...core import bt_policy
 from ...core.aggregation_models import CatalogItem, DownloadOption
+from ...core.cnhifi_direct_bridge import (
+    CnHifiDirectMasterBridge,
+    CnHifiMasterEntry,
+    parse_master_spec_from_title,
+)
 from ...core.collection_admission import create_collection_spec
 from ...core.models import TaskOptions
 from ...core.search_history_store import shared_search_history_store, should_record_query
@@ -60,9 +69,217 @@ _TAB_ORDER: tuple[str, ...] = ("magnet", "netdisk", "music", "ebooks")
 _IDLE_GUIDANCE: dict[str, str] = {
     "magnet": "输入关键词搜磁力资源，或点击管理源配置资源库。",
     "netdisk": "输入关键词搜网盘分享，支持免登筛选与有效性校验。",
-    "music": "输入歌名或歌手搜公开音源，支持格式与音质筛选。",
+    "music": "输入歌名或歌手搜无损与母带音源，或开启私人 HiFi 雷达。",
     "ebooks": "输入书名、作者或 ISBN 搜公版书源，支持格式优先。",
 }
+
+_CNHIFI_LANE_TIMEOUT_S: float = 1.2
+_QUALITY_BADGE_ROLE: int = int(Qt.UserRole) + 42
+_QUALITY_TIER_ROLE: int = int(Qt.UserRole) + 43
+_SOURCE_TEXT_ROLE: int = int(Qt.UserRole) + 44
+_QUALITY_TIER_ORDER: tuple[str, ...] = ("dsd", "master", "hires", "flac")
+_QUALITY_TIER_DISPLAY: dict[str, str] = {
+    "dsd": "DSD",
+    "master": "Master",
+    "hires": "Hi-Res",
+    "flac": "FLAC",
+}
+_MASTER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:master|mqa|母带|臻品母带|原盘)(?![A-Za-z0-9])",
+    re.I,
+)
+_LOSSLESS_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:flac|wav|ape|alac|aiff|wavpack|wv|tta|tak|lossless|sq|无损)(?![A-Za-z0-9])",
+    re.I,
+)
+_QUERY_SPLIT_RE = re.compile(r"[\s\-_/·・,，.。()（）\[\]【】《》]+")
+_CODEC_BADGE_MAP: dict[str, str] = {
+    "flac": "FLAC",
+    "wav": "WAV",
+    "ape": "APE",
+    "alac": "ALAC",
+    "aiff": "AIFF",
+    "wavpack": "WV",
+    "tta": "TTA",
+    "tak": "TAK",
+}
+
+
+@dataclass(frozen=True)
+class MusicQualityBadge:
+    """Classified HiFi quality badge for a returned music search result."""
+
+    tier: str  # "dsd" | "master" | "hires" | "flac"
+    label: str
+    detail: str
+    rank: int
+    verified_master: bool = False
+
+
+def _is_cnhifi_catalog_item(item: CatalogItem) -> bool:
+    if str(getattr(item, "provider_id", "") or "").lower() == "cnhifi_music":
+        return True
+    for ev in getattr(item, "evidence", ()) or ():
+        if isinstance(ev, str) and "cnhifi" in ev.lower():
+            return True
+    return False
+
+
+def classify_music_quality_badge(item: CatalogItem | CnHifiMasterEntry) -> MusicQualityBadge | None:
+    """Classify a music ``CatalogItem`` or ``CnHifiMasterEntry`` into DSD / Master / Hi-Res / FLAC."""
+    if isinstance(item, CnHifiMasterEntry):
+        item = item.to_catalog_item()
+    if not isinstance(item, CatalogItem):
+        return None
+
+    is_cnhifi = _is_cnhifi_catalog_item(item)
+    formats_text = " ".join(str(f).strip() for f in (item.formats or ()) if str(f).strip())
+    ev_parts: list[str] = []
+    for ev in item.evidence or ():
+        if not isinstance(ev, str):
+            continue
+        if ev.startswith(("cnhifi:spec:", "quality:", "format:")):
+            ev_parts.append(ev.split(":", 2)[-1].strip())
+        elif "master" in ev.lower() or "hires" in ev.lower() or "dsd" in ev.lower() or "flac" in ev.lower():
+            ev_parts.append(ev.strip())
+    combined = " ".join(
+        part
+        for part in (formats_text, " ".join(ev_parts), item.description, item.title, item.album)
+        if str(part or "").strip()
+    )
+    if not combined:
+        return None
+
+    spec = parse_master_spec_from_title(combined)
+    has_master_word = bool(_MASTER_TOKEN_RE.search(combined))
+    has_lossless_word = bool(_LOSSLESS_TOKEN_RE.search(combined))
+
+    if bool(spec["is_dsd"]):
+        dsd_lbl = str(spec["dsd_rate_label"] or "DSD").strip() or "DSD"
+        detail = str(spec["format_badge"] or dsd_lbl).strip()
+        return MusicQualityBadge(
+            tier="dsd",
+            label=dsd_lbl,
+            detail=detail,
+            rank=4,
+            verified_master=bool(is_cnhifi or spec["is_sacd"] or has_master_word),
+        )
+
+    is_master = bool(
+        (is_cnhifi and (spec["is_hires"] or spec["is_lossless"] or has_master_word or has_lossless_word))
+        or (has_master_word and (spec["is_hires"] or spec["is_lossless"] or has_lossless_word))
+    )
+    if is_master:
+        detail = str(spec["format_badge"] or formats_text or "24bit Master").strip()
+        return MusicQualityBadge(
+            tier="master",
+            label="Master",
+            detail=detail,
+            rank=3,
+            verified_master=True,
+        )
+
+    if bool(spec["is_hires"]):
+        detail = str(spec["format_badge"] or "Hi-Res").strip()
+        return MusicQualityBadge(
+            tier="hires",
+            label="Hi-Res",
+            detail=detail,
+            rank=2,
+            verified_master=False,
+        )
+
+    if bool(spec["is_lossless"]) or has_lossless_word:
+        codec = str(spec["codec"] or "").strip().lower()
+        lbl = _CODEC_BADGE_MAP.get(codec, "FLAC")
+        detail = str(spec["format_badge"] or lbl).strip()
+        return MusicQualityBadge(
+            tier="flac",
+            label=lbl,
+            detail=detail,
+            rank=1,
+            verified_master=False,
+        )
+
+    return None
+
+
+def _music_relevance_bucket(item: CatalogItem, keyword: str) -> int:
+    clean_kw = str(keyword or "").strip().casefold()
+    if not clean_kw:
+        return 1
+    hay = " ".join(
+        p for p in (item.title, " ".join(item.creators or ()), item.album) if p
+    ).casefold()
+    if clean_kw in hay:
+        return 2
+    terms = [t for t in _QUERY_SPLIT_RE.split(clean_kw) if t]
+    if terms:
+        hits = sum(1 for t in terms if t in hay)
+        if hits == len(terms):
+            return 2
+        if hits > 0:
+            return 1
+    if "cnhifi:direct_master_bridge" in (item.evidence or ()):
+        return 1
+    return 0
+
+
+def rank_music_catalog_items(
+    items: Iterable[CatalogItem],
+    *,
+    keyword: str = "",
+) -> list[CatalogItem]:
+    """Deduplicate and rank music items so verified DSD / Master / Hi-Res / FLAC outrank standard results."""
+    deduped: list[CatalogItem] = []
+    index_by_key: dict[tuple[str, str], int] = {}
+    for raw in items:
+        if not isinstance(raw, CatalogItem) or raw.kind != "music" or raw.redacted:
+            continue
+        k = (raw.provider_id, raw.item_id)
+        if k in index_by_key:
+            pos = index_by_key[k]
+            prev = deduped[pos]
+            prev_badge = classify_music_quality_badge(prev)
+            cur_badge = classify_music_quality_badge(raw)
+            prev_rank = prev_badge.rank if prev_badge is not None else 0
+            cur_rank = cur_badge.rank if cur_badge is not None else 0
+            if cur_rank > prev_rank or (cur_rank == prev_rank and len(raw.formats) > len(prev.formats)):
+                deduped[pos] = raw
+            continue
+        index_by_key[k] = len(deduped)
+        deduped.append(raw)
+
+    scored: list[tuple[int, int, int, int, CatalogItem]] = []
+    for idx, item in enumerate(deduped):
+        badge = classify_music_quality_badge(item)
+        tier_rank = badge.rank if badge is not None else 0
+        cnhifi_boost = 1 if _is_cnhifi_catalog_item(item) else 0
+        rel_bucket = _music_relevance_bucket(item, keyword)
+        scored.append((-rel_bucket, -tier_rank, -cnhifi_boost, idx, item))
+    scored.sort(key=lambda row: row[:4])
+    return [row[4] for row in scored]
+
+
+def _measure_font_height(font: QFont, sample: str = "无损母带HiFiAgqy96k/24b") -> int:
+    fm = QFontMetrics(font)
+    return max(int(fm.height()), int(fm.boundingRect(sample).height()))
+
+
+def _clamp_tooltip_20(text: str) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(re.sub(r"\s+", "", clean)) <= 20:
+        return clean
+    out: list[str] = []
+    non_ws = 0
+    for ch in clean:
+        if not ch.isspace():
+            if non_ws >= 19:
+                out.append("…")
+                break
+            non_ws += 1
+        out.append(ch)
+    return "".join(out).rstrip()
 
 
 class _SafeSearchHistoryBar(SearchHistoryBar):
@@ -108,13 +325,23 @@ class DiscoverHubPage(QWidget):
     inspect_requested = Signal(str, object)  # title, QWidget -> SlideDrawer
     music_state_changed = Signal()
     music_search_requested = Signal(str)
+    open_music_radar_requested = Signal()
+    _cnhifi_lane_ready = Signal(int, str, object)
 
-    def __init__(self, host_obj, parent: QWidget | None = None):
+    def __init__(self, host_obj, parent: QWidget | None = None, *, cnhifi_bridge=None):
         super().__init__(parent)
         self._host = host_obj
         self._proxy_manager = None
         self._proxy_dialog = None
         self._closed: bool = False
+        self._cnhifi_bridge = cnhifi_bridge
+        self._cnhifi_lane_timeout_s: float = _CNHIFI_LANE_TIMEOUT_S
+        self._cnhifi_lane_cancel: threading.Event | None = None
+        self._cnhifi_lane_gen: int = 0
+        self._music_cnhifi_entries: tuple[CnHifiMasterEntry, ...] = ()
+        self._music_cnhifi_status: str = ""
+        self._music_base_items: tuple[CatalogItem, ...] = ()
+        self._decorating_music: bool = False
         self._built: dict[str, bool] = {k: False for k in _TAB_ORDER}
         self._widgets: dict[str, QWidget] = {}
         self._controllers: list = []
@@ -333,6 +560,57 @@ class DiscoverHubPage(QWidget):
         strip_lay.addWidget(self.state_secondary_btn)
         lay.addWidget(self.state_strip)
 
+        # Music-tab HiFi quality summary strip & Personal HiFi Radar quick-action chip
+        self.music_hifi_bar = QFrame(self)
+        self.music_hifi_bar.setObjectName("discoverMusicHifiBar")
+        mh_lay = QHBoxLayout(self.music_hifi_bar)
+        mh_lay.setContentsMargins(12, 6, 12, 6)
+        mh_lay.setSpacing(8)
+        self._music_hifi_lay = mh_lay
+
+        self.music_hifi_lead_lbl = QLabel("HiFi 无损优先", self.music_hifi_bar)
+        self.music_hifi_lead_lbl.setObjectName("discoverMusicHifiLead")
+        self.music_hifi_lead_lbl.setTextFormat(Qt.PlainText)
+        self.music_hifi_lead_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        mh_lay.addWidget(self.music_hifi_lead_lbl, 0, Qt.AlignVCenter)
+
+        self._music_tier_chips: dict[str, QLabel] = {}
+        for tier_key in _QUALITY_TIER_ORDER:
+            chip = QLabel(_QUALITY_TIER_DISPLAY[tier_key], self.music_hifi_bar)
+            chip.setObjectName("discoverMusicTierChip")
+            chip.setProperty("qualityTier", tier_key)
+            chip.setAccessibleName(f"音质档位 {_QUALITY_TIER_DISPLAY[tier_key]}")
+            chip.setTextFormat(Qt.PlainText)
+            chip.setAlignment(Qt.AlignCenter)
+            chip.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            mh_lay.addWidget(chip, 0, Qt.AlignVCenter)
+            self._music_tier_chips[tier_key] = chip
+
+        self.music_cnhifi_status_lbl = QLabel("", self.music_hifi_bar)
+        self.music_cnhifi_status_lbl.setObjectName("discoverMusicCnhifiStatus")
+        self.music_cnhifi_status_lbl.setTextFormat(Qt.PlainText)
+        self.music_cnhifi_status_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.music_cnhifi_status_lbl.hide()
+        mh_lay.addWidget(self.music_cnhifi_status_lbl, 0, Qt.AlignVCenter)
+
+        mh_lay.addStretch(1)
+
+        self.music_radar_btn = QPushButton("私人 HiFi 雷达", self.music_hifi_bar)
+        self.music_radar_btn.setObjectName("discoverMusicRadarBtn")
+        self.music_radar_btn.setAccessibleName("私人 HiFi 雷达")
+        self.music_radar_btn.setToolTip("打开私人 HiFi 无损雷达")
+        self.music_radar_btn.setIcon(studio_theme.icon("radio", "accent", 13))
+        self.music_radar_btn.setCursor(Qt.PointingHandCursor)
+        self.music_radar_btn.setFocusPolicy(Qt.StrongFocus)
+        self.music_radar_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.music_radar_btn.clicked.connect(self.open_music_radar_requested.emit)
+        mh_lay.addWidget(self.music_radar_btn, 0, Qt.AlignVCenter)
+
+        self.music_hifi_bar.hide()
+        lay.addWidget(self.music_hifi_bar)
+
+        self._cnhifi_lane_ready.connect(self._on_cnhifi_lane_ready, Qt.QueuedConnection)
+
         # Borderless workspace host so child tables never sit inside a double outer card border
         self.card = QWidget(self)
         card_lay = QVBoxLayout(self.card)
@@ -364,6 +642,9 @@ class DiscoverHubPage(QWidget):
         card_bg = studio_theme.token("card")
         card2_bg = studio_theme.token("card2")
         accent_bg = studio_theme.token("accent")
+        accent_tint = studio_theme.token("accent_bg")
+        warn_bg = studio_theme.token("warn_bg")
+        ok_bg = studio_theme.token("ok_bg")
         return {
             "state_text": (ensure_wcag_foreground(studio_theme.token("text"), card_bg), card_bg),
             "state_muted": (ensure_wcag_foreground(studio_theme.token("muted"), card_bg), card_bg),
@@ -372,7 +653,105 @@ class DiscoverHubPage(QWidget):
             "badge_error": (ensure_wcag_foreground(studio_theme.token("err"), card_bg), card_bg),
             "badge_bt_retired": (ensure_wcag_foreground(studio_theme.token("warn"), card_bg), card_bg),
             "primary_btn": (ensure_wcag_foreground(studio_theme.token("accent_fg"), accent_bg), accent_bg),
+            "music_hifi_lead": (ensure_wcag_foreground(studio_theme.token("text"), card_bg), card_bg),
+            "music_radar_btn": (ensure_wcag_foreground(studio_theme.token("accent"), accent_tint), accent_tint),
+            "music_badge_dsd": (ensure_wcag_foreground(studio_theme.token("warn"), warn_bg), warn_bg),
+            "music_badge_master": (ensure_wcag_foreground(studio_theme.token("accent"), accent_tint), accent_tint),
+            "music_badge_hires": (ensure_wcag_foreground(studio_theme.token("accent"), card2_bg), card2_bg),
+            "music_badge_flac": (ensure_wcag_foreground(studio_theme.token("ok"), ok_bg), ok_bg),
         }
+
+    def _quality_badge_palette(self, tier: str) -> tuple[str, str, str]:
+        """Return ``(fg_hex, bg_hex, border_hex)`` for a music quality badge tier."""
+        pairs = self.theme_contrast_pairs()
+        border_strong = studio_theme.token("border_strong")
+        if tier == "dsd":
+            fg, bg = pairs["music_badge_dsd"]
+            return fg, bg, studio_theme.token("warn")
+        if tier == "master":
+            fg, bg = pairs["music_badge_master"]
+            return fg, bg, studio_theme.token("accent")
+        if tier == "hires":
+            fg, bg = pairs["music_badge_hires"]
+            return fg, bg, border_strong
+        fg, bg = pairs["music_badge_flac"]
+        return fg, bg, border_strong
+
+    def _sync_music_hifi_bar_style(self) -> None:
+        if not hasattr(self, "music_hifi_bar") or not shiboken6.isValid(self.music_hifi_bar):
+            return
+        pairs = self.theme_contrast_pairs()
+        lead_fg, card_bg = pairs["music_hifi_lead"]
+        muted_fg, _ = pairs["state_muted"]
+        radar_fg, radar_bg = pairs["music_radar_btn"]
+        border_col = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        accent_col = studio_theme.token("accent")
+        hover_col = studio_theme.token("hover")
+        pressed_col = studio_theme.token("pressed")
+
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+
+        lead_font = QFont(ui_font)
+        lead_font.setWeight(QFont.Weight.DemiBold)
+        self.music_hifi_lead_lbl.setFont(lead_font)
+        lead_h = _measure_font_height(lead_font, self.music_hifi_lead_lbl.text() or "HiFi 无损优先")
+        self.music_hifi_lead_lbl.setMinimumHeight(lead_h + 2)
+        self.music_hifi_lead_lbl.setStyleSheet(
+            f"QLabel#discoverMusicHifiLead {{ color: {lead_fg}; background: transparent; }}"
+        )
+
+        chip_font = QFont(ui_font)
+        chip_font.setPointSizeF(round(max(8.0, base_pt * 0.86), 1))
+        chip_font.setWeight(QFont.Weight.DemiBold)
+        chip_th = _measure_font_height(chip_font, "Master DSD128 Hi-Res FLAC 无损Agqy")
+        chip_py = max(1, round(chip_th * 0.14))
+        chip_px = max(7, round(chip_th * 0.42))
+        chip_h = max(20, chip_th + 2 * chip_py + 4)
+        chip_r = chip_h // 2
+
+        for tier_key, chip in self._music_tier_chips.items():
+            fg, bg, brd = self._quality_badge_palette(tier_key)
+            chip.setFont(chip_font)
+            chip.setMinimumHeight(chip_h)
+            chip.setStyleSheet(
+                f"QLabel#discoverMusicTierChip {{ background: {bg}; color: {fg}; "
+                f"border: 1px solid {brd}; border-radius: {chip_r}px; "
+                f"padding: {chip_py}px {chip_px}px; font-weight: 600; }}"
+            )
+
+        self.music_cnhifi_status_lbl.setFont(ui_font)
+        st_h = _measure_font_height(ui_font, self.music_cnhifi_status_lbl.text() or "CNHiFi 母带 +9")
+        self.music_cnhifi_status_lbl.setMinimumHeight(st_h + 2)
+        self.music_cnhifi_status_lbl.setStyleSheet(
+            f"QLabel#discoverMusicCnhifiStatus {{ color: {muted_fg}; background: transparent; }}"
+        )
+
+        radar_font = QFont(ui_font)
+        radar_font.setWeight(QFont.Weight.DemiBold)
+        self.music_radar_btn.setFont(radar_font)
+        radar_th = _measure_font_height(radar_font, "私人 HiFi 雷达 Agqy")
+        radar_py = max(3, round(radar_th * 0.22))
+        radar_px = max(10, round(radar_th * 0.62))
+        radar_h = max(28, radar_th + 2 * radar_py + 4)
+        radar_r = radar_h // 2
+        self.music_radar_btn.setFixedHeight(radar_h)
+        self.music_radar_btn.setStyleSheet(
+            f"QPushButton#discoverMusicRadarBtn {{ background: {radar_bg}; color: {radar_fg}; "
+            f"border: 1px solid {accent_col}; border-radius: {radar_r}px; "
+            f"padding: {radar_py}px {radar_px}px; font-weight: 600; }}"
+            f"QPushButton#discoverMusicRadarBtn:hover {{ background: {hover_col}; border-color: {border_strong}; }}"
+            f"QPushButton#discoverMusicRadarBtn:pressed {{ background: {pressed_col}; }}"
+            f"QPushButton#discoverMusicRadarBtn:focus {{ border: 1.5px solid {accent_col}; }}"
+        )
+
+        self.music_hifi_bar.setStyleSheet(
+            f"QFrame#discoverMusicHifiBar {{ background: {card_bg}; border: 1px solid {border_col}; border-radius: 10px; }}"
+        )
+        bar_min_h = max(38, max(radar_h, chip_h, lead_h) + 14)
+        self.music_hifi_bar.setMinimumHeight(bar_min_h)
 
     def apply_theme(self, _name: str = "") -> None:
         self._refresh_header_icons()
@@ -408,6 +787,10 @@ class DiscoverHubPage(QWidget):
             )
             for pbtn in (self.search_cur_btn, self.state_retry_btn, self.state_bt_settings_btn):
                 pbtn.setStyleSheet(primary_qss)
+            self._sync_music_hifi_bar_style()
+            mw = self._widgets.get("music")
+            if mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table"):
+                self._decorate_music_table_badges(mw)
         except RuntimeError:
             pass
 
@@ -423,8 +806,412 @@ class DiscoverHubPage(QWidget):
                 self.proxy_hint_btn.setIcon(studio_theme.icon("globe", "muted", 13))
             if hasattr(self, "src_btn"):
                 self.src_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+            if hasattr(self, "music_radar_btn"):
+                radar_fg, _ = self.theme_contrast_pairs()["music_radar_btn"]
+                self.music_radar_btn.setIcon(
+                    studio_theme.icon("radio", "accent", 13, color_override=radar_fg)
+                )
         except RuntimeError:
             pass
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (
+            dpr_ev is not None and et == dpr_ev
+        ):
+            self._sync_music_hifi_bar_style()
+            mw = self._widgets.get("music")
+            if mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table"):
+                self._decorate_music_table_badges(mw)
+
+    # ------------------------------------------------------------------ Music HiFi & CNHiFi Master Lane
+    def set_cnhifi_bridge(self, bridge, *, timeout_s: float | None = None) -> None:
+        """Bind a ``CnHifiDirectMasterBridge`` (or mock) for bounded non-blocking master lookup."""
+        self._cancel_cnhifi_lane()
+        self._cnhifi_bridge = bridge
+        if timeout_s is not None:
+            self._cnhifi_lane_timeout_s = max(0.05, min(2.0, float(timeout_s)))
+
+    def cnhifi_bridge(self):
+        """Return the active ``CnHifiDirectMasterBridge`` (lazy-created with offline showcase off)."""
+        if self._cnhifi_bridge is None:
+            self._cnhifi_bridge = CnHifiDirectMasterBridge(
+                search_timeout_s=self._cnhifi_lane_timeout_s,
+                include_offline_showcase=False,
+            )
+        return self._cnhifi_bridge
+
+    def _cancel_cnhifi_lane(self) -> None:
+        ev = self._cnhifi_lane_cancel
+        if ev is not None:
+            ev.set()
+            self._cnhifi_lane_cancel = None
+        if self._music_cnhifi_status == "searching":
+            self._music_cnhifi_status = ""
+
+    def _start_cnhifi_master_lane(
+        self,
+        keyword: str,
+        *,
+        generation: int,
+        token: SearchCancelToken | None = None,
+    ) -> bool:
+        """Launch a bounded non-blocking CNHiFi direct master lookup in parallel without delaying results."""
+        self._cancel_cnhifi_lane()
+        self._music_cnhifi_entries = ()
+        self._music_cnhifi_status = ""
+        self._music_base_items = ()
+        clean_kw = str(keyword or "").strip()
+        if self._closed or not clean_kw:
+            return False
+        try:
+            bridge = self.cnhifi_bridge()
+        except Exception:
+            return False
+        if bridge is None:
+            return False
+        is_cfg = getattr(bridge, "is_configured", None)
+        if callable(is_cfg):
+            try:
+                if not is_cfg():
+                    self._refresh_music_hifi_bar()
+                    return False
+            except Exception:
+                self._refresh_music_hifi_bar()
+                return False
+        search_fn = getattr(bridge, "search_master_entries", None)
+        if not callable(search_fn):
+            return False
+
+        cancel_ev = threading.Event()
+        self._cnhifi_lane_cancel = cancel_ev
+        self._cnhifi_lane_gen = int(generation)
+        self._music_cnhifi_status = "searching"
+        self._refresh_music_hifi_bar()
+        timeout_s = max(0.05, min(2.0, float(self._cnhifi_lane_timeout_s)))
+
+        def _worker() -> None:
+            entries: tuple[CnHifiMasterEntry, ...] = ()
+            try:
+                if not cancel_ev.is_set() and (token is None or token.active):
+                    raw = search_fn(
+                        clean_kw,
+                        limit=8,
+                        stop=cancel_ev,
+                        timeout_s=timeout_s,
+                    )
+                    if raw:
+                        entries = tuple(
+                            e for e in raw if isinstance(e, (CnHifiMasterEntry, CatalogItem))
+                        )
+            except Exception:
+                entries = ()
+            if cancel_ev.is_set() or self._closed:
+                return
+            if token is not None and token.cancelled:
+                return
+            try:
+                if shiboken6.isValid(self):
+                    self._cnhifi_lane_ready.emit(int(generation), clean_kw, entries)
+            except RuntimeError:
+                pass
+
+        th = threading.Thread(target=_worker, name="discover-cnhifi-lane", daemon=True)
+        th.start()
+        return True
+
+    def _on_cnhifi_lane_ready(self, generation: int, keyword: str, entries_obj: object) -> None:
+        if self._closed or not shiboken6.isValid(self):
+            return
+        if not self.is_search_current("music", generation=generation, keyword=keyword):
+            return
+        entries = tuple(
+            e for e in (entries_obj or ()) if isinstance(e, (CnHifiMasterEntry, CatalogItem))
+        )
+        self._music_cnhifi_entries = entries
+        self._music_cnhifi_status = "ready" if entries else "empty"
+        cur_state = self._tab_states.get("music", "idle")
+        if cur_state in ("ok", "empty"):
+            w = self._widgets.get("music")
+            self._apply_music_hifi_enhancement(widget=w, keyword=keyword)
+            if w is not None and hasattr(w, "results_table"):
+                new_count = int(w.results_table.rowCount())
+            elif w is not None:
+                new_count = len(getattr(w, "_all_items", ()))
+            else:
+                new_count = len(entries)
+            if new_count > 0 or cur_state == "ok":
+                self._update_tab_count("music", new_count)
+        else:
+            self._refresh_music_hifi_bar()
+
+    def _apply_music_hifi_enhancement(
+        self,
+        *,
+        widget: QWidget | None = None,
+        keyword: str = "",
+    ) -> list[CatalogItem]:
+        """Merge CNHiFi direct masters, rank DSD/Master/Hi-Res/FLAC first, and paint row badges."""
+        w = widget if widget is not None else self._widgets.get("music")
+        if w is None or not shiboken6.isValid(w):
+            self._refresh_music_hifi_bar()
+            return []
+
+        raw_existing = tuple(getattr(w, "_all_items", ()) or ())
+        if not self._music_base_items and raw_existing:
+            self._music_base_items = tuple(
+                it
+                for it in raw_existing
+                if isinstance(it, CatalogItem)
+                and "cnhifi:direct_master_bridge" not in (it.evidence or ())
+            )
+        base_items = self._music_base_items if self._music_base_items else raw_existing
+        cnhifi_items: list[CatalogItem] = []
+        for entry in self._music_cnhifi_entries:
+            if isinstance(entry, CnHifiMasterEntry):
+                cnhifi_items.append(entry.to_catalog_item())
+            elif isinstance(entry, CatalogItem):
+                cnhifi_items.append(entry)
+
+        merged_input = [it for it in (*base_items, *cnhifi_items) if isinstance(it, CatalogItem)]
+        if not merged_input:
+            self._refresh_music_hifi_bar()
+            return []
+
+        ranked = rank_music_catalog_items(merged_input, keyword=keyword)
+        if hasattr(w, "_show_items") and hasattr(w, "results_table"):
+            self._decorating_music = True
+            try:
+                w._all_items = tuple(ranked)
+                if hasattr(w, "_populate_filters"):
+                    w._populate_filters(w._all_items)
+                shown = w._filtered(w._all_items) if hasattr(w, "_filtered") else list(w._all_items)
+                w._show_items(shown)
+                self._decorate_music_table_badges(w)
+                if cnhifi_items and shown and hasattr(w, "status_label") and shiboken6.isValid(w.status_label):
+                    w.status_label.setText(
+                        f"找到 {len(shown)} 项（含 CNHiFi 母带 {len(cnhifi_items)} 项，无损优先排序）。"
+                    )
+            finally:
+                self._decorating_music = False
+        self._refresh_music_hifi_bar()
+        return ranked
+
+    def _on_music_workspace_results_updated(self, w: QWidget) -> None:
+        if self._closed or self._decorating_music:
+            return
+        if w is None or not shiboken6.isValid(w):
+            return
+        self._decorate_music_table_badges(w)
+        self._refresh_music_hifi_bar()
+
+    def _on_music_workspace_search_status(self, status: str, w: QWidget) -> None:
+        if self._closed or "music" in self._launching_tabs:
+            return
+        if status == "searching":
+            box = self._child_query_box(w)
+            kw = box.text().strip() if box is not None else ""
+            if kw:
+                tok = self._begin_tab_search("music", kw)
+                self._record_ctrl_req_id("music", w)
+                self._start_cnhifi_master_lane(kw, generation=tok.generation, token=tok)
+
+    def _decorate_music_table_badges(self, w: QWidget) -> None:
+        """Render Master / DSD / Hi-Res / FLAC quality badges cleanly on MusicWorkspace rows."""
+        table = getattr(w, "results_table", None)
+        items_map = getattr(w, "_items", None)
+        if table is None or not shiboken6.isValid(table) or not isinstance(items_map, dict):
+            return
+        if table.columnCount() < 5:
+            return
+
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+
+        badge_font = QFont(ui_font)
+        badge_font.setPointSizeF(round(max(8.0, base_pt * 0.82), 1))
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        src_font = QFont(ui_font)
+        src_font.setPointSizeF(round(max(8.0, base_pt * 0.84), 1))
+
+        badge_fm = QFontMetrics(badge_font)
+        src_fm = QFontMetrics(src_font)
+        badge_th = _measure_font_height(badge_font, "DSD128 Master Hi-Res FLAC Agqy")
+        src_th = _measure_font_height(src_font, "CNHiFi 母带 QQ音乐 Agqy")
+        badge_py = max(1, round(badge_th * 0.10))
+        badge_px = max(6, round(badge_th * 0.36))
+        badge_h = max(18, badge_th + 2 * badge_py + 2)
+        badge_r = badge_h // 2
+
+        card_bg = studio_theme.token("surface")
+        muted_fg = ensure_wcag_foreground(studio_theme.token("muted"), card_bg)
+
+        max_col_w = 148
+        has_any_badge = False
+        items = list(items_map.values())
+        for row, item in enumerate(items):
+            if row >= table.rowCount():
+                break
+            cell = table.item(row, 4)
+            if cell is None:
+                continue
+            raw_source = str(cell.data(_SOURCE_TEXT_ROLE) or cell.text() or "").strip()
+            if not raw_source or raw_source == "cnhifi_music":
+                raw_source = "CNHiFi 母带" if _is_cnhifi_catalog_item(item) else (item.provider_id or "公开源")
+            cell.setData(_SOURCE_TEXT_ROLE, raw_source)
+
+            badge = classify_music_quality_badge(item)
+            if badge is None:
+                if table.cellWidget(row, 4) is not None:
+                    table.removeCellWidget(row, 4)
+                cell.setText(raw_source)
+                cell.setData(_QUALITY_BADGE_ROLE, "")
+                cell.setData(_QUALITY_TIER_ROLE, "")
+                continue
+
+            has_any_badge = True
+            cell.setData(_QUALITY_BADGE_ROLE, badge.label)
+            cell.setData(_QUALITY_TIER_ROLE, badge.tier)
+            cell.setText("")
+            tip_text = _clamp_tooltip_20(f"{badge.detail or badge.label} · {raw_source}")
+            cell.setToolTip(tip_text)
+
+            fg, bg, brd = self._quality_badge_palette(badge.tier)
+            holder = QWidget(table)
+            holder.setObjectName("discoverMusicQualityCell")
+            holder.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            holder.setStyleSheet("background: transparent; border: none;")
+            vlay = QVBoxLayout(holder)
+            vlay.setContentsMargins(4, 3, 4, 3)
+            vlay.setSpacing(2)
+            vlay.setAlignment(Qt.AlignVCenter)
+
+            badge_lbl = QLabel(badge.label, holder)
+            badge_lbl.setObjectName("discoverMusicQualityBadge")
+            badge_lbl.setProperty("qualityTier", badge.tier)
+            badge_lbl.setAccessibleName(f"音质 {badge.label}")
+            badge_lbl.setTextFormat(Qt.PlainText)
+            badge_lbl.setAlignment(Qt.AlignCenter)
+            badge_lbl.setFont(badge_font)
+            bw = max(44, badge_fm.horizontalAdvance(badge.label) + 2 * badge_px + 6)
+            badge_lbl.setFixedSize(bw, badge_h)
+            badge_lbl.setStyleSheet(
+                f"QLabel#discoverMusicQualityBadge {{ background: {bg}; color: {fg}; "
+                f"border: 1px solid {brd}; border-radius: {badge_r}px; "
+                f"padding: {badge_py}px {badge_px}px; font-weight: 600; }}"
+            )
+            vlay.addWidget(badge_lbl, 0, Qt.AlignLeft | Qt.AlignVCenter)
+
+            src_lbl = QLabel(raw_source, holder)
+            src_lbl.setObjectName("discoverMusicSourceLabel")
+            src_lbl.setTextFormat(Qt.PlainText)
+            src_lbl.setFont(src_font)
+            src_lbl.setMinimumHeight(src_th + 1)
+            src_lbl.setStyleSheet(
+                f"QLabel#discoverMusicSourceLabel {{ color: {muted_fg}; background: transparent; }}"
+            )
+            vlay.addWidget(src_lbl, 0, Qt.AlignLeft | Qt.AlignVCenter)
+
+            sw = src_fm.horizontalAdvance(raw_source) + 12
+            max_col_w = max(max_col_w, bw + 12, sw)
+            table.setCellWidget(row, 4, holder)
+
+        if has_any_badge:
+            row_h = max(50, badge_h + src_th + 14)
+            table.verticalHeader().setDefaultSectionSize(row_h)
+            for r in range(table.rowCount()):
+                table.setRowHeight(r, row_h)
+            table.setColumnWidth(4, min(220, max_col_w))
+
+    def music_result_badges(self) -> list[tuple[str, str]]:
+        """Return ``[(title, badge_label), ...]`` for currently displayed music rows with HiFi badges."""
+        w = self._widgets.get("music")
+        if w is None or not shiboken6.isValid(w):
+            return []
+        items_map = getattr(w, "_items", None)
+        if not isinstance(items_map, dict):
+            return []
+        out: list[tuple[str, str]] = []
+        for item in items_map.values():
+            badge = classify_music_quality_badge(item)
+            if badge is not None:
+                out.append((item.title, badge.label))
+        return out
+
+    def music_hifi_summary(self) -> dict[str, int]:
+        """Summarize quality badge counts across the active Music tab results."""
+        counts: dict[str, int] = {
+            "dsd": 0,
+            "master": 0,
+            "hires": 0,
+            "flac": 0,
+            "cnhifi_masters": 0,
+            "total": 0,
+        }
+        w = self._widgets.get("music")
+        items: Iterable[CatalogItem] = ()
+        if w is not None and shiboken6.isValid(w):
+            items_map = getattr(w, "_items", None)
+            if isinstance(items_map, dict) and items_map:
+                items = items_map.values()
+            else:
+                items = getattr(w, "_all_items", ()) or ()
+        for item in items:
+            if not isinstance(item, CatalogItem):
+                continue
+            counts["total"] += 1
+            if _is_cnhifi_catalog_item(item):
+                counts["cnhifi_masters"] += 1
+            badge = classify_music_quality_badge(item)
+            if badge is not None and badge.tier in counts:
+                counts[badge.tier] += 1
+        return counts
+
+    def _refresh_music_hifi_bar(self) -> None:
+        if not hasattr(self, "music_hifi_bar") or not shiboken6.isValid(self.music_hifi_bar):
+            return
+        is_music = self.current_tab() == "music"
+        self.music_hifi_bar.setVisible(is_music)
+        if not is_music:
+            return
+
+        summary = self.music_hifi_summary()
+        total = summary["total"]
+        hifi_total = summary["dsd"] + summary["master"] + summary["hires"] + summary["flac"]
+
+        if total == 0:
+            self.music_hifi_lead_lbl.setText("HiFi 无损优先")
+            for tier_key, chip in self._music_tier_chips.items():
+                chip.setText(_QUALITY_TIER_DISPLAY[tier_key])
+                chip.show()
+        elif hifi_total > 0:
+            self.music_hifi_lead_lbl.setText(f"已识别 {hifi_total} 项无损/母带")
+            for tier_key, chip in self._music_tier_chips.items():
+                n = summary[tier_key]
+                if n > 0:
+                    chip.setText(f"{_QUALITY_TIER_DISPLAY[tier_key]} {n}")
+                    chip.show()
+                else:
+                    chip.hide()
+        else:
+            self.music_hifi_lead_lbl.setText("HiFi 无损优先")
+            for chip in self._music_tier_chips.values():
+                chip.hide()
+
+        cnhifi_n = len(self._music_cnhifi_entries)
+        if self._music_cnhifi_status == "searching":
+            self.music_cnhifi_status_lbl.setText("CNHiFi 检索中…")
+            self.music_cnhifi_status_lbl.show()
+        elif cnhifi_n > 0:
+            self.music_cnhifi_status_lbl.setText(f"CNHiFi 母带 +{cnhifi_n}")
+            self.music_cnhifi_status_lbl.show()
+        else:
+            self.music_cnhifi_status_lbl.hide()
+
+        self._sync_music_hifi_bar_style()
 
     # ------------------------------------------------------------------ state & generation API
     def active_generation(self, tab: str | None = None) -> int:
@@ -542,6 +1329,8 @@ class DiscoverHubPage(QWidget):
         return False
 
     def _cancel_child_requests(self, key: str) -> None:
+        if key == "music":
+            self._cancel_cnhifi_lane()
         w = self._widgets.get(key)
         if w is not None:
             for meth in ("cancel_search", "_cancel_pending", "cancel_detail_reading", "cancel"):
@@ -593,6 +1382,8 @@ class DiscoverHubPage(QWidget):
         if hasattr(self, "_display_counts"):
             self._display_counts.pop(key, None)
         self._sync_tab_badge(key)
+        if key == "music":
+            self._refresh_music_hifi_bar()
         if self.current_tab() == key:
             self._refresh_proxy_hint()
             self._refresh_tab_state_strip()
@@ -903,6 +1694,17 @@ class DiscoverHubPage(QWidget):
             self._mark_tab_error(key, message or "来源检索失败，可重试或检查网络/代理设置")
             return
         self._tab_failures.pop(key, None)
+        if key == "music":
+            self._music_base_items = tuple(
+                it
+                for it in (getattr(widget, "_all_items", ()) or ())
+                if isinstance(it, CatalogItem)
+                and "cnhifi:direct_master_bridge" not in (it.evidence or ())
+            )
+            self._apply_music_hifi_enhancement(
+                widget=widget,
+                keyword=self._tab_keywords.get("music", ""),
+            )
         if hasattr(widget, "results_table"):
             count = widget.results_table.rowCount()
         else:
@@ -1155,6 +1957,8 @@ class DiscoverHubPage(QWidget):
         if self._is_tab_inflight(target):
             self._cancel_child_requests(target)
         tok = self._begin_tab_search(target, kw)
+        if target == "music":
+            self._start_cnhifi_master_lane(kw, generation=tok.generation, token=tok)
         self._launching_tabs.add(target)
         try:
             for action in ("start_search", "search"):
@@ -1232,6 +2036,8 @@ class DiscoverHubPage(QWidget):
             if self._is_tab_inflight(k):
                 self._cancel_child_requests(k)
             tok = self._begin_tab_search(k, kw, generation=batch_gen, keep_count_zero=True)
+            if k == "music":
+                self._start_cnhifi_master_lane(kw, generation=tok.generation, token=tok)
             w = self._widgets.get(k)
             if w is None:
                 continue
@@ -1363,6 +2169,7 @@ class DiscoverHubPage(QWidget):
             self._init_subview(self._current_tab_key, idx)
         self._sync_active_child_query(self._current_tab_key)
         self._refresh_tab_state_strip()
+        self._refresh_music_hifi_bar()
         self.music_state_changed.emit()
 
     def current_tab(self) -> str:
@@ -1928,6 +2735,10 @@ class DiscoverHubPage(QWidget):
             w.netdisk_lossless_search_requested.connect(
                 lambda kw: self.search_keyword(kw, tab="netdisk")
             )
+        if kind == "music" and hasattr(w, "results_updated"):
+            w.results_updated.connect(lambda _n, wk=w: self._on_music_workspace_results_updated(wk))
+        if kind == "music" and hasattr(w, "search_status"):
+            w.search_status.connect(lambda st, wk=w: self._on_music_workspace_search_status(st, wk))
         if kind == "ebooks" and hasattr(w, "zlib_account_requested"):
             w.zlib_account_requested.connect(self._open_zlib_login)
         if kind == "ebooks" and hasattr(w, "open_ebook_reader_requested"):
@@ -2208,6 +3019,7 @@ class DiscoverHubPage(QWidget):
         self._show_admission_results(receipt)
 
     def shutdown(self) -> None:
+        self._cancel_cnhifi_lane()
         if not self._closed:
             self.cancel_all_searches(remember_interrupted=True)
         self._closed = True
