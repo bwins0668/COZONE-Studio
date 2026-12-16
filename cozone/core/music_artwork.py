@@ -49,10 +49,69 @@ _USER_AGENT = (
 
 _QQ_MID_RE = re.compile(r"^[A-Za-z0-9]{8,32}$")
 _QQ_COVER_SIZE_RE = re.compile(r"T002R(\d+)x(\d+)M000", re.IGNORECASE)
+_QQ_ANY_COVER_SIZE_RE = re.compile(r"(T00[12])R(\d+)x(\d+)M000", re.IGNORECASE)
+_QQ_CHART_BANNER_RE = re.compile(r"T003R\d+x\d+M000", re.IGNORECASE)
+_QQ_EMPTY_MID_RE = re.compile(
+    r"T00[12]R\d+x\d+M000(?:0{8,})?(?:\.[a-z0-9]+|[_?]|$)",
+    re.IGNORECASE,
+)
 _NETEASE_PARAM_RE = re.compile(r"([?&])param=\d+y\d+", re.IGNORECASE)
+_NETEASE_PARAM_SIZE_RE = re.compile(r"([?&])param=(\d+)y(\d+)", re.IGNORECASE)
 _ITUNES_SIZE_RE = re.compile(r"/\d+x\d+(?:bb|bf|sr|SC\.DN01)?(\.[a-z0-9]+)$", re.IGNORECASE)
+_ITUNES_SIZE_DIM_RE = re.compile(
+    r"/(\d+)x(\d+)(?:bb|bf|sr|SC\.DN01)?(\.[a-z0-9]+)$",
+    re.IGNORECASE,
+)
 _DEEZER_SIZE_RE = re.compile(r"/(\d+)x(\d+)-(\d+-\d+-\d+-\d+\.[a-z0-9]+)$", re.IGNORECASE)
 _MBID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+_STALE_QQ_CHART_MIDS: frozenset[str] = frozenset({
+    "004HBYNq1hWyog",
+    "003YNxlZ1Pgesz",
+    "001UIpvk2l4a4r",
+    "002tLtYc18Oqpk",
+    "004KkjlE2a0HMn",
+    "003DRViX1NWBMv",
+    "003oAw6425mhZF",
+    "001b0tGv2z1vzk",
+    "002JqxlP429Jcv",
+    "004ShuFM2pRvIa",
+})
+_STALE_NETEASE_PLACEHOLDER_IDS: frozenset[str] = frozenset({
+    "109951162868128395",
+    "109951162868126486",
+    "19124905253588326",
+    "109951163111116186",
+})
+_STALE_COVER_BASENAME_TOKENS: tuple[str, ...] = (
+    "default_album",
+    "default_cover",
+    "default_pic",
+    "album_300_default",
+    "album_default",
+    "player_cover",
+    "no_cover",
+    "nocover",
+    "no_pic",
+    "nopic",
+    "placeholder_cover",
+    "missing_cover",
+)
+_STALE_BROKEN_BASENAMES: frozenset[str] = frozenset({
+    "404.jpg",
+    "404.png",
+    "404.webp",
+    "null.jpg",
+    "null.png",
+    "undefined.jpg",
+    "undefined.png",
+    "none.jpg",
+    "none.png",
+    ".jpg",
+    ".png",
+    ".webp",
+})
+_DEFAULT_AMBIENT_RGB: tuple[int, int, int] = (36, 40, 48)
 
 _COVER_RAM_LOCK = threading.Lock()
 _COVER_RAM: OrderedDict[str, bytes] = OrderedDict()
@@ -554,6 +613,324 @@ def _pinned_request(
                     pass
 
     return 0, b"", current_url
+
+
+def is_stale_duplicate_chart_cover(url: str) -> bool:
+    """Return True when *url* matches a known stale, broken, or duplicate chart placeholder cover.
+
+    Filters legacy QQ ``T003R...`` static toplist banners (including cropped CJK text tiles),
+    QQ ``iphone_order_channel/toplist`` banners, empty/all-zero album MIDs, NetEase default
+    blank vinyl placeholders, and generic broken/default placeholder filenames. Never raises.
+    """
+    try:
+        text = str(url or "").strip()
+        if not text:
+            return False
+        if text.startswith("//"):
+            text = "https:" + text
+        parsed = urlsplit(text)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = parsed.path or ""
+        path_lower = path.lower()
+        basename = path_lower.rsplit("/", 1)[-1]
+
+        if basename in _STALE_BROKEN_BASENAMES:
+            return True
+        if any(tok in basename for tok in _STALE_COVER_BASENAME_TOKENS):
+            return True
+
+        if host == "y.gtimg.cn" or host.endswith(".gtimg.cn") or host == "y.qq.com" or host.endswith(".qq.com"):
+            if _QQ_CHART_BANNER_RE.search(path):
+                return True
+            if any(mid in path for mid in _STALE_QQ_CHART_MIDS):
+                return True
+            if "iphone_order_channel/toplist" in path_lower:
+                return True
+            if "music/common/upload/" in path_lower and "toplist" in path_lower:
+                return True
+            if "mediastyle/" in path_lower and any(
+                tok in path_lower for tok in ("album_300", "player_cover", "default", "no_pic")
+            ):
+                return True
+            if _QQ_EMPTY_MID_RE.search(path):
+                return True
+
+        if host == "music.126.net" or host.endswith(".music.126.net"):
+            if "/style/web2/img/default/" in path_lower:
+                return True
+            if basename in ("0.jpg", "0.png", "0.webp"):
+                return True
+            if any(pid in path for pid in _STALE_NETEASE_PLACEHOLDER_IDS):
+                return True
+
+        if host == "kuwo.cn" or host.endswith(".kuwo.cn") or host.endswith(".kugou.com"):
+            if basename in ("0.jpg", "0.png", "default.jpg", "default.png"):
+                return True
+            if "/starheads/default" in path_lower:
+                return True
+
+        return False
+    except Exception:
+        return False
+
+
+def _dedup_url_tuple(*candidates: str) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        u = str(raw or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return tuple(out)
+
+
+def upgrade_artwork_url_hd(url: str, *, prefer_size: int = 500) -> tuple[str, ...]:
+    """Return an ordered ``(hd_url, fallback_url)`` candidate tuple for HD artwork fetching.
+
+    Upgrades:
+    - QQ Music ``y.gtimg.cn`` / ``y.qq.com``: ``R300x300`` -> ``R500x500`` / ``R800x800``
+    - NetEase ``*.music.126.net``: ``?param=500y500`` (or larger when ``prefer_size > 500``)
+    - iTunes ``*.mzstatic.com``: ``600x600bb`` (or larger when ``prefer_size > 600``)
+    - Deezer ``*.dzcdn.net``: ``500x500`` / ``1000x1000``
+
+    Rejects private/non-public URLs and known stale/duplicate chart cover URLs by returning ``()``.
+    Never raises.
+    """
+    try:
+        text = str(url or "").strip()
+        if not text:
+            return ()
+        if text.startswith("//"):
+            text = "https:" + text
+        try:
+            validated = validate_public_http_url(text, resolve_dns=False)
+        except PublicHTTPURLError:
+            return ()
+        if is_stale_duplicate_chart_cover(validated):
+            return ()
+
+        try:
+            target = max(200, min(int(prefer_size), 1200))
+        except (TypeError, ValueError):
+            target = 500
+
+        parsed = urlsplit(validated)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = parsed.path or ""
+        query = parsed.query or ""
+
+        if host == "y.gtimg.cn" or host.endswith(".gtimg.cn") or host == "y.qq.com":
+            normalized_orig = urlunsplit(("https", parsed.netloc, path, query, ""))
+            match = _QQ_ANY_COVER_SIZE_RE.search(path)
+            if not match:
+                return (normalized_orig,)
+            prefix = match.group(1)
+            orig_dim = min(int(match.group(2)), int(match.group(3)))
+            qq_target = 800 if target >= 800 else 500
+            hd_dim = max(orig_dim, qq_target)
+            hd_path = _QQ_ANY_COVER_SIZE_RE.sub(
+                f"{prefix}R{hd_dim}x{hd_dim}M000",
+                path,
+                count=1,
+            )
+            hd_url = urlunsplit(("https", parsed.netloc, hd_path, query, ""))
+            if hd_dim >= 800:
+                fb_path = _QQ_ANY_COVER_SIZE_RE.sub(f"{prefix}R500x500M000", path, count=1)
+                fallback_url = urlunsplit(("https", parsed.netloc, fb_path, query, ""))
+            elif orig_dim < 500:
+                fallback_url = normalized_orig
+            else:
+                fb_path = _QQ_ANY_COVER_SIZE_RE.sub(f"{prefix}R300x300M000", path, count=1)
+                fallback_url = urlunsplit(("https", parsed.netloc, fb_path, query, ""))
+            return _dedup_url_tuple(hd_url, fallback_url)
+
+        if host == "music.126.net" or host.endswith(".music.126.net"):
+            full = urlunsplit(("https", parsed.netloc, path, query, ""))
+            ne_target = max(500, min(target, 1000))
+            match = _NETEASE_PARAM_SIZE_RE.search(full)
+            if match:
+                orig_dim = min(int(match.group(2)), int(match.group(3)))
+                hd_dim = max(orig_dim, ne_target)
+                hd_url = _NETEASE_PARAM_SIZE_RE.sub(
+                    rf"\1param={hd_dim}y{hd_dim}",
+                    full,
+                    count=1,
+                )
+                if hd_url != full:
+                    return _dedup_url_tuple(hd_url, full)
+                bare_query = "&".join(
+                    part for part in query.split("&") if part and not part.lower().startswith("param=")
+                )
+                bare_url = urlunsplit(("https", parsed.netloc, path, bare_query, ""))
+                return _dedup_url_tuple(hd_url, bare_url)
+            sep = "&" if query else "?"
+            hd_url = f"{full}{sep}param={ne_target}y{ne_target}"
+            return _dedup_url_tuple(hd_url, full)
+
+        if host == "mzstatic.com" or host.endswith(".mzstatic.com"):
+            normalized_orig = urlunsplit(("https", parsed.netloc, path, query, ""))
+            match = _ITUNES_SIZE_DIM_RE.search(path)
+            if not match:
+                return (normalized_orig,)
+            orig_dim = min(int(match.group(1)), int(match.group(2)))
+            ext = match.group(3)
+            it_target = 600 if target <= 600 else min(target, 1200)
+            hd_dim = max(orig_dim, it_target)
+            hd_path = _ITUNES_SIZE_DIM_RE.sub(f"/{hd_dim}x{hd_dim}bb{ext}", path, count=1)
+            hd_url = urlunsplit(("https", parsed.netloc, hd_path, query, ""))
+            if hd_dim > 600:
+                fb_path = _ITUNES_SIZE_DIM_RE.sub(f"/600x600bb{ext}", path, count=1)
+                fallback_url = urlunsplit(("https", parsed.netloc, fb_path, query, ""))
+            else:
+                fallback_url = normalized_orig
+            return _dedup_url_tuple(hd_url, fallback_url)
+
+        if host == "dzcdn.net" or host.endswith(".dzcdn.net"):
+            normalized_orig = urlunsplit(("https", parsed.netloc, path, query, ""))
+            match = _DEEZER_SIZE_RE.search(path)
+            if not match:
+                return (normalized_orig,)
+            orig_dim = min(int(match.group(1)), int(match.group(2)))
+            tail = match.group(3)
+            dz_target = 1000 if target >= 800 else 500
+            hd_dim = max(orig_dim, dz_target)
+            hd_path = _DEEZER_SIZE_RE.sub(f"/{hd_dim}x{hd_dim}-{tail}", path, count=1)
+            hd_url = urlunsplit(("https", parsed.netloc, hd_path, query, ""))
+            if hd_dim >= 1000:
+                fb_path = _DEEZER_SIZE_RE.sub(f"/500x500-{tail}", path, count=1)
+                fallback_url = urlunsplit(("https", parsed.netloc, fb_path, query, ""))
+            else:
+                fallback_url = normalized_orig
+            return _dedup_url_tuple(hd_url, fallback_url)
+
+        if host == "coverartarchive.org" or host.endswith(".coverartarchive.org") or host.endswith(".archive.org"):
+            https_url = urlunsplit(("https", parsed.netloc, path, query, ""))
+            return _dedup_url_tuple(https_url, validated)
+
+        return (validated,)
+    except Exception:
+        return ()
+
+
+def extract_dominant_ambient_rgb(image_or_bytes) -> tuple[int, int, int]:
+    """Extract a dominant ambient ``(r, g, b)`` color tuple from a ``QImage``, ``QPixmap``, or image bytes.
+
+    Downsamples to at most 24×24 RGBA for sub-millisecond extraction and prioritizes chromatic
+    mid-tones suitable for Hero Carousel ambient gradients while remaining safe on grayscale,
+    fully transparent, empty, or corrupt inputs. Never raises.
+    """
+    try:
+        if image_or_bytes is None:
+            return _DEFAULT_AMBIENT_RGB
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+
+        img = None
+        if isinstance(image_or_bytes, QImage):
+            img = image_or_bytes
+        elif hasattr(image_or_bytes, "toImage") and callable(image_or_bytes.toImage):
+            img = image_or_bytes.toImage()
+        elif isinstance(image_or_bytes, (bytes, bytearray, memoryview)):
+            raw = bytes(image_or_bytes)
+            if len(raw) < 12:
+                return _DEFAULT_AMBIENT_RGB
+            loaded = QImage()
+            if not loaded.loadFromData(raw):
+                return _DEFAULT_AMBIENT_RGB
+            img = loaded
+        else:
+            return _DEFAULT_AMBIENT_RGB
+
+        if img is None or img.isNull() or img.width() <= 0 or img.height() <= 0:
+            return _DEFAULT_AMBIENT_RGB
+
+        sw = min(24, img.width())
+        sh = min(24, img.height())
+        if img.width() > 24 or img.height() > 24:
+            small = img.scaled(
+                sw,
+                sh,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        else:
+            small = img
+        if small.format() != QImage.Format.Format_RGBA8888:
+            small = small.convertToFormat(QImage.Format.Format_RGBA8888)
+        if small.isNull():
+            return _DEFAULT_AMBIENT_RGB
+
+        w = small.width()
+        h = small.height()
+        bpl = small.bytesPerLine()
+        buf = small.constBits().tobytes()
+        if len(buf) < bpl * h:
+            return _DEFAULT_AMBIENT_RGB
+
+        buckets: dict[tuple[int, int, int], list[float]] = {}
+        color_pixels = 0
+        visible_pixels = 0
+        all_w = 0.0
+        all_r = 0.0
+        all_g = 0.0
+        all_b = 0.0
+
+        for y in range(h):
+            row_off = y * bpl
+            for x in range(w):
+                off = row_off + (x << 2)
+                r = buf[off]
+                g = buf[off + 1]
+                b = buf[off + 2]
+                a = buf[off + 3]
+                if a < 32:
+                    continue
+                visible_pixels += 1
+                wa = a / 255.0
+                all_w += wa
+                all_r += r * wa
+                all_g += g * wa
+                all_b += b * wa
+
+                max_c = r if (r >= g and r >= b) else (g if g >= b else b)
+                min_c = r if (r <= g and r <= b) else (g if g <= b else b)
+                chroma = max_c - min_c
+                lum = (max_c + min_c) / 510.0
+                if chroma >= 20 and 0.06 <= lum <= 0.94:
+                    color_pixels += 1
+                    weight = wa * (1.0 + 3.0 * (chroma / 255.0)) * (1.0 - 0.65 * abs(lum - 0.48))
+                    key = (r >> 5, g >> 5, b >> 5)
+                    slot = buckets.get(key)
+                    if slot is None:
+                        buckets[key] = [weight, r * weight, g * weight, b * weight]
+                    else:
+                        slot[0] += weight
+                        slot[1] += r * weight
+                        slot[2] += g * weight
+                        slot[3] += b * weight
+
+        if visible_pixels == 0 or all_w <= 0.0:
+            return _DEFAULT_AMBIENT_RGB
+
+        if buckets and (color_pixels * 25 >= visible_pixels):
+            best = max(buckets.values(), key=lambda item: item[0])
+            bw = best[0]
+            if bw > 0.0:
+                return (
+                    max(0, min(255, int(round(best[1] / bw)))),
+                    max(0, min(255, int(round(best[2] / bw)))),
+                    max(0, min(255, int(round(best[3] / bw)))),
+                )
+
+        return (
+            max(0, min(255, int(round(all_r / all_w)))),
+            max(0, min(255, int(round(all_g / all_w)))),
+            max(0, min(255, int(round(all_b / all_w)))),
+        )
+    except Exception:
+        return _DEFAULT_AMBIENT_RGB
 
 
 def upgrade_cover_url(url: str) -> str:
@@ -1345,10 +1722,13 @@ def fetch_track_cover_bytes(
 __all__ = [
     "MAX_COVER_BYTES",
     "clear_cover_cache",
+    "extract_dominant_ambient_rgb",
     "fetch_cnhifi_cover_bytes",
     "fetch_cover_bytes",
     "fetch_track_cover_bytes",
+    "is_stale_duplicate_chart_cover",
     "is_valid_image_bytes",
     "resolve_track_cover_url",
+    "upgrade_artwork_url_hd",
     "upgrade_cover_url",
 ]
