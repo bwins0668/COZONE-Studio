@@ -47,6 +47,9 @@ _CINEMA_STATE_VIRTUAL = "cinema_state.json"
 _MUSIC_LIBRARY_STATE_VIRTUAL = "music_library_state.json"
 _EBOOK_LIBRARY_STATE_VIRTUAL = "ebook_library_state.json"
 _COMIC_STATE_VIRTUAL = "comic_state.json"
+HIFI_AUDIO_PREFS_FILENAME = "hifi_audio_prefs.json"
+_HIFI_AUDIO_PREFS_VIRTUAL = "hifi_audio_prefs_sanitized.json"
+_MUSIC_TASTE_SUMMARY_VIRTUAL = "music_taste_summary.json"
 _CUSTOM_EBOOK_SOURCES_FILENAME = "custom_ebook_sources.json"
 _EBOOK_SOURCE_STATE_FILENAME = "ebook_source_state.json"
 _USER_PLAYLISTS_PREF_KEY = "user_playlists_v1"
@@ -123,6 +126,23 @@ _LOCAL_AUDIO_PATH_KEYS: frozenset[str] = frozenset(
 _EPHEMERAL_MEDIA_KEYS: frozenset[str] = frozenset(
     {"stream_url", "play_url", "audio_url", "media_url", "signed_url", "raw_url", "headers", "cookies", "cookie"}
 )
+_HIFI_FORBIDDEN_DEVICE_KEYS: frozenset[str] = frozenset(
+    {"preferred_device_id", "device_id", "device_name", "display_name", "device_label"}
+)
+_TASTE_FORBIDDEN_PRIVATE_KEYS: frozenset[str] = frozenset(
+    {
+        "search_queries",
+        "search_logs",
+        "queries",
+        "recent_seed_titles",
+        "recent_track_ids",
+        "artist_affinity",
+        "disliked_tracks",
+        "disliked_artists",
+        *_LOCAL_AUDIO_PATH_KEYS,
+        *_HIFI_FORBIDDEN_DEVICE_KEYS,
+    }
+)
 _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
     {
         "javdb_credentials.bin",
@@ -135,6 +155,7 @@ _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
         "notices.json",
         "search_history.json",
         "browser_bridge.json",
+        "hifi_audio_prefs.json",
     }
 )
 _FORBIDDEN_PREFIXES: tuple[str, ...] = (
@@ -183,6 +204,8 @@ _ALLOWED_BUNDLE_FILES: frozenset[str] = frozenset(
         *_LIVE_JSON_FILES,
         _CINEMA_STATE_VIRTUAL,
         _MUSIC_LIBRARY_STATE_VIRTUAL,
+        _MUSIC_TASTE_SUMMARY_VIRTUAL,
+        _HIFI_AUDIO_PREFS_VIRTUAL,
         _EBOOK_LIBRARY_STATE_VIRTUAL,
         _COMIC_STATE_VIRTUAL,
         TASKS_SNAPSHOT_FILENAME,
@@ -195,6 +218,8 @@ _CANONICAL_SECTION_ORDER: tuple[str, ...] = (
     *_LIVE_JSON_FILES,
     _CINEMA_STATE_VIRTUAL,
     _MUSIC_LIBRARY_STATE_VIRTUAL,
+    _MUSIC_TASTE_SUMMARY_VIRTUAL,
+    _HIFI_AUDIO_PREFS_VIRTUAL,
     _EBOOK_LIBRARY_STATE_VIRTUAL,
     _COMIC_STATE_VIRTUAL,
     TASKS_SNAPSHOT_FILENAME,
@@ -519,6 +544,20 @@ def validate_export_bundle(bundle: Any) -> None:
         _check_safe_relative_name(fname, context="导出配置项")
         if _is_forbidden_artifact_name(fname):
             raise ValueError(f"导出配置包包含受禁止的敏感凭据文件: {fname}")
+    hifi_sec = files.get(_HIFI_AUDIO_PREFS_VIRTUAL)
+    if hifi_sec is not None:
+        if not isinstance(hifi_sec, dict):
+            raise ValueError(f"导出配置包 {_HIFI_AUDIO_PREFS_VIRTUAL} 格式无效：必须是 JSON 对象")
+        for hk in hifi_sec:
+            if str(hk or "").strip().lower() in _HIFI_FORBIDDEN_DEVICE_KEYS:
+                raise ValueError(f"导出配置包包含受禁止的硬件设备标识字段: {hk}")
+    taste_sec = files.get(_MUSIC_TASTE_SUMMARY_VIRTUAL)
+    if taste_sec is not None:
+        if not isinstance(taste_sec, dict):
+            raise ValueError(f"导出配置包 {_MUSIC_TASTE_SUMMARY_VIRTUAL} 格式无效：必须是 JSON 对象")
+        for tk in taste_sec:
+            if str(tk or "").strip().lower() in _TASTE_FORBIDDEN_PRIVATE_KEYS:
+                raise ValueError(f"导出配置包包含受禁止的隐私行为或路径字段: {tk}")
     _assert_no_high_entropy_bearer_tokens(bundle, context="导出配置包")
 
 
@@ -1218,13 +1257,19 @@ def _estimate_restore_required_bytes(root: Path, validated: list[tuple[str, Any]
     except OSError:
         root_exists = False
 
+    seen_music_db = False
     for fname, _data in validated:
         if fname == _CINEMA_STATE_VIRTUAL:
             db_sz = _existing_file_and_sidecars_bytes(root / CINEMA_DB_FILENAME, is_sqlite=True) if root_exists else 0
             existing_overhead += db_sz * 2 + 65_536
-        elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
-            db_sz = _existing_file_and_sidecars_bytes(root / MUSIC_LIBRARY_DB_FILENAME, is_sqlite=True) if root_exists else 0
-            existing_overhead += db_sz * 2 + 65_536
+        elif fname in (_MUSIC_LIBRARY_STATE_VIRTUAL, _MUSIC_TASTE_SUMMARY_VIRTUAL):
+            if not seen_music_db:
+                db_sz = _existing_file_and_sidecars_bytes(root / MUSIC_LIBRARY_DB_FILENAME, is_sqlite=True) if root_exists else 0
+                existing_overhead += db_sz * 2 + 65_536
+                seen_music_db = True
+        elif fname == _HIFI_AUDIO_PREFS_VIRTUAL:
+            js_sz = _existing_file_and_sidecars_bytes(root / HIFI_AUDIO_PREFS_FILENAME) if root_exists else 0
+            existing_overhead += js_sz * 2 + 4_096
         elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
             db_sz = _existing_file_and_sidecars_bytes(root / EBOOK_LIBRARY_DB_FILENAME, is_sqlite=True) if root_exists else 0
             cs_sz = _existing_file_and_sidecars_bytes(root / _CUSTOM_EBOOK_SOURCES_FILENAME) if root_exists else 0
@@ -1661,13 +1706,245 @@ def _sanitize_playlist_dict(raw: dict) -> dict | None:
     return cleaned if cleaned else None
 
 
-def _export_music_library_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
-    """Snapshot favorites, user playlists & quality prefs from MusicLibraryStore (excluding local raw audio files)."""
+class _ReadOnlyTasteStoreBridge:
+    """Thin read-only adapter allowing TasteProfileStore.export_anonymized_summary() over an open mode=ro snapshot."""
+
+    def __init__(self, conn: sqlite3.Connection, db_path: Path) -> None:
+        self._conn = conn
+        self.db_path = db_path
+
+    def _run_locked(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        return fn(self._conn)
+
+
+def _sanitize_hifi_audio_prefs_backup(data: Any, *, strict: bool = False) -> dict[str, Any]:
+    """Validate and normalize HiFi audio prefs into a device-ID-free anonymized backup dict."""
+    from .music_playback import HIFI_PREFS_SCHEMA_VERSION, HiFiAudioPrefs
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{_HIFI_AUDIO_PREFS_VIRTUAL} 格式无效：必须是 JSON 对象")
+    if strict and "schema_version" in data:
+        ver = data["schema_version"]
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1 or ver > HIFI_PREFS_SCHEMA_VERSION:
+            raise ValueError(f"{_HIFI_AUDIO_PREFS_VIRTUAL} schema_version 无效: {ver!r}")
+    return HiFiAudioPrefs.from_dict(data).to_anonymized_backup_dict()
+
+
+def _export_hifi_audio_prefs(root: Path, *, include_sensitive: bool = False) -> dict[str, Any] | None:
+    """Export anonymized HiFi audio preferences (always strips preferred_device_id and hardware labels)."""
+    _ = include_sensitive  # Hardware device IDs/labels are NEVER exported even when include_sensitive=True.
+    _reject_reparse_path(root, context="HiFi 音频配置目录")
+    prefs_path = root / HIFI_AUDIO_PREFS_FILENAME
+    if not _is_safe_regular_file(prefs_path):
+        return None
+    raw = _read_json(prefs_path)
+    if not isinstance(raw, dict):
+        return None
+    return _sanitize_hifi_audio_prefs_backup(raw, strict=False)
+
+
+def _stage_hifi_audio_prefs(root: Path, stage_dir: Path, data: dict[str, Any]) -> tuple[int, _StagedTarget]:
+    """Stage restored HiFi audio prefs while preserving the target machine's local preferred_device_id."""
+    from .music_playback import HiFiAudioPrefs, load_hifi_audio_prefs
+
+    _reject_reparse_path(root, context="HiFi 音频配置目录")
+    target_path = _reject_reparse_path(root / HIFI_AUDIO_PREFS_FILENAME, context="HiFi 音频偏好文件")
+    sanitized = _sanitize_hifi_audio_prefs_backup(data, strict=True)
+
+    local_device_id = ""
+    if _is_safe_regular_file(target_path):
+        local_device_id = load_hifi_audio_prefs(target_path).preferred_device_id
+
+    restored_prefs = HiFiAudioPrefs.from_dict(sanitized)
+    restored_prefs.preferred_device_id = local_device_id
+
+    st_path = stage_dir / "hifi_audio_prefs.staged.json"
+    _stage_json_payload(st_path, restored_prefs.to_dict())
+    return (
+        len(sanitized),
+        _StagedTarget(kind="json", dst=target_path, stage_path=st_path, section=_HIFI_AUDIO_PREFS_VIRTUAL),
+    )
+
+
+def _import_hifi_audio_prefs(root: Path, data: dict[str, Any]) -> int:
+    if not isinstance(data, dict):
+        return 0
+
+    def _stage(stage_dir: Path) -> tuple[int, list[_StagedTarget]]:
+        cnt, st = _stage_hifi_audio_prefs(root, stage_dir, data)
+        return cnt, [st]
+
+    return _run_staged_import(root, "HiFi 音频配置目录", _stage)
+
+
+def _sanitize_music_taste_summary(data: Any, *, strict: bool = False) -> dict[str, Any]:
+    """Validate and rebuild a strictly anonymized music taste summary (zero paths, queries, or titles)."""
+    from .music_taste_profile import (
+        ACOUSTIC_DIM_NAMES,
+        BANDIT_PRIOR_ALPHA,
+        BANDIT_PRIOR_BETA,
+        DEFAULT_ACOUSTIC_PROFILE,
+        TASTE_SUMMARY_SCHEMA,
+        VALID_GENRE_IDS,
+    )
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} 格式无效：必须是 JSON 对象")
+    schema_val = str(data.get("schema") or "").strip()
+    if schema_val != TASTE_SUMMARY_SCHEMA:
+        if strict:
+            raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} schema 无效: {schema_val!r}")
+        schema_val = TASTE_SUMMARY_SCHEMA
+
+    raw_weights = data.get("genre_weights")
+    if raw_weights is not None and not isinstance(raw_weights, dict):
+        if strict:
+            raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} genre_weights 必须是对象")
+        raw_weights = {}
+    clean_weights: dict[str, float] = {}
+    for raw_gid, raw_val in sorted((raw_weights or {}).items(), key=lambda kv: str(kv[0])):
+        gid = str(raw_gid or "").strip().lower()
+        if gid not in VALID_GENRE_IDS or isinstance(raw_val, bool):
+            continue
+        try:
+            fval = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fval):
+            clean_weights[gid] = round(max(-1.0, min(1.0, fval)), 4)
+
+    raw_bandit = data.get("bandit_stats")
+    if raw_bandit is not None and not isinstance(raw_bandit, dict):
+        if strict:
+            raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} bandit_stats 必须是对象")
+        raw_bandit = {}
+    clean_bandit: dict[str, dict[str, float | int]] = {}
+    for raw_gid, raw_stat in sorted((raw_bandit or {}).items(), key=lambda kv: str(kv[0])):
+        gid = str(raw_gid or "").strip().lower()
+        if gid not in VALID_GENRE_IDS or not isinstance(raw_stat, dict):
+            continue
+        raw_a = raw_stat.get("alpha", BANDIT_PRIOR_ALPHA)
+        raw_b = raw_stat.get("beta", BANDIT_PRIOR_BETA)
+        raw_e = raw_stat.get("exposures", 0)
+        if isinstance(raw_a, bool) or isinstance(raw_b, bool) or isinstance(raw_e, bool):
+            continue
+        try:
+            alpha = float(raw_a)
+            beta = float(raw_b)
+            exposures = int(raw_e)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(alpha) and math.isfinite(beta)):
+            continue
+        clean_bandit[gid] = {
+            "alpha": round(max(0.5, min(10_000.0, alpha)), 4),
+            "beta": round(max(0.5, min(10_000.0, beta)), 4),
+            "exposures": max(0, min(1_000_000, exposures)),
+        }
+
+    raw_vec = data.get("acoustic_vector")
+    if raw_vec is not None and not isinstance(raw_vec, (list, tuple)):
+        if strict:
+            raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} acoustic_vector 必须是数组")
+        raw_vec = None
+    dim_count = len(ACOUSTIC_DIM_NAMES)
+    if isinstance(raw_vec, (list, tuple)) and len(raw_vec) == dim_count:
+        clean_vec: list[float] = []
+        for idx, item in enumerate(raw_vec):
+            if isinstance(item, bool):
+                clean_vec.append(round(float(DEFAULT_ACOUSTIC_PROFILE[idx]), 4))
+                continue
+            try:
+                fval = float(item)
+            except (TypeError, ValueError):
+                fval = float(DEFAULT_ACOUSTIC_PROFILE[idx])
+            if not math.isfinite(fval):
+                fval = float(DEFAULT_ACOUSTIC_PROFILE[idx])
+            clean_vec.append(round(max(0.0, min(1.0, fval)), 4))
+    else:
+        clean_vec = [round(float(v), 4) for v in DEFAULT_ACOUSTIC_PROFILE]
+
+    raw_ev = data.get("event_count", 0)
+    if isinstance(raw_ev, bool):
+        event_count = 0
+    else:
+        try:
+            event_count = max(0, int(raw_ev or 0))
+        except (TypeError, ValueError):
+            event_count = 0
+
+    raw_cold = data.get("cold_start")
+    cold_start = raw_cold if isinstance(raw_cold, bool) else (event_count == 0)
+
+    return {
+        "schema": schema_val,
+        "genre_weights": clean_weights,
+        "bandit_stats": clean_bandit,
+        "acoustic_vector": clean_vec,
+        "acoustic_dims": list(ACOUSTIC_DIM_NAMES),
+        "event_count": event_count,
+        "cold_start": cold_start,
+    }
+
+
+def _count_music_taste_summary_items(data: dict[str, Any]) -> int:
+    bandit = data.get("bandit_stats")
+    if isinstance(bandit, dict) and bandit:
+        return len(bandit)
+    weights = data.get("genre_weights")
+    if isinstance(weights, dict) and weights:
+        return len(weights)
+    vec = data.get("acoustic_vector")
+    return 1 if isinstance(vec, list) and len(vec) == 8 else 0
+
+
+def _export_taste_summary_from_conn(
+    conn: sqlite3.Connection,
+    db_path: Path,
+    *,
+    tables: set[str],
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    required_tables = {"music_taste_events", "music_genre_bandit_stats", "music_disliked_entities"}
+    if not required_tables.issubset(tables):
+        return None
+    from .music_taste_profile import TasteProfileStore
+
+    taste = object.__new__(TasteProfileStore)
+    taste._library_store = _ReadOnlyTasteStoreBridge(conn, db_path)  # type: ignore[assignment]
+    taste._owns_library_store = False
+    taste.db_path = db_path
+    taste._closed = False
+    try:
+        raw_summary = taste.export_anonymized_summary(now_ts=now_ts)
+    except (sqlite3.Error, RuntimeError, ValueError):
+        return None
+    finally:
+        taste._closed = True
+        taste._library_store = None
+
+    if (
+        not raw_summary.get("event_count")
+        and not raw_summary.get("bandit_stats")
+        and not raw_summary.get("genre_weights")
+    ):
+        return None
+    return _sanitize_music_taste_summary(raw_summary, strict=False)
+
+
+def _export_music_db_snapshots(
+    root: Path,
+    *,
+    include_sensitive: bool = False,
+    now_ts: float | None = None,
+) -> tuple[dict | None, dict | None]:
+    """Snapshot music_library_state & anonymized music_taste_summary in a single read-only SQLite transaction."""
     _reject_reparse_path(root, context="音乐配置目录")
     db_path = root / MUSIC_LIBRARY_DB_FILENAME
     favorites: list[dict[str, Any]] = []
     prefs: dict[str, str] = {}
     playlists: list[dict[str, Any]] = []
+    taste_summary: dict[str, Any] | None = None
 
     if _is_safe_regular_file(db_path):
         try:
@@ -1751,6 +2028,8 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                             sp = _sanitize_playlist_dict(row_dict)
                             if sp is not None:
                                 playlists.append(sp)
+
+                taste_summary = _export_taste_summary_from_conn(conn, db_path, tables=tables, now_ts=now_ts)
         except sqlite3.Error:
             pass
 
@@ -1771,14 +2050,88 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                 existing_keys.add(pkey)
                 playlists.append(sp)
 
+    music_state: dict | None
     if not favorites and not playlists and not prefs:
-        return None
-    return {
-        "schema": 1,
-        "prefs": prefs,
-        "favorites": favorites,
-        "playlists": playlists,
-    }
+        music_state = None
+    else:
+        music_state = {
+            "schema": 1,
+            "prefs": prefs,
+            "favorites": favorites,
+            "playlists": playlists,
+        }
+    return music_state, taste_summary
+
+
+def _export_music_library_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
+    """Snapshot favorites, user playlists & quality prefs from MusicLibraryStore (excluding local raw audio files)."""
+    music_state, _taste_summary = _export_music_db_snapshots(root, include_sensitive=include_sensitive)
+    return music_state
+
+
+def _export_music_taste_summary(
+    root: Path,
+    *,
+    include_sensitive: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Snapshot strictly anonymized music taste summary (genre weights, bandit posteriors, acoustic vector)."""
+    _ = include_sensitive  # Taste summaries are always strictly anonymized.
+    _music_state, taste_summary = _export_music_db_snapshots(root, include_sensitive=False, now_ts=now_ts)
+    return taste_summary
+
+
+def _stage_music_taste_summary(
+    root: Path,
+    stage_dir: Path,
+    data: dict[str, Any],
+    *,
+    existing_staged_db: Path | None = None,
+) -> tuple[int, _StagedTarget | None]:
+    """Non-destructively stage anonymized taste bandit posteriors into music_library.db."""
+    if not isinstance(data, dict):
+        return 0, None
+    from .music_taste_profile import TasteProfileStore
+
+    _reject_reparse_path(root, context="音乐配置目录")
+    target_db = _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
+    sanitized = _sanitize_music_taste_summary(data, strict=True)
+
+    if existing_staged_db is not None:
+        staged_db = existing_staged_db
+        staged_target: _StagedTarget | None = None
+    else:
+        db_stage_dir = stage_dir / "music_taste"
+        db_stage_dir.mkdir(parents=True, exist_ok=True)
+        staged_db = db_stage_dir / MUSIC_LIBRARY_DB_FILENAME
+        _seed_staged_db_from_existing(target_db, staged_db)
+        staged_target = _StagedTarget(
+            kind="db",
+            dst=target_db,
+            stage_path=staged_db,
+            section=_MUSIC_TASTE_SUMMARY_VIRTUAL,
+        )
+
+    taste = TasteProfileStore(staged_db)
+    try:
+        if not taste.import_anonymized_summary(sanitized):
+            raise ValueError(f"{_MUSIC_TASTE_SUMMARY_VIRTUAL} 恢复失败：格式无效")
+    finally:
+        taste.close()
+
+    _finalize_staged_sqlite_db(staged_db)
+    return _count_music_taste_summary_items(sanitized), staged_target
+
+
+def _import_music_taste_summary(root: Path, data: dict[str, Any]) -> int:
+    if not isinstance(data, dict):
+        return 0
+
+    def _stage(stage_dir: Path) -> tuple[int, list[_StagedTarget]]:
+        cnt, st = _stage_music_taste_summary(root, stage_dir, data)
+        return cnt, ([st] if st is not None else [])
+
+    return _run_staged_import(root, "音乐配置目录", _stage)
 
 
 def _stage_music_library_state(
@@ -2739,6 +3092,10 @@ def _count_section_items(fname: str, data: Any) -> int:
             return fav_n + pl_n
         prefs = data.get("prefs")
         return len(prefs) if isinstance(prefs, dict) else 0
+    if fname == _MUSIC_TASTE_SUMMARY_VIRTUAL and isinstance(data, dict):
+        return _count_music_taste_summary_items(data)
+    if fname == _HIFI_AUDIO_PREFS_VIRTUAL and isinstance(data, dict):
+        return len(data)
     if fname == _EBOOK_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
         return _count_ebook_library_state_items(data)
     if fname == _COMIC_STATE_VIRTUAL and isinstance(data, dict):
@@ -2858,6 +3215,10 @@ def _validate_and_normalize_bundle(
             if "prefs" in data and data["prefs"] is not None and not isinstance(data["prefs"], dict):
                 raise ValueError("music_library_state.json prefs 必须是对象")
             validated.append((fname, data))
+        elif fname == _MUSIC_TASTE_SUMMARY_VIRTUAL:
+            validated.append((fname, _sanitize_music_taste_summary(data, strict=True)))
+        elif fname == _HIFI_AUDIO_PREFS_VIRTUAL:
+            validated.append((fname, _sanitize_hifi_audio_prefs_backup(data, strict=True)))
         elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
             _validate_dict_table_section(
                 fname,
@@ -3084,9 +3445,45 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
                             row["url"] = _strip_url_secrets(row["url"])
             bundle["files"][fname] = data
 
+    music_state, taste_summary = _export_music_db_snapshots(
+        root,
+        include_sensitive=include_sensitive,
+        now_ts=float(now_ts),
+    )
+    if music_state is not None:
+        bundle["files"][_MUSIC_LIBRARY_STATE_VIRTUAL] = music_state
+    else:
+        fallback_music = _read_json(root / _MUSIC_LIBRARY_STATE_VIRTUAL)
+        if isinstance(fallback_music, dict):
+            bundle["files"][_MUSIC_LIBRARY_STATE_VIRTUAL] = fallback_music
+
+    if taste_summary is not None:
+        bundle["files"][_MUSIC_TASTE_SUMMARY_VIRTUAL] = taste_summary
+    else:
+        fallback_taste = _read_json(root / _MUSIC_TASTE_SUMMARY_VIRTUAL)
+        if isinstance(fallback_taste, dict):
+            try:
+                sanitized_fb = _sanitize_music_taste_summary(fallback_taste, strict=True)
+            except ValueError:
+                sanitized_fb = None
+            if sanitized_fb is not None:
+                bundle["files"][_MUSIC_TASTE_SUMMARY_VIRTUAL] = sanitized_fb
+
+    hifi_sanitized = _export_hifi_audio_prefs(root, include_sensitive=include_sensitive)
+    if hifi_sanitized is not None:
+        bundle["files"][_HIFI_AUDIO_PREFS_VIRTUAL] = hifi_sanitized
+    else:
+        fallback_hifi = _read_json(root / _HIFI_AUDIO_PREFS_VIRTUAL)
+        if isinstance(fallback_hifi, dict):
+            try:
+                bundle["files"][_HIFI_AUDIO_PREFS_VIRTUAL] = _sanitize_hifi_audio_prefs_backup(
+                    fallback_hifi, strict=True
+                )
+            except ValueError:
+                pass
+
     for virtual_name, exporter in (
         (_CINEMA_STATE_VIRTUAL, _export_cinema_state),
-        (_MUSIC_LIBRARY_STATE_VIRTUAL, _export_music_library_state),
         (_EBOOK_LIBRARY_STATE_VIRTUAL, _export_ebook_library_state),
         (_COMIC_STATE_VIRTUAL, _export_comic_state),
     ):
@@ -3130,8 +3527,10 @@ def import_config_bundle(
                 external_live_parents.append(live_target.parent)
         elif fname == _CINEMA_STATE_VIRTUAL:
             _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
-        elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
+        elif fname in (_MUSIC_LIBRARY_STATE_VIRTUAL, _MUSIC_TASTE_SUMMARY_VIRTUAL):
             _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
+        elif fname == _HIFI_AUDIO_PREFS_VIRTUAL:
+            _reject_reparse_path(root / HIFI_AUDIO_PREFS_FILENAME, context="HiFi 音频偏好文件")
         elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
             _reject_reparse_path(root / EBOOK_LIBRARY_DB_FILENAME, context="电子书状态数据库")
             _reject_reparse_path(root / _CUSTOM_EBOOK_SOURCES_FILENAME, context="自定义电子书源")
@@ -3158,6 +3557,7 @@ def import_config_bundle(
     staged_items: list[_StagedTarget] = []
     restored: dict[str, int] = {}
     has_vhub_sources = False
+    staged_music_db_path: Path | None = None
 
     try:
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -3188,7 +3588,25 @@ def import_config_bundle(
                     data,
                     has_separate_playlist_file=has_separate_playlist_file,
                 )
+                for st_item in st_list:
+                    if st_item.kind == "db" and st_item.dst == (root / MUSIC_LIBRARY_DB_FILENAME):
+                        staged_music_db_path = st_item.stage_path
                 staged_items.extend(st_list)
+                restored[fname] = cnt
+            elif fname == _MUSIC_TASTE_SUMMARY_VIRTUAL and isinstance(data, dict):
+                cnt, st_db = _stage_music_taste_summary(
+                    root,
+                    stage_dir,
+                    data,
+                    existing_staged_db=staged_music_db_path,
+                )
+                if st_db is not None:
+                    staged_music_db_path = st_db.stage_path
+                    staged_items.append(st_db)
+                restored[fname] = cnt
+            elif fname == _HIFI_AUDIO_PREFS_VIRTUAL and isinstance(data, dict):
+                cnt, st_hifi = _stage_hifi_audio_prefs(root, stage_dir, data)
+                staged_items.append(st_hifi)
                 restored[fname] = cnt
             elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
                 cnt, st_list = _stage_ebook_library_state(root, stage_dir, data)
@@ -3433,6 +3851,7 @@ __all__ = [
     "BACKUP_SCHEMA",
     "COMIC_STATE_DB_FILENAME",
     "EBOOK_LIBRARY_DB_FILENAME",
+    "HIFI_AUDIO_PREFS_FILENAME",
     "InsufficientDiskSpaceError",
     "MAX_ZIP_ENTRIES",
     "MAX_ZIP_UNCOMPRESSED_BYTES",
