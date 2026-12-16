@@ -1,4 +1,4 @@
-"""User-authorized CNHiFi (hires.cnhifi.net) VIP session with anti-risk-control safeguards.
+"""User-authorized CNHiFi (www.cnhifi.com / hr.cnhifi.net / hires.cnhifi.net) VIP session & public mirror helpers.
 
 Security & Anti-Risk-Control design ("避免安全风控"):
 1. Plaintext phone/password is used ONLY in RAM during a single login POST and never
@@ -9,6 +9,10 @@ Security & Anti-Risk-Control design ("避免安全风控"):
    background batch prefetching.
 3. Daily soft request budget + automatic 30-minute circuit breaker on 403/429/WAF/
    blacklist warnings, refusing retries until cooldown expires or user resets.
+4. Official multi-mirror cookie preservation: session cookies (``acc``, ``uid``,
+   ``PHPSESSID``, etc.) are preserved across all verified CNHiFi mirrors
+   (``www.cnhifi.com`` <-> ``hr.cnhifi.net`` <-> ``hires.cnhifi.net``) and never
+   leaked to third-party or broken-SSL alias hosts.
 """
 from __future__ import annotations
 
@@ -17,15 +21,17 @@ from .legacy_names import legacy_schema
 from datetime import date
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
+import ipaddress
 import json
 import logging
 import math
 from pathlib import Path
 import random
 import re
+import socket
 import threading
 import time
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import media_transport as T
 
@@ -33,12 +39,41 @@ _log = logging.getLogger("cozone.cnhifi_account")
 
 ORIGIN = "https://hires.cnhifi.net"
 HOST = "hires.cnhifi.net"
-DISPLAY_NAME = "CNHiRes / CNHiFi (cnhires.com 会员库)"
-ALIAS_HOSTS = ("cnhires.com", "www.cnhires.com", "hires.cnhifi.net", "cnhifi.net", "www.cnhifi.net")
+PUBLIC_ORIGIN = "https://www.cnhifi.com"
+MIRROR_ORIGINS: tuple[str, ...] = (
+    "https://www.cnhifi.com",
+    "https://hr.cnhifi.net",
+    "https://hires.cnhifi.net",
+)
+DISPLAY_NAME = "CNHiFi 母带库 (cnhifi.com / hr.cnhifi.net)"
+ALIAS_HOSTS: tuple[str, ...] = (
+    "www.cnhifi.com",
+    "cnhifi.com",
+    "hr.cnhifi.net",
+    "hires.cnhifi.net",
+    "cnhifi.net",
+    "www.cnhifi.net",
+    "cnhires.com",
+    "www.cnhires.com",
+)
+OFFICIAL_HOSTS: tuple[str, ...] = (
+    "www.cnhifi.com",
+    "cnhifi.com",
+    "hr.cnhifi.net",
+    "hires.cnhifi.net",
+    "cnhifi.net",
+    "www.cnhifi.net",
+)
+_OFFICIAL_HOST_SET = frozenset(OFFICIAL_HOSTS)
+_ALIAS_HOST_SET = frozenset(ALIAS_HOSTS)
 LOGIN_URL = ORIGIN + "/user/?action=login"
 USER_URL = ORIGIN + "/user/?action=user"
 MAX_COOKIES = 48
 MAX_STATE_SECONDS = 30 * 86400
+MIRROR_PROBE_TTL = 600.0
+PUBLIC_CACHE_TTL = 180.0
+PUBLIC_SHOW_CACHE_TTL = 300.0
+MAX_PUBLIC_CACHE = 48
 
 SCHEMA = "cozone.cnhifi-account.v1"
 STORE_FILENAME = "cnhifi_account.bin"
@@ -71,12 +106,421 @@ _IO_LOCK = threading.Lock()
 _LAST_IO_AT = 0.0
 # One writer at a time for the DPAPI store; a stale instance must not clobber a newer login.
 _STORE_LOCK = threading.RLock()
+_MIRROR_LOCK = threading.Lock()
+_ACTIVE_MIRROR: str = ""
+_ACTIVE_MIRROR_AT: float = 0.0
+_PUBLIC_CACHE_LOCK = threading.Lock()
+_PUBLIC_CACHE: OrderedDict[str, tuple[float, T.MetadataResponse]] = OrderedDict()
 
 
 def _reset_pacing_state() -> None:
     """Test hook: forget the module-wide last-request timestamp (no live request may run)."""
     global _LAST_IO_AT
     _LAST_IO_AT = 0.0
+
+
+def reset_mirror_cache() -> None:
+    """Clear cached active mirror probe & public HTML RAM cache."""
+    global _ACTIVE_MIRROR, _ACTIVE_MIRROR_AT
+    with _MIRROR_LOCK:
+        _ACTIVE_MIRROR = ""
+        _ACTIVE_MIRROR_AT = 0.0
+    with _PUBLIC_CACHE_LOCK:
+        _PUBLIC_CACHE.clear()
+
+
+def _extract_clean_hostname(host_or_url: str) -> str:
+    raw = str(host_or_url or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            return (urlsplit(raw).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    raw = raw.lstrip(".")
+    if not raw:
+        return ""
+    if "/" in raw or ":" in raw or "?" in raw or "#" in raw:
+        try:
+            return (urlsplit("https://" + raw).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    return raw
+
+
+def is_cnhifi_official_host(hostname: str) -> bool:
+    """Return True if ``hostname`` (or full URL) is an official CNHiFi mirror host eligible for cookies.
+
+    Matches ``www.cnhifi.com``, ``cnhifi.com``, ``hr.cnhifi.net``, ``hires.cnhifi.net``,
+    ``cnhifi.net``, and ``www.cnhifi.net`` (including cookie domain strings such as
+    ``.cnhifi.net`` / ``.cnhifi.com``). Legacy ``cnhires.com`` aliases with mismatched
+    TLS certificates return False so VIP cookies are never sent there.
+    """
+    host = _extract_clean_hostname(hostname)
+    return bool(host) and host in _OFFICIAL_HOST_SET
+
+
+def is_cnhifi_alias_host(hostname: str) -> bool:
+    """Return True if ``hostname`` (or URL) matches any known CNHiFi or legacy CNHiRes alias."""
+    host = _extract_clean_hostname(hostname)
+    return bool(host) and host in _ALIAS_HOST_SET
+
+
+def _normalize_official_origin(origin_or_url: str) -> str:
+    raw = str(origin_or_url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw.lstrip("/")
+    try:
+        sp = urlsplit(raw)
+    except ValueError:
+        return ""
+    host = (sp.hostname or "").lower()
+    if sp.scheme.lower() not in ("http", "https") or not is_cnhifi_official_host(host):
+        return ""
+    if host == "cnhifi.com":
+        host = "www.cnhifi.com"
+    return f"https://{host}"
+
+
+def _resolve_public_ips(host: str) -> None:
+    """Verify ``host`` resolves only to global/public IP addresses (SSRF guard)."""
+    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not infos:
+        raise CnhifiAccountError("CNHiFi 镜像域名解析失败", code="network")
+    for _fam, _st, _proto, _canon, sockaddr in infos:
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            raise CnhifiAccountError("拒绝访问非公网地址", code="ssrf_blocked")
+
+
+def _build_public_url(origin: str, endpoint: str, params: dict) -> str:
+    """Build a validated public CNHiFi URL for browse/search/show on ``origin``."""
+    base = _normalize_official_origin(origin)
+    _need(bool(base), "CNHiFi 镜像地址无效")
+    if endpoint == "browse":
+        _spec("browse", params, origin=base)
+        cat = str(params.get("cat") or params.get("category") or "").strip().lower()
+        page_raw = params.get("page")
+        page = int(page_raw) if isinstance(page_raw, int) else (int(str(page_raw).strip()) if str(page_raw or "").strip().isdigit() else 1)
+        if base == PUBLIC_ORIGIN and cat in ("hires", "hires24", "24bit"):
+            return f"{base}/hires/" + (f"?page={page}" if page > 1 else "")
+        if base == PUBLIC_ORIGIN and cat in ("dsd", "wav", "master"):
+            return f"{base}/class/" + (f"?page={page}" if page > 1 else "")
+        if base == PUBLIC_ORIGIN and cat in ("free", "audition"):
+            return f"{base}/free-audition/" + (f"?page={page}" if page > 1 else "")
+        if base == PUBLIC_ORIGIN and cat in ("classical", "古典"):
+            return f"{base}/hires/?keyworks={quote('古典乐')}"
+        if base == PUBLIC_ORIGIN and cat in ("jazz", "爵士"):
+            return f"{base}/hires/?keyworks={quote('爵士乐')}"
+        if base == PUBLIC_ORIGIN and cat in ("pop", "mandopop", "流行"):
+            return f"{base}/hires/?keyworks={quote('流行乐')}"
+        if base == PUBLIC_ORIGIN and cat in ("global", "欧美"):
+            return f"{base}/class/?ID={quote('欧美')}"
+        url, _m, _b = _spec("browse", params, origin=base)
+        return url
+    url, _m, _b = _spec(endpoint, params, origin=base)
+    return url
+
+
+def _safe_public_get(
+    sess,
+    start_url: str,
+    headers: dict[str, str],
+    *,
+    timeout: float,
+    max_bytes: int,
+    cancel=None,
+    deadline: float | None = None,
+    proxy: str | None = None,
+) -> tuple[str, int, dict[str, str], bytes]:
+    """Perform a redirect-validated HTTPS GET strictly across official CNHiFi hosts."""
+    current = start_url
+    for _hop in range(6):
+        if deadline is not None:
+            T._check(cancel, deadline)
+        sp = urlsplit(current)
+        host = (sp.hostname or "").lower()
+        if sp.scheme.lower() != "https" or not is_cnhifi_official_host(host):
+            raise CnhifiAccountError("CNHiFi 公开页面重定向至非官方域名", code="invalid_redirect")
+        if not proxy:
+            _resolve_public_ips(host)
+        rem = timeout if deadline is None else max(0.5, min(timeout, deadline - time.monotonic()))
+        hop_headers = dict(headers)
+        hop_headers["Referer"] = f"https://{host}/"
+        r = sess.get(current, headers=hop_headers, timeout=rem, allow_redirects=False, stream=True)
+        try:
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = str(r.headers.get("Location") or "").strip()
+                if not loc:
+                    raise CnhifiAccountError("CNHiFi 重定向缺少目标地址", code="invalid_redirect")
+                next_url = urljoin(current, loc)
+                next_sp = urlsplit(next_url)
+                if next_sp.scheme.lower() != "https" or not is_cnhifi_official_host(next_sp.hostname or ""):
+                    raise CnhifiAccountError("CNHiFi 公开页面重定向至非官方域名", code="invalid_redirect")
+                current = next_url
+                continue
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in r.iter_content(chunk_size=16384):
+                if deadline is not None:
+                    T._check(cancel, deadline)
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    if max_bytes <= 65536:
+                        chunks.append(chunk[: max(0, max_bytes - (total - len(chunk)))])
+                        break
+                    raise CnhifiAccountError("CNHiFi 页面体积超过限制", code="oversize")
+                chunks.append(chunk)
+            return current, int(r.status_code), dict(r.headers), b"".join(chunks)
+        finally:
+            r.close()
+    raise CnhifiAccountError("CNHiFi 公开页面重定向次数过多", code="invalid_redirect")
+
+
+def _probe_single_mirror(mirror: str, *, timeout: float = 5.0, proxy: str | None = None) -> tuple[bool, str, bool]:
+    """Return ``(ok, final_origin, is_public_catalog)`` for one official CNHiFi mirror."""
+    import requests
+
+    norm = _normalize_official_origin(mirror)
+    if not norm:
+        return False, "", False
+    sess = requests.Session()
+    sess.trust_env = False
+    if proxy:
+        sess.proxies = {"http": proxy, "https": proxy}
+    headers = {
+        "User-Agent": _AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": norm + "/",
+    }
+    try:
+        final_url, status, _hdrs, head_bytes = _safe_public_get(
+            sess,
+            norm + "/",
+            headers,
+            timeout=max(1.0, min(float(timeout), 10.0)),
+            max_bytes=32768,
+            proxy=proxy,
+        )
+        final_sp = urlsplit(final_url)
+        final_host = (final_sp.hostname or "").lower()
+        safety = inspect_response_safety(head_bytes, final_url, endpoint="browse")
+        if safety in ("rate_limit", "captcha"):
+            return False, "", False
+        final_origin = f"https://{final_host}"
+        is_public = status == 200 and safety != "logged_out" and ("/user/" not in final_sp.path.lower())
+        return status == 200, final_origin, is_public
+    finally:
+        sess.close()
+
+
+def probe_active_mirror(
+    *,
+    mirrors: tuple[str, ...] = MIRROR_ORIGINS,
+    probe_fn=None,
+    timeout: float = 5.0,
+    proxy: str | None = None,
+    force: bool = False,
+    now=None,
+) -> str:
+    """Probe official CNHiFi mirrors in priority order and return the active live origin.
+
+    Priority order: ``("https://www.cnhifi.com", "https://hr.cnhifi.net", "https://hires.cnhifi.net")``.
+    Caches default live probes for ``MIRROR_PROBE_TTL`` seconds; falls back safely to the first
+    valid mirror when offline.
+    """
+    global _ACTIVE_MIRROR, _ACTIVE_MIRROR_AT
+    now_ts = time.monotonic() if now is None else float(now())
+    valid_mirrors = tuple(m for m in (_normalize_official_origin(x) for x in mirrors) if m)
+    if not valid_mirrors:
+        return PUBLIC_ORIGIN
+
+    if probe_fn is None and not force:
+        with _MIRROR_LOCK:
+            if _ACTIVE_MIRROR and _ACTIVE_MIRROR in valid_mirrors and (now_ts - _ACTIVE_MIRROR_AT) < MIRROR_PROBE_TTL:
+                return _ACTIVE_MIRROR
+
+    fallback_live = ""
+    for mirror in valid_mirrors:
+        try:
+            if probe_fn is not None:
+                res = probe_fn(mirror)
+                if res is True:
+                    return mirror
+                if isinstance(res, str):
+                    cand = _normalize_official_origin(res)
+                    if cand:
+                        return cand
+                elif isinstance(res, dict):
+                    status = int(res.get("status", res.get("status_code", 0)) or 0)
+                    ok = bool(res.get("ok")) or status in (200, 301, 302, 303, 307, 308)
+                    if ok:
+                        cand = _normalize_official_origin(str(res.get("url") or mirror)) or mirror
+                        return cand
+                elif res is not None and not isinstance(res, bool):
+                    status = int(getattr(res, "status", getattr(res, "status_code", 0)) or 0)
+                    if status in (200, 301, 302, 303, 307, 308):
+                        cand = _normalize_official_origin(str(getattr(res, "url", "") or mirror)) or mirror
+                        return cand
+            else:
+                ok, final_origin, is_public = _probe_single_mirror(mirror, timeout=timeout, proxy=proxy)
+                if ok and is_public and final_origin:
+                    with _MIRROR_LOCK:
+                        _ACTIVE_MIRROR = final_origin
+                        _ACTIVE_MIRROR_AT = now_ts
+                    return final_origin
+                if ok and final_origin and not fallback_live:
+                    fallback_live = final_origin
+        except (OSError, ValueError, RuntimeError, T.MediaTransportError, CnhifiAccountError):
+            continue
+        except Exception as exc:  # noqa: BLE001
+            # Do not swallow pytest AssertionError network guards in tests
+            if isinstance(exc, AssertionError):
+                raise
+            continue
+
+    if fallback_live:
+        if probe_fn is None:
+            with _MIRROR_LOCK:
+                _ACTIVE_MIRROR = fallback_live
+                _ACTIVE_MIRROR_AT = now_ts
+        return fallback_live
+    return valid_mirrors[0]
+
+
+def fetch_public_cnhifi_page(
+    endpoint: str,
+    params: dict | None = None,
+    *,
+    mirrors: tuple[str, ...] = MIRROR_ORIGINS,
+    cancel=None,
+    timeout: float = 12.0,
+    proxy: str | None = None,
+    use_cache: bool = True,
+    http_get=None,
+) -> T.MetadataResponse:
+    """Fetch a public CNHiFi browse/search/show HTML page without requiring VIP cookies.
+
+    Tries live official mirrors in order (``https://www.cnhifi.com`` first, then
+    ``https://hr.cnhifi.net`` and ``https://hires.cnhifi.net``), enforcing strict official-host
+    and public-IP SSRF validation, bounded 1 MiB body size, and short TTL RAM caching.
+    """
+    import requests
+
+    params = {} if params is None else dict(params)
+    if endpoint not in ("browse", "search", "show"):
+        raise CnhifiAccountError("公开浏览仅支持 browse/search/show 接口")
+    _spec(endpoint, params, origin=PUBLIC_ORIGIN)
+
+    valid_mirrors = tuple(m for m in (_normalize_official_origin(x) for x in mirrors) if m) or MIRROR_ORIGINS
+    cache_key = json.dumps([endpoint, sorted(params.items()), list(valid_mirrors)], ensure_ascii=False)
+    ttl = PUBLIC_SHOW_CACHE_TTL if endpoint == "show" else PUBLIC_CACHE_TTL
+    now_m = time.monotonic()
+    if use_cache and http_get is None:
+        with _PUBLIC_CACHE_LOCK:
+            hit = _PUBLIC_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < ttl:
+                _PUBLIC_CACHE.move_to_end(cache_key)
+                return hit[1]
+
+    deadline = now_m + T._timeout(timeout, 60)
+    last_err: Exception | None = None
+    saw_logged_out = False
+
+    for mirror in valid_mirrors:
+        T._check(cancel, deadline)
+        target_url = _build_public_url(mirror, endpoint, params)
+        target_host = (urlsplit(target_url).hostname or "").lower()
+        if not is_cnhifi_official_host(target_host):
+            continue
+        headers = {
+            "User-Agent": _AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": f"{mirror}/search/" if endpoint == "show" else f"{mirror}/",
+        }
+        try:
+            if http_get is not None:
+                raw_resp = http_get(target_url, headers=headers, timeout=max(1.0, deadline - time.monotonic()))
+                if isinstance(raw_resp, T.MetadataResponse):
+                    resp_obj = raw_resp
+                else:
+                    r_url = str(getattr(raw_resp, "url", "") or target_url)
+                    r_body = getattr(raw_resp, "body", None)
+                    if r_body is None:
+                        r_body = getattr(raw_resp, "content", b"")
+                    if isinstance(r_body, str):
+                        r_body = r_body.encode("utf-8", "replace")
+                    r_status = int(getattr(raw_resp, "status", getattr(raw_resp, "status_code", 200)) or 200)
+                    r_headers = dict(getattr(raw_resp, "headers", {}) or {})
+                    r_ct = str(getattr(raw_resp, "content_type", "") or r_headers.get("Content-Type", "text/html"))
+                    resp_obj = T.MetadataResponse(r_url, bytes(r_body), r_ct, r_status, r_headers, False, len(r_body))
+            else:
+                sess = requests.Session()
+                sess.trust_env = False
+                if proxy:
+                    sess.proxies = {"http": proxy, "https": proxy}
+                try:
+                    final_url, status, r_headers, body = _safe_public_get(
+                        sess,
+                        target_url,
+                        headers,
+                        timeout=12.0,
+                        max_bytes=1024 * 1024,
+                        cancel=cancel,
+                        deadline=deadline,
+                        proxy=proxy,
+                    )
+                    if status in (403, 429):
+                        raise CnhifiAccountError("CNHiFi 公开访问触发频率限制，请稍后重试。", code="rate_limit")
+                    ct = str(r_headers.get("Content-Type", "text/html"))
+                    resp_obj = T.MetadataResponse(final_url, body, ct, status, r_headers, False, len(body))
+                finally:
+                    sess.close()
+
+            final_sp = urlsplit(resp_obj.url)
+            if final_sp.scheme.lower() != "https" or not is_cnhifi_official_host(final_sp.hostname or ""):
+                raise CnhifiAccountError("CNHiFi 公开页面重定向至非官方域名", code="invalid_redirect")
+            safety = inspect_response_safety(resp_obj.body, resp_obj.url, endpoint=endpoint)
+            if safety in ("rate_limit", "captcha"):
+                raise CnhifiAccountError("检测到 CNHiFi 安全验证或频率保护，请稍后重试。", code=safety)
+            if safety == "logged_out":
+                saw_logged_out = True
+                continue
+            if resp_obj.status != 200:
+                last_err = CnhifiAccountError(f"CNHiFi 镜像返回状态 {resp_obj.status}", code="http_error")
+                continue
+
+            if use_cache and http_get is None:
+                with _PUBLIC_CACHE_LOCK:
+                    _PUBLIC_CACHE[cache_key] = (time.monotonic(), resp_obj)
+                    _PUBLIC_CACHE.move_to_end(cache_key)
+                    while len(_PUBLIC_CACHE) > MAX_PUBLIC_CACHE:
+                        _PUBLIC_CACHE.popitem(last=False)
+            return resp_obj
+        except CnhifiAccountError as exc:
+            if exc.code in ("rate_limit", "captcha", "invalid_redirect", "ssrf_blocked"):
+                raise
+            last_err = exc
+            continue
+        except T.MediaCancelled:
+            raise
+        except (requests.RequestException, OSError, T.MediaTransportError) as exc:
+            last_err = exc
+            continue
+
+    if saw_logged_out and last_err is None:
+        raise CnhifiAccountError("该镜像当前需要登录 CNHiFi 账号访问。", code="logged_out")
+    if isinstance(last_err, CnhifiAccountError):
+        raise last_err
+    raise CnhifiAccountError(f"暂时无法连接 CNHiFi 官网镜像：{last_err or '网络不可用'}", code="network")
 
 
 def _disk_key_of(path: Path) -> tuple[int, int] | None:
@@ -110,28 +554,62 @@ def mask_phone(phone: str) -> str:
     return "VIP 账号" if raw else ""
 
 
-def canonicalize_cnhires_url(url_or_host: str) -> str:
-    """Map cnhires.com / www.cnhires.com (and cnhifi aliases) seamlessly to https://hires.cnhifi.net.
+def _canonical_target_host(host: str) -> str:
+    low = host.lower()
+    if low in ("www.cnhifi.com", "cnhifi.com"):
+        return "www.cnhifi.com"
+    if low == "hr.cnhifi.net":
+        return "hr.cnhifi.net"
+    if low == "hires.cnhifi.net":
+        return "hires.cnhifi.net"
+    # Legacy aliases (cnhires.com, www.cnhires.com, cnhifi.net, www.cnhifi.net) preserve HOST
+    return HOST
 
-    Solves cnhires.com's SSL hostname mismatch while preserving any path, query, and fragment.
-    Non-CNHiRes URLs are returned stripped and unchanged.
+
+def _clean_cnhifi_path(path: str) -> str:
+    if not path:
+        return ""
+    cleaned = re.sub(r"^/\./+", "/", path)
+    if cleaned.startswith("./"):
+        cleaned = "/" + cleaned[2:]
+    return cleaned
+
+
+def canonicalize_cnhires_url(url_or_host: str, *, origin: str | None = None) -> str:
+    """Canonicalize CNHiFi / CNHiRes URLs and relative ``./show/?id=...`` links cleanly.
+
+    - Preserves live official mirror hosts (``www.cnhifi.com``, ``hr.cnhifi.net``, ``hires.cnhifi.net``)
+      and upgrades ``cnhifi.com`` -> ``www.cnhifi.com`` over HTTPS.
+    - Maps legacy ``cnhires.com`` / ``www.cnhires.com`` aliases to ``https://hires.cnhifi.net`` to solve
+      their SSL hostname mismatch while preserving path, query, and fragment.
+    - Resolves relative ``./show/?id=...``, ``/show/?id=...``, and ``show/?id=...`` album links against
+      ``origin`` (defaulting to ``https://www.cnhifi.com``).
+    - Non-CNHiFi URLs are returned stripped and unchanged.
     """
     raw = str(url_or_host or "").strip()
     if not raw:
         return ""
+    if raw.startswith(("./show/", "/show/", "show/?", "./show?", "/show?")):
+        base = _normalize_official_origin(origin or "") or PUBLIC_ORIGIN
+        joined = urljoin(base.rstrip("/") + "/", raw)
+        try:
+            sp = urlsplit(joined)
+        except ValueError:
+            return raw
+        return urlunsplit(("https", (sp.hostname or "www.cnhifi.com").lower(), _clean_cnhifi_path(sp.path or ""), sp.query, sp.fragment))
     if "://" not in raw:
-        # Handle bare host or host/path (e.g. "cnhires.com", "www.cnhires.com/show/?id=123")
+        # Handle bare host or host/path (e.g. "cnhires.com", "www.cnhifi.com/show/?id=123")
         candidate = "https://" + raw.lstrip("/")
         try:
             sp = urlsplit(candidate)
         except ValueError:
             return raw
         host = (sp.hostname or "").lower()
-        if host in ALIAS_HOSTS:
-            path = sp.path or ""
+        if host in _ALIAS_HOST_SET:
+            path = _clean_cnhifi_path(sp.path or "")
             if path == "/" and not sp.query and not sp.fragment and "/" not in raw:
                 path = ""
-            return urlunsplit(("https", HOST, path, sp.query, sp.fragment))
+            return urlunsplit(("https", _canonical_target_host(host), path, sp.query, sp.fragment))
         return raw
     try:
         sp = urlsplit(raw)
@@ -140,9 +618,9 @@ def canonicalize_cnhires_url(url_or_host: str) -> str:
     if sp.scheme.lower() not in ("http", "https"):
         return raw
     host = (sp.hostname or "").lower()
-    if host not in ALIAS_HOSTS:
+    if host not in _ALIAS_HOST_SET:
         return raw
-    return urlunsplit(("https", HOST, sp.path or "", sp.query, sp.fragment))
+    return urlunsplit(("https", _canonical_target_host(host), _clean_cnhifi_path(sp.path or ""), sp.query, sp.fragment))
 
 
 def _bounded_text(value: object, maximum: int) -> str:
@@ -160,12 +638,28 @@ def _valid_cookie_value(value: object) -> bool:
     return not any(ord(c) < 32 or ord(c) >= 127 or c in ";\r\n" for c in value)
 
 
-def _spec(endpoint: str, params: dict) -> tuple[str, str, bytes | None]:
+def _spec(endpoint: str, params: dict, *, origin: str | None = None) -> tuple[str, str, bytes | None]:
     """Pure exact endpoint/form schema; re-validated independently inside worker."""
     _need(isinstance(endpoint, str) and isinstance(params, dict) and all(isinstance(k, str) for k in params))
+    if origin is None or origin == "":
+        base_origin = ORIGIN
+    else:
+        sp_o = urlsplit(str(origin).strip())
+        o_host = (sp_o.hostname or "").lower()
+        _need(
+            sp_o.scheme.lower() == "https"
+            and is_cnhifi_official_host(o_host)
+            and (sp_o.path or "") in ("", "/")
+            and not sp_o.query
+            and not sp_o.fragment,
+            "CNHiFi 接口域名不受信任",
+        )
+        base_origin = f"https://{o_host}"
+    login_url = f"{base_origin}/user/?action=login"
+    user_url = f"{base_origin}/user/?action=user"
     if endpoint == "login_page":
         _need(not params)
-        return LOGIN_URL, "GET", None
+        return login_url, "GET", None
     if endpoint == "login":
         _need(set(params) <= {"phone", "password", "remember"} and {"phone", "password"} <= set(params))
         phone = _bounded_text(params["phone"], 32).strip()
@@ -178,22 +672,22 @@ def _spec(endpoint: str, params: dict) -> tuple[str, str, bytes | None]:
         }
         body = urlencode(form).encode("utf-8")
         _need(len(body) <= 1024)
-        return LOGIN_URL, "POST", body
+        return login_url, "POST", body
     if endpoint == "user":
         _need(not params)
-        return USER_URL, "GET", None
+        return user_url, "GET", None
     if endpoint == "search":
         _need(set(params) <= {"key"})
         query = _bounded_text(params.get("key", ""), 160).strip()
         _need(bool(query), "请输入搜索关键词", code="invalid_input")
-        url = f"{ORIGIN}/search/?key={quote(query)}"
+        url = f"{base_origin}/search/?key={quote(query)}"
         _need(len(url) <= 2048)
         return url, "GET", None
     if endpoint == "show":
         _need(set(params) == {"id"})
         item_id = _bounded_text(params["id"], 64).strip()
         _need(_ITEM_ID.fullmatch(item_id) is not None, "CNHiFi 专辑编号无效")
-        return f"{ORIGIN}/show/?id={item_id}", "GET", None
+        return f"{base_origin}/show/?id={item_id}", "GET", None
     if endpoint == "browse":
         _need(set(params) <= {"category", "cat", "page"})
         raw_cat = params.get("cat")
@@ -224,7 +718,7 @@ def _spec(endpoint: str, params: dict) -> tuple[str, str, bytes | None]:
             query_items.append(("cat", cat))
         if page is not None and page > 1:
             query_items.append(("page", str(page)))
-        url = f"{ORIGIN}/?{urlencode(query_items)}" if query_items else f"{ORIGIN}/"
+        url = f"{base_origin}/?{urlencode(query_items)}" if query_items else f"{base_origin}/"
         _need(len(url) <= 2048)
         return url, "GET", None
     raise CnhifiAccountError("不支持的 CNHiFi 接口端点")
@@ -256,7 +750,7 @@ def _state(value, *, now: float | None = None) -> list[dict]:
 
 def _merge_cookies(state: list[dict], response, url: str, now: float | None = None) -> list[dict]:
     now_ts = time.time() if now is None else float(now)
-    if urlsplit(url).hostname != HOST:
+    if not is_cnhifi_official_host(urlsplit(url).hostname or ""):
         return _state(state, now=now_ts)
     result = {row["name"]: row for row in _state(state, now=now_ts)}
     headers = response.headers.get_all("Set-Cookie", [])
@@ -273,10 +767,10 @@ def _merge_cookies(state: list[dict], response, url: str, now: float | None = No
             if not _COOKIE_NAME.fullmatch(name):
                 continue
             domain = morsel["domain"].lower().removeprefix(".")
-            if domain and domain not in (HOST, "cnhifi.net"):
+            if domain and not is_cnhifi_official_host(domain):
                 continue
-            # Same-origin cookies only; any path on that host is acceptable because the worker
-            # re-attaches the jar manually and never relies on the browser path scope.
+            # Official CNHiFi mirror cookies only; any path on those hosts is acceptable because
+            # the worker re-attaches the jar manually across hires/hr/www mirror redirects.
             path = (morsel["path"] or "").strip()
             if len(path) > 1024 or (path and not path.startswith("/")):
                 continue
@@ -325,6 +819,7 @@ def inspect_response_safety(raw_body: bytes, final_url: str = "", *, endpoint: s
         return "logged_out"
     if endpoint in ("search", "show", "user", "browse") and (
         "<title>访问受限</title>" in text
+        or ("/user/" in url_low and "action=login" in url_low)
         or ("请登录后再操作" in text and "/user/?action=login" in text)
         or ("<form id=\"regForm\"" in text and "action=\"?action=login\"" in text and "会员级别" not in text)
     ):
@@ -369,7 +864,15 @@ def worker_policy(request: dict) -> dict:
         and set(value) == {"policy", "endpoint", "params", "state"}
         and value["policy"] == "cnhifi"
     )
-    url, method, body = _spec(value["endpoint"], value["params"])
+    raw_req_url = str(request.get("url") or "")
+    req_origin = ORIGIN
+    try:
+        sp_req = urlsplit(raw_req_url)
+    except ValueError:
+        sp_req = None
+    if sp_req is not None and sp_req.scheme.lower() == "https" and is_cnhifi_official_host(sp_req.hostname or ""):
+        req_origin = f"https://{(sp_req.hostname or '').lower()}"
+    url, method, body = _spec(value["endpoint"], value["params"], origin=req_origin)
     _need(request.get("url") == url and request.get("referer") == "")
     return {
         "policy": "cnhifi",
@@ -383,10 +886,20 @@ def worker_policy(request: dict) -> dict:
 
 
 def worker_headers(policy: dict, current: str) -> dict[str, str]:
-    if urlsplit(current).hostname != HOST:
+    try:
+        sp = urlsplit(str(current or "").strip())
+    except ValueError:
         return {}
+    host = (sp.hostname or "").lower()
+    if sp.scheme.lower() not in ("http", "https") or not is_cnhifi_official_host(host):
+        return {}
+    current_origin = f"https://{host}"
     endpoint = policy.get("endpoint", "")
-    referer = LOGIN_URL if endpoint == "login" else (f"{ORIGIN}/search/" if endpoint == "show" else ORIGIN + "/")
+    referer = (
+        f"{current_origin}/user/?action=login"
+        if endpoint == "login"
+        else (f"{current_origin}/search/" if endpoint == "show" else current_origin + "/")
+    )
     headers = {
         "User-Agent": _AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -398,7 +911,7 @@ def worker_headers(policy: dict, current: str) -> dict[str, str]:
         headers["Cookie"] = "; ".join(sent)
     if policy.get("method") == "POST":
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-        headers["Origin"] = ORIGIN
+        headers["Origin"] = current_origin
     return headers
 
 
@@ -410,28 +923,58 @@ def worker_result(policy: dict, _body: bytes) -> list[dict]:
     return _state(policy["state"])
 
 
-def _exchange(endpoint: str, params: dict, state: list[dict], cancel, deadline: float, proxy):
-    url, _method, _body = _spec(endpoint, params)
-    T._check(cancel, deadline)
-    request = {
-        "operation": "metadata",
-        "url": url,
-        "referer": "",
-        "max_bytes": T.MAX_METADATA_BYTES,
-        "io_timeout": 12.0,
-        "proxy": proxy,
-        "cnhifi_session": {"policy": "cnhifi", "endpoint": endpoint, "params": params, "state": state},
-    }
-    result = T._run_owned(request, cancel=cancel, deadline=deadline)
-    allowed = (200, 302, 303) if endpoint == "login" else (200,)
-    _need(type(result.get("status")) is int and result["status"] in allowed, "CNHiFi 响应状态超出预期")
-    body = T.base64.b64decode(result["body"], validate=True)
-    _need(len(body) <= T.MAX_METADATA_BYTES and result.get("body_truncated") is False)
-    new_state = _state(result.get("public_session_state"))
-    response = T.MetadataResponse(
-        result["url"], body, result["content_type"], result["status"], result["headers"], False, result["total_bytes"]
-    )
-    return response, new_state
+def _exchange(
+    endpoint: str,
+    params: dict,
+    state: list[dict],
+    cancel,
+    deadline: float,
+    proxy,
+    *,
+    origin: str | None = None,
+):
+    if origin:
+        candidate_origins = (_normalize_official_origin(origin) or ORIGIN,)
+    else:
+        primary = probe_active_mirror(proxy=proxy)
+        candidate_origins = tuple(dict.fromkeys((primary, *MIRROR_ORIGINS)))
+
+    last_exc: Exception | None = None
+    for idx, cand_origin in enumerate(candidate_origins):
+        url, _method, _body = _spec(endpoint, params, origin=cand_origin)
+        T._check(cancel, deadline)
+        request = {
+            "operation": "metadata",
+            "url": url,
+            "referer": "",
+            "max_bytes": T.MAX_METADATA_BYTES,
+            "io_timeout": 12.0,
+            "proxy": proxy,
+            "cnhifi_session": {"policy": "cnhifi", "endpoint": endpoint, "params": params, "state": state},
+        }
+        try:
+            result = T._run_owned(request, cancel=cancel, deadline=deadline)
+            allowed = (200, 302, 303) if endpoint == "login" else (200,)
+            _need(type(result.get("status")) is int and result["status"] in allowed, "CNHiFi 响应状态超出预期")
+            body = T.base64.b64decode(result["body"], validate=True)
+            _need(len(body) <= T.MAX_METADATA_BYTES and result.get("body_truncated") is False)
+            new_state = _state(result.get("public_session_state"))
+            response = T.MetadataResponse(
+                result["url"], body, result["content_type"], result["status"], result["headers"], False, result["total_bytes"]
+            )
+            return response, new_state
+        except T.MediaCancelled:
+            raise
+        except T.MediaTransportError as exc:
+            status = getattr(exc, "status", None)
+            msg = str(exc)
+            if (type(status) is int and status in (403, 429)) or "403" in msg or "429" in msg or "频繁" in msg:
+                raise
+            last_exc = exc
+            if idx + 1 >= len(candidate_origins):
+                raise
+    assert last_exc is not None
+    raise last_exc
 
 
 class _Secrets:
@@ -594,12 +1137,12 @@ class CnhifiAccount:
             return bool(names & _AUTH_COOKIES)
 
     def same_origin_cookie_header(self, url: str) -> str:
-        """Return Cookie header strictly for same-origin ``hires.cnhifi.net`` URLs (no budget cost)."""
+        """Return Cookie header strictly for official CNHiFi mirror URLs (no budget cost)."""
         try:
             sp = urlsplit(str(url or "").strip())
         except ValueError:
             return ""
-        if sp.scheme.lower() not in ("http", "https") or (sp.hostname or "").lower() != HOST:
+        if sp.scheme.lower() not in ("http", "https") or not is_cnhifi_official_host(sp.hostname or ""):
             return ""
         now_ts = self._now()
         with self._lock:
@@ -1010,16 +1553,24 @@ __all__ = [
     "DISPLAY_NAME",
     "HOST",
     "LOGIN_URL",
+    "MIRROR_ORIGINS",
+    "OFFICIAL_HOSTS",
     "ORIGIN",
+    "PUBLIC_ORIGIN",
     "SCHEMA",
     "STORE_FILENAME",
     "USER_URL",
     "active_account",
     "canonicalize_cnhires_url",
+    "fetch_public_cnhifi_page",
     "inspect_response_safety",
     "invalidate_active",
+    "is_cnhifi_alias_host",
+    "is_cnhifi_official_host",
     "mask_phone",
     "parse_vip_summary",
+    "probe_active_mirror",
+    "reset_mirror_cache",
     "worker_headers",
     "worker_policy",
     "worker_response",
