@@ -18,6 +18,7 @@ from .alac_quality import AlacFormatError, AlacHeader, read_alac_header
 
 
 MAX_SAMPLE_RATE = 1_048_575
+MAX_DSD_SAMPLE_RATE = 49_152_000
 MAX_BIT_DEPTH = 64
 MAX_CHANNELS = 256
 MAX_BITRATE = 10_000_000_000
@@ -25,6 +26,7 @@ MAX_HEADER_BYTES = 16 * 1024 * 1024
 MAX_FILE_BYTES = 64 * 1024 * 1024 * 1024
 MAX_CHUNKS = 128
 _TOKEN = re.compile(r"[a-z0-9_.+,-]*", re.ASCII)
+_DSD_CODECS = frozenset({"dsd", "dsf", "dff"})
 _LOSSY = frozenset({"mp1", "mp2", "mp3", "aac", "opus", "vorbis", "wmav1", "wmav2",
                     "wmapro", "amr_nb", "amr_wb", "ac3", "eac3", "pcm_alaw", "pcm_mulaw"})
 _PCM_GUID = bytes.fromhex("0100000000001000800000aa00389b71")
@@ -70,7 +72,8 @@ class AudioQuality:
         object.__setattr__(self, "codec", _text(self.codec, "编码", 64, token=True))
         object.__setattr__(self, "container", _text(self.container, "容器", 128, token=True))
         object.__setattr__(self, "label", _text(self.label, "说明", 256))
-        for name, maximum in (("sample_rate", MAX_SAMPLE_RATE), ("bit_depth", MAX_BIT_DEPTH),
+        sample_rate_max = MAX_DSD_SAMPLE_RATE if self.codec in _DSD_CODECS else MAX_SAMPLE_RATE
+        for name, maximum in (("sample_rate", sample_rate_max), ("bit_depth", MAX_BIT_DEPTH),
                               ("channels", MAX_CHANNELS), ("bitrate", MAX_BITRATE)):
             _number(getattr(self, name), name, maximum)
         if self.lossless is not None and type(self.lossless) is not bool:
@@ -352,6 +355,189 @@ def _wave(reader: _Reader, signature: bytes) -> AudioQuality:
                         "线性PCM文件头与载荷布局已核实；未完整解码")
 
 
+def _decode_ieee_extended80(raw: bytes) -> int:
+    """Decode big-endian 80-bit IEEE 754 extended float sample rate used by AIFF COMM."""
+    if len(raw) != 10:
+        raise _Unsupported("AIFF采样率字段长度无效")
+    sign = raw[0] & 0x80
+    expon = ((raw[0] & 0x7F) << 8) | raw[1]
+    mantissa = int.from_bytes(raw[2:10], "big")
+    if sign or expon in (0, 0x7FFF) or mantissa == 0:
+        raise _Unsupported("AIFF采样率编码无效")
+    shift = expon - 16383 - 63
+    if shift >= 0:
+        if shift > 32:
+            raise _Unsupported("AIFF采样率越界")
+        return mantissa << shift
+    rshift = -shift
+    if rshift > 128:
+        raise _Unsupported("AIFF采样率过小")
+    return (mantissa + (1 << (rshift - 1))) >> rshift
+
+
+def _aiff(reader: _Reader) -> AudioQuality:
+    declared = struct.unpack(">I", reader.read(4))[0] + 8
+    form_type = reader.read(4)
+    if form_type not in (b"AIFF", b"AIFC") or declared != reader.size or declared < 46:
+        raise _Unsupported("AIFF容器大小或签名无效")
+    comm, ssnd_payload = None, None
+    for _ in range(MAX_CHUNKS):
+        if reader.tell() == declared:
+            break
+        chunk = reader.read(4)
+        size = struct.unpack(">I", reader.read(4))[0]
+        start = reader.tell()
+        end = start + size + (size & 1)
+        if end > declared:
+            raise _Unsupported("AIFF块越过容器边界")
+        if chunk == b"COMM":
+            if comm is not None or not (18 <= size <= 4096):
+                raise _Unsupported("AIFF格式块重复或大小无效")
+            comm = reader.read(size)
+        elif chunk == b"SSND":
+            if ssnd_payload is not None or size < 8:
+                raise _Unsupported("AIFF音频块重复或为空")
+            ssnd_offset, _block_size = struct.unpack(">II", reader.read(8))
+            payload_bytes = size - 8 - ssnd_offset
+            if payload_bytes <= 0:
+                raise _Unsupported("AIFF音频载荷为空或偏移无效")
+            ssnd_payload = payload_bytes
+        reader.seek(end)
+    else:
+        raise _Unsupported("AIFF元数据块超过检查上限")
+    if reader.tell() != declared or comm is None or ssnd_payload is None:
+        raise _Unsupported("AIFF缺少完整格式或音频块")
+    channels, num_frames, bits = struct.unpack(">HIH", comm[:8])
+    rate = _decode_ieee_extended80(comm[8:18])
+    if not 1 <= channels <= MAX_CHANNELS or not 1 <= rate <= MAX_SAMPLE_RATE or num_frames == 0:
+        raise _Unsupported("AIFF音频参数无效")
+    compression = b"NONE"
+    if form_type == b"AIFC":
+        if len(comm) < 22:
+            raise _Unsupported("AIFC缺少压缩类型声明")
+        compression = comm[18:22]
+        if compression in (b"ulaw", b"ULAW", b"alaw", b"ALAW"):
+            if bits not in (8, 16) or ssnd_payload < num_frames * channels or ssnd_payload % channels:
+                raise _Unsupported("压扩AIFC存储位宽或载荷对齐不一致")
+            codec = "pcm_mulaw" if compression.lower() == b"ulaw" else "pcm_alaw"
+            return AudioQuality(codec, "aiff", rate, channels=channels, bitrate=rate * channels * 8,
+                                lossless=False, verified=True, label="压扩编码，不是线性PCM无损")
+        if compression not in (b"NONE", b"sowt"):
+            return AudioQuality(container="aiff", sample_rate=rate, channels=channels,
+                                label="AIFC子编码尚未可靠验证")
+    elif len(comm) != 18:
+        raise _Unsupported("AIFF COMM块大小无效")
+    if bits not in (8, 16, 24, 32):
+        raise _Unsupported("AIFF线性PCM位深不受支持")
+    frame_bytes = channels * (bits // 8)
+    if ssnd_payload < num_frames * frame_bytes or ssnd_payload % frame_bytes:
+        raise _Unsupported("AIFF音频载荷与声明样本数或对齐不一致")
+    endian = "le" if compression == b"sowt" else "be"
+    codec = "pcm_s8" if bits == 8 else f"pcm_s{bits}{endian}"
+    return AudioQuality(codec, "aiff", rate, bits, channels, rate * frame_bytes * 8, True, True,
+                        "AIFF线性PCM文件头与载荷布局已核实；未完整解码")
+
+
+def _dsf(reader: _Reader) -> AudioQuality:
+    if reader.size < 92:
+        raise _Unsupported("DSF文件长度不足")
+    chunk_size, total_size, metadata_offset = struct.unpack("<QQQ", reader.read(24))
+    if chunk_size != 28 or total_size != reader.size:
+        raise _Unsupported("DSF容器大小声明无效")
+    if metadata_offset and not (92 <= metadata_offset <= reader.size):
+        raise _Unsupported("DSF元数据偏移越界")
+    fmt_id = reader.read(4)
+    fmt_size = struct.unpack("<Q", reader.read(8))[0]
+    if fmt_id != b"fmt " or fmt_size != 52:
+        raise _Unsupported("DSF格式块签名或大小无效")
+    fmt_ver, fmt_kind, ch_type, channels, rate, bits, sample_count, block_size, reserved = struct.unpack(
+        "<IIIIIIQII", reader.read(40)
+    )
+    if (
+        fmt_ver != 1
+        or fmt_kind != 0
+        or not 1 <= ch_type <= 7
+        or not 1 <= channels <= MAX_CHANNELS
+        or not 2_000_000 <= rate <= MAX_DSD_SAMPLE_RATE
+        or bits not in (1, 8)
+        or sample_count == 0
+        or block_size == 0
+        or reserved != 0
+    ):
+        raise _Unsupported("DSF格式参数无效")
+    data_id = reader.read(4)
+    data_size = struct.unpack("<Q", reader.read(8))[0]
+    if data_id != b"data" or data_size <= 12 or 80 + data_size > reader.size:
+        raise _Unsupported("DSF音频数据块无效或越界")
+    if metadata_offset and 80 + data_size > metadata_offset:
+        raise _Unsupported("DSF音频数据块与元数据区重叠")
+    return AudioQuality("dsd", "dsf", rate, 1, channels, rate * channels, True, True,
+                        "DSF文件头与载荷布局已核实；未完整解码")
+
+
+def _dff(reader: _Reader) -> AudioQuality:
+    if reader.size < 40:
+        raise _Unsupported("DSDIFF文件长度不足")
+    form_size = struct.unpack(">Q", reader.read(8))[0]
+    declared = form_size + 12
+    if reader.read(4) != b"DSD " or declared != reader.size:
+        raise _Unsupported("DSDIFF容器大小或签名无效")
+    rate = None
+    channels = None
+    audio_bytes = None
+    for _ in range(MAX_CHUNKS):
+        if reader.tell() == declared:
+            break
+        chunk = reader.read(4)
+        size = struct.unpack(">Q", reader.read(8))[0]
+        start = reader.tell()
+        end = start + size + (size & 1)
+        if end > declared:
+            raise _Unsupported("DSDIFF块越过容器边界")
+        if chunk == b"PROP":
+            if size < 4 or reader.read(4) != b"SND ":
+                raise _Unsupported("DSDIFF PROP块类型无效")
+            prop_end = start + size
+            for _sub in range(MAX_CHUNKS):
+                if reader.tell() >= prop_end:
+                    break
+                if prop_end - reader.tell() < 12:
+                    raise _Unsupported("DSDIFF PROP子块截断")
+                sub_id = reader.read(4)
+                sub_size = struct.unpack(">Q", reader.read(8))[0]
+                sub_start = reader.tell()
+                sub_end = sub_start + sub_size + (sub_size & 1)
+                if sub_end > prop_end:
+                    raise _Unsupported("DSDIFF PROP子块越界")
+                if sub_id == b"FS  " and sub_size == 4:
+                    rate = struct.unpack(">I", reader.read(4))[0]
+                elif sub_id == b"CHNL" and sub_size >= 2:
+                    channels = struct.unpack(">H", reader.read(2))[0]
+                elif sub_id == b"CMPR" and sub_size >= 4:
+                    cmpr = reader.read(4)
+                    if cmpr not in (b"DSD ", b"DST "):
+                        raise _Unsupported("DSDIFF压缩类型不受支持")
+                reader.seek(sub_end)
+        elif chunk in (b"DSD ", b"DST "):
+            if audio_bytes is not None or size == 0:
+                raise _Unsupported("DSDIFF音频块重复或为空")
+            audio_bytes = size
+        reader.seek(end)
+    else:
+        raise _Unsupported("DSDIFF元数据块超过检查上限")
+    if (
+        reader.tell() != declared
+        or rate is None
+        or channels is None
+        or audio_bytes is None
+        or not 1 <= channels <= MAX_CHANNELS
+        or not 2_000_000 <= rate <= MAX_DSD_SAMPLE_RATE
+    ):
+        raise _Unsupported("DSDIFF缺少有效采样率、声道或音频块")
+    return AudioQuality("dsd", "dff", rate, 1, channels, rate * channels, True, True,
+                        "DSDIFF文件头与载荷布局已核实；未完整解码")
+
+
 def _inspect_audio_file(path, *, max_header_bytes, max_file_bytes, cancel):
     """Share the regular-local-file identity and byte-budget boundary."""
     for value, maximum in ((max_header_bytes, MAX_HEADER_BYTES), (max_file_bytes, MAX_FILE_BYTES)):
@@ -393,6 +579,12 @@ def _inspect_audio_file(path, *, max_header_bytes, max_file_bytes, cancel):
                 quality = _flac(reader)
             elif magic in (b"RIFF", b"RIFX"):
                 quality = _wave(reader, magic)
+            elif magic == b"FORM":
+                quality = _aiff(reader)
+            elif magic == b"DSD ":
+                quality = _dsf(reader)
+            elif magic == b"FRM8":
+                quality = _dff(reader)
             elif reader.size >= 8 and reader.read(4) == b"ftyp":
                 reader.seek(0)
                 try:

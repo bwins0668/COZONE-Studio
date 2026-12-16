@@ -372,3 +372,111 @@ def read_alac_header(reader) -> AlacHeader:
         if kind in children:
             _metadata(data, children[kind], context)
     return result
+
+
+def parse_alac_magic_cookie(cookie: bytes | memoryview) -> dict[str, int] | None:
+    """Parse a 24-, 28- or 52-byte ALAC magic cookie without requiring a full file.
+
+    Returns ``{"sample_rate", "bit_depth", "channels", "frame_length",
+    "avg_bitrate", "max_packet_bytes"}`` when every mandatory cookie field is
+    valid, or ``None`` otherwise.
+    """
+    raw = bytes(cookie)
+    if len(raw) in (28, 52):
+        if raw[:4] != b"\0\0\0\0":
+            return None
+        offset = 4
+    elif len(raw) == 24:
+        offset = 0
+    else:
+        return None
+    frame, version, depth, pb, mb, kb, channels, max_run, max_bytes, avg_bitrate, rate = struct.unpack_from(
+        ">IBBBBBBHIII", raw, offset
+    )
+    if not (
+        version == 0
+        and depth in (16, 20, 24, 32)
+        and 1 <= channels <= 8
+        and 1 <= rate <= 1_048_575
+        and 1 <= frame <= 65536
+        and (pb, mb, kb) == (40, 10, 14)
+        and max_run in (0, 255)
+        and max_bytes <= MAX_PACKET_BYTES
+    ):
+        return None
+    return {
+        "sample_rate": int(rate),
+        "bit_depth": int(depth),
+        "channels": int(channels),
+        "frame_length": int(frame),
+        "avg_bitrate": int(avg_bitrate),
+        "max_packet_bytes": int(max_bytes),
+    }
+
+
+def _iter_prefix_boxes(data: bytes, start: int, end: int, budget: list[int]):
+    """Yield ``(kind, body_start, box_end, truncated)`` within a bounded prefix."""
+    offset = start
+    limit = min(end, len(data))
+    while offset + 8 <= limit and budget[0] > 0:
+        budget[0] -= 1
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1:
+            if offset + 16 > limit:
+                break
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = limit - offset
+        if size < header:
+            break
+        box_end = offset + size
+        truncated = box_end > limit
+        clamped_end = min(box_end, limit)
+        yield kind, offset + header, clamped_end, truncated
+        if truncated or box_end <= offset:
+            break
+        offset = box_end
+
+
+def sniff_alac_cookie_bytes(data: bytes) -> dict[str, int] | None:
+    """Safely extract ALAC cookie facts from a bounded M4A/MP4 prefix buffer.
+
+    Designed for faststart remote Range headers (<= 64 KiB) where ``mdat`` or
+    the tail of ``moov`` may be truncated. Only follows real ISO BMFF box
+    containers (``moov -> trak -> mdia -> minf -> stbl -> stsd -> alac``) and
+    never trusts raw ``b"alac"`` patterns inside opaque metadata or payload.
+    """
+    if len(data) < 24 or data[4:8] != b"ftyp":
+        return None
+    budget = [256]
+
+    def _walk(start: int, end: int, path: tuple[bytes, ...]) -> dict[str, int] | None:
+        if not path:
+            return None
+        target = path[0]
+        rest = path[1:]
+        for kind, body, box_end, _trunc in _iter_prefix_boxes(data, start, end, budget):
+            if kind != target:
+                continue
+            if rest:
+                found = _walk(body, box_end, rest)
+                if found is not None:
+                    return found
+            else:
+                # Inside stsd: 4-byte version/flags + 4-byte entry_count + sample entries
+                if box_end - body < 8:
+                    continue
+                for e_kind, e_body, e_end, _etrunc in _iter_prefix_boxes(data, body + 8, box_end, budget):
+                    if e_kind != b"alac" or e_end - e_body < 28:
+                        continue
+                    # AudioSampleEntry fixed header is 28 bytes; inner boxes follow
+                    for c_kind, c_body, c_end, c_trunc in _iter_prefix_boxes(data, e_body + 28, e_end, budget):
+                        if c_kind == b"alac" and not c_trunc:
+                            parsed = parse_alac_magic_cookie(data[c_body:c_end])
+                            if parsed is not None:
+                                return parsed
+        return None
+
+    return _walk(0, len(data), (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"))
