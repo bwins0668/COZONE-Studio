@@ -1331,6 +1331,112 @@ ALL_24_GENRES: tuple[GenreSpec, ...] = (
 )
 
 GENRE_BY_ID: dict[str, GenreSpec] = {spec.genre_id: spec for spec in ALL_24_GENRES}
+GENRE_TAXONOMY_24: tuple[GenreSpec, ...] = ALL_24_GENRES
+
+# Canonical alias table mapping legacy Music Hall / UI / short names to ALL_24_GENRES IDs.
+GENRE_ID_ALIASES: dict[str, str] = {
+    # pop_region
+    "mandopop": "cpop",
+    "c-pop": "cpop",
+    "chinese_pop": "cpop",
+    "hot_charts": "cpop",
+    "new_releases": "cpop",
+    "cantonese": "cantopop",
+    "hk_pop": "cantopop",
+    "pop_global": "western_pop",
+    "global_pop": "western_pop",
+    "english_pop": "western_pop",
+    "western": "western_pop",
+    "j-pop": "jpop",
+    "japanese": "jpop",
+    "k-pop": "kpop",
+    "korean": "kpop",
+    "indie_alt": "indie",
+    "alternative": "indie",
+    "independent": "indie",
+    # hifi_instrumental
+    "symphony": "classical",
+    "orchestral": "classical",
+    "jazz": "jazz_blues",
+    "blues": "jazz_blues",
+    "audiophile": "audiophile_vocal",
+    "dsd_master": "audiophile_vocal",
+    "hifi": "audiophile_vocal",
+    "hifi_vocal": "audiophile_vocal",
+    "ambient_lofi": "new_age_ambient",
+    "ambient": "new_age_ambient",
+    "new_age": "new_age_ambient",
+    "lofi": "new_age_ambient",
+    "lo_fi": "new_age_ambient",
+    "instrumental": "new_age_ambient",
+    "chamber_piano": "chamber_solo",
+    "chamber": "chamber_solo",
+    "solo_piano": "chamber_solo",
+    "live_concert": "live_soundboard",
+    "live": "live_soundboard",
+    "unplugged": "live_soundboard",
+    "soundboard": "live_soundboard",
+    # rock_groove
+    "rock": "rock_metal",
+    "metal": "rock_metal",
+    "folk": "folk_acoustic",
+    "acoustic": "folk_acoustic",
+    "rnb": "rnb_soul",
+    "r&b": "rnb_soul",
+    "soul": "rnb_soul",
+    "blues_soul": "rnb_soul",
+    "rap": "hiphop",
+    "hip-hop": "hiphop",
+    "hip_hop": "hiphop",
+    "electronic": "edm_synthwave",
+    "electronic_edm": "edm_synthwave",
+    "edm": "edm_synthwave",
+    "synthwave": "edm_synthwave",
+    "city_pop": "city_pop_funk",
+    "citypop": "city_pop_funk",
+    "funk": "city_pop_funk",
+    # eastern_screen
+    "guofeng": "guofeng_folk",
+    "traditional": "guofeng_folk",
+    "minle": "guofeng_folk",
+    "gufeng": "gufeng_opera",
+    "opera": "gufeng_opera",
+    "xiqu": "gufeng_opera",
+    "ost": "ost_score",
+    "soundtrack": "ost_score",
+    "film_score": "ost_score",
+    "acg": "acg_anime",
+    "anime": "acg_anime",
+    "game": "game_ost",
+    "vgm": "game_ost",
+    "game_music": "game_ost",
+    "podcasts": "podcast",
+    "audiobook": "podcast",
+}
+
+_GENRE_LABEL_TO_ID: dict[str, str] = {}
+for _g in ALL_24_GENRES:
+    _GENRE_LABEL_TO_ID[_g.title_zh.strip().lower()] = _g.genre_id
+    _GENRE_LABEL_TO_ID[_g.short_label.strip().lower()] = _g.genre_id
+
+
+def normalize_genre_id(genre_id: str) -> str:
+    """Resolve a canonical 24-genre ID, legacy alias, or Chinese label to its canonical ID."""
+    raw = str(genre_id or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in GENRE_BY_ID:
+        return raw
+    if raw in GENRE_ID_ALIASES:
+        return GENRE_ID_ALIASES[raw]
+    normalized = re.sub(r"[\s\-]+", "_", raw)
+    if normalized in GENRE_BY_ID:
+        return normalized
+    if normalized in GENRE_ID_ALIASES:
+        return GENRE_ID_ALIASES[normalized]
+    if raw in _GENRE_LABEL_TO_ID:
+        return _GENRE_LABEL_TO_ID[raw]
+    return ""
 
 # ---------------------------------------------------------------------------
 # Rich Built-In Artist Knowledge Graph (>= 240 canonical artists + aliases)
@@ -2368,9 +2474,12 @@ __all__ = (
     "GENRE_FAMILIES",
     "GENRE_FAMILIES_6",
     "GENRE_FAMILY_BY_ID",
+    "GENRE_ID_ALIASES",
+    "GENRE_TAXONOMY_24",
     "GenreAcousticTagger",
     "GenreFamilySpec",
     "GenreSpec",
     "TrackFeatureVector",
     "default_tagger",
+    "normalize_genre_id",
 )
