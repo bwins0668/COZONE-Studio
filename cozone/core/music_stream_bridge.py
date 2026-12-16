@@ -41,11 +41,49 @@ from . import archive_extract, cue_sheet, netdisk_preview, router
 from .audio_quality import AudioQuality, MAX_BIT_DEPTH, MAX_SAMPLE_RATE
 from .hires_site_template import HiResAlbumDetail, HiResNetdiskMirror
 
-LOSSLESS_AUDIO_EXTS: frozenset[str] = frozenset(("dsf", "dff", "flac", "wav", "ape", "alac", "aiff", "aif"))
+LOSSLESS_AUDIO_EXTS: frozenset[str] = frozenset(
+    ("dsf", "dff", "flac", "wav", "ape", "wv", "tta", "tak", "alac", "aiff", "aif")
+)
 LOSSY_AUDIO_EXTS: frozenset[str] = frozenset(("m4a", "mp3", "aac", "ogg", "opus"))
 ALL_AUDIO_EXTS: frozenset[str] = LOSSLESS_AUDIO_EXTS | LOSSY_AUDIO_EXTS
-FFMPEG_WAV_TRANSCODE_EXTS: frozenset[str] = frozenset(("dsf", "dff", "ape"))
+FFMPEG_WAV_TRANSCODE_EXTS: frozenset[str] = frozenset(("dsf", "dff", "ape", "wv", "tta", "tak"))
 ARCHIVE_EXTS: frozenset[str] = frozenset(("zip", "rar", "7z"))
+
+AUDIO_MIME_BY_EXT: dict[str, str] = {
+    "dsf": "audio/x-dsf",
+    "dff": "audio/x-dff",
+    "wv": "audio/wavpack",
+    "tta": "audio/x-tta",
+    "tak": "audio/x-tak",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "ape": "audio/x-ape",
+    "alac": "audio/mp4",
+    "m4a": "audio/mp4",
+    "mp3": "audio/mpeg",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+}
+_WAVPACK_SAMPLE_RATES: tuple[int, ...] = (
+    6000,
+    8000,
+    9600,
+    11025,
+    12000,
+    16000,
+    22050,
+    24000,
+    32000,
+    44100,
+    48000,
+    64000,
+    88200,
+    96000,
+    192000,
+)
 
 DEFAULT_PLATFORM_ORDER: tuple[str, ...] = (
     "pan123",
@@ -107,6 +145,13 @@ _BINARY_MAGIC_PREFIXES: tuple[bytes, ...] = (
     b"Rar!",
     b"7z\xbc\xaf\x27\x1c",
     b"RIFF",
+    b"FORM",
+    b"DSD ",
+    b"FRM8",
+    b"MAC ",
+    b"wvpk",
+    b"TTA1",
+    b"tBaK",
     b"\xff\xd8\xff",
     b"GIF8",
     b"ID3",
@@ -629,12 +674,45 @@ def decode_cue_bytes_detected(raw: bytes) -> tuple[str, str]:
     )
 
 
+def _extract_ext(ext_or_name: str) -> str:
+    raw = str(ext_or_name or "").strip()
+    if not raw:
+        return ""
+    if "/" in raw or "\\" in raw:
+        raw = Path(raw).name
+    if "." in raw:
+        if raw.startswith(".") and raw.count(".") == 1:
+            return raw[1:].lower()
+        return Path(raw).suffix.lower().lstrip(".")
+    return raw.lower()
+
+
+def mime_type_for_audio_ext(ext_or_name: str) -> str:
+    """Return canonical audio MIME type for a filename, path, or extension."""
+    ext = _extract_ext(ext_or_name)
+    return AUDIO_MIME_BY_EXT.get(ext, "application/octet-stream")
+
+
+def is_lossless_audio_ext(ext_or_name: str) -> bool:
+    """Return True if *ext_or_name* refers to a recognized lossless or DSD master audio format."""
+    return _extract_ext(ext_or_name) in LOSSLESS_AUDIO_EXTS
+
+
+def is_supported_audio_ext(ext_or_name: str) -> bool:
+    """Return True if *ext_or_name* refers to any recognized lossless or lossy audio format."""
+    return _extract_ext(ext_or_name) in ALL_AUDIO_EXTS
+
+
 def _normalize_audio_codec_from_ext(ext_or_name: str) -> str:
-    ext = _ext_of(ext_or_name) if "." in str(ext_or_name or "") else str(ext_or_name or "").strip().lower().lstrip(".")
+    ext = _extract_ext(ext_or_name)
     if ext in ("dsf", "dff", "dsd"):
         return "dsd"
     if ext in ("aif", "aiff"):
         return "aiff"
+    if ext in ("wv", "wavpack"):
+        return "wavpack"
+    if ext in ("tta", "tak"):
+        return ext
     return ext
 
 
@@ -774,6 +852,65 @@ def _probe_audio_bytes_info(head: bytes, *, ext_hint: str = "") -> dict[str, obj
             info["channels"] = int(ch)
             info["sample_rate"] = int(sr)
             info["bit_depth"] = 24 if (flags & 0x08) else (8 if (flags & 0x01) else 16)
+        return info
+
+    # 6. AIFF / AIFC (IFF FORM)
+    if len(head) >= 38 and head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        info["codec"] = "aiff"
+        cpos = 12
+        while cpos + 8 <= len(head):
+            cid = head[cpos : cpos + 4]
+            csz = struct.unpack_from(">I", head, cpos + 4)[0]
+            if cid == b"COMM" and csz >= 18 and cpos + 26 <= len(head):
+                ch, num_frames, bps, exp_raw, mantissa = struct.unpack_from(">HIHHQ", head, cpos + 8)
+                exp_bits = exp_raw & 0x7FFF
+                sr = 0
+                if exp_bits not in (0, 0x7FFF):
+                    exp = exp_bits - 16383
+                    if -30 <= exp <= 30:
+                        sr = int(round(mantissa * (2.0 ** (exp - 63))))
+                info["channels"] = int(ch)
+                info["bit_depth"] = int(bps)
+                info["sample_rate"] = int(sr)
+                if sr > 0 and num_frames > 0:
+                    info["duration_ms"] = int(round((num_frames * 1000.0) / float(sr)))
+                return info
+            if csz <= 0:
+                break
+            cpos += 8 + csz + (csz & 1)
+        return info
+
+    # 7. WavPack (.wv)
+    if len(head) >= 32 and head[:4] == b"wvpk":
+        total_samples = int(struct.unpack_from("<I", head, 12)[0])
+        flags = int(struct.unpack_from("<I", head, 24)[0])
+        is_dsd_wv = bool(flags & 0x80000000)
+        sr_idx = (flags >> 23) & 0x0F
+        sr = _WAVPACK_SAMPLE_RATES[sr_idx] if sr_idx < len(_WAVPACK_SAMPLE_RATES) else 0
+        ch = 1 if (flags & 0x04) else 2
+        bps = 1 if is_dsd_wv else (((flags & 0x03) + 1) * 8)
+        info["codec"] = "dsd" if is_dsd_wv else "wavpack"
+        info["channels"] = ch
+        info["bit_depth"] = bps
+        info["sample_rate"] = sr
+        if sr > 0 and total_samples > 0 and total_samples != 0xFFFFFFFF:
+            info["duration_ms"] = int(round((total_samples * 1000.0) / float(sr)))
+        return info
+
+    # 8. TTA (True Audio)
+    if len(head) >= 22 and head[:4] == b"TTA1":
+        _fmt, ch, bps, sr, samples = struct.unpack_from("<HHHII", head, 4)
+        info["codec"] = "tta"
+        info["channels"] = int(ch)
+        info["bit_depth"] = int(bps)
+        info["sample_rate"] = int(sr)
+        if sr > 0 and samples > 0:
+            info["duration_ms"] = int(round((samples * 1000.0) / float(sr)))
+        return info
+
+    # 9. TAK (Tom's lossless Audio Kompressor)
+    if len(head) >= 8 and head[:4] == b"tBaK":
+        info["codec"] = "tak"
         return info
 
     if info["codec"] == "dsd" and not info["bit_depth"]:
@@ -1286,22 +1423,25 @@ def _audio_quality_rank(ext: str) -> int:
         "aiff": 92,
         "aif": 91,
         "alac": 90,
+        "wv": 89,
         "ape": 88,
+        "tta": 87,
+        "tak": 86,
         "m4a": 50,
         "opus": 45,
         "ogg": 42,
         "aac": 40,
         "mp3": 35,
     }
-    return order.get(ext.lower(), 0)
+    return order.get(_extract_ext(ext), 0)
 
 
 def _quality_for_ext(ext: str, *, fallback: AudioQuality | None = None) -> AudioQuality:
-    clean = ext.lower().lstrip(".")
+    clean = _extract_ext(ext)
     if fallback is not None:
         return fallback
     lossless = clean in LOSSLESS_AUDIO_EXTS
-    codec = "dsd" if clean in ("dsf", "dff") else (clean or "flac")
+    codec = _normalize_audio_codec_from_ext(clean) or "flac"
     label = f"{codec.upper()} 无损原盘" if lossless else f"{codec.upper()} 音频"
     return AudioQuality(
         codec=codec,
@@ -1526,6 +1666,7 @@ def _parse_central_directory(cd_bytes: bytes, *, cd_offset: int = 0) -> list[dic
                 "name": name,
                 "basename": basename,
                 "ext": ext,
+                "mime": mime_type_for_audio_ext(ext) if ext in ALL_AUDIO_EXTS else "",
                 "size": int(uncomp_size),
                 "compressed_size": int(comp_size),
                 "encrypted": bool(flags & 0x1),
@@ -2262,12 +2403,14 @@ def _load_cached_track_hit(
         "cache_hit": True,
         "local_path": str(matched),
         "stream_url": stream_url,
+        "mime": mime_type_for_audio_ext(ext),
         "headers": {},
         "track": {
             "index": max(1, int(track_index) + 1),
             "title": tr_title,
             "name": matched.name,
             "ext": ext,
+            "mime": mime_type_for_audio_ext(ext),
             "size": matched.stat().st_size,
         },
         "quality": _quality_for_ext(ext, fallback=getattr(detail, "quality", None)),
@@ -2946,12 +3089,14 @@ def unpack_single_zip_track_via_range(
         "cache_hit": cache_hit,
         "local_path": str(cached_match),
         "stream_url": stream_url,
+        "mime": mime_type_for_audio_ext(ext),
         "headers": {},
         "track": {
             "index": chosen_idx + 1,
             "title": display_title,
             "name": cached_match.name,
             "ext": ext,
+            "mime": mime_type_for_audio_ext(ext),
             "size": cached_match.stat().st_size,
         },
         "quality": _quality_for_ext(ext, fallback=getattr(detail, "quality", None)),
@@ -3123,12 +3268,14 @@ def progressive_unpack_first_track(
         "cache_hit": cache_hit,
         "local_path": str(chosen),
         "stream_url": stream_url,
+        "mime": mime_type_for_audio_ext(ext),
         "headers": {},
         "track": {
             "index": chosen_idx + 1,
             "title": display_title,
             "name": chosen.name,
             "ext": ext,
+            "mime": mime_type_for_audio_ext(ext),
             "size": chosen.stat().st_size,
         },
         "tracks": [
@@ -3434,12 +3581,14 @@ def resolve_direct_hires_stream(
                         "rolling": True,
                         "stream_url": stream_url,
                         "upstream_url": cdn_url,
+                        "mime": mime_type_for_audio_ext(ext),
                         "headers": cdn_headers,
                         "track": {
                             "index": chosen_idx + 1,
                             "title": display_title,
                             "name": chosen_file.name,
                             "ext": ext,
+                            "mime": mime_type_for_audio_ext(ext),
                             "size": int(getattr(chosen_file, "size", 0) or 0),
                         },
                         "quality": _quality_for_ext(ext, fallback=detail.quality),
@@ -3733,14 +3882,15 @@ def resolve_cue_virtual_track_audition(
     bd_val = int(probed_info.get("bit_depth") or 0)
     safe_sr = sr_val if (1 <= sr_val <= MAX_SAMPLE_RATE) else base_q.sample_rate
     safe_bd = bd_val if (1 <= bd_val <= MAX_BIT_DEPTH) else base_q.bit_depth
+    codec_name = str(probed_info.get("codec") or base_q.codec)
     quality = AudioQuality(
-        codec=str(probed_info.get("codec") or base_q.codec),
+        codec=codec_name,
         container=base_q.container,
         sample_rate=safe_sr,
         bit_depth=safe_bd,
         lossless=base_q.lossless,
         label=base_q.label,
-        verified=bool(sr_val or bd_val),
+        verified=bool(sr_val or bd_val) and codec_name != "wavpack",
     )
     return {
         "mode": "cue_virtual_lossless",
@@ -3749,6 +3899,7 @@ def resolve_cue_virtual_track_audition(
         "artist": str(chosen.get("performer") or parsed.get("artist") or ""),
         "local_path": str(audio_p),
         "stream_url": stream_url,
+        "mime": mime_type_for_audio_ext(ext),
         "cue_path": str(chosen.get("cue_path") or parsed.get("cue_path") or ""),
         "start_ms": start_ms,
         "end_ms": end_ms,
@@ -3769,6 +3920,7 @@ def resolve_cue_virtual_track_audition(
 __all__ = [
     "ALL_AUDIO_EXTS",
     "ARCHIVE_EXTS",
+    "AUDIO_MIME_BY_EXT",
     "ArchiveParseError",
     "BoundedChunkBuffer",
     "DEFAULT_PLATFORM_ORDER",
@@ -3790,6 +3942,9 @@ __all__ = [
     "has_netdisk_auth",
     "inspect_local_archive_or_cue",
     "inspect_remote_zip_tracks",
+    "is_lossless_audio_ext",
+    "is_supported_audio_ext",
+    "mime_type_for_audio_ext",
     "parse_cue_bytes_strict",
     "parse_virtual_cue_tracks",
     "prefetch_next_hires_track",
