@@ -59,6 +59,9 @@ from ...core.audio_quality import AudioQuality, MAX_BIT_DEPTH, MAX_SAMPLE_RATE
 from ...core.cnhifi_music_provider import (
     AudiophileRadioStation,
     BUILTIN_AUDIOPHILE_RADIOS,
+    cnhifi_item_audio_spec,
+    cnhifi_item_spec_badge,
+    extract_cnhifi_audio_spec,
     get_audiophile_radio,
     list_audiophile_radios,
     pick_backup_audiophile_radio,
@@ -88,6 +91,22 @@ CNHIFI_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("hires24", "24Bit高解析"),
     ("dsd", "DSD母带"),
 )
+
+CNHIFI_SPEC_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部母带"),
+    ("dsd", "DSD·SACD"),
+    ("hires_24bit", "24bit Hi-Res"),
+    ("lossless_cd", "FLAC·WAV 原抓"),
+)
+
+_SPEC_FILTER_TOOLTIPS: dict[str, str] = {
+    "all": "显示全部规格母带",
+    "dsd": "仅看 DSD 与 SACD",
+    "hires_24bit": "仅看 24bit 高解析",
+    "lossless_cd": "仅看 FLAC 与 WAV 原抓",
+}
+
+_VALID_SPEC_FILTERS: frozenset[str] = frozenset(k for k, _ in CNHIFI_SPEC_FILTERS)
 
 _CARD_W = 200
 _CARD_H = 278
@@ -129,6 +148,10 @@ class _CnHifiShowcaseAlbum:
     tracks: tuple[tuple[int, str, int], ...] = ()
     mirrors: tuple[tuple[str, str, str, str, str], ...] = ()
     description: str = ""
+
+    @property
+    def audio_spec(self) -> dict[str, Any]:
+        return cnhifi_item_audio_spec(self)
 
 
 def _build_cnhifi_showcase() -> list[_CnHifiShowcaseAlbum]:
@@ -319,6 +342,52 @@ def _build_cnhifi_showcase() -> list[_CnHifiShowcaseAlbum]:
                 ("115", "115网盘", "https://115.com/s/cnhires1008demo", "mofi", "cnhifi"),
             ),
             description="Mobile Fidelity Sound Lab 母带转录，DSD128。",
+        ),
+        _CnHifiShowcaseAlbum(
+            item_id="1009",
+            title="民歌蔡琴 · 原盘无损复刻",
+            artist="蔡琴",
+            category="audiophile",
+            spec_badge="FLAC 16bit/44.1kHz",
+            release_info="1996 飞碟唱片 · CD 原抓无损",
+            source_url="https://hires.cnhifi.net/show/?id=1009",
+            sample_rate=44100,
+            bit_depth=16,
+            codec="flac",
+            tracks=(
+                (1, "被遗忘的时光", 242),
+                (2, "渡口", 276),
+                (3, "你的眼神", 231),
+                (4, "恰似你的温柔", 258),
+            ),
+            mirrors=(
+                ("quark", "夸克网盘", "https://pan.quark.cn/s/cnhires1009demo", "cd16", "cnhifi"),
+                ("baidu", "百度网盘", "https://pan.baidu.com/s/1cnhires1009demo", "flac", "cnhifi"),
+            ),
+            description="16bit/44.1kHz FLAC 原盘抓取。",
+        ),
+        _CnHifiShowcaseAlbum(
+            item_id="1010",
+            title="天空 · 王菲香港首版 WAV 原抓",
+            artist="王菲",
+            category="mandopop",
+            spec_badge="WAV 16bit/44.1kHz",
+            release_info="1994 新艺宝 · WAV 原抓",
+            source_url="https://hires.cnhifi.net/show/?id=1010",
+            sample_rate=44100,
+            bit_depth=16,
+            codec="wav",
+            tracks=(
+                (1, "天空", 262),
+                (2, "棋子", 289),
+                (3, "天使", 252),
+                (4, "矜持", 279),
+            ),
+            mirrors=(
+                ("quark", "夸克网盘", "https://pan.quark.cn/s/cnhires1010demo", "wav1", "cnhifi"),
+                ("baidu", "百度网盘", "https://pan.baidu.com/s/1cnhires1010demo", "sky1", "cnhifi"),
+            ),
+            description="16bit/44.1kHz WAV 无损原抓。",
         ),
     ]
 
@@ -887,6 +956,23 @@ def _wrap_two_lines(text: str, font: QFont, max_width: float) -> tuple[str, str]
     return (line1, line2)
 
 
+def _normalize_spec_filter(tier: str) -> str:
+    clean = str(tier or "").strip().lower()
+    if clean in _VALID_SPEC_FILTERS:
+        return clean
+    if clean in ("dsd", "sacd", "dsf", "dff", "dsd_sacd"):
+        return "dsd"
+    if clean in ("hires", "hires24", "24bit", "hi-res", "24bit_hires"):
+        return "hires_24bit"
+    if clean in ("lossless", "cd", "flac", "wav", "flac_wav", "cd_lossless"):
+        return "lossless_cd"
+    return "all"
+
+
+def _item_spec_tier(item: Any) -> str:
+    return str(cnhifi_item_audio_spec(item).get("spec_tier") or "lossless_cd")
+
+
 def _item_spec_badge(item: Any) -> str:
     spec = str(getattr(item, "spec_badge", "") or "").strip()
     if spec:
@@ -899,6 +985,9 @@ def _item_spec_badge(item: Any) -> str:
         lbl = str(getattr(q, "label", "") or "").strip()
         if lbl:
             return lbl
+    parsed = cnhifi_item_audio_spec(item)
+    if parsed.get("is_dsd") or parsed.get("spec_tier") == "hires_24bit" or parsed.get("codec"):
+        return str(parsed.get("spec_badge") or "HI-RES")
     return "HI-RES"
 
 
@@ -1084,8 +1173,9 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
 class CnHifiStandalonePage(QWidget):
     """Standalone CNHiFi Hi-Res master zone with Pearl-Platinum design, quality selector & in-app album detail."""
 
-    play_stream_requested = Signal(dict)    # {title, artist, album, url, cover_url, spec_badge, codec, quality_tier}
-    enqueue_album_requested = Signal(dict)  # {album, artist, spec_badge, track_count, track_index, album_tracks, ...}
+    play_stream_requested = Signal(dict)            # {title, artist, album, url, cover_url, spec_badge, codec, quality_tier}
+    play_in_hifi_engine_requested = Signal(object)  # {url, title, artist, album, cover_url, spec_badge, sample_rate, bit_depth, is_dsd, start_ms, end_ms}
+    enqueue_album_requested = Signal(dict)          # {album, artist, spec_badge, track_count, track_index, album_tracks, ...}
     download_requested = Signal(str, str)   # (share_url, passcode_or_empty)
     open_accounts_requested = Signal(str)   # "cnhifi"
     _play_progress_sig = Signal(int, str)   # (play_seq, status_message)
@@ -1094,6 +1184,8 @@ class CnHifiStandalonePage(QWidget):
         super().__init__(parent)
         self._host = host
         self._active_category: str = "latest"
+        self._active_spec_filter: str = "all"
+        self._source_items: list[Any] = []
         self._preferred_quality: str = "lossless"
         self._showcase: list[_CnHifiShowcaseAlbum] = _build_cnhifi_showcase()
         self._cover_cache = _CnHifiCoverCache(_settings.app_dir() / "cache" / "cnhifi_covers_v2")
@@ -1160,6 +1252,21 @@ class CnHifiStandalonePage(QWidget):
             )
             self.parse_error_msg_lbl.setStyleSheet(
                 f"color: {body_fg.name()}; background: transparent; border: none;"
+            )
+        if hasattr(self, "spec_filter_bar"):
+            sf_bg = QColor(studio_theme.token("card"))
+            sf_bd = QColor(studio_theme.token("border"))
+            sf_fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), sf_bg, min_ratio=4.5)
+            sf_muted = _ensure_wcag_fg(QColor(studio_theme.token("muted")), sf_bg, min_ratio=4.5)
+            self.spec_filter_bar.setStyleSheet(
+                f"QFrame#cnhifiSpecFilterBar {{ background: {sf_bg.name()}; "
+                f"border: 1px solid {sf_bd.name()}; border-radius: 10px; }}"
+            )
+            self.spec_filter_caption.setStyleSheet(
+                f"color: {sf_fg.name()}; background: transparent; border: none; font-weight: 700;"
+            )
+            self.spec_filter_count_lbl.setStyleSheet(
+                f"color: {sf_muted.name()}; background: transparent; border: none;"
             )
         if hasattr(self, "radio_quick_bar"):
             r_bg = QColor(studio_theme.token("card"))
@@ -1525,6 +1632,34 @@ class CnHifiStandalonePage(QWidget):
         grid_lay.setContentsMargins(0, 0, 0, 0)
         grid_lay.setSpacing(8)
 
+        # Audiophile format quick-filter strip (client-side zero-network filtering across all 4 tiers)
+        self.spec_filter_bar = QFrame(grid_wrap)
+        self.spec_filter_bar.setObjectName("cnhifiSpecFilterBar")
+        sf_lay = QHBoxLayout(self.spec_filter_bar)
+        sf_lay.setContentsMargins(10, 5, 10, 5)
+        sf_lay.setSpacing(6)
+        self.spec_filter_caption = QLabel("规格筛选", self.spec_filter_bar)
+        sf_lay.addWidget(self.spec_filter_caption)
+
+        self._spec_filter_buttons: dict[str, QPushButton] = {}
+        for sf_key, sf_label in CNHIFI_SPEC_FILTERS:
+            sf_btn = QPushButton(sf_label, self.spec_filter_bar)
+            sf_btn.setObjectName(f"cnhifiSpecFilter_{sf_key}")
+            sf_btn.setCheckable(True)
+            sf_btn.setChecked(sf_key == self._active_spec_filter)
+            sf_btn.setProperty("pill", True)
+            sf_btn.setCursor(Qt.PointingHandCursor)
+            sf_btn.setToolTip(_SPEC_FILTER_TOOLTIPS[sf_key])
+            sf_btn.clicked.connect(lambda _c=False, k=sf_key: self.set_spec_filter(k))
+            sf_lay.addWidget(sf_btn)
+            self._spec_filter_buttons[sf_key] = sf_btn
+
+        sf_lay.addStretch(1)
+        self.spec_filter_count_lbl = QLabel("", self.spec_filter_bar)
+        self.spec_filter_count_lbl.setObjectName("cnhifiSpecFilterCount")
+        sf_lay.addWidget(self.spec_filter_count_lbl)
+        grid_lay.addWidget(self.spec_filter_bar)
+
         # 24/7 Audiophile Radio quick strip (shown in 'radio' category; WCAG >= 4.5:1 across all 4 themes)
         self.radio_quick_bar = QFrame(grid_wrap)
         self.radio_quick_bar.setObjectName("cnhifiRadioQuickBar")
@@ -1667,6 +1802,14 @@ class CnHifiStandalonePage(QWidget):
         self.album_queue_summary_lbl.setMinimumWidth(0)
         ab_lay.addWidget(self.album_queue_summary_lbl, 1)
 
+        self.hifi_engine_btn = QPushButton("HiFi 引擎直出", self.album_action_bar)
+        self.hifi_engine_btn.setObjectName("cnhifiHifiEngineBtn")
+        self.hifi_engine_btn.setProperty("pill", True)
+        self.hifi_engine_btn.setCursor(Qt.PointingHandCursor)
+        self.hifi_engine_btn.setToolTip("送入 HiFi 音频引擎播放")
+        self.hifi_engine_btn.clicked.connect(lambda: self.trigger_hifi_engine_playback())
+        ab_lay.addWidget(self.hifi_engine_btn)
+
         self.play_album_btn = QPushButton("播放整张专辑", self.album_action_bar)
         self.play_album_btn.setObjectName("cnhifiPlayAlbumBtn")
         self.play_album_btn.setProperty("tier", "primary")
@@ -1732,6 +1875,8 @@ class CnHifiStandalonePage(QWidget):
             self.album_spec_pill.setText("HI-RES")
             self.album_queue_summary_lbl.setText("整张专辑无损曲目")
             self.play_album_btn.setEnabled(False)
+            if hasattr(self, "hifi_engine_btn"):
+                self.hifi_engine_btn.setEnabled(False)
             self._apply_album_action_bar_theme()
             return
         sess = parsed if isinstance(parsed, dict) else self._cue_sessions.get(_item_cache_key(detail))
@@ -1767,6 +1912,8 @@ class CnHifiStandalonePage(QWidget):
             or n_tracks > 0
         )
         self.play_album_btn.setEnabled(has_playable)
+        if hasattr(self, "hifi_engine_btn"):
+            self.hifi_engine_btn.setEnabled(has_playable)
         self._apply_album_action_bar_theme()
 
     def _on_retry_parse_clicked(self) -> None:
@@ -1881,11 +2028,16 @@ class CnHifiStandalonePage(QWidget):
         self._cancel_slot_worker("_browse_worker")
         self._live_loading = False
         self._active_category = key
+        self._active_spec_filter = "all"
         self._current_page = 1
         if key == "radio":
             self._live_mode = False
         for k, btn in self._cat_buttons.items():
             btn.setChecked(k == key)
+        for sf_k, sf_btn in getattr(self, "_spec_filter_buttons", {}).items():
+            sf_btn.setChecked(sf_k == "all")
+        if hasattr(self, "spec_filter_bar"):
+            self.spec_filter_bar.setVisible(key != "radio")
         if hasattr(self, "radio_quick_bar"):
             self.radio_quick_bar.setVisible(key == "radio")
         self._sync_pager_ui()
@@ -1907,6 +2059,39 @@ class CnHifiStandalonePage(QWidget):
 
     select_category = _select_category
 
+    def _filter_items_by_spec(self, items: Iterable[Any], tier: str) -> list[Any]:
+        norm = _normalize_spec_filter(tier)
+        items_list = list(items)
+        if norm == "all":
+            return items_list
+        return [it for it in items_list if _item_spec_tier(it) == norm]
+
+    def _sync_spec_filter_ui(self, shown_count: int, total_count: int) -> None:
+        for sf_k, sf_btn in getattr(self, "_spec_filter_buttons", {}).items():
+            sf_btn.setChecked(sf_k == self._active_spec_filter)
+        if hasattr(self, "spec_filter_count_lbl"):
+            if self._active_spec_filter == "all":
+                self.spec_filter_count_lbl.setText(f"共 {total_count} 张")
+            else:
+                self.spec_filter_count_lbl.setText(f"{shown_count} / {total_count} 张")
+
+    def set_spec_filter(self, tier: str) -> list[Any]:
+        """Filter already-loaded CNHiFi items by audiophile spec tier without network churn."""
+        norm = _normalize_spec_filter(tier)
+        self._active_spec_filter = norm
+        source = list(self._source_items)
+        filtered = source if self._active_category == "radio" else self._filter_items_by_spec(source, norm)
+        self.album_model.set_items(filtered)
+        self._sync_spec_filter_ui(len(filtered), len(source))
+        return filtered
+
+    select_spec_filter = set_spec_filter
+    _select_spec_filter = set_spec_filter
+
+    def active_spec_filter(self) -> str:
+        """Return active spec filter key ('all' | 'dsd' | 'hires_24bit' | 'lossless_cd')."""
+        return self._active_spec_filter
+
     def _on_radio_flac_only_toggled(self, checked: bool) -> None:
         self._radio_flac_only = bool(checked)
         if self._active_category == "radio":
@@ -1920,14 +2105,19 @@ class CnHifiStandalonePage(QWidget):
 
     def _refresh_grid(self, *, custom_items: list[Any] | None = None) -> None:
         if custom_items is not None:
-            items = list(custom_items)
-            self.album_model.set_items(items)
-            self._hydrate_covers_async(items)
+            source = list(custom_items)
+            self._source_items = source
+            visible = source if self._active_category == "radio" else self._filter_items_by_spec(source, self._active_spec_filter)
+            self.album_model.set_items(visible)
+            self._sync_spec_filter_ui(len(visible), len(source))
+            self._hydrate_covers_async(visible)
             return
         cat = self._active_category
         if cat == "radio":
             radios = self.audiophile_radios(lossless_only=self._radio_flac_only)
+            self._source_items = list(radios)
             self.album_model.set_items(radios)
+            self._sync_spec_filter_ui(len(radios), len(radios))
             return
         if cat == "latest":
             items = list(self._showcase)
@@ -1937,8 +2127,11 @@ class CnHifiStandalonePage(QWidget):
             items = [a for a in self._showcase if a.codec == "dsd" or "DSD" in a.spec_badge.upper()]
         else:
             items = [a for a in self._showcase if a.category == cat] or list(self._showcase)
-        self.album_model.set_items(items)
-        self._hydrate_covers_async(items)
+        self._source_items = list(items)
+        visible = self._filter_items_by_spec(items, self._active_spec_filter)
+        self.album_model.set_items(visible)
+        self._sync_spec_filter_ui(len(visible), len(items))
+        self._hydrate_covers_async(visible)
 
     def _hydrate_covers_async(self, items: list[Any], *, force: bool = False) -> None:
         """Fetch real high-res album covers via music_artwork (with iTunes/Apple Music 600px fallback)."""
@@ -2367,6 +2560,12 @@ class CnHifiStandalonePage(QWidget):
         if hasattr(self, "radio_now_lbl"):
             self.radio_now_lbl.setText(detail_status)
 
+        radio_sr = max(0, int(getattr(eff_station, "sample_rate", 44100) or 44100))
+        radio_bd = max(0, int(getattr(eff_station, "bit_depth", 16) or 16))
+        radio_spec = cnhifi_item_audio_spec(eff_station)
+        radio_is_dsd = bool(radio_spec.get("is_dsd", False))
+        radio_tier = str(radio_spec.get("spec_tier") or "lossless_cd")
+
         payload: dict[str, Any] = {
             "title": title,
             "artist": broadcaster,
@@ -2376,8 +2575,12 @@ class CnHifiStandalonePage(QWidget):
             "raw_local_path": "",
             "cover_url": cov_url,
             "spec_badge": encoding,
+            "spec_tier": radio_tier,
             "encoding": encoding,
             "codec": codec,
+            "sample_rate": radio_sr,
+            "bit_depth": radio_bd,
+            "is_dsd": radio_is_dsd,
             "lossless": lossless,
             "quality_tier": "lossless" if lossless else "exhigh",
             "duration_s": 0,
@@ -2407,7 +2610,30 @@ class CnHifiStandalonePage(QWidget):
             "end_ms": 0,
             "cue_path": "",
         }
+        hifi_payload: dict[str, Any] = {
+            "url": chosen_url,
+            "local_path": "",
+            "raw_local_path": "",
+            "title": title,
+            "artist": broadcaster,
+            "album": "24/7 无损发烧电台",
+            "cover_url": cov_url,
+            "spec_badge": encoding,
+            "spec_tier": radio_tier,
+            "codec": codec,
+            "sample_rate": radio_sr,
+            "bit_depth": radio_bd,
+            "is_dsd": radio_is_dsd,
+            "start_ms": 0,
+            "end_ms": 0,
+            "duration_s": 0,
+            "track_index": 0,
+            "is_live_radio": True,
+            "station_id": sid,
+            "cnhifi_ref": payload["cnhifi_ref"],
+        }
         self.play_stream_requested.emit(payload)
+        self.play_in_hifi_engine_requested.emit(hifi_payload)
         return payload
 
     def handle_radio_stream_error(self, failed_url: str = "") -> dict[str, Any] | None:
@@ -2968,6 +3194,8 @@ class CnHifiStandalonePage(QWidget):
             artist_override=tr_perf,
             spec_badge=spec,
             codec=codec,
+            sample_rate=int(res.get("sample_rate") or getattr(q, "sample_rate", 0) or 0),
+            bit_depth=int(res.get("bit_depth") or getattr(q, "bit_depth", 0) or 0),
             quality_tier="lossless",
             duration_s=dur_s,
             cue_tracks=res.get("cue_tracks") if isinstance(res.get("cue_tracks"), list) else None,
@@ -3690,6 +3918,8 @@ class CnHifiStandalonePage(QWidget):
             title_override=tr_title,
             spec_badge=spec_badge,
             codec=codec,
+            sample_rate=int(res.get("sample_rate") or getattr(q, "sample_rate", 0) or 0),
+            bit_depth=int(res.get("bit_depth") or getattr(q, "bit_depth", 0) or 0),
             quality_tier=tier,
             duration_s=want_dur if mode != "audition_fallback" else 0,
             preferred_platforms=preferred_platforms,
@@ -3742,6 +3972,88 @@ class CnHifiStandalonePage(QWidget):
             else:
                 self.detail_view.set_status(f"正在播放：{display_title}（高解析流）", tone="accent")
 
+    def trigger_hifi_engine_playback(
+        self,
+        detail: Any = None,
+        track_index: int = 0,
+        *,
+        url: str = "",
+        start_ms: int = 0,
+        end_ms: int = 0,
+    ) -> dict[str, Any] | None:
+        """Trigger HiFi engine playback handoff on a CNHiFi track/album while preserving existing callbacks."""
+        if isinstance(detail, dict):
+            track_url = str(url or detail.get("url") or detail.get("local_path") or "").strip()
+            if not track_url:
+                return None
+            spec_info = cnhifi_item_audio_spec(detail)
+            title = str(detail.get("title") or detail.get("album") or "CNHiFi Hi-Res").strip()
+            artist = str(detail.get("artist") or "").strip()
+            album = str(detail.get("album") or "").strip()
+            cover_url = str(detail.get("cover_url") or "").strip()
+            spec_badge = str(detail.get("spec_badge") or spec_info["spec_badge"] or "HI-RES").strip()
+            sr = int(detail.get("sample_rate") or detail.get("sample_rate_hz") or spec_info["sample_rate_hz"] or 44100)
+            bd = int(detail.get("bit_depth") or spec_info["bit_depth"] or 16)
+            is_dsd_val = bool(detail.get("is_dsd")) if "is_dsd" in detail else bool(spec_info["is_dsd"])
+            if is_dsd_val:
+                bd = 1
+            s_ms = max(0, int(start_ms or detail.get("start_ms") or detail.get("cue_start_ms") or 0))
+            e_ms = max(0, int(end_ms or detail.get("end_ms") or detail.get("cue_end_ms") or 0))
+            codec = str(detail.get("codec") or spec_info.get("codec") or ("DSD" if is_dsd_val else "FLAC")).upper()
+            stub = SimpleNamespace(
+                item_id=str(detail.get("item_id") or ""),
+                title=album or title,
+                artist=artist,
+                cover_url=cover_url,
+                source_url=str(detail.get("source_url") or ""),
+                spec_badge=spec_badge,
+                tracks=(),
+            )
+            return self._emit_play_payload(
+                stub,
+                track_index=int(track_index),
+                url=track_url,
+                local_path=str(detail.get("local_path") or ""),
+                raw_local_path=str(detail.get("raw_local_path") or detail.get("local_path") or ""),
+                title_override=title,
+                artist_override=artist,
+                spec_badge=spec_badge,
+                codec=codec,
+                sample_rate=sr,
+                bit_depth=bd,
+                is_dsd=is_dsd_val,
+                quality_tier=str(detail.get("quality_tier") or self._preferred_quality),
+                duration_s=max(0, int(detail.get("duration_s") or 0)),
+                cover_url_override=cover_url,
+                cue_start_ms=s_ms,
+                cue_end_ms=e_ms,
+            )
+
+        cur = detail if detail is not None else self.detail_view.current_detail()
+        if cur is None:
+            return None
+        if isinstance(cur, AudiophileRadioStation) or bool(getattr(cur, "is_radio", False)):
+            return self.play_audiophile_radio(cur, stream_url=url)
+        direct_url = str(url or "").strip()
+        if direct_url:
+            spec_info = cnhifi_item_audio_spec(cur)
+            codec = str(spec_info.get("codec") or ("DSD" if spec_info["is_dsd"] else "FLAC")).upper()
+            return self._emit_play_payload(
+                cur,
+                track_index=int(track_index),
+                url=direct_url,
+                spec_badge=str(getattr(cur, "spec_badge", "") or spec_info["spec_badge"]),
+                codec=codec,
+                sample_rate=int(spec_info["sample_rate_hz"]),
+                bit_depth=int(spec_info["bit_depth"]),
+                is_dsd=bool(spec_info["is_dsd"]),
+                quality_tier=self._preferred_quality,
+                cue_start_ms=max(0, int(start_ms or 0)),
+                cue_end_ms=max(0, int(end_ms or 0)),
+            )
+        self._on_detail_play_highest(cur, int(track_index))
+        return None
+
     def _emit_play_payload(
         self,
         detail: Any,
@@ -3754,6 +4066,9 @@ class CnHifiStandalonePage(QWidget):
         artist_override: str = "",
         spec_badge: str = "",
         codec: str = "FLAC",
+        sample_rate: int = 0,
+        bit_depth: int = 0,
+        is_dsd: bool | None = None,
         quality_tier: str = "lossless",
         duration_s: int = 0,
         cover_url_override: str = "",
@@ -3777,9 +4092,68 @@ class CnHifiStandalonePage(QWidget):
         album_url = str(getattr(detail, "source_url", "") or "")
         item_id = str(getattr(detail, "item_id", "") or "")
         eff_spec = spec_badge or str(getattr(detail, "spec_badge", "") or "HI-RES")
+        eff_codec = str(codec or "FLAC").upper()
+        eff_quality_tier = _normalize_quality_tier(quality_tier)
         eff_dur = max(0, int(duration_s or 0))
         norm_start_ms = max(0, int(cue_start_ms or 0))
         norm_end_ms = max(0, int(cue_end_ms or 0))
+
+        # Resolve accurate sample_rate, bit_depth, is_dsd for HiFi engine handoff
+        is_preview_lossy = (
+            eff_codec in ("MP3", "AAC")
+            and eff_quality_tier == "exhigh"
+            and any(tok in eff_spec for tok in ("试听", "流畅"))
+        )
+        if is_preview_lossy:
+            eff_is_dsd = False
+            eff_sample_rate = max(0, int(sample_rate or 0)) or 44100
+            eff_bit_depth = max(0, int(bit_depth or 0)) or 16
+            eff_spec_tier = "lossless_cd"
+        else:
+            q_obj = getattr(detail, "quality", None)
+            q_sr = int(getattr(q_obj, "sample_rate", 0) or 0) if q_obj is not None else 0
+            q_bd = int(getattr(q_obj, "bit_depth", 0) or 0) if q_obj is not None else 0
+            detail_sr = int(getattr(detail, "sample_rate", 0) or 0)
+            detail_bd = int(getattr(detail, "bit_depth", 0) or 0)
+            spec_ctx = " ".join(
+                p
+                for p in (
+                    eff_spec,
+                    eff_codec,
+                    str(getattr(detail, "spec_badge", "") or ""),
+                    str(getattr(detail, "release_info", "") or ""),
+                )
+                if p
+            )
+            spec_info = extract_cnhifi_audio_spec(f"{title} {album_title}", spec_ctx)
+            explicit_sr = max(0, int(sample_rate or 0))
+            explicit_bd = max(0, int(bit_depth or 0))
+            if is_dsd is not None:
+                eff_is_dsd = bool(is_dsd)
+            else:
+                eff_is_dsd = bool(
+                    spec_info["is_dsd"]
+                    or eff_codec in ("DSD", "DSF", "DFF", "SACD")
+                    or explicit_sr >= 2_500_000
+                    or detail_sr >= 2_500_000
+                )
+            if eff_is_dsd:
+                eff_bit_depth = 1
+                if explicit_sr >= 2_500_000:
+                    eff_sample_rate = explicit_sr
+                elif detail_sr >= 2_500_000:
+                    eff_sample_rate = detail_sr
+                else:
+                    eff_sample_rate = int(spec_info["sample_rate_hz"] or 2_822_400)
+                eff_spec_tier = "dsd"
+            else:
+                eff_sample_rate = explicit_sr or q_sr or detail_sr or int(spec_info["sample_rate_hz"] or 44100)
+                eff_bit_depth = explicit_bd or q_bd or detail_bd or int(spec_info["bit_depth"] or 16)
+                eff_spec_tier = (
+                    "hires_24bit"
+                    if (eff_bit_depth >= 24 or eff_sample_rate >= 88_200)
+                    else str(spec_info["spec_tier"] or "lossless_cd")
+                )
 
         def _make_ref(t_idx: int, t_title: str, t_dur: int, t_spec: str) -> dict[str, Any]:
             return {
@@ -3809,6 +4183,7 @@ class CnHifiStandalonePage(QWidget):
                 }
             )
 
+        cnhifi_ref = _make_ref(track_index, title, eff_dur, eff_spec)
         payload = {
             "title": title,
             "artist": artist_name,
@@ -3818,13 +4193,17 @@ class CnHifiStandalonePage(QWidget):
             "raw_local_path": str(raw_local_path or local_path or ""),
             "cover_url": cov_url,
             "spec_badge": eff_spec,
-            "codec": str(codec or "FLAC").upper(),
-            "quality_tier": _normalize_quality_tier(quality_tier),
+            "spec_tier": eff_spec_tier,
+            "codec": eff_codec,
+            "sample_rate": eff_sample_rate,
+            "bit_depth": eff_bit_depth,
+            "is_dsd": eff_is_dsd,
+            "quality_tier": eff_quality_tier,
             "duration_s": eff_dur,
             "track_index": int(track_index),
             "album_detail": detail,
             "preferred_platforms": tuple(preferred_platforms),
-            "cnhifi_ref": _make_ref(track_index, title, eff_dur, eff_spec),
+            "cnhifi_ref": cnhifi_ref,
             "album_tracks": album_tracks_payload,
             "cue_tracks": list(cue_tracks) if cue_tracks else [],
             "cue_start_ms": norm_start_ms,
@@ -3834,7 +4213,30 @@ class CnHifiStandalonePage(QWidget):
             "cue_path": str(cue_path or ""),
             "enqueue_album": bool(enqueue_album),
         }
+        hifi_payload: dict[str, Any] = {
+            "url": url,
+            "local_path": str(local_path or ""),
+            "raw_local_path": str(raw_local_path or local_path or ""),
+            "title": title,
+            "artist": artist_name,
+            "album": album_title,
+            "cover_url": cov_url,
+            "spec_badge": eff_spec,
+            "spec_tier": eff_spec_tier,
+            "codec": eff_codec,
+            "sample_rate": eff_sample_rate,
+            "bit_depth": eff_bit_depth,
+            "is_dsd": eff_is_dsd,
+            "start_ms": norm_start_ms,
+            "end_ms": norm_end_ms,
+            "duration_s": eff_dur,
+            "track_index": int(track_index),
+            "quality_tier": eff_quality_tier,
+            "enqueue_album": bool(enqueue_album),
+            "cnhifi_ref": cnhifi_ref,
+        }
         self.play_stream_requested.emit(payload)
+        self.play_in_hifi_engine_requested.emit(hifi_payload)
         return payload
 
     def _on_detail_audition(self, detail: Any) -> None:
@@ -3902,6 +4304,7 @@ __all__ = [
     "BUILTIN_AUDIOPHILE_RADIOS",
     "CNHIFI_CATEGORIES",
     "CNHIFI_QUALITY_TIERS",
+    "CNHIFI_SPEC_FILTERS",
     "CnHifiStandalonePage",
     "format_lossless_spec_pill",
 ]
