@@ -752,6 +752,72 @@ class MusicLibraryStore:
                     c,
                     "CREATE INDEX IF NOT EXISTS idx_user_playlist_tracks_pos ON user_playlist_tracks(playlist_id, position ASC, added_at ASC)",
                 )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS music_taste_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        track_id TEXT,
+                        title TEXT,
+                        artist TEXT,
+                        album TEXT,
+                        genre_ids TEXT,
+                        event_type TEXT,
+                        played_ms INTEGER,
+                        duration_ms INTEGER,
+                        quality_tier TEXT,
+                        weight REAL,
+                        created_at REAL
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_music_taste_events_created ON music_taste_events(created_at DESC)",
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_music_taste_events_track ON music_taste_events(track_id, created_at DESC)",
+                )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS music_genre_bandit_stats (
+                        genre_id TEXT PRIMARY KEY,
+                        alpha REAL NOT NULL DEFAULT 1.5,
+                        beta REAL NOT NULL DEFAULT 1.5,
+                        exposures INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS music_disliked_entities (
+                        entity_key TEXT PRIMARY KEY,
+                        entity_type TEXT,
+                        reason TEXT,
+                        created_at REAL
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS music_cooccurrence (
+                        seed_key TEXT,
+                        neighbor_key TEXT,
+                        weight REAL,
+                        updated_at REAL,
+                        PRIMARY KEY(seed_key, neighbor_key)
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_music_cooccurrence_seed ON music_cooccurrence(seed_key, weight DESC)",
+                )
 
         _retry_locked_op(conn, _create_tables)
 
