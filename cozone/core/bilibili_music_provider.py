@@ -20,13 +20,35 @@ from urllib.parse import urlsplit
 
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .audio_quality import AudioQuality
+from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import MediaCancelled, probe_media
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_PARTS = 8
-MAX_VARIANTS = 4
+MAX_VARIANTS = 6
 MAX_CDNS = 3
+BILI_AUDIO_ID_HIRES_FLAC = 30251
+BILI_AUDIO_ID_DOLBY = 30250
+BILI_AUDIO_ID_320K = 30280
+BILI_AUDIO_ID_132K = 30232
+BILI_AUDIO_ID_64K = 30216
+BILI_AUDIO_QUALITY_HINTS = {
+    BILI_AUDIO_ID_HIRES_FLAC: "Hi-Res FLAC",
+    BILI_AUDIO_ID_DOLBY: "Dolby",
+    BILI_AUDIO_ID_320K: "320k",
+    BILI_AUDIO_ID_132K: "132k",
+    BILI_AUDIO_ID_64K: "64k",
+}
+_AUDIO_STREAM_SPECS = {
+    BILI_AUDIO_ID_HIRES_FLAC: ("hires_flac", "Hi-Res FLAC", "Hi-Res 无损 FLAC", True, "flac", "flac", "audio/flac", 400),
+    BILI_AUDIO_ID_DOLBY: ("dolby", "Dolby", "杜比全景声 Dolby（有损）", False, "eac3", "m4a", "audio/mp4", 300),
+    BILI_AUDIO_ID_320K: ("aac_320k", "320k", "AAC 320k 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 200),
+    BILI_AUDIO_ID_132K: ("aac_132k", "132k", "AAC 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 100),
+    BILI_AUDIO_ID_64K: ("aac_64k", "64k", "AAC 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 50),
+}
 _BVID = re.compile(r"BV1[0-9A-Za-z]{9}\Z", re.ASCII)
+_AAC_CODEC_RE = re.compile(r"mp4a\.40\.(?:2|5|29)")
+_DOLBY_CODEC_RE = re.compile(r"(?:ec-?3|eac-?3|ac-?3|ac-?4|mp4a\.40\.(?:2|5|29))", re.IGNORECASE)
 _PATHS = {"search": "/x/web-interface/search/type", "view": "/x/web-interface/view",
           "playurl": "/x/player/playurl"}
 
@@ -158,16 +180,213 @@ def _page(value, query, limit):
 
 
 def _media_url(value):
-    if not isinstance(value, str) or len(value) > 8192 or any(ord(c) < 33 for c in value):
+    if not isinstance(value, str) or not value or len(value) > 8192 or "\\" in value or any(ord(c) < 33 or ord(c) == 127 for c in value):
         return ""
     try:
         parts = urlsplit(value)
-        if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment:
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.fragment
+        ):
             return ""
-        _ = parts.port
-    except (ValueError, UnicodeError):
+        port = parts.port
+        if port == 0:
+            return ""
+        host = parts.hostname.rstrip(".").lower()
+        if not host or host.endswith(".home.arpa"):
+            return ""
+        validate_public_http_url(value, resolve_dns=False)
+    except (PublicHTTPURLError, ValueError, UnicodeError):
         return ""
     return value
+
+
+def is_safe_public_media_url(value: object) -> bool:
+    """Return True iff ``value`` is a safe public HTTPS media URL (SSRF-validated)."""
+    return bool(_media_url(value))
+
+
+def _row_safe_urls(row: dict) -> list[str]:
+    candidates = [row.get("baseUrl") or row.get("base_url")]
+    backups = row.get("backupUrl") or row.get("backup_url")
+    if isinstance(backups, list):
+        candidates.extend(backups[:MAX_CDNS * 2])
+    safe: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        url = _media_url(raw)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        safe.append(url)
+        if len(safe) >= MAX_CDNS:
+            break
+    return safe
+
+
+def _collect_dash_audio_rows(dash: object) -> list[tuple[dict, int | None]]:
+    """Safely gather candidate DASH audio rows from ``dash.flac``, ``dash.dolby``, and ``dash.audio``."""
+    if not isinstance(dash, dict):
+        return []
+    rows: list[tuple[dict, int | None]] = []
+
+    flac_section = dash.get("flac")
+    if isinstance(flac_section, dict):
+        flac_audio = flac_section.get("audio")
+        if isinstance(flac_audio, dict):
+            rows.append((flac_audio, BILI_AUDIO_ID_HIRES_FLAC))
+        elif isinstance(flac_audio, list):
+            for entry in flac_audio[:8]:
+                if isinstance(entry, dict):
+                    rows.append((entry, BILI_AUDIO_ID_HIRES_FLAC))
+
+    dolby_section = dash.get("dolby")
+    if isinstance(dolby_section, dict):
+        dolby_audio = dolby_section.get("audio")
+        if isinstance(dolby_audio, dict):
+            rows.append((dolby_audio, BILI_AUDIO_ID_DOLBY))
+        elif isinstance(dolby_audio, list):
+            for entry in dolby_audio[:8]:
+                if isinstance(entry, dict):
+                    rows.append((entry, BILI_AUDIO_ID_DOLBY))
+
+    std_audio = dash.get("audio")
+    if isinstance(std_audio, list):
+        for entry in std_audio[:128]:
+            if isinstance(entry, dict):
+                rows.append((entry, None))
+    return rows
+
+
+def _classify_dash_audio_row(row: dict, default_id: int | None = None) -> dict | None:
+    if not isinstance(row, dict):
+        return None
+    if any(_positive_flag(row.get(key)) for key in ("drm", "drmType", "drm_tech_type")):
+        return None
+    raw_id = row.get("id")
+    if raw_id is not None:
+        audio_id = _integer(raw_id, 1)
+        if audio_id is None:
+            return None
+    elif default_id is not None:
+        audio_id = default_id
+    else:
+        return None
+
+    raw_codec = row.get("codecs")
+    if raw_codec is None:
+        raw_codec = ""
+    if not isinstance(raw_codec, str):
+        return None
+    codec_stripped = raw_codec.strip()
+    codec_lower = codec_stripped.lower()
+
+    if audio_id == BILI_AUDIO_ID_HIRES_FLAC:
+        if codec_lower not in ("flac", ""):
+            return None
+        tier, quality_hint, label, lossless, codec_name, fmt, mime, priority = _AUDIO_STREAM_SPECS[BILI_AUDIO_ID_HIRES_FLAC]
+    elif audio_id == BILI_AUDIO_ID_DOLBY:
+        if codec_lower and not _DOLBY_CODEC_RE.fullmatch(codec_lower):
+            return None
+        tier, quality_hint, label, lossless, _def_codec, fmt, mime, priority = _AUDIO_STREAM_SPECS[BILI_AUDIO_ID_DOLBY]
+        if codec_lower in ("ac-3", "ac3"):
+            codec_name = "ac3"
+        elif codec_lower.startswith("mp4a"):
+            codec_name = "aac"
+        else:
+            codec_name = "eac3"
+    else:
+        if not _AAC_CODEC_RE.fullmatch(codec_stripped):
+            return None
+        spec = _AUDIO_STREAM_SPECS.get(audio_id)
+        if spec is not None:
+            tier, quality_hint, label, lossless, codec_name, fmt, mime, priority = spec
+        else:
+            tier, quality_hint, label, lossless, codec_name, fmt, mime, priority = (
+                "aac", "AAC", "AAC 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 10
+            )
+
+    bandwidth = _integer(row.get("bandwidth"), 1, 20000000)
+    return {
+        "id": audio_id,
+        "tier": tier,
+        "quality_hint": quality_hint,
+        "label": label,
+        "codec": codec_name,
+        "raw_codecs": codec_stripped,
+        "format": fmt,
+        "mime": mime,
+        "lossless": lossless,
+        "bandwidth": bandwidth,
+        "priority": priority,
+        "row": row,
+    }
+
+
+def extract_dash_audio_streams(playurl_data: object) -> list[dict]:
+    """Extract & rank public SSRF-validated Bilibili DASH audio streams without crashing on malformed JSON.
+
+    Supports Hi-Res Lossless FLAC (``id == 30251``), Dolby (``id == 30250``),
+    320k AAC (``id == 30280``), and standard AAC tracks from ``dash.flac``,
+    ``dash.dolby``, and ``dash.audio``.
+    """
+    if not isinstance(playurl_data, dict):
+        return []
+    root = playurl_data.get("data") if isinstance(playurl_data.get("data"), dict) else playurl_data
+    dash = root.get("dash") if isinstance(root, dict) and isinstance(root.get("dash"), dict) else (
+        root if isinstance(root, dict) and any(k in root for k in ("audio", "flac", "dolby")) else None
+    )
+    if not isinstance(dash, dict):
+        return []
+    if isinstance(dash.get("audio"), list) and len(dash["audio"]) > 128:
+        return []
+
+    classified: list[dict] = []
+    for row, default_id in _collect_dash_audio_rows(dash):
+        info = _classify_dash_audio_row(row, default_id=default_id)
+        if info is None:
+            continue
+        urls = _row_safe_urls(row)
+        if not urls:
+            continue
+        classified.append({
+            "id": info["id"],
+            "tier": info["tier"],
+            "quality_hint": info["quality_hint"],
+            "label": info["label"],
+            "codec": info["codec"],
+            "raw_codecs": info["raw_codecs"],
+            "format": info["format"],
+            "mime": info["mime"],
+            "lossless": info["lossless"],
+            "bandwidth": info["bandwidth"],
+            "priority": info["priority"],
+            "base_url": urls[0],
+            "backup_urls": tuple(urls[1:]),
+            "urls": tuple(urls),
+        })
+
+    classified.sort(key=lambda item: (item["priority"], item["bandwidth"] or 0), reverse=True)
+    deduped: list[dict] = []
+    seen_ids: set[int] = set()
+    for item in classified:
+        if item["id"] in seen_ids:
+            continue
+        seen_ids.add(item["id"])
+        item_out = {k: v for k, v in item.items() if k != "priority"}
+        deduped.append(item_out)
+        if len(deduped) >= MAX_VARIANTS:
+            break
+    return deduped
+
+
+def detect_bilibili_audio_quality_hint(playurl_data: object) -> str:
+    """Return the highest detected safe Bilibili DASH audio quality hint (e.g. ``Hi-Res FLAC``, ``Dolby``, ``320k``)."""
+    streams = extract_dash_audio_streams(playurl_data)
+    return streams[0]["quality_hint"] if streams else ""
 
 
 class BilibiliMusicProvider:
@@ -265,26 +484,20 @@ class BilibiliMusicProvider:
                               availability=status, source_url=item.source_url, note=note,
                               recording_id=recording_id)
 
-    def _reachable(self, row, *, deadline, cancel, proxy):
-        urls = [row.get("baseUrl") or row.get("base_url")]
-        backups = row.get("backupUrl") or row.get("backup_url") or []
-        if isinstance(backups, list):
-            urls.extend(backups[:MAX_CDNS])
-        seen = set()
-        for raw in urls:
-            url = _media_url(raw)
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            if len(seen) > MAX_CDNS:
-                break
+    def _reachable_with_container(self, row, *, deadline, cancel, proxy, allow_flac=False):
+        urls = _row_safe_urls(row)
+        for url in urls:
             try:
                 response = self._probe(url, referer="https://www.bilibili.com/", cancel=cancel,
                                        timeout=min(8, _remaining(deadline, cancel)), proxy=proxy)
                 _remaining(deadline, cancel)
-                if (response.status == 200 and isinstance(response.prefix, bytes) and len(response.prefix) >= 12
-                        and response.prefix[4:8] == b"ftyp" and response.total_bytes != 0):
-                    return url, response.total_bytes
+                prefix = getattr(response, "prefix", None)
+                total = getattr(response, "total_bytes", None)
+                if getattr(response, "status", None) == 200 and isinstance(prefix, bytes) and total != 0:
+                    if allow_flac and len(prefix) >= 4 and prefix[:4] == b"fLaC":
+                        return url, total, "flac"
+                    if len(prefix) >= 12 and prefix[4:8] == b"ftyp":
+                        return url, total, "m4a"
             except MediaCancelled:
                 raise
             except Exception as error:
@@ -292,7 +505,13 @@ class BilibiliMusicProvider:
                     raise
                 _remaining(deadline, cancel)
                 continue
-        return "", None
+        return "", None, ""
+
+    def _reachable(self, row, *, deadline, cancel, proxy, allow_flac=False):
+        url, total, _container = self._reachable_with_container(
+            row, deadline=deadline, cancel=cancel, proxy=proxy, allow_flac=allow_flac
+        )
+        return url, total
 
     def detail(self, item, *, cancel=None, timeout=25, proxy=None):
         if (not isinstance(item, CatalogItem) or item.provider_id != self.info.id or item.kind != "music"
@@ -346,40 +565,84 @@ class BilibiliMusicProvider:
                                                  "来源未提供可确认完整时长的音轨", recording_id=recording))
                 continue
             dash = data.get("dash")
-            audio = dash.get("audio") if isinstance(dash, dict) else None
-            if not isinstance(audio, list) or len(audio) > 128:
+            raw_audio = dash.get("audio") if isinstance(dash, dict) else None
+            if not isinstance(dash, dict) or (isinstance(raw_audio, list) and len(raw_audio) > 128):
                 options.append(self._unavailable(item, f"p{index}-noaudio", title, "unavailable",
                                                  "来源未提供独立可保存的公开音轨", recording_id=recording))
                 continue
+            raw_candidates = _collect_dash_audio_rows(dash)
+            if not raw_candidates:
+                options.append(self._unavailable(item, f"p{index}-noaudio", title, "unavailable",
+                                                 "来源未提供独立可保存的公开音轨", recording_id=recording))
+                continue
+            classified = []
+            for row, default_id in raw_candidates:
+                info = _classify_dash_audio_row(row, default_id=default_id)
+                if info is not None:
+                    classified.append(info)
+            classified.sort(key=lambda entry: (entry["priority"], entry["bandwidth"] or 0), reverse=True)
             seen_audio = set()
-            variants = sorted((row for row in audio if isinstance(row, dict)),
-                              key=lambda row: _integer(row.get("bandwidth")) or 0, reverse=True)
-            for row in variants:
-                audio_id = _integer(row.get("id"), 1)
-                codec = row.get("codecs", "")
-                if (audio_id is None or audio_id in seen_audio or len(seen_audio) >= MAX_VARIANTS
-                        or not isinstance(codec, str) or not re.fullmatch(r"mp4a\.40\.(?:2|5|29)", codec)
-                        or any(_positive_flag(row.get(key)) for key in ("drm", "drmType", "drm_tech_type"))):
+            for entry in classified:
+                audio_id = entry["id"]
+                if audio_id in seen_audio or len(seen_audio) >= MAX_VARIANTS:
                     continue
                 seen_audio.add(audio_id)
+                is_flac = audio_id == BILI_AUDIO_ID_HIRES_FLAC
                 try:
-                    url, size = self._reachable(row, deadline=deadline, cancel=cancel, proxy=proxy)
+                    url, size, detected_container = self._reachable_with_container(
+                        entry["row"], deadline=deadline, cancel=cancel, proxy=proxy, allow_flac=is_flac
+                    )
                 except BilibiliMusicError:
                     if not any(option.downloadable for option in options):
                         raise
                     return tuple(replace(option, note=option.note + " 部分音轨未在本次时限内完成检查，已保留已确认版本。")
                                  for option in options)
-                note = "来源原始AAC音轨（有损）；保留原字节，不转换升格。许可与完整内容以来源作品为准。"
+                if is_flac:
+                    container = detected_container or "flac"
+                    fmt = "flac"
+                    mime = "audio/flac" if container == "flac" else "audio/mp4"
+                    note = "来源 Hi-Res 无损 FLAC 音轨；保留原字节，保存时按实际文件头核验。许可与完整内容以来源作品为准。"
+                elif audio_id == BILI_AUDIO_ID_DOLBY:
+                    container = "m4a"
+                    fmt = "m4a"
+                    mime = "audio/mp4"
+                    note = "来源杜比音轨（有损）；保留原字节，不转换升格。许可与完整内容以来源作品为准。"
+                else:
+                    container = "m4a"
+                    fmt = "m4a"
+                    mime = "audio/mp4"
+                    note = "来源原始AAC音轨（有损）；保留原字节，不转换升格。许可与完整内容以来源作品为准。"
                 if not url:
                     note = "已检查来源提供的音轨地址，当前不可达；请重新读取详情或选择其他来源。"
-                options.append(DownloadOption(self.info.id, item.item_id, f"cid{cid}-audio-{audio_id}",
-                    title=title, url=url, format="m4a", mime="audio/mp4", size_bytes=size,
-                    quality=AudioQuality(codec="aac", container="m4a", lossless=False, verified=False,
-                                         bitrate=_integer(row.get("bandwidth"), 1, 20000000), label="AAC 原始音轨（有损）"),
-                    availability="public" if url else "unavailable", source_url=item.source_url,
-                    is_original=True, evidence=("bilibili:anonymous-public-audio",
-                        "cdn:advertised-and-anonymously-probed" if url else "cdn:no-verified-candidate"),
-                    note=note, recording_id=recording))
+                options.append(DownloadOption(
+                    self.info.id,
+                    item.item_id,
+                    f"cid{cid}-audio-{audio_id}",
+                    title=title,
+                    url=url,
+                    format=fmt,
+                    mime=mime,
+                    size_bytes=size,
+                    quality=AudioQuality(
+                        codec=entry["codec"],
+                        container=container,
+                        lossless=entry["lossless"],
+                        verified=False,
+                        bitrate=entry["bandwidth"],
+                        label=entry["label"],
+                    ),
+                    availability="public" if url else "unavailable",
+                    source_url=item.source_url,
+                    is_original=True,
+                    evidence=(
+                        "bilibili:anonymous-public-audio",
+                        f"bilibili:audio-id:{audio_id}",
+                        f"bilibili:quality-hint:{entry['quality_hint']}",
+                        "cdn:advertised-and-anonymously-probed" if url else "cdn:no-verified-candidate",
+                    ),
+                    note=note,
+                    recording_id=recording,
+                ))
         if not options:
             return (self._unavailable(item, "no-supported-audio", item.title, "unavailable",
                                       "来源未提供当前可确认的完整AAC音轨"),)
@@ -394,4 +657,16 @@ class BilibiliMusicProvider:
             client.close()
 
 
-__all__ = ["BilibiliMusicProvider", "BilibiliMusicError"]
+__all__ = [
+    "BILI_AUDIO_ID_132K",
+    "BILI_AUDIO_ID_320K",
+    "BILI_AUDIO_ID_64K",
+    "BILI_AUDIO_ID_DOLBY",
+    "BILI_AUDIO_ID_HIRES_FLAC",
+    "BILI_AUDIO_QUALITY_HINTS",
+    "BilibiliMusicError",
+    "BilibiliMusicProvider",
+    "detect_bilibili_audio_quality_hint",
+    "extract_dash_audio_streams",
+    "is_safe_public_media_url",
+]
