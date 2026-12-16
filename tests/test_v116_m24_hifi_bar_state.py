@@ -45,6 +45,7 @@ from cozone.core.music_playback import (
 from cozone.gui.studio.music_hifi_bar_widget import (
     DEFAULT_HIFI_PILL_TOOLTIP,
     IDLE_HIFI_PILL_TEXT,
+    STANDBY_HIFI_PILL_TEXT,
     HiFiStatusBarPill,
     format_hifi_pill_state,
     format_rate_depth,
@@ -366,10 +367,10 @@ def test_pill_state_formatting_bit_perfect_dop_shared_dsp_idle(app: QApplication
             False,
             sample_rate=96000,
             bit_depth=24,
-            dsp_preset_label="HD 490 PRO",
+            dsp_preset_label="天鹅绒校准",
         )
         assert pill.signal_kind == "dsp"
-        assert pill.text() == "● DSP · HD 490 PRO · 96k/24b"
+        assert pill.text() == "● DSP · 天鹅绒校准 · 96k/24b"
 
         # Long DSP preset label gets clean ellipsis truncation
         kind_long, txt_long = format_hifi_pill_state(
@@ -377,7 +378,7 @@ def test_pill_state_formatting_bit_perfect_dop_shared_dsp_idle(app: QApplication
             False,
             96000,
             24,
-            dsp_preset_label="HD 490 PRO 天鹅绒制作耳罩参考曲线",
+            dsp_preset_label="开放式监听天鹅绒耳罩声学校准参考曲线",
         )
         assert kind_long == "dsp"
         assert txt_long.startswith("● DSP · ") and "…" in txt_long and txt_long.endswith("· 96k/24b")
@@ -386,6 +387,107 @@ def test_pill_state_formatting_bit_perfect_dop_shared_dsp_idle(app: QApplication
         pill.set_signal_state("idle", False)
         assert pill.signal_kind == "idle"
         assert pill.text() == "HiFi 控制台"
+    finally:
+        _cleanup_widget(pill)
+
+
+def test_pill_set_standby_state_and_update_telemetry_clear_stale_bit_perfect(app: QApplication) -> None:
+    """Stopping playback, resolving a track, or hitting a playback error immediately clears Bit-Perfect."""
+    pill = HiFiStatusBarPill()
+    try:
+        # 1) Active Bit-Perfect · 44.1k/16b badge
+        pill.update_telemetry(
+            {
+                "transport_mode": "wasapi_exclusive",
+                "bit_perfect": True,
+                "sample_rate": 44100,
+                "bit_depth": 16,
+                "active": True,
+                "playing": True,
+            }
+        )
+        assert pill.signal_kind == "bit_perfect"
+        assert pill.text() == "● Bit-Perfect · 44.1k/16b"
+        assert pill.signal_state["bit_perfect"] is True
+
+        # 2) Direct set_standby_state default -> immediately clears Bit-Perfect & sample rate
+        pill.set_standby_state()
+        assert pill.signal_kind == "standby"
+        assert pill.text() == STANDBY_HIFI_PILL_TEXT == "HiFi 待机"
+        assert "Bit-Perfect" not in pill.text()
+        assert "44.1k" not in pill.text()
+        assert pill.signal_state["bit_perfect"] is False
+        assert pill.signal_state["sample_rate"] == 0
+        assert pill.signal_state["active"] is False
+
+        # 3) Resolving new track state
+        pill.set_signal_state("wasapi_exclusive", True, sample_rate=44100, bit_depth=16)
+        assert pill.signal_kind == "bit_perfect"
+        pill.set_standby_state("音源解析中")
+        assert pill.signal_kind == "standby"
+        assert pill.text() == "音源解析中"
+        assert "Bit-Perfect" not in pill.text()
+
+        # 4) Playback error state -> immediately clears Bit-Perfect and enters calm error tone
+        pill.set_signal_state("wasapi_exclusive", True, sample_rate=44100, bit_depth=16)
+        pill.set_standby_state("待重试", error=True)
+        assert pill.signal_kind == "error"
+        assert pill.text() == "待重试"
+        assert "Bit-Perfect" not in pill.text()
+        assert pill.signal_state["error"] is True
+        assert pill.signal_state["bit_perfect"] is False
+
+        # 5) update_telemetry with active=False clears stale Bit-Perfect even if stale rate passed
+        pill.set_signal_state("wasapi_exclusive", True, sample_rate=44100, bit_depth=16)
+        pill.update_telemetry(
+            mode="wasapi_exclusive",
+            bit_perfect=True,
+            sample_rate=44100,
+            bit_depth=16,
+            active=False,
+        )
+        assert pill.signal_kind == "standby"
+        assert pill.text() == "HiFi 待机"
+        assert "Bit-Perfect" not in pill.text()
+
+        # 6) update_telemetry with playing=False (dict) clears stale Bit-Perfect
+        pill.set_signal_state("wasapi_exclusive", True, sample_rate=96000, bit_depth=24)
+        pill.update_telemetry(
+            {
+                "mode": "wasapi_exclusive",
+                "bit_perfect": True,
+                "sample_rate": 96000,
+                "bit_depth": 24,
+                "playing": False,
+                "standby_text": "音源解析中",
+            }
+        )
+        assert pill.signal_kind == "standby"
+        assert pill.text() == "音源解析中"
+        assert pill.signal_state["bit_perfect"] is False
+
+        # 7) update_telemetry with bit_perfect=False and no active stream clears stale Bit-Perfect
+        pill.set_signal_state("wasapi_exclusive", True, sample_rate=44100, bit_depth=16)
+        pill.update_telemetry(bit_perfect=False)
+        assert pill.signal_kind == "standby"
+        assert pill.text() == "HiFi 待机"
+        assert "Bit-Perfect" not in pill.text()
+
+        # 8) update_telemetry with bit_perfect=False + live shared Hi-Res stream transitions cleanly
+        pill.update_telemetry(
+            mode="wasapi_shared_hifi",
+            bit_perfect=False,
+            sample_rate=48000,
+            bit_depth=24,
+            active=True,
+        )
+        assert pill.signal_kind == "shared_hires"
+        assert pill.text() == "● Hi-Res · 48k/24b"
+
+        # 9) update_telemetry with error=True enters retry state
+        pill.update_telemetry({"error": True, "text": "待重试"})
+        assert pill.signal_kind == "error"
+        assert pill.text() == "待重试"
     finally:
         _cleanup_widget(pill)
 
@@ -409,7 +511,7 @@ def test_pill_four_themes_wcag_contrast_all_states(app: QApplication) -> None:
         ("wasapi_exclusive", True, 96000, 24, "", ""),
         ("wasapi_exclusive", True, 176400, 24, "DSD64", ""),
         ("wasapi_shared_hifi", False, 48000, 24, "", ""),
-        ("wasapi_exclusive", False, 96000, 24, "", "HD 490 PRO"),
+        ("wasapi_exclusive", False, 96000, 24, "", "天鹅绒校准"),
         ("qt_multimedia", False, 44100, 16, "", ""),
     )
     pill = HiFiStatusBarPill()
@@ -430,6 +532,15 @@ def test_pill_four_themes_wcag_contrast_all_states(app: QApplication) -> None:
                 assert wcag_contrast_ratio(fg, hover_bg) >= 4.5, (theme_key, pill.signal_kind, fg, hover_bg)
                 assert wcag_contrast_ratio(fg, pressed_bg) >= 4.5, (theme_key, pill.signal_kind, fg, pressed_bg)
                 assert wcag_contrast_ratio(dot, bg) >= 4.5, (theme_key, pill.signal_kind, dot, bg)
+
+            # Verify calm standby & error states also pass WCAG >= 4.5:1 across all 4 themes
+            for standby_txt, is_err in (("HiFi 待机", False), ("音源解析中", False), ("待重试", True)):
+                pill.set_standby_state(standby_txt, error=is_err)
+                colors = pill.resolved_colors()
+                assert wcag_contrast_ratio(colors["fg"], colors["bg"]) >= 4.5, (theme_key, pill.signal_kind)
+                assert wcag_contrast_ratio(colors["fg"], colors["hover_bg"]) >= 4.5, (theme_key, pill.signal_kind)
+                assert wcag_contrast_ratio(colors["fg"], colors["pressed_bg"]) >= 4.5, (theme_key, pill.signal_kind)
+                assert wcag_contrast_ratio(colors["dot"], colors["bg"]) >= 4.5, (theme_key, pill.signal_kind)
     finally:
         studio_theme.apply("obsidian", app=app)
         _cleanup_widget(pill)
@@ -475,7 +586,7 @@ def test_pill_high_dpi_zero_vertical_clip(
             ("wasapi_exclusive", True, 96000, 24, "", ""),
             ("wasapi_exclusive", True, 176400, 24, "DSD64", ""),
             ("wasapi_shared_hifi", False, 48000, 24, "", ""),
-            ("wasapi_exclusive", False, 96000, 24, "", "HD 490 PRO"),
+            ("wasapi_exclusive", False, 96000, 24, "", "天鹅绒校准"),
         ):
             pill.set_signal_state(*args)
             pill.resize(pill.sizeHint())
@@ -489,6 +600,13 @@ def test_pill_high_dpi_zero_vertical_clip(
             assert pill.minimumHeight() >= req_h
             assert pill.height() >= req_h
             assert pill.sizeHint().height() >= req_h
+
+        for txt, err in (("HiFi 待机", False), ("音源解析中", False), ("待重试", True)):
+            pill.set_standby_state(txt, error=err)
+            pill.resize(pill.sizeHint())
+            pill.show()
+            QApplication.processEvents()
+            assert all(pill.verify_no_clip().values()), f"DPI {dpi_label} standby clip failure: {txt}"
     finally:
         _cleanup_widget(pill)
 
@@ -585,6 +703,7 @@ def test_zero_hex_literals_and_tooltip_length_guard() -> None:
 
     assert DEFAULT_HIFI_PILL_TOOLTIP == "打开 HiFi 声学控制台"
     assert len(re.sub(r"\s+", "", DEFAULT_HIFI_PILL_TOOLTIP)) <= 20
+    assert not re.search(r"HD\s*490|490\s*PRO|HD490|TA-22|xDuoo", src)
 
 
 def _build_hifibar_showcase(app: QApplication, theme_key: str) -> QWidget:
@@ -673,7 +792,7 @@ def _build_hifibar_showcase(app: QApplication, theme_key: str) -> QWidget:
         ("wasapi_exclusive", True, 96000, 24, "", ""),
         ("wasapi_exclusive", True, 176400, 24, "DSD64", ""),
         ("wasapi_shared_hifi", False, 48000, 24, "", ""),
-        ("wasapi_exclusive", False, 96000, 24, "", "HD 490 PRO"),
+        ("wasapi_exclusive", False, 96000, 24, "", "天鹅绒校准"),
         ("idle", False, 0, 0, "", ""),
     )
     for mode, bp, sr, bd, dsd, dsp in specs:

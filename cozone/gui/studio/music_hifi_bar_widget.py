@@ -1,6 +1,7 @@
 """Bottom player bar HiFi signal-purity telemetry capsule widget."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
@@ -13,10 +14,29 @@ from .widgets import _bind_theme_changed
 
 DEFAULT_HIFI_PILL_TOOLTIP = "打开 HiFi 声学控制台"
 IDLE_HIFI_PILL_TEXT = "HiFi 控制台"
+STANDBY_HIFI_PILL_TEXT = "HiFi 待机"
 _BYPASS_DSP_LABELS = frozenset({"", "bypass", "bit_perfect_bypass", "off", "none"})
 _IDLE_MODES = frozenset({"", "idle", "stopped", "none"})
+_STANDBY_MODES = frozenset({"standby", "stopped", "paused"})
+_RESOLVING_MODES = frozenset({"resolving", "loading", "buffering", "connecting"})
+_ERROR_MODES = frozenset({"error", "failed", "retry"})
 _DOP_MODES = frozenset({"dop", "dsd", "wasapi_dop"})
 _SHARED_HIFI_MODES = frozenset({"wasapi_shared_hifi", "wasapi_shared", "shared", "hires"})
+
+
+def _pick_telemetry_field(obj: Any, *keys: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        for k in keys:
+            if k in obj and obj[k] is not None:
+                return obj[k]
+        return default
+    for k in keys:
+        val = getattr(obj, k, None)
+        if val is not None:
+            return val
+    return default
 
 
 def format_rate_depth(sample_rate: int = 0, bit_depth: int = 0) -> str:
@@ -71,9 +91,21 @@ def format_hifi_pill_state(
     except (TypeError, ValueError):
         bd = 0
 
+    if norm_mode in _ERROR_MODES:
+        return ("error", "待重试")
+
+    if norm_mode in _RESOLVING_MODES:
+        return ("standby", "音源解析中")
+
+    if norm_mode in _STANDBY_MODES:
+        return ("standby", STANDBY_HIFI_PILL_TEXT)
+
     if dsd_clean or norm_mode in _DOP_MODES:
         dsd_text = dsd_clean.upper() if dsd_clean.lower().startswith("dsd") else (dsd_clean or "DSD64")
         return ("dop", f"● DoP · {dsd_text}")
+
+    if norm_mode == "idle" and not bit_perfect and not dsp_active:
+        return ("idle", IDLE_HIFI_PILL_TEXT)
 
     if norm_mode in _IDLE_MODES and not bit_perfect and not dsp_active and not spec:
         return ("idle", IDLE_HIFI_PILL_TEXT)
@@ -139,6 +171,9 @@ class HiFiStatusBarPill(QPushButton):
             "bit_depth": 0,
             "dsd_label": "",
             "dsp_preset_label": "",
+            "active": False,
+            "playing": False,
+            "error": False,
         }
         self._colors: dict[str, Any] = {}
         self._text_h: int = 16
@@ -206,6 +241,29 @@ class HiFiStatusBarPill(QPushButton):
         finally:
             self._in_change_sync = prev
 
+    def set_standby_state(self, text: str = "HiFi 待机", *, error: bool = False) -> None:
+        """Immediately clear any active Bit-Perfect badge and enter a calm standby/resolving/retry state."""
+        if not _qt_valid(self):
+            return
+        is_error = bool(error)
+        clean_text = str(text or "").strip() or ("待重试" if is_error else STANDBY_HIFI_PILL_TEXT)
+        self._signal_kind = "error" if is_error else "standby"
+        self._display_text = clean_text
+        self._signal_state = {
+            "mode": "error" if is_error else "standby",
+            "bit_perfect": False,
+            "sample_rate": 0,
+            "bit_depth": 0,
+            "dsd_label": "",
+            "dsp_preset_label": "",
+            "active": False,
+            "playing": False,
+            "error": is_error,
+        }
+        self.setText(clean_text)
+        self.setAccessibleDescription(clean_text)
+        self._render_theme(self._theme_override)
+
     def set_signal_state(
         self,
         mode: str,
@@ -214,18 +272,22 @@ class HiFiStatusBarPill(QPushButton):
         bit_depth: int = 0,
         dsd_label: str = "",
         dsp_preset_label: str = "",
+        *,
+        active: bool | None = None,
+        playing: bool | None = None,
+        error: bool = False,
+        standby_text: str = "",
     ) -> None:
         """Update live signal telemetry label, semantic status tone, and DPI-safe geometry."""
         if not _qt_valid(self):
             return
-        self._signal_state = {
-            "mode": str(mode or "").strip().lower() or "idle",
-            "bit_perfect": bool(bit_perfect),
-            "sample_rate": int(sample_rate or 0),
-            "bit_depth": int(bit_depth or 0),
-            "dsd_label": str(dsd_label or "").strip(),
-            "dsp_preset_label": str(dsp_preset_label or "").strip(),
-        }
+        if error:
+            self.set_standby_state(standby_text or "待重试", error=True)
+            return
+        if active is False or playing is False:
+            self.set_standby_state(standby_text or STANDBY_HIFI_PILL_TEXT, error=False)
+            return
+
         kind, text = format_hifi_pill_state(
             mode,
             bit_perfect,
@@ -234,11 +296,144 @@ class HiFiStatusBarPill(QPushButton):
             dsd_label=dsd_label,
             dsp_preset_label=dsp_preset_label,
         )
+        if kind in ("standby", "error"):
+            self.set_standby_state(standby_text or text, error=(kind == "error"))
+            return
+
+        norm_mode = str(mode or "").strip().lower() or "idle"
+        is_live = kind not in ("idle", "standby", "error")
+        self._signal_state = {
+            "mode": norm_mode,
+            "bit_perfect": bool(bit_perfect) and kind == "bit_perfect",
+            "sample_rate": int(sample_rate or 0) if is_live else 0,
+            "bit_depth": int(bit_depth or 0) if is_live else 0,
+            "dsd_label": str(dsd_label or "").strip() if is_live else "",
+            "dsp_preset_label": str(dsp_preset_label or "").strip() if is_live else "",
+            "active": is_live if active is None else bool(active),
+            "playing": is_live if playing is None else bool(playing),
+            "error": False,
+        }
         self._signal_kind = kind
         self._display_text = text
         self.setText(text)
         self.setAccessibleDescription(text)
         self._render_theme(self._theme_override)
+
+    def update_telemetry(
+        self,
+        telemetry: Any = None,
+        *,
+        mode: str | None = None,
+        transport_mode: str | None = None,
+        bit_perfect: bool | None = None,
+        sample_rate: int | None = None,
+        bit_depth: int | None = None,
+        dsd_label: str | None = None,
+        dsp_preset_label: str | None = None,
+        active: bool | None = None,
+        playing: bool | None = None,
+        error: bool | None = None,
+        standby_text: str | None = None,
+        text: str | None = None,
+    ) -> None:
+        """Update pill from a telemetry dict/object or keyword args, clearing stale badges when inactive."""
+        if not _qt_valid(self):
+            return
+        raw_error = error if error is not None else _pick_telemetry_field(telemetry, "error", "is_error", "failed")
+        raw_active = active if active is not None else _pick_telemetry_field(telemetry, "active", "is_active")
+        raw_playing = playing if playing is not None else _pick_telemetry_field(telemetry, "playing", "is_playing")
+        raw_text = (
+            standby_text
+            if standby_text is not None
+            else (
+                text
+                if text is not None
+                else _pick_telemetry_field(telemetry, "standby_text", "status_text", "text", "error_text")
+            )
+        )
+        state_str = str(_pick_telemetry_field(telemetry, "state", "playback_state", default="") or "").strip().lower()
+
+        if bool(raw_error) or state_str in _ERROR_MODES:
+            self.set_standby_state(str(raw_text or "").strip() or "待重试", error=True)
+            return
+
+        if raw_active is False or raw_playing is False or state_str in _STANDBY_MODES or state_str in _RESOLVING_MODES:
+            fallback_txt = "音源解析中" if state_str in _RESOLVING_MODES else STANDBY_HIFI_PILL_TEXT
+            self.set_standby_state(str(raw_text or "").strip() or fallback_txt, error=False)
+            return
+
+        if state_str == "idle":
+            if raw_text:
+                self.set_standby_state(str(raw_text).strip(), error=False)
+            else:
+                self.set_signal_state("idle", False)
+            return
+
+        raw_mode = (
+            mode
+            if mode is not None
+            else (
+                transport_mode
+                if transport_mode is not None
+                else _pick_telemetry_field(telemetry, "mode", "transport_mode")
+            )
+        )
+        raw_bp = bit_perfect if bit_perfect is not None else _pick_telemetry_field(telemetry, "bit_perfect")
+        raw_sr = (
+            sample_rate
+            if sample_rate is not None
+            else _pick_telemetry_field(telemetry, "output_sample_rate", "source_sample_rate", "sample_rate")
+        )
+        raw_bd = bit_depth if bit_depth is not None else _pick_telemetry_field(telemetry, "bit_depth")
+        raw_dsd = dsd_label if dsd_label is not None else _pick_telemetry_field(telemetry, "dsd_label")
+        if not raw_dsd and bool(_pick_telemetry_field(telemetry, "dop_active", default=False)):
+            src_fmt = str(_pick_telemetry_field(telemetry, "source_format", default="") or "").strip()
+            raw_dsd = src_fmt.split()[0] if src_fmt.lower().startswith("dsd") else "DSD64"
+        raw_dsp = (
+            dsp_preset_label
+            if dsp_preset_label is not None
+            else _pick_telemetry_field(telemetry, "dsp_preset_label", "dsp_label")
+        )
+
+        norm_mode = str(raw_mode or "").strip().lower()
+        sr_i = int(raw_sr or 0)
+        bd_i = int(raw_bd or 0)
+        dsd_s = str(raw_dsd or "").strip()
+        dsp_s = str(raw_dsp or "").strip()
+        dsp_active = bool(dsp_s) and dsp_s.lower() not in _BYPASS_DSP_LABELS
+
+        if norm_mode in _ERROR_MODES:
+            self.set_standby_state(str(raw_text or "").strip() or "待重试", error=True)
+            return
+        if norm_mode in _RESOLVING_MODES:
+            self.set_standby_state(str(raw_text or "").strip() or "音源解析中", error=False)
+            return
+        if norm_mode in _STANDBY_MODES:
+            self.set_standby_state(str(raw_text or "").strip() or STANDBY_HIFI_PILL_TEXT, error=False)
+            return
+
+        # Empty update or explicit bit_perfect=False with no active stream parameters clears stale Bit-Perfect.
+        no_live_stream = sr_i <= 0 and bd_i <= 0 and not dsd_s and not dsp_active and norm_mode not in ("qt_multimedia", "qt")
+        if (telemetry is None and raw_mode is None and raw_bp is None and no_live_stream) or (
+            raw_bp is False and no_live_stream
+        ):
+            if norm_mode == "idle" and not raw_text:
+                self.set_signal_state("idle", False)
+            else:
+                self.set_standby_state(str(raw_text or "").strip() or STANDBY_HIFI_PILL_TEXT, error=False)
+            return
+
+        self.set_signal_state(
+            norm_mode or "idle",
+            bool(raw_bp),
+            sample_rate=sr_i,
+            bit_depth=bd_i,
+            dsd_label=dsd_s,
+            dsp_preset_label=dsp_s,
+            active=raw_active,
+            playing=raw_playing,
+            standby_text=str(raw_text or "").strip(),
+        )
 
     def apply_theme(self, theme_key: str | None = None) -> None:
         """Apply semantic studio theme tokens with WCAG 2.1 >= 4.5:1 foreground contrast."""
@@ -263,6 +458,8 @@ class HiFiStatusBarPill(QPushButton):
             "dsp": ("accent_bg", "accent", "accent", "accent"),
             "shared_hires": ("accent_bg", "text", "accent", "border_strong"),
             "pcm": ("card2", "text", "accent", "border_strong"),
+            "standby": ("card2", "muted", "muted", "border_strong"),
+            "error": ("err_bg", "err", "err", "err"),
             "idle": ("card2", "muted", "muted", "border_strong"),
         }
         bg_role, fg_role, dot_role, brd_role = role_map.get(self._signal_kind, role_map["idle"])
@@ -311,7 +508,7 @@ class HiFiStatusBarPill(QPushButton):
 
     def _body_text(self) -> str:
         txt = self.text() or self._display_text or IDLE_HIFI_PILL_TEXT
-        if self._signal_kind != "idle" and txt.startswith("● "):
+        if self._signal_kind not in ("idle", "standby", "error") and txt.startswith("● "):
             return txt[2:]
         return txt
 
@@ -486,7 +683,7 @@ class HiFiStatusBarPill(QPushButton):
         start_x = max(pad_x, (w - total_w) * 0.5)
         cy = h * 0.5
 
-        if self._signal_kind == "idle":
+        if self._signal_kind in ("idle", "standby"):
             # Minimal 3-bar acoustic equalizer mark
             bar_col = QColor(c["fg"])
             p.setPen(Qt.NoPen)
@@ -521,6 +718,7 @@ __all__ = [
     "DEFAULT_HIFI_PILL_TOOLTIP",
     "HiFiStatusBarPill",
     "IDLE_HIFI_PILL_TEXT",
+    "STANDBY_HIFI_PILL_TEXT",
     "format_hifi_pill_state",
     "format_rate_depth",
 ]

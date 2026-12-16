@@ -353,7 +353,11 @@ def test_hifi_spec_ribbon_default_and_telemetry_updates(app: QApplication) -> No
         assert "24bit / 96kHz" in default_pills
         assert "2864 kbps" in default_pills
         assert "DR13" in default_pills
-        assert "HD 490 PRO" in default_pills
+        assert "无损直出" in default_pills
+        assert all(
+            not re.search(r"HD\s*490|490\s*PRO|HD490|TA-22|xDuoo", p)
+            for p in default_pills
+        )
 
         ribbon.set_telemetry(
             bit_perfect=False,
@@ -362,11 +366,11 @@ def test_hifi_spec_ribbon_default_and_telemetry_updates(app: QApplication) -> No
             sample_rate=192000,
             bitrate=5644000,
             dynamic_range=14,
-            device="HD 800 S",
+            device="平衡解码输出",
         )
         updated = ribbon.pills()
         assert "Bit-Perfect" not in updated
-        assert updated == ["ASIO 直通", "24bit / 192kHz", "5644 kbps", "DR14", "HD 800 S"]
+        assert updated == ["ASIO 直通", "24bit / 192kHz", "5644 kbps", "DR14", "平衡解码输出"]
 
         # DSD telemetry formatting
         ribbon.set_telemetry(bit_perfect=True, codec="DSD128", sample_rate=5644800, bitrate=5644, dynamic_range="DR15")
@@ -376,7 +380,11 @@ def test_hifi_spec_ribbon_default_and_telemetry_updates(app: QApplication) -> No
         assert "DR15" in dsd_pills
 
         # Populate directly from HiResAlbumDetail
-        ribbon.set_from_detail(_sample_album_detail())
+        sample = _sample_album_detail()
+        tel = MDV._quality_telemetry_fields(sample)
+        assert tel["source"] == "CNHiFi 母带库"
+        assert "cnhires.com" not in tel["source"].lower()
+        ribbon.set_from_detail(sample)
         det_pills = ribbon.pills()
         assert "24bit / 96kHz" in det_pills
         assert "2864 kbps" in det_pills
@@ -408,6 +416,12 @@ def test_hifi_spec_ribbon_click_emits_open_hifi_console_requested(app: QApplicat
 
         assert len(ribbon_hits) == 2
         assert len(detail_hits) == 2
+        assert dv._telemetry_labels["source"].text() == "CNHiFi 母带库"
+        assert "CNHiFi 母带库" in dv.breadcrumb_lbl.text()
+        assert all(
+            not re.search(r"HD\s*490|490\s*PRO|HD490|TA-22|xDuoo", b.text())
+            for b in buttons
+        )
     finally:
         dv.shutdown()
         dv.close()
@@ -776,10 +790,14 @@ def test_zero_hex_in_qss_and_source_and_tooltip_length_limit() -> None:
         and isinstance(stmt.value, ast.Constant)
         and isinstance(stmt.value.value, str)
     }
+    forbidden_model = re.compile(r"HD\s*490|490\s*PRO|HD490|TA-22|xDuoo|cnhires\.com", re.IGNORECASE)
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in docs:
             assert not HYPE.search(node.value), f"Banned hype word at line {node.lineno}: {node.value!r}"
             assert not BRAND.search(node.value), f"Banned brand word at line {node.lineno}: {node.value!r}"
+            assert not forbidden_model.search(node.value), (
+                f"Banned model/legacy domain string at line {node.lineno}: {node.value!r}"
+            )
 
     # Verify backward-compatible helper remains callable
     assert callable(_safe_paint_console_hover)
@@ -836,7 +854,7 @@ def test_capture_m23_detail_screenshots_obsidian_and_alabaster(
         sample_rate=96000,
         bitrate=2864000,
         dynamic_range=13,
-        device="HD 490 PRO",
+        device="无损直出",
     )
     dv.set_bilingual_lyrics(
         (
