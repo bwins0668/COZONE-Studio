@@ -120,6 +120,7 @@ NEVER_NAMES = (
     "tasks_readonly_delta.json",
     "browser_bridge.json",
     "source_health_telemetry.json",
+    "hifi_audio_prefs.json",
 )
 _DEFAULT_NEVER_NAMES = NEVER_NAMES
 _NEVER_NAMES_SET = frozenset(n.lower() for n in NEVER_NAMES)
@@ -805,6 +806,14 @@ def make_scrubber(raw_settings: Optional[dict] = None, nicknames: Optional[Itera
         bridge_tok = bridge_state.get("token")
         if isinstance(bridge_tok, str) and len(bridge_tok.strip()) >= 16:
             patterns.append((re.compile(re.escape(bridge_tok.strip())), "<已隐去>"))
+    hifi_prefs_raw = _load_json(base / _HIFI_AUDIO_PREFS_FILENAME, None)
+    if isinstance(hifi_prefs_raw, dict):
+        for dev_k in ("preferred_device_id", "device_id", "device_name", "display_name", "device_label"):
+            raw_dev = hifi_prefs_raw.get(dev_k)
+            if isinstance(raw_dev, str):
+                dev_val = raw_dev.strip()
+                if len(dev_val) >= 6 and dev_val.lower() not in _HIFI_SCRUB_SKIP_WORDS:
+                    pairs.append((dev_val, "<音频设备>"))
     v = os.environ.get("USERPROFILE", "")
     if len(v) >= 3:
         pairs.append((v, HOME_TOKEN))
@@ -928,6 +937,32 @@ def _file_intact_json(path: Path) -> bool:
 
 
 _SOURCE_TELEMETRY_FILENAME = "source_health_telemetry.json"
+_HIFI_AUDIO_PREFS_FILENAME = "hifi_audio_prefs.json"
+_HIFI_SCRUB_SKIP_WORDS: frozenset[str] = frozenset(
+    {
+        "default",
+        "system",
+        "unknown",
+        "wasapi_exclusive",
+        "wasapi_shared_hifi",
+        "qt_multimedia",
+        "bit_perfect_bypass",
+        "custom_peq",
+        "producing",
+        "mixing",
+        "standard",
+        "exhigh",
+        "lossless",
+    }
+)
+_MUSIC_TASTE_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {
+        "music_taste_events",
+        "music_genre_bandit_stats",
+        "music_disliked_entities",
+        "music_cooccurrence",
+    }
+)
 _KNOWN_TELEMETRY_NAMESPACES: frozenset[str] = frozenset(
     {
         "aggregation",
@@ -1251,6 +1286,130 @@ def collect_source_health_summary(root: Path | None = None, *, now: float | None
     }
 
 
+def _inspect_music_taste_tables_readonly(db_path: Path) -> bool:
+    """Return True iff ``music_library.db`` exists, passes quick_check, and has all 4 taste profile tables."""
+    try:
+        if not db_path.is_file():
+            return False
+    except OSError:
+        return False
+
+    conn: sqlite3.Connection | None = None
+    try:
+        abs_path = Path(os.path.abspath(os.fspath(db_path)))
+        posix = abs_path.as_posix()
+        if not posix.startswith("/"):
+            posix = "/" + posix
+        uri = f"file:{quote(posix, safe='/:')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
+            _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
+        except sqlite3.Error:
+            pass
+        qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
+        if str(qval or "").strip().lower() != "ok":
+            return False
+        cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        try:
+            tables = {str(row[0]) for row in cur.fetchall() if row and row[0]}
+        finally:
+            cur.close()
+        return _MUSIC_TASTE_REQUIRED_TABLES.issubset(tables)
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        _close_sqlite_quietly(conn)
+
+
+def collect_hifi_audio_summary(
+    root: Path | None = None,
+    *,
+    endpoints: Optional[Iterable[Any]] = None,
+) -> dict[str, Any]:
+    """Build a strictly sanitized HiFi audio & taste-profile capability summary.
+
+    Reports ONLY generic capability flags and closed-enum preference values
+    (``wasapi_supported``, ``usb_dac_present``, ``transport_mode``, ``dsp_preset_id``,
+    ``gapless_enabled``, ``music_taste_tables_ok``, etc.) — NEVER raw ``preferred_device_id``
+    or personal OS endpoint/DAC/headset names.
+    """
+    base = Path(root) if root is not None else _settings.app_dir()
+    prefs_path = base / _HIFI_AUDIO_PREFS_FILENAME
+    try:
+        prefs_present = prefs_path.is_file()
+    except OSError:
+        prefs_present = False
+
+    transport_mode = "wasapi_exclusive"
+    dsp_preset_id = "bit_perfect_bypass"
+    gapless_enabled = True
+    dop_enabled = True
+    crossfeed_enabled = False
+    replaygain_enabled = False
+    preferred_quality = "hires"
+    bit_perfect_configured = True
+
+    try:
+        from .music_playback import (
+            HIFI_DSP_PRESET_IDS,
+            HIFI_QUALITY_PREFERENCES,
+            HIFI_TRANSPORT_MODES,
+            load_hifi_audio_prefs,
+        )
+
+        prefs = load_hifi_audio_prefs(prefs_path)
+        sanitized = prefs.to_anonymized_backup_dict()
+        raw_tm = str(sanitized.get("transport_mode") or "")
+        transport_mode = raw_tm if raw_tm in HIFI_TRANSPORT_MODES else "wasapi_exclusive"
+        raw_dsp = str(sanitized.get("dsp_preset_id") or "")
+        dsp_preset_id = raw_dsp if raw_dsp in HIFI_DSP_PRESET_IDS else "bit_perfect_bypass"
+        raw_qual = str(sanitized.get("preferred_quality") or "")
+        preferred_quality = raw_qual if raw_qual in HIFI_QUALITY_PREFERENCES else "hires"
+        gapless_enabled = bool(sanitized.get("gapless_enabled", True))
+        dop_enabled = bool(sanitized.get("dop_enabled", True))
+        crossfeed_enabled = bool(sanitized.get("crossfeed_enabled", False))
+        replaygain_enabled = bool(sanitized.get("replaygain_enabled", False))
+        bit_perfect_configured = bool(prefs.is_bit_perfect_configured())
+    except Exception:  # noqa: BLE001
+        pass
+
+    wasapi_supported = False
+    usb_dac_present = False
+    try:
+        from . import hifi_wasapi_engine as _wasapi
+
+        backend_ok = bool(_wasapi.Win32WasapiBackend().is_available)
+        if endpoints is not None:
+            ep_list = list(endpoints)
+        else:
+            ep_list = list(_wasapi.enumerate_hifi_endpoints(probe_exclusive_rates=False, timeout=2.0))
+        wasapi_supported = bool(
+            backend_ok or any(bool(getattr(ep, "supports_exclusive", False)) for ep in ep_list)
+        )
+        usb_dac_present = any(bool(getattr(ep, "is_usb_dac", False)) for ep in ep_list)
+    except Exception:  # noqa: BLE001
+        wasapi_supported = False
+        usb_dac_present = False
+
+    music_taste_tables_ok = _inspect_music_taste_tables_readonly(base / "music_library.db")
+
+    return {
+        "wasapi_supported": bool(wasapi_supported),
+        "usb_dac_present": bool(usb_dac_present),
+        "prefs_present": bool(prefs_present),
+        "transport_mode": transport_mode,
+        "dsp_preset_id": dsp_preset_id,
+        "gapless_enabled": bool(gapless_enabled),
+        "dop_enabled": bool(dop_enabled),
+        "crossfeed_enabled": bool(crossfeed_enabled),
+        "replaygain_enabled": bool(replaygain_enabled),
+        "preferred_quality": preferred_quality,
+        "bit_perfect_configured": bool(bit_perfect_configured),
+        "music_taste_tables_ok": bool(music_taste_tables_ok),
+    }
+
+
 def collect_subsystem_health(root: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Offline health matrix for all 7 SQLite subsystems, settings recovery, BT breakers & credential presence.
 
@@ -1341,6 +1500,7 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         "credential_files_status": credential_files_status,
         "db_tuning_profile": studio_db_tuning_profile(),
         "source_health_summary": collect_source_health_summary(base, now=ts),
+        "hifi_audio_summary": collect_hifi_audio_summary(base),
     }
 
 
@@ -1605,7 +1765,8 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
 
 
 __all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
-           "collect_subsystem_health", "collect_source_health_summary", "checkpoint_subsystem_databases",
+           "collect_subsystem_health", "collect_source_health_summary", "collect_hifi_audio_summary",
+           "checkpoint_subsystem_databases",
            "SUBSYSTEM_DBS", "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
            "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
            "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
