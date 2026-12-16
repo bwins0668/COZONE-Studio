@@ -23,6 +23,24 @@ import inspect
 import threading
 import time
 from typing import Any, Callable, Sequence
+from urllib.parse import urlsplit
+
+MIN_FULL_TRACK_BYTES: int = 1_200_000
+
+_NETDISK_RESOLVER_NAME_TOKENS: tuple[str, ...] = (
+    "cnhifi_direct_master",
+    "direct_master",
+    "netdisk",
+    "baidu",
+    "quark",
+    "pan123",
+    "115",
+    "aliyun",
+)
+_NETDISK_RESOLVER_MODULE_TOKENS: tuple[str, ...] = (
+    "cnhifi_direct_bridge",
+    "music_stream_bridge",
+)
 
 LOSSLESS_TIER_ORDER: tuple[str, ...] = (
     "dsd_master",
@@ -84,9 +102,93 @@ def quality_rank(quality: str | None) -> int:
     return LOSSLESS_QUALITY_RANK.get(str(quality or "").strip().lower(), 0)
 
 
+def _get_min_full_track_bytes() -> int:
+    try:
+        from . import music_live_clusters as _mlc
+
+        val = getattr(_mlc, "MIN_FULL_TRACK_BYTES", None)
+        if isinstance(val, int) and val > 0:
+            return val
+    except Exception:
+        pass
+    return MIN_FULL_TRACK_BYTES
+
+
+def is_trial_or_invalid_stream_url(url: str) -> bool:
+    """Return True for empty, malformed, /404, or QQ RS02 18s trial stream URLs."""
+    if not isinstance(url, str) or not url or len(url) > 8192 or url != url.strip():
+        return True
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return True
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return True
+    path_low = (parsed.path or "").lower()
+    if path_low.rstrip("/") == "/404" or "/404." in path_low:
+        return True
+    low = url.lower()
+    if "ws.stream.qqmusic.qq.com/rs02" in low or "/rs02" in path_low:
+        return True
+    try:
+        from . import music_live_clusters as _mlc
+
+        checker = getattr(_mlc, "is_trial_or_invalid_stream_url", None)
+        if callable(checker) and checker(url):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_rejected_trial_stream(stream: Any, *, min_bytes: int | None = None) -> bool:
+    """Return True if *stream* carries an invalid/trial URL or sub-threshold fixed byte size."""
+    if stream is None:
+        return True
+    if isinstance(stream, dict):
+        url = str(stream.get("url") or stream.get("stream_url") or "").strip()
+        raw_size = stream.get("total_bytes")
+        if raw_size is None:
+            raw_size = stream.get("size_bytes")
+    else:
+        url = str(getattr(stream, "url", "") or getattr(stream, "stream_url", "") or "").strip()
+        raw_size = getattr(stream, "total_bytes", None)
+        if raw_size is None:
+            raw_size = getattr(stream, "size_bytes", None)
+    if is_trial_or_invalid_stream_url(url):
+        return True
+    if raw_size is not None and not isinstance(raw_size, bool):
+        try:
+            size_val = int(raw_size)
+        except (TypeError, ValueError):
+            size_val = None
+        if size_val is not None:
+            threshold = _get_min_full_track_bytes() if min_bytes is None else max(0, int(min_bytes))
+            if 0 <= size_val < threshold:
+                return True
+    return False
+
+
+def is_netdisk_probe_resolver(name: str, fn: Callable[..., Any] | None = None) -> bool:
+    """Return True when an extra resolver probes netdisk providers (Baidu/Quark/115/CNHiFi bridge)."""
+    if fn is not None:
+        for attr in ("_is_netdisk_probe", "is_netdisk_probe"):
+            flag = getattr(fn, attr, None)
+            if isinstance(flag, bool):
+                return flag
+        mod = str(getattr(fn, "__module__", "") or "").lower()
+        qname = str(getattr(fn, "__qualname__", "") or "").lower()
+        if any(tok in mod for tok in _NETDISK_RESOLVER_MODULE_TOKENS):
+            return True
+        if "cnhifidirectmasterbridge" in qname:
+            return True
+    low_name = str(name or "").strip().lower()
+    return any(tok in low_name for tok in _NETDISK_RESOLVER_NAME_TOKENS)
+
+
 def is_stream_lossless(stream: Any) -> bool:
     """Return True when a ResolvedStream-like object or dict carries genuine lossless audio."""
-    if stream is None:
+    if stream is None or is_rejected_trial_stream(stream):
         return False
     if isinstance(stream, dict):
         q = str(stream.get("actual_quality") or stream.get("quality") or "").strip().lower()
@@ -125,6 +227,7 @@ def invoke_resolver_callable(
     track: Any = None,
     quality: str = "lossless",
     stop: Callable[[], bool] | None = None,
+    explicit_cnhifi_request: bool | None = None,
 ) -> Any:
     """Adaptively invoke a cluster or extra lossless resolver callback across common signatures."""
     try:
@@ -176,6 +279,8 @@ def invoke_resolver_callable(
                     kwargs["stop"] = stop
             elif "cancel" in kw_names:
                 kwargs["cancel"] = stop
+        if explicit_cnhifi_request is not None and "explicit_cnhifi_request" in kw_names:
+            kwargs["explicit_cnhifi_request"] = bool(explicit_cnhifi_request)
         return fn(*args, **kwargs)
 
     # Candidate callable (no track argument; takes () or (stop) or (stop=...)/(cancel=...))
@@ -264,6 +369,7 @@ class ExtraResolverSpec:
     name: str
     fn: Callable[..., Any]
     priority: int = 0
+    is_netdisk_probe: bool = False
 
 
 @dataclass(frozen=True)
@@ -286,6 +392,7 @@ def register_extra_lossless_resolver(
     fn: Callable[..., Any],
     *,
     priority: int = 0,
+    is_netdisk_probe: bool | None = None,
 ) -> None:
     """Register a process-global extra lossless/master resolver (e.g. CNHiFi master bridge)."""
     clean_name = str(name or "").strip()
@@ -293,11 +400,17 @@ def register_extra_lossless_resolver(
         raise ValueError("Resolver name must be non-empty")
     if not callable(fn):
         raise TypeError("Resolver fn must be callable")
+    netdisk_flag = (
+        is_netdisk_probe_resolver(clean_name, fn)
+        if is_netdisk_probe is None
+        else bool(is_netdisk_probe)
+    )
     with _GLOBAL_EXTRA_LOCK:
         _GLOBAL_EXTRA_RESOLVERS[clean_name] = ExtraResolverSpec(
             name=clean_name,
             fn=fn,
             priority=int(priority),
+            is_netdisk_probe=netdisk_flag,
         )
 
 
@@ -366,6 +479,7 @@ class HedgedLosslessResolver:
         fn: Callable[..., Any],
         *,
         priority: int = 0,
+        is_netdisk_probe: bool | None = None,
     ) -> None:
         """Register an instance-scoped extra lossless/master resolver (e.g. CNHiFi)."""
         clean_name = str(name or "").strip()
@@ -373,11 +487,17 @@ class HedgedLosslessResolver:
             raise ValueError("Resolver name must be non-empty")
         if not callable(fn):
             raise TypeError("Resolver fn must be callable")
+        netdisk_flag = (
+            is_netdisk_probe_resolver(clean_name, fn)
+            if is_netdisk_probe is None
+            else bool(is_netdisk_probe)
+        )
         with self._lock:
             self._extra_resolvers[clean_name] = ExtraResolverSpec(
                 name=clean_name,
                 fn=fn,
                 priority=int(priority),
+                is_netdisk_probe=netdisk_flag,
             )
 
     def unregister_extra_lossless_resolver(self, name: str) -> bool:
@@ -393,14 +513,20 @@ class HedgedLosslessResolver:
         with self._lock:
             self._extra_resolvers.clear()
 
-    def get_extra_resolvers(self) -> list[ExtraResolverSpec]:
+    def get_extra_resolvers(self, *, include_netdisk_probes: bool = True) -> list[ExtraResolverSpec]:
         """Return merged extra resolvers (instance overrides global), sorted by priority."""
         merged: dict[str, ExtraResolverSpec] = {}
         if self._include_global_extras:
             merged.update(_snapshot_global_extra_resolvers())
         with self._lock:
             merged.update(self._extra_resolvers)
-        return sorted(merged.values(), key=lambda s: (s.priority, s.name))
+        specs = sorted(merged.values(), key=lambda s: (s.priority, s.name))
+        if not include_netdisk_probes:
+            specs = [
+                s for s in specs
+                if not s.is_netdisk_probe and not is_netdisk_probe_resolver(s.name, s.fn)
+            ]
+        return specs
 
     def list_extra_lossless_resolvers(self) -> tuple[str, ...]:
         """Return ordered names of all active extra lossless resolvers on this router."""
@@ -520,6 +646,7 @@ class HedgedLosslessResolver:
         timeout_s: float | None = None,
         hedge_delay_s: float | None = None,
         normalize_result: Callable[[str, Any], Any] | None = None,
+        min_bytes: int | None = None,
     ) -> tuple[Any | None, Any | None]:
         """Race lossless candidates and return ``(best_lossless, best_lossy)``.
 
@@ -575,6 +702,18 @@ class HedgedLosslessResolver:
                     transport_error=False,
                 )
                 return None, False, dt_ms, ""
+
+            if is_rejected_trial_stream(res, min_bytes=min_bytes):
+                self.record_outcome(
+                    cand.cluster,
+                    latency_ms=dt_ms,
+                    success=False,
+                    lossless=False,
+                    timed_out=False,
+                    error="rejected_trial_clip",
+                    transport_error=False,
+                )
+                return None, False, dt_ms, "rejected_trial_clip"
 
             lossless_ok = is_stream_lossless(res)
             self.record_outcome(
@@ -704,6 +843,7 @@ class HedgedLosslessResolver:
         timeout_s: float | None = None,
         hedge_delay_s: float | None = None,
         normalize_result: Callable[[str, Any], Any] | None = None,
+        min_bytes: int | None = None,
     ) -> Any | None:
         """Convenience wrapper returning the winning lossless stream (or None if all miss)."""
         best_lossless, _best_lossy = self.race_lossless(
@@ -713,6 +853,7 @@ class HedgedLosslessResolver:
             timeout_s=timeout_s,
             hedge_delay_s=hedge_delay_s,
             normalize_result=normalize_result,
+            min_bytes=min_bytes,
         )
         return best_lossless
 
@@ -726,11 +867,15 @@ __all__ = [
     "LOSSLESS_QUALITY_RANK",
     "LOSSLESS_QUALITY_SET",
     "LOSSLESS_TIER_ORDER",
+    "MIN_FULL_TRACK_BYTES",
     "clear_extra_lossless_resolvers",
     "invoke_resolver_callable",
     "is_lossless_codec",
     "is_lossless_quality",
+    "is_netdisk_probe_resolver",
+    "is_rejected_trial_stream",
     "is_stream_lossless",
+    "is_trial_or_invalid_stream_url",
     "list_extra_lossless_resolvers",
     "quality_rank",
     "register_extra_lossless_resolver",
