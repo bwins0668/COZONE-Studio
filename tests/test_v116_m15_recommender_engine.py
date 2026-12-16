@@ -63,6 +63,8 @@ def test_builtin_24genre_seed_pool_covers_all_24_genres_with_rich_metadata():
     for cand in pool:
         assert cand.title.strip()
         assert cand.artist.strip()
+        assert cand.source in {"wy", "kw", "qq"}
+        assert cand.source != "ia_hires"
         assert cand.acoustic_vector is not None and len(cand.acoustic_vector) == 8
         assert all(0.0 <= v <= 1.0 for v in cand.acoustic_vector)
         assert not is_spam_track(cand.title, cand.artist, cand.album, cand.duration_s)
@@ -142,7 +144,7 @@ def test_hifi_purity_tier_scores_and_ranking_at_equal_taste():
 
 
 def test_hifi_hardware_boost_rewards_wide_soundstage_high_dr_open_back_recordings():
-    # Wide-soundstage classical Hi-Res recording gets open-back HD 490 PRO + TA-22 bonus.
+    # Wide-soundstage classical Hi-Res recording gets wide-soundstage audiophile bonus.
     boosted_on, badge_on = compute_hifi_purity_bonus(
         "Hi-Res 24/96",
         genre_id="classical",
@@ -491,10 +493,13 @@ def test_reason_tag_length_limit_and_zero_banned_hype_copy_guard():
 
     assert len(collected_tags) >= 8
 
-    # Also verify source AST of cozone/core/music_recommender.py has zero banned hype or legacy name literals.
+    # Also verify source AST of cozone/core/music_recommender.py has zero banned hype, hardware model, or legacy name literals.
     src_path = pathlib.Path(__file__).resolve().parents[1] / "cozone" / "core" / "music_recommender.py"
     src_text = src_path.read_text(encoding="utf-8")
     assert OLD_NAME.search(src_text) is None
+    assert "HD 490" not in src_text
+    assert "TA-22" not in src_text
+    assert "xDuoo" not in src_text
     tree = ast.parse(src_text)
     hype_hits = [f"{n.lineno}:{n.value!r}" for n in text_literals(tree) if HYPE.search(n.value)]
     assert not hype_hits, f"hype literals in music_recommender.py: {hype_hits}"

@@ -20,6 +20,7 @@ import math
 import random
 import re
 import sys
+import threading
 from typing import Any
 
 
@@ -573,7 +574,7 @@ def compute_hifi_purity_bonus(
     album: str = "",
     hifi_hardware_boost: bool = True,
 ) -> tuple[float, str]:
-    """Compute HiFi purity bonus plus optional open-back HD 490 PRO + TA-22 stage boost.
+    """Compute HiFi purity bonus plus optional wide-soundstage audiophile boost (高解析宽声场试音).
 
     Returns ``(total_bonus, quality_badge)``.
     """
@@ -600,7 +601,7 @@ def _compute_hardware_stage_bonus(
     quality_hint: str,
     enabled: bool,
 ) -> float:
-    """Open-back HD 490 PRO + xDuoo TA-22 wide-soundstage & high-DR recording bonus."""
+    """Wide-soundstage & high-dynamic-range audiophile recording bonus (高解析宽声场试音)."""
     if not enabled or base_bonus < 0.60:
         return 0.0
 
@@ -633,35 +634,67 @@ def candidate_from_any(obj: Any) -> RecommendationCandidate:
         weights = dict(raw_weights) if isinstance(raw_weights, Mapping) else None
         raw_vec = obj.get("acoustic_vector")
         vec = tuple(float(v) for v in raw_vec) if isinstance(raw_vec, Sequence) and not isinstance(raw_vec, (str, bytes)) else None
+        source = str(obj.get("source") or obj.get("provider") or "qq").strip() or "qq"
+        rid = str(obj.get("rid") or obj.get("item_id") or "").strip()
+        if not rid:
+            raw_id = str(obj.get("id") or "").strip()
+            if raw_id and raw_id.isdigit():
+                rid = raw_id
+        track_id = str(obj.get("track_id") or obj.get("item_id") or obj.get("id") or "").strip()
+        if not track_id and rid:
+            track_id = f"{source}:{rid}"
+        raw_dur_s = obj.get("duration_s")
+        if raw_dur_s is None:
+            raw_dur_ms = obj.get("duration_ms")
+            if raw_dur_ms:
+                try:
+                    raw_dur_s = int(float(raw_dur_ms)) // 1000
+                except (TypeError, ValueError):
+                    raw_dur_s = 0
+            else:
+                raw_dur_s = obj.get("duration", 0)
+        try:
+            duration_s = max(0, int(float(raw_dur_s or 0)))
+        except (TypeError, ValueError):
+            duration_s = 0
         return RecommendationCandidate(
-            track_id=str(obj.get("track_id") or obj.get("item_id") or obj.get("id") or ""),
-            title=str(obj.get("title") or obj.get("name") or ""),
-            artist=str(obj.get("artist") or obj.get("creator") or obj.get("singer") or ""),
-            album=str(obj.get("album") or ""),
-            source=str(obj.get("source") or obj.get("provider") or "qq"),
-            rid=str(obj.get("rid") or obj.get("item_id") or ""),
-            cover_url=str(obj.get("cover_url") or obj.get("artwork_url") or ""),
-            duration_s=int(obj.get("duration_s") or (int(obj.get("duration_ms", 0)) // 1000) or 0),
-            quality_hint=str(obj.get("quality_hint") or obj.get("spec_badge") or obj.get("quality") or "FLAC"),
-            genre_id=str(obj.get("genre_id") or obj.get("primary_genre") or ""),
+            track_id=track_id,
+            title=str(obj.get("title") or obj.get("name") or "").strip(),
+            artist=str(obj.get("artist") or obj.get("creator") or obj.get("singer") or "").strip(),
+            album=str(obj.get("album") or "").strip(),
+            source=source,
+            rid=rid,
+            cover_url=str(obj.get("cover_url") or obj.get("artwork_url") or "").strip(),
+            duration_s=duration_s,
+            quality_hint=str(obj.get("quality_hint") or obj.get("spec_badge") or obj.get("quality") or "FLAC").strip() or "FLAC",
+            genre_id=str(obj.get("genre_id") or obj.get("primary_genre") or "").strip(),
             genre_weights=weights,
             acoustic_vector=vec,
             source_obj=obj.get("source_obj", obj),
         )
 
-    track_id = str(getattr(obj, "track_id", "") or getattr(obj, "item_id", "") or getattr(obj, "path", "") or "")
-    title = str(getattr(obj, "title", "") or getattr(obj, "name", "") or "")
-    artist = str(getattr(obj, "artist", "") or getattr(obj, "creator", "") or "")
-    album = str(getattr(obj, "album", "") or "")
-    source = str(getattr(obj, "source", "") or getattr(obj, "provider", "") or "qq")
-    rid = str(getattr(obj, "rid", "") or getattr(obj, "item_id", "") or "")
-    cover_url = str(getattr(obj, "cover_url", "") or getattr(obj, "artwork_url", "") or "")
+    source = str(getattr(obj, "source", "") or getattr(obj, "provider", "") or "qq").strip() or "qq"
+    rid = str(getattr(obj, "rid", "") or getattr(obj, "item_id", "") or "").strip()
+    track_id = str(getattr(obj, "track_id", "") or getattr(obj, "item_id", "") or getattr(obj, "path", "") or "").strip()
+    if not track_id and rid:
+        track_id = f"{source}:{rid}"
+    title = str(getattr(obj, "title", "") or getattr(obj, "name", "") or "").strip()
+    artist = str(getattr(obj, "artist", "") or getattr(obj, "creator", "") or "").strip()
+    album = str(getattr(obj, "album", "") or "").strip()
+    cover_url = str(getattr(obj, "cover_url", "") or getattr(obj, "artwork_url", "") or "").strip()
     dur_s = getattr(obj, "duration_s", None)
     if dur_s is None:
         dur_ms = getattr(obj, "duration_ms", 0) or 0
-        dur_s = int(dur_ms) // 1000 if dur_ms else int(getattr(obj, "duration", 0) or 0)
-    quality_hint = str(getattr(obj, "quality_hint", "") or getattr(obj, "spec_badge", "") or "FLAC")
-    genre_id = str(getattr(obj, "genre_id", "") or getattr(obj, "primary_genre", "") or "")
+        try:
+            dur_s = int(float(dur_ms)) // 1000 if dur_ms else int(float(getattr(obj, "duration", 0) or 0))
+        except (TypeError, ValueError):
+            dur_s = 0
+    try:
+        duration_s = max(0, int(float(dur_s or 0)))
+    except (TypeError, ValueError):
+        duration_s = 0
+    quality_hint = str(getattr(obj, "quality_hint", "") or getattr(obj, "spec_badge", "") or "FLAC").strip() or "FLAC"
+    genre_id = str(getattr(obj, "genre_id", "") or getattr(obj, "primary_genre", "") or "").strip()
     return RecommendationCandidate(
         track_id=track_id,
         title=title,
@@ -670,11 +703,35 @@ def candidate_from_any(obj: Any) -> RecommendationCandidate:
         source=source,
         rid=rid,
         cover_url=cover_url,
-        duration_s=int(dur_s or 0),
+        duration_s=duration_s,
         quality_hint=quality_hint,
         genre_id=genre_id,
         source_obj=obj,
     )
+
+
+_LIVE_CHART_MAX_CAPACITY = 240
+_SYNTHETIC_RID_PREFIXES: tuple[str, ...] = ("seed_", "seed:", "bench_", "demo_", "radio_", "rec_")
+_DEAD_SOURCES: frozenset[str] = frozenset({"ia_hires", "seed", "recommender", "radio", "for_you"})
+
+
+def _is_real_playable_rid(rid: str, source: str) -> bool:
+    src = str(source or "").strip().lower()
+    if src in _DEAD_SOURCES:
+        return False
+    cleaned = str(rid or "").strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if low.startswith(_SYNTHETIC_RID_PREFIXES):
+        return False
+    return True
+
+
+def _is_synthetic_seed_candidate(cand: RecommendationCandidate) -> bool:
+    tid = str(cand.track_id or "").strip().lower()
+    rid = str(cand.rid or "").strip().lower()
+    return tid.startswith("seed:") or rid.startswith("seed_")
 
 
 @dataclass
@@ -813,6 +870,157 @@ class MusicSmartRecommender:
         self.exploration_ratio = max(0.0, min(0.8, float(exploration_ratio)))
         self.hifi_hardware_boost = bool(hifi_hardware_boost)
         self._rng = random.Random(seed)
+        self._state_lock = threading.RLock()
+        self._live_chart_candidates: dict[str, RecommendationCandidate] = {}
+        self._unplayable_track_ids: set[str] = set()
+
+    @property
+    def unplayable_track_ids(self) -> frozenset[str]:
+        with self._state_lock:
+            return frozenset(self._unplayable_track_ids)
+
+    def is_track_unplayable(self, track_id: str) -> bool:
+        tid = str(track_id or "").strip()
+        if not tid:
+            return False
+        with self._state_lock:
+            return tid in self._unplayable_track_ids
+
+    def mark_track_unplayable(self, track_id: str) -> None:
+        """Exclude an unplayable track for the rest of this recommender session."""
+        tid = str(track_id or "").strip()
+        if not tid:
+            return
+        with self._state_lock:
+            self._unplayable_track_ids.add(tid)
+            removed = self._live_chart_candidates.pop(tid, None)
+            if removed is not None and removed.rid:
+                self._unplayable_track_ids.add(removed.rid.strip())
+            for key in list(self._live_chart_candidates.keys()):
+                cand = self._live_chart_candidates[key]
+                if cand.rid and cand.rid.strip() == tid:
+                    self._live_chart_candidates.pop(key, None)
+                    self._unplayable_track_ids.add(cand.track_id.strip())
+
+    def clear_unplayable_tracks(self) -> None:
+        with self._state_lock:
+            self._unplayable_track_ids.clear()
+
+    def ingest_live_chart_candidates(self, tracks: Sequence[Any] | None) -> int:
+        """Ingest live chart tracks (FreeMusicTrack or dicts with real rid + cover_url).
+
+        Safe no-op on empty/None input. Valid non-spam live tracks are converted into
+        ``RecommendationCandidate`` entries blended into ``recommend_for_you(...)`` and
+        ``recommend(...)`` alongside the 24-genre seed pool.
+        """
+        if not tracks:
+            return 0
+        ingested = 0
+        with self._state_lock:
+            pair_to_tid: dict[tuple[str, str], str] = {
+                (_normalize_artist(c.artist), _normalize_text(c.title)): tid
+                for tid, c in self._live_chart_candidates.items()
+                if c.title
+            }
+            for item in tracks:
+                if item is None or isinstance(item, (str, bytes, int, float)):
+                    continue
+                try:
+                    cand = candidate_from_any(item)
+                except Exception:
+                    continue
+                title = cand.title.strip()
+                if not title:
+                    continue
+                source = str(cand.source or "").strip().lower() or "wy"
+                rid = str(cand.rid or "").strip()
+                if not _is_real_playable_rid(rid, source):
+                    continue
+                track_id = str(cand.track_id or "").strip() or f"{source}:{rid}"
+                if track_id in self._unplayable_track_ids or rid in self._unplayable_track_ids:
+                    continue
+                if self.is_spam_candidate(cand):
+                    continue
+
+                normalized = RecommendationCandidate(
+                    track_id=track_id,
+                    title=title,
+                    artist=cand.artist.strip(),
+                    album=cand.album.strip(),
+                    source=source,
+                    rid=rid,
+                    cover_url=cand.cover_url.strip(),
+                    duration_s=max(0, int(cand.duration_s or 0)),
+                    quality_hint=cand.quality_hint.strip() or "FLAC",
+                    genre_id=cand.genre_id.strip(),
+                    genre_weights=dict(cand.genre_weights) if cand.genre_weights else None,
+                    acoustic_vector=cand.acoustic_vector,
+                    source_obj=cand.source_obj if cand.source_obj is not None else item,
+                )
+
+                pair = (_normalize_artist(normalized.artist), _normalize_text(normalized.title))
+                existing_tid = pair_to_tid.get(pair) if pair[1] else None
+                if existing_tid and existing_tid != track_id and existing_tid in self._live_chart_candidates:
+                    prev = self._live_chart_candidates[existing_tid]
+                    # Upgrade only if new entry brings artwork or higher audio purity.
+                    prev_has_cover = prev.cover_url.startswith(("http://", "https://"))
+                    new_has_cover = normalized.cover_url.startswith(("http://", "https://"))
+                    if (new_has_cover and not prev_has_cover) or (
+                        new_has_cover == prev_has_cover
+                        and classify_hifi_tier(normalized.quality_hint)[0] > classify_hifi_tier(prev.quality_hint)[0]
+                    ):
+                        self._live_chart_candidates.pop(existing_tid, None)
+                    else:
+                        continue
+
+                prev_same = self._live_chart_candidates.get(track_id)
+                if prev_same is not None:
+                    if (
+                        prev_same.cover_url == normalized.cover_url
+                        and prev_same.quality_hint == normalized.quality_hint
+                        and prev_same.title == normalized.title
+                    ):
+                        continue
+                    if prev_same.cover_url and not normalized.cover_url:
+                        normalized = RecommendationCandidate(
+                            track_id=normalized.track_id,
+                            title=normalized.title,
+                            artist=normalized.artist,
+                            album=normalized.album,
+                            source=normalized.source,
+                            rid=normalized.rid,
+                            cover_url=prev_same.cover_url,
+                            duration_s=normalized.duration_s or prev_same.duration_s,
+                            quality_hint=normalized.quality_hint,
+                            genre_id=normalized.genre_id or prev_same.genre_id,
+                            genre_weights=normalized.genre_weights or prev_same.genre_weights,
+                            acoustic_vector=normalized.acoustic_vector or prev_same.acoustic_vector,
+                            source_obj=normalized.source_obj,
+                        )
+                    self._live_chart_candidates[track_id] = normalized
+                    if pair[1]:
+                        pair_to_tid[pair] = track_id
+                    ingested += 1
+                    continue
+
+                self._live_chart_candidates[track_id] = normalized
+                if pair[1]:
+                    pair_to_tid[pair] = track_id
+                ingested += 1
+
+            while len(self._live_chart_candidates) > _LIVE_CHART_MAX_CAPACITY:
+                oldest_key = next(iter(self._live_chart_candidates))
+                self._live_chart_candidates.pop(oldest_key, None)
+
+        return ingested
+
+    def list_live_chart_candidates(self) -> list[RecommendationCandidate]:
+        with self._state_lock:
+            return list(self._live_chart_candidates.values())
+
+    def clear_live_chart_candidates(self) -> None:
+        with self._state_lock:
+            self._live_chart_candidates.clear()
 
     def _get_tagger(self) -> Any | None:
         if self._tagger is not None:
@@ -1380,27 +1588,60 @@ class MusicSmartRecommender:
         cooccurrence_graph: Mapping[str, Mapping[str, float]] | None = None,
         seed: int | None = None,
         include_builtin_fallback: bool | None = None,
+        include_live_charts: bool | None = None,
     ) -> list[RecommendedTrackItem]:
         """Rank and diversify recommendations using hybrid scoring + MMR + Thompson Sampling."""
         target_limit = max(0, int(limit))
         if target_limit == 0:
             return []
 
+        with self._state_lock:
+            live_snapshot = list(self._live_chart_candidates.values())
+            unplayable_set = frozenset(self._unplayable_track_ids)
+
         extracted = _extract_taste(taste)
         eff_lambda = self.lambda_param if lambda_param is None else max(0.0, min(1.0, float(lambda_param)))
         eff_explore = self.exploration_ratio if exploration_ratio is None else max(0.0, min(0.8, float(exploration_ratio)))
         eff_hw_boost = self.hifi_hardware_boost if hifi_hardware_boost is None else bool(hifi_hardware_boost)
         eff_artist_cap = max(1, int(max_per_artist)) if max_per_artist is not None else (1 if target_limit <= 12 else 2)
-        exclude_set = frozenset(str(x).strip() for x in (exclude_track_ids or ()) if str(x).strip())
+        exclude_set = frozenset(str(x).strip() for x in (exclude_track_ids or ()) if str(x).strip()) | unplayable_set
         suppressed_set = frozenset(str(g) for g in (suppressed_genres or ()) if str(g))
 
         # Use built-in 24-genre seed pool when caller passes no candidates or requests fallback.
         use_fallback = (candidates is None) if include_builtin_fallback is None else bool(include_builtin_fallback)
+        use_live = bool(live_snapshot) and (
+            bool(include_live_charts)
+            if include_live_charts is not None
+            else (candidates is None or len(candidates) > 0 or use_fallback)
+        )
+
         raw_pool: list[RecommendationCandidate] = []
+        live_id_set: set[str] = set()
+        live_pairs: set[tuple[str, str]] = set()
+        if use_live:
+            for lc in live_snapshot:
+                raw_pool.append(lc)
+                live_id_set.add(lc.track_id)
+                if lc.title:
+                    live_pairs.add((_normalize_artist(lc.artist), _normalize_text(lc.title)))
         if candidates is not None:
-            raw_pool.extend(candidate_from_any(c) for c in candidates)
+            for raw_item in candidates:
+                cand = candidate_from_any(raw_item)
+                if (
+                    live_pairs
+                    and _is_synthetic_seed_candidate(cand)
+                    and (_normalize_artist(cand.artist), _normalize_text(cand.title)) in live_pairs
+                ):
+                    continue
+                raw_pool.append(cand)
         if use_fallback:
-            raw_pool.extend(get_builtin_24genre_seed_pool(focus_genre_id if focus_genre_id else None))
+            for seed_cand in get_builtin_24genre_seed_pool(focus_genre_id if focus_genre_id else None):
+                if (
+                    live_pairs
+                    and (_normalize_artist(seed_cand.artist), _normalize_text(seed_cand.title)) in live_pairs
+                ):
+                    continue
+                raw_pool.append(seed_cand)
 
         if not raw_pool:
             return []
@@ -1439,6 +1680,25 @@ class MusicSmartRecommender:
                 cooccurrence_graph=cooccurrence_graph,
                 rng=rng,
             )
+            if cand.track_id in live_id_set and not breakdown.is_spam and breakdown.fatigue_penalty < 0.80:
+                has_http_cover = cand.cover_url.startswith(("http://", "https://"))
+                live_lift = 0.22 if has_http_cover else 0.12
+                breakdown = ScoreBreakdown(
+                    total_score=round(breakdown.total_score + live_lift, 6),
+                    taste_cosine=breakdown.taste_cosine,
+                    artist_affinity=breakdown.artist_affinity,
+                    cooccur_score=breakdown.cooccur_score,
+                    hifi_purity_bonus=breakdown.hifi_purity_bonus,
+                    hifi_base_bonus=breakdown.hifi_base_bonus,
+                    hardware_stage_bonus=breakdown.hardware_stage_bonus,
+                    thompson_sample=breakdown.thompson_sample,
+                    fatigue_penalty=breakdown.fatigue_penalty,
+                    spam_penalty=breakdown.spam_penalty,
+                    is_spam=breakdown.is_spam,
+                    genre_id=breakdown.genre_id,
+                    genre_label=breakdown.genre_label,
+                    quality_badge=breakdown.quality_badge,
+                )
             scored_entries.append((cand, primary_genre, genre_weights, acoustic_vec, breakdown))
 
         if not scored_entries:
@@ -1505,24 +1765,54 @@ class MusicSmartRecommender:
 
         core_target = target_limit - explore_target
 
-        # Step 1: Select core taste tracks via MMR.
-        core_chosen = self._mmr_select(
-            core_pool,
-            count=core_target,
-            lambda_param=eff_lambda,
-            max_per_artist=eff_artist_cap,
-            selected_so_far=[],
-            artist_counts=artist_counts,
-            used_track_keys=used_track_keys,
-        )
+        # Step 1: Select core taste tracks via MMR, ensuring live chart tracks blend naturally
+        # alongside 24-genre seeds whenever live chart candidates were ingested.
+        core_chosen: list[tuple[RecommendationCandidate, str, dict[str, float], tuple[float, ...], ScoreBreakdown]] = []
+        if live_id_set and core_target > 0:
+            live_in_core = [e for e in core_pool if e[0].track_id in live_id_set]
+            live_pool_for_core = live_in_core if live_in_core else (
+                [e for e in primary_entries if e[0].track_id in live_id_set] if extracted.cold_start else []
+            )
+            if live_pool_for_core:
+                has_non_live = any(e[0].track_id not in live_id_set for e in core_pool)
+                if has_non_live and core_target >= 2:
+                    live_quota = min(len(live_pool_for_core), max(1, core_target // 2))
+                else:
+                    live_quota = min(len(live_pool_for_core), core_target)
+                live_picked = self._mmr_select(
+                    live_pool_for_core,
+                    count=live_quota,
+                    lambda_param=eff_lambda,
+                    max_per_artist=eff_artist_cap,
+                    selected_so_far=[],
+                    artist_counts=artist_counts,
+                    used_track_keys=used_track_keys,
+                )
+                core_chosen.extend(live_picked)
+
+        remaining_core = core_target - len(core_chosen)
+        if remaining_core > 0:
+            more_core = self._mmr_select(
+                core_pool,
+                count=remaining_core,
+                lambda_param=eff_lambda,
+                max_per_artist=eff_artist_cap,
+                selected_so_far=core_chosen,
+                artist_counts=artist_counts,
+                used_track_keys=used_track_keys,
+            )
+            core_chosen.extend(more_core)
 
         # Step 2: Select cross-genre exploration tracks via Thompson-weighted MMR.
         def _explore_score(entry: tuple[Any, str, dict[str, float], tuple[float, ...], ScoreBreakdown]) -> float:
+            cand_e = entry[0]
             bd = entry[4]
+            live_bonus = 0.28 if (cand_e.track_id in live_id_set and not bd.is_spam) else 0.0
             return (
                 0.50 * bd.thompson_sample
                 + 0.30 * bd.hifi_purity_bonus
                 + 0.20 * bd.taste_cosine
+                + live_bonus
                 - bd.fatigue_penalty
                 - bd.spam_penalty
             )
@@ -1623,6 +1913,57 @@ class MusicSmartRecommender:
 
         return _interleave_core_and_exploration(core_items, explore_items) + tail_items
 
+    def recommend_for_you(
+        self,
+        candidates: Sequence[RecommendationCandidate | Mapping[str, Any] | Any] | None = None,
+        taste: Any = None,
+        limit: int = 12,
+        *,
+        focus_genre_id: str | None = None,
+        exclude_track_ids: Iterable[str] | None = None,
+        max_per_artist: int | None = None,
+        lambda_param: float | None = None,
+        exploration_ratio: float | None = None,
+        hifi_hardware_boost: bool | None = None,
+        filter_spam: bool = True,
+        suppressed_genres: Iterable[str] | None = None,
+        cooccurrence_scores: Mapping[str, float] | None = None,
+        cooccurrence_graph: Mapping[str, Mapping[str, float]] | None = None,
+        seed: int | None = None,
+        include_builtin_fallback: bool | None = None,
+        include_live_charts: bool | None = None,
+    ) -> list[RecommendedTrackItem]:
+        """Recommend personalized '猜你喜欢' tracks blending live charts with 24-genre seeds."""
+        return self.recommend(
+            candidates,
+            taste=taste,
+            limit=limit,
+            focus_genre_id=focus_genre_id,
+            exclude_track_ids=exclude_track_ids,
+            max_per_artist=max_per_artist,
+            lambda_param=lambda_param,
+            exploration_ratio=exploration_ratio,
+            hifi_hardware_boost=hifi_hardware_boost,
+            filter_spam=filter_spam,
+            suppressed_genres=suppressed_genres,
+            cooccurrence_scores=cooccurrence_scores,
+            cooccurrence_graph=cooccurrence_graph,
+            seed=seed,
+            include_builtin_fallback=include_builtin_fallback,
+            include_live_charts=include_live_charts,
+        )
+
+
+# Public aliases for cross-module ergonomics.
+MusicRecommender = MusicSmartRecommender
+CandidateTrack = RecommendationCandidate
+
+
+def mark_track_unplayable(recommender: MusicSmartRecommender, track_id: str) -> None:
+    """Module helper forwarding an unplayable track_id into ``recommender``."""
+    if recommender is not None and hasattr(recommender, "mark_track_unplayable"):
+        recommender.mark_track_unplayable(track_id)
+
 
 def _blend_acoustic_centroids(weights: Mapping[str, float], fallback_gid: str) -> tuple[float, ...]:
     total = 0.0
@@ -1699,37 +2040,37 @@ _CURATED_24_GENRE_SEEDS: tuple[tuple[str, str, str, str, str, int, str], ...] = 
     ("indie", "My Jinji", "落日飞车", "Jinji Kikko", "qq", 401, "Hi-Res 24/96"),
     ("indie", "Weird Fishes / Arpeggi", "Radiohead", "In Rainbows", "wy", 318, "Hi-Res 24/96"),
     # 7. classical
-    ("classical", "Symphony No. 9 in D Minor: II. Molto vivace", "Herbert von Karajan", "Beethoven: 9 Symphonies", "ia_hires", 684, "Master 24/192"),
-    ("classical", "Symphony No. 5 in C-Sharp Minor: IV. Adagietto", "Berliner Philharmoniker", "Mahler: Symphony No. 5", "ia_hires", 592, "DSD128"),
-    ("classical", "Symphony No. 7 in A Major: II. Allegretto", "Carlos Kleiber", "Beethoven: Symphonies 5 & 7", "ia_hires", 514, "Master 24/192"),
+    ("classical", "Symphony No. 9 in D Minor", "Herbert von Karajan", "Beethoven: 9 Symphonies", "wy", 684, "Master 24/192"),
+    ("classical", "Mahler Symphony No. 5: Adagietto", "Berliner Philharmoniker", "Mahler: Symphony No. 5", "wy", 592, "DSD128"),
+    ("classical", "Symphony No. 7 in A Major", "Carlos Kleiber", "Beethoven: Symphonies 5 & 7", "wy", 514, "Master 24/192"),
     ("classical", "The Four Seasons: Winter (Largo)", "Anne-Sophie Mutter", "Vivaldi: The Four Seasons", "qq", 142, "Hi-Res 24/96"),
     # 8. jazz_blues
-    ("jazz_blues", "So What", "Miles Davis", "Kind of Blue", "ia_hires", 562, "DSD128"),
-    ("jazz_blues", "Waltz for Debby", "Bill Evans Trio", "Waltz for Debby (Live)", "ia_hires", 418, "Master 24/192"),
+    ("jazz_blues", "So What", "Miles Davis", "Kind of Blue", "wy", 562, "DSD128"),
+    ("jazz_blues", "Waltz for Debby", "Bill Evans Trio", "Waltz for Debby", "wy", 418, "Master 24/192"),
     ("jazz_blues", "Come Away with Me", "Norah Jones", "Come Away with Me", "qq", 198, "DSD64"),
     ("jazz_blues", "The Look of Love", "Diana Krall", "The Look of Love", "wy", 281, "Master 24/192"),
     # 9. audiophile_vocal
     ("audiophile_vocal", "渡口", "蔡琴", "民歌蔡琴", "qq", 209, "DSD128"),
     ("audiophile_vocal", "船歌", "赵鹏", "人声低音炮 Vol.1", "qq", 268, "Master 24/192"),
     ("audiophile_vocal", "一水隔天涯", "陈洁丽", "醉花荫", "wy", 244, "Hi-Res 24/96"),
-    ("audiophile_vocal", "Fields of Gold", "Eva Cassidy", "Live at Blues Alley", "ia_hires", 282, "Master 24/192"),
+    ("audiophile_vocal", "Fields of Gold", "Eva Cassidy", "Live at Blues Alley", "wy", 282, "Master 24/192"),
     # 10. new_age_ambient
     ("new_age_ambient", "Merry Christmas Mr. Lawrence", "坂本龙一", "Playing the Piano", "qq", 296, "Master 24/192"),
     ("new_age_ambient", "On the Nature of Daylight", "Max Richter", "The Blue Notebooks", "wy", 371, "Hi-Res 24/96"),
-    ("new_age_ambient", "An Ending (Ascent)", "Brian Eno", "Apollo", "ia_hires", 264, "Hi-Res 24/96"),
+    ("new_age_ambient", "An Ending (Ascent)", "Brian Eno", "Apollo", "wy", 264, "Hi-Res 24/96"),
     ("new_age_ambient", "Says", "Nils Frahm", "Spaces", "wy", 498, "Master 24/192"),
     # 11. chamber_solo
-    ("chamber_solo", "Cello Suite No. 1 in G Major: Prelude", "Yo-Yo Ma", "Six Evolutions - Bach", "ia_hires", 158, "Master 24/192"),
-    ("chamber_solo", "Piano Concerto No. 1: II. Romanze", "Martha Argerich", "Chopin: Piano Concertos", "ia_hires", 542, "DSD128"),
+    ("chamber_solo", "Bach Cello Suite No. 1: Prelude", "Yo-Yo Ma", "Six Evolutions", "wy", 158, "Master 24/192"),
+    ("chamber_solo", "Chopin Piano Concerto No. 1: Romanze", "Martha Argerich", "Chopin: Piano Concertos", "wy", 542, "DSD128"),
     ("chamber_solo", "Rachmaninoff: Prelude in G Minor", "王羽佳", "The Berlin Recital", "qq", 234, "Master 24/192"),
-    ("chamber_solo", "Partita No. 2 in D Minor: Chaconne", "Hilary Hahn", "Hilary Hahn Plays Bach", "ia_hires", 872, "Hi-Res 24/96"),
+    ("chamber_solo", "Bach Partita No. 2: Chaconne", "Hilary Hahn", "Hilary Hahn Plays Bach", "wy", 872, "Hi-Res 24/96"),
     # 12. live_soundboard
-    ("live_soundboard", "Hotel California (Live on MTV 1994)", "Eagles", "Hell Freezes Over", "qq", 432, "Master 24/192"),
+    ("live_soundboard", "Hotel California (Live 1994)", "Eagles", "Hell Freezes Over", "qq", 432, "Master 24/192"),
     ("live_soundboard", "Tears in Heaven (Unplugged)", "Eric Clapton", "Unplugged", "wy", 276, "Hi-Res 24/96"),
-    ("live_soundboard", "Scarlet Begonias (Cornell 1977 Soundboard)", "Grateful Dead", "Cornell 5/8/77", "ia_hires", 548, "Master 24/192"),
+    ("live_soundboard", "Scarlet Begonias (Live)", "Grateful Dead", "Cornell 5/8/77", "wy", 548, "Master 24/192"),
     ("live_soundboard", "The Man Who Sold the World (Unplugged)", "Nirvana", "MTV Unplugged in New York", "wy", 261, "Hi-Res 24/96"),
     # 13. rock_metal
-    ("rock_metal", "Time", "Pink Floyd", "The Dark Side of the Moon", "ia_hires", 413, "DSD128"),
+    ("rock_metal", "Time", "Pink Floyd", "The Dark Side of the Moon", "wy", 413, "DSD128"),
     ("rock_metal", "蓝莲花", "许巍", "时光·漫步", "qq", 271, "FLAC"),
     ("rock_metal", "Bohemian Rhapsody", "Queen", "A Night at the Opera", "qq", 355, "Master 24/192"),
     ("rock_metal", "Stairway to Heaven", "Led Zeppelin", "Led Zeppelin IV", "wy", 482, "Hi-Res 24/96"),
@@ -1759,10 +2100,10 @@ _CURATED_24_GENRE_SEEDS: tuple[tuple[str, str, str, str, str, int, str], ...] = 
     ("city_pop_funk", "Stay with Me", "松原美纪", "Pocket Park", "qq", 312, "Hi-Res 24/96"),
     ("city_pop_funk", "After 5 Clash", "角松敏生", "After 5 Clash", "wy", 316, "FLAC"),
     # 19. guofeng_folk
-    ("guofeng_folk", "春江花月夜（琵琶独奏）", "赵聪", "聆听中国", "qq", 386, "DSD128"),
+    ("guofeng_folk", "春江花月夜", "赵聪", "聆听中国", "kw", 386, "DSD128"),
     ("guofeng_folk", "琵琶语", "林海", "琵琶相", "qq", 292, "Master 24/192"),
     ("guofeng_folk", "奇迹", "女子十二乐坊", "奇迹", "wy", 241, "Hi-Res 24/96"),
-    ("guofeng_folk", "高山流水", "吴蛮", "古琴与琵琶对话", "ia_hires", 348, "Master 24/192"),
+    ("guofeng_folk", "高山流水", "吴蛮", "古琴与琵琶对话", "kw", 348, "Master 24/192"),
     # 20. gufeng_opera
     ("gufeng_opera", "清明上河图", "李玉刚", "新贵妃醉酒", "qq", 238, "FLAC"),
     ("gufeng_opera", "锦鲤抄", "银临", "腐草为萤", "wy", 242, "Hi-Res 24/96"),
@@ -1771,7 +2112,7 @@ _CURATED_24_GENRE_SEEDS: tuple[tuple[str, str, str, str, str, int, str], ...] = 
     # 21. ost_score
     ("ost_score", "Time", "Hans Zimmer", "Inception OST", "qq", 275, "Master 24/192"),
     ("ost_score", "Summer", "久石让", "菊次郎的夏天原声带", "qq", 386, "Master 24/192"),
-    ("ost_score", "Playing Love", "Ennio Morricone", "海上钢琴师原声带", "ia_hires", 271, "Hi-Res 24/96"),
+    ("ost_score", "Playing Love", "Ennio Morricone", "The Legend of 1900 OST", "wy", 271, "Hi-Res 24/96"),
     ("ost_score", "Can You Hear the Music", "Ludwig Goransson", "Oppenheimer OST", "wy", 110, "Master 24/192"),
     # 22. acg_anime
     ("acg_anime", "aLIEz", "泽野弘之", "Aldnoah.Zero OST", "wy", 268, "Hi-Res 24/96"),
@@ -1779,10 +2120,10 @@ _CURATED_24_GENRE_SEEDS: tuple[tuple[str, str, str, str, str, int, str], ...] = 
     ("acg_anime", "Sparkle", "RADWIMPS", "你的名字。原声带", "qq", 537, "Hi-Res 24/96"),
     ("acg_anime", "六等星の夜", "Aimer", "Sleepless Nights", "wy", 336, "FLAC"),
     # 23. game_ost
-    ("game_ost", "云宫迅音（交响重编版）", "翟锦彦", "黑神话：悟空原声集", "qq", 248, "Master 24/192"),
+    ("game_ost", "云宫迅音", "翟锦彦", "黑神话：悟空原声集", "kw", 248, "Master 24/192"),
     ("game_ost", "Weight of the World", "Keiichi Okabe", "NieR:Automata OST", "wy", 344, "Hi-Res 24/96"),
-    ("game_ost", "璃月（Liyue）", "陈致逸", "皎月云间之梦", "qq", 275, "Master 24/192"),
-    ("game_ost", "Dragonborn", "Jeremy Soule", "Skyrim Original Game Soundtrack", "ia_hires", 236, "Hi-Res 24/96"),
+    ("game_ost", "璃月 Liyue", "陈致逸", "皎月云间之梦", "qq", 275, "Master 24/192"),
+    ("game_ost", "Dragonborn", "Jeremy Soule", "The Elder Scrolls V: Skyrim OST", "wy", 236, "Hi-Res 24/96"),
     # 24. podcast
     ("podcast", "HiFi 声学漫谈：开放式大耳与胆机搭配", "声动早咖啡", "音频科技专栏", "wy", 1320, "320k"),
     ("podcast", "录音室的秘密：模拟母带与高解析数字流", "忽左忽右", "声音人文志", "wy", 1680, "320k"),
@@ -1824,10 +2165,12 @@ def get_builtin_24genre_seed_pool(genre_id: str | None = None) -> list[Recommend
 __all__ = [
     "ACOUSTIC_DIM_NAMES",
     "ALL_24_GENRE_IDS",
+    "CandidateTrack",
     "RecommendationCandidate",
     "RecommendedTrackItem",
     "ScoringWeights",
     "ScoreBreakdown",
+    "MusicRecommender",
     "MusicSmartRecommender",
     "candidate_from_any",
     "classify_hifi_tier",
@@ -1836,4 +2179,5 @@ __all__ = [
     "cosine_similarity_vectors",
     "get_builtin_24genre_seed_pool",
     "is_spam_track",
+    "mark_track_unplayable",
 ]
