@@ -11,17 +11,20 @@ All public entry points never raise; failures return ``b""`` or ``""``.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 import base64
 import errno
 import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
 import socket
 import ssl
+import struct
 import tempfile
 import threading
 import time
@@ -119,10 +122,75 @@ _COVER_RAM: OrderedDict[str, bytes] = OrderedDict()
 _URL_RAM_LOCK = threading.Lock()
 _URL_RAM: OrderedDict[tuple[str, str, str, str, str], tuple[float, str]] = OrderedDict()
 
+_FAST_URL_RAM_LOCK = threading.Lock()
+_FAST_URL_RAM: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+
 _DEAD_URL_LOCK = threading.Lock()
 _DEAD_COVER_URLS: OrderedDict[str, float] = OrderedDict()
 _DEAD_URL_TTL_S = 600.0
 _DEAD_URL_MAX = 256
+
+_CNHIFI_COOKIE_HOSTS: frozenset[str] = frozenset({
+    "hires.cnhifi.net",
+    "hr.cnhifi.net",
+    "www.cnhifi.com",
+    "cnhifi.com",
+})
+
+_KUWO_SHORT_COVER_RE = re.compile(r"^\d{2,4}/([\w/.-]{4,200}\.(?:jpg|jpeg|png|webp))$", re.IGNORECASE)
+_KUWO_SIZE_SEG_RE = re.compile(r"(/star/albumcover/)(?:70|120|240|300)/", re.IGNORECASE)
+
+# Curated text-free studio vinyl & acoustic prism palettes:
+# (bg_top, bg_mid, bg_bot, prism_primary, metal_highlight, platter_tint)
+_ACOUSTIC_DARK_PALETTES: tuple[
+    tuple[
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+    ],
+    ...,
+] = (
+    ((22, 18, 28), (38, 26, 44), (12, 11, 18), (232, 182, 108), (242, 212, 148), (18, 17, 22)),
+    ((14, 22, 38), (24, 38, 64), (10, 14, 24), (118, 182, 246), (218, 228, 242), (16, 19, 26)),
+    ((28, 16, 20), (52, 24, 32), (16, 10, 14), (236, 134, 144), (238, 204, 144), (22, 16, 19)),
+    ((14, 28, 26), (22, 48, 44), (9, 18, 18), (104, 214, 182), (226, 204, 152), (15, 22, 21)),
+    ((30, 22, 14), (54, 36, 20), (18, 13, 9), (240, 174, 92), (246, 220, 162), (22, 18, 15)),
+    ((20, 20, 34), (36, 34, 62), (12, 12, 22), (176, 150, 248), (222, 228, 240), (17, 17, 24)),
+    ((18, 24, 30), (30, 42, 52), (11, 15, 20), (128, 206, 228), (224, 232, 240), (16, 19, 23)),
+    ((32, 18, 16), (58, 30, 24), (18, 11, 10), (242, 154, 112), (242, 214, 156), (23, 17, 16)),
+    ((16, 26, 20), (28, 46, 34), (10, 16, 13), (154, 216, 142), (234, 210, 154), (16, 21, 18)),
+    ((24, 22, 26), (42, 38, 46), (14, 13, 17), (218, 188, 136), (232, 236, 244), (19, 19, 22)),
+    ((16, 20, 40), (28, 36, 72), (10, 12, 24), (156, 176, 252), (236, 212, 158), (16, 18, 26)),
+    ((28, 20, 26), (48, 32, 44), (16, 12, 16), (226, 156, 184), (236, 218, 172), (21, 17, 21)),
+)
+
+_ACOUSTIC_LIGHT_PALETTES: tuple[
+    tuple[
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+        tuple[int, int, int],
+    ],
+    ...,
+] = (
+    ((250, 246, 239), (244, 236, 224), (235, 225, 211), (186, 134, 62), (168, 132, 74), (194, 186, 174)),
+    ((242, 247, 253), (230, 239, 250), (218, 230, 245), (66, 120, 194), (124, 140, 162), (182, 192, 206)),
+    ((252, 243, 245), (246, 231, 235), (238, 220, 225), (186, 84, 104), (168, 132, 82), (196, 184, 188)),
+    ((240, 249, 246), (228, 243, 238), (216, 235, 229), (48, 138, 114), (156, 132, 78), (182, 196, 192)),
+    ((253, 248, 238), (246, 237, 220), (238, 226, 206), (188, 118, 46), (168, 132, 72), (196, 188, 174)),
+    ((247, 244, 253), (238, 232, 249), (228, 220, 244), (122, 86, 188), (132, 138, 160), (188, 184, 204)),
+    ((240, 248, 252), (228, 242, 248), (216, 234, 242), (52, 132, 158), (126, 142, 156), (182, 194, 202)),
+    ((253, 245, 241), (247, 234, 228), (239, 223, 215), (188, 96, 66), (168, 132, 80), (196, 186, 180)),
+    ((244, 249, 242), (233, 243, 231), (222, 236, 220), (76, 138, 72), (158, 132, 82), (186, 196, 184)),
+    ((248, 249, 251), (239, 241, 246), (230, 233, 240), (156, 126, 78), (132, 140, 154), (190, 194, 202)),
+    ((244, 245, 253), (233, 236, 250), (222, 226, 245), (84, 98, 188), (158, 132, 82), (186, 188, 206)),
+    ((251, 245, 249), (244, 233, 240), (236, 222, 231), (166, 86, 128), (160, 132, 84), (196, 186, 192)),
+)
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -160,8 +228,13 @@ def _referer_for_host(host: str) -> str:
         return "https://music.163.com/"
     if h == "kuwo.cn" or h.endswith(".kuwo.cn"):
         return "https://www.kuwo.cn/"
+    if h == "cnhifi.com" or h == "www.cnhifi.com" or h.endswith(".cnhifi.com"):
+        return "https://www.cnhifi.com/"
+    if h == "hr.cnhifi.net":
+        return "https://hr.cnhifi.net/"
     if (
-        h == "cnhifi.net"
+        h == "hires.cnhifi.net"
+        or h == "cnhifi.net"
         or h.endswith(".cnhifi.net")
         or h == "cnhires.com"
         or h.endswith(".cnhires.com")
@@ -188,6 +261,8 @@ def clear_cover_cache() -> None:
         _COVER_RAM.clear()
     with _URL_RAM_LOCK:
         _URL_RAM.clear()
+    with _FAST_URL_RAM_LOCK:
+        _FAST_URL_RAM.clear()
     with _DEAD_URL_LOCK:
         _DEAD_COVER_URLS.clear()
 
@@ -510,7 +585,7 @@ def _pinned_request(
         eff_referer = _referer_for_host(host) if referer is None else referer
         if eff_referer:
             req_headers["Referer"] = eff_referer
-        if _hop == 0 and cookie_header and host.lower() == "hires.cnhifi.net":
+        if _hop == 0 and cookie_header and host.lower() in _CNHIFI_COOKIE_HOSTS:
             safe_cookie = cookie_header.replace("\r", "").replace("\n", "").strip()
             if safe_cookie:
                 req_headers["Cookie"] = safe_cookie
@@ -986,6 +1061,10 @@ def upgrade_cover_url(url: str) -> str:
     if host == "coverartarchive.org" or host.endswith(".coverartarchive.org") or host.endswith(".archive.org"):
         return urlunsplit(("https", parsed.netloc, path, query, ""))
 
+    if host == "kuwo.cn" or host.endswith(".kuwo.cn"):
+        upgraded_path = _KUWO_SIZE_SEG_RE.sub(r"\g<1>500/", path, count=1)
+        return urlunsplit(("https", parsed.netloc, upgraded_path, query, ""))
+
     return validated
 
 
@@ -1099,7 +1178,8 @@ def fetch_cnhifi_cover_bytes(
             validated = validate_public_http_url(text, resolve_dns=False)
         except PublicHTTPURLError:
             return b""
-        if (urlsplit(validated).hostname or "").lower() != "hires.cnhifi.net":
+        target_host = (urlsplit(validated).hostname or "").lower()
+        if target_host not in _CNHIFI_COOKIE_HOSTS:
             return b""
         url_hash = hashlib.sha256(validated.encode("utf-8")).hexdigest()[:32]
         status, body, _final = _pinned_request(
@@ -1107,7 +1187,7 @@ def fetch_cnhifi_cover_bytes(
             method="GET",
             accept="image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8,*/*;q=0.5",
             accept_encoding="identity",
-            referer="https://hires.cnhifi.net/",
+            referer=_referer_for_host(target_host) or "https://hires.cnhifi.net/",
             cookie_header=cookie_header,
             max_bytes=MAX_COVER_BYTES,
             timeout=timeout,
@@ -1719,15 +1799,883 @@ def fetch_track_cover_bytes(
         return b"", ""
 
 
+def _normalize_kuwo_cover_url(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    short = _KUWO_SHORT_COVER_RE.fullmatch(text)
+    if short:
+        text = "https://img1.kuwo.cn/star/albumcover/500/" + short.group(1)
+    https_u = _validate_public_https_cover_url(text)
+    if not https_u or is_stale_duplicate_chart_cover(https_u) or _is_dead_cover_url(https_u):
+        return ""
+    return https_u
+
+
+def _kuwo_cover_by_search(title: str, artist: str, *, timeout: float, proxy: str | None = None) -> str:
+    q = f"{artist} {title}".strip()[:120]
+    if not q:
+        return ""
+    url = "https://search.kuwo.cn/r.s?" + urlencode(
+        {
+            "all": q,
+            "ft": "music",
+            "itemset": "web_2013",
+            "client": "kt",
+            "pn": "0",
+            "rn": "3",
+            "rformat": "json",
+            "encoding": "utf8",
+        }
+    )
+    data = _fetch_json_pinned(url, method="GET", referer="https://www.kuwo.cn/", timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        return ""
+    rows = data.get("abslist") or []
+    if not isinstance(rows, list):
+        return ""
+    t_norm = str(title or "").strip().casefold()
+    a_norm = str(artist or "").strip().casefold()
+    best_url = ""
+    best_score = -1
+    for row in rows[:3]:
+        if not isinstance(row, dict):
+            continue
+        raw_pic = str(
+            row.get("web_albumpic_short")
+            or row.get("albumpic")
+            or row.get("pic")
+            or row.get("hts_MVPIC")
+            or ""
+        ).strip()
+        cand = _normalize_kuwo_cover_url(raw_pic)
+        if not cand:
+            continue
+        score = 0
+        sn = str(row.get("SONGNAME") or "").casefold()
+        an = str(row.get("ARTIST") or "").casefold()
+        if t_norm and (t_norm in sn or sn in t_norm):
+            score += 2
+        if a_norm and (a_norm in an or an in a_norm):
+            score += 2
+        if score > best_score:
+            best_score = score
+            best_url = cand
+    return best_url
+
+
+def _itunes_cover_fast(
+    title: str,
+    artist: str,
+    album: str = "",
+    *,
+    timeout: float,
+    proxy: str | None = None,
+) -> str:
+    """Fast single-hop iTunes Search API lookup (limit=3, upgrading 100x100bb -> 600x600bb)."""
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    term = f"{clean_artist} {clean_title or clean_album}".strip()[:120]
+    if not term:
+        return ""
+    url = "https://itunes.apple.com/search?" + urlencode({"term": term, "entity": "song", "limit": "3"})
+    data = _fetch_json_pinned(url, method="GET", referer="", timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        return ""
+    results = data.get("results") or []
+    if not isinstance(results, list):
+        return ""
+    t_norm = clean_title.casefold()
+    a_norm = clean_artist.casefold()
+    al_norm = clean_album.casefold()
+    best_url = ""
+    best_score = -1
+    for item in results[:3]:
+        if not isinstance(item, dict):
+            continue
+        raw_art = str(
+            item.get("artworkUrl600")
+            or item.get("artworkUrl100")
+            or item.get("artworkUrl60")
+            or ""
+        ).strip()
+        https_art = _validate_public_https_cover_url(raw_art)
+        if not https_art or is_stale_duplicate_chart_cover(https_art) or _is_dead_cover_url(https_art):
+            continue
+        score = 0
+        tn = str(item.get("trackName") or item.get("collectionName") or "").casefold()
+        an = str(item.get("artistName") or "").casefold()
+        cn = str(item.get("collectionName") or "").casefold()
+        if t_norm and (t_norm in tn or tn in t_norm):
+            score += 2
+        if a_norm and (a_norm in an or an in a_norm):
+            score += 2
+        if al_norm and (al_norm in cn or cn in al_norm):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_url = https_art
+    return best_url
+
+
+def _deezer_cover_fast(
+    title: str,
+    artist: str,
+    album: str = "",
+    *,
+    timeout: float,
+    proxy: str | None = None,
+) -> str:
+    """Fast single-hop Deezer Search API lookup (limit=3, preferring cover_xl / cover_big)."""
+    clean_title = str(title or "").strip()
+    clean_artist = str(artist or "").strip()
+    clean_album = str(album or "").strip()
+    term = f"{clean_artist} {clean_title or clean_album}".strip()[:120]
+    if not term:
+        return ""
+    url = "https://api.deezer.com/search?" + urlencode({"q": term, "limit": "3"})
+    data = _fetch_json_pinned(url, method="GET", referer="", timeout=timeout, proxy=proxy)
+    if not isinstance(data, dict):
+        return ""
+    rows = data.get("data") or []
+    if not isinstance(rows, list):
+        return ""
+    t_norm = clean_title.casefold()
+    a_norm = clean_artist.casefold()
+    al_norm = clean_album.casefold()
+    best_url = ""
+    best_score = -1
+    for item in rows[:3]:
+        if not isinstance(item, dict):
+            continue
+        alb = item.get("album") if isinstance(item.get("album"), dict) else {}
+        art_obj = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+        raw_cov = str(
+            alb.get("cover_xl")
+            or alb.get("cover_big")
+            or alb.get("cover_medium")
+            or alb.get("cover")
+            or ""
+        ).strip()
+        https_cov = _validate_public_https_cover_url(raw_cov)
+        if not https_cov or is_stale_duplicate_chart_cover(https_cov) or _is_dead_cover_url(https_cov):
+            continue
+        score = 0
+        tn = str(item.get("title") or "").casefold()
+        an = str(art_obj.get("name") or "").casefold()
+        cn = str(alb.get("title") or "").casefold()
+        if t_norm and (t_norm in tn or tn in t_norm):
+            score += 2
+        if a_norm and (a_norm in an or an in a_norm):
+            score += 2
+        if al_norm and (al_norm in cn or cn in al_norm):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_url = https_cov
+    return best_url
+
+
+def _fast_url_cache_key(title: str, artist: str) -> tuple[str, str]:
+    norm_t = " ".join(str(title or "").split()).strip().casefold()
+    norm_a = " ".join(str(artist or "").split()).strip().casefold()
+    return (norm_t, norm_a)
+
+
+def _fast_url_ram_get(key: tuple[str, str]) -> str | None:
+    now = time.monotonic()
+    with _FAST_URL_RAM_LOCK:
+        entry = _FAST_URL_RAM.get(key)
+        if entry is None:
+            return None
+        expires_at, val = entry
+        if expires_at <= now:
+            _FAST_URL_RAM.pop(key, None)
+            return None
+        _FAST_URL_RAM.move_to_end(key)
+        return val
+
+
+def _fast_url_ram_put(key: tuple[str, str], val: str) -> None:
+    ttl = _URL_HIT_TTL_S if val else _URL_MISS_TTL_S
+    with _FAST_URL_RAM_LOCK:
+        _FAST_URL_RAM[key] = (time.monotonic() + ttl, val)
+        _FAST_URL_RAM.move_to_end(key)
+        while len(_FAST_URL_RAM) > _RAM_URL_MAX:
+            _FAST_URL_RAM.popitem(last=False)
+
+
+def _fast_url_disk_read(key: tuple[str, str]) -> str | None:
+    try:
+        h = hashlib.sha256(f"fast|{key[0]}|{key[1]}".encode("utf-8")).hexdigest()[:24]
+        p = _url_cache_dir() / f"fast_{h}.txt"
+        if p.is_file() and not p.is_symlink() and p.stat().st_size <= 4096:
+            text = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if text:
+                cand = _validate_public_https_cover_url(text)
+                if cand and not is_stale_duplicate_chart_cover(cand) and not _is_dead_cover_url(cand):
+                    return cand
+    except OSError:
+        return None
+    return None
+
+
+def _fast_url_disk_write(key: tuple[str, str], url: str) -> None:
+    if not url:
+        return
+    try:
+        root = _url_cache_dir()
+        h = hashlib.sha256(f"fast|{key[0]}|{key[1]}".encode("utf-8")).hexdigest()[:24]
+        target = root / f"fast_{h}.txt"
+        _atomic_write_cache_file(target, url.encode("utf-8"))
+    except OSError:
+        pass
+
+
+def resolve_track_cover_fast(
+    title: str,
+    artist: str = "",
+    album: str = "",
+    *,
+    source: str = "",
+    rid: str = "",
+    proxy: str | None = None,
+    timeout: float = 2.4,
+) -> str:
+    """Fast live HD album cover URL resolver keyed by normalized ``(title, artist)``.
+
+    Uses a bounded in-memory + atomic disk URL cache and queries fast live official artwork
+    endpoints within a tight timeout budget:
+    1) iTunes Search API (``entity=song&limit=3``, upgrading ``100x100bb`` -> ``600x600bb``)
+    2) Deezer Search API (``limit=3`` -> ``album.cover_xl`` / ``cover_big``)
+    3) NetEase / Kuwo cover search fallback if available.
+
+    Returns a verified public ``https://...`` HD cover URL, or ``""`` when offline/unavailable.
+    Never raises.
+    """
+    try:
+        clean_title = " ".join(str(title or "").split()).strip()
+        clean_artist = " ".join(str(artist or "").split()).strip()
+        clean_album = " ".join(str(album or "").split()).strip()
+        src = _normalize_source_code(source)
+        clean_rid = str(rid or "").strip()
+
+        key_title = clean_title or clean_album
+        if not key_title and not clean_rid:
+            return ""
+        cache_key = (
+            _fast_url_cache_key(key_title, clean_artist)
+            if key_title
+            else _fast_url_cache_key(f"rid:{src}:{clean_rid}", "")
+        )
+
+        cached = _fast_url_ram_get(cache_key)
+        if cached is not None:
+            if not cached:
+                return ""
+            if not _is_dead_cover_url(cached) and not is_stale_duplicate_chart_cover(cached):
+                return cached
+
+        disk_hit = _fast_url_disk_read(cache_key)
+        if disk_hit:
+            _fast_url_ram_put(cache_key, disk_hit)
+            return disk_hit
+
+        budget = max(0.25, min(float(timeout or 2.4), 10.0))
+        deadline = time.monotonic() + budget
+        resolved = ""
+
+        def _accept(raw_u: str) -> str:
+            u = _validate_public_https_cover_url(raw_u)
+            if not u or is_stale_duplicate_chart_cover(u) or _is_dead_cover_url(u):
+                return ""
+            return u
+
+        if key_title:
+            rem = deadline - time.monotonic()
+            if rem > 0.12:
+                resolved = _accept(
+                    _itunes_cover_fast(
+                        clean_title or clean_album,
+                        clean_artist,
+                        clean_album,
+                        timeout=min(rem, max(0.8, budget * 0.55)),
+                        proxy=proxy,
+                    )
+                )
+
+            if not resolved:
+                rem = deadline - time.monotonic()
+                if rem > 0.12:
+                    resolved = _accept(
+                        _deezer_cover_fast(
+                            clean_title or clean_album,
+                            clean_artist,
+                            clean_album,
+                            timeout=min(rem, max(0.6, budget * 0.45)),
+                            proxy=proxy,
+                        )
+                    )
+
+            if not resolved:
+                fallback_order = (
+                    (_kuwo_cover_by_search, _netease_cover_by_search)
+                    if src == "kw"
+                    else (_netease_cover_by_search, _kuwo_cover_by_search)
+                )
+                for fn in fallback_order:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.12:
+                        break
+                    resolved = _accept(fn(key_title, clean_artist, timeout=min(rem, 1.0), proxy=proxy))
+                    if resolved:
+                        break
+
+        if not resolved and src == "qq" and clean_rid and _QQ_MID_RE.fullmatch(clean_rid):
+            rem = deadline - time.monotonic()
+            if rem > 0.12:
+                resolved = _accept(_qq_cover_by_songmid(clean_rid, timeout=min(rem, 1.0), proxy=proxy))
+
+        _fast_url_ram_put(cache_key, resolved)
+        if resolved:
+            _fast_url_disk_write(cache_key, resolved)
+        return resolved
+    except Exception:
+        return ""
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag)
+    crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _encode_rgba_png(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """Pure-Python RFC-2083 RGBA PNG encoder used as a headless fallback."""
+    stride = width * 4
+    scanlines = bytearray((stride + 1) * height)
+    dst = 0
+    for y in range(height):
+        scanlines[dst] = 0  # Filter type 0 (None)
+        dst += 1
+        src = y * stride
+        scanlines[dst : dst + stride] = rgba[src : src + stride]
+        dst += stride
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(scanlines), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def _clamp_u8(val: float) -> int:
+    if val <= 0.0:
+        return 0
+    if val >= 255.0:
+        return 255
+    return int(round(val))
+
+
+def _blend_pixel_rgba(buf: bytearray, width: int, height: int, x: int, y: int, r: int, g: int, b: int, alpha: float) -> None:
+    if x < 0 or y < 0 or x >= width or y >= height or alpha <= 0.0:
+        return
+    a = min(1.0, alpha)
+    inv = 1.0 - a
+    off = (y * width + x) * 4
+    buf[off] = _clamp_u8(buf[off] * inv + r * a)
+    buf[off + 1] = _clamp_u8(buf[off + 1] * inv + g * a)
+    buf[off + 2] = _clamp_u8(buf[off + 2] * inv + b * a)
+    buf[off + 3] = 255
+
+
+def _render_textfree_acoustic_png_py(seed_key: str, *, side: int, dark: bool) -> bytes:
+    """Pure-Python fallback renderer producing minimalist vinyl grooves, acoustic waves, and tonearm highlight."""
+    digest = hashlib.sha256(f"{seed_key}|{'dark' if dark else 'light'}".encode("utf-8")).digest()
+    palettes = _ACOUSTIC_DARK_PALETTES if dark else _ACOUSTIC_LIGHT_PALETTES
+    c_top, c_mid, c_bot, c_prism, c_metal, c_platter = palettes[digest[0] % len(palettes)]
+
+    buf = bytearray(side * side * 4)
+    inv_span = 1.0 / max(1.0, float(side - 1))
+    vcx = side * 0.45
+    vcy = side * 0.53
+    vrad = side * 0.34
+    inner_label = vrad * 0.33
+    spindle_rad = max(2.0, vrad * 0.075)
+    phase = (digest[4] / 255.0) * math.tau
+    freq = 1.6 + (digest[5] % 7) * 0.16
+
+    for y in range(side):
+        ty = y * inv_span
+        for x in range(side):
+            tx = x * inv_span
+            t = 0.52 * tx + 0.48 * ty
+            if t < 0.5:
+                k = t * 2.0
+                r = c_top[0] + (c_mid[0] - c_top[0]) * k
+                g = c_top[1] + (c_mid[1] - c_top[1]) * k
+                b = c_top[2] + (c_mid[2] - c_top[2]) * k
+            else:
+                k = (t - 0.5) * 2.0
+                r = c_mid[0] + (c_bot[0] - c_mid[0]) * k
+                g = c_mid[1] + (c_bot[1] - c_mid[1]) * k
+                b = c_mid[2] + (c_bot[2] - c_mid[2]) * k
+
+            # Subtle acoustic wave prism glow
+            wy = side * 0.72 + math.sin(tx * math.tau * freq + phase) * (side * 0.065)
+            wd = abs(y - wy)
+            if wd < side * 0.028:
+                wa = (1.0 - wd / (side * 0.028)) * (0.38 if dark else 0.28)
+                r = r * (1.0 - wa) + c_prism[0] * wa
+                g = g * (1.0 - wa) + c_prism[1] * wa
+                b = b * (1.0 - wa) + c_prism[2] * wa
+
+            # Concentric vinyl disc + grooves + center label
+            dx = x - vcx
+            dy = y - vcy
+            dist = math.hypot(dx, dy)
+            if dist <= vrad:
+                if dist <= spindle_rad:
+                    r, g, b = c_metal
+                elif dist <= inner_label:
+                    ratio = dist / max(1.0, inner_label)
+                    r = c_prism[0] * (0.72 + 0.25 * (1.0 - ratio))
+                    g = c_prism[1] * (0.72 + 0.25 * (1.0 - ratio))
+                    b = c_prism[2] * (0.72 + 0.25 * (1.0 - ratio))
+                else:
+                    groove = 0.5 + 0.5 * math.sin((dist - inner_label) * 0.72)
+                    sheen = 0.14 if (dx * dy > 0) else 0.03
+                    boost = groove * 16.0 + sheen * 42.0
+                    r = c_platter[0] + boost
+                    g = c_platter[1] + boost
+                    b = c_platter[2] + boost
+            elif dist <= vrad + 2.0:
+                r = r * 0.45 + c_metal[0] * 0.55
+                g = g * 0.45 + c_metal[1] * 0.55
+                b = b * 0.45 + c_metal[2] * 0.55
+
+            off = (y * side + x) * 4
+            buf[off] = _clamp_u8(r)
+            buf[off + 1] = _clamp_u8(g)
+            buf[off + 2] = _clamp_u8(b)
+            buf[off + 3] = 255
+
+    # Gold/silver tonearm shaft from top-right gimbal to vinyl edge
+    px0, py0 = side * 0.80, side * 0.20
+    px1, py1 = side * 0.67, side * 0.64
+    steps = max(side, 64)
+    arm_w = max(1, int(round(side * 0.011)))
+    for i in range(steps + 1):
+        u = i / float(steps)
+        ax = int(round(px0 + (px1 - px0) * u))
+        ay = int(round(py0 + (py1 - py0) * u))
+        for oy in range(-arm_w, arm_w + 1):
+            for ox in range(-arm_w, arm_w + 1):
+                _blend_pixel_rgba(buf, side, side, ax + ox, ay + oy, c_metal[0], c_metal[1], c_metal[2], 0.92)
+
+    return _encode_rgba_png(side, side, buf)
+
+
+def generate_textfree_acoustic_artwork(
+    seed_key: str,
+    *,
+    size: int = 320,
+    dark: bool = True,
+) -> bytes:
+    """Generate crisp text-free PNG bytes depicting vinyl grooves, acoustic prism waves, and gold/silver tonearm.
+
+    Contains ZERO text strings so Hero banners and album cards never duplicate title copy inside
+    the cover frame. Deterministic per ``(seed_key, size, dark)``, thread-safe (uses ``QImage``
+    with a pure-Python PNG fallback), and never raises.
+    """
+    side = max(32, min(int(size or 320), 1024))
+    seed = str(seed_key or "acoustic-artwork").strip() or "acoustic-artwork"
+    digest = hashlib.sha256(f"{seed}|{'dark' if dark else 'light'}".encode("utf-8")).digest()
+    palettes = _ACOUSTIC_DARK_PALETTES if dark else _ACOUSTIC_LIGHT_PALETTES
+    base_top, base_mid, base_bot, base_prism, base_metal, base_platter = palettes[digest[0] % len(palettes)]
+
+    def _jitter(rgb: tuple[int, int, int], jr: int, jg: int, jb: int) -> tuple[int, int, int]:
+        return (
+            max(0, min(255, rgb[0] + jr)),
+            max(0, min(255, rgb[1] + jg)),
+            max(0, min(255, rgb[2] + jb)),
+        )
+
+    try:
+        from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
+        from PySide6.QtGui import (
+            QColor,
+            QConicalGradient,
+            QImage,
+            QLinearGradient,
+            QPainter,
+            QPainterPath,
+            QPen,
+            QRadialGradient,
+        )
+
+        jr = (digest[1] % 11) - 5
+        jg = (digest[2] % 11) - 5
+        jb = (digest[3] % 11) - 5
+        c_top = QColor(*_jitter(base_top, jr, jg, jb))
+        c_mid = QColor(*_jitter(base_mid, jr // 2, jg // 2, jb // 2))
+        c_bot = QColor(*_jitter(base_bot, -(jr // 2), -(jg // 2), -(jb // 2)))
+        c_prism = QColor(*base_prism)
+        c_metal = QColor(*base_metal)
+        c_platter = QColor(*base_platter)
+
+        img = QImage(side, side, QImage.Format.Format_ARGB32)
+        img.fill(c_bot)
+
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(0.0, 0.0, float(side), float(side))
+
+        # 1) Studio diagonal backdrop gradient
+        bg = QLinearGradient(0.0, 0.0, float(side), float(side))
+        bg.setColorAt(0.0, c_top)
+        bg.setColorAt(0.55, c_mid)
+        bg.setColorAt(1.0, c_bot)
+        painter.fillRect(rect, bg)
+
+        # 2) Ambient prism bloom behind the vinyl platter
+        bloom_cx = side * (0.28 + (digest[4] % 18) / 100.0)
+        bloom_cy = side * (0.24 + (digest[5] % 18) / 100.0)
+        bloom = QRadialGradient(QPointF(bloom_cx, bloom_cy), side * 0.72)
+        b_hi = QColor(c_prism)
+        b_hi.setAlpha(68 if dark else 48)
+        b_lo = QColor(c_prism)
+        b_lo.setAlpha(0)
+        bloom.setColorAt(0.0, b_hi)
+        bloom.setColorAt(1.0, b_lo)
+        painter.fillRect(rect, bloom)
+
+        # 3) Warm multi-harmonic acoustic prism waves (zero text)
+        phase_base = (digest[6] / 255.0) * math.tau
+        freq_mul = 1.55 + (digest[7] % 8) * 0.15
+        samples = max(48, min(96, side // 3))
+        wave_specs = (
+            (0.24, 0.048, 56 if dark else 44, 0.0042, c_prism),
+            (0.76, 0.056, 86 if dark else 66, 0.0058, c_prism),
+            (0.82, 0.038, 68 if dark else 52, 0.0044, c_metal),
+            (0.87, 0.026, 38 if dark else 30, 0.0032, QColor(255, 255, 255) if dark else QColor(42, 48, 60)),
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for w_idx, (y_frac, amp_f, alpha_v, width_f, base_col) in enumerate(wave_specs):
+            wpath = QPainterPath()
+            yc = side * y_frac
+            amp = side * amp_f
+            phase = phase_base + w_idx * 1.05
+            for s in range(samples + 1):
+                t = s / float(samples)
+                x = t * side
+                env = math.sin(t * math.pi) ** 0.72
+                y = (
+                    yc
+                    + math.sin(t * math.tau * freq_mul + phase) * amp * env
+                    + math.cos(t * math.tau * (freq_mul * 0.52) - phase * 0.65) * (amp * 0.35) * env
+                )
+                if s == 0:
+                    wpath.moveTo(x, y)
+                else:
+                    wpath.lineTo(x, y)
+            col = QColor(base_col)
+            col.setAlpha(alpha_v)
+            painter.setPen(
+                QPen(col, max(1.0, side * width_f), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            )
+            painter.drawPath(wpath)
+
+        # 4) Minimalist audiophile vinyl disc + micro-grooves + diagonal specular sheen
+        vcx = side * (0.44 + ((digest[8] % 5) - 2) * 0.008)
+        vcy = side * (0.52 + ((digest[9] % 5) - 2) * 0.008)
+        center = QPointF(vcx, vcy)
+        vrad = side * 0.345
+
+        # Subtle outer acoustic resonance halo
+        for ring_i, mult in enumerate((1.12, 1.24)):
+            halo_col = QColor(c_metal if ring_i == 0 else c_prism)
+            halo_col.setAlpha((34 if dark else 30) - ring_i * 12)
+            painter.setPen(QPen(halo_col, max(0.9, side * 0.003)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(center, vrad * mult, vrad * mult)
+
+        # Soft shadow beneath vinyl platter
+        shadow = QRadialGradient(QPointF(vcx + side * 0.014, vcy + side * 0.022), vrad * 1.12)
+        shadow.setColorAt(0.75, QColor(0, 0, 0, 115 if dark else 64))
+        shadow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(shadow)
+        painter.drawEllipse(QPointF(vcx + side * 0.014, vcy + side * 0.022), vrad * 1.12, vrad * 1.12)
+
+        # Vinyl body with subtle diagonal sheen
+        platter_grad = QRadialGradient(QPointF(vcx - vrad * 0.25, vcy - vrad * 0.25), vrad * 1.35)
+        platter_hi = QColor(
+            min(255, c_platter.red() + 26),
+            min(255, c_platter.green() + 26),
+            min(255, c_platter.blue() + 28),
+        )
+        platter_lo = QColor(
+            max(0, c_platter.red() - 8),
+            max(0, c_platter.green() - 8),
+            max(0, c_platter.blue() - 8),
+        )
+        platter_grad.setColorAt(0.0, platter_hi)
+        platter_grad.setColorAt(0.65, c_platter)
+        platter_grad.setColorAt(1.0, platter_lo)
+        painter.setBrush(platter_grad)
+        painter.setPen(QPen(QColor(c_metal.red(), c_metal.green(), c_metal.blue(), 110), max(1.0, side * 0.004)))
+        painter.drawEllipse(center, vrad, vrad)
+
+        # Conical vinyl light refraction wedge clipped to the vinyl platter
+        vinyl_clip = QPainterPath()
+        vinyl_clip.addEllipse(center, vrad - 1.0, vrad - 1.0)
+        painter.save()
+        painter.setClipPath(vinyl_clip)
+        sheen_angle = float((digest[10] % 60) + 18)
+        conic = QConicalGradient(center, sheen_angle)
+        sh_bright = QColor(c_metal)
+        sh_bright.setAlpha(46 if dark else 38)
+        sh_mid = QColor(c_prism)
+        sh_mid.setAlpha(26 if dark else 22)
+        sh_none = QColor(255, 255, 255, 0)
+        conic.setColorAt(0.00, sh_none)
+        conic.setColorAt(0.11, sh_bright)
+        conic.setColorAt(0.20, sh_none)
+        conic.setColorAt(0.48, sh_none)
+        conic.setColorAt(0.58, sh_mid)
+        conic.setColorAt(0.68, sh_none)
+        conic.setColorAt(1.00, sh_none)
+        painter.fillRect(QRectF(vcx - vrad, vcy - vrad, vrad * 2.0, vrad * 2.0), conic)
+        painter.restore()
+
+        # Concentric micro-grooves
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for g_idx in range(11):
+            frac = 0.42 + g_idx * 0.050
+            g_rad = vrad * frac
+            if dark:
+                g_col = QColor(c_metal if g_idx % 3 == 0 else QColor(255, 255, 255))
+                g_col.setAlpha(38 if (g_idx % 3 == 0) else 20)
+            else:
+                g_col = QColor(c_metal if g_idx % 3 == 0 else QColor(42, 48, 60))
+                g_col.setAlpha(68 if (g_idx % 3 == 0) else 34)
+            painter.setPen(QPen(g_col, max(0.7, side * 0.0024)))
+            painter.drawEllipse(center, g_rad, g_rad)
+
+        # Center acoustic prism label disc (strictly text-free)
+        lbl_rad = vrad * 0.34
+        lbl_grad = QRadialGradient(QPointF(vcx - lbl_rad * 0.25, vcy - lbl_rad * 0.25), lbl_rad * 1.4)
+        lbl_grad.setColorAt(0.0, c_metal)
+        lbl_grad.setColorAt(0.45, c_prism)
+        lbl_grad.setColorAt(1.0, c_mid)
+        painter.setBrush(lbl_grad)
+        painter.setPen(QPen(QColor(c_metal.red(), c_metal.green(), c_metal.blue(), 195), max(1.0, side * 0.0045)))
+        painter.drawEllipse(center, lbl_rad, lbl_rad)
+
+        # Inner label concentric hairline + metallic spindle hub
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 78), max(0.8, side * 0.0026)))
+        painter.drawEllipse(center, lbl_rad * 0.66, lbl_rad * 0.66)
+        spindle_r = max(2.6, vrad * 0.072)
+        painter.setBrush(c_bot)
+        painter.setPen(QPen(c_metal, max(1.2, side * 0.005)))
+        painter.drawEllipse(center, spindle_r, spindle_r)
+
+        # 5) Gold / silver audiophile tonearm anchored at top-right gimbal
+        pivot = QPointF(side * 0.805, side * 0.195)
+        elbow = QPointF(side * 0.775, side * 0.455)
+        tip = QPointF(side * 0.655, side * 0.645)
+
+        # Gimbal housing ring + inner pivot cap
+        gimbal_r = side * 0.070
+        gimbal_grad = QRadialGradient(QPointF(pivot.x() - gimbal_r * 0.25, pivot.y() - gimbal_r * 0.25), gimbal_r * 1.4)
+        gimbal_grad.setColorAt(0.0, c_metal)
+        gimbal_grad.setColorAt(0.6, c_platter)
+        gimbal_grad.setColorAt(1.0, c_bot)
+        painter.setBrush(gimbal_grad)
+        painter.setPen(QPen(QColor(c_metal.red(), c_metal.green(), c_metal.blue(), 170), max(1.0, side * 0.004)))
+        painter.drawEllipse(pivot, gimbal_r, gimbal_r)
+        painter.setBrush(c_metal)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(pivot, gimbal_r * 0.34, gimbal_r * 0.34)
+
+        # Tonearm wand shadow + brushed gold/silver highlight
+        arm_path = QPainterPath()
+        arm_path.moveTo(pivot)
+        arm_path.cubicTo(
+            QPointF(side * 0.81, side * 0.34),
+            elbow,
+            tip,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(
+            QPen(QColor(0, 0, 0, 95 if dark else 45), max(3.2, side * 0.022), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        )
+        painter.drawPath(arm_path.translated(side * 0.008, side * 0.010))
+
+        arm_grad = QLinearGradient(pivot, tip)
+        arm_grad.setColorAt(0.0, c_metal)
+        arm_grad.setColorAt(0.52, QColor(255, 250, 236) if dark else c_metal)
+        arm_grad.setColorAt(1.0, c_prism)
+        painter.setPen(
+            QPen(arm_grad, max(2.2, side * 0.014), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        )
+        painter.drawPath(arm_path)
+
+        # Angled cartridge headshell at tonearm tip
+        head_p0 = QPointF(tip.x() + side * 0.014, tip.y() - side * 0.018)
+        head_p1 = QPointF(tip.x() - side * 0.036, tip.y() + side * 0.046)
+        painter.setPen(
+            QPen(c_metal, max(3.6, side * 0.024), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        )
+        painter.drawLine(head_p0, head_p1)
+        painter.setPen(
+            QPen(c_prism, max(1.6, side * 0.008), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        )
+        painter.drawLine(head_p0, head_p1)
+
+        # 6) Subtle 1px studio metallic inner border
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rim = QColor(255, 255, 255, 28) if dark else QColor(24, 28, 36, 26)
+        painter.setPen(QPen(rim, 1.0))
+        painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        painter.end()
+
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if img.save(buf, "PNG"):
+            raw = bytes(buf.data())
+            if raw[:4] == b"\x89PNG":
+                return raw
+    except Exception:
+        pass
+
+    return _render_textfree_acoustic_png_py(seed, side=side, dark=dark)
+
+
+def _center_crop_qimage(img, target_w: int, target_h: int):
+    from PySide6.QtCore import Qt
+
+    img.setDevicePixelRatio(1.0)
+    scaled = img.scaled(
+        target_w,
+        target_h,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    sx = max(0, (scaled.width() - target_w) // 2)
+    sy = max(0, (scaled.height() - target_h) // 2)
+    return scaled.copy(sx, sy, min(target_w, scaled.width()), min(target_h, scaled.height()))
+
+
+def compose_quad_cover_mosaic(
+    image_bytes_list: Sequence[bytes],
+    *,
+    size: int = 320,
+) -> bytes:
+    """Compose 2–4 real album cover images into a sharp 2×2 square mosaic PNG (with 2px hairline gap).
+
+    - 4+ valid images: crisp 2×2 mosaic of the first 4 covers separated by a 2px hairline gap.
+    - 2–3 valid images: balanced 2×2 mosaic (``[0, 1, 1, 0]`` for 2 covers; ``[0, 1, 2, 0]`` for 3
+      covers) so no adjacent horizontal/vertical tiles duplicate.
+    - 1 valid image: clean center-cropped full-bleed ``size×size`` PNG.
+    - 0 valid images: text-free studio acoustic artwork PNG fallback.
+
+    Always returns valid ``size×size`` PNG bytes and never raises.
+    """
+    side = max(32, min(int(size or 320), 1024))
+    sep = 2 if side >= 48 else (1 if side >= 24 else 0)
+    try:
+        from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRect, Qt
+        from PySide6.QtGui import QColor, QImage, QPainter, QPen
+
+        valid: list[QImage] = []
+        for item in (image_bytes_list or ()):
+            img = None
+            if isinstance(item, QImage):
+                if not item.isNull() and item.width() > 0 and item.height() > 0:
+                    img = item
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                raw = bytes(item)
+                if len(raw) >= 12 and is_valid_image_bytes(raw):
+                    loaded = QImage()
+                    if loaded.loadFromData(raw) and not loaded.isNull() and loaded.width() > 0 and loaded.height() > 0:
+                        img = loaded
+            if img is not None:
+                valid.append(img)
+                if len(valid) >= 4:
+                    break
+
+        if not valid:
+            return generate_textfree_acoustic_artwork("quad-mosaic-fallback", size=side, dark=True)
+
+        canvas = QImage(side, side, QImage.Format.Format_ARGB32)
+        canvas.fill(QColor(18, 20, 26, 255))
+
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if len(valid) == 1:
+            cropped = _center_crop_qimage(valid[0], side, side)
+            painter.drawImage(QRect(0, 0, side, side), cropped)
+        else:
+            if len(valid) == 2:
+                quad = (valid[0], valid[1], valid[1], valid[0])
+            elif len(valid) == 3:
+                quad = (valid[0], valid[1], valid[2], valid[0])
+            else:
+                quad = (valid[0], valid[1], valid[2], valid[3])
+
+            w0 = (side - sep) // 2
+            w1 = side - sep - w0
+            h0 = (side - sep) // 2
+            h1 = side - sep - h0
+            rects = (
+                QRect(0, 0, w0, h0),
+                QRect(w0 + sep, 0, w1, h0),
+                QRect(0, h0 + sep, w0, h1),
+                QRect(w0 + sep, h0 + sep, w1, h1),
+            )
+            for tile_img, dst_rect in zip(quad, rects):
+                cropped = _center_crop_qimage(tile_img, dst_rect.width(), dst_rect.height())
+                painter.drawImage(dst_rect, cropped)
+
+            if sep > 0:
+                seam_pen = QPen(QColor(255, 255, 255, 24), 1.0)
+                painter.setPen(seam_pen)
+                cx = float(w0) + sep * 0.5
+                cy = float(h0) + sep * 0.5
+                painter.drawLine(QPointF(cx, 0.0), QPointF(cx, float(side)))
+                painter.drawLine(QPointF(0.0, cy), QPointF(float(side), cy))
+
+        painter.end()
+
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if canvas.save(buf, "PNG"):
+            raw_png = bytes(buf.data())
+            if raw_png[:4] == b"\x89PNG":
+                return raw_png
+    except Exception:
+        pass
+
+    return generate_textfree_acoustic_artwork("quad-mosaic-fallback", size=side, dark=True)
+
+
 __all__ = [
     "MAX_COVER_BYTES",
     "clear_cover_cache",
+    "compose_quad_cover_mosaic",
     "extract_dominant_ambient_rgb",
     "fetch_cnhifi_cover_bytes",
     "fetch_cover_bytes",
     "fetch_track_cover_bytes",
+    "generate_textfree_acoustic_artwork",
     "is_stale_duplicate_chart_cover",
     "is_valid_image_bytes",
+    "resolve_track_cover_fast",
     "resolve_track_cover_url",
     "upgrade_artwork_url_hd",
     "upgrade_cover_url",

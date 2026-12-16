@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from dataclasses import is_dataclass, replace as _dc_replace
 import hashlib
 import math
 import os
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, SIGNAL, Signal
@@ -25,7 +27,15 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 
-from ..core.music_artwork import upgrade_artwork_url_hd
+from ..core.music_artwork import (
+    compose_quad_cover_mosaic as _compose_quad_cover_mosaic_bytes,
+    fetch_cover_bytes,
+    generate_textfree_acoustic_artwork,
+    is_stale_duplicate_chart_cover,
+    is_valid_image_bytes,
+    resolve_track_cover_fast,
+    upgrade_artwork_url_hd,
+)
 from ..core.music_playback import resolve_download_option
 from ..core.music_playlists import fetch_playlist
 from ..core.qing_gateway import shared_gateway
@@ -38,10 +48,12 @@ class PlaylistLoader(QObject):
     loaded = Signal(int, object)
     failed = Signal(int, str)
 
-    def __init__(self, *, proxy=None, parent=None, fetcher=None):
+    def __init__(self, *, proxy=None, parent=None, fetcher=None, cover_resolver=None, hydrate_cover: bool | None = None):
         super().__init__(parent)
         self._proxy = proxy if isinstance(proxy, str) and proxy.strip() else None
         self._fetcher = fetcher or fetch_playlist
+        self._cover_resolver = cover_resolver
+        self._hydrate_cover = hydrate_cover
         self._request = 0
         self._worker = None
         self._closed = False
@@ -64,9 +76,27 @@ class PlaylistLoader(QObject):
         self._request += 1
         request = self._request
         fetcher, proxy = self._fetcher, self._proxy
+        cover_resolver = self._cover_resolver
+        should_hydrate = (
+            bool(self._hydrate_cover)
+            if self._hydrate_cover is not None
+            else (
+                cover_resolver is not None
+                or (fetcher is fetch_playlist and not os.environ.get("PYTEST_CURRENT_TEST"))
+            )
+        )
 
         def job(stop):
-            return fetcher(text, proxy=proxy, timeout=timeout, cancel=stop)
+            result = fetcher(text, proxy=proxy, timeout=timeout, cancel=stop)
+            if should_hydrate and result is not None and getattr(result, "tracks", None) and not stop():
+                return _hydrate_playlist_result_cover(
+                    result,
+                    proxy=proxy,
+                    stop=stop,
+                    cover_resolver=cover_resolver,
+                    timeout=min(2.4, max(0.6, float(timeout or 25) * 0.2)),
+                )
+            return result
 
         worker = self._worker = FnWorker(job, abandon=True)
         QObject.connect(
@@ -400,6 +430,14 @@ def compose_quad_cover_mosaic(
             pm = QPixmap.fromImage(item)
             if not pm.isNull():
                 valid.append(pm)
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            raw = bytes(item)
+            if len(raw) >= 12 and is_valid_image_bytes(raw):
+                img = QImage()
+                if img.loadFromData(raw) and not img.isNull() and img.width() > 0 and img.height() > 0:
+                    pm = QPixmap.fromImage(img)
+                    if not pm.isNull():
+                        valid.append(pm)
 
     out = QPixmap(side, side)
     out.fill(Qt.GlobalColor.transparent)
@@ -417,14 +455,7 @@ def compose_quad_cover_mosaic(
     painter.setClipPath(clip)
 
     if not valid:
-        fallback = generate_editorial_chart_cover(
-            "",
-            "",
-            "",
-            palette_seed="mosaic-empty",
-            dark=True,
-            size=side,
-        )
+        fallback = generate_textfree_chart_cover("mosaic-empty", dark=True, size=side)
         painter.drawPixmap(0, 0, fallback)
     elif len(valid) < 4:
         sharpest = max(valid, key=lambda pm: pm.width() * pm.height())
@@ -846,10 +877,322 @@ def generate_editorial_chart_cover(
     return out
 
 
+def _extract_track_cover_meta(track: object) -> tuple[str, str, str, str, str, str]:
+    """Extract ``(cover_url, title, artist, album, source, rid)`` from a track object or dict."""
+    if isinstance(track, dict):
+        cov = str(track.get("cover_url") or track.get("artwork_url") or "").strip()
+        title = str(track.get("title") or track.get("name") or "").strip()
+        artist_val = track.get("artist") or track.get("creators") or ""
+        if isinstance(artist_val, (list, tuple)):
+            artist = " / ".join(str(x).strip() for x in artist_val if str(x).strip())
+        else:
+            artist = str(artist_val or "").strip()
+        album = str(track.get("album") or "").strip()
+        source = str(track.get("source") or track.get("provider_id") or "").strip()
+        rid = str(track.get("rid") or track.get("item_id") or "").strip()
+        return cov, title, artist, album, source, rid
+
+    cov = str(getattr(track, "cover_url", "") or getattr(track, "artwork_url", "") or "").strip()
+    title = str(getattr(track, "title", "") or getattr(track, "name", "") or "").strip()
+    creators = getattr(track, "creators", None)
+    if creators and isinstance(creators, (list, tuple)):
+        artist = " / ".join(str(x).strip() for x in creators if str(x).strip())
+    else:
+        artist = str(getattr(track, "artist", "") or "").strip()
+    album = str(getattr(track, "album", "") or "").strip()
+    source = str(getattr(track, "source", "") or getattr(track, "provider_id", "") or "").strip()
+    rid = str(getattr(track, "rid", "") or getattr(track, "item_id", "") or "").strip()
+    return cov, title, artist, album, source, rid
+
+
+def _hydrate_playlist_result_cover(
+    result: object,
+    *,
+    proxy: str | None = None,
+    stop=None,
+    cover_resolver=None,
+    timeout: float = 2.4,
+) -> object:
+    """Ensure a parsed Playlist carries a non-stale HD cover URL via fast artwork fallback.
+
+    Never raises or fails the playlist load when cover hydration fails or times out.
+    """
+    try:
+        raw_cover = str(getattr(result, "cover_url", "") or "").strip()
+        if raw_cover and not is_stale_duplicate_chart_cover(raw_cover):
+            cands = upgrade_artwork_url_hd(raw_cover, prefer_size=500)
+            if cands:
+                if cands[0] != raw_cover and is_dataclass(result):
+                    return _dc_replace(result, cover_url=cands[0])
+                return result
+
+        tracks = getattr(result, "tracks", None) or ()
+        track_urls = [
+            _extract_track_cover_meta(tr)[0]
+            for tr in tracks[:12]
+        ]
+        deduped = deduplicate_cover_urls(track_urls, limit=1)
+        hydrated = deduped[0] if deduped else ""
+
+        if not hydrated and (stop is None or not stop()):
+            resolver = cover_resolver or resolve_track_cover_fast
+            budget = max(0.3, min(float(timeout or 2.4), 5.0))
+            deadline = time.monotonic() + budget
+            for tr in tracks[:3]:
+                if stop is not None and stop():
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.12:
+                    break
+                _cov, t_title, t_artist, t_album, t_src, t_rid = _extract_track_cover_meta(tr)
+                if not t_title and not t_album:
+                    continue
+                try:
+                    cand = str(
+                        resolver(
+                            t_title,
+                            t_artist,
+                            t_album,
+                            source=t_src,
+                            rid=t_rid,
+                            proxy=proxy,
+                            timeout=min(rem, 2.0),
+                        )
+                        or ""
+                    ).strip()
+                except Exception:
+                    cand = ""
+                if cand and not is_stale_duplicate_chart_cover(cand):
+                    up = upgrade_artwork_url_hd(cand, prefer_size=500)
+                    if up:
+                        hydrated = up[0]
+                        break
+
+            if not hydrated and (stop is None or not stop()):
+                rem = deadline - time.monotonic()
+                pl_title = str(getattr(result, "title", "") or "").strip()
+                pl_creator = str(getattr(result, "creator", "") or "").strip()
+                if pl_title and rem > 0.12:
+                    try:
+                        cand = str(
+                            resolver(pl_title, pl_creator, "", proxy=proxy, timeout=min(rem, 1.8)) or ""
+                        ).strip()
+                    except Exception:
+                        cand = ""
+                    if cand and not is_stale_duplicate_chart_cover(cand):
+                        up = upgrade_artwork_url_hd(cand, prefer_size=500)
+                        if up:
+                            hydrated = up[0]
+
+        if hydrated and is_dataclass(result):
+            return _dc_replace(result, cover_url=hydrated)
+        return result
+    except Exception:
+        return result
+
+
+def generate_textfree_chart_cover(
+    seed_key: str,
+    *,
+    size: int = 320,
+    dark: bool = True,
+) -> QPixmap:
+    """Render a crisp text-free studio acoustic QPixmap via :func:`generate_textfree_acoustic_artwork`."""
+    side = max(32, min(int(size or 320), 1024))
+    raw = generate_textfree_acoustic_artwork(seed_key, size=side, dark=dark)
+    img = QImage()
+    if raw and img.loadFromData(raw) and not img.isNull():
+        pm = QPixmap.fromImage(img)
+        if not pm.isNull():
+            return pm
+    return generate_editorial_chart_cover("", "", "", palette_seed=seed_key or "chart", dark=dark, size=side)
+
+
+def hydrate_playlist_cover_bytes(
+    cover_url: str = "",
+    *,
+    tracks: Sequence[object] = (),
+    title: str = "",
+    artist: str = "",
+    seed_key: str = "",
+    size: int = 320,
+    dark: bool = True,
+    proxy: str | None = None,
+    timeout: float = 2.4,
+    cover_fetcher=None,
+    cover_resolver=None,
+) -> bytes:
+    """Hydrate a playlist/chart cover with graceful fast artwork fallback on failure or timeout.
+
+    1. Attempts the primary *cover_url* (when public & non-stale) within a bounded slice of *timeout*.
+    2. When the chart cover is missing, stale, fails, or times out, hydrates up to 4 distinct album
+       covers from *tracks* (using existing track URLs + fast :func:`resolve_track_cover_fast`
+       fallback) and composes a sharp 2×2 quad mosaic PNG via :func:`compose_quad_cover_mosaic`.
+    3. When offline or every endpoint times out, falls back cleanly to text-free acoustic artwork
+       PNG bytes (:func:`generate_textfree_acoustic_artwork`). Never raises.
+    """
+    side = max(32, min(int(size or 320), 1024))
+    fallback_seed = str(seed_key or title or cover_url or "playlist-cover").strip() or "playlist-cover"
+    try:
+        budget = max(0.3, min(float(timeout or 2.4), 10.0))
+        deadline = time.monotonic() + budget
+        fetch_fn = cover_fetcher or fetch_cover_bytes
+        resolve_fn = cover_resolver or resolve_track_cover_fast
+
+        def _try_fetch(url: str, max_slice: float) -> bytes:
+            rem = deadline - time.monotonic()
+            if rem <= 0.08 or not url:
+                return b""
+            try:
+                raw = fetch_fn(url, timeout=min(rem, max_slice), proxy=proxy)
+            except Exception:
+                return b""
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                data = bytes(raw)
+                if is_valid_image_bytes(data):
+                    return data
+            return b""
+
+        # 1) Primary chart/playlist cover (if non-stale & public)
+        raw_primary = str(cover_url or "").strip()
+        if raw_primary and not is_stale_duplicate_chart_cover(raw_primary):
+            for cand in upgrade_artwork_url_hd(raw_primary, prefer_size=max(500, side)):
+                data = _try_fetch(cand, max_slice=min(1.5, budget * 0.55))
+                if data:
+                    return data
+
+        # 2) Track-derived HD covers + fast live artwork fallback -> 2x2 quad mosaic
+        fetched: list[bytes] = []
+        seen_keys: set[tuple[str, ...]] = set()
+        pending_tracks: list[tuple[str, str, str, str, str]] = []
+
+        for tr in (tracks or ())[:12]:
+            t_cov, t_title, t_artist, t_album, t_src, t_rid = _extract_track_cover_meta(tr)
+            got_for_track = False
+            if t_cov and not is_stale_duplicate_chart_cover(t_cov):
+                up_list = upgrade_artwork_url_hd(t_cov, prefer_size=max(500, side))
+                if up_list:
+                    key = _canonical_album_cover_key(up_list[0])
+                    if key not in seen_keys:
+                        data = _try_fetch(up_list[0], max_slice=1.1)
+                        if data:
+                            seen_keys.add(key)
+                            fetched.append(data)
+                            got_for_track = True
+            if not got_for_track and (t_title or t_album):
+                pending_tracks.append((t_title, t_artist, t_album, t_src, t_rid))
+            if len(fetched) >= 4 or (deadline - time.monotonic()) <= 0.08:
+                break
+
+        for t_title, t_artist, t_album, t_src, t_rid in pending_tracks:
+            if len(fetched) >= 4:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0.12:
+                break
+            try:
+                resolved_url = str(
+                    resolve_fn(
+                        t_title,
+                        t_artist,
+                        t_album,
+                        source=t_src,
+                        rid=t_rid,
+                        proxy=proxy,
+                        timeout=min(rem, 1.4),
+                    )
+                    or ""
+                ).strip()
+            except Exception:
+                resolved_url = ""
+            if not resolved_url or is_stale_duplicate_chart_cover(resolved_url):
+                continue
+            up_list = upgrade_artwork_url_hd(resolved_url, prefer_size=max(500, side))
+            if not up_list:
+                continue
+            key = _canonical_album_cover_key(up_list[0])
+            if key in seen_keys:
+                continue
+            data = _try_fetch(up_list[0], max_slice=1.1)
+            if data:
+                seen_keys.add(key)
+                fetched.append(data)
+
+        if not fetched and str(title or "").strip():
+            rem = deadline - time.monotonic()
+            if rem > 0.12:
+                try:
+                    resolved_url = str(
+                        resolve_fn(
+                            str(title).strip(),
+                            str(artist or "").strip(),
+                            "",
+                            proxy=proxy,
+                            timeout=min(rem, 1.4),
+                        )
+                        or ""
+                    ).strip()
+                except Exception:
+                    resolved_url = ""
+                if resolved_url and not is_stale_duplicate_chart_cover(resolved_url):
+                    for cand in upgrade_artwork_url_hd(resolved_url, prefer_size=max(500, side)):
+                        data = _try_fetch(cand, max_slice=1.1)
+                        if data:
+                            fetched.append(data)
+                            break
+
+        if fetched:
+            return _compose_quad_cover_mosaic_bytes(fetched[:4], size=side)
+    except Exception:
+        pass
+
+    return generate_textfree_acoustic_artwork(fallback_seed, size=side, dark=dark)
+
+
+def hydrate_playlist_cover_pixmap(
+    cover_url: str = "",
+    *,
+    tracks: Sequence[object] = (),
+    title: str = "",
+    artist: str = "",
+    seed_key: str = "",
+    size: int = 320,
+    dark: bool = True,
+    proxy: str | None = None,
+    timeout: float = 2.4,
+    cover_fetcher=None,
+    cover_resolver=None,
+) -> QPixmap:
+    """Hydrate a playlist/chart cover as a non-null ``QPixmap`` with fast artwork & text-free fallback."""
+    side = max(32, min(int(size or 320), 1024))
+    raw = hydrate_playlist_cover_bytes(
+        cover_url,
+        tracks=tracks,
+        title=title,
+        artist=artist,
+        seed_key=seed_key,
+        size=side,
+        dark=dark,
+        proxy=proxy,
+        timeout=timeout,
+        cover_fetcher=cover_fetcher,
+        cover_resolver=cover_resolver,
+    )
+    img = QImage()
+    if raw and img.loadFromData(raw) and not img.isNull():
+        pm = QPixmap.fromImage(img)
+        if not pm.isNull():
+            return pm
+    return generate_textfree_chart_cover(seed_key or title or "playlist-cover", size=side, dark=dark)
+
+
 __all__ = [
     'BatchDownloadResolver',
     'PlaylistLoader',
     'compose_quad_cover_mosaic',
     'deduplicate_cover_urls',
     'generate_editorial_chart_cover',
+    'generate_textfree_chart_cover',
+    'hydrate_playlist_cover_bytes',
+    'hydrate_playlist_cover_pixmap',
 ]
