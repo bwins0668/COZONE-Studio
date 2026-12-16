@@ -32,10 +32,12 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from .aggregation_http import fetch_document
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .audio_quality import AudioQuality
+from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import MediaCancelled, MediaTransportError, probe_media
 from .music_providers import (MusicProviderError, _check_cancel, _integer, _json_pairs,
                               _query_limit, _reject_constant, _text, _validate_tree)
-from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
+from .qing_gateway import (QingGateway, QingGatewayError, shared_gateway,
+                           should_trip_gateway_error)
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_LIMIT = 50
@@ -44,6 +46,8 @@ MAX_GD_BYTES = 2 * 1024 ** 3
 _MAX_TIER_PROBE_S = 4.5
 HAITANGW_HOST = "music.haitangw.cc"
 HAITANGW_COOLDOWN_S = 15 * 60.0
+QING_TIMEOUT_THRESHOLD = 2
+_MIGU_SEARCH_URL = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do"
 _METING_FALLBACK_ENDPOINTS = (
     "https://api.qijieya.cn/meting/",
     "https://api.i-meto.com/meting/api",
@@ -59,6 +63,7 @@ _METING_SERVER_MAP = {
 _HTTP_STATUS_RE = re.compile(r"(?<![A-Za-z])HTTP[\s/:]*([1-5][0-9]{2})\b", re.IGNORECASE)
 _BREAKER_LOCK = threading.Lock()
 _NODE_COOLDOWN_UNTIL: dict[str, float] = {}
+_NODE_TIMEOUT_COUNTS: dict[str, int] = {}
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 _GD_ENDPOINT = "https://music-api.gdstudio.xyz/api.php"
@@ -139,16 +144,55 @@ def trip_qing_node(host: str = HAITANGW_HOST, *, cooldown_s: float = HAITANGW_CO
         return
     dur = max(0.0, float(cooldown_s))
     with _BREAKER_LOCK:
+        _NODE_TIMEOUT_COUNTS.pop(key, None)
         if dur <= 0.0:
             _NODE_COOLDOWN_UNTIL.pop(key, None)
         else:
             _NODE_COOLDOWN_UNTIL[key] = time.monotonic() + dur
 
 
+def record_qing_node_timeout(
+    host: str = HAITANGW_HOST,
+    *,
+    threshold: int = QING_TIMEOUT_THRESHOLD,
+    cooldown_s: float = HAITANGW_COOLDOWN_S,
+) -> bool:
+    """Track consecutive timeouts for ``host`` and trip cooldown once ``threshold`` is reached.
+
+    Returns ``True`` when the consecutive timeout count reaches ``threshold`` and
+    activates the cooldown circuit breaker, ``False`` otherwise.
+    """
+    key = _normalize_node_key(host)
+    if not key:
+        return False
+    limit = max(1, int(threshold))
+    dur = max(0.0, float(cooldown_s))
+    with _BREAKER_LOCK:
+        count = _NODE_TIMEOUT_COUNTS.get(key, 0) + 1
+        if count >= limit:
+            _NODE_TIMEOUT_COUNTS.pop(key, None)
+            if dur > 0.0:
+                _NODE_COOLDOWN_UNTIL[key] = time.monotonic() + dur
+                return True
+            return False
+        _NODE_TIMEOUT_COUNTS[key] = count
+        return False
+
+
+def record_qing_node_success(host: str) -> None:
+    """Reset any accumulated consecutive timeout streak for ``host`` after a healthy response."""
+    key = _normalize_node_key(host)
+    if not key:
+        return
+    with _BREAKER_LOCK:
+        _NODE_TIMEOUT_COUNTS.pop(key, None)
+
+
 def reset_qing_circuit_breakers() -> None:
-    """Clear all in-memory Qing/Meting node circuit-breaker cooldowns."""
+    """Clear all in-memory Qing/Meting node circuit-breaker cooldowns and timeout counters."""
     with _BREAKER_LOCK:
         _NODE_COOLDOWN_UNTIL.clear()
+        _NODE_TIMEOUT_COUNTS.clear()
 
 
 def _extract_http_status(exc: BaseException) -> int | None:
@@ -175,11 +219,15 @@ def _is_gateway_outage_error(exc: BaseException) -> bool:
     status = _extract_http_status(exc)
     if _is_circuit_trip_status(status):
         return True
+    return should_trip_gateway_error(str(exc))
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
     msg = str(exc)
-    return any(
-        token in msg
-        for token in ("访问券已失效", "未发放访问券", "暂时不可用", "无法连接青听音乐网关")
-    )
+    lower = msg.lower()
+    return "超时" in msg or "时限" in msg or "timed out" in lower or "timeout" in lower
 
 
 def _clean(value, limit=1024):
@@ -343,6 +391,8 @@ class QingLineProvider:
             if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
                 if _is_circuit_trip_status(_extract_http_status(exc)):
                     trip_qing_node(req_host)
+                elif _is_timeout_error(exc):
+                    record_qing_node_timeout(req_host)
             raise
         _check_cancel(cancel)
         self._remaining(deadline, cancel)
@@ -350,6 +400,8 @@ class QingLineProvider:
         if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
             if _is_circuit_trip_status(resp_status):
                 trip_qing_node(req_host)
+            elif resp_status == 200:
+                record_qing_node_success(req_host)
         try:
             final = urlsplit(getattr(response, "url", ""))
         except (TypeError, ValueError):
@@ -482,10 +534,7 @@ class QingLineProvider:
                                           timeout=min(_MAX_TIER_PROBE_S, remaining, tier_left))
                     break
                 except (QingGatewayError, MusicProviderError) as gw_err:
-                    if isinstance(client, QingGateway) and _is_gateway_outage_error(gw_err):
-                        trip_qing_node(HAITANGW_HOST)
-                        return ()
-                    if _is_circuit_trip_status(_extract_http_status(gw_err)):
+                    if _is_gateway_outage_error(gw_err):
                         trip_qing_node(HAITANGW_HOST)
                         return ()
                     if attempt:
@@ -496,7 +545,14 @@ class QingLineProvider:
             media = _gateway_media_url(str(data.get("url") or ""))
             if not media or media in seen:
                 continue
-            described = self._describe_gateway(media, level, meta=meta, cancel=cancel, deadline=deadline)
+            merged_meta = dict(meta)
+            if not merged_meta.get("size_bytes") and data.get("size_bytes"):
+                merged_meta["size_bytes"] = data.get("size_bytes")
+            if not merged_meta.get("format") and data.get("encode_type"):
+                merged_meta["format"] = str(data.get("encode_type") or "").lower()
+            if not merged_meta.get("bitrate") and data.get("bitrate_kbps"):
+                merged_meta["bitrate"] = data.get("bitrate_kbps")
+            described = self._describe_gateway(media, level, meta=merged_meta, cancel=cancel, deadline=deadline)
             if described is None:
                 continue
             codec, container, lossless, mime, bitrate, size, note = described
@@ -505,7 +561,9 @@ class QingLineProvider:
                     bitrate = max(1, int(size * 8 / item.duration))
                 except (TypeError, ZeroDivisionError, OverflowError):
                     bitrate = None
-            group = (codec, container, lossless, bitrate)
+            sample_rate = _integer(data.get("sample_rate"), minimum=8000, maximum=1_048_575)
+            bit_depth = _integer(data.get("bit_depth"), minimum=1, maximum=64)
+            group = (codec, container, lossless, bitrate, sample_rate, bit_depth)
             if group in seen_formats:
                 continue
             seen.add(media)
@@ -513,7 +571,8 @@ class QingLineProvider:
             label = _LEVEL_LABELS.get(level) or _clean(meta.get("quality"), 96) or level
             if "FLAC" in label and container != "flac":
                 label = label.replace("FLAC", container.upper())
-            quality = AudioQuality(codec=codec, container=container, bitrate=bitrate,
+            quality = AudioQuality(codec=codec, container=container, sample_rate=sample_rate,
+                                   bit_depth=bit_depth, bitrate=bitrate,
                                    lossless=lossless, verified=False, label=label)
             options.append(DownloadOption(
                 self.info.id, item.item_id, "gw-%s-%s" % (level, media[-24:]),
@@ -1037,6 +1096,607 @@ def _kuwo_search(provider, query, limit, cancel, deadline, proxy):
     return tuple(items)
 
 
+# ---- Migu 24-bit / ZQ Hi-Res catalogue & gateway provider ------------------
+_MIGU_RID_RE = re.compile(r"[A-Za-z0-9_-]{3,64}\Z", re.ASCII)
+_MIGU_DURATION_TEXT_RE = re.compile(r"^(\d{1,4}):(\d{1,2})(?::(\d{1,2}))?$")
+_MIGU_HIRES_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:zq(?:24|3d)?|sq24|hr|hi-?res|24-?bit|master)(?:$|[^a-z0-9])|至臻|母带",
+    re.IGNORECASE,
+)
+_MIGU_LOSSLESS_RE = re.compile(r"(?:^|[^a-z0-9])(?:sq|flac|lossless)(?:$|[^a-z0-9])|无损", re.IGNORECASE)
+_MIGU_HQ_RE = re.compile(r"(?:^|[^a-z0-9])(?:hq|320k(?:bps)?|320|exhigh)(?:$|[^a-z0-9])", re.IGNORECASE)
+_MIGU_GATEWAY_HIRES_LEVELS = ("jymaster", "hires", "lossless", "exhigh", "standard")
+_MIGU_GATEWAY_STD_LEVELS = ("hires", "lossless", "exhigh", "standard")
+
+
+def _truthy_flag(value) -> bool:
+    if value is True:
+        return True
+    if type(value) in (int, float):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "null", "none")
+    return False
+
+
+def _public_url_safe(value: str, *, allow_http: bool = False) -> str:
+    candidate = _gateway_media_url(value) if allow_http else _media_url(value)
+    if not candidate:
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if not host or host.endswith(".home.arpa"):
+            return ""
+        validate_public_http_url(candidate, resolve_dns=False)
+    except (PublicHTTPURLError, ValueError):
+        return ""
+    return candidate
+
+
+def _migu_cover(value) -> str:
+    if isinstance(value, list):
+        ordered = sorted(
+            (row for row in value if isinstance(row, dict)),
+            key=lambda r: str(r.get("imgSizeType") or ""),
+            reverse=True,
+        )
+        for row in ordered:
+            raw = row.get("img") or row.get("url") or row.get("pic") or ""
+            safe = _public_url_safe(_https(raw))
+            if safe:
+                return safe
+        return ""
+    if isinstance(value, dict):
+        return _public_url_safe(_https(value.get("img") or value.get("url") or ""))
+    if isinstance(value, str):
+        return _public_url_safe(_https(value.strip()))
+    return ""
+
+
+def _migu_duration(value, *, is_ms: bool = False) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value <= 0:
+            return None
+        if is_ms or value > 36000:
+            return float(value) / 1000.0 if value <= MAX_DURATION_MS else None
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        match = _MIGU_DURATION_TEXT_RE.match(raw)
+        if match:
+            parts = [int(p) for p in raw.split(":")]
+            total = 0
+            for part in parts:
+                total = total * 60 + part
+            return float(total) if 0 < total <= 7 * 86400 else None
+        parsed = _integer(raw, minimum=1, maximum=MAX_DURATION_MS)
+        if parsed is not None:
+            return float(parsed) / 1000.0 if (is_ms or parsed > 36000) else float(parsed)
+    return None
+
+
+def migu_quality_hint(row: dict) -> str:
+    """Inspect Migu upstream rate/format flags and return ``Hi-Res`` for ZQ/24bit, else ``FLAC``/``320k``/``128k``."""
+    if not isinstance(row, dict):
+        return "128k"
+    has_hires = False
+    has_flac = False
+    has_hq = False
+
+    def _scan_text(raw) -> None:
+        nonlocal has_hires, has_flac, has_hq
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        text = raw.strip()
+        if _MIGU_HIRES_RE.search(text):
+            has_hires = True
+        elif _MIGU_LOSSLESS_RE.search(text):
+            has_flac = True
+        elif _MIGU_HQ_RE.search(text):
+            has_hq = True
+
+    for flag_key in ("has24Bit", "has_24bit", "is24bit", "is_24bit", "hasZQ", "hasZq", "zq", "hasHiRes", "has_hires"):
+        if _truthy_flag(row.get(flag_key)):
+            has_hires = True
+    for depth_key in ("bitDepth", "bit_depth", "bits"):
+        depth = _integer(row.get(depth_key), minimum=1, maximum=64)
+        if depth is not None and depth >= 24:
+            has_hires = True
+    for flac_key in ("hasSQ", "has_sq", "hasFlac", "has_flac", "lossless"):
+        if _truthy_flag(row.get(flac_key)):
+            has_flac = True
+    for hq_key in ("hasHQ", "has_hq"):
+        if _truthy_flag(row.get(hq_key)):
+            has_hq = True
+    for text_key in ("quality", "quality_hint", "qualityHint", "formatType", "androidNewFormatType", "resourceType"):
+        val = row.get(text_key)
+        if text_key == "resourceType" and isinstance(val, str) and val.strip().upper() == "E":
+            has_hires = True
+        else:
+            _scan_text(val)
+
+    for list_key in ("newRateFormats", "rateFormats", "rate_formats", "formats"):
+        entries = row.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries[:32]:
+            if isinstance(entry, str):
+                _scan_text(entry)
+                continue
+            if not isinstance(entry, dict):
+                continue
+            res_type = str(entry.get("resourceType") or "").strip().upper()
+            if res_type == "E":
+                has_hires = True
+            entry_depth = _integer(
+                entry.get("bitDepth") if entry.get("bitDepth") is not None else entry.get("bit_depth"),
+                minimum=1,
+                maximum=64,
+            )
+            if entry_depth is not None and entry_depth >= 24:
+                has_hires = True
+            entry_sr = _integer(
+                entry.get("sampleRate") if entry.get("sampleRate") is not None else entry.get("sample_rate"),
+                minimum=8000,
+                maximum=1_048_575,
+            )
+            if entry_sr is not None and entry_sr > 48000:
+                has_hires = True
+            for sub_key in (
+                "formatType",
+                "androidNewFormatType",
+                "androidFormatType",
+                "iosFormatType",
+                "quality",
+                "desc",
+                "fileType",
+                "androidFileType",
+                "iosFileType",
+            ):
+                _scan_text(entry.get(sub_key))
+
+    if has_hires:
+        return "Hi-Res"
+    if has_flac:
+        return "FLAC"
+    if has_hq:
+        return "320k"
+    return "128k"
+
+
+def normalize_migu_song(row: dict) -> dict | None:
+    """Normalize one Migu search entry into a safe dict carrying ``source='mg'`` and ``quality_hint``."""
+    if not isinstance(row, dict):
+        return None
+    raw_rid = row.get("copyrightId") or row.get("copyright_id") or row.get("contentId") or row.get("id") or ""
+    rid = str(raw_rid).strip() if isinstance(raw_rid, (str, int)) and not isinstance(raw_rid, bool) else ""
+    if not rid or not _MIGU_RID_RE.fullmatch(rid):
+        return None
+    title = _clean(row.get("name") or row.get("songName") or row.get("title"), 1024)
+    if not title:
+        return None
+    creators = _plain_artists(
+        row.get("singers")
+        or row.get("artists")
+        or row.get("singerName")
+        or row.get("singer")
+        or row.get("artist")
+    )
+    album = ""
+    albums = row.get("albums")
+    if isinstance(albums, list) and albums:
+        first_album = albums[0]
+        if isinstance(first_album, dict):
+            album = _clean(first_album.get("name") or first_album.get("title"), 1024)
+        elif isinstance(first_album, str):
+            album = _clean(first_album, 1024)
+    if not album:
+        raw_album = row.get("album")
+        if isinstance(raw_album, dict):
+            album = _clean(raw_album.get("name") or raw_album.get("title"), 1024)
+        else:
+            album = _clean(raw_album or row.get("albumName"), 1024)
+    duration = _migu_duration(row.get("duration") if row.get("duration") is not None else row.get("length"))
+    if duration is None:
+        ms_val = row.get("dt") if row.get("dt") is not None else (
+            row.get("duration_ms") if row.get("duration_ms") is not None else row.get("durationMs")
+        )
+        duration = _migu_duration(ms_val, is_ms=True)
+    cover_url = (
+        _migu_cover(row.get("imgItems"))
+        or _migu_cover(row.get("albumImgs"))
+        or _migu_cover(row.get("cover"))
+        or _migu_cover(row.get("picUrl"))
+    )
+    quality_hint = migu_quality_hint(row)
+    is_hires_24bit = quality_hint == "Hi-Res"
+    if is_hires_24bit:
+        formats = ("Hi-Res", "FLAC", "MP3")
+    elif quality_hint == "FLAC":
+        formats = ("FLAC", "MP3")
+    else:
+        formats = ("MP3",)
+    return {
+        "source": "mg",
+        "rid": rid,
+        "title": title,
+        "artist": " / ".join(creators),
+        "creators": creators,
+        "album": album,
+        "duration": duration,
+        "cover_url": cover_url,
+        "source_url": "https://music.migu.cn/v3/music/song/" + rid,
+        "quality_hint": quality_hint,
+        "is_hires_24bit": is_hires_24bit,
+        "formats": formats,
+    }
+
+
+def _extract_migu_rows(payload) -> list[dict]:
+    if not isinstance(payload, dict):
+        return []
+    song_result = payload.get("songResultData")
+    if isinstance(song_result, dict) and isinstance(song_result.get("result"), list):
+        return [r for r in song_result["result"] if isinstance(r, dict)]
+    if isinstance(payload.get("musics"), list):
+        return [r for r in payload["musics"] if isinstance(r, dict)]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("songs", "list", "result", "musics"):
+            if isinstance(data.get(key), list):
+                return [r for r in data[key] if isinstance(r, dict)]
+    if isinstance(payload.get("result"), list):
+        return [r for r in payload["result"] if isinstance(r, dict)]
+    return []
+
+
+class QingMiguProvider:
+    """Migu Music (``source='mg'``) catalogue search & 24-bit ZQ/Hi-Res lossless gateway provider.
+
+    Kept independent from ``LINE_IDS`` so existing 4-line ``QingLineProvider``
+    contracts remain 100% unchanged while providing full Migu 24-bit Hi-Res support.
+    """
+
+    source_id = "mg"
+
+    def __init__(
+        self,
+        *,
+        provider_id: str = "qing_mg",
+        name: str = "小粉源 · 咪咕音乐",
+        homepage: str = "https://music.migu.cn/",
+        description: str = "咪咕音乐公开目录检索与 24-bit ZQ/Hi-Res 无损网关解析；音质为来源标称，保存时按实际字节核验。",
+        fetch=None,
+        gateway=None,
+        probe=None,
+    ):
+        if fetch is not None and not callable(fetch):
+            raise MusicProviderError("咪咕线路传输服务无效")
+        if gateway is not True and gateway is not None and not callable(getattr(gateway, "resolve", None)):
+            raise MusicProviderError("咪咕网关解析器无效")
+        self._fetch = fetch if fetch is not None else fetch_document
+        self._fixture_transport = fetch is not None
+        self._gateway = gateway
+        self._gateways: dict[str, QingGateway] = {}
+        self._probe = probe if callable(probe) else probe_media
+        self.info = ProviderInfo(provider_id, name, "music", homepage=homepage, description=description)
+
+    def _deadline(self, timeout):
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 120:
+            raise MusicProviderError("咪咕线路请求时间范围无效")
+        return time.monotonic() + float(timeout)
+
+    @staticmethod
+    def _remaining(deadline, cancel):
+        _check_cancel(cancel)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise MusicProviderError("咪咕线路请求超时，请重试")
+        return left
+
+    def _document(self, url, *, cancel, deadline, proxy, referer):
+        remaining = self._remaining(deadline, cancel)
+        requested = urlsplit(url)
+        response = self._fetch(
+            url,
+            cancel=cancel,
+            timeout=remaining,
+            proxy=proxy,
+            referer=referer,
+            max_bytes=MAX_BODY,
+            user_agent=_UA,
+        )
+        _check_cancel(cancel)
+        self._remaining(deadline, cancel)
+        try:
+            final = urlsplit(getattr(response, "url", ""))
+        except (TypeError, ValueError):
+            raise MusicProviderError("咪咕线路返回了无效地址") from None
+        if (
+            final.scheme != "https"
+            or final.hostname != requested.hostname
+            or getattr(response, "status", 200) != 200
+            or getattr(response, "body_truncated", False)
+        ):
+            raise MusicProviderError("咪咕线路接口状态、跳转或完整性无效")
+        body = getattr(response, "body", None)
+        if not isinstance(body, bytes) or not body or len(body) > MAX_BODY:
+            raise MusicProviderError("咪咕线路没有返回有界数据")
+        content = str(getattr(response, "content_type", "")).partition(";")[0].strip().lower()
+        if content.startswith(("audio/", "image/", "video/", "application/octet-stream")):
+            raise MusicProviderError("咪咕线路没有返回JSON数据")
+        try:
+            return body.decode("utf-8-sig")
+        except UnicodeError:
+            raise MusicProviderError("咪咕线路数据不是有效UTF-8") from None
+
+    def _json(self, url, *, cancel, deadline, proxy, referer):
+        return _parse_json(self._document(url, cancel=cancel, deadline=deadline, proxy=proxy, referer=referer))
+
+    def _gateway_client(self, proxy):
+        if self._gateway is not True:
+            return self._gateway
+        key = proxy or ""
+        client = self._gateways.get(key)
+        if client is None:
+            client = self._gateways[key] = shared_gateway(proxy)
+        return client
+
+    def search_rows(self, query, *, limit=25, cancel=None, timeout=25, proxy=None) -> tuple[dict, ...]:
+        """Search Migu catalogue and return normalized song dicts with ``source='mg'`` & ``quality_hint``."""
+        query, limit = _query_limit(query, limit)
+        deadline = self._deadline(timeout)
+        url = _MIGU_SEARCH_URL + "?" + urlencode({
+            "text": query[:256],
+            "pageNo": 1,
+            "pageSize": max(1, min(limit, 30)),
+            "searchSwitch": '{"song":1}',
+        })
+        payload = self._json(url, cancel=cancel, deadline=deadline, proxy=proxy, referer="https://music.migu.cn/")
+        rows = _extract_migu_rows(payload)
+        normalized, seen = [], set()
+        for raw_row in rows[:limit]:
+            parsed = normalize_migu_song(raw_row)
+            if parsed is None or parsed["rid"] in seen:
+                continue
+            seen.add(parsed["rid"])
+            normalized.append(parsed)
+        return tuple(normalized)
+
+    def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None) -> SearchPage:
+        query, limit = _query_limit(query, limit)
+        if cursor:
+            raise MusicProviderError("咪咕线路暂不支持翻页，请重新搜索")
+        rows = self.search_rows(query, limit=limit, cancel=cancel, timeout=timeout, proxy=proxy)
+        items = []
+        for row in rows[:limit]:
+            evidence = [
+                "migu:catalog",
+                "migu:source:mg",
+                "migu:quality_hint:" + row["quality_hint"],
+            ]
+            if row["is_hires_24bit"]:
+                evidence.append("migu:zq_24bit")
+            items.append(CatalogItem(
+                self.info.id,
+                row["rid"],
+                "music",
+                row["title"],
+                creators=row["creators"],
+                album=row["album"],
+                duration=row["duration"],
+                source_url=row["source_url"],
+                artwork_url=row["cover_url"],
+                description="咪咕音乐目录条目；24-bit ZQ/Hi-Res 与无损档位由青听网关或公开聚合接口解析。",
+                formats=row["formats"],
+                evidence=tuple(evidence),
+            ))
+        warning = (
+            "本线路支持咪咕 24-bit ZQ/Hi-Res 与无损音质解析；音质为来源标称，保存时按实际字节核验。"
+        )
+        return SearchPage(self.info.id, tuple(items), "", (warning,), False)
+
+    def _describe_migu_media(self, url: str, level: str, data: dict, *, cancel, deadline):
+        encode = str(data.get("encode_type") or data.get("type") or "").strip().lower()
+        size = _integer(data.get("size_bytes"), minimum=1, maximum=MAX_GD_BYTES)
+        bitrate_kbps = _integer(data.get("bitrate_kbps"), minimum=1, maximum=100_000)
+        sample_rate = _integer(data.get("sample_rate"), minimum=8000, maximum=1_048_575)
+        bit_depth = _integer(data.get("bit_depth"), minimum=1, maximum=64)
+        path_lower = urlsplit(url).path.lower()
+        if encode == "flac" or ".flac" in path_lower:
+            if size is None and not self._fixture_transport:
+                try:
+                    info = self._probe(url, cancel=cancel, timeout=min(3.0, self._remaining(deadline, cancel)))
+                    size = _integer(getattr(info, "total_bytes", None), minimum=1, maximum=MAX_GD_BYTES)
+                except MediaCancelled:
+                    raise
+                except Exception:
+                    pass
+            bitrate = bitrate_kbps * 1000 if bitrate_kbps else None
+            return "flac", "flac", True, "audio/flac", bitrate, size, sample_rate, bit_depth
+        if encode == "mp3" or ".mp3" in path_lower:
+            bitrate = (bitrate_kbps * 1000) if bitrate_kbps else (128000 if level == "standard" else 320000)
+            return "mp3", "mp3", False, "audio/mpeg", bitrate, size, sample_rate, bit_depth
+        if encode in ("m4a", "aac") or ".m4a" in path_lower or ".aac" in path_lower:
+            bitrate = bitrate_kbps * 1000 if bitrate_kbps else None
+            return "aac", "m4a", False, "audio/mp4", bitrate, size, sample_rate, bit_depth
+        return None
+
+    def detail(self, item, *, cancel=None, timeout=25, proxy=None) -> tuple[DownloadOption, ...]:
+        if (
+            not isinstance(item, CatalogItem)
+            or item.provider_id != self.info.id
+            or item.kind != "music"
+            or item.redacted
+            or not item.item_id.isascii()
+        ):
+            raise MusicProviderError("选中的咪咕线路条目身份无效，请重新搜索")
+        deadline = self._deadline(timeout)
+        options = self._gateway_options(item, cancel=cancel, deadline=deadline, proxy=proxy)
+        if options:
+            return options
+        gd_options = self._resolve_gd_migu(item, cancel=cancel, deadline=deadline, proxy=proxy)
+        if gd_options:
+            return gd_options
+        return (DownloadOption(
+            item.provider_id,
+            item.item_id,
+            "unavailable",
+            title=item.title,
+            availability="unavailable",
+            source_url=item.source_url,
+            note=_NO_URL,
+        ),)
+
+    def _gateway_options(self, item: CatalogItem, *, cancel, deadline, proxy) -> tuple[DownloadOption, ...]:
+        if self._gateway is None:
+            return ()
+        if self._gateway is True and self._fixture_transport:
+            return ()
+        client = self._gateway_client(proxy)
+        if client is None or is_qing_node_tripped(HAITANGW_HOST):
+            return ()
+        is_zq_hires = ("migu:zq_24bit" in item.evidence) or ("Hi-Res" in item.formats)
+        levels = _MIGU_GATEWAY_HIRES_LEVELS if is_zq_hires else _MIGU_GATEWAY_STD_LEVELS
+        options, seen_urls, seen_groups = [], set(), set()
+        for level in levels:
+            remaining = self._remaining(deadline, cancel)
+            try:
+                data = client.resolve("mg", item.item_id, level, cancel=cancel, timeout=min(_MAX_TIER_PROBE_S, remaining))
+            except (QingGatewayError, MusicProviderError) as gw_err:
+                if _is_gateway_outage_error(gw_err):
+                    trip_qing_node(HAITANGW_HOST)
+                    break
+                continue
+            if not isinstance(data, dict):
+                continue
+            media = _public_url_safe(str(data.get("url") or ""), allow_http=True)
+            if not media or media in seen_urls:
+                continue
+            described = self._describe_migu_media(media, level, data, cancel=cancel, deadline=deadline)
+            if described is None:
+                continue
+            codec, container, lossless, mime, bitrate, size, sample_rate, bit_depth = described
+            group = (codec, container, lossless, bitrate, sample_rate, bit_depth)
+            if group in seen_groups:
+                continue
+            seen_urls.add(media)
+            seen_groups.add(group)
+            resolved_level = str(data.get("resolved_level") or level).strip().lower()
+            is_hi_res_opt = lossless and (
+                (bit_depth is not None and bit_depth >= 24)
+                or (sample_rate is not None and sample_rate > 48000)
+                or resolved_level in ("jymaster", "hires")
+            )
+            label = (
+                "至臻 24bit Hi-Res FLAC"
+                if (is_hi_res_opt and (bit_depth == 24 or is_zq_hires))
+                else (_LEVEL_LABELS.get(resolved_level) or _LEVEL_LABELS.get(level) or level)
+            )
+            evidence = [
+                "qing:gateway",
+                "migu:source:mg",
+                "source:level:" + resolved_level,
+                "source:reported_metadata_not_file_verified",
+            ]
+            if is_hi_res_opt:
+                evidence.append("migu:quality_hint:Hi-Res")
+            quality = AudioQuality(
+                codec=codec,
+                container=container,
+                sample_rate=sample_rate,
+                bit_depth=bit_depth,
+                bitrate=bitrate,
+                lossless=lossless,
+                verified=False,
+                label=label,
+            )
+            options.append(DownloadOption(
+                self.info.id,
+                item.item_id,
+                f"mg-{resolved_level}-{media[-20:]}",
+                title=item.title,
+                url=media,
+                format=container.upper(),
+                mime=mime,
+                size_bytes=size,
+                quality=quality,
+                availability="public",
+                source_url=item.source_url,
+                is_original=True,
+                evidence=tuple(evidence),
+                note="青听网关咪咕线路返回的音轨；保存时按实际字节与音频头核验。",
+                recording_id="gw:mg:" + item.item_id,
+            ))
+        return tuple(options)
+
+    def _resolve_gd_migu(self, item: CatalogItem, *, cancel, deadline, proxy) -> tuple[DownloadOption, ...]:
+        options, seen = [], set()
+        for tier in (999, 740, 320, 128):
+            self._remaining(deadline, cancel)
+            url = _GD_ENDPOINT + "?" + urlencode({
+                "types": "url",
+                "source": "migu",
+                "id": item.item_id,
+                "br": str(tier),
+            })
+            try:
+                tier_deadline = min(deadline, time.monotonic() + _MAX_TIER_PROBE_S)
+                value = self._json(url, cancel=cancel, deadline=tier_deadline, proxy=proxy,
+                                   referer="https://music.gdstudio.xyz/")
+            except (MusicProviderError, MediaTransportError):
+                continue
+            if not isinstance(value, dict) or value.get("error") or value.get("detail"):
+                continue
+            media = _public_url_safe(str(value.get("url") or ""), allow_http=False)
+            described = _suffix_format(media) if media else None
+            if not media or described is None or media in seen:
+                continue
+            seen.add(media)
+            codec, container, lossless, mime = described
+            actual = _integer(value.get("br"), minimum=1, maximum=10000)
+            size = _integer(value.get("size"), minimum=1, maximum=MAX_GD_BYTES)
+            is_hires = lossless and tier == 999 and ("migu:zq_24bit" in item.evidence or "Hi-Res" in item.formats)
+            label = "咪咕 24bit Hi-Res FLAC" if is_hires else (
+                f"来源标称无损 · {actual} kbps" if (lossless and actual)
+                else ("来源标称无损 FLAC" if lossless else f"来源标称 {actual or tier} kbps {container.upper()}")
+            )
+            options.append(DownloadOption(
+                self.info.id,
+                item.item_id,
+                f"mg-gd-{tier}-{container}",
+                title=item.title,
+                url=media,
+                format=container.upper(),
+                mime=mime,
+                size_bytes=size,
+                quality=AudioQuality(
+                    codec=codec,
+                    container=container,
+                    bitrate=(actual * 1000) if actual else None,
+                    lossless=lossless,
+                    verified=False,
+                    label=label,
+                ),
+                availability="public",
+                source_url=item.source_url,
+                is_original=True,
+                evidence=(
+                    "gdstudio:aggregate_url",
+                    "migu:source:mg",
+                    "source:reported_metadata_not_file_verified",
+                ),
+                note="经公开聚合接口解析的咪咕音轨；保存时按实际字节核验。",
+                recording_id="mg:" + item.item_id,
+            ))
+        return tuple(options)
+
+
 def _parse_json(text):
     try:
         value = json.loads(text, object_pairs_hook=_json_pairs, parse_constant=_reject_constant)
@@ -1092,10 +1752,17 @@ __all__ = [
     "HAITANGW_COOLDOWN_S",
     "HAITANGW_HOST",
     "LINE_IDS",
+    "QING_TIMEOUT_THRESHOLD",
     "QingLineProvider",
+    "QingMiguProvider",
     "is_qing_node_tripped",
     "line_metadata",
+    "migu_quality_hint",
+    "normalize_migu_song",
+    "record_qing_node_success",
+    "record_qing_node_timeout",
     "reset_qing_circuit_breakers",
+    "should_trip_gateway_error",
     "trip_qing_node",
 ]
 
