@@ -117,8 +117,15 @@ def test_showcase_purges_all_fake_demo_mirrors_and_source_guards():
 
 def test_live_first_public_browse_before_login_and_offline_fallback_buttons(tmp_path: Path, monkeypatch):
     from cozone.core import cnhifi_account as CA
+    from cozone.core import cnhifi_music_provider as CMP
 
     monkeypatch.setattr(CA, "active_account", lambda: None)
+    # Prevent live public provider DNS lookups in this offline unit test so _fake_public_fetch drives both states.
+    monkeypatch.setattr(
+        CMP.CnhifiMusicProvider,
+        "browse",
+        lambda self, *_a, **_kw: (_ for _ in ()).throw(RuntimeError("delegate to _fake_public_fetch")),
+    )
 
     sample_live_html = (
         '<html><body><div class="album-list">'

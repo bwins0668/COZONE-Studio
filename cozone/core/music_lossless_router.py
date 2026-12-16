@@ -19,7 +19,9 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+import importlib
 import inspect
+import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -102,15 +104,41 @@ def quality_rank(quality: str | None) -> int:
     return LOSSLESS_QUALITY_RANK.get(str(quality or "").strip().lower(), 0)
 
 
-def _get_min_full_track_bytes() -> int:
+def _load_live_clusters_module() -> Any | None:
+    mod_name = "cozone.core.music_live_clusters"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
     try:
-        from . import music_live_clusters as _mlc
+        return importlib.import_module(mod_name)
+    except Exception:
+        return None
 
+
+def _is_trusted_ephemeral_loopback_url(url: str) -> bool:
+    """Return True for strict local ``http://127.0.0.1:<1024..65535>/...`` stream-bridge URLs."""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return bool(
+        parsed.scheme == "http"
+        and (parsed.hostname or "").lower() == "127.0.0.1"
+        and port is not None
+        and 1024 <= port <= 65535
+        and not parsed.username
+        and not parsed.password
+        and not parsed.fragment
+        and (parsed.path or "").startswith("/")
+    )
+
+
+def _get_min_full_track_bytes() -> int:
+    _mlc = _load_live_clusters_module()
+    if _mlc is not None:
         val = getattr(_mlc, "MIN_FULL_TRACK_BYTES", None)
         if isinstance(val, int) and val > 0:
             return val
-    except Exception:
-        pass
     return MIN_FULL_TRACK_BYTES
 
 
@@ -122,7 +150,7 @@ def is_trial_or_invalid_stream_url(url: str) -> bool:
         parsed = urlsplit(url)
     except ValueError:
         return True
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.fragment:
         return True
     path_low = (parsed.path or "").lower()
     if path_low.rstrip("/") == "/404" or "/404." in path_low:
@@ -130,14 +158,19 @@ def is_trial_or_invalid_stream_url(url: str) -> bool:
     low = url.lower()
     if "ws.stream.qqmusic.qq.com/rs02" in low or "/rs02" in path_low:
         return True
-    try:
-        from . import music_live_clusters as _mlc
-
-        checker = getattr(_mlc, "is_trial_or_invalid_stream_url", None)
-        if callable(checker) and checker(url):
-            return True
-    except Exception:
-        pass
+    # Local in-process stream bridges (Bilibili header proxy / CNHiFi local Range bridge)
+    # on 127.0.0.1:<ephemeral> are valid non-trial targets when callers explicitly allow
+    # loopback; public-only callers still enforce validate_public_http_url separately.
+    if _is_trusted_ephemeral_loopback_url(url):
+        return False
+    _mlc = _load_live_clusters_module()
+    if _mlc is not None:
+        try:
+            checker = getattr(_mlc, "is_trial_or_invalid_stream_url", None)
+            if callable(checker) and checker(url):
+                return True
+        except Exception:
+            pass
     return False
 
 

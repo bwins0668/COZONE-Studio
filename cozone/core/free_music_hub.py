@@ -16,11 +16,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 import hashlib
 from html import unescape
+import importlib
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import sys
 import threading
 import time
 import unicodedata
@@ -1450,17 +1452,21 @@ def _is_cancelled(stop) -> bool:
 
 
 def _load_live_clusters_module():
+    mod_name = "cozone.core.music_live_clusters"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
     try:
-        from . import music_live_clusters as _mlc
-        return _mlc
+        return importlib.import_module(mod_name)
     except Exception:
         return None
 
 
 def _load_ytdlp_fallback_module():
+    mod_name = "cozone.core.music_ytdlp_fallback"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
     try:
-        from . import music_ytdlp_fallback as _myf
-        return _myf
+        return importlib.import_module(mod_name)
     except Exception:
         return None
 
@@ -3563,6 +3569,16 @@ class FreeMusicHub:
         threshold = _get_min_full_track_bytes() if min_bytes is None else max(0, int(min_bytes))
         if is_trial_or_invalid_stream_url(url) or not _is_valid_extra_resolver_url(url):
             return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+        # Trusted local loopback proxies (127.0.0.1:<ephemeral>) must bypass both public-only
+        # remote cluster verifiers and any external HTTP proxy.
+        if not _is_valid_stream_url(url):
+            return _probe_audio_url_fallback(
+                url,
+                headers=headers,
+                proxy=None,
+                min_bytes=threshold,
+                timeout=timeout,
+            )
         mod = _load_live_clusters_module()
         if mod is not None:
             verifier = getattr(mod, "verify_full_audio_stream", None)
