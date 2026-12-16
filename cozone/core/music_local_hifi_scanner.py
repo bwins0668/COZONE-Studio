@@ -963,6 +963,16 @@ def _parse_mp4_alac_stream(fh, file_size: int, head: bytes) -> dict[str, Any] | 
     }
 
 
+def _has_wavpack_correction_file(path: Path) -> bool:
+    if path.with_suffix(".wvc").is_file() or path.with_suffix(".WVC").is_file():
+        return True
+    try:
+        want = f"{path.stem}.wvc".casefold()
+        return any(p.is_file() and p.name.casefold() == want for p in path.parent.iterdir())
+    except OSError:
+        return False
+
+
 def _parse_wavpack_head(path: Path, head: bytes) -> dict[str, Any] | None:
     if len(head) < 32 or head[:4] != b"wvpk":
         return None
@@ -982,7 +992,7 @@ def _parse_wavpack_head(path: Path, head: bytes) -> dict[str, Any] | None:
         bit_depth = max(8, raw_depth - shift_bits) if shift_bits < raw_depth else raw_depth
 
     is_hybrid = bool(flags & 0x8)
-    is_lossless = True if not is_hybrid else path.with_suffix(".wvc").is_file()
+    is_lossless = True if not is_hybrid else _has_wavpack_correction_file(path)
 
     # Scan WavPack metadata sub-blocks for custom sample rate (0x27) or channel info (0x0D)
     sub_end = min(len(head), 8 + block_size) if block_size >= 24 else len(head)
@@ -1438,7 +1448,7 @@ def _expand_cue_sheet(
     try:
         cp = cue_path.resolve()
         sheet: CueSheet = parse_cue_file(cp)
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError):
         return [], set()
 
     valid_tracks = []
@@ -1458,27 +1468,38 @@ def _expand_cue_sheet(
         return [], set()
 
     covered_keys: set[tuple[Any, ...]] = set()
-    # Group tracks by backing audio image so multi-file CUE sheets get accurate per-image windows
-    grouped: list[tuple[Path, list[Any]]] = []
+    # Group tracks by backing audio image (case-normalized) so multi-file CUE sheets get accurate per-image windows
+    grouped: list[tuple[str, Path, list[Any]]] = []
     for ct, ap in valid_tracks:
         covered_keys.update(_file_identity_keys(ap))
-        if grouped and grouped[-1][0] == ap:
-            grouped[-1][1].append(ct)
+        ap_norm = os.path.normcase(str(ap))
+        if grouped and grouped[-1][0] == ap_norm:
+            grouped[-1][2].append(ct)
         else:
-            grouped.append((ap, [ct]))
+            grouped.append((ap_norm, ap, [ct]))
 
     out_tracks: list[ScannedHiFiTrack] = []
-    for ap, grp_tracks in grouped:
-        ap_key = os.path.normcase(str(ap))
+    for ap_key, ap, grp_tracks in grouped:
         info = image_probe_cache.get(ap_key)
         if info is None:
             info = probe_hifi_header(ap)
             image_probe_cache[ap_key] = info
-        img_dur_ms = int(info["duration_ms"])
+        img_dur_ms = max(0, int(info["duration_ms"] or 0))
         img_sr = int(info["sample_rate"]) or 44100
         img_tags = info.get("tags") or {}
-        windows = compute_cue_track_windows(grp_tracks, total_duration_ms=img_dur_ms, sample_rate=img_sr)
+        try:
+            windows = compute_cue_track_windows(grp_tracks, total_duration_ms=img_dur_ms, sample_rate=img_sr)
+        except (ValueError, TypeError):
+            continue
         for ct, win in zip(grp_tracks, windows):
+            w_start = max(0, int(win["start_ms"]))
+            w_end = max(0, int(win["end_ms"]))
+            if img_dur_ms > 0:
+                w_start = min(w_start, img_dur_ms)
+                w_end = min(max(w_start, w_end), img_dur_ms)
+                w_dur = max(0, w_end - w_start)
+            else:
+                w_dur = max(0, int(win["duration_ms"]))
             out_tracks.append(
                 ScannedHiFiTrack(
                     path=str(ap),
@@ -1489,7 +1510,7 @@ def _expand_cue_sheet(
                     sample_rate=int(info["sample_rate"]),
                     bit_depth=int(info["bit_depth"]),
                     channels=int(info["channels"]),
-                    duration_ms=int(win["duration_ms"]),
+                    duration_ms=w_dur,
                     is_lossless=bool(info["is_lossless"]),
                     is_hires=bool(info["is_hires"]),
                     is_dsd=bool(info["is_dsd"]),
@@ -1497,8 +1518,8 @@ def _expand_cue_sheet(
                     spec_badge=str(info["spec_badge"]),
                     cue_path=str(cp),
                     cue_track_no=int(ct.index),
-                    start_ms=int(win["start_ms"]),
-                    end_ms=int(win["end_ms"]),
+                    start_ms=w_start,
+                    end_ms=w_end,
                 )
             )
     return out_tracks, covered_keys
