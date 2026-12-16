@@ -692,15 +692,16 @@ def test_m25_09_for_you_personal_fm_daily_mix_and_hd490_reference_bench(
         assert "每日私享 30 首" in page.tracklist_title_lbl.text()
         assert len(page._tracklist_tracks) >= 15
 
-        # 3. Open HD 490 PRO Reference Bench -> ensures real 24-bit WAV reference tracks
+        # 3. Open 24bit Acoustic Reference Bench -> ensures real 24-bit WAV reference tracks
         page._for_you_section.open_audiophile_bench_requested.emit()
         app.processEvents()
-        assert len(page._queue) == 4
+        assert len(page._queue) >= 4
         assert all(Path(t.local_path).is_file() for t in page._queue)
         assert all(t.bit_depth == 24 for t in page._queue)
         assert any(t.sample_rate == 192000 for t in page._queue)
         assert page._current_section == "music_player"
-        assert any("HD 490 PRO" in t for t in toasts)
+        assert any("24bit" in t and "参考校验" in t for t in toasts)
+        assert all("HD 490" not in t and "TA-22" not in t for t in toasts)
     finally:
         _cleanup_page(page)
 
@@ -902,15 +903,16 @@ def test_m25_13_cnhifi_play_in_hifi_engine_handoff_and_dedup(
         _cleanup_page(page)
 
 
-def test_m25_14_cnhifi_direct_bridge_registered_in_free_music_hub(
+def test_m25_14_cnhifi_direct_bridge_not_auto_registered_in_free_music_hub(
     app: QApplication,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    MLR.unregister_extra_lossless_resolver("cnhifi_direct_master")
     page, _root, _toasts, _urls = _make_page(app, tmp_path, monkeypatch)
     try:
         names = list(MLR.list_extra_lossless_resolvers())
-        assert "cnhifi_direct_master" in names
+        assert "cnhifi_direct_master" not in names
         assert page._cnhifi_bridge is not None
         assert len(page._cnhifi_bridge.featured_master_showcase(limit=3)) >= 3
     finally:
@@ -1013,6 +1015,10 @@ def test_m25_16_privacy_no_device_name_in_logs_and_guard_contracts(
     ]
     assert not hex_hits, f"Hardcoded #hex colors in page_music.py: {hex_hits}"
     assert "Ctrl+F" not in src, "Forbidden literal 'Ctrl+F' in page_music.py"
+    for forbidden_brand in ("HD 490", "490 PRO", "TA-22", "xDuoo"):
+        assert forbidden_brand.lower() not in src.lower(), (
+            f"Forbidden hardware brand string {forbidden_brand!r} in page_music.py"
+        )
 
     tree = ast.parse(src)
     for node in ast.walk(tree):
