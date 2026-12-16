@@ -5,11 +5,18 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
 import random
 import re
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
+from . import durable as _durable
 from .aggregation_models import DownloadOption
 from .audio_quality import AudioQuality
 
@@ -197,6 +204,232 @@ def previous_index(index: int, count: int, mode: str = "list", *, choose=None) -
     return (index - 1) % count
 
 
-__all__ = ["LEVEL_NAMES", "LEVEL_ORDERS", "MODES", "PLAYABLE_FORMATS", "PREFERENCES", "PlaybackError",
-           "QING_SOURCES", "level_label", "next_index", "option_from_url", "option_level", "order_for",
-           "pick_stream_option", "previous_index", "resolve_download_option", "streamable"]
+HIFI_PREFS_FILENAME = "hifi_audio_prefs.json"
+HIFI_PREFS_SCHEMA_VERSION = 1
+HIFI_TRANSPORT_MODES: tuple[str, ...] = ("wasapi_exclusive", "wasapi_shared_hifi", "qt_multimedia")
+HIFI_DSP_PRESET_IDS: tuple[str, ...] = (
+    "bit_perfect_bypass",
+    "hd490_producing_ref",
+    "hd490_mixing_pleasure",
+    "hd490_ta22_tube_synergy",
+    "classical_wide_stage",
+    "audiophile_vocal_intimate",
+    "custom_peq",
+)
+HIFI_HD490_PAD_MODES: tuple[str, ...] = ("producing", "mixing")
+HIFI_QUALITY_PREFERENCES: tuple[str, ...] = ("auto", "standard", "exhigh", "lossless", "hires")
+HIFI_PEQ_BAND_COUNT = 10
+HIFI_PEQ_MIN_GAIN_DB = -15.0
+HIFI_PEQ_MAX_GAIN_DB = 15.0
+_MAX_DEVICE_ID_LEN = 512
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DEFAULT_PEQ_GAINS: tuple[float, ...] = (0.0,) * HIFI_PEQ_BAND_COUNT
+
+
+def app_dir() -> Path:
+    from . import settings as _settings
+
+    return _settings.app_dir()
+
+
+def _coerce_enum(value: Any, allowed: tuple[str, ...], default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    norm = value.strip().lower()
+    return norm if norm in allowed else default
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _coerce_float(value: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    fval = float(value)
+    if not math.isfinite(fval):
+        return default
+    return max(lo, min(hi, fval))
+
+
+def _coerce_device_id(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = _CTRL_CHARS_RE.sub("", value).strip()
+    return cleaned[:_MAX_DEVICE_ID_LEN]
+
+
+def _coerce_peq_gains(value: Any) -> tuple[float, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) != HIFI_PEQ_BAND_COUNT:
+        return _DEFAULT_PEQ_GAINS
+    return tuple(
+        _coerce_float(item, 0.0, HIFI_PEQ_MIN_GAIN_DB, HIFI_PEQ_MAX_GAIN_DB)
+        for item in value
+    )
+
+
+@dataclass
+class HiFiAudioPrefs:
+    """Persistent audiophile playback & DSP preferences (never logs raw device names)."""
+
+    transport_mode: str = "wasapi_exclusive"
+    preferred_device_id: str = ""
+    dop_enabled: bool = True
+    unity_volume_0db: bool = False
+    gapless_enabled: bool = True
+    dsp_preset_id: str = "bit_perfect_bypass"
+    hd490_pad_mode: str = "producing"
+    crossfeed_enabled: bool = False
+    crossfeed_strength: float = 0.25
+    replaygain_enabled: bool = False
+    custom_peq_gains: tuple[float, ...] = _DEFAULT_PEQ_GAINS
+    preferred_quality: str = "hires"
+
+    def __post_init__(self) -> None:
+        self.transport_mode = _coerce_enum(self.transport_mode, HIFI_TRANSPORT_MODES, "wasapi_exclusive")
+        self.preferred_device_id = _coerce_device_id(self.preferred_device_id)
+        self.dop_enabled = _coerce_bool(self.dop_enabled, True)
+        self.unity_volume_0db = _coerce_bool(self.unity_volume_0db, False)
+        self.gapless_enabled = _coerce_bool(self.gapless_enabled, True)
+        self.dsp_preset_id = _coerce_enum(self.dsp_preset_id, HIFI_DSP_PRESET_IDS, "bit_perfect_bypass")
+        self.hd490_pad_mode = _coerce_enum(self.hd490_pad_mode, HIFI_HD490_PAD_MODES, "producing")
+        self.crossfeed_enabled = _coerce_bool(self.crossfeed_enabled, False)
+        self.crossfeed_strength = _coerce_float(self.crossfeed_strength, 0.25, 0.0, 1.0)
+        self.replaygain_enabled = _coerce_bool(self.replaygain_enabled, False)
+        self.custom_peq_gains = _coerce_peq_gains(self.custom_peq_gains)
+        self.preferred_quality = _coerce_enum(self.preferred_quality, HIFI_QUALITY_PREFERENCES, "hires")
+
+    def is_bit_perfect_configured(self) -> bool:
+        """Return True when exclusive transport and pure DSP bypass are both active."""
+        return (
+            self.transport_mode == "wasapi_exclusive"
+            and self.dsp_preset_id == "bit_perfect_bypass"
+            and not self.crossfeed_enabled
+            and not self.replaygain_enabled
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize local HiFi preferences with strict schema metadata."""
+        return {
+            "schema_version": HIFI_PREFS_SCHEMA_VERSION,
+            "transport_mode": self.transport_mode,
+            "preferred_device_id": self.preferred_device_id,
+            "dop_enabled": self.dop_enabled,
+            "unity_volume_0db": self.unity_volume_0db,
+            "gapless_enabled": self.gapless_enabled,
+            "dsp_preset_id": self.dsp_preset_id,
+            "hd490_pad_mode": self.hd490_pad_mode,
+            "crossfeed_enabled": self.crossfeed_enabled,
+            "crossfeed_strength": self.crossfeed_strength,
+            "replaygain_enabled": self.replaygain_enabled,
+            "custom_peq_gains": list(self.custom_peq_gains),
+            "preferred_quality": self.preferred_quality,
+        }
+
+    def to_anonymized_backup_dict(self) -> dict[str, Any]:
+        """Serialize portable preferences for backup, stripping hardware device IDs and display names."""
+        payload = self.to_dict()
+        payload.pop("preferred_device_id", None)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Any) -> HiFiAudioPrefs:
+        """Strictly validate a parsed mapping into ``HiFiAudioPrefs``, falling back safely on corruption."""
+        if not isinstance(data, Mapping):
+            return cls()
+        if "schema_version" in data:
+            ver = data["schema_version"]
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1 or ver > HIFI_PREFS_SCHEMA_VERSION:
+                return cls()
+        return cls(
+            transport_mode=_coerce_enum(data.get("transport_mode"), HIFI_TRANSPORT_MODES, "wasapi_exclusive"),
+            preferred_device_id=_coerce_device_id(data.get("preferred_device_id")),
+            dop_enabled=_coerce_bool(data.get("dop_enabled"), True),
+            unity_volume_0db=_coerce_bool(data.get("unity_volume_0db"), False),
+            gapless_enabled=_coerce_bool(data.get("gapless_enabled"), True),
+            dsp_preset_id=_coerce_enum(data.get("dsp_preset_id"), HIFI_DSP_PRESET_IDS, "bit_perfect_bypass"),
+            hd490_pad_mode=_coerce_enum(data.get("hd490_pad_mode"), HIFI_HD490_PAD_MODES, "producing"),
+            crossfeed_enabled=_coerce_bool(data.get("crossfeed_enabled"), False),
+            crossfeed_strength=_coerce_float(data.get("crossfeed_strength"), 0.25, 0.0, 1.0),
+            replaygain_enabled=_coerce_bool(data.get("replaygain_enabled"), False),
+            custom_peq_gains=_coerce_peq_gains(data.get("custom_peq_gains")),
+            preferred_quality=_coerce_enum(data.get("preferred_quality"), HIFI_QUALITY_PREFERENCES, "hires"),
+        )
+
+
+def hifi_audio_prefs_path(path: Path | str | None = None) -> Path:
+    """Return the target JSON path for persistent HiFi audio preferences."""
+    return Path(path) if path is not None else (app_dir() / HIFI_PREFS_FILENAME)
+
+
+def load_hifi_audio_prefs(path: Path | str | None = None) -> HiFiAudioPrefs:
+    """Load and validate HiFi audio preferences, falling back to safe defaults on missing/corrupt files."""
+    target = hifi_audio_prefs_path(path)
+    try:
+        if not target.is_file():
+            return HiFiAudioPrefs()
+        raw = target.read_bytes()
+        if not raw.strip(b"\x00 \t\r\n"):
+            return HiFiAudioPrefs()
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return HiFiAudioPrefs()
+    return HiFiAudioPrefs.from_dict(parsed)
+
+
+def save_hifi_audio_prefs(
+    prefs: HiFiAudioPrefs | Mapping[str, Any],
+    path: Path | str | None = None,
+) -> Path:
+    """Atomically persist validated HiFi audio preferences via ``cozone.core.durable.atomic_write_json``."""
+    target = hifi_audio_prefs_path(path)
+    normalized = (
+        HiFiAudioPrefs.from_dict(prefs.to_dict())
+        if isinstance(prefs, HiFiAudioPrefs)
+        else HiFiAudioPrefs.from_dict(prefs)
+    )
+    return _durable.atomic_write_json(target, normalized.to_dict())
+
+
+def to_anonymized_backup_dict(prefs: HiFiAudioPrefs | Mapping[str, Any]) -> dict[str, Any]:
+    """Return an anonymized backup dict with hardware device IDs and display names stripped."""
+    normalized = (
+        HiFiAudioPrefs.from_dict(prefs.to_dict())
+        if isinstance(prefs, HiFiAudioPrefs)
+        else HiFiAudioPrefs.from_dict(prefs)
+    )
+    return normalized.to_anonymized_backup_dict()
+
+
+__all__ = [
+    "HIFI_DSP_PRESET_IDS",
+    "HIFI_HD490_PAD_MODES",
+    "HIFI_PEQ_BAND_COUNT",
+    "HIFI_PEQ_MAX_GAIN_DB",
+    "HIFI_PEQ_MIN_GAIN_DB",
+    "HIFI_PREFS_FILENAME",
+    "HIFI_PREFS_SCHEMA_VERSION",
+    "HIFI_QUALITY_PREFERENCES",
+    "HIFI_TRANSPORT_MODES",
+    "HiFiAudioPrefs",
+    "LEVEL_NAMES",
+    "LEVEL_ORDERS",
+    "MODES",
+    "PLAYABLE_FORMATS",
+    "PREFERENCES",
+    "PlaybackError",
+    "QING_SOURCES",
+    "hifi_audio_prefs_path",
+    "level_label",
+    "load_hifi_audio_prefs",
+    "next_index",
+    "option_from_url",
+    "option_level",
+    "order_for",
+    "pick_stream_option",
+    "previous_index",
+    "resolve_download_option",
+    "save_hifi_audio_prefs",
+    "streamable",
+    "to_anonymized_backup_dict",
+]
