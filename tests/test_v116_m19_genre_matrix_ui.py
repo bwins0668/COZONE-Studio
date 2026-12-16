@@ -316,6 +316,13 @@ def test_lazy_import_syncs_with_music_genre_taxonomy_module(
     ]
     fake_mod.ALL_24_GENRES = tuple(fake_genres)
     fake_mod.GENRE_FAMILIES = tuple(fake_families)
+    # Also simulate a pre-cached package attribute on cozone.core (post-M13 merge scenario).
+    import cozone.core as core_pkg
+
+    stale_mod = ModuleType("cozone.core.music_genre_taxonomy")
+    stale_mod.ALL_24_GENRES = ALL_24_GENRES_FALLBACK
+    stale_mod.GENRE_FAMILIES = GENRE_FAMILIES_FALLBACK
+    monkeypatch.setattr(core_pkg, "music_genre_taxonomy", stale_mod, raising=False)
     monkeypatch.setitem(sys.modules, "cozone.core.music_genre_taxonomy", fake_mod)
 
     w = _make_matrix(app, expanded=True)
