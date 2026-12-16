@@ -75,6 +75,149 @@ from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import PillSegment, StatusBadge, _bind_theme_changed
 
+try:
+    from .ebook_page_curl import (
+        DEFAULT_PAGE_TURN_STYLE,
+        PAGE_TURN_STYLES,
+        PageCurlOverlay,
+        normalize_page_turn_style,
+    )
+except ImportError:
+    PAGE_TURN_STYLES: tuple[tuple[str, str], ...] = (
+        ("curl", "仿真翻页"),
+        ("slide", "平滑滑动"),
+        ("none", "无动画"),
+    )
+    DEFAULT_PAGE_TURN_STYLE = "curl"
+
+    def normalize_page_turn_style(raw: str | None) -> str:
+        val = str(raw or "").strip().lower()
+        if val in ("curl", "slide", "none"):
+            return val
+        return DEFAULT_PAGE_TURN_STYLE
+
+    class PageCurlOverlay(QWidget):  # type: ignore[no-redef]
+        """Minimal no-op fallback overlay used before ``ebook_page_curl`` is merged."""
+
+        turn_finished = Signal()
+
+        def __init__(self, parent: QWidget | None = None):
+            super().__init__(parent)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self._is_active: bool = False
+            self._progress: float = 0.0
+            self._style_mode: str = DEFAULT_PAGE_TURN_STYLE
+            self._before_pm: QPixmap | None = None
+            self._after_pm: QPixmap | None = None
+            self.hide()
+
+        @property
+        def is_active(self) -> bool:
+            return self._is_active
+
+        @property
+        def progress(self) -> float:
+            return self._progress
+
+        @property
+        def style_mode(self) -> str:
+            return self._style_mode
+
+        def start_turn(
+            self,
+            before_pm,
+            after_pm,
+            book_rect,
+            *,
+            direction: int = 1,
+            style: str = DEFAULT_PAGE_TURN_STYLE,
+            is_dual_spread: bool = True,
+            touch_y_ratio: float = 0.78,
+            paper_bg: str = "",
+            paper_border: str = "",
+            is_dark_paper: bool = False,
+            duration_ms: int = 280,
+        ) -> bool:
+            _ = (
+                before_pm,
+                after_pm,
+                book_rect,
+                direction,
+                is_dual_spread,
+                touch_y_ratio,
+                paper_bg,
+                paper_border,
+                is_dark_paper,
+                duration_ms,
+            )
+            norm = normalize_page_turn_style(style)
+            self._style_mode = norm
+            if norm == "none":
+                self.finish_immediately()
+                return False
+            self._progress = 1.0
+            self._is_active = False
+            self.hide()
+            self.turn_finished.emit()
+            return True
+
+        def begin_drag(
+            self,
+            before_pm,
+            after_pm,
+            book_rect,
+            *,
+            direction: int = 1,
+            is_dual_spread: bool = True,
+            touch_y_ratio: float = 0.78,
+            paper_bg: str = "",
+            paper_border: str = "",
+            is_dark_paper: bool = False,
+        ) -> None:
+            _ = (
+                book_rect,
+                direction,
+                is_dual_spread,
+                touch_y_ratio,
+                paper_bg,
+                paper_border,
+                is_dark_paper,
+            )
+            self._before_pm = before_pm
+            self._after_pm = after_pm
+            self._is_active = True
+            self._progress = 0.0
+
+        def update_drag(self, progress: float, touch_y_ratio: float = 0.78) -> None:
+            _ = touch_y_ratio
+            self._progress = max(0.0, min(1.0, float(progress)))
+
+        def end_drag(self, commit: bool, *, on_revert=None) -> None:
+            self._is_active = False
+            self._progress = 1.0 if commit else 0.0
+            self._before_pm = None
+            self._after_pm = None
+            self.hide()
+            if not commit and callable(on_revert):
+                on_revert()
+            self.turn_finished.emit()
+
+        def finish_immediately(self) -> None:
+            was_active = self._is_active
+            self._is_active = False
+            self._progress = 0.0
+            self._before_pm = None
+            self._after_pm = None
+            self.hide()
+            if was_active:
+                self.turn_finished.emit()
+
+        def render_frame_image(self, progress: float | None = None) -> QImage:
+            _ = progress
+            img = QImage(max(1, self.width()), max(1, self.height()), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            return img
+
 PDF_CACHE_BUDGET_BYTES = 128 * 1024 * 1024  # 128 MB LRU pixmap cache
 PROGRESS_DEBOUNCE_MS = 800
 LEFT_DOCK_WIDTH = 190
@@ -1080,6 +1223,9 @@ class EbookPdfView(QWidget):
         sk_lay.addWidget(self.loading_skeleton)
         self.loading_skeleton_card.hide()
 
+        self.page_curl_overlay = PageCurlOverlay(self.canvas.viewport())
+        self.page_curl_overlay.setGeometry(self.canvas.viewport().rect())
+
         # Center-Right Pane (Signature Plan 09 feature): 流式纯文本重排对照面板
         self.reflow_pane = QFrame(self.center_splitter)
         self.reflow_pane.setObjectName("ebookPdfReflowPane")
@@ -1494,6 +1640,9 @@ class EbookPdfView(QWidget):
 
     def _on_canvas_viewport_resized(self) -> None:
         self._reposition_loading_skeleton()
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
+            self.page_curl_overlay.setGeometry(self.canvas.viewport().rect())
         if self._page_count > 0 and not self._loading_active:
             self._render_gen += 1
             self._schedule_adjacent_page_prefetch()
@@ -1504,6 +1653,8 @@ class EbookPdfView(QWidget):
         changed = want != self._loading_active
         self._loading_active = want
         if want:
+            if hasattr(self, "page_curl_overlay"):
+                self.page_curl_overlay.finish_immediately()
             if label:
                 self.loading_lbl.setText(label)
             self.loading_meta_lbl.setText(meta)
@@ -1831,28 +1982,103 @@ class EbookPdfView(QWidget):
             self.jump_to_toc_page(page_val)
 
     # ------------------------------------------------------------------ Page Navigation, Modes & Zoom
+    def _resolve_page_turn_style(self) -> str:
+        if self._store is not None:
+            get_pref = getattr(self._store, "get_pref", None)
+            if callable(get_pref):
+                try:
+                    raw = get_pref("reader_turn_style", DEFAULT_PAGE_TURN_STYLE)
+                    return normalize_page_turn_style(raw)
+                except Exception:
+                    pass
+        return DEFAULT_PAGE_TURN_STYLE
+
+    def _visible_pdf_book_rect(self) -> QRectF:
+        vp_rect = QRectF(self.canvas.viewport().rect())
+        rects = self.canvas._layout_page_rects()
+        if not rects:
+            return vp_rect
+        ox = float(self.canvas.horizontalScrollBar().value())
+        oy = float(self.canvas.verticalScrollBar().value())
+        union = QRectF()
+        for _p_idx, rect in rects:
+            dr = rect.translated(-ox, -oy)
+            union = dr if union.isNull() else union.united(dr)
+        clipped = union.intersected(vp_rect)
+        if clipped.width() < 40.0 or clipped.height() < 40.0:
+            return vp_rect
+        return clipped
+
+    def _step_page_with_curl(self, target_page: int, *, direction: int) -> None:
+        if self._page_count <= 0:
+            self.go_to_page(target_page)
+            return
+        clamped = max(0, min(int(target_page), self._page_count - 1))
+        if clamped == self._current_page:
+            return
+        vp = self.canvas.viewport()
+        style = self._resolve_page_turn_style()
+        can_animate = bool(
+            self._view_mode in ("pdf_only", "facing")
+            and style != "none"
+            and self.isVisible()
+            and vp.width() >= 120
+            and not self._loading_active
+        )
+        if not can_animate:
+            self.go_to_page(clamped)
+            return
+
+        self.page_curl_overlay.finish_immediately()
+        before_pm = vp.grab()
+        self.go_to_page(clamped)
+        if self._loading_active:
+            return
+        after_pm = vp.grab()
+        book_rect = self._visible_pdf_book_rect()
+        self.page_curl_overlay.setGeometry(vp.rect())
+        self.page_curl_overlay.raise_()
+        paper_bg = QColor(21, 20, 25).name() if self._dark_invert else QColor(250, 248, 244).name()
+        paper_border = self._palette["border_strong"] if self._dark_invert else self._palette["page_border"]
+        self.page_curl_overlay.start_turn(
+            before_pm,
+            after_pm,
+            book_rect,
+            direction=(1 if direction >= 0 else -1),
+            style=style,
+            is_dual_spread=(self._view_mode == "facing"),
+            touch_y_ratio=0.78,
+            paper_bg=paper_bg,
+            paper_border=paper_border,
+            is_dark_paper=self._dark_invert,
+        )
+
     def _on_canvas_page_step(self, delta: int) -> None:
+        if delta == 0:
+            return
         step = 2 if self._view_mode == "facing" else 1
-        self.go_to_page(self._current_page + delta * step)
+        self._step_page_with_curl(self._current_page + delta * step, direction=(1 if delta > 0 else -1))
 
     def prev_page(self) -> bool:
         step = 2 if self._view_mode == "facing" else 1
         if self._current_page > 0:
-            self.go_to_page(max(0, self._current_page - step))
+            self._step_page_with_curl(max(0, self._current_page - step), direction=-1)
             return True
         return False
 
     def next_page(self) -> bool:
         step = 2 if self._view_mode == "facing" else 1
         if self._current_page + step < self._page_count:
-            self.go_to_page(self._current_page + step)
+            self._step_page_with_curl(self._current_page + step, direction=1)
             return True
         if self._current_page + 1 < self._page_count:
-            self.go_to_page(self._page_count - 1)
+            self._step_page_with_curl(self._page_count - 1, direction=1)
             return True
         return False
 
     def go_to_page(self, page_idx: int, *, record_jump_origin: bool = False) -> None:
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         if self._page_count <= 0:
             self._current_page = 0
             self.page_lbl.setText("第 0 / 0 页")
@@ -1913,6 +2139,8 @@ class EbookPdfView(QWidget):
     def set_view_mode(self, mode: str) -> None:
         if mode not in ("dual_reflow", "pdf_only", "facing"):
             return
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self._view_mode = mode
         self._render_gen += 1
         if self._loading_active:
@@ -1932,6 +2160,8 @@ class EbookPdfView(QWidget):
         self._schedule_progress_save()
 
     def set_zoom(self, factor: float, *, fit_width: bool = False) -> None:
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
         self._fit_width = bool(fit_width)
         self._render_gen += 1
@@ -1957,6 +2187,8 @@ class EbookPdfView(QWidget):
         self.set_zoom(1.0 if checked else self._zoom, fit_width=bool(checked))
 
     def set_dark_invert(self, enabled: bool) -> None:
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self._dark_invert = bool(enabled)
         self._render_gen += 1
         if self._loading_active:
@@ -2490,6 +2722,8 @@ class EbookPdfView(QWidget):
     def close_book(self) -> None:
         """Flush progress, stop thumbnail timer, cancel export worker, and release QPdfDocument file lock."""
         self.flush_progress()
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self._render_gen += 1
         self._opening_large_pdf = False
         self._cancel_async_page_render()
@@ -2533,12 +2767,18 @@ class EbookPdfView(QWidget):
         self.thumb_list.clear()
         self._sync_jump_back_ui()
 
+    close_pdf = close_book
+
     def shutdown(self) -> None:
         self.close_book()
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self.loading_pulse.shutdown()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.close_book()
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self.loading_pulse.shutdown()
         super().closeEvent(event)
 

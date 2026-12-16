@@ -18,9 +18,11 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, S
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QAction,
+    QActionGroup,
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QKeyEvent,
     QLinearGradient,
     QMouseEvent,
@@ -28,6 +30,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPalette,
     QPen,
+    QPixmap,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -66,6 +69,149 @@ from .ebook_widgets import (
 )
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import EmptyState, PillSegment, StatusBadge, _bind_theme_changed
+
+try:
+    from .ebook_page_curl import (
+        DEFAULT_PAGE_TURN_STYLE,
+        PAGE_TURN_STYLES,
+        PageCurlOverlay,
+        normalize_page_turn_style,
+    )
+except ImportError:
+    PAGE_TURN_STYLES: tuple[tuple[str, str], ...] = (
+        ("curl", "仿真翻页"),
+        ("slide", "平滑滑动"),
+        ("none", "无动画"),
+    )
+    DEFAULT_PAGE_TURN_STYLE = "curl"
+
+    def normalize_page_turn_style(raw: str | None) -> str:
+        val = str(raw or "").strip().lower()
+        if val in ("curl", "slide", "none"):
+            return val
+        return DEFAULT_PAGE_TURN_STYLE
+
+    class PageCurlOverlay(QWidget):  # type: ignore[no-redef]
+        """Minimal no-op fallback overlay used before ``ebook_page_curl`` is merged."""
+
+        turn_finished = Signal()
+
+        def __init__(self, parent: QWidget | None = None):
+            super().__init__(parent)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self._is_active: bool = False
+            self._progress: float = 0.0
+            self._style_mode: str = DEFAULT_PAGE_TURN_STYLE
+            self._before_pm: QPixmap | None = None
+            self._after_pm: QPixmap | None = None
+            self.hide()
+
+        @property
+        def is_active(self) -> bool:
+            return self._is_active
+
+        @property
+        def progress(self) -> float:
+            return self._progress
+
+        @property
+        def style_mode(self) -> str:
+            return self._style_mode
+
+        def start_turn(
+            self,
+            before_pm,
+            after_pm,
+            book_rect,
+            *,
+            direction: int = 1,
+            style: str = DEFAULT_PAGE_TURN_STYLE,
+            is_dual_spread: bool = True,
+            touch_y_ratio: float = 0.78,
+            paper_bg: str = "",
+            paper_border: str = "",
+            is_dark_paper: bool = False,
+            duration_ms: int = 280,
+        ) -> bool:
+            _ = (
+                before_pm,
+                after_pm,
+                book_rect,
+                direction,
+                is_dual_spread,
+                touch_y_ratio,
+                paper_bg,
+                paper_border,
+                is_dark_paper,
+                duration_ms,
+            )
+            norm = normalize_page_turn_style(style)
+            self._style_mode = norm
+            if norm == "none":
+                self.finish_immediately()
+                return False
+            self._progress = 1.0
+            self._is_active = False
+            self.hide()
+            self.turn_finished.emit()
+            return True
+
+        def begin_drag(
+            self,
+            before_pm,
+            after_pm,
+            book_rect,
+            *,
+            direction: int = 1,
+            is_dual_spread: bool = True,
+            touch_y_ratio: float = 0.78,
+            paper_bg: str = "",
+            paper_border: str = "",
+            is_dark_paper: bool = False,
+        ) -> None:
+            _ = (
+                book_rect,
+                direction,
+                is_dual_spread,
+                touch_y_ratio,
+                paper_bg,
+                paper_border,
+                is_dark_paper,
+            )
+            self._before_pm = before_pm
+            self._after_pm = after_pm
+            self._is_active = True
+            self._progress = 0.0
+
+        def update_drag(self, progress: float, touch_y_ratio: float = 0.78) -> None:
+            _ = touch_y_ratio
+            self._progress = max(0.0, min(1.0, float(progress)))
+
+        def end_drag(self, commit: bool, *, on_revert=None) -> None:
+            self._is_active = False
+            self._progress = 1.0 if commit else 0.0
+            self._before_pm = None
+            self._after_pm = None
+            self.hide()
+            if not commit and callable(on_revert):
+                on_revert()
+            self.turn_finished.emit()
+
+        def finish_immediately(self) -> None:
+            was_active = self._is_active
+            self._is_active = False
+            self._progress = 0.0
+            self._before_pm = None
+            self._after_pm = None
+            self.hide()
+            if was_active:
+                self.turn_finished.emit()
+
+        def render_frame_image(self, progress: float | None = None) -> QImage:
+            _ = progress
+            img = QImage(max(1, self.width()), max(1, self.height()), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            return img
 
 
 def _rgb_hex(r: int, g: int, b: int) -> str:
@@ -435,6 +581,7 @@ FONT_CHOICES: tuple[tuple[str, str], ...] = (
 
 DUAL_FALLBACK_WIDTH = 860
 PROGRESS_DEBOUNCE_MS = 800
+CHAPTER_FETCH_WATCHDOG_MS = 8000
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _BR_BLOCK_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/blockquote)\s*>")
@@ -763,6 +910,10 @@ class DualSpreadCanvas(QWidget):
     """Two-page open-book spread stage with vertical center spine gradient, headers, footers, and text selection."""
 
     page_turn_requested = Signal(int)  # -1 backward, +1 forward
+    page_turn_at_requested = Signal(int, float)  # (direction, touch_y_ratio)
+    drag_curl_started = Signal(int, float)  # (direction, touch_y_ratio)
+    drag_curl_moved = Signal(float, float)  # (progress, touch_y_ratio)
+    drag_curl_finished = Signal(bool)  # commit
     selection_changed = Signal(str, int, int)  # (quote_text, start_offset, end_offset)
 
     def __init__(self, parent: QWidget | None = None):
@@ -788,6 +939,10 @@ class DualSpreadCanvas(QWidget):
         self._sel_pos: int = -1
         self._dragging: bool = False
         self._press_pt = QPointF()
+        self._edge_curl_candidate_dir: int = 0
+        self._edge_curl_active: bool = False
+        self._edge_curl_progress: float = 0.0
+        self._edge_curl_touch_y: float = 0.78
 
         self._book_rect = QRectF()
         self._left_text_rect = QRectF()
@@ -1035,11 +1190,41 @@ class DualSpreadCanvas(QWidget):
             return self._doc.documentLayout().hitTest(QPointF(local_x, local_y), Qt.FuzzyHit)
         return -1
 
+    def _touch_y_ratio_for(self, pt: QPointF) -> float:
+        if self._book_rect.height() <= 1.0:
+            return 0.78
+        raw = (pt.y() - self._book_rect.top()) / self._book_rect.height()
+        return max(0.08, min(0.92, float(raw)))
+
+    def _emit_click_turn(self, direction: int, touch_y_ratio: float) -> None:
+        self.page_turn_at_requested.emit(int(direction), float(touch_y_ratio))
+        self.page_turn_requested.emit(int(direction))
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             self.setFocus()
             pt = event.position()
             self._press_pt = pt
+            self._edge_curl_candidate_dir = 0
+            self._edge_curl_active = False
+            self._edge_curl_progress = 0.0
+            self._edge_curl_touch_y = self._touch_y_ratio_for(pt)
+
+            if self._book_rect.contains(pt):
+                rel_x = (pt.x() - self._book_rect.left()) / max(1.0, self._book_rect.width())
+                if rel_x <= 0.11:
+                    self.clear_selection()
+                    self._dragging = False
+                    self._edge_curl_candidate_dir = -1
+                    super().mousePressEvent(event)
+                    return
+                if rel_x >= 0.89:
+                    self.clear_selection()
+                    self._dragging = False
+                    self._edge_curl_candidate_dir = 1
+                    super().mousePressEvent(event)
+                    return
+
             hit = self._hit_test_doc_pos(pt)
             if hit >= 0:
                 self._sel_anchor = hit
@@ -1051,18 +1236,57 @@ class DualSpreadCanvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._dragging and (event.buttons() & Qt.LeftButton):
-            hit = self._hit_test_doc_pos(event.position())
-            if hit >= 0 and hit != self._sel_pos:
-                self._sel_pos = hit
-                self.update()
+        if event.buttons() & Qt.LeftButton:
+            pt = event.position()
+            if self._edge_curl_candidate_dir != 0:
+                dx_inward = (
+                    (self._press_pt.x() - pt.x())
+                    if self._edge_curl_candidate_dir > 0
+                    else (pt.x() - self._press_pt.x())
+                )
+                ty = self._touch_y_ratio_for(pt)
+                self._edge_curl_touch_y = ty
+                span = max(80.0, self._book_rect.width() * 0.65)
+                if not self._edge_curl_active:
+                    if dx_inward >= 8.0:
+                        self._edge_curl_active = True
+                        self.drag_curl_started.emit(self._edge_curl_candidate_dir, ty)
+                        prog = max(0.0, min(1.0, dx_inward / span))
+                        self._edge_curl_progress = prog
+                        self.drag_curl_moved.emit(prog, ty)
+                else:
+                    prog = max(0.0, min(1.0, dx_inward / span))
+                    self._edge_curl_progress = prog
+                    self.drag_curl_moved.emit(prog, ty)
+                super().mouseMoveEvent(event)
+                return
+            if self._dragging:
+                hit = self._hit_test_doc_pos(pt)
+                if hit >= 0 and hit != self._sel_pos:
+                    self._sel_pos = hit
+                    self.update()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
+            pt = event.position()
+            if self._edge_curl_candidate_dir != 0:
+                cand_dir = self._edge_curl_candidate_dir
+                was_active = self._edge_curl_active
+                prog = self._edge_curl_progress
+                ty = self._touch_y_ratio_for(pt)
+                self._edge_curl_candidate_dir = 0
+                self._edge_curl_active = False
+                self._edge_curl_progress = 0.0
+                if was_active:
+                    self.drag_curl_finished.emit(prog >= 0.20)
+                else:
+                    self._emit_click_turn(cand_dir, ty)
+                super().mouseReleaseEvent(event)
+                return
+
             was_dragging = self._dragging
             self._dragging = False
-            pt = event.position()
             moved = (pt - self._press_pt).manhattanLength()
             quote, s, e = self.selected_range()
             if was_dragging and moved >= 5.0 and quote:
@@ -1072,10 +1296,11 @@ class DualSpreadCanvas(QWidget):
             self.clear_selection()
             if self._book_rect.contains(pt):
                 rel_x = (pt.x() - self._book_rect.left()) / max(1.0, self._book_rect.width())
+                ty = self._touch_y_ratio_for(pt)
                 if rel_x <= 0.26:
-                    self.page_turn_requested.emit(-1)
+                    self._emit_click_turn(-1, ty)
                 elif rel_x >= 0.74:
-                    self.page_turn_requested.emit(1)
+                    self._emit_click_turn(1, ty)
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
@@ -1357,6 +1582,8 @@ class EbookReflowView(QWidget):
     annotation_added = Signal(object)
     export_error = Signal(str)
     paper_preview_changed = Signal(str)
+    retry_open_requested = Signal()
+    page_turn_style_changed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1412,6 +1639,18 @@ class EbookReflowView(QWidget):
         self._shell_palette: dict[str, str] = reflow_shell_palette(studio_theme.name)
         self._last_flush_ts: float = time.monotonic()
         self._syncing_ui: bool = False
+        self._page_turn_style: str = DEFAULT_PAGE_TURN_STYLE
+        self._drag_curl_active: bool = False
+        self._drag_revert_state: tuple[int, int, int] | None = None
+        self._suppress_next_spread_delta: bool = False
+        self._opening_book_failed: bool = False
+        self._chapter_watchdog_key: tuple[int, int, int] | None = None
+        self._default_chapter_watchdog_ms: int = CHAPTER_FETCH_WATCHDOG_MS
+
+        self._chapter_watchdog_timer = QTimer(self)
+        self._chapter_watchdog_timer.setSingleShot(True)
+        self._chapter_watchdog_timer.setInterval(CHAPTER_FETCH_WATCHDOG_MS)
+        self._chapter_watchdog_timer.timeout.connect(self._on_chapter_fetch_timeout)
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -1539,6 +1778,21 @@ class EbookReflowView(QWidget):
 
         self.more_menu = QMenu(self)
         self.more_menu.setAccessibleName("更多阅读工具菜单")
+        self.page_turn_menu = QMenu("翻页效果", self)
+        self.page_turn_menu.setAccessibleName("翻页效果菜单")
+        self._page_turn_action_group = QActionGroup(self)
+        self._page_turn_action_group.setExclusive(True)
+        self._page_turn_actions: dict[str, QAction] = {}
+        for style_key, style_label in PAGE_TURN_STYLES:
+            act_style = QAction(style_label, self)
+            act_style.setCheckable(True)
+            act_style.setData(style_key)
+            act_style.setChecked(style_key == self._page_turn_style)
+            act_style.triggered.connect(lambda _c=False, k=style_key: self.set_page_turn_style(k))
+            self._page_turn_action_group.addAction(act_style)
+            self.page_turn_menu.addAction(act_style)
+            self._page_turn_actions[style_key] = act_style
+        self.more_menu.addMenu(self.page_turn_menu)
         self.btn_more = QPushButton("更多", self.toolbar_card)
         self.btn_more.setProperty("pill", True)
         self.btn_more.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
@@ -1562,6 +1816,25 @@ class EbookReflowView(QWidget):
         self.loading_lbl.setTextFormat(Qt.PlainText)
         self.loading_lbl.setWordWrap(True)
         lb_lay.addWidget(self.loading_lbl, 1)
+
+        self.btn_banner_retry = QPushButton("重试本章", self.loading_banner)
+        self.btn_banner_retry.setProperty("pill", True)
+        self.btn_banner_retry.setCursor(Qt.PointingHandCursor)
+        self.btn_banner_retry.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_banner_retry.setToolTip("重新加载当前章节")
+        self.btn_banner_retry.clicked.connect(self.retry_current_chapter)
+        self.btn_banner_retry.hide()
+        lb_lay.addWidget(self.btn_banner_retry, 0)
+
+        self.btn_banner_switch = QPushButton("换源", self.loading_banner)
+        self.btn_banner_switch.setProperty("pill", True)
+        self.btn_banner_switch.setCursor(Qt.PointingHandCursor)
+        self.btn_banner_switch.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_banner_switch.setToolTip("切换备用书源")
+        self.btn_banner_switch.clicked.connect(self.switch_source_requested.emit)
+        self.btn_banner_switch.hide()
+        lb_lay.addWidget(self.btn_banner_switch, 0)
+
         self.loading_banner.hide()
         root.addWidget(self.loading_banner, 0)
 
@@ -1759,7 +2032,11 @@ class EbookReflowView(QWidget):
         self.stage_stack = QStackedWidget(self)
 
         self.spread_canvas = DualSpreadCanvas(self.stage_stack)
-        self.spread_canvas.page_turn_requested.connect(self._on_page_turn_delta)
+        self.spread_canvas.page_turn_at_requested.connect(self._on_page_turn_at)
+        self.spread_canvas.page_turn_requested.connect(self._on_spread_page_turn_delta)
+        self.spread_canvas.drag_curl_started.connect(self._on_drag_curl_started)
+        self.spread_canvas.drag_curl_moved.connect(self._on_drag_curl_moved)
+        self.spread_canvas.drag_curl_finished.connect(self._on_drag_curl_finished)
         self.spread_canvas.selection_changed.connect(self._on_dual_selection_changed)
         self.stage_stack.addWidget(self.spread_canvas)
 
@@ -1821,6 +2098,8 @@ class EbookReflowView(QWidget):
             self.btn_empty_go_discover.setFocusPolicy(Qt.StrongFocus)
             self.btn_empty_go_discover.setToolTip("前往书城检索")
         self.stage_stack.addWidget(self.empty_state)
+        self.page_curl_overlay = PageCurlOverlay(self.stage_stack)
+        self._sync_page_curl_overlay_geometry()
 
         center_row.addWidget(self.stage_stack, 1)
         root.addLayout(center_row, 1)
@@ -1967,6 +2246,151 @@ class EbookReflowView(QWidget):
     def shell_palette(self) -> dict[str, str]:
         return dict(self._shell_palette)
 
+    @property
+    def page_turn_style(self) -> str:
+        return self._page_turn_style
+
+    def _sync_page_turn_menu_checks(self) -> None:
+        if not hasattr(self, "_page_turn_actions"):
+            return
+        for key, act in self._page_turn_actions.items():
+            act.setChecked(key == self._page_turn_style)
+
+    def _sync_page_curl_overlay_geometry(self) -> None:
+        if hasattr(self, "page_curl_overlay") and hasattr(self, "stage_stack"):
+            self.page_curl_overlay.setGeometry(self.stage_stack.rect())
+
+    def set_page_turn_style(self, style: str, *, persist: bool = True) -> None:
+        norm = normalize_page_turn_style(style)
+        changed = norm != self._page_turn_style
+        self._page_turn_style = norm
+        if norm == "none" and hasattr(self, "page_curl_overlay"):
+            self._drag_curl_active = False
+            self._drag_revert_state = None
+            self.page_curl_overlay.finish_immediately()
+        self._sync_page_turn_menu_checks()
+        if persist and self._store is not None and hasattr(self._store, "set_pref"):
+            try:
+                self._store.set_pref("reader_turn_style", norm)
+            except Exception:
+                pass
+        if changed:
+            self.page_turn_style_changed.emit(norm)
+
+    def _set_banner_actions_visible(
+        self,
+        *,
+        retry: bool = False,
+        switch: bool = False,
+        retry_label: str = "重试本章",
+    ) -> None:
+        if hasattr(self, "btn_banner_retry"):
+            self.btn_banner_retry.setText(retry_label)
+            self.btn_banner_retry.setToolTip(
+                "重新加载当前章节" if retry_label == "重试本章" else "重试打开当前书籍"
+            )
+            self.btn_banner_retry.setVisible(bool(retry))
+        if hasattr(self, "btn_banner_switch"):
+            self.btn_banner_switch.setVisible(bool(switch))
+
+    def _render_status_placeholder(self, heading: str, paragraphs: list[str]) -> None:
+        """Render a transient loading or error message onto the stage without mutating saved progress."""
+        spec = _paper_spec(self._preview_paper_theme or self._paper_theme)
+        is_dark = _is_dark_paper(self._preview_paper_theme or self._paper_theme)
+        self._restoring_view += 1
+        try:
+            self.spread_canvas.set_chapter_content(
+                book_title=self._book_title,
+                chapter_title=heading,
+                paragraphs=paragraphs,
+                annotations=[],
+                theme_key=self._paper_theme,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                target_page=0,
+                start_at_end=False,
+            )
+            self.single_header_lbl.setText(f"{self._book_title}  ·  {heading}")
+            self.single_footer_lbl.hide()
+            _populate_chapter_text_document(
+                self.single_browser.document(),
+                chapter_title=heading,
+                paragraphs=paragraphs,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                fg_hex=spec["fg"],
+                muted_hex=spec["muted"],
+                is_dark_paper=is_dark,
+                annotations=[],
+                include_heading=True,
+            )
+            self.single_browser.verticalScrollBar().setValue(0)
+        finally:
+            self._restoring_view -= 1
+
+    def show_book_opening_state(self, title: str, *, source_name: str = "") -> None:
+        """Display immediate opening feedback on the reader stage while fetching book metadata or TOC."""
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
+        self._cancel_chapter_worker()
+        self._opening_book_failed = False
+
+        clean_title = str(title or "在线书籍").strip() or "在线书籍"
+        src = str(source_name or "").strip()
+        self._book_title = clean_title
+        self.title_lbl.setText(clean_title)
+        self._banner_level = "info"
+        self._apply_loading_banner_style()
+        msg = f"正在从「{src}」获取《{clean_title}》…" if src else f"正在获取《{clean_title}》…"
+        self.loading_lbl.setText(msg)
+        self._set_banner_actions_visible(retry=False, switch=False)
+        self.loading_banner.show()
+        self.btn_back.show()
+        self.stage_stack.setCurrentIndex(0 if self._effective_mode == "dual" else 1)
+        self._render_status_placeholder(
+            clean_title,
+            [msg, "正在连接书源并获取目录与正文，请稍候…"],
+        )
+
+    def show_book_open_error(self, title: str, reason: str) -> None:
+        """Display an actionable book-open failure state with retry, switch-source, and back controls."""
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
+        self._cancel_chapter_worker()
+        self._opening_book_failed = True
+
+        clean_title = str(title or self._book_title or "在线书籍").strip() or "在线书籍"
+        clean_reason = str(reason or "未能打开书籍").strip()
+        self._book_title = clean_title
+        self.title_lbl.setText(clean_title)
+        self._banner_level = "error"
+        self._apply_loading_banner_style()
+        self.loading_lbl.setText(f"打开《{clean_title}》失败：{clean_reason}")
+        self._set_banner_actions_visible(retry=True, switch=True, retry_label="重试")
+        self.loading_banner.show()
+        self.btn_back.show()
+        self.stage_stack.setCurrentIndex(0 if self._effective_mode == "dual" else 1)
+        self._render_status_placeholder(
+            clean_title,
+            [
+                clean_reason,
+                "可点击上方「重试」或「换源」切换备用书源，或点击左上角「< 返回书架」返回。",
+            ],
+        )
+
+    def retry_current_chapter(self) -> None:
+        """Retry loading the current chapter for an open stream session, or retry opening a failed book."""
+        if self._session is not None and self._chapter_titles:
+            idx = max(0, min(self._current_chapter_idx, len(self._chapter_titles) - 1))
+            self._loaded_chapters.pop(idx, None)
+            self._spawn_chapter_fetch(idx, emit_switched=False)
+            return
+        self.retry_open_requested.emit()
+
     def current_document(self):
         return self._doc
 
@@ -1978,12 +2402,20 @@ class EbookReflowView(QWidget):
                 f"QFrame#ebookLoadingBanner {{ background: {pal['err_bg']}; "
                 f"border-bottom: 1px solid {err_fg}; }}"
                 f" QFrame#ebookLoadingBanner QLabel {{ color: {err_fg}; background: transparent; font-weight: 600; }}"
+                f" QFrame#ebookLoadingBanner QPushButton[pill=\"true\"] {{ background: {pal['chrome_bg']}; "
+                f"color: {pal['chrome_text']}; border: 1px solid {err_fg}; border-radius: 12px; padding: 3px 10px; }}"
+                f" QFrame#ebookLoadingBanner QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; "
+                f"color: {pal['hover_text']}; }}"
             )
         else:
             self.loading_banner.setStyleSheet(
                 f"QFrame#ebookLoadingBanner {{ background: {pal['banner_bg']}; "
                 f"border-bottom: 1px solid {pal['border']}; }}"
                 f" QFrame#ebookLoadingBanner QLabel {{ color: {pal['banner_text']}; background: transparent; }}"
+                f" QFrame#ebookLoadingBanner QPushButton[pill=\"true\"] {{ background: {pal['chrome_bg']}; "
+                f"color: {pal['chrome_text']}; border: 1px solid {pal['border_strong']}; border-radius: 12px; padding: 3px 10px; }}"
+                f" QFrame#ebookLoadingBanner QPushButton[pill=\"true\"]:hover {{ background: {pal['hover_bg']}; "
+                f"color: {pal['hover_text']}; }}"
             )
 
     def _sync_drawer_width(self) -> None:
@@ -2081,12 +2513,17 @@ class EbookReflowView(QWidget):
             f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:disabled {{ color: {pal['disabled_fg']}; "
             f"border-color: {pal['border']}; }}"
         )
-        self.more_menu.setStyleSheet(
+        menu_qss = (
             f"QMenu {{ background: {pal['menu_bg']}; color: {pal['menu_text']}; "
             f"border: 1px solid {pal['border_strong']}; border-radius: 10px; padding: 4px; }}"
             f" QMenu::item {{ padding: 6px 14px; border-radius: 6px; color: {pal['menu_text']}; }}"
             f" QMenu::item:selected {{ background: {pal['sel_bg']}; color: {pal['sel_text']}; }}"
         )
+        self.more_menu.setStyleSheet(menu_qss)
+        if hasattr(self, "page_turn_menu"):
+            self.page_turn_menu.setStyleSheet(menu_qss)
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
 
         # Keep HiDPI / scale-aware label widths unclipped
         scale = max(90, min(120, int(getattr(studio_theme, "scale_pct", 100) or 100)))
@@ -2377,6 +2814,11 @@ class EbookReflowView(QWidget):
             act_ex = QAction("导出格式", self.more_menu)
             act_ex.triggered.connect(lambda _c=False: self.export_requested.emit())
             self.more_menu.addAction(act_ex)
+        if hasattr(self, "page_turn_menu"):
+            if self.more_menu.actions():
+                self.more_menu.addSeparator()
+            self._sync_page_turn_menu_checks()
+            self.more_menu.addMenu(self.page_turn_menu)
 
     def open_more_menu(self) -> None:
         self._rebuild_more_menu()
@@ -2507,8 +2949,12 @@ class EbookReflowView(QWidget):
                     self.font_combo.setCurrentIndex(idx)
                     self._syncing_ui = False
                     break
+            saved_turn_style = str(get_pref("reader_turn_style", "") or "").strip()
+            if saved_turn_style:
+                self._page_turn_style = normalize_page_turn_style(saved_turn_style)
         except Exception:
             self._syncing_ui = False
+        self._sync_page_turn_menu_checks()
         for k, sw in self.theme_swatches.items():
             sw.setChecked(k == self._paper_theme)
             sw.update()
@@ -2689,12 +3135,15 @@ class EbookReflowView(QWidget):
         chapter_switched = idx != self._current_chapter_idx
         self._current_chapter_idx = idx
         self._hide_selection_bar()
+        if hasattr(self, "page_curl_overlay") and not self._drag_curl_active:
+            self.page_curl_overlay.finish_immediately()
         self._sync_toc_selection()
         ch_title = self._chapter_title_at(idx)
 
         # 1. Check in-memory loaded/prefetched chapters first (0ms synchronous turn)
         if idx in self._loaded_chapters:
             self._last_chapter_turn_cached = True
+            self._set_banner_actions_visible(retry=False, switch=False)
             self.loading_banner.hide()
             self._render_active_chapter(
                 self._loaded_chapters[idx],
@@ -2725,6 +3174,7 @@ class EbookReflowView(QWidget):
             if sess_cached is not None:
                 self._loaded_chapters[idx] = sess_cached
                 self._last_chapter_turn_cached = True
+                self._set_banner_actions_visible(retry=False, switch=False)
                 self.loading_banner.hide()
                 self._render_active_chapter(
                     sess_cached,
@@ -2745,6 +3195,7 @@ class EbookReflowView(QWidget):
                 if self._chapter_has_body(cached_ch):
                     self._loaded_chapters[idx] = cached_ch
                     self._last_chapter_turn_cached = True
+                    self._set_banner_actions_visible(retry=False, switch=False)
                     self.loading_banner.hide()
                     self._render_active_chapter(
                         cached_ch,
@@ -2781,11 +3232,40 @@ class EbookReflowView(QWidget):
         )
 
     def _cancel_chapter_worker(self) -> None:
+        if hasattr(self, "_chapter_watchdog_timer"):
+            self._chapter_watchdog_timer.stop()
+        self._chapter_watchdog_key = None
         if self._chapter_worker is not None:
             self._chapter_worker.cancel()
             disconnect_all(self._chapter_worker.done)
             release(self._chapter_worker)
             self._chapter_worker = None
+
+    def _on_chapter_fetch_timeout(self) -> None:
+        key = self._chapter_watchdog_key
+        if key is None:
+            return
+        w_book_gen, w_load_gen, w_ch_idx = key
+        if (
+            w_book_gen != self._book_generation
+            or w_load_gen != self._load_generation
+            or w_ch_idx != self._current_chapter_idx
+        ):
+            return
+        self._load_generation += 1
+        self._cancel_chapter_worker()
+        self._banner_level = "error"
+        self._apply_loading_banner_style()
+        self.loading_lbl.setText("本章加载超时，可点击「换源」或「重试本章」")
+        self._set_banner_actions_visible(retry=True, switch=True, retry_label="重试本章")
+        self.loading_banner.show()
+        ch_title = self._chapter_title_at(w_ch_idx)
+        placeholder = _FallbackChapter(
+            index=w_ch_idx,
+            title=ch_title,
+            content_text="本章加载超时，请点击上方「重试本章」重新获取，或点击「换源」切换备用书源。",
+        )
+        self._render_active_chapter(placeholder, start_at_end=False, target_page=0)
 
     def _cancel_prefetch_worker(self) -> None:
         self._prefetch_generation += 1
@@ -3003,7 +3483,14 @@ class EbookReflowView(QWidget):
         self._banner_level = "info"
         self._apply_loading_banner_style()
         self.loading_lbl.setText(f"正在加载：{ch_title} …")
+        self._set_banner_actions_visible(retry=False, switch=False)
         self.loading_banner.show()
+        self._render_status_placeholder(ch_title, [f"正在加载：{ch_title} …"])
+
+        self._chapter_watchdog_key = (book_gen, gen, chapter_idx)
+        cur_iv = self._chapter_watchdog_timer.interval()
+        timeout_ms = cur_iv if cur_iv != self._default_chapter_watchdog_ms else CHAPTER_FETCH_WATCHDOG_MS
+        self._chapter_watchdog_timer.start(max(10, int(timeout_ms)))
 
         def _fetch_job(stop):
             def _is_aborted() -> bool:
@@ -3024,12 +3511,15 @@ class EbookReflowView(QWidget):
         def _on_fetched(result, error) -> None:
             if book_gen != self._book_generation or gen != self._load_generation or self._session is not session:
                 return
+            self._chapter_watchdog_timer.stop()
+            self._chapter_watchdog_key = None
             self._chapter_worker = None
             if error or result is None:
                 err_msg = str(error or "网络请求未返回正文")
                 self._banner_level = "error"
                 self._apply_loading_banner_style()
                 self.loading_lbl.setText(f"章节加载失败（{err_msg[:48]}），可点击上方「换源」重试")
+                self._set_banner_actions_visible(retry=True, switch=True, retry_label="重试本章")
                 self.loading_banner.show()
                 placeholder = _FallbackChapter(
                     index=chapter_idx,
@@ -3038,6 +3528,7 @@ class EbookReflowView(QWidget):
                 )
                 self._render_active_chapter(placeholder, start_at_end=False, target_page=0)
                 return
+            self._set_banner_actions_visible(retry=False, switch=False)
             self.loading_banner.hide()
             self._loaded_chapters[chapter_idx] = result
             self._refresh_offline_badge(is_online=True)
@@ -3587,10 +4078,204 @@ class EbookReflowView(QWidget):
         elif direction < 0:
             self.prev_page()
 
-    def next_page(self) -> bool:
+    def _on_page_turn_at(self, direction: int, touch_y_ratio: float) -> None:
+        self._suppress_next_spread_delta = True
+        if direction > 0:
+            self.next_page(touch_y_ratio=touch_y_ratio)
+        elif direction < 0:
+            self.prev_page(touch_y_ratio=touch_y_ratio)
+
+    def _on_spread_page_turn_delta(self, direction: int) -> None:
+        if self._suppress_next_spread_delta:
+            self._suppress_next_spread_delta = False
+            return
+        self._on_page_turn_delta(direction)
+
+    def _capture_stage_snapshot(self) -> tuple[QPixmap, QRectF, bool]:
+        if self._effective_mode == "dual":
+            if self.spread_canvas._book_rect.isEmpty():
+                self.spread_canvas._compute_geometry()
+            pm = self.spread_canvas.grab()
+            tl = self.spread_canvas.mapTo(self.stage_stack, QPoint(0, 0))
+            br = QRectF(self.spread_canvas._book_rect).translated(float(tl.x()), float(tl.y()))
+            if br.width() < 40.0 or br.height() < 40.0:
+                br = QRectF(self.stage_stack.rect())
+            return pm, br, True
+        pm = self.single_container.grab()
+        card_tl = self.single_paper_card.mapTo(self.single_container, QPoint(0, 0))
+        br = QRectF(
+            float(card_tl.x()),
+            float(card_tl.y()),
+            float(self.single_paper_card.width()),
+            float(self.single_paper_card.height()),
+        )
+        if br.width() < 40.0 or br.height() < 40.0:
+            br = QRectF(self.single_container.rect())
+        return pm, br, False
+
+    def _is_chapter_sync_available(self, idx: int) -> bool:
+        if idx < 0 or idx >= len(self._chapter_titles):
+            return False
+        if idx in self._loaded_chapters:
+            return True
+        if self._session is not None:
+            if self._probe_session_cached_chapter(self._session, idx, self._chapter_title_at(idx)) is not None:
+                return True
+        if self._store is not None and self._book_id and hasattr(self._store, "get_chapter"):
+            try:
+                if self._chapter_has_body(self._store.get_chapter(self._book_id, idx)):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _on_drag_curl_started(self, direction: int, touch_y_ratio: float) -> None:
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        if (
+            not self._has_open_book()
+            or self._effective_mode != "dual"
+            or self._page_turn_style == "none"
+            or not self.isVisible()
+            or self.stage_stack.width() < 120
+        ):
+            return
+        if direction > 0:
+            has_intra = (self.spread_canvas.left_page_index + 2) < self.spread_canvas.total_pages
+            if not has_intra and not self._is_chapter_sync_available(self._current_chapter_idx + 1):
+                return
+        elif direction < 0:
+            has_intra = (self.spread_canvas.left_page_index - 2) >= 0
+            if not has_intra and not self._is_chapter_sync_available(self._current_chapter_idx - 1):
+                return
+        else:
+            return
+
+        self.page_curl_overlay.finish_immediately()
+        old_ch = self._current_chapter_idx
+        old_pg = self.spread_canvas.left_page_index
+        old_off = self._anchor_char_offset
+        before_pm, book_rect, is_dual = self._capture_stage_snapshot()
+
+        turned = self.next_page(animate=False) if direction > 0 else self.prev_page(animate=False)
+        if not turned:
+            return
+        if self._current_chapter_idx == old_ch and self.spread_canvas.left_page_index == old_pg:
+            return
+        if self._current_chapter_idx != old_ch and (
+            self._current_chapter_idx not in self._loaded_chapters or self._chapter_worker is not None
+        ):
+            return
+
+        after_pm, _, _ = self._capture_stage_snapshot()
+        self._drag_revert_state = (old_ch, old_pg, old_off)
+        self._drag_curl_active = True
+        self._sync_page_curl_overlay_geometry()
+        self.page_curl_overlay.raise_()
+
+        active_paper = self._preview_paper_theme or self._paper_theme
+        spec = _paper_spec(active_paper)
+        self.page_curl_overlay.begin_drag(
+            before_pm,
+            after_pm,
+            book_rect,
+            direction=(1 if direction > 0 else -1),
+            is_dual_spread=is_dual,
+            touch_y_ratio=touch_y_ratio,
+            paper_bg=spec["bg"],
+            paper_border=spec["border"],
+            is_dark_paper=_is_dark_paper(active_paper),
+        )
+
+    def _on_drag_curl_moved(self, progress: float, touch_y_ratio: float) -> None:
+        if self._drag_curl_active:
+            self.page_curl_overlay.update_drag(progress, touch_y_ratio)
+
+    def _on_drag_curl_finished(self, commit: bool) -> None:
+        if not self._drag_curl_active:
+            return
+        self._drag_curl_active = False
+        revert_state = self._drag_revert_state
+        self._drag_revert_state = None
+        book_gen = self._book_generation
+
+        def _revert_page() -> None:
+            if revert_state is None or book_gen != self._book_generation or not self._has_open_book():
+                return
+            r_ch, r_pg, r_off = revert_state
+            if r_ch != self._current_chapter_idx:
+                self.go_to_chapter(r_ch, target_page=r_pg, char_offset=r_off)
+            else:
+                self._current_page_idx = self.spread_canvas.set_spread_page(r_pg)
+                self._anchor_char_offset = r_off
+                self._sync_bookmark_button_state()
+                self._update_progress_ui()
+                self._schedule_progress_save()
+
+        self.page_curl_overlay.end_drag(bool(commit), on_revert=(None if commit else _revert_page))
+
+    def _maybe_start_page_turn_overlay(
+        self,
+        *,
+        before_pm: QPixmap | None,
+        book_rect: QRectF,
+        is_dual: bool,
+        old_ch: int,
+        old_pg: int,
+        direction: int,
+        touch_y_ratio: float,
+    ) -> None:
+        if before_pm is None:
+            return
+        if self._current_chapter_idx == old_ch and self.current_page_index == old_pg:
+            return
+        if self._current_chapter_idx != old_ch:
+            if (
+                self._current_chapter_idx not in self._loaded_chapters
+                or self._chapter_worker is not None
+                or not self.loading_banner.isHidden()
+            ):
+                return
+        after_pm, _, _ = self._capture_stage_snapshot()
+        self._sync_page_curl_overlay_geometry()
+        self.page_curl_overlay.raise_()
+        active_paper = self._preview_paper_theme or self._paper_theme
+        spec = _paper_spec(active_paper)
+        self.page_curl_overlay.start_turn(
+            before_pm,
+            after_pm,
+            book_rect,
+            direction=(1 if direction >= 0 else -1),
+            style=self._page_turn_style,
+            is_dual_spread=is_dual,
+            touch_y_ratio=touch_y_ratio,
+            paper_bg=spec["bg"],
+            paper_border=spec["border"],
+            is_dark_paper=_is_dark_paper(active_paper),
+        )
+
+    def next_page(self, *, animate: bool = True, touch_y_ratio: float = 0.78) -> bool:
         """Advance forward by one spread (2 pages in dual mode, 1 page in single mode); advances chapter at end."""
         if not self._has_open_book():
             return False
+
+        can_animate = bool(
+            animate
+            and self._effective_mode in ("dual", "single")
+            and self._page_turn_style != "none"
+            and self.isVisible()
+            and self.stage_stack.width() >= 120
+        )
+        old_ch = self._current_chapter_idx
+        old_pg = self.current_page_index
+        before_pm: QPixmap | None = None
+        book_rect = QRectF()
+        is_dual = self._effective_mode == "dual"
+        if can_animate:
+            self.page_curl_overlay.finish_immediately()
+            before_pm, book_rect, is_dual = self._capture_stage_snapshot()
+
+        turned = False
         if self._effective_mode == "dual":
             nxt = self.spread_canvas.left_page_index + 2
             if nxt < self.spread_canvas.total_pages:
@@ -3599,10 +4284,10 @@ class EbookReflowView(QWidget):
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
-                return True
-            return self.next_chapter()
-
-        if self._effective_mode == "single":
+                turned = True
+            else:
+                turned = self.next_chapter()
+        elif self._effective_mode == "single":
             if self._current_page_idx + 1 < len(self._single_pages):
                 self._current_page_idx += 1
                 if self._current_page_idx < len(self._single_page_offsets):
@@ -3617,19 +4302,50 @@ class EbookReflowView(QWidget):
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
+                turned = True
+            else:
+                turned = self.next_chapter()
+        else:
+            sb = self.single_browser.verticalScrollBar()
+            if sb.value() < sb.maximum():
+                sb.setValue(min(sb.maximum(), sb.value() + max(120, self.single_browser.height() - 60)))
                 return True
             return self.next_chapter()
 
-        sb = self.single_browser.verticalScrollBar()
-        if sb.value() < sb.maximum():
-            sb.setValue(min(sb.maximum(), sb.value() + max(120, self.single_browser.height() - 60)))
-            return True
-        return self.next_chapter()
+        if turned and can_animate:
+            self._maybe_start_page_turn_overlay(
+                before_pm=before_pm,
+                book_rect=book_rect,
+                is_dual=is_dual,
+                old_ch=old_ch,
+                old_pg=old_pg,
+                direction=1,
+                touch_y_ratio=touch_y_ratio,
+            )
+        return turned
 
-    def prev_page(self) -> bool:
+    def prev_page(self, *, animate: bool = True, touch_y_ratio: float = 0.78) -> bool:
         """Step backward by one spread/page; jumps to the final spread/page of previous chapter at start."""
         if not self._has_open_book():
             return False
+
+        can_animate = bool(
+            animate
+            and self._effective_mode in ("dual", "single")
+            and self._page_turn_style != "none"
+            and self.isVisible()
+            and self.stage_stack.width() >= 120
+        )
+        old_ch = self._current_chapter_idx
+        old_pg = self.current_page_index
+        before_pm: QPixmap | None = None
+        book_rect = QRectF()
+        is_dual = self._effective_mode == "dual"
+        if can_animate:
+            self.page_curl_overlay.finish_immediately()
+            before_pm, book_rect, is_dual = self._capture_stage_snapshot()
+
+        turned = False
         if self._effective_mode == "dual":
             prv = self.spread_canvas.left_page_index - 2
             if prv >= 0:
@@ -3638,13 +4354,11 @@ class EbookReflowView(QWidget):
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
-                return True
-            if self._current_chapter_idx > 0:
+                turned = True
+            elif self._current_chapter_idx > 0:
                 self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=True)
-                return True
-            return False
-
-        if self._effective_mode == "single":
+                turned = True
+        elif self._effective_mode == "single":
             if self._current_page_idx > 0:
                 self._current_page_idx -= 1
                 if self._current_page_idx < len(self._single_page_offsets):
@@ -3659,22 +4373,33 @@ class EbookReflowView(QWidget):
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
+                turned = True
+            elif self._current_chapter_idx > 0:
+                self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=True)
+                turned = True
+        else:
+            sb = self.single_browser.verticalScrollBar()
+            if sb.value() > 0:
+                sb.setValue(max(0, sb.value() - max(120, self.single_browser.height() - 60)))
                 return True
             if self._current_chapter_idx > 0:
-                self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=True)
+                self._scroll_ratio = 0.0
+                self._anchor_char_offset = 0
+                self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=False)
                 return True
             return False
 
-        sb = self.single_browser.verticalScrollBar()
-        if sb.value() > 0:
-            sb.setValue(max(0, sb.value() - max(120, self.single_browser.height() - 60)))
-            return True
-        if self._current_chapter_idx > 0:
-            self._scroll_ratio = 0.0
-            self._anchor_char_offset = 0
-            self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=False)
-            return True
-        return False
+        if turned and can_animate:
+            self._maybe_start_page_turn_overlay(
+                before_pm=before_pm,
+                book_rect=book_rect,
+                is_dual=is_dual,
+                old_ch=old_ch,
+                old_pg=old_pg,
+                direction=-1,
+                touch_y_ratio=touch_y_ratio,
+            )
+        return turned
 
     def next_chapter(self) -> bool:
         if self._current_chapter_idx + 1 < len(self._chapter_titles):
@@ -3731,6 +4456,10 @@ class EbookReflowView(QWidget):
     def set_reading_mode(self, mode: str) -> None:
         if mode not in ("dual", "single", "scroll"):
             return
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._preferred_mode = mode
         self._sync_responsive_mode()
@@ -3766,6 +4495,11 @@ class EbookReflowView(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
+            self._sync_page_curl_overlay_geometry()
         self._sync_drawer_width()
         self._sync_toolbar_overflow()
         if not self._has_open_book():
@@ -3797,6 +4531,8 @@ class EbookReflowView(QWidget):
             self.set_paper_theme("eye_green", lock=True)
 
     def _apply_live_paper_preview(self, target_key: str) -> None:
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         spec = _paper_spec(target_key)
         self._apply_paper_chrome(target_key)
         self.spread_canvas.set_preview_theme(target_key if target_key != self._paper_theme else None)
@@ -3834,6 +4570,8 @@ class EbookReflowView(QWidget):
         resolved = _normalize_paper_key(raw)
         if not resolved:
             return
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._preview_paper_theme = None
         self._paper_theme = resolved
@@ -3893,6 +4631,8 @@ class EbookReflowView(QWidget):
         if clamped == self._font_px:
             self._sync_font_control_bounds()
             return
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._font_px = clamped
         self.font_size_lbl.setText(f"{self._font_px}px")
@@ -4099,6 +4839,7 @@ class EbookReflowView(QWidget):
         self._banner_level = "error"
         self._apply_loading_banner_style()
         self.loading_lbl.setText(clean)
+        self._set_banner_actions_visible(retry=False, switch=False)
         self.loading_banner.show()
         self.export_error.emit(clean)
 
@@ -4107,6 +4848,7 @@ class EbookReflowView(QWidget):
         if self._banner_level == "error":
             self._banner_level = "info"
             self._apply_loading_banner_style()
+            self._set_banner_actions_visible(retry=False, switch=False)
             self.loading_banner.hide()
 
     @staticmethod
@@ -4314,6 +5056,8 @@ class EbookReflowView(QWidget):
 
     # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
     def _on_drawer_toggled(self, visible: bool) -> None:
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self.drawer_panel.setVisible(bool(visible))
         self._sync_drawer_width()
@@ -4513,6 +5257,7 @@ class EbookReflowView(QWidget):
         self._banner_level = "info"
         self._apply_loading_banner_style()
         self.loading_lbl.setText("正在后台离线缓存全本章节…")
+        self._set_banner_actions_visible(retry=False, switch=False)
         self.loading_banner.show()
 
         def _job(stop):
@@ -4727,6 +5472,12 @@ class EbookReflowView(QWidget):
     def close_book(self) -> None:
         """Flush reading progress, cancel async chapter/prefetch/cache workers, and close active stream session."""
         self.flush_progress()
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        self._suppress_next_spread_delta = False
+        self._opening_book_failed = False
+        if hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
         self._book_generation += 1
         self._load_generation += 1
         self._render_generation += 1
@@ -4764,6 +5515,7 @@ class EbookReflowView(QWidget):
             self._single_page_offsets = [0]
             self._single_page_continuations = [False]
             self._single_page_spans = [(0, 0)]
+            self._set_banner_actions_visible(retry=False, switch=False)
             self.loading_banner.hide()
             self._hide_selection_bar()
             self._enter_empty_state_ui()
@@ -4779,14 +5531,19 @@ class EbookReflowView(QWidget):
 
 
 __all__ = [
+    "CHAPTER_FETCH_WATCHDOG_MS",
+    "DEFAULT_PAGE_TURN_STYLE",
     "EXTRA_PAPER_PRESETS",
+    "PAGE_TURN_STYLES",
     "PAPER_THEMES",
     "HIGHLIGHT_PALETTE",
     "READING_CHARS_PER_MIN",
     "DualSpreadCanvas",
     "EbookReflowView",
+    "PageCurlOverlay",
     "contrast_ratio",
     "estimate_remaining_minutes",
     "format_reader_footer_status",
+    "normalize_page_turn_style",
     "reflow_shell_palette",
 ]

@@ -72,6 +72,7 @@ from .widgets import (
 )
 
 _log = logging.getLogger("cozone.page_ebook")
+BOOK_OPEN_WATCHDOG_MS = 9500
 
 _SECTION_KEYS: tuple[str, ...] = (
     "ebook_discover",
@@ -505,8 +506,17 @@ class EbookHubPage(QWidget):
 
         self._active_session: Any | None = None
         self._active_online_item: dict[str, Any] | None = None
+        self._pending_open_item: dict[str, Any] | None = None
         self._sources_cache: list[dict[str, Any]] = []
         self._source_kind_filter: str = "all"
+
+        self._open_watchdog_gen: int = 0
+        self._open_watchdog_title: str = ""
+        self._default_open_watchdog_ms: int = BOOK_OPEN_WATCHDOG_MS
+        self._open_watchdog_timer = QTimer(self)
+        self._open_watchdog_timer.setSingleShot(True)
+        self._open_watchdog_timer.setInterval(BOOK_OPEN_WATCHDOG_MS)
+        self._open_watchdog_timer.timeout.connect(self._on_open_watchdog_timeout)
 
         self._last_export_dialog: EbookExportDialog | None = None
         self._last_source_dialog: _AlternativeSourceDialog | None = None
@@ -815,6 +825,8 @@ class EbookHubPage(QWidget):
         self.reflow_view.export_requested.connect(self._on_reflow_export_requested)
         self.reflow_view.cache_full_requested.connect(self._on_reflow_cache_full_requested)
         self.reflow_view.switch_source_requested.connect(self._on_reflow_switch_source_requested)
+        if hasattr(self.reflow_view, "retry_open_requested"):
+            self.reflow_view.retry_open_requested.connect(self._on_reflow_retry_open_requested)
 
         # PDF reader view (方案 09): hook top export + companion pane quick-export actions directly
         self.pdf_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
@@ -849,7 +861,10 @@ class EbookHubPage(QWidget):
             return
         self.sources_status_lbl.setText(message)
         if self._current_section == "ebook_reader" and self.reader_stack.currentWidget() is self.reflow_view:
-            if not self.reflow_view.loading_banner.isHidden():
+            if (
+                not self.reflow_view.loading_banner.isHidden()
+                and getattr(self.reflow_view, "_banner_level", "info") != "error"
+            ):
                 self.reflow_view.loading_lbl.setText(message)
 
     def _refresh_shelf(self, *, select_book_id: str = "") -> None:
@@ -943,7 +958,7 @@ class EbookHubPage(QWidget):
                     cancel=stop,
                 )
             except Exception:
-                if not book_url:
+                if not book_url or not _direct_url_extension(book_url):
                     raise
 
         target_url = direct_url or book_url
@@ -1130,6 +1145,94 @@ class EbookHubPage(QWidget):
             initial_chapter=init_ch,
         )
 
+    @staticmethod
+    def _open_session_compat(
+        hub_ref: Any,
+        item: dict[str, Any],
+        store_ref: Any,
+        cancel: Callable[[], bool] | None = None,
+    ) -> Any:
+        fn = hub_ref.open_online_session
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "cancel" in params or accepts_var_kw:
+                return fn(item, store_ref, cancel=cancel)
+        except (TypeError, ValueError):
+            pass
+        return fn(item, store_ref)
+
+    def _stop_open_watchdog(self) -> None:
+        if hasattr(self, "_open_watchdog_timer"):
+            self._open_watchdog_timer.stop()
+        self._open_watchdog_gen = 0
+        self._open_watchdog_title = ""
+
+    def _start_open_watchdog(self, gen: int, title: str) -> None:
+        self._open_watchdog_gen = int(gen)
+        self._open_watchdog_title = str(title or "在线书籍").strip() or "在线书籍"
+        cur_iv = self._open_watchdog_timer.interval()
+        timeout_ms = cur_iv if cur_iv != self._default_open_watchdog_ms else BOOK_OPEN_WATCHDOG_MS
+        self._open_watchdog_timer.start(max(10, int(timeout_ms)))
+
+    def _on_open_watchdog_timeout(self) -> None:
+        if self._shutting_down:
+            return
+        gen = self._open_watchdog_gen
+        title = self._open_watchdog_title or "在线书籍"
+        if gen <= 0 or gen != self._open_gen:
+            return
+        self._open_gen += 1
+        self._cancel_open_worker()
+        reason = "书源连接超时，可点击换源或重试"
+        self.reflow_view.show_book_open_error(title, reason)
+        self._flash_toast(f"打开《{title}》超时：{reason}", level="warn")
+
+    def _on_reflow_retry_open_requested(self) -> None:
+        if self._shutting_down:
+            return
+        target = self._pending_open_item or self._active_online_item
+        if isinstance(target, dict) and target:
+            self.open_online_item(dict(target))
+
+    def _activate_online_session(
+        self,
+        sess: Any,
+        item: dict[str, Any],
+        *,
+        title: str,
+        start_download: bool = False,
+        initial_chapter: int | None = None,
+    ) -> None:
+        self._active_session = sess
+        book_id = str(getattr(sess, "book_id", "") or "")
+        enriched = dict(item)
+        if book_id:
+            enriched["book_id"] = book_id
+        meta = getattr(sess, "metadata", None)
+        if meta is not None:
+            if getattr(meta, "source_id", ""):
+                enriched["source_id"] = meta.source_id
+            if getattr(meta, "source_name", ""):
+                enriched["source_name"] = meta.source_name
+            if getattr(meta, "source_url", ""):
+                enriched["book_url"] = meta.source_url
+        self._active_online_item = enriched
+
+        self.reflow_view.open_stream_session(
+            sess,
+            store=self.store,
+            initial_chapter=initial_chapter,
+        )
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+        self.switch_section("ebook_reader")
+        self._refresh_shelf(select_book_id=book_id)
+
+        if start_download:
+            self.reflow_view.start_offline_cache()
+            self._bind_reflow_cache_worker_watcher(book_id, title)
+
     def open_online_item(self, item: dict[str, Any], *, start_download: bool = False) -> None:
         if not isinstance(item, dict) or self._shutting_down:
             return
@@ -1148,7 +1251,9 @@ class EbookHubPage(QWidget):
         gen = self._open_gen
 
         norm_item = dict(item)
+        self._pending_open_item = dict(norm_item)
         title = str(norm_item.get("title") or "在线书籍").strip()
+        source_name = str(norm_item.get("source_name") or "").strip()
 
         # Check if already downloaded as a valid local file in store
         existing_bid = str(norm_item.get("book_id") or "").strip()
@@ -1164,19 +1269,20 @@ class EbookHubPage(QWidget):
                     return
 
         self.reader_stack.setCurrentWidget(self.reflow_view)
-        self.reflow_view.title_lbl.setText(title)
-        self.reflow_view.loading_lbl.setText(f"正在获取《{title}》内容…")
-        self.reflow_view.loading_banner.show()
         self.switch_section("ebook_reader")
+        self.reflow_view.show_book_opening_state(title, source_name=source_name)
+        self._start_open_watchdog(gen, title)
 
         is_direct = self._is_direct_or_public_item(norm_item)
+        item_kind = str(norm_item.get("kind") or "").strip().lower()
 
         if is_direct:
             last_emit = [0.0]
             shutdown_ev = self._shutdown_event
+            hub_ref = self.hub
             store_ref = self.store
 
-            def _direct_job(stop: Callable[[], bool]) -> tuple[str, Path, BookDocument | None]:
+            def _direct_job(stop: Callable[[], bool]) -> tuple[Any, Any, Any]:
                 def _on_dl_prog(done_b: int, total_b: int, _label: str = "") -> None:
                     if shutdown_ev.is_set() or stop():
                         return
@@ -1194,7 +1300,23 @@ class EbookHubPage(QWidget):
                     except RuntimeError:
                         pass
 
-                bid, fpath = self._download_direct_or_public_item(norm_item, stop, progress_cb=_on_dl_prog)
+                try:
+                    bid, fpath = self._download_direct_or_public_item(norm_item, stop, progress_cb=_on_dl_prog)
+                except Exception as dl_exc:
+                    if (
+                        item_kind != "legado"
+                        and not stop()
+                        and str(norm_item.get("title") or "").strip()
+                        and hasattr(hub_ref, "open_online_session")
+                    ):
+                        try:
+                            sess = self._open_session_compat(hub_ref, norm_item, store_ref, cancel=stop)
+                            if sess is not None:
+                                return ("__fallback_stream__", sess, norm_item)
+                        except Exception:
+                            pass
+                    raise dl_exc
+
                 preloaded_doc: BookDocument | None = None
                 if fpath.suffix.lower() != ".pdf" and not stop():
                     preloaded_doc = store_ref.load_book_document(bid)
@@ -1204,7 +1326,7 @@ class EbookHubPage(QWidget):
             self._open_worker = worker
             worker.done.connect(
                 lambda res, err, g=gen, w=worker: self._on_direct_book_opened(
-                    g, w, title, initial_chapter, res, err
+                    g, w, title, initial_chapter, res, err, start_download=start_download
                 ),
                 Qt.QueuedConnection,
             )
@@ -1219,7 +1341,7 @@ class EbookHubPage(QWidget):
             if stop():
                 return None, None
             try:
-                sess = hub_ref.open_online_session(norm_item, store_ref)
+                sess = self._open_session_compat(hub_ref, norm_item, store_ref, cancel=stop)
                 return sess, None
             except Exception:
                 if fallback_book_id:
@@ -1254,18 +1376,50 @@ class EbookHubPage(QWidget):
         initial_chapter: int | None,
         result: Any,
         error: Any,
+        *,
+        start_download: bool = False,
     ) -> None:
+        if self._open_watchdog_gen == gen:
+            self._stop_open_watchdog()
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
+
+        is_fallback_stream = (
+            error is None
+            and isinstance(result, tuple)
+            and len(result) == 3
+            and result[0] == "__fallback_stream__"
+        )
         if self._shutting_down or gen != self._open_gen:
+            if is_fallback_stream and result[1] is not None and hasattr(result[1], "close"):
+                try:
+                    result[1].close()
+                except Exception:
+                    pass
             return
-        self.reflow_view.loading_banner.hide()
+
+        if is_fallback_stream:
+            sess = result[1]
+            fb_item = result[2] if isinstance(result[2], dict) else (self._pending_open_item or {})
+            if sess is not None:
+                self._activate_online_session(
+                    sess,
+                    fb_item,
+                    title=title,
+                    start_download=start_download,
+                    initial_chapter=initial_chapter,
+                )
+                self._flash_toast(f"已切换在线章节流打开《{title}》", level="ok")
+                return
+
         if error is not None or not isinstance(result, tuple) or len(result) != 3:
             msg = str(error) if error is not None else "下载校验未通过"
+            self.reflow_view.show_book_open_error(title, msg)
             self._flash_toast(f"打开《{title}》失败：{msg}", level="err")
             return
 
+        self.reflow_view.loading_banner.hide()
         book_id, final_path, preloaded_doc = result
         self._refresh_shelf(select_book_id=book_id)
 
@@ -1281,6 +1435,7 @@ class EbookHubPage(QWidget):
         else:
             doc = preloaded_doc if preloaded_doc is not None else self.store.load_book_document(book_id)
             if doc is None:
+                self.reflow_view.show_book_open_error(title, "无法解析电子书正文内容")
                 self._flash_toast(f"解析《{title}》失败", level="err")
                 return
             self.reflow_view.open_document(
@@ -1306,6 +1461,8 @@ class EbookHubPage(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        if self._open_watchdog_gen == gen:
+            self._stop_open_watchdog()
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
@@ -1322,8 +1479,8 @@ class EbookHubPage(QWidget):
             return
 
         if error is not None or (sess is None and fallback_doc is None):
-            self.reflow_view.loading_banner.hide()
             msg = str(error) if error is not None else "未获取到可用章节目录"
+            self.reflow_view.show_book_open_error(title, msg)
             self._flash_toast(f"打开《{title}》失败：{msg}", level="err")
             return
 
@@ -1343,33 +1500,13 @@ class EbookHubPage(QWidget):
             self._flash_toast("书源暂不可达，已打开本地已缓存章节", level="warn")
             return
 
-        self._active_session = sess
-        book_id = str(getattr(sess, "book_id", "") or "")
-        enriched = dict(item)
-        if book_id:
-            enriched["book_id"] = book_id
-        meta = getattr(sess, "metadata", None)
-        if meta is not None:
-            if getattr(meta, "source_id", ""):
-                enriched["source_id"] = meta.source_id
-            if getattr(meta, "source_name", ""):
-                enriched["source_name"] = meta.source_name
-            if getattr(meta, "source_url", ""):
-                enriched["book_url"] = meta.source_url
-        self._active_online_item = enriched
-
-        self.reflow_view.open_stream_session(
+        self._activate_online_session(
             sess,
-            store=self.store,
+            item,
+            title=title,
+            start_download=start_download,
             initial_chapter=initial_chapter,
         )
-        self.reader_stack.setCurrentWidget(self.reflow_view)
-        self.switch_section("ebook_reader")
-        self._refresh_shelf(select_book_id=book_id)
-
-        if start_download:
-            self.reflow_view.start_offline_cache()
-            self._bind_reflow_cache_worker_watcher(book_id, title)
 
     def import_and_open_paths(self, paths: list[str | Path]) -> None:
         clean_paths = [Path(p) for p in (paths or ()) if p]
@@ -1460,6 +1597,7 @@ class EbookHubPage(QWidget):
                 self.reflow_view.search_edit.selectAll()
 
     def _cancel_open_worker(self) -> None:
+        self._stop_open_watchdog()
         if self._open_worker is not None:
             self._retire_worker(self._open_worker, cancel=True)
             self._open_worker = None
@@ -1467,6 +1605,7 @@ class EbookHubPage(QWidget):
     def shutdown(self) -> None:
         self._shutting_down = True
         self._shutdown_event.set()
+        self._stop_open_watchdog()
         self._open_gen += 1
         self._switch_src_gen += 1
         self._probe_gen += 1
@@ -1935,7 +2074,7 @@ class EbookHubPage(QWidget):
             return
         sess = getattr(self.reflow_view, "_session", None) or self._active_session
         meta = getattr(sess, "metadata", None) if sess is not None else None
-        active_item = self._active_online_item or {}
+        active_item = self._active_online_item or self._pending_open_item or {}
 
         bid = self.reflow_view.current_book_id
         db_row = self.store.get_book(bid) if bid else None
@@ -2087,6 +2226,7 @@ class EbookHubPage(QWidget):
 
         self.reflow_view.loading_lbl.setText(f"正在切换至书源「{src_name}」…")
         self.reflow_view.loading_banner.show()
+        self._start_open_watchdog(gen, title)
 
         hub_ref = self.hub
         store_ref = self.store
@@ -2094,7 +2234,7 @@ class EbookHubPage(QWidget):
         def _switch_job(stop: Callable[[], bool]) -> tuple[Any, int]:
             if stop():
                 return None, ch_idx
-            sess = hub_ref.open_online_session(merged_item, store_ref)
+            sess = self._open_session_compat(hub_ref, merged_item, store_ref, cancel=stop)
             toc = list(getattr(sess, "toc", ()) or ())
             resolved_idx = self._match_chapter_index_across_toc(toc, ch_idx, target_chapter_title)
             return sess, resolved_idx
@@ -2152,6 +2292,8 @@ class EbookHubPage(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        if self._open_watchdog_gen == gen:
+            self._stop_open_watchdog()
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
@@ -2168,8 +2310,11 @@ class EbookHubPage(QWidget):
             return
 
         if error is not None or sess is None:
-            self.reflow_view.loading_banner.hide()
             msg = str(error) if error is not None else "备用书源目录为空"
+            if not self.reflow_view._has_open_book():
+                self.reflow_view.show_book_open_error(title, msg)
+            else:
+                self.reflow_view.loading_banner.hide()
             self._flash_toast(f"切换至「{src_name}」失败：{msg}", level="err")
             return
 
