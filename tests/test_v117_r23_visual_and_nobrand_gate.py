@@ -299,7 +299,14 @@ def test_r23_07_zero_stale_bit_perfect_pill_and_018_progress_bar_state(
         source="wy",
         source_label="网易云",
         duration_s=185,
-        free_track=FreeMusicTrack(source="wy", rid="2008949940", title="Ditto", artist="NewJeans", duration_s=185),
+        free_track=FreeMusicTrack(
+            track_id="wy:2008949940",
+            source="wy",
+            rid="2008949940",
+            title="Ditto",
+            artist="NewJeans",
+            duration_s=185,
+        ),
     )
     tr_unknown_dur = PM._MusicQueueTrack(
         track_id="r23:track_unknown",
@@ -309,7 +316,14 @@ def test_r23_07_zero_stale_bit_perfect_pill_and_018_progress_bar_state(
         source="wy",
         source_label="网易云",
         duration_s=0,
-        free_track=FreeMusicTrack(source="wy", rid="413812448", title="大鱼", artist="周深", duration_s=0),
+        free_track=FreeMusicTrack(
+            track_id="wy:413812448",
+            source="wy",
+            rid="413812448",
+            title="大鱼",
+            artist="周深",
+            duration_s=0,
+        ),
     )
     pm._queue = [tr_known, tr_unknown_dur]
     pm._queue_index = -1
