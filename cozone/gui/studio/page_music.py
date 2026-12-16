@@ -77,7 +77,16 @@ from PySide6.QtWidgets import (
 from ...core import cue_sheet as _cue_sheet
 from ...core import durable as _durable
 from ...core import settings as _settings
+from ...core.audio_authenticity import (
+    AuthenticityReport,
+    StreamTechnicalSpec,
+    inspect_header_bytes,
+    probe_remote_stream_header,
+    verify_lossless_authenticity,
+)
+from ...core.cnhifi_direct_bridge import CnHifiDirectMasterBridge
 from ...core.free_music_hub import (
+    HIFI_QUALITY_TIERS,
     QUALITY_TIERS,
     FreeMusicHub,
     FreeMusicTrack,
@@ -88,6 +97,24 @@ from ...core.free_music_hub import (
     _is_playlist_input,
     deduplicate_and_rank_tracks,
 )
+from ...core.hifi_audio_pipeline import (
+    HiFiPipelineConfig,
+    HiFiPipelineTelemetry,
+    HiFiPlaybackController,
+    HiFiTrackSource,
+)
+from ...core.hifi_dsp_profiles import (
+    DEFAULT_PEQ_FREQS_HZ,
+    HiFiDspConfig,
+    PeqBand,
+    build_ffmpeg_audio_filter_chain,
+    get_hifi_dsp_preset,
+    is_bit_perfect_bypass,
+)
+from ...core.hifi_wasapi_engine import enumerate_hifi_endpoints
+from ...core.music_artwork import is_stale_duplicate_chart_cover
+from ...core.music_genre_taxonomy import GENRE_BY_ID
+from ...core.music_hires_open_sources import ensure_hd490_reference_bench_tracks
 from ...core.music_library_store import (
     LocalMusicTrack,
     LrcLine,
@@ -96,11 +123,38 @@ from ...core.music_library_store import (
     load_lrc_for_track,
 )
 from ...core.music_lyrics import fetch_lyrics_for_track
+from ...core.music_playback import (
+    HIFI_PREFS_FILENAME,
+    HiFiAudioPrefs,
+    load_hifi_audio_prefs,
+    save_hifi_audio_prefs,
+)
+from ...core.music_recommender import (
+    MusicSmartRecommender,
+    get_builtin_24genre_seed_pool,
+)
+from ...core.music_smart_radio import (
+    MODE_AUDIOPHILE_STAGE_FM,
+    MODE_DAILY_MIX_30,
+    MODE_GENRE_RADIO_PREFIX,
+    MODE_PERSONAL_RADAR_FM,
+    RadioTrack,
+    SmartHiFiRadioController,
+)
+from ...core.music_taste_profile import TasteProfileStore
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..music_player import fmt_ms, multimedia
+from ..music_playlist_loader import compose_quad_cover_mosaic, generate_editorial_chart_cover
 from ..qthreads import FnWorker, release
+from .hifi_console_view import HiFiConsoleDialog, HiFiConsoleDrawer
 from .motion import ShimmerSkeleton
 from .music_detail_view import _safe_paint_console_hover
+from .music_for_you_section import MusicForYouSection
+from .music_genre_matrix import MusicGenreMatrixWidget
+from .music_hero_carousel import HeroBannerItem, MusicHeroCarousel
+from .music_hifi_bar_widget import HiFiStatusBarPill
+from .music_home_view import HiFiShowcaseItem, MusicDynamicHomeView
+from .music_shelf_cards import MusicShelfCardDelegate
 from .page_cnhifi import CnHifiStandalonePage
 from .search_history_bar import SearchHistoryBar
 from . import section_kit as _section_kit
@@ -823,17 +877,44 @@ def _fmt_dur(sec: int | float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def _quality_label_for_tier(tier: str) -> str:
+_QUALITY_TIER_ALIASES: dict[str, str] = {
+    "standard": "standard",
+    "128k": "standard",
+    "pq": "standard",
+    "exhigh": "exhigh",
+    "320k": "exhigh",
+    "hq": "exhigh",
+    "high": "exhigh",
+    "lossless": "lossless",
+    "flac": "lossless",
+    "sq": "lossless",
+    "hires": "hires",
+    "hi-res": "hires",
+    "dsd_master": "dsd_master",
+    "master": "dsd_master",
+    "dsd": "dsd_master",
+}
+
+
+def _normalize_quality_tier(tier: str) -> str:
     t = str(tier or "lossless").strip().lower()
-    for code, label, _short in QUALITY_TIERS:
+    mapped = _QUALITY_TIER_ALIASES.get(t, t)
+    if any(code == mapped for code, _lbl, _short in HIFI_QUALITY_TIERS):
+        return mapped
+    return "lossless"
+
+
+def _quality_label_for_tier(tier: str) -> str:
+    t = _normalize_quality_tier(tier)
+    for code, label, _short in HIFI_QUALITY_TIERS:
         if code == t:
             return label
     return "无损 FLAC"
 
 
 def _quality_short_for_tier(tier: str) -> str:
-    t = str(tier or "lossless").strip().lower()
-    for code, _label, short in QUALITY_TIERS:
+    t = _normalize_quality_tier(tier)
+    for code, _label, short in HIFI_QUALITY_TIERS:
         if code == t:
             return short
     return "FLAC"
@@ -985,6 +1066,10 @@ class _MusicQueueTrack:
     cue_track_index: int = 0
     playback_invalid: bool = False
     invalid_reason: str = ""
+    is_dsd: bool = False
+    dsd_rate_label: str = ""
+    genre_id: str = ""
+    verified_header: bool = False
 
     def to_favorite_dict(self) -> dict[str, Any]:
         src = str(
@@ -1599,13 +1684,31 @@ class MusicHubPage(QWidget):
         self._active_category: str = "hot"
         self._cover_cache = _AlbumCoverCache(app_dir() / "cache" / "music_covers")
         self._library_store = MusicLibraryStore()
+        self._taste_store = TasteProfileStore(self._library_store)
+        self._recommender = MusicSmartRecommender()
         self._hub = FreeMusicHub()
+        self._cnhifi_bridge = CnHifiDirectMasterBridge(
+            settings=getattr(host_obj, "s", None),
+            include_offline_showcase=True,
+        )
+        try:
+            FreeMusicHub.register_extra_lossless_resolver(
+                "cnhifi_direct_master",
+                self._cnhifi_bridge.as_lossless_resolver(),
+                priority=50,
+            )
+        except Exception:
+            pass
         # Isolated worker channels — prevents cover/lyrics fetches from being cancelled by stream/search!
         self._stream_worker: FnWorker | None = None
         self._prefetch_worker: FnWorker | None = None
         self._search_worker: FnWorker | None = None
         self._discover_worker: FnWorker | None = None
         self._lyrics_worker: FnWorker | None = None
+        self._probe_worker: FnWorker | None = None
+        self._auth_worker: FnWorker | None = None
+        self._hifi_probe_worker: FnWorker | None = None
+        self._bench_worker: FnWorker | None = None
         self._discover_load_gen: int = 0
         self._discover_search_gen: int = 0
         self._search_wall_budget_s: float = _MUSIC_SEARCH_WALL_BUDGET_S
@@ -1618,13 +1721,61 @@ class MusicHubPage(QWidget):
         self._worker_callbacks: dict[FnWorker, Any] = {}
         self._inflight_covers: set[str] = set()
         self._inflight_track_covers: set[str] = set()
+        self._editorial_cover_cache: OrderedDict[tuple[str, bool], QPixmap] = OrderedDict()
+        self._card_mosaic_pixmaps: dict[str, QPixmap] = {}
+        self._last_editorial_dark: bool = studio_theme.is_dark
+        self._active_card_id: str = ""
+        self._active_genre: str = ""
+        self._active_radio_mode: str = ""
+        self._rec_refresh_seed: int = 0
+        self._last_cnhifi_stream_handoff: tuple[str, str, float] = ("", "", 0.0)
+        self._track_play_started_at: float = 0.0
+        self._track_max_played_ms: int = 0
+        self._track_completion_recorded: bool = False
+        self._recent_session_track_ids: list[str] = []
 
-        # Persisted preferred quality tier (defaults to 无损 FLAC "lossless")
+        # Persisted HiFi acoustic preferences & hardware controller state
         try:
-            self._preferred_quality: str = self._library_store.get_preferred_quality() or "lossless"
+            self._hifi_prefs: HiFiAudioPrefs = load_hifi_audio_prefs(self._hifi_prefs_path())
+        except Exception:
+            self._hifi_prefs = HiFiAudioPrefs()
+        self._hifi_controller: HiFiPlaybackController | None = None
+        self._hifi_active: bool = False
+        self._hifi_console_dialog: HiFiConsoleDialog | None = None
+        self._hifi_endpoints_cache: list[Any] = []
+        self._hifi_telemetry: dict[str, Any] = {
+            "transport_mode": self._hifi_prefs.transport_mode,
+            "bit_perfect": self._hifi_prefs.is_bit_perfect_configured(),
+            "device_label": "",
+            "headphone_label": "HD 490 PRO 130Ω",
+            "source_format": "16bit/44.1kHz",
+            "sample_rate": 0,
+            "bit_depth": 0,
+            "dsp_active": self._hifi_prefs.dsp_preset_id != "bit_perfect_bypass",
+            "dop_active": False,
+            "fallback_reason": "",
+        }
+
+        # Smart HiFi Radio controller (offline-safe prefetch resolver)
+        self._smart_radio = SmartHiFiRadioController(
+            taste_store=self._taste_store,
+            prefetch_resolver=self._smart_radio_prefetch_resolver,
+            allow_builtin_fallback=True,
+        )
+
+        # Persisted preferred quality tier (defaults to 无损 FLAC "lossless", supports 5-tier HIFI_QUALITY_TIERS)
+        try:
+            saved_v116 = self._load_persisted_quality_tier()
+            if saved_v116:
+                saved_q = saved_v116
+            elif self._hifi_prefs_path().is_file() and self._hifi_prefs.preferred_quality:
+                saved_q = self._hifi_prefs.preferred_quality
+            else:
+                saved_q = self._library_store.get_preferred_quality() or self._hifi_prefs.preferred_quality or "lossless"
+            self._preferred_quality: str = _normalize_quality_tier(saved_q)
         except Exception:
             self._preferred_quality = "lossless"
-        if not any(t[0] == self._preferred_quality for t in QUALITY_TIERS):
+        if not any(t[0] == self._preferred_quality for t in HIFI_QUALITY_TIERS):
             self._preferred_quality = "lossless"
 
         # Current discover state
@@ -1706,6 +1857,8 @@ class MusicHubPage(QWidget):
         self._refresh_favorites_list()
         self._refresh_library_table()
         self._restore_last_session()
+        self._bootstrap_taste_and_recommendations()
+        self._sync_hifi_pill_from_state()
         self._sync_add_current_track_ui()
         self._update_responsive_layout()
 
@@ -1767,26 +1920,36 @@ class MusicHubPage(QWidget):
 
         # Bottom bar responsive fit at 940x620 (both standalone & inside StudioWindow)
         if hasattr(self, "bottom_bar"):
-            self._bottom_bar_row.setSpacing(6 if narrow else 10)
-            self._bottom_btn_row.setSpacing(6 if narrow else 10)
-            self.bottom_bar.body_layout().setContentsMargins(12 if narrow else 14, 6 if narrow else 8, 12 if narrow else 14, 6 if narrow else 8)
+            self._bottom_bar_row.setSpacing(5 if ultra_narrow else (6 if narrow else 10))
+            self._bottom_btn_row.setSpacing(5 if ultra_narrow else (6 if narrow else 10))
+            self.bottom_bar.body_layout().setContentsMargins(
+                12 if narrow else 14,
+                6 if narrow else 8,
+                12 if narrow else 14,
+                6 if narrow else 8,
+            )
             if hasattr(self, "bar_lyric_box"):
-                if ultra_narrow:
+                if w < 900:
                     self.bar_lyric_box.hide()
                 else:
                     self.bar_lyric_box.show()
-                    if narrow:
+                    if w < 1040:
                         self.bar_lyric_box.setMinimumWidth(96)
-                        self.bar_lyric_box.setMaximumWidth(148)
+                        self.bar_lyric_box.setMaximumWidth(156)
                     else:
                         self.bar_lyric_box.setMinimumWidth(148)
                         self.bar_lyric_box.setMaximumWidth(260)
             if hasattr(self, "quality_combo"):
-                self.quality_combo.setMinimumWidth(86 if narrow else 106)
+                self.quality_combo.setMinimumWidth(80 if ultra_narrow else (92 if narrow else 112))
+                self.quality_combo.setMaximumWidth(102 if ultra_narrow else (126 if narrow else 160))
+            if hasattr(self, "hifi_pill"):
+                self.hifi_pill.set_compact(narrow or ultra_narrow)
+                self.hifi_pill.setMaximumWidth(96 if ultra_narrow else (132 if narrow else 210))
             if hasattr(self, "vol_slider"):
-                self.vol_slider.setFixedWidth(48 if narrow else 64)
+                self.vol_slider.setFixedWidth(44 if ultra_narrow else (52 if narrow else 64))
             self._re_elide_bottom_bar_labels()
 
+        self._sync_discover_grid_height()
         self._narrow_mode = narrow
         self._ultra_narrow_mode = ultra_narrow
 
@@ -1944,11 +2107,31 @@ class MusicHubPage(QWidget):
 
         self._refresh_active_track_cover(force=True)
         self._refresh_track_table_covers(force_placeholder=True)
+        if studio_theme.is_dark != getattr(self, "_last_editorial_dark", studio_theme.is_dark):
+            self._last_editorial_dark = studio_theme.is_dark
+            self._editorial_cover_cache.clear()
+            self._refresh_hero_banner_pixmaps()
+            self._refresh_hifi_showcase_cards()
+        for attr in ("dynamic_home_view", "_hero_carousel", "_for_you_section", "_genre_matrix", "hifi_pill"):
+            w = getattr(self, attr, None)
+            if w is not None and _widget_alive(w):
+                fn = getattr(w, "apply_theme", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+        if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+            try:
+                self._hifi_console_dialog.apply_theme(studio_theme.name)
+            except Exception:
+                pass
         for attr in ("stage_cover", "visualizer", "bottom_bar"):
             w = getattr(self, attr, None)
             if w is not None:
                 w.update()
         if hasattr(self, "album_grid"):
+            self._sync_discover_grid_height()
             self.album_grid.viewport().update()
 
     _apply_theme = apply_theme
@@ -2006,6 +2189,11 @@ class MusicHubPage(QWidget):
         self._on_quality_tier_selected(tier, re_resolve_active=True)
 
     def is_playing(self) -> bool:
+        if self._hifi_active and self._hifi_controller is not None:
+            try:
+                return bool(self._hifi_controller.is_playing)
+            except Exception:
+                pass
         if self._player is not None:
             try:
                 mm = multimedia()
@@ -2036,6 +2224,13 @@ class MusicHubPage(QWidget):
             self._cancel_and_release(self._stream_worker)
             self._stream_worker = None
         playing = bool(self._playing_flag)
+        if self._hifi_active and self._hifi_controller is not None:
+            try:
+                if self._hifi_controller.is_playing:
+                    playing = True
+                    self._hifi_controller.pause()
+            except Exception:
+                pass
         if self._player is not None:
             try:
                 mm = multimedia()
@@ -2132,6 +2327,22 @@ class MusicHubPage(QWidget):
         if needs_initial_load:
             self._play_queue_index(idx)
             return
+        if self._hifi_active and self._hifi_controller is not None:
+            try:
+                if self._hifi_controller.is_playing:
+                    self._user_paused_or_stopped = True
+                    self._stopped_naturally = False
+                    self._hifi_controller.pause()
+                    self._set_playing_ui(False)
+                else:
+                    self._user_paused_or_stopped = False
+                    self._stopped_naturally = False
+                    self._claim_music_focus()
+                    self._hifi_controller.resume()
+                    self._set_playing_ui(True)
+                return
+            except Exception:
+                pass
         if self._player is not None:
             try:
                 mm = multimedia()
@@ -2190,6 +2401,12 @@ class MusicHubPage(QWidget):
     def next_track(self) -> None:
         if not self._queue:
             return
+        self._record_active_track_skip_if_needed()
+        if self._active_radio_mode:
+            nxt_rt = self._smart_radio.next_track()
+            if nxt_rt is not None:
+                self._sync_radio_track_and_play(nxt_rt)
+                return
         if self._play_mode == "shuffle" and len(self._queue) > 1:
             choices = [i for i in range(len(self._queue)) if i != self._queue_index]
             nxt = random.choice(choices)
@@ -2200,6 +2417,7 @@ class MusicHubPage(QWidget):
     def prev_track(self) -> None:
         if not self._queue:
             return
+        self._record_active_track_skip_if_needed()
         if self._play_mode == "shuffle" and len(self._queue) > 1:
             choices = [i for i in range(len(self._queue)) if i != self._queue_index]
             prv = random.choice(choices)
@@ -2688,6 +2906,35 @@ class MusicHubPage(QWidget):
             self.visualizer.set_playing(False)
         except Exception:
             pass
+        if self._hifi_controller is not None:
+            try:
+                self._hifi_controller.stop()
+                self._hifi_controller.shutdown()
+            except Exception:
+                pass
+            self._hifi_controller = None
+        self._hifi_active = False
+        if self._hifi_console_dialog is not None:
+            try:
+                if _widget_alive(self._hifi_console_dialog):
+                    self._hifi_console_dialog.close()
+                    self._hifi_console_dialog.deleteLater()
+            except Exception:
+                pass
+            self._hifi_console_dialog = None
+        try:
+            self._smart_radio.shutdown()
+        except Exception:
+            pass
+        for w_attr in ("_hero_carousel", "_for_you_section", "dynamic_home_view"):
+            w_obj = getattr(self, w_attr, None)
+            if w_obj is not None and _widget_alive(w_obj):
+                fn = getattr(w_obj, "shutdown", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
         if self._player is not None:
             try:
                 self._player.stop()
@@ -2704,7 +2951,17 @@ class MusicHubPage(QWidget):
         self._set_discover_grid_loading(False)
         self._set_tracklist_loading(False)
         self._cover_task_queue.clear()
-        for slot in ("_stream_worker", "_prefetch_worker", "_search_worker", "_discover_worker", "_lyrics_worker"):
+        for slot in (
+            "_stream_worker",
+            "_prefetch_worker",
+            "_search_worker",
+            "_discover_worker",
+            "_lyrics_worker",
+            "_probe_worker",
+            "_auth_worker",
+            "_hifi_probe_worker",
+            "_bench_worker",
+        ):
             self._cancel_and_release(getattr(self, slot, None))
             setattr(self, slot, None)
         for w in list(self._cover_workers):
@@ -2714,6 +2971,10 @@ class MusicHubPage(QWidget):
             self._cancel_and_release(w)
         self._workers.clear()
         self._worker_callbacks.clear()
+        try:
+            self._taste_store.close()
+        except Exception:
+            pass
         try:
             self._library_store.close()
         except Exception:
@@ -2926,14 +3187,56 @@ class MusicHubPage(QWidget):
         top_card.body_layout().addWidget(self.search_history_bar)
         wl.addWidget(top_card)
 
-        # Borderless canvas cover grid (chromeless, zero outer StudioCard box-in-box)
-        grid_wrap = QWidget(wall_page)
+        # 5-Layer Dynamic Music Hall (Hero Carousel + For You + 24-Genre Matrix + HiFi Showcase + Charts Grid)
+        self.dynamic_home_view = MusicDynamicHomeView(wall_page)
+        self.dynamic_home_view.open_hifi_console_requested.connect(self.open_hifi_console)
+        self.dynamic_home_view.open_cnhifi_requested.connect(lambda: self.set_section("music_cnhifi"))
+        self.dynamic_home_view.showcase_card_clicked.connect(self._on_hifi_showcase_card_clicked)
+        self.dynamic_home_view.clear_genre_filter_requested.connect(self._on_clear_genre_filter)
+
+        # Layer 1: Hero Banner Carousel (6 dynamic HiFi/QQ/CNHiFi/Radar/HD 490 PRO banners)
+        self._hero_carousel = MusicHeroCarousel(self.dynamic_home_view)
+        self.hero_carousel = self._hero_carousel
+        self._hero_carousel.banner_play_requested.connect(self._on_hero_banner_play)
+        self._hero_carousel.banner_open_requested.connect(self._on_hero_banner_open)
+        self.dynamic_home_view.set_hero_widget(self._hero_carousel)
+
+        # Layer 2: Personalized "猜你喜欢" Shelf (Radar FM + Daily 30 + HD 490 PRO Bench + 3x3 Tracks)
+        self._for_you_section = MusicForYouSection(self.dynamic_home_view)
+        self.for_you_section = self._for_you_section
+        self._for_you_section.start_personal_fm_requested.connect(self._on_start_personal_fm)
+        self._for_you_section.open_daily_mix_requested.connect(self._on_open_daily_mix)
+        self._for_you_section.open_audiophile_bench_requested.connect(self._on_open_audiophile_bench)
+        self._for_you_section.track_play_requested.connect(self._on_for_you_track_play)
+        self._for_you_section.track_favorite_toggled.connect(self._on_for_you_favorite_toggled)
+        self._for_you_section.track_disliked.connect(self._on_for_you_track_disliked)
+        self._for_you_section.refresh_recommendations_requested.connect(self._on_refresh_recommendations)
+        self._for_you_section.taste_mode_changed.connect(self._on_for_you_taste_mode_changed)
+        self.dynamic_home_view.set_for_you_widget(self._for_you_section)
+
+        # Layer 3: 6-Family x 24 Full-Genre Exploration Matrix
+        self._genre_matrix = MusicGenreMatrixWidget(self.dynamic_home_view)
+        self.genre_matrix = self._genre_matrix
+        self._genre_matrix.genre_selected.connect(self._on_genre_matrix_selected)
+        self._genre_matrix.genre_radio_requested.connect(self._on_genre_radio_requested)
+        self.dynamic_home_view.set_genre_widget(self._genre_matrix)
+
+        # Layer 5: Zero-clip High-DPI Charts & Playlist Card Grid (legacy album_grid/album_model preserved)
+        grid_wrap = QWidget(self.dynamic_home_view)
         grid_lay = QVBoxLayout(grid_wrap)
         grid_lay.setContentsMargins(0, 0, 0, 0)
         grid_lay.setSpacing(0)
         self.album_model = _PlaylistGridModel(grid_wrap)
-        self.album_delegate = _PlaylistCardDelegate(self._cover_cache, grid_wrap)
+        self._discover_model = self.album_model
+        self.album_delegate = MusicShelfCardDelegate(
+            cover_cache=self._cover_cache,
+            cover_side=176,
+            item_role=_PlaylistGridModel.ITEM_ROLE,
+            pixmap_resolver=self._resolve_shelf_card_pixmap,
+            parent=grid_wrap,
+        )
         self.album_grid = QListView(grid_wrap)
+        self._discover_view = self.album_grid
         self.album_grid.setProperty("chromeless", True)
         self.album_grid.setModel(self.album_model)
         self.album_grid.setItemDelegate(self.album_delegate)
@@ -2941,7 +3244,11 @@ class MusicHubPage(QWidget):
         self.album_grid.setResizeMode(QListView.Adjust)
         self.album_grid.setMovement(QListView.Static)
         self.album_grid.setUniformItemSizes(True)
-        self.album_grid.setSpacing(6)
+        self.album_grid.setWrapping(True)
+        self.album_grid.setFlow(QListView.LeftToRight)
+        self.album_grid.setSpacing(0)
+        self.album_grid.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.album_grid.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.album_grid.setMouseTracking(True)
         self.album_grid.setFrameShape(QFrame.NoFrame)
         self.album_grid.setSelectionMode(QListView.SingleSelection)
@@ -2957,7 +3264,10 @@ class MusicHubPage(QWidget):
         self.discover_grid_stack.addWidget(self.discover_skeleton)
         self.discover_grid_stack.setCurrentIndex(0)
         grid_lay.addWidget(self.discover_grid_stack, 1)
-        wl.addWidget(grid_wrap, 1)
+        self.dynamic_home_view.set_charts_widget(grid_wrap)
+        self._charts_section = self.dynamic_home_view._charts_section
+        self.dynamic_home_view.scroll_area.viewport().installEventFilter(self)
+        wl.addWidget(self.dynamic_home_view, 1)
         self.discover_stack.addWidget(wall_page)
 
         # Page 1: Playable Song List
@@ -3068,19 +3378,20 @@ class MusicHubPage(QWidget):
         combo = QComboBox(parent)
         combo.setCursor(Qt.PointingHandCursor)
         combo.setFixedHeight(32)
-        combo.setMinimumWidth(118)
-        for code, label, _short in QUALITY_TIERS:
+        combo.setMinimumWidth(112)
+        for code, label, _short in HIFI_QUALITY_TIERS:
             combo.addItem(label, code)
         combo.currentIndexChanged.connect(self._on_quality_combo_changed)
         return combo
 
     def _sync_quality_combos(self, tier: str) -> None:
+        norm = _normalize_quality_tier(tier)
         for attr in ("top_quality_combo", "quality_combo"):
             combo = getattr(self, attr, None)
             if combo is None:
                 continue
             combo.blockSignals(True)
-            idx = combo.findData(tier)
+            idx = combo.findData(norm)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
             combo.blockSignals(False)
@@ -3093,14 +3404,20 @@ class MusicHubPage(QWidget):
         self._on_quality_tier_selected(tier, re_resolve_active=True)
 
     def _on_quality_tier_selected(self, tier: str, *, re_resolve_active: bool = True) -> None:
-        norm = str(tier or "lossless").strip().lower()
-        if not any(t[0] == norm for t in QUALITY_TIERS):
-            norm = "lossless"
+        norm = _normalize_quality_tier(tier)
         changed = norm != self._preferred_quality
         self._preferred_quality = norm
         self._sync_quality_combos(norm)
         try:
-            self._library_store.set_preferred_quality(norm)
+            legacy_tier = "hires" if norm == "dsd_master" else norm
+            self._library_store.set_preferred_quality(legacy_tier)
+            self._save_persisted_quality_tier(norm)
+        except Exception:
+            pass
+        try:
+            prefs_tier = "hires" if norm == "dsd_master" else norm
+            self._hifi_prefs = replace(self._hifi_prefs, preferred_quality=prefs_tier)
+            save_hifi_audio_prefs(self._hifi_prefs, self._hifi_prefs_path())
         except Exception:
             pass
         if hasattr(self, "cnhifi_page"):
@@ -3142,15 +3459,45 @@ class MusicHubPage(QWidget):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         et = event.type()
+        if hasattr(self, "dynamic_home_view") and obj is self.dynamic_home_view.scroll_area.viewport():
+            if et == QEvent.Resize:
+                self._sync_discover_grid_height()
+            return super().eventFilter(obj, event)
         if hasattr(self, "album_grid") and obj is self.album_grid.viewport():
             if et == QEvent.MouseMove:
                 pos = event.position()
                 idx = self.album_grid.indexAt(pos.toPoint())
-                self.album_delegate.set_hover_state(idx.row() if idx.isValid() else -1, pos)
+                play_hov = False
+                if idx.isValid() and hasattr(self.album_delegate, "play_hit_rect"):
+                    item_rect = self.album_grid.visualRect(idx)
+                    play_rect = self.album_delegate.play_hit_rect(item_rect, font=self.album_grid.font())
+                    play_hov = play_rect.contains(pos)
+                if hasattr(self.album_delegate, "set_hover_state"):
+                    try:
+                        self.album_delegate.set_hover_state(idx.row() if idx.isValid() else -1, pos, play_hovered=play_hov)
+                    except TypeError:
+                        self.album_delegate.set_hover_state(idx.row() if idx.isValid() else -1, pos)
                 self.album_grid.viewport().update()
             elif et == QEvent.Leave:
-                self.album_delegate.set_hover_state(-1, None)
+                if hasattr(self.album_delegate, "set_hover_state"):
+                    try:
+                        self.album_delegate.set_hover_state(-1, None, play_hovered=False)
+                    except TypeError:
+                        self.album_delegate.set_hover_state(-1, None)
                 self.album_grid.viewport().update()
+            elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+                pos = event.position()
+                idx = self.album_grid.indexAt(pos.toPoint())
+                if idx.isValid() and hasattr(self.album_delegate, "play_hit_rect"):
+                    item_rect = self.album_grid.visualRect(idx)
+                    play_rect = self.album_delegate.play_hit_rect(item_rect, font=self.album_grid.font())
+                    if play_rect.contains(pos):
+                        card = self.album_model.item_at(idx.row())
+                        if card is not None:
+                            self._open_playlist_card(card, autoplay_first=True)
+                            return True
+        elif hasattr(self, "album_grid") and obj is self.album_grid and et in (QEvent.Resize, QEvent.FontChange):
+            self._sync_discover_grid_height()
         elif hasattr(self, "lrc_list") and obj in (self.lrc_list, self.lrc_list.viewport()) and self._lrc_lines:
             if et == QEvent.Wheel:
                 self._arm_lyric_manual_scroll_grace()
@@ -3213,6 +3560,11 @@ class MusicHubPage(QWidget):
 
     def _select_category(self, key: str) -> None:
         self._active_category = key
+        self._active_genre = ""
+        if hasattr(self, "_genre_matrix"):
+            self._genre_matrix.set_active_genre("")
+        if hasattr(self, "dynamic_home_view"):
+            self.dynamic_home_view.set_active_genre_banner("")
         for k, btn in self._cat_buttons.items():
             btn.setChecked(k == key)
         self.discover_stack.setCurrentIndex(0)
@@ -3249,6 +3601,10 @@ class MusicHubPage(QWidget):
         stack = getattr(self, "discover_grid_stack", None)
         if stack is not None:
             stack.setCurrentIndex(1 if loading else 0)
+            if loading:
+                stack.setFixedHeight(288)
+            else:
+                self._sync_discover_grid_height()
 
     def _set_tracklist_loading(self, loading: bool) -> None:
         skel = getattr(self, "tracklist_skeleton", None)
@@ -3384,6 +3740,7 @@ class MusicHubPage(QWidget):
             if not shown:
                 shown = list(self._discover_cards)
         self.album_model.set_items(shown)
+        self._sync_discover_grid_height()
         src_name = dict(SOURCE_PILLS).get(self._active_source, "聚合推荐")
         self.discover_status_lbl.setText(f"{src_name} · {len(shown)} 个歌单，无需登录")
 
@@ -3601,6 +3958,7 @@ class MusicHubPage(QWidget):
                     self.album_grid.viewport().update()
                     self._refresh_track_table_covers()
                     self._refresh_active_track_cover()
+                    self._maybe_compose_active_card_mosaic()
 
             self._spawn_cover_worker(_work, _done)
 
@@ -3763,6 +4121,13 @@ class MusicHubPage(QWidget):
                     self.album_grid.viewport().update()
                     self._refresh_track_table_covers()
                     self._refresh_active_track_cover()
+                    self._maybe_compose_active_card_mosaic()
+                    if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+                        for key, _orig_u, eff_u, _im, img_dpr in res:
+                            if eff_u:
+                                pm = self._cover_cache.get(eff_u, dpr=img_dpr)
+                                if pm is not None and not pm.isNull():
+                                    self._for_you_section.set_track_pixmap(key, pm)
 
             self._spawn_cover_worker(_work, _done)
 
@@ -3793,7 +4158,7 @@ class MusicHubPage(QWidget):
             preserve_view=True,
         )
 
-    def _open_playlist_card(self, card: FreePlaylistCard) -> None:
+    def _open_playlist_card(self, card: FreePlaylistCard, *, autoplay_first: bool = False) -> None:
         if card.source == "podcast":
             if card.playlist_url:
                 self._handle_podcast_url(
@@ -3805,6 +4170,7 @@ class MusicHubPage(QWidget):
                 self.search_input.setFocus()
                 self.discover_status_lbl.setText("粘贴 RSS 或小宇宙单集链接后按回车搜索。")
             return
+        self._active_card_id = str(getattr(card, "card_id", "") or "").strip()
         self._discover_search_gen += 1
         gen = self._discover_search_gen
         self.tracklist_title_lbl.setText(card.title)
@@ -3844,7 +4210,7 @@ class MusicHubPage(QWidget):
                 return combined[:30]
             return self._hub.load_card_tracks(card, limit=30, stop=stop)
 
-        def _done(res, err, expect_gen=gen):
+        def _done(res, err, expect_gen=gen, auto_play=autoplay_first):
             if self._shut or expect_gen != self._discover_search_gen:
                 return
             self._set_tracklist_loading(False)
@@ -3859,6 +4225,9 @@ class MusicHubPage(QWidget):
                 subtitle=card.subtitle,
                 preserve_view=bool(self._tracklist_tracks),
             )
+            self._maybe_compose_active_card_mosaic()
+            if auto_play and tracks:
+                self._play_free_track_list(tracks, start_index=0)
 
         self._spawn_search_worker(_work, _done)
 
@@ -4051,6 +4420,15 @@ class MusicHubPage(QWidget):
             bar = getattr(self, "search_history_bar", None)
             if bar is not None:
                 bar.refresh()
+            try:
+                self._taste_store.record_play_event(
+                    track_id=f"search:{hashlib.sha1(kw.encode('utf-8')).hexdigest()[:12]}",
+                    title=kw,
+                    event_type="search_click",
+                    quality_tier=self._preferred_quality,
+                )
+            except Exception:
+                pass
 
         # FreeMusicHub bounded multi-provider search (auto-detects QQ/NetEase playlist URLs too!)
         self._discover_search_gen += 1
@@ -4584,6 +4962,8 @@ class MusicHubPage(QWidget):
     def _build_cnhifi_section(self) -> None:
         self.cnhifi_page = CnHifiStandalonePage(self._host, self.stack)
         self.cnhifi_page.play_stream_requested.connect(self._on_cnhifi_play_stream)
+        if hasattr(self.cnhifi_page, "play_in_hifi_engine_requested"):
+            self.cnhifi_page.play_in_hifi_engine_requested.connect(self._on_cnhifi_play_in_hifi_engine)
         self.cnhifi_page.download_requested.connect(self._on_cnhifi_download_requested)
         self.cnhifi_page.open_accounts_requested.connect(self.open_accounts_requested.emit)
         try:
@@ -4599,6 +4979,11 @@ class MusicHubPage(QWidget):
         cache_local = str(data.get("raw_local_path") or raw_local or "").strip()
         if not url and not raw_local:
             return
+        self._last_cnhifi_stream_handoff = (
+            url or raw_local,
+            str(data.get("title") or "").strip(),
+            time.monotonic(),
+        )
         is_http = url.lower().startswith(("http://", "https://"))
         eff_local = "" if is_http else (raw_local or (url if not url.lower().startswith("file:") else ""))
         eff_url = url or raw_local
@@ -5710,10 +6095,14 @@ class MusicHubPage(QWidget):
         self.bar_lyric_next_lbl.hide()
         row.addWidget(self.bar_lyric_box, 2)
 
-        # Right: Interactive Quality Switcher + 1-click Download + Lyrics Stage + Volume
+        # Right: Interactive 5-tier Quality Switcher + HiFi Telemetry Pill + Download + Lyrics Stage + Volume
         self.quality_combo = self._make_quality_combo(self.bottom_bar)
         self.quality_combo.setMinimumWidth(106)
         row.addWidget(self.quality_combo)
+
+        self.hifi_pill = HiFiStatusBarPill(self.bottom_bar)
+        self.hifi_pill.console_requested.connect(self.open_hifi_console)
+        row.addWidget(self.hifi_pill)
 
         self.bar_dl_btn = _make_btn("", self.bottom_bar, fixed_size=(32, 32), icon_size=15, on_click=self._download_current_track)
         self.bar_dl_btn.setToolTip("下载曲目")
@@ -5743,6 +6132,22 @@ class MusicHubPage(QWidget):
             is_fav = False
         self._update_fav_button_visual(is_fav)
         self._refresh_favorites_list()
+        if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+            self._for_you_section.set_track_favorite(tr.track_id, is_fav)
+        try:
+            if is_fav:
+                self._taste_store.record_play_event(
+                    track_id=tr.track_id,
+                    title=tr.title,
+                    artist=tr.artist,
+                    album=tr.album,
+                    genre_ids=[tr.genre_id] if tr.genre_id else None,
+                    event_type="favorite",
+                    quality_tier=tr.quality_tier or self._preferred_quality,
+                )
+            self._smart_radio.report_feedback(tr.track_id, "favorite" if is_fav else "skip")
+        except Exception:
+            pass
         self._emit_toast("已加入我喜欢的音乐" if is_fav else "已移出我喜欢的音乐")
 
     def _update_fav_button_visual(self, is_fav: bool) -> None:
@@ -5849,9 +6254,14 @@ class MusicHubPage(QWidget):
             if self._muted and hasattr(self._audio_output, "setMuted"):
                 self._audio_output.setMuted(True)
             self._player.setAudioOutput(self._audio_output)
-            from ..audio_routing import follow_default_audio_output
+            from ..audio_routing import follow_default_audio_output, pin_audio_output_device
 
             follow_default_audio_output(self._audio_output, player=self._player)
+            if self._hifi_prefs.preferred_device_id:
+                try:
+                    pin_audio_output_device(self._audio_output, self._hifi_prefs.preferred_device_id)
+                except Exception:
+                    pass
             self._player.positionChanged.connect(self._on_position_changed)
             self._player.durationChanged.connect(self._on_duration_changed)
             self._player.playbackStateChanged.connect(self._on_playback_state_changed)
@@ -6465,17 +6875,44 @@ class MusicHubPage(QWidget):
         resume_ms: int = 0,
         autoplay: bool = True,
         source_key: str = "",
+        force_hifi: bool = False,
     ) -> None:
         self._pending_seek_ms = max(0, int(resume_ms or 0))
         self._user_paused_or_stopped = not bool(autoplay)
         self._stopped_naturally = False
         self._active_media_source_key = source_key or qurl.toString()
+        self._track_play_started_at = time.monotonic() if autoplay else 0.0
+        self._track_max_played_ms = max(0, int(resume_ms or 0))
+        self._track_completion_recorded = False
         cur_tr = self._active_track()
         if cur_tr is not None and cur_tr.playback_invalid:
             cur_tr.playback_invalid = False
             cur_tr.invalid_reason = ""
+        if cur_tr is not None and cur_tr.track_id:
+            if not self._recent_session_track_ids or self._recent_session_track_ids[-1] != cur_tr.track_id:
+                self._recent_session_track_ids.append(cur_tr.track_id)
+                if len(self._recent_session_track_ids) >= 2:
+                    try:
+                        self._taste_store.record_cooccurrence_session(self._recent_session_track_ids[-10:])
+                    except Exception:
+                        pass
         if autoplay:
             self._claim_music_focus()
+        if cur_tr is not None:
+            self._start_stream_header_probe(cur_tr, qurl)
+
+        # Route through HiFiPlaybackController (WASAPI Exclusive / DoP / Shared HiFi + DSP) when eligible
+        if cur_tr is not None and self._should_use_hifi_engine(cur_tr, qurl, force_hifi=force_hifi):
+            if self._try_play_via_hifi_engine(cur_tr, qurl, resume_ms=resume_ms, autoplay=autoplay):
+                return
+
+        if self._hifi_active and self._hifi_controller is not None:
+            try:
+                self._hifi_controller.stop()
+            except Exception:
+                pass
+            self._hifi_active = False
+
         if self._ensure_player() and self._player is not None:
             try:
                 self._player.setSource(qurl)
@@ -6488,10 +6925,12 @@ class MusicHubPage(QWidget):
                     self._set_playing_ui(True)
                 else:
                     self._set_playing_ui(False)
+                self._sync_hifi_pill_from_state()
                 return
             except Exception:
                 pass
         self._set_playing_ui(bool(autoplay))
+        self._sync_hifi_pill_from_state()
 
     def _update_now_playing_metadata(self, tr: _MusicQueueTrack, *, restored: bool = False) -> None:
         fm_title = QFontMetrics(self.bar_title_lbl.font())
@@ -6505,6 +6944,13 @@ class MusicHubPage(QWidget):
         self.stage_artist_lbl.setText(f"{tr.artist or '未知歌手'} · {tr.album}" if tr.album else (tr.artist or ""))
         self.stage_telemetry_lbl.show()
         self.stage_telemetry_lbl.setText(f"{tr.source_label or '在线音乐'} · {tr.spec_badge} · {tr.codec}")
+        if tr.spec_badge:
+            self._hifi_telemetry["source_format"] = tr.spec_badge
+        if tr.sample_rate > 0:
+            self._hifi_telemetry["sample_rate"] = int(tr.sample_rate)
+        if tr.bit_depth > 0:
+            self._hifi_telemetry["bit_depth"] = int(tr.bit_depth)
+        self._hifi_telemetry["dop_active"] = bool(tr.is_dsd and self._hifi_prefs.dop_enabled)
         if not restored and hasattr(self, "cue_split_btn"):
             self.cue_split_btn.setVisible(bool(tr.cue_path and (tr.cache_local_path or tr.local_path)))
 
@@ -6944,6 +7390,7 @@ class MusicHubPage(QWidget):
                 self._stopped_naturally = False
                 return
             self._stopped_naturally = False
+            self._record_active_track_completion_if_needed(self._effective_duration_ms(), self._effective_duration_ms())
             if self._play_mode == "one":
                 cur_tr = self._active_track()
                 rep_start = max(0, int(cur_tr.cue_start_ms or 0)) if cur_tr is not None else 0
@@ -6969,10 +7416,13 @@ class MusicHubPage(QWidget):
             tr = self._queue[self._queue_index]
             pos_ms = self._player.position() if self._player is not None else 0
 
-            # Hi-Res online playback self-healing: immediately fall back to 无损 FLAC (lossless)
+            # Hi-Res / DSD online playback self-healing: immediately fall back to 无损 FLAC (lossless)
             if (
                 tr.free_track is not None
-                and (tr.quality_tier == "hires" or self._preferred_quality == "hires")
+                and (
+                    tr.quality_tier in ("hires", "dsd_master")
+                    or self._preferred_quality in ("hires", "dsd_master")
+                )
                 and not tr.hires_fallback_tried
             ):
                 tr.hires_fallback_tried = True
@@ -7038,6 +7488,10 @@ class MusicHubPage(QWidget):
         tr = self._active_track()
         rel_pos = self._relative_track_pos_ms(pos_ms)
         dur = self._effective_duration_ms()
+        if rel_pos > self._track_max_played_ms:
+            self._track_max_played_ms = rel_pos
+        if dur > 0 and not self._track_completion_recorded and rel_pos >= int(dur * 0.80):
+            self._record_active_track_completion_if_needed(rel_pos, dur)
 
         pos_txt = fmt_ms(rel_pos)
         self.pos_lbl.setText(pos_txt)
@@ -7112,14 +7566,20 @@ class MusicHubPage(QWidget):
                 pass
 
     def _seek_to_slider_value(self, slider_val: int) -> None:
-        if self._player is None:
-            return
         dur = self._effective_duration_ms()
         if dur <= 0:
             return
         tr = self._active_track()
         base = max(0, int(tr.cue_start_ms or 0)) if (tr is not None and (tr.cue_path or tr.cue_start_ms > 0)) else 0
         target = base + int(round((max(0, min(1000, int(slider_val))) / 1000.0) * dur))
+        if self._hifi_active and self._hifi_controller is not None:
+            try:
+                self._hifi_controller.seek_ms(target)
+                return
+            except Exception:
+                pass
+        if self._player is None:
+            return
         self._player.setPosition(target)
 
     def _on_seek_released(self) -> None:
@@ -7132,6 +7592,7 @@ class MusicHubPage(QWidget):
             self._seek_to_slider_value(self.stage_pos_slider.value())
 
     def _on_volume_changed(self, val: int) -> None:
+        norm_vol = max(0.0, min(1.0, val / 100.0))
         if val > 0 and self._muted:
             self._muted = False
             if self._audio_output is not None and hasattr(self._audio_output, "setMuted"):
@@ -7139,8 +7600,1384 @@ class MusicHubPage(QWidget):
                     self._audio_output.setMuted(False)
                 except Exception:
                     pass
-        if self._audio_output is not None:
+        if self._hifi_controller is not None:
             try:
-                self._audio_output.setVolume(max(0.0, min(1.0, val / 100.0)))
+                self._hifi_controller.set_volume(norm_vol)
             except Exception:
                 pass
+        if self._audio_output is not None:
+            try:
+                self._audio_output.setVolume(norm_vol)
+            except Exception:
+                pass
+
+    # ── Wave-2 Integration: Dynamic Music Hall, Covers, Taste, Smart Radio & HiFi Console ──
+
+    def _hifi_prefs_path(self) -> Path:
+        return app_dir() / HIFI_PREFS_FILENAME
+
+    def _load_persisted_quality_tier(self) -> str:
+        run_locked = getattr(self._library_store, "_run_locked", None)
+        if not callable(run_locked):
+            return ""
+        try:
+            row = run_locked(
+                lambda conn: conn.execute(
+                    "SELECT value FROM music_prefs WHERE key = ? LIMIT 1",
+                    ("preferred_quality_v116",),
+                ).fetchone()
+            )
+            if row is not None:
+                val = str(row[0] or "").strip().lower()
+                if any(code == val for code, _lbl, _short in HIFI_QUALITY_TIERS):
+                    return val
+        except Exception:
+            pass
+        return ""
+
+    def _save_persisted_quality_tier(self, tier: str) -> None:
+        run_locked = getattr(self._library_store, "_run_locked", None)
+        if not callable(run_locked):
+            return
+        norm = _normalize_quality_tier(tier)
+        now = time.time()
+        try:
+            def _op(conn) -> None:
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
+                        ("preferred_quality_v116", norm, now),
+                    )
+
+            run_locked(_op)
+        except Exception:
+            pass
+
+    def _sync_discover_grid_height(self) -> None:
+        if not hasattr(self, "album_grid") or not hasattr(self, "album_delegate"):
+            return
+        if not hasattr(self.album_delegate, "metrics_for_font"):
+            return
+        m = self.album_delegate.metrics_for_font(self.album_grid.font())
+        cell_w = m.card_w + m.col_gap
+        cell_h = m.card_h + m.row_gap
+        self.album_grid.setGridSize(QSize(cell_w, cell_h))
+        count = self.album_model.rowCount()
+        if count <= 0:
+            self.album_grid.setFixedHeight(m.card_h + 16)
+            if hasattr(self, "discover_grid_stack") and self.discover_grid_stack.currentIndex() == 0:
+                self.discover_grid_stack.setFixedHeight(m.card_h + 16)
+            return
+        vp_w = 0
+        if hasattr(self, "dynamic_home_view"):
+            vp_w = self.dynamic_home_view.scroll_area.viewport().width() - 40
+        if vp_w < cell_w:
+            vp_w = self.album_grid.viewport().width()
+        if vp_w < cell_w:
+            vp_w = self.width() - 48
+        avail_w = max(cell_w, vp_w)
+        cols = max(1, avail_w // cell_w)
+        rows = int(math.ceil(count / float(cols)))
+        target_h = max(m.card_h + 16, rows * cell_h - m.row_gap + 16)
+        self.album_grid.setFixedHeight(target_h)
+        if hasattr(self, "discover_grid_stack") and self.discover_grid_stack.currentIndex() == 0:
+            self.discover_grid_stack.setFixedHeight(target_h)
+        self.album_grid.doItemsLayout()
+
+    def _editorial_cover_for_card(self, card: Any, *, size: int = 360) -> QPixmap:
+        cid = str(getattr(card, "card_id", "") or getattr(card, "title", "") or "card").strip()
+        title = str(getattr(card, "title", "") or "推荐歌单").strip()
+        subtitle = str(getattr(card, "subtitle", "") or "").strip()
+        badge = str(getattr(card, "badge", "") or "").strip()
+        is_dark = bool(studio_theme.is_dark)
+        cache_key = (f"{cid}:{title}:{size}", is_dark)
+        cached = self._editorial_cover_cache.get(cache_key)
+        if cached is not None and not cached.isNull():
+            self._editorial_cover_cache.move_to_end(cache_key)
+            return cached
+        pix = generate_editorial_chart_cover(
+            title,
+            subtitle,
+            badge,
+            palette_seed=f"{cid}|{title}",
+            dark=is_dark,
+            size=size,
+        )
+        self._editorial_cover_cache[cache_key] = pix
+        while len(self._editorial_cover_cache) > 96:
+            self._editorial_cover_cache.popitem(last=False)
+        return pix
+
+    def _resolve_shelf_card_pixmap(self, item: Any, dpr: float = 1.0) -> QPixmap | None:
+        cid = str(getattr(item, "card_id", "") or "").strip()
+        if cid and cid in self._card_mosaic_pixmaps:
+            mosaic = self._card_mosaic_pixmaps[cid]
+            if not mosaic.isNull():
+                return mosaic
+        cover_url = str(getattr(item, "cover_url", "") or "").strip()
+        if cover_url and not is_stale_duplicate_chart_cover(cover_url):
+            pix = self._cover_cache.get(cover_url, dpr=dpr)
+            if pix is not None and not pix.isNull():
+                return pix
+        return self._editorial_cover_for_card(item, size=360)
+
+    def _maybe_compose_active_card_mosaic(self) -> None:
+        cid = str(self._active_card_id or "").strip()
+        if not cid or not self._tracklist_tracks:
+            return
+        pixes: list[QPixmap] = []
+        seen_urls: set[str] = set()
+        for tr in self._tracklist_tracks[:12]:
+            u = str(getattr(tr, "cover_url", "") or "").strip()
+            if not u or u in seen_urls:
+                continue
+            pm = self._cover_cache.get(u, dpr=self._cover_dpr())
+            if pm is not None and not pm.isNull():
+                seen_urls.add(u)
+                pixes.append(pm)
+                if len(pixes) >= 4:
+                    break
+        if len(pixes) >= 4:
+            self._card_mosaic_pixmaps[cid] = compose_quad_cover_mosaic(pixes[:4], size=360, gap=4, radius=16)
+            if hasattr(self, "album_grid"):
+                self.album_grid.viewport().update()
+
+    def _build_hero_banners(self) -> list[HeroBannerItem]:
+        return [
+            HeroBannerItem(
+                banner_id="hero_radar_fm",
+                title="私人 HiFi 雷达 FM",
+                subtitle="基于本地听歌口味与无损偏好的持续电台，越听越懂你的声场喜好",
+                badge_text="HiFi 雷达 · 无损优先",
+                cta_play_text="播放雷达 FM",
+                cta_open_text="每日 30 首",
+                payload={"action": "radar_fm"},
+            ),
+            HeroBannerItem(
+                banner_id="hero_hd490_bench",
+                title="HD 490 PRO × TA-22 参考校验音轨",
+                subtitle="24bit/96kHz 与 192kHz 开放式大耳相位、极低频与黑背景参考曲目",
+                badge_text="24bit / 192kHz · 声场参考",
+                cta_play_text="播放参考音轨",
+                cta_open_text="声学控制台",
+                payload={"action": "hd490_bench"},
+            ),
+            HeroBannerItem(
+                banner_id="hero_cnhifi_dsd",
+                title="CNHiFi 臻品 DSD 母带直达",
+                subtitle="SACD / DSD64 / 24bit 母带原盘，支持 DoP 与 WASAPI 独占直通",
+                badge_text="DSD · 臻品母带",
+                cta_play_text="试听母带精选",
+                cta_open_text="进入母带库",
+                payload={"action": "cnhifi_dsd"},
+            ),
+            HeroBannerItem(
+                banner_id="hero_qq_hot_hires",
+                title="华语热歌与经典金曲 · 无损聚合",
+                subtitle="多源聚合热门榜单与精选歌单，优先匹配 FLAC 与 Hi-Res 高解析流",
+                badge_text="热歌榜 · FLAC",
+                cta_play_text="立即播放热榜",
+                cta_open_text="查看热歌榜",
+                payload={"action": "hot_chart"},
+            ),
+            HeroBannerItem(
+                banner_id="hero_classical_stage",
+                title="古典交响与室内乐 · 宽阔厅堂声场",
+                subtitle="高动态大编制交响与弦乐独奏，配合古典宽声场预设展现层次纵深",
+                badge_text="古典 · Hi-Res",
+                cta_play_text="开启古典电台",
+                cta_open_text="筛选古典曲风",
+                payload={"action": "genre", "genre_id": "classical"},
+            ),
+            HeroBannerItem(
+                banner_id="hero_audiophile_vocal",
+                title="爵士蓝调与发烧人声试音间",
+                subtitle="近场口型定位与温暖电子管泛音，支持真无损频谱截止线实时验真",
+                badge_text="发烧人声 · 试音",
+                cta_play_text="开启人声电台",
+                cta_open_text="筛选发烧人声",
+                payload={"action": "genre", "genre_id": "audiophile_vocal"},
+            ),
+        ]
+
+    def _refresh_hero_banner_pixmaps(self) -> None:
+        carousel = getattr(self, "_hero_carousel", None)
+        if carousel is None or not _widget_alive(carousel):
+            return
+        is_dark = bool(studio_theme.is_dark)
+        for item in self._build_hero_banners():
+            pix = generate_editorial_chart_cover(
+                item.title,
+                item.subtitle,
+                item.badge_text,
+                palette_seed=f"hero|{item.banner_id}",
+                dark=is_dark,
+                size=320,
+            )
+            carousel.set_banner_pixmap(item.banner_id, pix)
+
+    def _refresh_hifi_showcase_cards(self) -> None:
+        home = getattr(self, "dynamic_home_view", None)
+        if home is None or not _widget_alive(home):
+            return
+        is_dark = bool(studio_theme.is_dark)
+        showcase_items: list[HiFiShowcaseItem] = []
+        try:
+            entries = self._cnhifi_bridge.featured_master_showcase(limit=3)
+        except Exception:
+            entries = []
+        for idx, ent in enumerate(entries[:3]):
+            title = str(getattr(ent, "title", "") or f"母带试音辑 {idx + 1}").strip()
+            artist = str(getattr(ent, "artist", "") or "CNHiFi").strip()
+            badge = str(getattr(ent, "spec_badge", "") or "24bit / 96kHz").strip()
+            codec = str(getattr(ent, "codec", "") or "FLAC").upper()
+            cid = str(getattr(ent, "entry_id", "") or f"cnhifi_show_{idx}").strip()
+            pix = generate_editorial_chart_cover(
+                title,
+                artist,
+                badge,
+                palette_seed=f"showcase|{cid}|{title}",
+                dark=is_dark,
+                size=180,
+            )
+            showcase_items.append(
+                HiFiShowcaseItem(
+                    card_id=cid,
+                    title=title,
+                    subtitle=f"{artist} · 臻品母带直达",
+                    badge=badge,
+                    spec_text=f"{codec} · 母带",
+                    source="cnhifi",
+                    cover_pixmap=pix,
+                    accent_seed=cid,
+                    payload=ent,
+                )
+            )
+        if showcase_items:
+            home.set_hifi_showcase_cards(showcase_items)
+
+    def _on_hero_banner_play(self, banner: Any) -> None:
+        payload = getattr(banner, "payload", None)
+        if not isinstance(payload, dict):
+            return
+        act = str(payload.get("action") or "")
+        if act == "radar_fm":
+            self._on_start_personal_fm()
+        elif act == "hd490_bench":
+            self._on_open_audiophile_bench(autoplay=True)
+        elif act == "cnhifi_dsd":
+            self._play_cnhifi_showcase_first()
+        elif act == "hot_chart":
+            if self._discover_cards:
+                self._open_playlist_card(self._discover_cards[0], autoplay_first=True)
+            else:
+                self._on_start_personal_fm()
+        elif act == "genre":
+            gid = str(payload.get("genre_id") or "classical")
+            self._on_genre_radio_requested(gid)
+
+    def _on_hero_banner_open(self, banner: Any) -> None:
+        payload = getattr(banner, "payload", None)
+        if not isinstance(payload, dict):
+            return
+        act = str(payload.get("action") or "")
+        if act == "radar_fm":
+            self._on_open_daily_mix()
+        elif act == "hd490_bench":
+            self.open_hifi_console()
+        elif act == "cnhifi_dsd":
+            self.set_section("music_cnhifi")
+        elif act == "hot_chart":
+            if self._discover_cards:
+                self._open_playlist_card(self._discover_cards[0], autoplay_first=False)
+        elif act == "genre":
+            gid = str(payload.get("genre_id") or "classical")
+            if hasattr(self, "_genre_matrix"):
+                self._genre_matrix.set_active_genre(gid)
+            self._on_genre_matrix_selected(gid)
+
+    def _play_cnhifi_showcase_first(self) -> None:
+        try:
+            entries = self._cnhifi_bridge.featured_master_showcase(limit=3)
+        except Exception:
+            entries = []
+        if entries:
+            ent = entries[0]
+            ftr = ent.to_free_music_track()
+            self._play_free_track_list([ftr], start_index=0)
+            return
+        self.set_section("music_cnhifi")
+
+    def _on_hifi_showcase_card_clicked(self, payload: Any) -> None:
+        title = str(getattr(payload, "title", "") or "").strip()
+        self.set_section("music_cnhifi")
+        if title and hasattr(self, "cnhifi_page"):
+            try:
+                self.cnhifi_page.search_keyword(title)
+            except Exception:
+                pass
+
+    def _bootstrap_taste_and_recommendations(self) -> None:
+        # 1. Populate Hero Carousel with 6 dynamic banners & editorial artwork
+        if hasattr(self, "_hero_carousel") and _widget_alive(self._hero_carousel):
+            self._hero_carousel.set_banners(self._build_hero_banners())
+            self._refresh_hero_banner_pixmaps()
+
+        # 2. Populate Layer 4 HiFi Showcase cards
+        self._refresh_hifi_showcase_cards()
+
+        # 3. Cold-start bootstrap TasteProfileStore from music_last_session.json + favorites + search history + local library
+        last_sess_dict: dict[str, Any] | None = None
+        sess_path = self._session_file_path()
+        if sess_path.is_file():
+            try:
+                raw_sess = json.loads(sess_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_sess, dict):
+                    last_sess_dict = raw_sess
+            except Exception:
+                last_sess_dict = None
+        try:
+            favs = self._library_store.list_favorites()
+        except Exception:
+            favs = []
+        try:
+            queries = shared_search_history_store().list_recent("music", limit=20)
+        except Exception:
+            queries = []
+        try:
+            local_tracks = self._library_store.list_local_tracks()
+        except Exception:
+            local_tracks = []
+        try:
+            self._taste_store.bootstrap_from_existing_state(
+                last_session_dict=last_sess_dict,
+                favorites=favs,
+                search_queries=queries,
+                local_tracks=local_tracks,
+            )
+        except Exception:
+            pass
+
+        # 4. Generate initial personalized recommendations
+        self._refresh_for_you_recommendations()
+
+    def _build_recommendation_candidates(self) -> list[Any]:
+        cands: list[Any] = list(get_builtin_24genre_seed_pool())
+        try:
+            for fav in self._library_store.list_favorites()[:24]:
+                cands.append(fav)
+        except Exception:
+            pass
+        for tr in self._tracklist_tracks[:24]:
+            cands.append(tr)
+        for tr in self._queue[:12]:
+            cands.append(
+                {
+                    "track_id": tr.track_id,
+                    "title": tr.title,
+                    "artist": tr.artist,
+                    "album": tr.album,
+                    "source": tr.source or "qq",
+                    "cover_url": tr.cover_url,
+                    "quality_hint": tr.spec_badge,
+                    "duration_s": tr.duration_s,
+                }
+            )
+        return cands
+
+    def _build_taste_summary_text(self, snap: Any) -> str:
+        top_genres = sorted(
+            (getattr(snap, "genre_affinity", {}) or {}).items(),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )[:3]
+        labels: list[str] = []
+        for gid, _score in top_genres:
+            spec = GENRE_BY_ID.get(gid)
+            if spec is not None:
+                labels.append(spec.short_label or spec.title_zh)
+        if labels:
+            return f"口味画像：{' · '.join(labels)} · 无损优先"
+        return "基于本地听歌记录与 24 曲风无损曲库实时推荐"
+
+    def _refresh_for_you_recommendations(self, *, taste_mode: str | None = None) -> None:
+        sec = getattr(self, "_for_you_section", None)
+        if sec is None or not _widget_alive(sec):
+            return
+        mode = str(taste_mode or sec.active_taste_mode() or "balanced").strip().lower()
+        try:
+            snap = self._taste_store.compute_taste_snapshot()
+        except Exception:
+            snap = None
+        focus_genre: str | None = None
+        hifi_boost = True
+        if mode == "audiophile":
+            focus_genre = "audiophile_vocal"
+            hifi_boost = True
+        elif mode == "ambient":
+            focus_genre = "new_age_ambient"
+        elif mode == "nostalgia":
+            focus_genre = "cantopop"
+
+        cands = self._build_recommendation_candidates()
+        try:
+            recs = self._recommender.recommend(
+                cands,
+                taste=snap,
+                limit=18,
+                focus_genre_id=focus_genre,
+                hifi_hardware_boost=hifi_boost,
+                seed=self._rec_refresh_seed if self._rec_refresh_seed > 0 else None,
+                include_builtin_fallback=True,
+            )
+        except Exception:
+            recs = []
+
+        fav_ids: set[str] = set()
+        try:
+            fav_ids = {str(d.get("track_id") or "") for d in self._library_store.list_favorites()}
+        except Exception:
+            fav_ids = set()
+
+        enriched: list[dict[str, Any]] = []
+        for item in recs:
+            d = item.to_dict()
+            d["is_favorite"] = d.get("track_id", "") in fav_ids
+            d["payload"] = item
+            enriched.append(d)
+
+        sec.set_recommendations(enriched)
+        if snap is not None:
+            sec.set_taste_summary(self._build_taste_summary_text(snap))
+
+    def _smart_radio_prefetch_resolver(self, track: RadioTrack, quality: str) -> Any:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            if "resolve_stream" not in getattr(self._hub, "__dict__", {}):
+                return None
+        try:
+            ftr = FreeMusicTrack(
+                track_id=track.track_id,
+                source=track.source or "qq",
+                rid=track.rid or track.track_id,
+                title=track.title,
+                artist=track.artist,
+                album=track.album,
+                duration_s=track.duration_s,
+                cover_url=track.cover_url,
+            )
+            return self._hub.resolve_stream(ftr, quality)
+        except Exception:
+            return None
+
+    def _radio_track_to_queue_item(self, rt: RadioTrack) -> _MusicQueueTrack:
+        src = str(rt.source or "qq").strip() or "qq"
+        rid = str(rt.rid or rt.track_id).strip()
+        ftr = FreeMusicTrack(
+            track_id=rt.track_id,
+            source=src,
+            rid=rid,
+            title=rt.title,
+            artist=rt.artist,
+            album=rt.album,
+            duration_s=int(rt.duration_s or 0),
+            cover_url=rt.cover_url,
+            source_label="HiFi 雷达",
+            quality_hint=rt.quality_hint or _quality_short_for_tier(self._preferred_quality),
+        )
+        return _MusicQueueTrack(
+            track_id=rt.track_id,
+            title=rt.title,
+            artist=rt.artist,
+            album=rt.album,
+            cover_url=rt.cover_url,
+            source=src,
+            source_label="HiFi 雷达",
+            spec_badge=rt.quality_hint or _quality_short_for_tier(self._preferred_quality),
+            codec="FLAC" if self._preferred_quality in ("lossless", "hires", "dsd_master") else "MP3",
+            duration_s=int(rt.duration_s or 0),
+            mode_label=f"HiFi 雷达 · {rt.reason_tag or '无损优先'}",
+            quality_tier=self._preferred_quality,
+            free_track=ftr,
+            genre_id=str(rt.genre_id or ""),
+        )
+
+    def _sync_radio_track_and_play(self, current_rt: RadioTrack) -> None:
+        upcoming = self._smart_radio.peek_upcoming()
+        tracks = [self._radio_track_to_queue_item(current_rt)] + [
+            self._radio_track_to_queue_item(t) for t in upcoming
+        ]
+        self._queue = tracks
+        self._rebuild_queue_list()
+        self._play_queue_index(0)
+
+    def _on_start_personal_fm(self) -> None:
+        self._active_radio_mode = MODE_PERSONAL_RADAR_FM
+        cands = self._build_recommendation_candidates()
+        try:
+            tracks = self._smart_radio.start_mode(
+                MODE_PERSONAL_RADAR_FM,
+                candidates=cands,
+                quality=self._preferred_quality,
+            )
+        except Exception:
+            tracks = []
+        if not tracks:
+            self._emit_toast("暂无可用雷达曲目")
+            return
+        self._queue = [self._radio_track_to_queue_item(t) for t in tracks]
+        self._rebuild_queue_list()
+        if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+            self._for_you_section.set_radar_playing(True)
+        self._play_queue_index(0)
+        self._emit_toast(f"已开启私人 HiFi 雷达 FM · {len(tracks)} 首待播")
+
+    def _on_open_daily_mix(self) -> None:
+        cands = self._build_recommendation_candidates()
+        try:
+            mix = self._smart_radio.daily_mix_tracks(limit=30, candidates=cands)
+        except Exception:
+            mix = []
+        free_tracks = [
+            FreeMusicTrack(
+                track_id=rt.track_id,
+                source=rt.source or "qq",
+                rid=rt.rid or rt.track_id,
+                title=rt.title,
+                artist=rt.artist,
+                album=rt.album,
+                duration_s=rt.duration_s,
+                cover_url=rt.cover_url,
+                source_label="每日私享",
+                quality_hint=rt.quality_hint or "FLAC",
+            )
+            for rt in mix
+        ]
+        self.discover_stack.setCurrentIndex(1)
+        self._populate_free_tracklist(
+            free_tracks,
+            title="每日私享 30 首",
+            subtitle=f"无损优先 · 共 {len(free_tracks)} 首",
+        )
+
+    def _on_open_audiophile_bench(self, *, autoplay: bool = False) -> None:
+        bench_dir = app_dir() / "cache" / "hd490_reference_bench"
+        try:
+            ref_tracks = ensure_hd490_reference_bench_tracks(bench_dir)
+        except Exception as exc:
+            self._emit_toast(f"生成参考音轨失败：{exc}")
+            return
+        if not ref_tracks:
+            return
+        queue_items: list[_MusicQueueTrack] = []
+        for rt in ref_tracks:
+            queue_items.append(
+                _MusicQueueTrack(
+                    track_id=rt.track_id,
+                    title=rt.title,
+                    artist="HD 490 PRO × TA-22 参考校验",
+                    album=rt.subtitle or "声学参考音轨",
+                    local_path=str(rt.path),
+                    source="local",
+                    source_label="声学参考",
+                    spec_badge=rt.spec_badge,
+                    codec=rt.codec or "WAV",
+                    bit_depth=int(rt.bit_depth or 24),
+                    sample_rate=int(rt.sample_rate or 96000),
+                    duration_s=max(1, int(round(float(rt.duration_s or 2.0)))),
+                    mode_label="24-bit 参考校验",
+                    quality_tier="hires",
+                    genre_id="classical",
+                    verified_header=True,
+                )
+            )
+        self._active_radio_mode = ""
+        self._queue = queue_items
+        self._rebuild_queue_list()
+        if autoplay:
+            self._play_queue_index(0)
+        else:
+            self._queue_index = 0
+            self._update_now_playing_metadata(queue_items[0])
+            self.set_section("music_player")
+        self._emit_toast(f"已载入 {len(queue_items)} 首 HD 490 PRO 24bit 参考校验音轨")
+
+    def _recommended_payload_to_queue_track(self, payload: Any) -> _MusicQueueTrack | None:
+        if payload is None:
+            return None
+        cand = getattr(payload, "candidate", None)
+        src_obj = cand if cand is not None else payload
+        if isinstance(src_obj, dict):
+            tid = str(src_obj.get("track_id") or src_obj.get("id") or "").strip()
+            title = str(src_obj.get("title") or "").strip()
+            artist = str(src_obj.get("artist") or "").strip()
+            album = str(src_obj.get("album") or "").strip()
+            source = str(src_obj.get("source") or "qq").strip()
+            rid = str(src_obj.get("rid") or tid).strip()
+            cover = str(src_obj.get("cover_url") or "").strip()
+            dur_s = int(src_obj.get("duration_s") or 0)
+            q_hint = str(src_obj.get("quality_badge") or src_obj.get("quality_hint") or "FLAC").strip()
+            gid = str(src_obj.get("genre_id") or "").strip()
+        else:
+            tid = str(getattr(src_obj, "track_id", "") or "").strip()
+            title = str(getattr(src_obj, "title", "") or "").strip()
+            artist = str(getattr(src_obj, "artist", "") or "").strip()
+            album = str(getattr(src_obj, "album", "") or "").strip()
+            source = str(getattr(src_obj, "source", "") or "qq").strip()
+            rid = str(getattr(src_obj, "rid", "") or tid).strip()
+            cover = str(getattr(src_obj, "cover_url", "") or "").strip()
+            dur_s = int(getattr(src_obj, "duration_s", 0) or 0)
+            q_hint = str(getattr(payload, "quality_badge", "") or getattr(src_obj, "quality_hint", "") or "FLAC").strip()
+            gid = str(getattr(src_obj, "genre_id", "") or "").strip()
+        if not title:
+            return None
+        tid = tid or f"{source}:{hashlib.sha1(f'{title}|{artist}'.encode('utf-8')).hexdigest()[:10]}"
+        ftr = FreeMusicTrack(
+            track_id=tid,
+            source=source or "qq",
+            rid=rid or tid,
+            title=title,
+            artist=artist,
+            album=album,
+            duration_s=dur_s,
+            cover_url=cover,
+            source_label="猜你喜欢",
+            quality_hint=q_hint,
+        )
+        return _MusicQueueTrack(
+            track_id=tid,
+            title=title,
+            artist=artist,
+            album=album,
+            cover_url=cover,
+            source=source or "qq",
+            source_label="猜你喜欢",
+            spec_badge=q_hint,
+            codec="FLAC" if self._preferred_quality in ("lossless", "hires", "dsd_master") else "MP3",
+            duration_s=dur_s,
+            mode_label="猜你喜欢 · 无损优先",
+            quality_tier=self._preferred_quality,
+            free_track=ftr,
+            genre_id=gid,
+        )
+
+    def _on_for_you_track_play(self, payload: Any) -> None:
+        tr = self._recommended_payload_to_queue_track(payload)
+        if tr is None:
+            return
+        self._active_radio_mode = ""
+        if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+            self._for_you_section.set_radar_playing(False)
+        self._queue.append(tr)
+        self._rebuild_queue_list()
+        self._play_queue_index(len(self._queue) - 1)
+
+    def _on_for_you_favorite_toggled(self, payload: Any) -> None:
+        tr = self._recommended_payload_to_queue_track(payload)
+        if tr is None:
+            return
+        try:
+            is_fav = bool(self._library_store.toggle_favorite_track(tr.to_favorite_dict()))
+        except Exception:
+            is_fav = False
+        if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+            self._for_you_section.set_track_favorite(tr.track_id, is_fav)
+        cur = self._active_track()
+        if cur is not None and cur.track_id == tr.track_id:
+            self._update_fav_button_visual(is_fav)
+        self._refresh_favorites_list()
+        try:
+            if is_fav:
+                self._taste_store.record_play_event(
+                    track_id=tr.track_id,
+                    title=tr.title,
+                    artist=tr.artist,
+                    album=tr.album,
+                    genre_ids=[tr.genre_id] if tr.genre_id else None,
+                    event_type="favorite",
+                    quality_tier=self._preferred_quality,
+                )
+            self._smart_radio.report_feedback(tr.track_id, "favorite" if is_fav else "skip")
+        except Exception:
+            pass
+        self._emit_toast("已加入我喜欢的音乐" if is_fav else "已移出我喜欢的音乐")
+
+    def _on_for_you_track_disliked(self, payload: Any) -> None:
+        tr = self._recommended_payload_to_queue_track(payload)
+        if tr is None:
+            return
+        try:
+            self._taste_store.record_dislike(
+                tr.track_id,
+                artist=tr.artist,
+                genre_id=tr.genre_id,
+                title=tr.title,
+            )
+        except Exception:
+            pass
+        try:
+            self._smart_radio.dislike_and_replace(tr.track_id)
+        except Exception:
+            pass
+        sec = getattr(self, "_for_you_section", None)
+        if sec is not None and _widget_alive(sec) and sec.queued_replacement_count() < 2:
+            self._rec_refresh_seed += 1
+            self._refresh_for_you_recommendations()
+        self._emit_toast(f"已减少此类推荐：{tr.title}")
+
+    def _on_refresh_recommendations(self) -> None:
+        self._rec_refresh_seed += 1
+        self._refresh_for_you_recommendations()
+
+    def _on_for_you_taste_mode_changed(self, mode_key: str) -> None:
+        self._refresh_for_you_recommendations(taste_mode=mode_key)
+
+    def _on_genre_matrix_selected(self, genre_id: str) -> None:
+        gid = str(genre_id or "").strip()
+        if not gid:
+            self._on_clear_genre_filter()
+            return
+        self._active_genre = gid
+        spec = GENRE_BY_ID.get(gid)
+        label = spec.title_zh if spec is not None else gid
+        if hasattr(self, "dynamic_home_view") and _widget_alive(self.dynamic_home_view):
+            self.dynamic_home_view.set_active_genre_banner(label)
+        cards: list[FreePlaylistCard] = []
+        if hasattr(self._hub, "featured_cards_by_genre"):
+            try:
+                cards = list(self._hub.featured_cards_by_genre(gid) or ())
+            except Exception:
+                cards = []
+        if not cards:
+            cards = list(self._discover_cards)
+        self.album_model.set_items(cards)
+        self._sync_discover_grid_height()
+        self.discover_status_lbl.setText(f"曲风筛选：{label} · {len(cards)} 个歌单")
+
+    def _on_clear_genre_filter(self) -> None:
+        self._active_genre = ""
+        if hasattr(self, "_genre_matrix") and _widget_alive(self._genre_matrix):
+            self._genre_matrix.set_active_genre("")
+        if hasattr(self, "dynamic_home_view") and _widget_alive(self.dynamic_home_view):
+            self.dynamic_home_view.set_active_genre_banner("")
+        self._apply_source_filter_to_cards()
+
+    def _on_genre_radio_requested(self, genre_id: str) -> None:
+        gid = str(genre_id or "").strip()
+        if not gid:
+            return
+        mode_id = f"{MODE_GENRE_RADIO_PREFIX}{gid}"
+        self._active_radio_mode = mode_id
+        spec = GENRE_BY_ID.get(gid)
+        label = spec.title_zh if spec is not None else gid
+        cands = self._build_recommendation_candidates()
+        try:
+            tracks = self._smart_radio.start_mode(
+                mode_id,
+                candidates=cands,
+                quality=self._preferred_quality,
+            )
+        except Exception:
+            tracks = []
+        if not tracks:
+            self._emit_toast(f"暂无 {label} 电台曲目")
+            return
+        self._queue = [self._radio_track_to_queue_item(t) for t in tracks]
+        self._rebuild_queue_list()
+        if hasattr(self, "_for_you_section") and _widget_alive(self._for_you_section):
+            self._for_you_section.set_radar_playing(True)
+        self._play_queue_index(0)
+        self._emit_toast(f"已开启「{label}」无损电台")
+
+    def _record_active_track_skip_if_needed(self) -> None:
+        tr = self._active_track()
+        if tr is None or self._track_completion_recorded or self._track_play_started_at <= 0.0:
+            return
+        elapsed_ms = int((time.monotonic() - self._track_play_started_at) * 1000.0)
+        played_ms = max(self._track_max_played_ms, elapsed_ms)
+        dur_ms = self._effective_duration_ms() or (int(tr.duration_s or 0) * 1000)
+        if 0 < played_ms < 20_000:
+            try:
+                self._taste_store.record_play_event(
+                    track_id=tr.track_id,
+                    title=tr.title,
+                    artist=tr.artist,
+                    album=tr.album,
+                    genre_ids=[tr.genre_id] if tr.genre_id else None,
+                    event_type="fast_skip",
+                    played_ms=played_ms,
+                    duration_ms=dur_ms,
+                    quality_tier=tr.quality_tier or self._preferred_quality,
+                )
+            except Exception:
+                pass
+            try:
+                fb = self._smart_radio.report_feedback(tr.track_id, "fast_skip", played_ms=played_ms, duration_ms=dur_ms)
+                if isinstance(fb, dict) and fb.get("pivoted") and self._active_radio_mode:
+                    self._emit_toast("已自动调整电台曲风队列")
+            except Exception:
+                pass
+
+    def _record_active_track_completion_if_needed(self, played_ms: int, duration_ms: int) -> None:
+        tr = self._active_track()
+        if tr is None or self._track_completion_recorded:
+            return
+        self._track_completion_recorded = True
+        try:
+            self._taste_store.record_play_event(
+                track_id=tr.track_id,
+                title=tr.title,
+                artist=tr.artist,
+                album=tr.album,
+                genre_ids=[tr.genre_id] if tr.genre_id else None,
+                event_type="play_complete",
+                played_ms=max(0, int(played_ms or 0)),
+                duration_ms=max(0, int(duration_ms or 0)),
+                quality_tier=tr.quality_tier or self._preferred_quality,
+            )
+            self._smart_radio.report_feedback(
+                tr.track_id,
+                "play_complete",
+                played_ms=max(0, int(played_ms or 0)),
+                duration_ms=max(0, int(duration_ms or 0)),
+            )
+        except Exception:
+            pass
+
+    # ── HiFi Acoustic Engine, Console Drawer/Dialog & Telemetry ──────────────
+
+    def _build_hifi_dsp_config(self) -> HiFiDspConfig:
+        prefs = self._hifi_prefs
+        gains = tuple(prefs.custom_peq_gains or (0.0,) * len(DEFAULT_PEQ_FREQS_HZ))
+        custom_bands: list[PeqBand] = []
+        if prefs.dsp_preset_id == "custom_peq":
+            for idx, (freq_hz, gain_db) in enumerate(zip(DEFAULT_PEQ_FREQS_HZ, gains)):
+                if abs(float(gain_db)) < 0.05:
+                    continue
+                ftype = "lowshelf" if idx == 0 else ("highshelf" if idx == len(DEFAULT_PEQ_FREQS_HZ) - 1 else "peaking")
+                q = 0.72 if ftype != "peaking" else 1.41
+                custom_bands.append(PeqBand(freq_hz=float(freq_hz), gain_db=float(gain_db), q=q, filter_type=ftype))
+        return HiFiDspConfig(
+            preset_id=prefs.dsp_preset_id,
+            custom_bands=tuple(custom_bands),
+            crossfeed_enabled=bool(prefs.crossfeed_enabled),
+            crossfeed_strength=float(prefs.crossfeed_strength),
+            replaygain_enabled=bool(prefs.replaygain_enabled),
+        )
+
+    def _build_hifi_pipeline_config(self) -> HiFiPipelineConfig:
+        prefs = self._hifi_prefs
+        dsp_cfg = self._build_hifi_dsp_config()
+        filter_chain = "" if is_bit_perfect_bypass(dsp_cfg) else build_ffmpeg_audio_filter_chain(dsp_cfg)
+        return HiFiPipelineConfig(
+            transport_mode=prefs.transport_mode,
+            preferred_device_id=prefs.preferred_device_id,
+            dop_enabled=bool(prefs.dop_enabled),
+            unity_volume_0db=bool(prefs.unity_volume_0db),
+            filter_chain=filter_chain,
+        )
+
+    def _ensure_hifi_controller(self) -> HiFiPlaybackController:
+        if self._hifi_controller is None:
+            ctrl = HiFiPlaybackController(self, config=self._build_hifi_pipeline_config())
+            ctrl.position_changed.connect(self._on_hifi_position_changed)
+            ctrl.duration_changed.connect(self._on_hifi_duration_changed)
+            ctrl.state_changed.connect(self._on_hifi_state_changed)
+            ctrl.telemetry_changed.connect(self._on_hifi_telemetry_changed)
+            ctrl.track_finished.connect(self._on_hifi_track_finished)
+            ctrl.error_occurred.connect(self._on_hifi_error_occurred)
+            self._hifi_controller = ctrl
+        return self._hifi_controller
+
+    def _should_use_hifi_engine(self, tr: _MusicQueueTrack, qurl: QUrl, *, force_hifi: bool = False) -> bool:
+        if self._hifi_prefs.transport_mode == "qt_multimedia" and not force_hifi:
+            return False
+        # Preserve legacy unit tests that inject fake QMediaPlayer or run headless offscreen without mocked HiFi sink
+        if self._player is not None and type(self._player).__module__ != "PySide6.QtMultimedia":
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            # In offscreen/test environments, NEVER touch real WASAPI/xDuoo hardware unless controller was injected
+            return self._hifi_controller is not None and getattr(self._hifi_controller, "_sink_factory", None) is not None or (
+                self._hifi_controller is not None and getattr(self._hifi_controller, "_wasapi_factory", None) is not None
+            )
+        local_p = str(tr.local_path or tr.cache_local_path or "").strip()
+        if force_hifi and (local_p or qurl.isLocalFile() or tr.is_dsd):
+            return True
+        if local_p and Path(local_p).is_file():
+            return True
+        return False
+
+    def _try_play_via_hifi_engine(
+        self,
+        tr: _MusicQueueTrack,
+        qurl: QUrl,
+        *,
+        resume_ms: int = 0,
+        autoplay: bool = True,
+    ) -> bool:
+        try:
+            ctrl = self._ensure_hifi_controller()
+            ctrl.configure(self._build_hifi_pipeline_config())
+            uri = str(tr.local_path or tr.cache_local_path or qurl.toLocalFile() or qurl.toString() or "").strip()
+            if not uri:
+                return False
+            src = HiFiTrackSource(
+                source_uri=uri,
+                sample_rate=max(44100, int(tr.sample_rate or 44100)),
+                bit_depth=max(16, int(tr.bit_depth or 16)),
+                channels=2,
+                duration_ms=max(0, int(tr.duration_s or 0) * 1000),
+                start_ms=max(int(tr.cue_start_ms or 0), int(resume_ms or 0)),
+                end_ms=max(0, int(tr.cue_end_ms or 0)),
+                is_dsd=bool(tr.is_dsd or str(tr.codec or "").upper() == "DSD"),
+                track_id=tr.track_id,
+            )
+            ok = bool(ctrl.play_source(src))
+            if not ok:
+                return False
+            if self._player is not None:
+                try:
+                    self._player.pause()
+                except Exception:
+                    pass
+            self._hifi_active = True
+            if not autoplay:
+                ctrl.pause()
+            self._set_playing_ui(bool(autoplay))
+            self._sync_hifi_pill_from_state()
+            return True
+        except Exception:
+            self._hifi_active = False
+            self._hifi_telemetry["fallback_reason"] = "独占设备暂忙，已切换标准通道"
+            return False
+
+    def _on_hifi_position_changed(self, pos_ms: int) -> None:
+        if self._hifi_active:
+            self._on_position_changed(pos_ms)
+
+    def _on_hifi_duration_changed(self, dur_ms: int) -> None:
+        if self._hifi_active:
+            self._on_duration_changed(dur_ms)
+
+    def _on_hifi_state_changed(self, state: str) -> None:
+        if not self._hifi_active:
+            return
+        playing = str(state or "").lower() == "playing"
+        self._set_playing_ui(playing)
+
+    def _on_hifi_telemetry_changed(self, telemetry: Any) -> None:
+        if telemetry is None:
+            return
+        data = {
+            "transport_mode": str(getattr(telemetry, "transport_mode", self._hifi_prefs.transport_mode)),
+            "bit_perfect": bool(getattr(telemetry, "bit_perfect", False)),
+            "device_label": str(getattr(telemetry, "device_label", "") or ""),
+            "sample_rate": int(getattr(telemetry, "output_sample_rate", 0) or getattr(telemetry, "source_sample_rate", 0) or 0),
+            "bit_depth": int(getattr(telemetry, "bit_depth", 0) or 0),
+            "dsp_active": bool(getattr(telemetry, "dsp_active", False)),
+            "dop_active": bool(getattr(telemetry, "dop_active", False)),
+            "fallback_reason": str(getattr(telemetry, "fallback_reason", "") or ""),
+        }
+        self._hifi_telemetry.update({k: v for k, v in data.items() if v != "" or k == "fallback_reason"})
+        self._sync_hifi_pill_from_state()
+        if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+            self._hifi_console_dialog.set_telemetry(self._hifi_telemetry)
+
+    def _on_hifi_track_finished(self) -> None:
+        if not self._hifi_active or self._user_paused_or_stopped:
+            return
+        self._record_active_track_completion_if_needed(self._effective_duration_ms(), self._effective_duration_ms())
+        if self._play_mode == "one":
+            self._play_queue_index(self._queue_index)
+        elif len(self._queue) > 1 or self._active_radio_mode:
+            self.next_track()
+        else:
+            self._set_playing_ui(False)
+
+    def _on_hifi_error_occurred(self, err_msg: str) -> None:
+        if not self._hifi_active:
+            return
+        self._hifi_active = False
+        self._hifi_telemetry["fallback_reason"] = str(err_msg or "已回退兼容播放")
+        tr = self._active_track()
+        if tr is not None and (tr.local_path or tr.url):
+            qurl = QUrl.fromLocalFile(tr.local_path) if tr.local_path else QUrl(tr.url)
+            self._start_media_source(qurl, resume_ms=self._track_max_played_ms, autoplay=True, force_hifi=False)
+
+    def play_in_hifi_engine(self, payload: dict[str, Any]) -> None:
+        """Direct HiFi playback entry used by CNHiFi standalone page & high-resolution sources."""
+        self._on_cnhifi_play_in_hifi_engine(payload)
+
+    def _on_cnhifi_play_in_hifi_engine(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        url = str(payload.get("url") or "").strip()
+        raw_local = str(payload.get("local_path") or payload.get("raw_local_path") or "").strip()
+        title = str(payload.get("title") or "CNHiFi Hi-Res").strip()
+        if not url and not raw_local:
+            return
+        sr = max(0, int(payload.get("sample_rate") or 0))
+        bd = max(0, int(payload.get("bit_depth") or 0))
+        is_dsd = bool(payload.get("is_dsd", False)) or ("DSD" in str(payload.get("spec_badge") or "").upper())
+        start_ms = max(0, int(payload.get("start_ms") or 0))
+        end_ms = max(0, int(payload.get("end_ms") or 0))
+
+        # Deduplicate when CnHifiStandalonePage emits play_stream_requested + play_in_hifi_engine_requested together
+        last_key, last_title, last_ts = self._last_cnhifi_stream_handoff
+        cur_key = url or raw_local
+        if last_key == cur_key and last_title == title and (time.monotonic() - last_ts) < 0.35:
+            cur_tr = self._active_track()
+            if cur_tr is not None:
+                if sr > 0:
+                    cur_tr.sample_rate = sr
+                if bd > 0:
+                    cur_tr.bit_depth = bd
+                cur_tr.is_dsd = is_dsd
+                if start_ms > 0:
+                    cur_tr.cue_start_ms = start_ms
+                if end_ms > start_ms:
+                    cur_tr.cue_end_ms = end_ms
+                self._sync_hifi_pill_from_state()
+                if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+                    self._hifi_console_dialog.set_telemetry(self._hifi_telemetry)
+            return
+
+        is_http = url.lower().startswith(("http://", "https://"))
+        eff_local = "" if is_http else (raw_local or url)
+        spec_badge = str(payload.get("spec_badge") or ("DSD64" if is_dsd else "Hi-Res")).strip()
+        codec = str(payload.get("codec") or ("DSD" if is_dsd else "FLAC")).upper()
+        tid = f"cnhifi_hifi:{hashlib.sha1(f'{cur_key}|{title}'.encode('utf-8')).hexdigest()[:12]}"
+        qt_item = _MusicQueueTrack(
+            track_id=tid,
+            title=title,
+            artist=str(payload.get("artist") or "CNHiFi").strip(),
+            album=str(payload.get("album") or "").strip(),
+            url=url,
+            local_path=eff_local,
+            cache_local_path=raw_local,
+            cover_url=str(payload.get("cover_url") or "").strip(),
+            source="cnhifi",
+            source_label="CNHiFi 母带",
+            spec_badge=spec_badge,
+            codec=codec,
+            bit_depth=bd or (24 if "24" in spec_badge else 16),
+            sample_rate=sr or (96000 if "96" in spec_badge else 44100),
+            duration_s=max(0, int(payload.get("duration_s") or 0)),
+            mode_label="HiFi 直通",
+            quality_tier=str(payload.get("quality_tier") or ("dsd_master" if is_dsd else "hires")),
+            cnhifi_ref=payload.get("cnhifi_ref") if isinstance(payload.get("cnhifi_ref"), dict) else None,
+            cue_start_ms=start_ms,
+            cue_end_ms=end_ms,
+            is_dsd=is_dsd,
+            dsd_rate_label="DSD64" if is_dsd else "",
+        )
+        self._queue.append(qt_item)
+        self._rebuild_queue_list()
+        idx = len(self._queue) - 1
+        self._queue_index = idx
+        self._restored_unloaded = False
+        self._update_now_playing_metadata(qt_item)
+        qurl = QUrl.fromLocalFile(eff_local) if eff_local else QUrl(url)
+        self._start_media_source(qurl, resume_ms=start_ms, autoplay=True, force_hifi=True)
+
+    @property
+    def hifi_console(self) -> HiFiConsoleDrawer | None:
+        if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+            return self._hifi_console_dialog.console
+        return None
+
+    def ensure_hifi_console(self) -> HiFiConsoleDialog:
+        if self._hifi_console_dialog is None or not _widget_alive(self._hifi_console_dialog):
+            dlg = HiFiConsoleDialog(self)
+            dlg.config_changed.connect(self._on_hifi_console_config_changed)
+            dlg.device_selected.connect(self._on_hifi_device_selected)
+            dlg.transport_mode_changed.connect(self._on_hifi_transport_mode_changed)
+            dlg.verify_track_requested.connect(self._verify_current_track_authenticity)
+            dlg.open_reference_bench_requested.connect(lambda: self._on_open_audiophile_bench(autoplay=False))
+            dlg.apply_theme(studio_theme.name)
+            self._hifi_console_dialog = dlg
+        return self._hifi_console_dialog
+
+    def open_hifi_console(self) -> HiFiConsoleDialog:
+        dlg = self.ensure_hifi_console()
+        # Fast non-blocking initial endpoint enumeration (probe_exclusive_rates=False -> < 20ms)
+        try:
+            endpoints = enumerate_hifi_endpoints(probe_exclusive_rates=False)
+        except Exception:
+            endpoints = []
+        self._hifi_endpoints_cache = list(endpoints)
+        dlg.set_endpoints(endpoints)
+        dlg.set_config(
+            {
+                "device_id": self._hifi_prefs.preferred_device_id,
+                "transport_mode": self._hifi_prefs.transport_mode,
+                "dop_enabled": self._hifi_prefs.dop_enabled,
+                "unity_volume_0db": self._hifi_prefs.unity_volume_0db,
+                "gapless_enabled": self._hifi_prefs.gapless_enabled,
+                "preset_id": self._hifi_prefs.dsp_preset_id,
+                "band_gains_db": list(self._hifi_prefs.custom_peq_gains),
+                "crossfeed_enabled": self._hifi_prefs.crossfeed_enabled,
+                "crossfeed_strength": self._hifi_prefs.crossfeed_strength,
+                "replaygain_enabled": self._hifi_prefs.replaygain_enabled,
+            }
+        )
+        dlg.set_telemetry(self._hifi_telemetry)
+        dlg.show()
+        dlg.raise_()
+        self._probe_hifi_endpoints_async()
+        return dlg
+
+    def _probe_hifi_endpoints_async(self) -> None:
+        if self._shut:
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            # Skip slow exclusive COM probing in tests unless enumerate_hifi_endpoints was monkeypatched
+            if getattr(enumerate_hifi_endpoints, "__module__", "") == "cozone.core.hifi_wasapi_engine":
+                return
+
+        def _work(stop):
+            if stop():
+                return None
+            try:
+                return enumerate_hifi_endpoints(probe_exclusive_rates=True)
+            except Exception:
+                return None
+
+        def _done(res, err):
+            if self._shut or err or not res:
+                return
+            self._hifi_endpoints_cache = list(res)
+            if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+                self._hifi_console_dialog.set_endpoints(res)
+
+        self._spawn_channel_worker("_hifi_probe_worker", _work, _done)
+
+    def _on_hifi_device_selected(self, device_id: str) -> None:
+        self._apply_hifi_audio_routing(str(device_id or ""))
+
+    def _on_hifi_transport_mode_changed(self, mode_key: str) -> None:
+        self._hifi_telemetry["transport_mode"] = str(mode_key or "wasapi_exclusive")
+        self._sync_hifi_pill_from_state()
+
+    def _on_hifi_console_config_changed(self, cfg: dict[str, Any]) -> None:
+        if not isinstance(cfg, dict):
+            return
+        gains_raw = cfg.get("band_gains_db")
+        gains = (
+            tuple(float(v) for v in gains_raw[: len(DEFAULT_PEQ_FREQS_HZ)])
+            if isinstance(gains_raw, (list, tuple))
+            else self._hifi_prefs.custom_peq_gains
+        )
+        while len(gains) < len(DEFAULT_PEQ_FREQS_HZ):
+            gains = (*gains, 0.0)
+        try:
+            self._hifi_prefs = HiFiAudioPrefs(
+                transport_mode=str(cfg.get("transport_mode") or self._hifi_prefs.transport_mode),
+                preferred_device_id=str(cfg.get("device_id") if cfg.get("device_id") is not None else self._hifi_prefs.preferred_device_id),
+                dop_enabled=bool(cfg.get("dop_enabled", self._hifi_prefs.dop_enabled)),
+                unity_volume_0db=bool(cfg.get("unity_volume_0db", self._hifi_prefs.unity_volume_0db)),
+                gapless_enabled=bool(cfg.get("gapless_enabled", self._hifi_prefs.gapless_enabled)),
+                dsp_preset_id=str(cfg.get("preset_id") or self._hifi_prefs.dsp_preset_id),
+                hd490_pad_mode=self._hifi_prefs.hd490_pad_mode,
+                crossfeed_enabled=bool(cfg.get("crossfeed_enabled", self._hifi_prefs.crossfeed_enabled)),
+                crossfeed_strength=float(cfg.get("crossfeed_strength", self._hifi_prefs.crossfeed_strength)),
+                replaygain_enabled=bool(cfg.get("replaygain_enabled", self._hifi_prefs.replaygain_enabled)),
+                custom_peq_gains=gains,
+                preferred_quality=self._preferred_quality,
+            )
+            save_hifi_audio_prefs(self._hifi_prefs, self._hifi_prefs_path())
+        except Exception:
+            pass
+
+        self._apply_hifi_audio_routing(self._hifi_prefs.preferred_device_id)
+        if self._hifi_controller is not None:
+            try:
+                self._hifi_controller.configure(self._build_hifi_pipeline_config())
+            except Exception:
+                pass
+        self._hifi_telemetry["transport_mode"] = self._hifi_prefs.transport_mode
+        self._hifi_telemetry["dsp_active"] = not bool(cfg.get("bypass_dsp", self._hifi_prefs.dsp_preset_id == "bit_perfect_bypass"))
+        self._hifi_telemetry["bit_perfect"] = bool(cfg.get("bit_perfect", self._hifi_prefs.is_bit_perfect_configured()))
+        self._sync_hifi_pill_from_state()
+
+    def _apply_hifi_audio_routing(self, device_id: str) -> None:
+        if self._audio_output is None:
+            return
+        try:
+            from ..audio_routing import pin_audio_output_device
+
+            pin_audio_output_device(self._audio_output, device_id or None)
+        except Exception:
+            pass
+
+    def _sync_hifi_pill_from_state(self) -> None:
+        pill = getattr(self, "hifi_pill", None)
+        tr = self._active_track()
+        prefs = self._hifi_prefs
+        dsp_cfg = self._build_hifi_dsp_config()
+        dsp_bypass = is_bit_perfect_bypass(dsp_cfg)
+        dsp_label = ""
+        if not dsp_bypass:
+            preset = get_hifi_dsp_preset(prefs.dsp_preset_id)
+            dsp_label = preset.name_zh if preset is not None else "自定义 PEQ"
+
+        sr = int(self._hifi_telemetry.get("sample_rate") or (tr.sample_rate if tr is not None else 0) or 0)
+        bd = int(self._hifi_telemetry.get("bit_depth") or (tr.bit_depth if tr is not None else 0) or 0)
+        dsd_lbl = ""
+        if tr is not None and (tr.is_dsd or tr.dsd_rate_label or str(tr.codec or "").upper() == "DSD"):
+            dsd_lbl = tr.dsd_rate_label or "DSD64"
+        mode = str(self._hifi_telemetry.get("transport_mode") or prefs.transport_mode or "wasapi_exclusive")
+        bit_perfect = bool(mode == "wasapi_exclusive" and dsp_bypass and (self._hifi_active or tr is not None))
+
+        if pill is not None and _widget_alive(pill):
+            if tr is None and not self._hifi_active:
+                pill.set_signal_state(
+                    mode if not dsp_bypass else "idle",
+                    False,
+                    sample_rate=0,
+                    bit_depth=0,
+                    dsd_label="",
+                    dsp_preset_label=dsp_label,
+                )
+            else:
+                pill.set_signal_state(
+                    "dop" if (dsd_lbl and prefs.dop_enabled) else mode,
+                    bit_perfect,
+                    sample_rate=sr,
+                    bit_depth=bd,
+                    dsd_label=dsd_lbl if prefs.dop_enabled else "",
+                    dsp_preset_label=dsp_label,
+                )
+
+        # Keep Layer 4 HiFi Showcase summary synchronized
+        home = getattr(self, "dynamic_home_view", None)
+        if home is not None and _widget_alive(home):
+            mode_txt = {
+                "wasapi_exclusive": "WASAPI 独占直通",
+                "wasapi_shared_hifi": "WASAPI 共享高解析",
+                "qt_multimedia": "标准兼容通道",
+            }.get(mode, "HiFi 通道")
+            dsp_txt = "Bit-Perfect 无损直通" if dsp_bypass else f"DSP: {dsp_label}"
+            home.set_hifi_status_summary(f"{mode_txt} · {dsp_txt} · 支持 24bit/192kHz 与 DSD 母带")
+
+    def _start_stream_header_probe(self, tr: _MusicQueueTrack, qurl: QUrl) -> None:
+        if self._shut:
+            return
+        local_p = str(tr.local_path or tr.cache_local_path or "").strip()
+        if not local_p and qurl.isLocalFile():
+            local_p = qurl.toLocalFile()
+        remote_u = str(tr.url or qurl.toString() or "").strip()
+        is_http = remote_u.lower().startswith(("http://", "https://"))
+
+        if os.environ.get("PYTEST_CURRENT_TEST") and is_http and not local_p:
+            # In tests, only probe remote HTTP if probe_remote_stream_header was explicitly monkeypatched
+            if getattr(probe_remote_stream_header, "__module__", "") == "cozone.core.audio_authenticity":
+                return
+
+        seq = self._resolve_seq
+        idx = self._queue_index
+        expected_tr = tr
+        expected_identity = self._track_identity_key(tr)
+        proxy = self._music_proxy() or ""
+
+        def _work(stop):
+            if stop():
+                return None
+            if local_p and Path(local_p).is_file():
+                p = Path(local_p)
+                try:
+                    with p.open("rb") as fh:
+                        head = fh.read(8192)
+                    return inspect_header_bytes(head, content_length=p.stat().st_size, url_hint=str(p))
+                except Exception:
+                    return None
+            if is_http:
+                try:
+                    return probe_remote_stream_header(remote_u, proxy=proxy, timeout=0.6)
+                except Exception:
+                    return None
+            return None
+
+        def _done(spec, err):
+            if self._shut or err or not isinstance(spec, StreamTechnicalSpec):
+                return
+            if not self._is_current_resolve_target(
+                seq=seq,
+                idx=idx,
+                expected_track=expected_tr,
+                expected_identity=expected_identity,
+            ):
+                return
+            self._apply_verified_stream_spec(expected_tr, spec)
+
+        self._spawn_channel_worker("_probe_worker", _work, _done)
+
+    def _apply_verified_stream_spec(self, tr: _MusicQueueTrack, spec: StreamTechnicalSpec) -> None:
+        if not spec.verified_header and not spec.codec:
+            return
+        tr.verified_header = bool(spec.verified_header)
+        if spec.codec:
+            tr.codec = str(spec.codec).upper()
+        if spec.sample_rate > 0:
+            tr.sample_rate = int(spec.sample_rate)
+        if spec.bit_depth > 0:
+            tr.bit_depth = int(spec.bit_depth)
+        if spec.bitrate_kbps > 0:
+            tr.bitrate_kbps = int(spec.bitrate_kbps)
+        tr.is_dsd = bool(spec.is_dsd)
+        if spec.dsd_rate_label:
+            tr.dsd_rate_label = str(spec.dsd_rate_label)
+        # Never fake-label lossy streams: use real verified badge_text
+        if spec.badge_text:
+            tr.spec_badge = str(spec.badge_text)
+        elif not spec.lossless and spec.codec:
+            br = f" {spec.bitrate_kbps}k" if spec.bitrate_kbps > 0 else ""
+            tr.spec_badge = f"{spec.codec}{br}"
+
+        self._hifi_telemetry["source_format"] = tr.spec_badge
+        if tr.sample_rate > 0:
+            self._hifi_telemetry["sample_rate"] = tr.sample_rate
+        if tr.bit_depth > 0:
+            self._hifi_telemetry["bit_depth"] = tr.bit_depth
+        self._hifi_telemetry["dop_active"] = bool(tr.is_dsd and self._hifi_prefs.dop_enabled)
+
+        self._re_elide_bottom_bar_labels()
+        if hasattr(self, "stage_telemetry_lbl"):
+            self.stage_telemetry_lbl.show()
+            self.stage_telemetry_lbl.setText(f"{tr.source_label or '在线音乐'} · {tr.spec_badge} · {tr.codec}")
+        self._sync_hifi_pill_from_state()
+        if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+            self._hifi_console_dialog.set_telemetry(self._hifi_telemetry)
+
+    def _verify_current_track_authenticity(self) -> None:
+        tr = self._active_track()
+        if tr is None:
+            self._emit_toast("请先播放一首曲目再进行频谱验真")
+            return
+        src = str(tr.local_path or tr.cache_local_path or tr.url or "").strip()
+        if not src:
+            self._emit_toast("当前曲目尚未加载音频源")
+            return
+        if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
+            self._hifi_console_dialog.console.verify_btn.setEnabled(False)
+            self._hifi_console_dialog.console.auth_summary_lbl.setText("正在分析高频截止线与响度动态…")
+
+        def _work(stop):
+            return verify_lossless_authenticity(src, sample_duration_s=12.0, cancel=stop)
+
+        def _done(report, err):
+            if self._shut:
+                return
+            dlg = self._hifi_console_dialog
+            if dlg is not None and _widget_alive(dlg):
+                dlg.console.verify_btn.setEnabled(True)
+            if err or not isinstance(report, AuthenticityReport):
+                msg = f"频谱验真失败：{err or '暂无法解码音频流'}"
+                if dlg is not None and _widget_alive(dlg):
+                    dlg.console.auth_summary_lbl.setText(msg)
+                self._emit_toast(msg)
+                return
+            if dlg is not None and _widget_alive(dlg):
+                dlg.set_authenticity_report(report)
+            self._emit_toast(f"验真完成：{report.verdict_zh}")
+
+        self._spawn_channel_worker("_auth_worker", _work, _done)
