@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import html
 from html.parser import HTMLParser
 import re
-from typing import Iterable
+from typing import Any, Iterable
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
@@ -145,6 +145,10 @@ class AudiophileRadioStation:
     @property
     def spec_badge(self) -> str:
         return self.encoding
+
+    @property
+    def audio_spec(self) -> dict[str, Any]:
+        return cnhifi_item_audio_spec(self)
 
     @property
     def source_url(self) -> str:
@@ -771,6 +775,295 @@ def _parse_html(raw: bytes) -> tuple[_Node, list[str], str]:
     return root, scripts, text
 
 
+_DSD_MULT_HZ: dict[int, int] = {
+    64: 2_822_400,
+    128: 5_644_800,
+    256: 11_289_600,
+    512: 22_579_200,
+    1024: 45_158_400,
+}
+_DSD_TIER_RE = re.compile(r"(?<![A-Za-z0-9])DSD\s*[-_/]?\s*(64|128|256|512|1024)?(?![A-Za-z0-9])", re.I)
+_DSD_FORMAT_RE = re.compile(r"(?<![A-Za-z0-9])(DSF|DFF|SACD)(?![A-Za-z0-9])", re.I)
+_DSD_MHZ_RE = re.compile(r"(?<![0-9])(\d+(?:\.\d+)?)\s*MHz(?![A-Za-z0-9])", re.I)
+_DSD_KHZ_RE = re.compile(
+    r"(?<![0-9])(2822(?:\.4)?|5644(?:\.8)?|11289(?:\.6)?|22579(?:\.2)?)\s*k(?:hz)?(?![A-Za-z0-9])",
+    re.I,
+)
+_PCM_BIT_DEPTH_RE = re.compile(r"(?<![0-9])(16|24|32)\s*[-_]?\s*bit(?![A-Za-z])", re.I)
+_PCM_KHZ_STD_RE = re.compile(
+    r"(?<![0-9])(44\.1|48|88\.2|96|176\.4|192|352\.8|384|705\.6|768)\s*k(?:hz)?(?![A-Za-z0-9])",
+    re.I,
+)
+_PCM_KHZ_ANY_RE = re.compile(r"(?<![0-9])(\d+(?:\.\d+)?)\s*kHz(?![A-Za-z0-9])", re.I)
+_PCM_COMPACT_BR_RE = re.compile(
+    r"(?<![0-9])(?P<bits>16|24|32)\s*[/\-_·]\s*(?P<khz>44\.1|48|88\.2|96|176\.4|192|352\.8|384)(?:\s*k(?:hz)?)?(?![0-9])",
+    re.I,
+)
+_PCM_COMPACT_RB_RE = re.compile(
+    r"(?<![0-9])(?P<khz>44\.1|48|88\.2|96|176\.4|192|352\.8|384)\s*(?:k(?:hz)?)?\s*[/\-_·]\s*(?P<bits>16|24|32)(?:\s*bit)?(?![0-9])",
+    re.I,
+)
+_PCM_DXD_RE = re.compile(r"(?<![A-Za-z0-9])DXD(?![A-Za-z0-9])", re.I)
+_CODEC_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(FLAC|WAV|WAVE|APE|ALAC|AIFF|AIF|MQA|MP3|AAC|OGG|OPUS|M4A)(?![A-Za-z0-9])",
+    re.I,
+)
+_CD_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(SHM-?CD|XRCD\d*|HQCD|K2HD|UHQCD|BLU-?SPEC|CD)(?![A-Za-z0-9])", re.I)
+
+
+def _format_khz_badge(sample_rate_hz: int) -> str:
+    khz = float(sample_rate_hz) / 1000.0
+    if abs(khz - round(khz)) < 0.05:
+        return f"{int(round(khz))}kHz"
+    return f"{khz:.1f}kHz"
+
+
+def _dsd_mult_from_hz(sample_rate_hz: int) -> int:
+    if sample_rate_hz >= 44_000_000:
+        return 1024
+    if sample_rate_hz >= 22_000_000:
+        return 512
+    if sample_rate_hz >= 11_000_000:
+        return 256
+    if sample_rate_hz >= 5_000_000:
+        return 128
+    if sample_rate_hz >= 2_500_000:
+        return 64
+    return 0
+
+
+def extract_cnhifi_audio_spec(title: str, subtitle: str = "") -> dict[str, Any]:
+    """Extract normalized Hi-Res/DSD/CD spec metadata from a CNHiFi title and optional subtitle.
+
+    Returns a dictionary containing:
+    - ``spec_tier``: ``"dsd"`` | ``"hires_24bit"`` | ``"lossless_cd"``
+    - ``spec_badge``: concise badge (e.g. ``"DSD128"``, ``"DSD64"``, ``"24bit/192kHz"``, ``"24bit/96kHz"``, ``"FLAC"``, ``"WAV"``)
+    - ``sample_rate_hz``: integer sample rate in Hz
+    - ``bit_depth``: integer bit depth (``1`` for DSD, ``24``/``32`` for Hi-Res PCM, ``16`` for CD)
+    - ``is_dsd``: boolean indicating DSD/SACD material
+    - ``codec``: normalized lowercase codec token (e.g. ``"dsd"``, ``"flac"``, ``"wav"``, ``""``)
+    """
+    t_clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    s_clean = re.sub(r"\s+", " ", str(subtitle or "")).strip()
+    combined = f"{t_clean} {s_clean}".strip()
+
+    # 1. Detect DSD / SACD / DSF / DFF and MHz rates
+    dsd_mult = 0
+    has_dsd_marker = False
+    has_sacd_marker = False
+    for m in _DSD_TIER_RE.finditer(combined):
+        has_dsd_marker = True
+        if m.group(1):
+            dsd_mult = max(dsd_mult, int(m.group(1)))
+    for m in _DSD_FORMAT_RE.finditer(combined):
+        has_dsd_marker = True
+        if m.group(1).upper() == "SACD":
+            has_sacd_marker = True
+
+    mhz_hz = 0
+    for m in _DSD_MHZ_RE.finditer(combined):
+        try:
+            mhz = float(m.group(1))
+        except ValueError:
+            continue
+        if 2.5 <= mhz <= 50.0:
+            has_dsd_marker = True
+            cand_mult = _dsd_mult_from_hz(int(round(mhz * 1_000_000.0)))
+            if cand_mult:
+                dsd_mult = max(dsd_mult, cand_mult)
+                mhz_hz = max(mhz_hz, _DSD_MULT_HZ[cand_mult])
+    for m in _DSD_KHZ_RE.finditer(combined):
+        try:
+            khz = float(m.group(1))
+        except ValueError:
+            continue
+        has_dsd_marker = True
+        cand_mult = _dsd_mult_from_hz(int(round(khz * 1000.0)))
+        if cand_mult:
+            dsd_mult = max(dsd_mult, cand_mult)
+            mhz_hz = max(mhz_hz, _DSD_MULT_HZ[cand_mult])
+
+    if has_dsd_marker:
+        if dsd_mult in _DSD_MULT_HZ:
+            hz = _DSD_MULT_HZ[dsd_mult]
+            badge = f"DSD{dsd_mult}"
+        elif mhz_hz > 0:
+            inferred = _dsd_mult_from_hz(mhz_hz)
+            hz = _DSD_MULT_HZ.get(inferred, mhz_hz)
+            badge = f"DSD{inferred}" if inferred else "DSD"
+        elif has_sacd_marker:
+            hz = _DSD_MULT_HZ[64]
+            badge = "DSD64"
+        else:
+            hz = _DSD_MULT_HZ[64]
+            badge = "DSD"
+        return {
+            "spec_tier": "dsd",
+            "spec_badge": badge,
+            "sample_rate_hz": int(hz),
+            "bit_depth": 1,
+            "is_dsd": True,
+            "codec": "dsd",
+        }
+
+    # 2. Detect PCM codec, bit depth, and sample rate
+    codec = ""
+    m_codec = _CODEC_TOKEN_RE.search(combined)
+    if m_codec:
+        raw_c = m_codec.group(1).lower()
+        if raw_c == "wave":
+            codec = "wav"
+        elif raw_c == "aif":
+            codec = "aiff"
+        else:
+            codec = raw_c
+
+    bit_depth = 0
+    sample_rate_hz = 0
+
+    for m in _PCM_COMPACT_BR_RE.finditer(combined):
+        bit_depth = max(bit_depth, int(m.group("bits")))
+        sample_rate_hz = max(sample_rate_hz, int(round(float(m.group("khz")) * 1000.0)))
+    for m in _PCM_COMPACT_RB_RE.finditer(combined):
+        bit_depth = max(bit_depth, int(m.group("bits")))
+        sample_rate_hz = max(sample_rate_hz, int(round(float(m.group("khz")) * 1000.0)))
+
+    for m in _PCM_BIT_DEPTH_RE.finditer(combined):
+        bit_depth = max(bit_depth, int(m.group(1)))
+
+    for m in _PCM_KHZ_STD_RE.finditer(combined):
+        sample_rate_hz = max(sample_rate_hz, int(round(float(m.group(1)) * 1000.0)))
+    if sample_rate_hz <= 0:
+        for m in _PCM_KHZ_ANY_RE.finditer(combined):
+            try:
+                val = float(m.group(1))
+            except ValueError:
+                continue
+            if 8.0 <= val <= 768.0:
+                sample_rate_hz = max(sample_rate_hz, int(round(val * 1000.0)))
+
+    if _PCM_DXD_RE.search(combined):
+        bit_depth = max(bit_depth, 24)
+        sample_rate_hz = max(sample_rate_hz, 352_800)
+
+    # 3. Classify Hi-Res 24bit+ vs CD Lossless
+    if bit_depth >= 24 or sample_rate_hz >= 88_200:
+        eff_bits = bit_depth if bit_depth >= 24 else 24
+        eff_rate = sample_rate_hz if sample_rate_hz > 0 else 48_000
+        if sample_rate_hz > 0:
+            badge = f"{eff_bits}bit/{_format_khz_badge(eff_rate)}"
+        elif codec:
+            badge = f"{codec.upper()} {eff_bits}bit"
+        else:
+            badge = f"{eff_bits}bit"
+        return {
+            "spec_tier": "hires_24bit",
+            "spec_badge": badge,
+            "sample_rate_hz": int(eff_rate),
+            "bit_depth": int(eff_bits),
+            "is_dsd": False,
+            "codec": codec,
+        }
+
+    eff_bits = bit_depth if bit_depth > 0 else 16
+    eff_rate = sample_rate_hz if sample_rate_hz > 0 else 44_100
+    if codec in ("flac", "wav", "ape", "alac", "aiff", "mqa", "mp3", "aac", "ogg", "opus", "m4a"):
+        badge = codec.upper()
+    elif _CD_TOKEN_RE.search(combined):
+        badge = "CD"
+    else:
+        badge = "LOSSLESS"
+    return {
+        "spec_tier": "lossless_cd",
+        "spec_badge": badge,
+        "sample_rate_hz": int(eff_rate),
+        "bit_depth": int(eff_bits),
+        "is_dsd": False,
+        "codec": codec,
+    }
+
+
+def cnhifi_item_audio_spec(item: Any) -> dict[str, Any]:
+    """Non-breaking audio spec helper for any CNHiFi catalog card, showcase album, radio, detail, or dict."""
+    if item is None:
+        return extract_cnhifi_audio_spec("", "")
+    if isinstance(item, str):
+        return extract_cnhifi_audio_spec(item, "")
+
+    is_map = isinstance(item, dict)
+    get_val = (lambda k, d=None: item.get(k, d)) if is_map else (lambda k, d=None: getattr(item, k, d))
+
+    title = str(get_val("title", "") or "").strip()
+    sub_parts: list[str] = []
+    for key in ("spec_badge", "encoding", "subtitle", "release_info", "description"):
+        val = str(get_val(key, "") or "").strip()
+        if val:
+            sub_parts.append(val)
+    formats = get_val("formats", ()) or ()
+    if isinstance(formats, (list, tuple)):
+        for fmt in formats:
+            s_fmt = str(fmt or "").strip()
+            if s_fmt:
+                sub_parts.append(s_fmt)
+    evidence = get_val("evidence", ()) or ()
+    if isinstance(evidence, (list, tuple)):
+        for ev in evidence:
+            s_ev = str(ev or "").strip()
+            if s_ev.startswith("cnhifi:spec:"):
+                sub_parts.append(s_ev[len("cnhifi:spec:") :].strip())
+    q = get_val("quality", None)
+    if q is not None:
+        q_lbl = str(getattr(q, "label", "") or "").strip()
+        if q_lbl:
+            sub_parts.append(q_lbl)
+
+    spec = extract_cnhifi_audio_spec(title, " ".join(sub_parts))
+
+    # Reconcile explicit structured fields when provided on item/quality (e.g. Showcase, Radio, Detail)
+    raw_codec = str(get_val("codec", "") or (getattr(q, "codec", "") if q is not None else "") or "").strip().lower()
+    raw_sr = int(get_val("sample_rate_hz", 0) or get_val("sample_rate", 0) or (getattr(q, "sample_rate", 0) if q is not None else 0) or 0)
+    raw_bd = int(get_val("bit_depth", 0) or (getattr(q, "bit_depth", 0) if q is not None else 0) or 0)
+    raw_dsd = get_val("is_dsd", None)
+
+    if raw_dsd is True or raw_codec in ("dsd", "dsf", "dff", "sacd") or raw_sr >= 2_500_000:
+        mult = _dsd_mult_from_hz(raw_sr) if raw_sr >= 2_500_000 else _dsd_mult_from_hz(int(spec["sample_rate_hz"]))
+        hz = _DSD_MULT_HZ.get(mult, raw_sr or int(spec["sample_rate_hz"]) or _DSD_MULT_HZ[64])
+        badge = f"DSD{mult}" if mult else (spec["spec_badge"] if spec["is_dsd"] else "DSD")
+        return {
+            "spec_tier": "dsd",
+            "spec_badge": badge,
+            "sample_rate_hz": int(hz),
+            "bit_depth": 1,
+            "is_dsd": True,
+            "codec": "dsd",
+        }
+
+    if not spec["is_dsd"]:
+        if raw_bd >= 24 or raw_sr >= 88_200:
+            eff_bd = max(raw_bd, int(spec["bit_depth"]) if spec["spec_tier"] == "hires_24bit" else 0) or 24
+            eff_sr = max(raw_sr, int(spec["sample_rate_hz"]) if spec["spec_tier"] == "hires_24bit" else 0) or 48_000
+            spec["spec_tier"] = "hires_24bit"
+            spec["bit_depth"] = int(eff_bd)
+            spec["sample_rate_hz"] = int(eff_sr)
+            spec["spec_badge"] = f"{eff_bd}bit/{_format_khz_badge(eff_sr)}"
+        else:
+            if raw_sr > 0 and spec["sample_rate_hz"] == 44_100:
+                spec["sample_rate_hz"] = int(raw_sr)
+            if raw_bd > 0 and spec["bit_depth"] == 16:
+                spec["bit_depth"] = int(raw_bd)
+        if raw_codec and not spec["codec"]:
+            spec["codec"] = raw_codec
+            if spec["spec_tier"] == "lossless_cd" and spec["spec_badge"] in ("LOSSLESS", "CD"):
+                spec["spec_badge"] = raw_codec.upper()
+
+    return spec
+
+
+def cnhifi_item_spec_badge(item: Any) -> str:
+    """Return a concise spec badge for any CNHiFi catalog card/item."""
+    return str(cnhifi_item_audio_spec(item).get("spec_badge") or "LOSSLESS")
+
+
 def parse_audio_spec(spec_text: str) -> AudioQuality | None:
     """Parse badge like 'WAV|48kHz/24bit' or 'FLAC|96kHz/24bit' or 'DSD64' into AudioQuality."""
     clean = re.sub(r"\s+", " ", str(spec_text or "")).strip()
@@ -1029,13 +1322,16 @@ def extract_detail_metadata(
     if safety in ("rate_limit", "captcha"):
         raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停获取详情。", code=safety)
     if safety == "logged_out":
+        lo_title = getattr(item, "title", "") if item is not None else ""
+        lo_spec = item.formats[0] if item is not None and getattr(item, "formats", ()) else ""
         return {
             "safety": "logged_out",
-            "title": getattr(item, "title", "") if item is not None else "",
+            "title": lo_title,
             "artist": (item.creators[0] if item is not None and getattr(item, "creators", ()) else ""),
             "cover_url": getattr(item, "artwork_url", "") if item is not None else "",
             "source_url": canonicalize_cnhires_url(getattr(item, "source_url", "")) if item is not None else "",
-            "spec_badge": (item.formats[0] if item is not None and getattr(item, "formats", ()) else ""),
+            "spec_badge": lo_spec,
+            "audio_spec": extract_cnhifi_audio_spec(lo_title, lo_spec),
             "quality": None,
             "release_info": "",
             "description": "",
@@ -1180,6 +1476,7 @@ def extract_detail_metadata(
         "cover_url": cover_url,
         "source_url": source_url,
         "spec_badge": spec,
+        "audio_spec": extract_cnhifi_audio_spec(album_title, spec),
         "quality": quality,
         "release_info": release_info,
         "description": description,
@@ -1604,8 +1901,9 @@ def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> l
         show_url = _abs_url(f"/show/?id={item_id}", canon_origin)
 
         tier = "free" if is_free else "vip"
+        parsed_spec = extract_cnhifi_audio_spec(title, spec)
         desc_parts = [p for p in (spec, tier_label, "站内 Hi-Res 原盘网盘下载") if p]
-        evidence = ["cnhifi:vip_catalog", f"cnhifi:tier:{tier}"]
+        evidence = ["cnhifi:vip_catalog", f"cnhifi:tier:{tier}", f"cnhifi:spec_tier:{parsed_spec['spec_tier']}"]
         if spec:
             evidence.append(f"cnhifi:spec:{spec}")
 
@@ -1963,6 +2261,9 @@ __all__ = [
     "BUILTIN_AUDIOPHILE_RADIOS",
     "CnhifiMusicProvider",
     "canonicalize_cnhires_url",
+    "cnhifi_item_audio_spec",
+    "cnhifi_item_spec_badge",
+    "extract_cnhifi_audio_spec",
     "extract_cnhires_item_id",
     "extract_detail_metadata",
     "extract_tracklist_from_html",
