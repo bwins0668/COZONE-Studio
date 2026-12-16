@@ -474,12 +474,17 @@ def test_cnhifi_direct_master_bridge_defaults_auto_probe_off_for_music_hall(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.network
 @pytest.mark.skipif(
     not _LIVE_AUDIT,
-    reason="Live CNHiFi public site probe is opt-in; set COZONE_LIVE_AUDIT=1 to run.",
+    reason="Live CNHiFi public site probe is opt-in; set COZONE_LIVE_AUDIT=1 --network to run.",
 )
 def test_live_cnhifi_public_catalog_probe() -> None:
     """Fetch live public catalog from www.cnhifi.com / hr.cnhifi.net via CnHifiMusicProvider."""
+    if callable(getattr(CA, "invalidate_active", None)):
+        CA.invalidate_active()
+    if callable(getattr(CA, "reset_mirror_cache", None)):
+        CA.reset_mirror_cache()
     provider_cls = getattr(CMP, "CnHifiMusicProvider", None) or getattr(CMP, "CnhifiMusicProvider")
     provider = provider_cls()
     page = provider.browse(category="latest", page=1, limit=25, timeout=20)
