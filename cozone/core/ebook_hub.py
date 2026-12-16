@@ -377,13 +377,84 @@ def _file_sig(path: Path) -> tuple[int, int] | None:
         return None
 
 
+_TC_CHARS: str = (
+    "間聖從館開養冊對勁濁銀兩鬥羅絕傳說劍龍風雲國門萬無書錄戰異醫雙戀夢靈體師長東車馬鳥魚頁見貝氣電飛驚殺"
+    "瘋後發變歷軍邊銃慶餘詭誅擇將華義總學與為這來時點會讓過實關頭問話當進還經動現裡樣機畫語詞詩賦紀雜誌網"
+    "線圖聲響應裏爲髮曆啓啟臺檯颱麵麪綫羣衆眾眞別黃係繫復複衝鐘鍾儘盡迴峯幹滸鵰彫甦蘇彆佈佔兇夠夥緻並雖弒"
+    "砲籤屍顱鬚頰頸螢蔭蕩蔥籟籬隕墜墮壇場塵壓壞堅執報塊塗墳壘壟聽職聯聰肅腦臉腳脫脈勝騰臟臘膩膠脹脅膽腫膚"
+    "腸腎軀魘禪禍禱禮祿禦視補裝製襲褲襪襯襖襤褸覺覽觀規覓親觸麼個們沒嗎誰該請謝給於億參貳陸隻幾數號級層條"
+    "張種類項題兒孫爺媽婦嬌嬰寵愛俠侶偽偵傑偉傷倫側僑僕儀優僅價儲償傾傭備傢盜賊敵帥幫黨團隊衛護獵農漁賈藥"
+    "術藝戲劇導樂筆紙硯劉陳楊趙吳鄭馮鄧許韓蕭葉盧蔣閻鄒錢韋藍龐齊喬賴龔顧嚴譚賀貓豬雞鴨鵝鶴鷹鳳鯤鵬鯨龜蟲"
+    "蟬蟻蠅蠶蠻蠱獸獅獨獄狹獻猶狀蒼蕪蘊蘭蓮營薩蓋榮熒莊莖節範築簡籠簽籌籃陰陽陣險隱隨際階訂計訊討訓記託訪"
+    "設訴診註證評識詐詔詠試詰詳誇認誕誘誠誡誤課調談論諦諧諫諭諮諱諷諸諺諾謀謁謂謎謙講謠謗謹謬譜譯議譽讀讚"
+    "讖訣訟銅鐵鋼錫鉛錦錯鍋鍵鍛鎮鎖槍鎗鎧鏡鏽鋒銳鑄鑑鑒鑽針釣鈍鈴銘銷鋪鏈鍬錘釘釵剛創刪劑剝劃則剋辦務勳勞"
+    "勢勵勸協區匯匱單賣卻捲廠廳厲厭廁廂廈廚廢廣廟庫廬漢湯溝沖決況凍淨淒涼減準滄滅溫測遊淵湧滿漲漸潔潛潤澆"
+    "澤澱濃濕濟濤濫濱濺濾瀉瀋瀕瀟瀾灣灑灘淺淚災烏煉煙煩熱熾燈燒燦燭燼爐爛爾牆牘牽犧瑤瑪瑣環璽瓊瓏寶審寫寬"
+    "寧尋專堯屬屢歲豈崗岡島峽嵐嶺嶽嶼巔巖帳帶幀幟幣權極構楓標棟欄樹棲棄業樓樞橋橫檔檢櫻櫃欒鬱鬆歡歐慾歎嘆"
+    "歸殘殞殤殲毀毆氫態懷懸懼懺懲懶憶憤憫憒憑憲憂憐慘慣慚慟慮惡惱悶恥悅恆戶撲擴掃揚擾搶擔擬擁攔擰撥掛摯損"
+    "撿換搗據採擲揮攜攝擺搖撐撫擊擋擠攤攪攬紅約純納紛紡細紳紹終組結絞絡統絲絳綁綜綠維綱綴綸綺綽綿緊緋緒緝"
+    "緞締緣編緩緬緯練縛縣縫縮縱績繃織繕繞繡繩繪繭繳繹繼繽續纏纓纖纜閃閉闖閏閒閘鬧閨聞閩閥閣閱閹闊闌闐闡闢"
+    "軒軟軸輕載較輔輛輩輝輟輪輯輸轄轉轍轟轡辭辯遠違連遲週運達遜遞遙適遷選遺遼邁邏鄰鄉郵醜釀醬釋順須頌預頑"
+    "頓領頗頻顆額顏願顛顯飄飢飯飲飾飽飼餌餅饒饑饞馭馳馴駁駐駕駒駝駭駱駿騎騙騷驅驕驗驛驟驢驥鬍魯鮮鯉鯊鱷鱗"
+    "鳴鴉鴻鵲鸚鷗鷲麥齋齒齡貞負財貢貧貨販貪貫責貯貴買貸費貼貽賄資賓賜賞賠賢賤質賬賭賺購賽贊贈贏贖豐臨麗舉"
+    "習亂爭虧亞產畝侖倉傘兌興茲內凱鑿勻叢員嗚啞喚喪嘗嘯嘩園圍圓壯壺壽奪奮獎奧妝娛強彈彎彌彙彥徹徵徑慍斂斃"
+    "斷曉暫曠曬朧疇疊療癡癢癥皚皺盤監睜瞞矚矯礦碼磚礎礙確離禿稱穀積穩穫窮窯窺竄竅竇竊競糧罰罷羈翹舊艦艙艱"
+    "豔處虛蝕趕趨躍跡踐踴蹤斬嶄暢難霧靜灝稅貿瑩綻祕蹟艷嚐敘晉呂"
+)
+_SC_CHARS: str = (
+    "间圣从馆开养册对劲浊银两斗罗绝传说剑龙风云国门万无书录战异医双恋梦灵体师长东车马鸟鱼页见贝气电飞惊杀"
+    "疯后发变历军边铳庆余诡诛择将华义总学与为这来时点会让过实关头问话当进还经动现里样机画语词诗赋纪杂志网"
+    "线图声响应里为发历启启台台台面面线群众众真别黄系系复复冲钟钟尽尽回峰干浒雕雕苏苏别布占凶够伙致并虽弑"
+    "炮签尸颅须颊颈萤荫荡葱籁篱陨坠堕坛场尘压坏坚执报块涂坟垒垄听职联聪肃脑脸脚脱脉胜腾脏腊腻胶胀胁胆肿肤"
+    "肠肾躯魇禅祸祷礼禄御视补装制袭裤袜衬袄褴褛觉览观规觅亲触么个们没吗谁该请谢给于亿参贰陆只几数号级层条"
+    "张种类项题儿孙爷妈妇娇婴宠爱侠侣伪侦杰伟伤伦侧侨仆仪优仅价储偿倾佣备家盗贼敌帅帮党团队卫护猎农渔贾药"
+    "术艺戏剧导乐笔纸砚刘陈杨赵吴郑冯邓许韩萧叶卢蒋阎邹钱韦蓝庞齐乔赖龚顾严谭贺猫猪鸡鸭鹅鹤鹰凤鲲鹏鲸龟虫"
+    "蝉蚁蝇蚕蛮蛊兽狮独狱狭献犹状苍芜蕴兰莲营萨盖荣荧庄茎节范筑简笼签筹篮阴阳阵险隐随际阶订计讯讨训记托访"
+    "设诉诊注证评识诈诏咏试诘详夸认诞诱诚诫误课调谈论谛谐谏谕咨讳讽诸谚诺谋谒谓谜谦讲谣谤谨谬谱译议誉读赞"
+    "谶诀讼铜铁钢锡铅锦错锅键锻镇锁枪枪铠镜锈锋锐铸鉴鉴钻针钓钝铃铭销铺链锹锤钉钗刚创删剂剥划则克办务勋劳"
+    "势励劝协区汇匮单卖却卷厂厅厉厌厕厢厦厨废广庙库庐汉汤沟冲决况冻净凄凉减准沧灭温测游渊涌满涨渐洁潜润浇"
+    "泽淀浓湿济涛滥滨溅滤泻沈濒潇澜湾洒滩浅泪灾乌炼烟烦热炽灯烧灿烛烬炉烂尔墙牍牵牺瑶玛琐环玺琼珑宝审写宽"
+    "宁寻专尧属屡岁岂岗冈岛峡岚岭岳屿巅岩帐带帧帜币权极构枫标栋栏树栖弃业楼枢桥横档检樱柜栾郁松欢欧欲叹叹"
+    "归残殒殇歼毁殴氢态怀悬惧忏惩懒忆愤悯愦凭宪忧怜惨惯惭恸虑恶恼闷耻悦恒户扑扩扫扬扰抢担拟拥拦拧拨挂挚损"
+    "捡换捣据采掷挥携摄摆摇撑抚击挡挤摊搅揽红约纯纳纷纺细绅绍终组结绞络统丝绛绑综绿维纲缀纶绮绰绵紧绯绪缉"
+    "缎缔缘编缓缅纬练缚县缝缩纵绩绷织缮绕绣绳绘茧缴绎继缤续缠缨纤缆闪闭闯闰闲闸闹闺闻闽阀阁阅阉阔阑阗阐辟"
+    "轩软轴轻载较辅辆辈辉辍轮辑输辖转辙轰辔辞辩远违连迟周运达逊递遥适迁选遗辽迈逻邻乡邮丑酿酱释顺须颂预顽"
+    "顿领颇频颗额颜愿颠显飘饥饭饮饰饱饲饵饼饶饥馋驭驰驯驳驻驾驹驼骇骆骏骑骗骚驱骄验驿骤驴骥胡鲁鲜鲤鲨鳄鳞"
+    "鸣鸦鸿鹊鹦鸥鹫麦斋齿龄贞负财贡贫货贩贪贯责贮贵买贷费贴贻贿资宾赐赏赔贤贱质账赌赚购赛赞赠赢赎丰临丽举"
+    "习乱争亏亚产亩仑仓伞兑兴兹内凯凿匀丛员呜哑唤丧尝啸哗园围圆壮壶寿夺奋奖奥妆娱强弹弯弥汇彦彻征径愠敛毙"
+    "断晓暂旷晒胧畴叠疗痴痒症皑皱盘监睁瞒瞩矫矿码砖础碍确离秃称谷积稳获穷窑窥窜窍窦窃竞粮罚罢羁翘旧舰舱艰"
+    "艳处虚蚀赶趋跃迹践踊踪斩崭畅难雾静灏税贸莹绽秘迹艳尝叙晋吕"
+)
+_TC_TO_SC_TABLE = str.maketrans(_TC_CHARS, _SC_CHARS)
+
+
+def _fold_tc_to_sc(text: str) -> str:
+    """Fold high-frequency Traditional Chinese characters into Simplified Chinese."""
+    if not text:
+        return ""
+    return str(text).translate(_TC_TO_SC_TABLE)
+
+
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    """Invoke ``fn(*args, **kwargs)``, dropping optional kwargs unsupported by simplified test stubs."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(*args, **kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in params}
+        return fn(*args, **filtered)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+
+
 def _norm_title_key(title: str) -> str:
-    txt = unicodedata.normalize("NFC", (title or "").strip()).casefold()
+    txt = _fold_tc_to_sc(unicodedata.normalize("NFC", (title or "").strip())).casefold()
     return _BOOK_BRACKETS_RE.sub("", txt)
 
 
 def _norm_author_key(author: str) -> str:
-    txt = unicodedata.normalize("NFC", (author or "").strip())
+    txt = _fold_tc_to_sc(unicodedata.normalize("NFC", (author or "").strip()))
     txt = _AUTHOR_PREFIX_RE.sub("", txt)
     txt = _AUTHOR_SUFFIX_RE.sub("", txt)
     if not txt:
@@ -2948,11 +3019,28 @@ class EbookHubService:
             )
         return engine
 
+    def _is_live_mode(self) -> bool:
+        return (
+            self._fetch_fn is None
+            and self._provider_fetch is None
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        )
+
+    def _detach_probe_fetch_fn(self, engine):
+        """Clear transient open/rescue deadline-bound fetch_fn before handing engine to a long-lived session."""
+        if (
+            self._fetch_fn is None
+            and type(engine).__name__ == "LegadoSourceEngine"
+            and getattr(engine, "_fetch_fn", None) is not None
+        ):
+            engine._fetch_fn = None
+        return engine
+
     def _resolve_fast_budget_s(self, fast_budget_s: float | None, *, default_live_s: float) -> float | None:
         if fast_budget_s is not None:
             val = float(fast_budget_s)
             return max(0.05, val) if val > 0.0 else None
-        if self._fetch_fn is None and self._provider_fetch is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+        if self._is_live_mode():
             return float(default_live_s)
         return None
 
@@ -4743,14 +4831,26 @@ class EbookHubService:
                 matched.append(item)
         return matched
 
-    def open_online_session(self, item: dict, store: EbookStore) -> EbookStreamSession:
+    def open_online_session(
+        self,
+        item: dict,
+        store: EbookStore,
+        *,
+        cancel=None,
+    ) -> EbookStreamSession:
         """Create an ``EbookStreamSession`` wired with cross-source chapter healing and cover enrichment."""
         if not isinstance(item, dict):
             raise ValueError("打开在线阅读会话需要有效的书籍条目字典")
 
+        cancel_fn = _make_cancel_fn(cancel)
+        if _is_cancelled(cancel_fn):
+            raise InterruptedError("打开在线阅读会话已取消")
+
         self._ensure_loaded()
         from .ebook_legado_engine import LegadoBookHit
         from .ebook_stream_reader import EbookStreamSession
+
+        is_live = self._is_live_mode()
 
         candidates: list[dict] = [item]
         for alt in item.get("alternative_hits") or ():
@@ -4766,21 +4866,60 @@ class EbookHubService:
                 and str(cfg.get("searchUrl") or "").strip()
             ]
 
+        # Keep primary candidate first when healthy; move cooled candidates behind healthy sibling hits
+        non_cooled_cands: list[dict] = []
+        cooled_cands: list[dict] = []
+        for cand in candidates:
+            c_sid = str(cand.get("source_id") or cand.get("provider_id") or "").strip()
+            if c_sid and self.is_source_in_cooldown(c_sid):
+                cooled_cands.append(cand)
+            else:
+                non_cooled_cands.append(cand)
+        ordered_candidates = non_cooled_cands + cooled_cands
+
         primary_engine = None
         primary_meta: BookMetadata | None = None
         primary_toc = None
         primary_sid = ""
         primary_book_url = ""
         last_error: Exception | None = None
+        tried_direct_sids: set[str] = set()
+        failed_direct_sids: set[str] = set()
 
-        # Try primary item first, automatically failing over to alternative_hits if primary site is down
-        for cand in candidates:
+        def _match_hit_by_key(hits_seq, target_k: tuple[str, str]):
+            for h in hits_seq or ():
+                h_key = _dedup_book_key(
+                    str(getattr(h, "title", "") or ""),
+                    str(getattr(h, "author", "") or ""),
+                )
+                if h_key[0] == target_k[0] and (
+                    not target_k[1] or not h_key[1] or h_key[1] == target_k[1]
+                ):
+                    return h
+            return None
+
+        # Try direct candidates first, failing over to sibling hits and recording timing/cooldown
+        for cand in ordered_candidates:
+            if _is_cancelled(cancel_fn):
+                raise InterruptedError("打开在线阅读会话已取消")
             sid = str(cand.get("source_id") or cand.get("provider_id") or "").strip()
             book_url = str(cand.get("book_url") or cand.get("source_url") or "").strip()
             cfg = legado_by_id.get(sid)
             if cfg is None or not book_url:
                 continue
-            engine = self._make_legado_engine(cfg)
+            tried_direct_sids.add(sid)
+            if is_live:
+                engine = self._make_interactive_legado_engine(
+                    cfg,
+                    cancel_fn=cancel_fn,
+                    deadline_mono=_mono() + 3.6,
+                    connect_timeout=1.4,
+                    read_timeout=3.0,
+                )
+                toc_timeout = 3.6
+            else:
+                engine = self._make_legado_engine(cfg)
+                toc_timeout = 15.0
             fb_hit = LegadoBookHit(
                 source_id=sid,
                 source_name=str(cfg["bookSourceName"]),
@@ -4792,50 +4931,242 @@ class EbookHubService:
                 intro=str(cand.get("intro") or item.get("intro") or ""),
                 latest_chapter=str(cand.get("latest_chapter") or ""),
             )
+            t_cand = _mono()
             try:
-                meta, toc = engine.fetch_book_info_and_toc(book_url, fallback_hit=fb_hit)
+                meta, toc = _call_with_supported_kwargs(
+                    engine.fetch_book_info_and_toc,
+                    book_url,
+                    fallback_hit=fb_hit,
+                    cancel=cancel_fn,
+                    timeout=toc_timeout,
+                )
+                dt_ms = max(1.0, (_mono() - t_cand) * 1000.0)
+                err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                err_kind = str(getattr(engine, "last_error_kind", "") or "")
                 if toc:
-                    primary_engine = engine
+                    self._record_source_timing(sid, dt_ms, ok=True)
+                    primary_engine = self._detach_probe_fetch_fn(engine)
                     primary_meta = meta
                     primary_toc = list(toc)
                     primary_sid = sid
                     primary_book_url = book_url
                     break
+                failed_direct_sids.add(sid)
+                self._record_source_timing(
+                    sid,
+                    dt_ms,
+                    ok=False,
+                    http_status=err_code,
+                    error_reason=err_kind or "empty_toc",
+                )
+            except InterruptedError:
+                if _is_cancelled(cancel_fn):
+                    raise
+                dt_ms = max(1.0, (_mono() - t_cand) * 1000.0)
+                failed_direct_sids.add(sid)
+                self._record_source_timing(sid, dt_ms, ok=False, error_reason="InterruptedError")
+                last_error = InterruptedError("书源目录请求中断")
             except Exception as exc:
+                if _is_cancelled(cancel_fn):
+                    raise InterruptedError("打开在线阅读会话已取消") from exc
+                dt_ms = max(1.0, (_mono() - t_cand) * 1000.0)
+                err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                failed_direct_sids.add(sid)
+                self._record_source_timing(
+                    sid,
+                    dt_ms,
+                    ok=False,
+                    timed_out=is_to,
+                    http_status=err_code,
+                    error_reason=err_kind or type(exc).__name__,
+                )
                 last_error = exc
                 _log.warning("书源 %s 获取目录失败，尝试跨源回退: %s", sid, exc)
 
-        # If item had no direct Legado hit (e.g. title card), try discovering across enabled Legado sources
-        if primary_engine is None and item.get("title") and other_enabled_legado:
+        # Parallel Wave-A cross-source TOC rescue (bounded wall-clock budget, FIRST_COMPLETED early exit)
+        if primary_engine is None and item.get("title") and other_enabled_legado and not _is_cancelled(cancel_fn):
             title_q = str(item["title"]).strip()
+            folded_title_q = _fold_tc_to_sc(title_q)
             target_key = _dedup_book_key(title_q, str(item.get("author") or ""))
-            for cfg in other_enabled_legado[:4]:
-                engine = self._make_legado_engine(cfg)
-                try:
-                    hits = engine.search(title_q, page=1, timeout=6.5)
-                    chosen_hit = None
-                    for h in hits or ():
-                        h_key = _dedup_book_key(h.title, h.author)
-                        if h_key[0] == target_key[0] and (
-                            not target_key[1] or not h_key[1] or h_key[1] == target_key[1]
-                        ):
-                            chosen_hit = h
-                            break
-                    if chosen_hit is not None:
-                        meta, toc = engine.fetch_book_info_and_toc(
-                            chosen_hit.book_url,
-                            fallback_hit=chosen_hit,
-                        )
-                        if toc:
-                            primary_engine = engine
-                            primary_meta = meta
-                            primary_toc = list(toc)
-                            primary_sid = cfg["source_id"]
-                            primary_book_url = chosen_hit.book_url
-                            break
-                except Exception as exc:
-                    last_error = exc
-                    continue
+            if title_q:
+                with self._lock:
+                    ranked_rescue = sorted(
+                        other_enabled_legado,
+                        key=lambda c: (
+                            1 if c["source_id"] in tried_direct_sids else 0,
+                            self._source_exec_sort_key_locked(
+                                c["source_id"],
+                                weight=int(c.get("weight", 50)),
+                                preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
+                            ),
+                        ),
+                    )
+                non_cooled_rescue = [
+                    c for c in ranked_rescue if not self.is_source_in_cooldown(c["source_id"])
+                ]
+                cooled_rescue = [
+                    c for c in ranked_rescue if self.is_source_in_cooldown(c["source_id"])
+                ]
+                rescue_cfgs = (non_cooled_rescue + cooled_rescue)[:10]
+
+                if rescue_cfgs:
+                    rescue_budget_s = 2.8 if is_live else 8.0
+                    rescue_deadline = _mono() + rescue_budget_s
+                    rescue_cancel_ev = threading.Event()
+                    rescue_cancel_fn = lambda: rescue_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                    def _rescue_one(cfg: dict):
+                        sid = cfg["source_id"]
+                        if rescue_cancel_fn():
+                            return None
+                        rem_s = rescue_deadline - _mono()
+                        if rem_s <= 0.05:
+                            return None
+                        if is_live:
+                            eng = self._make_interactive_legado_engine(
+                                cfg,
+                                cancel_fn=rescue_cancel_fn,
+                                deadline_mono=rescue_deadline,
+                                connect_timeout=min(1.2, max(0.3, rem_s)),
+                                read_timeout=min(2.4, max(0.4, rem_s)),
+                            )
+                            search_to = min(2.4, max(0.4, rem_s))
+                        else:
+                            eng = self._make_legado_engine(cfg)
+                            search_to = min(6.5, max(0.4, rem_s))
+                        t_w = _mono()
+                        try:
+                            hits = _call_with_supported_kwargs(
+                                eng.search,
+                                title_q,
+                                page=1,
+                                cancel=rescue_cancel_fn,
+                                timeout=search_to,
+                            )
+                            chosen_hit = _match_hit_by_key(hits, target_key)
+                            if (
+                                chosen_hit is None
+                                and folded_title_q
+                                and folded_title_q != title_q
+                                and not rescue_cancel_fn()
+                            ):
+                                rem_retry = rescue_deadline - _mono()
+                                if rem_retry > 0.08:
+                                    hits_sc = _call_with_supported_kwargs(
+                                        eng.search,
+                                        folded_title_q,
+                                        page=1,
+                                        cancel=rescue_cancel_fn,
+                                        timeout=min(search_to, max(0.35, rem_retry)),
+                                    )
+                                    chosen_hit = _match_hit_by_key(hits_sc, target_key)
+                            if chosen_hit is not None and not rescue_cancel_fn():
+                                rem_toc = rescue_deadline - _mono()
+                                if rem_toc <= 0.05:
+                                    return None
+                                toc_to = min(2.6 if is_live else 8.0, max(0.4, rem_toc))
+                                meta, toc = _call_with_supported_kwargs(
+                                    eng.fetch_book_info_and_toc,
+                                    chosen_hit.book_url,
+                                    fallback_hit=chosen_hit,
+                                    cancel=rescue_cancel_fn,
+                                    timeout=toc_to,
+                                )
+                                dt_ms = max(1.0, (_mono() - t_w) * 1000.0)
+                                if toc:
+                                    self._record_source_timing(sid, dt_ms, ok=True)
+                                    return (
+                                        self._detach_probe_fetch_fn(eng),
+                                        meta,
+                                        list(toc),
+                                        sid,
+                                        chosen_hit.book_url,
+                                    )
+                                if not rescue_cancel_fn():
+                                    self._record_source_timing(
+                                        sid,
+                                        dt_ms,
+                                        ok=False,
+                                        http_status=int(getattr(eng, "last_status_code", 0) or 0),
+                                        error_reason=str(getattr(eng, "last_error_kind", "") or "empty_toc"),
+                                    )
+                            else:
+                                err_code = int(getattr(eng, "last_status_code", 0) or 0)
+                                err_kind = str(getattr(eng, "last_error_kind", "") or "")
+                                if (err_code >= 400 or err_kind == "antibot_challenge") and not rescue_cancel_fn():
+                                    self._record_source_timing(
+                                        sid,
+                                        max(1.0, (_mono() - t_w) * 1000.0),
+                                        ok=False,
+                                        http_status=err_code,
+                                        error_reason=err_kind,
+                                    )
+                            return None
+                        except InterruptedError:
+                            return None
+                        except Exception as exc:
+                            if not rescue_cancel_fn():
+                                is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                                self._record_source_timing(
+                                    sid,
+                                    max(1.0, (_mono() - t_w) * 1000.0),
+                                    ok=False,
+                                    timed_out=is_to,
+                                    http_status=int(getattr(eng, "last_status_code", 0) or 0),
+                                    error_reason=str(getattr(eng, "last_error_kind", "") or type(exc).__name__),
+                                )
+                            raise
+
+                    rescue_pool = ThreadPoolExecutor(
+                        max_workers=max(1, min(8, len(rescue_cfgs))),
+                        thread_name_prefix="ebook-open-rescue",
+                    )
+                    try:
+                        pending_rescue = {rescue_pool.submit(_rescue_one, cfg) for cfg in rescue_cfgs}
+                        while pending_rescue:
+                            if _is_cancelled(cancel_fn):
+                                rescue_cancel_ev.set()
+                                raise InterruptedError("打开在线阅读会话已取消")
+                            rem_wait = rescue_deadline - _mono()
+                            if rem_wait <= 0.0:
+                                rescue_cancel_ev.set()
+                                break
+                            wait_slice = min(rem_wait, 0.05) if cancel_fn is not None else min(rem_wait, 0.25)
+                            done_futs, pending_rescue = futures_wait(
+                                pending_rescue,
+                                timeout=wait_slice,
+                                return_when=FIRST_COMPLETED,
+                            )
+                            for fut in done_futs:
+                                try:
+                                    res = fut.result()
+                                except InterruptedError:
+                                    if _is_cancelled(cancel_fn):
+                                        rescue_cancel_ev.set()
+                                        raise
+                                    continue
+                                except Exception as exc:
+                                    last_error = exc
+                                    continue
+                                if res is not None:
+                                    (
+                                        primary_engine,
+                                        primary_meta,
+                                        primary_toc,
+                                        primary_sid,
+                                        primary_book_url,
+                                    ) = res
+                                    rescue_cancel_ev.set()
+                                    pending_rescue.clear()
+                                    break
+                    finally:
+                        rescue_cancel_ev.set()
+                        rescue_pool.shutdown(wait=False, cancel_futures=True)
+
+        if _is_cancelled(cancel_fn):
+            raise InterruptedError("打开在线阅读会话已取消")
 
         if primary_engine is None or primary_meta is None or primary_toc is None:
             if last_error is not None:
@@ -4873,21 +5204,24 @@ class EbookHubService:
             format_hint="stream",
         )
 
-        # Lazy memoized cross-source backup engines provider for chapter self-healing
+        # Lazy memoized bounded-parallel cross-source backup engines provider for chapter self-healing
         alt_lock = threading.Lock()
         cached_alt_engines: list | None = None
 
         def _alternative_engines_fn():
             nonlocal cached_alt_engines
+            if _is_cancelled(cancel_fn):
+                return []
             with alt_lock:
                 if cached_alt_engines is not None:
                     return list(cached_alt_engines)
 
                 backups: list = []
-                used_sids: set[str] = {primary_sid}
+                used_sids: set[str] = {primary_sid, *failed_direct_sids}
 
-                # 1) Pre-matched alternative_hits from federated search / category browse
-                for cand in candidates:
+                # 1) Pre-matched alternative_hits from federated search / category browse (parallel, bounded)
+                pre_items: list[tuple[str, str, dict, dict]] = []
+                for cand in ordered_candidates:
                     sid = str(cand.get("source_id") or "").strip()
                     b_url = str(cand.get("book_url") or "").strip()
                     if not sid or sid in used_sids or not b_url:
@@ -4896,55 +5230,251 @@ class EbookHubService:
                     if cfg is None:
                         continue
                     used_sids.add(sid)
-                    eng = self._make_legado_engine(cfg)
-                    fb = LegadoBookHit(
-                        source_id=sid,
-                        source_name=str(cfg["bookSourceName"]),
-                        title=primary_meta.title,
-                        author=primary_meta.primary_author,
-                        book_url=b_url,
-                        cover_url=str(cand.get("cover_url") or ""),
+                    pre_items.append((sid, b_url, cfg, cand))
+                pre_items.sort(key=lambda entry: 1 if self.is_source_in_cooldown(entry[0]) else 0)
+
+                if pre_items and not _is_cancelled(cancel_fn):
+                    pre_budget_s = 2.4 if is_live else 8.0
+                    pre_deadline = _mono() + pre_budget_s
+                    pre_cancel_ev = threading.Event()
+                    pre_cancel_fn = lambda: pre_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                    def _load_prematched(entry: tuple[str, str, dict, dict]):
+                        sid, b_url, cfg, cand = entry
+                        if pre_cancel_fn():
+                            return None
+                        rem_s = pre_deadline - _mono()
+                        if rem_s <= 0.05:
+                            return None
+                        if is_live:
+                            eng = self._make_interactive_legado_engine(
+                                cfg,
+                                cancel_fn=pre_cancel_fn,
+                                deadline_mono=pre_deadline,
+                                connect_timeout=min(1.2, max(0.3, rem_s)),
+                                read_timeout=min(2.2, max(0.4, rem_s)),
+                            )
+                            to = min(2.2, max(0.4, rem_s))
+                        else:
+                            eng = self._make_legado_engine(cfg)
+                            to = min(10.0, max(0.4, rem_s))
+                        fb = LegadoBookHit(
+                            source_id=sid,
+                            source_name=str(cfg["bookSourceName"]),
+                            title=primary_meta.title,
+                            author=primary_meta.primary_author,
+                            book_url=b_url,
+                            cover_url=str(cand.get("cover_url") or ""),
+                        )
+                        t_p = _mono()
+                        try:
+                            _, alt_toc = _call_with_supported_kwargs(
+                                eng.fetch_book_info_and_toc,
+                                b_url,
+                                fallback_hit=fb,
+                                cancel=pre_cancel_fn,
+                                timeout=to,
+                            )
+                            if alt_toc:
+                                self._record_source_timing(sid, max(1.0, (_mono() - t_p) * 1000.0), ok=True)
+                                return (self._detach_probe_fetch_fn(eng), list(alt_toc))
+                        except InterruptedError:
+                            return None
+                        except Exception as exc:
+                            if not pre_cancel_fn():
+                                is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                                self._record_source_timing(
+                                    sid,
+                                    max(1.0, (_mono() - t_p) * 1000.0),
+                                    ok=False,
+                                    timed_out=is_to,
+                                    http_status=int(getattr(eng, "last_status_code", 0) or 0),
+                                    error_reason=str(getattr(eng, "last_error_kind", "") or type(exc).__name__),
+                                )
+                            _log.debug("备用书源 %s 目录加载跳过: %s", sid, exc)
+                        return None
+
+                    pre_pool = ThreadPoolExecutor(
+                        max_workers=max(1, min(4, len(pre_items))),
+                        thread_name_prefix="ebook-alt-pre",
                     )
                     try:
-                        _, alt_toc = eng.fetch_book_info_and_toc(b_url, fallback_hit=fb, timeout=10.0)
-                        if alt_toc:
-                            backups.append((eng, list(alt_toc)))
-                    except Exception as exc:
-                        _log.debug("备用书源 %s 目录加载跳过: %s", sid, exc)
-
-                # 2) On-demand cross-source discovery if fewer than 2 backup mirrors were pre-attached
-                if len(backups) < 2 and primary_meta.title:
-                    target_k = _dedup_book_key(primary_meta.title, primary_meta.primary_author)
-                    for cfg in other_enabled_legado:
-                        sid = cfg["source_id"]
-                        if sid in used_sids:
-                            continue
-                        used_sids.add(sid)
-                        eng = self._make_legado_engine(cfg)
-                        try:
-                            hits = eng.search(primary_meta.title, page=1, timeout=6.0)
-                            matched = None
-                            for h in hits or ():
-                                hk = _dedup_book_key(h.title, h.author)
-                                if hk[0] == target_k[0] and (
-                                    not target_k[1] or not hk[1] or hk[1] == target_k[1]
-                                ):
-                                    matched = h
-                                    break
-                            if matched is not None:
-                                _, alt_toc = eng.fetch_book_info_and_toc(
-                                    matched.book_url,
-                                    fallback_hit=matched,
-                                    timeout=10.0,
-                                )
-                                if alt_toc:
-                                    backups.append((eng, list(alt_toc)))
+                        pending_pre = {pre_pool.submit(_load_prematched, entry) for entry in pre_items}
+                        while pending_pre:
+                            if _is_cancelled(cancel_fn):
+                                pre_cancel_ev.set()
+                                break
+                            rem_wait = pre_deadline - _mono()
+                            if rem_wait <= 0.0:
+                                pre_cancel_ev.set()
+                                break
+                            wait_slice = min(rem_wait, 0.05) if cancel_fn is not None else min(rem_wait, 0.25)
+                            done_pre, pending_pre = futures_wait(
+                                pending_pre,
+                                timeout=wait_slice,
+                                return_when=FIRST_COMPLETED,
+                            )
+                            for fut in done_pre:
+                                try:
+                                    pair = fut.result()
+                                except Exception:
+                                    pair = None
+                                if pair is not None:
+                                    backups.append(pair)
                                     if len(backups) >= 3:
+                                        pre_cancel_ev.set()
+                                        pending_pre.clear()
                                         break
-                        except Exception:
-                            continue
+                    finally:
+                        pre_cancel_ev.set()
+                        pre_pool.shutdown(wait=False, cancel_futures=True)
 
-                cached_alt_engines = backups
+                # 2) Bounded parallel on-demand discovery (top 8 healthy non-cooled sources, early exit at >= 2)
+                if len(backups) < 2 and primary_meta.title and not _is_cancelled(cancel_fn):
+                    raw_alt_title = str(primary_meta.title).strip()
+                    folded_alt_title = _fold_tc_to_sc(raw_alt_title)
+                    first_q = (
+                        folded_alt_title
+                        if (folded_alt_title and folded_alt_title != raw_alt_title)
+                        else raw_alt_title
+                    )
+                    second_q = raw_alt_title if first_q != raw_alt_title else ""
+                    target_k = _dedup_book_key(raw_alt_title, primary_meta.primary_author)
+
+                    with self._lock:
+                        rem_cfgs = [
+                            cfg for cfg in other_enabled_legado if cfg["source_id"] not in used_sids
+                        ]
+                        rem_cfgs.sort(
+                            key=lambda c: self._source_exec_sort_key_locked(
+                                c["source_id"],
+                                weight=int(c.get("weight", 50)),
+                                preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
+                            )
+                        )
+                    discovery_cfgs = [
+                        cfg for cfg in rem_cfgs if not self.is_source_in_cooldown(cfg["source_id"])
+                    ][:8]
+                    for cfg in discovery_cfgs:
+                        used_sids.add(cfg["source_id"])
+
+                    if discovery_cfgs and first_q:
+                        alt_budget_s = 2.5 if is_live else 8.0
+                        alt_deadline = _mono() + alt_budget_s
+                        alt_cancel_ev = threading.Event()
+                        alt_cancel_fn = lambda: alt_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                        def _discover_one(cfg: dict):
+                            sid = cfg["source_id"]
+                            if alt_cancel_fn():
+                                return None
+                            rem_s = alt_deadline - _mono()
+                            if rem_s <= 0.05:
+                                return None
+                            if is_live:
+                                eng = self._make_interactive_legado_engine(
+                                    cfg,
+                                    cancel_fn=alt_cancel_fn,
+                                    deadline_mono=alt_deadline,
+                                    connect_timeout=min(1.1, max(0.3, rem_s)),
+                                    read_timeout=min(2.2, max(0.4, rem_s)),
+                                )
+                                s_to = min(2.2, max(0.4, rem_s))
+                            else:
+                                eng = self._make_legado_engine(cfg)
+                                s_to = min(6.0, max(0.4, rem_s))
+                            t_d = _mono()
+                            try:
+                                hits = _call_with_supported_kwargs(
+                                    eng.search,
+                                    first_q,
+                                    page=1,
+                                    cancel=alt_cancel_fn,
+                                    timeout=s_to,
+                                )
+                                matched = _match_hit_by_key(hits, target_k)
+                                if matched is None and second_q and not alt_cancel_fn():
+                                    rem_s2 = alt_deadline - _mono()
+                                    if rem_s2 > 0.08:
+                                        hits2 = _call_with_supported_kwargs(
+                                            eng.search,
+                                            second_q,
+                                            page=1,
+                                            cancel=alt_cancel_fn,
+                                            timeout=min(s_to, max(0.35, rem_s2)),
+                                        )
+                                        matched = _match_hit_by_key(hits2, target_k)
+                                if matched is not None and not alt_cancel_fn():
+                                    rem_toc = alt_deadline - _mono()
+                                    if rem_toc <= 0.05:
+                                        return None
+                                    toc_to = min(2.2 if is_live else 8.0, max(0.4, rem_toc))
+                                    _, alt_toc = _call_with_supported_kwargs(
+                                        eng.fetch_book_info_and_toc,
+                                        matched.book_url,
+                                        fallback_hit=matched,
+                                        cancel=alt_cancel_fn,
+                                        timeout=toc_to,
+                                    )
+                                    if alt_toc:
+                                        self._record_source_timing(
+                                            sid,
+                                            max(1.0, (_mono() - t_d) * 1000.0),
+                                            ok=True,
+                                        )
+                                        return (self._detach_probe_fetch_fn(eng), list(alt_toc))
+                            except InterruptedError:
+                                return None
+                            except Exception as exc:
+                                if not alt_cancel_fn():
+                                    is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                                    self._record_source_timing(
+                                        sid,
+                                        max(1.0, (_mono() - t_d) * 1000.0),
+                                        ok=False,
+                                        timed_out=is_to,
+                                        http_status=int(getattr(eng, "last_status_code", 0) or 0),
+                                        error_reason=str(getattr(eng, "last_error_kind", "") or type(exc).__name__),
+                                    )
+                            return None
+
+                        alt_pool = ThreadPoolExecutor(
+                            max_workers=max(1, min(6, len(discovery_cfgs))),
+                            thread_name_prefix="ebook-alt-discover",
+                        )
+                        try:
+                            pending_alt = {alt_pool.submit(_discover_one, cfg) for cfg in discovery_cfgs}
+                            while pending_alt:
+                                if _is_cancelled(cancel_fn):
+                                    alt_cancel_ev.set()
+                                    break
+                                rem_wait = alt_deadline - _mono()
+                                if rem_wait <= 0.0:
+                                    alt_cancel_ev.set()
+                                    break
+                                wait_slice = min(rem_wait, 0.05) if cancel_fn is not None else min(rem_wait, 0.25)
+                                done_alt, pending_alt = futures_wait(
+                                    pending_alt,
+                                    timeout=wait_slice,
+                                    return_when=FIRST_COMPLETED,
+                                )
+                                for fut in done_alt:
+                                    try:
+                                        pair = fut.result()
+                                    except Exception:
+                                        pair = None
+                                    if pair is not None:
+                                        backups.append(pair)
+                                        if len(backups) >= 2:
+                                            alt_cancel_ev.set()
+                                            pending_alt.clear()
+                                            break
+                        finally:
+                            alt_cancel_ev.set()
+                            alt_pool.shutdown(wait=False, cancel_futures=True)
+
+                if not _is_cancelled(cancel_fn):
+                    cached_alt_engines = backups
                 return list(backups)
 
         def _fallback_cover_finder(title_arg: object = "", primary_author: str = "") -> bytes:
@@ -4977,12 +5507,25 @@ class EbookHubService:
             # 2) On-demand sibling Legado cover lookup by (title, primary_author)
             if t_val:
                 target_k = _dedup_book_key(t_val, a_val)
-                for cfg in other_enabled_legado[:3]:
-                    if cfg["source_id"] == primary_sid:
-                        continue
+                cover_q = _fold_tc_to_sc(t_val) or t_val
+                with self._lock:
+                    cover_cfgs = [
+                        cfg
+                        for cfg in other_enabled_legado
+                        if cfg["source_id"] != primary_sid and cfg["source_id"] not in failed_direct_sids
+                    ]
+                    cover_cfgs.sort(
+                        key=lambda c: self._source_exec_sort_key_locked(
+                            c["source_id"],
+                            weight=int(c.get("weight", 50)),
+                            preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
+                        )
+                    )
+                cover_cfgs = [c for c in cover_cfgs if not self.is_source_in_cooldown(c["source_id"])][:3]
+                for cfg in cover_cfgs:
                     eng = self._make_legado_engine(cfg)
                     try:
-                        hits = eng.search(t_val, page=1, timeout=4.5)
+                        hits = eng.search(cover_q, page=1, timeout=4.5)
                         for h in hits or ():
                             hk = _dedup_book_key(h.title, h.author)
                             if hk[0] == target_k[0] and h.cover_url:
@@ -5010,20 +5553,30 @@ class EbookHubService:
         if callable(ensure_fn):
             ensure_fn()
 
-        try:
-            from .ebook_stream_reader import resolve_and_cache_cover
+        def _run_cover_enrich() -> None:
+            try:
+                from .ebook_stream_reader import resolve_and_cache_cover
 
-            resolve_and_cache_cover(
-                session.metadata,
-                engine=primary_engine,
-                fallback_cover_finder=_fallback_cover_finder,
-                store=store,
-                proxy=self._proxy,
-                fetch_fn=self._fetch_fn,
-                timeout=4.5,
-            )
-        except Exception as exc:
-            _log.debug("会话启动封面异步补全跳过: %s", exc)
+                resolve_and_cache_cover(
+                    session.metadata,
+                    engine=primary_engine,
+                    fallback_cover_finder=_fallback_cover_finder,
+                    store=store,
+                    proxy=self._proxy,
+                    fetch_fn=self._fetch_fn,
+                    timeout=4.5,
+                )
+            except Exception as exc:
+                _log.debug("会话启动封面异步补全跳过: %s", exc)
+
+        if is_live:
+            threading.Thread(
+                target=_run_cover_enrich,
+                name="ebook-cover-enrich",
+                daemon=True,
+            ).start()
+        else:
+            _run_cover_enrich()
         return session
 
     def _construct_stream_session(
@@ -5097,7 +5650,13 @@ class EbookHubService:
         if prov is None:
             raise ValueError(f"未找到公开书源提供器: {sid}")
 
-        options = prov.detail(cat_item, cancel=cancel_fn, timeout=15.0, proxy=self._proxy)
+        is_live = self._is_live_mode()
+        options = prov.detail(
+            cat_item,
+            cancel=cancel_fn,
+            timeout=6.0 if is_live else 15.0,
+            proxy=self._proxy,
+        )
         public_opts = [
             opt
             for opt in (options or ())
