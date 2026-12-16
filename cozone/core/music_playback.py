@@ -216,7 +216,24 @@ HIFI_DSP_PRESET_IDS: tuple[str, ...] = (
     "audiophile_vocal_intimate",
     "custom_peq",
 )
+HIFI_DSP_PRESET_ALIASES: dict[str, str] = {
+    "open_velour_ref": "hd490_producing_ref",
+    "open_fabric_studio": "hd490_mixing_pleasure",
+    "tube_hybrid_synergy": "hd490_ta22_tube_synergy",
+}
+HIFI_DSP_PRESET_UNIVERSAL_ALIASES: dict[str, str] = {
+    canonical: alias for alias, canonical in HIFI_DSP_PRESET_ALIASES.items()
+}
 HIFI_HD490_PAD_MODES: tuple[str, ...] = ("producing", "mixing")
+HIFI_EARPAD_MODES: tuple[str, ...] = HIFI_HD490_PAD_MODES
+HIFI_EARPAD_MODE_ALIASES: dict[str, str] = {
+    "producing": "producing",
+    "producing_velour": "producing",
+    "velour": "producing",
+    "mixing": "mixing",
+    "mixing_fabric": "mixing",
+    "fabric": "mixing",
+}
 HIFI_QUALITY_PREFERENCES: tuple[str, ...] = ("auto", "standard", "exhigh", "lossless", "hires")
 HIFI_PEQ_BAND_COUNT = 10
 HIFI_PEQ_MIN_GAIN_DB = -15.0
@@ -224,6 +241,7 @@ HIFI_PEQ_MAX_GAIN_DB = 15.0
 _MAX_DEVICE_ID_LEN = 512
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _DEFAULT_PEQ_GAINS: tuple[float, ...] = (0.0,) * HIFI_PEQ_BAND_COUNT
+_UNSET_PAD_MODE: Any = object()
 
 
 def app_dir() -> Path:
@@ -237,6 +255,27 @@ def _coerce_enum(value: Any, allowed: tuple[str, ...], default: str) -> str:
         return default
     norm = value.strip().lower()
     return norm if norm in allowed else default
+
+
+def normalize_hifi_dsp_preset_id(value: Any, default: str = "bit_perfect_bypass") -> str:
+    """Normalize legacy and clean universal DSP preset IDs to canonical ``HIFI_DSP_PRESET_IDS`` values."""
+    if not isinstance(value, str):
+        return default
+    norm = value.strip().lower()
+    if not norm:
+        return default
+    resolved = HIFI_DSP_PRESET_ALIASES.get(norm, norm)
+    return resolved if resolved in HIFI_DSP_PRESET_IDS else default
+
+
+def normalize_hifi_earpad_mode(value: Any, default: str = "producing") -> str:
+    """Normalize earpad mode names/aliases to canonical ``'producing'`` or ``'mixing'``."""
+    if not isinstance(value, str):
+        return default
+    norm = value.strip().lower()
+    if not norm:
+        return default
+    return HIFI_EARPAD_MODE_ALIASES.get(norm, default)
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
@@ -268,7 +307,7 @@ def _coerce_peq_gains(value: Any) -> tuple[float, ...]:
     )
 
 
-@dataclass
+@dataclass(init=False)
 class HiFiAudioPrefs:
     """Persistent audiophile playback & DSP preferences (never logs raw device names)."""
 
@@ -285,25 +324,71 @@ class HiFiAudioPrefs:
     custom_peq_gains: tuple[float, ...] = _DEFAULT_PEQ_GAINS
     preferred_quality: str = "hires"
 
+    def __init__(
+        self,
+        transport_mode: str = "wasapi_exclusive",
+        preferred_device_id: str = "",
+        dop_enabled: bool = True,
+        unity_volume_0db: bool = False,
+        gapless_enabled: bool = True,
+        dsp_preset_id: str = "bit_perfect_bypass",
+        hd490_pad_mode: str = _UNSET_PAD_MODE,
+        crossfeed_enabled: bool = False,
+        crossfeed_strength: float = 0.25,
+        replaygain_enabled: bool = False,
+        custom_peq_gains: tuple[float, ...] = _DEFAULT_PEQ_GAINS,
+        preferred_quality: str = "hires",
+        *,
+        earpad_mode: str | None = None,
+    ) -> None:
+        self.transport_mode = transport_mode
+        self.preferred_device_id = preferred_device_id
+        self.dop_enabled = dop_enabled
+        self.unity_volume_0db = unity_volume_0db
+        self.gapless_enabled = gapless_enabled
+        self.dsp_preset_id = dsp_preset_id
+        if hd490_pad_mode is _UNSET_PAD_MODE:
+            self.hd490_pad_mode = earpad_mode if earpad_mode is not None else "producing"
+        elif earpad_mode is not None:
+            alias_pad = normalize_hifi_earpad_mode(earpad_mode, "")
+            self.hd490_pad_mode = alias_pad if alias_pad else hd490_pad_mode
+        else:
+            self.hd490_pad_mode = hd490_pad_mode
+        self.crossfeed_enabled = crossfeed_enabled
+        self.crossfeed_strength = crossfeed_strength
+        self.replaygain_enabled = replaygain_enabled
+        self.custom_peq_gains = custom_peq_gains
+        self.preferred_quality = preferred_quality
+        self.__post_init__()
+
     def __post_init__(self) -> None:
         self.transport_mode = _coerce_enum(self.transport_mode, HIFI_TRANSPORT_MODES, "wasapi_exclusive")
         self.preferred_device_id = _coerce_device_id(self.preferred_device_id)
         self.dop_enabled = _coerce_bool(self.dop_enabled, True)
         self.unity_volume_0db = _coerce_bool(self.unity_volume_0db, False)
         self.gapless_enabled = _coerce_bool(self.gapless_enabled, True)
-        self.dsp_preset_id = _coerce_enum(self.dsp_preset_id, HIFI_DSP_PRESET_IDS, "bit_perfect_bypass")
-        self.hd490_pad_mode = _coerce_enum(self.hd490_pad_mode, HIFI_HD490_PAD_MODES, "producing")
+        self.dsp_preset_id = normalize_hifi_dsp_preset_id(self.dsp_preset_id, "bit_perfect_bypass")
+        self.hd490_pad_mode = normalize_hifi_earpad_mode(self.hd490_pad_mode, "producing")
         self.crossfeed_enabled = _coerce_bool(self.crossfeed_enabled, False)
         self.crossfeed_strength = _coerce_float(self.crossfeed_strength, 0.25, 0.0, 1.0)
         self.replaygain_enabled = _coerce_bool(self.replaygain_enabled, False)
         self.custom_peq_gains = _coerce_peq_gains(self.custom_peq_gains)
         self.preferred_quality = _coerce_enum(self.preferred_quality, HIFI_QUALITY_PREFERENCES, "hires")
 
+    @property
+    def earpad_mode(self) -> str:
+        """Universal alias for ``hd490_pad_mode`` (``'producing'`` or ``'mixing'``)."""
+        return self.hd490_pad_mode
+
+    @earpad_mode.setter
+    def earpad_mode(self, value: Any) -> None:
+        self.hd490_pad_mode = normalize_hifi_earpad_mode(value, "producing")
+
     def is_bit_perfect_configured(self) -> bool:
         """Return True when exclusive transport and pure DSP bypass are both active."""
         return (
             self.transport_mode == "wasapi_exclusive"
-            and self.dsp_preset_id == "bit_perfect_bypass"
+            and normalize_hifi_dsp_preset_id(self.dsp_preset_id, "bit_perfect_bypass") == "bit_perfect_bypass"
             and not self.crossfeed_enabled
             and not self.replaygain_enabled
         )
@@ -312,18 +397,18 @@ class HiFiAudioPrefs:
         """Serialize local HiFi preferences with strict schema metadata."""
         return {
             "schema_version": HIFI_PREFS_SCHEMA_VERSION,
-            "transport_mode": self.transport_mode,
-            "preferred_device_id": self.preferred_device_id,
-            "dop_enabled": self.dop_enabled,
-            "unity_volume_0db": self.unity_volume_0db,
-            "gapless_enabled": self.gapless_enabled,
-            "dsp_preset_id": self.dsp_preset_id,
-            "hd490_pad_mode": self.hd490_pad_mode,
-            "crossfeed_enabled": self.crossfeed_enabled,
-            "crossfeed_strength": self.crossfeed_strength,
-            "replaygain_enabled": self.replaygain_enabled,
-            "custom_peq_gains": list(self.custom_peq_gains),
-            "preferred_quality": self.preferred_quality,
+            "transport_mode": _coerce_enum(self.transport_mode, HIFI_TRANSPORT_MODES, "wasapi_exclusive"),
+            "preferred_device_id": _coerce_device_id(self.preferred_device_id),
+            "dop_enabled": _coerce_bool(self.dop_enabled, True),
+            "unity_volume_0db": _coerce_bool(self.unity_volume_0db, False),
+            "gapless_enabled": _coerce_bool(self.gapless_enabled, True),
+            "dsp_preset_id": normalize_hifi_dsp_preset_id(self.dsp_preset_id, "bit_perfect_bypass"),
+            "hd490_pad_mode": normalize_hifi_earpad_mode(self.hd490_pad_mode, "producing"),
+            "crossfeed_enabled": _coerce_bool(self.crossfeed_enabled, False),
+            "crossfeed_strength": _coerce_float(self.crossfeed_strength, 0.25, 0.0, 1.0),
+            "replaygain_enabled": _coerce_bool(self.replaygain_enabled, False),
+            "custom_peq_gains": list(_coerce_peq_gains(self.custom_peq_gains)),
+            "preferred_quality": _coerce_enum(self.preferred_quality, HIFI_QUALITY_PREFERENCES, "hires"),
         }
 
     def to_anonymized_backup_dict(self) -> dict[str, Any]:
@@ -341,14 +426,21 @@ class HiFiAudioPrefs:
             ver = data["schema_version"]
             if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1 or ver > HIFI_PREFS_SCHEMA_VERSION:
                 return cls()
+        raw_pad: Any = data.get("hd490_pad_mode")
+        if "earpad_mode" in data:
+            alias_pad = normalize_hifi_earpad_mode(data.get("earpad_mode"), "")
+            if alias_pad:
+                raw_pad = alias_pad
+            elif "hd490_pad_mode" not in data:
+                raw_pad = data.get("earpad_mode")
         return cls(
             transport_mode=_coerce_enum(data.get("transport_mode"), HIFI_TRANSPORT_MODES, "wasapi_exclusive"),
             preferred_device_id=_coerce_device_id(data.get("preferred_device_id")),
             dop_enabled=_coerce_bool(data.get("dop_enabled"), True),
             unity_volume_0db=_coerce_bool(data.get("unity_volume_0db"), False),
             gapless_enabled=_coerce_bool(data.get("gapless_enabled"), True),
-            dsp_preset_id=_coerce_enum(data.get("dsp_preset_id"), HIFI_DSP_PRESET_IDS, "bit_perfect_bypass"),
-            hd490_pad_mode=_coerce_enum(data.get("hd490_pad_mode"), HIFI_HD490_PAD_MODES, "producing"),
+            dsp_preset_id=normalize_hifi_dsp_preset_id(data.get("dsp_preset_id"), "bit_perfect_bypass"),
+            hd490_pad_mode=normalize_hifi_earpad_mode(raw_pad, "producing"),
             crossfeed_enabled=_coerce_bool(data.get("crossfeed_enabled"), False),
             crossfeed_strength=_coerce_float(data.get("crossfeed_strength"), 0.25, 0.0, 1.0),
             replaygain_enabled=_coerce_bool(data.get("replaygain_enabled"), False),
@@ -402,7 +494,11 @@ def to_anonymized_backup_dict(prefs: HiFiAudioPrefs | Mapping[str, Any]) -> dict
 
 
 __all__ = [
+    "HIFI_DSP_PRESET_ALIASES",
     "HIFI_DSP_PRESET_IDS",
+    "HIFI_DSP_PRESET_UNIVERSAL_ALIASES",
+    "HIFI_EARPAD_MODES",
+    "HIFI_EARPAD_MODE_ALIASES",
     "HIFI_HD490_PAD_MODES",
     "HIFI_PEQ_BAND_COUNT",
     "HIFI_PEQ_MAX_GAIN_DB",
@@ -423,6 +519,8 @@ __all__ = [
     "level_label",
     "load_hifi_audio_prefs",
     "next_index",
+    "normalize_hifi_dsp_preset_id",
+    "normalize_hifi_earpad_mode",
     "option_from_url",
     "option_level",
     "order_for",

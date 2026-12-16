@@ -1030,6 +1030,49 @@ def test_backup_capsule_deterministic_serialization_with_hifi_and_taste(
         assert za.read("manifest.json") == zb.read("manifest.json")
 
 
+def test_hifi_prefs_universal_aliases_backup_restore_and_diagnostics_compat(tmp_path: Path) -> None:
+    src_dir = tmp_path / "alias_src"
+    dst_dir = tmp_path / "alias_dst"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    # Seed disk with clean universal alias keys/values plus sensitive hardware device ID
+    (src_dir / HIFI_PREFS_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "transport_mode": "wasapi_exclusive",
+                "preferred_device_id": "{0.0.0.00000000}.{alias-secret-dac}",
+                "dsp_preset_id": "open_fabric_studio",
+                "earpad_mode": "fabric",
+                "gapless_enabled": True,
+                "preferred_quality": "hires",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Diagnostics summary normalizes universal alias to canonical closed enum without leaking device ID
+    summary = diagnostics.collect_hifi_audio_summary(src_dir, endpoints=[])
+    assert summary["dsp_preset_id"] in HIFI_DSP_PRESET_IDS
+    assert summary["dsp_preset_id"] == "hd490_mixing_pleasure"
+    assert "alias-secret-dac" not in json.dumps(summary, ensure_ascii=False)
+
+    # Export and restore capsule preserving target local device ID
+    local_dev = "{0.0.0.00000000}.{target-keep-alias}"
+    save_hifi_audio_prefs(HiFiAudioPrefs(preferred_device_id=local_dev), dst_dir / HIFI_PREFS_FILENAME)
+
+    cap_zip = tmp_path / "alias_capsule.zip"
+    config_backup.export_migration_capsule(cap_zip, base_dir=src_dir, include_sensitive=False)
+    config_backup.restore_backup(cap_zip, base_dir=dst_dir)
+
+    restored = load_hifi_audio_prefs(dst_dir / HIFI_PREFS_FILENAME)
+    assert restored.preferred_device_id == local_dev
+    assert restored.dsp_preset_id == "hd490_mixing_pleasure"
+    assert restored.earpad_mode == "mixing"
+    assert restored.hd490_pad_mode == "mixing"
+
+
 def test_m27_whitelist_files_utf8_lf_zero_bom_and_zero_privacy_hits() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     needles = privacy_gate.words()
