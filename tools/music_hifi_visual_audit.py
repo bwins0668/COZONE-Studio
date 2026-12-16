@@ -1,13 +1,30 @@
-"""COZONE Studio v1.1.6 Music Hall, HiFi Console & Read-Only Hardware Audit Harness.
+"""COZONE Studio v1.1.7 Music Hall, HiFi Console, No-Brand & Read-Only Hardware Audit Harness.
 
 Drives a real offscreen ``StudioWindow`` navigated to the Music workspace
-(``MusicHubPage`` 5-layer Dynamic Music Hall, HiFi Acoustic Console, Immersive
-Album Detail View with bilingual synced lyrics, and Now-Playing Stage) across:
+(``MusicHubPage`` 5-layer Dynamic Music Hall, ``MusicHeroCarousel``,
+``MusicForYouSection``, 24-Genre Matrix, HiFi Acoustic Console,
+``CnHifiStandalonePage``, Immersive ``AlbumDetailView`` with bilingual synced
+lyrics, and Now-Playing Stage) across:
 
 - 4 themes: ``obsidian``, ``midnight``, ``alabaster``, ``paper``
 - 4 window sizes: ``940x620``, ``1100x700``, ``1260x830``, ``1440x900``
 - 4 DPI scales: ``1.0``, ``1.25``, ``1.5``, ``2.0`` (dedicated ``QT_SCALE_FACTOR``
   subprocesses + scaled font-metric zero-clip checks)
+
+v1.1.7 Visual & UX Guarantees Audited:
+- Zero hardcoded hardware model / legacy demo branding strings across all
+  visible widgets (``QLabel``, ``QPushButton``, ``QToolButton``, ``QComboBox``,
+  ``QWidget`` ``accessibleName`` / ``toolTip``) and source modules:
+  ``HD 490``, ``490 PRO``, ``HD490``, ``TA-22``, ``xDuoo``,
+  ``cnhires1001demo``, ``CNHiRes (cnhires.com)``.
+- Zero ``猜你喜欢`` left-column anchor card or right 3x3 track grid clipping
+  (``bottom <= section.height()`` at ``940x620`` .. ``1440x900``).
+- 24-Genre rich playlist count (clicking ``kpop`` and sampling all 24 genres
+  yields ``>= 4`` playlists each).
+- Zero WCAG ``< 4.5:1`` contrast, zero overlap, zero static QSS ``#hex`` literals.
+- Full-window ``1260x830`` ``obsidian`` & ``alabaster`` screenshots written to
+  ``--out-dir`` and ``--brain-screens-dir`` for the Swarm UI timeline (while
+  keeping legacy ``M28_*`` ``1280x820`` artifacts backward compatible).
 
 Also provides a strictly **100% read-only** Windows CoreAudio / WASAPI endpoint
 capability probe (``IAudioClient::IsFormatSupported`` + ``GetMixFormat`` only;
@@ -15,7 +32,7 @@ never initializes or starts an audible render stream) paired with a pure-Python
 DoP v1.1 DSD64/DSD128 framing self-verification.
 
 CLI:
-    python -B -X utf8 tools/music_hifi_visual_audit.py --out-dir <dir>
+    python -B -X utf8 tools/music_hifi_visual_audit.py --out-dir <dir> --brain-screens-dir <brain_dir>
     python -B -X utf8 tools/music_hifi_visual_audit.py --probe-hardware <json_out>
 """
 from __future__ import annotations
@@ -55,13 +72,21 @@ from tools.studio_visual_audit import (  # noqa: E402
     contrast_ratio,
 )
 
-from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
+from PySide6.QtCore import QModelIndex, QPoint, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractButton,
+    QAbstractItemView,
     QApplication,
+    QComboBox,
     QHeaderView,
+    QLabel,
     QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
     QStackedLayout,
+    QTextEdit,
+    QToolButton,
     QWidget,
 )
 
@@ -81,8 +106,37 @@ MUSIC_STUDIO_MODULES: tuple[str, ...] = (
     "cozone/gui/studio/page_cnhifi.py",
 )
 
+NO_BRAND_CORE_FILES: tuple[str, ...] = (
+    "cozone/core/hifi_dsp_profiles.py",
+    "cozone/core/music_hires_open_sources.py",
+    "cozone/core/music_smart_radio.py",
+)
+
 SCREENSHOT_SIZE: str = "1280x820"
+V117_SCREENSHOT_SIZE: str = "1260x830"
+MIN_GENRE_PLAYLIST_COUNT: int = 4
 HEX_LITERAL_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+
+FORBIDDEN_BRAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("HD 490", re.compile(r"HD\s*490", re.IGNORECASE)),
+    ("490 PRO", re.compile(r"490\s*PRO", re.IGNORECASE)),
+    ("HD490", re.compile(r"HD490", re.IGNORECASE)),
+    ("TA-22", re.compile(r"TA-22", re.IGNORECASE)),
+    ("xDuoo", re.compile(r"xDuoo", re.IGNORECASE)),
+    ("cnhires1001demo", re.compile(r"cnhires\d*demo", re.IGNORECASE)),
+    ("CNHiRes (cnhires.com)", re.compile(r"CNHiRes\s*\(cnhires\.com\)", re.IGNORECASE)),
+)
+
+FORBIDDEN_DEMO_MIRROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cnhires1001demo", re.compile(r"cnhires\d+demo", re.IGNORECASE)),
+    ("quark_cnhires_demo", re.compile(r"pan\.quark\.cn/s/cnhires", re.IGNORECASE)),
+    ("115_cnhires_demo", re.compile(r"115\.com/s/cnhires", re.IGNORECASE)),
+    ("CNHiRes (cnhires.com)", re.compile(r"CNHiRes\s*\(cnhires\.com\)", re.IGNORECASE)),
+)
+
+# Exact lowercase OS audio-device match needles allowed ONLY for passive USB-DAC detection
+_PASSIVE_HARDWARE_MATCH_TOKENS: frozenset[str] = frozenset({"xduoo", "ta-22", "ta22"})
+_INTERNAL_SNAKE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 # Intentional 3D layered cover-flow overlap pairs inside heroCarouselStage
 _INTENTIONAL_HERO_STAGE_PAIRS: frozenset[frozenset[str]] = frozenset(
@@ -246,6 +300,619 @@ def audit_runtime_tooltips(
                 }
             )
     return violations
+
+
+# ---------------------------------------------------------------------------
+# v1.1.7 No-Brand Source & Runtime Auditors, For-You Clip & 24-Genre Richness
+# ---------------------------------------------------------------------------
+def find_forbidden_brand_matches(text: str) -> list[tuple[str, str]]:
+    """Return ``(rule_name, matched_substring)`` pairs for any forbidden brand token in ``text``."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits: list[tuple[str, str]] = []
+    seen_rules: set[str] = set()
+    for rule_name, rx in FORBIDDEN_BRAND_PATTERNS:
+        m = rx.search(raw)
+        if m and rule_name not in seen_rules:
+            seen_rules.add(rule_name)
+            hits.append((rule_name, m.group(0)))
+    return hits
+
+
+def _is_allowed_internal_brand_literal(val: str) -> bool:
+    """Allow ONLY backward-compatible internal snake_case IDs and passive lowercase USB-DAC match needles."""
+    s = str(val or "")
+    if not s:
+        return True
+    # Fake demo links & legacy CNHiRes domain label are NEVER allowed anywhere
+    for _rule, rx in FORBIDDEN_DEMO_MIRROR_PATTERNS:
+        if rx.search(s):
+            return False
+    # Exact lowercase hardware detection keywords (e.g. "xduoo", "ta-22" in _USB_DAC_HINTS)
+    if s in _PASSIVE_HARDWARE_MATCH_TOKENS:
+        return True
+    # Backward-compatible snake_case preset/signal/WAV/export identifiers (no spaces, no URLs)
+    if "_" in s and "://" not in s and _INTERNAL_SNAKE_ID_RE.fullmatch(s):
+        return True
+    return False
+
+
+def audit_source_no_brand_strings(
+    repo_root: Path = REPO_ROOT,
+    *,
+    extra_files: Sequence[str] = (),
+) -> dict[str, Any]:
+    """AST-audit all GUI & HiFi core files for hardcoded hardware model branding and fake demo mirrors."""
+    root_path = Path(repo_root)
+    gui_dir = root_path / "cozone" / "gui"
+    target_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    if gui_dir.is_dir():
+        for p in sorted(gui_dir.rglob("*.py")):
+            rp = p.resolve()
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                target_paths.append(p)
+
+    for rel in tuple(NO_BRAND_CORE_FILES) + tuple(extra_files):
+        p = root_path / rel
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                target_paths.append(p)
+
+    brand_violations: list[dict[str, Any]] = []
+    files_checked: list[str] = []
+
+    for path in target_paths:
+        try:
+            rel = path.relative_to(root_path).as_posix()
+        except ValueError:
+            rel = path.as_posix()
+        files_checked.append(rel)
+        src = path.read_text(encoding="utf-8-sig", errors="replace")
+        tree = ast.parse(src, filename=rel)
+        docs = _docstring_nodes(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            if node in docs:
+                continue
+            val = node.value
+            hits = find_forbidden_brand_matches(val)
+            if not hits or _is_allowed_internal_brand_literal(val):
+                continue
+            for rule_name, matched in hits:
+                brand_violations.append(
+                    {
+                        "kind": "source_forbidden_brand_string",
+                        "file": rel,
+                        "line": int(getattr(node, "lineno", 0)),
+                        "rule": rule_name,
+                        "match": matched,
+                        "snippet": val[:100],
+                    }
+                )
+
+    # Full cozone/**/*.py scan for fake CNHiRes demo mirror links / legacy brand string
+    demo_mirror_violations: list[dict[str, Any]] = []
+    cozone_dir = root_path / "cozone"
+    if cozone_dir.is_dir():
+        for path in sorted(cozone_dir.rglob("*.py")):
+            rel = path.relative_to(root_path).as_posix()
+            src = path.read_text(encoding="utf-8-sig", errors="replace")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                for rule_name, rx in FORBIDDEN_DEMO_MIRROR_PATTERNS:
+                    m = rx.search(line)
+                    if m:
+                        demo_mirror_violations.append(
+                            {
+                                "kind": "source_forbidden_demo_mirror",
+                                "file": rel,
+                                "line": lineno,
+                                "rule": rule_name,
+                                "match": m.group(0),
+                                "snippet": line.strip()[:120],
+                            }
+                        )
+
+    all_v = brand_violations + demo_mirror_violations
+    return {
+        "files_checked": files_checked,
+        "files_checked_count": len(files_checked),
+        "brand_violations": brand_violations,
+        "demo_mirror_violations": demo_mirror_violations,
+        "violations": all_v,
+        "violation_count": len(all_v),
+    }
+
+
+def _collect_widget_brand_texts(w: QWidget, *, is_root: bool = False) -> list[tuple[str, str]]:
+    """Extract all user-visible text fields from a live Qt widget for brand-string auditing."""
+    fields: list[tuple[str, str]] = []
+    try:
+        acc_name = str(w.accessibleName() or "").strip()
+        if acc_name:
+            fields.append(("accessibleName", acc_name))
+        acc_desc = str(w.accessibleDescription() or "").strip()
+        if acc_desc:
+            fields.append(("accessibleDescription", acc_desc))
+        tip = str(w.toolTip() or "").strip()
+        if tip:
+            fields.append(("toolTip", tip))
+        stip = str(w.statusTip() or "").strip()
+        if stip:
+            fields.append(("statusTip", stip))
+        if is_root or w.isWindow():
+            wt = str(w.windowTitle() or "").strip()
+            if wt:
+                fields.append(("windowTitle", wt))
+
+        if isinstance(w, (QLabel, QPushButton, QToolButton, QAbstractButton)):
+            txt = str(w.text() or "").strip()
+            if txt:
+                fields.append(("text", txt))
+            full_txt = getattr(w, "_full_text", None)
+            if isinstance(full_txt, str) and full_txt.strip() and full_txt.strip() != txt:
+                fields.append(("_full_text", full_txt.strip()))
+        elif isinstance(w, QComboBox):
+            cur = str(w.currentText() or "").strip()
+            if cur:
+                fields.append(("currentText", cur))
+            for idx in range(int(w.count())):
+                it = str(w.itemText(idx) or "").strip()
+                if it:
+                    fields.append((f"itemText[{idx}]", it))
+        elif isinstance(w, QLineEdit):
+            txt = str(w.text() or "").strip()
+            if txt:
+                fields.append(("text", txt))
+            ph = str(w.placeholderText() or "").strip()
+            if ph:
+                fields.append(("placeholderText", ph))
+        elif isinstance(w, (QTextEdit, QPlainTextEdit)):
+            txt = str(w.toPlainText() or "").strip()
+            if txt:
+                fields.append(("plainText", txt[:600]))
+        elif isinstance(w, QAbstractItemView):
+            model = w.model()
+            if model is not None and hasattr(model, "rowCount"):
+                root_idx = QModelIndex()
+                try:
+                    raw_rows = int(model.rowCount(root_idx))
+                except TypeError:
+                    raw_rows = int(model.rowCount())
+                try:
+                    raw_cols = int(model.columnCount(root_idx))
+                except TypeError:
+                    raw_cols = 1
+                rows = min(100, max(0, raw_rows))
+                cols = max(1, min(6, raw_cols))
+                for r in range(rows):
+                    for c in range(cols):
+                        idx = model.index(r, c)
+                        if not idx.isValid():
+                            continue
+                        for role_name, role in (("DisplayRole", Qt.ItemDataRole.DisplayRole), ("ToolTipRole", Qt.ItemDataRole.ToolTipRole)):
+                            val = idx.data(role)
+                            if isinstance(val, str) and val.strip():
+                                fields.append((f"model[{r},{c}].{role_name}", val.strip()))
+                    # Also inspect custom card payloads stored in UserRole / UserRole+1
+                    idx0 = model.index(r, 0)
+                    for role_off in (0, 1):
+                        payload = idx0.data(int(Qt.ItemDataRole.UserRole) + role_off)
+                        if payload is None or isinstance(payload, (str, int, float, bool)):
+                            continue
+                        for attr in ("title", "subtitle", "source_label", "spec_badge", "description", "source_url"):
+                            aval = getattr(payload, attr, None)
+                            if isinstance(aval, str) and aval.strip():
+                                fields.append((f"model[{r}].{attr}", aval.strip()))
+                        mirrors = getattr(payload, "mirrors", None)
+                        if isinstance(mirrors, (list, tuple)):
+                            for mi, mir in enumerate(mirrors):
+                                if isinstance(mir, (list, tuple)):
+                                    for part in mir:
+                                        if isinstance(part, str) and part.strip():
+                                            fields.append((f"model[{r}].mirror[{mi}]", part.strip()))
+                                else:
+                                    for mattr in ("url", "platform_label", "unzip_password"):
+                                        mval = getattr(mir, mattr, None)
+                                        if isinstance(mval, str) and mval.strip():
+                                            fields.append((f"model[{r}].mirror[{mi}].{mattr}", mval.strip()))
+    except RuntimeError:
+        return fields
+    return fields
+
+
+def audit_runtime_brand_strings(
+    root: QWidget,
+    *,
+    page: str,
+    visible_widgets: Sequence[QWidget] | None = None,
+    extra_hero_carousel: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Audit all visible widgets (plus all HeroCarousel banner items) for zero forbidden brand strings."""
+    widgets = list(visible_widgets) if visible_widgets is not None else sva._walk_visible_widgets(root)
+    if root not in widgets:
+        try:
+            if root.isVisible():
+                widgets.insert(0, root)
+        except RuntimeError:
+            pass
+
+    violations: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    carousels: list[Any] = []
+    if extra_hero_carousel is not None:
+        carousels.append(extra_hero_carousel)
+
+    for w in widgets:
+        if type(w).__name__ == "MusicHeroCarousel" and w not in carousels:
+            carousels.append(w)
+        obj_label = sva._widget_object_label(w)
+        w_cls = type(w).__name__
+        for field_name, raw_text in _collect_widget_brand_texts(w, is_root=(w is root)):
+            for rule_name, matched in find_forbidden_brand_matches(raw_text):
+                k = (obj_label, field_name, rule_name, matched.lower())
+                if k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                violations.append(
+                    {
+                        "kind": "forbidden_brand_string",
+                        "page": page,
+                        "widget_class": w_cls,
+                        "objectName": obj_label,
+                        "field": field_name,
+                        "rule": rule_name,
+                        "match": matched,
+                        "text": raw_text[:120],
+                    }
+                )
+
+    # Also inspect EVERY slide in MusicHeroCarousel (not just the currently centered slide)
+    for carousel in carousels:
+        for b_idx, banner in enumerate(getattr(carousel, "_banners", ()) or ()):
+            for attr in ("title", "subtitle", "badge_text", "cta_play_text", "cta_open_text", "cover_url"):
+                val = str(getattr(banner, attr, "") or "").strip()
+                if not val:
+                    continue
+                for rule_name, matched in find_forbidden_brand_matches(val):
+                    k = (f"heroBanner[{b_idx}]", attr, rule_name, matched.lower())
+                    if k in seen_keys:
+                        continue
+                    seen_keys.add(k)
+                    violations.append(
+                        {
+                            "kind": "forbidden_brand_string",
+                            "page": page,
+                            "widget_class": "MusicHeroCarousel",
+                            "objectName": f"heroBanner[{b_idx}]:{getattr(banner, 'banner_id', '')}",
+                            "field": attr,
+                            "rule": rule_name,
+                            "match": matched,
+                            "text": val[:120],
+                        }
+                    )
+    return violations
+
+
+def audit_for_you_section_geometry(
+    page_music: Any,
+    *,
+    theme: str,
+    size_label: str,
+    dpi_scale: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Verify '猜你喜欢' 3 left anchor cards and all visible right track cards have bottom <= section.height()."""
+    violations: list[dict[str, Any]] = []
+    sec = getattr(page_music, "_for_you_section", None)
+    if sec is None and isinstance(page_music, QWidget):
+        sec = page_music.findChild(QWidget, "musicForYouSection")
+    if sec is None:
+        return [
+            {
+                "kind": "for_you_clip",
+                "page": "music_for_you_section",
+                "theme": theme,
+                "size": size_label,
+                "dpi_scale": dpi_scale,
+                "objectName": "musicForYouSection",
+                "reason": "section_missing",
+            }
+        ]
+
+    sec_w = int(sec.width())
+    sec_h = int(sec.height())
+    if not sec.isVisible() or sec_h <= 0 or sec_w <= 0:
+        return [
+            {
+                "kind": "for_you_clip",
+                "page": "music_for_you_section",
+                "theme": theme,
+                "size": size_label,
+                "dpi_scale": dpi_scale,
+                "objectName": "musicForYouSection",
+                "reason": f"section_not_visible_or_zero_size({sec_w}x{sec_h})",
+            }
+        ]
+
+    # 1. All 3 anchor cards: 私人 HiFi 雷达 FM / 每日私享 30 首 / 高解析声场试音
+    anchor_specs = (
+        ("radar_card", "forYouRadarCard"),
+        ("daily_mix_card", "forYouDailyCard"),
+        ("audiophile_card", "forYouBenchCard"),
+    )
+    for attr_name, obj_name in anchor_specs:
+        card = getattr(sec, attr_name, None) or sec.findChild(QWidget, obj_name)
+        if card is None or not card.isVisible():
+            violations.append(
+                {
+                    "kind": "for_you_clip",
+                    "page": "music_for_you_section",
+                    "theme": theme,
+                    "size": size_label,
+                    "dpi_scale": dpi_scale,
+                    "objectName": obj_name,
+                    "reason": "anchor_card_missing_or_hidden",
+                    "section_height": sec_h,
+                }
+            )
+            continue
+
+        tl = card.mapTo(sec, QPoint(0, 0))
+        top = int(tl.y())
+        bottom = int(tl.y() + card.height())
+        left = int(tl.x())
+        right = int(tl.x() + card.width())
+        if top < 0 or bottom > sec_h or left < 0 or right > sec_w:
+            violations.append(
+                {
+                    "kind": "for_you_clip",
+                    "page": "music_for_you_section",
+                    "theme": theme,
+                    "size": size_label,
+                    "dpi_scale": dpi_scale,
+                    "objectName": obj_name,
+                    "reason": "anchor_card_exceeds_section_bounds",
+                    "card_rect_in_section": [left, top, int(card.width()), int(card.height())],
+                    "card_bottom": bottom,
+                    "section_height": sec_h,
+                    "section_width": sec_w,
+                    "overflow_px": max(0, bottom - sec_h),
+                }
+            )
+
+        parent = card.parentWidget()
+        if parent is not None and parent is not sec:
+            p_h = int(parent.height())
+            c_bot = int(card.geometry().bottom()) + 1
+            if c_bot > p_h + 1:
+                violations.append(
+                    {
+                        "kind": "for_you_clip",
+                        "page": "music_for_you_section",
+                        "theme": theme,
+                        "size": size_label,
+                        "dpi_scale": dpi_scale,
+                        "objectName": obj_name,
+                        "reason": "anchor_card_exceeds_anchors_host_height",
+                        "card_bottom_in_parent": c_bot,
+                        "parent_height": p_h,
+                        "overflow_px": c_bot - p_h,
+                    }
+                )
+
+        # Verify every visible text child inside each anchor card fits without bottom clipping
+        c_h = int(card.height())
+        for child in card.findChildren(QWidget):
+            if not isinstance(child, (QLabel, QPushButton, QToolButton)) or not child.isVisible():
+                continue
+            ch_tl = child.mapTo(card, QPoint(0, 0))
+            ch_bot = int(ch_tl.y() + child.height())
+            if ch_bot > c_h + 1:
+                violations.append(
+                    {
+                        "kind": "for_you_clip",
+                        "page": "music_for_you_section",
+                        "theme": theme,
+                        "size": size_label,
+                        "dpi_scale": dpi_scale,
+                        "objectName": f"{obj_name}/{sva._widget_object_label(child)}",
+                        "reason": "anchor_child_exceeds_card_height",
+                        "child_bottom": ch_bot,
+                        "card_height": c_h,
+                        "overflow_px": ch_bot - c_h,
+                    }
+                )
+
+    # 2. All visible right-column track tiles (all 9 on desktop 1260x830+, all visible on 940x620)
+    tiles = list(sec.visible_tiles()) if callable(getattr(sec, "visible_tiles", None)) else [
+        t for t in getattr(sec, "_tiles", ()) if t.isVisible()
+    ]
+    is_narrow = bool(getattr(sec, "_narrow_mode", False))
+    total_records = len(getattr(sec, "_page_records", ()) or ())
+    expected_min_tiles = min(total_records, 6 if is_narrow else 9)
+    if len(tiles) < expected_min_tiles:
+        violations.append(
+            {
+                "kind": "for_you_clip",
+                "page": "music_for_you_section",
+                "theme": theme,
+                "size": size_label,
+                "dpi_scale": dpi_scale,
+                "objectName": "forYouTrackGrid",
+                "reason": "fewer_visible_track_tiles_than_expected",
+                "visible_tiles": len(tiles),
+                "expected_min_tiles": expected_min_tiles,
+            }
+        )
+
+    for idx, tile in enumerate(tiles):
+        tl = tile.mapTo(sec, QPoint(0, 0))
+        top = int(tl.y())
+        bottom = int(tl.y() + tile.height())
+        left = int(tl.x())
+        right = int(tl.x() + tile.width())
+        if top < 0 or bottom > sec_h or left < 0 or right > sec_w:
+            violations.append(
+                {
+                    "kind": "for_you_clip",
+                    "page": "music_for_you_section",
+                    "theme": theme,
+                    "size": size_label,
+                    "dpi_scale": dpi_scale,
+                    "objectName": f"forYouTrackTile[{idx}]",
+                    "reason": "track_tile_exceeds_section_bounds",
+                    "tile_rect_in_section": [left, top, int(tile.width()), int(tile.height())],
+                    "tile_bottom": bottom,
+                    "section_height": sec_h,
+                    "section_width": sec_w,
+                    "overflow_px": max(0, bottom - sec_h),
+                }
+            )
+
+    return violations
+
+
+def audit_24_genre_playlist_richness(
+    page_music: Any,
+    app: QApplication,
+    *,
+    min_playlists: int = MIN_GENRE_PLAYLIST_COUNT,
+) -> dict[str, Any]:
+    """Click ``kpop`` and sample all 24 genres asserting >= 4 distinct playlists per genre."""
+    from cozone.core import music_playlists as mp_mod
+    from cozone.core.music_genre_taxonomy import ALL_24_GENRES
+
+    violations: list[dict[str, Any]] = []
+    per_genre_ui_counts: dict[str, int] = {}
+    per_genre_core_counts: dict[str, int] = {}
+    kpop_titles: list[str] = []
+
+    all_genre_ids = [str(g.genre_id) for g in ALL_24_GENRES]
+    ordered_ids = ["kpop"] + [g for g in all_genre_ids if g != "kpop"] if "kpop" in all_genre_ids else list(all_genre_ids)
+
+    # 1. Core playlist catalog richness for all 24 genres
+    get_pls = getattr(mp_mod, "get_playlists_for_genre", None)
+    if not callable(get_pls):
+        violations.append(
+            {
+                "kind": "genre_playlist_api_missing",
+                "page": "music_genre_matrix",
+                "genre_id": "all",
+                "reason": "cozone.core.music_playlists.get_playlists_for_genre missing",
+            }
+        )
+    else:
+        for gid in ordered_ids:
+            pls = list(get_pls(gid) or ())
+            per_genre_core_counts[gid] = len(pls)
+            if len(pls) < min_playlists:
+                violations.append(
+                    {
+                        "kind": "genre_playlist_core_too_few",
+                        "page": "music_genre_matrix",
+                        "genre_id": gid,
+                        "count": len(pls),
+                        "required": min_playlists,
+                    }
+                )
+
+    # 2. Live UI click on 'kpop' (K-Pop 韩流) and all 24 genres via MusicGenreMatrixWidget
+    gm = getattr(page_music, "_genre_matrix", None)
+    model = getattr(page_music, "album_model", None)
+    if gm is None or model is None:
+        violations.append(
+            {
+                "kind": "genre_matrix_missing",
+                "page": "music_genre_matrix",
+                "genre_id": "all",
+                "reason": "_genre_matrix or album_model missing on page_music",
+            }
+        )
+        return {
+            "genres_checked": len(ordered_ids),
+            "kpop_count": 0,
+            "kpop_titles": [],
+            "per_genre_ui_counts": per_genre_ui_counts,
+            "per_genre_core_counts": per_genre_core_counts,
+            "violations": violations,
+            "violation_count": len(violations),
+        }
+
+    orig_expanded = bool(gm.is_expanded()) if callable(getattr(gm, "is_expanded", None)) else False
+    try:
+        if callable(getattr(gm, "set_expanded", None)):
+            gm.set_expanded(True)
+            sva._flush_events(app, 2)
+
+        for gid in ordered_ids:
+            card = gm.card_for_genre(gid) if callable(getattr(gm, "card_for_genre", None)) else None
+            if card is not None and hasattr(card, "clicked"):
+                card.clicked.emit(gid)
+            elif hasattr(gm, "genre_selected"):
+                gm.genre_selected.emit(gid)
+            elif callable(getattr(page_music, "_on_genre_matrix_selected", None)):
+                page_music._on_genre_matrix_selected(gid)
+            sva._flush_events(app, 2)
+
+            row_count = int(model.rowCount())
+            titles: list[str] = []
+            for r in range(row_count):
+                item = model.item_at(r) if callable(getattr(model, "item_at", None)) else None
+                t = str(getattr(item, "title", "") or "").strip()
+                if not t:
+                    t = str(model.index(r, 0).data(Qt.ItemDataRole.DisplayRole) or "").strip()
+                if t:
+                    titles.append(t)
+            unique_titles = list(dict.fromkeys(titles))
+            per_genre_ui_counts[gid] = row_count
+            if gid == "kpop":
+                kpop_titles = unique_titles
+
+            if row_count < min_playlists or len(unique_titles) < min_playlists:
+                violations.append(
+                    {
+                        "kind": "genre_playlist_ui_too_few",
+                        "page": "music_genre_matrix",
+                        "genre_id": gid,
+                        "row_count": row_count,
+                        "unique_title_count": len(unique_titles),
+                        "required": min_playlists,
+                    }
+                )
+            if gid == "kpop":
+                status_lbl = getattr(page_music, "discover_status_lbl", None)
+                status_txt = str(status_lbl.text() if status_lbl is not None else "")
+                if "1 个歌单" in status_txt:
+                    violations.append(
+                        {
+                            "kind": "genre_playlist_kpop_stale_count",
+                            "page": "music_genre_matrix",
+                            "genre_id": "kpop",
+                            "status_text": status_txt,
+                        }
+                    )
+    finally:
+        if callable(getattr(page_music, "_on_clear_genre_filter", None)):
+            page_music._on_clear_genre_filter()
+        if callable(getattr(gm, "set_expanded", None)):
+            gm.set_expanded(orig_expanded)
+        sva._flush_events(app, 3)
+
+    return {
+        "genres_checked": len(ordered_ids),
+        "kpop_count": int(per_genre_ui_counts.get("kpop", 0)),
+        "kpop_titles": kpop_titles,
+        "per_genre_ui_counts": per_genre_ui_counts,
+        "per_genre_core_counts": per_genre_core_counts,
+        "violations": violations,
+        "violation_count": len(violations),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -700,6 +1367,7 @@ def audit_music_widget_tree(
     )
 
     tooltip_violations = audit_runtime_tooltips(root, page=page, visible_widgets=visible_widgets)
+    brand_violations = audit_runtime_brand_strings(root, page=page, visible_widgets=visible_widgets)
 
     return {
         "inspected_widgets": len(visible_widgets),
@@ -710,6 +1378,7 @@ def audit_music_widget_tree(
         "clip_violations": clip_violations,
         "left_edge_clip_violations": left_edge_clip_violations,
         "tooltip_violations": tooltip_violations,
+        "brand_violations": brand_violations,
     }
 
 
@@ -1109,25 +1778,32 @@ def _seed_music_visual_state(page_music: Any) -> None:
         {
             "transport_mode": "wasapi_exclusive",
             "bit_perfect": True,
+            "device_label": "USB HiFi DAC (Exclusive Ready)",
             "sample_rate": 96000,
             "bit_depth": 24,
             "source_format": "24bit / 96kHz FLAC",
         }
     )
+    cn = getattr(page_music, "cnhifi_page", None)
+    if cn is not None:
+        if hasattr(cn, "_live_loaded"):
+            cn._live_loaded = True
+        if callable(getattr(cn, "_spawn_cover_fetch", None)):
+            cn._spawn_cover_fetch = lambda *_a, **_kw: None
     page_music._update_now_playing_metadata(tr)
     page_music._sync_hifi_pill_from_state()
 
 
 def _populate_demo_detail_view(page_music: Any) -> Any:
-    """Populate CNHiFi AlbumDetailView with a rich offline Hi-Res master + bilingual lyrics."""
+    """Populate CNHiFi AlbumDetailView with a rich offline Hi-Res master + Baidu Netdisk mirror + bilingual lyrics."""
     from cozone.core.audio_quality import AudioQuality
     from cozone.core.hires_site_template import HiResAlbumDetail, HiResNetdiskMirror, HiResTrack
 
     cn = page_music.cnhifi_page
     detail = HiResAlbumDetail(
         site_id="cnhires",
-        item_id="m28_audit_master",
-        source_url="https://www.cnhires.com/album/m28_audit.html",
+        item_id="v117_audit_master",
+        source_url="https://www.cnhifi.com/show/?id=11701",
         title="Random Access Memories (24bit / 96kHz 母带版)",
         artist="Daft Punk",
         release_info="2013 · Hi-Res Studio Master",
@@ -1141,14 +1817,14 @@ def _populate_demo_detail_view(page_music: Any) -> Any:
         ),
         mirrors=(
             HiResNetdiskMirror(
-                platform="quark",
-                platform_label="夸克网盘",
-                url="https://pan.quark.cn/s/m28hires96k",
+                platform="baidu",
+                platform_label="百度网盘",
+                url="https://pan.baidu.com/s/1v117auditref",
                 access_code="hifi",
-                unzip_password="cnhires.com",
+                unzip_password="",
             ),
         ),
-        audition_url="https://cdn.example.invalid/audition/m28.mp3",
+        audition_url="https://cdn.example.invalid/audition/v117.mp3",
         description="原盘 24bit / 96kHz 模拟母带转录，保留完整动态范围（DR13）。",
     )
     cn.detail_view.set_detail(detail, cover_pixmap=_make_demo_cover_pixmap(320))
@@ -1207,6 +1883,7 @@ def _open_audited_hifi_console(page_music: Any, app: QApplication, spy: Unauthor
         {
             "transport_mode": "wasapi_exclusive",
             "bit_perfect": True,
+            "device_label": "USB HiFi DAC (Exclusive Ready)",
             "sample_rate": 96000,
             "bit_depth": 24,
             "source_format": "24bit / 96kHz FLAC",
@@ -1242,13 +1919,18 @@ def _save_mirrored_screenshot(
     out_dir: Path,
     screens_dir: Path | None = None,
     brain_dir: Path | None = None,
+    brain_screens_dir: Path | None = None,
 ) -> list[str]:
     saved: list[str] = []
     targets: list[Path] = [out_dir / filename]
-    if screens_dir is not None:
-        targets.append(Path(screens_dir) / filename)
-    if brain_dir is not None:
-        targets.append(Path(brain_dir) / filename)
+    seen: set[Path] = {(out_dir / filename).resolve(strict=False)}
+    for extra in (screens_dir, brain_dir, brain_screens_dir):
+        if extra is not None:
+            cand = Path(extra) / filename
+            key = cand.resolve(strict=False)
+            if key not in seen:
+                seen.add(key)
+                targets.append(cand)
 
     pm = widget.grab()
     if pm.isNull():
@@ -1288,6 +1970,8 @@ def _run_dpi_worker_in_process(
     all_clip: list[dict[str, Any]] = []
     all_left_edge: list[dict[str, Any]] = []
     all_tooltips: list[dict[str, Any]] = []
+    all_brands: list[dict[str, Any]] = []
+    all_for_you_clips: list[dict[str, Any]] = []
     actual_dpr = float(dpi_scale)
 
     try:
@@ -1314,6 +1998,10 @@ def _run_dpi_worker_in_process(
         all_clip.extend(r_top["clip_violations"])
         all_left_edge.extend(r_top["left_edge_clip_violations"])
         all_tooltips.extend(r_top["tooltip_violations"])
+        all_brands.extend(r_top["brand_violations"])
+        all_for_you_clips.extend(
+            audit_for_you_section_geometry(pm, theme=theme, size_label=size_label, dpi_scale=dpi_scale)
+        )
 
         # 2. Music Hall scrolled lower view
         sb = pm.dynamic_home_view.scroll_area.verticalScrollBar()
@@ -1335,6 +2023,7 @@ def _run_dpi_worker_in_process(
             all_clip.extend(r_low["clip_violations"])
             all_left_edge.extend(r_low["left_edge_clip_violations"])
             all_tooltips.extend(r_low["tooltip_violations"])
+            all_brands.extend(r_low["brand_violations"])
             sb.setValue(0)
 
         # 3. HiFi Console
@@ -1354,6 +2043,7 @@ def _run_dpi_worker_in_process(
         all_clip.extend(r_con["clip_violations"])
         all_left_edge.extend(r_con["left_edge_clip_violations"])
         all_tooltips.extend(r_con["tooltip_violations"])
+        all_brands.extend(r_con["brand_violations"])
         dlg.close()
         sva._flush_events(app, 3)
 
@@ -1376,6 +2066,7 @@ def _run_dpi_worker_in_process(
         all_clip.extend(r_det["clip_violations"])
         all_left_edge.extend(r_det["left_edge_clip_violations"])
         all_tooltips.extend(r_det["tooltip_violations"])
+        all_brands.extend(r_det["brand_violations"])
     finally:
         sva._dismiss_overlays(win, app)
         sva._shutdown_studio_window(app, win)
@@ -1393,6 +2084,8 @@ def _run_dpi_worker_in_process(
         "clip_violations": all_clip,
         "left_edge_clip_violations": all_left_edge,
         "tooltip_violations": all_tooltips,
+        "brand_violations": all_brands,
+        "for_you_clip_violations": all_for_you_clips,
         "rogue_popup_violations": spy.violations,
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1480,6 +2173,7 @@ def run_music_hifi_visual_audit(
     report_json: Path | None = None,
     screens_dir: Path | None = None,
     brain_dir: Path | None = None,
+    brain_screens_dir: Path | None = None,
     themes: Sequence[str] = ALL_THEMES,
     sizes: Sequence[str] = ALL_SIZES,
     dpi_scales: Sequence[float] = ALL_DPI_SCALES,
@@ -1487,7 +2181,7 @@ def run_music_hifi_visual_audit(
     capture_screenshots: bool = True,
     app: QApplication | None = None,
 ) -> dict[str, Any]:
-    """Execute full 4-theme x 4-size x 4-DPI Music Hall + HiFi Console + Detail View audit."""
+    """Execute full 4-theme x 4-size x 4-DPI Music Hall + HiFi Console + CNHiFi + No-Brand audit."""
     started = time.monotonic()
     assert_sandbox_env()
 
@@ -1497,6 +2191,8 @@ def run_music_hifi_visual_audit(
         Path(screens_dir).mkdir(parents=True, exist_ok=True)
     if brain_dir is not None:
         Path(brain_dir).mkdir(parents=True, exist_ok=True)
+    if brain_screens_dir is not None:
+        Path(brain_screens_dir).mkdir(parents=True, exist_ok=True)
 
     qapp = app or QApplication.instance() or QApplication(["music_hifi_visual_audit"])
     assert isinstance(qapp, QApplication)
@@ -1509,17 +2205,22 @@ def run_music_hifi_visual_audit(
     primary_theme = themes_list[0] if themes_list else "obsidian"
 
     static_guards = audit_static_music_guards()
+    source_brand_report = audit_source_no_brand_strings(REPO_ROOT)
     contrast_items: list[dict[str, Any]] = []
     disabled_items: list[dict[str, Any]] = []
     overlap_items: list[dict[str, Any]] = []
     clip_items: list[dict[str, Any]] = []
     left_edge_items: list[dict[str, Any]] = []
     runtime_tooltip_items: list[dict[str, Any]] = []
+    brand_items: list[dict[str, Any]] = []
+    for_you_clip_items: list[dict[str, Any]] = []
     rogue_items: list[dict[str, Any]] = []
     screenshots: list[str] = []
+    brain_screenshots: list[str] = []
     views_audited: Counter[str] = Counter()
     cover_report: dict[str, Any] = {}
     font_scale_report: dict[str, Any] = {}
+    genre_playlist_report: dict[str, Any] = {}
 
     dl_base = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "m28_audit_downloads"
 
@@ -1541,7 +2242,10 @@ def run_music_hifi_visual_audit(
             font_scale_report = audit_scaled_font_metrics(pm, qapp, scales=dpi_list or ALL_DPI_SCALES)
             clip_items.extend(font_scale_report["clip_violations"])
 
-            # Full 4-theme x 4-size matrix on Music Hall (top + scrolled lower) + HiFi Console + Detail + Player
+            # 24-Genre rich playlist count check (kpop + all 24 genres >= 4 playlists)
+            genre_playlist_report = audit_24_genre_playlist_richness(pm, qapp)
+
+            # Full 4-theme x 4-size matrix on Music Hall (top + scrolled lower) + HiFi Console + CNHiFi + Detail + Player
             for theme_name in themes_list:
                 studio_theme.apply(theme_name, reduced_motion=True, motion_feel="reduced", app=qapp)
                 sva._flush_events(qapp, 6)
@@ -1572,6 +2276,10 @@ def run_music_hifi_visual_audit(
                     clip_items.extend(res_top["clip_violations"])
                     left_edge_items.extend(res_top["left_edge_clip_violations"])
                     runtime_tooltip_items.extend(res_top["tooltip_violations"])
+                    brand_items.extend(res_top["brand_violations"])
+                    for_you_clip_items.extend(
+                        audit_for_you_section_geometry(pm, theme=theme_name, size_label=sz, dpi_scale=1.0)
+                    )
                     views_audited["music_hall_top"] += 1
 
                     # Scrolled lower view (Genre Matrix + HiFi Showcase + Shelf Cards)
@@ -1593,10 +2301,11 @@ def run_music_hifi_visual_audit(
                         clip_items.extend(res_low["clip_violations"])
                         left_edge_items.extend(res_low["left_edge_clip_violations"])
                         runtime_tooltip_items.extend(res_low["tooltip_violations"])
+                        brand_items.extend(res_low["brand_violations"])
                         views_audited["music_hall_lower"] += 1
                         sb.setValue(0)
 
-                # Capture crisp 1280x820 StudioWindow screenshots for obsidian and alabaster
+                # Capture crisp legacy 1280x820 M28 screenshots AND v1.1.7 full-window 1260x830 screenshots
                 if capture_screenshots and theme_name in ("obsidian", "alabaster"):
                     sc_w, sc_h = sva._parse_size_label(SCREENSHOT_SIZE)
                     win.resize(sc_w, sc_h)
@@ -1638,6 +2347,60 @@ def run_music_hifi_visual_audit(
                         )
                         sb.setValue(0)
 
+                    # Full-window 1260x830 v1.1.7 Swarm timeline screenshots (zero crops!)
+                    v_w, v_h = sva._parse_size_label(V117_SCREENSHOT_SIZE)
+                    win.resize(v_w, v_h)
+                    if sb is not None:
+                        sb.setValue(0)
+                    sva._flush_events(qapp, 5)
+                    for p_str in _save_mirrored_screenshot(
+                        win,
+                        f"V117_studio_music_hall_top_{theme_name}.png",
+                        out_dir=out_path,
+                        brain_screens_dir=brain_screens_dir,
+                    ):
+                        screenshots.append(p_str)
+                        if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                            brain_screenshots.append(p_str)
+
+                    if sb is not None:
+                        sb.setValue(int(sb.maximum() * 0.30))
+                        sva._flush_events(qapp, 4)
+                        for p_str in _save_mirrored_screenshot(
+                            win,
+                            f"V117_studio_music_hall_mid_{theme_name}.png",
+                            out_dir=out_path,
+                            brain_screens_dir=brain_screens_dir,
+                        ):
+                            screenshots.append(p_str)
+                            if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                                brain_screenshots.append(p_str)
+
+                        # Capture K-Pop genre filter view (>= 4 rich playlists)
+                        gm = getattr(pm, "_genre_matrix", None)
+                        if gm is not None:
+                            kpop_card = gm.card_for_genre("kpop") if callable(getattr(gm, "card_for_genre", None)) else None
+                            if kpop_card is not None and hasattr(kpop_card, "clicked"):
+                                kpop_card.clicked.emit("kpop")
+                            elif hasattr(gm, "genre_selected"):
+                                gm.genre_selected.emit("kpop")
+                            sva._flush_events(qapp, 4)
+                            sb.setValue(int(sb.maximum() * 0.62))
+                            sva._flush_events(qapp, 4)
+                            for p_str in _save_mirrored_screenshot(
+                                win,
+                                f"V117_studio_music_hall_kpop_{theme_name}.png",
+                                out_dir=out_path,
+                                brain_screens_dir=brain_screens_dir,
+                            ):
+                                screenshots.append(p_str)
+                                if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                                    brain_screenshots.append(p_str)
+                            if callable(getattr(pm, "_on_clear_genre_filter", None)):
+                                pm._on_clear_genre_filter()
+                                sva._flush_events(qapp, 3)
+                        sb.setValue(0)
+
                 # Audit HiFi Console open
                 spy.set_context(view="hifi_console", theme=theme_name, size="960x680")
                 dlg = _open_audited_hifi_console(pm, qapp, spy=spy)
@@ -1655,6 +2418,7 @@ def run_music_hifi_visual_audit(
                 clip_items.extend(res_con["clip_violations"])
                 left_edge_items.extend(res_con["left_edge_clip_violations"])
                 runtime_tooltip_items.extend(res_con["tooltip_violations"])
+                brand_items.extend(res_con["brand_violations"])
                 views_audited["hifi_console"] += 1
                 if capture_screenshots and theme_name in ("obsidian", "alabaster"):
                     screenshots.extend(
@@ -1666,12 +2430,61 @@ def run_music_hifi_visual_audit(
                             brain_dir=brain_dir,
                         )
                     )
+                    v_w, v_h = sva._parse_size_label(V117_SCREENSHOT_SIZE)
+                    dlg.resize(v_w, v_h)
+                    sva._flush_events(qapp, 4)
+                    for p_str in _save_mirrored_screenshot(
+                        dlg,
+                        f"V117_studio_hifi_console_{theme_name}.png",
+                        out_dir=out_path,
+                        brain_screens_dir=brain_screens_dir,
+                    ):
+                        screenshots.append(p_str)
+                        if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                            brain_screenshots.append(p_str)
                 dlg.close()
                 sva._flush_events(qapp, 3)
 
+                # Audit CNHiFi Standalone Catalog View (index 0) before switching to Detail View (index 1)
+                spy.set_context(view="cnhifi_catalog", theme=theme_name, size="1260x830")
+                sva._navigate_to_page(win, qapp, "cnhifi")
+                cn = getattr(pm, "cnhifi_page", None)
+                if cn is not None:
+                    if hasattr(cn, "_stack"):
+                        cn._stack.setCurrentIndex(0)
+                    elif hasattr(cn, "stack"):
+                        cn.stack.setCurrentIndex(0)
+                win.resize(1260, 830)
+                sva._flush_events(qapp, 5)
+                res_cat = audit_music_widget_tree(
+                    win,
+                    page="cnhifi_catalog",
+                    theme=theme_name,
+                    theme_mode="hot_switch",
+                    size_label="1260x830",
+                    dpi_scale=1.0,
+                )
+                contrast_items.extend(res_cat["contrast_violations"])
+                disabled_items.extend(res_cat["disabled_contrast_items"])
+                overlap_items.extend(res_cat["overlap_violations"])
+                clip_items.extend(res_cat["clip_violations"])
+                left_edge_items.extend(res_cat["left_edge_clip_violations"])
+                runtime_tooltip_items.extend(res_cat["tooltip_violations"])
+                brand_items.extend(res_cat["brand_violations"])
+                views_audited["cnhifi_catalog"] += 1
+                if capture_screenshots and theme_name in ("obsidian", "alabaster"):
+                    for p_str in _save_mirrored_screenshot(
+                        win,
+                        f"V117_studio_cnhifi_catalog_{theme_name}.png",
+                        out_dir=out_path,
+                        brain_screens_dir=brain_screens_dir,
+                    ):
+                        screenshots.append(p_str)
+                        if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                            brain_screenshots.append(p_str)
+
                 # Audit Immersive Detail View (AlbumDetailView + HiFiSpecRibbon + Vinyl + Bilingual Lyrics)
                 spy.set_context(view="music_detail_view", theme=theme_name, size="1260x830")
-                sva._navigate_to_page(win, qapp, "cnhifi")
                 _populate_demo_detail_view(pm)
                 win.resize(1260, 830)
                 sva._flush_events(qapp, 5)
@@ -1689,8 +2502,18 @@ def run_music_hifi_visual_audit(
                 clip_items.extend(res_det["clip_violations"])
                 left_edge_items.extend(res_det["left_edge_clip_violations"])
                 runtime_tooltip_items.extend(res_det["tooltip_violations"])
+                brand_items.extend(res_det["brand_violations"])
                 views_audited["music_detail_view"] += 1
                 if capture_screenshots and theme_name in ("obsidian", "alabaster"):
+                    for p_str in _save_mirrored_screenshot(
+                        win,
+                        f"V117_studio_music_detail_{theme_name}.png",
+                        out_dir=out_path,
+                        brain_screens_dir=brain_screens_dir,
+                    ):
+                        screenshots.append(p_str)
+                        if brain_screens_dir is not None and Path(p_str).parent.resolve(strict=False) == Path(brain_screens_dir).resolve(strict=False):
+                            brain_screenshots.append(p_str)
                     sc_w, sc_h = sva._parse_size_label(SCREENSHOT_SIZE)
                     win.resize(sc_w, sc_h)
                     sva._flush_events(qapp, 4)
@@ -1723,6 +2546,7 @@ def run_music_hifi_visual_audit(
                 clip_items.extend(res_pl["clip_violations"])
                 left_edge_items.extend(res_pl["left_edge_clip_violations"])
                 runtime_tooltip_items.extend(res_pl["tooltip_violations"])
+                brand_items.extend(res_pl["brand_violations"])
                 views_audited["music_player"] += 1
         finally:
             studio_theme.apply("obsidian", reduced_motion=True, motion_feel="reduced", app=qapp)
@@ -1762,6 +2586,8 @@ def run_music_hifi_visual_audit(
                         "overlap_violations": len(wres["overlap_violations"]),
                         "clip_violations": len(wres["clip_violations"]),
                         "left_edge_clip_violations": len(wres["left_edge_clip_violations"]),
+                        "brand_violations": len(wres.get("brand_violations", ())),
+                        "for_you_clip_violations": len(wres.get("for_you_clip_violations", ())),
                         "rogue_popup_violations": len(wres["rogue_popup_violations"]),
                     }
                 )
@@ -1771,6 +2597,8 @@ def run_music_hifi_visual_audit(
                 clip_items.extend(wres["clip_violations"])
                 left_edge_items.extend(wres["left_edge_clip_violations"])
                 runtime_tooltip_items.extend(wres.get("tooltip_violations", ()))
+                brand_items.extend(wres.get("brand_violations", ()))
+                for_you_clip_items.extend(wres.get("for_you_clip_violations", ()))
                 rogue_items.extend(wres["rogue_popup_violations"])
         dpi_checks.sort(key=lambda item: float(item["dpi_scale"]))
     else:
@@ -1783,6 +2611,10 @@ def run_music_hifi_visual_audit(
     clip_dedup = _dedupe(clip_items)
     left_edge_dedup = _dedupe(left_edge_items)
     rogue_dedup = _dedupe(rogue_items)
+    brand_dedup = _dedupe(brand_items)
+    for_you_clip_dedup = _dedupe(for_you_clip_items)
+    source_brand_violations = list(source_brand_report.get("violations", ()))
+    genre_playlist_violations = list(genre_playlist_report.get("violations", ()))
     cover_violations = list(cover_report.get("violations", ()))
     hex_violations = list(static_guards.get("hex_violations", ()))
     tooltip_violations = _dedupe(list(static_guards.get("tooltip_violations", ())) + runtime_tooltip_items)
@@ -1796,6 +2628,10 @@ def run_music_hifi_visual_audit(
         + rogue_dedup
         + hex_violations
         + tooltip_violations
+        + brand_dedup
+        + source_brand_violations
+        + for_you_clip_dedup
+        + genre_playlist_violations
     )
 
     summary = {
@@ -1807,14 +2643,18 @@ def run_music_hifi_visual_audit(
         "rogue_popup_violations": len(rogue_dedup),
         "static_qss_hex_violations": len(hex_violations),
         "tooltip_length_violations": len(tooltip_violations),
+        "brand_string_violations": len(brand_dedup),
+        "source_brand_violations": len(source_brand_violations),
+        "for_you_clip_violations": len(for_you_clip_dedup),
+        "genre_playlist_violations": len(genre_playlist_violations),
         "disabled_contrast_count": len(disabled_dedup),
         "total_violations": len(all_violations),
         "all_zero_violations": len(all_violations) == 0,
     }
 
     report: dict[str, Any] = {
-        "schema_version": 1,
-        "audit_name": "cozone_v116_m28_music_hifi_visual_audit",
+        "schema_version": 2,
+        "audit_name": "cozone_v117_music_hifi_visual_audit",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "themes": themes_list,
@@ -1830,14 +2670,21 @@ def run_music_hifi_visual_audit(
         "rogue_popup_violations": len(rogue_dedup),
         "static_qss_hex_violations": len(hex_violations),
         "tooltip_length_violations": len(tooltip_violations),
+        "brand_string_violations": len(brand_dedup),
+        "source_brand_violations": len(source_brand_violations),
+        "for_you_clip_violations": len(for_you_clip_dedup),
+        "genre_playlist_violations": len(genre_playlist_violations),
         "total_violations": len(all_violations),
         "static_guards": static_guards,
+        "source_brand_audit": source_brand_report,
+        "genre_playlist_audit": genre_playlist_report,
         "cover_audit": cover_report,
         "font_scale_checks": font_scale_report,
         "dpi_checks": dpi_checks,
         "violations": all_violations,
         "disabled_contrast_items": disabled_dedup,
         "screenshots": screenshots,
+        "brain_screenshots": brain_screenshots,
     }
 
     default_json = out_path / "music-hifi-visual-audit.json"
@@ -1855,12 +2702,18 @@ def run_music_hifi_visual_audit(
 # ---------------------------------------------------------------------------
 def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="COZONE Studio v1.1.6 Music Hall + HiFi Console Visual Audit & Read-Only Hardware Probe"
+        description="COZONE Studio v1.1.7 Music Hall + HiFi Console Visual, No-Brand & Read-Only Hardware Audit"
     )
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for report JSON and PNG screenshots.")
     ap.add_argument("--report-json", type=Path, default=None, help="Optional extra JSON path for music-hifi-visual-audit.json.")
     ap.add_argument("--screens-dir", type=Path, default=None, help="Optional directory to mirror M28_*.png screenshots.")
     ap.add_argument("--brain-dir", type=Path, default=None, help="Optional brain artifact directory to mirror M28_*.png screenshots.")
+    ap.add_argument(
+        "--brain-screens-dir",
+        type=Path,
+        default=None,
+        help="Optional brain artifact directory to write v1.1.7 full-window 1260x830 screenshots for Swarm UI timeline.",
+    )
     ap.add_argument("--themes", type=str, default=",".join(ALL_THEMES), help="Comma-separated themes.")
     ap.add_argument("--sizes", type=str, default=",".join(ALL_SIZES), help="Comma-separated WxH window sizes.")
     ap.add_argument("--dpi-scales", type=str, default=",".join(str(x) for x in ALL_DPI_SCALES), help="Comma-separated DPI scales.")
@@ -1927,6 +2780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_json=args.report_json,
             screens_dir=args.screens_dir,
             brain_dir=args.brain_dir,
+            brain_screens_dir=args.brain_screens_dir,
             themes=themes,
             sizes=sizes,
             dpi_scales=dpi_scales,
@@ -1935,13 +2789,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         s = report["summary"]
         print(
-            f"[M28 VISUAL AUDIT] themes={len(report['themes'])} sizes={len(report['sizes'])} "
+            f"[V117 VISUAL AUDIT] themes={len(report['themes'])} sizes={len(report['sizes'])} "
             f"dpi={len(report['dpi_scales'])} contrast={s['contrast_violations']} "
             f"overlap={s['overlap_violations']} clip={s['clip_violations']} "
-            f"left_edge={s['left_edge_clip_violations']} covers={s['duplicate_or_stale_cover_violations']} "
+            f"left_edge={s['left_edge_clip_violations']} for_you_clip={s['for_you_clip_violations']} "
+            f"brand={s['brand_string_violations']} src_brand={s['source_brand_violations']} "
+            f"genres={s['genre_playlist_violations']} covers={s['duplicate_or_stale_cover_violations']} "
             f"rogue_popups={s['rogue_popup_violations']} hex={s['static_qss_hex_violations']} "
             f"tooltips={s['tooltip_length_violations']} total={s['total_violations']} "
-            f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
+            f"screenshots={len(report['screenshots'])} brain_screens={len(report['brain_screenshots'])} "
+            f"elapsed={report['elapsed_seconds']}s"
         )
         if int(s["total_violations"]) > 0:
             exit_code = 1
