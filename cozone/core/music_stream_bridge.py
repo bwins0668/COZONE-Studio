@@ -16,12 +16,14 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from dataclasses import dataclass
 import base64
 import errno
 import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -31,7 +33,7 @@ import tempfile
 import threading
 import time
 from typing import Callable, Iterable, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 import zipfile
 
 import requests
@@ -164,6 +166,842 @@ _CORRUPT_AUDIO_TEXT_PREFIXES: tuple[bytes, ...] = (
     b'{"errno"',
     b'{"code"',
 )
+
+# ---------------------------------------------------------------------------
+# Netdisk Anti-Ban Governor: Single-Connection Policy, Pacing, 10m Session
+# Cache, Atomic Completion Markers & Instant 60s Circuit Breaker
+# ---------------------------------------------------------------------------
+
+NETDISK_COOLDOWN_DEFAULT_S: float = 60.0
+NETDISK_SESSION_CACHE_TTL_S: float = 600.0
+DEFAULT_NETDISK_API_PACING_S: float = 0.65
+NETDISK_GENTLE_MIN_SEG_BYTES: int = 2 * 1024 * 1024
+NETDISK_GENTLE_MAX_SEG_BYTES: int = 4 * 1024 * 1024
+NETDISK_SINGLE_CONN_PROVIDERS: frozenset[str] = frozenset(
+    ("baidu", "quark", "115", "aliyun", "pan123", "uc", "xunlei", "cloud189", "cloud139")
+)
+BAIDU_RATE_LIMIT_ERRNOS: frozenset[int] = frozenset((-6, 110, 31045, 31326, 31360, 9019))
+NETDISK_RATE_LIMIT_HTTP_STATUSES: frozenset[int] = frozenset((403, 429))
+
+_MAX_SHARE_LIST_CACHE_ENTRIES: int = 256
+_MAX_DLINK_CACHE_ENTRIES: int = 512
+
+_NETDISK_PROVIDER_LABELS: dict[str, str] = {
+    "baidu": "百度网盘",
+    "quark": "夸克网盘",
+    "115": "115网盘",
+    "aliyun": "阿里云盘",
+    "pan123": "123云盘",
+    "uc": "UC网盘",
+    "xunlei": "迅雷云盘",
+    "cloud189": "天翼云盘",
+    "cloud139": "移动云盘",
+    "lanzou": "蓝奏云",
+    "ctfile": "城通网盘",
+}
+
+_NETDISK_HOST_PROVIDER_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("baidupcs.com", "baidu"),
+    ("pcs.baidu.com", "baidu"),
+    ("pan.baidu.com", "baidu"),
+    ("yun.baidu.com", "baidu"),
+    ("baidu.com", "baidu"),
+    ("quark.cn", "quark"),
+    ("quarker.cn", "quark"),
+    ("115.com", "115"),
+    ("115cdn.com", "115"),
+    ("115cdn.net", "115"),
+    ("anxia.com", "115"),
+    ("aliyundrive.com", "aliyun"),
+    ("aliyundrive.net", "aliyun"),
+    ("alipan.com", "aliyun"),
+    ("123pan.com", "pan123"),
+    ("123pan.cn", "pan123"),
+    ("123684.com", "pan123"),
+    ("123865.com", "pan123"),
+    ("123912.com", "pan123"),
+    ("123pan.com.cn", "pan123"),
+    ("uc.cn", "uc"),
+    ("ucweb.com", "uc"),
+    ("xunlei.com", "xunlei"),
+    ("189.cn", "cloud189"),
+    ("139.com", "cloud139"),
+)
+
+_RATE_LIMIT_TEXT_RE = re.compile(
+    r"频繁|受限|风控|验证码|rate[\s_-]*limit|too\s+many\s+requests|anti[\s_-]*leech",
+    re.I,
+)
+_HTTP_403_429_RE = re.compile(
+    r"(?:\bhttp(?:\s+status)?\s*[:=]?\s*(403|429)\b|\b(403)\s+forbidden\b|\b(429)\s+too\s+many\b)",
+    re.I,
+)
+_ERRNO_KV_RE = re.compile(
+    r'(?:"?(?:errno|error_code|err_no)"?\s*[:=]\s*)(-?\d+)',
+    re.I,
+)
+
+_COOLDOWN_LOCK = threading.RLock()
+_NETDISK_COOLDOWNS: dict[str, dict[str, object]] = {}
+
+_SESSION_CACHE_LOCK = threading.RLock()
+
+
+@dataclass
+class _ShareListCacheEntry:
+    preview: object
+    expires_at: float
+    hook_fn: object
+
+
+@dataclass
+class _DlinkCacheEntry:
+    cdn_url: str
+    cdn_headers: dict[str, str]
+    mirrors: tuple[str, ...]
+    expires_at: float
+    hook_fn: object
+
+
+_SHARE_LIST_CACHE: OrderedDict[tuple[str, ...], _ShareListCacheEntry] = OrderedDict()
+_DLINK_CACHE: OrderedDict[tuple[str, ...], _DlinkCacheEntry] = OrderedDict()
+_SESSION_CACHE_STATS: dict[str, int] = {
+    "list_hits": 0,
+    "list_misses": 0,
+    "dlink_hits": 0,
+    "dlink_misses": 0,
+}
+
+
+def _norm_provider(provider: str) -> str:
+    return str(provider or "").strip().lower()
+
+
+def infer_netdisk_provider_from_url(url: str) -> str:
+    """Infer normalized netdisk provider id from a share or CDN URL hostname."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        host = (urlsplit(raw).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    for suffix, prov in _NETDISK_HOST_PROVIDER_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return prov
+    return ""
+
+
+def _detect_netdisk_provider(urls: Sequence[str] = (), *, provider: str = "") -> str:
+    explicit = _norm_provider(provider)
+    if explicit:
+        return explicit
+    for u in urls:
+        found = infer_netdisk_provider_from_url(str(u or ""))
+        if found:
+            return found
+    return ""
+
+
+def effective_netdisk_max_workers(
+    urls: Sequence[str] = (),
+    *,
+    provider: str = "",
+    requested_workers: int = 16,
+) -> int:
+    """Force single-connection streaming (``1``) for netdisk providers to avoid anti-leech bans."""
+    prov = _detect_netdisk_provider(urls, provider=provider)
+    if prov in NETDISK_SINGLE_CONN_PROVIDERS:
+        return 1
+    return max(1, min(int(requested_workers or 16), 16))
+
+
+def format_netdisk_rate_limit_message(
+    provider: str,
+    cooldown_s: float = NETDISK_COOLDOWN_DEFAULT_S,
+) -> str:
+    """Build user-friendly Chinese rate-limit cooldown message."""
+    prov = _norm_provider(provider)
+    label = _NETDISK_PROVIDER_LABELS.get(prov, "网盘" if not prov else prov)
+    secs = max(1, int(math.ceil(max(0.0, float(cooldown_s or NETDISK_COOLDOWN_DEFAULT_S)))))
+    return f"{label}触发频率保护（已暂停直连 {secs} 秒），将自动切换在线无损播放或使用本地缓存"
+
+
+class NetdiskRateLimitError(RuntimeError):
+    """Structured anti-ban rate-limit error raised immediately with zero retry storm."""
+
+    def __init__(
+        self,
+        provider: str,
+        remaining_s: float = NETDISK_COOLDOWN_DEFAULT_S,
+        *,
+        cooldown_s: float | None = None,
+        reason: str = "",
+        status_code: int = 0,
+        baidu_errno: int | None = None,
+    ) -> None:
+        self.provider = _norm_provider(provider) or "netdisk"
+        self.remaining_s = max(0.0, float(remaining_s or 0.0))
+        self.cooldown_s = max(1.0, float(cooldown_s if cooldown_s is not None else (self.remaining_s or NETDISK_COOLDOWN_DEFAULT_S)))
+        self.reason = str(reason or "").strip()
+        self.status_code = int(status_code or 0)
+        self.baidu_errno = baidu_errno
+        self.rate_limited = True
+        self.friendly_message = format_netdisk_rate_limit_message(self.provider, self.cooldown_s)
+        super().__init__(self.friendly_message)
+
+
+def is_netdisk_provider_cooled_down(provider: str) -> tuple[bool, float]:
+    """Return ``(cooled_down, remaining_seconds)`` for *provider* (thread-safe)."""
+    prov = _norm_provider(provider)
+    if not prov:
+        return False, 0.0
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        entry = _NETDISK_COOLDOWNS.get(prov)
+        if not entry:
+            return False, 0.0
+        remaining = float(entry.get("until") or 0.0) - now
+        if remaining <= 0.0:
+            _NETDISK_COOLDOWNS.pop(prov, None)
+            return False, 0.0
+        return True, float(remaining)
+
+
+def get_netdisk_cooldown_reason(provider: str) -> str:
+    """Return active cooldown reason string for *provider*, or empty string if not cooled down."""
+    prov = _norm_provider(provider)
+    if not prov:
+        return ""
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        entry = _NETDISK_COOLDOWNS.get(prov)
+        if not entry:
+            return ""
+        if float(entry.get("until") or 0.0) <= now:
+            _NETDISK_COOLDOWNS.pop(prov, None)
+            return ""
+        return str(entry.get("reason") or "")
+
+
+def _get_netdisk_cooldown_duration(provider: str) -> float:
+    prov = _norm_provider(provider)
+    if not prov:
+        return NETDISK_COOLDOWN_DEFAULT_S
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        entry = _NETDISK_COOLDOWNS.get(prov)
+        if not entry or float(entry.get("until") or 0.0) <= now:
+            return NETDISK_COOLDOWN_DEFAULT_S
+        return max(1.0, float(entry.get("duration_s") or NETDISK_COOLDOWN_DEFAULT_S))
+
+
+def _evict_provider_dlinks(provider: str) -> None:
+    prov = _norm_provider(provider)
+    if not prov:
+        return
+    with _SESSION_CACHE_LOCK:
+        for key in [k for k in _DLINK_CACHE if k and k[0] == prov]:
+            _DLINK_CACHE.pop(key, None)
+
+
+def trip_netdisk_provider_cooldown(
+    provider: str,
+    seconds: float = NETDISK_COOLDOWN_DEFAULT_S,
+    reason: str = "",
+) -> None:
+    """Immediately trip the anti-ban circuit breaker for *provider* (thread-safe)."""
+    prov = _norm_provider(provider)
+    if not prov:
+        return
+    dur = max(0.0, float(seconds))
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        if dur <= 0.0:
+            _NETDISK_COOLDOWNS.pop(prov, None)
+            return
+        new_until = now + dur
+        existing = _NETDISK_COOLDOWNS.get(prov)
+        if existing and float(existing.get("until") or 0.0) > new_until:
+            until_val = float(existing["until"])
+            dur_val = max(float(existing.get("duration_s") or dur), dur)
+        else:
+            until_val = new_until
+            dur_val = dur
+        _NETDISK_COOLDOWNS[prov] = {
+            "until": until_val,
+            "duration_s": dur_val,
+            "reason": str(reason or "").strip(),
+            "tripped_at": now,
+        }
+    _evict_provider_dlinks(prov)
+    _log.warning(
+        "Netdisk anti-ban circuit breaker tripped for %s (%.1fs): %s",
+        prov,
+        dur,
+        reason or "rate_limited",
+    )
+
+
+def reset_netdisk_cooldowns() -> None:
+    """Clear all active netdisk provider cooldowns (primarily for tests)."""
+    with _COOLDOWN_LOCK:
+        _NETDISK_COOLDOWNS.clear()
+
+
+def _looks_like_text_error_payload(raw: bytes) -> bool:
+    if not raw or len(raw) > 8192:
+        return False
+    if raw.startswith(_BINARY_MAGIC_PREFIXES):
+        return False
+    stripped = raw.lstrip()[:128]
+    if stripped.startswith((b"{", b"[", b"<")):
+        return True
+    low = raw[:2048].lower()
+    if b"errno" in low or b"error_code" in low or b"rate" in low or b"forbidden" in low:
+        return True
+    if b"\x00" not in raw:
+        try:
+            text = raw.decode("utf-8")
+            return bool(_RATE_LIMIT_TEXT_RE.search(text))
+        except UnicodeDecodeError:
+            return False
+    return False
+
+
+def _read_error_sample(resp, max_bytes: int = 4096) -> bytes:
+    """Safely read at most *max_bytes* from an HTTP error response body."""
+    buf = bytearray()
+    try:
+        for chunk in resp.iter_content(chunk_size=1024):
+            if not chunk:
+                continue
+            need = max_bytes - len(buf)
+            if need <= 0:
+                break
+            buf.extend(chunk[:need])
+            if len(buf) >= max_bytes:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return bytes(buf)
+
+
+def detect_netdisk_rate_limit(
+    *,
+    status_code: int | None = None,
+    body: bytes | str | None = None,
+    exc: BaseException | None = None,
+    baidu_errno: int | None = None,
+) -> tuple[bool, str]:
+    """Detect HTTP 403/429, Baidu anti-ban errnos (-6/110/31045/31326/31360/9019), or risk-control text."""
+    if isinstance(exc, NetdiskRateLimitError):
+        return True, exc.reason or f"rate_limited ({exc.provider})"
+
+    if status_code is not None and int(status_code) in NETDISK_RATE_LIMIT_HTTP_STATUSES:
+        return True, f"HTTP {int(status_code)}"
+
+    if baidu_errno is not None and int(baidu_errno) in BAIDU_RATE_LIMIT_ERRNOS:
+        return True, f"Baidu errno={int(baidu_errno)}"
+
+    if exc is not None:
+        exc_name = type(exc).__name__
+        if exc_name in ("RateLimitedError", "NetdiskVerifyRequired", "NeedVerifyError"):
+            return True, str(exc).strip() or exc_name
+        resp_obj = getattr(exc, "response", None)
+        if resp_obj is not None:
+            resp_sc = getattr(resp_obj, "status_code", None)
+            if resp_sc is not None and int(resp_sc) in NETDISK_RATE_LIMIT_HTTP_STATUSES:
+                return True, f"HTTP {int(resp_sc)}"
+            if body is None:
+                try:
+                    raw_content = getattr(resp_obj, "content", None)
+                    if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+                        body = bytes(raw_content[:4096])
+                except Exception:  # noqa: BLE001
+                    pass
+        if not isinstance(exc, OSError):
+            for attr in ("baidu_errno", "errno", "error_code"):
+                val = getattr(exc, attr, None)
+                if isinstance(val, int) and val in BAIDU_RATE_LIMIT_ERRNOS:
+                    return True, f"Baidu errno={val}"
+
+    texts: list[str] = []
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            raw_b = bytes(body[:4096])
+            try:
+                texts.append(raw_b.decode("utf-8", "ignore"))
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            texts.append(str(body)[:4096])
+    if exc is not None:
+        msg = str(exc).strip()
+        if msg:
+            texts.append(msg[:4096])
+
+    for txt in texts:
+        stripped = txt.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    for key in ("errno", "error_code", "err_no", "code"):
+                        val = parsed.get(key)
+                        if isinstance(val, int) and val in BAIDU_RATE_LIMIT_ERRNOS:
+                            return True, f"Baidu errno={val}"
+                        if isinstance(val, str) and val.lstrip("-").isdigit():
+                            iv = int(val)
+                            if iv in BAIDU_RATE_LIMIT_ERRNOS:
+                                return True, f"Baidu errno={iv}"
+            except ValueError:
+                pass
+        m_http = _HTTP_403_429_RE.search(stripped)
+        if m_http:
+            sc = m_http.group(1) or m_http.group(2) or m_http.group(3)
+            return True, f"HTTP {sc}"
+        for m_err in _ERRNO_KV_RE.finditer(stripped):
+            try:
+                iv = int(m_err.group(1))
+            except ValueError:
+                continue
+            if iv in BAIDU_RATE_LIMIT_ERRNOS:
+                return True, f"Baidu errno={iv}"
+        if _RATE_LIMIT_TEXT_RE.search(stripped):
+            return True, stripped[:120]
+
+    return False, ""
+
+
+class _ProviderTokenBucket:
+    """Thread-safe per-provider minimum-interval pacing governor for metadata/dlink APIs."""
+
+    def __init__(self, default_interval_s: float = DEFAULT_NETDISK_API_PACING_S) -> None:
+        self._lock = threading.Lock()
+        self._default_interval_s = max(0.0, float(default_interval_s))
+        self._provider_intervals: dict[str, float] = {}
+        self._next_allowed_at: dict[str, float] = {}
+
+    def get_interval(self, provider: str = "") -> float:
+        prov = _norm_provider(provider)
+        with self._lock:
+            if prov and prov in self._provider_intervals:
+                return self._provider_intervals[prov]
+            return self._default_interval_s
+
+    def set_interval(self, seconds: float, provider: str = "") -> None:
+        val = max(0.0, float(seconds))
+        prov = _norm_provider(provider)
+        with self._lock:
+            if prov:
+                self._provider_intervals[prov] = val
+                self._next_allowed_at.pop(prov, None)
+            else:
+                self._default_interval_s = val
+                self._next_allowed_at.clear()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._default_interval_s = DEFAULT_NETDISK_API_PACING_S
+            self._provider_intervals.clear()
+            self._next_allowed_at.clear()
+
+    def acquire(self, provider: str, *, stop=None, min_interval_s: float | None = None) -> float:
+        prov = _norm_provider(provider)
+        if not prov:
+            return 0.0
+        cooled, rem = is_netdisk_provider_cooled_down(prov)
+        if cooled:
+            raise NetdiskRateLimitError(
+                prov,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(prov),
+                reason=get_netdisk_cooldown_reason(prov),
+            )
+        with self._lock:
+            interval = (
+                max(0.0, float(min_interval_s))
+                if min_interval_s is not None
+                else self._provider_intervals.get(prov, self._default_interval_s)
+            )
+            now = time.monotonic()
+            ready_at = self._next_allowed_at.get(prov, 0.0)
+            scheduled = now if now >= ready_at else ready_at
+            wait_s = max(0.0, scheduled - now)
+            self._next_allowed_at[prov] = scheduled + interval
+        if wait_s > 0.0:
+            while True:
+                _check_stop(stop)
+                cooled_now, rem_now = is_netdisk_provider_cooled_down(prov)
+                if cooled_now:
+                    raise NetdiskRateLimitError(
+                        prov,
+                        rem_now,
+                        cooldown_s=_get_netdisk_cooldown_duration(prov),
+                        reason=get_netdisk_cooldown_reason(prov),
+                    )
+                left = scheduled - time.monotonic()
+                if left <= 0.0:
+                    break
+                time.sleep(min(0.02, left))
+        return wait_s
+
+
+_NETDISK_PACER = _ProviderTokenBucket(DEFAULT_NETDISK_API_PACING_S)
+
+
+def get_netdisk_api_pacing_interval(provider: str = "") -> float:
+    """Return configured minimum token-bucket pacing interval (seconds) for netdisk API calls."""
+    return _NETDISK_PACER.get_interval(provider)
+
+
+def set_netdisk_api_pacing_interval(seconds: float, provider: str = "") -> None:
+    """Configure minimum pacing interval (seconds) between netdisk metadata/dlink API calls."""
+    _NETDISK_PACER.set_interval(seconds, provider=provider)
+
+
+def reset_netdisk_pacing() -> None:
+    """Reset per-provider pacing timers and restore the default 0.65s interval."""
+    _NETDISK_PACER.reset()
+
+
+def _normalize_share_cache_key(platform: str, share_url: str, pwd: str = "") -> tuple[str, str, str]:
+    plat = _norm_provider(platform)
+    clean_url = router.unwrap_share_url(str(share_url or "").strip())
+    code = str(pwd or "").strip() or pwd_from_query(clean_url)
+    try:
+        sp = urlsplit(clean_url)
+        if sp.scheme and sp.hostname:
+            kept_q = [
+                (k, v)
+                for k, v in parse_qsl(sp.query, keep_blank_values=False)
+                if k.lower() not in ("pwd", "code", "password", "pass", "passcode")
+            ]
+            kept_q.sort()
+            port_part = f":{sp.port}" if sp.port else ""
+            q_part = f"?{urlencode(kept_q)}" if kept_q else ""
+            base_url = f"{sp.scheme.lower()}://{sp.hostname.lower()}{port_part}{sp.path}{q_part}"
+        else:
+            base_url = clean_url.split("?", 1)[0]
+    except ValueError:
+        base_url = clean_url.split("?", 1)[0]
+    return plat, base_url, code
+
+
+def _cookie_spec_fingerprint(cookie_spec) -> str:
+    if not cookie_spec:
+        return ""
+    try:
+        raw = json.dumps(cookie_spec, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        raw = repr(cookie_spec)
+    return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:12]
+
+
+def _netdisk_file_identity(target_file) -> str:
+    if target_file is None:
+        return ""
+    fid = str(getattr(target_file, "fid", "") or "").strip()
+    token = str(getattr(target_file, "token", "") or "").strip()
+    path = str(getattr(target_file, "path", "") or "").strip()
+    name = str(getattr(target_file, "name", "") or "").strip()
+    size = int(getattr(target_file, "size", 0) or 0)
+    return f"{fid}|{token}|{path}|{name}|{size}"
+
+
+def _get_cached_share_listing(cache_key: tuple[str, ...], hook_fn: object) -> object | None:
+    now = time.monotonic()
+    with _SESSION_CACHE_LOCK:
+        entry = _SHARE_LIST_CACHE.get(cache_key)
+        if entry is None:
+            _SESSION_CACHE_STATS["list_misses"] += 1
+            return None
+        if now >= entry.expires_at:
+            _SHARE_LIST_CACHE.pop(cache_key, None)
+            _SESSION_CACHE_STATS["list_misses"] += 1
+            return None
+        if entry.hook_fn is not hook_fn:
+            _SESSION_CACHE_STATS["list_misses"] += 1
+            return None
+        _SHARE_LIST_CACHE.move_to_end(cache_key)
+        _SESSION_CACHE_STATS["list_hits"] += 1
+        return entry.preview
+
+
+def _put_cached_share_listing(
+    cache_key: tuple[str, ...],
+    preview: object,
+    hook_fn: object,
+    *,
+    ttl_s: float = NETDISK_SESSION_CACHE_TTL_S,
+) -> None:
+    ttl = max(0.0, float(ttl_s or 0.0))
+    if ttl <= 0.0:
+        return
+    files = getattr(preview, "files", None)
+    if not files:
+        return
+    with _SESSION_CACHE_LOCK:
+        _SHARE_LIST_CACHE[cache_key] = _ShareListCacheEntry(
+            preview=preview,
+            expires_at=time.monotonic() + ttl,
+            hook_fn=hook_fn,
+        )
+        _SHARE_LIST_CACHE.move_to_end(cache_key)
+        while len(_SHARE_LIST_CACHE) > _MAX_SHARE_LIST_CACHE_ENTRIES:
+            _SHARE_LIST_CACHE.popitem(last=False)
+
+
+def _get_cached_dlink(
+    cache_key: tuple[str, ...],
+    hook_fn: object,
+) -> tuple[str, dict[str, str], tuple[str, ...]] | None:
+    now = time.monotonic()
+    with _SESSION_CACHE_LOCK:
+        entry = _DLINK_CACHE.get(cache_key)
+        if entry is None:
+            _SESSION_CACHE_STATS["dlink_misses"] += 1
+            return None
+        if now >= entry.expires_at:
+            _DLINK_CACHE.pop(cache_key, None)
+            _SESSION_CACHE_STATS["dlink_misses"] += 1
+            return None
+        if entry.hook_fn is not hook_fn:
+            _SESSION_CACHE_STATS["dlink_misses"] += 1
+            return None
+        _DLINK_CACHE.move_to_end(cache_key)
+        _SESSION_CACHE_STATS["dlink_hits"] += 1
+        return entry.cdn_url, dict(entry.cdn_headers), entry.mirrors
+
+
+def _put_cached_dlink(
+    cache_key: tuple[str, ...],
+    cdn_url: str,
+    cdn_headers: dict[str, str],
+    mirrors: tuple[str, ...],
+    hook_fn: object,
+    *,
+    ttl_s: float = NETDISK_SESSION_CACHE_TTL_S,
+) -> None:
+    ttl = max(0.0, float(ttl_s or 0.0))
+    if ttl <= 0.0 or not cdn_url:
+        return
+    with _SESSION_CACHE_LOCK:
+        _DLINK_CACHE[cache_key] = _DlinkCacheEntry(
+            cdn_url=str(cdn_url),
+            cdn_headers=dict(cdn_headers or {}),
+            mirrors=tuple(mirrors or ()),
+            expires_at=time.monotonic() + ttl,
+            hook_fn=hook_fn,
+        )
+        _DLINK_CACHE.move_to_end(cache_key)
+        while len(_DLINK_CACHE) > _MAX_DLINK_CACHE_ENTRIES:
+            _DLINK_CACHE.popitem(last=False)
+
+
+def clear_netdisk_session_cache() -> None:
+    """Clear 10-minute share file listing and signed dlink caches."""
+    with _SESSION_CACHE_LOCK:
+        _SHARE_LIST_CACHE.clear()
+        _DLINK_CACHE.clear()
+        for k in _SESSION_CACHE_STATS:
+            _SESSION_CACHE_STATS[k] = 0
+
+
+def get_netdisk_session_cache_stats() -> dict[str, int]:
+    """Return telemetry counters for the 10-minute share listing & dlink session cache."""
+    with _SESSION_CACHE_LOCK:
+        return {
+            "share_list_entries": len(_SHARE_LIST_CACHE),
+            "dlink_entries": len(_DLINK_CACHE),
+            **dict(_SESSION_CACHE_STATS),
+        }
+
+
+def reset_netdisk_antiban_state() -> None:
+    """Reset cooldowns, 10-minute session cache, and pacing state (primarily for tests)."""
+    reset_netdisk_cooldowns()
+    clear_netdisk_session_cache()
+    reset_netdisk_pacing()
+
+
+def _complete_marker_path(audio_path: Path | str) -> Path:
+    p = Path(audio_path)
+    return p.with_name(p.name + ".complete.json")
+
+
+def mark_local_cache_complete(
+    audio_path: Path | str,
+    *,
+    source_key: str = "",
+    expected_size: int | None = None,
+    metadata: dict[str, object] | None = None,
+) -> Path:
+    """Atomically mark a finished local cached audio file as complete so replays never re-hit netdisk."""
+    target = Path(audio_path)
+    bad = _is_corrupt_cached_audio_file(target)
+    if bad:
+        raise ValueError(f"无法标记损坏或不完整的缓存音频：{bad}")
+    actual_size = int(target.stat().st_size)
+    if expected_size is not None and int(expected_size) > 0 and actual_size != int(expected_size):
+        raise ValueError(f"缓存音频体积校验不一致（{actual_size} != {int(expected_size)}）")
+    marker = _complete_marker_path(target)
+    payload: dict[str, object] = {
+        "schema": 1,
+        "complete": True,
+        "filename": target.name,
+        "size": actual_size,
+        "source_key": str(source_key or ""),
+        "completed_at": round(time.time(), 3),
+    }
+    if metadata:
+        payload["meta"] = {str(k): str(v) for k, v in metadata.items()}
+    _atomic_write_json(
+        marker,
+        payload,
+        validate=lambda d: isinstance(d, dict) and d.get("schema") == 1 and d.get("complete") is True and int(d.get("size") or 0) == actual_size,
+        temp_prefix=f"{target.name}.complete",
+    )
+    return marker
+
+
+def is_local_cache_complete(audio_path: Path | str) -> bool:
+    """Return True iff *audio_path* exists, is intact, and carries a valid atomic completion marker."""
+    target = Path(audio_path)
+    if not target.is_file():
+        return False
+    marker = _complete_marker_path(target)
+    if not marker.is_file():
+        return False
+    try:
+        raw = marker.read_bytes()
+        if not raw or not raw.strip(b"\x00 \t\r\n"):
+            _quarantine_corrupt_cache_file(marker, "empty completion marker")
+            return False
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != 1 or data.get("complete") is not True:
+            _quarantine_corrupt_cache_file(marker, "invalid completion marker schema")
+            return False
+        rec_size = int(data.get("size") or 0)
+        if rec_size <= 0 or int(target.stat().st_size) != rec_size:
+            return False
+    except (ValueError, TypeError) as exc:
+        _quarantine_corrupt_cache_file(marker, f"invalid completion marker JSON: {exc}")
+        return False
+    except OSError:
+        return False
+    return _is_corrupt_cached_audio_file(target) == ""
+
+
+def _share_index_path(base_dir: Path, platform: str, share_url: str) -> Path:
+    plat, base_url, _code = _normalize_share_cache_key(platform, share_url, "")
+    digest = hashlib.sha256(f"{plat}|{base_url}".encode("utf-8", "ignore")).hexdigest()[:16]
+    return Path(base_dir) / f"share_idx_{digest}.json"
+
+
+def _record_share_local_cache_entry(
+    base_dir: Path,
+    platform: str,
+    share_url: str,
+    *,
+    cache_identity: str,
+    filename: str,
+    job_key: str = "",
+) -> None:
+    if not platform or not share_url or not cache_identity:
+        return
+    idx_path = _share_index_path(base_dir, platform, share_url)
+    with _CACHE_LOCK:
+        entries: list[dict[str, str]] = []
+        if idx_path.is_file():
+            try:
+                old = json.loads(idx_path.read_bytes().decode("utf-8"))
+                if isinstance(old, dict) and isinstance(old.get("entries"), list):
+                    for row in old["entries"]:
+                        if isinstance(row, dict) and str(row.get("cache_identity") or ""):
+                            entries.append(
+                                {
+                                    "cache_identity": str(row.get("cache_identity") or ""),
+                                    "filename": str(row.get("filename") or ""),
+                                    "job_key": str(row.get("job_key") or ""),
+                                }
+                            )
+            except (ValueError, OSError):
+                _quarantine_corrupt_cache_file(idx_path, "corrupt share cache index")
+                entries = []
+        new_row = {
+            "cache_identity": str(cache_identity),
+            "filename": str(filename or ""),
+            "job_key": str(job_key or _stable_cache_key("", filename, cache_identity=cache_identity)),
+        }
+        entries = [new_row, *[r for r in entries if r.get("cache_identity") != new_row["cache_identity"]]][:8]
+        payload = {"schema": 1, "platform": _norm_provider(platform), "entries": entries}
+        try:
+            _atomic_write_json(
+                idx_path,
+                payload,
+                validate=lambda d: isinstance(d, dict) and d.get("schema") == 1 and isinstance(d.get("entries"), list),
+                temp_prefix=idx_path.stem,
+            )
+        except (OSError, ValueError) as exc:
+            _log.debug("Failed to update share local cache index %s: %s", idx_path.name, exc)
+
+
+def _load_share_completed_track_hit(
+    base_dir: Path,
+    platform: str,
+    share_url: str,
+    detail,
+    track_index: int,
+    *,
+    cinema_proxy=None,
+    extra_keep_paths: Iterable[Path | str] = (),
+) -> dict[str, object] | None:
+    """Check local atomically-completed cache for *(platform, share_url)* with ZERO netdisk API calls."""
+    idx_path = _share_index_path(base_dir, platform, share_url)
+    if not idx_path.is_file():
+        return None
+    try:
+        raw = idx_path.read_bytes()
+        if not raw or not raw.strip(b"\x00 \t\r\n"):
+            _quarantine_corrupt_cache_file(idx_path, "empty share cache index")
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("entries"), list):
+            _quarantine_corrupt_cache_file(idx_path, "invalid share cache index schema")
+            return None
+    except (ValueError, TypeError) as exc:
+        _quarantine_corrupt_cache_file(idx_path, f"invalid share cache index JSON: {exc}")
+        return None
+    except OSError:
+        return None
+
+    for row in data["entries"]:
+        if not isinstance(row, dict):
+            continue
+        cache_ident = str(row.get("cache_identity") or "").strip()
+        filename = str(row.get("filename") or "").strip()
+        if not cache_ident:
+            continue
+        hit = _load_cached_track_hit(
+            base_dir,
+            cache_ident,
+            filename,
+            detail,
+            track_index,
+            cinema_proxy=cinema_proxy,
+            extra_keep_paths=extra_keep_paths,
+            require_complete=True,
+        )
+        if hit is not None:
+            hit["complete"] = True
+            return hit
+    return None
 
 
 class BoundedChunkBuffer:
@@ -1106,6 +1944,18 @@ def parse_virtual_cue_tracks(
 
 def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]:
     """Classify an archive/CUE/stream parse error into an explicit user-actionable retry state."""
+    if isinstance(exc_or_msg, NetdiskRateLimitError):
+        return {
+            "code": "rate_limited",
+            "title": "网盘触发频率保护",
+            "detail": exc_or_msg.friendly_message,
+            "action_hint": exc_or_msg.friendly_message,
+            "missing_volumes": (),
+            "retryable": False,
+            "rate_limited": True,
+            "provider": exc_or_msg.provider,
+            "cooldown_remaining_s": round(exc_or_msg.remaining_s, 2),
+        }
     if isinstance(exc_or_msg, ArchiveParseError):
         code = exc_or_msg.code
         detail = exc_or_msg.detail
@@ -1121,7 +1971,13 @@ def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]
         low = detail.lower()
         missing = ()
         hint = ""
-        if any(tok in low for tok in ("缺失分卷", "分卷压缩包不完整", "missing volume", "split archive")):
+        rl_hit, _rl_why = detect_netdisk_rate_limit(
+            exc=exc_or_msg if isinstance(exc_or_msg, BaseException) else None,
+            body=detail if isinstance(exc_or_msg, str) else None,
+        )
+        if rl_hit:
+            code = "rate_limited"
+        elif any(tok in low for tok in ("缺失分卷", "分卷压缩包不完整", "missing volume", "split archive")):
             code = "missing_split_volume"
         elif any(tok in low for tok in ("密码", "password", "decrypt", "hmac", "加密")):
             code = "wrong_password"
@@ -1133,6 +1989,7 @@ def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]
             code = "parse_failed"
 
     titles = {
+        "rate_limited": "网盘触发频率保护",
         "wrong_password": "解压密码错误或需要密码",
         "missing_split_volume": "分卷压缩包缺失分卷",
         "malformed_cue": "CUE 分轨表格式异常",
@@ -1140,6 +1997,7 @@ def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]
         "parse_failed": "专辑资源解析失败",
     }
     default_hints = {
+        "rate_limited": "已暂停直连 60 秒，将自动切换在线无损播放或使用本地缓存",
         "wrong_password": "请核对专辑解压密码或网盘说明后点击「重试解析」",
         "missing_split_volume": "请补齐缺失的分卷文件后点击「重试解析」",
         "malformed_cue": "请检查 .cue 文件格式及编码（UTF-8/GB18030/Shift-JIS）后重试",
@@ -1152,7 +2010,7 @@ def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]
         "detail": detail or titles.get(code, "解析失败"),
         "action_hint": hint or default_hints.get(code, default_hints["parse_failed"]),
         "missing_volumes": tuple(missing),
-        "retryable": True,
+        "retryable": code != "rate_limited",
     }
 
 
@@ -1707,12 +2565,14 @@ def _default_range_get(
     max_bytes: int = _MAX_CD_BYTES,
     use_chunk_cache: bool = True,
     chunk_buffer: BoundedChunkBuffer | None = None,
+    provider: str = "",
 ) -> tuple[bytes, dict[str, str]]:
     req_headers = dict(headers)
     req_headers["Range"] = range_header
     read_to = max(2.0, min(float(timeout or 10.0), 10.0))
     deadline = time.monotonic() + max(4.0, min(read_to + 4.0, 14.0))
     cap = max(1024, int(max_bytes or _MAX_CD_BYTES))
+    detected_prov = _detect_netdisk_provider([url], provider=provider)
     buf_cache = chunk_buffer if chunk_buffer is not None else _CHUNK_BUFFER_CACHE
     cache_key = ""
     if use_chunk_cache and buf_cache.max_bytes > 0:
@@ -1723,10 +2583,38 @@ def _default_range_get(
             c_bytes, c_hdrs = cached
             if len(c_bytes) <= cap:
                 return c_bytes, c_hdrs
+    if detected_prov:
+        cooled, rem = is_netdisk_provider_cooled_down(detected_prov)
+        if cooled:
+            raise NetdiskRateLimitError(
+                detected_prov,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(detected_prov),
+                reason=get_netdisk_cooldown_reason(detected_prov),
+            )
     sess = _make_http_session(proxy)
     try:
         with sess.get(url, headers=req_headers, stream=True, timeout=(5.0, read_to)) as resp:
             if resp.status_code not in (200, 206):
+                err_sample = _read_error_sample(resp, 4096)
+                rl_hit, rl_reason = detect_netdisk_rate_limit(
+                    status_code=resp.status_code,
+                    body=err_sample,
+                )
+                if rl_hit:
+                    if detected_prov:
+                        trip_netdisk_provider_cooldown(
+                            detected_prov,
+                            NETDISK_COOLDOWN_DEFAULT_S,
+                            reason=rl_reason,
+                        )
+                    raise NetdiskRateLimitError(
+                        detected_prov or "netdisk",
+                        NETDISK_COOLDOWN_DEFAULT_S,
+                        cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                        reason=rl_reason,
+                        status_code=resp.status_code,
+                    )
                 raise RuntimeError(f"HTTP {resp.status_code} while reading remote ZIP range")
             norm_hdrs = {k.lower(): v for k, v in resp.headers.items()}
             if resp.status_code == 200:
@@ -1749,6 +2637,21 @@ def _default_range_get(
                 buf.extend(chunk)
             payload = bytes(buf)
             buf.clear()
+            if detected_prov and _looks_like_text_error_payload(payload):
+                rl_hit, rl_reason = detect_netdisk_rate_limit(body=payload)
+                if rl_hit:
+                    trip_netdisk_provider_cooldown(
+                        detected_prov,
+                        NETDISK_COOLDOWN_DEFAULT_S,
+                        reason=rl_reason,
+                    )
+                    raise NetdiskRateLimitError(
+                        detected_prov,
+                        NETDISK_COOLDOWN_DEFAULT_S,
+                        cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                        reason=rl_reason,
+                        status_code=resp.status_code,
+                    )
             if cache_key and resp.status_code == 206 and payload:
                 buf_cache.put(cache_key, payload, norm_hdrs)
             return payload, norm_hdrs
@@ -1766,6 +2669,7 @@ def _call_range_get(
     proxy: str | None = None,
     stop=None,
     max_bytes: int = _MAX_CD_BYTES,
+    provider: str = "",
 ) -> tuple[bytes, dict[str, str]]:
     if http_range_get is None:
         return _default_range_get(
@@ -1776,13 +2680,50 @@ def _call_range_get(
             proxy=proxy,
             stop=stop,
             max_bytes=max_bytes,
+            provider=provider,
         )
-    res = http_range_get(url, range_header, headers)
+    detected_prov = _detect_netdisk_provider([url], provider=provider)
+    if detected_prov:
+        cooled, rem = is_netdisk_provider_cooled_down(detected_prov)
+        if cooled:
+            raise NetdiskRateLimitError(
+                detected_prov,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(detected_prov),
+                reason=get_netdisk_cooldown_reason(detected_prov),
+            )
+    try:
+        res = http_range_get(url, range_header, headers)
+    except NetdiskRateLimitError:
+        raise
+    except Exception as exc:
+        rl_hit, rl_reason = detect_netdisk_rate_limit(exc=exc)
+        if rl_hit and detected_prov:
+            trip_netdisk_provider_cooldown(detected_prov, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+            raise NetdiskRateLimitError(
+                detected_prov,
+                NETDISK_COOLDOWN_DEFAULT_S,
+                cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                reason=rl_reason,
+            ) from exc
+        raise
     if isinstance(res, tuple) and len(res) == 2:
         data, resp_headers = res
         norm_headers = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
-        return bytes(data), norm_headers
-    return bytes(res), {}
+        payload = bytes(data)
+    else:
+        payload, norm_headers = bytes(res), {}
+    if detected_prov and _looks_like_text_error_payload(payload):
+        rl_hit, rl_reason = detect_netdisk_rate_limit(body=payload)
+        if rl_hit:
+            trip_netdisk_provider_cooldown(detected_prov, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+            raise NetdiskRateLimitError(
+                detected_prov,
+                NETDISK_COOLDOWN_DEFAULT_S,
+                cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                reason=rl_reason,
+            )
+    return payload, norm_headers
 
 
 def inspect_remote_zip_tracks(
@@ -1794,6 +2735,7 @@ def inspect_remote_zip_tracks(
     proxy: str | None = None,
     file_size: int = 0,
     stop=None,
+    provider: str = "",
 ) -> list[dict[str, object]]:
     """Inspect a remote .zip archive's contents via HTTP Range tail without full download."""
     req_headers = dict(headers or {})
@@ -1810,7 +2752,10 @@ def inspect_remote_zip_tracks(
                 timeout=timeout,
                 proxy=proxy,
                 stop=stop,
+                provider=provider,
             )
+        except NetdiskRateLimitError:
+            raise
         except (RuntimeError, requests.RequestException):
             tail, resp_headers = _call_range_get(
                 http_range_get,
@@ -1820,6 +2765,7 @@ def inspect_remote_zip_tracks(
                 timeout=timeout,
                 proxy=proxy,
                 stop=stop,
+                provider=provider,
             )
     else:
         tail, resp_headers = _call_range_get(
@@ -1830,6 +2776,7 @@ def inspect_remote_zip_tracks(
             timeout=timeout,
             proxy=proxy,
             stop=stop,
+            provider=provider,
         )
     eocd_pos = tail.rfind(_EOCD_SIG)
     if eocd_pos < 0 or eocd_pos + 22 > len(tail):
@@ -1867,6 +2814,7 @@ def inspect_remote_zip_tracks(
         proxy=proxy,
         stop=stop,
         max_bytes=max(_MAX_CD_BYTES, cd_size + 1024),
+        provider=provider,
     )
     return _parse_central_directory(cd_bytes, cd_offset=cd_offset)
 
@@ -2061,6 +3009,10 @@ def prune_hires_rolling_cache(
             if not is_pinned and (over_tracks or over_bytes):
                 try:
                     path.unlink(missing_ok=True)
+                    try:
+                        _complete_marker_path(path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     removed += 1
                     continue
                 except OSError:
@@ -2347,6 +3299,7 @@ def _load_cached_track_hit(
     *,
     cinema_proxy=None,
     extra_keep_paths: Iterable[Path | str] = (),
+    require_complete: bool = False,
 ) -> dict[str, object] | None:
     key = _stable_cache_key("", filename, cache_identity=cache_identity)
     job_dir = base_dir / key
@@ -2378,11 +3331,16 @@ def _load_cached_track_hit(
         want_title = _detail_track_title(detail, track_index)
         if want_title:
             matched = next((p for p in existing if _title_matches(want_title, p.stem)), None)
+    if matched is None and require_complete and len(existing) == 1 and int(track_index) == 0:
+        matched = existing[0]
     if matched is None or not matched.is_file():
         return None
     bad_reason = _is_corrupt_cached_audio_file(matched)
     if bad_reason:
         _quarantine_corrupt_cache_file(matched, bad_reason)
+        return None
+    is_complete = is_local_cache_complete(matched)
+    if require_complete and not is_complete:
         return None
     try:
         os.utime(matched, None)
@@ -2401,6 +3359,7 @@ def _load_cached_track_hit(
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": True,
+        "complete": is_complete,
         "local_path": str(matched),
         "stream_url": stream_url,
         "mime": mime_type_for_audio_ext(ext),
@@ -2452,16 +3411,30 @@ def _download_range_parallel(
     min_stall_bps: float = 32 * 1024.0,
     slow_reason_fn: Callable[[float, float, int], str] | None = None,
     max_total_bytes: int = _MAX_SLICE_BYTES,
+    provider: str = "",
 ) -> int:
-    """Download ``[start, end)`` using up to 16 parallel HTTP Range workers striped across mirrors.
+    """Download ``[start, end)`` via HTTP Range.
 
-    If ``end <= 0`` (unknown total size for whole-archive downloads), sends an initial
-    ``bytes=0-262143`` request: a ``206`` with total length unlocks 16-way parallel fetching
-    (up to 600 MiB), while a ``200`` seamlessly streams sequentially from the same response.
+    For netdisk providers (Baidu, Quark, 115, Aliyun, 123Pan, etc.), strictly enforces
+    single-connection gentle sequential streaming (``max_workers = 1``, 2–4 MiB sequential reads)
+    with instant 60s circuit-breaker tripping on 403/429/anti-ban responses (zero retry storm).
+    Non-netdisk mirrors retain multi-worker Range striping up to 16 workers.
     """
     clean_urls = list(dict.fromkeys(str(u or "").strip() for u in urls if str(u or "").strip()))
     if not clean_urls:
         raise ValueError("缺少可用的网盘直链地址")
+    detected_provider = _detect_netdisk_provider(clean_urls, provider=provider)
+    is_single_conn_netdisk = detected_provider in NETDISK_SINGLE_CONN_PROVIDERS
+    if detected_provider:
+        cooled, rem = is_netdisk_provider_cooled_down(detected_provider)
+        if cooled:
+            raise NetdiskRateLimitError(
+                detected_provider,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(detected_provider),
+                reason=get_netdisk_cooldown_reason(detected_provider),
+            )
+
     base_hdrs = dict(headers or {})
     read_to = max(3.0, min(float(timeout or 15.0), 20.0))
     budget = max(2.0, float(max_wait_s or 240.0))
@@ -2469,6 +3442,11 @@ def _download_range_parallel(
     known_slice = max(0, int(end) - int(start)) if end > start else 0
     first_len = min(known_slice, _FIRST_PROBE_BYTES) if known_slice > 0 else _FIRST_PROBE_BYTES
     first_end = start + first_len - 1
+    want_workers = effective_netdisk_max_workers(
+        clean_urls,
+        provider=detected_provider,
+        requested_workers=max_workers,
+    )
 
     started_at = time.monotonic()
     last_emit_box = [started_at]
@@ -2485,6 +3463,24 @@ def _download_range_parallel(
             cancel_ev.set()
             return True
         return False
+
+    def _raise_if_rate_limited(status_code: int, body_sample: bytes = b"") -> None:
+        rl_hit, rl_reason = detect_netdisk_rate_limit(status_code=status_code, body=body_sample)
+        if rl_hit:
+            if detected_provider:
+                trip_netdisk_provider_cooldown(
+                    detected_provider,
+                    NETDISK_COOLDOWN_DEFAULT_S,
+                    reason=rl_reason,
+                )
+            cancel_ev.set()
+            raise NetdiskRateLimitError(
+                detected_provider or "netdisk",
+                NETDISK_COOLDOWN_DEFAULT_S,
+                cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                reason=rl_reason,
+                status_code=status_code,
+            )
 
     def _check_budget(total_bytes: int, done: int, label: str, *, force_emit: bool = False) -> None:
         now = time.monotonic()
@@ -2522,8 +3518,12 @@ def _download_range_parallel(
     try:
         with sess0.get(clean_urls[0], headers=probe_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
             if resp.status_code == 200 and start > 0:
+                err_sample = _read_error_sample(resp, 4096)
+                _raise_if_rate_limited(resp.status_code, err_sample)
                 raise ValueError("上游服务器忽略 Range 请求，无法执行单曲切片")
             if resp.status_code not in (200, 206):
+                err_sample = _read_error_sample(resp, 4096)
+                _raise_if_rate_limited(resp.status_code, err_sample)
                 raise RuntimeError(f"HTTP {resp.status_code} while slicing remote track")
 
             if resp.status_code == 200:
@@ -2534,6 +3534,7 @@ def _download_range_parallel(
                     cl = 0
                 seq_total = cl or known_slice
                 first_checked = not expect_sig
+                first_chunk_seen = False
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 stage_path = _same_dir_temp_path(out_path)
                 with _track_active_temp(stage_path):
@@ -2543,6 +3544,10 @@ def _download_range_parallel(
                                 _check_stop(stop)
                                 if not chunk:
                                     continue
+                                if not first_chunk_seen:
+                                    first_chunk_seen = True
+                                    if detected_provider and _looks_like_text_error_payload(chunk[:4096]):
+                                        _raise_if_rate_limited(resp.status_code, chunk[:4096])
                                 if not first_checked:
                                     first_checked = True
                                     if not chunk.startswith(expect_sig):
@@ -2584,39 +3589,37 @@ def _download_range_parallel(
                     first_buf.clear()
                     raise ValueError("远程 Range 分片体积异常")
                 first_buf.extend(chunk)
+            if detected_provider and _looks_like_text_error_payload(bytes(first_buf[:4096])):
+                _raise_if_rate_limited(resp.status_code, bytes(first_buf[:4096]))
             if expect_sig and not bytes(first_buf).startswith(expect_sig):
                 first_buf.clear()
                 raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
             if known_slice > 0 and len(first_buf) > known_slice:
                 del first_buf[known_slice:]
             written_box[0] = len(first_buf)
-    finally:
-        sess0.close()
 
-    if total_len <= 0:
-        if len(first_buf) < first_len:
-            raw_small = bytes(first_buf)
-            first_buf.clear()
-            _atomic_write_bytes(out_path, raw_small, expect_sig=expect_sig)
-            return written_box[0]
-        # Server returned 206 with unknown total length (bytes 0-262143/* or missing Content-Range)
-        # AND filled the entire 256 KB probe window -> stream remainder sequentially into temp, then os.replace.
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        stage_path = _same_dir_temp_path(out_path)
-        with _track_active_temp(stage_path):
-            try:
-                with open(stage_path, "wb") as out_fh:
-                    out_fh.write(first_buf)
-                    first_buf.clear()
-                    _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
-                    sess_rem = _make_http_session(proxy)
-                    try:
+        if total_len <= 0:
+            if len(first_buf) < first_len:
+                raw_small = bytes(first_buf)
+                first_buf.clear()
+                _atomic_write_bytes(out_path, raw_small, expect_sig=expect_sig)
+                return written_box[0]
+            # Server returned 206 with unknown total length (bytes 0-262143/* or missing Content-Range)
+            # AND filled the entire 256 KB probe window -> stream remainder sequentially on the same session.
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            stage_path = _same_dir_temp_path(out_path)
+            with _track_active_temp(stage_path):
+                try:
+                    with open(stage_path, "wb") as out_fh:
+                        out_fh.write(first_buf)
+                        first_buf.clear()
+                        _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
                         seq_total = 0
                         while True:
                             _check_stop(stop)
                             next_off = start + written_box[0]
                             rem_hdrs = {**base_hdrs, "Range": f"bytes={next_off}-"}
-                            with sess_rem.get(
+                            with sess0.get(
                                 clean_urls[0],
                                 headers=rem_hdrs,
                                 stream=True,
@@ -2625,8 +3628,12 @@ def _download_range_parallel(
                                 if rem_resp.status_code == 416:
                                     break
                                 if rem_resp.status_code == 200:
+                                    err_sample = _read_error_sample(rem_resp, 4096)
+                                    _raise_if_rate_limited(rem_resp.status_code, err_sample)
                                     raise ValueError("上游服务器忽略 Range 请求，无法执行续传")
                                 if rem_resp.status_code != 206:
+                                    err_sample = _read_error_sample(rem_resp, 4096)
+                                    _raise_if_rate_limited(rem_resp.status_code, err_sample)
                                     raise RuntimeError(f"HTTP {rem_resp.status_code} while streaming remote remainder")
                                 rem_cr = rem_resp.headers.get("Content-Range") or ""
                                 m_rem_cr = _CONTENT_RANGE_RE.search(rem_cr)
@@ -2659,10 +3666,269 @@ def _download_range_parallel(
                                 # Open-ended Range returns to EOF unless response ended short of Content-Length or known total
                                 if seq_total == 0 and (resp_cl <= 0 or got_this >= resp_cl):
                                     break
-                    finally:
-                        sess_rem.close()
+                        out_fh.flush()
+                        _fsync_best_effort(out_fh.fileno())
+                    _atomic_replace_with_retry(stage_path, out_path)
+                except BaseException:
+                    try:
+                        stage_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            return written_box[0]
+
+        if written_box[0] >= total_len:
+            raw_fit = bytes(first_buf[:total_len])
+            first_buf.clear()
+            _atomic_write_bytes(out_path, raw_fit, expect_sig=expect_sig)
+            return written_box[0]
+        if total_len > max_total_bytes:
+            first_buf.clear()
+            raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+
+        # Step 2: Build remaining segments (gentle 2-4 MiB sequential reads for netdisk; multi-worker for others)
+        rem_start = start + written_box[0]
+        rem_end = start + total_len - 1
+        rem_bytes = rem_end - rem_start + 1
+        if is_single_conn_netdisk:
+            want_workers = 1
+            if rem_bytes <= NETDISK_GENTLE_MAX_SEG_BYTES:
+                segments = [(rem_start, rem_end)]
+            else:
+                seg_size = max(
+                    NETDISK_GENTLE_MIN_SEG_BYTES,
+                    min(NETDISK_GENTLE_MAX_SEG_BYTES, (rem_bytes + 3) // 4),
+                )
+                segments = []
+                cur = rem_start
+                while cur <= rem_end:
+                    seg_e = min(rem_end, cur + seg_size - 1)
+                    segments.append((cur, seg_e))
+                    cur = seg_e + 1
+        elif rem_bytes < _MIN_SEG_BYTES:
+            segments = [(rem_start, rem_end)]
+        else:
+            seg_size = max(_MIN_SEG_BYTES, min(_MAX_SEG_BYTES, (rem_bytes + want_workers - 1) // want_workers))
+            segments = []
+            cur = rem_start
+            while cur <= rem_end:
+                seg_e = min(rem_end, cur + seg_size - 1)
+                segments.append((cur, seg_e))
+                cur = seg_e + 1
+
+        active_workers = min(want_workers, len(segments))
+        worker_tag = f" · {active_workers}线程" if active_workers > 1 else ""
+        _check_budget(total_len, written_box[0], worker_tag, force_emit=True)
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        stage_path = _same_dir_temp_path(out_path)
+        with _track_active_temp(stage_path):
+            try:
+                with open(stage_path, "w+b") as out_fh:
+                    out_fh.write(first_buf)
+                    first_buf.clear()
+                    out_fh.truncate(total_len)
+
+                    def _fetch_segment(
+                        seg_idx: int,
+                        s_off: int,
+                        e_off: int,
+                        sess_reuse: requests.Session | None = None,
+                    ) -> tuple[bool, bool]:
+                        """Return (ok, concurrency_refused)."""
+                        expected = e_off - s_off + 1
+                        max_attempts = 1 if is_single_conn_netdisk else 3
+                        for attempt in range(max_attempts):
+                            if _is_stopped():
+                                return False, False
+                            if detected_provider:
+                                c_down, c_rem = is_netdisk_provider_cooled_down(detected_provider)
+                                if c_down:
+                                    with state_lock:
+                                        fatal_err.append(
+                                            NetdiskRateLimitError(
+                                                detected_provider,
+                                                c_rem,
+                                                cooldown_s=_get_netdisk_cooldown_duration(detected_provider),
+                                                reason=get_netdisk_cooldown_reason(detected_provider),
+                                            )
+                                        )
+                                    cancel_ev.set()
+                                    return False, True
+                            target_url = (
+                                clean_urls[0]
+                                if is_single_conn_netdisk
+                                else clean_urls[(seg_idx + attempt) % len(clean_urls)]
+                            )
+                            seg_hdrs = {**base_hdrs, "Range": f"bytes={s_off}-{e_off}"}
+                            sess = sess_reuse if sess_reuse is not None else _make_http_session(proxy)
+                            got = 0
+                            try:
+                                with sess.get(target_url, headers=seg_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
+                                    if resp.status_code in NETDISK_RATE_LIMIT_HTTP_STATUSES:
+                                        err_sample = _read_error_sample(resp, 4096)
+                                        _hit, rl_reason = detect_netdisk_rate_limit(
+                                            status_code=resp.status_code,
+                                            body=err_sample,
+                                        )
+                                        if detected_provider:
+                                            trip_netdisk_provider_cooldown(
+                                                detected_provider,
+                                                NETDISK_COOLDOWN_DEFAULT_S,
+                                                reason=rl_reason,
+                                            )
+                                        with state_lock:
+                                            fatal_err.append(
+                                                NetdiskRateLimitError(
+                                                    detected_provider or "netdisk",
+                                                    NETDISK_COOLDOWN_DEFAULT_S,
+                                                    cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                                                    reason=rl_reason,
+                                                    status_code=resp.status_code,
+                                                )
+                                            )
+                                        cancel_ev.set()
+                                        return False, True
+                                    if resp.status_code != 206:
+                                        err_sample = _read_error_sample(resp, 4096)
+                                        rl_hit, rl_reason = detect_netdisk_rate_limit(
+                                            status_code=resp.status_code,
+                                            body=err_sample,
+                                        )
+                                        if rl_hit:
+                                            if detected_provider:
+                                                trip_netdisk_provider_cooldown(
+                                                    detected_provider,
+                                                    NETDISK_COOLDOWN_DEFAULT_S,
+                                                    reason=rl_reason,
+                                                )
+                                            with state_lock:
+                                                fatal_err.append(
+                                                    NetdiskRateLimitError(
+                                                        detected_provider or "netdisk",
+                                                        NETDISK_COOLDOWN_DEFAULT_S,
+                                                        cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                                                        reason=rl_reason,
+                                                        status_code=resp.status_code,
+                                                    )
+                                                )
+                                            cancel_ev.set()
+                                            return False, True
+                                        if resp.status_code == 503:
+                                            return False, True
+                                        if attempt >= max_attempts - 1:
+                                            return False, resp.status_code in (403, 429, 503)
+                                        continue
+                                    seg_cr = resp.headers.get("Content-Range") or ""
+                                    m_seg_cr = _CONTENT_RANGE_RE.search(seg_cr)
+                                    if m_seg_cr and int(m_seg_cr.group(1)) != s_off:
+                                        with state_lock:
+                                            fatal_err.append(ValueError("上游服务器返回的 Range 起始偏移不匹配"))
+                                        cancel_ev.set()
+                                        return False, False
+                                    rel_pos = s_off - start
+                                    for chunk in resp.iter_content(chunk_size=32 * 1024):
+                                        if _is_stopped():
+                                            return False, False
+                                        if not chunk:
+                                            continue
+                                        if got == 0 and detected_provider and _looks_like_text_error_payload(chunk[:4096]):
+                                            rl_hit, rl_reason = detect_netdisk_rate_limit(body=chunk[:4096])
+                                            if rl_hit:
+                                                trip_netdisk_provider_cooldown(
+                                                    detected_provider,
+                                                    NETDISK_COOLDOWN_DEFAULT_S,
+                                                    reason=rl_reason,
+                                                )
+                                                with state_lock:
+                                                    fatal_err.append(
+                                                        NetdiskRateLimitError(
+                                                            detected_provider,
+                                                            NETDISK_COOLDOWN_DEFAULT_S,
+                                                            cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                                                            reason=rl_reason,
+                                                            status_code=resp.status_code,
+                                                        )
+                                                    )
+                                                cancel_ev.set()
+                                                return False, True
+                                        take = chunk[: expected - got]
+                                        if not take:
+                                            break
+                                        with write_lock:
+                                            out_fh.seek(rel_pos + got)
+                                            out_fh.write(take)
+                                        got += len(take)
+                                        with state_lock:
+                                            written_box[0] += len(take)
+                                            try:
+                                                _check_budget(total_len, written_box[0], worker_tag)
+                                            except TimeoutError as te:
+                                                fatal_err.append(te)
+                                                return False, False
+                                        if got >= expected:
+                                            break
+                                if got == expected:
+                                    return True, False
+                                # Roll back partial segment count before retry
+                                with state_lock:
+                                    written_box[0] = max(0, written_box[0] - got)
+                            except (requests.RequestException, OSError):
+                                with state_lock:
+                                    written_box[0] = max(0, written_box[0] - got)
+                                if attempt >= max_attempts - 1:
+                                    return False, False
+                            finally:
+                                if sess_reuse is None:
+                                    sess.close()
+                        return False, False
+
+                    unfinished: list[tuple[int, int, int]] = []
+                    if active_workers <= 1:
+                        for idx, (s_off, e_off) in enumerate(segments):
+                            ok, _refused = _fetch_segment(idx, s_off, e_off, sess_reuse=sess0)
+                            if not ok:
+                                unfinished.append((idx, s_off, e_off))
+                                break
+                    else:
+                        sess0.close()
+                        with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                            futs = {
+                                pool.submit(_fetch_segment, idx, s_off, e_off): (idx, s_off, e_off)
+                                for idx, (s_off, e_off) in enumerate(segments)
+                            }
+                            for fut in as_completed(futs):
+                                seg = futs[fut]
+                                try:
+                                    ok, _refused = fut.result()
+                                except Exception:  # noqa: BLE001
+                                    ok = False
+                                if not ok:
+                                    unfinished.append(seg)
+
+                    if fatal_err:
+                        raise fatal_err[0]
+                    _check_stop(stop)
+
+                    # Graceful sequential recovery ONLY when not rate-limited / cancelled
+                    if unfinished and not cancel_ev.is_set():
+                        worker_tag = " · 单线续传"
+                        unfinished.sort(key=lambda row: row[1])
+                        sess_rec = _make_http_session(proxy)
+                        try:
+                            for idx, s_off, e_off in unfinished:
+                                _check_stop(stop)
+                                ok, _ = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_rec)
+                                if fatal_err:
+                                    raise fatal_err[0]
+                                if not ok:
+                                    raise RuntimeError(f"远程 Range 分片 {s_off}-{e_off} 下载失败")
+                        finally:
+                            sess_rec.close()
                     out_fh.flush()
                     _fsync_best_effort(out_fh.fileno())
+                if stage_path.stat().st_size != total_len:
+                    raise ValueError("远程分片聚合大小校验不一致")
                 _atomic_replace_with_retry(stage_path, out_path)
             except BaseException:
                 try:
@@ -2670,165 +3936,9 @@ def _download_range_parallel(
                 except OSError:
                     pass
                 raise
-        return written_box[0]
-
-    if written_box[0] >= total_len:
-        raw_fit = bytes(first_buf[:total_len])
-        first_buf.clear()
-        _atomic_write_bytes(out_path, raw_fit, expect_sig=expect_sig)
-        return written_box[0]
-    if total_len > max_total_bytes:
-        first_buf.clear()
-        raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
-
-    # Step 2: Build remaining segments for up to 16 parallel HTTP Range workers
-    rem_start = start + written_box[0]
-    rem_end = start + total_len - 1
-    rem_bytes = rem_end - rem_start + 1
-    want_workers = max(1, min(int(max_workers or _DEFAULT_PARALLEL_WORKERS), 16))
-    if rem_bytes < _MIN_SEG_BYTES:
-        segments = [(rem_start, rem_end)]
-    else:
-        seg_size = max(_MIN_SEG_BYTES, min(_MAX_SEG_BYTES, (rem_bytes + want_workers - 1) // want_workers))
-        segments = []
-        cur = rem_start
-        while cur <= rem_end:
-            seg_e = min(rem_end, cur + seg_size - 1)
-            segments.append((cur, seg_e))
-            cur = seg_e + 1
-
-    active_workers = min(want_workers, len(segments))
-    worker_tag = f" · {active_workers}线程" if active_workers > 1 else ""
-    _check_budget(total_len, written_box[0], worker_tag, force_emit=True)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    stage_path = _same_dir_temp_path(out_path)
-    with _track_active_temp(stage_path):
-        try:
-            with open(stage_path, "w+b") as out_fh:
-                out_fh.write(first_buf)
-                first_buf.clear()
-                out_fh.truncate(total_len)
-
-                def _fetch_segment(seg_idx: int, s_off: int, e_off: int, sess_reuse: requests.Session | None = None) -> tuple[bool, bool]:
-                    """Return (ok, concurrency_refused)."""
-                    expected = e_off - s_off + 1
-                    for attempt in range(3):
-                        if _is_stopped():
-                            return False, False
-                        target_url = clean_urls[(seg_idx + attempt) % len(clean_urls)]
-                        seg_hdrs = {**base_hdrs, "Range": f"bytes={s_off}-{e_off}"}
-                        sess = sess_reuse if sess_reuse is not None else _make_http_session(proxy)
-                        got = 0
-                        try:
-                            with sess.get(target_url, headers=seg_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
-                                if resp.status_code in (429, 503):
-                                    return False, True
-                                if resp.status_code != 206:
-                                    if attempt == 2:
-                                        return False, resp.status_code in (403, 429, 503)
-                                    continue
-                                seg_cr = resp.headers.get("Content-Range") or ""
-                                m_seg_cr = _CONTENT_RANGE_RE.search(seg_cr)
-                                if m_seg_cr and int(m_seg_cr.group(1)) != s_off:
-                                    with state_lock:
-                                        fatal_err.append(ValueError("上游服务器返回的 Range 起始偏移不匹配"))
-                                    cancel_ev.set()
-                                    return False, False
-                                rel_pos = s_off - start
-                                for chunk in resp.iter_content(chunk_size=32 * 1024):
-                                    if _is_stopped():
-                                        return False, False
-                                    if not chunk:
-                                        continue
-                                    take = chunk[: expected - got]
-                                    if not take:
-                                        break
-                                    with write_lock:
-                                        out_fh.seek(rel_pos + got)
-                                        out_fh.write(take)
-                                    got += len(take)
-                                    with state_lock:
-                                        written_box[0] += len(take)
-                                        try:
-                                            _check_budget(total_len, written_box[0], worker_tag)
-                                        except TimeoutError as te:
-                                            fatal_err.append(te)
-                                            return False, False
-                                    if got >= expected:
-                                        break
-                            if got == expected:
-                                return True, False
-                            # Roll back partial segment count before retry
-                            with state_lock:
-                                written_box[0] = max(0, written_box[0] - got)
-                        except (requests.RequestException, OSError):
-                            with state_lock:
-                                written_box[0] = max(0, written_box[0] - got)
-                            if attempt == 2:
-                                return False, False
-                        finally:
-                            if sess_reuse is None:
-                                sess.close()
-                    return False, False
-
-                unfinished: list[tuple[int, int, int]] = []
-                if active_workers <= 1:
-                    sess_seq = _make_http_session(proxy)
-                    try:
-                        for idx, (s_off, e_off) in enumerate(segments):
-                            ok, _refused = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_seq)
-                            if not ok:
-                                unfinished.append((idx, s_off, e_off))
-                                break
-                    finally:
-                        sess_seq.close()
-                else:
-                    with ThreadPoolExecutor(max_workers=active_workers) as pool:
-                        futs = {
-                            pool.submit(_fetch_segment, idx, s_off, e_off): (idx, s_off, e_off)
-                            for idx, (s_off, e_off) in enumerate(segments)
-                        }
-                        for fut in as_completed(futs):
-                            seg = futs[fut]
-                            try:
-                                ok, _refused = fut.result()
-                            except Exception:  # noqa: BLE001
-                                ok = False
-                            if not ok:
-                                unfinished.append(seg)
-
-                if fatal_err:
-                    raise fatal_err[0]
-                _check_stop(stop)
-
-                # Graceful sequential recovery if any segments hit transient/concurrency refusal
-                if unfinished and not cancel_ev.is_set():
-                    worker_tag = " · 单线续传"
-                    unfinished.sort(key=lambda row: row[1])
-                    sess_rec = _make_http_session(proxy)
-                    try:
-                        for idx, s_off, e_off in unfinished:
-                            _check_stop(stop)
-                            ok, _ = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_rec)
-                            if fatal_err:
-                                raise fatal_err[0]
-                            if not ok:
-                                raise RuntimeError(f"远程 Range 分片 {s_off}-{e_off} 下载失败")
-                    finally:
-                        sess_rec.close()
-                out_fh.flush()
-                _fsync_best_effort(out_fh.fileno())
-            if stage_path.stat().st_size != total_len:
-                raise ValueError("远程分片聚合大小校验不一致")
-            _atomic_replace_with_retry(stage_path, out_path)
-        except BaseException:
-            try:
-                stage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-    return total_len
+        return total_len
+    finally:
+        sess0.close()
 
 
 def unpack_single_zip_track_via_range(
@@ -2854,6 +3964,7 @@ def unpack_single_zip_track_via_range(
     max_wait_s: float = 240.0,
     max_workers: int = _DEFAULT_PARALLEL_WORKERS,
     extra_keep_paths: Iterable[Path | str] = (),
+    provider: str = "",
 ) -> dict[str, object]:
     """Slice and unpack ONLY the requested audio track from a remote .zip using HTTP Range."""
     _check_stop(stop)
@@ -2867,6 +3978,11 @@ def unpack_single_zip_track_via_range(
     chosen_idx, entry = _select_zip_audio_entry(zip_tracks, detail, track_index)
     want_basename = str(entry.get("basename") or Path(str(entry.get("name") or "")).name)
     display_title = _detail_track_title(detail, track_index) or Path(want_basename).stem
+    eff_workers = effective_netdisk_max_workers(
+        [url, *mirror_urls],
+        provider=provider,
+        requested_workers=max_workers,
+    )
 
     # Instant hit when this exact track is already in the rolling cache
     existing = _scan_extracted_audio(extract_dir)
@@ -2921,6 +4037,7 @@ def unpack_single_zip_track_via_range(
                         proxy=proxy,
                         stop=stop,
                         max_bytes=max(_MAX_SLICE_BYTES, slice_len + 1024),
+                        provider=provider,
                     )
                     cr = resp_hdrs.get("content-range", "")
                     m_cr = _CONTENT_RANGE_RE.search(cr)
@@ -2941,14 +4058,15 @@ def unpack_single_zip_track_via_range(
                         proxy=proxy,
                         stop=stop,
                         on_status=on_status,
-                        status_prefix=f"正在高速并发切片《{short_title}》",
+                        status_prefix=f"正在温和单线缓冲《{short_title}》" if eff_workers <= 1 else f"正在高速并发切片《{short_title}》",
                         expect_sig=_LFH_SIG,
                         timeout=timeout,
-                        max_workers=max_workers,
+                        max_workers=eff_workers,
                         max_wait_s=max_wait_s,
                         eta_probe_delay_s=12.0,
                         min_stall_bps=32 * 1024.0,
                         max_total_bytes=_MAX_SLICE_BYTES,
+                        provider=provider,
                     )
                 if written < 30:
                     raise ValueError("远程 ZIP 单曲切片数据不完整")
@@ -2991,6 +4109,13 @@ def unpack_single_zip_track_via_range(
     if cached_match is None or not cached_match.is_file():
         raise ValueError("单曲切片解压后未找到可播放音频文件")
 
+    # Atomically mark extracted track complete so re-playing/seeking never re-hits netdisk
+    if not is_local_cache_complete(cached_match):
+        try:
+            mark_local_cache_complete(cached_match, source_key=cache_identity or key)
+        except (OSError, ValueError) as exc:
+            _log.debug("Failed to write atomic completion marker for %s: %s", cached_match.name, exc)
+
     # If the remote ZIP is a single-image lossless disc paired with a tiny .cue sheet, also slice the .cue entry
     cue_entries = [e for e in zip_tracks if str(e.get("ext") or "").lower() == "cue"]
     if cue_entries and not list(extract_dir.rglob("*.cue")):
@@ -3023,6 +4148,7 @@ def unpack_single_zip_track_via_range(
                             proxy=proxy,
                             stop=stop,
                             max_bytes=2 * 1024 * 1024 + 1024,
+                            provider=provider,
                         )
                         c_cr = c_hdrs.get("content-range", "")
                         m_ccr = _CONTENT_RANGE_RE.search(c_cr)
@@ -3046,6 +4172,7 @@ def unpack_single_zip_track_via_range(
                             max_workers=1,
                             max_wait_s=15.0,
                             max_total_bytes=2 * 1024 * 1024,
+                            provider=provider,
                         )
                     if c_written >= 30:
                         p_cdfh = bytearray(c_cdfh)
@@ -3058,6 +4185,8 @@ def unpack_single_zip_track_via_range(
                         archive_extract.extract_archive_with_passwords(
                             cue_slice_path, extract_dir, passwords=passwords,
                         )
+                except NetdiskRateLimitError:
+                    break
                 except Exception as cue_exc:  # noqa: BLE001
                     _log.debug("Optional remote ZIP CUE slice skipped: %s", cue_exc)
                 finally:
@@ -3087,6 +4216,7 @@ def unpack_single_zip_track_via_range(
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": cache_hit,
+        "complete": is_local_cache_complete(cached_match),
         "local_path": str(cached_match),
         "stream_url": stream_url,
         "mime": mime_type_for_audio_ext(ext),
@@ -3145,6 +4275,7 @@ def progressive_unpack_first_track(
     eta_probe_delay_s: float = 4.0,
     max_workers: int = _DEFAULT_PARALLEL_WORKERS,
     extra_keep_paths: Iterable[Path | str] = (),
+    provider: str = "",
 ) -> dict[str, object]:
     """Download an album archive into bounded rolling hires_cache and unpack with candidate passwords."""
     _check_stop(stop)
@@ -3153,6 +4284,11 @@ def progressive_unpack_first_track(
     job_dir = base_dir / key
     extract_dir = job_dir / "extracted"
     job_dir.mkdir(parents=True, exist_ok=True)
+    eff_workers = effective_netdisk_max_workers(
+        [url, *mirror_urls],
+        provider=provider,
+        requested_workers=max_workers,
+    )
 
     # Reuse already-extracted lossless tracks ONLY when the requested track is still present & intact on disk
     raw_existing = _scan_extracted_audio(extract_dir)
@@ -3214,12 +4350,13 @@ def progressive_unpack_first_track(
                         on_status=on_status,
                         status_prefix=f"正在缓冲整盘 {ext_up}",
                         timeout=timeout,
-                        max_workers=max_workers,
+                        max_workers=eff_workers,
                         max_wait_s=max(2.0, float(online_play_budget_s or 60.0)),
                         eta_probe_delay_s=max(0.05, float(eta_probe_delay_s)),
                         min_stall_bps=0.0,
                         slow_reason_fn=_slow_archive_msg,
                         max_total_bytes=_MAX_ARCHIVE_BYTES,
+                        provider=provider,
                     )
 
                 _check_stop(stop)
@@ -3232,6 +4369,11 @@ def progressive_unpack_first_track(
                 )
                 existing = _scan_extracted_audio(dest)
                 _save_extracted_manifest(job_dir, existing)
+                for p in existing:
+                    try:
+                        mark_local_cache_complete(p, source_key=cache_identity or key)
+                    except (OSError, ValueError):
+                        pass
                 if existing and not want_basename:
                     want_basename = _expected_manifest_basename([p.name for p in existing], detail, track_index)
             finally:
@@ -3244,6 +4386,11 @@ def progressive_unpack_first_track(
         raise ValueError("压缩包解压后未找到可播放的音频文件")
 
     chosen_idx, chosen = _select_extracted_path(existing, detail, track_index, want_basename=want_basename)
+    if not is_local_cache_complete(chosen):
+        try:
+            mark_local_cache_complete(chosen, source_key=cache_identity or key)
+        except (OSError, ValueError):
+            pass
     try:
         os.utime(chosen, None)
     except OSError:
@@ -3266,6 +4413,7 @@ def progressive_unpack_first_track(
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": cache_hit,
+        "complete": is_local_cache_complete(chosen),
         "local_path": str(chosen),
         "stream_url": stream_url,
         "mime": mime_type_for_audio_ext(ext),
@@ -3326,6 +4474,97 @@ def _select_audio_file(files: list[NetdiskFile], detail: HiResAlbumDetail, track
     return idx, pool[idx]
 
 
+def cache_direct_audio_once(
+    url: str,
+    filename: str,
+    *,
+    headers: dict[str, str] | None = None,
+    mirror_urls: Sequence[str] = (),
+    provider: str = "",
+    share_url: str = "",
+    cache_identity: str = "",
+    staging_dir: Path | None = None,
+    known_size: int = 0,
+    proxy: str | None = None,
+    stop=None,
+    timeout: float = 15.0,
+    on_status: Callable[[str], None] | None = None,
+    max_cache_bytes: int = MAX_ROLLING_CACHE_BYTES,
+    max_cache_tracks: int = MAX_ROLLING_CACHE_TRACKS,
+    extra_keep_paths: Iterable[Path | str] = (),
+) -> dict[str, object]:
+    """Download a direct audio file once via gentle single-connection streaming and mark atomically complete."""
+    _check_stop(stop)
+    base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename or "track.flac").name) or "track.flac"
+    plat = _detect_netdisk_provider([url, *mirror_urls, share_url], provider=provider)
+    key = _stable_cache_key(url, safe_name, cache_identity=cache_identity)
+    job_dir = base_dir / key
+    extract_dir = job_dir / "extracted"
+    target = extract_dir / safe_name
+
+    if is_local_cache_complete(target):
+        try:
+            os.utime(target, None)
+        except OSError:
+            pass
+        ext = _ext_of(target.name)
+        return {
+            "mode": "cached_lossless",
+            "cache_hit": True,
+            "complete": True,
+            "local_path": str(target),
+            "stream_url": target.resolve().as_uri(),
+            "mime": mime_type_for_audio_ext(ext),
+            "size": int(target.stat().st_size),
+        }
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    eff_workers = effective_netdisk_max_workers([url, *mirror_urls], provider=plat, requested_workers=1)
+    kn = max(0, int(known_size or 0))
+    written = _download_range_parallel(
+        [url, *mirror_urls],
+        0,
+        kn if kn > 0 else 0,
+        target,
+        headers=headers,
+        proxy=proxy,
+        stop=stop,
+        on_status=on_status,
+        status_prefix="正在温和单线缓存无损音轨",
+        timeout=timeout,
+        max_workers=eff_workers,
+        max_total_bytes=_MAX_SLICE_BYTES,
+        provider=plat,
+    )
+    mark_local_cache_complete(target, source_key=cache_identity or key, expected_size=written)
+    if share_url and plat and cache_identity:
+        _record_share_local_cache_entry(
+            base_dir,
+            plat,
+            share_url,
+            cache_identity=cache_identity,
+            filename=safe_name,
+            job_key=key,
+        )
+    prune_hires_rolling_cache(
+        base_dir,
+        keep_paths=_merge_keep_paths(target, extra_keep_paths),
+        max_bytes=max_cache_bytes,
+        max_tracks=max_cache_tracks,
+    )
+    ext = _ext_of(target.name)
+    return {
+        "mode": "cached_lossless",
+        "cache_hit": False,
+        "complete": True,
+        "local_path": str(target),
+        "stream_url": target.resolve().as_uri(),
+        "mime": mime_type_for_audio_ext(ext),
+        "size": int(target.stat().st_size),
+    }
+
+
 def _resolve_cdn_link_with_mirrors(
     platform: str,
     url: str,
@@ -3337,14 +4576,69 @@ def _resolve_cdn_link_with_mirrors(
     stop=None,
     resolver_factory=None,
     timeout: float = 15.0,
+    use_session_cache: bool = True,
+    session_cache_ttl_s: float = NETDISK_SESSION_CACHE_TTL_S,
 ) -> tuple[str, dict[str, str], tuple[str, ...]]:
     clean_url = router.unwrap_share_url(str(url or "").strip())
+    plat = _detect_netdisk_provider([clean_url], provider=platform)
+    if plat:
+        cooled, rem = is_netdisk_provider_cooled_down(plat)
+        if cooled:
+            raise NetdiskRateLimitError(
+                plat,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(plat),
+                reason=get_netdisk_cooldown_reason(plat),
+            )
+
+    code = str(access_code or "").strip() or pwd_from_query(clean_url)
+    base_plat, base_url, norm_code = _normalize_share_cache_key(plat or platform, clean_url, code)
+    file_ident = _netdisk_file_identity(target_file)
+    auth_sig = _cookie_spec_fingerprint(cookie_spec)
+    dlink_cache_key = (base_plat, base_url, norm_code, file_ident, str(proxy or ""), auth_sig)
+    if use_session_cache:
+        cached = _get_cached_dlink(dlink_cache_key, resolver_factory)
+        if cached is not None:
+            return cached
+
+    if plat:
+        _NETDISK_PACER.acquire(plat, stop=stop)
+
     sess = requests.Session()
     sess.trust_env = False
     if proxy:
         sess.proxies = {"http": proxy, "https": proxy}
     if cookie_spec:
         netdisk_preview.apply_cookie_spec(sess, cookie_spec)
+
+    observed_rl: dict[str, object] = {"status": 0, "errno": None, "reason": ""}
+
+    def _observe_response(resp, *_args, **_kwargs):
+        try:
+            sc = int(getattr(resp, "status_code", 0) or 0)
+            if sc in NETDISK_RATE_LIMIT_HTTP_STATUSES:
+                observed_rl["status"] = sc
+                observed_rl["reason"] = f"HTTP {sc}"
+                return
+            ct = str(getattr(resp, "headers", {}).get("Content-Type", "") or "").lower()
+            if "json" in ct or "text" in ct:
+                raw_c = getattr(resp, "content", None)
+                if isinstance(raw_c, (bytes, bytearray)) and len(raw_c) <= 8192:
+                    hit, why = detect_netdisk_rate_limit(body=bytes(raw_c))
+                    if hit:
+                        observed_rl["reason"] = why
+                        try:
+                            parsed = json.loads(raw_c.decode("utf-8", "ignore"))
+                            if isinstance(parsed, dict):
+                                ev = parsed.get("errno")
+                                if isinstance(ev, int) and ev in BAIDU_RATE_LIMIT_ERRNOS:
+                                    observed_rl["errno"] = ev
+                        except ValueError:
+                            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    sess.hooks["response"].append(_observe_response)
 
     def _check():
         _check_stop(stop)
@@ -3355,7 +4649,6 @@ def _resolve_cdn_link_with_mirrors(
         if callable(resolver_factory)
         else netdisk_preview._make_resolver(platform, clean_url, http)
     )
-    code = str(access_code or "").strip() or pwd_from_query(clean_url)
     try:
         share = resolver.open_session(clean_url, code)
         link = resolver.download_link(share, target_file)
@@ -3370,7 +4663,39 @@ def _resolve_cdn_link_with_mirrors(
         if not cdn_url:
             raise ValueError("网盘未返回有效直链地址")
         mirrors = tuple(dict.fromkeys(str(m).strip() for m in raw_mirrors if str(m or "").strip()))
+        if use_session_cache:
+            _put_cached_dlink(
+                dlink_cache_key,
+                cdn_url,
+                cdn_headers,
+                mirrors,
+                resolver_factory,
+                ttl_s=session_cache_ttl_s,
+            )
         return cdn_url, cdn_headers, mirrors
+    except NetdiskRateLimitError:
+        raise
+    except Exception as exc:
+        obs_status = int(observed_rl["status"] or 0) or None
+        obs_errno = observed_rl["errno"] if isinstance(observed_rl["errno"], int) else None
+        rl_hit, rl_reason = detect_netdisk_rate_limit(
+            status_code=obs_status,
+            exc=exc,
+            baidu_errno=obs_errno,
+        )
+        if not rl_hit and observed_rl["reason"]:
+            rl_hit, rl_reason = True, str(observed_rl["reason"])
+        if rl_hit and plat:
+            trip_netdisk_provider_cooldown(plat, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+            raise NetdiskRateLimitError(
+                plat,
+                NETDISK_COOLDOWN_DEFAULT_S,
+                cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                reason=rl_reason,
+                status_code=obs_status or 0,
+                baidu_errno=obs_errno,
+            ) from exc
+        raise
     finally:
         sess.close()
 
@@ -3438,29 +4763,73 @@ def _call_list_files(
     proxy: str | None = None,
     stop=None,
     resolver_factory=None,
+    platform: str = "",
+    use_session_cache: bool = True,
+    session_cache_ttl_s: float = NETDISK_SESSION_CACHE_TTL_S,
 ):
-    if not callable(list_files_fn):
-        return netdisk_preview.list_share_files(
-            url,
-            access_code,
-            proxy=proxy,
-            cookie_spec=cookie_spec,
-            stop=stop,
-            resolver_factory=resolver_factory,
-        )
-    all_kwargs = {
-        "cookie_spec": cookie_spec,
-        "proxy": proxy,
-        "stop": stop,
-        "resolver_factory": resolver_factory,
-    }
+    plat = _detect_netdisk_provider([url], provider=platform)
+    if plat:
+        cooled, rem = is_netdisk_provider_cooled_down(plat)
+        if cooled:
+            raise NetdiskRateLimitError(
+                plat,
+                rem,
+                cooldown_s=_get_netdisk_cooldown_duration(plat),
+                reason=get_netdisk_cooldown_reason(plat),
+            )
+
+    base_plat, base_url, norm_code = _normalize_share_cache_key(plat or platform, url, access_code)
+    auth_sig = _cookie_spec_fingerprint(cookie_spec)
+    cache_key = (base_plat, base_url, norm_code, str(proxy or ""), auth_sig)
+    if use_session_cache:
+        cached = _get_cached_share_listing(cache_key, list_files_fn)
+        if cached is not None:
+            return cached
+
+    if plat:
+        _NETDISK_PACER.acquire(plat, stop=stop)
+
     try:
-        sig = inspect.signature(list_files_fn)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        accepted = all_kwargs if has_var_kw else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
-        return list_files_fn(url, access_code, **accepted)
-    except (TypeError, ValueError):
-        return list_files_fn(url, access_code)
+        if not callable(list_files_fn):
+            preview = netdisk_preview.list_share_files(
+                url,
+                access_code,
+                proxy=proxy,
+                cookie_spec=cookie_spec,
+                stop=stop,
+                resolver_factory=resolver_factory,
+            )
+        else:
+            all_kwargs = {
+                "cookie_spec": cookie_spec,
+                "proxy": proxy,
+                "stop": stop,
+                "resolver_factory": resolver_factory,
+            }
+            try:
+                sig = inspect.signature(list_files_fn)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                accepted = all_kwargs if has_var_kw else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+                preview = list_files_fn(url, access_code, **accepted)
+            except (TypeError, ValueError):
+                preview = list_files_fn(url, access_code)
+    except NetdiskRateLimitError:
+        raise
+    except Exception as exc:
+        rl_hit, rl_reason = detect_netdisk_rate_limit(exc=exc)
+        if rl_hit and plat:
+            trip_netdisk_provider_cooldown(plat, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+            raise NetdiskRateLimitError(
+                plat,
+                NETDISK_COOLDOWN_DEFAULT_S,
+                cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                reason=rl_reason,
+            ) from exc
+        raise
+
+    if use_session_cache:
+        _put_cached_share_listing(cache_key, preview, list_files_fn, ttl_s=session_cache_ttl_s)
+    return preview
 
 
 def resolve_direct_hires_stream(
@@ -3497,6 +4866,9 @@ def resolve_direct_hires_stream(
     last_failed_platform = ""
     last_error = ""
     last_error_code = ""
+    rate_limited_platform = ""
+    rate_limited_remaining = 0.0
+    rate_limited_message = ""
 
     for mirror in ranked:
         _check_stop(stop)
@@ -3505,6 +4877,35 @@ def resolve_direct_hires_stream(
         cookie_spec = _safe_cookie_spec(settings, plat)
         has_auth = has_netdisk_auth(settings, plat)
         access_code = str(mirror.access_code or "").strip() or pwd_from_query(mirror.url)
+
+        # Download-once local persistence: hit completed local cache BEFORE any cooldown or netdisk API call!
+        pre_cached = _load_share_completed_track_hit(
+            base_dir,
+            plat,
+            mirror.url,
+            detail,
+            track_index,
+            cinema_proxy=cinema_proxy,
+            extra_keep_paths=extra_keep_paths,
+        )
+        if pre_cached is not None:
+            pre_cached["platform"] = plat
+            pre_cached["mirror"] = mirror
+            return pre_cached
+
+        # Instant 60s anti-ban circuit breaker: NEVER hit a cooled-down netdisk provider!
+        cooled, rem_s = is_netdisk_provider_cooled_down(plat)
+        if cooled:
+            rl_msg = format_netdisk_rate_limit_message(plat, _get_netdisk_cooldown_duration(plat))
+            if not rate_limited_platform:
+                rate_limited_platform = plat
+                rate_limited_remaining = rem_s
+                rate_limited_message = rl_msg
+            last_failed_platform = plat
+            last_error = rl_msg
+            last_error_code = "rate_limited"
+            _emit_status(on_status, rl_msg)
+            continue
 
         # If a platform requires login and caller explicitly passed settings with no cookie/token
         # AND no custom offline test hooks are injected, record login hint and try next mirror.
@@ -3539,6 +4940,7 @@ def resolve_direct_hires_stream(
                     proxy=proxy,
                     stop=stop,
                     resolver_factory=resolver_factory,
+                    platform=plat,
                 )
                 files = list(getattr(preview, "files", ()) or ())
                 if not files:
@@ -3617,6 +5019,13 @@ def resolve_direct_hires_stream(
                         extra_keep_paths=extra_keep_paths,
                     )
                     if cached_hit is not None:
+                        _record_share_local_cache_entry(
+                            base_dir,
+                            plat,
+                            mirror.url,
+                            cache_identity=cache_ident,
+                            filename=arch.name,
+                        )
                         cached_hit["platform"] = plat
                         cached_hit["mirror"] = mirror
                         return cached_hit
@@ -3633,6 +5042,7 @@ def resolve_direct_hires_stream(
                         resolver_factory=resolver_factory,
                     )
                     job_dir = base_dir / _stable_cache_key(cdn_url, arch.name, cache_identity=cache_ident)
+                    eff_workers = effective_netdisk_max_workers([cdn_url, *cdn_mirrors], provider=plat)
                     zip_tracks: list[dict[str, object]] = []
                     if _ext_of(arch.name) == "zip":
                         cached_cd = _load_zip_cd_cache(job_dir, arch.name, arch_size)
@@ -3648,9 +5058,12 @@ def resolve_direct_hires_stream(
                                     proxy=proxy,
                                     file_size=arch_size,
                                     stop=stop,
+                                    provider=plat,
                                 )
                                 if zip_tracks:
                                     _save_zip_cd_cache(job_dir, arch.name, arch_size, zip_tracks)
+                            except NetdiskRateLimitError:
+                                raise
                             except Exception:  # noqa: BLE001
                                 zip_tracks = []
 
@@ -3673,8 +5086,12 @@ def resolve_direct_hires_stream(
                                 http_range_get=http_range_get,
                                 proxy=proxy,
                                 on_status=on_status,
+                                max_workers=eff_workers,
                                 extra_keep_paths=extra_keep_paths,
+                                provider=plat,
                             )
+                        except NetdiskRateLimitError:
+                            raise
                         except TimeoutError:
                             # Never download the entire ZIP when a single-track slice already hit the speed/ETA cap.
                             raise
@@ -3686,6 +5103,15 @@ def resolve_direct_hires_stream(
                                 raise
                             unpacked = None
                         except Exception as slice_exc:  # noqa: BLE001
+                            rl_hit, rl_reason = detect_netdisk_rate_limit(exc=slice_exc)
+                            if rl_hit:
+                                trip_netdisk_provider_cooldown(plat, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+                                raise NetdiskRateLimitError(
+                                    plat,
+                                    NETDISK_COOLDOWN_DEFAULT_S,
+                                    cooldown_s=NETDISK_COOLDOWN_DEFAULT_S,
+                                    reason=rl_reason,
+                                ) from slice_exc
                             _log.debug("Single-track ZIP Range slice fell back to full unpack: %s", slice_exc)
                             unpacked = None
 
@@ -3706,8 +5132,17 @@ def resolve_direct_hires_stream(
                             proxy=proxy,
                             known_size=arch_size,
                             on_status=on_status,
+                            max_workers=eff_workers,
                             extra_keep_paths=extra_keep_paths,
+                            provider=plat,
                         )
+                    _record_share_local_cache_entry(
+                        base_dir,
+                        plat,
+                        mirror.url,
+                        cache_identity=cache_ident,
+                        filename=arch.name,
+                    )
                     unpacked["platform"] = plat
                     unpacked["mirror"] = mirror
                     if zip_tracks:
@@ -3719,6 +5154,25 @@ def resolve_direct_hires_stream(
                 last_failed_platform = plat
                 last_error = "网盘分享中未发现音频文件或压缩包"
                 break
+            except NetdiskRateLimitError as exc:
+                cooled_now, rem_now = is_netdisk_provider_cooled_down(plat)
+                if not cooled_now:
+                    trip_netdisk_provider_cooldown(
+                        plat,
+                        exc.cooldown_s or NETDISK_COOLDOWN_DEFAULT_S,
+                        reason=exc.reason or "rate_limited",
+                    )
+                    cooled_now, rem_now = is_netdisk_provider_cooled_down(plat)
+                rl_msg = format_netdisk_rate_limit_message(plat, _get_netdisk_cooldown_duration(plat))
+                if not rate_limited_platform:
+                    rate_limited_platform = plat
+                    rate_limited_remaining = rem_now if cooled_now else exc.remaining_s
+                    rate_limited_message = rl_msg
+                last_failed_platform = plat
+                last_error = rl_msg
+                last_error_code = "rate_limited"
+                _emit_status(on_status, rl_msg)
+                break
             except TimeoutError as exc:
                 last_failed_platform = plat
                 last_error = str(exc)
@@ -3727,6 +5181,20 @@ def resolve_direct_hires_stream(
                     break
                 continue
             except Exception as exc:  # noqa: BLE001
+                rl_hit, rl_reason = detect_netdisk_rate_limit(exc=exc)
+                if rl_hit:
+                    trip_netdisk_provider_cooldown(plat, NETDISK_COOLDOWN_DEFAULT_S, reason=rl_reason)
+                    _c, rem_now = is_netdisk_provider_cooled_down(plat)
+                    rl_msg = format_netdisk_rate_limit_message(plat, NETDISK_COOLDOWN_DEFAULT_S)
+                    if not rate_limited_platform:
+                        rate_limited_platform = plat
+                        rate_limited_remaining = rem_now
+                        rate_limited_message = rl_msg
+                    last_failed_platform = plat
+                    last_error = rl_msg
+                    last_error_code = "rate_limited"
+                    _emit_status(on_status, rl_msg)
+                    break
                 last_failed_platform = plat
                 last_error = str(exc)
                 last_error_code = str(classify_parse_failure(exc).get("code") or "")
@@ -3741,10 +5209,22 @@ def resolve_direct_hires_stream(
                     break
                 continue
 
+    use_rate_limited = bool(
+        rate_limited_platform
+        and (
+            not last_error
+            or last_error_code in ("", "rate_limited")
+            or "尚未登录" in last_error
+        )
+    )
+    final_platform = rate_limited_platform if use_rate_limited else (last_failed_platform or (ranked[0].platform if ranked else ""))
+    final_reason = rate_limited_message if use_rate_limited else last_error
+    final_code = "rate_limited" if use_rate_limited else last_error_code
+
     # Clean fallback to audition stream when explicitly permitted
     if allow_audition_fallback and detail.audition_url:
         aud_ext = _ext_of(urlsplit(detail.audition_url).path) or "mp3"
-        return {
+        out_fb: dict[str, object] = {
             "mode": "audition_fallback",
             "stream_url": detail.audition_url,
             "headers": {},
@@ -3756,20 +5236,33 @@ def resolve_direct_hires_stream(
                 "size": 0,
             },
             "quality": AudioQuality(codec=aud_ext, container=aud_ext, lossless=False, label="站内试听", verified=False),
-            "login_hint": last_failed_platform or (ranked[0].platform if ranked else ""),
-            "reason": last_error or "网盘未登录或暂不可直连，已自动回退至站内试听流",
+            "login_hint": final_platform,
+            "reason": final_reason or "网盘未登录或暂不可直连，已自动回退至站内试听流",
+            "rate_limited": bool(rate_limited_platform),
         }
+        if rate_limited_platform:
+            out_fb["error_code"] = "rate_limited"
+            out_fb["provider"] = rate_limited_platform
+            out_fb["cooldown_remaining_s"] = round(rate_limited_remaining, 2)
+            out_fb["message"] = rate_limited_message
+        return out_fb
 
-    return {
+    out_unavail: dict[str, object] = {
         "mode": "unavailable",
         "stream_url": "",
         "headers": {},
         "track": None,
         "quality": None,
-        "login_hint": last_failed_platform or (ranked[0].platform if ranked else ""),
-        "reason": last_error or "暂无可播放的音频流",
-        "error_code": last_error_code,
+        "login_hint": final_platform,
+        "reason": final_reason or "暂无可播放的音频流",
+        "error_code": final_code,
+        "rate_limited": bool(rate_limited_platform),
     }
+    if rate_limited_platform:
+        out_unavail["provider"] = rate_limited_platform
+        out_unavail["cooldown_remaining_s"] = round(rate_limited_remaining, 2)
+        out_unavail["message"] = rate_limited_message
+    return out_unavail
 
 
 def prefetch_next_hires_track(
@@ -3922,7 +5415,9 @@ __all__ = [
     "ARCHIVE_EXTS",
     "AUDIO_MIME_BY_EXT",
     "ArchiveParseError",
+    "BAIDU_RATE_LIMIT_ERRNOS",
     "BoundedChunkBuffer",
+    "DEFAULT_NETDISK_API_PACING_S",
     "DEFAULT_PLATFORM_ORDER",
     "FFMPEG_WAV_TRANSCODE_EXTS",
     "LOSSLESS_AUDIO_EXTS",
@@ -3932,18 +5427,37 @@ __all__ = [
     "MAX_PROBE_BUFFER_BYTES",
     "MAX_ROLLING_CACHE_BYTES",
     "MAX_ROLLING_CACHE_TRACKS",
+    "NETDISK_COOLDOWN_DEFAULT_S",
+    "NETDISK_GENTLE_MAX_SEG_BYTES",
+    "NETDISK_GENTLE_MIN_SEG_BYTES",
+    "NETDISK_RATE_LIMIT_HTTP_STATUSES",
+    "NETDISK_SESSION_CACHE_TTL_S",
+    "NETDISK_SINGLE_CONN_PROVIDERS",
+    "NetdiskRateLimitError",
+    "cache_direct_audio_once",
     "classify_parse_failure",
     "clear_chunk_buffer_cache",
+    "clear_netdisk_session_cache",
     "cue_timecode_to_ms",
     "decode_cue_bytes_detected",
     "default_hires_cache_dir",
+    "detect_netdisk_rate_limit",
+    "effective_netdisk_max_workers",
     "expand_extracted_cue_chapters",
+    "format_netdisk_rate_limit_message",
     "get_chunk_buffer_stats",
+    "get_netdisk_api_pacing_interval",
+    "get_netdisk_cooldown_reason",
+    "get_netdisk_session_cache_stats",
     "has_netdisk_auth",
+    "infer_netdisk_provider_from_url",
     "inspect_local_archive_or_cue",
     "inspect_remote_zip_tracks",
+    "is_local_cache_complete",
     "is_lossless_audio_ext",
+    "is_netdisk_provider_cooled_down",
     "is_supported_audio_ext",
+    "mark_local_cache_complete",
     "mime_type_for_audio_ext",
     "parse_cue_bytes_strict",
     "parse_virtual_cue_tracks",
@@ -3953,7 +5467,12 @@ __all__ = [
     "probe_audio_header_info",
     "progressive_unpack_first_track",
     "prune_hires_rolling_cache",
+    "reset_netdisk_antiban_state",
+    "reset_netdisk_cooldowns",
+    "reset_netdisk_pacing",
     "resolve_cue_virtual_track_audition",
     "resolve_direct_hires_stream",
+    "set_netdisk_api_pacing_interval",
+    "trip_netdisk_provider_cooldown",
     "unpack_single_zip_track_via_range",
 ]
