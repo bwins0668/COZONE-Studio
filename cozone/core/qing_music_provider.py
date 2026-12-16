@@ -36,16 +36,18 @@ from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import MediaCancelled, MediaTransportError, probe_media
 from .music_providers import (MusicProviderError, _check_cancel, _integer, _json_pairs,
                               _query_limit, _reject_constant, _text, _validate_tree)
-from .qing_gateway import (QingGateway, QingGatewayError, shared_gateway,
-                           should_trip_gateway_error)
+from .qing_gateway import (QingGateway, QingGatewayError, reset_gateway_circuit_breaker,
+                           shared_gateway, should_trip_gateway_error)
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_LIMIT = 50
 MAX_DURATION_MS = 86400000
 MAX_GD_BYTES = 2 * 1024 ** 3
 _MAX_TIER_PROBE_S = 4.5
+QING_FAST_TIMEOUT_S = 1.8
 HAITANGW_HOST = "music.haitangw.cc"
-HAITANGW_COOLDOWN_S = 15 * 60.0
+_HAITANGW_HOSTS = frozenset((HAITANGW_HOST, "musicserver.haitangw.cc", "qt.haitangw.net"))
+HAITANGW_COOLDOWN_S = 60.0
 QING_TIMEOUT_THRESHOLD = 2
 _MIGU_SEARCH_URL = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do"
 _METING_FALLBACK_ENDPOINTS = (
@@ -138,7 +140,7 @@ def is_qing_node_tripped(host: str = HAITANGW_HOST) -> bool:
 
 
 def trip_qing_node(host: str = HAITANGW_HOST, *, cooldown_s: float = HAITANGW_COOLDOWN_S) -> None:
-    """Place ``host`` into fast circuit-breaker cooldown (default 15 minutes)."""
+    """Place ``host`` into fast circuit-breaker cooldown (default 60 seconds)."""
     key = _normalize_node_key(host)
     if not key:
         return
@@ -193,6 +195,7 @@ def reset_qing_circuit_breakers() -> None:
     with _BREAKER_LOCK:
         _NODE_COOLDOWN_UNTIL.clear()
         _NODE_TIMEOUT_COUNTS.clear()
+    reset_gateway_circuit_breaker()
 
 
 def _extract_http_status(exc: BaseException) -> int | None:
@@ -382,13 +385,20 @@ class QingLineProvider:
         remaining = self._remaining(deadline, cancel)
         requested = urlsplit(url)
         req_host = (requested.hostname or "").lower()
+        is_haitangw = req_host in _HAITANGW_HOSTS
+        if is_haitangw and (is_qing_node_tripped(HAITANGW_HOST) or is_qing_node_tripped(req_host)):
+            raise MusicProviderError("青听音乐网关熔断冷却中")
+        fetch_timeout = min(remaining, QING_FAST_TIMEOUT_S) if is_haitangw else remaining
         try:
-            response = self._fetch(url, cancel=cancel, timeout=remaining, proxy=proxy, referer=referer,
+            response = self._fetch(url, cancel=cancel, timeout=fetch_timeout, proxy=proxy, referer=referer,
                                    max_bytes=MAX_BODY, user_agent=_UA)
         except MusicProviderError:
             raise
         except Exception as exc:
-            if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
+            if is_haitangw:
+                if _is_circuit_trip_status(_extract_http_status(exc)) or _is_timeout_error(exc):
+                    trip_qing_node(HAITANGW_HOST, cooldown_s=HAITANGW_COOLDOWN_S)
+            elif req_host in ("api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
                 if _is_circuit_trip_status(_extract_http_status(exc)):
                     trip_qing_node(req_host)
                 elif _is_timeout_error(exc):
@@ -397,7 +407,12 @@ class QingLineProvider:
         _check_cancel(cancel)
         self._remaining(deadline, cancel)
         resp_status = getattr(response, "status", 200)
-        if req_host in (HAITANGW_HOST, "api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
+        if is_haitangw:
+            if _is_circuit_trip_status(resp_status):
+                trip_qing_node(HAITANGW_HOST, cooldown_s=HAITANGW_COOLDOWN_S)
+            elif resp_status == 200:
+                record_qing_node_success(HAITANGW_HOST)
+        elif req_host in ("api.qijieya.cn", "api.i-meto.com", "api.injahow.cn"):
             if _is_circuit_trip_status(resp_status):
                 trip_qing_node(req_host)
             elif resp_status == 200:
@@ -513,7 +528,7 @@ class QingLineProvider:
         client = self._gateway_client(proxy)
         if client is None or is_qing_node_tripped(HAITANGW_HOST):
             return ()
-        size_deadline = min(deadline, time.monotonic() + 3.5)
+        size_deadline = min(deadline, time.monotonic() + QING_FAST_TIMEOUT_S)
         metadata = self._quality_sizes(source, item.item_id, cancel=cancel, deadline=size_deadline, proxy=proxy)
         if is_qing_node_tripped(HAITANGW_HOST):
             return ()
@@ -523,7 +538,7 @@ class QingLineProvider:
         options, seen, seen_formats = [], set(), set()
         for level, meta in level_rows:
             data = None
-            tier_deadline = min(deadline, time.monotonic() + _MAX_TIER_PROBE_S)
+            tier_deadline = min(deadline, time.monotonic() + QING_FAST_TIMEOUT_S)
             for attempt in range(2):
                 remaining = self._remaining(deadline, cancel)
                 tier_left = tier_deadline - time.monotonic()
@@ -531,11 +546,11 @@ class QingLineProvider:
                     break
                 try:
                     data = client.resolve(source, item.item_id, level, cancel=cancel,
-                                          timeout=min(_MAX_TIER_PROBE_S, remaining, tier_left))
+                                          timeout=min(QING_FAST_TIMEOUT_S, remaining, tier_left))
                     break
                 except (QingGatewayError, MusicProviderError) as gw_err:
                     if _is_gateway_outage_error(gw_err):
-                        trip_qing_node(HAITANGW_HOST)
+                        trip_qing_node(HAITANGW_HOST, cooldown_s=HAITANGW_COOLDOWN_S)
                         return ()
                     if attempt:
                         break
@@ -1567,10 +1582,11 @@ class QingMiguProvider:
         for level in levels:
             remaining = self._remaining(deadline, cancel)
             try:
-                data = client.resolve("mg", item.item_id, level, cancel=cancel, timeout=min(_MAX_TIER_PROBE_S, remaining))
+                data = client.resolve("mg", item.item_id, level, cancel=cancel,
+                                      timeout=min(QING_FAST_TIMEOUT_S, remaining))
             except (QingGatewayError, MusicProviderError) as gw_err:
                 if _is_gateway_outage_error(gw_err):
-                    trip_qing_node(HAITANGW_HOST)
+                    trip_qing_node(HAITANGW_HOST, cooldown_s=HAITANGW_COOLDOWN_S)
                     break
                 continue
             if not isinstance(data, dict):
@@ -1752,6 +1768,7 @@ __all__ = [
     "HAITANGW_COOLDOWN_S",
     "HAITANGW_HOST",
     "LINE_IDS",
+    "QING_FAST_TIMEOUT_S",
     "QING_TIMEOUT_THRESHOLD",
     "QingLineProvider",
     "QingMiguProvider",
