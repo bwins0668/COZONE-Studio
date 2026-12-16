@@ -24,6 +24,7 @@ from __future__ import annotations
 import array
 import atexit
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 import logging
@@ -37,7 +38,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
-from PySide6.QtCore import QCoreApplication, QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal
 
 try:
     from shiboken6 import isValid as _shiboken_is_valid
@@ -224,6 +225,7 @@ class HiFiPipelineTelemetry:
     dop_active: bool
     gapless_ready: bool
     fallback_reason: str = ""
+    active: bool = False
 
 
 def _is_http_uri(uri: str) -> bool:
@@ -323,18 +325,64 @@ def _probe_local_header(uri: str) -> tuple[int, int, int, int] | None:
     return None
 
 
-def _sanitize_http_headers(headers: dict[str, str] | None) -> str:
+def format_ffmpeg_http_headers(headers: Mapping[str, str] | None) -> str:
+    """Format HTTP headers for FFmpeg ``-headers`` while blocking CR/LF injection."""
     if not headers:
         return ""
     lines: list[str] = []
     for raw_k, raw_v in headers.items():
         if not raw_k or raw_v is None:
             continue
-        k = str(raw_k).replace("\r", "").replace("\n", "").strip()
-        v = str(raw_v).replace("\r", "").replace("\n", "").strip()
+        k = (
+            str(raw_k)
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\x00", "")
+            .replace(":", "")
+            .strip()
+        )
+        v = str(raw_v).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
         if k:
             lines.append(f"{k}: {v}\r\n")
     return "".join(lines)
+
+
+def _sanitize_http_headers(headers: Mapping[str, str] | None) -> str:
+    return format_ffmpeg_http_headers(headers)
+
+
+def _merge_http_headers(
+    base: Mapping[str, str] | None,
+    extra: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if not base and not extra:
+        return None
+    merged: dict[str, str] = {}
+    if base:
+        merged.update(base)
+    if extra:
+        merged.update(extra)
+    return merged or None
+
+
+def _with_http_headers(
+    source: HiFiTrackSource,
+    http_headers: Mapping[str, str] | None = None,
+) -> HiFiTrackSource:
+    if not http_headers:
+        return source
+    return HiFiTrackSource(
+        source_uri=source.source_uri,
+        sample_rate=source.sample_rate,
+        bit_depth=source.bit_depth,
+        channels=source.channels,
+        duration_ms=source.duration_ms,
+        start_ms=source.start_ms,
+        end_ms=source.end_ms,
+        is_dsd=source.is_dsd,
+        http_headers=_merge_http_headers(source.http_headers, http_headers),
+        track_id=source.track_id,
+    )
 
 
 def _fmt_sec(ms: int) -> str:
@@ -350,6 +398,7 @@ def build_ffmpeg_decode_command(
     sample_format: str = "pcm_s32le",
     filter_chain: str = "",
     seek_offset_ms: int = 0,
+    http_headers: dict[str, str] | None = None,
 ) -> list[str]:
     """Build FFmpeg CLI arguments for lossless 32-bit int/float PCM pipe decoding."""
     if sample_format not in VALID_SAMPLE_FORMATS:
@@ -367,7 +416,8 @@ def build_ffmpeg_decode_command(
     cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
 
     if _is_http_uri(uri):
-        header_blob = _sanitize_http_headers(source.http_headers)
+        merged_headers = _merge_http_headers(source.http_headers, http_headers)
+        header_blob = _sanitize_http_headers(merged_headers)
         if header_blob:
             cmd.extend(["-headers", header_blob])
 
@@ -1325,6 +1375,16 @@ class HiFiPlaybackController(QObject):
     gapless_transitioned = Signal(str)
     error_occurred = Signal(str)
 
+    # Generation-tagged internal cross-thread signals so queued Qt deliveries
+    # from a terminated worker thread are strictly filtered on the controller thread.
+    _worker_position_signal = Signal(int, int)
+    _worker_duration_signal = Signal(int, int)
+    _worker_telemetry_signal = Signal(int, object)
+    _worker_state_signal = Signal(int, str)
+    _worker_track_finished_signal = Signal(int)
+    _worker_gapless_signal = Signal(int, str)
+    _worker_error_signal = Signal(int, str)
+
     def __init__(
         self,
         parent: QObject | None = None,
@@ -1357,6 +1417,7 @@ class HiFiPlaybackController(QObject):
 
         self._lock = threading.RLock()
         self._state = "stopped"
+        self._active = False
         self._volume = 1.0
         self._position_ms = 0
         self._duration_ms = 0
@@ -1386,6 +1447,29 @@ class HiFiPlaybackController(QObject):
             dop_active=False,
             gapless_ready=False,
             fallback_reason="",
+            active=False,
+        )
+
+        self._worker_position_signal.connect(
+            self._on_worker_position, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_duration_signal.connect(
+            self._on_worker_duration, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_telemetry_signal.connect(
+            self._on_worker_telemetry, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_state_signal.connect(
+            self._on_worker_state, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_track_finished_signal.connect(
+            self._on_worker_track_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_gapless_signal.connect(
+            self._on_worker_gapless, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker_error_signal.connect(
+            self._on_worker_error, Qt.ConnectionType.QueuedConnection
         )
 
     @property
@@ -1394,8 +1478,137 @@ class HiFiPlaybackController(QObject):
         with self._lock:
             return 1.0 if self._config.unity_volume_0db else self._volume
 
+    @property
+    def position_ms(self) -> int:
+        with self._lock:
+            return self._position_ms
+
+    @property
+    def duration_ms(self) -> int:
+        with self._lock:
+            return self._duration_ms
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    @property
+    def playback_generation(self) -> int:
+        with self._lock:
+            return self._session_gen
+
     def _effective_volume_locked(self) -> float:
         return 1.0 if self._config.unity_volume_0db else self._volume
+
+    def _is_generation_current(self, gen: int) -> bool:
+        with self._lock:
+            return (not self._shut) and (gen == self._session_gen)
+
+    def _should_queue_worker_signal(self) -> bool:
+        return QCoreApplication.instance() is not None
+
+    def _on_worker_position(self, gen: int, pos_ms: int) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.position_changed.emit(pos_ms)
+
+    def _on_worker_duration(self, gen: int, dur_ms: int) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.duration_changed.emit(dur_ms)
+
+    def _on_worker_telemetry(self, gen: int, tel: Any) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.telemetry_changed.emit(tel)
+
+    def _on_worker_state(self, gen: int, state: str) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.state_changed.emit(state)
+
+    def _on_worker_track_finished(self, gen: int) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.track_finished.emit()
+
+    def _on_worker_gapless(self, gen: int, transition_id: str) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.gapless_transitioned.emit(transition_id)
+
+    def _on_worker_error(self, gen: int, err_msg: str) -> None:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return
+        self.error_occurred.emit(err_msg)
+
+    def _emit_position_for_gen(self, gen: int, pos_ms: int) -> bool:
+        with self._lock:
+            if self._shut or self._session_gen != gen:
+                return False
+            self._position_ms = pos_ms
+        if not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_position_signal.emit(gen, pos_ms)
+        else:
+            self.position_changed.emit(pos_ms)
+        return True
+
+    def _emit_duration_for_gen(self, gen: int, dur_ms: int) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_duration_signal.emit(gen, dur_ms)
+        else:
+            self.duration_changed.emit(dur_ms)
+        return True
+
+    def _emit_telemetry_for_gen(self, gen: int, tel: HiFiPipelineTelemetry) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_telemetry_signal.emit(gen, tel)
+        else:
+            self.telemetry_changed.emit(tel)
+        return True
+
+    def _emit_state_for_gen(self, gen: int, state: str) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_state_signal.emit(gen, state)
+        else:
+            self.state_changed.emit(state)
+        return True
+
+    def _emit_track_finished_for_gen(self, gen: int) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_track_finished_signal.emit(gen)
+        else:
+            self.track_finished.emit()
+        return True
+
+    def _emit_gapless_for_gen(self, gen: int, transition_id: str) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_gapless_signal.emit(gen, transition_id)
+        else:
+            self.gapless_transitioned.emit(transition_id)
+        return True
+
+    def _emit_error_for_gen(self, gen: int, err_msg: str) -> bool:
+        if not self._is_generation_current(gen) or not _is_qt_alive(self):
+            return False
+        if self._should_queue_worker_signal():
+            self._worker_error_signal.emit(gen, err_msg)
+        else:
+            self.error_occurred.emit(err_msg)
+        return True
 
     def telemetry(self) -> HiFiPipelineTelemetry:
         with self._lock:
@@ -1412,6 +1625,7 @@ class HiFiPlaybackController(QObject):
                 dop_active=t.dop_active,
                 gapless_ready=t.gapless_ready,
                 fallback_reason=t.fallback_reason,
+                active=t.active,
             )
 
     def is_playing(self) -> bool:
@@ -1424,7 +1638,7 @@ class HiFiPlaybackController(QObject):
         sink: _ActiveSink | None,
         stream: _PreparedTrackStream | None,
     ) -> bool:
-        if sink is None or stream is None:
+        if sink is None or stream is None or not self._active:
             return False
         if sink.transport_mode != "wasapi_exclusive" or not sink.bit_perfect_capable:
             return False
@@ -1436,11 +1650,11 @@ class HiFiPlaybackController(QObject):
             return False
         return True
 
-    def _refresh_telemetry_locked(self) -> HiFiPipelineTelemetry:
+    def _refresh_telemetry_locked(self, *, reset_stream_specs: bool = False) -> HiFiPipelineTelemetry:
         sink = self._active_sink
         stream = self._active_stream
         gapless_ready = bool(self._next_stream is not None and self._next_stream.ready)
-        if sink is not None and stream is not None:
+        if sink is not None and stream is not None and self._active:
             tel = HiFiPipelineTelemetry(
                 transport_mode=sink.transport_mode,
                 bit_perfect=self._compute_bit_perfect_locked(sink=sink, stream=stream),
@@ -1453,20 +1667,22 @@ class HiFiPlaybackController(QObject):
                 dop_active=stream.dop_active,
                 gapless_ready=gapless_ready,
                 fallback_reason=sink.fallback_reason,
+                active=True,
             )
         else:
             tel = HiFiPipelineTelemetry(
                 transport_mode=self._config.transport_mode,
                 bit_perfect=False,
                 device_label="",
-                source_sample_rate=self._telemetry.source_sample_rate,
-                output_sample_rate=self._telemetry.output_sample_rate,
-                bit_depth=self._telemetry.bit_depth,
-                channels=self._telemetry.channels,
+                source_sample_rate=0 if reset_stream_specs else self._telemetry.source_sample_rate,
+                output_sample_rate=0 if reset_stream_specs else self._telemetry.output_sample_rate,
+                bit_depth=0 if reset_stream_specs else self._telemetry.bit_depth,
+                channels=0 if reset_stream_specs else self._telemetry.channels,
                 dsp_active=bool((self._config.filter_chain or "").strip()),
                 dop_active=False,
                 gapless_ready=gapless_ready,
-                fallback_reason=self._telemetry.fallback_reason,
+                fallback_reason="" if reset_stream_specs else self._telemetry.fallback_reason,
+                active=False,
             )
         self._telemetry = tel
         return tel
@@ -1757,6 +1973,10 @@ class HiFiPlaybackController(QObject):
             self._session_gen += 1
             self._stop_event.set()
             self._pause_event.set()
+            if not keep_sink:
+                self._position_ms = 0
+                self._duration_ms = 0
+                self._active = False
             worker = self._worker_thread
             self._worker_thread = None
             active_stream = self._active_stream
@@ -1778,10 +1998,49 @@ class HiFiPlaybackController(QObject):
         if active_sink is not None:
             active_sink.close()
 
-    def play_source(self, source: HiFiTrackSource) -> bool:
+    def play(
+        self,
+        source: HiFiTrackSource | str | Path,
+        *,
+        http_headers: dict[str, str] | None = None,
+        sample_rate: int = 0,
+        bit_depth: int = 0,
+        channels: int = 0,
+        duration_ms: int = 0,
+        start_ms: int = 0,
+        end_ms: int = 0,
+        is_dsd: bool = False,
+        track_id: str = "",
+    ) -> bool:
+        """Play a ``HiFiTrackSource`` or URI/path with optional HTTP headers."""
+        if isinstance(source, HiFiTrackSource):
+            resolved = _with_http_headers(source, http_headers)
+            return self.play_source(resolved)
+        track_src = HiFiTrackSource(
+            source_uri=os.fspath(source),
+            sample_rate=int(sample_rate or 0),
+            bit_depth=int(bit_depth or 0),
+            channels=int(channels or 0),
+            duration_ms=int(duration_ms or 0),
+            start_ms=int(start_ms or 0),
+            end_ms=int(end_ms or 0),
+            is_dsd=bool(is_dsd),
+            http_headers=dict(http_headers) if http_headers else None,
+            track_id=str(track_id or ""),
+        )
+        return self.play_source(track_src)
+
+    def play_source(
+        self,
+        source: HiFiTrackSource,
+        *,
+        http_headers: dict[str, str] | None = None,
+    ) -> bool:
         """Start decoding and playing ``source``."""
         if self._shut:
             return False
+
+        resolved_source = _with_http_headers(source, http_headers)
 
         was_active = False
         with self._lock:
@@ -1790,15 +2049,18 @@ class HiFiPlaybackController(QObject):
         with self._lock:
             gen = self._session_gen
 
-        stream = self._build_stream(source, seek_offset_ms=0)
+        stream = self._build_stream(resolved_source, seek_offset_ms=0)
         sink, open_err = self._open_sink_for_stream(stream)
         if sink is None:
             stream.close()
             with self._lock:
                 if self._session_gen != gen or self._shut:
                     return False
+                self._active = False
+                self._position_ms = 0
+                self._duration_ms = 0
                 self._state = "error"
-                self._current_source = source
+                self._current_source = resolved_source
                 tel = self._refresh_telemetry_locked()
             self.telemetry_changed.emit(tel)
             self.state_changed.emit("error")
@@ -1813,15 +2075,17 @@ class HiFiPlaybackController(QObject):
             eff_vol = self._effective_volume_locked()
             if sink.handles_volume_natively:
                 sink.set_volume(1.0 if stream.dop_active else eff_vol)
-            self._current_source = source
+            self._current_source = resolved_source
             self._active_stream = stream
             self._active_sink = sink
             self._duration_ms = stream.duration_ms
             self._position_ms = 0
+            self._active = True
             self._state = "playing"
             self._stop_event = threading.Event()
             self._pause_event = threading.Event()
             self._pause_event.set()
+            dur_ms = self._duration_ms
             tel = self._refresh_telemetry_locked()
 
             worker = threading.Thread(
@@ -1832,23 +2096,29 @@ class HiFiPlaybackController(QObject):
             )
             self._worker_thread = worker
 
-        self.duration_changed.emit(self._duration_ms)
+        self.duration_changed.emit(dur_ms)
         self.position_changed.emit(0)
         self.telemetry_changed.emit(tel)
         self.state_changed.emit("playing")
         worker.start()
         return True
 
-    def set_next_gapless_source(self, source: HiFiTrackSource | None) -> None:
+    def set_next_gapless_source(
+        self,
+        source: HiFiTrackSource | None,
+        *,
+        http_headers: dict[str, str] | None = None,
+    ) -> None:
         """Pre-spawn and pre-buffer the next track for sample-accurate gapless transition."""
         old_next: _PreparedTrackStream | None = None
         new_next: _PreparedTrackStream | None = None
+        resolved_source = _with_http_headers(source, http_headers) if source is not None else None
         with self._lock:
             old_next = self._next_stream
             self._next_stream = None
-            self._next_source = source
-            if source is not None and not self._shut:
-                new_next = self._build_stream(source, seek_offset_ms=0)
+            self._next_source = resolved_source
+            if resolved_source is not None and not self._shut:
+                new_next = self._build_stream(resolved_source, seek_offset_ms=0)
                 self._next_stream = new_next
             tel = self._refresh_telemetry_locked()
 
@@ -1861,8 +2131,9 @@ class HiFiPlaybackController(QObject):
                 with self._lock:
                     if self._next_stream is not new_next or self._shut:
                         return
+                    ready_gen = self._session_gen
                     updated_tel = self._refresh_telemetry_locked()
-                self.telemetry_changed.emit(updated_tel)
+                self._emit_telemetry_for_gen(ready_gen, updated_tel)
 
             new_next.start_prewarm(on_ready=_on_ready)
 
@@ -1903,6 +2174,10 @@ class HiFiPlaybackController(QObject):
 
         # Keep active sink open when format matches to avoid hardware click/reopen.
         self._teardown_playback_only(keep_sink=existing_sink is not None, clear_next=False)
+        with self._lock:
+            gen = self._session_gen
+            if self._shut:
+                return False
 
         stream = self._build_stream(source, seek_offset_ms=clamped)
         sink = existing_sink
@@ -1915,7 +2190,10 @@ class HiFiPlaybackController(QObject):
             if sink is None:
                 stream.close()
                 with self._lock:
+                    if self._session_gen != gen or self._shut:
+                        return False
                     self._active_sink = None
+                    self._active = False
                     self._state = "error"
                     tel = self._refresh_telemetry_locked()
                 self.telemetry_changed.emit(tel)
@@ -1924,9 +2202,15 @@ class HiFiPlaybackController(QObject):
                 return False
 
         with self._lock:
+            if self._session_gen != gen or self._shut:
+                stream.close()
+                if sink is not existing_sink:
+                    sink.close()
+                return False
             self._active_stream = stream
             self._active_sink = sink
             self._position_ms = clamped
+            self._active = True
             self._state = "paused" if was_paused else "playing"
             self._stop_event = threading.Event()
             self._pause_event = threading.Event()
@@ -1936,7 +2220,6 @@ class HiFiPlaybackController(QObject):
             else:
                 self._pause_event.set()
                 sink.resume()
-            gen = self._session_gen
             tel = self._refresh_telemetry_locked()
             worker = threading.Thread(
                 target=self._playback_loop,
@@ -1968,17 +2251,51 @@ class HiFiPlaybackController(QObject):
 
     def stop(self) -> None:
         """Stop active playback, cancel gapless pre-buffer, and release audio hardware."""
-        self._teardown_playback_only(keep_sink=False, clear_next=True)
         with self._lock:
+            # Immediately advance generation token and reset all playback/telemetry
+            # state before tearing down worker/streams so late callbacks are suppressed.
+            self._session_gen += 1
+            stop_gen = self._session_gen
+            self._stop_event.set()
+            self._pause_event.set()
             self._position_ms = 0
+            self._duration_ms = 0
+            self._active = False
             self._state = "stopped"
-            tel = self._refresh_telemetry_locked()
-        self.telemetry_changed.emit(tel)
-        self.state_changed.emit("stopped")
+            self._current_source = None
+
+            worker = self._worker_thread
+            self._worker_thread = None
+            active_stream = self._active_stream
+            self._active_stream = None
+            active_sink = self._active_sink
+            self._active_sink = None
+            next_stream = self._next_stream
+            self._next_stream = None
+            self._next_source = None
+            tel = self._refresh_telemetry_locked(reset_stream_specs=True)
+
+        if active_stream is not None:
+            active_stream.close()
+        if next_stream is not None:
+            next_stream.close()
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=3.0)
+        if active_sink is not None:
+            active_sink.close()
+
+        with self._lock:
+            should_emit = self._session_gen == stop_gen
+        if should_emit and _is_qt_alive(self):
+            self.position_changed.emit(0)
+            self.duration_changed.emit(0)
+            self.telemetry_changed.emit(tel)
+            self.state_changed.emit("stopped")
 
     def shutdown(self) -> None:
         """Permanently shut down controller and reap all child FFmpeg processes."""
-        self._shut = True
+        with self._lock:
+            self._shut = True
         self.stop()
 
     def _write_chunk_to_sink(
@@ -2040,16 +2357,15 @@ class HiFiPlaybackController(QObject):
                 chunk = stream.read_chunk()
                 if chunk:
                     written = self._write_chunk_to_sink(sink, stream, chunk, stop_ev)
+                    if stop_ev.is_set():
+                        break
                     if written > 0:
                         frames_written += written // stream.frame_bytes
                         pos_ms = int(round(frames_written * 1000.0 / stream.output_sample_rate))
                         if pos_ms - last_emitted_pos >= _POSITION_EMIT_STEP_MS:
                             last_emitted_pos = pos_ms
-                            with self._lock:
-                                if self._session_gen != gen:
-                                    return
-                                self._position_ms = pos_ms
-                            self.position_changed.emit(pos_ms)
+                            if not self._emit_position_for_gen(gen, pos_ms):
+                                return
                     continue
 
                 # Stream ended (either error or clean EOF).
@@ -2060,32 +2376,32 @@ class HiFiPlaybackController(QObject):
                     err_msg = stream.error
                     stream.close()
                     with self._lock:
-                        if self._session_gen != gen:
+                        if self._session_gen != gen or self._shut:
                             return
                         self._active_stream = None
                         old_sink = self._active_sink
                         self._active_sink = None
+                        self._active = False
                         self._state = "error"
                         tel = self._refresh_telemetry_locked()
                     if old_sink is not None:
                         old_sink.close()
-                    self.telemetry_changed.emit(tel)
-                    self.state_changed.emit("error")
-                    self.error_occurred.emit(err_msg)
+                    self._emit_telemetry_for_gen(gen, tel)
+                    self._emit_state_for_gen(gen, "error")
+                    self._emit_error_for_gen(gen, err_msg)
                     return
 
                 # Clean EOF of current track: emit final position and check gapless next!
                 final_pos = int(round(frames_written * 1000.0 / stream.output_sample_rate))
                 if final_pos != last_emitted_pos:
-                    with self._lock:
-                        if self._session_gen == gen:
-                            self._position_ms = final_pos
-                    self.position_changed.emit(final_pos)
+                    if not self._emit_position_for_gen(gen, final_pos):
+                        stream.close()
+                        return
 
                 stream.close()
 
                 with self._lock:
-                    if self._session_gen != gen:
+                    if self._session_gen != gen or self._shut:
                         return
                     next_stream = self._next_stream
                     next_source = self._next_source
@@ -2095,18 +2411,19 @@ class HiFiPlaybackController(QObject):
                 if next_stream is None or next_source is None:
                     # End of queue: close hardware cleanly and emit track_finished.
                     with self._lock:
-                        if self._session_gen != gen:
+                        if self._session_gen != gen or self._shut:
                             return
                         self._active_stream = None
                         old_sink = self._active_sink
                         self._active_sink = None
+                        self._active = False
                         self._state = "stopped"
                         tel = self._refresh_telemetry_locked()
                     if old_sink is not None:
                         old_sink.close()
-                    self.telemetry_changed.emit(tel)
-                    self.state_changed.emit("stopped")
-                    self.track_finished.emit()
+                    self._emit_telemetry_for_gen(gen, tel)
+                    self._emit_state_for_gen(gen, "stopped")
+                    self._emit_track_finished_for_gen(gen)
                     return
 
                 # Gapless transition to next track!
@@ -2119,15 +2436,16 @@ class HiFiPlaybackController(QObject):
                     if new_sink is None:
                         next_stream.close()
                         with self._lock:
-                            if self._session_gen != gen:
+                            if self._session_gen != gen or self._shut:
                                 return
                             self._active_stream = None
                             self._active_sink = None
+                            self._active = False
                             self._state = "error"
                             tel = self._refresh_telemetry_locked()
-                        self.telemetry_changed.emit(tel)
-                        self.state_changed.emit("error")
-                        self.error_occurred.emit(open_err or "切歌时无法重新打开音频输出设备")
+                        self._emit_telemetry_for_gen(gen, tel)
+                        self._emit_state_for_gen(gen, "error")
+                        self._emit_error_for_gen(gen, open_err or "切歌时无法重新打开音频输出设备")
                         return
                     sink = new_sink
                     with self._lock:
@@ -2141,7 +2459,7 @@ class HiFiPlaybackController(QObject):
                 last_emitted_pos = 0
                 transition_id = next_source.track_id or next_source.source_uri
                 with self._lock:
-                    if self._session_gen != gen:
+                    if self._session_gen != gen or self._shut:
                         stream.close()
                         return
                     self._current_source = next_source
@@ -2149,28 +2467,30 @@ class HiFiPlaybackController(QObject):
                     self._active_sink = sink
                     self._duration_ms = stream.duration_ms
                     self._position_ms = 0
+                    self._active = True
                     tel = self._refresh_telemetry_locked()
 
-                self.duration_changed.emit(stream.duration_ms)
-                self.position_changed.emit(0)
-                self.telemetry_changed.emit(tel)
-                self.gapless_transitioned.emit(transition_id)
+                self._emit_duration_for_gen(gen, stream.duration_ms)
+                self._emit_position_for_gen(gen, 0)
+                self._emit_telemetry_for_gen(gen, tel)
+                self._emit_gapless_for_gen(gen, transition_id)
         except Exception as exc:  # noqa: BLE001
             logger.debug("hifi_audio_pipeline: playback loop terminated with error: %s", type(exc).__name__)
             stream.close()
             with self._lock:
-                if self._session_gen != gen:
+                if self._session_gen != gen or self._shut:
                     return
                 self._active_stream = None
                 old_sink = self._active_sink
                 self._active_sink = None
+                self._active = False
                 self._state = "error"
                 tel = self._refresh_telemetry_locked()
             if old_sink is not None:
                 old_sink.close()
-            self.telemetry_changed.emit(tel)
-            self.state_changed.emit("error")
-            self.error_occurred.emit(str(exc))
+            self._emit_telemetry_for_gen(gen, tel)
+            self._emit_state_for_gen(gen, "error")
+            self._emit_error_for_gen(gen, str(exc))
 
 
 __all__ = [
@@ -2183,6 +2503,7 @@ __all__ = [
     "VALID_SAMPLE_FORMATS",
     "active_ffmpeg_process_count",
     "build_ffmpeg_decode_command",
+    "format_ffmpeg_http_headers",
     "resolve_bundled_ffmpeg",
     "scale_pcm_buffer",
 ]

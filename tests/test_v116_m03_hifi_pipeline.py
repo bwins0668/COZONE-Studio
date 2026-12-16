@@ -25,6 +25,7 @@ from PySide6.QtCore import QByteArray, QCoreApplication, QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication
 import pytest
 
+from cozone.core import audio_authenticity as AA
 from cozone.core import hifi_audio_pipeline as pipeline
 from cozone.core.hifi_audio_pipeline import (
     HiFiPipelineConfig,
@@ -33,6 +34,7 @@ from cozone.core.hifi_audio_pipeline import (
     HiFiTrackSource,
     active_ffmpeg_process_count,
     build_ffmpeg_decode_command,
+    format_ffmpeg_http_headers,
     resolve_bundled_ffmpeg,
     scale_pcm_buffer,
 )
@@ -1128,3 +1130,431 @@ def test_pin_and_unpin_audio_output_device_blocks_default_follower_override(qapp
     # Privacy redline: NO personal device names in logs
     for forbidden in ("xDuoo", "Realtek", "Bluetooth", "Headset"):
         assert forbidden not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 3. v1.1.7 HTTP Headers, Clean stop() Reset & Late-Callback Suppression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ffmpeg_http_headers_bilibili_format_crlf_sanitization_and_local_guard():
+    bili_url = "https://upos-sz-mirror.bilivideo.com/upgcxcode/demo/master.m4s"
+    src = HiFiTrackSource(
+        source_uri=bili_url,
+        sample_rate=96000,
+        bit_depth=24,
+        channels=2,
+        http_headers={"Referer": "https://www.bilibili.com/"},
+    )
+    cmd = build_ffmpeg_decode_command(
+        "ffmpeg.exe",
+        src,
+        output_sample_rate=96000,
+        http_headers={
+            "User-Agent": "Mozilla/5.0 COZONE-HiFi\r\nX-Injected: bad",
+            "Cookie": "SESSDATA=abc; bili_jct=xyz\x00\nEvil: 1",
+            "X-Test\r\nKey:Bad": "clean-val",
+        },
+    )
+    assert "-headers" in cmd
+    hdr_idx = cmd.index("-headers")
+    in_idx = cmd.index("-i")
+    assert hdr_idx < in_idx, "-headers MUST appear before -i <url>"
+    hdr_blob = cmd[hdr_idx + 1]
+    assert hdr_blob.endswith("\r\n")
+    lines = [line for line in hdr_blob.split("\r\n") if line]
+    # Exactly 4 headers -> zero injected extra header lines from CR/LF smuggling.
+    assert len(lines) == 4
+    assert "Referer: https://www.bilibili.com/" in lines
+    assert any(l.startswith("User-Agent: Mozilla/5.0 COZONE-HiFi") for l in lines)
+    assert any(l.startswith("Cookie: SESSDATA=abc; bili_jct=xyz") for l in lines)
+    assert "\x00" not in hdr_blob
+    assert "\r\nX-Injected:" not in hdr_blob
+    assert "\r\nEvil:" not in hdr_blob
+    assert not any(l.startswith("X-Injected:") or l.startswith("Evil:") for l in lines)
+
+    # Local files must NEVER receive -headers even when http_headers is supplied.
+    local_cmd = build_ffmpeg_decode_command(
+        "ffmpeg.exe",
+        HiFiTrackSource(source_uri="C:/music/demo.flac", sample_rate=96000),
+        output_sample_rate=96000,
+        http_headers={"Referer": "https://www.bilibili.com/"},
+    )
+    assert "-headers" not in local_cmd
+
+    # Backward compatibility: no headers -> no -headers flag.
+    plain_cmd = build_ffmpeg_decode_command(
+        "ffmpeg.exe",
+        HiFiTrackSource(source_uri="https://cdn.example.com/plain.flac", sample_rate=96000),
+        output_sample_rate=96000,
+    )
+    assert "-headers" not in plain_cmd
+    assert format_ffmpeg_http_headers(None) == ""
+    assert format_ffmpeg_http_headers({}) == ""
+
+
+def test_controller_play_and_play_source_http_headers_and_backward_compat(qapp, tmp_path, monkeypatch):
+    captured_cmds: list[list[str]] = []
+
+    class _FakeSilentProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.cmd = list(cmd)
+            self._polled = False
+            self.stdin = None
+            self._chunks = [b"\x00" * (4096 * 8), b""]
+            self.stdout = types.SimpleNamespace(
+                read=lambda _n=0: self._chunks.pop(0) if self._chunks else b"",
+                close=lambda: None,
+            )
+            self.stderr = types.SimpleNamespace(read=lambda _n=0: b"", close=lambda: None)
+
+        def poll(self):
+            return 0 if self._polled else None
+
+        def terminate(self):
+            self._polled = True
+
+        def kill(self):
+            self._polled = True
+
+        def wait(self, timeout=None):
+            self._polled = True
+            return 0
+
+    def _fake_popen(cmd, **_kw):
+        captured_cmds.append(list(cmd))
+        return _FakeSilentProc(cmd)
+
+    ctrl = HiFiPlaybackController(
+        config=HiFiPipelineConfig(transport_mode="wasapi_exclusive", unity_volume_0db=True),
+        wasapi_factory=lambda: _MockWasapiSink(),
+        ffmpeg_exe=resolve_bundled_ffmpeg(),
+    )
+    finished = threading.Event()
+    ctrl.track_finished.connect(finished.set)
+
+    try:
+        # 1) Controller.play(url, http_headers=...) passes -headers before -i
+        with monkeypatch.context() as mp:
+            mp.setattr(pipeline.subprocess, "Popen", _fake_popen)
+            assert (
+                ctrl.play(
+                    "https://upos-sz-mirror.bilivideo.com/hi_res.m4s",
+                    http_headers={
+                        "Referer": "https://www.bilibili.com/",
+                        "User-Agent": "COZONE-Test/1.1.7",
+                        "Cookie": "SESSDATA=unit-test",
+                    },
+                    sample_rate=96000,
+                    bit_depth=24,
+                    channels=2,
+                )
+                is True
+            )
+            assert _wait_event(finished, qapp)
+
+        assert len(captured_cmds) == 1
+        cmd1 = captured_cmds[0]
+        assert "-headers" in cmd1 and cmd1.index("-headers") < cmd1.index("-i")
+        hdr1 = cmd1[cmd1.index("-headers") + 1]
+        assert "Referer: https://www.bilibili.com/\r\n" in hdr1
+        assert "User-Agent: COZONE-Test/1.1.7\r\n" in hdr1
+        assert "Cookie: SESSDATA=unit-test\r\n" in hdr1
+
+        # 2) play_source(src, http_headers=...) merges headers without mutating caller's source
+        finished.clear()
+        orig_headers = {"Referer": "https://www.bilibili.com/"}
+        src = HiFiTrackSource(
+            source_uri="https://upos-sz-mirror.bilivideo.com/hi_res_2.m4s",
+            sample_rate=96000,
+            bit_depth=24,
+            channels=2,
+            http_headers=orig_headers,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(pipeline.subprocess, "Popen", _fake_popen)
+            assert ctrl.play_source(src, http_headers={"Cookie": "SESSDATA=merged"}) is True
+            assert _wait_event(finished, qapp)
+        assert orig_headers == {"Referer": "https://www.bilibili.com/"}
+        cmd2 = captured_cmds[1]
+        hdr2 = cmd2[cmd2.index("-headers") + 1]
+        assert "Referer: https://www.bilibili.com/\r\n" in hdr2
+        assert "Cookie: SESSDATA=merged\r\n" in hdr2
+
+        # 3) Backward-compatible local play() with default http_headers=None
+        finished.clear()
+        wav_path = _write_silent_wav_24bit(tmp_path / "compat_local.wav", sample_rate=48000, duration_ms=100)
+        assert ctrl.play(wav_path) is True
+        assert _wait_event(finished, qapp)
+    finally:
+        ctrl.shutdown()
+    assert active_ffmpeg_process_count() == 0
+
+
+def test_stop_resets_position_duration_telemetry_and_suppresses_late_callbacks(qapp, tmp_path):
+    long_flac = _write_silent_flac_24bit(tmp_path / "stop_reset_3s.flac", sample_rate=96000, duration_ms=3000)
+    next_wav = _write_silent_wav_24bit(tmp_path / "next_track_120ms.wav", sample_rate=48000, duration_ms=120)
+
+    pos_advanced = threading.Event()
+    positions: list[int] = []
+    durations: list[int] = []
+    telemetries: list[HiFiPipelineTelemetry] = []
+    states: list[str] = []
+    finished_count = {"n": 0}
+
+    ctrl = HiFiPlaybackController(
+        config=HiFiPipelineConfig(transport_mode="wasapi_exclusive", unity_volume_0db=True),
+        wasapi_factory=lambda: _MockWasapiSink(chunk_delay_s=0.015),
+    )
+
+    def _on_pos(ms: int) -> None:
+        positions.append(ms)
+        if ms > 0:
+            pos_advanced.set()
+
+    ctrl.position_changed.connect(_on_pos)
+    ctrl.duration_changed.connect(durations.append)
+    ctrl.telemetry_changed.connect(telemetries.append)
+    ctrl.state_changed.connect(states.append)
+    ctrl.track_finished.connect(lambda: finished_count.__setitem__("n", finished_count["n"] + 1))
+
+    try:
+        src1 = HiFiTrackSource(
+            source_uri=str(long_flac),
+            sample_rate=96000,
+            bit_depth=24,
+            channels=2,
+            duration_ms=3000,
+            track_id="track-1",
+        )
+        assert ctrl.play_source(src1) is True
+        assert _wait_event(pos_advanced, qapp), "Track 1 position did not advance before stop()"
+
+        old_gen = ctrl.playback_generation
+        assert ctrl.active is True
+        assert ctrl.duration_ms == 3000
+        assert ctrl.position_ms > 0
+        assert ctrl.telemetry().active is True
+        assert ctrl.telemetry().bit_perfect is True
+
+        # Queue stale cross-thread Qt signals from old_gen (simulating in-flight 1:19 / 3:40
+        # ticks and stale Bit-Perfect telemetry sitting in Qt's event queue right before stop()).
+        stale_bp_tel = HiFiPipelineTelemetry(
+            transport_mode="wasapi_exclusive",
+            bit_perfect=True,
+            device_label="Mock Exclusive DAC",
+            source_sample_rate=96000,
+            output_sample_rate=96000,
+            bit_depth=24,
+            channels=2,
+            dsp_active=False,
+            dop_active=False,
+            gapless_ready=False,
+            fallback_reason="",
+            active=True,
+        )
+        ctrl._worker_position_signal.emit(old_gen, 79_000)
+        ctrl._worker_position_signal.emit(old_gen, 220_000)
+        ctrl._worker_telemetry_signal.emit(old_gen, stale_bp_tel)
+        ctrl._worker_track_finished_signal.emit(old_gen)
+
+        # Call stop() BEFORE processEvents() drains those queued old-generation signals.
+        ctrl.stop()
+
+        # Immediate deterministic reset on stop()
+        assert ctrl.playback_generation > old_gen
+        assert ctrl.position_ms == 0
+        assert ctrl.duration_ms == 0
+        assert ctrl.active is False
+        assert ctrl.is_playing() is False
+        stopped_tel = ctrl.telemetry()
+        assert stopped_tel.active is False
+        assert stopped_tel.bit_perfect is False
+        assert stopped_tel.source_sample_rate == 0
+        assert stopped_tel.output_sample_rate == 0
+        assert stopped_tel.bit_depth == 0
+        assert stopped_tel.channels == 0
+        assert stopped_tel.device_label == ""
+        assert positions[-1] == 0
+        assert durations[-1] == 0
+        assert telemetries[-1].active is False and telemetries[-1].bit_perfect is False
+        assert states[-1] == "stopped"
+
+        # Clear recorders and drain queued Qt signals + attempt late worker-thread callbacks
+        positions.clear()
+        durations.clear()
+        telemetries.clear()
+        states.clear()
+        finished_before = finished_count["n"]
+
+        qapp.processEvents()
+
+        late_done = threading.Event()
+
+        def _late_worker_attempt() -> None:
+            ctrl._emit_position_for_gen(old_gen, 79_000)
+            ctrl._emit_duration_for_gen(old_gen, 220_000)
+            ctrl._emit_telemetry_for_gen(old_gen, stale_bp_tel)
+            ctrl._emit_state_for_gen(old_gen, "playing")
+            ctrl._emit_track_finished_for_gen(old_gen)
+            late_done.set()
+
+        t = threading.Thread(target=_late_worker_attempt, daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        assert late_done.is_set()
+        qapp.processEvents()
+
+        # ZERO stale callbacks leaked after stop()!
+        assert positions == []
+        assert durations == []
+        assert telemetries == []
+        assert states == []
+        assert finished_count["n"] == finished_before
+        assert ctrl.position_ms == 0
+        assert ctrl.duration_ms == 0
+        assert ctrl.active is False
+        assert ctrl.telemetry().bit_perfect is False
+
+        # Start Track 2 and verify old_gen signals STILL cannot leak 1:19 into Track 2!
+        track2_done = threading.Event()
+        ctrl.track_finished.connect(track2_done.set)
+        src2 = HiFiTrackSource(
+            source_uri=str(next_wav),
+            sample_rate=48000,
+            bit_depth=24,
+            channels=2,
+            duration_ms=120,
+            track_id="track-2",
+        )
+        assert ctrl.play_source(src2) is True
+        ctrl._worker_position_signal.emit(old_gen, 79_000)
+        ctrl._emit_position_for_gen(old_gen, 220_000)
+        assert _wait_event(track2_done, qapp)
+        assert 79_000 not in positions
+        assert 220_000 not in positions
+    finally:
+        ctrl.shutdown()
+    assert active_ffmpeg_process_count() == 0
+
+
+def test_audio_authenticity_http_headers_probe_and_ffmpeg_args(tmp_path, monkeypatch):
+    # 1. format_ffmpeg_http_headers sanitizes CR/LF/NUL injection
+    blob = AA.format_ffmpeg_http_headers(
+        {
+            "Referer": "https://www.bilibili.com/\r\nX-Injected: evil",
+            "User-Agent": "COZONE-Probe/1.1.7",
+            "Cookie": "SESSDATA=ok\x00\nExtra: 1",
+        }
+    )
+    lines = [ln for ln in blob.split("\r\n") if ln]
+    assert len(lines) == 3
+    assert "\r\nX-Injected:" not in blob
+    assert "\r\nExtra:" not in blob
+    assert "\x00" not in blob
+
+    # 2. probe_remote_stream_header accepts http_headers= and strips/blocks CR/LF injection
+    seen_probe_headers: list[dict[str, str]] = []
+
+    def _mock_range_get(url: str, *, headers: dict[str, str], timeout: float, proxy: str):
+        seen_probe_headers.append(dict(headers))
+        return (404, {}, b"")
+
+    AA.probe_remote_stream_header(
+        "https://cdn.example.invalid/bili.m4a",
+        http_headers={
+            "Referer": "https://www.bilibili.com/",
+            "Cookie": "SESSDATA=abc",
+            "X-Evil": "bad\r\nInjected: 1",
+        },
+        http_range_get=_mock_range_get,
+    )
+    assert len(seen_probe_headers) == 1
+    assert seen_probe_headers[0]["Referer"] == "https://www.bilibili.com/"
+    assert seen_probe_headers[0]["Cookie"] == "SESSDATA=abc"
+    assert "X-Evil" not in seen_probe_headers[0]
+
+    # 3. verify_lossless_authenticity passes -headers BEFORE -i to both FFmpeg probe and analysis
+    captured_ff_cmds: list[list[str]] = []
+    captured_range_hdrs: list[dict[str, str] | None] = []
+
+    monkeypatch.setattr(AA, "validate_public_http_url", lambda u, **_kw: u)
+
+    def _fake_remote_probe(url: str, *, headers=None, **_kw):
+        captured_range_hdrs.append(dict(headers) if headers else None)
+        # Return unverified spec with sample_rate=0 so FFmpeg stream-probe command ALSO executes.
+        return AA.StreamTechnicalSpec(
+            codec="",
+            container="m4a",
+            sample_rate=0,
+            bit_depth=0,
+            channels=0,
+            bitrate_kbps=0,
+            lossless=False,
+            is_hires=False,
+            is_dsd=False,
+            verified_header=False,
+        )
+
+    fake_probe_stderr = "Stream #0:0: Audio: flac, 96000 Hz, stereo, s32 (24 bit)\n"
+    fake_analysis_stderr = (
+        "[astats@band_low_mid @ 0x1] RMS level dB: -20.0\n"
+        "[astats@band_lossy_edge @ 0x1] RMS level dB: -25.0\n"
+        "[astats@band_cd_top @ 0x1] RMS level dB: -28.0\n"
+        "[astats@band_ultrasonic @ 0x1] RMS level dB: -35.0\n"
+        "[ebur128@eb @ 0x1] Summary:\n"
+        "  I: -16.0 LUFS\n"
+        "  LRA: 7.5 LU\n"
+        "  Peak: -1.0 dBFS\n"
+    )
+
+    def _fake_run_ffmpeg(argv: list[str], **_kw):
+        captured_ff_cmds.append(list(argv))
+        if len(captured_ff_cmds) == 1:
+            return (0, fake_probe_stderr)
+        return (0, fake_analysis_stderr)
+
+    monkeypatch.setattr(AA, "probe_remote_stream_header", _fake_remote_probe)
+    monkeypatch.setattr(AA, "_run_ffmpeg_cancellable", _fake_run_ffmpeg)
+
+    report = AA.verify_lossless_authenticity(
+        "https://upos-sz-mirror.bilivideo.com/upgcxcode/master.m4s",
+        sample_duration_s=3.0,
+        http_headers={
+            "Referer": "https://www.bilibili.com/\r\nX-Injected: evil",
+            "User-Agent": "COZONE-Audio/1.1.7",
+            "Cookie": "SESSDATA=demo",
+        },
+    )
+    assert report.verdict == "TRUE_HIRES_MASTER"
+    assert len(captured_range_hdrs) == 1
+    assert captured_range_hdrs[0] is not None
+    assert "Referer" in captured_range_hdrs[0]
+    assert len(captured_ff_cmds) == 2
+    for ff_cmd in captured_ff_cmds:
+        assert "-headers" in ff_cmd
+        h_idx = ff_cmd.index("-headers")
+        i_idx = ff_cmd.index("-i")
+        assert h_idx < i_idx
+        h_val = ff_cmd[h_idx + 1]
+        assert "Referer: https://www.bilibili.com/X-Injected: evil\r\n" in h_val
+        assert "User-Agent: COZONE-Audio/1.1.7\r\n" in h_val
+        assert "Cookie: SESSDATA=demo\r\n" in h_val
+        assert "\r\nX-Injected:" not in h_val
+
+    # 4. Local files must NEVER pass -headers even when http_headers is provided
+    captured_ff_cmds.clear()
+    local_wav = _write_silent_wav_24bit(tmp_path / "auth_local.wav", sample_rate=96000, duration_ms=100)
+    AA.verify_lossless_authenticity(
+        local_wav,
+        sample_duration_s=1.0,
+        http_headers={"Referer": "https://www.bilibili.com/"},
+    )
+    assert len(captured_ff_cmds) == 1
+    assert "-headers" not in captured_ff_cmds[0]
+
+    # 5. Backward compatibility: remote URL with http_headers=None omits -headers
+    captured_ff_cmds.clear()
+    AA.verify_lossless_authenticity("https://cdn.example.invalid/open.flac", sample_duration_s=2.0)
+    assert len(captured_ff_cmds) >= 1
+    assert all("-headers" not in cmd for cmd in captured_ff_cmds)
