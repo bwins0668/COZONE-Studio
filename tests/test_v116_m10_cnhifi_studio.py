@@ -60,6 +60,16 @@ def _make_page_and_host(tmp_path: Path, monkeypatch):
     return app, page, host
 
 
+def _cleanup_page(page, app) -> None:
+    try:
+        page.shutdown()
+    finally:
+        page.hide()
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+
 # ---------------------------------------------------------------------------
 # 1. Spec Extraction Helper (DSD64/128/256/512, 24bit Hi-Res, WAV/FLAC CD)
 # ---------------------------------------------------------------------------
@@ -295,7 +305,7 @@ def test_spec_filter_pills_exist_and_filter_all_4_tiers_on_showcase(tmp_path: Pa
         assert page.active_spec_filter() == "all"
         assert page.album_model.rowCount() == total_count
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 def test_spec_filter_switching_triggers_zero_network_churn_on_loaded_items(tmp_path: Path, monkeypatch):
@@ -339,7 +349,7 @@ def test_spec_filter_switching_triggers_zero_network_churn_on_loaded_items(tmp_p
 
         assert page._browse_gen == gen_before
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 def test_spec_filter_visibility_on_radio_and_category_reset(tmp_path: Path, monkeypatch):
@@ -366,7 +376,7 @@ def test_spec_filter_visibility_on_radio_and_category_reset(tmp_path: Path, monk
         assert page.active_spec_filter() == "all"
         assert page._spec_filter_buttons["all"].isChecked()
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +433,7 @@ def test_play_in_hifi_engine_requested_emitted_for_cue_virtual_track(tmp_path: P
         assert legacy_events[-1]["cue_start_ms"] == 180_000
         assert legacy_events[-1]["cue_end_ms"] == 360_000
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 def test_play_in_hifi_engine_requested_emitted_for_dsd_stream_and_button(tmp_path: Path, monkeypatch):
@@ -489,7 +499,7 @@ def test_play_in_hifi_engine_requested_emitted_for_dsd_stream_and_button(tmp_pat
         assert hifi_events[-1]["sample_rate"] == 5_644_800
         assert hifi_events[-1]["bit_depth"] == 1
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 def test_play_in_hifi_engine_requested_for_radio_and_dict_handoff(tmp_path: Path, monkeypatch):
@@ -538,7 +548,7 @@ def test_play_in_hifi_engine_requested_for_radio_and_dict_handoff(tmp_path: Path
         assert dp["start_ms"] == 12_000
         assert dp["end_ms"] == 240_000
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 def test_play_in_hifi_engine_audition_preview_does_not_claim_dsd(tmp_path: Path, monkeypatch):
@@ -563,7 +573,7 @@ def test_play_in_hifi_engine_audition_preview_does_not_claim_dsd(tmp_path: Path,
         assert ap["bit_depth"] == 16
         assert ap["sample_rate"] == 44_100
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
 
 
 # ---------------------------------------------------------------------------
@@ -644,8 +654,15 @@ def test_cnhifi_m10_4theme_wcag_contrast_940x620_and_screenshots(tmp_path: Path,
             assert tl.x() >= 0
             assert tl.x() + w.width() <= 942, f"{w.objectName()} clipped at 940px in {theme_name}"
     finally:
-        page.shutdown()
+        _cleanup_page(page, app)
         studio_theme.apply(prev_theme, app=app)
+        app.processEvents()
+    from PySide6.QtWidgets import QApplication
+
+    lingering = [
+        w for w in QApplication.topLevelWidgets() if isinstance(w, PC.CnHifiStandalonePage) and w.isVisible()
+    ]
+    assert not lingering, f"Visible CnHifiStandalonePage windows lingered after teardown: {lingering}"
 
 
 # ---------------------------------------------------------------------------
