@@ -317,8 +317,8 @@ def _quality_telemetry_fields(detail: Any) -> dict[str, str]:
         else:
             bitrate = "原盘规格"
 
-    site_id = str(getattr(detail, "site_id", "") or "cnhires").lower()
-    source_name = "CNHiRes (cnhires.com)" if site_id in ("cnhires", "cnhifi") else site_id.upper()
+    site_id = str(getattr(detail, "site_id", "") or "cnhifi").lower()
+    source_name = "CNHiFi 母带库" if site_id in ("cnhires", "cnhifi") else site_id.upper()
     return {
         "format": codec or "HI-RES",
         "bit_depth": bit_depth or "24 bit",
@@ -372,7 +372,7 @@ class HiFiSpecRibbon(QFrame):
             "sample_spec": "24bit / 96kHz",
             "bitrate": "2864 kbps",
             "dynamic_range": "DR13",
-            "device": "HD 490 PRO",
+            "device": "无损直出",
             "extra_pills": (),
         }
         self._effective_colors: dict[str, str] = {}
@@ -1542,7 +1542,7 @@ class AlbumDetailView(QWidget):
         self.back_btn.clicked.connect(self.back_requested.emit)
         top_bar.addWidget(self.back_btn)
 
-        self.breadcrumb_lbl = QLabel("CNHiRes / CNHiFi · 专辑详情", self)
+        self.breadcrumb_lbl = QLabel("CNHiFi 母带库 · 专辑详情", self)
         self.breadcrumb_lbl.setProperty("role", "muted")
         self.breadcrumb_lbl.setMinimumWidth(0)
         top_bar.addWidget(self.breadcrumb_lbl, 1)
@@ -1580,7 +1580,7 @@ class AlbumDetailView(QWidget):
         meta_col.setSpacing(8)
 
         badge_row = FlowLayout(spacing=6)
-        self.site_badge = StatusBadge("CNHiRes · 会员库", "muted", hero_card)
+        self.site_badge = StatusBadge("CNHiFi · 会员库", "muted", hero_card)
         self.spec_badge_widget = StatusBadge("FLAC 24bit/192kHz", "muted", hero_card)
         self.mirror_count_badge = StatusBadge("0 个原盘镜像", "muted", hero_card)
         badge_row.addWidget(self.site_badge)
@@ -2112,7 +2112,7 @@ class AlbumDetailView(QWidget):
                 skel.setObjectName("albumDetailMirrorsSkeleton")
                 self._mirrors_box.addWidget(skel)
                 return
-            empty = QLabel("暂无网盘镜像，登录 CNHiRes 会员可访问夸克、百度、115、123 原盘。", self)
+            empty = QLabel("暂无网盘镜像，登录 CNHiFi 会员可访问夸克、百度、115、123 原盘。", self)
             empty.setProperty("role", "muted")
             empty.setWordWrap(True)
             self._mirrors_box.addWidget(empty)

@@ -1,4 +1,4 @@
-"""v1.1.6 M06 GUI tests: HiFi Acoustic Console Drawer/Dialog for HD 490 PRO + xDuoo TA-22."""
+"""v1.1.6 M06 GUI tests: Universal Audiophile HiFi Acoustic Console Drawer/Dialog."""
 from __future__ import annotations
 
 import ast
@@ -30,6 +30,7 @@ from cozone.gui.studio.hifi_console_view import (
     PeqResponseCanvas,
     SignalPathGraphWidget,
     SpectralCutoffBar,
+    _looks_like_usb_dac,
     compute_peq_response_curve,
     compute_safe_preamp_db,
 )
@@ -155,6 +156,66 @@ def test_tooltips_and_copy_guard_compliance(app: QApplication) -> None:
         _flush(app)
 
 
+def test_universal_labels_and_zero_hardcoded_model_copy(app: QApplication) -> None:
+    """All user-visible titles, presets, pad toggles, and defaults use universal audiophile labels."""
+    forbidden_ui = re.compile(r"HD\s*490|490\s*PRO|HD490|TA-22|xDuoo|Sennheiser")
+    src = VIEW_SOURCE.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # Exact user-visible model names must never appear anywhere in hifi_console_view.py literals.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert not forbidden_ui.search(node.value), (
+                f"User-visible hardware model string found at line {node.lineno}: {node.value!r}"
+            )
+
+    # Passive lowercase USB DAC detection helper still recognizes OS-reported DAC strings.
+    assert _looks_like_usb_dac("2- xDuoo USB Audio") is True
+    assert _looks_like_usb_dac("Realtek High Definition Audio") is False
+
+    dlg = HiFiConsoleDialog()
+    drawer = dlg.console
+    try:
+        assert dlg.windowTitle() == "HiFi 纯净声学控制台"
+        assert drawer.title_lbl.text() == "HiFi 纯净声学控制台"
+        assert drawer.subtitle_lbl.text() == "WASAPI 独占直通 · DoP 原生母带 · 64-bit 参数均衡"
+
+        preset_labels = {p.preset_id: (p.label, p.short_label) for p in HIFI_CONSOLE_PRESETS}
+        assert preset_labels["bit_perfect_bypass"] == ("原音直通", "原音直通")
+        assert preset_labels["hd490_producing_ref"] == ("开放式 · 天鹅绒校准", "天鹅绒校准")
+        assert preset_labels["hd490_mixing_pleasure"] == ("开放式 · 织物监听", "织物监听")
+        assert preset_labels["hd490_ta22_tube_synergy"] == ("胆味 · 电子管协同", "胆味协同")
+
+        assert drawer.pad_coupling_lbl.text() == "耳罩声学耦合："
+        assert drawer.pad_buttons["producing"].text() == "天鹅绒耳罩"
+        assert drawer.pad_buttons["mixing"].text() == "织物监听耳罩"
+
+        # Verify every visible label, button, checkbox, tooltip, and signal-path node is model-free
+        for widget in drawer.findChildren(QWidget):
+            for attr in ("text", "toolTip", "accessibleName"):
+                fn = getattr(widget, attr, None)
+                if callable(fn):
+                    val = str(fn() or "")
+                    assert not forbidden_ui.search(val), f"Model string leaked in {widget.objectName()}.{attr}(): {val!r}"
+        for node in drawer.signal_path_graph.nodes():
+            assert not forbidden_ui.search(node["title"])
+            assert not forbidden_ui.search(node["spec"])
+
+        # Pad toggle stays synchronized with producing/mixing presets
+        drawer.preset_buttons["hd490_producing_ref"].click()
+        assert drawer.pad_buttons["producing"].isChecked()
+        assert drawer.current_config()["pad_mode"] == "producing"
+
+        drawer.pad_buttons["mixing"].click()
+        assert drawer.pad_buttons["mixing"].isChecked()
+        assert drawer.current_config()["pad_mode"] == "mixing"
+        assert drawer.current_config()["preset_id"] == "hd490_mixing_pleasure"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        _flush(app)
+
+
 # ---------------------------------------------------------------------------
 # 2. WCAG 2.1 Contrast >= 4.5:1 Across All 4 Themes
 # ---------------------------------------------------------------------------
@@ -223,13 +284,13 @@ def test_signal_path_bit_perfect_to_dsp_mode_transitions(app: QApplication) -> N
         assert graph.status_pill_text == "Bit-Perfect 纯净直通"
         assert nodes[2]["spec"] == "Bit-Perfect"
         assert nodes[3]["spec"] == "WASAPI 独占"
-        assert "HD 490 PRO" in nodes[5]["spec"]
+        assert nodes[5]["spec"] == "参考监听终端"
 
-        # Switch to HD 490 PRO Velour Producing Pad preset -> DSP active
+        # Switch to Velour Acoustic Calibration preset -> DSP active
         drawer.preset_buttons["hd490_producing_ref"].click()
         assert graph.is_bit_perfect is False
         assert graph.status_pill_text == "高解析 DSP 校准"
-        assert "HD490 天鹅绒" in graph.nodes()[2]["spec"]
+        assert "天鹅绒校准" in graph.nodes()[2]["spec"]
 
         # Reset back to Bit-Perfect bypass
         drawer.reset_eq_btn.click()
@@ -261,14 +322,14 @@ def test_transport_mode_toggle_and_telemetry_updates(app: QApplication) -> None:
         assert seen_modes[-1] == "wasapi_exclusive"
         assert drawer.signal_path_graph.is_bit_perfect is True
 
-        # Live telemetry update with DSD64 DoP & TA-22
+        # Live telemetry update with DSD64 DoP & external USB DAC
         drawer.set_telemetry(
             {
                 "transport_mode": "wasapi_exclusive",
                 "bit_perfect": True,
                 "source_format": "DSD64 2.8MHz",
-                "device_label": "xDuoo TA-22",
-                "headphone_label": "HD 490 PRO 130Ω",
+                "device_label": "Studio USB DAC",
+                "headphone_label": "开放式参考监听",
                 "dop_active": True,
                 "dsp_active": False,
             }
@@ -276,7 +337,8 @@ def test_transport_mode_toggle_and_telemetry_updates(app: QApplication) -> None:
         nodes = drawer.signal_path_graph.nodes()
         assert nodes[0]["spec"] == "DSD64 2.8MHz"
         assert nodes[1]["spec"] == "DoP 1.1 直包"
-        assert nodes[4]["spec"] == "xDuoo TA-22"
+        assert nodes[4]["spec"] == "Studio USB DAC"
+        assert nodes[5]["spec"] == "开放式参考监听"
     finally:
         drawer.deleteLater()
         _flush(app)
@@ -491,7 +553,7 @@ def test_dialog_host_forwards_all_public_signals_and_methods(app: QApplication) 
     try:
         dlg.apply_theme("midnight")
         dlg.set_endpoints(_sample_endpoints())
-        dlg.set_telemetry({"source_format": "24bit/192kHz", "device_label": "xDuoo TA-22"})
+        dlg.set_telemetry({"source_format": "24bit/192kHz", "device_label": "USB Audio DAC"})
         dlg.set_config({"preset_id": "hd490_producing_ref"})
         dlg.set_authenticity_report(_sample_hires_report())
         assert dlg.current_config()["preset_id"] == "hd490_producing_ref"
@@ -641,8 +703,8 @@ def test_offscreen_render_obsidian_and_alabaster_screenshots(app: QApplication, 
                 {
                     "transport_mode": "wasapi_exclusive",
                     "source_format": "24bit/96kHz",
-                    "device_label": "xDuoo TA-22",
-                    "headphone_label": "HD 490 PRO 130Ω",
+                    "device_label": "USB Audio DAC",
+                    "headphone_label": "参考监听终端",
                     "bit_perfect": theme_name == "obsidian",
                 }
             )

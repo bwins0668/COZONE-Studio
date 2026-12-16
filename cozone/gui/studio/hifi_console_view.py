@@ -1,4 +1,4 @@
-"""Audiophile HiFi Acoustic Console Drawer and Dialog for Sennheiser HD 490 PRO + xDuoo TA-22.
+"""Audiophile HiFi Acoustic Console Drawer and Dialog for universal WASAPI/DoP/PEQ playback.
 
 Provides:
 * :class:`SignalPathGraphWidget`: custom QPainter 6-node horizontal signal-path topology
@@ -8,7 +8,7 @@ Provides:
   preamp headroom readout.
 * :class:`SpectralCutoffBar`: painted cutoff-frequency indicator (16kHz / 22kHz / 40kHz+).
 * :class:`HiFiConsoleDrawer`: embeddable QFrame console hosting signal-path topology,
-  hardware endpoint & transport controls, HD 490 PRO x TA-22 acoustic presets + 10-band
+  hardware endpoint & transport controls, universal studio acoustic presets + 10-band
   PEQ sliders, and true lossless spectral authenticity card.
 * :class:`HiFiConsoleDialog`: modal/popup QDialog wrapper forwarding all signals and APIs.
 """
@@ -119,8 +119,8 @@ class _ConsolePresetSpec:
 HIFI_CONSOLE_PRESETS: tuple[_ConsolePresetSpec, ...] = (
     _ConsolePresetSpec(
         preset_id="bit_perfect_bypass",
-        label="Bit-Perfect 纯净直通",
-        short_label="Bit-Perfect",
+        label="原音直通",
+        short_label="原音直通",
         subtitle="跳过全部 DSP 处理，原始码流直达 DAC 硬件，推荐配合功放旋钮 0dB 直通。",
         bypass_dsp=True,
         recommended_unity_0db=True,
@@ -130,9 +130,9 @@ HIFI_CONSOLE_PRESETS: tuple[_ConsolePresetSpec, ...] = (
     ),
     _ConsolePresetSpec(
         preset_id="hd490_producing_ref",
-        label="HD 490 PRO · 天鹅绒耳罩",
-        short_label="HD490 天鹅绒",
-        subtitle="天鹅绒制作耳罩校准：补足极低频下潜，收敛 125Hz 驻波，增强 2kHz 人声清晰度与高频空气感。",
+        label="开放式 · 天鹅绒校准",
+        short_label="天鹅绒校准",
+        subtitle="天鹅绒耳罩声学校准：补足极低频下潜，收敛 125Hz 驻波，增强 2kHz 人声清晰度与高频空气感。",
         bypass_dsp=False,
         recommended_unity_0db=False,
         crossfeed_enabled=False,
@@ -141,9 +141,9 @@ HIFI_CONSOLE_PRESETS: tuple[_ConsolePresetSpec, ...] = (
     ),
     _ConsolePresetSpec(
         preset_id="hd490_mixing_pleasure",
-        label="HD 490 PRO · 织物耳罩",
-        short_label="HD490 织物",
-        subtitle="织物混音耳罩校准：保持平直中频与结像，补偿开放式大耳 31–62Hz 极低频滚降。",
+        label="开放式 · 织物监听",
+        short_label="织物监听",
+        subtitle="织物监听耳罩校准：保持平直中频与精准结像，补偿开放式大耳 31–62Hz 极低频滚降。",
         bypass_dsp=False,
         recommended_unity_0db=False,
         crossfeed_enabled=False,
@@ -152,9 +152,9 @@ HIFI_CONSOLE_PRESETS: tuple[_ConsolePresetSpec, ...] = (
     ),
     _ConsolePresetSpec(
         preset_id="hd490_ta22_tube_synergy",
-        label="TA-22 12AU7 胆味协同",
-        short_label="TA-22 胆味",
-        subtitle="双 12AU7 电子管前级协同：整理 125–250Hz 暖厚叠加，拉开高频声场并启用轻度交叉馈送。",
+        label="胆味 · 电子管协同",
+        short_label="胆味协同",
+        subtitle="电子管前级协同校准：整理 125–250Hz 暖厚叠加，拉开高频声场并启用轻度交叉馈送。",
         bypass_dsp=False,
         recommended_unity_0db=True,
         crossfeed_enabled=True,
@@ -197,6 +197,16 @@ HIFI_CONSOLE_PRESETS: tuple[_ConsolePresetSpec, ...] = (
 )
 
 _PRESET_MAP: dict[str, _ConsolePresetSpec] = {p.preset_id: p for p in HIFI_CONSOLE_PRESETS}
+_PRESET_ALIASES: dict[str, str] = {
+    "open_velour_ref": "hd490_producing_ref",
+    "open_fabric_studio": "hd490_mixing_pleasure",
+    "tube_hybrid_synergy": "hd490_ta22_tube_synergy",
+}
+_PAD_MODES: tuple[tuple[str, str, str], ...] = (
+    ("producing", "天鹅绒耳罩", "切换天鹅绒耳罩耦合"),
+    ("mixing", "织物监听耳罩", "切换织物监听耳罩耦合"),
+)
+_VALID_PAD_MODES: frozenset[str] = frozenset(k for k, _, _ in _PAD_MODES)
 
 
 def _pick_field(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -222,15 +232,10 @@ def _looks_like_usb_dac(name: str) -> bool:
     return any(hint in low for hint in _USB_DAC_HINTS)
 
 
-def _short_device_label(name: str, fallback: str = "xDuoo TA-22") -> str:
+def _short_device_label(name: str, fallback: str = "系统默认 DAC") -> str:
     clean = str(name or "").strip()
     if not clean:
         return fallback
-    low = clean.lower()
-    if "xduoo" in low and ("ta-22" in low or "ta22" in low):
-        return "xDuoo TA-22"
-    if "xduoo" in low:
-        return "xDuoo USB DAC"
     if len(clean) > 22:
         return clean[:21].rstrip() + "…"
     return clean
@@ -478,8 +483,8 @@ class SignalPathGraphWidget(QWidget):
             {"title": "64-bit 解码", "spec": "64-bit Float", "state": "pure"},
             {"title": "DSP 直通/校准", "spec": "Bit-Perfect", "state": "pure"},
             {"title": "WASAPI 独占/共享", "spec": "WASAPI 独占", "state": "pure"},
-            {"title": "DAC 硬件", "spec": "xDuoo TA-22", "state": "pure"},
-            {"title": "耳机终端", "spec": "HD 490 PRO 130Ω", "state": "pure"},
+            {"title": "DAC 硬件", "spec": "系统默认 DAC", "state": "pure"},
+            {"title": "耳机终端", "spec": "参考监听终端", "state": "pure"},
         ]
         self.setMinimumHeight(104)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -510,8 +515,8 @@ class SignalPathGraphWidget(QWidget):
         decode_spec: str = "64-bit Float",
         dsp_spec: str = "Bit-Perfect",
         transport_mode: str = "wasapi_exclusive",
-        dac_label: str = "xDuoo TA-22",
-        headphone_label: str = "HD 490 PRO 130Ω",
+        dac_label: str = "系统默认 DAC",
+        headphone_label: str = "参考监听终端",
         bit_perfect: bool = True,
         dsp_active: bool = False,
         dop_active: bool = False,
@@ -556,8 +561,8 @@ class SignalPathGraphWidget(QWidget):
             },
             {"title": self.NODE_TITLES[2], "spec": str(dsp_spec or "Bit-Perfect"), "state": dsp_state},
             {"title": self.NODE_TITLES[3], "spec": transport_sub, "state": transport_state},
-            {"title": self.NODE_TITLES[4], "spec": str(dac_label or "xDuoo TA-22"), "state": base_state},
-            {"title": self.NODE_TITLES[5], "spec": str(headphone_label or "HD 490 PRO 130Ω"), "state": base_state},
+            {"title": self.NODE_TITLES[4], "spec": str(dac_label or "系统默认 DAC"), "state": base_state},
+            {"title": self.NODE_TITLES[5], "spec": str(headphone_label or "参考监听终端"), "state": base_state},
         ]
         self.update()
 
@@ -1107,9 +1112,10 @@ class HiFiConsoleDrawer(QFrame):
         self._syncing: bool = False
         self._endpoints: list[dict[str, Any]] = []
         self._selected_device_id: str = ""
-        self._selected_device_name: str = "xDuoo TA-22"
+        self._selected_device_name: str = "系统默认 DAC"
         self._transport_mode: str = "wasapi_exclusive"
         self._preset_id: str = "bit_perfect_bypass"
+        self._pad_mode: str = "producing"
         self._band_gains_db: list[float] = [0.0] * len(DEFAULT_PEQ_FREQS_HZ)
         self._preamp_db: float = 0.0
         self._crossfeed_strength: float = 0.22
@@ -1117,8 +1123,8 @@ class HiFiConsoleDrawer(QFrame):
             "source_format": "24bit/96kHz",
             "sample_rate": 96000,
             "bit_depth": 24,
-            "device_label": "xDuoo TA-22",
-            "headphone_label": "HD 490 PRO 130Ω",
+            "device_label": "系统默认 DAC",
+            "headphone_label": "参考监听终端",
             "decode_precision": "64-bit Float",
             "fallback_reason": "",
         }
@@ -1154,10 +1160,10 @@ class HiFiConsoleDrawer(QFrame):
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(1)
-        self.title_lbl = QLabel("HiFi 声学控制台", self._header)
+        self.title_lbl = QLabel("HiFi 纯净声学控制台", self._header)
         self.title_lbl.setObjectName("hifiTitleLabel")
         title_col.addWidget(self.title_lbl)
-        self.subtitle_lbl = QLabel("HD 490 PRO × xDuoo TA-22 音频工作台", self._header)
+        self.subtitle_lbl = QLabel("WASAPI 独占直通 · DoP 原生母带 · 64-bit 参数均衡", self._header)
         self.subtitle_lbl.setObjectName("hifiMutedLabel")
         title_col.addWidget(self.subtitle_lbl)
         hlay.addLayout(title_col, 1)
@@ -1202,7 +1208,7 @@ class HiFiConsoleDrawer(QFrame):
         # 2. Hardware Endpoint & Transport Section
         body.addWidget(self._build_hardware_card(self._body_host))
 
-        # 3. HD 490 PRO x TA-22 Acoustic Tuning & PEQ Canvas
+        # 3. Universal Acoustic Tuning & 10-Band PEQ Canvas
         body.addWidget(self._build_peq_card(self._body_host))
 
         # 4. True Lossless Spectral Authenticity Card
@@ -1327,7 +1333,7 @@ class HiFiConsoleDrawer(QFrame):
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
-        sec_lbl = QLabel("HD 490 PRO × TA-22 声学校准与 10 段 PEQ", card)
+        sec_lbl = QLabel("声学校准与 10 段参数均衡 (PEQ)", card)
         sec_lbl.setObjectName("hifiSectionTitle")
         top.addWidget(sec_lbl)
         top.addStretch(1)
@@ -1365,6 +1371,30 @@ class HiFiConsoleDrawer(QFrame):
             pill_flow.addWidget(btn)
             self.preset_buttons[spec.preset_id] = btn
         lay.addWidget(pill_host)
+
+        # Pad acoustic coupling toggle row
+        pad_host = QWidget(card)
+        pad_flow = FlowLayout(pad_host, margin=0, spacing=6)
+        self.pad_coupling_lbl = QLabel("耳罩声学耦合：", pad_host)
+        self.pad_coupling_lbl.setObjectName("hifiMutedLabel")
+        pad_flow.addWidget(self.pad_coupling_lbl)
+        self._pad_group = QButtonGroup(self)
+        self._pad_group.setExclusive(True)
+        self.pad_buttons: dict[str, QPushButton] = {}
+        for pad_key, pad_label, pad_tip in _PAD_MODES:
+            pbtn = QPushButton(pad_label, pad_host)
+            pbtn.setObjectName("hifiPresetPill")
+            pbtn.setCheckable(True)
+            pbtn.setCursor(Qt.PointingHandCursor)
+            pbtn.setMinimumHeight(26)
+            pbtn.setToolTip(pad_tip)
+            if pad_key == self._pad_mode:
+                pbtn.setChecked(True)
+            self._pad_group.addButton(pbtn)
+            pbtn.clicked.connect(lambda _c=False, pk=pad_key: self._on_pad_mode_clicked(pk))
+            pad_flow.addWidget(pbtn)
+            self.pad_buttons[pad_key] = pbtn
+        lay.addWidget(pad_host)
 
         self.preset_note_lbl = QLabel(_PRESET_MAP[self._preset_id].subtitle, card)
         self.preset_note_lbl.setObjectName("hifiMutedLabel")
@@ -1782,15 +1812,32 @@ class HiFiConsoleDrawer(QFrame):
                 self.gapless_switch.setChecked(bool(gapless))
 
             pid = _pick_field(config_dict, "preset_id", default=None)
-            if pid is not None and str(pid) in _PRESET_MAP:
-                self._preset_id = str(pid)
-                pbtn = self.preset_buttons.get(self._preset_id)
-                if pbtn is not None:
-                    pbtn.setChecked(True)
-                preset = _PRESET_MAP[self._preset_id]
-                self._band_gains_db = list(preset.gains_db)
-                self._crossfeed_strength = preset.crossfeed_strength
-                self.crossfeed_switch.setChecked(preset.crossfeed_enabled)
+            if pid is not None:
+                pid_norm = _PRESET_ALIASES.get(str(pid), str(pid))
+                if pid_norm in _PRESET_MAP:
+                    self._preset_id = pid_norm
+                    pbtn = self.preset_buttons.get(self._preset_id)
+                    if pbtn is not None:
+                        pbtn.setChecked(True)
+                    preset = _PRESET_MAP[self._preset_id]
+                    self._band_gains_db = list(preset.gains_db)
+                    self._crossfeed_strength = preset.crossfeed_strength
+                    self.crossfeed_switch.setChecked(preset.crossfeed_enabled)
+                    if self._preset_id == "hd490_producing_ref":
+                        self._pad_mode = "producing"
+                        self.pad_buttons["producing"].setChecked(True)
+                    elif self._preset_id == "hd490_mixing_pleasure":
+                        self._pad_mode = "mixing"
+                        self.pad_buttons["mixing"].setChecked(True)
+
+            pad_m = _pick_field(config_dict, "pad_mode", "earpad_mode", "hd490_pad_mode", default=None)
+            if pad_m is not None:
+                pad_norm = str(pad_m).strip().lower()
+                if pad_norm in _VALID_PAD_MODES:
+                    self._pad_mode = pad_norm
+                    p_btn = self.pad_buttons.get(pad_norm)
+                    if p_btn is not None:
+                        p_btn.setChecked(True)
 
             gains = _pick_field(config_dict, "band_gains_db", default=None)
             if isinstance(gains, Sequence) and not isinstance(gains, (str, bytes)):
@@ -1906,6 +1953,9 @@ class HiFiConsoleDrawer(QFrame):
             "unity_volume_0db": bool(self.unity_volume_switch.isChecked()),
             "gapless_enabled": bool(self.gapless_switch.isChecked()),
             "preset_id": self._preset_id,
+            "pad_mode": self._pad_mode,
+            "earpad_mode": self._pad_mode,
+            "hd490_pad_mode": self._pad_mode,
             "bypass_dsp": not dsp_active,
             "bit_perfect": bit_perfect,
             "preamp_db": 0.0 if not dsp_active else float(self._preamp_db),
@@ -1994,8 +2044,8 @@ class HiFiConsoleDrawer(QFrame):
             dsp_spec = " + ".join(tags) if tags else f"PEQ {self._preamp_db:+.1f}dB"
 
         dac_lbl = _short_device_label(
-            self._telemetry.get("device_label") or self._selected_device_name or "xDuoo TA-22",
-            fallback="xDuoo TA-22",
+            self._telemetry.get("device_label") or self._selected_device_name or "系统默认 DAC",
+            fallback="系统默认 DAC",
         )
         dop_active = bool(self._telemetry.get("dop_active", False)) and bool(self.dop_switch.isChecked())
 
@@ -2005,7 +2055,7 @@ class HiFiConsoleDrawer(QFrame):
             dsp_spec=dsp_spec,
             transport_mode=self._transport_mode,
             dac_label=dac_lbl,
-            headphone_label=str(self._telemetry.get("headphone_label", "HD 490 PRO 130Ω")),
+            headphone_label=str(self._telemetry.get("headphone_label") or "参考监听终端"),
             bit_perfect=bit_perfect,
             dsp_active=dsp_active,
             dop_active=dop_active,
@@ -2080,11 +2130,34 @@ class HiFiConsoleDrawer(QFrame):
                 if preset.bypass_dsp:
                     self.replaygain_switch.setChecked(False)
                     self.unity_volume_switch.setChecked(True)
+            if preset_id == "hd490_producing_ref":
+                self._pad_mode = "producing"
+                self.pad_buttons["producing"].setChecked(True)
+            elif preset_id == "hd490_mixing_pleasure":
+                self._pad_mode = "mixing"
+                self.pad_buttons["mixing"].setChecked(True)
         finally:
             self._syncing = False
 
         self._refresh_peq_visuals()
         self._refresh_signal_path()
+        self._emit_config()
+
+    def _on_pad_mode_clicked(self, pad_key: str) -> None:
+        if self._syncing or pad_key not in _VALID_PAD_MODES:
+            return
+        self._pad_mode = pad_key
+        target_preset = "hd490_producing_ref" if pad_key == "producing" else "hd490_mixing_pleasure"
+        if self._preset_id in ("hd490_producing_ref", "hd490_mixing_pleasure") and self._preset_id != target_preset:
+            self._syncing = True
+            try:
+                pbtn = self.preset_buttons.get(target_preset)
+                if pbtn is not None:
+                    pbtn.setChecked(True)
+            finally:
+                self._syncing = False
+            self._on_preset_clicked(target_preset)
+            return
         self._emit_config()
 
     def _on_band_slider_changed(self, band_index: int, raw_val: int) -> None:
@@ -2152,7 +2225,7 @@ class HiFiConsoleDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("ogStudioModal")
-        self.setWindowTitle("HiFi 声学控制台")
+        self.setWindowTitle("HiFi 纯净声学控制台")
         self.resize(940, 660)
         self.setMinimumSize(780, 520)
 
