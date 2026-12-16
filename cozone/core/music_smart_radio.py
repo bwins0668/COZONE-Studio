@@ -6,7 +6,7 @@ Pure-Python 3.12 stdlib controller designed for COZONE's audiophile music hub:
   2. ``daily_mix_30``: date-seeded deterministic 30-track lossless-first mix with
      explicit manual refresh override.
   3. ``genre_radio:<genre_id>``: dedicated lossless radio for all 24 genres.
-  4. ``audiophile_stage_fm``: HD 490 PRO wide-soundstage, high-dynamic-range showcase FM.
+  4. ``audiophile_stage_fm``: wide-soundstage, high-dynamic-range audiophile showcase FM.
 - Sliding lookahead buffer (``window_size=6``) with bounded, generation-guarded
   background pre-resolution for the next 2 tracks (``prefetch_resolver(track, quality)``),
   strictly cancellation-safe across mode switches, skip pivots, dislikes, and ``shutdown()``.
@@ -59,7 +59,7 @@ RADIO_MODE_SPECS: dict[str, dict[str, str]] = {
     },
     MODE_AUDIOPHILE_STAGE_FM: {
         "mode_id": MODE_AUDIOPHILE_STAGE_FM,
-        "title_zh": "HD 490 PRO 宽声场试音电台",
+        "title_zh": "高解析宽声场试音电台",
         "subtitle_zh": "高动态 24bit · 开放式大耳试音",
         "default_quality": "hires",
     },
@@ -536,7 +536,7 @@ _BUILTIN_SEED_ROWS: tuple[tuple[str, str, str, str, str, str, str, float, int, s
     ("chamber_solo", "virtuoso_piano", "bright", "La Campanella", "Yuja Wang", "Fantasia", "Hi-Res 24/96", 0.95, 285, "高动态钢琴独奏"),
     ("chamber_solo", "solo_violin_caprice", "intense", "Caprice No. 24 in A Minor", "Itzhak Perlman", "Paganini 24 Caprices", "Hi-Res 24/96", 0.94, 265, "小提琴炫技试音"),
     # 12. live_soundboard (6)
-    ("live_soundboard", "unplugged_rock", "live_stage", "Hotel California (Live 1994)", "Eagles", "Hell Freezes Over", "Master 24/192", 0.98, 432, "HD 490 声场必听"),
+    ("live_soundboard", "unplugged_rock", "live_stage", "Hotel California (Live 1994)", "Eagles", "Hell Freezes Over", "Master 24/192", 0.98, 432, "高解析宽声场试音"),
     ("live_soundboard", "unplugged_blues", "intimate", "Tears in Heaven (Unplugged)", "Eric Clapton", "Unplugged", "Hi-Res 24/96", 0.93, 276, "不插电现场母带"),
     ("live_soundboard", "live_guitar", "groovy", "Slow Dancing in a Burning Room (Live)", "John Mayer", "Where the Light Is", "Hi-Res 24/96", 0.92, 290, "洛杉矶现场无损"),
     ("live_soundboard", "live_cantopop", "dramatic", "浮夸 (DUO Live)", "陈奕迅", "DUO Concert", "FLAC", 0.86, 305, "红馆现场无损"),
@@ -745,6 +745,7 @@ class SmartHiFiRadioController:
 
         self._disliked_ids: set[str] = set()
         self._disliked_artists: set[str] = set()
+        self._unplayable_ids: set[str] = set()
         self._suppressed_buckets: set[str] = set()
 
         # Dynamic in-session taste adjustments
@@ -810,6 +811,59 @@ class SmartHiFiRadioController:
     def disliked_track_ids(self) -> frozenset[str]:
         with self._lock:
             return frozenset(self._disliked_ids)
+
+    @property
+    def unplayable_track_ids(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._unplayable_ids)
+
+    def is_track_unplayable(self, track_id: str) -> bool:
+        tid = str(track_id or "").strip()
+        if not tid:
+            return False
+        with self._lock:
+            return tid in self._unplayable_ids
+
+    def mark_track_unplayable(self, track_id: str) -> None:
+        """Circuit-breaker: exclude ``track_id`` for the rest of this session so it never re-queues."""
+        tid = str(track_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            track = self._lookup_track_locked(tid)
+            self._unplayable_ids.add(tid)
+            if track is not None:
+                if track.track_id:
+                    self._unplayable_ids.add(track.track_id)
+                if track.rid and track.rid.strip():
+                    self._unplayable_ids.add(track.rid.strip())
+
+            # Purge matching tracks immediately from buffer, active pool, prefetches, and daily cache.
+            removed_buf_ids: list[str] = []
+            kept_buf: list[RadioTrack] = []
+            for t in self._buffer:
+                if self._is_track_unplayable_locked(t):
+                    removed_buf_ids.append(t.track_id)
+                else:
+                    kept_buf.append(t)
+            self._buffer = kept_buf
+            self._active_pool = [t for t in self._active_pool if not self._is_track_unplayable_locked(t)]
+
+            for rtid in set(removed_buf_ids) | {tid}:
+                self._cancel_stale_track_prefetch_locked(rtid)
+                self._invalidate_daily_cache_for_track_locked(rtid)
+            if track is not None and track.track_id and track.track_id != tid:
+                self._cancel_stale_track_prefetch_locked(track.track_id)
+                self._invalidate_daily_cache_for_track_locked(track.track_id)
+
+            if not self._shutdown_flag and self._mode_id:
+                self._refill_buffer_locked()
+                self._schedule_prefetches_locked()
+
+    def clear_unplayable_tracks(self) -> None:
+        """Reset session unplayable circuit-breaker state."""
+        with self._lock:
+            self._unplayable_ids.clear()
 
     @property
     def pivot_count(self) -> int:
@@ -888,11 +942,16 @@ class SmartHiFiRadioController:
         with self._lock:
             if self._shutdown_flag or not self._mode_id:
                 return None
-            if not self._buffer:
-                self._refill_buffer_locked()
-            if not self._buffer:
-                return None
-            track = self._buffer.pop(0)
+            while True:
+                if not self._buffer:
+                    self._refill_buffer_locked()
+                if not self._buffer:
+                    return None
+                track = self._buffer.pop(0)
+                if self._is_track_unplayable_locked(track):
+                    self._cancel_stale_track_prefetch_locked(track.track_id)
+                    continue
+                break
             self._current_track = track
             self._played_ids.add(track.track_id)
             self._history.append(track.track_id)
@@ -1224,17 +1283,28 @@ class SmartHiFiRadioController:
             self._known_tracks[track.track_id] = track
         return out
 
+    def _is_track_unplayable_locked(self, track: RadioTrack) -> bool:
+        if not self._unplayable_ids:
+            return False
+        if track.track_id in self._unplayable_ids:
+            return True
+        if track.rid and track.rid in self._unplayable_ids:
+            return True
+        return False
+
     def _lookup_track_locked(self, track_id: str) -> RadioTrack | None:
-        if self._current_track is not None and self._current_track.track_id == track_id:
+        if self._current_track is not None and (
+            self._current_track.track_id == track_id or (self._current_track.rid and self._current_track.rid == track_id)
+        ):
             return self._current_track
         found = self._known_tracks.get(track_id)
         if found is not None:
             return found
         for t in self._buffer:
-            if t.track_id == track_id:
+            if t.track_id == track_id or (t.rid and t.rid == track_id):
                 return t
         for t in self._active_pool:
-            if t.track_id == track_id:
+            if t.track_id == track_id or (t.rid and t.rid == track_id):
                 return t
         return None
 
@@ -1258,7 +1328,7 @@ class SmartHiFiRadioController:
         *,
         explicit_candidates: bool = False,
     ) -> list[RadioTrack]:
-        primary = list(self._supplied_candidates)
+        primary = [t for t in self._supplied_candidates if not self._is_track_unplayable_locked(t)]
         if mode_id.startswith(MODE_GENRE_RADIO_PREFIX):
             target_genre = str(meta.get("genre_id") or "").lower()
             matching_supplied = [t for t in primary if t.genre_id == target_genre]
@@ -1267,7 +1337,10 @@ class SmartHiFiRadioController:
             if self._candidate_provider is not None:
                 return []
             if self._allow_builtin_fallback:
-                return [t for t in self._builtin_pool if t.genre_id == target_genre]
+                return [
+                    t for t in self._builtin_pool
+                    if t.genre_id == target_genre and not self._is_track_unplayable_locked(t)
+                ]
             return []
 
         if mode_id == MODE_AUDIOPHILE_STAGE_FM:
@@ -1283,7 +1356,10 @@ class SmartHiFiRadioController:
             if self._candidate_provider is not None:
                 return []
             if self._allow_builtin_fallback:
-                return [t for t in self._builtin_pool if self._is_audiophile_stage_candidate(t)]
+                return [
+                    t for t in self._builtin_pool
+                    if self._is_audiophile_stage_candidate(t) and not self._is_track_unplayable_locked(t)
+                ]
             return []
 
         # personal_radar_fm
@@ -1292,7 +1368,7 @@ class SmartHiFiRadioController:
         if self._candidate_provider is not None:
             return []
         if self._allow_builtin_fallback:
-            return list(self._builtin_pool)
+            return [t for t in self._builtin_pool if not self._is_track_unplayable_locked(t)]
         return []
 
     def _is_audiophile_stage_candidate(self, track: RadioTrack) -> bool:
@@ -1357,6 +1433,8 @@ class SmartHiFiRadioController:
         added: list[RadioTrack] = []
         existing_ids = {t.track_id for t in self._active_pool}
         for track in normalized:
+            if self._is_track_unplayable_locked(track):
+                continue
             if track.track_id not in existing_ids:
                 self._active_pool.append(track)
                 existing_ids.add(track.track_id)
@@ -1374,6 +1452,7 @@ class SmartHiFiRadioController:
                 t for t in self._builtin_pool
                 if t.genre_id == target_genre
                 and t.track_id not in exclude_ids
+                and not self._is_track_unplayable_locked(t)
                 and not _track_matches_suppressed(t, self._suppressed_buckets)
             ]
             if exact:
@@ -1388,6 +1467,7 @@ class SmartHiFiRadioController:
                 t for t in self._builtin_pool
                 if t.genre_id in siblings
                 and t.track_id not in exclude_ids
+                and not self._is_track_unplayable_locked(t)
                 and not _track_matches_suppressed(t, self._suppressed_buckets)
             ]
         if self._mode_id == MODE_AUDIOPHILE_STAGE_FM:
@@ -1395,12 +1475,14 @@ class SmartHiFiRadioController:
                 t for t in self._builtin_pool
                 if self._is_audiophile_stage_candidate(t)
                 and t.track_id not in exclude_ids
+                and not self._is_track_unplayable_locked(t)
                 and not _track_matches_suppressed(t, self._suppressed_buckets)
             ]
         # personal_radar_fm
         return [
             t for t in self._builtin_pool
             if t.track_id not in exclude_ids
+            and not self._is_track_unplayable_locked(t)
             and not _track_matches_suppressed(t, self._suppressed_buckets)
         ]
 
@@ -1411,7 +1493,12 @@ class SmartHiFiRadioController:
         if needed <= 0:
             return
 
-        exclude_ids = set(self._played_ids) | set(self._disliked_ids) | {t.track_id for t in self._buffer}
+        exclude_ids = (
+            set(self._played_ids)
+            | set(self._disliked_ids)
+            | set(self._unplayable_ids)
+            | {t.track_id for t in self._buffer}
+        )
         if self._current_track is not None:
             exclude_ids.add(self._current_track.track_id)
         if self._taste_snapshot is not None:
@@ -1421,6 +1508,7 @@ class SmartHiFiRadioController:
             return [
                 t for t in pool
                 if t.track_id not in exclude_ids
+                and not self._is_track_unplayable_locked(t)
                 and not _track_matches_suppressed(t, self._suppressed_buckets)
             ]
 
@@ -1468,7 +1556,12 @@ class SmartHiFiRadioController:
             self._known_tracks[best.track_id] = best
 
     def _pick_single_candidate_locked(self, *, avoid_artist: str = "", avoid_bucket: str = "") -> RadioTrack | None:
-        exclude_ids = set(self._played_ids) | set(self._disliked_ids) | {t.track_id for t in self._buffer}
+        exclude_ids = (
+            set(self._played_ids)
+            | set(self._disliked_ids)
+            | set(self._unplayable_ids)
+            | {t.track_id for t in self._buffer}
+        )
         if self._current_track is not None:
             exclude_ids.add(self._current_track.track_id)
 
@@ -1488,6 +1581,8 @@ class SmartHiFiRadioController:
                 if track.track_id in exclude_ids or track.track_id in seen_checked:
                     continue
                 seen_checked.add(track.track_id)
+                if self._is_track_unplayable_locked(track):
+                    continue
                 if _track_matches_suppressed(track, self._suppressed_buckets):
                     continue
                 if self._mode_id.startswith(MODE_GENRE_RADIO_PREFIX):
@@ -1531,7 +1626,10 @@ class SmartHiFiRadioController:
 
     def _invalidate_daily_cache_for_track_locked(self, track_id: str) -> None:
         for dkey in list(self._daily_mix_cache.keys()):
-            if any(t.track_id == track_id for t in self._daily_mix_cache[dkey]):
+            if any(
+                t.track_id == track_id or (t.rid and t.rid == track_id)
+                for t in self._daily_mix_cache[dkey]
+            ):
                 del self._daily_mix_cache[dkey]
 
     def _build_daily_mix_locked(
@@ -1554,7 +1652,10 @@ class SmartHiFiRadioController:
 
         nonce = self._daily_refresh_nonce.get(resolved_date, 0)
         if candidates is None and not refresh and resolved_date in self._daily_mix_cache:
-            cached = [t for t in self._daily_mix_cache[resolved_date] if t.track_id not in self._disliked_ids]
+            cached = [
+                t for t in self._daily_mix_cache[resolved_date]
+                if t.track_id not in self._disliked_ids and not self._is_track_unplayable_locked(t)
+            ]
             if len(cached) >= min(target_limit, len(self._daily_mix_cache[resolved_date])):
                 return list(cached[:target_limit])
 
@@ -1567,12 +1668,12 @@ class SmartHiFiRadioController:
             source_items = list(self._supplied_candidates)
 
         for track in source_items:
-            if track.track_id not in self._disliked_ids:
+            if track.track_id not in self._disliked_ids and not self._is_track_unplayable_locked(track):
                 pool_map.setdefault(track.track_id, track)
 
         if self._allow_builtin_fallback and len(pool_map) < max(target_limit * 2, 60):
             for track in self._builtin_pool:
-                if track.track_id not in self._disliked_ids:
+                if track.track_id not in self._disliked_ids and not self._is_track_unplayable_locked(track):
                     pool_map.setdefault(track.track_id, track)
 
         canonical_pool = sorted(pool_map.values(), key=lambda t: t.track_id)
@@ -1684,6 +1785,8 @@ class SmartHiFiRadioController:
                 self._prefetch_in_flight.discard((fgen, ftid))
 
         for track in targets:
+            if self._is_track_unplayable_locked(track):
+                continue
             key = (gen, track.track_id)
             if track.track_id in self._prefetched_results or key in self._prefetch_in_flight:
                 continue
@@ -1725,6 +1828,7 @@ class SmartHiFiRadioController:
                     not self._shutdown_flag
                     and not cancel_ev.is_set()
                     and generation == self._generation
+                    and not self._is_track_unplayable_locked(track)
                 ):
                     self._prefetched_results[track.track_id] = resolved
             return resolved
@@ -1801,6 +1905,41 @@ class SmartHiFiRadioController:
                 _log.debug("SmartHiFiRadioController taste_store error", exc_info=True)
 
 
+# Alias matching cross-module SmartRadioSession contract.
+SmartRadioSession = SmartHiFiRadioController
+
+_SESSION_UNPLAYABLE_LOCK = threading.RLock()
+_SESSION_UNPLAYABLE_IDS: set[str] = set()
+
+
+def mark_track_unplayable(
+    target: SmartHiFiRadioController | str,
+    track_id: str | None = None,
+) -> None:
+    """Mark a track unplayable on a radio session (or record in module session registry)."""
+    if isinstance(target, SmartHiFiRadioController):
+        if track_id:
+            target.mark_track_unplayable(track_id)
+        return
+    if hasattr(target, "mark_track_unplayable") and track_id is not None:
+        target.mark_track_unplayable(track_id)
+        return
+    tid = str(target or "").strip()
+    if tid:
+        with _SESSION_UNPLAYABLE_LOCK:
+            _SESSION_UNPLAYABLE_IDS.add(tid)
+
+
+def get_session_unplayable_tracks() -> frozenset[str]:
+    with _SESSION_UNPLAYABLE_LOCK:
+        return frozenset(_SESSION_UNPLAYABLE_IDS)
+
+
+def clear_session_unplayable_tracks() -> None:
+    with _SESSION_UNPLAYABLE_LOCK:
+        _SESSION_UNPLAYABLE_IDS.clear()
+
+
 __all__ = [
     "ALL_24_GENRE_IDS",
     "DEFAULT_FAST_SKIP_MS",
@@ -1814,10 +1953,14 @@ __all__ = [
     "RADIO_MODE_SPECS",
     "RadioTrack",
     "SmartHiFiRadioController",
+    "SmartRadioSession",
+    "clear_session_unplayable_tracks",
     "describe_mode",
     "get_builtin_radio_seed_pool",
+    "get_session_unplayable_tracks",
     "is_lossless_quality",
     "is_spam_track",
+    "mark_track_unplayable",
     "normalize_radio_track",
     "quality_purity_score",
     "track_adaptation_key",
