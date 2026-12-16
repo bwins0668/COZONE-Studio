@@ -1248,3 +1248,47 @@ class ITunesMusicProvider(_Provider):
                 recording_id="itunes:" + item.item_id,
             ),
         )
+
+
+from .music_hires_open_sources import OpenHiResArchiveProvider  # noqa: E402
+
+OPEN_HIRES_ARCHIVE_PROVIDER_ID = OpenHiResArchiveProvider.info.id
+
+_BUILTIN_MUSIC_PROVIDER_CLASSES: dict[str, type] = {
+    CommonsMusicProvider.info.id: CommonsMusicProvider,
+    ArchiveMusicProvider.info.id: ArchiveMusicProvider,
+    LiveMusicArchiveProvider.info.id: LiveMusicArchiveProvider,
+    OpenHiResArchiveProvider.info.id: OpenHiResArchiveProvider,
+    DeezerPublicMusicProvider.info.id: DeezerPublicMusicProvider,
+    ITunesMusicProvider.info.id: ITunesMusicProvider,
+}
+
+
+def open_hires_archive_provider(*, http_get=None, fetch=None, **kwargs) -> OpenHiResArchiveProvider:
+    """Create an inert :class:`OpenHiResArchiveProvider` for 24-bit archival Hi-Res discovery."""
+    return OpenHiResArchiveProvider(http_get=http_get, fetch=fetch, **kwargs)
+
+
+def music_provider_catalog() -> dict[str, type]:
+    """Return a shallow copy of built-in public music provider classes keyed by ``ProviderInfo.id``."""
+    return dict(_BUILTIN_MUSIC_PROVIDER_CLASSES)
+
+
+def get_music_provider_class(provider_id: str) -> type | None:
+    """Look up a built-in public music provider class by its ``ProviderInfo.id``."""
+    if not isinstance(provider_id, str):
+        return None
+    return _BUILTIN_MUSIC_PROVIDER_CLASSES.get(provider_id.strip())
+
+
+def create_music_provider(provider_id: str, *, fetch=None, http_get=None, **kwargs):
+    """Instantiate a built-in public music provider without performing any network or disk I/O."""
+    cls = get_music_provider_class(provider_id)
+    if cls is None:
+        raise MusicProviderError(f"未知公开音乐来源：{provider_id!r}")
+    if cls is OpenHiResArchiveProvider:
+        return cls(http_get=http_get, fetch=fetch, **kwargs)
+    if http_get is not None:
+        raise MusicProviderError("该音乐来源不支持 http_get 参数，请使用 fetch")
+    return cls(fetch=fetch, **kwargs)
+
