@@ -7,16 +7,23 @@ This source exposes original video audio tracks, not a lossless music catalogue.
 """
 from __future__ import annotations
 
+import atexit
 import base64
-from dataclasses import replace
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 import hashlib
 from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import re
+import secrets
 import threading
 import time
+from typing import Any
 from urllib.parse import urlsplit
+
+import requests
 
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .audio_quality import AudioQuality
@@ -27,11 +34,20 @@ MAX_BODY = 2 * 1024 * 1024
 MAX_PARTS = 8
 MAX_VARIANTS = 6
 MAX_CDNS = 3
+BILI_FNVAL_DASH = 16
+BILI_FNVAL_HIRES_DASH = 4048
 BILI_AUDIO_ID_HIRES_FLAC = 30251
 BILI_AUDIO_ID_DOLBY = 30250
 BILI_AUDIO_ID_320K = 30280
 BILI_AUDIO_ID_132K = 30232
 BILI_AUDIO_ID_64K = 30216
+BILI_AUDIO_PRIORITY_IDS: tuple[int, ...] = (
+    BILI_AUDIO_ID_HIRES_FLAC,
+    BILI_AUDIO_ID_DOLBY,
+    BILI_AUDIO_ID_320K,
+    BILI_AUDIO_ID_132K,
+    BILI_AUDIO_ID_64K,
+)
 BILI_AUDIO_QUALITY_HINTS = {
     BILI_AUDIO_ID_HIRES_FLAC: "Hi-Res FLAC",
     BILI_AUDIO_ID_DOLBY: "Dolby",
@@ -47,10 +63,29 @@ _AUDIO_STREAM_SPECS = {
     BILI_AUDIO_ID_64K: ("aac_64k", "64k", "AAC 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 50),
 }
 _BVID = re.compile(r"BV1[0-9A-Za-z]{9}\Z", re.ASCII)
-_AAC_CODEC_RE = re.compile(r"mp4a\.40\.(?:2|5|29)")
+_AAC_CODEC_RE = re.compile(r"(?:mp4a\.40\.(?:2|5|29)|aac)", re.IGNORECASE)
 _DOLBY_CODEC_RE = re.compile(r"(?:ec-?3|eac-?3|ac-?3|ac-?4|mp4a\.40\.(?:2|5|29))", re.IGNORECASE)
 _PATHS = {"search": "/x/web-interface/search/type", "view": "/x/web-interface/view",
           "playurl": "/x/player/playurl"}
+_BILI_PROXY_DEFAULT_REFERER = "https://www.bilibili.com/"
+_BILI_PROXY_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+_BILI_PROXY_STREAM_PATH_RE = re.compile(r"^/stream/([A-Za-z0-9_-]{8,128})$")
+_BILI_PROXY_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_BILI_PROXY_CHUNK_BYTES = 65536
+_BILI_PROXY_MAX_STREAMS = 128
+_BILI_SENSITIVE_REDIRECT_HEADERS = frozenset({"cookie", "authorization"})
+_BILI_CDN_HOST_SUFFIXES = (
+    ".bilivideo.com",
+    ".bilivideo.cn",
+    ".hdslb.com",
+    ".biliapi.net",
+    ".bilibili.com",
+    ".mcdn.bilivideo.cn",
+)
+_BILI_YTDLP_ID_RE = re.compile(r"^(\d+)")
 
 
 class BilibiliMusicError(ValueError):
@@ -210,7 +245,7 @@ def is_safe_public_media_url(value: object) -> bool:
 
 
 def _row_safe_urls(row: dict) -> list[str]:
-    candidates = [row.get("baseUrl") or row.get("base_url")]
+    candidates = [row.get("baseUrl") or row.get("base_url") or row.get("url")]
     backups = row.get("backupUrl") or row.get("backup_url")
     if isinstance(backups, list):
         candidates.extend(backups[:MAX_CDNS * 2])
@@ -299,9 +334,15 @@ def _classify_dash_audio_row(row: dict, default_id: int | None = None) -> dict |
         else:
             codec_name = "eac3"
     else:
-        if not _AAC_CODEC_RE.fullmatch(codec_stripped):
-            return None
         spec = _AUDIO_STREAM_SPECS.get(audio_id)
+        mime_hint = str(row.get("mimeType") or row.get("mime_type") or "").strip().lower()
+        allow_empty_aac = (
+            spec is not None
+            and codec_stripped == ""
+            and (not mime_hint or mime_hint.startswith("audio/"))
+        )
+        if not allow_empty_aac and not _AAC_CODEC_RE.fullmatch(codec_stripped):
+            return None
         if spec is not None:
             tier, quality_hint, label, lossless, codec_name, fmt, mime, priority = spec
         else:
@@ -335,7 +376,12 @@ def extract_dash_audio_streams(playurl_data: object) -> list[dict]:
     """
     if not isinstance(playurl_data, dict):
         return []
-    root = playurl_data.get("data") if isinstance(playurl_data.get("data"), dict) else playurl_data
+    if isinstance(playurl_data.get("data"), dict):
+        root = playurl_data["data"]
+    elif isinstance(playurl_data.get("result"), dict):
+        root = playurl_data["result"]
+    else:
+        root = playurl_data
     dash = root.get("dash") if isinstance(root, dict) and isinstance(root.get("dash"), dict) else (
         root if isinstance(root, dict) and any(k in root for k in ("audio", "flac", "dolby")) else None
     )
@@ -371,22 +417,611 @@ def extract_dash_audio_streams(playurl_data: object) -> list[dict]:
 
     classified.sort(key=lambda item: (item["priority"], item["bandwidth"] or 0), reverse=True)
     deduped: list[dict] = []
-    seen_ids: set[int] = set()
+    by_id: dict[int, dict] = {}
     for item in classified:
-        if item["id"] in seen_ids:
+        existing = by_id.get(item["id"])
+        if existing is not None:
+            merged = list(existing["urls"])
+            for cand_u in item["urls"]:
+                if cand_u not in merged and len(merged) < MAX_CDNS:
+                    merged.append(cand_u)
+            existing["urls"] = tuple(merged)
+            existing["backup_urls"] = tuple(merged[1:])
             continue
-        seen_ids.add(item["id"])
-        item_out = {k: v for k, v in item.items() if k != "priority"}
-        deduped.append(item_out)
         if len(deduped) >= MAX_VARIANTS:
-            break
+            continue
+        item_out = {k: v for k, v in item.items() if k != "priority"}
+        by_id[item["id"]] = item_out
+        deduped.append(item_out)
     return deduped
+
+
+def select_best_dash_audio_stream(playurl_data: object) -> dict | None:
+    """Return the highest-priority safe Bilibili DASH audio stream (30251 > 30250 > 30280 > 30232 > 30216)."""
+    streams = extract_dash_audio_streams(playurl_data)
+    return streams[0] if streams else None
+
+
+def extract_bili_ytdlp_audio_stream(entry: object) -> dict[str, Any] | None:
+    """Select the highest-priority Bilibili DASH audio format from a yt_dlp info dict.
+
+    Prioritizes ``30251`` (Hi-Res FLAC) > ``30250`` (Dolby) > ``30280`` (192k-320k M4A)
+    > ``30232`` (132k M4A) > ``30216`` (64k M4A), then falls back to highest-bitrate
+    audio-only format if format IDs are non-standard.
+    """
+    if not isinstance(entry, dict):
+        return None
+    raw_formats = entry.get("formats")
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw_formats, list):
+        candidates.extend(f for f in raw_formats if isinstance(f, dict))
+    if not candidates and entry.get("url"):
+        candidates.append(entry)
+
+    ranked: list[tuple[int, float, dict[str, Any]]] = []
+    for fmt in candidates:
+        url = _media_url(fmt.get("url"))
+        if not url:
+            continue
+        vcodec = str(fmt.get("vcodec") or "").strip().lower()
+        acodec = str(fmt.get("acodec") or "").strip().lower()
+        if acodec == "none":
+            continue
+        is_audio_only = vcodec in ("", "none")
+
+        raw_fid = str(fmt.get("format_id") or "").strip()
+        m_id = _BILI_YTDLP_ID_RE.match(raw_fid)
+        audio_id = int(m_id.group(1)) if m_id else 0
+
+        spec = _AUDIO_STREAM_SPECS.get(audio_id)
+        if spec is not None:
+            tier, quality_hint, label, lossless, codec_name, ext_name, mime, base_priority = spec
+            if audio_id == BILI_AUDIO_ID_DOLBY and acodec in ("ac-3", "ac3"):
+                codec_name = "ac3"
+        elif is_audio_only:
+            if "flac" in acodec or str(fmt.get("ext") or "").lower() == "flac":
+                tier, quality_hint, label, lossless, codec_name, ext_name, mime, base_priority = (
+                    "hires_flac", "Hi-Res FLAC", "Hi-Res 无损 FLAC", True, "flac", "flac", "audio/flac", 380
+                )
+            elif "ec-3" in acodec or "eac3" in acodec or "ac-3" in acodec:
+                tier, quality_hint, label, lossless, codec_name, ext_name, mime, base_priority = (
+                    "dolby", "Dolby", "杜比全景声 Dolby（有损）", False, "eac3", "m4a", "audio/mp4", 280
+                )
+            else:
+                tier, quality_hint, label, lossless, codec_name, ext_name, mime, base_priority = (
+                    "aac", "M4A", "AAC 原始音轨（有损）", False, "aac", "m4a", "audio/mp4", 40
+                )
+        else:
+            # Skip muxed video streams when audio-only DASH rows exist; keep low fallback priority
+            tier, quality_hint, label, lossless, codec_name, ext_name, mime, base_priority = (
+                "muxed", "M4A", "视频音轨（有损）", False, "aac", "m4a", "audio/mp4", 5
+            )
+
+        try:
+            abr = float(fmt.get("abr") or fmt.get("tbr") or 0.0)
+            if not math.isfinite(abr) or abr < 0:
+                abr = 0.0
+        except (TypeError, ValueError):
+            abr = 0.0
+
+        priority_score = base_priority + (20 if is_audio_only else 0)
+        hdrs = fmt.get("http_headers") if isinstance(fmt.get("http_headers"), dict) else entry.get("http_headers")
+        ranked.append((
+            priority_score,
+            abr,
+            {
+                "id": audio_id,
+                "tier": tier,
+                "quality_hint": quality_hint,
+                "label": label,
+                "codec": codec_name,
+                "format": ext_name,
+                "mime": mime,
+                "lossless": lossless,
+                "abr": abr,
+                "base_url": url,
+                "headers": dict(hdrs) if isinstance(hdrs, dict) else {},
+            },
+        ))
+
+    if not ranked:
+        return None
+    ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return ranked[0][2]
 
 
 def detect_bilibili_audio_quality_hint(playurl_data: object) -> str:
     """Return the highest detected safe Bilibili DASH audio quality hint (e.g. ``Hi-Res FLAC``, ``Dolby``, ``320k``)."""
     streams = extract_dash_audio_streams(playurl_data)
     return streams[0]["quality_hint"] if streams else ""
+
+
+def is_bili_cdn_url(url: object) -> bool:
+    """Return True if *url* points to a Bilibili CDN / UPOS media host requiring Referer."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        return False
+    if any(host == s.lstrip(".") or host.endswith(s) for s in _BILI_CDN_HOST_SUFFIXES):
+        return True
+    # Akamai / overseas UPOS mirrors used by Bilibili DASH (e.g. upos-hz-mirrorakam.akamaized.net/upgcxcode/...)
+    if host.startswith("upos-") and (
+        host.endswith(".akamaized.net") or "/upgcxcode/" in (parts.path or "")
+    ):
+        return True
+    return False
+
+
+def _sanitize_header_value(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return ""
+    return cleaned
+
+
+def _build_bili_proxy_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    has_referer = False
+    has_ua = False
+    if isinstance(headers, dict):
+        for raw_k, raw_v in headers.items():
+            if not isinstance(raw_k, str):
+                continue
+            key = raw_k.strip()
+            if not key or len(key) > 64 or not _BILI_PROXY_HEADER_NAME_RE.fullmatch(key):
+                continue
+            low = key.lower()
+            if low in ("host", "connection", "content-length", "transfer-encoding", "accept-encoding"):
+                continue
+            val = _sanitize_header_value(raw_v)
+            if not val:
+                continue
+            if low == "referer":
+                has_referer = True
+            elif low == "user-agent":
+                has_ua = True
+            result[key] = val
+    if not has_referer:
+        result["Referer"] = _BILI_PROXY_DEFAULT_REFERER
+    if not has_ua:
+        result["User-Agent"] = _BILI_PROXY_DEFAULT_UA
+    return result
+
+
+def _validate_bili_proxy_arg(proxy: str | None) -> str | None:
+    if proxy is None:
+        return None
+    if not isinstance(proxy, str):
+        raise BilibiliMusicError("代理地址格式无效")
+    cleaned = proxy.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 1024 or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned):
+        raise BilibiliMusicError("代理地址格式无效")
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        raise BilibiliMusicError("代理地址格式无效") from None
+    if parts.scheme not in ("http", "https", "socks5", "socks5h") or not parts.hostname or port == 0:
+        raise BilibiliMusicError("代理地址协议不受支持")
+    return cleaned
+
+
+def _validate_bili_upstream_url(upstream_url: str, *, public_only: bool) -> str:
+    if not isinstance(upstream_url, str):
+        raise BilibiliMusicError("上游音频地址无效")
+    cleaned = upstream_url.strip()
+    if not cleaned or len(cleaned) > 8192 or "\\" in cleaned or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned):
+        raise BilibiliMusicError("上游音频地址无效")
+    if public_only:
+        try:
+            validate_public_http_url(cleaned, resolve_dns=False)
+        except PublicHTTPURLError as exc:
+            raise BilibiliMusicError(f"上游音频地址未通过公网安全校验：{exc}") from None
+        return cleaned
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        raise BilibiliMusicError("上游音频地址无效") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
+        raise BilibiliMusicError("上游音频地址无效")
+    return cleaned
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(str(url or "")).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+
+
+class _BiliProxyUpstreamSession(requests.Session):
+    """Requests session enforcing SSRF checks on initial request and every redirect hop."""
+
+    def __init__(self, *, public_only: bool, proxy: str | None) -> None:
+        super().__init__()
+        self.trust_env = False
+        self._public_only = bool(public_only)
+        if proxy:
+            self.proxies = {"http": proxy, "https": proxy}
+
+    def request(self, method, url, **kwargs):
+        if self._public_only:
+            validate_public_http_url(url, resolve_dns=True)
+        return super().request(method, url, **kwargs)
+
+    def rebuild_auth(self, prepared_request, response):
+        if self._public_only:
+            validate_public_http_url(prepared_request.url, resolve_dns=True)
+        orig_host = _host_of(getattr(getattr(response, "request", None), "url", ""))
+        new_host = _host_of(prepared_request.url)
+        if orig_host and new_host and orig_host != new_host:
+            for hdr in list(prepared_request.headers.keys()):
+                if hdr.lower() in _BILI_SENSITIVE_REDIRECT_HEADERS:
+                    prepared_request.headers.pop(hdr, None)
+        return super().rebuild_auth(prepared_request, response)
+
+
+@dataclass(frozen=True)
+class _BiliProxyStreamEntry:
+    token: str
+    upstream_url: str
+    headers: dict[str, str]
+    proxy: str | None
+    public_only: bool
+
+
+class _BiliRangeProxyHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+
+    def __init__(self, server_address, handler_cls, controller: "_BiliHeaderProxyController") -> None:
+        self.controller = controller
+        super().__init__(server_address, handler_cls)
+
+
+class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
+        return None
+
+    def do_HEAD(self) -> None:  # noqa: N802 - stdlib signature
+        self._handle_stream(head_only=True)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib signature
+        self._handle_stream(head_only=False)
+
+    def _send_simple(self, status: int, body: bytes = b"") -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+        except OSError:
+            pass
+
+    def _handle_stream(self, *, head_only: bool) -> None:
+        controller: _BiliHeaderProxyController = self.server.controller  # type: ignore[attr-defined]
+        if controller.closed:
+            self._send_simple(503, b"Proxy shutting down")
+            return
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            self._send_simple(400, b"Bad request")
+            return
+        match = _BILI_PROXY_STREAM_PATH_RE.fullmatch(path)
+        if match is None:
+            self._send_simple(404, b"Not found")
+            return
+        entry = controller.lookup(match.group(1))
+        if entry is None:
+            self._send_simple(404, b"Unknown stream token")
+            return
+
+        req_headers = dict(entry.headers)
+        req_headers["Accept-Encoding"] = "identity"
+        client_range = _sanitize_header_value(self.headers.get("Range"))
+        if client_range:
+            req_headers["Range"] = client_range
+        client_if_range = _sanitize_header_value(self.headers.get("If-Range"))
+        if client_if_range:
+            req_headers["If-Range"] = client_if_range
+
+        session = _BiliProxyUpstreamSession(public_only=entry.public_only, proxy=entry.proxy)
+        resp: requests.Response | None = None
+        head_range_fallback = False
+        try:
+            method = "HEAD" if head_only else "GET"
+            resp = session.request(
+                method,
+                entry.upstream_url,
+                headers=req_headers,
+                stream=True,
+                allow_redirects=True,
+                timeout=(5.0, 20.0),
+            )
+            if head_only and resp.status_code in (403, 405, 501):
+                resp.close()
+                probe_headers = dict(req_headers)
+                if not client_range:
+                    probe_headers["Range"] = "bytes=0-0"
+                    head_range_fallback = True
+                resp = session.request(
+                    "GET",
+                    entry.upstream_url,
+                    headers=probe_headers,
+                    stream=True,
+                    allow_redirects=True,
+                    timeout=(5.0, 20.0),
+                )
+            controller.track_response(resp)
+
+            status = int(resp.status_code)
+            derived_total = ""
+            if head_range_fallback and status == 206:
+                cr = _sanitize_header_value(resp.headers.get("Content-Range"))
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        derived_total = tail
+                        status = 200
+            self.send_response(status)
+            content_type = _sanitize_header_value(resp.headers.get("Content-Type")) or "audio/mp4"
+            self.send_header("Content-Type", content_type)
+            if derived_total:
+                self.send_header("Content-Length", derived_total)
+                for hdr_name in ("ETag", "Last-Modified"):
+                    hdr_val = _sanitize_header_value(resp.headers.get(hdr_name))
+                    if hdr_val:
+                        self.send_header(hdr_name, hdr_val)
+            else:
+                for hdr_name in ("Content-Length", "Content-Range", "ETag", "Last-Modified"):
+                    hdr_val = _sanitize_header_value(resp.headers.get(hdr_name))
+                    if hdr_val:
+                        self.send_header(hdr_name, hdr_val)
+            accept_ranges = _sanitize_header_value(resp.headers.get("Accept-Ranges"))
+            if accept_ranges:
+                self.send_header("Accept-Ranges", accept_ranges)
+            elif status in (200, 206):
+                self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if head_only:
+                return
+
+            for chunk in resp.iter_content(chunk_size=_BILI_PROXY_CHUNK_BYTES):
+                if controller.closed:
+                    break
+                if chunk:
+                    self.wfile.write(chunk)
+        except PublicHTTPURLError:
+            self._send_simple(403, b"Upstream blocked by SSRF policy")
+        except requests.Timeout:
+            self._send_simple(504, b"Upstream timeout")
+        except requests.RequestException:
+            self._send_simple(502, b"Upstream request failed")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            if resp is not None:
+                controller.untrack_response(resp)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
+class _BiliHeaderProxyController:
+    """Thread-safe loopback-only (127.0.0.1:0) HTTP Range header-injecting audio proxy."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._closed = False
+        self._streams: OrderedDict[str, _BiliProxyStreamEntry] = OrderedDict()
+        self._key_to_token: dict[tuple, str] = {}
+        self._active_responses: set[requests.Response] = set()
+        self._httpd = _BiliRangeProxyHTTPServer(("127.0.0.1", 0), _BiliRangeProxyHandler, self)
+        self.port: int = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name="cozone-bili-header-proxy",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            return (not self._closed) and self._thread.is_alive()
+
+    def is_own_stream_url(self, url: str) -> bool:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return False
+        if parts.scheme != "http" or parts.hostname != "127.0.0.1" or parts.port != self.port:
+            return False
+        match = _BILI_PROXY_STREAM_PATH_RE.fullmatch(parts.path)
+        if match is None:
+            return False
+        with self._lock:
+            return (not self._closed) and (match.group(1) in self._streams)
+
+    def register(
+        self,
+        upstream_url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        proxy: str | None = None,
+        public_only: bool = True,
+    ) -> str:
+        raw_clean = str(upstream_url or "").strip()
+        if self.is_own_stream_url(raw_clean):
+            return raw_clean
+        validated_url = _validate_bili_upstream_url(raw_clean, public_only=public_only)
+        validated_proxy = _validate_bili_proxy_arg(proxy)
+        effective_headers = _build_bili_proxy_headers(headers)
+        dedup_key = (
+            validated_url,
+            tuple(sorted(effective_headers.items())),
+            validated_proxy or "",
+            bool(public_only),
+        )
+        with self._lock:
+            if self._closed:
+                raise BilibiliMusicError("本地音频代理已关闭")
+            existing_tok = self._key_to_token.get(dedup_key)
+            if existing_tok and existing_tok in self._streams:
+                self._streams.move_to_end(existing_tok)
+                return f"http://127.0.0.1:{self.port}/stream/{existing_tok}"
+            tok = secrets.token_urlsafe(18)
+            while tok in self._streams:
+                tok = secrets.token_urlsafe(18)
+            entry = _BiliProxyStreamEntry(
+                token=tok,
+                upstream_url=validated_url,
+                headers=effective_headers,
+                proxy=validated_proxy,
+                public_only=bool(public_only),
+            )
+            self._streams[tok] = entry
+            self._key_to_token[dedup_key] = tok
+            while len(self._streams) > _BILI_PROXY_MAX_STREAMS:
+                evicted_tok, _evicted_entry = self._streams.popitem(last=False)
+                for k, v in list(self._key_to_token.items()):
+                    if v == evicted_tok:
+                        self._key_to_token.pop(k, None)
+            return f"http://127.0.0.1:{self.port}/stream/{tok}"
+
+    def lookup(self, token: str) -> _BiliProxyStreamEntry | None:
+        with self._lock:
+            if self._closed:
+                return None
+            entry = self._streams.get(token)
+            if entry is not None:
+                self._streams.move_to_end(token)
+            return entry
+
+    def track_response(self, resp: requests.Response) -> None:
+        with self._lock:
+            if self._closed:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return
+            self._active_responses.add(resp)
+
+    def untrack_response(self, resp: requests.Response) -> None:
+        with self._lock:
+            self._active_responses.discard(resp)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            active = list(self._active_responses)
+            self._active_responses.clear()
+            self._streams.clear()
+            self._key_to_token.clear()
+        for resp in active:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        try:
+            self._httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self._httpd.server_close()
+        except Exception:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+_BILI_PROXY_LOCK = threading.RLock()
+_BILI_PROXY_CONTROLLER: _BiliHeaderProxyController | None = None
+
+
+def ensure_bili_header_proxy_url(
+    upstream_url: str,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    *,
+    public_only: bool = True,
+) -> str:
+    """Wrap *upstream_url* behind a loopback-only HTTP Range proxy injecting Bilibili headers.
+
+    Binds strictly to ``127.0.0.1:0`` (ephemeral port, daemon threads, opaque random
+    ``/stream/<tok>`` token path), forwards client ``Range`` headers, injects
+    ``Referer: https://www.bilibili.com/`` and desktop ``User-Agent`` by default, and
+    streams ``200/206`` chunks cleanly so both ``QMediaPlayer`` and FFmpeg play Bilibili
+    DASH audio with zero HTTP 403 errors.
+    """
+    global _BILI_PROXY_CONTROLLER
+    raw_clean = str(upstream_url or "").strip()
+    # Validate before starting the loopback server so invalid/SSRF URLs never spin up threads.
+    with _BILI_PROXY_LOCK:
+        if _BILI_PROXY_CONTROLLER is not None and _BILI_PROXY_CONTROLLER.is_own_stream_url(raw_clean):
+            return raw_clean
+    _validate_bili_upstream_url(raw_clean, public_only=public_only)
+    _validate_bili_proxy_arg(proxy)
+
+    with _BILI_PROXY_LOCK:
+        ctrl = _BILI_PROXY_CONTROLLER
+        if ctrl is None or not ctrl.is_alive():
+            ctrl = _BiliHeaderProxyController()
+            _BILI_PROXY_CONTROLLER = ctrl
+        return ctrl.register(raw_clean, headers=headers, proxy=proxy, public_only=public_only)
+
+
+def is_bili_header_proxy_url_active(url: str) -> bool:
+    """Return True iff *url* refers to a live stream token on the currently running local proxy."""
+    with _BILI_PROXY_LOCK:
+        ctrl = _BILI_PROXY_CONTROLLER
+        return bool(ctrl is not None and ctrl.is_own_stream_url(str(url or "").strip()))
+
+
+def shutdown_bili_header_proxy() -> None:
+    """Stop the localhost Bilibili Range header proxy and join its listener thread cleanly."""
+    global _BILI_PROXY_CONTROLLER
+    with _BILI_PROXY_LOCK:
+        ctrl = _BILI_PROXY_CONTROLLER
+        _BILI_PROXY_CONTROLLER = None
+    if ctrl is not None:
+        ctrl.shutdown()
+
+
+atexit.register(shutdown_bili_header_proxy)
 
 
 class BilibiliMusicProvider:
@@ -663,10 +1298,19 @@ __all__ = [
     "BILI_AUDIO_ID_64K",
     "BILI_AUDIO_ID_DOLBY",
     "BILI_AUDIO_ID_HIRES_FLAC",
+    "BILI_AUDIO_PRIORITY_IDS",
     "BILI_AUDIO_QUALITY_HINTS",
+    "BILI_FNVAL_DASH",
+    "BILI_FNVAL_HIRES_DASH",
     "BilibiliMusicError",
     "BilibiliMusicProvider",
     "detect_bilibili_audio_quality_hint",
+    "ensure_bili_header_proxy_url",
+    "extract_bili_ytdlp_audio_stream",
     "extract_dash_audio_streams",
+    "is_bili_cdn_url",
+    "is_bili_header_proxy_url_active",
     "is_safe_public_media_url",
+    "select_best_dash_audio_stream",
+    "shutdown_bili_header_proxy",
 ]
