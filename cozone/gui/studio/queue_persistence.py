@@ -125,10 +125,10 @@ def _record_active_key(d: dict) -> tuple[str, str, str] | None:
 
 
 def _is_untouched_queued(d: dict) -> bool:
-    if d.get("status") != QUEUED:
+    if d.get("status") != QUEUED or d.get("interrupted"):
         return False
     try:
-        return not int(d.get("ok") or 0) and not int(d.get("fail") or 0) and not int(d.get("skip") or 0)
+        return not any(int(d.get(k) or 0) for k in ("ok", "fail", "skip", "bytes_done"))
     except (TypeError, ValueError):
         return False
 
@@ -148,22 +148,28 @@ def merge_base_and_delta(base_records: list[dict], delta_records: list[dict]) ->
 
     merged = list(base)
     index_by_id: dict[str, int] = {}
-    active_keys: set[tuple[str, str, str]] = set()
     for idx, d in enumerate(merged):
         tid = record_task_id(d)
         if tid:
             index_by_id[tid] = idx
+    # Apply in-place updates first, so duplicate detection sees each task's latest status and URL.
+    fresh: list[dict] = []
+    for d in delta:
+        tid = record_task_id(d)
+        if tid and tid in index_by_id:
+            merged[index_by_id[tid]] = d
+        else:
+            fresh.append(d)
+    active_keys: set[tuple[str, str, str]] = set()
+    for d in merged:
         if d.get("status") in _UNFINISHED_STATUSES:
             akey = _record_active_key(d)
             if akey is not None:
                 active_keys.add(akey)
 
     added_delta = 0
-    for d in delta:
+    for d in fresh:
         tid = record_task_id(d)
-        if tid and tid in index_by_id:
-            merged[index_by_id[tid]] = d
-            continue
         akey = _record_active_key(d)
         if _is_untouched_queued(d) and akey is not None and akey in active_keys:
             continue

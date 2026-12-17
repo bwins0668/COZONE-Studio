@@ -764,7 +764,7 @@ class TransfersPage(QWidget):
             studio_theme.icon("search", "subtle", 14),
             QLineEdit.LeadingPosition,
         )
-        self.search_box.textChanged.connect(lambda t: (self.model.set_search(t), self._sync_queue_empty()))
+        self.search_box.textChanged.connect(lambda t: self._apply_view_filter(lambda: self.model.set_search(t)))
         head.addWidget(self.search_box)
 
         self.retry_all_btn = QPushButton("重试全部异常", self)
@@ -1638,9 +1638,36 @@ class TransfersPage(QWidget):
         else:
             for k, b in self._filter_btns.items():
                 b.setChecked(k == key)
-        self.model.set_filter(key)
-        self._sync_queue_empty()
+        self._apply_view_filter(lambda: self.model.set_filter(key))
         self.refresh_counts()
+
+    def _apply_view_filter(self, apply) -> None:
+        """Change the search/filter, keeping the selection and current task only where still visible."""
+        sm = self.list_view.selectionModel()
+        sel_ids = {st.id for st in self._selected_tasks()} if sm is not None and sm.hasSelection() else set()
+        cur = self.list_view.currentIndex().data(Qt.UserRole) if sm is not None else None
+        cur_id = cur.id if cur is not None else ""
+        apply()
+        if sm is not None:
+            sel = QItemSelection()
+            cur_idx = QModelIndex()
+            for r in range(self.model.rowCount()):
+                st = self.model.task_at(r)
+                if st is None:
+                    continue
+                if st.id in sel_ids:
+                    idx = self.model.index(r, 0)
+                    sel.select(idx, idx)
+                if cur_id and st.id == cur_id:
+                    cur_idx = self.model.index(r, 0)
+            if sel.isEmpty():
+                sm.clearSelection()
+            else:
+                sm.select(sel, QItemSelectionModel.ClearAndSelect)
+            sm.setCurrentIndex(cur_idx, QItemSelectionModel.NoUpdate)
+            self.list_view.viewport().update()
+        self._sync_queue_empty()
+        self._update_bulk_bar()
 
     def _sync_queue_empty(self, total_tasks: int | None = None) -> None:
         is_empty = self.model.rowCount() == 0
@@ -1692,6 +1719,7 @@ class TransfersPage(QWidget):
         self.filter_bar.setVisible(idx == 0)
         if idx != 0:
             self.bulk_bar.hide()
+            self._last_bulk_bar_sig = None
         else:
             self._update_bulk_bar()
         if hasattr(self, "_refresh_diag_banner"):
@@ -2392,21 +2420,36 @@ class TransfersPage(QWidget):
             self._host.toast_requested.emit("已置顶优先下载" if front else "已移至队列末尾")
         self.refresh()
 
-    def _prioritize_selected_front(self) -> None:
-        sel = self._selected_tasks()
-        if not sel:
+    def _prioritize_selected(self, *, front: bool) -> None:
+        sm = self.list_view.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedIndexes()}) if sm is not None else []
+        ids: list[str] = []
+        for row in rows:
+            st = self.model.task_at(row)
+            if st is not None and st.status == QUEUED and st.id not in ids:
+                ids.append(st.id)
+        if not ids:
+            if rows:
+                self._host.toast_requested.emit("所选任务均不在排队中，无法调整顺序")
             return
-        for st in reversed(sel):
-            self._move_queue_priority(st, front=True, notify=False)
-        self._host.toast_requested.emit(f"已置顶优先下载（{len(sel)} 项）" if len(sel) > 1 else "已置顶优先下载")
+        moved = (self._host.sched.move_to_front if front else self._host.sched.move_to_back)(ids) or []
+        if moved:
+            if hasattr(self._host, "mark_tasks_dirty"):
+                try:
+                    self._host.mark_tasks_dirty()
+                except Exception:
+                    pass
+            elif hasattr(self._host, "_tasks_dirty"):
+                self._host._tasks_dirty = True
+        label = "已置顶优先下载" if front else "已移至队列末尾"
+        self._host.toast_requested.emit(f"{label}（{len(moved)} 项）" if len(moved) > 1 else label)
+        self.refresh()
+
+    def _prioritize_selected_front(self) -> None:
+        self._prioritize_selected(front=True)
 
     def _prioritize_selected_back(self) -> None:
-        sel = self._selected_tasks()
-        if not sel:
-            return
-        for st in sel:
-            self._move_queue_priority(st, front=False, notify=False)
-        self._host.toast_requested.emit(f"已移至队列末尾（{len(sel)} 项）" if len(sel) > 1 else "已移至队列末尾")
+        self._prioritize_selected(front=False)
 
     def _retry_failed(self) -> None:
         n = self._host.retry_all_failed()
@@ -3838,7 +3881,7 @@ class TransfersPage(QWidget):
         ids = [
             str(b.get("id") or "")
             for b in self._host.bulk_batches()
-            if int(b.get("claimed", 0) or 0) == 0 and str(b.get("status") or "") not in ("importing", "ready")
+            if int(b.get("claimed", 0) or 0) == 0 and str(b.get("status") or "") not in ("importing", "ready", "paused")
         ]
         if not ids:
             self._host.toast_requested.emit("没有已结束的批量批次可清理")

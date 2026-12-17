@@ -77,6 +77,8 @@ _CHUNK_FRAMES_DEFAULT = 4096
 _PREWARM_TARGET_MS = 250
 _POSITION_EMIT_STEP_MS = 25
 _UNITY_EPSILON = 1e-6
+# Give up waiting for the device to play out its queue after this long without progress.
+_EOF_DRAIN_STALL_TIMEOUT_S = 2.0
 
 _PROC_REGISTRY_LOCK = threading.Lock()
 _LIVE_FFMPEG_PROCS: set[subprocess.Popen[bytes]] = set()
@@ -537,7 +539,10 @@ def scale_pcm_buffer(data: bytes, gain: float, sample_format: str = "pcm_s32le")
         samples.frombytes(data)
         if sys.byteorder != "little":
             samples.byteswap()
-        out_f = array.array("f", (max(-1.0, min(1.0, s * g)) for s in samples))
+        out_f = array.array(
+            "f",
+            (0.0 if not math.isfinite(s) else max(-1.0, min(1.0, s * g)) for s in samples),
+        )
         if sys.byteorder != "little":
             out_f.byteswap()
         return out_f.tobytes()
@@ -765,6 +770,10 @@ def _lazy_import_dop_packer() -> Any:
         return None
 
 
+class _SinkLostError(RuntimeError):
+    """The output device session died (unplugged / invalidated) during playback."""
+
+
 class _ActiveSink:
     """Uniform internal wrapper around WASAPI exclusive, custom mock sinks, or Qt QAudioSink."""
 
@@ -860,6 +869,54 @@ class _ActiveSink:
                     pass
                 return
 
+    def set_muted(self, muted: bool) -> bool:
+        """Mute at the output stage (including frames already queued); False if unsupported."""
+        fn = getattr(self.backend, "set_muted", None)
+        if self._closed or not callable(fn):
+            return False
+        try:
+            fn(bool(muted))
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
+    @property
+    def handles_mute(self) -> bool:
+        return callable(getattr(self.backend, "set_muted", None))
+
+    def pending_frames(self) -> int:
+        """Frames accepted by the backend but not yet rendered (0 if unknown)."""
+        try:
+            return max(0, int(getattr(self.backend, "pending_frames", 0) or 0))
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def is_drained(self) -> bool:
+        """True once every accepted frame has been played out by the device."""
+        drained = getattr(self.backend, "is_drained", None)
+        if drained is not None:
+            try:
+                return bool(drained() if callable(drained) else drained)
+            except Exception:  # noqa: BLE001
+                return True
+        return self.pending_frames() == 0
+
+    def lost_reason(self) -> str:
+        """Non-empty when the backend reports that its device session has died."""
+        if self._closed:
+            return ""
+        is_open = getattr(self.backend, "is_open", None)
+        if is_open is None or callable(is_open) or bool(is_open):
+            return ""
+        reason = ""
+        tel_fn = getattr(self.backend, "telemetry", None)
+        if callable(tel_fn):
+            try:
+                reason = str(getattr(tel_fn(), "fallback_reason", "") or "")
+            except Exception:  # noqa: BLE001
+                reason = ""
+        return reason or "音频输出设备已断开，播放已停止"
+
     def pause(self) -> None:
         if self._closed:
             return
@@ -950,6 +1007,9 @@ class _QtAudioSinkBackend(QObject):
         self._device_label = ""
         self._buf: deque[bytes] = deque()
         self._buf_bytes = 0
+        # Converted bytes already taken from ``_buf`` but not yet accepted by
+        # ``QIODevice.write`` (short / zero writes); sent before the next chunk.
+        self._out_carry = b""
         self._max_buf_bytes = max(32768, self._sample_rate * self._channels * 4 // 4)
         self._lock = threading.Lock()
         self._paused = False
@@ -1075,6 +1135,15 @@ class _QtAudioSinkBackend(QObject):
             self._buf_bytes += len(data)
             return len(data)
 
+    @property
+    def pending_frames(self) -> int:
+        """Frames queued here (input buffer plus unaccepted output) not yet handed to Qt."""
+        out_sample_bytes = 2 if self._convert_to_int16 else 4
+        with self._lock:
+            return self._buf_bytes // (self._channels * 4) + len(self._out_carry) // (
+                self._channels * out_sample_bytes
+            )
+
     def _pump_to_qt_sink(self) -> None:
         if self._closed or self._paused or self._sink is None or self._io is None:
             return
@@ -1082,37 +1151,23 @@ class _QtAudioSinkBackend(QObject):
             free = int(self._sink.bytesFree())
         except RuntimeError:
             return
-        while free > 0:
-            with self._lock:
-                if not self._buf:
+        with self._lock:
+            while free > 0:
+                if not self._out_carry:
+                    if not self._buf:
+                        return
+                    chunk = self._buf.popleft()
+                    self._buf_bytes -= len(chunk)
+                    self._out_carry = self._convert_payload(chunk)
+                    continue
+                try:
+                    written = int(self._io.write(self._out_carry[:free]))
+                except RuntimeError:
                     return
-                chunk = self._buf.popleft()
-                self._buf_bytes -= len(chunk)
-            payload = self._convert_payload(chunk)
-            if len(payload) > free:
-                # Re-queue remainder if Qt sink has less space than converted chunk.
-                ratio = max(1, len(chunk) // max(1, len(payload)))
-                take_out = (free // (self._channels * (2 if self._convert_to_int16 else 4))) * (
-                    self._channels * (2 if self._convert_to_int16 else 4)
-                )
-                if take_out <= 0:
-                    with self._lock:
-                        self._buf.appendleft(chunk)
-                        self._buf_bytes += len(chunk)
+                if written <= 0:
                     return
-                take_in = take_out * ratio
-                if take_in < len(chunk):
-                    with self._lock:
-                        self._buf.appendleft(chunk[take_in:])
-                        self._buf_bytes += len(chunk) - take_in
-                payload = payload[:take_out]
-            try:
-                written = int(self._io.write(payload))
-            except RuntimeError:
-                return
-            if written <= 0:
-                return
-            free -= written
+                self._out_carry = self._out_carry[written:]
+                free -= written
 
     def set_volume(self, vol: float) -> None:
         clamped = max(0.0, min(1.0, float(vol)))
@@ -1160,6 +1215,7 @@ class _QtAudioSinkBackend(QObject):
         with self._lock:
             self._buf.clear()
             self._buf_bytes = 0
+            self._out_carry = b""
         if QThread.currentThread() == self.thread():
             self._do_flush()
         else:
@@ -1178,6 +1234,7 @@ class _QtAudioSinkBackend(QObject):
         with self._lock:
             self._buf.clear()
             self._buf_bytes = 0
+            self._out_carry = b""
         if QThread.currentThread() == self.thread():
             self._do_stop()
         else:
@@ -1303,8 +1360,10 @@ class _PreparedTrackStream:
 
         self.frame_bytes = self.channels * 4  # s32le, f32le, and DoP 24-in-32 are all 4 bytes/sample
         eff_start = self.start_ms + self.seek_offset_ms
-        if self.end_ms > eff_start:
-            exact_frames = int(round((self.end_ms - eff_start) * self.output_sample_rate / 1000.0))
+        if self.end_ms > 0:
+            # A bounded (CUE) slice: seeking to/past its end must yield nothing,
+            # never an unbounded decode that bleeds into the next song.
+            exact_frames = int(round(max(0, self.end_ms - eff_start) * self.output_sample_rate / 1000.0))
             self.max_bytes: int | None = max(0, exact_frames) * self.frame_bytes
         else:
             self.max_bytes = None
@@ -1354,8 +1413,8 @@ class _PreparedTrackStream:
         else:
             self.output_sample_rate = 176400
         eff_start = self.start_ms + self.seek_offset_ms
-        if self.end_ms > eff_start:
-            exact_frames = int(round((self.end_ms - eff_start) * self.output_sample_rate / 1000.0))
+        if self.end_ms > 0:
+            exact_frames = int(round(max(0, self.end_ms - eff_start) * self.output_sample_rate / 1000.0))
             self.max_bytes = max(0, exact_frames) * self.frame_bytes
 
     def _spawn_if_needed(self) -> bool:
@@ -1700,6 +1759,8 @@ class HiFiPlaybackController(QObject):
         self._state = "stopped"
         self._active = False
         self._volume = 1.0
+        # Under the unity 0 dB lock the only permitted attenuation is a full mute.
+        self._unity_muted = False
         self._position_ms = 0
         self._duration_ms = 0
         self._session_gen = 0
@@ -1757,7 +1818,7 @@ class HiFiPlaybackController(QObject):
     def volume(self) -> float:
         """Effective linear volume in ``[0.0, 1.0]`` (always ``1.0`` under unity 0 dB lock)."""
         with self._lock:
-            return 1.0 if self._config.unity_volume_0db else self._volume
+            return self._effective_volume_locked()
 
     @property
     def position_ms(self) -> int:
@@ -1780,7 +1841,24 @@ class HiFiPlaybackController(QObject):
             return self._session_gen
 
     def _effective_volume_locked(self) -> float:
-        return 1.0 if self._config.unity_volume_0db else self._volume
+        if self._config.unity_volume_0db:
+            return 0.0 if self._unity_muted else 1.0
+        return self._volume
+
+    def _apply_sink_volume_locked(
+        self,
+        sink: _ActiveSink | None,
+        stream: _PreparedTrackStream | None,
+    ) -> None:
+        """Push the effective volume / mute state to ``sink`` (call with ``_lock`` held)."""
+        if sink is None:
+            return
+        eff_vol = self._effective_volume_locked()
+        dop = stream is not None and stream.dop_active
+        if sink.handles_volume_natively:
+            sink.set_volume(1.0 if dop else eff_vol)
+        # Output-stage mute also silences frames already queued in the device ring.
+        sink.set_muted(eff_vol <= _UNITY_EPSILON)
 
     def _is_generation_current(self, gen: int) -> bool:
         with self._lock:
@@ -1925,6 +2003,8 @@ class HiFiPlaybackController(QObject):
             return False
         if stream.dsp_active:
             return False
+        if self._effective_volume_locked() <= _UNITY_EPSILON:
+            return False
         if not stream.dop_active and stream.source_sample_rate != stream.output_sample_rate:
             return False
         if not stream.dop_active and self._effective_volume_locked() < 1.0 - _UNITY_EPSILON:
@@ -1983,9 +2063,7 @@ class HiFiPlaybackController(QObject):
                 filter_chain=config.filter_chain or "",
                 target_sample_rate=max(0, int(config.target_sample_rate or 0)),
             )
-            eff_vol = self._effective_volume_locked()
-            if self._active_sink is not None and self._active_sink.handles_volume_natively:
-                self._active_sink.set_volume(eff_vol)
+            self._apply_sink_volume_locked(self._active_sink, self._active_stream)
             if self._next_source is not None and (
                 (self._config.filter_chain or "").strip() != old_filter
                 or self._config.target_sample_rate != old_target_rate
@@ -2192,6 +2270,9 @@ class HiFiPlaybackController(QObject):
                 dop_active=False,
                 fallback_reason=fallback_reason,
                 handles_volume_natively=handles_vol,
+                # Shared backends are opened in the stream's own sample format, so
+                # float streams must stay float (never be repacked as int32).
+                hw_is_float=stream.sample_format == "pcm_f32le",
             )
 
         # Production fallback: native-rate QAudioSink on Qt thread.
@@ -2219,6 +2300,7 @@ class HiFiPlaybackController(QObject):
             dop_active=False,
             fallback_reason=fallback_reason,
             handles_volume_natively=True,
+            hw_is_float=stream.sample_format == "pcm_f32le",
         )
 
     def _open_sink_for_stream(self, stream: _PreparedTrackStream) -> tuple[_ActiveSink | None, str]:
@@ -2382,9 +2464,7 @@ class HiFiPlaybackController(QObject):
                 stream.close()
                 sink.close()
                 return False
-            eff_vol = self._effective_volume_locked()
-            if sink.handles_volume_natively:
-                sink.set_volume(1.0 if stream.dop_active else eff_vol)
+            self._apply_sink_volume_locked(sink, stream)
             self._current_source = resolved_source
             self._active_stream = stream
             self._active_sink = sink
@@ -2519,6 +2599,8 @@ class HiFiPlaybackController(QObject):
                 return False
             self._active_stream = stream
             self._active_sink = sink
+            if sink is not existing_sink:
+                self._apply_sink_volume_locked(sink, stream)
             self._position_ms = clamped
             self._active = True
             self._state = "paused" if was_paused else "playing"
@@ -2546,16 +2628,24 @@ class HiFiPlaybackController(QObject):
         return True
 
     def set_volume(self, float_0_1: float) -> None:
-        """Set linear volume in ``[0.0, 1.0]``; ignored when ``unity_volume_0db=True``."""
+        """Set linear volume in ``[0.0, 1.0]``.
+
+        Under ``unity_volume_0db=True`` any non-zero value keeps 0 dB; ``0`` still mutes.
+        Non-finite input is treated as silence.
+        """
+        value = float(float_0_1)
+        if not math.isfinite(value):
+            value = 0.0
+        clamped = max(0.0, min(1.0, value))
         with self._lock:
             if self._config.unity_volume_0db:
-                return
-            clamped = max(0.0, min(1.0, float(float_0_1)))
-            self._volume = clamped
-            sink = self._active_sink
-            stream = self._active_stream
-            if sink is not None and sink.handles_volume_natively:
-                sink.set_volume(1.0 if (stream is not None and stream.dop_active) else clamped)
+                muted = clamped <= _UNITY_EPSILON
+                if muted == self._unity_muted:
+                    return
+                self._unity_muted = muted
+            else:
+                self._volume = clamped
+            self._apply_sink_volume_locked(self._active_sink, self._active_stream)
             tel = self._refresh_telemetry_locked()
         self.telemetry_changed.emit(tel)
 
@@ -2619,13 +2709,13 @@ class HiFiPlaybackController(QObject):
         if not chunk:
             return 0
         with self._lock:
-            unity_locked = self._config.unity_volume_0db
             eff_vol = self._effective_volume_locked()
         payload = chunk
+        muted_at_output = sink.handles_mute and eff_vol <= _UNITY_EPSILON
         if (
-            not unity_locked
-            and not stream.dop_active
+            not stream.dop_active
             and not sink.handles_volume_natively
+            and not muted_at_output
             and eff_vol < 1.0 - _UNITY_EPSILON
         ):
             payload = scale_pcm_buffer(chunk, eff_vol, stream.sample_format)
@@ -2641,8 +2731,56 @@ class HiFiPlaybackController(QObject):
             if written > 0:
                 offset += written
             else:
+                lost = sink.lost_reason()
+                if lost:
+                    # Device vanished while we were waiting on backpressure.
+                    raise _SinkLostError(lost)
                 time.sleep(0.005)
         return offset
+
+    @staticmethod
+    def _rendered_position_ms(stream: _PreparedTrackStream, sink: _ActiveSink, frames_written: int) -> int:
+        """Position of the audible output: frames written minus frames still queued in the sink."""
+        rendered = max(0, frames_written - sink.pending_frames())
+        return int(round(rendered * 1000.0 / max(1, stream.output_sample_rate)))
+
+    def _drain_sink_at_eof(
+        self,
+        gen: int,
+        stream: _PreparedTrackStream,
+        sink: _ActiveSink,
+        frames_written: int,
+        last_emitted_pos: int,
+        stop_ev: threading.Event,
+    ) -> bool:
+        """Wait until ``sink`` has rendered its queue. Returns False if playback was superseded."""
+        stall_deadline = time.monotonic() + _EOF_DRAIN_STALL_TIMEOUT_S
+        last_pending = -1
+        while not stop_ev.is_set():
+            if not self._pause_event.is_set():
+                # Paused: the device holds its queue; never finish early.
+                stall_deadline = time.monotonic() + _EOF_DRAIN_STALL_TIMEOUT_S
+                time.sleep(0.01)
+                continue
+            lost = sink.lost_reason()
+            if lost:
+                raise _SinkLostError(lost)
+            pending = sink.pending_frames()
+            pos_ms = self._rendered_position_ms(stream, sink, frames_written)
+            if pos_ms != last_emitted_pos:
+                if not self._emit_position_for_gen(gen, pos_ms):
+                    return False
+                last_emitted_pos = pos_ms
+            if sink.is_drained():
+                break
+            if pending != last_pending:
+                last_pending = pending
+                stall_deadline = time.monotonic() + _EOF_DRAIN_STALL_TIMEOUT_S
+            elif time.monotonic() >= stall_deadline:
+                logger.debug("hifi_audio_pipeline: output drain stalled; finishing track")
+                break
+            time.sleep(0.005)
+        return not stop_ev.is_set() and self._is_generation_current(gen)
 
     def _playback_loop(
         self,
@@ -2686,7 +2824,7 @@ class HiFiPlaybackController(QObject):
                         break
                     if written > 0:
                         frames_written += written // stream.frame_bytes
-                        pos_ms = int(round(frames_written * 1000.0 / stream.output_sample_rate))
+                        pos_ms = self._rendered_position_ms(stream, sink, frames_written)
                         if pos_ms - last_emitted_pos >= _POSITION_EMIT_STEP_MS:
                             last_emitted_pos = pos_ms
                             if not self._emit_position_for_gen(gen, pos_ms):
@@ -2717,11 +2855,12 @@ class HiFiPlaybackController(QObject):
                     return
 
                 # Clean EOF of current track: emit final position and check gapless next!
-                final_pos = int(round(frames_written * 1000.0 / stream.output_sample_rate))
+                final_pos = self._rendered_position_ms(stream, sink, frames_written)
                 if final_pos != last_emitted_pos:
                     if not self._emit_position_for_gen(gen, final_pos):
                         stream.close()
                         return
+                    last_emitted_pos = final_pos
 
                 stream.close()
 
@@ -2734,7 +2873,10 @@ class HiFiPlaybackController(QObject):
                     self._next_source = None
 
                 if next_stream is None or next_source is None:
-                    # End of queue: close hardware cleanly and emit track_finished.
+                    # End of queue: let the device play out every queued frame
+                    # (honouring pause) before closing it and emitting track_finished.
+                    if not self._drain_sink_at_eof(gen, stream, sink, frames_written, last_emitted_pos, stop_ev):
+                        return
                     with self._lock:
                         if self._session_gen != gen or self._shut:
                             return
@@ -2774,10 +2916,7 @@ class HiFiPlaybackController(QObject):
                         return
                     sink = new_sink
                     with self._lock:
-                        if sink.handles_volume_natively:
-                            sink.set_volume(
-                                1.0 if next_stream.dop_active else self._effective_volume_locked()
-                            )
+                        self._apply_sink_volume_locked(sink, next_stream)
 
                 stream = next_stream
                 frames_written = 0

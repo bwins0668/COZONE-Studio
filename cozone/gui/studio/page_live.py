@@ -214,6 +214,31 @@ def _normalize_category(raw_category: str, channel_name: str = "") -> str:
     return "综合频道"
 
 
+_SEARCH_COMPACT_RE = re.compile(r"[\s\-_·.]+")
+
+
+def _channel_matches_keyword(channel, keyword: str) -> bool:
+    """Single keyword matcher shared by the list filter and the global catalog search.
+
+    ``keyword`` must already be casefolded. Punctuation/space-insensitive so ``cctv1`` finds ``CCTV-1``.
+    """
+    if not keyword:
+        return True
+    haystack = " ".join((
+        channel.name,
+        channel.country,
+        channel.language,
+        channel.category,
+        _normalize_category(channel.category, channel.name),
+        channel.provider,
+        channel.notes,
+    )).casefold()
+    if keyword in haystack:
+        return True
+    compact_kw = _SEARCH_COMPACT_RE.sub("", keyword)
+    return bool(compact_kw) and compact_kw in _SEARCH_COMPACT_RE.sub("", haystack)
+
+
 class _CategoryComboBox(QComboBox):
     """QComboBox whose findData accepts normalized Chinese categories and legacy aliases."""
 
@@ -1032,6 +1057,7 @@ class LiveHubPage(QWidget):
         self._fs_search_edit.setAccessibleName("筛选频道")
         self._fs_search_icon = self._fs_search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
         self._fs_search_edit.textChanged.connect(self.search_edit.setText)
+        self.search_edit.textChanged.connect(self._sync_fs_search_text)
         fsd_lay.addWidget(self._fs_search_edit)
         self._fs_channel_list = VirtualChannelListView(
             self._fs_drawer, shared_model=self.channel_list.channel_model
@@ -2005,6 +2031,11 @@ class LiveHubPage(QWidget):
         if hasattr(self, "search_history_bar"):
             self.search_history_bar.refresh()
 
+    def _sync_fs_search_text(self, text: str) -> None:
+        fs_edit = getattr(self, "_fs_search_edit", None)
+        if fs_edit is not None and fs_edit.text() != text:
+            fs_edit.setText(text)
+
     def search_all_catalogs(self) -> None:
         raw_kw = self.search_edit.text().strip()
         kw = raw_kw.casefold()
@@ -2049,18 +2080,7 @@ class LiveHubPage(QWidget):
             except Exception:
                 pass
 
-        matched = [
-            ch for ch in pool
-            if kw in " ".join((
-                ch.name,
-                ch.country,
-                ch.language,
-                ch.category,
-                _normalize_category(ch.category, ch.name),
-                ch.provider,
-                ch.notes,
-            )).casefold()
-        ]
+        matched = [ch for ch in pool if _channel_matches_keyword(ch, kw)]
         if matched:
             self._channels = pool
             self._repopulate_filter_combos(pool, reset_selection=True)
@@ -2356,7 +2376,12 @@ class LiveHubPage(QWidget):
         self._repopulate_filter_combos(values, reset_selection=False)
         if self._current_channel is not None:
             anchor = self._failover_anchor_channel
-            if self._current_channel not in self._channels and (anchor is None or anchor not in self._channels):
+            if (
+                self._current_channel not in self._channels
+                and (anchor is None or anchor not in self._channels)
+                and not self._is_current_playback()
+            ):
+                # Browsing another source must not orphan a stream that is still playing.
                 self._current_channel = None
         if self._in_source_merge_callback:
             self._apply_filters(preserve_scroll=True)
@@ -2549,16 +2574,7 @@ class LiveHubPage(QWidget):
             if (not country or item.country == country)
             and (not category or _normalize_category(item.category, item.name) == category)
             and (not recent_active or item.key in recent_rank)
-            and (
-                not keyword
-                or keyword in " ".join((
-                    item.name,
-                    item.language,
-                    item.category,
-                    _normalize_category(item.category, item.name),
-                    item.country,
-                )).casefold()
-            )
+            and _channel_matches_keyword(item, keyword)
             and self._matches_availability(item)
         ]
         # Preserve visible ordering during background refreshes while user is scrolling/browsing;
@@ -3657,6 +3673,8 @@ class LiveHubPage(QWidget):
             if (
                 channel.key == failed.key
                 or channel.key in self._tried_keys_in_chain
+                or channel.url == failed.url
+                or channel.url in self._tried_urls_in_chain
                 or channel.auth_required
                 or channel.premium
             ):
@@ -3707,7 +3725,10 @@ class LiveHubPage(QWidget):
 
     def play_first_available(self) -> None:
         channel = next(
-            (item for item in self._channels if item.source_type in {"hls", "stream"} and self._is_available(item)),
+            (
+                item for item in self._visible_channels
+                if item.source_type in {"hls", "stream"} and self._is_available(item)
+            ),
             None,
         )
         if channel is None:
@@ -3750,7 +3771,7 @@ class LiveHubPage(QWidget):
         return None
 
     def play_previous_channel(self) -> None:
-        channels = self._visible_channels or self._channels
+        channels = self._visible_channels
         if not channels:
             return
         start = channels.index(self._current_channel) - 1 if self._current_channel in channels else len(channels) - 1
@@ -3762,11 +3783,14 @@ class LiveHubPage(QWidget):
                 return
 
     def play_next_channel(self) -> None:
-        channels = self._visible_channels or self._channels
+        channels = self._visible_channels
         if not channels:
             return
         start = channels.index(self._current_channel) + 1 if self._current_channel in channels else 0
-        self.play_channel(channels[start % len(channels)])
+        target = channels[start % len(channels)]
+        if target is self._current_channel:
+            return
+        self.play_channel(target)
         self.scroll_to_current_channel()
 
     def _play_channel_by_key(self, key: str) -> None:
@@ -3790,8 +3814,8 @@ class LiveHubPage(QWidget):
         return True
 
     def jump_to_channel_number(self, number: int) -> bool:
-        """Jump to 1-based channel number in the visible (or full) channel list."""
-        channels = self._visible_channels or self._channels
+        """Jump to 1-based channel number in the visible (filtered) channel list."""
+        channels = self._visible_channels
         idx = int(number) - 1
         if 0 <= idx < len(channels):
             target = channels[idx]
@@ -5086,6 +5110,9 @@ class LiveHubPage(QWidget):
         if _switching:
             return
         if was_active:
+            if not getattr(self, "_closed", False) and self._visible_channels:
+                # Drop the "now playing" highlight from the list once playback is stopped.
+                self._apply_filters(preserve_scroll=True, preserve_order=True)
             self._set_status("直播已停止。")
             self._update_stage_panel()
 

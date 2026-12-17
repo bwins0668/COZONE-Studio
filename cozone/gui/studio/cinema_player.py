@@ -57,7 +57,14 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import dlna_cast, live_catalog
-from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, extract_episode_number, match_episode_index
+from ...core.cinema_models import (
+    CinemaItem,
+    PlayEpisode,
+    PlayRoute,
+    adjacent_episode_index,
+    match_episode_index,
+    rank_backup_routes,
+)
 from ...core.cinema_proxy import LocalCinemaProxy
 from ...core.cinema_subtitles import (
     OnlineSubtitleHit,
@@ -4715,7 +4722,7 @@ class CinemaPlayerWidget(QFrame):
             return
         self._tried_failover_route_keys.add((str(route.source_id or ""), str(route.name or "")))
         for idx, rt in enumerate(item.routes):
-            if rt is route or (rt.source_id == route.source_id and rt.name == route.name) or rt.name == route.name:
+            if rt is route or (rt.source_id == route.source_id and rt.name == route.name):
                 self._tried_failover_routes.add(idx)
 
     def _find_next_untried_backup_route(self) -> tuple[int, PlayRoute, PlayEpisode] | None:
@@ -4726,26 +4733,33 @@ class CinemaPlayerWidget(QFrame):
             return None
         if self._cur_route is not None:
             self._mark_route_tried(self._cur_item, self._cur_route)
-        candidates: list[tuple[tuple[int, int, int], int, PlayRoute, PlayEpisode]] = []
-        fallback_ep_idx = max(0, int(getattr(self._cur_episode, "index", 0) or 0))
-        for idx, rt in enumerate(routes):
-            if idx in self._tried_failover_routes:
-                continue
-            if (str(rt.source_id or ""), str(rt.name or "")) in self._tried_failover_route_keys:
-                continue
-            if not rt.episodes:
-                continue
-            ep_idx = match_episode_index(rt.episodes, self._cur_episode, fallback_idx=fallback_ep_idx)
-            if not (0 <= ep_idx < len(rt.episodes)):
-                continue
-            lat = int(getattr(rt, "latency_ms", 0) or 0)
-            prio = (0, lat, idx) if lat > 0 else (1, 0, idx)
-            candidates.append((prio, idx, rt, rt.episodes[ep_idx]))
-        if not candidates:
+        exclude = set(self._tried_failover_routes)
+        exclude.update(
+            idx
+            for idx, rt in enumerate(routes)
+            if (str(rt.source_id or ""), str(rt.name or "")) in self._tried_failover_route_keys
+        )
+        cur_route_eps = len(self._cur_route.episodes) if self._cur_route is not None else 0
+        ranked = rank_backup_routes(
+            routes,
+            self._cur_episode,
+            exclude=exclude,
+            fallback_idx=max(0, int(getattr(self._cur_episode, "index", 0) or 0)),
+            single_feature=cur_route_eps <= 1,
+        )
+        if not ranked:
             return None
-        candidates.sort(key=lambda entry: entry[0])
-        _prio, best_idx, best_rt, best_ep = candidates[0]
-        return (best_idx, best_rt, best_ep)
+        best_idx, ep_idx = ranked[0]
+        best_rt = routes[best_idx]
+        return (best_idx, best_rt, best_rt.episodes[ep_idx])
+
+    def adopt_route_metadata(self, item: CinemaItem, route: PlayRoute, episode: PlayEpisode) -> None:
+        """Swap in richer item/route metadata for the episode already playing, without touching the media."""
+        if self._live_mode or self._cur_episode is None or episode.url != self._cur_episode.url:
+            return
+        self._cur_item = item
+        self._cur_route = route
+        self._cur_episode = episode
 
     def _has_untried_backup_route(self) -> bool:
         return self._find_next_untried_backup_route() is not None
@@ -4765,25 +4779,8 @@ class CinemaPlayerWidget(QFrame):
             cur_idx = match_episode_index(eps, self._cur_episode, fallback_idx=max(0, int(self._cur_episode.index or 0)))
         if not (0 <= cur_idx < len(eps)):
             return None
-        cur_num = extract_episode_number(eps[cur_idx].name)
-        if cur_num is not None:
-            for idx, ep in enumerate(eps):
-                if idx != cur_idx and extract_episode_number(ep.name) == cur_num + 1:
-                    return ep
-            best_idx: int | None = None
-            best_num: int | None = None
-            for idx, ep in enumerate(eps):
-                n = extract_episode_number(ep.name)
-                if n is not None and n > cur_num and (best_num is None or n < best_num):
-                    best_num = n
-                    best_idx = idx
-            if best_idx is not None:
-                return eps[best_idx]
-            first_n = extract_episode_number(eps[0].name)
-            last_n = extract_episode_number(eps[-1].name)
-            if first_n is not None and last_n is not None and first_n > last_n:
-                return eps[cur_idx - 1] if cur_idx - 1 >= 0 else None
-        return eps[cur_idx + 1] if cur_idx + 1 < len(eps) else None
+        nxt = adjacent_episode_index(eps, cur_idx, 1)
+        return eps[nxt] if nxt is not None else None
 
     def _effective_load_timeout_ms(self, *, _is_retry: bool = False) -> int:
         if self._live_mode:
@@ -6196,7 +6193,8 @@ class CinemaPlayerWidget(QFrame):
             self._cur_route.name,
             self._cur_episode.index,
             self._cur_episode.name,
-            self._cur_episode.url,
+            # A local-cache playback records the original remote URL so resume still works after cache removal.
+            self._cur_raw_url or self._cur_episode.url,
             pos,
             dur,
         )

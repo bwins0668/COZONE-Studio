@@ -1719,6 +1719,25 @@ class _PcmRingBuffer:
             self._cond.notify_all()
 
 
+# Balanced DSD idle pattern (MSB-first) used to mute a DoP stream without
+# dropping the DoP markers (which would make the DAC fall back to loud PCM noise).
+_DOP_MUTE_DSD_BYTE = 0x69
+# Endpoint periods that may still hold audio after the last data period was submitted.
+_HW_TAIL_PERIODS = 2
+
+
+def _dop_mute_payload(payload: bytes, container_bytes: int) -> bytes:
+    """Replace the 16 DSD bits of every DoP sample with DSD silence, keeping the markers."""
+    cb = int(container_bytes)
+    if cb not in (3, 4) or not payload:
+        return payload
+    out = bytearray(payload[: (len(payload) // cb) * cb])
+    fill = bytes((_DOP_MUTE_DSD_BYTE,)) * (len(out) // cb)
+    out[cb - 3 :: cb] = fill
+    out[cb - 2 :: cb] = fill
+    return bytes(out)
+
+
 def _copy_pcm_to_buffer(target: Any, payload: bytes, total_bytes: int) -> None:
     """Copy ``payload`` into either a Win32 ``BYTE*`` address or a mutable mock buffer."""
     payload_len = len(payload)
@@ -1776,6 +1795,10 @@ class WasapiExclusivePlayer:
         self._frame_bytes = 0
         self._frames_rendered = 0
         self._negotiated: NegotiatedFormat | None = None
+        self._dop_mode = False
+        self._muted = False
+        # Data periods possibly still playing in the endpoint buffer (see is_drained).
+        self._tail_periods = 0
 
         self._control_event_handle = 0
         self._pending_cmds: list[tuple[str, threading.Event]] = []
@@ -1817,6 +1840,38 @@ class WasapiExclusivePlayer:
     def buffered_bytes(self) -> int:
         ring = self._ring
         return ring.buffered_bytes if ring is not None else 0
+
+    @property
+    def pending_frames(self) -> int:
+        """Frames accepted by ``write_pcm_frames`` that have not been rendered yet."""
+        with self._state_lock:
+            ring = self._ring
+            fb = self._frame_bytes
+        if ring is None or fb <= 0:
+            return 0
+        return ring.buffered_bytes // fb
+
+    @property
+    def is_drained(self) -> bool:
+        """True once the ring is empty and the endpoint has played out its last data period."""
+        with self._state_lock:
+            ring = self._ring
+            tail = self._tail_periods
+        return (ring is None or ring.buffered_bytes == 0) and tail <= 0
+
+    @property
+    def is_muted(self) -> bool:
+        with self._state_lock:
+            return self._muted
+
+    def set_muted(self, muted: bool) -> None:
+        """Mute output immediately, including frames already queued in the ring.
+
+        PCM periods are submitted with ``AUDCLNT_BUFFERFLAGS_SILENT``; DoP periods keep
+        their markers and carry DSD silence so the DAC stays locked in DSD mode.
+        """
+        with self._state_lock:
+            self._muted = bool(muted)
 
     @property
     def ring_capacity_bytes(self) -> int:
@@ -1912,6 +1967,7 @@ class WasapiExclusivePlayer:
             self._stop_flag = False
             self._paused = False
             self._frames_rendered = 0
+            self._tail_periods = 0
             self._pending_cmds.clear()
 
         worker = threading.Thread(
@@ -1995,6 +2051,7 @@ class WasapiExclusivePlayer:
             if ring is not None:
                 ring.clear()
             self._frames_rendered = 0
+            self._tail_periods = 0
             is_open = self._is_open
         if is_open:
             self._enqueue_command("flush")
@@ -2329,6 +2386,7 @@ class WasapiExclusivePlayer:
                 self._channels = channels
                 self._frame_bytes = frame_bytes
                 self._negotiated = negotiated
+                self._dop_mode = bool(dop_mode)
                 self._control_event_handle = control_event
                 self._is_open = True
                 self._paused = False
@@ -2442,6 +2500,7 @@ class WasapiExclusivePlayer:
                         if ring is not None:
                             ring.clear()
                         self._frames_rendered = 0
+                        self._tail_periods = 0
                     audio_client.stop()
                     hr_reset = audio_client.reset()
                     if hresult_to_uint(hr_reset) in (
@@ -2522,9 +2581,20 @@ class WasapiExclusivePlayer:
 
             payload = ring.read_frames(frames_to_write, frame_bytes)
             got_frames = len(payload) // frame_bytes
+            with self._state_lock:
+                muted = self._muted
+                dop_mode = self._dop_mode
+                container_bytes = self._container_bits // 8
             if got_frames == 0:
                 hr_rb = render_client.release_buffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT)
+            elif muted and not dop_mode:
+                # Queued frames are consumed (timing preserved) but rendered as silence.
+                if buf_target:
+                    _copy_pcm_to_buffer(buf_target, b"", frames_to_write * frame_bytes)
+                hr_rb = render_client.release_buffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT)
             else:
+                if muted:
+                    payload = _dop_mute_payload(payload, container_bytes)
                 _copy_pcm_to_buffer(buf_target, payload, frames_to_write * frame_bytes)
                 hr_rb = render_client.release_buffer(frames_to_write, 0)
 
@@ -2532,9 +2602,13 @@ class WasapiExclusivePlayer:
             if code_rb in (AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED):
                 self._mark_device_invalidated(resolved_id, code_rb)
                 return
-            if hresult_succeeded(code_rb) and got_frames > 0:
+            if hresult_succeeded(code_rb):
                 with self._state_lock:
-                    self._frames_rendered += got_frames
+                    if got_frames > 0:
+                        self._frames_rendered += got_frames
+                        self._tail_periods = _HW_TAIL_PERIODS
+                    elif self._tail_periods > 0:
+                        self._tail_periods -= 1
 
     def _mark_device_invalidated(self, resolved_id: str, hr_code: int) -> None:
         logger.warning(

@@ -1009,16 +1009,47 @@ def _remove_part_files(part: Path) -> None:
             pass
 
 
-def inspect_partial_download(info: AppReleaseInfo | None, staging_root: Path | None = None) -> int:
-    """Return byte count of an existing resumable ``.part`` file for ``info``, or 0 if none exists."""
+def _partial_download_path(info: AppReleaseInfo | None, staging_root: Path | None = None) -> Path | None:
     if info is None:
-        return 0
+        return None
     ver = str(info.version or "").strip().lstrip("vV")
     asset_name = os.path.basename(str(info.full_asset_name or info.lite_asset_name or "").replace("\\", "/"))
-    if not ver or not asset_name:
-        return 0
+    if not ver or not asset_name or not _SAFE_VERSION_RE.fullmatch(ver) or not _SAFE_FILENAME_RE.fullmatch(asset_name):
+        return None
     root = Path(staging_root) if staging_root is not None else _default_staging_root()
-    part = root / f"v{ver}" / f"{asset_name}.part"
+    return root / f"v{ver}" / f"{asset_name}.part"
+
+
+def remove_partial_download(info: AppReleaseInfo | None, staging_root: Path | None = None) -> bool:
+    """Remove only the ``.part`` (+ ``.part.meta``) of ``info``'s release; other releases are untouched."""
+    part = _partial_download_path(info, staging_root)
+    if part is None:
+        return False
+    existed = part.exists() or part.is_symlink()
+    _remove_part_files(part)
+    return existed
+
+
+def _is_resumable_part(part: Path) -> bool:
+    """A ``.part`` is worth keeping across restarts only with complete, consistent metadata."""
+    try:
+        if part.is_symlink() or not part.is_file():
+            return False
+        size = int(part.stat().st_size)
+        meta = _read_part_meta(part)
+        total = int(meta.get("total_size") or 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    url = str(meta.get("url") or "").strip()
+    sha = str(meta.get("expected_sha256") or "").strip()
+    return bool(url and _SHA256_HEX_RE.fullmatch(sha) and 0 < size < total)
+
+
+def inspect_partial_download(info: AppReleaseInfo | None, staging_root: Path | None = None) -> int:
+    """Return byte count of an existing resumable ``.part`` file for ``info``, or 0 if none exists."""
+    part = _partial_download_path(info, staging_root)
+    if part is None:
+        return 0
     try:
         if not part.is_symlink() and part.is_file():
             sz = int(part.stat().st_size)
@@ -1237,17 +1268,15 @@ def _download_to_part_once(
                                 if saved_total > 0 and cr_total_int != saved_total:
                                     range_mismatch = True
 
+                    # A 206 is only appended when Content-Range proves it is exactly the missing tail.
+                    ref_total = cr_total_int or saved_total or expected_size
+                    if cr_span <= 0 or ref_total <= 0 or resume_offset + cr_span != ref_total:
+                        range_mismatch = True
                     if cl_raw:
                         if cl_val <= 0:
                             range_mismatch = True
-                        else:
-                            if cr_span > 0 and cl_val != cr_span:
-                                range_mismatch = True
-                            ref_total = cr_total_int or saved_total or expected_size
-                            if ref_total > 0 and (resume_offset + cl_val) != ref_total:
-                                range_mismatch = True
-                    elif cr_span <= 0:
-                        range_mismatch = True
+                        elif cr_span > 0 and cl_val != cr_span:
+                            range_mismatch = True
 
                     if etag_mismatch or range_mismatch:
                         log.info(
@@ -1380,6 +1409,9 @@ def _download_to_part_once(
                         raise AppUpdateError(
                             f"下载连接中断（已接收 {done} / {total or (resume_offset + expected_stream_bytes)} 字节）"
                         )
+                    if expected_stream_bytes <= 0 and total > 0 and done < total:
+                        # No length header: the release metadata still tells us the stream ended early.
+                        raise AppUpdateError(f"下载连接中断（已接收 {done} / {total} 字节）")
 
         if not restart_full_download:
             if callable(cancel_check) and cancel_check():
@@ -2729,6 +2761,18 @@ def cleanup_staging_leftovers(staging_root: Path | None = None, *, keep_exe: Pat
                         continue
                     except ValueError:
                         pass
+                keep_parts = [p for p in child.glob("*.part") if _is_resumable_part(p)]
+                if keep_parts:
+                    # An interrupted download survives restarts so it can resume; drop everything else.
+                    keep_names = {p.name for p in keep_parts} | {_part_meta_path(p).name for p in keep_parts}
+                    for entry in list(child.iterdir()):
+                        if entry.name in keep_names:
+                            continue
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                    continue
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 0 if child.exists() else 1
             elif child.is_file() and child.name.endswith(".part.meta"):

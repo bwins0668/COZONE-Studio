@@ -648,6 +648,25 @@ def normalize_epg_name(name: str) -> str:
     return text
 
 
+def _is_safe_substring_match(a: str, b: str) -> bool:
+    """True when the shorter normalized name occurs in the longer one without splitting a channel number.
+
+    Rejects e.g. ``cctv1`` inside ``cctv10``/``cctv13`` and ``cctv5`` inside ``cctv5+``.
+    """
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    start = long_.find(short)
+    while start >= 0:
+        end = start + len(short)
+        after_ok = end >= len(long_) or not (
+            short[-1].isdigit() and (long_[end].isdigit() or long_[end] == "+")
+        )
+        before_ok = start == 0 or not (short[0].isdigit() and long_[start - 1].isdigit())
+        if after_ok and before_ok:
+            return True
+        start = long_.find(short, start + 1)
+    return False
+
+
 def parse_xmltv_timestamp(value: str) -> float | None:
     """Parse XMLTV timestamp 'YYYYMMDDHHMMSS [+|-HH[:]MM|Z]' into UTC epoch seconds."""
     if not value:
@@ -1221,6 +1240,8 @@ class LiveEpgService:
         self._programmes: dict[str, list[EpgProgram]] = {}
         self._norm_index: dict[str, list[str]] = {}
         self._id_lower_index: dict[str, str] = {}
+        # Substring-fallback scan results per normalized name; cleared whenever indices rebuild.
+        self._substring_cache: dict[str, tuple[str, ...]] = {}
         self._feed_fetched_at: dict[str, float] = {}
         self._feed_statuses: dict[str, EpgFeedStatus] = {}
         self._last_refresh_report = EpgRefreshReport()
@@ -1279,6 +1300,7 @@ class LiveEpgService:
                     norm_idx.setdefault(norm, []).append(cid)
         self._norm_index = norm_idx
         self._id_lower_index = id_idx
+        self._substring_cache = {}
 
     def _load_cache(self) -> bool:
         if self._closed:
@@ -2185,11 +2207,18 @@ class LiveEpgService:
 
         # Fallback: safe substring match only for sufficiently specific names (>=4 chars)
         if len(norm) >= 4:
-            for key_norm, cids in self._norm_index.items():
-                if len(key_norm) >= 4 and (norm in key_norm or key_norm in norm):
-                    cid = _pick(cids)
-                    if cid:
-                        return cid
+            keys = self._substring_cache.get(norm)
+            if keys is None:
+                keys = tuple(
+                    key_norm
+                    for key_norm in self._norm_index
+                    if len(key_norm) >= 4 and _is_safe_substring_match(norm, key_norm)
+                )
+                self._substring_cache[norm] = keys
+            for key_norm in keys:
+                cid = _pick(self._norm_index.get(key_norm, []))
+                if cid:
+                    return cid
         return fallback_cid
 
     def get_snapshot(self, channel, *, now_ts: float | None = None) -> ChannelEpgSnapshot:

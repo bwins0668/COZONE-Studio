@@ -171,6 +171,7 @@ jobs:
             pip-win64-py312-
 
       - name: Verify Windows installer inputs
+        id: inputs
         shell: pwsh
         env:
           COZONE_NATIVE_SOURCES_URL: ${{ vars.COZONE_NATIVE_SOURCES_URL }}
@@ -187,18 +188,25 @@ jobs:
             # A repository-configured copy of the exact, immutable NOTICE source companion.
             Invoke-WebRequest -Uri $env:COZONE_NATIVE_SOURCES_URL -OutFile $target
           } else {
-            throw 'Set COZONE_NATIVE_SOURCES_URL to the HTTPS location of the pinned NOTICE source companion.'
+            # Without the pinned companion the installer cannot meet its NOTICE obligations; the Windows
+            # installer is then built and uploaded from the release machine instead, and macOS still publishes.
+            Write-Host '::warning::COZONE_NATIVE_SOURCES_URL is not set; skipping the CI Windows installer build.'
+            "available=false" >> $env:GITHUB_OUTPUT
+            exit 0
           }
           if ((Get-Item -LiteralPath $target).Length -ne $source.bytes -or
               (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $source.sha256) {
             throw 'NOTICE source companion failed integrity verification'
           }
+          "available=true" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows x64 Full installer
+        if: steps.inputs.outputs.available == 'true'
         run: |
           powershell -ExecutionPolicy Bypass -File build.ps1 -Full -OutRoot "${{ runner.temp }}\cozone-win"
 
       - name: Upload Windows x64 installer and checksum
+        if: steps.inputs.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: COZONE-win64-installer
@@ -211,7 +219,9 @@ jobs:
   publish-release:
     name: Publish Full Release Assets
     needs: [build-macos-dmg, publish-sha256sums, build-windows-full]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # A tag push and the matching "release published" event share one concurrency group, so the later run
+    # cancels the earlier one: whichever run survives must be able to publish.
+    if: (github.event_name == 'push' || github.event_name == 'release') && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -232,8 +242,6 @@ jobs:
           cd release-assets
           INSTALLER="COZONE-Setup-win64-${TAG_NAME}.exe"
           ASSETS=(
-            "$INSTALLER"
-            "SHA256SUMS-win64.txt"
             "COZONE-macos-arm64-${TAG_NAME}.dmg"
             "COZONE-macos-x86_64-${TAG_NAME}.dmg"
           )
@@ -243,10 +251,18 @@ jobs:
           if [[ -f "SHA256SUMS-macos.txt" && -s "SHA256SUMS-macos.txt" ]]; then
             ASSETS+=("SHA256SUMS-macos.txt")
           fi
-          digest="$(sha256sum "$INSTALLER" | cut -d' ' -f1)"
-          if [[ "$(tr -d '\r' < SHA256SUMS-win64.txt)" != "$digest  $INSTALLER" ]]; then
-            echo "Windows installer checksum or version mismatch" >&2
-            exit 1
+          # The Windows installer is optional here: when CI could not build it, the copy uploaded from the
+          # release machine is left untouched.
+          if [[ -e "$INSTALLER" || -e SHA256SUMS-win64.txt ]]; then
+            for asset in "$INSTALLER" SHA256SUMS-win64.txt; do
+              [[ -f "$asset" && -s "$asset" ]] || { echo "Missing release asset: $asset" >&2; exit 1; }
+            done
+            digest="$(sha256sum "$INSTALLER" | cut -d' ' -f1)"
+            if [[ "$(tr -d '\r' < SHA256SUMS-win64.txt)" != "$digest  $INSTALLER" ]]; then
+              echo "Windows installer checksum or version mismatch" >&2
+              exit 1
+            fi
+            ASSETS+=("$INSTALLER" "SHA256SUMS-win64.txt")
           fi
           printf 'Release assets (%s):\n' "${TAG_NAME}"
           ls -lh "${ASSETS[@]}"

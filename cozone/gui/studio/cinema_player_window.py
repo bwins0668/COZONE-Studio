@@ -463,7 +463,7 @@ class CinemaPlayerWindow(QWidget):
                         route_name=route.name,
                         episode_index=ep.index,
                         episode_name=ep.name,
-                        episode_url=ep.url,
+                        episode_url=str(getattr(player, "_cur_raw_url", "") or ep.url),
                         position_ms=pos_ms,
                         duration_ms=dur_ms,
                     )

@@ -31,13 +31,13 @@ from ...core.app_updater import (
     AppReleaseInfo,
     apply_staged_update,
     check_latest_release,
-    cleanup_partial_downloads,
     download_and_stage_release,
     inspect_partial_download,
     installer_ready,
     is_windows_setup,
     planned_update_target,
     prepare_gui_install,
+    remove_partial_download,
     start_gui_installer,
     use_gui_installer,
 )
@@ -60,6 +60,7 @@ _UPDATE_STAGES: tuple[tuple[str, str], ...] = (
     ("launch", "启动安装向导"),
 )
 _STAGE_INDEX: dict[str, int] = {key: idx for idx, (key, _label) in enumerate(_UPDATE_STAGES)}
+_PROGRESS_INTERVAL_S = 0.1  # at most ~10 queued progress updates per second
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，关闭窗口将立即取消并清理临时文件。"
 _NON_RESUMABLE_ERR_TOKENS = (
     "SHA-256",
@@ -276,8 +277,8 @@ class _CheckWorker(QThread):
 class _ApplyWorker(QThread):
     """Downloads and verifies the platform installer outside the UI thread."""
 
-    progress = Signal(int, str, int, int)
-    resumed = Signal(int, int)
+    progress = Signal(int, str, "qint64", "qint64")  # installers may exceed 2 GiB
+    resumed = Signal("qint64", "qint64")
     sha256_ready = Signal(str)
     staged = Signal(object)
     failed = Signal(str)
@@ -297,22 +298,38 @@ class _ApplyWorker(QThread):
         self._proxy = proxy
         self._cancel_event = cancel_event or threading.Event()
         self._staging_root = staging_root
+        self._last_progress: tuple[float, str] | None = None
 
     def _is_cancelled(self) -> bool:
         return self._cancel_event.is_set() or self.isInterruptionRequested()
 
-    def run(self) -> None:
+    def _emit_progress(self, pct: int, msg: str, done_b: int, total_b: int) -> None:
+        """Coalesce per-chunk bursts: emit on a new message, on completion, or every interval."""
         if self._is_cancelled():
-            cleanup_partial_downloads(self._staging_root)
+            return
+        now = time.monotonic()
+        last = self._last_progress
+        complete = int(pct) >= 100 or (int(total_b) > 0 and int(done_b) >= int(total_b))
+        if (
+            last is None
+            or msg != last[1]
+            or complete
+            or now - last[0] >= _PROGRESS_INTERVAL_S
+        ):
+            self._last_progress = (now, msg)
+            self.progress.emit(pct, msg, done_b, total_b)
+
+    def run(self) -> None:
+        self._last_progress = None
+        if self._is_cancelled():
+            remove_partial_download(self._info, self._staging_root)
             return
         try:
             staged_dir = download_and_stage_release(
                 self._info,
                 variant=self._variant,
                 proxy=self._proxy,
-                progress_cb=lambda pct, msg, done_b, total_b: (
-                    None if self._is_cancelled() else self.progress.emit(pct, msg, done_b, total_b)
-                ),
+                progress_cb=self._emit_progress,
                 cancel_check=self._is_cancelled,
                 staging_root=self._staging_root,
                 sha256_cb=lambda digest: (
@@ -326,12 +343,12 @@ class _ApplyWorker(QThread):
                 self.staged.emit(staged_dir)
         except Exception as exc:  # noqa: BLE001
             if self._is_cancelled():
-                cleanup_partial_downloads(self._staging_root)
+                remove_partial_download(self._info, self._staging_root)
             else:
                 self.failed.emit(str(exc))
         finally:
             if self._is_cancelled():
-                cleanup_partial_downloads(self._staging_root)
+                remove_partial_download(self._info, self._staging_root)
 
 
 class AppUpdateDialog(QDialog):
@@ -1094,7 +1111,8 @@ class AppUpdateDialog(QDialog):
         self._cancel_event.set()
         if was_running:
             self._detach_worker()
-        cleanup_partial_downloads(self._staging_root)
+        if was_applying:
+            remove_partial_download(self._info, self._staging_root)
         self._resumed_offset_bytes = 0
         self._speed_tracker.reset(0)
         self._sha256_verified = False
@@ -1129,8 +1147,15 @@ class AppUpdateDialog(QDialog):
         self.status_label.setText("检查更新未完成，请查看下方诊断信息。")
         self._set_error_diagnostics("检查失败诊断", msg)
 
-    def _on_sha256_ready(self, digest: str) -> None:
+    def _is_stale_signal(self) -> bool:
+        """A queued signal from a detached/previous worker must not touch the current attempt."""
         if self._closed or self._cancel_event.is_set():
+            return True
+        sender = self.sender()
+        return sender is not None and sender is not self._worker
+
+    def _on_sha256_ready(self, digest: str) -> None:
+        if self._is_stale_signal():
             return
         clean = str(digest or "").strip()
         if clean:
@@ -1138,7 +1163,7 @@ class AppUpdateDialog(QDialog):
             self._update_sha256_display()
 
     def _on_resumed(self, offset_bytes: int, total_bytes: int) -> None:
-        if self._closed or self._cancel_event.is_set():
+        if self._is_stale_signal():
             return
         self._resumed_offset_bytes = max(0, int(offset_bytes or 0))
         self._speed_tracker.reset(self._resumed_offset_bytes)
@@ -1154,7 +1179,7 @@ class AppUpdateDialog(QDialog):
                 self.status_label.setText(f"已续传 {_fmt_size(self._resumed_offset_bytes)}")
 
     def _on_progress(self, pct: int, msg: str, done_bytes: int, total_bytes: int) -> None:
-        if self._closed or self._cancel_event.is_set():
+        if self._is_stale_signal():
             return
         val = max(0, min(100, int(pct)))
         text_msg = str(msg or "")
@@ -1172,17 +1197,24 @@ class AppUpdateDialog(QDialog):
         if not is_verifying and not is_launching and done_bytes > 0:
             metrics = self._speed_tracker.format_metrics(done_bytes, total_bytes)
         suffix = f" · {metrics}" if metrics else ""
-        is_resuming = self._resumed_offset_bytes > 0 or ("续传" in text_msg)
-        if is_verifying:
+        # The core labels every chunk with the actual mode, so a server that ignored the Range
+        # request ("正在下载" after a resume) means the download restarted from zero.
+        is_resuming = "续传" in text_msg
+        if not is_verifying and not is_launching and done_bytes > 0 and not is_resuming:
+            if self._resumed_offset_bytes > 0:
+                self._resumed_offset_bytes = 0
+                self.latest_badge.set_badge("下载中", "accent")
+        byte_pct = max(0, min(100, int(done_bytes * 100 / total_bytes))) if total_bytes > 0 else val
+        if is_verifying or is_launching:
             self.status_label.setText(f"{text_msg} ({val}%)")
         elif is_resuming and total_bytes > 0 and done_bytes > 0:
             self.latest_badge.set_badge("断点续传", "accent")
             self.status_label.setText(
-                f"已续传 {_fmt_size(done_bytes)} / 总计 {_fmt_size(total_bytes)} ({val}%){suffix}"
+                f"已续传 {_fmt_size(done_bytes)} / 总计 {_fmt_size(total_bytes)} ({byte_pct}%){suffix}"
             )
         elif total_bytes > 0 and done_bytes > 0:
             self.status_label.setText(
-                f"{text_msg} {val}% ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)}){suffix}"
+                f"{text_msg} {byte_pct}% ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)}){suffix}"
             )
         elif text_msg:
             self.status_label.setText(f"{text_msg} ({val}%)")
@@ -1327,12 +1359,12 @@ class AppUpdateDialog(QDialog):
         self._finish_and_quit()
 
     def _on_apply_failed(self, msg: str) -> None:
-        if self._closed or self._cancel_event.is_set():
+        if self._is_stale_signal():
             return
         err_text = str(msg or "")
         is_integrity_err = any(tok in err_text for tok in _NON_RESUMABLE_ERR_TOKENS)
         if is_integrity_err:
-            cleanup_partial_downloads(self._staging_root)
+            remove_partial_download(self._info, self._staging_root)
         part_bytes = 0 if is_integrity_err else inspect_partial_download(self._info, self._staging_root)
         self._last_apply_failed = True
         self._sha256_verified = False
@@ -1343,6 +1375,9 @@ class AppUpdateDialog(QDialog):
             self.sha256_badge.setVisible(True)
         else:
             self._sync_sha256_badge()
+            # The worker has not finished yet, but this attempt is over: no longer "下载校验中".
+            self.sha256_badge.set_badge("待校验", "muted")
+            self.sha256_badge.setVisible(True)
         if part_bytes > 0:
             total_b = int(getattr(self._info, "full_asset_size", 0) or 0)
             tot_txt = f" / 总计 {_fmt_size(total_b)}" if total_b > 0 else ""
@@ -1351,7 +1386,7 @@ class AppUpdateDialog(QDialog):
             )
         else:
             if not is_integrity_err:
-                cleanup_partial_downloads(self._staging_root)
+                remove_partial_download(self._info, self._staging_root)
             self._resumed_offset_bytes = 0
             self.status_label.setText("下载或校验失败，已清理临时文件，可点击「重试下载」。")
         self._set_error_diagnostics("下载 / 校验失败诊断", msg)
@@ -1387,10 +1422,14 @@ class AppUpdateDialog(QDialog):
                 proc.kill()
             except OSError:
                 pass
+        was_applying = self._applying()
         self._cancel_event.set()
         if self._running():
             self._detach_worker()
-        cleanup_partial_downloads(self._staging_root)
+        if was_applying:
+            # Cancelling a running download discards it; closing an idle dialog ("稍后") keeps
+            # an interrupted download so it can resume next time.
+            remove_partial_download(self._info, self._staging_root)
 
     def done(self, result: int) -> None:  # noqa: N802
         if self._worker_mode == "handoff":

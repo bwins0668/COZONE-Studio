@@ -67,7 +67,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QStyle,
     QStyledItemDelegate,
+    QStyleOptionSlider,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -1959,6 +1961,37 @@ class _HiFiVisualizer(QWidget):
         p.end()
 
 
+class _SeekSlider(QSlider):
+    """Progress slider whose groove clicks jump to the clicked point and whose keyboard
+    steps commit a seek; handle drags still commit once on release."""
+
+    seek_requested = Signal(int)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            style = self.style()
+            handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            pt = event.position().toPoint()
+            if not handle.contains(pt):
+                groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+                span = max(1, groove.width() - handle.width())
+                x = pt.x() - groove.x() - handle.width() // 2
+                val = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), x, span, opt.upsideDown)
+                self.setValue(val)
+                self.seek_requested.emit(self.value())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        before = self.value()
+        super().keyPressEvent(event)
+        if self.value() != before and not self.isSliderDown():
+            self.seek_requested.emit(self.value())
+
+
 class MusicHubPage(QWidget):
     """Music workspace for streaming, CNHiFi, playback and the local library."""
 
@@ -2634,13 +2667,21 @@ class MusicHubPage(QWidget):
             not self.is_playing()
             and (
                 (not cur.url and not cur.local_path and (cur.free_track is not None or cur.cnhifi_ref is not None))
-                or (getattr(self, "_restored_unloaded", False) and self._player is None and (bool(cur.local_path) or bool(cur.url)))
+                or (
+                    getattr(self, "_restored_unloaded", False)
+                    and (self._player is None or not self._active_media_source_key)
+                    and (bool(cur.local_path) or bool(cur.url))
+                )
             )
         )
         if needs_initial_load:
             self._play_queue_index(idx)
             return
         if self._hifi_active and self._hifi_controller is not None:
+            if not self._hifi_controller_is_playing() and not bool(getattr(self._hifi_controller, "active", True)):
+                # The HiFi session ended (track finished / torn down): resume() would be a no-op.
+                self._play_queue_index(idx)
+                return
             try:
                 if self._hifi_controller_is_playing():
                     self._user_paused_or_stopped = True
@@ -5627,10 +5668,11 @@ class MusicHubPage(QWidget):
         pos_lbl = QLabel("0:00", parent)
         pos_lbl.setFont(mono_font(7.8))
         pos_lbl.setProperty("role", "muted")
-        slider = QSlider(Qt.Horizontal, parent)
+        slider = _SeekSlider(Qt.Horizontal, parent)
         slider.setRange(0, 1000)
         slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         slider.sliderReleased.connect(on_released)
+        slider.seek_requested.connect(self._seek_to_slider_value)
         dur_lbl = QLabel("0:00", parent)
         dur_lbl.setFont(mono_font(7.8))
         dur_lbl.setProperty("role", "muted")
@@ -5868,11 +5910,8 @@ class MusicHubPage(QWidget):
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
         release_media_focus("music")
-        if self._player is not None:
-            try:
-                self._player.stop()
-            except Exception:
-                pass
+        self._reset_playback_progress_ui(None, stop_backends=True, standby_text="HiFi 待机")
+        self._pending_seek_ms = 0
         self._queue = valid_tracks
         self._queue_index = max(0, min(old_idx if old_idx >= 0 else 0, len(valid_tracks) - 1))
         self._active_media_source_key = ""
@@ -5891,11 +5930,9 @@ class MusicHubPage(QWidget):
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
         release_media_focus("music")
-        if self._player is not None:
-            try:
-                self._player.stop()
-            except Exception:
-                pass
+        # Stops HiFi and Qt, zeroes progress/duration and ignores stale backend signals until next load.
+        self._reset_playback_progress_ui(None, stop_backends=True, standby_text="HiFi 待机")
+        self._pending_seek_ms = 0
         self._queue.clear()
         self._queue_index = -1
         self._active_media_source_key = ""
@@ -7247,7 +7284,7 @@ class MusicHubPage(QWidget):
 
         start_ms = max(0, int(tr.cue_start_ms or 0))
         is_in_place_cue = False
-        if tr.cue_path and self._player is not None and self._active_media_source_key:
+        if tr.cue_path and self._player is not None and self._active_media_source_key and not self._hifi_active:
             cand_key = ""
             if tr.local_path:
                 cand_key = f"file:{Path(tr.local_path).resolve()}"
@@ -7300,6 +7337,8 @@ class MusicHubPage(QWidget):
 
     def _try_cue_in_place_seek(self, tr: _MusicQueueTrack, src_key: str, start_ms: int) -> bool:
         if not (tr.cue_path and self._player is not None and self._active_media_source_key == src_key):
+            return False
+        if self._hifi_active:
             return False
         self._user_paused_or_stopped = False
         self._stopped_naturally = False
@@ -7597,6 +7636,7 @@ class MusicHubPage(QWidget):
         source_key: str = "",
         force_hifi: bool = False,
         headers: dict[str, str] | None = None,
+        allow_hifi: bool = True,
     ) -> None:
         self._awaiting_media_load = False
         self._pending_seek_ms = max(0, int(resume_ms or 0))
@@ -7631,7 +7671,7 @@ class MusicHubPage(QWidget):
             self._start_stream_header_probe(cur_tr, qurl)
 
         # Route through HiFiPlaybackController (WASAPI Exclusive / DoP / Shared HiFi + DSP) when eligible
-        if cur_tr is not None and self._should_use_hifi_engine(cur_tr, qurl, force_hifi=force_hifi):
+        if allow_hifi and cur_tr is not None and self._should_use_hifi_engine(cur_tr, qurl, force_hifi=force_hifi):
             if self._try_play_via_hifi_engine(
                 cur_tr,
                 qurl,
@@ -7854,8 +7894,7 @@ class MusicHubPage(QWidget):
                 it.setData(Qt.UserRole, ts_ms)
                 it.setToolTip(f"跳转 {fmt_ms(ts_ms)}")
                 self.lrc_list.addItem(it)
-            raw_pos = self._player.position() if self._player is not None else 0
-            rel_pos = self._relative_track_pos_ms(raw_pos)
+            rel_pos = self._relative_track_pos_ms(self._current_absolute_position_ms())
             idx = active_lrc_index(self._lrc_lines, max(0, rel_pos - self._lrc_offset_ms))
             if idx < 0:
                 idx = 0
@@ -7900,12 +7939,10 @@ class MusicHubPage(QWidget):
                 self.stage_pos_slider.setValue(sval)
 
         self._last_lyric_seek_ms = target_abs
-        if self._player is not None:
-            try:
-                self._player.setPosition(target_abs)
-            except Exception:
+        try:
+            if not self._seek_absolute_ms(target_abs):
                 self._pending_seek_ms = target_abs
-        else:
+        except Exception:
             self._pending_seek_ms = target_abs
         self.lyric_seeked.emit(target_abs)
         if dur > 0:
@@ -7932,8 +7969,7 @@ class MusicHubPage(QWidget):
             secs = self._lrc_offset_ms / 1000.0
             self.lrc_offset_lbl.setText(f"{secs:+.1f}s" if self._lrc_offset_ms else "0.0s")
         if self._lrc_lines:
-            raw_pos = self._player.position() if self._player is not None else 0
-            rel_pos = self._relative_track_pos_ms(raw_pos)
+            rel_pos = self._relative_track_pos_ms(self._current_absolute_position_ms())
             idx = active_lrc_index(self._lrc_lines, max(0, rel_pos - self._lrc_offset_ms))
             if idx >= 0:
                 self._active_lrc_idx = idx
@@ -8103,6 +8139,8 @@ class MusicHubPage(QWidget):
         self.music_state_changed.emit()
 
     def _on_playback_state_changed(self, state) -> None:
+        if self._hifi_active:
+            return
         mm = multimedia()
         if mm is None:
             return
@@ -8123,7 +8161,7 @@ class MusicHubPage(QWidget):
         self._set_playing_ui(playing)
 
     def _on_media_status_changed(self, status) -> None:
-        if self._player is None:
+        if self._player is None or self._hifi_active:
             return
         mm = multimedia()
         if mm is None:
@@ -8168,6 +8206,8 @@ class MusicHubPage(QWidget):
                 self.next_track()
 
     def _on_player_error(self, _error, error_string: str = "") -> None:
+        if self._hifi_active:
+            return
         if not self._user_paused_or_stopped and 0 <= self._queue_index < len(self._queue):
             tr = self._queue[self._queue_index]
             pos_ms = self._player.position() if self._player is not None else 0
@@ -8230,8 +8270,54 @@ class MusicHubPage(QWidget):
             return self._queue[self._queue_index]
         return None
 
+    def _hifi_clock_active(self) -> bool:
+        return bool(self._hifi_active and self._hifi_controller is not None)
+
+    def _hifi_reported_ms(self, attr: str) -> int:
+        try:
+            return max(0, int(getattr(self._hifi_controller, attr, 0) or 0))
+        except Exception:
+            return 0
+
+    def _cue_base_ms(self, tr: _MusicQueueTrack | None = None) -> int:
+        tr = tr if tr is not None else self._active_track()
+        return max(0, int(tr.cue_start_ms or 0)) if tr is not None else 0
+
+    def _current_absolute_position_ms(self) -> int:
+        """Absolute file position; the HiFi controller reports CUE-relative time."""
+        if self._hifi_clock_active():
+            return self._cue_base_ms() + self._hifi_reported_ms("position_ms")
+        if self._player is not None:
+            try:
+                return max(0, int(self._player.position() or 0))
+            except Exception:
+                return 0
+        return 0
+
+    def _seek_absolute_ms(self, target_abs: int) -> bool:
+        """Seek the active backend to an absolute file position."""
+        target_abs = max(0, int(target_abs))
+        if self._hifi_clock_active():
+            try:
+                self._hifi_controller.seek_ms(max(0, target_abs - self._cue_base_ms()))
+                return True
+            except Exception:
+                pass
+        if self._player is None:
+            return False
+        self._player.setPosition(target_abs)
+        return True
+
     def _effective_duration_ms(self) -> int:
         tr = self._active_track()
+        if self._hifi_clock_active():
+            # HiFi duration is already the (CUE-sliced) track length; never mix in the idle Qt player.
+            mp_dur = 0 if self._awaiting_media_load else self._hifi_reported_ms("duration_ms")
+            if tr is not None and tr.cue_end_ms > tr.cue_start_ms:
+                return int(tr.cue_end_ms - tr.cue_start_ms)
+            if mp_dur > 0:
+                return mp_dur
+            return int(tr.duration_s) * 1000 if (tr is not None and tr.duration_s > 0) else 0
         mp_dur = (
             int(self._player.duration() or 0)
             if (self._player is not None and not self._awaiting_media_load)
@@ -8257,6 +8343,13 @@ class MusicHubPage(QWidget):
         return max(0, int(pos_ms))
 
     def _on_position_changed(self, pos_ms: int) -> None:
+        # Qt player slot: an idle/paused Qt backend must not drive the UI while HiFi owns playback.
+        if self._hifi_active:
+            return
+        self._apply_position_ms(pos_ms)
+
+    def _apply_position_ms(self, pos_ms: int) -> None:
+        """Update progress UI from an absolute file position (CUE offset included)."""
         if self._awaiting_media_load:
             return
         tr = self._active_track()
@@ -8300,9 +8393,10 @@ class MusicHubPage(QWidget):
         if dur > 0:
             self._maybe_prefetch_next_track(rel_pos, dur)
 
-        # Auto-advance virtual CUE chapter at end_ms
+        # Auto-advance virtual CUE chapter at end_ms (HiFi slices end_ms itself and emits track_finished)
         if (
             tr is not None
+            and not self._hifi_active
             and tr.cue_end_ms > tr.cue_start_ms
             and self._playing_flag
             and not self._seeking
@@ -8329,6 +8423,11 @@ class MusicHubPage(QWidget):
                     self._set_playing_ui(False)
 
     def _on_duration_changed(self, dur_ms: int) -> None:
+        if self._hifi_active:
+            return
+        self._apply_duration_ms(dur_ms)
+
+    def _apply_duration_ms(self, dur_ms: int) -> None:
         if self._awaiting_media_load:
             return
         eff_dur = self._effective_duration_ms()
@@ -8337,7 +8436,7 @@ class MusicHubPage(QWidget):
         self.dur_lbl.setText(dur_txt)
         if hasattr(self, "stage_dur_lbl"):
             self.stage_dur_lbl.setText(dur_txt)
-        if self._pending_seek_ms > 0 and dur_ms > 0 and self._player is not None:
+        if self._pending_seek_ms > 0 and dur_ms > 0 and self._player is not None and not self._hifi_active:
             target = min(self._pending_seek_ms, max(0, dur_ms - 500))
             self._pending_seek_ms = 0
             try:
@@ -8349,18 +8448,8 @@ class MusicHubPage(QWidget):
         dur = self._effective_duration_ms()
         if dur <= 0:
             return
-        tr = self._active_track()
-        base = max(0, int(tr.cue_start_ms or 0)) if (tr is not None and (tr.cue_path or tr.cue_start_ms > 0)) else 0
-        target = base + int(round((max(0, min(1000, int(slider_val))) / 1000.0) * dur))
-        if self._hifi_active and self._hifi_controller is not None:
-            try:
-                self._hifi_controller.seek_ms(target)
-                return
-            except Exception:
-                pass
-        if self._player is None:
-            return
-        self._player.setPosition(target)
+        target = self._cue_base_ms() + int(round((max(0, min(1000, int(slider_val))) / 1000.0) * dur))
+        self._seek_absolute_ms(target)
 
     def _on_seek_released(self) -> None:
         self._seeking = False
@@ -8373,21 +8462,20 @@ class MusicHubPage(QWidget):
 
     def _on_volume_changed(self, val: int) -> None:
         norm_vol = max(0.0, min(1.0, val / 100.0))
-        if val > 0 and self._muted:
+        unmute = val > 0 and self.is_muted()
+        if unmute:
             self._muted = False
-            if self._audio_output is not None and hasattr(self._audio_output, "setMuted"):
-                try:
-                    self._audio_output.setMuted(False)
-                except Exception:
-                    pass
         if self._hifi_controller is not None:
             try:
-                self._hifi_controller.set_volume(norm_vol)
+                self._hifi_controller.set_volume(norm_vol if (unmute or not self.is_muted()) else 0.0)
             except Exception:
                 pass
         if self._audio_output is not None:
             try:
+                # Set the new gain first, then unmute, so the old gain is never audible.
                 self._audio_output.setVolume(norm_vol)
+                if unmute and hasattr(self._audio_output, "setMuted"):
+                    self._audio_output.setMuted(False)
             except Exception:
                 pass
 
@@ -9630,13 +9718,16 @@ class MusicHubPage(QWidget):
                 eff_headers = dict(headers)
             elif isinstance(getattr(tr, "http_headers", None), dict) and tr.http_headers:
                 eff_headers = dict(tr.http_headers)
+            cue_start = max(0, int(tr.cue_start_ms or 0))
             src = HiFiTrackSource(
                 source_uri=uri,
-                sample_rate=max(44100, int(tr.sample_rate or 44100)),
-                bit_depth=max(16, int(tr.bit_depth or 16)),
+                # 0 = unknown: let the pipeline probe the file instead of claiming 44.1k/16.
+                sample_rate=max(0, int(tr.sample_rate or 0)),
+                bit_depth=max(0, int(tr.bit_depth or 0)),
                 channels=2,
                 duration_ms=max(0, int(tr.duration_s or 0) * 1000),
-                start_ms=max(int(tr.cue_start_ms or 0), int(resume_ms or 0)),
+                # Keep the controller clock anchored at the CUE start; resume via seek below.
+                start_ms=cue_start,
                 end_ms=max(0, int(tr.cue_end_ms or 0)),
                 is_dsd=bool(tr.is_dsd or str(tr.codec or "").upper() == "DSD"),
                 http_headers=eff_headers,
@@ -9645,6 +9736,9 @@ class MusicHubPage(QWidget):
             ok = bool(ctrl.play_source(src))
             if not ok:
                 return False
+            resume_rel = max(0, int(resume_ms or 0)) - cue_start
+            if resume_rel > 0:
+                ctrl.seek_ms(resume_rel)
             if self._player is not None:
                 try:
                     self._player.pause()
@@ -9663,11 +9757,12 @@ class MusicHubPage(QWidget):
 
     def _on_hifi_position_changed(self, pos_ms: int) -> None:
         if self._hifi_active:
-            self._on_position_changed(pos_ms)
+            # HiFi reports time relative to the CUE start; the shared UI path expects absolute.
+            self._apply_position_ms(self._cue_base_ms() + max(0, int(pos_ms or 0)))
 
     def _on_hifi_duration_changed(self, dur_ms: int) -> None:
         if self._hifi_active:
-            self._on_duration_changed(dur_ms)
+            self._apply_duration_ms(dur_ms)
 
     def _on_hifi_state_changed(self, state: str) -> None:
         if not self._hifi_active:
@@ -9709,12 +9804,19 @@ class MusicHubPage(QWidget):
     def _on_hifi_error_occurred(self, err_msg: str) -> None:
         if not self._hifi_active:
             return
+        # Resume where HiFi actually was (absolute file time), not at the furthest point ever played.
+        resume_abs = self._current_absolute_position_ms()
         self._hifi_active = False
         self._hifi_telemetry["fallback_reason"] = _clean_playback_error(err_msg, fallback="已回退兼容播放")
         tr = self._active_track()
         if tr is not None and (tr.local_path or tr.url):
             qurl = QUrl.fromLocalFile(tr.local_path) if tr.local_path else QUrl(tr.url)
-            self._start_media_source(qurl, resume_ms=self._track_max_played_ms, autoplay=True, force_hifi=False)
+            self._start_media_source(
+                qurl,
+                resume_ms=resume_abs,
+                autoplay=not self._user_paused_or_stopped,
+                allow_hifi=False,
+            )
             return
         self._set_hifi_pill_standby("HiFi 待机", error=True)
 

@@ -345,6 +345,96 @@ def match_episode_index(
     return max(0, min(int(fallback_idx), len(episodes) - 1))
 
 
+def find_episode_index(episodes: tuple[PlayEpisode, ...], current_ep: PlayEpisode | None) -> int | None:
+    """Like :func:`match_episode_index` but returns ``None`` when the route lacks that episode."""
+    if not episodes or current_ep is None:
+        return None
+    cur_name = str(current_ep.name or "").strip().lower()
+    want_num = extract_episode_number(current_ep.name)
+    for idx, ep in enumerate(episodes):
+        if cur_name and ep.name.strip().lower() == cur_name:
+            return idx
+    if want_num is not None:
+        for idx, ep in enumerate(episodes):
+            if extract_episode_number(ep.name) == want_num:
+                return idx
+    return None
+
+
+def rank_backup_routes(
+    routes: tuple[PlayRoute, ...],
+    current_ep: PlayEpisode | None,
+    *,
+    exclude=(),
+    fallback_idx: int = 0,
+    single_feature: bool = False,
+) -> list[tuple[int, int]]:
+    """Backup ``(route_idx, episode_idx)`` candidates, fastest measured latency first.
+
+    Routes that do not carry the episode being watched are skipped (never silently fall back to a
+    different episode). Only when the current episode has no identifiable label/number, or when
+    playing a single-file feature (``single_feature``), positional fallback is used.
+    """
+    identifiable = current_ep is not None and extract_episode_number(current_ep.name) is not None
+    ranked: list[tuple[tuple[int, int, int], int, int]] = []
+    for idx, rt in enumerate(routes):
+        if idx in exclude or not rt.episodes:
+            continue
+        ep_idx = find_episode_index(rt.episodes, current_ep)
+        if ep_idx is None:
+            if identifiable and not (single_feature and len(rt.episodes) == 1):
+                continue
+            ep_idx = match_episode_index(rt.episodes, current_ep, fallback_idx=fallback_idx)
+        lat = int(getattr(rt, "latency_ms", 0) or 0)
+        prio = (0, lat, idx) if lat > 0 else (1, 0, idx)
+        ranked.append((prio, idx, ep_idx))
+    ranked.sort(key=lambda entry: entry[0])
+    return [(idx, ep_idx) for _prio, idx, ep_idx in ranked]
+
+
+def adjacent_episode_index(episodes: tuple[PlayEpisode, ...], cur_idx: int, step: int) -> int | None:
+    """Chronological next (``step=1``) / previous (``step=-1``) episode index; never wraps around.
+
+    Numbered episodes are ordered by episode number regardless of list order. Positional
+    neighbours are only used for unnumbered entries (or when the current one is unnumbered).
+    """
+    eps = episodes
+    if not eps or not (0 <= cur_idx < len(eps)):
+        return None
+    cur_num = extract_episode_number(eps[cur_idx].name)
+    if cur_num is not None:
+        best_idx: int | None = None
+        best_num: int | None = None
+        for idx, ep in enumerate(eps):
+            n = extract_episode_number(ep.name)
+            if n is None or idx == cur_idx or (n - cur_num) * step <= 0:
+                continue
+            if best_num is None or abs(n - cur_num) < abs(best_num - cur_num):
+                best_num = n
+                best_idx = idx
+        if best_idx is not None:
+            return best_idx
+        first_n = extract_episode_number(eps[0].name)
+        last_n = extract_episode_number(eps[-1].name)
+        direction = -step if (first_n is not None and last_n is not None and first_n > last_n) else step
+        nb = cur_idx + direction
+        if 0 <= nb < len(eps) and extract_episode_number(eps[nb].name) is None:
+            return nb
+        return None
+    nb = cur_idx + step
+    return nb if 0 <= nb < len(eps) else None
+
+
+def chronological_episode_indices(episodes: tuple[PlayEpisode, ...], start_idx: int) -> list[int]:
+    """Indices from ``start_idx`` onward in chronological (episode-number) order."""
+    out: list[int] = []
+    idx: int | None = start_idx if 0 <= start_idx < len(episodes) else None
+    while idx is not None and idx not in out:
+        out.append(idx)
+        idx = adjacent_episode_index(episodes, idx, 1)
+    return out
+
+
 def detect_quality_badge(text: str) -> tuple[int, str]:
     """Classify stream quality rank & short display badge (4K > 蓝光 > 1080P > HD > 720P > TC)."""
     s = str(text or "").upper()

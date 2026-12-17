@@ -1402,7 +1402,7 @@ def _seed_staged_db_from_existing(target_db: Path, staged_db: Path) -> None:
         dst_conn = sqlite3.connect(str(staged_db), timeout=5.0)
         _sql_exec_close(dst_conn, f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
         src_conn.backup(dst_conn)
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
         if dst_conn is not None:
             try:
                 dst_conn.close()
@@ -1414,6 +1414,9 @@ def _seed_staged_db_from_existing(target_db: Path, staged_db: Path) -> None:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
+        # Never fall back to an empty staged DB: committing it would replace (and
+        # effectively wipe) the user's existing database.
+        raise OSError(f"无法读取现有数据库，已中止恢复以免覆盖 ({target_db.name}): {exc}") from exc
     finally:
         if dst_conn is not None:
             try:
@@ -1488,30 +1491,40 @@ class _RollbackRecord:
 
 
 def _restore_file_from_backup(backup_path: Path, dst: Path) -> None:
+    # Atomic only: a truncating rewrite could leave ``dst`` half-written, and the
+    # snapshot must stay intact whenever the restore does not fully succeed.
+    os.replace(backup_path, dst)
+
+
+def _restore_or_unlink(snap: Path | None, dst: Path) -> bool:
+    """Roll ``dst`` back to ``snap`` (or remove it if it did not exist). Returns success."""
     try:
-        os.replace(backup_path, dst)
-        return
-    except OSError:
-        pass
-    data = backup_path.read_bytes()
-    with open(dst, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        _durable._sync(fh.fileno())
-
-
-def _restore_or_unlink(snap: Path | None, dst: Path) -> None:
-    if snap is not None and snap.is_file():
-        try:
+        if snap is not None and snap.is_file():
             _restore_file_from_backup(snap, dst)
-        except OSError:
-            pass
-    else:
-        try:
-            if os.path.lexists(dst):
-                os.unlink(dst)
-        except OSError:
-            pass
+        elif snap is None and os.path.lexists(dst):
+            os.unlink(dst)
+    except OSError:
+        return False
+    return True
+
+
+class _RollbackIncompleteError(OSError):
+    """Commit failed and at least one original could not be put back; snapshots were kept."""
+
+    def __init__(self, message: str, *, retained_dir: Path, inside_stage: bool) -> None:
+        super().__init__(message)
+        self.retained_dir = retained_dir
+        self.inside_stage = inside_stage
+
+
+def _retain_rollback_dir(rollback_dir: Path) -> tuple[Path, bool]:
+    """Move the rollback snapshots out of the (soon deleted) stage dir. Returns (dir, still_inside_stage)."""
+    target = rollback_dir.parent.parent / f".restore-rollback.{time.strftime('%Y%m%d-%H%M%S')}.{secrets.token_hex(4)}"
+    try:
+        os.rename(rollback_dir, target)
+        return target, False
+    except OSError:
+        return rollback_dir, True
 
 
 def _run_staged_import(
@@ -1522,17 +1535,26 @@ def _run_staged_import(
     _reject_reparse_path(root, context=context)
     root.mkdir(parents=True, exist_ok=True)
     stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    keep_stage = False
     try:
         count, staged = stage_fn(stage_dir)
         if staged:
             _commit_staged_targets(staged, stage_dir / "_rollback")
         return count
+    except _RollbackIncompleteError as exc:
+        keep_stage = exc.inside_stage
+        raise
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not keep_stage:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path) -> None:
-    """Atomically commit staged JSON and SQLite DB files with full rollback (including WAL/SHM sidecars)."""
+    """Atomically commit staged JSON and SQLite DB files with full rollback (including WAL/SHM sidecars).
+
+    If the rollback itself cannot put an original back, the snapshots are retained on
+    disk and :class:`_RollbackIncompleteError` names their location.
+    """
     rollback_dir.mkdir(parents=True, exist_ok=True)
     committed: list[_RollbackRecord] = []
     try:
@@ -1579,27 +1601,37 @@ def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path
                 if item.keep_bak and os.path.lexists(dst):
                     _durable._keep_backup(dst, 0)
                 _durable._replace(item.stage_path, dst, _durable.GUI_RETRIES, _durable.GUI_MAX_WAIT)
-    except BaseException:
+    except BaseException as exc:
+        failed: list[str] = []
         for rec in reversed(committed):
             if rec.kind == "db":
+                ok = True
                 for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
                     cur_p = Path(f"{rec.dst}{suf}")
                     try:
                         if os.path.lexists(cur_p):
                             os.unlink(cur_p)
                     except OSError:
-                        pass
+                        if rec.backups.get(suf) is not None:
+                            ok = False
                 for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
                     snap_p = rec.backups.get(suf)
-                    cur_p = Path(f"{rec.dst}{suf}")
-                    if snap_p is not None and snap_p.is_file():
-                        try:
-                            _restore_file_from_backup(snap_p, cur_p)
-                        except OSError:
-                            pass
+                    if snap_p is not None and not _restore_or_unlink(snap_p, Path(f"{rec.dst}{suf}")):
+                        ok = False
+                if not ok:
+                    failed.append(rec.dst.name)
             else:
-                _restore_or_unlink(rec.backups.get(""), rec.dst)
-                _restore_or_unlink(rec.backups.get(_durable.BAK_SUFFIX), _durable.bak_path(rec.dst))
+                ok_main = _restore_or_unlink(rec.backups.get(""), rec.dst)
+                ok_bak = _restore_or_unlink(rec.backups.get(_durable.BAK_SUFFIX), _durable.bak_path(rec.dst))
+                if not (ok_main and ok_bak):
+                    failed.append(rec.dst.name)
+        if failed:
+            retained, inside_stage = _retain_rollback_dir(rollback_dir)
+            raise _RollbackIncompleteError(
+                f"恢复失败且回滚未能还原 {', '.join(failed)}；原始文件快照已保留在: {retained}",
+                retained_dir=retained,
+                inside_stage=inside_stage,
+            ) from exc
         raise
 
 
@@ -2488,18 +2520,38 @@ def _stage_ebook_library_state(
                             bid = str(row.get("book_id") or "").strip()
                             if not bid:
                                 continue
-                            rec = dict(defaults)
-                            for c in cols:
-                                if c in row and row[c] is not None:
-                                    rec[c] = row[c]
-                            rec["book_id"] = bid
+                            supplied: dict[str, Any] = {
+                                c: row[c] for c in cols if c != "book_id" and c in row and row[c] is not None
+                            }
                             for pk in ("file_path", "cover_path"):
-                                if isinstance(rec.get(pk), str) and rec[pk]:
-                                    rec[pk] = _strip_user_profile_path(rec[pk], root=root)
+                                if isinstance(supplied.get(pk), str) and supplied[pk]:
+                                    supplied[pk] = _strip_user_profile_path(supplied[pk], root=root)
                             for uk in ("cover_url", "source_url"):
-                                if isinstance(rec.get(uk), str) and rec[uk]:
-                                    rec[uk] = _strip_url_secrets(rec[uk])
-                            cur = conn.execute(sql, [rec[c] for c in cols])
+                                if isinstance(supplied.get(uk), str) and supplied[uk]:
+                                    supplied[uk] = _strip_url_secrets(supplied[uk])
+                            existing = conn.execute(
+                                "SELECT file_path, cover_path FROM books WHERE book_id = ?", (bid,)
+                            ).fetchone()
+                            if existing is None:
+                                rec = dict(defaults)
+                                rec.update(supplied)
+                                rec["book_id"] = bid
+                                cur = conn.execute(sql, [rec[c] for c in cols])
+                            else:
+                                # Update in place: INSERT OR REPLACE would delete the row and
+                                # cascade away offline chapters, progress, notes and collection
+                                # links. Keep this machine's local paths over redacted ones.
+                                for pk in ("file_path", "cover_path"):
+                                    if existing[pk]:
+                                        supplied.pop(pk, None)
+                                if not supplied:
+                                    op_primary += 1
+                                    continue
+                                assignments = ", ".join(f"{c} = ?" for c in supplied)
+                                cur = conn.execute(
+                                    f"UPDATE books SET {assignments} WHERE book_id = ?",
+                                    [*supplied.values(), bid],
+                                )
                             cur.close()
                             op_primary += 1
 
@@ -2621,9 +2673,11 @@ def _stage_ebook_library_state(
                             if existing_by_name is not None and str(existing_by_name["collection_id"]) != cid:
                                 col_id_remap[cid] = str(existing_by_name["collection_id"])
                             else:
+                                # Upsert (not REPLACE) so existing book links are not cascaded away.
                                 cur = conn.execute(
-                                    "INSERT OR REPLACE INTO collections (collection_id, name, icon, sort_order, created_at) "
-                                    "VALUES (?, ?, ?, ?, ?)",
+                                    "INSERT INTO collections (collection_id, name, icon, sort_order, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(collection_id) DO UPDATE SET "
+                                    "name = excluded.name, icon = excluded.icon, sort_order = excluded.sort_order",
                                     (
                                         cid,
                                         cname,
@@ -3308,8 +3362,14 @@ def _read_safe_zip_capsule(src: Path) -> tuple[dict | None, dict]:
                 raise ValueError(f"迁移胶囊压缩包条目数超出上限 ({len(infos)} > {MAX_ZIP_ENTRIES})")
 
             declared_total = 0
+            seen_names: set[str] = set()
             for info in infos:
                 name = _check_safe_relative_name(info.filename, context="压缩包条目")
+                # Duplicate entries make the restored data ambiguous (readers disagree on which wins).
+                name_key = name.replace("\\", "/").casefold()
+                if name_key in seen_names:
+                    raise ValueError(f"迁移胶囊压缩包包含重复条目: {name}")
+                seen_names.add(name_key)
                 unix_mode = (info.external_attr >> 16) & 0xFFFF
                 if stat.S_ISLNK(unix_mode):
                     raise ValueError(f"迁移胶囊压缩包包含符号链接条目: {name}")
@@ -3559,6 +3619,7 @@ def import_config_bundle(
     has_vhub_sources = False
     staged_music_db_path: Path | None = None
 
+    keep_stage = False
     try:
         stage_dir.mkdir(parents=True, exist_ok=True)
         for idx, (fname, data) in enumerate(validated):
@@ -3643,6 +3704,9 @@ def import_config_bundle(
             raise ValueError("备份文件中未识别到有效配置")
 
         _commit_staged_targets(staged_items, stage_dir / "_rollback")
+    except _RollbackIncompleteError as exc:
+        keep_stage = exc.inside_stage
+        raise
     finally:
         for ext_p in external_temps:
             try:
@@ -3650,7 +3714,8 @@ def import_config_bundle(
                     ext_p.unlink(missing_ok=True)
             except OSError:
                 pass
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not keep_stage:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     if has_vhub_sources:
         try:
@@ -3755,10 +3820,16 @@ def export_migration_capsule(
             "section_counts": section_counts,
             "export_summary": bundle.get("export_summary", {}),
         }
+        manifest_text = serialize_capsule_json(manifest, compact=True)
+        bundle_text = serialize_capsule_json(bundle, compact=True)
+        # Refuse before touching ``dest`` if the capsule could not be restored later.
+        uncompressed = len(manifest_text.encode("utf-8")) + len(bundle_text.encode("utf-8"))
+        if uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ValueError("导出的迁移胶囊解压体积超出恢复安全上限，已保留原有备份文件")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", serialize_capsule_json(manifest, compact=True))
-            zf.writestr("bundle.json", serialize_capsule_json(bundle, compact=True))
+            zf.writestr("manifest.json", manifest_text)
+            zf.writestr("bundle.json", bundle_text)
         zip_bytes = buf.getvalue()
         existing_len = _existing_file_and_sidecars_bytes(dest)
         check_target_disk_space(
@@ -3775,6 +3846,9 @@ def export_migration_capsule(
             validator=_validate_zip_capsule_file,
         )
     else:
+        json_bytes = len(serialize_capsule_json(bundle, compact=True).encode("utf-8"))
+        if json_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ValueError("导出的备份 JSON 文件体积超出恢复安全上限，已保留原有备份文件")
         _write_json(dest, bundle, compact_capsule=True)
     return bundle
 
