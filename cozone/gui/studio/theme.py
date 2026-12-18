@@ -21,8 +21,8 @@ try:
 except Exception:  # pragma: no cover - fallback painter when QtSvg unavailable
     _QSvgRenderer = None
 
-STUDIO_THEMES = ("obsidian", "midnight", "alabaster", "paper")
-DARK_THEMES = frozenset({"obsidian", "midnight"})
+STUDIO_THEMES = ("obsidian", "alabaster")
+DARK_THEMES = frozenset({"obsidian"})
 _WIN_FONT_FAMILIES: tuple[str, ...] = (
     "Segoe UI Variable Text",
     "HarmonyOS Sans SC",
@@ -75,9 +75,7 @@ MONO_FONT_FAMILIES: tuple[str, ...] = mono_font_families_for_platform()
 THEME_LABELS: dict[str, str] = {
     "system": "跟随系统",
     "obsidian": "深色（默认）",
-    "midnight": "Midnight 午夜冷灰（深色）",
-    "alabaster": "浅色",
-    "paper": "Warm Paper 暖纸（护眼浅色）",
+    "alabaster": "浅色（磨砂暖砂）",
 }
 
 ACCENT_LABELS: dict[str, str] = {
@@ -143,167 +141,77 @@ TOKENS: dict[str, dict[str, str]] = {
         "rim_light": "rgba(255, 255, 255, 0.13)",
         "console_rim": "#e4e4e7",
     },
-    "midnight": {
-        "bg": "#09101d",
-        "surface": "#0e1729",
-        "card": "#131f34",
-        "card2": "#1a2944",
-        "input": "#0b1424",
-        "border": "#20304d",
-        "border_strong": "#30456c",
-        "divider": "#1a2842",
-        "text": "#eff4fd",
-        "muted": "#92a6c7",
-        "subtle": "#8298c0",
-        "disabled": "#516385",
-        "hover": "#1d2e4e",
-        "pressed": "#263a60",
-        "sel": "#193159",
-        "accent": "#60a5fa",
-        "accent_hover": "#7db7fc",
-        "accent_pressed": "#3b82f6",
-        "accent_fg": "#ffffff",
-        "ok": "#34d399",
-        "warn": "#fbbf24",
-        "err": "#fb7185",
-        "ok_bg": "#103129",
-        "warn_bg": "#312613",
-        "err_bg": "#371823",
-        "accent_bg": "#162c4f",
-        "track": "#1e2d48",
-        "scroll": "#2d4268",
-        "scroll_hover": "#435e8f",
-        "menu": "#121e35",
-        "scrim": "rgba(4, 9, 20, 142)",
-        "qss_border": "rgba(180, 210, 255, 0.10)",
-        "qss_border_strong": "rgba(180, 210, 255, 0.17)",
-        "qss_hi": "rgba(210, 230, 255, 0.12)",
-        "qss_card_top": "#16243d",
-        "qss_card_bot": "#111c30",
-        "surface0": "#09101d",
-        "surface1": "#0e1729",
-        "surface2": "#131f34",
-        "surface3": "#1a2944",
-        "top_highlight": "rgba(210, 230, 255, 0.10)",
-        "rim_light": "rgba(180, 210, 255, 0.16)",
-        "console_rim": "#d4d4d8",
-    },
     "alabaster": {
-        "bg": "#fafafa",
-        "surface": "#ffffff",
-        "card": "#ffffff",
-        "card2": "#f4f4f5",
-        "input": "#f4f4f5",
-        "border": "#e4e4e7",
-        "border_strong": "#d4d4d8",
-        "divider": "#e4e4e7",
-        "text": "#09090b",
-        "muted": "#52525b",
-        "subtle": "#686872",
-        "disabled": "#a1a1aa",
-        "hover": "#f4f4f5",
-        "pressed": "#e4e4e7",
-        "sel": "#f4f4f5",
-        "accent": "#18181b",
-        "accent_hover": "#27272a",
-        "accent_pressed": "#09090b",
-        "accent_fg": "#fafafa",
-        "ok": "#27272a",
-        "warn": "#52525b",
-        "err": "#dc2626",
-        "ok_bg": "#f4f4f5",
-        "warn_bg": "#f4f4f5",
-        "err_bg": "#fef2f2",
-        "accent_bg": "#f4f4f5",
-        "track": "#e4e4e7",
-        "scroll": "#d4d4d8",
-        "scroll_hover": "#a1a1aa",
-        "menu": "#ffffff",
-        "scrim": "rgba(9, 9, 11, 82)",
-        "qss_border": "rgba(9, 9, 11, 0.08)",
-        "qss_border_strong": "rgba(9, 9, 11, 0.16)",
-        "qss_hi": "rgba(255, 255, 255, 0.92)",
-        "qss_card_top": "#ffffff",
-        "qss_card_bot": "#fafafa",
-        "surface0": "#fafafa",
-        "surface1": "#ffffff",
-        "surface2": "#ffffff",
-        "surface3": "#f4f4f5",
-        "top_highlight": "rgba(255, 255, 255, 0.92)",
-        "rim_light": "rgba(9, 9, 11, 0.09)",
-        "console_rim": "#52525b",
-    },
-    "paper": {
-        "bg": "#f4f0e6",
-        "surface": "#faf7f0",
-        "card": "#fffdf9",
-        "card2": "#ede7da",
-        "input": "#fffdf9",
-        "border": "#e1d9c9",
-        "border_strong": "#ccc1ad",
-        "divider": "#eae2d3",
-        "text": "#211d18",
-        "muted": "#645c50",
-        "subtle": "#6d6457",
-        "disabled": "#a69d8f",
-        "hover": "#f1ebde",
-        "pressed": "#e6dece",
-        "sel": "#e5edfc",
-        "accent": "#2563eb",
-        "accent_hover": "#1d4ed8",
-        "accent_pressed": "#1e40af",
-        "accent_fg": "#ffffff",
-        "ok": "#137336",
-        "warn": "#b45309",
-        "err": "#c81e1e",
-        "ok_bg": "#e6f5ec",
-        "warn_bg": "#fcf2de",
-        "err_bg": "#fbeaea",
-        "accent_bg": "#e7effd",
-        "track": "#e4dccd",
-        "scroll": "#ccc2b0",
-        "scroll_hover": "#b3a690",
-        "menu": "#fffdf9",
-        "scrim": "rgba(35, 31, 26, 72)",
-        "qss_border": "rgba(45, 36, 22, 0.09)",
-        "qss_border_strong": "rgba(45, 36, 22, 0.17)",
-        "qss_hi": "rgba(255, 253, 249, 0.90)",
-        "qss_card_top": "#fffefa",
-        "qss_card_bot": "#fcf9f2",
-        "surface0": "#f4f0e6",
-        "surface1": "#faf7f0",
-        "surface2": "#fffdf9",
-        "surface3": "#ede7da",
-        "top_highlight": "rgba(255, 253, 249, 0.92)",
-        "rim_light": "rgba(45, 36, 22, 0.10)",
-        "console_rim": "#71717a",
+        "bg": "#e4e1db",
+        "surface": "#ebe8e2",
+        "card": "#f1eee9",
+        "card2": "#dbd7cf",
+        "input": "#dfdbd3",
+        "border": "#ccc7bd",
+        "border_strong": "#b6b0a4",
+        "divider": "#d7d2c9",
+        "text": "#35322e",
+        "muted": "#5c5750",
+        "subtle": "#635e57",
+        "disabled": "#8a857d",
+        "hover": "#dfdbd3",
+        "pressed": "#d3cec4",
+        "sel": "#d9d5cc",
+        "accent": "#4e5258",
+        "accent_hover": "#5d6269",
+        "accent_pressed": "#3f4348",
+        "accent_fg": "#f3f1ed",
+        "ok": "#2c5f43",
+        "warn": "#7d5114",
+        "err": "#a33c37",
+        "ok_bg": "#dce8e0",
+        "warn_bg": "#ece3d2",
+        "err_bg": "#ede0de",
+        "accent_bg": "#ddd9d1",
+        "track": "#d2cdc3",
+        "scroll": "#bdb7ac",
+        "scroll_hover": "#9d978c",
+        "menu": "#f1eee9",
+        "scrim": "rgba(42, 39, 34, 82)",
+        "qss_border": "rgba(53, 50, 46, 0.14)",
+        "qss_border_strong": "rgba(53, 50, 46, 0.24)",
+        "qss_hi": "rgba(241, 238, 233, 0.85)",
+        "qss_card_top": "#f3f0eb",
+        "qss_card_bot": "#eeeae4",
+        "surface0": "#e4e1db",
+        "surface1": "#ebe8e2",
+        "surface2": "#f1eee9",
+        "surface3": "#dbd7cf",
+        "top_highlight": "rgba(241, 238, 233, 0.85)",
+        "rim_light": "rgba(53, 50, 46, 0.10)",
+        "console_rim": "#5c5750",
     },
 }
 
 ACCENT_PRESETS: dict[str, dict[str, dict[str, str]]] = {
     "cobalt": {
         "dark": {"accent": "#f4f4f6", "accent_hover": "#ffffff", "accent_pressed": "#d4d4d8", "accent_bg": "#1c1c22", "sel": "#18181e"},
-        "light": {"accent": "#18181b", "accent_hover": "#27272a", "accent_pressed": "#09090b", "accent_bg": "#f4f4f5", "sel": "#f4f4f5"},
+        "light": {"accent": "#4e5258", "accent_hover": "#5d6269", "accent_pressed": "#3f4348", "accent_bg": "#ddd9d1", "sel": "#d9d5cc"},
     },
     "teal": {
         "dark": {"accent": "#d4d4d8", "accent_hover": "#e4e4e7", "accent_pressed": "#a1a1aa", "accent_bg": "#1b1b20", "sel": "#18181e"},
-        "light": {"accent": "#3f3f46", "accent_hover": "#27272a", "accent_pressed": "#18181b", "accent_bg": "#f4f4f5", "sel": "#f4f4f5"},
+        "light": {"accent": "#4b5459", "accent_hover": "#596369", "accent_pressed": "#3d454a", "accent_bg": "#d9dede", "sel": "#d7dbd9"},
     },
     "violet": {
         "dark": {"accent": "#c4b5fd", "accent_hover": "#ddd6fe", "accent_pressed": "#a78bfa", "accent_bg": "#1d1a26", "sel": "#18181e"},
-        "light": {"accent": "#5b527a", "accent_hover": "#484063", "accent_pressed": "#36304b", "accent_bg": "#f5f3fa", "sel": "#f4f4f5"},
+        "light": {"accent": "#5b5173", "accent_hover": "#695e85", "accent_pressed": "#4b4260", "accent_bg": "#dfdbe6", "sel": "#dcd8e0"},
     },
     "emerald": {
         "dark": {"accent": "#a7b8b0", "accent_hover": "#c4d2cb", "accent_pressed": "#869a91", "accent_bg": "#181e1c", "sel": "#18181e"},
-        "light": {"accent": "#3f574e", "accent_hover": "#31453d", "accent_pressed": "#24342e", "accent_bg": "#f2f5f3", "sel": "#f4f4f5"},
+        "light": {"accent": "#3e594a", "accent_hover": "#4b6a59", "accent_pressed": "#32493c", "accent_bg": "#d8e0d9", "sel": "#d5ddd5"},
     },
     "amber": {
         "dark": {"accent": "#e7d8b9", "accent_hover": "#f2e7cf", "accent_pressed": "#d1be96", "accent_bg": "#221f19", "sel": "#18181e"},
-        "light": {"accent": "#7c6844", "accent_hover": "#635235", "accent_pressed": "#4d3f28", "accent_bg": "#f7f4ec", "sel": "#f4f4f5"},
+        "light": {"accent": "#705939", "accent_hover": "#806643", "accent_pressed": "#5d492e", "accent_bg": "#e4dccd", "sel": "#dfd8ca"},
     },
     "coral": {
         "dark": {"accent": "#a1a1aa", "accent_hover": "#d4d4d8", "accent_pressed": "#71717a", "accent_bg": "#1a1a1f", "sel": "#18181e"},
-        "light": {"accent": "#52525b", "accent_hover": "#3f3f46", "accent_pressed": "#27272a", "accent_bg": "#f4f4f5", "sel": "#f4f4f5"},
+        "light": {"accent": "#5c534c", "accent_hover": "#6b6159", "accent_pressed": "#4c443e", "accent_bg": "#e0dad4", "sel": "#dcd6cf"},
     },
 }
 
@@ -476,21 +384,21 @@ def hi_res_badge_spec(spec_text: str) -> tuple[str, str, str] | None:
         return None
     is_dark = bool(studio_theme.is_dark)
     if any(k in s for k in ("DSD", "DSF", "DFF", "SACD")):
-        return ("DSD", "#E7D8B9", "rgba(231,216,185,0.14)") if is_dark else ("DSD", "#7C5A21", "rgba(124,90,33,0.12)")
+        return ("DSD", "#E7D8B9", "rgba(231,216,185,0.14)") if is_dark else ("DSD", "#705320", "rgba(112,83,32,0.12)")
     if "24BIT" in s or "32BIT" in s or "96KHZ" in s or "192KHZ" in s or "HI-RES" in s or "HIRES" in s:
-        return ("Hi-Res", "#F4F4F6", "rgba(244,244,246,0.14)") if is_dark else ("Hi-Res", "#18181B", "rgba(24,24,27,0.10)")
+        return ("Hi-Res", "#F4F4F6", "rgba(244,244,246,0.14)") if is_dark else ("Hi-Res", "#35322E", "rgba(53,50,46,0.10)")
     if any(k in s for k in ("FLAC", "WAV", "APE", "ALAC", "LOSSLESS", "无损")):
-        return ("无损", "#D4D4D8", "rgba(212,212,216,0.12)") if is_dark else ("无损", "#27272A", "rgba(39,39,42,0.09)")
+        return ("无损", "#D4D4D8", "rgba(212,212,216,0.12)") if is_dark else ("无损", "#3E3B36", "rgba(62,59,54,0.09)")
     if any(k in s for k in ("320K", "EXHIGH", "高品")):
-        return ("320k", "#A1A1AA", "rgba(161,161,170,0.12)") if is_dark else ("320k", "#52525B", "rgba(82,82,91,0.10)")
+        return ("320k", "#A1A1AA", "rgba(161,161,170,0.12)") if is_dark else ("320k", "#5C5750", "rgba(92,87,80,0.10)")
     if "VIP" in s:
-        return ("VIP", "#E4E4E7", "rgba(228,228,231,0.14)") if is_dark else ("VIP", "#3F3F46", "rgba(63,63,70,0.11)")
+        return ("VIP", "#E4E4E7", "rgba(228,228,231,0.14)") if is_dark else ("VIP", "#4E5258", "rgba(78,82,88,0.11)")
     return None
 
 
 def resolved_tokens(theme_name: str, accent_key: str = "cobalt") -> dict[str, str]:
     """Return merged theme + accent token dict with guaranteed WCAG AA accent_fg contrast."""
-    th = theme_name if theme_name in TOKENS else "obsidian"
+    th = theme_name if theme_name in TOKENS else resolve_studio_theme(theme_name)
     base = dict(TOKENS[th])
     preset = ACCENT_PRESETS.get(accent_key)
     if preset:
@@ -498,8 +406,15 @@ def resolved_tokens(theme_name: str, accent_key: str = "cobalt") -> dict[str, st
         base.update(preset[mode])
     accent_val = base.get("accent", "")
     accent_fg = base.get("accent_fg", "")
-    if accent_val and (not accent_fg or wcag_contrast_ratio(accent_fg, accent_val) < 4.5):
-        base["accent_fg"] = "#09090b" if relative_luminance(accent_val) > _WCAG_LUMINANCE_CROSSOVER else "#ffffff"
+    acc_rgba = _color_to_rgba(accent_val) if accent_val else None
+    if acc_rgba is not None:
+        fg_rgba = _color_to_rgba(accent_fg) if accent_fg else None
+        if fg_rgba is None or _wcag_contrast_rgba(fg_rgba, acc_rgba) < 4.5:
+            acc_lum = _relative_luminance_rgb(acc_rgba[0], acc_rgba[1], acc_rgba[2])
+            if th in DARK_THEMES:
+                base["accent_fg"] = "#09090b" if acc_lum > _WCAG_LUMINANCE_CROSSOVER else "#ffffff"
+            else:
+                base["accent_fg"] = "#35322e" if acc_lum > _WCAG_LUMINANCE_CROSSOVER else "#f3f1ed"
     return base
 
 
@@ -850,16 +765,12 @@ def platform_accent(platform_key: str, theme_name: str) -> str:
 
 
 def resolve_studio_theme(pref: str | None) -> str:
-    """Resolve user setting ('dark'/'light'/'obsidian'/'midnight'/'alabaster'/'paper'/'system') -> theme key."""
+    """Resolve user setting ('dark'/'light'/'obsidian'/'alabaster'/'system' + legacy aliases) -> 2-theme key."""
     v = str(pref or "").strip().lower()
-    if v in ("dark", "obsidian"):
+    if v in ("dark", "obsidian", "midnight"):
         return "obsidian"
-    if v == "midnight":
-        return "midnight"
-    if v in ("light", "alabaster"):
+    if v in ("light", "alabaster", "paper", "warm_paper", "warm", "sand", "soft_sand"):
         return "alabaster"
-    if v in ("paper", "warm_paper", "warm"):
-        return "paper"
     app = QGuiApplication.instance()
     if app is not None:
         try:
@@ -1040,10 +951,10 @@ def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "com
     head_pt = round(8.5 * k, 1)
     omni_pt = round(9.8 * k, 1)
     is_dark = th in DARK_THEMES
-    pri_bg = "#ffffff" if is_dark else "#09090b"
-    pri_fg = "#09090b" if is_dark else "#ffffff"
-    pri_hover = "#e4e4e7" if is_dark else "#27272a"
-    pri_pressed = "#d4d4d8" if is_dark else "#18181b"
+    pri_bg = "#ffffff" if is_dark else t["accent"]
+    pri_fg = "#09090b" if is_dark else t["accent_fg"]
+    pri_hover = "#e4e4e7" if is_dark else t["accent_hover"]
+    pri_pressed = "#d4d4d8" if is_dark else t["accent_pressed"]
     chev_down_url = _qss_svg_url("chevron_down", t["muted"], stroke=2.2)
     chev_up_url = _qss_svg_url("chevron_up", t["muted"], stroke=2.2)
     check_url = _qss_svg_url("check", t["accent_fg"], stroke=2.8)

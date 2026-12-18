@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
-_STUDIO_THEMES = ("obsidian", "midnight", "alabaster", "paper")
+_STUDIO_THEMES = ("obsidian", "alabaster")
 
 
 @pytest.fixture(scope="module")

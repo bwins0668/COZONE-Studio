@@ -140,9 +140,9 @@ def test_library_delegate_cache_invalidates_on_theme_and_accent_change(qapp: QAp
         assert p2 is not p1 and p2.accent_key == "violet"
         assert p2.tag_fg != p1.tag_fg or p2.border_sel != p1.border_sel
 
-        studio_theme.apply("paper", app=qapp, accent="cobalt", reduced_motion=True)
+        studio_theme.apply("alabaster", app=qapp, accent="cobalt", reduced_motion=True)
         p3 = dl.theme_palette()
-        assert p3 is not p2 and p3.theme_name == "paper"
+        assert p3 is not p2 and p3.theme_name == "alabaster"
         assert p3.card_bg.lightness() > 220 and p1.card_bg.lightness() < 40
     finally:
         studio_theme.apply(prev_theme, app=qapp, accent=prev_accent, reduced_motion=True)
@@ -216,9 +216,7 @@ def test_library_delegate_paints_grid_and_list_across_all_4_themes(qapp: QApplic
                             rendered_card_luminance[theme_name] = sample.lightness()
 
             assert rendered_card_luminance["obsidian"] < 60
-            assert rendered_card_luminance["midnight"] < 80
             assert rendered_card_luminance["alabaster"] > 200
-            assert rendered_card_luminance["paper"] > 200
         finally:
             view.close()
             view.deleteLater()
@@ -355,15 +353,11 @@ def test_lightbox_4theme_hud_styling_via_bind_theme_changed(
         hud_bg = lb._img_tools_bar.hud_fill_color()
         hud_fg = QColor(studio_theme.token("text"))
         assert contrast_ratio(hud_fg, _composite_over(hud_bg, QColor(studio_theme.token("card")))) >= 4.5
-        if theme_name in ("obsidian", "midnight"):
+        if theme_name == "obsidian":
             assert hud_bg.lightness() < 70
         else:
             assert hud_bg.lightness() > 200
-        # Midnight HUD must carry its blue tint (not hardcoded neutral black (14,14,18))
-        if theme_name == "midnight":
-            assert hud_bg.blue() > hud_bg.red() + 10
-        # Paper HUD must carry warm tint
-        if theme_name == "paper":
+            # Soft Sand alabaster HUD carries a warm neutral tint
             assert hud_bg.red() >= hud_bg.blue()
     finally:
         lb.shutdown()

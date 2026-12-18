@@ -3882,7 +3882,7 @@ class StudioWindow(QMainWindow):
             ("暂停 / 继续下载", "传输", self.host.toggle_paused),
             ("切换下载浮条", "可拖入下载链接", self.toggle_mini_pill),
             ("快捷键", "F1", lambda: self.quick_help.popup()),
-            ("切换主题", "Obsidian / Midnight / Alabaster / Warm Paper", self._cycle_theme),
+            ("切换主题", "深色 / 浅色（磨砂暖砂）", self._cycle_theme),
             ("清理与查重", "清理缓存、孤立 BT 分片与 SHA-256 重复大文件",
              lambda: (self._open_control_section_from_palette("health", ""), self.page_control.scan_cleanup())),
             ("搜索历史 · 清空全站搜索记录", "仅清理各工作台搜索词，保留播放历史与收藏（需确认）", self.clear_all_search_histories),
@@ -4229,14 +4229,17 @@ class StudioWindow(QMainWindow):
         )
 
     def _cycle_theme(self) -> None:
-        order = ("obsidian", "midnight", "alabaster", "paper")
+        order = ("obsidian", "alabaster")
         cur = studio_theme.name if studio_theme.name in order else "obsidian"
         nxt = order[(order.index(cur) + 1) % len(order)]
         self._apply_theme_pref(nxt)
 
     def _apply_theme_pref(self, pref: str) -> None:
-        norm = str(pref or "obsidian").strip().lower()
-        if norm in ("dark", "light", "system", "obsidian", "midnight", "alabaster", "paper"):
+        raw = str(pref or "obsidian").strip().lower()
+        norm = {"midnight": "obsidian", "paper": "alabaster", "warm_paper": "alabaster", "warm": "alabaster"}.get(
+            raw, raw
+        )
+        if norm in ("dark", "light", "system", "obsidian", "alabaster"):
             self.s.theme = norm
             try:
                 self.s.save()

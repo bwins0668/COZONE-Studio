@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter
 from PySide6.QtWidgets import QApplication, QPushButton, QSizePolicy, QWidget
 
 from .motion import _qt_valid
-from .theme import DARK_THEMES, STUDIO_THEMES, ensure_wcag_contrast, resolved_tokens, studio_theme
+from .theme import DARK_THEMES, STUDIO_THEMES, ensure_wcag_contrast, resolve_studio_theme, resolved_tokens, studio_theme
 from .widgets import _bind_theme_changed
 
 DEFAULT_HIFI_PILL_TOOLTIP = "打开 HiFi 声学控制台"
@@ -440,7 +440,8 @@ class HiFiStatusBarPill(QPushButton):
         if not _qt_valid(self):
             return
         if theme_key is not None:
-            norm = str(theme_key).strip().lower()
+            raw = str(theme_key).strip().lower()
+            norm = resolve_studio_theme(raw) if raw in ("dark", "light", "obsidian", "alabaster", "midnight", "paper", "warm_paper", "warm") else raw
             self._theme_override = norm if norm in STUDIO_THEMES else None
         else:
             self._theme_override = None

@@ -322,7 +322,7 @@ def test_custom_painted_dark_banner_in_light_window_and_status_badge(app):
     from cozone.gui.studio.theme import studio_theme
     from cozone.gui.studio.widgets import StatusBadge
 
-    studio_theme.apply("paper", app=app)
+    studio_theme.apply("alabaster", app=app)
     _flush(app)
 
     class _DarkHeroBanner(QWidget):
@@ -516,7 +516,7 @@ def test_core_shell_four_theme_audit_and_report_schema(app, tmp_path, monkeypatc
 
     report = mod.run_visual_audit(
         out_dir=out_dir,
-        themes=("obsidian", "midnight", "alabaster", "paper"),
+        themes=mod.ALL_THEMES,
         sizes=("1260x830",),
         dpi_scales=(1.0,),
         pages=("capture", "transfers", "control", "command_palette", "quick_help"),
@@ -539,7 +539,7 @@ def test_core_shell_four_theme_audit_and_report_schema(app, tmp_path, monkeypatc
     ):
         assert key in loaded, f"Missing required summary key: {key}"
 
-    assert set(loaded["themes"]) == {"obsidian", "midnight", "alabaster", "paper"}
+    assert set(loaded["themes"]) == set(mod.ALL_THEMES)
     assert loaded["sizes"] == ["1260x830"]
     assert loaded["dpi_scales"] == [1.0]
     assert isinstance(loaded["contrast_violations"], int)
@@ -550,7 +550,7 @@ def test_core_shell_four_theme_audit_and_report_schema(app, tmp_path, monkeypatc
 
     # Screenshots exist and are non-blank valid PNGs
     pngs = list(out_dir.glob("*.png"))
-    assert len(pngs) >= 4
+    assert len(pngs) >= len(mod.ALL_THEMES)
     sample_img = QImage(str(pngs[0]))
     assert not sample_img.isNull()
     assert sample_img.width() >= 940 and sample_img.height() >= 620

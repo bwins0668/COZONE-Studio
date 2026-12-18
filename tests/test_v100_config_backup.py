@@ -805,10 +805,10 @@ def test_control_center_export_and_import_capsule_live_reload_and_locks(
         assert host.s.ui_scale == 110
         assert host.s.motion_mode == "reduced"
         assert host.s.max_tasks == 8
-        assert studio_theme.name == "paper"
+        assert studio_theme.name == "alabaster"
         assert studio_theme.accent_key == "amber"
         assert page.max_tasks_spin.value() == 8
-        assert page.theme_combo.currentData() == "paper"
+        assert page.theme_combo.currentData() == "light"
         assert page._dirty is False
         assert len(saved_signals) == 1
         assert any("已恢复" in t and "常规设置" in t and "设置与主题已生效" in t for t in toasts)
@@ -837,7 +837,7 @@ def test_control_center_export_and_import_capsule_live_reload_and_locks(
         page.shutdown()
         assert page._shut is True and page._theme_unbind is None
         studio_theme.apply("dark", accent="cobalt")
-        assert page.theme_combo.currentData() == "paper"  # disconnected cleanly after shutdown
+        assert page.theme_combo.currentData() == "light"  # disconnected cleanly after shutdown
     finally:
         page.shutdown()
         page.close()

@@ -40,7 +40,7 @@ from cozone.gui.studio.cinema_poster_wall import (
     _PosterCache,
 )
 from cozone.gui.studio.cinema_sources_dialog import CinemaSourcesPanel
-from cozone.gui.studio.theme import TOKENS, studio_theme
+from cozone.gui.studio.theme import STUDIO_THEMES, TOKENS, studio_theme
 
 
 @pytest.fixture(scope="module")
@@ -458,7 +458,7 @@ def test_poster_cache_rejects_html_and_truncated_bytes_and_writes_atomically(
     assert list(cache_dir.glob("*.tmp")) == []
 
 
-@pytest.mark.parametrize("theme_name", ["alabaster", "paper", "obsidian", "midnight"])
+@pytest.mark.parametrize("theme_name", STUDIO_THEMES)
 def test_poster_wall_wcag_contrast_and_theme_binding_all_themes(
     qapp: QApplication, theme_name: str
 ) -> None:
@@ -554,7 +554,7 @@ def test_poster_wall_wcag_contrast_and_theme_binding_all_themes(
         assert len(title_pixels) >= 12, f"{theme_name}: poster title lacks high-contrast pixels on {bg.name()}"
 
         # Switching themes triggers bound handlers cleanly without RuntimeError
-        studio_theme.apply("paper" if theme_name != "paper" else "alabaster")
+        studio_theme.apply("obsidian" if theme_name != "obsidian" else "alabaster")
         qapp.processEvents()
     finally:
         banner.shutdown()

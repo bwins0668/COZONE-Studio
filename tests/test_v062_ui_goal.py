@@ -23,7 +23,7 @@ def _flush(app_inst: QApplication, ticks: int = 5) -> None:
 
 
 def test_v062_themes_accents_density_scale_and_settings_contract(app, tmp_path, monkeypatch):
-    """P0-1 + P3-1: 4 themes, 6 accents, 3 densities, 4 UI scales, mono_font & v027 tail preservation."""
+    """P0-1 + P3-1: 2 themes, 6 accents, 3 densities, 4 UI scales, mono_font & v027 tail preservation."""
     from cozone.core import settings as S
     from cozone.gui.studio.theme import (
         ACCENT_PRESETS,
@@ -40,7 +40,7 @@ def test_v062_themes_accents_density_scale_and_settings_contract(app, tmp_path, 
     field_names = [f.name for f in fields(S.Settings)]
     assert field_names[-5:] == ["audios", "documents", "motion_mode", "animation_fps", "notified_v027"]
 
-    assert STUDIO_THEMES == ("obsidian", "midnight", "alabaster", "paper")
+    assert STUDIO_THEMES == ("obsidian", "alabaster")
     assert len(ACCENT_PRESETS) == 6
     assert set(DENSITY_METRICS.keys()) == {"compact", "comfortable", "relaxed"}
     assert UI_SCALES == (90, 100, 110, 120)
@@ -68,13 +68,18 @@ def test_v062_themes_accents_density_scale_and_settings_contract(app, tmp_path, 
     assert loaded.ui_scale == 110
     assert loaded.motion_mode == "reduced"
 
-    studio_theme.apply("paper", accent="coral", density="relaxed", scale=120, reduced_motion=True)
-    assert studio_theme.name == "paper"
+    studio_theme.apply("alabaster", accent="coral", density="relaxed", scale=120, reduced_motion=True)
+    assert studio_theme.name == "alabaster"
     assert not studio_theme.is_dark
     assert studio_theme.accent_key == "coral"
     assert studio_theme.density == "relaxed"
     assert studio_theme.scale_pct == 120
     assert studio_theme.reduced_motion is True
+    # Legacy theme aliases normalize gracefully to the 2-theme contract
+    studio_theme.apply("paper")
+    assert studio_theme.name == "alabaster" and not studio_theme.is_dark
+    studio_theme.apply("midnight")
+    assert studio_theme.name == "obsidian" and studio_theme.is_dark
     studio_theme.apply("obsidian", accent="cobalt", density="comfortable", scale=100, reduced_motion=False)
 
 
@@ -242,16 +247,16 @@ def test_v062_control_center_and_library_upgrades(app, tmp_path, monkeypatch):
         cc.search_box.clear()
 
         # Changing appearance shows dirty bar, saving persists & clears dirty bar
-        idx_paper = cc.theme_combo.findData("paper")
-        assert idx_paper >= 0
-        cc.theme_combo.setCurrentIndex(idx_paper)
+        idx_light = cc.theme_combo.findData("light")
+        assert idx_light >= 0
+        cc.theme_combo.setCurrentIndex(idx_light)
         idx_teal = cc.accent_combo.findData("teal")
         cc.accent_combo.setCurrentIndex(idx_teal)
         assert not cc.dirty_bar.isHidden()
         cc.save_settings()
         assert cc.dirty_bar.isHidden()
         reloaded = S.Settings.load()
-        assert reloaded.theme == "paper"
+        assert reloaded.theme == "light"
         assert reloaded.ui_accent == "teal"
 
         # Library view mode toggle (grid <-> list), thumbnail slider & empty state

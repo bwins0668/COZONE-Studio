@@ -45,7 +45,7 @@ _WIN_INLINE_ZIP_MENTION_RE = re.compile(r"\bCOZONE-win64(?:-[A-Za-z0-9._-]+)?\.z
 _MD_LINK_RE = re.compile(r"(!?\[([^\]]*)\])\(([^)]+)\)")
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
-REQUIRED_THEMES = ("obsidian", "midnight", "alabaster", "paper")
+REQUIRED_THEMES = ("obsidian", "alabaster")
 REQUIRED_WORKSPACE_NAMES = ("影院", "直播", "音乐", "采集", "电子书")
 
 FORBIDDEN_DISCLOSURE_RE = re.compile(r"javdb|五击|五次|连点|隐藏入口|隐藏工作区", re.IGNORECASE)

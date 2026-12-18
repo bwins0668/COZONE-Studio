@@ -547,6 +547,7 @@ def test_pill_four_themes_wcag_contrast_all_states(app: QApplication) -> None:
 
 
 def test_pill_theme_changed_auto_binding_and_override(app: QApplication) -> None:
+    studio_theme.apply("obsidian", app=app)
     pill = HiFiStatusBarPill()
     try:
         pill.set_signal_state("wasapi_exclusive", True, 96000, 24)
@@ -554,15 +555,20 @@ def test_pill_theme_changed_auto_binding_and_override(app: QApplication) -> None
         QApplication.processEvents()
         assert pill.resolved_colors()["theme"] == "alabaster"
 
-        pill.apply_theme("paper")
-        assert pill.resolved_colors()["theme"] == "paper"
+        pill.apply_theme("obsidian")
+        assert pill.resolved_colors()["theme"] == "obsidian"
         # Updating signal state keeps explicit override until global theme changes
         pill.set_signal_state("wasapi_exclusive", True, 176400, 24, dsd_label="DSD64")
-        assert pill.resolved_colors()["theme"] == "paper"
+        assert pill.resolved_colors()["theme"] == "obsidian"
 
+        # Global theme change (including legacy alias "midnight" -> "obsidian") clears override & rebinds
         studio_theme.apply("midnight", app=app)
         QApplication.processEvents()
-        assert pill.resolved_colors()["theme"] == "midnight"
+        assert pill.resolved_colors()["theme"] == "obsidian"
+
+        studio_theme.apply("alabaster", app=app)
+        QApplication.processEvents()
+        assert pill.resolved_colors()["theme"] == "alabaster"
     finally:
         studio_theme.apply("obsidian", app=app)
         _cleanup_widget(pill)

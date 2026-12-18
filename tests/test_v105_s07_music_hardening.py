@@ -668,9 +668,9 @@ def test_four_theme_live_refresh_and_wcag_contrast_music_hub(
             corner = img.pixelColor(4, 4)
             theme_lums[th] = _rel_luminance(corner)
 
-        # Dark themes must render visibly darker than light themes
-        assert theme_lums["obsidian"] < 0.15 and theme_lums["midnight"] < 0.15
-        assert theme_lums["alabaster"] > 0.75 and theme_lums["paper"] > 0.70
+        # Dark theme must render visibly darker than light theme
+        assert theme_lums["obsidian"] < 0.15
+        assert theme_lums["alabaster"] > 0.75
     finally:
         studio_theme.apply("obsidian", app=app)
         page.shutdown()
@@ -732,15 +732,16 @@ def test_four_theme_live_refresh_and_wcag_contrast_album_detail_view(
             assert not cov_img.isNull()
             cover_lums[th] = _rel_luminance(cov_img.pixelColor(8, 8))
 
-        assert cover_lums["obsidian"] < 0.15 and cover_lums["midnight"] < 0.20
-        assert cover_lums["alabaster"] > 0.70 and cover_lums["paper"] > 0.65
+        assert cover_lums["obsidian"] < 0.15
+        # Soft Sand alabaster cover placeholder blends card2 (#dbd7cf, ~0.68) -> surface (#ebe8e2, ~0.81)
+        assert cover_lums["alabaster"] > 0.65
     finally:
         dv.shutdown()
         dv.close()
         dv.deleteLater()
         qt_helpers.flush_deferred_deletes()
         # Theme switch after shutdown/deleteLater must never raise RuntimeError
-        studio_theme.apply("paper", app=app)
+        studio_theme.apply("alabaster", app=app)
         studio_theme.apply("obsidian", app=app)
 
 
@@ -948,12 +949,12 @@ def test_narrow_layout_940x620_zero_overlap_and_clipping(
                 p_shot = out_screens / f"S07_music_player_{th}.png"
                 assert win.grab().save(str(p_shot)) and p_shot.stat().st_size > 0
             # Narrow 940x620 captures (player + discover/tracklist + album detail)
-            studio_theme.apply("paper", app=app)
+            studio_theme.apply("alabaster", app=app)
             win.resize(940, 620)
             win.switch_page("music_discover")
             page.discover_stack.setCurrentIndex(1)
             app.processEvents()
-            p_narrow_tr = out_screens / "S07_narrow_940x620_tracklist_paper.png"
+            p_narrow_tr = out_screens / "S07_narrow_940x620_tracklist_alabaster.png"
             assert win.grab().save(str(p_narrow_tr)) and p_narrow_tr.stat().st_size > 0
 
             studio_theme.apply("obsidian", app=app)
@@ -966,7 +967,7 @@ def test_narrow_layout_940x620_zero_overlap_and_clipping(
             dv_shot.set_netdisk_auth_map({"quark": True, "baidu": False})
             dv_shot.set_detail(_sample_album_detail())
             try:
-                for th in ("obsidian", "alabaster", "paper"):
+                for th in STUDIO_THEMES:
                     studio_theme.apply(th, app=app)
                     dv_shot.resize(940, 620)
                     dv_shot.show()

@@ -36,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-ALL_THEMES: tuple[str, ...] = ("obsidian", "midnight", "alabaster", "paper")
+ALL_THEMES: tuple[str, ...] = ("obsidian", "alabaster")
 ALL_SIZES: tuple[str, ...] = ("940x620", "1100x700", "1260x830", "1440x900")
 ALL_DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
 

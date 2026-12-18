@@ -468,8 +468,10 @@ def test_studio_skeleton_view_four_presets_x_four_themes_render_and_export_scree
             board.deleteLater()
             _flush(qapp, 5)
 
-    # All 4 themes must produce distinct background tonalities
-    assert len(set(theme_center_samples.values())) == 4, f"Expected 4 distinct theme renders: {theme_center_samples}"
+    # All active Studio themes must produce distinct background tonalities
+    assert len(set(theme_center_samples.values())) == len(STUDIO_THEMES), (
+        f"Expected {len(STUDIO_THEMES)} distinct theme renders: {theme_center_samples}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +481,7 @@ def test_studio_skeleton_view_four_presets_x_four_themes_render_and_export_scree
 
 def test_wave_progress_strip_state_transitions_and_smooth_collapse(qapp: QApplication) -> None:
     M.set_force_motion_for_tests(True)
-    studio_theme.apply("midnight", app=qapp, reduced_motion=False, motion_feel="fluid")
+    studio_theme.apply("obsidian", app=qapp, reduced_motion=False, motion_feel="fluid")
 
     host = QWidget()
     host.resize(680, 120)
@@ -543,7 +545,7 @@ def test_wave_progress_strip_state_transitions_and_smooth_collapse(qapp: QApplic
         assert strip.is_animating is False
 
         # 4. Reduced motion mode: 0 timers during first_wave and deterministic snap collapse
-        studio_theme.apply("paper", app=qapp, reduced_motion=True, motion_feel="reduced")
+        studio_theme.apply("alabaster", app=qapp, reduced_motion=True, motion_feel="reduced")
         strip.set_wave_progress(8, 24, 5, elapsed_ms=410)
         _flush(qapp, 2)
         assert strip.isVisible() is True

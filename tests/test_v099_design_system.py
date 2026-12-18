@@ -72,7 +72,7 @@ def test_primary_pill_cascade_keeps_solid_pri_bg_across_all_themes(qapp, theme_n
     prev_density = studio_theme.density
     prev_scale = studio_theme.scale_pct
 
-    expected_bg = "#ffffff" if theme_name in DARK_THEMES else "#09090b"
+    expected_bg = "#ffffff" if theme_name in DARK_THEMES else TOKENS[theme_name]["accent"]
     qss = build_studio_qss(theme_name)
     pill_pos = qss.find('QPushButton[pill="true"]')
     pri_pill_pos = qss.find('QPushButton[tier="primary"][pill="true"]')

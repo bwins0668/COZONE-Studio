@@ -535,7 +535,7 @@ def test_four_themes_apply_cleanly_with_wcag_contrast(qapp: QApplication) -> Non
         dlg._set_error_diagnostics("错误诊断", "示例错误用于验证对比度")
         qapp.processEvents()
 
-        assert tuple(STUDIO_THEMES) == ("obsidian", "midnight", "alabaster", "paper")
+        assert tuple(STUDIO_THEMES) == ("obsidian", "alabaster")
         assert callable(getattr(dlg, "apply_theme", None))
         assert callable(getattr(dlg, "_unbind_theme", None))
 

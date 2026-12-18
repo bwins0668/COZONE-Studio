@@ -662,7 +662,7 @@ def test_existing_player_locks_and_light_theme_contrast_preserved(
             assert len(tip) <= 20, f"Tooltip > 20 chars on {btn.objectName() or btn.text()}: {tip!r}"
 
         # Light-mode #cinemaCtrlBar contrast lock in fullscreen.
-        for light_theme, expected_bg in (("alabaster", "#fafafa"), ("paper", "#f4f0e6")):
+        for light_theme, expected_bg in (("alabaster", "#e4e1db"), ("paper", "#e4e1db")):
             studio_theme.apply(light_theme, app=qapp)
             player.set_fullscreen_state(True)
             outer.resize(880, 520)
@@ -838,43 +838,62 @@ def test_play_btn_icon_contrast_across_all_four_themes_including_midnight(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cozone.gui.studio.theme import DARK_THEMES, STUDIO_THEMES, studio_theme
+    from cozone.gui.studio.theme import DARK_THEMES, STUDIO_THEMES, resolve_studio_theme, studio_theme, wcag_contrast_ratio
 
     prev_theme = studio_theme.preference or studio_theme.name
     player, _mp, _log, _clock, _adv = _make_player(qapp, tmp_path, monkeypatch)
     try:
         player.resize(720, 440)
         player.show()
-        for theme_name in STUDIO_THEMES:
+        for theme_name in (*STUDIO_THEMES, "midnight", "paper"):
             studio_theme.apply(theme_name, app=qapp)
             qapp.processEvents()
+            resolved = resolve_studio_theme(theme_name)
+            assert studio_theme.name == resolved
             icon_img = player.play_btn.icon().pixmap(14, 14).toImage()
-            ink_lumas = [
-                0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+            ink_colors = [
+                c
                 for y in range(icon_img.height())
                 for x in range(icon_img.width())
                 for c in (icon_img.pixelColor(x, y),)
                 if c.alpha() >= 160
             ]
+            ink_lumas = [
+                0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+                for c in ink_colors
+            ]
             assert ink_lumas, f"No visible play_btn icon ink pixels in theme={theme_name}"
-            if theme_name in DARK_THEMES:
+            if resolved in DARK_THEMES:
                 assert min(ink_lumas) < 35.0, (
                     f"Dark theme {theme_name} play_btn icon must be dark (#09090b) on white button, got {min(ink_lumas)}"
                 )
+                assert max(wcag_contrast_ratio(c, "#ffffff") for c in ink_colors) >= 4.5
             else:
-                assert max(ink_lumas) > 235.0, (
-                    f"Light theme {theme_name} play_btn icon must be white (#ffffff) on dark button, got {max(ink_lumas)}"
+                # Soft Sand alabaster paints light surface (#ebe8e2, luma ~232) ink on accent (#4e5258) button
+                pri_bg_hex = studio_theme.token("accent")
+                assert max(ink_lumas) > 220.0, (
+                    f"Light theme {theme_name} play_btn icon must be bright (#ebe8e2/#f3f1ed) on primary button, got {max(ink_lumas)}"
                 )
+                assert max(wcag_contrast_ratio(c, pri_bg_hex) for c in ink_colors) >= 4.5
 
             btn_img = player.play_btn.grab().toImage()
-            all_lumas = [
-                0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+            btn_pixels = [
+                btn_img.pixelColor(x, y)
                 for y in range(btn_img.height())
                 for x in range(btn_img.width())
-                for c in (btn_img.pixelColor(x, y),)
             ]
-            assert max(all_lumas) - min(all_lumas) >= 160.0, (
+            all_lumas = [
+                0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+                for c in btn_pixels
+            ]
+            assert max(all_lumas) - min(all_lumas) >= 140.0, (
                 f"Low contrast on rendered play_btn in {theme_name}: luma span={max(all_lumas) - min(all_lumas)}"
+            )
+            lightest_px = btn_pixels[all_lumas.index(max(all_lumas))]
+            darkest_px = btn_pixels[all_lumas.index(min(all_lumas))]
+            assert wcag_contrast_ratio(lightest_px, darkest_px) >= 4.5, (
+                f"Rendered play_btn WCAG contrast < 4.5 in {theme_name}: "
+                f"{lightest_px.name()} vs {darkest_px.name()}"
             )
     finally:
         player.shutdown()

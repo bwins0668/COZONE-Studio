@@ -321,7 +321,8 @@ def test_studio35_systemic_headers_netdisk_drawer_lightbox_swatches_and_accounts
         # P4: Control Center FadeSlideStack + visual theme swatches + accent dots + single save_btn state
         cc = win.page_control
         assert isinstance(cc.stack, M.FadeSlideStack)
-        assert len(cc._theme_swatches) == 5
+        assert len(cc._theme_swatches) == 3
+        assert [sw.theme_val for sw in cc._theme_swatches] == ["system", "dark", "light"]
         assert len(cc._accent_dots) == 6
         assert cc.save_btn.property("tier") == "ghost"
         light_sw = next(sw for sw in cc._theme_swatches if sw.theme_val == "light")

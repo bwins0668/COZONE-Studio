@@ -1,8 +1,8 @@
-# COZONE v1.2.2（Windows / macOS）
+# COZONE v1.2.3（Windows / macOS）
 
-当前版本：**v1.2.2**。
+当前版本：**v1.2.3**。
 
-COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
+COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
 ## 工作台与门户架构
 
@@ -23,15 +23,15 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.2.2.exe` | 含五大主工作台、动态嗅探与内置 BT 引擎，剔除离屏软件 OpenGL 与多余压缩资源并采用 LZMA2 Ultra64 固实压缩进一步缩减安装包与运行时体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.2.2.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.2.2.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.2.3.exe` | 含五大主工作台、动态嗅探与内置 BT 引擎，剔除离屏软件 OpenGL 与多余压缩资源并采用 LZMA2 Ultra64 固实压缩进一步缩减安装包与运行时体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.2.3.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.2.3.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.2.2.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v122-external-test.md](docs/v122-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.2.3.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v123-external-test.md](docs/v123-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,15 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.2.3
+
+- **精简双主题体系（仅保留「深色」与「浅色」）**：
+  - 将应用界面主题精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`）** 两套核心主题，顶栏太阳/月亮按钮一键直切深浅模式，控制中心外观设置收敛为「跟随系统（深浅分屏预览）/ 深色 / 浅色 · 磨砂暖砂」三张预览卡。
+  - 旧版本保存的 `midnight` / `paper` / `warm_paper` 主题配置在启动与读取时自动平滑映射至对应的深色 / 磨砂暖砂浅色主题，无配置丢失或报错。
+- **浅色模式「磨砂暖砂（Soft Sand）」低眩光柔和护眼重设计**：
+  - 彻底告别纯白 `#FFFFFF` / `#FAFAFA` 刺眼反光与纯黑 `#09090B` 高反差刺眼对比：主画布采用磨砂暖砂 `#E4E1DB`、侧边栏 `#EBE8E2`、柔和羊皮纸卡片 `#F1EEE9`、次级底块 `#DBD7CF`、柔铅笔深灰正文 `#35322E`（对比度稳定在 `9.7:1–11.0:1` 舒适久看区间）与温润暖石板灰强调色 `#4E5258`。
+  - 同步重构 6 组浅色强调色预设与浅色主按钮/激活标签 QSS 渲染，全部 12 组主题×强调色组合均通过 WCAG AA ≥ 4.5:1 与正文 AAA ≥ 7.0:1 对比度校验；电子书阅读器浅色纸张同步升级为磨砂暖砂。
 
 ### v1.2.2
 

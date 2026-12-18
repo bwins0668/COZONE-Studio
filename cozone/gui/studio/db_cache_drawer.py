@@ -60,6 +60,7 @@ from .qt_utils import clear_layout_safely, wcag_contrast, wcag_ensure_contrast, 
 from .theme import (
     DARK_THEMES,
     STUDIO_THEMES,
+    resolve_studio_theme,
     mono_font,
     resolved_tokens,
     studio_icon,
@@ -836,7 +837,12 @@ class PortalCacheDialog(QDialog):
     def apply_theme(self, theme_key: str | None = None) -> None:
         if self._shut or not _qt_valid(self):
             return
-        resolved_key = str(theme_key or "").strip().lower()
+        raw_key = str(theme_key or "").strip().lower()
+        resolved_key = (
+            resolve_studio_theme(raw_key)
+            if raw_key in ("dark", "light", "obsidian", "alabaster", "midnight", "paper", "warm_paper", "warm")
+            else raw_key
+        )
         if resolved_key not in STUDIO_THEMES:
             resolved_key = studio_theme.name
         self._active_theme_key = resolved_key

@@ -16,11 +16,11 @@ from cozone.core import ebook_hub, settings
 from cozone.core.ebook_importer import import_local_ebooks
 from cozone.core.ebook_store import EbookStore
 from cozone.gui.studio import page_ebook, window
-from cozone.gui.studio.theme import studio_theme
+from cozone.gui.studio.theme import STUDIO_THEMES, resolve_studio_theme, studio_theme
 from tests.qt_helpers import qapp
 
 EXPECTED_8_EXPORT_FORMATS = ("txt", "pdf", "epub", "azw3", "mobi", "md", "html", "fb2")
-FOUR_THEMES = ("obsidian", "midnight", "alabaster", "paper")
+FOUR_THEMES = STUDIO_THEMES
 
 
 @pytest.fixture
@@ -415,7 +415,8 @@ def test_c03_sources_table_four_themes_cold_start_and_runtime_contrast(studio, a
 
     def _verify_theme_table(target_page, theme_name: str, *, mode_label: str) -> None:
         tok = studio_theme.token
-        assert studio_theme.name == theme_name
+        resolved = resolve_studio_theme(theme_name)
+        assert studio_theme.name == resolved
         table = target_page.sources_table
         assert "#111115" not in table.styleSheet().lower(), "hardcoded #111115 must be removed from sources_table"
 
@@ -448,7 +449,7 @@ def test_c03_sources_table_four_themes_cold_start_and_runtime_contrast(studio, a
         assert body_ratio >= 4.5, (
             f"[{mode_label}/{theme_name}] rendered body contrast {body_ratio:.2f} < 4.5 (bg={body_bg.name()}, fg={body_fg.name()})"
         )
-        if theme_name in ("alabaster", "paper"):
+        if resolved == "alabaster":
             assert _rel_luminance(body_bg) > 0.75, (
                 f"[{mode_label}/{theme_name}] light theme rendered dark table background {body_bg.name()}"
             )
@@ -475,6 +476,9 @@ def test_c03_sources_table_four_themes_cold_start_and_runtime_contrast(studio, a
         assert hov_ratio >= 4.5, (
             f"[{mode_label}/{theme_name}] rendered hover contrast {hov_ratio:.2f} < 4.5 (bg={hov_bg.name()}, fg={hov_fg.name()})"
         )
+        QTest.mouseMove(target_page, QPoint(0, 0))
+        QCoreApplication.sendEvent(table.viewport(), QEvent(QEvent.Type.Leave))
+        settle(2)
 
         r_dis = table.visualRect(table.model().index(2, 1)).adjusted(4, 4, -4, -4)
         dis_row_bg, dis_row_fg, dis_row_ratio = _sample_region_bg_and_peak_fg(
@@ -513,7 +517,7 @@ def test_c03_sources_table_four_themes_cold_start_and_runtime_contrast(studio, a
             d_img, 3, 3, max(16, probe_btn.width() - 6), max(12, probe_btn.height() - 6)
         )
         assert d_ratio > 1.5, f"[{mode_label}/{theme_name}] disabled button invisible ({d_ratio:.2f})"
-        if theme_name in ("alabaster", "paper"):
+        if resolved == "alabaster":
             assert _rel_luminance(d_bg) > 0.70, f"[{mode_label}/{theme_name}] disabled button stuck on dark bg {d_bg.name()}"
         probe_btn.setEnabled(True)
         table.setFocus(Qt.TabFocusReason)

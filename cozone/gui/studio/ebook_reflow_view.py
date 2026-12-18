@@ -276,11 +276,11 @@ PAPER_THEMES: dict[str, dict[str, str]] = {
         "border": _rgb_hex(0xD6, 0xCF, 0xC0),
     },
     "alabaster": {
-        "label": "纯白纸",
-        "bg": _rgb_hex(0xFA, 0xFA, 0xFA),
-        "fg": _rgb_hex(0x18, 0x18, 0x1B),
-        "muted": _rgb_hex(0x71, 0x71, 0x7A),
-        "border": _rgb_hex(0xE4, 0xE4, 0xE7),
+        "label": "磨砂暖砂",
+        "bg": _rgb_hex(0xF1, 0xEE, 0xE9),
+        "fg": _rgb_hex(0x35, 0x32, 0x2E),
+        "muted": _rgb_hex(0x5C, 0x57, 0x50),
+        "border": _rgb_hex(0xCC, 0xC7, 0xBD),
     },
 }
 
@@ -1473,7 +1473,7 @@ class DualSpreadCanvas(QWidget):
             rib.lineTo(rib_x, br.top() + 24.0)
             rib.closeSubpath()
             p.setPen(Qt.NoPen)
-            ribbon_col = HIGHLIGHT_PALETTE["clay"][0] if is_dark else TOKENS["paper"]["warn"]
+            ribbon_col = HIGHLIGHT_PALETTE["clay"][0] if is_dark else TOKENS["alabaster"]["warn"]
             p.setBrush(QColor(ribbon_col))
             p.drawPath(rib)
 

@@ -231,7 +231,7 @@ def test_real_control_center_four_theme_contrast_disclosure_and_screenshots(app,
                         )
 
             shot_targets: dict[str, Path] = {}
-            for theme_name in ("obsidian", "midnight", "alabaster", "paper"):
+            for theme_name in mod.ALL_THEMES:
                 spy.set_context(view="control:health", theme=theme_name)
                 studio_theme.apply(theme_name, reduced_motion=True, motion_feel="reduced", app=app)
                 cc.select_tab("health")
@@ -398,7 +398,7 @@ def test_visual_audit_2_0_transfers_and_cinema_player_window_schema(app, tmp_pat
 
     report = mod.run_visual_audit(
         out_dir=out_dir,
-        themes=("obsidian", "midnight", "alabaster", "paper"),
+        themes=mod.ALL_THEMES,
         sizes=("1260x830",),
         dpi_scales=(1.0,),
         pages=("transfers", "control"),
@@ -417,7 +417,7 @@ def test_visual_audit_2_0_transfers_and_cinema_player_window_schema(app, tmp_pat
     assert "CinemaPlayerWindow" in loaded["secondary_windows"]
     cpw_info = loaded["secondary_windows"]["CinemaPlayerWindow"]
     assert cpw_info["instantiated"] is True
-    assert set(cpw_info["themes_audited"]) == {"obsidian", "midnight", "alabaster", "paper"}
+    assert set(cpw_info["themes_audited"]) == set(mod.ALL_THEMES)
     assert cpw_info["contrast_violations"] == 0
     assert report["summary"]["rogue_popups"] == 0
 

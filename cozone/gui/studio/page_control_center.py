@@ -670,7 +670,14 @@ class ControlCenterPage(QWidget):
         if self._loading_settings or self._suppress_external_theme_sync:
             return
         raw = str(studio_theme.preference or studio_theme.name).strip().lower()
-        norm = {"obsidian": "dark", "alabaster": "light"}.get(raw, raw)
+        norm = {
+            "obsidian": "dark",
+            "midnight": "dark",
+            "alabaster": "light",
+            "paper": "light",
+            "warm_paper": "light",
+            "warm": "light",
+        }.get(raw, raw)
         self._loading_settings = True
         try:
             ti = self.theme_combo.findData(norm)
@@ -682,7 +689,14 @@ class ControlCenterPage(QWidget):
         host_s = getattr(self._host, "s", None)
         if host_s is not None:
             host_raw = str(getattr(host_s, "theme", "") or "").strip().lower()
-            host_norm = {"obsidian": "dark", "alabaster": "light"}.get(host_raw, host_raw)
+            host_norm = {
+                "obsidian": "dark",
+                "midnight": "dark",
+                "alabaster": "light",
+                "paper": "light",
+                "warm_paper": "light",
+                "warm": "light",
+            }.get(host_raw, host_raw)
             if host_norm == norm:
                 self._draft.theme = getattr(host_s, "theme", norm)
                 cur_t = str(self.theme_combo.currentData() or "system")
@@ -1051,10 +1065,8 @@ class ControlCenterPage(QWidget):
         self._theme_swatches: list[ThemeSwatchButton] = []
         for val, pkey, short_lbl in (
             ("system", "obsidian", "跟随系统"),
-            ("dark", "obsidian", "Obsidian 黑曜石"),
-            ("midnight", "midnight", "Midnight 午夜"),
-            ("light", "alabaster", "Alabaster 雪花石"),
-            ("paper", "paper", "Warm Paper 暖纸"),
+            ("dark", "obsidian", "深色"),
+            ("light", "alabaster", "浅色 · 磨砂暖砂"),
         ):
             sw = ThemeSwatchButton(val, pkey, short_lbl, c_vis)
             sw.clicked.connect(lambda _c=False, v=val: self._pick_theme_swatch(v))
@@ -1126,9 +1138,7 @@ class ControlCenterPage(QWidget):
         for val, lbl_key in (
             ("system", "system"),
             ("dark", "obsidian"),
-            ("midnight", "midnight"),
             ("light", "alabaster"),
-            ("paper", "paper"),
         ):
             self.theme_combo.addItem(THEME_LABELS[lbl_key], val)
         self.theme_combo.currentIndexChanged.connect(self._preview_appearance)
@@ -2402,7 +2412,14 @@ class ControlCenterPage(QWidget):
         try:
             self.out_dir_edit.setText(str(s.out_dir or ""))
             raw_theme = str(s.theme or "system").strip().lower()
-            norm_theme = {"obsidian": "dark", "alabaster": "light"}.get(raw_theme, raw_theme)
+            norm_theme = {
+                "obsidian": "dark",
+                "midnight": "dark",
+                "alabaster": "light",
+                "paper": "light",
+                "warm_paper": "light",
+                "warm": "light",
+            }.get(raw_theme, raw_theme)
             ti = self.theme_combo.findData(norm_theme)
             if ti >= 0:
                 self.theme_combo.setCurrentIndex(ti)

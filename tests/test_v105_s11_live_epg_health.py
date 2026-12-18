@@ -437,6 +437,8 @@ def test_live_list_view_has_zero_hardcoded_hexes_and_binds_studio_theme(qapp: QA
         assert hasattr(view, "apply_theme") and callable(view.apply_theme)
         assert hasattr(view, "_unbind_theme"), "VirtualChannelListView must bind via _bind_theme_changed"
 
+        studio_theme.apply("obsidian", app=qapp)
+        qapp.processEvents()
         seen_themes: list[str] = []
         orig_apply = view.apply_theme
 
@@ -445,10 +447,10 @@ def test_live_list_view_has_zero_hardcoded_hexes_and_binds_studio_theme(qapp: QA
             orig_apply()
 
         view.apply_theme = _spy  # type: ignore[method-assign]
-        for th in ("midnight", "alabaster", "paper", "obsidian"):
+        for th in ("alabaster", "obsidian"):
             studio_theme.apply(th, app=qapp)
             qapp.processEvents()
-        assert {"midnight", "alabaster", "paper", "obsidian"} <= set(seen_themes)
+        assert set(STUDIO_THEMES) <= set(seen_themes)
     finally:
         studio_theme.apply("obsidian", app=qapp)
         view.close()

@@ -489,14 +489,18 @@ def test_studio_window_cmd_palette_enrichment_preserves_lazy_pages_and_jumps(
         _flush(qapp)
         assert studio_theme.name == "alabaster"
 
-        # Alias search "nz" switches StudioWindow to Warm Paper theme
+        # Switch back to obsidian, then alias search "nz" ("主题 · 暖纸") normalizes to alabaster
+        win._apply_theme_pref("obsidian")
+        _flush(qapp)
+        assert studio_theme.name == "obsidian"
+
         pal.popup()
         pal._input.setText("nz")
         _flush(qapp)
         assert pal._entries and pal._entries[0][0] == "主题 · 暖纸"
         assert pal.activate_selected() is True
         _flush(qapp)
-        assert studio_theme.name == "paper"
+        assert studio_theme.name == "alabaster"
 
         # Alias search "zb" jumps to Live workspace
         pal.popup()

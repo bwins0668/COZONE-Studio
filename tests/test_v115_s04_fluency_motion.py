@@ -339,7 +339,7 @@ def test_animate_spring_settles_within_140ms_and_reduced_motion_snaps_without_ti
         drv3 = M.animate_spring(win, "slide3", 0.0, 60.0, vals3.append, on_finished=lambda: done3.append(1))
         assert drv3 is not None
         assert clk.diagnostics()["active_subscribers"] == 1
-        studio_theme.apply("midnight", app=qapp, reduced_motion=True, motion_feel="reduced")
+        studio_theme.apply("alabaster", app=qapp, reduced_motion=True, motion_feel="reduced")
         assert drv3._closed is True
         assert vals3[-1] == pytest.approx(60.0)
         assert done3 == [1]

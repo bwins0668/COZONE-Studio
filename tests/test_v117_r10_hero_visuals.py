@@ -182,7 +182,7 @@ def test_fallback_cover_is_strictly_text_free_and_title_invariant(app):
 
 
 def test_distinct_banners_render_distinct_textfree_artwork_and_clear_reverts(app):
-    studio_theme.apply("midnight", app=app, accent="cobalt", reduced_motion=True)
+    studio_theme.apply("obsidian", app=app, accent="cobalt", reduced_motion=True)
     seeds = _motif_seed_ids()
     carousel = MusicHeroCarousel()
     try:
@@ -359,9 +359,7 @@ def test_four_theme_live_switching_fallback_and_mosaic(app):
             theme_lums[theme_name] = relative_luminance(carousel.ambient_palette_for(0)["stop_left"])
 
         assert theme_lums["obsidian"] < 0.14
-        assert theme_lums["midnight"] < 0.14
         assert theme_lums["alabaster"] > 0.62
-        assert theme_lums["paper"] > 0.62
     finally:
         carousel.shutdown()
         carousel.close()

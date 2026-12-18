@@ -826,6 +826,7 @@ def test_m22_150_dpi_scaled_font_zero_vertical_clipping(app: QApplication) -> No
 # 13. Theme propagation to mounted child widgets & explicit theme_key override
 # ---------------------------------------------------------------------------
 def test_m22_theme_propagation_and_explicit_override(app: QApplication) -> None:
+    studio_theme.apply("obsidian", app=app)
     view = MusicDynamicHomeView()
     try:
         hero, for_you, genre, charts = _mount_five_preview_layers(view)
@@ -833,18 +834,33 @@ def test_m22_theme_propagation_and_explicit_override(app: QApplication) -> None:
         view.show()
         _flush(app)
 
+        view.apply_theme("alabaster")
+        _flush(app)
+        assert view._theme_name == "alabaster"
+        assert hero.applied_themes[-1] == "alabaster"
+        assert for_you.applied_themes[-1] == "alabaster"
+        assert genre.applied_themes[-1] == "alabaster"
+        assert charts.applied_themes[-1] == "alabaster"
+
+        # Legacy alias normalizes to alabaster and still propagates to mounted child layers
         view.apply_theme("paper")
         _flush(app)
-        assert view._theme_name == "paper"
-        assert hero.applied_themes[-1] == "paper"
-        assert for_you.applied_themes[-1] == "paper"
-        assert genre.applied_themes[-1] == "paper"
-        assert charts.applied_themes[-1] == "paper"
+        assert view._theme_name == "alabaster"
+        assert hero.applied_themes[-1] == "alabaster"
+        assert for_you.applied_themes[-1] == "alabaster"
+        assert genre.applied_themes[-1] == "alabaster"
+        assert charts.applied_themes[-1] == "alabaster"
 
+        studio_theme.apply("alabaster", app=app)
+        _flush(app)
+        assert view._theme_name == "alabaster"
+
+        # Legacy alias "midnight" normalizes to "obsidian" on global theme change
         studio_theme.apply("midnight", app=app)
         _flush(app)
-        assert view._theme_name == "midnight"
+        assert view._theme_name == "obsidian"
     finally:
+        studio_theme.apply("obsidian", app=app)
         view.shutdown()
         view.close()
         view.deleteLater()

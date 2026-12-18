@@ -184,8 +184,8 @@ def test_m28_04_music_hall_four_theme_zero_violations(app: QApplication, studio_
         assert not img.isNull()
         lums[theme_name] = relative_luminance(img.pixelColor(6, 6))
 
-    assert lums["obsidian"] < 0.15 and lums["midnight"] < 0.15
-    assert lums["alabaster"] > 0.72 and lums["paper"] > 0.68
+    assert lums["obsidian"] < 0.15
+    assert lums["alabaster"] > 0.72
     assert spy.violations == [], f"Rogue top-level popups: {spy.violations}"
 
 

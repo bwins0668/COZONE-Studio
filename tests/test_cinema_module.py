@@ -609,7 +609,7 @@ def test_cinema_discover_controls_stay_compact_and_search_clear_restores_catalog
 
         studio_theme.apply("alabaster", density="relaxed", scale=125)
         app.processEvents()
-        assert page.search_btn.grab().toImage().pixelColor(6, 15).name() == "#09090b"
+        assert page.search_btn.grab().toImage().pixelColor(6, 15).name() == studio_theme.token("accent")
     finally:
         page.shutdown()
         page.deleteLater()

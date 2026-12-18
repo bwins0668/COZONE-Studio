@@ -297,6 +297,9 @@ def test_s17_both_dialogs_export_apply_theme_binding_and_4theme_contrast(tmp_pat
         auto_dlg.show()
         _flush(app, 4)
 
+        studio_theme.apply("obsidian", app=app)
+        _flush(app, 2)
+
         acc_calls = []
         auto_calls = []
         orig_acc_apply = acc_dlg.apply_theme
@@ -305,7 +308,7 @@ def test_s17_both_dialogs_export_apply_theme_binding_and_4theme_contrast(tmp_pat
         monkeypatch.setattr(auto_dlg, "apply_theme", lambda *a, **kw: (auto_calls.append(studio_theme.name), orig_auto_apply(*a, **kw))[1])
 
         bg_lums: dict[str, tuple[float, float]] = {}
-        for th in STUDIO_THEMES:
+        for th in ("alabaster", "obsidian"):
             studio_theme.apply(th, app=app)
             _flush(app, 4)
             tok = studio_theme.token
@@ -356,12 +359,13 @@ def test_s17_both_dialogs_export_apply_theme_binding_and_4theme_contrast(tmp_pat
             assert acc_pm.save(str(acc_path)) and acc_path.stat().st_size > 1000
             assert auto_pm.save(str(auto_path)) and auto_path.stat().st_size > 1000
 
-        # Theme signal actually drove runtime updates (obsidian -> midnight -> alabaster -> paper)
-        assert set(STUDIO_THEMES).issubset(set(acc_calls) | {"obsidian"})
-        assert len(acc_calls) >= 3 and len(auto_calls) >= 3
-        # Dark themes render dark backgrounds, light themes render bright backgrounds
-        assert bg_lums["obsidian"][0] < 0.08 and bg_lums["midnight"][0] < 0.08
-        assert bg_lums["alabaster"][0] > 0.75 and bg_lums["paper"][0] > 0.70
+        # Theme signal actually drove runtime updates (obsidian -> alabaster -> obsidian)
+        assert set(STUDIO_THEMES).issubset(set(acc_calls))
+        assert set(STUDIO_THEMES).issubset(set(auto_calls))
+        assert len(acc_calls) >= 2 and len(auto_calls) >= 2
+        # Dark theme renders dark backgrounds, light theme renders bright backgrounds
+        assert bg_lums["obsidian"][0] < 0.08
+        assert bg_lums["alabaster"][0] > 0.75
         assert bg_lums["obsidian"][1] < 0.08 and bg_lums["alabaster"][1] > 0.75
     finally:
         studio_theme.apply("obsidian", app=app)

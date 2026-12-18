@@ -131,7 +131,7 @@ def _write_shortcut(lnk_path: Path, target: Path, workdir: Path, args: str = "")
 
 def test_d01_manifest_generation_app_updater_roundtrip_and_historical_preservation(tmp_path: Path) -> None:
     ver = cozone.__version__
-    assert ver == "1.2.2"
+    assert ver == "1.2.3"
     out_root = tmp_path / "build_root"
     rel_dir = out_root / "release"
     rel_dir.mkdir(parents=True, exist_ok=True)
@@ -441,14 +441,14 @@ def test_d01_deliver_and_install_positive_and_negative_simulations(tmp_path: Pat
 
 def test_d02_version_docs_five_workspaces_history_preservation_and_zero_broken_links(tmp_path: Path) -> None:
     ver = cozone.__version__
-    assert ver == "1.2.2"
+    assert ver == "1.2.3"
 
-    # 1. Repo README.md and docs/v122-external-test.md checks
+    # 1. Repo README.md and docs/v123-external-test.md checks
     repo_readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     release_gate.verify_readme_content(repo_readme, ver, check_history_preserved=True)
 
     ext_doc_path = release_gate.resolve_external_test_doc(REPO_ROOT, ver)
-    assert ext_doc_path.name == "v122-external-test.md"
+    assert ext_doc_path.name == "v123-external-test.md"
     ext_text = ext_doc_path.read_text(encoding="utf-8")
     release_gate.verify_external_test_doc_content(ext_text, ver)
     assert release_gate.find_broken_markdown_links(REPO_ROOT, [REPO_ROOT / "README.md", ext_doc_path]) == []
@@ -458,7 +458,7 @@ def test_d02_version_docs_five_workspaces_history_preservation_and_zero_broken_l
     bundle.mkdir()
     info = release_gate.prepare_bundle_docs(REPO_ROOT, bundle, ver)
     assert info["version"] == ver
-    assert info["external_test_doc"] == "v122-external-test.md"
+    assert info["external_test_doc"] == "v123-external-test.md"
     assert int(info["markdown_files"]) >= 15
     assert release_gate.find_broken_markdown_links(bundle) == []
 

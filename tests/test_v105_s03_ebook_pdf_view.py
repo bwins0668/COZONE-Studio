@@ -381,9 +381,16 @@ def test_theme_change_signal_drives_apply_theme(view, app):
         studio_theme.apply("alabaster", app=app)
         _settle()
         assert view.theme_key == "alabaster"
+        studio_theme.apply("obsidian", app=app)
+        _settle()
+        assert view.theme_key == "obsidian"
+        # Legacy theme aliases gracefully normalize via resolve_studio_theme()
+        studio_theme.apply("paper", app=app)
+        _settle()
+        assert view.theme_key == "alabaster"
         studio_theme.apply("midnight", app=app)
         _settle()
-        assert view.theme_key == "midnight"
+        assert view.theme_key == "obsidian"
     finally:
         studio_theme.apply(prev or "obsidian", app=app)
         _settle()
@@ -391,10 +398,10 @@ def test_theme_change_signal_drives_apply_theme(view, app):
 
 def test_night_invert_stays_independent_of_chrome_theme(view):
     view.set_dark_invert(True)
-    view.apply_theme("paper")
+    view.apply_theme("alabaster")
     assert view.dark_invert is True and view.canvas.dark_invert is True
     assert view.btn_dark_invert.isChecked()
-    pal = pdf_view_mod.pdf_reader_palette("paper", studio_theme.accent_key)
+    pal = pdf_view_mod.pdf_reader_palette("alabaster", studio_theme.accent_key)
     assert view.canvas.backdrop_color().name() == QColor(pal["canvas_bg"]).name()
     view.apply_theme("obsidian")
     assert view.dark_invert is True
@@ -427,7 +434,7 @@ def test_offscreen_screenshots_follow_theme_tokens(view, app, tmp_path):
         for theme, size, name in (
             ("obsidian", (1280, 800), "S03_pdf_obsidian.png"),
             ("alabaster", (1280, 800), "S03_pdf_alabaster.png"),
-            ("paper", (940, 620), "S03_pdf_paper_940x620.png"),
+            ("alabaster", (940, 620), "S03_pdf_alabaster_940x620.png"),
         ):
             img = _grab(view, theme, size, app)
             pal = pdf_view_mod.pdf_reader_palette(theme, studio_theme.accent_key)
@@ -450,7 +457,7 @@ def test_offscreen_screenshots_follow_theme_tokens(view, app, tmp_path):
     preview = os.environ.get("V105_S03_PREVIEW")
     if preview:
         left = captured["obsidian"]
-        right = _grab(view, "paper", (1280, 800), app)
+        right = _grab(view, "alabaster", (1280, 800), app)
         studio_theme.apply(prev or "obsidian", app=app)
         _settle()
         combo = QImage(left.width() + right.width() + 12, left.height(), QImage.Format.Format_RGB32)

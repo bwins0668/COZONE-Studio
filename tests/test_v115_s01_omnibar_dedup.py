@@ -16,8 +16,8 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget
 
 from cozone.core import settings as S
-from cozone.gui import theme as base_theme
 from cozone.gui.studio import omnibar as omnibar_mod
+from cozone.gui.studio import theme as studio_theme_mod
 from cozone.gui.studio.omnibar import (
     OmniBar,
     WorkspaceSwitcherPopover,
@@ -280,8 +280,8 @@ def test_contrast_helpers_aliased_and_accurate(qapp: QApplication) -> None:
     assert callable(_rel_luminance)
     assert callable(_wcag_contrast)
     assert callable(_ensure_contrast)
-    assert omnibar_mod._rel_luminance is base_theme._luminance
-    assert omnibar_mod._wcag_contrast is base_theme.contrast
+    assert omnibar_mod._rel_luminance is studio_theme_mod.relative_luminance
+    assert omnibar_mod._wcag_contrast is studio_theme_mod.wcag_contrast_ratio
 
     black = QColor(0, 0, 0)
     white = QColor(255, 255, 255)

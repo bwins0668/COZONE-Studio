@@ -46,7 +46,7 @@ from cozone.gui.studio.javdb_player_window import JavdbPlayerWindow
 from cozone.gui.studio.page_cinema import CinemaHubPage
 from cozone.gui.studio.page_live import LiveHubPage
 from cozone.gui.studio.page_music import MusicHubPage
-from cozone.gui.studio.theme import DARK_THEMES, TOKENS, hi_res_badge_spec, studio_theme
+from cozone.gui.studio.theme import DARK_THEMES, TOKENS, hi_res_badge_spec, resolve_studio_theme, studio_theme
 from cozone.gui.studio.vhub_player_bridge import VhubPlayerBridge
 from cozone.gui.studio.vhub_section import VhubSection
 from cozone.gui.studio.widgets import StudioCard
@@ -884,15 +884,17 @@ def test_gate3_full_app_four_theme_pixel_contrast_anti_slop_and_timers(
         pill_host.show()
         qapp.processEvents()
 
-        # 2. Live runtime theme switching sequence: obsidian -> alabaster -> paper -> midnight -> obsidian.
+        # 2. Live runtime theme switching sequence: 2 canonical themes + legacy aliases normalizing cleanly.
         sequence = ("obsidian", "alabaster", "paper", "midnight", "obsidian")
         hi_res_fg_by_theme: dict[str, str] = {}
 
         for theme_name in sequence:
             studio_theme.apply(theme_name, app=qapp, accent="cobalt", density="comfortable", scale=100)
             qapp.processEvents()
-            is_dark = theme_name in DARK_THEMES
-            expected_pri_bg = "#ffffff" if is_dark else "#09090b"
+            resolved_theme = resolve_studio_theme(theme_name)
+            assert studio_theme.name == resolved_theme
+            is_dark = resolved_theme in DARK_THEMES
+            expected_pri_bg = "#ffffff" if is_dark else studio_theme.token("accent").lower()
             expected_text = studio_theme.token("text").lower()
             expected_accent = studio_theme.token("accent").lower()
 
@@ -936,11 +938,12 @@ def test_gate3_full_app_four_theme_pixel_contrast_anti_slop_and_timers(
             spec = hi_res_badge_spec("FLAC | 96kHz/24bit")
             assert spec is not None and spec[0] == "Hi-Res"
             fg_hex = spec[1]
-            hi_res_fg_by_theme[theme_name] = fg_hex
-            surface_hex = TOKENS[theme_name]["card"]
+            hi_res_fg_by_theme[resolved_theme] = fg_hex
+            surface_hex = TOKENS[resolved_theme]["card"]
             ratio = _wcag_contrast(fg_hex, surface_hex)
             assert ratio >= 4.5, (
-                f"hi_res_badge_spec contrast too low in {theme_name!r}: {fg_hex} on {surface_hex} ({ratio:.2f}:1)"
+                f"hi_res_badge_spec contrast too low in {theme_name!r} (resolved={resolved_theme!r}): "
+                f"{fg_hex} on {surface_hex} ({ratio:.2f}:1)"
             )
 
             # 2d. [tier="primary"][pill="true"] preserves solid pri_bg (not wiped transparent).

@@ -556,7 +556,7 @@ def test_redteam_light_fullscreen_ctrl_bar_theme_disconnect_and_zero_toast_timer
     try:
         assert player._ctrl_bar.testAttribute(Qt.WA_StyledBackground) is True
         assert player._top_bar.testAttribute(Qt.WA_StyledBackground) is True
-        for light_theme, expected_bg in (("alabaster", "#fafafa"), ("paper", "#f4f0e6")):
+        for light_theme, expected_bg in (("alabaster", "#e4e1db"), ("paper", "#e4e1db")):
             studio_theme.apply(light_theme, app=qapp)
             player.set_fullscreen_state(True)
             outer.resize(900, 560)

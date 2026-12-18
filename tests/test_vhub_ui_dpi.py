@@ -48,7 +48,7 @@ from cozone.gui.studio.vhub_widgets import (
 
 DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
 THEMES: tuple[str, ...] = tuple(STUDIO_THEMES)
-assert THEMES == ("obsidian", "midnight", "alabaster", "paper")
+assert THEMES == ("obsidian", "alabaster")
 
 LONG_CJK_LATIN_TITLE = (
     "SSIS-998 超长中文字幕精选剧场版 4K Remastered Director's Cut 完整版演示标题绝不溢出卡片边界"
@@ -583,9 +583,9 @@ def test_vhub_multi_dpi_theme_composite_snapshot(qapp, tmp_path: Path, monkeypat
 
     combos: tuple[tuple[str, float, bool], ...] = (
         ("obsidian", 1.0, False),
-        ("midnight", 1.25, False),
+        ("obsidian", 1.25, False),
         ("alabaster", 1.5, False),
-        ("paper", 2.0, True),
+        ("alabaster", 2.0, True),
     )
 
     cell_w_px = 960

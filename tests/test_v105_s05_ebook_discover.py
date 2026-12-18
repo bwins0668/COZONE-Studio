@@ -46,7 +46,7 @@ from cozone.core.search_history_store import SearchHistoryStore
 from cozone.gui.studio import ebook_widgets as ebook_widgets_mod
 from cozone.gui.studio.ebook_discover_section import EbookDiscoverSection
 from cozone.gui.studio.ebook_widgets import AsyncCoverPool
-from cozone.gui.studio.theme import TOKENS, studio_theme
+from cozone.gui.studio.theme import STUDIO_THEMES, TOKENS, studio_theme
 from tests.test_v014_pins import _LINK
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -784,7 +784,7 @@ def test_all_52_builtin_book_sources_compatible_and_reject_cloudflare() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("theme_name", ["obsidian", "alabaster", "paper", "midnight"])
+@pytest.mark.parametrize("theme_name", STUDIO_THEMES)
 def test_discover_section_theme_contrast_and_narrow_940x620_layout(
     qapp: QApplication,
     isolated_env,

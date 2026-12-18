@@ -361,10 +361,10 @@ def test_s04_shell_syncs_live_across_four_themes_with_wcag_contrast_and_paper_lo
     view.drawer_tabs.set_current("toc", emit=True)
     _settle()
 
-    # Default unlocked state follows Studio theme across all 4 themes
+    # Default unlocked state follows Studio theme across both Studio themes
     assert view.paper_preset_locked is False
 
-    for theme_name in ("alabaster", "paper", "midnight", "obsidian"):
+    for theme_name in ("alabaster", "obsidian"):
         studio_theme.apply(theme_name, app=app, accent="cobalt", reduced_motion=True)
         _settle()
 
@@ -396,7 +396,7 @@ def test_s04_shell_syncs_live_across_four_themes_with_wcag_contrast_and_paper_lo
         tb_bg = _dominant_bg(view.toolbar_card)
         dr_bg = _dominant_bg(view.drawer_panel)
         bb_bg = _dominant_bg(view.bottom_bar)
-        if theme_name in ("alabaster", "paper"):
+        if theme_name == "alabaster":
             assert _rel_luminance(tb_bg) > 0.72, f"[{theme_name}] toolbar stayed dark: {tb_bg.name()}"
             assert _rel_luminance(dr_bg) > 0.72, f"[{theme_name}] drawer stayed dark: {dr_bg.name()}"
             assert _rel_luminance(bb_bg) > 0.72, f"[{theme_name}] bottom bar stayed dark: {bb_bg.name()}"
@@ -441,7 +441,7 @@ def test_s04_shell_syncs_live_across_four_themes_with_wcag_contrast_and_paper_lo
         assert view.paper_preset_locked is True
         assert view.paper_theme == expected_key
 
-        for shell_theme in ("alabaster", "obsidian", "paper", "midnight"):
+        for shell_theme in ("alabaster", "obsidian"):
             studio_theme.apply(shell_theme, app=app, accent="cobalt", reduced_motion=True)
             _settle()
             assert view.paper_theme == expected_key, (
@@ -449,7 +449,7 @@ def test_s04_shell_syncs_live_across_four_themes_with_wcag_contrast_and_paper_lo
             )
             tb_bg = _dominant_bg(view.toolbar_card)
             paper_bg = _dominant_bg(view.single_browser.viewport(), margin=6)
-            if shell_theme in ("alabaster", "paper"):
+            if shell_theme == "alabaster":
                 assert _rel_luminance(tb_bg) > 0.72
             else:
                 assert _rel_luminance(tb_bg) < 0.12
@@ -461,12 +461,12 @@ def test_s04_shell_syncs_live_across_four_themes_with_wcag_contrast_and_paper_lo
             _, _, locked_body_cr = _sample_widget_contrast(view.single_browser.viewport(), margin=8)
             assert locked_body_cr >= 4.5
 
-    # Unlocking resumes live Studio theme following
+    # Unlocking resumes live Studio theme following (legacy alias "paper" normalizes to "alabaster")
     view.set_paper_follow_theme(True)
     assert view.paper_preset_locked is False
     studio_theme.apply("paper", app=app, accent="cobalt", reduced_motion=True)
     _settle()
-    assert view.paper_theme == "paper"
+    assert view.paper_theme == "alabaster"
     assert store.get_pref("paper_theme", "") == ""
 
 
@@ -496,7 +496,7 @@ def test_s04_cold_start_and_ebook_widgets_cards_four_theme_wcag_contrast(app, tm
         try:
             assert rv.paper_theme == theme_name
             tb_bg = _dominant_bg(rv.toolbar_card)
-            if theme_name in ("alabaster", "paper"):
+            if theme_name == "alabaster":
                 assert _rel_luminance(tb_bg) > 0.72
             else:
                 assert _rel_luminance(tb_bg) < 0.12
@@ -505,14 +505,14 @@ def test_s04_cold_start_and_ebook_widgets_cards_four_theme_wcag_contrast(app, tm
             rv.deleteLater()
             _settle()
 
-        # EbookCatalogCard (horizontal + grid) contrast >= 4.5:1 across all 4 themes
+        # EbookCatalogCard (horizontal + grid) contrast >= 4.5:1 across both Studio themes
         card = EbookCatalogCard(sample_item, mode="horizontal")
         card.resize(620, 152)
         card.show()
         _settle()
         try:
             card_bg = _dominant_bg(card, margin=4)
-            if theme_name in ("alabaster", "paper"):
+            if theme_name == "alabaster":
                 assert _rel_luminance(card_bg) > 0.75, f"[{theme_name}] card bg too dark: {card_bg.name()}"
             else:
                 assert _rel_luminance(card_bg) < 0.15, f"[{theme_name}] card bg too light: {card_bg.name()}"
@@ -527,11 +527,11 @@ def test_s04_cold_start_and_ebook_widgets_cards_four_theme_wcag_contrast(app, tm
             assert _contrast_ratio(QColor(t["muted"]), QColor(t["card"])) >= 4.5
 
             # Live theme switch on existing EbookCatalogCard
-            next_theme = "paper" if theme_name == "obsidian" else "obsidian"
+            next_theme = "alabaster" if theme_name == "obsidian" else "obsidian"
             studio_theme.apply(next_theme, app=app, accent="cobalt", reduced_motion=True)
             _settle()
             new_bg = _dominant_bg(card, margin=4)
-            if next_theme == "paper":
+            if next_theme == "alabaster":
                 assert _rel_luminance(new_bg) > 0.75
             else:
                 assert _rel_luminance(new_bg) < 0.15
@@ -574,7 +574,7 @@ def test_s04_940x620_drawer_hidpi_layout_and_v104_contracts_preserved(app, reade
     assert anchor_before > 0
 
     # Switch theme live -> anchor and pagination remain intact without dropping text
-    studio_theme.apply("paper", app=app, accent="cobalt", reduced_motion=True)
+    studio_theme.apply("alabaster", app=app, accent="cobalt", reduced_motion=True)
     _settle()
     assert view.single_browser.verticalScrollBar().maximum() == 0
     assert view._current_char_offset() >= anchor_before - 10
@@ -671,16 +671,16 @@ def test_s04_render_offscreen_four_theme_and_narrow_drawer_screenshots(app, tmp_
         assert view.grab().save(str(out_locked), "PNG") is True
         assert out_locked.is_file() and out_locked.stat().st_size > 10_000
 
-        # 3. 940x620 narrow window with drawer open (TOC / search) on light paper theme
+        # 3. 940x620 narrow window with drawer open (TOC / search) on light Soft Sand alabaster theme
         view.set_paper_follow_theme(True)
-        studio_theme.apply("paper", app=app, accent="cobalt", reduced_motion=True)
+        studio_theme.apply("alabaster", app=app, accent="cobalt", reduced_motion=True)
         view.resize(940, 620)
         view.btn_toc.setChecked(True)
         view.drawer_tabs.set_current("search", emit=True)
         view.search_edit.setText("猎户座")
         view._run_fulltext_search()
         _settle()
-        out_drawer = shot_dir / "S04_drawer_940x620_paper.png"
+        out_drawer = shot_dir / "S04_drawer_940x620_alabaster.png"
         assert view.grab().save(str(out_drawer), "PNG") is True
         assert out_drawer.is_file() and out_drawer.stat().st_size > 10_000
     finally:

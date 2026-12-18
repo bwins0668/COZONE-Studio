@@ -445,8 +445,8 @@ def test_b03_reset_defaults_then_discard_preserves_memory_disk_and_theme(
         assert (s.max_tasks, s.theme) == (11, "paper")
         assert (disk.max_tasks, disk.theme) == (11, "paper")
         assert cc.max_tasks_spin.value() == 11
-        assert cc.theme_combo.currentData() == "paper"
-        assert studio_theme.name == "paper"
+        assert cc.theme_combo.currentData() == "light"
+        assert studio_theme.name == "alabaster"
         assert cc._dirty is False and cc.dirty_bar.isHidden()
         assert notices and "已放弃" in notices[-1]
     finally:
@@ -491,9 +491,9 @@ def test_b03_failed_save_oserror_and_false_rollback_retry_and_no_piggyback_on_th
         notices.clear()
         cc.select_tab("network")
         cc.max_tasks_spin.setValue(5)
-        cc._pick_theme_swatch("midnight")
+        cc._pick_theme_swatch("dark")
         _flush(app, 2)
-        assert studio_theme.name == "midnight"  # previewed before save
+        assert studio_theme.name == "obsidian"  # previewed before save
 
         # Must NOT raise uncaught OSError; must roll back s & runtime theme, keeping draft dirty for retry/discard
         cc.save_settings()
@@ -502,7 +502,7 @@ def test_b03_failed_save_oserror_and_false_rollback_retry_and_no_piggyback_on_th
         assert s.theme == "paper"
         assert Settings.load().max_tasks == 11
         assert Settings.load().theme == "paper"
-        assert studio_theme.name == "paper"
+        assert studio_theme.name == "alabaster"
         assert cc._dirty is True and not cc.dirty_bar.isHidden()
         assert cc.max_tasks_spin.value() == 5
         assert any("失败" in n or "占用" in n or "不会保存" in n for n in notices), f"unexpected notices={notices!r}"
@@ -560,16 +560,17 @@ def test_b03_failed_save_oserror_and_false_rollback_retry_and_no_piggyback_on_th
         monkeypatch.setattr(s, "save", lambda: False)
         notices.clear()
         cc.max_tasks_spin.setValue(5)
-        cc._pick_theme_swatch("midnight")
+        cc._pick_theme_swatch("dark")
+        assert studio_theme.name == "obsidian"
         cc.save_settings()
         _flush(app, 2)
-        assert s.max_tasks == 11 and s.theme == "paper"
-        assert Settings.load().max_tasks == 11 and Settings.load().theme == "paper"
-        assert studio_theme.name == "paper"
+        assert s.max_tasks == 11 and s.theme == "alabaster"
+        assert Settings.load().max_tasks == 11 and Settings.load().theme == "alabaster"
+        assert studio_theme.name == "alabaster"
         assert cc._dirty is True and cc.max_tasks_spin.value() == 5
         assert any("失败" in n for n in notices)
 
-        # Discard after return-False failure leaves runtime & disk at 11 / paper
+        # Discard after return-False failure leaves runtime & disk at 11 / alabaster
         monkeypatch.setattr(s, "save", real_save)
         cc._discard_changes()
         _flush(app, 2)

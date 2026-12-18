@@ -565,7 +565,7 @@ def test_login_dialog_four_themes_wcag_contrast_and_disclosure_gate(qapp: QAppli
             if theme_name in ("obsidian", "alabaster"):
                 _save_screen(dlg, f"S19_login_{theme_name}.png", qapp)
 
-        assert len(seen_bgs) == 4
+        assert len(seen_bgs) == len(STUDIO_THEMES)
     finally:
         dlg.shutdown()
         dlg.close()

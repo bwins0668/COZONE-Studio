@@ -558,15 +558,19 @@ def test_section_kit_source_has_zero_hex_literals() -> None:
 # 4. Backward compatibility: existing tokens & section_kit APIs preserved 100%
 # ---------------------------------------------------------------------------
 def test_existing_theme_tokens_and_section_kit_apis_unchanged() -> None:
-    assert STUDIO_THEMES == ("obsidian", "midnight", "alabaster", "paper")
+    assert STUDIO_THEMES == ("obsidian", "alabaster")
     assert TOKENS["obsidian"]["bg"] == "#060608"
     assert TOKENS["obsidian"]["accent"] == "#f4f4f6"
     assert TOKENS["obsidian"]["text"] == "#f5f5f7"
     assert TOKENS["obsidian"]["console_rim"] == "#e4e4e7"
-    assert TOKENS["alabaster"]["bg"] == "#fafafa"
-    assert TOKENS["alabaster"]["accent"] == "#18181b"
-    assert TOKENS["midnight"]["bg"] == "#09101d"
-    assert TOKENS["paper"]["bg"] == "#f4f0e6"
+    assert TOKENS["alabaster"]["bg"] == "#e4e1db"
+    assert TOKENS["alabaster"]["surface"] == "#ebe8e2"
+    assert TOKENS["alabaster"]["card"] == "#f1eee9"
+    assert TOKENS["alabaster"]["text"] == "#35322e"
+    assert TOKENS["alabaster"]["accent"] == "#4e5258"
+    assert TOKENS["alabaster"]["accent_fg"] == "#f3f1ed"
+    assert theme.resolve_studio_theme("midnight") == "obsidian"
+    assert theme.resolve_studio_theme("paper") == "alabaster"
     assert ACCENT_PRESETS["cobalt"]["dark"]["accent"] == "#f4f4f6"
 
     for sym in (error_text, decode, PictureQueue, ElidedLabel, StateLine, Pager):
