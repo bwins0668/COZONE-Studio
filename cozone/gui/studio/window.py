@@ -125,6 +125,9 @@ _LIVE_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("live_home", "频道热播", "radio"),
     ("live_fav", "我的收藏", "star"),
     ("live_sources", "源管理", "layers"),
+    ("live_tv", "全球电视", "tv"),
+    ("live_radio", "全球电台", "headphones"),
+    ("live_webcams", "实景镜头", "globe"),
 )
 
 _MUSIC_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -165,6 +168,9 @@ _SHORT_NAV_LABELS: dict[str, str] = {
     "live_home": "频道",
     "live_fav": "收藏",
     "live_sources": "源",
+    "live_tv": "电视",
+    "live_radio": "电台",
+    "live_webcams": "实景",
     "music_discover": "乐库",
     "music_cnhifi": "CNHiFi",
     "music_player": "播放",
@@ -2362,6 +2368,12 @@ class StudioWindow(QMainWindow):
                 pg.show_favorites_view()
             elif key == "live_sources" and hasattr(pg, "show_sources_view"):
                 pg.show_sources_view()
+            elif key == "live_tv" and hasattr(pg, "show_famelack_mode"):
+                pg.show_famelack_mode("tv")
+            elif key == "live_radio" and hasattr(pg, "show_famelack_mode"):
+                pg.show_famelack_mode("radio")
+            elif key == "live_webcams" and hasattr(pg, "show_famelack_mode"):
+                pg.show_famelack_mode("webcams")
             elif key == "live_home" and hasattr(pg, "show_home_view"):
                 pg.show_home_view()
             self._refresh_nav_icons()
@@ -3838,6 +3850,9 @@ class StudioWindow(QMainWindow):
             ("音乐 · 本地与收藏", "本地无损曲库与红心收藏", lambda: self.switch_workspace("music", target_page="music_library")),
             ("影院 · 追剧与历史", "追剧单与观看播放历史续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
             ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda: self.switch_workspace("live", target_page="live_fav")),
+            ("直播 · 全球电视（29 分类）", "全球 175 国 7,392 个公开电视频道", lambda: self.switch_workspace("live", target_page="live_tv")),
+            ("直播 · 全球电台（29 分类）", "全球 227 国 26,498 个公开广播电台", lambda: self.switch_workspace("live", target_page="live_radio")),
+            ("直播 · 实景镜头（20 分类）", "全球 93 国 3,812 路公开实时实景镜头", lambda: self.switch_workspace("live", target_page="live_webcams")),
             ("搜索历史 · 查看最近搜索记录", "浏览与重搜各工作台搜索词（不影响播放历史与收藏）", self._open_recent_search_history_view),
             ("检查更新", f"当前版本 v{__version__}", self.open_app_update_dialog),
             ("账号与会员", "登录和管理会员凭据", lambda: self.open_accounts()),

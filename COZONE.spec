@@ -96,6 +96,8 @@ if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
     datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
 if (HERE / "cozone/resources/p5_cover_mask.bin").is_file():
     datas.append(("cozone/resources/p5_cover_mask.bin", "cozone/resources"))
+if (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
+    datas.append(("cozone/resources/famelack_catalog.json.gz", "cozone/resources"))
 # Full and lite share audited runtime assets; the native source ZIP is a separate deliverable.
 datas += packaging_inputs(HERE)
 

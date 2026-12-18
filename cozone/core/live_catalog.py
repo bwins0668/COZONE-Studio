@@ -233,6 +233,7 @@ class LiveChannel:
     referrer: str = ""
     user_agent: str = ""
     tvg_id: str = ""
+    backup_urls: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -243,6 +244,9 @@ class LiveChannel:
         data = {key: item for key, item in value.items() if key in allowed}
         if "country" in data:
             data["country"] = normalize_region_name(data["country"])
+        if "backup_urls" in data and not isinstance(data["backup_urls"], tuple):
+            raw_b = data["backup_urls"]
+            data["backup_urls"] = tuple(str(u) for u in raw_b) if isinstance(raw_b, (list, tuple)) else ()
         return cls(**data)
 
 
@@ -267,6 +271,7 @@ class LiveSource:
 
 _WEB_LIVE_HOSTS = frozenset({
     "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
+    "youtube-nocookie.com", "www.youtube-nocookie.com",
     "twitch.tv", "www.twitch.tv", "dailymotion.com", "www.dailymotion.com",
 })
 _NOISE_TAG_RE = re.compile(r"\s*(?:\[(?:Geo-blocked|Not 24/7)\]|[ⓎⒼⓈ])\s*", re.IGNORECASE)
@@ -3414,6 +3419,27 @@ GLOBAL_PUBLIC_SOURCES = (
         "https://github.com/iptv-org/iptv", "国际",
         playlist_urls=("https://iptv-org.github.io/iptv/categories/business.m3u",),
     ),
+    LiveSource(
+        "famelack-tv", "全球电视全库 · 29分类", "全球电视",
+        "收录全球 175 国 7,392 个公开电视频道，支持按综合、新闻、电影、剧集、体育、纪录片、动漫等 29 大分类筛选。",
+        "https://data.famelack.com/tv/categories/all.json",
+        "https://famelack.com/tv/cn", "国际",
+        playlist_urls=("https://data.famelack.com/tv/categories/all.json",),
+    ),
+    LiveSource(
+        "famelack-radio", "全球电台全库 · 29分类", "全球电台",
+        "收录全球 227 国 26,498 个公开广播电台，支持按流行、热歌、谈话、新闻、摇滚、爵士、古典等 29 大分类筛选。",
+        "https://data.famelack.com/radio/categories/all.json",
+        "https://famelack.com/radio/cn", "国际",
+        playlist_urls=("https://data.famelack.com/radio/categories/all.json",),
+    ),
+    LiveSource(
+        "famelack-webcams", "全球实景镜头 · 20分类", "实景镜头",
+        "收录全球 93 国 3,812 路公开实景摄像头，支持按自然风光、城市街景、海滩、港口、动物、铁路、太空等 20 大分类筛选。",
+        "https://data.famelack.com/webcams/categories/all.json",
+        "https://famelack.com/webcam/cn", "国际",
+        playlist_urls=("https://data.famelack.com/webcams/categories/all.json",),
+    ),
 )
 
 
@@ -3778,6 +3804,13 @@ def load_source(source: LiveSource, *, cancel=None, timeout=8.0) -> tuple[LiveCh
         return FEATURED_LIVE_CHANNELS
     if source.key == "radio":
         return RADIO_COMPANION_CHANNELS
+    if source.key.startswith(("famelack-", "fl-")):
+        from .famelack_catalog import load_famelack_source, parse_famelack_source_key
+
+        parsed = parse_famelack_source_key(source.key)
+        if parsed is not None:
+            mode, slug = parsed
+            return load_famelack_source(mode, slug, online=True, cancel=cancel, timeout=timeout)
     seed_map = {
         "tw": ("台湾",),
         "hk": ("香港",),

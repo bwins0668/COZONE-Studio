@@ -38,6 +38,18 @@ from PySide6.QtWidgets import (
 
 from ...core import live_catalog as _live_catalog_mod
 from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, make_item_key
+from ...core.famelack_catalog import (
+    FAMELACK_CATEGORIES,
+    FAMELACK_CATEGORY_LABEL_MAP,
+    FAMELACK_MODE_MAP,
+    FAMELACK_MODES,
+    PRIORITY_COUNTRY_ORDER,
+    fetch_famelack_category_online,
+    get_famelack_category_counts,
+    get_famelack_channels,
+    parse_famelack_source_key,
+    search_famelack_channels,
+)
 from ...core.live_catalog import (
     FEATURED_LIVE_CHANNELS,
     GLOBAL_PUBLIC_SOURCES,
@@ -118,6 +130,9 @@ _SOURCE_REGION_LABELS: dict[str, str] = {
     "news": "国际新闻",
     "sports": "全球体育",
     "documentary": "纪录片",
+    "famelack-tv": "全球电视全库 · 29分类",
+    "famelack-radio": "全球电台全库 · 29分类",
+    "famelack-webcams": "全球实景镜头 · 20分类",
     "music": "音乐",
     "radio": "电台",
     "world-all": "全球频道",
@@ -607,6 +622,10 @@ class LiveHubPage(QWidget):
         self._in_source_load_callback = False
         self._in_source_merge_callback = False
         self._active_source_key = DEFAULT_LIVE_SOURCE_KEY
+        self._catalog_mode: str = "curated"
+        self._famelack_category_slug: str = "all"
+        self._famelack_mode_btns: dict[str, QPushButton] = {}
+        self._famelack_dir_category_btns: dict[tuple[str, str], QPushButton] = {}
         self._auto_switch_hops = 0
         self._tried_keys_in_chain: set[str] = set()
         self._tried_urls_in_chain: set[str] = set()
@@ -720,19 +739,65 @@ class LiveHubPage(QWidget):
         epg_lay.setContentsMargins(0, 0, 0, 0)
         epg_lay.setSpacing(6)
 
-        region_row = QHBoxLayout()
+        # Global Live Catalog Mode Switcher (Curated Regions | Global TV | Global Radio | Live Webcams)
+        self._catalog_mode_bar = QFrame(epg_page)
+        self._catalog_mode_bar.setObjectName("studioLiveModeBar")
+        mode_lay = QHBoxLayout(self._catalog_mode_bar)
+        mode_lay.setContentsMargins(2, 2, 2, 2)
+        mode_lay.setSpacing(3)
+        for mode_key, mode_lbl, mode_tip in (
+            ("curated", "精选", "精选地区与官方直播源"),
+            ("tv", "电视", "全球 175 国电视频道 · 全 29 个分类"),
+            ("radio", "电台", "全球 227 国广播电台 · 全 29 个分类"),
+            ("webcams", "实景", "全球 93 国实时实景镜头 · 全 20 个分类"),
+        ):
+            mbtn = QPushButton(mode_lbl, self._catalog_mode_bar)
+            mbtn.setObjectName(f"studioLiveModeBtn_{mode_key}")
+            mbtn.setProperty("liveModeBtn", True)
+            mbtn.setCheckable(True)
+            mbtn.setChecked(mode_key == "curated")
+            mbtn.setCursor(Qt.PointingHandCursor)
+            mbtn.setMinimumHeight(26)
+            mbtn.setToolTip(mode_tip)
+            mbtn.clicked.connect(lambda _c=False, mk=mode_key: self._on_catalog_mode_clicked(mk))
+            self._famelack_mode_btns[mode_key] = mbtn
+            mode_lay.addWidget(mbtn, 1)
+        epg_lay.addWidget(self._catalog_mode_bar)
+
+        self._region_row_wrap = QWidget(epg_page)
+        region_row = QHBoxLayout(self._region_row_wrap)
         region_row.setContentsMargins(0, 0, 0, 0)
         region_row.setSpacing(6)
-        self._source_region_lbl = QLabel("地区源", epg_page)
+        self._source_region_lbl = QLabel("地区源", self._region_row_wrap)
         self._source_region_lbl.setProperty("role", "muted")
         region_row.addWidget(self._source_region_lbl, 0)
-        self.source_region_combo = QComboBox(epg_page)
+        self.source_region_combo = QComboBox(self._region_row_wrap)
         self.source_region_combo.setMinimumHeight(30)
         self.source_region_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self._populate_source_region_combo()
         self.source_region_combo.currentIndexChanged.connect(self._on_source_region_changed)
         region_row.addWidget(self.source_region_combo, 1)
-        epg_lay.addLayout(region_row)
+        epg_lay.addWidget(self._region_row_wrap)
+
+        self._famelack_cat_wrap = QWidget(epg_page)
+        fl_cat_row = QHBoxLayout(self._famelack_cat_wrap)
+        fl_cat_row.setContentsMargins(0, 0, 0, 0)
+        fl_cat_row.setSpacing(6)
+        self._famelack_cat_lbl = QLabel("频道分类", self._famelack_cat_wrap)
+        self._famelack_cat_lbl.setProperty("role", "muted")
+        fl_cat_row.addWidget(self._famelack_cat_lbl, 0)
+        self.famelack_category_combo = QComboBox(self._famelack_cat_wrap)
+        self.famelack_category_combo.setMinimumHeight(30)
+        self.famelack_category_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.famelack_category_combo.currentIndexChanged.connect(self._on_famelack_category_changed)
+        fl_cat_row.addWidget(self.famelack_category_combo, 1)
+        self.famelack_sync_btn = self._button("同步", parent=self._famelack_cat_wrap)
+        self.famelack_sync_btn.setMinimumHeight(30)
+        self.famelack_sync_btn.setToolTip("在线同步该分类最新全球公开频道列表")
+        self.famelack_sync_btn.clicked.connect(self.sync_current_famelack_category)
+        fl_cat_row.addWidget(self.famelack_sync_btn, 0)
+        self._famelack_cat_wrap.hide()
+        epg_lay.addWidget(self._famelack_cat_wrap)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(6)
@@ -942,6 +1007,7 @@ class LiveHubPage(QWidget):
         scroll = QScrollArea(dir_page)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll_content = QWidget(scroll)
         scroll_layout = QVBoxLayout(scroll_content)
         scroll_layout.setContentsMargins(2, 0, 6, 0)
@@ -1255,6 +1321,52 @@ class LiveHubPage(QWidget):
         if scroll_content is None or scroll_layout is None:
             return
         self._refresh_custom_sources_ui()
+        scroll_layout.addWidget(self._section_title("全球频道分类直达（电视 29 · 电台 29 · 实景 20）", scroll_content))
+        for mode_spec in FAMELACK_MODES:
+            card = self._card(scroll_content)
+            cl = card.layout()
+            hdr = QHBoxLayout()
+            hdr.setSpacing(6)
+            counts = get_famelack_category_counts(mode_spec.key)
+            all_cnt = counts.get("all", 0)
+            specs = FAMELACK_CATEGORIES.get(mode_spec.key, ())
+            title = QLabel(f"{mode_spec.label} · {len(specs)} 分类（{all_cnt:,}）", card)
+            title.setProperty("role", "strong")
+            title.setWordWrap(True)
+            hdr.addWidget(title, 1)
+            open_all_btn = self._button("浏览全部", primary=True, parent=card)
+            open_all_btn.setMinimumHeight(24)
+            open_all_btn.clicked.connect(
+                lambda _c=False, mk=mode_spec.key: self.show_famelack_mode(mk, "all")
+            )
+            hdr.addWidget(open_all_btn, 0)
+            cl.addLayout(hdr)
+            desc = QLabel(mode_spec.description, card)
+            desc.setWordWrap(True)
+            desc.setProperty("role", "muted")
+            cl.addWidget(desc)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 4, 0, 2)
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(5)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            for idx, cat_spec in enumerate(specs):
+                c_cnt = counts.get(cat_spec.slug, 0)
+                cbtn = QPushButton(f"{cat_spec.label} ({c_cnt})", card)
+                cbtn.setProperty("liveCatChip", True)
+                cbtn.setCursor(Qt.PointingHandCursor)
+                cbtn.setMinimumWidth(0)
+                cbtn.setMinimumHeight(26)
+                cbtn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                cbtn.setToolTip(f"打开 {mode_spec.label} · {cat_spec.label}（{c_cnt} 个频道）")
+                cbtn.clicked.connect(
+                    lambda _c=False, mk=mode_spec.key, sl=cat_spec.slug: self.show_famelack_mode(mk, sl)
+                )
+                self._famelack_dir_category_btns[(mode_spec.key, cat_spec.slug)] = cbtn
+                grid.addWidget(cbtn, idx // 2, idx % 2)
+            cl.addLayout(grid)
+            scroll_layout.addWidget(card)
         scroll_layout.addWidget(self._section_title("日本官方直播", scroll_content))
         for channel in JAPAN_OFFICIAL_CHANNELS:
             card = self._official_card(channel, scroll_content)
@@ -1398,6 +1510,7 @@ class LiveHubPage(QWidget):
             hover_col = studio_theme.token("hover")
             accent_col = studio_theme.token("accent")
             accent_bg = studio_theme.token("accent_bg")
+            accent_fg = studio_theme.token("accent_fg")
             self.recent_filter_pill.setStyleSheet(
                 f"#studioLiveRecentPill {{ background: {card2}; color: {text_col}; "
                 f"border: 1px solid {border_col}; border-radius: 14px; "
@@ -1406,6 +1519,20 @@ class LiveHubPage(QWidget):
                 f"#studioLiveRecentPill:checked {{ background: {accent_bg}; color: {accent_col}; "
                 f"border: 1px solid {accent_col}; font-weight: 600; }}"
             )
+            if hasattr(self, "_catalog_mode_bar"):
+                self._catalog_mode_bar.setStyleSheet(
+                    f"#studioLiveModeBar {{ background: {card2}; border: 1px solid {border_col}; border-radius: 8px; }}"
+                    f"QPushButton[liveModeBtn='true'] {{ background: transparent; color: {text_col}; "
+                    f"border: none; border-radius: 6px; padding: 3px 6px; font-weight: 500; }}"
+                    f"QPushButton[liveModeBtn='true']:hover {{ background: {hover_col}; }}"
+                    f"QPushButton[liveModeBtn='true']:checked {{ background: {accent_col}; color: {accent_fg}; font-weight: 600; }}"
+                )
+            if hasattr(self, "_dir_scroll_content"):
+                self._dir_scroll_content.setStyleSheet(
+                    f"QPushButton[liveCatChip='true'] {{ background: {surface3}; color: {text_col}; "
+                    f"border: 1px solid {border_strong}; border-radius: 6px; padding: 3px 8px; font-size: 12px; text-align: left; }}"
+                    f"QPushButton[liveCatChip='true']:hover {{ background: {hover_col}; border-color: {accent_col}; }}"
+                )
 
     def _refresh_theme_icons(self, *_args) -> None:
         if self._closed:
@@ -1424,6 +1551,9 @@ class LiveHubPage(QWidget):
         if hasattr(self, "recent_filter_pill"):
             rec_role = "accent" if self.recent_filter_pill.isChecked() else "muted"
             self.recent_filter_pill.setIcon(_theme_icon("history", rec_role, 13, fallback="timer"))
+        if hasattr(self, "famelack_sync_btn"):
+            self.famelack_sync_btn.setIcon(_theme_icon("refresh", "text", 13, fallback="globe"))
+            self.famelack_sync_btn.setIconSize(QSize(13, 13))
         if hasattr(self, "_fs_close_btn"):
             self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
         feat_chip = self._region_chips.get("featured") if hasattr(self, "_region_chips") else None
@@ -1450,6 +1580,7 @@ class LiveHubPage(QWidget):
             ("_epg_tab_btn", 30),
             ("_dir_tab_btn", 30),
             ("global_search_btn", 30),
+            ("famelack_sync_btn", 30),
             ("recent_filter_pill", 28),
             ("_policy_toggle_btn", 30),
             ("play_btn", 30),
@@ -1496,6 +1627,13 @@ class LiveHubPage(QWidget):
             return "live_sources"
         if hasattr(self, "availability_combo") and self.availability_combo.currentData() == "favorite":
             return "live_fav"
+        mode = getattr(self, "_catalog_mode", "curated")
+        if mode == "tv":
+            return "live_tv"
+        if mode == "radio":
+            return "live_radio"
+        if mode == "webcams":
+            return "live_webcams"
         return "live_home"
 
     def _emit_live_nav_mode(self) -> None:
@@ -1646,6 +1784,10 @@ class LiveHubPage(QWidget):
             return FEATURED_LIVE_CHANNELS
         if source_key == "radio":
             return RADIO_COMPANION_CHANNELS
+        parsed_fl = parse_famelack_source_key(source_key)
+        if parsed_fl is not None:
+            mode, slug = parsed_fl
+            return get_famelack_channels(mode, slug)
         regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
         mainland = getattr(_live_catalog_mod, "MAINLAND_VERIFIED_CHANNELS", MAINLAND_VERIFIED_CHANNELS)
         macau_official = getattr(_live_catalog_mod, "MACAU_OFFICIAL_CHANNELS", MACAU_OFFICIAL_CHANNELS)
@@ -1742,6 +1884,13 @@ class LiveHubPage(QWidget):
         self._hydrate_last_watched_from_prefs(prefs)
         saved_key = str(prefs.get("last_source_key") or "").strip()
         valid_keys = {s.key for s in GLOBAL_PUBLIC_SOURCES}
+        parsed_saved_fl = parse_famelack_source_key(saved_key)
+        if parsed_saved_fl is not None:
+            self._set_catalog_loading(False)
+            self.show_famelack_mode(parsed_saved_fl[0], parsed_saved_fl[1])
+            if self._current_channel is None and self._last_watched_channel is not None:
+                self.restore_last_watched_channel(auto_play=False)
+            return
         target_key = saved_key if saved_key in valid_keys else DEFAULT_LIVE_SOURCE_KEY
         target_source = self._source_by_key(target_key)
         self._sync_region_chips(target_key)
@@ -1902,6 +2051,12 @@ class LiveHubPage(QWidget):
 
     def load_source(self, source: LiveSource) -> None:
         self._seed_loaded = True
+        parsed_fl = parse_famelack_source_key(source.key)
+        if parsed_fl is not None:
+            mode, slug = parsed_fl
+            self.show_famelack_mode(mode, slug)
+            return
+        self._set_catalog_mode_ui("curated")
         self._sync_region_chips(source.key)
         self._switch_side_tab(0)
         if self._auto_probe and source.key:
@@ -1964,14 +2119,174 @@ class LiveHubPage(QWidget):
             self._refresh_custom_sources_ui()
             self._set_status("已删除订阅源")
 
-    def show_home_view(self) -> None:
+    def _set_catalog_mode_ui(self, mode: str) -> None:
+        norm_mode = mode if mode in {"curated", "tv", "radio", "webcams"} else "curated"
+        self._catalog_mode = norm_mode
+        for mk, btn in getattr(self, "_famelack_mode_btns", {}).items():
+            btn.blockSignals(True)
+            btn.setChecked(mk == norm_mode)
+            btn.blockSignals(False)
+        is_fl = norm_mode in FAMELACK_MODE_MAP
+        if hasattr(self, "_region_row_wrap"):
+            self._region_row_wrap.setVisible(not is_fl)
+        if hasattr(self, "_famelack_cat_wrap"):
+            self._famelack_cat_wrap.setVisible(is_fl)
+
+    def _populate_famelack_category_combo(self, mode: str, selected_slug: str = "all") -> None:
+        combo = getattr(self, "famelack_category_combo", None)
+        mode_spec = FAMELACK_MODE_MAP.get(mode)
+        if combo is None or mode_spec is None:
+            return
+        counts = get_famelack_category_counts(mode)
+        specs = FAMELACK_CATEGORIES.get(mode, ())
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(f"{mode_spec.all_label} ({counts.get('all', 0):,})", "all")
+        for spec in specs:
+            c_cnt = counts.get(spec.slug, 0)
+            combo.addItem(f"{spec.label} ({c_cnt:,})", spec.slug)
+        idx = combo.findData(selected_slug)
+        combo.setCurrentIndex(max(0, idx))
+        combo.blockSignals(False)
+        self._famelack_category_slug = str(combo.currentData() or "all")
+
+    def _on_catalog_mode_clicked(self, mode: str) -> None:
+        if mode in FAMELACK_MODE_MAP:
+            self.show_famelack_mode(mode, "all")
+            return
+        self.show_home_view()
+
+    def _on_famelack_category_changed(self, _index: int) -> None:
+        if self._catalog_mode not in FAMELACK_MODE_MAP:
+            return
+        slug = str(self.famelack_category_combo.currentData() or "all").strip() or "all"
+        self.show_famelack_mode(self._catalog_mode, slug)
+
+    def show_famelack_mode(self, mode: str, category_slug: str = "all") -> None:
+        norm_mode = str(mode or "").strip().lower()
+        mode_spec = FAMELACK_MODE_MAP.get(norm_mode)
+        if mode_spec is None:
+            self.show_home_view()
+            return
+        norm_slug = str(category_slug or "all").strip().lower() or "all"
+        self._seed_loaded = True
+        self._seed_load_timer.stop()
         self._syncing_nav_mode = True
         try:
             self._switch_side_tab(0)
+            self._set_catalog_mode_ui(norm_mode)
+            self._populate_famelack_category_combo(norm_mode, norm_slug)
+            if hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked():
+                self.recent_filter_pill.blockSignals(True)
+                self.recent_filter_pill.setChecked(False)
+                self.recent_filter_pill.blockSignals(False)
+                self._sync_recent_pill_ui()
+            if self.availability_combo.currentData() == "favorite":
+                self.availability_combo.blockSignals(True)
+                self.availability_combo.setCurrentIndex(0)
+                self.availability_combo.blockSignals(False)
+            self._active_source_key = (
+                f"famelack-{norm_mode}" if self._famelack_category_slug == "all"
+                else f"fl-{norm_mode}-{self._famelack_category_slug}"
+            )
+            self._cancel_load()
+            self._cancel_probe()
+            channels = get_famelack_channels(norm_mode, self._famelack_category_slug)
+            cat_label = (
+                mode_spec.all_label
+                if self._famelack_category_slug == "all"
+                else next(
+                    (s.label for s in FAMELACK_CATEGORIES[norm_mode] if s.slug == self._famelack_category_slug),
+                    self._famelack_category_slug,
+                )
+            )
+            self.country_combo.blockSignals(True)
+            self.country_combo.setCurrentIndex(0)
+            self.country_combo.blockSignals(False)
+            self.category_combo.blockSignals(True)
+            self.category_combo.setCurrentIndex(0)
+            self.category_combo.blockSignals(False)
+            self.set_channels(
+                channels,
+                f"「{mode_spec.label} · {cat_label}」已载入 {len(channels):,} 个全球频道",
+            )
+        finally:
+            self._syncing_nav_mode = False
+        self._emit_live_nav_mode()
+
+    def sync_current_famelack_category(self) -> None:
+        """Asynchronously refresh the active Famelack mode/category from data.famelack.com."""
+        mode = self._catalog_mode
+        mode_spec = FAMELACK_MODE_MAP.get(mode)
+        if mode_spec is None or self._closed:
+            return
+        slug = self._famelack_category_slug or "all"
+        cat_label = (
+            mode_spec.all_label
+            if slug == "all"
+            else next((s.label for s in FAMELACK_CATEGORIES[mode] if s.slug == slug), slug)
+        )
+        self._cancel_load()
+        self._cancel_probe()
+        generation = self._load_generation
+        self._set_catalog_loading(True, f"正在在线同步「{mode_spec.label} · {cat_label}」…")
+        worker = FnWorker(
+            lambda stop: fetch_famelack_category_online(mode, slug, cancel=stop, timeout=12.0),
+            abandon=True,
+        )
+        self._load_workers.append(worker)
+
+        def done(channels, error, current=worker):
+            if current in self._load_workers:
+                self._load_workers.remove(current)
+            release(current)
+            if generation != self._load_generation or self._closed:
+                return
+            self._set_catalog_loading(False)
+            if error or not channels:
+                fallback = get_famelack_channels(mode, slug)
+                if fallback:
+                    self._in_source_load_callback = True
+                    try:
+                        self.set_channels(
+                            fallback,
+                            f"在线同步失败，已保留本地内置「{mode_spec.label} · {cat_label}」{len(fallback):,} 个频道",
+                        )
+                    finally:
+                        self._in_source_load_callback = False
+                else:
+                    self._set_status(f"在线同步失败：{self._safe_text(error or '未获取频道')}")
+                return
+            self._in_source_load_callback = True
+            try:
+                self.set_channels(
+                    channels,
+                    f"已同步最新「{mode_spec.label} · {cat_label}」共 {len(channels):,} 个频道",
+                )
+            finally:
+                self._in_source_load_callback = False
+
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, done, Qt.QueuedConnection)
+        worker.start()
+
+    def show_home_view(self) -> None:
+        was_famelack = self._catalog_mode in FAMELACK_MODE_MAP
+        self._syncing_nav_mode = True
+        try:
+            self._switch_side_tab(0)
+            self._set_catalog_mode_ui("curated")
             if hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked():
                 self.recent_filter_pill.setChecked(False)
             if self.availability_combo.currentData() == "favorite":
                 self.availability_combo.setCurrentIndex(0)
+            if was_famelack:
+                cur_key = str(self.source_region_combo.currentData() or DEFAULT_LIVE_SOURCE_KEY).strip()
+                if parse_famelack_source_key(cur_key) is not None:
+                    cur_key = DEFAULT_LIVE_SOURCE_KEY
+                self._sync_region_chips(cur_key)
+                seed_channels = self._builtin_channels_for_source(cur_key) or FEATURED_LIVE_CHANNELS
+                label = _SOURCE_REGION_LABELS.get(cur_key, cur_key)
+                self.set_channels(seed_channels, f"已切回「{label}」{len(seed_channels)} 个频道")
         finally:
             self._syncing_nav_mode = False
         self._emit_live_nav_mode()
@@ -2079,6 +2394,12 @@ class LiveHubPage(QWidget):
                 _append_channels(self.custom_source_store.list_sources())
             except Exception:
                 pass
+
+        # Also search the bundled Famelack global catalog (37,702 TV / Radio / Webcam channels across all 78 categories).
+        try:
+            _append_channels(search_famelack_channels(raw_kw, limit=600))
+        except Exception:
+            pass
 
         matched = [ch for ch in pool if _channel_matches_keyword(ch, kw)]
         if matched:
@@ -2344,13 +2665,47 @@ class LiveHubPage(QWidget):
         QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, done, Qt.QueuedConnection)
         worker.start()
 
+    def _channel_matches_category(self, item: LiveChannel, category: str) -> bool:
+        if not category:
+            return True
+        if self._catalog_mode in FAMELACK_MODE_MAP or item.key.startswith("fl-"):
+            if item.category == category:
+                return True
+            if item.group and category in item.group.split(";"):
+                return True
+            if self._catalog_mode not in FAMELACK_MODE_MAP:
+                return _normalize_category(item.category, item.name) == category
+            return False
+        return _normalize_category(item.category, item.name) == category
+
     def _repopulate_filter_combos(self, values, *, reset_selection: bool = False) -> None:
         previous_country = "" if reset_selection else self.country_combo.currentData()
         previous_category = "" if reset_selection else self.category_combo.currentData()
-        countries = sorted({item.country for item in values})
-        std_order = {cat: idx for idx, cat in enumerate(_standard_live_categories())}
-        raw_norm_cats = {_normalize_category(item.category, item.name) for item in values}
-        categories = sorted(raw_norm_cats, key=lambda c: (std_order.get(c, 999), c))
+        if self._catalog_mode in FAMELACK_MODE_MAP:
+            country_counts = Counter(item.country for item in values if item.country)
+            priority_idx = {c: i for i, c in enumerate(PRIORITY_COUNTRY_ORDER)}
+            countries = sorted(
+                country_counts,
+                key=lambda c: (0 if c in priority_idx else 1, priority_idx.get(c, 999), -country_counts[c], c),
+            )
+            mode_cat_order = {
+                spec.label: idx for idx, spec in enumerate(FAMELACK_CATEGORIES.get(self._catalog_mode, ()))
+            }
+            seen_cats: set[str] = set()
+            for item in values:
+                if item.group:
+                    for part in item.group.split(";"):
+                        p = part.strip()
+                        if p:
+                            seen_cats.add(p)
+                elif item.category:
+                    seen_cats.add(item.category)
+            categories = sorted(seen_cats, key=lambda c: (mode_cat_order.get(c, 999), c))
+        else:
+            countries = sorted({item.country for item in values})
+            std_order = {cat: idx for idx, cat in enumerate(_standard_live_categories())}
+            raw_norm_cats = {_normalize_category(item.category, item.name) for item in values}
+            categories = sorted(raw_norm_cats, key=lambda c: (std_order.get(c, 999), c))
         for combo, all_label, entries, previous in (
             (self.country_combo, "全部地区", countries, previous_country),
             (self.category_combo, "全部分类", categories, previous_category),
@@ -2572,7 +2927,7 @@ class LiveHubPage(QWidget):
         filtered = [
             item for item in self._channels
             if (not country or item.country == country)
-            and (not category or _normalize_category(item.category, item.name) == category)
+            and self._channel_matches_category(item, category)
             and (not recent_active or item.key in recent_rank)
             and _channel_matches_keyword(item, keyword)
             and self._matches_availability(item)
@@ -2611,8 +2966,16 @@ class LiveHubPage(QWidget):
         else:
             selected_key = raw_selected_key
         proxy_url = self._live_proxy_url() if self._auto_probe else None
+        is_large_famelack = self._catalog_mode in FAMELACK_MODE_MAP and len(self._visible_channels) > 200
+        active_fl_cat_lbl = (
+            FAMELACK_CATEGORY_LABEL_MAP.get((self._catalog_mode, self._famelack_category_slug), "")
+            if self._catalog_mode in FAMELACK_MODE_MAP and self._famelack_category_slug != "all"
+            else ""
+        )
         group_counts = Counter(
-            self._channel_group(ch) for ch in self._channels if ch.source_type in {"hls", "stream"}
+            self._channel_group(ch)
+            for ch in self._channels
+            if ch.source_type in {"hls", "stream"} and not ch.key.startswith("fl-")
         )
         rows: list[VirtualChannelRow] = []
         logos = getattr(self.epg_service, "logos", None)
@@ -2623,6 +2986,7 @@ class LiveHubPage(QWidget):
         )
         for idx, channel in enumerate(self._visible_channels):
             is_web = channel.source_type == "official_web"
+            is_fl = channel.key.startswith("fl-")
             status_obj = self._channel_status(channel)
             status_key = "web" if is_web else str(getattr(status_obj, "value", status_obj))
             tag = "网页" if is_web else self._status_label(status_obj)
@@ -2631,42 +2995,64 @@ class LiveHubPage(QWidget):
             has_local_lat = bool(rec is not None and getattr(rec, "has_local_latency", False))
             lat_ms = int(rec.latency_ms or 0) if has_local_lat else 0
             tested_ts = float(rec.tested_at or 0.0) if has_local_lat else 0.0
-            snap = self.epg_service.get_snapshot(channel)
-            epg_now = snap.now_playing.title if snap.now_playing is not None else ""
-            epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
-            epg_start_ts = snap.now_playing.start_ts if snap.now_playing is not None else 0.0
-            epg_stop_ts = snap.now_playing.stop_ts if snap.now_playing is not None else 0.0
-            logo_url = str(snap.logo_url or "")
-            logo_bytes = logo_getter(logo_url) if logo_url else None
-            if (
-                self._epg_auto_refresh_allowed()
-                and idx < 40
-                and logo_url
-                and logo_bytes is None
-                and logos is not None
-            ):
-                logos.prefetch(
-                    logo_url,
-                    proxy=proxy_url,
-                    on_ready=lambda u: self._logo_ready_sig.emit(str(u or "")),
-                )
+            skip_epg = is_fl and (
+                channel.key.startswith(("fl-radio-", "fl-webcams-")) or (is_large_famelack and idx >= 120)
+            )
+            if skip_epg:
+                epg_now = ""
+                epg_progress = -1.0
+                epg_start_ts = 0.0
+                epg_stop_ts = 0.0
+                logo_url = ""
+                logo_bytes = None
+            else:
+                snap = self.epg_service.get_snapshot(channel)
+                epg_now = snap.now_playing.title if snap.now_playing is not None else ""
+                epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+                epg_start_ts = snap.now_playing.start_ts if snap.now_playing is not None else 0.0
+                epg_stop_ts = snap.now_playing.stop_ts if snap.now_playing is not None else 0.0
+                logo_url = str(snap.logo_url or "")
+                logo_bytes = logo_getter(logo_url) if logo_url else None
+                if (
+                    self._epg_auto_refresh_allowed()
+                    and idx < 40
+                    and logo_url
+                    and logo_bytes is None
+                    and logos is not None
+                ):
+                    logos.prefetch(
+                        logo_url,
+                        proxy=proxy_url,
+                        on_ready=lambda u: self._logo_ready_sig.emit(str(u or "")),
+                    )
             needs_proxy = bool(
                 getattr(channel, "requires_proxy", False)
                 or channel.availability == "proxy_recommended"
                 or "需代理" in (channel.notes or "")
             )
-            extra_backups = self._explicit_backup_channels(channel)
-            grp_cnt = int(group_counts.get(self._channel_group(channel), 1))
-            if extra_backups:
-                known_urls = {
-                    ch.url for ch in self._channels
-                    if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == self._channel_group(channel)
-                }
-                known_urls.add(channel.url)
-                extra_unique = sum(1 for b in extra_backups if b.url and b.url not in known_urls)
-                line_cnt = 1 if is_web else max(1, grp_cnt + extra_unique)
+            if is_fl:
+                line_cnt = 1 if is_web else (1 + len(getattr(channel, "backup_urls", ()) or ()))
             else:
-                line_cnt = 1 if is_web else max(1, grp_cnt)
+                extra_backups = self._explicit_backup_channels(channel)
+                grp_cnt = int(group_counts.get(self._channel_group(channel), 1))
+                if extra_backups:
+                    known_urls = {
+                        ch.url for ch in self._channels
+                        if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == self._channel_group(channel)
+                    }
+                    known_urls.add(channel.url)
+                    extra_unique = sum(1 for b in extra_backups if b.url and b.url not in known_urls)
+                    line_cnt = 1 if is_web else max(1, grp_cnt + extra_unique)
+                else:
+                    line_cnt = 1 if is_web else max(1, grp_cnt)
+            if is_fl:
+                cat_badge = (
+                    active_fl_cat_lbl
+                    if (active_fl_cat_lbl and active_fl_cat_lbl in (channel.group or channel.category).split(";"))
+                    else channel.category
+                )
+            else:
+                cat_badge = _normalize_category(channel.category, channel.name)
             rows.append(
                 _LazyChannelRow(
                     channel=channel,
@@ -2684,7 +3070,7 @@ class LiveHubPage(QWidget):
                     logo_url=logo_url,
                     requires_proxy=needs_proxy,
                     line_count=line_cnt,
-                    category_label=_normalize_category(channel.category, channel.name),
+                    category_label=cat_badge,
                     latency_ms=lat_ms,
                     tested_at=tested_ts,
                 )
@@ -3235,7 +3621,12 @@ class LiveHubPage(QWidget):
             self._update_stage_panel()
             return
         self._record_recent_channel(channel)
-        self._set_status(f"已打开「{channel.name}」官方页面，登录、合约、付费和地区限制以官方说明为准。")
+        if channel.key.startswith("fl-webcams-"):
+            self._set_status(f"已打开「{channel.name}」实景镜头直播（内嵌播放）。")
+        elif channel.key.startswith("fl-tv-"):
+            self._set_status(f"已打开「{channel.name}」YouTube 公开直播画面（内嵌播放）。")
+        else:
+            self._set_status(f"已打开「{channel.name}」官方页面，登录、合约、付费和地区限制以官方说明为准。")
         self._update_stage_panel()
 
     def _on_player_generation_changed(self, generation: int) -> None:

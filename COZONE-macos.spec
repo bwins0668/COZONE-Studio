@@ -91,6 +91,8 @@ datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
 ]
 if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
     datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
+if (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
+    datas.append(("cozone/resources/famelack_catalog.json.gz", "cozone/resources"))
 # Include audited cross-platform runtime resources (cozone/resources/*, _vendor/*, notices) while
 # omitting Windows-only .exe binaries so macOS codesign --deep --strict stays clean and lean.
 datas += [
