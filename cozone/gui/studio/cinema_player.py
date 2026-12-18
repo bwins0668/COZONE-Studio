@@ -848,6 +848,7 @@ class CinemaPlayerWidget(QFrame):
     pip_requested = Signal()
     record_toggled = Signal(bool)
     live_line_selected = Signal(str)
+    live_remux_started = Signal()
 
     _RATES: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
     _ASPECTS: tuple[tuple[str, str], ...] = (
@@ -971,6 +972,8 @@ class CinemaPlayerWidget(QFrame):
         self._dlna_workers: list[FnWorker] = []
         self._tools_shut: bool = False
         self._live_proxy: str | None = None
+        self._live_audio_stage_hint: bool = False
+        self._live_audio_subtitle: str = ""
         self._video_res_hint: str = ""
         self._video_raw_res: str = ""
         self._video_codec_hint: str = ""
@@ -1112,6 +1115,88 @@ class CinemaPlayerWidget(QFrame):
         ec_btns.addWidget(self._error_list_btn)
         ec_lay.addLayout(ec_btns)
         self._stage_stack.addWidget(self._error_card)
+
+        # Clean audio-only / radio live stage (keeps bottom playback & volume controls active!)
+        self._radio_stage_card = QFrame(self._stage_stack)
+        self._radio_stage_card.setObjectName("studioLiveRadioStageCard")
+        self._radio_stage_card.setStyleSheet(
+            "QFrame#studioLiveRadioStageCard { background: transparent; border: none; }"
+            "QFrame#studioLiveRadioInnerCard {"
+            "  background: rgba(255, 255, 255, 0.04);"
+            "  border: 1px solid rgba(255, 255, 255, 0.11);"
+            "  border-radius: 16px;"
+            "}"
+            "QLabel#studioLiveRadioBadge {"
+            "  background: rgba(255, 255, 255, 0.08);"
+            "  border: 1px solid rgba(255, 255, 255, 0.14);"
+            "  border-radius: 11px;"
+            "  padding: 4px 14px;"
+            "  font-size: 11px;"
+            "  font-weight: 600;"
+            "  letter-spacing: 0.8px;"
+            "}"
+            "QLabel#studioLiveRadioTitle {"
+            "  background: transparent;"
+            "  border: none;"
+            "  padding: 2px 8px;"
+            "  font-size: 20px;"
+            "  font-weight: 700;"
+            "}"
+            "QLabel#studioLiveRadioSub {"
+            "  background: transparent;"
+            "  border: none;"
+            "  padding: 0px 8px;"
+            "  font-size: 13px;"
+            "}"
+            "QLabel#studioLiveRadioTech {"
+            "  background: rgba(255, 255, 255, 0.06);"
+            "  border: 1px solid rgba(255, 255, 255, 0.10);"
+            "  border-radius: 10px;"
+            "  padding: 3px 12px;"
+            "}"
+        )
+        rs_outer = QVBoxLayout(self._radio_stage_card)
+        rs_outer.setAlignment(Qt.AlignCenter)
+        rs_outer.setContentsMargins(32, 24, 32, 24)
+        self._radio_inner_card = QFrame(self._radio_stage_card)
+        self._radio_inner_card.setObjectName("studioLiveRadioInnerCard")
+        self._radio_inner_card.setMinimumWidth(340)
+        self._radio_inner_card.setMaximumWidth(520)
+        rs_lay = QVBoxLayout(self._radio_inner_card)
+        rs_lay.setAlignment(Qt.AlignCenter)
+        rs_lay.setContentsMargins(32, 28, 32, 28)
+        rs_lay.setSpacing(12)
+        self._radio_badge_lbl = QLabel("LIVE RADIO", self._radio_inner_card)
+        self._radio_badge_lbl.setObjectName("studioLiveRadioBadge")
+        self._radio_badge_lbl.setProperty("role", "subtle")
+        self._radio_badge_lbl.setAlignment(Qt.AlignCenter)
+        self._radio_badge_lbl.setTextFormat(Qt.PlainText)
+        rs_lay.addWidget(self._radio_badge_lbl, 0, Qt.AlignHCenter)
+        self._radio_title_lbl = QLabel("正在连接电台…", self._radio_inner_card)
+        self._radio_title_lbl.setObjectName("studioLiveRadioTitle")
+        self._radio_title_lbl.setProperty("role", "title")
+        self._radio_title_lbl.setAlignment(Qt.AlignCenter)
+        self._radio_title_lbl.setWordWrap(True)
+        self._radio_title_lbl.setTextFormat(Qt.PlainText)
+        rs_lay.addWidget(self._radio_title_lbl)
+        self._radio_sub_lbl = QLabel("", self._radio_inner_card)
+        self._radio_sub_lbl.setObjectName("studioLiveRadioSub")
+        self._radio_sub_lbl.setProperty("role", "muted")
+        self._radio_sub_lbl.setAlignment(Qt.AlignCenter)
+        self._radio_sub_lbl.setWordWrap(True)
+        self._radio_sub_lbl.setTextFormat(Qt.PlainText)
+        rs_lay.addWidget(self._radio_sub_lbl)
+        self._radio_tech_lbl = QLabel("", self._radio_inner_card)
+        self._radio_tech_lbl.setObjectName("studioLiveRadioTech")
+        self._radio_tech_lbl.setFont(mono_font(8.5))
+        self._radio_tech_lbl.setProperty("role", "subtle")
+        self._radio_tech_lbl.setAlignment(Qt.AlignCenter)
+        self._radio_tech_lbl.setTextFormat(Qt.PlainText)
+        self._radio_tech_lbl.setVisible(False)
+        rs_lay.addWidget(self._radio_tech_lbl, 0, Qt.AlignHCenter)
+        rs_outer.addWidget(self._radio_inner_card, 0, Qt.AlignCenter)
+        self._stage_stack.addWidget(self._radio_stage_card)
+
         self._root_lay.addWidget(self._stage_stack, 1)
 
         # Gentle actionable banner shown in final 45s before autoplay next episode
@@ -1635,6 +1720,56 @@ class CinemaPlayerWidget(QFrame):
         if self._live_mode:
             self.now_lbl.setText(self._live_channel_title)
             self.state_badge.setText(self._live_channel_status)
+            if hasattr(self, "_radio_title_lbl"):
+                self._radio_title_lbl.setText(self._live_channel_title)
+
+    def set_live_audio_stage(self, enabled: bool, subtitle: str = "") -> None:
+        """Hint that the active live channel is an audio-only / radio stream."""
+        self._live_audio_stage_hint = bool(enabled)
+        self._live_audio_subtitle = str(subtitle or "").strip()
+        if not hasattr(self, "_radio_stage_card"):
+            return
+        if self._live_audio_stage_hint:
+            self._radio_badge_lbl.setText("LIVE RADIO · 正在连接…")
+            self._radio_title_lbl.setText(self._live_channel_title or "直播电台")
+            self._radio_sub_lbl.setText(self._live_audio_subtitle)
+            self._radio_sub_lbl.setVisible(bool(self._live_audio_subtitle))
+            self._radio_tech_lbl.setText("")
+            self._radio_tech_lbl.hide()
+            self._stage_stack.setCurrentWidget(self._radio_stage_card)
+        elif self._stage_stack.currentWidget() is self._radio_stage_card and self._video_widget is not None:
+            self._stage_stack.setCurrentWidget(self._video_widget)
+
+    def is_actively_loading_or_buffering(self) -> bool:
+        """Return True if a live stream is genuinely making network/decode progress.
+
+        Used by LiveHubPage's failover watchdog so healthy slow-buffering radio/TV
+        streams or an active FFmpeg remux fallback aren't prematurely aborted at 3.5s.
+        """
+        if self._shut or self._user_paused_or_stopped:
+            return False
+        if self._remux_retried:
+            return True
+        if self._mp is not None and _qt_valid(self._mp):
+            try:
+                from PySide6.QtMultimedia import QMediaPlayer as _QMP
+
+                status = self._mp.mediaStatus()
+                if status in (
+                    _QMP.MediaStatus.LoadedMedia,
+                    _QMP.MediaStatus.BufferingMedia,
+                    _QMP.MediaStatus.BufferedMedia,
+                ):
+                    return True
+            except Exception:
+                pass
+        if self._cur_proxy_url and hasattr(self._proxy, "has_recent_stream_activity"):
+            try:
+                if self._proxy.has_recent_stream_activity(self._cur_proxy_url, max_age_sec=4.5):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def set_live_lines(self, lines: list[tuple[str, str]], active_key: str = "") -> None:
         """Display compact multi-line pills (e.g. 线路1 / 线路2 / 线路3) in the top bar."""
@@ -1737,11 +1872,25 @@ class CinemaPlayerWidget(QFrame):
         elif not self._hides("episodes"):
             self.next_episode_requested.emit()
 
+    def _mp_has_audio(self) -> bool:
+        mp = self._mp
+        if mp is None or not _qt_valid(mp):
+            return False
+        fn = getattr(mp, "hasAudio", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
     def _mark_live_playback_started(self) -> None:
         if not self._live_mode or not self._accept_live_callbacks or not self.is_playing():
             return
         if self._playback_started:
             self.state_badge.setText("播放中")
+            if self._live_audio_stage_hint and hasattr(self, "_radio_badge_lbl"):
+                self._radio_badge_lbl.setText("LIVE RADIO · 正在收听")
             return
         self._playback_started = True
         self._playback_started_at = time.monotonic()
@@ -1749,6 +1898,13 @@ class CinemaPlayerWidget(QFrame):
         self._last_stall_pos = self.current_position_ms()
         self._load_watchdog.stop()
         self.state_badge.setText("播放中")
+        has_video = bool(self._mp is not None and _qt_valid(self._mp) and self._mp.hasVideo())
+        has_audio = self._mp_has_audio()
+        if hasattr(self, "_radio_stage_card") and (self._live_audio_stage_hint or (has_audio and not has_video)):
+            self._radio_badge_lbl.setText("LIVE RADIO · 正在收听")
+            self._stage_stack.setCurrentWidget(self._radio_stage_card)
+        elif has_video and self._video_widget is not None:
+            self._stage_stack.setCurrentWidget(self._video_widget)
         self._refresh_media_info()
         self._sync_player_media_focus()
         self.playback_started.emit()
@@ -4817,15 +4973,37 @@ class CinemaPlayerWidget(QFrame):
             if self._cur_proxy_url and hasattr(self._proxy, "stream_health_hint")
             else {}
         )
+        audio_bitrate_bps = 0
+        audio_codec_hint = ""
+        if self._live_mode and self._mp_has_audio() and not (
+            self._mp is not None and _qt_valid(self._mp) and self._mp.hasVideo()
+        ):
+            try:
+                from PySide6.QtMultimedia import QMediaMetaData
+
+                md = self._mp.metaData()
+                br = md.value(QMediaMetaData.Key.AudioBitRate) if md is not None else None
+                if isinstance(br, (int, float)) and br > 0:
+                    audio_bitrate_bps = int(br)
+                ac = md.value(QMediaMetaData.Key.AudioCodec) if md is not None else None
+                if ac is not None:
+                    ac_s = str(ac).split(".")[-1].upper()
+                    for tok in ("MP3", "AAC", "OPUS", "FLAC", "VORBIS", "OGG", "AC3"):
+                        if tok in ac_s:
+                            audio_codec_hint = tok
+                            break
+            except Exception:
+                pass
         bitrate_bps = (
-            int(self._video_bitrate_bps or 0)
+            audio_bitrate_bps
+            or int(self._video_bitrate_bps or 0)
             or int(hint.get("selected_bandwidth_bps") or 0)
             or int(hint.get("measured_bitrate_bps") or 0)
         )
         return {
             "resolution": self._video_raw_res or self._video_res_hint,
             "resolution_label": self._video_res_hint,
-            "codec": self._video_codec_hint,
+            "codec": self._video_codec_hint or audio_codec_hint,
             "bitrate_bps": bitrate_bps,
             "selected_bandwidth_bps": int(hint.get("selected_bandwidth_bps") or 0),
             "measured_bitrate_bps": int(hint.get("measured_bitrate_bps") or 0),
@@ -5049,7 +5227,9 @@ class CinemaPlayerWidget(QFrame):
             self._stage_stack.setCurrentWidget(self._placeholder)
             return False
 
-        if self._video_widget is not None:
+        if self._live_mode and self._live_audio_stage_hint and hasattr(self, "_radio_stage_card"):
+            self._stage_stack.setCurrentWidget(self._radio_stage_card)
+        elif self._video_widget is not None:
             self._stage_stack.setCurrentWidget(self._video_widget)
             self._raise_scrub_bubble_if_active()
         if self._frame_transform.active:
@@ -5474,6 +5654,44 @@ class CinemaPlayerWidget(QFrame):
             bits.append(self._video_res_hint)
         elif self._cur_route and self._cur_route.quality:
             bits.append(self._cur_route.quality)
+        elif self._live_mode and self._mp_has_audio() and not (self._mp is not None and _qt_valid(self._mp) and self._mp.hasVideo()):
+            audio_bits: list[str] = []
+            try:
+                md = self._mp.metaData()
+                if hasattr(md, "Key"):
+                    if hasattr(md.Key, "AudioCodec"):
+                        ac = str(md.stringValue(md.Key.AudioCodec) or md.value(md.Key.AudioCodec) or "").strip()
+                        ac_low = ac.lower()
+                        if "mp3" in ac_low or "mpeg" in ac_low:
+                            audio_bits.append("MP3")
+                        elif "aac" in ac_low:
+                            audio_bits.append("AAC")
+                        elif "opus" in ac_low:
+                            audio_bits.append("Opus")
+                        elif "flac" in ac_low:
+                            audio_bits.append("FLAC")
+                        elif "vorbis" in ac_low or "ogg" in ac_low:
+                            audio_bits.append("OGG")
+                        elif ac and not ac.isdigit():
+                            audio_bits.append(ac[:12])
+                    if hasattr(md.Key, "AudioBitRate"):
+                        raw_abr = md.value(md.Key.AudioBitRate)
+                        try:
+                            abr = int(raw_abr or 0)
+                            if abr >= 1000:
+                                audio_bits.append(f"{abr // 1000} kbps")
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:
+                pass
+            if not audio_bits:
+                audio_bits.append("音频流")
+            bits.extend(audio_bits)
+            if hasattr(self, "_radio_tech_lbl"):
+                txt = " · ".join(audio_bits)
+                self._radio_tech_lbl.setText(txt)
+                self._radio_tech_lbl.setVisible(bool(txt))
+                self._radio_tech_lbl.show()
         st = self._proxy.stats()
         tot_seg = st["seg_hits"] + st["seg_misses"]
         if tot_seg >= 1:
@@ -5712,11 +5930,18 @@ class CinemaPlayerWidget(QFrame):
                         _diag_log("E_PLAYBACK_PAUSE", exc, warn=False)
                 return
             has_video = self._mp is not None and self._mp.hasVideo()
+            has_audio = self._mp_has_audio()
             if self._live_mode:
                 if has_video:
+                    self._live_audio_stage_hint = False
                     self._mark_live_playback_started()
                     if self._video_widget is not None:
                         self._stage_stack.setCurrentWidget(self._video_widget)
+                elif has_audio and (status == QMediaPlayer.MediaStatus.BufferedMedia or self.is_playing()):
+                    self._mark_live_playback_started()
+                    if hasattr(self, "_radio_stage_card"):
+                        self._radio_badge_lbl.setText("LIVE RADIO · 正在收听")
+                        self._stage_stack.setCurrentWidget(self._radio_stage_card)
             elif self._mp is not None and (has_video or self._dur_ms > 0 or self._sync_mp_duration_if_needed() > 0):
                 self._load_watchdog.stop()
                 self.state_badge.setText("播放中")
@@ -6032,10 +6257,12 @@ class CinemaPlayerWidget(QFrame):
                         self._mp.setSource(QUrl())
                     self._mp.setSource(QUrl(remux_url))
                     self._mp.play()
-                    self._load_watchdog.start(4000 if self._live_mode else 8000)
+                    self._load_watchdog.start(6000 if self._live_mode else 8000)
                     self.state_badge.setText("兼容解码中…")
                     self.show_osd("正在切换兼容解码…", duration_ms=1800)
                     self.status_message.emit("解码失败，正在切换兼容模式…")
+                    if self._live_mode:
+                        self.live_remux_started.emit()
                     return
                 except Exception as exc:
                     _diag_log("E_REMUX_FALLBACK", exc)

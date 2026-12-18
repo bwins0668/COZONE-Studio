@@ -475,6 +475,63 @@ def _mpeg_frame_length(sample: bytes) -> int:
     return ((72 if layer == 3 and version != 3 else 144) * bitrate // rate) + padding
 
 
+def _looks_like_midstream_mpeg_or_adts(sample: bytes) -> bool:
+    """Detect mid-frame Icecast/Shoutcast MP3 or ADTS AAC joins by requiring 2 consecutive valid frames."""
+    n = len(sample)
+    if n < 128:
+        return False
+    # Scan up to 2048 bytes (covers largest MP3 320kbps frame ~1045 bytes + slack)
+    scan_end = min(n - 8, 2048)
+    idx = 0
+    while idx < scan_end:
+        pos = sample.find(b"\xff", idx, scan_end)
+        if pos < 0:
+            break
+        b1 = sample[pos + 1]
+        # Two consecutive valid ADTS AAC frames
+        if (b1 & 0xF6) == 0xF0 and pos + 7 <= n:
+            if ((sample[pos + 2] >> 2) & 0x0F) < 13:
+                channels = ((sample[pos + 2] & 0x01) << 2) | (sample[pos + 3] >> 6)
+                flen = ((sample[pos + 3] & 0x03) << 11) | (sample[pos + 4] << 3) | (sample[pos + 5] >> 5)
+                if channels != 0 and 7 <= flen <= 2048 and pos + flen + 7 <= n:
+                    if _looks_like_adts(sample[pos + flen:]):
+                        return True
+        # Two consecutive valid MPEG audio frames (MP3/MP2)
+        if (b1 & 0xE0) == 0xE0:
+            flen = _mpeg_frame_length(sample[pos:])
+            if 24 <= flen <= 2048 and pos + flen + 4 <= n:
+                if _mpeg_frame_length(sample[pos + flen:]) >= 24:
+                    return True
+        idx = pos + 1
+    return False
+
+
+def _looks_like_radio_playlist(body: bytes, content_type: str = "") -> bool:
+    """Recognize Shoutcast .pls ([playlist]) and plain non-HLS .m3u radio playlists."""
+    if not body or _looks_like_html(body, content_type):
+        return False
+    sample = body[:4096]
+    try:
+        text = sample.decode("utf-8-sig", errors="ignore").strip()
+    except Exception:
+        return False
+    if not text or text.startswith("<"):
+        return False
+    low = text.lower()
+    if low.startswith("[playlist]"):
+        return any(
+            ln.strip().lower().startswith("file") and ("http://" in ln.lower() or "https://" in ln.lower())
+            for ln in text.splitlines()
+        )
+    ct = (content_type or "").lower()
+    if "mpegurl" in ct or "scpls" in ct or "audio/x-m3u" in ct:
+        return any(
+            ln.strip().lower().startswith(("http://", "https://"))
+            for ln in text.splitlines()
+        )
+    return False
+
+
 def _looks_like_audio(sample: bytes) -> bool:
     if sample.startswith(b"ID3"):
         if len(sample) < 10 or sample[3] not in {2, 3, 4} or any(byte & 0x80 for byte in sample[6:10]):
@@ -484,6 +541,8 @@ def _looks_like_audio(sample: bytes) -> bool:
         return True
     frame_length = _mpeg_frame_length(sample)
     if frame_length:
+        return True
+    if _looks_like_midstream_mpeg_or_adts(sample):
         return True
     if len(sample) < 12 or not sample.startswith(b"RIFF") or sample[8:12] != b"WAVE":
         return False
@@ -537,6 +596,8 @@ def _valid_payload(response) -> tuple[bool, str]:
     if not body:
         return False, "直播流媒体前缀为空" if truncated else "直播流媒体响应为空"
     if _looks_like_media(body):
+        return True, ""
+    if _looks_like_radio_playlist(body, content_type):
         return True, ""
     if _media_content_type(content_type):
         return False, "直播流媒体前缀结构无效"

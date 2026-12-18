@@ -104,16 +104,114 @@ _MAP_URI_RE = re.compile(r'#EXT-X-MAP:[^\n]*URI="([^"]+)"')
 _MAX_M3U8_BYTES = 4 * 1024 * 1024
 _ALLOWED_DIRECT_EXTS: tuple[str, ...] = (
     ".ts",
+    ".m2ts",
     ".m4s",
     ".mp4",
     ".m4v",
     ".m4a",
     ".aac",
+    ".aacp",
+    ".mp3",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".flac",
+    ".wav",
+    ".weba",
     ".vtt",
     ".webvtt",
     ".key",
     ".m3u8",
 )
+_CONCRETE_MEDIA_EXTS: tuple[str, ...] = (
+    ".ts",
+    ".m2ts",
+    ".m4s",
+    ".mp4",
+    ".m4v",
+    ".m4a",
+    ".aac",
+    ".aacp",
+    ".mp3",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".flac",
+    ".wav",
+    ".weba",
+    ".vtt",
+    ".webvtt",
+    ".key",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+)
+
+
+def _is_m3u8_url(url: str) -> bool:
+    """Return True if *url* looks like an HLS playlist rather than a concrete media segment.
+
+    Notably, YouTube Live HLS segments contain ``/playlist/index.m3u8/sq/.../file/seg.ts``
+    in the parent path — the final suffix ``.ts`` must win over the parent segment.
+    """
+    sp = urlsplit(url or "")
+    path_low = (sp.path or "").lower()
+    if any(path_low.endswith(ext) for ext in _CONCRETE_MEDIA_EXTS):
+        return False
+    if path_low.endswith(".m3u8"):
+        return True
+    query_low = (sp.query or "").lower()
+    if "m3u8" in query_low:
+        return True
+    return False
+
+
+def _normalize_content_type(raw: str) -> str:
+    """Normalize duplicate upstream Content-Type headers like 'audio/mpeg, audio/mpeg'."""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if "," in val:
+        for part in val.split(","):
+            p = part.strip()
+            if p:
+                return p
+    return val
+
+
+def _extract_radio_playlist_url(raw_bytes: bytes, base_url: str) -> str:
+    """Extract the first HTTP(S) stream URL from a non-HLS .pls or plain .m3u radio playlist."""
+    try:
+        text = raw_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if not stripped or stripped.startswith("#EXTM3U") or stripped.startswith("<"):
+        return ""
+    low = stripped.lower()
+    # Shoutcast / Icecast .pls playlist
+    if "[playlist]" in low[:128]:
+        for ln in stripped.splitlines():
+            s = ln.strip()
+            if s.lower().startswith("file") and "=" in s:
+                cand = s.split("=", 1)[1].strip()
+                if cand.lower().startswith(("http://", "https://")):
+                    return cand
+        return ""
+    # Plain .m3u / .m3u8 non-HLS URL list (one URL per line, optionally with #EXTINF)
+    for ln in stripped.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.lower().startswith(("http://", "https://")):
+            return s
+        if "://" not in s and len(s) < 512 and not any(c.isspace() for c in s):
+            cand = urljoin(base_url, s)
+            if cand.lower().startswith(("http://", "https://")):
+                return cand
+    return ""
 
 
 def create_connection(
@@ -687,6 +785,7 @@ class _RegisteredStream:
     root_token: str = ""
     _child_tokens: dict[str, str] = field(default_factory=dict)
     last_access_ts: float = field(default_factory=time.monotonic)
+    last_bytes_ts: float = 0.0
     access_seq: int = 0
     pin_gen: int = 0
     start_sec: float = 0.0
@@ -788,20 +887,29 @@ class _BoundedByteCache:
             self._total = 0
 
 
-def _proxy_filename(abs_url: str, *, is_key: bool = False, is_playlist: bool = False) -> str:
+def _proxy_filename(
+    abs_url: str,
+    *,
+    is_key: bool = False,
+    is_playlist: bool = False,
+    is_hls_segment: bool = False,
+) -> str:
     """Choose a real FFmpeg-allowed filename extension for the local proxy path."""
     if is_key:
         return "enc.key"
     sp = urlsplit(abs_url)
     path_low = (sp.path or "").lower()
-    query_low = (sp.query or "").lower()
-    if is_playlist or path_low.endswith(".m3u8") or ".m3u8" in path_low or "m3u8" in query_low:
+    if is_playlist or _is_m3u8_url(abs_url):
         return "playlist.m3u8"
     for ext in _ALLOWED_DIRECT_EXTS:
         if path_low.endswith(ext):
             return f"media{ext}"
-    # Disguised extensions (.png/.jpg/.js) or extensionless TS chunks -> .ts for FFmpeg hls.c
-    return "chunk.ts"
+    if is_hls_segment:
+        # Disguised extensions (.png/.jpg/.js) or extensionless TS chunks -> .ts for FFmpeg hls.c
+        return "chunk.ts"
+    # Top-level non-HLS direct streams (e.g. Icecast/Shoutcast radio without extension):
+    # keep neutral filename so proxy preserves upstream audio/* Content-Type instead of video/mp2t.
+    return "stream.bin"
 
 
 def _strip_fake_image_ts_header(chunk: bytes) -> bytes:
@@ -1163,7 +1271,7 @@ def rewrite_m3u8_manifest(
                 out_lines.append(ln)
             continue
         abs_seg = urljoin(base_url, stripped)
-        is_pl = is_master or prev_was_stream_inf or ".m3u8" in stripped.lower()
+        is_pl = is_master or prev_was_stream_inf or _is_m3u8_url(abs_seg)
         prev_was_stream_inf = False
         out_lines.append(_call_sign(abs_seg, is_key=False, is_playlist=is_pl))
     return "\n".join(out_lines) + "\n", False
@@ -1413,6 +1521,7 @@ class LocalCinemaProxy:
             while self._bw_samples and self._bw_samples[0][0] < cutoff:
                 self._bw_samples.popleft()
             if reg is not None:
+                reg.last_bytes_ts = now
                 reg._bw_window.append((now, int(nbytes)))
                 win_cutoff = now - 8.0
                 while reg._bw_window and reg._bw_window[0][0] < win_cutoff:
@@ -1431,6 +1540,27 @@ class LocalCinemaProxy:
                         root_reg = self._streams.get(reg.root_token)
                         if root_reg is not None:
                             root_reg.measured_bitrate_bps = bps
+                            root_reg.last_bytes_ts = now
+
+    def has_recent_stream_activity(self, proxy_url: str, *, max_age_sec: float = 4.5) -> bool:
+        """Return True if *proxy_url*'s stream recently received HTTP 200 or forwarded media bytes."""
+        tok = self._extract_token(proxy_url)
+        if not tok:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            reg = self._streams.get(tok)
+            if reg is None or reg.cancelled:
+                return False
+            root = self._streams.get(reg.root_token) if reg.root_token else reg
+            target = root if root is not None else reg
+            if target.last_bytes_ts > 0.0 and (now - target.last_bytes_ts) <= max_age_sec:
+                return True
+            if reg.last_bytes_ts > 0.0 and (now - reg.last_bytes_ts) <= max_age_sec:
+                return True
+            if target.manifest_http_status in (200, 206) and (now - target.last_access_ts) <= max_age_sec:
+                return True
+            return False
 
     def stats(self) -> dict[str, int]:
         now = time.monotonic()
@@ -2865,8 +2995,8 @@ class LocalCinemaProxy:
             self._abort_prefetch_resources(superseded_futs, superseded_socks, superseded_resps)
             self._seg_cache.clear()
             self._close_all_remux()
-        fname = _proxy_filename(reg.url)
-        if fname == "chunk.ts" and ".mp4" in reg.url.lower():
+        fname = _proxy_filename(reg.url, is_hls_segment=False)
+        if fname in ("chunk.ts", "stream.bin") and ".mp4" in reg.url.lower():
             fname = "video.mp4"
         return f"http://127.0.0.1:{self.port}/stream/{token}/{fname}"
 
@@ -3372,9 +3502,9 @@ class LocalCinemaProxy:
                                 manifest_status=int(resp.status_code),
                                 manifest_error="",
                             )
-                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        ctype = _normalize_content_type(resp.headers.get("Content-Type") or "").lower()
                         final_u = resp.url or cur_u
-                        if ".m3u8" not in urlsplit(final_u).path.lower() and "mpegurl" not in ctype:
+                        if not _is_m3u8_url(final_u) and "mpegurl" not in ctype:
                             return
                         buf = bytearray()
                         for ch in resp.iter_content(chunk_size=32768):
@@ -3990,7 +4120,7 @@ class LocalCinemaProxy:
                 child_reg = self._register_child_stream(parent_reg, abs_url)
                 eff_token = child_reg.token
         sig = self._sign(eff_token, abs_url)
-        fname = _proxy_filename(abs_url, is_key=is_key, is_playlist=is_playlist)
+        fname = _proxy_filename(abs_url, is_key=is_key, is_playlist=is_playlist, is_hls_segment=True)
         return f"http://127.0.0.1:{self.port}/seg/{eff_token}/{fname}?u={quote(abs_url, safe='')}&sig={sig}"
 
     def _proxy_request(
@@ -4001,6 +4131,7 @@ class LocalCinemaProxy:
         *,
         req_fname: str,
         head_only: bool,
+        _playlist_hops: int = 0,
     ) -> None:
         if reg.cancelled:
             handler.close_connection = True
@@ -4012,17 +4143,13 @@ class LocalCinemaProxy:
                     root_reg = self._streams.get(reg.root_token)
                     if root_reg is not None:
                         root_reg.is_prewarm = False
-        is_m3u8_hint = (
-            req_fname.endswith(".m3u8")
-            or ".m3u8" in urlsplit(target_url).path.lower()
-            or "m3u8" in urlsplit(target_url).query.lower()
-        )
+        is_m3u8_hint = req_fname.endswith(".m3u8") or _is_m3u8_url(target_url)
         is_key_req = req_fname.endswith(".key")
         is_ts_chunk = req_fname.endswith(".ts")
         is_media_seg = (
             not is_m3u8_hint
             and not is_key_req
-            and any(req_fname.endswith(ext) for ext in (".ts", ".m4s", ".mp4", ".m4v", ".m4a", ".aac"))
+            and any(req_fname.endswith(ext) for ext in (".ts", ".m2ts", ".m4s", ".mp4", ".m4v", ".m4a", ".aac"))
             and target_url != reg.url
         )
         ckey = f"{reg.token}|{target_url}"
@@ -4240,14 +4367,28 @@ class LocalCinemaProxy:
                         manifest_status=int(resp.status_code) if is_manifest_req else None,
                         manifest_error="" if is_manifest_req else None,
                     )
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            is_m3u8 = (
-                is_m3u8_hint
-                or ".m3u8" in urlsplit(resp.url or target_url).path.lower()
-                or "mpegurl" in ctype
-                or "m3u8" in ctype
-                or "m3u" in ctype
+            norm_ctype = _normalize_content_type(resp.headers.get("Content-Type") or "")
+            ctype = norm_ctype.lower()
+            final_url_now = resp.url or target_url
+            final_path_low = (urlsplit(final_url_now).path or "").lower()
+            is_concrete_seg = any(final_path_low.endswith(ext) for ext in _CONCRETE_MEDIA_EXTS)
+            is_radio_pl_hint = (
+                final_path_low.endswith((".pls", ".m3u"))
+                or "scpls" in ctype
+                or "x-mpegurl" in ctype
             )
+            is_m3u8 = (
+                not is_concrete_seg
+                and (
+                    is_m3u8_hint
+                    or _is_m3u8_url(final_url_now)
+                    or "mpegurl" in ctype
+                    or "m3u8" in ctype
+                    or "m3u" in ctype
+                )
+            )
+            if is_concrete_seg and ("mpegurl" in ctype or "m3u8" in ctype):
+                is_m3u8 = True
 
             def _serve_rewritten_manifest(buf: bytearray) -> None:
                 if reg.cancelled:
@@ -4398,18 +4539,73 @@ class LocalCinemaProxy:
                     _log.debug("manifest client write error", exc_info=True)
                     handler.close_connection = True
 
-            if is_m3u8 and not head_only and resp.status_code in (200, 206):
-                buf = bytearray()
-                for ch in resp.iter_content(chunk_size=32768):
-                    if reg.cancelled:
-                        handler.close_connection = True
+            def _follow_radio_playlist(cand_url: str) -> bool:
+                if not cand_url or _playlist_hops >= 2 or reg.cancelled:
+                    return False
+                if reg.public_only:
+                    try:
+                        live_catalog.validate_public_http_url(cand_url)
+                    except live_catalog.PublicHTTPURLError:
+                        return False
+                self._unregister_upstream_resp(reg.token, resp)
+                try:
+                    resp.close()
+                except (OSError, ValueError, requests.RequestException):
+                    pass
+                next_fname = _proxy_filename(cand_url, is_hls_segment=False)
+                self._proxy_request(
+                    handler,
+                    reg,
+                    cand_url,
+                    req_fname=next_fname,
+                    head_only=head_only,
+                    _playlist_hops=_playlist_hops + 1,
+                )
+                return True
+
+            prefetched_non_m3u8: bytes | None = None
+            prefetched_iter = None
+            if (is_m3u8 or is_radio_pl_hint) and not head_only and resp.status_code in (200, 206):
+                pl_iter = resp.iter_content(chunk_size=4096)
+                pl_first = next(pl_iter, b"")
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                pl_head = pl_first.lstrip(b"\xef\xbb\xbf \t\r\n") if pl_first else b""
+                if pl_head.startswith(b"#EXTM3U"):
+                    buf = bytearray(pl_first[:_MAX_M3U8_BYTES])
+                    if len(buf) < _MAX_M3U8_BYTES:
+                        for ch in pl_iter:
+                            if reg.cancelled:
+                                handler.close_connection = True
+                                return
+                            if ch:
+                                buf.extend(ch)
+                                if len(buf) >= _MAX_M3U8_BYTES:
+                                    del buf[_MAX_M3U8_BYTES:]
+                                    break
+                    _serve_rewritten_manifest(buf)
+                    return
+                if pl_head.lower().startswith(b"[playlist]") or (
+                    is_radio_pl_hint and pl_head and (b"http://" in pl_head or b"https://" in pl_head)
+                ):
+                    pl_buf = bytearray(pl_first[:65536])
+                    if len(pl_buf) < 65536:
+                        for ch in pl_iter:
+                            if reg.cancelled:
+                                handler.close_connection = True
+                                return
+                            if ch:
+                                pl_buf.extend(ch)
+                                if len(pl_buf) >= 65536:
+                                    break
+                    next_u = _extract_radio_playlist_url(bytes(pl_buf), final_url_now)
+                    if next_u and _follow_radio_playlist(next_u):
                         return
-                    if ch:
-                        buf.extend(ch)
-                        if len(buf) >= _MAX_M3U8_BYTES:
-                            break
-                _serve_rewritten_manifest(buf)
-                return
+                # Not actually an HLS/radio playlist (e.g. binary media mislabeled by upstream):
+                # fall through and stream it directly without corrupting bytes!
+                prefetched_non_m3u8 = pl_first
+                prefetched_iter = pl_iter
 
             if is_key_req and not head_only and resp.status_code == 200:
                 key_buf = bytearray()
@@ -4455,9 +4651,27 @@ class LocalCinemaProxy:
                 handler.end_headers()
                 return
 
-            is_ts_chunk = req_fname.endswith(".ts")
-            it = resp.iter_content(chunk_size=65536)
-            first = next(it, b"")
+            has_icy = any(str(k).lower().startswith("icy-") for k in resp.headers.keys())
+            is_audio_stream = (
+                ctype.startswith("audio/")
+                or "application/ogg" in ctype
+                or has_icy
+                or req_fname.lower().endswith((".mp3", ".aac", ".aacp", ".ogg", ".oga", ".opus", ".flac", ".wav", ".weba"))
+            )
+            is_ts_chunk = req_fname.endswith(".ts") and not is_audio_stream
+            has_upstream_cl = resp.headers.get("Content-Length") is not None
+            # Low-latency 4 KiB reads for continuous live radio / unknown-length streams so
+            # 48-128 kbps audio sends HTTP 200 + first audio frames in <0.3s instead of 4-11s!
+            live_stream_low_latency = is_audio_stream or (
+                not has_upstream_cl and not is_ts_chunk and not is_media_seg
+            )
+            stream_chunk_size = 4096 if live_stream_low_latency else 65536
+            if prefetched_iter is not None:
+                it = prefetched_iter
+                first = prefetched_non_m3u8 or b""
+            else:
+                it = resp.iter_content(chunk_size=stream_chunk_size)
+                first = next(it, b"")
             if reg.cancelled:
                 handler.close_connection = True
                 return
@@ -4478,6 +4692,20 @@ class LocalCinemaProxy:
                                 break
                 _serve_rewritten_manifest(buf)
                 return
+            if first and first.lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith(b"[playlist]"):
+                pl_buf = bytearray(first[:65536])
+                if len(pl_buf) < 65536:
+                    for ch in it:
+                        if reg.cancelled:
+                            handler.close_connection = True
+                            return
+                        if ch:
+                            pl_buf.extend(ch)
+                            if len(pl_buf) >= 65536:
+                                break
+                next_u = _extract_radio_playlist_url(bytes(pl_buf), final_url_now)
+                if next_u and _follow_radio_playlist(next_u):
+                    return
             stripped_delta = 0
             if is_ts_chunk and first:
                 cleaned = _strip_fake_image_ts_header(first)
@@ -4519,8 +4747,8 @@ class LocalCinemaProxy:
                 handler.send_header("Content-Type", "video/mp2t")
             elif req_fname.endswith(".key"):
                 handler.send_header("Content-Type", "application/octet-stream")
-            elif resp.headers.get("Content-Type"):
-                handler.send_header("Content-Type", resp.headers["Content-Type"])
+            elif norm_ctype:
+                handler.send_header("Content-Type", norm_ctype)
 
             raw_cl = resp.headers.get("Content-Length")
             has_known_cl = False
@@ -4547,17 +4775,20 @@ class LocalCinemaProxy:
 
             capture_ts_ring = (
                 (is_ts_chunk or is_media_seg)
+                and not is_audio_stream
                 and (reg.is_live or reg.public_only)
                 and resp.status_code == 200
                 and not rng
             )
             ring_buf = bytearray() if capture_ts_ring else None
-            ring_ctype = "video/mp2t" if is_ts_chunk else (resp.headers.get("Content-Type") or "video/mp2t")
+            ring_ctype = "video/mp2t" if is_ts_chunk else (norm_ctype or "video/mp2t")
 
             written = 0
             if first:
                 try:
                     handler.wfile.write(first)
+                    if live_stream_low_latency:
+                        handler.wfile.flush()
                     written += len(first)
                     self._record_bytes(len(first), reg)
                     if ring_buf is not None:
@@ -4580,6 +4811,8 @@ class LocalCinemaProxy:
                     continue
                 try:
                     handler.wfile.write(chunk)
+                    if live_stream_low_latency:
+                        handler.wfile.flush()
                     written += len(chunk)
                     self._record_bytes(len(chunk), reg)
                     if ring_buf is not None:

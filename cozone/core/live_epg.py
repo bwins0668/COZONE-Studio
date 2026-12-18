@@ -1460,6 +1460,54 @@ class LiveEpgService:
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         encoded = serialized.encode("utf-8")
         if len(encoded) > MAX_EPG_CACHE_BYTES:
+            # Progressively tighten future horizon and per-channel cap so large global
+            # schedules still persist cleanly under MAX_EPG_CACHE_BYTES instead of
+            # discarding the entire cache and re-fetching on every launch.
+            for horizon_hours, per_chan_cap in ((48.0, 64), (24.0, 36), (12.0, 20), (6.0, 12)):
+                max_start = now + horizon_hours * 3600.0
+                trimmed_progs: dict[str, list] = {}
+                trimmed_total = 0
+                with self._lock:
+                    for cid, items in self._programmes.items():
+                        kept = [
+                            p.to_compact()
+                            for p in items
+                            if p.stop_ts >= cutoff and p.start_ts <= max_start
+                        ][:per_chan_cap]
+                        if kept:
+                            trimmed_progs[cid] = kept
+                            trimmed_total += len(kept)
+                    trimmed_chans = {
+                        cid: meta
+                        for cid, meta in self._channels.items()
+                        if cid in trimmed_progs or meta.get("icon")
+                    }
+                    trimmed_payload = {
+                        "version": 1,
+                        "saved_at": int(now),
+                        "feeds": dict(self._feed_fetched_at),
+                        "channels": trimmed_chans,
+                        "programmes": trimmed_progs,
+                    }
+                if trimmed_total < min_required:
+                    continue
+                cand = json.dumps(
+                    trimmed_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+                if len(cand) <= MAX_EPG_CACHE_BYTES:
+                    encoded = cand
+                    _LOG.info(
+                        "EPG cache trimmed to %d bytes (%d programs, horizon %.0fh) to fit %d cap",
+                        len(encoded),
+                        trimmed_total,
+                        horizon_hours,
+                        MAX_EPG_CACHE_BYTES,
+                    )
+                    break
+        if len(encoded) > MAX_EPG_CACHE_BYTES:
             reason = f"EPG cache payload ({len(encoded)} bytes) exceeds {MAX_EPG_CACHE_BYTES} byte cap"
             _LOG.warning("%s", reason)
             with self._lock:
@@ -1826,17 +1874,17 @@ class LiveEpgService:
                     outcomes[idx] = ("security_blocked", msg)
             except EpgDecompressionError as exc:
                 msg = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s decompression limit/error: %s", key, msg)
+                _LOG.debug("EPG feed %s decompression limit/error: %s", key, msg)
                 with state_lock:
                     outcomes[idx] = ("decompression_error", msg)
             except EpgParseError as exc:
                 msg = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s XML truncated/malformed: %s", key, msg)
+                _LOG.debug("EPG feed %s XML truncated/malformed: %s", key, msg)
                 with state_lock:
                     outcomes[idx] = ("truncated", msg)
             except Exception as exc:
                 msg = _sanitize_diag_error(exc)
-                _LOG.warning("EPG feed %s fetch failed: %s", key, msg)
+                _LOG.debug("EPG feed %s fetch failed: %s", key, msg)
                 with state_lock:
                     outcomes[idx] = ("fetch_error", msg)
             finally:

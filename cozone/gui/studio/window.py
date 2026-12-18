@@ -1812,7 +1812,7 @@ class StudioWindow(QMainWindow):
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.page_live and event.type() == QEvent.Hide:
-            if not self._is_pip_keeping("live"):
+            if not self._is_pip_keeping("live") and not getattr(self.page_live, "_opening_web_view", False):
                 self._stop_live_playback()
         elif (
             not self._shut
@@ -3197,7 +3197,8 @@ class StudioWindow(QMainWindow):
                         QTimer.singleShot(0, self, self._close_db_portal_if_still_hidden)
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
-                self._stop_live_playback()
+                if not getattr(self.page_live, "_opening_web_view", False):
+                    self._stop_live_playback()
                 self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
             finally:

@@ -75,6 +75,7 @@ from ...core.live_health import (
 )
 from ...core.live_probe import MAX_PROBE_CHANNELS, classify_live_failure, probe_channels
 from ...core.live_sources_store import LiveCustomSourceStore
+from ...core.live_youtube_resolver import is_youtube_live_embed_url, resolve_youtube_live_hls
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, disconnect_all, release
 from .live_list_view import (
@@ -561,6 +562,12 @@ class LiveHubPage(QWidget):
         self._visible_channels: list[LiveChannel] = []
         self._load_workers: list[FnWorker] = []
         self._probe_workers: list[FnWorker] = []
+        self._yt_resolve_workers: list[FnWorker] = []
+        self._yt_resolve_cancel: threading.Event | None = None
+        self._play_request_seq = 0
+        self._is_resolving_youtube = False
+        self._opening_web_view = False
+        self._resolved_source_originals: dict[str, LiveChannel] = {}
         self._load_generation = 0
         self._probe_generation = 0
         self._probe_total = 0
@@ -2731,12 +2738,18 @@ class LiveHubPage(QWidget):
         self._repopulate_filter_combos(values, reset_selection=False)
         if self._current_channel is not None:
             anchor = self._failover_anchor_channel
+            is_web_playing = (
+                (self._browser is not None and self.stage.currentWidget() is self._browser)
+                or (self._current_channel is not None and self._current_channel.source_type == "official_web")
+            )
             if (
                 self._current_channel not in self._channels
                 and (anchor is None or anchor not in self._channels)
                 and not self._is_current_playback()
+                and not self._is_resolving_youtube
+                and not is_web_playing
             ):
-                # Browsing another source must not orphan a stream that is still playing.
+                # Browsing another source must not orphan a stream or web player that is still active.
                 self._current_channel = None
         if self._in_source_merge_callback:
             self._apply_filters(preserve_scroll=True)
@@ -2747,7 +2760,12 @@ class LiveHubPage(QWidget):
             self._set_status(message)
         self._update_stage_panel()
         if self._auto_probe:
-            self._start_probe()
+            is_web_playing = (
+                (self._browser is not None and self.stage.currentWidget() is self._browser)
+                or (self._current_channel is not None and self._current_channel.source_type == "official_web")
+            )
+            if not self._is_current_playback() and not self._is_resolving_youtube and not is_web_playing:
+                self._start_probe()
             if self._epg_auto_refresh_allowed():
                 self.epg_service.refresh_async(
                     extra_regions=self._infer_epg_regions(),
@@ -3133,6 +3151,7 @@ class LiveHubPage(QWidget):
             ("back_to_discover_requested", self.stop_playback),
             ("pip_requested", self.pip_requested.emit),
             ("live_line_selected", self._play_channel_by_key),
+            ("live_remux_started", self._on_live_remux_started),
         ):
             signal = getattr(self._player, name, None)
             if signal is not None:
@@ -3302,11 +3321,119 @@ class LiveHubPage(QWidget):
             self._player.set_live_proxy(self._live_proxy_url())
         return self._player
 
-    def play_channel(self, channel: LiveChannel) -> None:
+    def _is_radio_channel(self, channel: LiveChannel | None) -> bool:
+        if channel is None:
+            return False
         if channel.source_type == "official_web":
+            return False
+        key = str(channel.key or "").lower()
+        if key.startswith(("fl-radio-", "radio-")):
+            return True
+        if key.startswith(("fl-webcams-", "fl-tv-")):
+            return False
+        if self._catalog_mode == "radio":
+            return True
+        if str(channel.category or "") in {"电台", "广播", "广播电台"}:
+            return True
+        url_low = str(channel.url or "").lower().split("?", 1)[0]
+        if url_low.endswith((".mp3", ".aac", ".aacp", ".ogg", ".oga", ".opus", ".flac", ".pls")):
+            return True
+        return False
+
+    def _cancel_yt_resolve(self) -> None:
+        self._play_request_seq += 1
+        self._is_resolving_youtube = False
+        ev = self._yt_resolve_cancel
+        self._yt_resolve_cancel = None
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        for worker in list(self._yt_resolve_workers):
+            disconnect_all(worker.done)
+            worker.cancel()
+            release(worker)
+        self._yt_resolve_workers.clear()
+
+    def _on_live_remux_started(self) -> None:
+        now = monotonic()
+        self._attempt_started_at = now
+        self._watchdog_last_progress_at = now
+
+    def play_channel(self, channel: LiveChannel) -> None:
+        self._cancel_probe()
+        self._cancel_yt_resolve()
+        if channel.source_type == "official_web":
+            if is_youtube_live_embed_url(channel.url):
+                self._play_youtube_live_channel(channel)
+                return
             self.open_official(channel)
             return
         self._play_channel(channel, reset_auto=True)
+
+    def _play_youtube_live_channel(self, channel: LiveChannel) -> None:
+        """Resolve YouTube webcam/TV embeds to native 1080p HLS in background; fall back cleanly."""
+        self.stop_playback(keep_fullscreen=True, _switching=True)
+        seq = self._play_request_seq
+        cancel_ev = threading.Event()
+        self._yt_resolve_cancel = cancel_ev
+        self._is_resolving_youtube = True
+        self._current_channel = channel
+        self._failure_message = ""
+        self._media_info = ""
+        self._play_started_at = monotonic()
+        self._startup_latency = 0.0
+        claim_media_focus("live", self.pause_if_playing)
+
+        kind_label = "实景直播流" if str(channel.key or "").startswith("fl-webcams-") else "YouTube 直播流"
+        self.stage.setCurrentWidget(self.placeholder)
+        self._set_status(f"正在解析{kind_label}「{channel.name}」…")
+        self._update_stage_panel()
+
+        proxy_url = self._live_proxy_url()
+        target_url = channel.url
+
+        def _fn(stop):
+            return resolve_youtube_live_hls(
+                target_url,
+                proxy=proxy_url,
+                timeout_sec=10.0,
+                cancel=lambda: bool(cancel_ev.is_set() or stop()),
+            )
+
+        worker = FnWorker(_fn, abandon=True)
+        self._yt_resolve_workers.append(worker)
+
+        def _done(res, error, current=worker) -> None:
+            if current in self._yt_resolve_workers:
+                self._yt_resolve_workers.remove(current)
+            release(current)
+            if self._closed or seq != self._play_request_seq:
+                return
+            self._is_resolving_youtube = False
+            if not error and res is not None and getattr(res, "ok", False) and getattr(res, "hls_url", ""):
+                ua = (getattr(res, "headers", None) or {}).get("User-Agent", "") or channel.user_agent
+                resolved_ch = replace(
+                    channel,
+                    url=str(res.hls_url),
+                    source_type="hls",
+                    user_agent=ua,
+                )
+                self._resolved_source_originals[channel.key] = channel
+                self._play_channel(resolved_ch, reset_auto=True)
+                return
+            if not error and res is not None and getattr(res, "offline", False):
+                self._failure_message = str(getattr(res, "error", "") or "该实景/直播当前未开播或已结束")
+                self.stage.setCurrentWidget(self.placeholder)
+                self._set_status(f"「{channel.name}」{self._failure_message}，可换其他频道。")
+                self._update_stage_panel()
+                return
+            # Transient extractor error -> fall back seamlessly to clean embedded LiveWebPlayerWidget
+            self.open_official(channel)
+
+        worker.done.connect(_done)
+        worker.start()
 
     @staticmethod
     def _is_playable_direct_spec(channel: LiveChannel) -> bool:
@@ -3471,11 +3598,20 @@ class LiveHubPage(QWidget):
             self._attempt_started_at = now
             self._watchdog_last_progress_at = now
             return
+        player = self._player
+        active_fn = getattr(player, "is_actively_loading_or_buffering", None)
+        is_actively_loading = bool(callable(active_fn) and active_fn())
         if not self._playback_confirmed:
-            if (now - self._attempt_started_at) >= self._failover_timeout_sec:
+            # Dead/unresponsive sources and test doubles time out strictly at _failover_timeout_sec (3.5s);
+            # live streams actively receiving HTTP 200 / buffering bytes or remuxing receive grace up to 10s.
+            eff_startup_timeout = (
+                max(self._failover_timeout_sec, 10.0)
+                if is_actively_loading
+                else self._failover_timeout_sec
+            )
+            if (now - self._attempt_started_at) >= eff_startup_timeout:
                 self._handle_stream_failure("主源连接超时", is_timeout=True)
             return
-        player = self._player
         stalled_flag = bool(
             getattr(player, "stalled", False)
             or (callable(getattr(player, "is_stream_stalled", None)) and player.is_stream_stalled())
@@ -3492,7 +3628,12 @@ class LiveHubPage(QWidget):
                 self._watchdog_last_progress_at = now
                 return
         if stalled_flag or has_pos_probe:
-            if (now - self._watchdog_last_progress_at) >= self._failover_timeout_sec:
+            eff_mid_timeout = (
+                max(self._failover_timeout_sec, 12.0)
+                if (not stalled_flag and is_actively_loading)
+                else self._failover_timeout_sec
+            )
+            if (now - self._watchdog_last_progress_at) >= eff_mid_timeout:
                 self._handle_stream_failure("主源连接超时", is_timeout=True)
 
     def _play_channel(self, channel: LiveChannel, *, reset_auto: bool) -> None:
@@ -3503,6 +3644,7 @@ class LiveHubPage(QWidget):
             self._set_status("该来源不提供公开直播放流，可打开来源页面。")
             return
         if reset_auto:
+            self._cancel_probe()
             self._auto_switch_hops = 0
             self._tried_keys_in_chain.clear()
             self._tried_urls_in_chain.clear()
@@ -3536,6 +3678,10 @@ class LiveHubPage(QWidget):
             player.set_live_mode(True)
         if hasattr(player, "set_live_channel"):
             player.set_live_channel(channel.name)
+        if hasattr(player, "set_live_audio_stage"):
+            is_radio = self._is_radio_channel(channel)
+            radio_sub = " · ".join(p for p in (channel.country, channel.category, channel.provider) if p)
+            player.set_live_audio_stage(is_radio, subtitle=radio_sub if is_radio else "")
         if hasattr(player, "set_live_lines"):
             anchor = self._failover_anchor_channel or channel
             same_station = self._station_candidates_for(anchor)
@@ -3591,35 +3737,37 @@ class LiveHubPage(QWidget):
 
     def _ensure_browser(self):
         if self._browser is None:
-            from ..media_capture_dialog import MediaCapturePanel
+            from .live_web_player import LiveWebPlayerWidget
 
-            self._browser = MediaCapturePanel(
-                self,
-                initial_url="",
-                proxy=self._host.s.proxy_for("sites"),
-                embedded_in_sniff=True,
-            )
+            self._browser = LiveWebPlayerWidget(self.stage)
             self.stage.addWidget(self._browser)
         return self._browser
 
     def open_official(self, channel: LiveChannel) -> None:
         if channel.source_type != "official_web":
             return
+        self._cancel_probe()
         self.stop_playback()
         self._current_channel = channel
+        self._opening_web_view = True
         try:
             browser = self._ensure_browser()
+            if hasattr(browser, "set_channel_title"):
+                browser.set_channel_title(channel.name)
             browser.url_edit.setText(channel.url)
+            self.stage.setCurrentWidget(browser)
             browser.open_in_browser()
             if getattr(browser, "_browser_supported", True) is False:
                 raise RuntimeError("WebEngineUnavailable")
-            self.stage.setCurrentWidget(browser)
         except Exception:
             self._current_channel = None
             self.stage.setCurrentWidget(self.placeholder)
             self._set_status("无法打开内嵌官方页面，可用完整版或外部浏览器。")
             self._update_stage_panel()
             return
+        finally:
+            self._opening_web_view = False
+        claim_media_focus("live", self.pause_if_playing)
         self._record_recent_channel(channel)
         if channel.key.startswith("fl-webcams-"):
             self._set_status(f"已打开「{channel.name}」实景镜头直播（内嵌播放）。")
@@ -3658,10 +3806,12 @@ class LiveHubPage(QWidget):
             self._on_media_info_changed(text)
 
     def prewarm_channel(self, channel: LiveChannel | None) -> str:
+        # Only prewarm HLS (.m3u8) TV streams — never open infinite Icecast/MP3 radio streams on hover!
         if (
             channel is None
             or self._closed
-            or channel.source_type not in {"hls", "stream"}
+            or channel.source_type != "hls"
+            or self._is_radio_channel(channel)
             or channel.auth_required
             or channel.premium
             or channel.availability in {"protected", "needs_auth"}
@@ -3762,30 +3912,31 @@ class LiveHubPage(QWidget):
                     self._last_watched_channel = None
 
     def _record_last_watched_snapshot(self, channel: LiveChannel, watched_at: float) -> dict:
+        persist_ch = self._resolved_source_originals.get(channel.key, channel)
         anchor = self._failover_anchor_channel
-        rec_key = anchor.key if (anchor is not None and anchor in self._channels and channel not in self._channels) else channel.key
+        rec_key = anchor.key if (anchor is not None and anchor in self._channels and persist_ch not in self._channels) else persist_ch.key
         safe_url = ""
         try:
-            safe_url = _live_catalog_mod.validate_public_http_url(channel.url, resolve_dns=False)
+            safe_url = _live_catalog_mod.validate_public_http_url(persist_ch.url, resolve_dns=False)
         except Exception:
             safe_url = ""
         snapshot = {
             "key": str(rec_key),
-            "active_line_key": str(channel.key),
-            "name": str(channel.name),
-            "provider": str(channel.provider),
-            "country": str(channel.country),
-            "language": str(channel.language),
-            "category": str(channel.category),
+            "active_line_key": str(persist_ch.key),
+            "name": str(persist_ch.name),
+            "provider": str(persist_ch.provider),
+            "country": str(persist_ch.country),
+            "language": str(persist_ch.language),
+            "category": str(persist_ch.category),
             "url": safe_url,
-            "source_type": str(channel.source_type),
-            "logo": str(channel.logo or ""),
-            "group": str(channel.group or ""),
-            "tvg_id": str(channel.tvg_id or ""),
+            "source_type": str(persist_ch.source_type),
+            "logo": str(persist_ch.logo or ""),
+            "group": str(persist_ch.group or ""),
+            "tvg_id": str(persist_ch.tvg_id or ""),
             "source_key": str(self._active_source_key or ""),
             "watched_at": float(watched_at),
         }
-        self._last_watched_channel = channel
+        self._last_watched_channel = persist_ch
         self._last_watched_snapshot = dict(snapshot)
         try:
             self._save_prefs({
@@ -5253,29 +5404,34 @@ class LiveHubPage(QWidget):
         current = self._current_channel
         record = self._active_health(current)
         probing = bool(self._probe_workers) and self._probe_total > 0
-        if probing:
+        if current is not None:
+            self.stage_title.setText(f"{current.name}  ·  {current.country}")
+            if self._is_resolving_youtube:
+                self.stage_detail.setText("状态：正在解析高清直播流…")
+            else:
+                bits = [f"状态：{self._status_label(self._channel_status(current))}"]
+                if self._startup_latency:
+                    bits.append(f"起播 {self._startup_latency:.1f}s")
+                if record is not None:
+                    if record.resolution or record.codec:
+                        bits.append(f"{record.resolution or ''} {record.codec or ''}".strip())
+                    if record.bitrate:
+                        bits.append(f"{record.bitrate // 1000} kbps" if record.bitrate >= 1000 else f"{record.bitrate}")
+                    if record.verified_at:
+                        bits.append(f"最近验证：{self._format_time(record.verified_at)}")
+                    if record.last_error:
+                        bits.append(f"原因：{self._safe_text(record.last_error)}")
+                if self._media_info:
+                    bits.append(self._media_info)
+                if self._failure_message:
+                    bits.append(self._safe_text(self._failure_message))
+                self.stage_detail.setText(" · ".join(bits))
+        elif probing:
             self.stage_title.setText("正在后台测速")
             self.stage_detail.setText(
                 f"进度 {min(self._probe_progress[0], self._probe_total)} / {self._probe_total} · "
                 f"可选择频道播放，可用台将在测速后置顶。"
             )
-        elif current is not None:
-            self.stage_title.setText(f"{current.name}  ·  {current.country}")
-            bits = [f"状态：{self._status_label(self._channel_status(current))}"]
-            if self._startup_latency:
-                bits.append(f"起播 {self._startup_latency:.1f}s")
-            if record is not None:
-                if record.resolution or record.codec:
-                    bits.append(f"{record.resolution or ''} {record.codec or ''}".strip())
-                if record.bitrate:
-                    bits.append(f"{record.bitrate // 1000} kbps" if record.bitrate >= 1000 else f"{record.bitrate}")
-                if record.verified_at:
-                    bits.append(f"最近验证：{self._format_time(record.verified_at)}")
-                if record.last_error:
-                    bits.append(f"原因：{self._safe_text(record.last_error)}")
-            if self._media_info:
-                bits.append(self._media_info)
-            self.stage_detail.setText(" · ".join(bits))
         elif channels and not self._visible_channels:
             self.stage_title.setText(empty_title or "暂无匹配频道")
             self.stage_detail.setText(empty_detail or f"当前可选 0 个 · 共 {len(channels)} 个频道")
@@ -5331,20 +5487,32 @@ class LiveHubPage(QWidget):
             self.detail_latency_lbl.setText("延迟：--")
             self.detail_route_lbl.setText("线路：--")
             return
-        snap = self.epg_service.get_snapshot(target)
-        self.epg_now_lbl.setText(f"正在播出 · {snap.now_detail_text}")
-        prog = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
-        self.epg_progress_bar.set_progress(prog)
-        self.epg_next_lbl.setText(f"接下来 · {snap.next_detail_text}")
-        if hasattr(self, "epg_remind_btn"):
-            if snap.next_playing is not None:
-                rem_key = f"{target.key}:{int(snap.next_playing.start_ts)}"
-                scheduled = rem_key in self._epg_reminders
-                self.epg_remind_btn.setEnabled(True)
-                self.epg_remind_btn.setText("已预约 ✓" if scheduled else "预约提醒 / 录制")
+        is_non_tv = self._is_radio_channel(target) or str(target.key or "").startswith("fl-webcams-")
+        if is_non_tv:
+            if self._is_radio_channel(target):
+                self.epg_now_lbl.setText("正在播出 · 实时电台广播")
             else:
+                self.epg_now_lbl.setText("正在播出 · 实时实景镜头")
+            self.epg_progress_bar.set_progress(-1.0)
+            self.epg_next_lbl.setText("接下来 · 24 小时全天直播")
+            if hasattr(self, "epg_remind_btn"):
                 self.epg_remind_btn.setEnabled(False)
                 self.epg_remind_btn.setText("预约提醒 / 录制")
+        else:
+            snap = self.epg_service.get_snapshot(target)
+            self.epg_now_lbl.setText(f"正在播出 · {snap.now_detail_text}")
+            prog = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+            self.epg_progress_bar.set_progress(prog)
+            self.epg_next_lbl.setText(f"接下来 · {snap.next_detail_text}")
+            if hasattr(self, "epg_remind_btn"):
+                if snap.next_playing is not None:
+                    rem_key = f"{target.key}:{int(snap.next_playing.start_ts)}"
+                    scheduled = rem_key in self._epg_reminders
+                    self.epg_remind_btn.setEnabled(True)
+                    self.epg_remind_btn.setText("已预约 ✓" if scheduled else "预约提醒 / 录制")
+                else:
+                    self.epg_remind_btn.setEnabled(False)
+                    self.epg_remind_btn.setText("预约提醒 / 录制")
 
         rec = self._active_health(target)
         # Resolution + codec (strictly clean resolution & codec, never prefetch % or throughput)
@@ -5360,10 +5528,10 @@ class LiveHubPage(QWidget):
         res_txt = " · ".join(part for part in (norm_res, codec_txt) if part) or "--"
         self.detail_res_lbl.setText(f"分辨率：{res_txt}")
 
-        # Bitrate (rec.bitrate or proxy selected_bandwidth_bps / measured_bitrate_bps)
-        bitrate_bps = int(rec.bitrate or 0) if rec is not None else 0
-        if bitrate_bps <= 0 and live_bitrate_bps > 0:
-            bitrate_bps = live_bitrate_bps
+        # Bitrate (prefer live player's decoded Audio/Video bitrate over initial proxy burst measurement)
+        bitrate_bps = live_bitrate_bps if (target is self._current_channel and live_bitrate_bps > 0) else 0
+        if bitrate_bps <= 0 and rec is not None:
+            bitrate_bps = int(rec.bitrate or 0)
         self.detail_bitrate_lbl.setText(f"码率：{_format_bitrate_bps(bitrate_bps)}")
 
         # Latency + startup
@@ -5450,6 +5618,7 @@ class LiveHubPage(QWidget):
 
     def stop_playback(self, *, keep_fullscreen: bool = False, _switching: bool = False) -> None:
         release_media_focus("live")
+        self._cancel_yt_resolve()
         self._failover_watchdog.stop()
         self._playback_confirmed = False
         self._is_paused = False
@@ -5511,10 +5680,19 @@ class LiveHubPage(QWidget):
         if getattr(self, "_closed", False):
             return
         self._is_paused = True
+        self._cancel_yt_resolve()
         self._failover_watchdog.stop()
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
         self._auto_switch_hops = MAX_AUTO_SWITCH_HOPS
+        browser = getattr(self, "_browser", None)
+        if browser is not None:
+            pause_web = getattr(browser, "pause_playback", None)
+            if callable(pause_web):
+                try:
+                    pause_web()
+                except Exception:
+                    pass
         player = getattr(self, "_player", None)
         if player is None:
             return
@@ -5649,6 +5827,10 @@ class LiveHubPage(QWidget):
             self._cancel_epg_reminder(rem_key, silent=True)
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_opening_web_view", False):
+            # Ignore synthetic Qt6 hideEvent fired when first QWebEngineView promotes the native surface.
+            super().hideEvent(event)
+            return
         self._page_hidden = True
         if self._seed_load_timer.isActive() and not self._channels:
             self._seed_loaded = False
@@ -5694,6 +5876,7 @@ class LiveHubPage(QWidget):
             pass
         self._cancel_load()
         self._cancel_probe()
+        self._cancel_yt_resolve()
         self.stop_playback()
         try:
             self.epg_service.shutdown()
