@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import ipaddress
 import os
 import socket
+import threading
 import time
 import urllib.error
 from urllib.parse import urljoin, urlsplit
@@ -41,7 +42,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise DlnaCastError(f"DLNA 请求禁止重定向 ({code})")
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER: urllib.request.OpenerDirector | None = None
+_NO_REDIRECT_OPENER_LOCK = threading.Lock()
+
+
+def _get_no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Lazy-initialize the shared no-redirect URL opener on first DLNA network use."""
+    global _NO_REDIRECT_OPENER
+    opener = _NO_REDIRECT_OPENER
+    if opener is None:
+        with _NO_REDIRECT_OPENER_LOCK:
+            opener = _NO_REDIRECT_OPENER
+            if opener is None:
+                opener = urllib.request.build_opener(_NoRedirectHandler())
+                _NO_REDIRECT_OPENER = opener
+    return opener
 
 
 def is_private_lan_ip(host: str) -> bool:
@@ -178,7 +193,7 @@ def _fetch_device_description(location: str, *, timeout: float = 1.5) -> DlnaDev
     safe_loc = validate_lan_control_url(location)
     req = urllib.request.Request(safe_loc, headers={"User-Agent": "COZONE-DLNA/1.0"})
     try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=max(0.2, float(timeout))) as resp:
+        with _get_no_redirect_opener().open(req, timeout=max(0.2, float(timeout))) as resp:
             raw = resp.read(MAX_DESCRIPTION_BYTES)
     except (urllib.error.URLError, OSError, DlnaCastError):
         return None
@@ -317,7 +332,7 @@ def _send_soap_action(
         },
     )
     try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=max(0.5, float(timeout))) as resp:
+        with _get_no_redirect_opener().open(req, timeout=max(0.5, float(timeout))) as resp:
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(65536).decode("utf-8", errors="ignore")
             return status, body

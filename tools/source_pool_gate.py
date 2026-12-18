@@ -563,9 +563,7 @@ def collect_live_pool() -> list[PoolSourceItem]:
     channel_containers: list[tuple[str, Sequence[Any]]] = []
 
     known_seq_names = (
-        "MACAU_OFFICIAL_CHANNELS",
         "MAINLAND_VERIFIED_CHANNELS",
-        "JAPAN_OFFICIAL_CHANNELS",
         "FEATURED_LIVE_CHANNELS",
         "RADIO_COMPANION_CHANNELS",
     )

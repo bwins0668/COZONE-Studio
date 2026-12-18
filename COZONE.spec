@@ -81,9 +81,37 @@ RETIRED_UI_MODULES = (
     "cozone.gui.subscriptions_dialog",
     "cozone.gui.workspace_shell",
 )
+# Verified unreachable dead modules (zero runtime reachability from run_cozone.py / __main__ / app.py / studio/**;
+# kept in source repo for legacy unit tests, excluded from shipped PYZ).
+DEAD_RUNTIME_MODULES = (
+    "cozone.core.music_local_hifi_scanner",
+    "cozone.core.shuge_provider",
+    "cozone.core.run_summary",
+    "cozone.core.subscription_updates",
+    "cozone.core.onboarding",
+    "cozone.gui.media_capabilities_dialog",
+    "cozone.gui.cookie_dialog",
+    "cozone.gui.collection_table_model",
+    "cozone.gui.mw_input",
+)
+# Build/dev tooling and CLI/updater entrypoints never needed in frozen COZONE.exe.
+# Filtering yt_dlp.__pyinstaller stops collect_submodules("yt_dlp") from pulling 60+ PyInstaller/pefile/packaging modules.
+# Note: yt_dlp.update is intentionally KEPT because yt_dlp/__init__.py & YoutubeDL.py import it unconditionally at top level.
+DEV_TOOL_EXCLUDES = (
+    "PyInstaller",
+    "pefile",
+    "packaging",
+    "altgraph",
+    "win32ctypes",
+    "ordlookup",
+    "yt_dlp.__pyinstaller",
+    "yt_dlp.__main__",
+    "gallery_dl.update",
+    "gallery_dl.__main__",
+)
 BT_MODULES = ("cozone.engines.bt_engine", "cozone.engines.bt_session")
 BT_EXCLUDES = ("libtorrent", *BT_MODULES) if LITE else ()
-BUNDLE_EXCLUDES = (*BT_EXCLUDES, *RETIRED_UI_MODULES)
+BUNDLE_EXCLUDES = (*BT_EXCLUDES, *RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES, *DEV_TOOL_EXCLUDES)
 hidden = [name for name in (collect_submodules("gallery_dl") + collect_submodules("yt_dlp")
           + collect_submodules("cozone"))
           if not any(name == old or name.startswith(old + ".") for old in BUNDLE_EXCLUDES)]
@@ -96,7 +124,9 @@ if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
     datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
 if (HERE / "cozone/resources/p5_cover_mask.bin").is_file():
     datas.append(("cozone/resources/p5_cover_mask.bin", "cozone/resources"))
-if (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
+if (HERE / "cozone/resources/famelack_catalog.json.xz").is_file():
+    datas.append(("cozone/resources/famelack_catalog.json.xz", "cozone/resources"))
+elif (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
     datas.append(("cozone/resources/famelack_catalog.json.gz", "cozone/resources"))
 # Full and lite share audited runtime assets; the native source ZIP is a separate deliverable.
 datas += packaging_inputs(HERE)
@@ -238,15 +268,16 @@ COMMON_DROP = (
     "pyside6/qmlprofiler", "pyside6/qmlscene", "pyside6/qmltestrunner", "pyside6/qmltime", "pyside6/qmldom",
     "pyside6/qmltc", "pyside6/qml_runtime", "pyside6/pyside6-", "pyside6/windeployqt",
     "pyside6/qmlimportscanner", "pyside6/qdoc", "pyside6/qhelpgenerator",
+    "opengl32sw",
 )
 # binaries / data additionally dropped from the lite variant (QtNetwork is kept: the GUI needs it)
 LITE_DROP = ("webengine", "qtwebchannel", "qt6webchannel", "qt6opengl", "d3dcompiler_47", "libegl", "libglesv2",
-             "qtwebengine_locales", "qtwebengineprocess", "opengl32sw")
+             "qtwebengine_locales", "qtwebengineprocess")
 # the media backend that is NOT used (PyInstaller collects both plugins and the FFmpeg DLLs they link to)
 MEDIA_DROP = (("windowsmediaplugin",) if MEDIA_BACKEND == "ffmpeg" else
               ("ffmpegmediaplugin", "avcodec-", "avformat-", "avutil-", "swresample-", "swscale-"))
-# translations worth shipping: Chinese + English for the modules that are actually loaded
-KEEP_QM = ("qtbase_", "qtwebengine_", "qt_zh", "qt_en")
+# Only qtbase_zh_CN.qm is loaded by cozone/gui/app.py (QTranslator); qtwebengine_locales/{en-US,zh-CN}.pak stay below.
+KEEP_QM = ("qtbase_zh_cn.qm",)
 
 # Qt DLLs the WebEngine libraries link against (import tables of Qt6WebEngineCore / Qt6WebEngineWidgets /
 # Qt6WebChannel, transitively).  Several of them (Qml, Quick, QuickWidgets, Positioning, PrintSupport) are
@@ -299,11 +330,12 @@ def _keep(entry):
     # Chromium dev-tools & debug snapshot/pak resources (~5 MB) and non-zh/en locales (~100 MB) are never used.
     if "devtools_resources" in name or name.endswith((".debug.pak", ".debug.bin")):
         return False
-    # Unused Windows platform & legacy imageformat plugins (~2.3 MB; qwindows/qjpeg/qwebp/qgif/qico/qsvg stay)
+    # Unused Windows platform, Win11 native style (app enforces Fusion), & legacy imageformat plugins
     if name.endswith((
         "/plugins/platforms/qdirect2d.dll",
         "/plugins/platforms/qminimal.dll",
         "/plugins/platforms/qoffscreen.dll",
+        "/plugins/styles/qmodernwindowsstyle.dll",
         "/plugins/imageformats/qtiff.dll",
         "/plugins/imageformats/qicns.dll",
         "/plugins/imageformats/qtga.dll",
@@ -316,20 +348,80 @@ def _keep(entry):
         return base in ("en-us.pak", "zh-cn.pak")
     if "/translations/" in name and name.endswith(".qm"):
         base = name.rsplit("/", 1)[-1]
-        return base.startswith(KEEP_QM) and ("_zh" in base or "_en" in base)
+        return base in KEEP_QM
     if any(k in name for k in COMMON_DROP):
         return False
     if any(k in name for k in MEDIA_DROP):
         return False
     if LITE and any(k in name for k in LITE_DROP):
         return False
-    # opengl32sw.dll (software OpenGL, ~20 MB) stays in the full build: Chromium falls back to it in
-    # RDP sessions / VMs without a usable GPU driver, otherwise the login browser may render black.
+    # opengl32sw.dll (Mesa software OpenGL, ~20 MB) is dropped via COMMON_DROP: Qt6/Chromium on Windows
+    # uses ANGLE (libEGL/libGLESv2/d3dcompiler_47) with D3D11/WARP software fallback instead.
     return True
 
 
 a.datas = [d for d in a.datas if _keep(d)]
 a.binaries = [b for b in a.binaries if _keep(b)]
+
+_MSVC_CRT_NAMES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+
+
+def _pe_file_version(path: str) -> tuple[int, ...]:
+    try:
+        import pefile
+
+        res_dir = pefile.DIRECTORY_ENTRY.get("IMAGE_DIRECTORY_ENTRY_RESOURCE")
+        if res_dir is None or not os.path.isfile(path):
+            return ()
+        pe = pefile.PE(path, fast_load=True)
+        try:
+            pe.parse_data_directories(directories=[res_dir])
+            fi = getattr(pe, "VS_FIXEDFILEINFO", None)
+            fi = fi[0] if isinstance(fi, list) and fi else fi
+            if fi is None:
+                return ()
+            return (
+                fi.FileVersionMS >> 16,
+                fi.FileVersionMS & 0xFFFF,
+                fi.FileVersionLS >> 16,
+                fi.FileVersionLS & 0xFFFF,
+            )
+        finally:
+            if hasattr(pe, "close"):
+                pe.close()
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _dedupe_msvc_crt(binaries):
+    """Keep a single newest copy of MSVCP140/VCRUNTIME140/VCRUNTIME140_1 at _internal/ root.
+
+    Eliminates duplicate 14.42/14.44 CRT copies across _internal/, PySide6/, and shiboken6/;
+    pyi_rth_pyside6_og.py prepends sys._MEIPASS (_internal/) to PATH so QtWebEngineProcess.exe resolves them too.
+    """
+    best = {}
+    others = []
+    for entry in binaries:
+        dest_norm = entry[0].replace("\\", "/")
+        base_low = dest_norm.rsplit("/", 1)[-1].lower()
+        if base_low not in _MSVC_CRT_NAMES:
+            others.append(entry)
+            continue
+        ver = _pe_file_version(str(entry[1]))
+        low_path = f"/{dest_norm.lower()}"
+        tier = 2 if "/pyside6/" in low_path else (1 if "/shiboken6/" in low_path else 0)
+        rank = (ver, tier)
+        prev = best.get(base_low)
+        if prev is None or rank > prev[0]:
+            canon_name = dest_norm.rsplit("/", 1)[-1]
+            best[base_low] = (rank, (canon_name, *entry[1:]))
+    for base_low in _MSVC_CRT_NAMES:
+        if base_low in best:
+            others.append(best[base_low][1])
+    return others
+
+
+a.binaries = _dedupe_msvc_crt(a.binaries)
 
 # ---- v0.14 DLLs come from where they belong
 _PY_ROOTS = [os.path.normcase(os.path.realpath(p)) for p in {sys.prefix, sys.base_prefix}]
@@ -392,6 +484,9 @@ if _problems:
 print(f"COZONE.spec: native DLL check passed (deno {DENO_VERSION}; "
       f"built-in BT {'excluded (lite)' if LITE else 'bundled (full)'})")
 
+# Note: PyInstaller 6.x PYZ() has no public compression-level kwarg (ZlibArchiveWriter reads
+# PYINSTALLER_ZLIB_COMPRESSION_LEVEL at import time before spec execution), so keep standard PYZ(a.pure)
+# without monkeypatching private PyInstaller internals.
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [],

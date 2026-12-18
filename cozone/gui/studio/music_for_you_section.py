@@ -522,6 +522,8 @@ class _TrackCoverThumb(QWidget):
         self.setFixedSize(size_px, size_px)
         self.setCursor(Qt.PointingHandCursor)
         self._pixmap: QPixmap | None = None
+        self._scaled_cache_key: tuple[int, int, int, float] | None = None
+        self._scaled_cache_pm: QPixmap | None = None
         self._seed_key: str = ""
         self._hovered: bool = False
         self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
@@ -534,11 +536,19 @@ class _TrackCoverThumb(QWidget):
 
     def set_track_identity(self, track_id: str, title: str, pixmap: QPixmap | None = None) -> None:
         self._seed_key = f"{track_id}:{title}"
-        self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        new_pm = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        if new_pm is not self._pixmap:
+            self._pixmap = new_pm
+            self._scaled_cache_key = None
+            self._scaled_cache_pm = None
         self.update()
 
     def set_pixmap(self, pixmap: QPixmap | None) -> None:
-        self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        new_pm = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        if new_pm is not self._pixmap:
+            self._pixmap = new_pm
+            self._scaled_cache_key = None
+            self._scaled_cache_pm = None
         self.update()
 
     def has_pixmap(self) -> bool:
@@ -573,11 +583,16 @@ class _TrackCoverThumb(QWidget):
         p.setClipPath(clip)
 
         if self._pixmap is not None and not self._pixmap.isNull():
-            dpr = max(1.0, float(self.devicePixelRatioF()))
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
             tw = max(1, int(round(rect.width() * dpr)))
             th = max(1, int(round(rect.height() * dpr)))
-            scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            scaled.setDevicePixelRatio(dpr)
+            cache_key = (id(self._pixmap), tw, th, dpr)
+            scaled = self._scaled_cache_pm if self._scaled_cache_key == cache_key else None
+            if scaled is None or scaled.isNull():
+                scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                scaled.setDevicePixelRatio(dpr)
+                self._scaled_cache_key = cache_key
+                self._scaled_cache_pm = scaled
             sx = (scaled.width() / dpr - rect.width()) / 2.0
             sy = (scaled.height() / dpr - rect.height()) / 2.0
             p.drawPixmap(QPointF(rect.x() - sx, rect.y() - sy), scaled)

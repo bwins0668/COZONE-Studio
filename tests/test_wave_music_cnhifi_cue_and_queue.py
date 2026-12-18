@@ -1040,6 +1040,7 @@ def test_cnhifi_full_album_lazy_queue_and_cue_virtual_playback(tmp_path: Path, m
         ]
         page._queue_index = 0
         page._cue_advance_guard = None
+        page._awaiting_media_load = False
         page._playing_flag = True
         page._user_paused_or_stopped = False
         page.dur_lbl.setText("0:00")

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import functools
 import gzip
 import json
+import lzma
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -328,10 +329,16 @@ def localize_famelack_languages(codes: Sequence[str] | None) -> str:
 def _catalog_resource_path() -> Path:
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        bundled = Path(meipass) / "cozone" / "resources" / "famelack_catalog.json.gz"
-        if bundled.is_file():
-            return bundled
-    return Path(__file__).resolve().parents[1] / "resources" / "famelack_catalog.json.gz"
+        mp_dir = Path(meipass) / "cozone" / "resources"
+        for name in ("famelack_catalog.json.xz", "famelack_catalog.json.gz"):
+            bundled = mp_dir / name
+            if bundled.is_file():
+                return bundled
+    res_dir = Path(__file__).resolve().parents[1] / "resources"
+    xz_path = res_dir / "famelack_catalog.json.xz"
+    if xz_path.is_file():
+        return xz_path
+    return res_dir / "famelack_catalog.json.gz"
 
 
 def _validate_public_url_fast(url: str) -> str:
@@ -395,13 +402,13 @@ def _build_channel_from_fields(
     else:
         primary_url = valid_yt[0]
         backup_urls = ()
-        source_type = "official_web"
+        source_type = "youtube_live"
 
     notes_parts: list[str] = []
     if mode == "webcams":
-        notes_parts.append("实景摄像头直播（点击在内嵌浏览器观看）")
-    elif source_type == "official_web":
-        notes_parts.append("YouTube 官方源（点击在内嵌浏览器观看）")
+        notes_parts.append("实景摄像头直播（原生播放器直连观看）")
+    elif source_type == "youtube_live":
+        notes_parts.append("YouTube 直播源（原生播放器直连观看）")
     elif mode == "radio":
         notes_parts.append("全球广播音频流（支持纯音频后台陪伴）")
     if backup_urls:
@@ -437,7 +444,8 @@ def _load_bundled_raw() -> dict:
     path = _catalog_resource_path()
     if not path.is_file():
         return {"v": 1, "modes": {}}
-    with gzip.open(path, "rb") as fh:
+    opener = lzma.open if path.suffix.lower() == ".xz" else gzip.open
+    with opener(path, "rb") as fh:
         data = json.loads(fh.read().decode("utf-8"))
     if not isinstance(data, dict):
         return {"v": 1, "modes": {}}

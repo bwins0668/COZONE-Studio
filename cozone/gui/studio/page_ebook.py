@@ -528,7 +528,12 @@ class EbookHubPage(QWidget):
         self._wire_signals()
         _bind_theme_changed(self, "_apply_sources_theme")
         self._apply_sources_theme()
-        self.refresh_sources()
+        self._sources_table_loaded: bool = False
+        # Reuse discover_sec's already-loaded source snapshot; defer heavy sources_table row/widget population
+        # until the user opens the Sources section or explicitly calls refresh_sources().
+        snap = getattr(self.discover_sec, "_last_sources_snapshot", None)
+        if isinstance(snap, list) and snap:
+            self._sources_cache = list(snap)
         self._sync_sources_responsive_layout()
 
     # ------------------------------------------------------------------ UI Construction
@@ -1794,7 +1799,7 @@ class EbookHubPage(QWidget):
         self.cache_online_item(online_item)
 
     def _on_reflow_cache_full_requested(self) -> None:
-        QTimer.singleShot(0, self._sync_reflow_cache_request)
+        QTimer.singleShot(0, self, self._sync_reflow_cache_request)
 
     def _sync_reflow_cache_request(self) -> None:
         if self._shutting_down:
@@ -2339,6 +2344,7 @@ class EbookHubPage(QWidget):
         except Exception as exc:
             _log.warning("加载电子书源列表异常: %s", exc)
             self._sources_cache = []
+        self._sources_table_loaded = True
         self._populate_sources_table()
 
     def _on_source_filter_changed(self, _text: str = "") -> None:

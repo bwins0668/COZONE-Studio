@@ -24,6 +24,7 @@ import sys
 import types
 import zlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -504,8 +505,11 @@ def test_closure_covers_all_cli_entrypoints_dynamic_registries_and_shared_helper
         "cozone.gui.media_capabilities_dialog",
     }
     assert not (shared_gui_helpers & retired_set)
-    # Every shared helper imported by Studio/app/selfcheck (all except standalone cookie/capabilities)
-    assert (shared_gui_helpers - {"cozone.gui.cookie_dialog", "cozone.gui.media_capabilities_dialog"}) <= reachable
+    # Every shared helper imported by Studio/app/selfcheck (all except standalone cookie/capabilities/detached mw_input)
+    assert (
+        shared_gui_helpers
+        - {"cozone.gui.cookie_dialog", "cozone.gui.media_capabilities_dialog", "cozone.gui.mw_input"}
+    ) <= reachable
 
 
 def test_closure_analyzer_detects_static_relative_and_dynamic_imports_on_synthetic_pkg(tmp_path):
@@ -786,3 +790,79 @@ def test_cozone_spec_bt_guards_fail_closed_on_leak_or_missing_transport(
 
     with pytest.raises(SystemExit, match="full build is missing the built-in BT transport"):
         _evaluate_cozone_spec(tmp_path, monkeypatch, lite=False, omit_full_bt=True)
+
+
+def test_cozone_spec_tier1_slimming_rules_and_dead_module_reachability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ns: dict[str, Any] = _evaluate_cozone_spec(tmp_path, monkeypatch, lite=False)
+    dead_mods = tuple(ns["DEAD_RUNTIME_MODULES"])
+    dev_excludes = set(ns["DEV_TOOL_EXCLUDES"])
+    hidden = set(ns["hidden"])
+    excludes = set(ns["excludes"])
+    keep_fn = ns["_keep"]
+
+    # 1. Every DEAD_RUNTIME_MODULES entry exists in repo, is unreachable from shipped entrypoints,
+    #    and is excluded from hiddenimports and excludes.
+    repo_mods = discover_repo_modules(ROOT)
+    reachable, _ = compute_import_closure(repo_mods, shipped_seed_modules(repo_mods))
+    for mod in dead_mods:
+        assert mod in repo_mods, f"DEAD_RUNTIME_MODULES entry missing from repo: {mod}"
+        assert mod not in reachable, f"DEAD_RUNTIME_MODULES entry is runtime-reachable: {mod}"
+        assert mod in excludes
+        assert not any(h == mod or h.startswith(mod + ".") for h in hidden), mod
+
+    # 2. Build/dev tooling & unused CLI entrypoints excluded; yt_dlp.update kept (imported at yt_dlp top level)
+    expected_dev = {
+        "PyInstaller",
+        "pefile",
+        "packaging",
+        "altgraph",
+        "win32ctypes",
+        "ordlookup",
+        "yt_dlp.__pyinstaller",
+        "yt_dlp.__main__",
+        "gallery_dl.update",
+        "gallery_dl.__main__",
+    }
+    assert expected_dev <= dev_excludes
+    assert expected_dev <= excludes
+    assert "yt_dlp.update" not in excludes
+
+    # 3. famelack_catalog.json.xz bundled instead of .json.gz when .xz exists
+    assert ("cozone/resources/famelack_catalog.json.xz", "cozone/resources") in ns["datas"]
+    assert ("cozone/resources/famelack_catalog.json.gz", "cozone/resources") not in ns["datas"]
+
+    # 4. opengl32sw.dll, qmodernwindowsstyle.dll, and unused .qm translations dropped;
+    #    qtbase_zh_CN.qm and qtwebengine_locales/{en-US,zh-CN}.pak kept
+    assert keep_fn(("PySide6/opengl32sw.dll", "", "BINARY")) is False
+    assert keep_fn(("PySide6/plugins/styles/qmodernwindowsstyle.dll", "", "BINARY")) is False
+    assert keep_fn(("PySide6/translations/qtbase_zh_CN.qm", "", "DATA")) is True
+    assert keep_fn(("PySide6/translations/qtbase_zh_TW.qm", "", "DATA")) is False
+    assert keep_fn(("PySide6/translations/qtwebengine_zh_CN.qm", "", "DATA")) is False
+    assert keep_fn(("PySide6/translations/qt_en.qm", "", "DATA")) is False
+    assert keep_fn(("PySide6/translations/qtwebengine_locales/en-US.pak", "", "DATA")) is True
+    assert keep_fn(("PySide6/translations/qtwebengine_locales/zh-CN.pak", "", "DATA")) is True
+    assert keep_fn(("PySide6/translations/qtwebengine_locales/fr.pak", "", "DATA")) is False
+
+    # 5. MSVC CRT deduplication keeps one newest copy per DLL at _internal/ root
+    dedupe = ns["_dedupe_msvc_crt"]
+    py_dir = tmp_path / "py"
+    venv_dir = tmp_path / "venv"
+    sample = [
+        ("VCRUNTIME140.dll", str(py_dir / "VCRUNTIME140.dll"), "BINARY"),
+        ("PySide6/VCRUNTIME140.dll", str(venv_dir / "PySide6" / "VCRUNTIME140.dll"), "BINARY"),
+        ("shiboken6/VCRUNTIME140.dll", str(venv_dir / "shiboken6" / "VCRUNTIME140.dll"), "BINARY"),
+        ("PySide6/MSVCP140.dll", str(venv_dir / "PySide6" / "MSVCP140.dll"), "BINARY"),
+        ("shiboken6/MSVCP140.dll", str(venv_dir / "shiboken6" / "MSVCP140.dll"), "BINARY"),
+        ("VCRUNTIME140_1.dll", str(py_dir / "VCRUNTIME140_1.dll"), "BINARY"),
+        ("PySide6/VCRUNTIME140_1.dll", str(venv_dir / "PySide6" / "VCRUNTIME140_1.dll"), "BINARY"),
+        ("python312.dll", str(py_dir / "python312.dll"), "BINARY"),
+    ]
+    out = dedupe(sample)
+    by_name = {entry[0]: entry[1] for entry in out}
+    assert len(out) == 4
+    assert by_name["VCRUNTIME140.dll"] == str(venv_dir / "PySide6" / "VCRUNTIME140.dll")
+    assert by_name["MSVCP140.dll"] == str(venv_dir / "PySide6" / "MSVCP140.dll")
+    assert by_name["VCRUNTIME140_1.dll"] == str(venv_dir / "PySide6" / "VCRUNTIME140_1.dll")
+    assert by_name["python312.dll"] == str(py_dir / "python312.dll")

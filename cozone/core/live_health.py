@@ -291,41 +291,44 @@ def _atomic_write_json(target: Path, payload: dict) -> tuple[bool, str]:
         return False, err
     path_lock = _path_write_lock(target)
     temporary = None
-    with path_lock:
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="\n",
-                dir=target.parent,
-                prefix=target.name + ".",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(serialized)
-                handle.flush()
-            for attempt in range(3):
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            prefix=target.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(serialized)
+            handle.flush()
+        for attempt in range(3):
+            should_retry = False
+            with path_lock:
                 try:
                     os.replace(temporary, target)
                     break
                 except PermissionError as exc:
                     if attempt >= 2 or getattr(exc, "errno", None) not in {errno.EACCES, errno.EPERM}:
                         raise
-                    time.sleep(0.01)
-            temporary = None
-            return True, ""
-        except OSError as exc:
-            err = _safe_error(exc)
-            _LOG.warning("Live atomic JSON write failed for %s: %s", target.name, err)
-            return False, err
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    should_retry = True
+            if should_retry:
+                time.sleep(0.01)
+        temporary = None
+        return True, ""
+    except OSError as exc:
+        err = _safe_error(exc)
+        _LOG.warning("Live atomic JSON write failed for %s: %s", target.name, err)
+        return False, err
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_live_prefs(path: str | Path | None = None) -> dict:

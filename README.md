@@ -1,6 +1,6 @@
-# COZONE v1.2.1（Windows / macOS）
+# COZONE v1.2.2（Windows / macOS）
 
-当前版本：**v1.2.1**。
+当前版本：**v1.2.2**。
 
 COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -23,15 +23,15 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.2.1.exe` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎，采用 LZMA2 Ultra64 固实压缩大幅缩减安装包体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.2.1.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.2.1.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.2.2.exe` | 含五大主工作台、动态嗅探与内置 BT 引擎，剔除离屏软件 OpenGL 与多余压缩资源并采用 LZMA2 Ultra64 固实压缩进一步缩减安装包与运行时体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.2.2.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.2.2.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.2.1.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v121-external-test.md](docs/v121-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.2.2.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v122-external-test.md](docs/v122-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,19 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.2.2
+
+- **直播大板块（电视 / 电台 / 3,812 路实景）100% 纯原生去网页化改造**：
+  - 彻底移除直播工作台所有内嵌浏览器壳（删除 `LiveWebPlayerWidget` 与全部内置网页壳台源），电视、全球电台与全部 3,812 路实景镜头 100% 走本地代理与原生影音播放器播放，零浏览器进程占用、零网页套壳与错误 153。
+  - 强化 YouTube 实景与频道直播链接原生解析（支持标准 11 位 ID 与 `@handle/live`、`/channel/.../live`、`/embed/live_stream` 并自动注入打包 JS 运行时）；本地代理补齐 `.xspf` / `.asx` 音频播放列表原生解包，修复 EPG 节目单并发读取竞争，并以 `famelack_catalog.json.xz` 替代旧 `.gz` 索引。
+- **全仓极致轻量化、冷启动加速与 60fps 切页流畅度优化**：
+  - **主窗口与核心引擎大幅减负**：首屏延迟加载影院主工作台并按需构建非首屏页签，冷导入提速约 42%（`911ms → 530ms`）、主窗初始化提速约 40%（`782ms → 466ms`）、启动期初始控件树削减 69%（`761 → 237`）；音乐首切加载提速 61%（`3655ms → 1411ms`），修复音乐解析误触发冷导入兜底模块耗时 170ms 的问题。
+  - **大列表零卡顿与按需调度**：修复 26,498 个电台返回直播页时重复重建排序导致的 1.9 秒卡顿（降至 `< 14ms`，提速 138 倍）；直播侧栏切换与隐藏态主题刷新改为按需惰性同步；全局网络恢复定时器改为空闲自动休眠、全局媒体键事件过滤器增加非按键零开销快路径；核心模块清理后台线程/句柄泄漏并收敛跨仓重复组件。
+- **跨板块组件复用、全主题对比度守护与包体瘦身**：
+  - 抽象统一 `qt_utils` / `image_cache` / `sqlite_base` / `netdisk_pwd` / `db_p5_section` 跨板块基础设施，复用图片磁盘缓存、SQLite 连接池、安全解绑与统一主题配色体系。
+  - 修复 `midnight` 深蓝主题搭配默认高亮色时激活按钮白字白底对比度缺陷，全套 4 主题 × 6 强调色（24 种组合）强制保障 WCAG AA ≥ 4.5:1 对比度；修复非 `QWidget` 委托项响应主题切换时的 `AttributeError` 与直播详情路由标签首帧轻微裁切。
+  - 打包清单剔除多余软件渲染 `opengl32sw.dll`、过期未用模块与旧版 `.gz` 目录，Inno Setup 压缩线程优化至最优固实压缩率，显著缩减安装包与运行目录体积。
 
 ### v1.2.1
 

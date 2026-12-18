@@ -4,13 +4,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
-import hashlib
-import os
 from pathlib import Path
 import re
 import struct
-import tempfile
-import threading
 import time
 
 from PySide6.QtCore import (
@@ -54,7 +50,19 @@ from PySide6.QtWidgets import (
 
 from ...core.cinema_metadata import resolve_rating_badge
 from ...core.cinema_models import CinemaItem, detect_quality_badge
-from .theme import ACCENT_PRESETS, DARK_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
+from .image_cache import BoundedImageDiskCache
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import (
+    ACCENT_PRESETS,
+    DARK_THEMES,
+    TOKENS,
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    mono_font,
+    relative_luminance as _theme_relative_luminance,
+    resolved_tokens,
+    studio_theme,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+)
 from .widgets import _bind_theme_changed
 
 try:
@@ -71,18 +79,6 @@ except Exception:
     _window_frame_clock = None
 
 
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _theme_relative_luminance,
-        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-    )
-except ImportError:
-    _theme_relative_luminance = None
-    _theme_wcag_contrast_ratio = None
-    _theme_ensure_wcag_contrast = None
-
-
 def _alpha_composite(fg: QColor, bg: QColor) -> QColor:
     a = max(0.0, min(1.0, fg.alpha() / 255.0))
     return QColor(
@@ -94,15 +90,7 @@ def _alpha_composite(fg: QColor, bg: QColor) -> QColor:
 
 
 def _relative_luminance(col: QColor | str) -> float:
-    if _theme_relative_luminance is not None:
-        return float(_theme_relative_luminance(col))
-    c = col if isinstance(col, QColor) else QColor(col)
-    rgb = (c.red(), c.green(), c.blue())
-    lin = tuple(
-        v / 12.92 if (v := max(0, min(255, int(ch))) / 255.0) <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
-        for ch in rgb
-    )
-    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return wcag_rel_luminance(col, theme_fn=_theme_relative_luminance)
 
 
 def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
@@ -110,11 +98,7 @@ def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
     c_bg = bg if isinstance(bg, QColor) else QColor(bg)
     eff_bg = c_bg if c_bg.alpha() == 255 else _alpha_composite(c_bg, QColor(255, 255, 255))
     eff_fg = c_fg if c_fg.alpha() == 255 else _alpha_composite(c_fg, eff_bg)
-    if _theme_wcag_contrast_ratio is not None:
-        return float(_theme_wcag_contrast_ratio(eff_fg, eff_bg))
-    l1, l2 = _relative_luminance(eff_fg), _relative_luminance(eff_bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(eff_fg, eff_bg, theme_fn=_theme_wcag_contrast_ratio)
 
 
 def _ensure_wcag_contrast(
@@ -128,29 +112,17 @@ def _ensure_wcag_contrast(
     base.setAlpha(255)
     raw_bgs = backgrounds if isinstance(backgrounds, tuple) else (backgrounds,)
     bgs = tuple(b if isinstance(b, QColor) else QColor(b) for b in raw_bgs) if raw_bgs else (QColor(0, 0, 0),)
-    if _theme_ensure_wcag_contrast is not None:
-        res = _theme_ensure_wcag_contrast(base, bgs, min_ratio=min_ratio)
-        cand = res if isinstance(res, QColor) else QColor(res)
-        if cand.isValid() and min(_wcag_contrast_ratio(cand, b) for b in bgs) >= min_ratio:
-            return cand
-    if min(_wcag_contrast_ratio(base, b) for b in bgs) >= min_ratio:
-        return base
-    avg_lum = sum(
-        _relative_luminance(b if b.alpha() == 255 else _alpha_composite(b, QColor(255, 255, 255)))
-        for b in bgs
-    ) / len(bgs)
-    target = QColor(9, 9, 11) if avg_lum >= 0.35 else QColor(245, 245, 247)
-    for step in range(1, 21):
-        t = step / 20.0
-        cand = QColor(
-            int(round(base.red() * (1.0 - t) + target.red() * t)),
-            int(round(base.green() * (1.0 - t) + target.green() * t)),
-            int(round(base.blue() * (1.0 - t) + target.blue() * t)),
-            255,
-        )
-        if min(_wcag_contrast_ratio(cand, b) for b in bgs) >= min_ratio:
-            return cand
-    return target
+    res = wcag_ensure_contrast(
+        base,
+        bgs,
+        min_ratio=min_ratio,
+        want_qcolor=True,
+        theme_fn=_theme_ensure_wcag_contrast,
+        ratio_fn=_wcag_contrast_ratio,
+    )
+    out = res if isinstance(res, QColor) else QColor(str(res))
+    out.setAlpha(255)
+    return out
 
 
 def _with_alpha(col: QColor, alpha: int) -> QColor:
@@ -714,62 +686,19 @@ def _scale_crop_qimage(img: QImage, target_w: int, target_h: int) -> QImage:
     return scaled.copy(sx, sy, min(target_w, scaled.width()), min(target_h, scaled.height()))
 
 
-class _PosterCache:
+class _PosterCache(BoundedImageDiskCache):
     """Bounded in-memory + worker-safe disk LRU cache with pre-scaled HiDPI pixmaps & 10-min negative failure cache."""
 
     def __init__(self, disk_dir: Path | None = None, max_items: int = 240):
-        self._max = max_items
-        self._disk = disk_dir
-        self._data: OrderedDict[str, QPixmap] = OrderedDict()
-        self._mem = self._data
-        self._failed: dict[str, float] = {}
-        self._writes_since_prune = 0
-        self._disk_lock = threading.Lock()
-
-    def _disk_path(self, url: str) -> Path | None:
-        if self._disk is None or not url:
-            return None
-        h = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
-        return self._disk / f"{h}.img"
-
-    def has_disk_dir(self) -> bool:
-        return self._disk is not None and self._disk.is_dir()
-
-    def has_mem(self, url: str) -> bool:
-        """Pure O(1) in-memory membership check (zero disk I/O)."""
-        if not url:
-            return True
-        return url in self._data
-
-    def is_failed(self, url: str) -> bool:
-        ts = self._failed.get(url)
-        if ts is None:
-            return False
-        if time.monotonic() - ts > 600.0:
-            self._failed.pop(url, None)
-            return False
-        return True
-
-    def mark_failed(self, url: str) -> None:
-        if url:
-            if len(self._failed) > 400:
-                self._failed.clear()
-            self._failed[url] = time.monotonic()
-
-    def clear_memory(self) -> None:
-        self._data.clear()
-        self._failed.clear()
-
-    def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
-        """Pure O(1) RAM LRU lookup — never performs disk I/O or QImage scaling on the GUI thread."""
-        _ = dpr
-        if not url:
-            return None
-        pix = self._data.get(url)
-        if pix is not None:
-            self._data.move_to_end(url)
-            return pix
-        return None
+        super().__init__(
+            disk_dir=disk_dir,
+            max_items=max_items,
+            max_disk_bytes=_MAX_POSTER_DISK_BYTES,
+            prune_every_writes=25,
+            failure_ttl_s=600.0,
+            max_failed_entries=400,
+            validate_bytes=is_valid_cover_image_bytes,
+        )
 
     def decode_image_bytes(self, raw_bytes: bytes, *, dpr: float = 1.0) -> QImage | None:
         """Worker-safe decode and HiDPI crop-scaling from raw poster bytes."""
@@ -782,133 +711,6 @@ class _PosterCache:
         tw = max(1, int(round(_POSTER_DRAW_W * hi_dpr)))
         th = max(1, int(round(_POSTER_DRAW_H * hi_dpr)))
         return _scale_crop_qimage(img, tw, th)
-
-    def load_disk_image(self, url: str, *, dpr: float = 1.0) -> QImage | None:
-        """Worker-safe disk cache lookup and HiDPI QImage crop-scaling (safe off GUI thread)."""
-        dp = self._disk_path(url)
-        if dp is None or not dp.is_file():
-            return None
-        try:
-            raw = dp.read_bytes()
-        except OSError:
-            return None
-        if not is_valid_cover_image_bytes(raw):
-            return None
-        return self.decode_image_bytes(raw, dpr=dpr)
-
-    def save_disk_bytes(self, url: str, raw_bytes: bytes) -> bool:
-        """Worker-safe atomic write of validated image bytes via same-dir owned temp file + os.replace."""
-        if not url or not raw_bytes or self._disk is None:
-            return False
-        data = bytes(raw_bytes)
-        if not is_valid_cover_image_bytes(data):
-            return False
-        dp = self._disk_path(url)
-        if dp is None:
-            return False
-        tmp_path: Path | None = None
-        fd_owned = False
-        fd = -1
-        try:
-            self._disk.mkdir(parents=True, exist_ok=True)
-            if dp.is_file():
-                try:
-                    existing = dp.read_bytes()
-                except OSError:
-                    existing = b""
-                if is_valid_cover_image_bytes(existing):
-                    return True
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{dp.name}.", suffix=".tmp", dir=str(dp.parent))
-            tmp_path = Path(tmp_name)
-            fd_owned = True
-            with os.fdopen(fd, "wb") as fh:
-                fd_owned = False
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            if tmp_path.stat().st_size != len(data):
-                raise OSError("Poster cache temp file size mismatch")
-            with tmp_path.open("rb") as verify_fh:
-                head = verify_fh.read(min(len(data), 64))
-            if head != data[: len(head)]:
-                raise OSError("Poster cache temp header verification failed")
-            os.replace(tmp_path, dp)
-            tmp_path = None
-            with self._disk_lock:
-                self._writes_since_prune += 1
-                should_prune = self._writes_since_prune >= 25
-                if should_prune:
-                    self._writes_since_prune = 0
-            if should_prune:
-                self._prune_disk()
-            return True
-        except OSError:
-            if fd_owned and fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return False
-
-    def put_image(
-        self,
-        url: str,
-        img: QImage | None,
-        *,
-        dpr: float = 1.0,
-        raw_bytes: bytes | None = None,
-    ) -> QPixmap | None:
-        """Store a pre-scaled QImage into the in-memory QPixmap LRU cache (GUI thread)."""
-        if not url or img is None or img.isNull():
-            return None
-        hi_dpr = max(1.0, min(2.0, float(dpr or 1.0)))
-        pix = QPixmap.fromImage(img)
-        if pix.isNull():
-            return None
-        pix.setDevicePixelRatio(hi_dpr)
-        self.put(url, pix, raw_bytes=raw_bytes)
-        return pix
-
-    def put(self, url: str, pix: QPixmap, raw_bytes: bytes | None = None) -> None:
-        if not url or pix.isNull():
-            return
-        self._failed.pop(url, None)
-        self._data[url] = pix
-        self._data.move_to_end(url)
-        while len(self._data) > self._max:
-            self._data.popitem(last=False)
-        if raw_bytes and self._disk is not None:
-            self.save_disk_bytes(url, raw_bytes)
-
-    def _prune_disk(self) -> None:
-        if self._disk is None or not self._disk.is_dir():
-            return
-        try:
-            files = [p for p in self._disk.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
-            entries: list[tuple[float, int, Path]] = []
-            total = 0
-            for p in files:
-                st = p.stat()
-                total += st.st_size
-                entries.append((st.st_mtime, st.st_size, p))
-            if total <= _MAX_POSTER_DISK_BYTES:
-                return
-            entries.sort(key=lambda x: x[0])
-            for _mt, sz, p in entries:
-                try:
-                    p.unlink(missing_ok=True)
-                    total -= sz
-                except OSError:
-                    pass
-                if total <= int(_MAX_POSTER_DISK_BYTES * 0.8):
-                    break
-        except OSError:
-            pass
 
 
 class _CinemaGridModel(QAbstractListModel):

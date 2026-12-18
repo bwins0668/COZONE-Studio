@@ -18,19 +18,14 @@ from PySide6.QtWidgets import (
 
 from ..task_model import fmt_bytes
 from .motion import LoadingPulseBar, ShimmerSkeleton
-from .theme import studio_theme
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    relative_luminance as _theme_relative_luminance,
+    studio_theme,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+)
 from .widgets import EmptyState, FlowLayout, StatusBadge, StudioCard, StudioPageHeader, _bind_theme_changed
-
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _theme_relative_luminance,
-        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-    )
-except ImportError:
-    _theme_ensure_wcag_contrast = None
-    _theme_relative_luminance = None
-    _theme_wcag_contrast_ratio = None
 
 _TYPE_FILTER_SPECS: tuple[tuple[str, str], ...] = (
     ("all", "全部"),
@@ -50,26 +45,11 @@ _DIM_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\d)", re.IGNORECAS
 
 
 def _rel_luminance(hex_color: str | QColor) -> float:
-    if _theme_relative_luminance is not None:
-        try:
-            return float(_theme_relative_luminance(hex_color))
-        except Exception:
-            pass
-    c = hex_color if isinstance(hex_color, QColor) else QColor(hex_color)
-    rgb = (c.redF(), c.greenF(), c.blueF())
-    lin = tuple(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb)
-    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return wcag_rel_luminance(hex_color, theme_fn=_theme_relative_luminance)
 
 
 def _contrast_ratio(fg_hex: str | QColor, bg_hex: str | QColor) -> float:
-    if _theme_wcag_contrast_ratio is not None:
-        try:
-            return float(_theme_wcag_contrast_ratio(fg_hex, bg_hex))
-        except Exception:
-            pass
-    l1, l2 = _rel_luminance(fg_hex), _rel_luminance(bg_hex)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg_hex, bg_hex, theme_fn=_theme_wcag_contrast_ratio)
 
 
 def _ensure_wcag_fg_multi(
@@ -80,41 +60,16 @@ def _ensure_wcag_fg_multi(
     bgs = (bg_hexes,) if isinstance(bg_hexes, str) else tuple(b for b in bg_hexes if b)
     if not bgs:
         return QColor(fg_hex).name()
-    if _theme_ensure_wcag_contrast is not None:
-        try:
-            res = _theme_ensure_wcag_contrast(fg_hex, bgs, min_ratio=min_ratio)
-            res_hex = res if isinstance(res, str) else QColor(res).name()
-            if res_hex and all(_contrast_ratio(res_hex, bg) >= min_ratio for bg in bgs):
-                return QColor(res_hex).name()
-        except Exception:
-            pass
-    if all(_contrast_ratio(fg_hex, bg) >= min_ratio for bg in bgs):
-        return QColor(fg_hex).name()
-    avg_lum = sum(_rel_luminance(bg) for bg in bgs) / len(bgs)
-    bg_dark = avg_lum < 0.5
-    target = QColor(Qt.GlobalColor.white if bg_dark else Qt.GlobalColor.black)
-    base = QColor(fg_hex)
-    lo, hi = 0.0, 1.0
-    best = target
-    for _ in range(16):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(base.red() + (target.red() - base.red()) * mid)),
-            int(round(base.green() + (target.green() - base.green()) * mid)),
-            int(round(base.blue() + (target.blue() - base.blue()) * mid)),
+    return str(
+        wcag_ensure_contrast(
+            fg_hex,
+            bgs,
+            min_ratio=min_ratio,
+            want_qcolor=False,
+            theme_fn=_theme_ensure_wcag_contrast,
+            ratio_fn=_contrast_ratio,
         )
-        if all(_contrast_ratio(cand.name(), bg) >= min_ratio for bg in bgs):
-            best = cand
-            hi = mid
-        else:
-            lo = mid
-    if all(_contrast_ratio(best.name(), bg) >= min_ratio for bg in bgs):
-        return best.name()
-    dark_ext = QColor(Qt.GlobalColor.black).name()
-    light_ext = QColor(Qt.GlobalColor.white).name()
-    dark_min = min(_contrast_ratio(dark_ext, bg) for bg in bgs)
-    light_min = min(_contrast_ratio(light_ext, bg) for bg in bgs)
-    return dark_ext if dark_min >= light_min else light_ext
+    )
 
 
 def _ensure_wcag_fg(

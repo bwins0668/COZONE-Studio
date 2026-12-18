@@ -17,52 +17,114 @@ import importlib.util
 from pathlib import Path
 import stat
 import sys
+import threading
+import time
 
 BT_REMOVED_MESSAGE = "内置 BT 未开启。可在资源搜索「更多 → 启用内置 BT 下载」开启，或复制磁力交给外部 BT 客户端下载。"
 BT_MISSING_COMPONENT_MESSAGE = "当前版本不含内置 BT 组件（精简版），可使用完整版或复制磁力交给外部 BT 客户端下载。"
 
+_MISSING_UNTIL_TTL_S = 0.5
+_CACHE_LOCK = threading.Lock()
 _OVERRIDE: bool | None = None
 # The gate sits on hot paths (every queued task of every scheduler tick, every bulk claim): the settings read is
-# cached by the file's (path, mtime, size) - a save replaces settings.json atomically and invalidates it at once.
+# cached by the file's (path, mtime_ns, size) plus a short missing_until_ttl when settings.json does not yet exist.
 _cached_settings = None
 _cached_stamp: tuple | None = None
+_cached_enabled: bool | None = None
+_cached_path: str | None = None
+_missing_until: float = 0.0
+
+
+def invalidate_bt_cache() -> None:
+    """Drop the cached settings.json probe so the next ``bt_enabled()`` re-stats disk immediately."""
+    global _cached_settings, _cached_stamp, _cached_enabled, _cached_path, _missing_until
+    with _CACHE_LOCK:
+        _cached_settings = None
+        _cached_stamp = None
+        _cached_enabled = None
+        _cached_path = None
+        _missing_until = 0.0
 
 
 def override_bt_enabled(value: bool | None) -> None:
     """Force the gate process-wide: True / False override the setting, None restores the Settings-driven default."""
-    global _OVERRIDE, _cached_settings, _cached_stamp
-    _OVERRIDE = None if value is None else bool(value)
-    _cached_settings, _cached_stamp = None, None
+    global _OVERRIDE, _cached_settings, _cached_stamp, _cached_enabled, _cached_path, _missing_until
+    with _CACHE_LOCK:
+        _OVERRIDE = None if value is None else bool(value)
+        _cached_settings = None
+        _cached_stamp = None
+        _cached_enabled = None
+        _cached_path = None
+        _missing_until = 0.0
 
 
 def bt_enabled() -> bool:
     """Whether built-in BT is enabled: the override first, else ``Settings.load().bt_enabled`` (lazy read, cached
-    by the settings file's stamp).  Never raises - any settings failure reads as closed (False).  The libtorrent
-    component is NOT checked here (:func:`require_bt_available` owns that): an open gate without the wheel still
-    admits tasks, and the engine boundary reports the install hint."""
-    if _OVERRIDE is not None:
-        return _OVERRIDE
-    global _cached_settings, _cached_stamp
+    by the settings file's (path, mtime_ns, size) and a bounded missing-file TTL).  Never raises - any settings
+    failure reads as closed (False).  The libtorrent component is NOT checked here (:func:`require_bt_available`
+    owns that): an open gate without the wheel still admits tasks, and the engine boundary reports the install hint."""
+    ov = _OVERRIDE
+    if ov is not None:
+        return ov
+    global _cached_settings, _cached_stamp, _cached_enabled, _cached_path, _missing_until
     try:
         from .legacy_names import profile_directory
         from .settings import Settings
 
         # app_dir() would create the profile: a helper process must not, or a first start could not migrate into it
         f = profile_directory() / "settings.json"
+        path_str = str(f)
+        now_m = time.monotonic()
+        with _CACHE_LOCK:
+            if _cached_path != path_str:
+                _cached_settings = None
+                _cached_stamp = None
+                _cached_enabled = None
+                _cached_path = path_str
+                _missing_until = 0.0
+            elif _missing_until > 0.0 and now_m < _missing_until and _cached_enabled is not None:
+                return _cached_enabled
+
         try:
             st = f.stat()
             if not stat.S_ISREG(st.st_mode):
+                with _CACHE_LOCK:
+                    if _cached_path == path_str:
+                        _missing_until = 0.0
                 return False
-            stamp = (str(f), st.st_mtime_ns, st.st_size)
+            stamp = (path_str, st.st_mtime_ns, st.st_size)
+            is_missing = False
         except OSError:
             if not f.parent.is_dir():
-                return bool(Settings.__dataclass_fields__["bt_enabled"].default)
-            stamp = (str(f), None, None)
-        if _cached_settings is not None and stamp == _cached_stamp:
-            return bool(_cached_settings.bt_enabled)
+                default_val = bool(Settings.__dataclass_fields__["bt_enabled"].default)
+                with _CACHE_LOCK:
+                    if _cached_path == path_str:
+                        _cached_settings = None
+                        _cached_stamp = (path_str, None, None)
+                        _cached_enabled = default_val
+                        _missing_until = time.monotonic() + _MISSING_UNTIL_TTL_S
+                return default_val
+            stamp = (path_str, None, None)
+            is_missing = True
+
+        with _CACHE_LOCK:
+            if _cached_settings is not None and stamp == _cached_stamp:
+                val = bool(_cached_settings.bt_enabled)
+                if is_missing:
+                    _missing_until = time.monotonic() + _MISSING_UNTIL_TTL_S
+                else:
+                    _missing_until = 0.0
+                return val
+
         s = Settings.load()
-        _cached_settings, _cached_stamp = s, stamp
-        return bool(s.bt_enabled)
+        val = bool(s.bt_enabled)
+        with _CACHE_LOCK:
+            if _cached_path == path_str:
+                _cached_settings = s
+                _cached_stamp = stamp
+                _cached_enabled = val
+                _missing_until = (time.monotonic() + _MISSING_UNTIL_TTL_S) if is_missing else 0.0
+        return val
     except Exception:  # noqa: BLE001 - a damaged / locked settings file closes the gate, never crashes a caller
         return False
 
@@ -71,13 +133,15 @@ def bt_disabled_reason(spec) -> str:
     """Recognize historical BT records and magnet URLs (a spec, a Route or a plain platform key).  Gate open: ''
     (BT rows are ordinary tasks again, never retired).  Gate closed: the retirement message, without native
     imports; the settings read is the cached one of :func:`bt_enabled`."""
-    if bt_enabled():
-        return ""
     platform = getattr(spec, "platform", spec)
     platform = getattr(platform, "value", platform)
-    url = getattr(spec, "url", "")
-    return BT_REMOVED_MESSAGE if platform == "bt" or (
-        isinstance(url, str) and url.lstrip().lower().startswith("magnet:")) else ""
+    if platform != "bt":
+        url = getattr(spec, "url", "")
+        if not (isinstance(url, str) and url.lstrip().lower().startswith("magnet:")):
+            return ""
+    if bt_enabled():
+        return ""
+    return BT_REMOVED_MESSAGE
 
 
 def require_bt_available() -> None:

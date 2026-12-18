@@ -35,6 +35,7 @@ from typing import Optional
 
 from . import durable as _durable
 from . import settings as _settings
+from .legacy_names import profile_directory as _profile_directory
 from .models import PLATFORM_LABELS, Platform
 
 _log = logging.getLogger("cozone.login_guard")
@@ -60,8 +61,44 @@ _locked_bak: dict = {}
 _precautionary: set[str] = set()    # temporary guards while the original is unreadable; never written as real holds
 
 
-def guard_file() -> Path:
+_ORIG_APP_DIR = _settings.app_dir
+_ENSURED_DIRS: set[str] = set()
+
+
+def _guard_file_path(*, create_dir: bool) -> Path:
+    if _settings.app_dir is _ORIG_APP_DIR:
+        d = _profile_directory()
+        if create_dir:
+            key = str(d)
+            if key not in _ENSURED_DIRS:
+                if not d.is_dir():
+                    d.mkdir(parents=True, exist_ok=True)
+                if len(_ENSURED_DIRS) > 128:
+                    _ENSURED_DIRS.clear()
+                _ENSURED_DIRS.add(key)
+        return d / FILE_NAME
     return _settings.app_dir() / FILE_NAME
+
+
+def guard_file() -> Path:
+    return _guard_file_path(create_dir=True)
+
+
+_ORIG_GUARD_FILE = guard_file
+
+
+def invalidate_cache() -> None:
+    """Clear the in-memory login_guard stat/state and ensured-dir caches."""
+    global _state, _sig, _locked_at, _damage, _pending, _locked_bak, _precautionary
+    with _lock:
+        _state = None
+        _sig = None
+        _locked_at = None
+        _damage = None
+        _pending = None
+        _locked_bak = {}
+        _precautionary = set()
+        _ENSURED_DIRS.clear()
 
 
 def _key(platform) -> str:
@@ -172,7 +209,7 @@ def _load() -> dict:
     """The current holds (caller holds ``_lock``); re-read only when the file changed (a held file: every
     ``LOCKED_RETRY_S``)."""
     global _state, _sig, _locked_at, _damage, _pending, _locked_bak, _precautionary
-    p = guard_file()
+    p = _guard_file_path(create_dir=False) if guard_file is _ORIG_GUARD_FILE else guard_file()
     sig = _stat_sig(p)
     if _state is not None and sig == _sig and (
             _locked_at is None or 0 <= time.monotonic() - _locked_at < LOCKED_RETRY_S):
@@ -336,7 +373,10 @@ def release_damage(platform, expected: Optional[dict] = None) -> bool:
 def all_held() -> dict:
     """``{platform: {"since", "reason", "url"}}`` of every held platform."""
     with _lock:
-        return {k: dict(v) for k, v in _load().items()}
+        state = _load()
+        if not state:
+            return {}
+        return {k: dict(v) for k, v in state.items()}
 
 
 def carries_login(spec_or_cookies) -> bool:
@@ -364,4 +404,4 @@ def blocks(platform, spec_or_cookies) -> bool:
 
 
 __all__ = ["FILE_NAME", "guard_file", "held", "hold", "release", "all_held", "carries_login", "blocks",
-           "damage_report", "is_locked", "release_damage"]
+           "damage_report", "is_locked", "release_damage", "invalidate_cache"]

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import atexit
+from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 import html
@@ -10,7 +12,7 @@ import json
 import re
 import threading
 import time
-from typing import Callable, Iterable, Type
+from typing import Any, Callable, Iterable, Type
 from urllib.parse import quote, urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
@@ -135,8 +137,9 @@ _RESOLVE_CACHE_TTL = 1800.0  # 30 min
 _RESOLVE_CACHE_LOADED = False
 
 # Shared connection-pooled sessions per proxy string (dramatically cuts TLS handshake overhead)
+_MAX_HTTP_POOLS = 8
 _HTTP_POOL_LOCK = threading.Lock()
-_HTTP_POOLS: dict[str, requests.Session] = {}
+_HTTP_POOLS: OrderedDict[str, requests.Session] = OrderedDict()
 
 # Dynamic per-source health & EWMA latency tracker with automatic circuit-breaker cooldown & disk persistence
 _HEALTH_LOCK = threading.Lock()
@@ -544,21 +547,49 @@ def reset_source_health() -> None:
         _HEALTH_LOADED = True
 
 
+def _close_session_quietly(sess: Any) -> None:
+    try:
+        sess.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def close_cinema_http_pools() -> int:
+    """Close and clear all pooled cinema HTTP sessions (also registered via atexit)."""
+    with _HTTP_POOL_LOCK:
+        sessions = list(_HTTP_POOLS.values())
+        _HTTP_POOLS.clear()
+    for sess in sessions:
+        _close_session_quietly(sess)
+    return len(sessions)
+
+
+atexit.register(close_cinema_http_pools)
+
+
 def _get_pooled_session(proxy: str | None = None) -> requests.Session:
     key = str(proxy or "")
+    evicted: list[requests.Session] = []
     with _HTTP_POOL_LOCK:
         sess = _HTTP_POOLS.get(key)
-        if sess is None:
-            sess = requests.Session()
-            sess.trust_env = False
-            sess.headers["User-Agent"] = _DEFAULT_UA
-            adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
-            sess.mount("http://", adapter)
-            sess.mount("https://", adapter)
-            if proxy:
-                sess.proxies = {"http": proxy, "https": proxy}
-            _HTTP_POOLS[key] = sess
-        return sess
+        if sess is not None:
+            _HTTP_POOLS.move_to_end(key)
+            return sess
+        sess = requests.Session()
+        sess.trust_env = False
+        sess.headers["User-Agent"] = _DEFAULT_UA
+        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        if proxy:
+            sess.proxies = {"http": proxy, "https": proxy}
+        _HTTP_POOLS[key] = sess
+        while len(_HTTP_POOLS) > _MAX_HTTP_POOLS:
+            _, old_sess = _HTTP_POOLS.popitem(last=False)
+            evicted.append(old_sess)
+    for old_sess in evicted:
+        _close_session_quietly(old_sess)
+    return sess
 
 
 def _cache_file_path():

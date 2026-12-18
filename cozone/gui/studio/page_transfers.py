@@ -111,30 +111,12 @@ except ImportError:
                 return False
 
 
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _relative_luminance,
-        wcag_contrast_ratio as _wcag_contrast_ratio,
-    )
-except ImportError:
-    _theme_ensure_wcag_contrast = None
-
-    def _relative_luminance(col: QColor | str) -> float:
-        c = col if isinstance(col, QColor) else QColor(str(col))
-
-        def _chan(v: int) -> float:
-            s = max(0.0, min(1.0, v / 255.0))
-            return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
-
-        return 0.2126 * _chan(c.red()) + 0.7152 * _chan(c.green()) + 0.0722 * _chan(c.blue())
-
-    def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
-        l1 = _relative_luminance(fg)
-        l2 = _relative_luminance(bg)
-        if l1 < l2:
-            l1, l2 = l2, l1
-        return (l1 + 0.05) / (l2 + 0.05)
+from .qt_utils import wcag_ensure_contrast as _qt_wcag_ensure_contrast
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    relative_luminance as _relative_luminance,  # noqa: F401
+    wcag_contrast_ratio as _wcag_contrast_ratio,
+)
 
 
 def _alpha_blend_color(fg: QColor | str, alpha_255: int, bg: QColor | str) -> QColor:
@@ -163,36 +145,16 @@ def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | list[str], min_rati
     cached = _WCAG_FG_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    if delegate_fn is not None:
-        res = delegate_fn(fg_str, bgs_tuple, min_ratio=ratio_f)
-        out = res.name() if isinstance(res, QColor) else str(res)
-    else:
-        bgs = [QColor(b) for b in bgs_tuple]
-        fg = QColor(fg_str)
-        if all(_wcag_contrast_ratio(fg, b) >= ratio_f for b in bgs):
-            out = fg.name()
-        else:
-            avg_lum = sum(_relative_luminance(b) for b in bgs) / float(len(bgs))
-            light_pole = QColor(255, 255, 255)
-            dark_pole = QColor(9, 9, 11)
-            poles = (light_pole, dark_pole) if avg_lum < 0.42 else (dark_pole, light_pole)
-            out = ""
-            for target in poles:
-                for step in range(1, 37):
-                    t = step / 36.0
-                    cand = QColor(
-                        int(round(fg.red() + (target.red() - fg.red()) * t)),
-                        int(round(fg.green() + (target.green() - fg.green()) * t)),
-                        int(round(fg.blue() + (target.blue() - fg.blue()) * t)),
-                    )
-                    if all(_wcag_contrast_ratio(cand, b) >= ratio_f for b in bgs):
-                        out = cand.name()
-                        break
-                if out:
-                    break
-            if not out:
-                best_pole = max(poles, key=lambda p: min(_wcag_contrast_ratio(p, b) for b in bgs))
-                out = best_pole.name()
+    out = str(
+        _qt_wcag_ensure_contrast(
+            fg_str,
+            bgs_tuple,
+            min_ratio=ratio_f,
+            want_qcolor=False,
+            theme_fn=delegate_fn,
+            ratio_fn=_wcag_contrast_ratio,
+        )
+    )
     if len(_WCAG_FG_CACHE) >= 512:
         _WCAG_FG_CACHE.clear()
     _WCAG_FG_CACHE[cache_key] = out

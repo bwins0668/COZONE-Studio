@@ -5,8 +5,8 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import gzip
 import hashlib
+import http.cookiejar
 import io
 import json
 import logging
@@ -16,6 +16,7 @@ import re
 import tempfile
 import threading
 import time
+from typing import Any
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -30,6 +31,9 @@ MAX_EPG_CACHE_BYTES = 16 * 1024 * 1024
 MAX_LOGO_BYTES = 512 * 1024
 MAX_LOGO_MEM_ENTRIES = 512
 MAX_LOGO_DISK_FILES = 256
+MAX_LOGO_FAILED_ENTRIES = 2048
+MAX_EPG_SUBSTRING_CACHE = 2048
+_LOGO_DISK_EVICT_EVERY = 16
 NO_EPG_TEXT = "暂无节目单"
 
 # Verified fresh community XMLTV guides (live-audited XMLTV/GZ feeds + multi-mirror concurrent race)
@@ -1031,10 +1035,63 @@ class LiveLogoStore:
     def __init__(self, cache_dir: str | Path | None = None) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_logo_cache_dir()
         self._lock = threading.Lock()
+        self._disk_lock = threading.Lock()
+        self._disk_writes = 0
+        self._session_lock = threading.Lock()
+        self._direct_session: Any = None
+        self._proxied_sessions: OrderedDict[str, Any] = OrderedDict()
         self._mem: OrderedDict[str, bytes] = OrderedDict()
-        self._failed: dict[str, float] = {}
+        self._failed: OrderedDict[str, float] = OrderedDict()
         self._inflight: set[str] = set()
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-live-logo")
+
+    def _get_session(self, proxy: str | None = None):
+        """Return a pooled public HTTP session (reused across logo prefetches)."""
+        from requests.adapters import HTTPAdapter
+        from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+
+        proxy_key = str(proxy or "").strip()
+        with self._session_lock:
+            if not proxy_key:
+                if self._direct_session is None:
+                    sess = _PublicSession()
+                    adapter = _PublicHTTPAdapter(pool_connections=4, pool_maxsize=8)
+                    sess.trust_env = False
+                    sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                    sess.mount("http://", adapter)
+                    sess.mount("https://", adapter)
+                    self._direct_session = sess
+                return self._direct_session
+            hit = self._proxied_sessions.get(proxy_key)
+            if hit is not None:
+                self._proxied_sessions.move_to_end(proxy_key)
+                return hit
+            sess = _PublicProxiedSession(proxy_key)
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            sess.trust_env = False
+            sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._proxied_sessions[proxy_key] = sess
+            self._proxied_sessions.move_to_end(proxy_key)
+            while len(self._proxied_sessions) > 4:
+                _old_key, old_sess = self._proxied_sessions.popitem(last=False)
+                try:
+                    old_sess.close()
+                except Exception:
+                    pass
+            return sess
+
+    def _record_failed_locked(self, url: str, *, ttl_sec: float = 1800.0) -> None:
+        now_f = time.monotonic()
+        self._failed[url] = now_f + ttl_sec
+        self._failed.move_to_end(url)
+        if len(self._failed) > MAX_LOGO_FAILED_ENTRIES:
+            expired = [k for k, exp in self._failed.items() if exp <= now_f]
+            for k in expired:
+                self._failed.pop(k, None)
+            while len(self._failed) > MAX_LOGO_FAILED_ENTRIES:
+                self._failed.popitem(last=False)
 
     @staticmethod
     def _disk_name(url: str) -> str:
@@ -1082,38 +1139,47 @@ class LiveLogoStore:
     def _put_disk(self, url: str, data: bytes) -> None:
         if not data or len(data) > MAX_LOGO_BYTES:
             return
-        tmp_path = None
-        try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            fp = self.cache_dir / self._disk_name(url)
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=self.cache_dir,
-                prefix=fp.name + ".",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = Path(fh.name)
-                fh.write(data)
-                fh.flush()
-            os.replace(tmp_path, fp)
+        with self._disk_lock:
             tmp_path = None
-            # Prune oldest files if exceeding disk file bound
-            entries = sorted(self.cache_dir.glob("*.img"), key=lambda p: p.stat().st_mtime)
-            if len(entries) > MAX_LOGO_DISK_FILES:
-                for old in entries[: len(entries) - MAX_LOGO_DISK_FILES]:
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                fp = self.cache_dir / self._disk_name(url)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=self.cache_dir,
+                    prefix=fp.name + ".",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_path = Path(fh.name)
+                    fh.write(data)
+                    fh.flush()
+                os.replace(tmp_path, fp)
+                tmp_path = None
+                self._disk_writes += 1
+                # Throttle O(N) disk eviction to every 16 writes and ignore files unlinked concurrently.
+                if self._disk_writes % _LOGO_DISK_EVICT_EVERY == 0:
+                    dated: list[tuple[float, Path]] = []
+                    for entry in self.cache_dir.glob("*.img"):
+                        try:
+                            dated.append((entry.stat().st_mtime, entry))
+                        except OSError:
+                            continue
+                    if len(dated) > MAX_LOGO_DISK_FILES:
+                        dated.sort(key=lambda item: item[0])
+                        for _mtime, old in dated[: len(dated) - MAX_LOGO_DISK_FILES]:
+                            try:
+                                old.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+            except OSError as exc:
+                _LOG.debug("Logo disk cache write failed: %s", _sanitize_diag_error(exc))
+            finally:
+                if tmp_path is not None:
                     try:
-                        old.unlink(missing_ok=True)
+                        tmp_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-        except OSError as exc:
-            _LOG.debug("Logo disk cache write failed: %s", _sanitize_diag_error(exc))
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     def prefetch(self, url: str, *, proxy: str | None = None, on_ready=None) -> None:
         clean = _safe_public_logo(url)
@@ -1126,13 +1192,14 @@ class LiveLogoStore:
             if clean in self._inflight:
                 return
             fail_until = self._failed.get(clean, 0.0)
-            if now < fail_until:
-                return
+            if fail_until:
+                if now < fail_until:
+                    return
+                self._failed.pop(clean, None)
             self._inflight.add(clean)
 
         def _job() -> None:
-            from requests.adapters import HTTPAdapter
-            from .cinema_proxy import _EGRESS_DEADLINE, _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+            from .cinema_proxy import _EGRESS_DEADLINE
 
             # Check disk cache off the GUI thread before opening any HTTP connection.
             fp = self.cache_dir / self._disk_name(clean)
@@ -1153,18 +1220,9 @@ class LiveLogoStore:
                 pass
 
             data = b""
-            sess = None
             try:
                 _EGRESS_DEADLINE.value = time.monotonic() + 5.0
-                if proxy:
-                    sess = _PublicProxiedSession(proxy)
-                    adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4)
-                else:
-                    sess = _PublicSession()
-                    adapter = _PublicHTTPAdapter(pool_connections=2, pool_maxsize=4)
-                sess.trust_env = False
-                sess.mount("http://", adapter)
-                sess.mount("https://", adapter)
+                sess = self._get_session(proxy)
                 resp = sess.get(
                     clean,
                     headers={"User-Agent": "Mozilla/5.0 COZONE-Live/0.82"},
@@ -1188,15 +1246,10 @@ class LiveLogoStore:
                 data = b""
             finally:
                 _EGRESS_DEADLINE.value = None
-                if sess is not None:
-                    try:
-                        sess.close()
-                    except Exception:
-                        pass
                 with self._lock:
                     self._inflight.discard(clean)
                     if not data:
-                        self._failed[clean] = time.monotonic() + 1800.0
+                        self._record_failed_locked(clean)
             if data:
                 self._put_mem(clean, data)
                 self._put_disk(clean, data)
@@ -1217,6 +1270,18 @@ class LiveLogoStore:
             self._pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+        with self._session_lock:
+            sessions = []
+            if self._direct_session is not None:
+                sessions.append(self._direct_session)
+                self._direct_session = None
+            sessions.extend(self._proxied_sessions.values())
+            self._proxied_sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 class LiveEpgService:
@@ -1240,8 +1305,8 @@ class LiveEpgService:
         self._programmes: dict[str, list[EpgProgram]] = {}
         self._norm_index: dict[str, list[str]] = {}
         self._id_lower_index: dict[str, str] = {}
-        # Substring-fallback scan results per normalized name; cleared whenever indices rebuild.
-        self._substring_cache: dict[str, tuple[str, ...]] = {}
+        # Substring-fallback scan results per normalized name (LRU bounded); cleared whenever indices rebuild.
+        self._substring_cache: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._feed_fetched_at: dict[str, float] = {}
         self._feed_statuses: dict[str, EpgFeedStatus] = {}
         self._last_refresh_report = EpgRefreshReport()
@@ -1300,7 +1365,7 @@ class LiveEpgService:
                     norm_idx.setdefault(norm, []).append(cid)
         self._norm_index = norm_idx
         self._id_lower_index = id_idx
-        self._substring_cache = {}
+        self._substring_cache = OrderedDict()
 
     def _load_cache(self) -> bool:
         if self._closed:
@@ -2256,13 +2321,17 @@ class LiveEpgService:
         # Fallback: safe substring match only for sufficiently specific names (>=4 chars)
         if len(norm) >= 4:
             keys = self._substring_cache.get(norm)
-            if keys is None:
+            if keys is not None:
+                self._substring_cache.move_to_end(norm)
+            else:
                 keys = tuple(
                     key_norm
                     for key_norm in self._norm_index
                     if len(key_norm) >= 4 and _is_safe_substring_match(norm, key_norm)
                 )
                 self._substring_cache[norm] = keys
+                while len(self._substring_cache) > MAX_EPG_SUBSTRING_CACHE:
+                    self._substring_cache.popitem(last=False)
             for key_norm in keys:
                 cid = _pick(self._norm_index.get(key_norm, []))
                 if cid:
@@ -2313,7 +2382,7 @@ class LiveEpgService:
         with_now = 0
         missing: list[str] = []
         for ch in channels:
-            if getattr(ch, "source_type", "") == "official_web":
+            if getattr(ch, "source_type", "") == "youtube_live":
                 continue
             total += 1
             snap = self.get_snapshot(ch, now_ts=now_ts)

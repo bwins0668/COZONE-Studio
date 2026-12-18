@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import math
@@ -181,16 +182,80 @@ def _normalize_content_type(raw: str) -> str:
     return val
 
 
+_XSPF_LOC_RE = re.compile(
+    r"<(?:[a-z0-9_-]+:)?location\b[^>]*>\s*(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))\s*</(?:[a-z0-9_-]+:)?location>",
+    re.IGNORECASE | re.DOTALL,
+)
+_ASX_REF_RE = re.compile(
+    r"<ref\b[^>]*\bhref\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_xml_radio_playlist_bytes(head: bytes) -> bool:
+    if not head:
+        return False
+    low = head[:512].lower()
+    if b"<html" in low or b"<!doctype html" in low:
+        return False
+    return (
+        low.startswith((b"<asx", b"<?xml", b"<playlist"))
+        and (
+            b"<asx" in low
+            or b"<playlist" in low
+            or b"<tracklist" in low
+            or b"xspf" in low
+        )
+    )
+
+
+def _resolve_radio_candidate_url(raw_cand: str, base_url: str, *, unescape: bool = False) -> str:
+    cand = html.unescape(raw_cand) if unescape else raw_cand
+    cand = cand.strip()
+    if not cand:
+        return ""
+    if cand.lower().startswith(("http://", "https://")):
+        return cand
+    if "://" not in cand and len(cand) < 512 and not any(c.isspace() for c in cand):
+        joined = urljoin(base_url, cand)
+        if joined.lower().startswith(("http://", "https://")):
+            return joined
+    return ""
+
+
 def _extract_radio_playlist_url(raw_bytes: bytes, base_url: str) -> str:
-    """Extract the first HTTP(S) stream URL from a non-HLS .pls or plain .m3u radio playlist."""
+    """Extract the first HTTP(S) stream URL from a non-HLS .pls, .m3u, .xspf, or .asx radio playlist."""
     try:
         text = raw_bytes.decode("utf-8", errors="ignore")
     except Exception:
         return ""
     stripped = text.lstrip("\ufeff \t\r\n")
-    if not stripped or stripped.startswith("#EXTM3U") or stripped.startswith("<"):
+    if not stripped or stripped.startswith("#EXTM3U"):
         return ""
     low = stripped.lower()
+    if stripped.startswith("<"):
+        head_low = low[:512]
+        if "<html" in head_low or "<!doctype html" in head_low:
+            return ""
+        # Windows Media / Icecast .asx playlist (<asx><entry><ref href="..."/></entry></asx>)
+        if "<asx" in head_low:
+            for match in _ASX_REF_RE.finditer(stripped):
+                raw_href = match.group(1) or match.group(2) or match.group(3) or ""
+                resolved = _resolve_radio_candidate_url(raw_href, base_url, unescape=True)
+                if resolved:
+                    return resolved
+            return ""
+        # XSPF XML playlist (<playlist><trackList><track><location>...</location></track></trackList></playlist>)
+        if "<playlist" in head_low or "<tracklist" in head_low or "xspf" in head_low:
+            for match in _XSPF_LOC_RE.finditer(stripped):
+                cdata_val = match.group(1)
+                text_val = match.group(2)
+                raw_loc = cdata_val if cdata_val is not None else (text_val or "")
+                resolved = _resolve_radio_candidate_url(raw_loc, base_url, unescape=(cdata_val is None))
+                if resolved:
+                    return resolved
+            return ""
+        return ""
     # Shoutcast / Icecast .pls playlist
     if "[playlist]" in low[:128]:
         for ln in stripped.splitlines():
@@ -205,12 +270,9 @@ def _extract_radio_playlist_url(raw_bytes: bytes, base_url: str) -> str:
         s = ln.strip()
         if not s or s.startswith("#"):
             continue
-        if s.lower().startswith(("http://", "https://")):
-            return s
-        if "://" not in s and len(s) < 512 and not any(c.isspace() for c in s):
-            cand = urljoin(base_url, s)
-            if cand.lower().startswith(("http://", "https://")):
-                return cand
+        resolved = _resolve_radio_candidate_url(s, base_url)
+        if resolved:
+            return resolved
     return ""
 
 
@@ -4373,9 +4435,13 @@ class LocalCinemaProxy:
             final_path_low = (urlsplit(final_url_now).path or "").lower()
             is_concrete_seg = any(final_path_low.endswith(ext) for ext in _CONCRETE_MEDIA_EXTS)
             is_radio_pl_hint = (
-                final_path_low.endswith((".pls", ".m3u"))
+                final_path_low.endswith((".pls", ".m3u", ".xspf", ".asx"))
                 or "scpls" in ctype
                 or "x-mpegurl" in ctype
+                or "xspf+xml" in ctype
+                or "x-ms-asf" in ctype
+                or "x-ms-wax" in ctype
+                or "x-ms-asx" in ctype
             )
             is_m3u8 = (
                 not is_concrete_seg
@@ -4586,8 +4652,15 @@ class LocalCinemaProxy:
                                     break
                     _serve_rewritten_manifest(buf)
                     return
-                if pl_head.lower().startswith(b"[playlist]") or (
-                    is_radio_pl_hint and pl_head and (b"http://" in pl_head or b"https://" in pl_head)
+                pl_head_low = pl_head.lower()
+                if (
+                    pl_head_low.startswith(b"[playlist]")
+                    or _is_xml_radio_playlist_bytes(pl_head)
+                    or (
+                        is_radio_pl_hint
+                        and pl_head
+                        and (b"http://" in pl_head_low or b"https://" in pl_head_low)
+                    )
                 ):
                     pl_buf = bytearray(pl_first[:65536])
                     if len(pl_buf) < 65536:
@@ -4692,7 +4765,11 @@ class LocalCinemaProxy:
                                 break
                 _serve_rewritten_manifest(buf)
                 return
-            if first and first.lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith(b"[playlist]"):
+            first_head = first.lstrip(b"\xef\xbb\xbf \t\r\n") if first else b""
+            if first_head and (
+                first_head.lower().startswith(b"[playlist]")
+                or _is_xml_radio_playlist_bytes(first_head)
+            ):
                 pl_buf = bytearray(first[:65536])
                 if len(pl_buf) < 65536:
                     for ch in it:
@@ -4706,6 +4783,21 @@ class LocalCinemaProxy:
                 next_u = _extract_radio_playlist_url(bytes(pl_buf), final_url_now)
                 if next_u and _follow_radio_playlist(next_u):
                     return
+            if (
+                reg.public_only
+                and resp.status_code in (200, 206)
+                and not has_icy
+                and ("text/html" in ctype or "application/xhtml" in ctype)
+            ):
+                with self._lock:
+                    self._sync_health_to_root_locked(
+                        reg,
+                        seg_err_delta=1,
+                        manifest_status=502,
+                        manifest_error="Upstream returned HTML instead of media stream",
+                    )
+                handler.send_error(502, "Upstream returned HTML instead of media stream")
+                return
             stripped_delta = 0
             if is_ts_chunk and first:
                 cleaned = _strip_fake_image_ts_header(first)

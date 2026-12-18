@@ -108,7 +108,7 @@ from .cinema_poster_wall import (
 from .cinema_sources_dialog import CinemaSourcesPanel
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
-from .widgets import FlowLayout, StudioCard
+from .widgets import FlowLayout, StudioCard, _bind_theme_changed
 
 try:
     from . import media_focus as media_focus_mod
@@ -149,6 +149,34 @@ def _poster_request_headers(url: str) -> dict[str, str]:
     elif host == "rrdynb.com" or host.endswith(".rrdynb.com"):
         headers["Referer"] = "https://www.rrdynb.com/"
     return headers
+
+
+_MAX_POSTER_FETCH_BYTES = 2 * 1024 * 1024
+
+
+def _read_bounded_response_bytes(resp: object, max_bytes: int = _MAX_POSTER_FETCH_BYTES) -> bytes:
+    """Stream up to ``max_bytes`` from a requests.Response via iter_content(65536), falling back to .content."""
+    limit = max(1, int(max_bytes))
+    iter_fn = getattr(resp, "iter_content", None)
+    if callable(iter_fn):
+        buf = bytearray()
+        for chunk in iter_fn(chunk_size=65536):
+            if not chunk:
+                continue
+            rem = limit - len(buf)
+            if rem <= 0:
+                break
+            if len(chunk) > rem:
+                buf.extend(chunk[:rem])
+                break
+            buf.extend(chunk)
+            if len(buf) >= limit:
+                break
+        return bytes(buf)
+    raw = getattr(resp, "content", b"")
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw[:limit])
+    return b""
 
 
 class CinemaHubPage(QWidget):
@@ -240,10 +268,18 @@ class CinemaHubPage(QWidget):
         self.sub_stack = QStackedWidget(self)
         self._root_lay.addWidget(self.sub_stack, 1)
 
+        self._watch_built = False
+        self._watchlist_built = False
+        self._watchlist_view_dirty = True
+        self._sources_built = False
+
         self._build_discover_view()
-        self._build_watch_view()
-        self._build_watchlist_view()
-        self._build_sources_view()
+        self._watch_placeholder_slot = QWidget(self.sub_stack)
+        self.sub_stack.addWidget(self._watch_placeholder_slot)
+        self._watchlist_placeholder_slot = QWidget(self.sub_stack)
+        self.sub_stack.addWidget(self._watchlist_placeholder_slot)
+        self._sources_placeholder_slot = QWidget(self.sub_stack)
+        self.sub_stack.addWidget(self._sources_placeholder_slot)
 
         self._shut = False
         self._init_load_timer = QTimer(self)
@@ -282,10 +318,115 @@ class CinemaHubPage(QWidget):
         self._prefs_save_timer.timeout.connect(self._flush_pending_prefs)
 
         self._sync_source_combo()
-        self._refresh_watchlist_views()
-        studio_theme.theme_changed.connect(self._on_theme_changed)
+        self._watchlist_keys_cache = {e.item_key for e in self._store.list_watchlist()}
+        self._refresh_continue_bar()
+        _bind_theme_changed(self, "_on_theme_changed")
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self._watchlist_check_timer.start()
+
+    _LAZY_WATCH_ATTRS = frozenset({
+        "_player_win",
+        "player",
+        "_watch_lay",
+        "_watch_hdr",
+        "_watch_side",
+        "_fs_drawer",
+        "watch_title_lbl",
+        "drawer_toggle_btn",
+        "search_4k_btn",
+        "watchlist_btn",
+        "meta_lbl",
+        "route_combo",
+        "cross_match_btn",
+        "local_cache_btn",
+        "cancel_cache_btn",
+        "batch_cache_btn",
+        "send_pan_btn",
+        "auto_sub_btn",
+        "sub_minus_btn",
+        "sub_offset_lbl",
+        "sub_plus_btn",
+        "ep_hint_lbl",
+        "auto_next_btn",
+        "ep_sort_btn",
+        "ep_filter_edit",
+        "_ep_chunk_bar",
+        "_ep_chunk_flow",
+        "_ep_scroll",
+        "_ep_holder",
+        "_ep_flow",
+        "summary_box",
+        "_watch_placeholder_title_lbl",
+        "_watch_placeholder_sub_lbl",
+        "pop_player_btn",
+        "placeholder_back_btn",
+        "_page_watch_placeholder",
+        "_page_watch",
+    })
+    _LAZY_WATCHLIST_ATTRS = frozenset({
+        "_page_watchlist",
+        "wl_filter_edit",
+        "check_upd_btn",
+        "clear_hist_btn",
+        "_watchlist_tabs",
+        "_wl_wrap",
+        "_wl_lay",
+        "_hist_wrap",
+        "_hist_lay",
+    })
+    _LAZY_SOURCES_ATTRS = frozenset({
+        "sources_panel",
+        "_page_sources",
+    })
+
+    def __getattr__(self, name: str):
+        if name in self._LAZY_WATCH_ATTRS:
+            self._ensure_watch_view()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        elif name in self._LAZY_WATCHLIST_ATTRS:
+            self._ensure_watchlist_view()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        elif name in self._LAZY_SOURCES_ATTRS:
+            self._ensure_sources_view()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _replace_stack_placeholder(self, slot_attr: str, real_widget: QWidget) -> None:
+        slot = self.__dict__.get(slot_attr)
+        if slot is not None:
+            idx = self.sub_stack.indexOf(slot)
+            if idx >= 0:
+                self.sub_stack.insertWidget(idx, real_widget)
+                self.sub_stack.removeWidget(slot)
+                slot.deleteLater()
+                self.__dict__[slot_attr] = None
+                return
+        if self.sub_stack.indexOf(real_widget) < 0:
+            self.sub_stack.addWidget(real_widget)
+
+    def _ensure_watch_view(self) -> QWidget:
+        if not self._watch_built:
+            self._watch_built = True
+            self._build_watch_view()
+        return self._page_watch
+
+    def _ensure_watchlist_view(self) -> QWidget:
+        if not self._watchlist_built:
+            self._watchlist_built = True
+            self._build_watchlist_view()
+            if getattr(self, "_watchlist_view_dirty", False):
+                self._watchlist_view_dirty = False
+                self._refresh_watchlist_views(refresh_continue_bar=False)
+        return self._page_watchlist
+
+    def _ensure_sources_view(self) -> CinemaSourcesPanel:
+        if not self._sources_built:
+            self._sources_built = True
+            self._build_sources_view()
+        return self.sources_panel
 
     def _schedule_grid_repaint(
         self,
@@ -405,8 +546,9 @@ class CinemaHubPage(QWidget):
             self._clear_search_action.setIcon(studio_theme.icon("x", "subtle", 13))
             if hasattr(self, "more_discover_btn"):
                 self.more_discover_btn.setIcon(studio_theme.icon("settings", "text", 15))
-            self._polish_player_transport_buttons()
-            self._apply_watch_theme_styles()
+            if getattr(self, "_watch_built", False):
+                self._polish_player_transport_buttons()
+                self._apply_watch_theme_styles()
             self._refresh_search_chips()
             self._refresh_continue_bar()
         except RuntimeError:
@@ -1017,7 +1159,7 @@ class CinemaHubPage(QWidget):
         ph_outer.addWidget(ph_card)
         self._page_watch_placeholder = placeholder
         self._page_watch = placeholder
-        self.sub_stack.addWidget(placeholder)
+        self._replace_stack_placeholder("_watch_placeholder_slot", placeholder)
         self._sync_watch_placeholder()
 
     def _build_watchlist_view(self) -> None:
@@ -1076,7 +1218,7 @@ class CinemaHubPage(QWidget):
 
         lay.addWidget(tabs, 1)
         self._page_watchlist = page
-        self.sub_stack.addWidget(page)
+        self._replace_stack_placeholder("_watchlist_placeholder_slot", page)
 
     def _build_sources_view(self) -> None:
         self.sources_panel = CinemaSourcesPanel(self._host, self.sub_stack)
@@ -1086,7 +1228,7 @@ class CinemaHubPage(QWidget):
         self._page_sources = self.sources_panel
         self.sources_panel.sources_changed.connect(self._on_sources_updated)
         self.sources_panel.toast_requested.connect(self._flash_toast)
-        self.sub_stack.addWidget(self.sources_panel)
+        self._replace_stack_placeholder("_sources_placeholder_slot", self.sources_panel)
 
     # ------------------------------------------------------------------ Navigation & Layout Modes
     def _is_pip_active(self) -> bool:
@@ -1106,8 +1248,10 @@ class CinemaHubPage(QWidget):
         return False
 
     def _is_player_window_active(self) -> bool:
-        win = getattr(self, "_player_win", None)
-        if win is None or getattr(self, "_shut", False):
+        if not getattr(self, "_watch_built", False) or getattr(self, "_shut", False):
+            return False
+        win = self.__dict__.get("_player_win")
+        if win is None:
             return False
         try:
             return bool(win.isVisible()) and not bool(getattr(win, "_closing", False))
@@ -1138,7 +1282,9 @@ class CinemaHubPage(QWidget):
             return True
         if self._is_player_window_active() or self._is_pip_active():
             return True
-        player = getattr(self, "player", None)
+        if not getattr(self, "_watch_built", False):
+            return False
+        player = self.__dict__.get("player")
         if player is not None:
             try:
                 if bool(player.is_playing()):
@@ -1171,7 +1317,7 @@ class CinemaHubPage(QWidget):
             tabs.setCurrentIndex(1)
 
     def _sync_watch_placeholder(self) -> None:
-        if not hasattr(self, "_watch_placeholder_title_lbl"):
+        if not getattr(self, "_watch_built", False) or "_watch_placeholder_title_lbl" not in self.__dict__:
             return
         item = self._cur_item
         if item is not None:
@@ -1192,7 +1338,7 @@ class CinemaHubPage(QWidget):
             return
         if not self._is_pip_active():
             self.stop_and_cancel_playback()
-        win = getattr(self, "_player_win", None)
+        win = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
         if win is not None:
             win.hide_for_navigation()
         self.set_section("cinema_discover")
@@ -1259,7 +1405,9 @@ class CinemaHubPage(QWidget):
             release(w)
 
     def _disarm_player_timers(self) -> None:
-        player = getattr(self, "player", None)
+        if not getattr(self, "_watch_built", False):
+            return
+        player = self.__dict__.get("player")
         if player is None:
             return
         for tname in ("_load_watchdog", "_stall_timer", "_save_timer", "_fs_hide_timer", "_boost_hold_timer"):
@@ -1276,7 +1424,7 @@ class CinemaHubPage(QWidget):
         self._active_resume_entry = None
         self._cancel_playback_workers()
         self._disarm_player_timers()
-        player = getattr(self, "player", None)
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
         if player is not None and not getattr(self, "_shut", False):
             try:
                 if self._fullscreen or getattr(player, "is_fullscreen", False):
@@ -1294,13 +1442,17 @@ class CinemaHubPage(QWidget):
         release_media_focus("cinema")
 
     def set_section(self, section: str) -> None:
-        mapping = {
-            "cinema_discover": self._page_discover,
-            "cinema_watch": self._page_watch,
-            "cinema_watchlist": self._page_watchlist,
-            "cinema_sources": self.sources_panel,
-        }
-        target = mapping.get(section)
+        sources_was_built = bool(getattr(self, "_sources_built", False))
+        if section == "cinema_discover":
+            target: QWidget | None = self._page_discover
+        elif section == "cinema_watch":
+            target = self._ensure_watch_view()
+        elif section == "cinema_watchlist":
+            target = self._ensure_watchlist_view()
+        elif section == "cinema_sources":
+            target = self._ensure_sources_view()
+        else:
+            target = None
         if target is None:
             return
         prev_section = self._current_section
@@ -1314,7 +1466,7 @@ class CinemaHubPage(QWidget):
             )
             if should_stop:
                 self.stop_and_cancel_playback()
-                if in_pytest and hasattr(self, "_player_win") and self._player_win is not None:
+                if in_pytest and getattr(self, "_watch_built", False) and self.__dict__.get("_player_win") is not None:
                     self._player_win.hide_for_navigation()
             elif in_pytest or not self._is_player_window_active():
                 self.exit_fullscreen()
@@ -1332,7 +1484,8 @@ class CinemaHubPage(QWidget):
         elif section == "cinema_watchlist":
             self._refresh_watchlist_views()
         elif section == "cinema_sources":
-            self.sources_panel.reload()
+            if sources_was_built:
+                self.sources_panel.reload()
 
     def search_keyword(self, keyword: str) -> None:
         kw = str(keyword or "").strip()
@@ -1342,9 +1495,12 @@ class CinemaHubPage(QWidget):
             self._on_search_submitted()
 
     def pause_if_playing(self, *, force: bool = False) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False):
             return
-        is_fs = bool(getattr(self, "_fullscreen", False) or getattr(self.player, "is_fullscreen", False))
+        player = self.__dict__.get("player")
+        if player is None:
+            return
+        is_fs = bool(getattr(self, "_fullscreen", False) or getattr(player, "is_fullscreen", False))
         if is_fs and not force:
             return
         self._play_gen += 1
@@ -1352,13 +1508,13 @@ class CinemaHubPage(QWidget):
         self._disarm_player_timers()
         try:
             if is_fs:
-                self.player.exit_fullscreen()
-            pause_fn = getattr(self.player, "pause_if_playing", None)
+                player.exit_fullscreen()
+            pause_fn = getattr(player, "pause_if_playing", None)
             if callable(pause_fn):
                 pause_fn()
-            elif self.player.is_playing():
-                self.player.toggle_play()
-            self.player.release_idle_memory()
+            elif player.is_playing():
+                player.toggle_play()
+            player.release_idle_memory()
         except RuntimeError:
             pass
 
@@ -1381,18 +1537,18 @@ class CinemaHubPage(QWidget):
             reg_fn("cinema", self._cinema_media_actions())
 
     def _media_toggle_play(self) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False) or self.__dict__.get("player") is None:
             return
         self.player.toggle_play()
 
     def _media_play(self) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False) or self.__dict__.get("player") is None:
             return
         if not self.player.is_playing():
             self.player.toggle_play()
 
     def _media_pause(self) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False) or self.__dict__.get("player") is None:
             return
         pause_fn = getattr(self.player, "pause_if_playing", None)
         if callable(pause_fn):
@@ -1401,7 +1557,7 @@ class CinemaHubPage(QWidget):
             self.player.toggle_play()
 
     def _media_toggle_mute(self) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False) or self.__dict__.get("player") is None:
             return
         toggle_fn = getattr(self.player, "toggle_mute", None)
         if callable(toggle_fn):
@@ -1415,7 +1571,7 @@ class CinemaHubPage(QWidget):
         if getattr(self, "_shut", False):
             return
         self.stop_and_cancel_playback()
-        if hasattr(self, "_player_win") and self._player_win is not None:
+        if getattr(self, "_watch_built", False) and self.__dict__.get("_player_win") is not None:
             self._player_win.hide_for_navigation()
         if self._current_section != "cinema_discover":
             self.set_section("cinema_discover")
@@ -1480,7 +1636,7 @@ class CinemaHubPage(QWidget):
                         pass
 
     def _hook_player_media_state(self) -> None:
-        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False) or self.__dict__.get("player") is None:
             return
         if self._is_watch_active():
             owner_fn = getattr(media_focus_mod, "active_media_owner", None)
@@ -1571,8 +1727,10 @@ class CinemaHubPage(QWidget):
                 top_back.setVisible(fs)
 
     def exit_fullscreen(self) -> None:
-        if hasattr(self, "player") and self.player.is_fullscreen:
-            self.player.exit_fullscreen()
+        if getattr(self, "_watch_built", False):
+            player = self.__dict__.get("player")
+            if player is not None and player.is_fullscreen:
+                player.exit_fullscreen()
 
     # ------------------------------------------------------------------ Selectable Site & Streaming Discovery
     def _proxy_addr(self) -> str | None:
@@ -1724,14 +1882,16 @@ class CinemaHubPage(QWidget):
             lbl.setText(dict(CINEMA_VERTICALS).get(self._current_vertical, "精选热榜"))
 
     def _apply_watch_theme_styles(self) -> None:
-        if hasattr(self, "summary_box"):
+        if getattr(self, "_watch_built", False) and "summary_box" in self.__dict__:
             muted = studio_theme.token("muted")
             self.summary_box.setStyleSheet(
                 f"QPlainTextEdit {{ background: transparent; border: none; padding: 0px; color: {muted}; }}"
             )
 
     def _polish_player_transport_buttons(self) -> None:
-        player = getattr(self, "player", None)
+        if not getattr(self, "_watch_built", False):
+            return
+        player = self.__dict__.get("player")
         if player is None:
             return
         zero_pad = "QPushButton { padding: 0px; }"
@@ -2321,7 +2481,9 @@ class CinemaHubPage(QWidget):
             menu.addAction("刷新当前片单").triggered.connect(self._reload_catalog)
             menu.addAction("高级：片源管理与测速").triggered.connect(lambda: self.set_section("cinema_sources"))
             menu.addSeparator()
-            menu.addAction("诊断与清理影院缓存").triggered.connect(self.sources_panel._open_diagnostics)
+            menu.addAction("诊断与清理影院缓存").triggered.connect(
+                lambda _c=False: self._ensure_sources_view()._open_diagnostics()
+            )
             menu.exec(self.more_discover_btn.mapToGlobal(QPoint(0, self.more_discover_btn.height())))
         finally:
             menu.hide()
@@ -2534,7 +2696,7 @@ class CinemaHubPage(QWidget):
                 r = sess.get(url, headers=_poster_request_headers(url), timeout=7.0, stream=True)
                 try:
                     if r.status_code == 200:
-                        data = r.content[:2 * 1024 * 1024]
+                        data = _read_bounded_response_bytes(r, _MAX_POSTER_FETCH_BYTES)
                         img = QImage.fromData(data)
                         if not img.isNull():
                             cropped = _scale_crop_qimage(img, tw, th)
@@ -4521,12 +4683,19 @@ class CinemaHubPage(QWidget):
         self._schedule_grid_repaint(full=True)
         self._flash_toast("已清空观看历史")
 
-    def _refresh_watchlist_views(self) -> None:
-        flt = self.wl_filter_edit.text().strip().lower() if hasattr(self, "wl_filter_edit") else ""
-        self._watchlist_thumb_labels.clear()
-        self._clear_layout_widgets(self._wl_lay)
+    def _refresh_watchlist_views(self, *, refresh_continue_bar: bool = True) -> None:
         entries = self._store.list_watchlist()
         self._watchlist_keys_cache = {e.item_key for e in entries}
+        if not getattr(self, "_watchlist_built", False):
+            self._watchlist_view_dirty = True
+            if refresh_continue_bar:
+                self._refresh_continue_bar()
+            self.watchlist_badge_changed.emit(self._store.count_updates())
+            return
+        self._watchlist_view_dirty = False
+        flt = self.wl_filter_edit.text().strip().lower() if "wl_filter_edit" in self.__dict__ else ""
+        self._watchlist_thumb_labels.clear()
+        self._clear_layout_widgets(self._wl_lay)
         shown_wl = [e for e in entries if not flt or flt in e.title.lower()]
         if not shown_wl:
             empty = QLabel(
@@ -4627,7 +4796,8 @@ class CinemaHubPage(QWidget):
             self._bind_card_click(card, lambda entry=h: self._resume_history_entry(entry), ignore_widgets=(del_btn, go_btn))
             self._hist_lay.addWidget(card)
         self._hist_lay.addStretch(1)
-        self._refresh_continue_bar()
+        if refresh_continue_bar:
+            self._refresh_continue_bar()
         self.watchlist_badge_changed.emit(self._store.count_updates())
 
     def _resume_watchlist_entry(self, entry: WatchlistEntry) -> None:
@@ -4820,7 +4990,7 @@ class CinemaHubPage(QWidget):
     def _flash_toast(self, text: str) -> None:
         if self._host is not None and hasattr(self._host, "toast_requested"):
             self._host.toast_requested.emit(text)
-        pwin = getattr(self, "_player_win", None)
+        pwin = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
         if pwin is not None and not getattr(self, "_shut", False):
             try:
                 if pwin.isVisible():
@@ -4850,12 +5020,12 @@ class CinemaHubPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        pwin = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
         if (
             not getattr(self, "_shut", False)
             and self._current_section == "cinema_watch"
-            and hasattr(self, "_player_win")
-            and self._player_win is not None
-            and not self._player_win.isVisible()
+            and pwin is not None
+            and not pwin.isVisible()
         ):
             self.show_player_window(activate=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
@@ -4904,20 +5074,20 @@ class CinemaHubPage(QWidget):
             except Exception:
                 pass
         self._cache_recorders.clear()
-        for purl in list(getattr(self, "_cache_proxy_urls", ())):
-            try:
-                if hasattr(self.player._proxy, "unpin_stream"):
-                    self.player._proxy.unpin_stream(purl)
-                if hasattr(self.player._proxy, "cancel_stream"):
-                    self.player._proxy.cancel_stream(purl)
-            except Exception:
-                pass
+        if getattr(self, "_watch_built", False) and self.__dict__.get("player") is not None:
+            for purl in list(getattr(self, "_cache_proxy_urls", ())):
+                try:
+                    if hasattr(self.player._proxy, "unpin_stream"):
+                        self.player._proxy.unpin_stream(purl)
+                    if hasattr(self.player._proxy, "cancel_stream"):
+                        self.player._proxy.cancel_stream(purl)
+                except Exception:
+                    pass
         self._cache_proxy_urls.clear()
         self._stop_timers()
-        try:
-            studio_theme.theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
         if hasattr(self, "hero_banner"):
             self.hero_banner.shutdown()
         if hasattr(self, "grid_view") and hasattr(self.grid_view, "shutdown"):
@@ -4942,10 +5112,13 @@ class CinemaHubPage(QWidget):
                 s.close()
             except Exception:
                 pass
-        self.sources_panel.shutdown()
-        if hasattr(self, "_player_win") and self._player_win is not None:
-            self._player_win.hide()
-            self._player_win.shutdown()
-        else:
-            self.player.shutdown()
+        if getattr(self, "_sources_built", False) and self.__dict__.get("sources_panel") is not None:
+            self.sources_panel.shutdown()
+        if getattr(self, "_watch_built", False):
+            pwin = self.__dict__.get("_player_win")
+            if pwin is not None:
+                pwin.hide()
+                pwin.shutdown()
+            elif self.__dict__.get("player") is not None:
+                self.player.shutdown()
         self._store.close()

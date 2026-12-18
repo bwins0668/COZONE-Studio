@@ -298,8 +298,18 @@ class _AcousticEmblemTile(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._seed = str(seed or "hifi")
         self._pixmap = pixmap if (isinstance(pixmap, QPixmap) and not pixmap.isNull()) else None
+        self._scaled_cache_key: tuple[int, int, int, float] | None = None
+        self._scaled_cache_pm: QPixmap | None = None
         self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
         self._is_dark: bool = studio_theme.is_dark
+
+    def set_pixmap(self, pixmap: QPixmap | None) -> None:
+        new_pm = pixmap if (isinstance(pixmap, QPixmap) and not pixmap.isNull()) else None
+        if new_pm is not self._pixmap:
+            self._pixmap = new_pm
+            self._scaled_cache_key = None
+            self._scaled_cache_pm = None
+        self.update()
 
     def set_theme_tokens(self, tokens: dict[str, str], is_dark: bool) -> None:
         self._tokens = dict(tokens)
@@ -316,14 +326,24 @@ class _AcousticEmblemTile(QWidget):
         p.setClipPath(clip)
 
         if self._pixmap is not None and not self._pixmap.isNull():
-            scaled = self._pixmap.scaled(
-                self.size(),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            sx = max(0, (scaled.width() - self.width()) // 2)
-            sy = max(0, (scaled.height() - self.height()) // 2)
-            p.drawPixmap(0, 0, scaled, sx, sy, self.width(), self.height())
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            tw = max(1, int(round(rect.width() * dpr)))
+            th = max(1, int(round(rect.height() * dpr)))
+            cache_key = (id(self._pixmap), tw, th, dpr)
+            scaled = self._scaled_cache_pm if self._scaled_cache_key == cache_key else None
+            if scaled is None or scaled.isNull():
+                scaled = self._pixmap.scaled(
+                    tw,
+                    th,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                scaled.setDevicePixelRatio(dpr)
+                self._scaled_cache_key = cache_key
+                self._scaled_cache_pm = scaled
+            sx = (scaled.width() / dpr - rect.width()) * 0.5
+            sy = (scaled.height() / dpr - rect.height()) * 0.5
+            p.drawPixmap(QPointF(rect.x() - sx, rect.y() - sy), scaled)
         else:
             digest = hashlib.sha1(self._seed.encode("utf-8")).digest()
             mix = 0.20 + (digest[0] / 255.0) * 0.28

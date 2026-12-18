@@ -489,13 +489,17 @@ def hi_res_badge_spec(spec_text: str) -> tuple[str, str, str] | None:
 
 
 def resolved_tokens(theme_name: str, accent_key: str = "cobalt") -> dict[str, str]:
-    """Return merged theme + accent token dict."""
+    """Return merged theme + accent token dict with guaranteed WCAG AA accent_fg contrast."""
     th = theme_name if theme_name in TOKENS else "obsidian"
     base = dict(TOKENS[th])
     preset = ACCENT_PRESETS.get(accent_key)
     if preset:
         mode = "dark" if th in DARK_THEMES else "light"
         base.update(preset[mode])
+    accent_val = base.get("accent", "")
+    accent_fg = base.get("accent_fg", "")
+    if accent_val and (not accent_fg or wcag_contrast_ratio(accent_fg, accent_val) < 4.5):
+        base["accent_fg"] = "#09090b" if relative_luminance(accent_val) > _WCAG_LUMINANCE_CROSSOVER else "#ffffff"
     return base
 
 

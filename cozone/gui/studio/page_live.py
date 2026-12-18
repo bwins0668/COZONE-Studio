@@ -53,8 +53,6 @@ from ...core.famelack_catalog import (
 from ...core.live_catalog import (
     FEATURED_LIVE_CHANNELS,
     GLOBAL_PUBLIC_SOURCES,
-    JAPAN_OFFICIAL_CHANNELS,
-    MACAU_OFFICIAL_CHANNELS,
     MAINLAND_VERIFIED_CHANNELS,
     RADIO_COMPANION_CHANNELS,
     REGIONAL_VERIFIED_CHANNELS,
@@ -75,7 +73,7 @@ from ...core.live_health import (
 )
 from ...core.live_probe import MAX_PROBE_CHANNELS, classify_live_failure, probe_channels
 from ...core.live_sources_store import LiveCustomSourceStore
-from ...core.live_youtube_resolver import is_youtube_live_embed_url, resolve_youtube_live_hls
+from ...core.live_youtube_resolver import is_youtube_live_url, resolve_youtube_live_hls
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, disconnect_all, release
 from .live_list_view import (
@@ -566,7 +564,6 @@ class LiveHubPage(QWidget):
         self._yt_resolve_cancel: threading.Event | None = None
         self._play_request_seq = 0
         self._is_resolving_youtube = False
-        self._opening_web_view = False
         self._resolved_source_originals: dict[str, LiveChannel] = {}
         self._load_generation = 0
         self._probe_generation = 0
@@ -596,8 +593,6 @@ class LiveHubPage(QWidget):
         self._seed_load_timer.timeout.connect(self._run_deferred_seed_load)
         self._is_loading_catalog = False
         self._directory_cards_built = False
-        self._official_cards_map: dict[str, QFrame] = {}
-        self._macau_official_cards_map: dict[str, QFrame] = {}
         self._source_cards_map: dict[str, QFrame] = {}
         self._current_channel: LiveChannel | None = None
         self._previous_played_channel: LiveChannel | None = None
@@ -620,7 +615,6 @@ class LiveHubPage(QWidget):
         self._player_generation = -1
         self._player = None
         self._hooked_mp = None
-        self._browser = None
         self._closed = False
         self._fullscreen = False
         self._fullscreen_exit_emitted = False
@@ -729,7 +723,7 @@ class LiveHubPage(QWidget):
         self._epg_tab_btn.setMinimumHeight(30)
         self._epg_tab_btn.setIconSize(QSize(14, 14))
         self._epg_tab_btn.clicked.connect(lambda: self._switch_side_tab(0))
-        self._dir_tab_btn = self._button("来源与官方台", parent=self._directory)
+        self._dir_tab_btn = self._button("来源目录", parent=self._directory)
         self._dir_tab_btn.setMinimumHeight(30)
         self._dir_tab_btn.setIconSize(QSize(14, 14))
         self._dir_tab_btn.clicked.connect(lambda: self._switch_side_tab(1))
@@ -1246,6 +1240,7 @@ class LiveHubPage(QWidget):
         ):
             lbl.setFont(metric_font)
             lbl.setProperty("role", "muted")
+            lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
             detail_lay.addWidget(lbl)
         detail_lay.addStretch(1)
         panel_layout.addWidget(self.channel_detail_card)
@@ -1374,32 +1369,12 @@ class LiveHubPage(QWidget):
                 grid.addWidget(cbtn, idx // 2, idx % 2)
             cl.addLayout(grid)
             scroll_layout.addWidget(card)
-        scroll_layout.addWidget(self._section_title("日本官方直播", scroll_content))
-        for channel in JAPAN_OFFICIAL_CHANNELS:
-            card = self._official_card(channel, scroll_content)
-            self._official_cards_map[channel.key] = card
-            scroll_layout.addWidget(card)
-        scroll_layout.addWidget(self._section_title("澳门官方直播", scroll_content))
-        for channel in MACAU_OFFICIAL_CHANNELS:
-            card = self._official_card(channel, scroll_content)
-            self._macau_official_cards_map[channel.key] = card
-            scroll_layout.addWidget(card)
         scroll_layout.addWidget(self._section_title("全球公开源目录", scroll_content))
         for source in GLOBAL_PUBLIC_SOURCES:
             card = self._source_card(source, scroll_content)
             self._source_cards_map[source.key] = card
             scroll_layout.addWidget(card)
         scroll_layout.addStretch(1)
-
-    @property
-    def _official_cards(self) -> dict[str, QFrame]:
-        self._ensure_directory_cards_built()
-        return self._official_cards_map
-
-    @property
-    def _macau_official_cards(self) -> dict[str, QFrame]:
-        self._ensure_directory_cards_built()
-        return self._macau_official_cards_map
 
     @property
     def _source_cards(self) -> dict[str, QFrame]:
@@ -1747,15 +1722,27 @@ class LiveHubPage(QWidget):
         idx = 1 if index else 0
         if idx == 1:
             self._ensure_directory_cards_built()
+        want_epg_tier = "primary" if idx == 0 else "ghost"
+        want_dir_tier = "primary" if idx == 1 else "ghost"
+        if (
+            self._side_stack.currentIndex() == idx
+            and self._epg_tab_btn.property("tier") == want_epg_tier
+            and self._dir_tab_btn.property("tier") == want_dir_tier
+        ):
+            self._emit_live_nav_mode()
+            return
         self._side_stack.setCurrentIndex(idx)
-        self._epg_tab_btn.setProperty("tier", "primary" if idx == 0 else "ghost")
-        self._dir_tab_btn.setProperty("tier", "primary" if idx == 1 else "ghost")
+        self._epg_tab_btn.setProperty("tier", want_epg_tier)
+        self._dir_tab_btn.setProperty("tier", want_dir_tier)
         if getattr(self, "_sources_tab_chip", None) is not None:
             self._sources_tab_chip.setChecked(idx == 1)
         for btn in (self._epg_tab_btn, self._dir_tab_btn):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        self._refresh_theme_icons()
+        if hasattr(self, "_epg_tab_btn"):
+            self._epg_tab_btn.setIcon(_theme_icon("tv", "accent_fg" if idx == 0 else "text", 14, fallback="list"))
+        if hasattr(self, "_dir_tab_btn"):
+            self._dir_tab_btn.setIcon(_theme_icon("layers", "accent_fg" if idx == 1 else "text", 14, fallback="globe"))
         self._emit_live_nav_mode()
 
     def _populate_source_region_combo(self) -> None:
@@ -1797,7 +1784,6 @@ class LiveHubPage(QWidget):
             return get_famelack_channels(mode, slug)
         regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
         mainland = getattr(_live_catalog_mod, "MAINLAND_VERIFIED_CHANNELS", MAINLAND_VERIFIED_CHANNELS)
-        macau_official = getattr(_live_catalog_mod, "MACAU_OFFICIAL_CHANNELS", MACAU_OFFICIAL_CHANNELS)
         merged: list[LiveChannel] = []
         seen_urls: set[str] = set()
 
@@ -1807,8 +1793,6 @@ class LiveHubPage(QWidget):
                     seen_urls.add(ch.url)
                     merged.append(ch)
 
-        if source_key == "mo":
-            _add_many(macau_official)
         if source_key == "cn":
             _add_many(mainland)
         _add_many(regional_map.get(source_key, ()))
@@ -1830,8 +1814,6 @@ class LiveHubPage(QWidget):
         wanted = country_map.get(source_key) or ((src.default_country,) if src and src.default_country else ())
         if wanted:
             _add_many(ch for ch in FEATURED_LIVE_CHANNELS if ch.country in wanted)
-        if source_key == "jp":
-            _add_many(JAPAN_OFFICIAL_CHANNELS)
         return tuple(merged)
 
     def _sync_region_chips(self, active_key: str) -> None:
@@ -1937,30 +1919,6 @@ class LiveHubPage(QWidget):
         layout.setSpacing(4)
         return card
 
-    def _official_card(self, channel: LiveChannel, parent) -> QFrame:
-        card = self._card(parent)
-        layout = card.layout()
-        title = QLabel(channel.name, card)
-        title.setProperty("role", "strong")
-        layout.addWidget(title)
-        availability = {
-            "global": "官方支持海外观看",
-            "japan_only": "日本国内 · 需符合官方条件",
-            "region_restricted": "存在地区限制",
-        }.get(channel.availability, channel.availability)
-        meta = QLabel(f"{availability} · {channel.category}", card)
-        meta.setWordWrap(True)
-        meta.setProperty("role", "muted")
-        layout.addWidget(meta)
-        notes = QLabel(channel.notes, card)
-        notes.setWordWrap(True)
-        notes.setProperty("role", "subtle")
-        layout.addWidget(notes)
-        open_btn = self._button("打开官方页面", parent=card)
-        open_btn.clicked.connect(lambda _checked=False, item=channel: self.open_official(item))
-        layout.addWidget(open_btn)
-        return card
-
     def _source_card(self, source: LiveSource, parent) -> QFrame:
         card = self._card(parent)
         layout = card.layout()
@@ -2016,8 +1974,9 @@ class LiveHubPage(QWidget):
         return record
 
     def _is_available(self, channel: LiveChannel) -> bool:
-        if channel.source_type == "official_web":
-            return True
+        if channel.source_type == "youtube_live":
+            record = self._active_health(channel)
+            return record is None or record.is_candidate()
         record = self._health(channel)
         return bool(record and record.is_candidate())
 
@@ -2037,10 +1996,10 @@ class LiveHubPage(QWidget):
         }.get(str(value), "未检测")
 
     def _channel_tooltip(self, channel: LiveChannel) -> str:
-        if channel.source_type == "official_web":
-            return f"{channel.name}\n来源：{channel.provider}\n打开官方网页"
         record = self._active_health(channel)
         if record is None:
+            if channel.source_type == "youtube_live":
+                return "\n".join(filter(None, (channel.name, f"来源：{channel.provider}", "播放方式：原生直连", channel.notes)))
             return "\n".join(filter(None, (channel.name, f"来源：{channel.provider}", "状态：未检测", channel.notes)))
         lines = [channel.name, f"来源：{channel.provider}", f"状态：{self._status_label(record.status)}"]
         lines.append(f"最近检测：{self._format_time(record.checked_at)}")
@@ -2176,6 +2135,20 @@ class LiveHubPage(QWidget):
             self.show_home_view()
             return
         norm_slug = str(category_slug or "all").strip().lower() or "all"
+        if (
+            self._catalog_mode == norm_mode
+            and self._famelack_category_slug == norm_slug
+            and bool(self._channels)
+            and self.availability_combo.currentData() != "favorite"
+            and not (hasattr(self, "recent_filter_pill") and self.recent_filter_pill.isChecked())
+        ):
+            self._syncing_nav_mode = True
+            try:
+                self._switch_side_tab(0)
+            finally:
+                self._syncing_nav_mode = False
+            self._emit_live_nav_mode()
+            return
         self._seed_loaded = True
         self._seed_load_timer.stop()
         self._syncing_nav_mode = True
@@ -2384,8 +2357,6 @@ class LiveHubPage(QWidget):
         regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
         for region_channels in regional_map.values():
             _append_channels(region_channels)
-        _append_channels(JAPAN_OFFICIAL_CHANNELS)
-        _append_channels(getattr(_live_catalog_mod, "MACAU_OFFICIAL_CHANNELS", MACAU_OFFICIAL_CHANNELS))
         _append_channels(RADIO_COMPANION_CHANNELS)
 
         custom_loader = getattr(self.custom_source_store, "load", None)
@@ -2738,18 +2709,13 @@ class LiveHubPage(QWidget):
         self._repopulate_filter_combos(values, reset_selection=False)
         if self._current_channel is not None:
             anchor = self._failover_anchor_channel
-            is_web_playing = (
-                (self._browser is not None and self.stage.currentWidget() is self._browser)
-                or (self._current_channel is not None and self._current_channel.source_type == "official_web")
-            )
             if (
                 self._current_channel not in self._channels
                 and (anchor is None or anchor not in self._channels)
                 and not self._is_current_playback()
                 and not self._is_resolving_youtube
-                and not is_web_playing
             ):
-                # Browsing another source must not orphan a stream or web player that is still active.
+                # Browsing another source must not orphan a stream that is still active.
                 self._current_channel = None
         if self._in_source_merge_callback:
             self._apply_filters(preserve_scroll=True)
@@ -2760,11 +2726,7 @@ class LiveHubPage(QWidget):
             self._set_status(message)
         self._update_stage_panel()
         if self._auto_probe:
-            is_web_playing = (
-                (self._browser is not None and self.stage.currentWidget() is self._browser)
-                or (self._current_channel is not None and self._current_channel.source_type == "official_web")
-            )
-            if not self._is_current_playback() and not self._is_resolving_youtube and not is_web_playing:
+            if not self._is_current_playback() and not self._is_resolving_youtube:
                 self._start_probe()
             if self._epg_auto_refresh_allowed():
                 self.epg_service.refresh_async(
@@ -2840,7 +2802,6 @@ class LiveHubPage(QWidget):
             hasattr(self, "hide_dead_check")
             and self.hide_dead_check.isChecked()
             and mode not in {"unavailable", "favorite"}
-            and channel.source_type != "official_web"
             and status in {
                 LiveHealthStatus.FAILED,
                 LiveHealthStatus.RESTRICTED,
@@ -2863,11 +2824,11 @@ class LiveHubPage(QWidget):
 
     def _channel_sort_key(self, channel: LiveChannel) -> tuple[int, int, int, int]:
         is_fav = 0 if self.health_store.is_favorite(channel.key) else 1
-        if channel.source_type == "official_web":
+        record = self._active_health(channel)
+        if channel.source_type == "youtube_live" and record is None:
             return (is_fav, 2, 0, 0)
         status = self._channel_status(channel)
         rank = _STATUS_SORT_RANK.get(status, 2)
-        record = self._active_health(channel)
         fail_count = record.fail_count if record is not None else 0
         latency = record.latency_ms if (record is not None and record.latency_ms > 0) else 99_999
         return (is_fav, rank, fail_count, latency)
@@ -3003,11 +2964,12 @@ class LiveHubPage(QWidget):
             else (lambda _u: None)
         )
         for idx, channel in enumerate(self._visible_channels):
-            is_web = channel.source_type == "official_web"
+            is_yt = channel.source_type == "youtube_live"
             is_fl = channel.key.startswith("fl-")
             status_obj = self._channel_status(channel)
-            status_key = "web" if is_web else str(getattr(status_obj, "value", status_obj))
-            tag = "网页" if is_web else self._status_label(status_obj)
+            is_yt_ready = is_yt and status_obj == LiveHealthStatus.UNKNOWN
+            status_key = "youtube_live" if is_yt_ready else str(getattr(status_obj, "value", status_obj))
+            tag = "原生直连" if is_yt_ready else self._status_label(status_obj)
             rec = self._active_health(channel)
             res = rec.resolution if rec is not None else ""
             has_local_lat = bool(rec is not None and getattr(rec, "has_local_latency", False))
@@ -3049,7 +3011,7 @@ class LiveHubPage(QWidget):
                 or "需代理" in (channel.notes or "")
             )
             if is_fl:
-                line_cnt = 1 if is_web else (1 + len(getattr(channel, "backup_urls", ()) or ()))
+                line_cnt = 1 if is_yt else (1 + len(getattr(channel, "backup_urls", ()) or ()))
             else:
                 extra_backups = self._explicit_backup_channels(channel)
                 grp_cnt = int(group_counts.get(self._channel_group(channel), 1))
@@ -3060,9 +3022,9 @@ class LiveHubPage(QWidget):
                     }
                     known_urls.add(channel.url)
                     extra_unique = sum(1 for b in extra_backups if b.url and b.url not in known_urls)
-                    line_cnt = 1 if is_web else max(1, grp_cnt + extra_unique)
+                    line_cnt = 1 if is_yt else max(1, grp_cnt + extra_unique)
                 else:
-                    line_cnt = 1 if is_web else max(1, grp_cnt)
+                    line_cnt = 1 if is_yt else max(1, grp_cnt)
             if is_fl:
                 cat_badge = (
                     active_fl_cat_lbl
@@ -3324,7 +3286,7 @@ class LiveHubPage(QWidget):
     def _is_radio_channel(self, channel: LiveChannel | None) -> bool:
         if channel is None:
             return False
-        if channel.source_type == "official_web":
+        if channel.source_type == "youtube_live":
             return False
         key = str(channel.key or "").lower()
         if key.startswith(("fl-radio-", "radio-")):
@@ -3336,7 +3298,7 @@ class LiveHubPage(QWidget):
         if str(channel.category or "") in {"电台", "广播", "广播电台"}:
             return True
         url_low = str(channel.url or "").lower().split("?", 1)[0]
-        if url_low.endswith((".mp3", ".aac", ".aacp", ".ogg", ".oga", ".opus", ".flac", ".pls")):
+        if url_low.endswith((".mp3", ".aac", ".aacp", ".ogg", ".oga", ".opus", ".flac", ".pls", ".xspf", ".asx")):
             return True
         return False
 
@@ -3361,25 +3323,23 @@ class LiveHubPage(QWidget):
         self._attempt_started_at = now
         self._watchdog_last_progress_at = now
 
-    def play_channel(self, channel: LiveChannel) -> None:
+    def play_channel(self, channel: LiveChannel, *, use_cache: bool = True) -> None:
         self._cancel_probe()
         self._cancel_yt_resolve()
-        if channel.source_type == "official_web":
-            if is_youtube_live_embed_url(channel.url):
-                self._play_youtube_live_channel(channel)
-                return
-            self.open_official(channel)
+        if channel.source_type == "youtube_live" or is_youtube_live_url(channel.url):
+            self._play_youtube_live_channel(channel, use_cache=use_cache)
             return
         self._play_channel(channel, reset_auto=True)
 
-    def _play_youtube_live_channel(self, channel: LiveChannel) -> None:
-        """Resolve YouTube webcam/TV embeds to native 1080p HLS in background; fall back cleanly."""
+    def _play_youtube_live_channel(self, channel: LiveChannel, *, use_cache: bool = True) -> None:
+        """Resolve YouTube webcam/TV live URLs to native HLS in background (100% pure-native)."""
         self.stop_playback(keep_fullscreen=True, _switching=True)
         seq = self._play_request_seq
         cancel_ev = threading.Event()
         self._yt_resolve_cancel = cancel_ev
         self._is_resolving_youtube = True
         self._current_channel = channel
+        self._resolved_source_originals[channel.key] = channel
         self._failure_message = ""
         self._media_info = ""
         self._play_started_at = monotonic()
@@ -3400,6 +3360,7 @@ class LiveHubPage(QWidget):
                 proxy=proxy_url,
                 timeout_sec=10.0,
                 cancel=lambda: bool(cancel_ev.is_set() or stop()),
+                use_cache=use_cache,
             )
 
         worker = FnWorker(_fn, abandon=True)
@@ -3424,15 +3385,20 @@ class LiveHubPage(QWidget):
                 self._play_channel(resolved_ch, reset_auto=True)
                 return
             if not error and res is not None and getattr(res, "offline", False):
-                self._failure_message = str(getattr(res, "error", "") or "该实景/直播当前未开播或已结束")
+                self._failure_message = self._safe_text(
+                    str(getattr(res, "error", "") or "该实景/直播当前未开播或已结束")
+                )
                 self.stage.setCurrentWidget(self.placeholder)
-                self._set_status(f"「{channel.name}」{self._failure_message}，可换其他频道。")
+                self._set_status(f"「{channel.name}」{self._failure_message}，可换其他频道或点击重试。")
                 self._update_stage_panel()
                 return
-            # Transient extractor error -> fall back seamlessly to clean embedded LiveWebPlayerWidget
-            self.open_official(channel)
+            err_detail = str(error or getattr(res, "error", "") or "直播流原生解析失败，请稍后重试")
+            self._failure_message = self._safe_text(err_detail)
+            self.stage.setCurrentWidget(self.placeholder)
+            self._set_status(f"「{channel.name}」解析失败：{self._failure_message}，可点击重试或检查网络代理。")
+            self._update_stage_panel()
 
-        worker.done.connect(_done)
+        worker.done.connect(_done, Qt.QueuedConnection)
         worker.start()
 
     @staticmethod
@@ -3638,10 +3604,10 @@ class LiveHubPage(QWidget):
 
     def _play_channel(self, channel: LiveChannel, *, reset_auto: bool) -> None:
         if channel.auth_required or channel.premium or channel.availability in {"protected", "needs_auth"}:
-            self._set_status(f"「{channel.name}」需要官方登录、合约或付费，可打开官方页面。")
+            self._set_status(f"「{channel.name}」需要登录、合约或付费授权，无法直接播放。")
             return
         if channel.source_type not in {"hls", "stream"} or not channel.url:
-            self._set_status("该来源不提供公开直播放流，可打开来源页面。")
+            self._set_status("该来源不提供公开可播放直播流。")
             return
         if reset_auto:
             self._cancel_probe()
@@ -3733,48 +3699,6 @@ class LiveHubPage(QWidget):
                 player.push_current_to_dlna(channel.url, channel.name)
         else:
             self._on_playback_failed("播放器无法启动")
-        self._update_stage_panel()
-
-    def _ensure_browser(self):
-        if self._browser is None:
-            from .live_web_player import LiveWebPlayerWidget
-
-            self._browser = LiveWebPlayerWidget(self.stage)
-            self.stage.addWidget(self._browser)
-        return self._browser
-
-    def open_official(self, channel: LiveChannel) -> None:
-        if channel.source_type != "official_web":
-            return
-        self._cancel_probe()
-        self.stop_playback()
-        self._current_channel = channel
-        self._opening_web_view = True
-        try:
-            browser = self._ensure_browser()
-            if hasattr(browser, "set_channel_title"):
-                browser.set_channel_title(channel.name)
-            browser.url_edit.setText(channel.url)
-            self.stage.setCurrentWidget(browser)
-            browser.open_in_browser()
-            if getattr(browser, "_browser_supported", True) is False:
-                raise RuntimeError("WebEngineUnavailable")
-        except Exception:
-            self._current_channel = None
-            self.stage.setCurrentWidget(self.placeholder)
-            self._set_status("无法打开内嵌官方页面，可用完整版或外部浏览器。")
-            self._update_stage_panel()
-            return
-        finally:
-            self._opening_web_view = False
-        claim_media_focus("live", self.pause_if_playing)
-        self._record_recent_channel(channel)
-        if channel.key.startswith("fl-webcams-"):
-            self._set_status(f"已打开「{channel.name}」实景镜头直播（内嵌播放）。")
-        elif channel.key.startswith("fl-tv-"):
-            self._set_status(f"已打开「{channel.name}」YouTube 公开直播画面（内嵌播放）。")
-        else:
-            self._set_status(f"已打开「{channel.name}」官方页面，登录、合约、付费和地区限制以官方说明为准。")
         self._update_stage_panel()
 
     def _on_player_generation_changed(self, generation: int) -> None:
@@ -3900,16 +3824,38 @@ class LiveHubPage(QWidget):
         if refresh_list and res_changed:
             self._apply_filters(preserve_scroll=True, preserve_order=True)
 
+    @staticmethod
+    def _migrate_legacy_channel_snapshot(raw: object) -> tuple[dict | None, bool]:
+        if not isinstance(raw, dict) or not raw.get("key") or not raw.get("name"):
+            return None, False
+        migrated = dict(raw)
+        src_type = str(migrated.get("source_type") or "").strip().lower()
+        url = str(migrated.get("url") or "").strip()
+        if src_type not in {"hls", "stream", "youtube_live"}:
+            if is_youtube_live_url(url):
+                migrated["source_type"] = "youtube_live"
+                return migrated, True
+            return None, True
+        return migrated, False
+
     def _hydrate_last_watched_from_prefs(self, prefs: dict | None = None) -> None:
         data = prefs if isinstance(prefs, dict) else self._load_prefs()
         raw = data.get("last_watched_channel")
-        if isinstance(raw, dict) and raw.get("key") and raw.get("name"):
-            self._last_watched_snapshot = dict(raw)
-            if self._last_watched_channel is None:
-                try:
-                    self._last_watched_channel = LiveChannel.from_dict(raw)
-                except Exception:
-                    self._last_watched_channel = None
+        migrated, changed = self._migrate_legacy_channel_snapshot(raw)
+        if changed:
+            try:
+                self._save_prefs({"last_watched_channel": migrated})
+            except Exception:
+                pass
+        if migrated is None:
+            self._last_watched_snapshot = None
+            return
+        self._last_watched_snapshot = migrated
+        if self._last_watched_channel is None:
+            try:
+                self._last_watched_channel = LiveChannel.from_dict(migrated)
+            except Exception:
+                self._last_watched_channel = None
 
     def _record_last_watched_snapshot(self, channel: LiveChannel, watched_at: float) -> dict:
         persist_ch = self._resolved_source_originals.get(channel.key, channel)
@@ -4269,7 +4215,7 @@ class LiveHubPage(QWidget):
         channel = next(
             (
                 item for item in self._visible_channels
-                if item.source_type in {"hls", "stream"} and self._is_available(item)
+                if item.source_type in {"hls", "stream", "youtube_live"} and self._is_available(item)
             ),
             None,
         )
@@ -4308,7 +4254,11 @@ class LiveHubPage(QWidget):
         start = channels.index(current) + 1 if current in channels else 0
         for offset in range(len(channels)):
             channel = channels[(start + offset) % len(channels)]
-            if channel is not current and channel.source_type in {"hls", "stream"} and self._is_available(channel):
+            if (
+                channel is not current
+                and channel.source_type in {"hls", "stream", "youtube_live"}
+                and self._is_available(channel)
+            ):
                 return channel
         return None
 
@@ -4906,10 +4856,11 @@ class LiveHubPage(QWidget):
     def retry_current(self) -> None:
         if self._current_channel is None:
             return
-        if self._current_channel.source_type == "official_web":
-            self.open_official(self._current_channel)
+        orig = self._resolved_source_originals.get(self._current_channel.key, self._current_channel)
+        if orig.source_type == "youtube_live" or is_youtube_live_url(orig.url):
+            self.play_channel(orig, use_cache=False)
         else:
-            self.play_channel(self._current_channel)
+            self.play_channel(orig)
 
     def _has_fresh_health(self, channel: LiveChannel) -> bool:
         record = self.health_store.get(channel.key)
@@ -5393,7 +5344,7 @@ class LiveHubPage(QWidget):
         channels = self._channels
         available = sum(
             1 for channel in channels
-            if channel.source_type in {"hls", "stream"} and self._is_available(channel)
+            if channel.source_type in {"hls", "stream", "youtube_live"} and self._is_available(channel)
         )
         unknown = sum(self._channel_status(channel) in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}
                       for channel in channels)
@@ -5543,8 +5494,9 @@ class LiveHubPage(QWidget):
         self.detail_latency_lbl.setText(f"延迟：{' · '.join(lat_bits) if lat_bits else '--'}")
 
         # Route / line + transport
-        if target.source_type == "official_web":
-            self.detail_route_lbl.setText("线路：官方网页")
+        if target.source_type == "youtube_live":
+            transport = "代理" if self._live_proxy_url() else "直连"
+            self.detail_route_lbl.setText(f"线路：原生解析 · {transport}")
         else:
             anchor = (
                 self._failover_anchor_channel
@@ -5644,18 +5596,11 @@ class LiveHubPage(QWidget):
                 self._player.stop_playback(keep_fullscreen=keep_fullscreen)
             except TypeError:
                 self._player.stop_playback()
-        if self._browser is not None:
-            cancel = getattr(self._browser, "cancel_capture", None)
-            if callable(cancel):
-                cancel()
         stage_changed = False
         if not keep_fullscreen and self.stage.currentWidget() is not self.placeholder:
             self.stage.setCurrentWidget(self.placeholder)
             stage_changed = True
-        elif (
-            self.stage.currentWidget() is self._browser
-            or (hasattr(self, "_audio_only_card") and self.stage.currentWidget() is self._audio_only_card)
-        ):
+        elif hasattr(self, "_audio_only_card") and self.stage.currentWidget() is self._audio_only_card:
             self.stage.setCurrentWidget(self.placeholder)
             stage_changed = True
         was_active = (
@@ -5685,14 +5630,6 @@ class LiveHubPage(QWidget):
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
         self._auto_switch_hops = MAX_AUTO_SWITCH_HOPS
-        browser = getattr(self, "_browser", None)
-        if browser is not None:
-            pause_web = getattr(browser, "pause_playback", None)
-            if callable(pause_web):
-                try:
-                    pause_web()
-                except Exception:
-                    pass
         player = getattr(self, "_player", None)
         if player is None:
             return
@@ -5827,10 +5764,6 @@ class LiveHubPage(QWidget):
             self._cancel_epg_reminder(rem_key, silent=True)
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        if getattr(self, "_opening_web_view", False):
-            # Ignore synthetic Qt6 hideEvent fired when first QWebEngineView promotes the native surface.
-            super().hideEvent(event)
-            return
         self._page_hidden = True
         if self._seed_load_timer.isActive() and not self._channels:
             self._seed_loaded = False
@@ -5886,5 +5819,3 @@ class LiveHubPage(QWidget):
             shutdown = getattr(self._player, "shutdown", None)
             if callable(shutdown):
                 shutdown()
-        if self._browser is not None:
-            self._browser.close_capture()

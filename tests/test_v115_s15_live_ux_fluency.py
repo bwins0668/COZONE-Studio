@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cozone.core import live_catalog, live_epg, live_health
+from cozone.core import live_catalog, live_epg
 from cozone.core.live_catalog import LiveChannel
 from cozone.core.live_epg import ChannelEpgSnapshot, EpgProgram, LiveEpgService
 from cozone.core.live_health import (
@@ -743,8 +743,8 @@ def test_s15_epg_health_atomic_caching_and_channel_sources_intact(tmp_path: Path
     assert len(live_epg.VERIFIED_EPG_MIRROR_POOL) >= 10
     assert len(live_catalog.GLOBAL_PUBLIC_SOURCES) >= 15
     assert len(live_catalog.FEATURED_LIVE_CHANNELS) >= 10
-    assert len(live_catalog.JAPAN_OFFICIAL_CHANNELS) >= 4
-    assert len(live_catalog.MACAU_OFFICIAL_CHANNELS) >= 1
+    assert not hasattr(live_catalog, "JAPAN_OFFICIAL_CHANNELS")
+    assert not hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
     assert len(live_catalog.MAINLAND_VERIFIED_CHANNELS) >= 10
     assert len(live_catalog.RADIO_COMPANION_CHANNELS) >= 5
 

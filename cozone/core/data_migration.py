@@ -10,13 +10,15 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import stat
 import tempfile
+from typing import TYPE_CHECKING, Any
 
 from .durable import atomic_write_text
 from .legacy_names import LEGACY_APP_NAME, PRODUCT_NAME, legacy_profile_directory, profile_directory
-from .proxy_secrets import private_directory, private_write
+
+if TYPE_CHECKING:
+    import sqlite3
 
 MARKER = ".migration-complete.json"
 PARTIAL_MARKER = ".migration-in-progress"
@@ -25,6 +27,57 @@ EXCLUDED_DIRECTORIES = {"logs", "thumbs", "cache", "probe_tmp"}
 DATABASE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 _PROXY_FILE = Path("proxy", "subscriptions.dpapi")
 _LOGGER = logging.getLogger(__name__)
+
+
+def _get_sqlite3() -> Any:
+    mod = globals().get("sqlite3")
+    if mod is None:
+        import sqlite3 as _sqlite3
+
+        globals()["sqlite3"] = _sqlite3
+        mod = _sqlite3
+    return mod
+
+
+def _is_sqlite_error(exc: BaseException) -> bool:
+    mod = globals().get("sqlite3")
+    if mod is None:
+        return False
+    return isinstance(exc, mod.Error)
+
+
+def _get_private_directory() -> Any:
+    fn = globals().get("private_directory")
+    if fn is None:
+        from .proxy_secrets import private_directory as _private_directory
+
+        fn = _private_directory
+    return fn
+
+
+def _get_private_write() -> Any:
+    fn = globals().get("private_write")
+    if fn is None:
+        from .proxy_secrets import private_write as _private_write
+
+        fn = _private_write
+    return fn
+
+
+def __getattr__(name: str) -> Any:
+    if name == "sqlite3":
+        return _get_sqlite3()
+    if name == "private_directory":
+        from .proxy_secrets import private_directory as _private_directory
+
+        globals()["private_directory"] = _private_directory
+        return _private_directory
+    if name == "private_write":
+        from .proxy_secrets import private_write as _private_write
+
+        globals()["private_write"] = _private_write
+        return _private_write
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -116,8 +169,9 @@ def _copy_database(source: Path, destination: Path) -> None:
                 raise
             if _snapshot_state(source) != before:
                 continue
-            with closing(sqlite3.connect(staged, timeout=10.0)) as original:
-                with closing(sqlite3.connect(destination, timeout=10.0)) as target:
+            sql = _get_sqlite3()
+            with closing(sql.connect(staged, timeout=10.0)) as original:
+                with closing(sql.connect(destination, timeout=10.0)) as target:
                     original.backup(target)
                     _integrity_check(target)
             if _snapshot_state(source) == before:
@@ -197,7 +251,8 @@ def _rewrite_cell(value, source: Path, target: Path):
 
 def _rewrite_database(path: Path, source: Path, target: Path) -> bool:
     changed = False
-    with closing(sqlite3.connect(path, timeout=10.0)) as connection, connection:
+    sql = _get_sqlite3()
+    with closing(sql.connect(path, timeout=10.0)) as connection, connection:
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("BEGIN")
         connection.execute("PRAGMA defer_foreign_keys=ON")
@@ -249,7 +304,7 @@ def _copy_proxy(source: Path, target: Path) -> bool:
     data = source.read_bytes()
     if (len(data), hashlib.sha256(data).hexdigest()) != before or _fingerprint(source) != before:
         raise OSError("proxy subscriptions changed during copy")
-    private_write(target, data)
+    _get_private_write()(target, data)
     if _fingerprint(target) != before:
         raise OSError("copied proxy subscriptions failed byte verification")
     return True
@@ -324,7 +379,7 @@ def migrate_profile() -> MigrationResult:
         partial = target.parent / f"{PRODUCT_NAME}.partial-{os.getpid()}"
         partial.mkdir(mode=0o700)
         (partial / PARTIAL_MARKER).write_text(str(MARKER_VERSION), encoding="utf-8")
-        private_directory(partial)
+        _get_private_directory()(partial)
         rewrites, unresolved = [], []
         for path in files:
             relative = path.relative_to(source)
@@ -342,8 +397,11 @@ def migrate_profile() -> MigrationResult:
                     changed = _rewrite_json(copy, source, target, settings=relative == Path("settings.json"))
                 else:
                     changed = False
-            except (ValueError, RecursionError, OSError, sqlite3.Error):
-                unresolved.append(relative.as_posix())
+            except Exception as err:
+                if isinstance(err, (ValueError, RecursionError, OSError)) or _is_sqlite_error(err):
+                    unresolved.append(relative.as_posix())
+                else:
+                    raise
             else:
                 if changed:
                     rewrites.append(relative.as_posix())
@@ -360,7 +418,9 @@ def migrate_profile() -> MigrationResult:
         except OSError:
             _LOGGER.warning("迁移完成，但临时标记未能移除")
         return MigrationResult(True, copied)
-    except (OSError, ValueError, sqlite3.Error, RuntimeError, AttributeError) as error:
+    except Exception as error:
+        if not (isinstance(error, (OSError, ValueError, RuntimeError, AttributeError)) or _is_sqlite_error(error)):
+            raise
         code = getattr(error, "winerror", None) or getattr(error, "errno", None)
         detail = f"{type(error).__name__}:{code}" if code else type(error).__name__
         return _failure(target.parent, "copy", detail)

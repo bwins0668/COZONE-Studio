@@ -9,6 +9,8 @@ Design invariants:
 """
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, replace
 import json
@@ -162,8 +164,9 @@ _MACCMS_CAT_CACHE_LOCK = threading.Lock()
 _MACCMS_CAT_CACHE: dict[str, tuple[float, list[CinemaCategory]]] = {}
 _MACCMS_CAT_CACHE_TTL = 1800.0
 
+_MAX_CURATED_HTTP_POOLS = 8
 _CURATED_HTTP_POOL_LOCK = threading.Lock()
-_CURATED_HTTP_POOLS: dict[str, requests.Session] = {}
+_CURATED_HTTP_POOLS: OrderedDict[str, requests.Session] = OrderedDict()
 
 _INFLIGHT_GUARD = threading.Lock()
 _INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
@@ -677,21 +680,49 @@ def _deserialize_cinema_item_compact(d: dict[str, Any]) -> CinemaItem | None:
     )
 
 
+def _close_curated_session_quietly(sess: Any) -> None:
+    try:
+        sess.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def close_curated_http_pools() -> int:
+    """Close and clear all pooled curated HTTP sessions (also registered via atexit)."""
+    with _CURATED_HTTP_POOL_LOCK:
+        sessions = list(_CURATED_HTTP_POOLS.values())
+        _CURATED_HTTP_POOLS.clear()
+    for sess in sessions:
+        _close_curated_session_quietly(sess)
+    return len(sessions)
+
+
+atexit.register(close_curated_http_pools)
+
+
 def _get_curated_session(proxy: str | None = None) -> requests.Session:
-    """Return a shared connection-pooled Session per proxy string to eliminate repeated TLS handshakes across threads."""
+    """Return a bounded LRU connection-pooled Session per proxy string (max 8 entries)."""
     key = str(proxy or "").strip()
+    evicted: list[requests.Session] = []
     with _CURATED_HTTP_POOL_LOCK:
         sess = _CURATED_HTTP_POOLS.get(key)
-        if sess is None:
-            sess = requests.Session()
-            sess.trust_env = False
-            adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
-            sess.mount("http://", adapter)
-            sess.mount("https://", adapter)
-            if key:
-                sess.proxies = {"http": key, "https": key}
-            _CURATED_HTTP_POOLS[key] = sess
-        return sess
+        if sess is not None:
+            _CURATED_HTTP_POOLS.move_to_end(key)
+            return sess
+        sess = requests.Session()
+        sess.trust_env = False
+        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        if key:
+            sess.proxies = {"http": key, "https": key}
+        _CURATED_HTTP_POOLS[key] = sess
+        while len(_CURATED_HTTP_POOLS) > _MAX_CURATED_HTTP_POOLS:
+            _, old_sess = _CURATED_HTTP_POOLS.popitem(last=False)
+            evicted.append(old_sess)
+    for old_sess in evicted:
+        _close_curated_session_quietly(old_sess)
+    return sess
 
 
 def _inflight_lock(base_dir: Path | None, slot: str) -> threading.Lock:

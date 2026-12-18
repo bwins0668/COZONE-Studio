@@ -14,8 +14,76 @@ from PySide6.QtGui import QGuiApplication
 
 _AUTOMATIC = object()
 _FORCE_PROPERTY = "cozone.reduceMotion"
+_FORCE_PROPERTY_BYTES = _FORCE_PROPERTY.encode("ascii")
+_DYN_PROP_CHANGE = QEvent.DynamicPropertyChange
 _TRUE = frozenset(("1", "true", "yes", "on"))
 _MODES = frozenset(("system", "full", "reduced"))
+
+
+class _AppReduceMotionBus(QObject):
+    """Single process-wide QApplication eventFilter shared by all MotionPolicy instances.
+
+    Installing one filter per QApplication instead of one per window cuts
+    application-wide eventFilter overhead linearly and short-circuits non-app
+    events with a single pointer identity check (no enum/super C++ dispatch).
+    """
+
+    def __init__(self, app: QObject) -> None:
+        super().__init__(app)
+        self._app = app
+        self._policies: list[MotionPolicy] = []
+        self._installed = False
+
+    def subscribe(self, policy: MotionPolicy) -> bool:
+        if policy not in self._policies:
+            self._policies.append(policy)
+        if not self._installed:
+            try:
+                self._app.installEventFilter(self)
+                self._installed = True
+            except (AttributeError, RuntimeError, TypeError):
+                return False
+        return self._installed
+
+    def unsubscribe(self, policy: MotionPolicy) -> None:
+        try:
+            self._policies.remove(policy)
+        except ValueError:
+            pass
+        if not self._policies and self._installed:
+            try:
+                self._app.removeEventFilter(self)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+            self._installed = False
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if (
+            obj is self._app
+            and event.type() == _DYN_PROP_CHANGE
+            and bytes(event.propertyName()) == _FORCE_PROPERTY_BYTES
+        ):
+            for pol in tuple(self._policies):
+                if not pol._closed:
+                    pol.refresh()
+        return False
+
+
+_APP_MOTION_BUSES: dict[int, _AppReduceMotionBus] = {}
+
+
+def _get_app_motion_bus(app: QObject) -> _AppReduceMotionBus:
+    key = id(app)
+    bus = _APP_MOTION_BUSES.get(key)
+    if bus is not None and bus._app is app:
+        return bus
+    bus = _AppReduceMotionBus(app)
+    _APP_MOTION_BUSES[key] = bus
+    try:
+        app.destroyed.connect(lambda _obj=None, k=key: _APP_MOTION_BUSES.pop(k, None))
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+    return bus
 def _reduce_motion_env() -> str:
     # v0.91 (rename): the current name first; a user who still exports the legacy one
     # keeps its effect (see cozone.core.legacy_names).
@@ -101,10 +169,12 @@ class MotionPolicy(QObject):
                     pass
         if self._app is not None:
             try:
-                self._app.installEventFilter(self)
-                self._filter_installed = True
+                self._bus = _get_app_motion_bus(self._app)
+                self._filter_installed = self._bus.subscribe(self)
             except (AttributeError, RuntimeError, TypeError):
-                pass
+                self._bus = None
+        else:
+            self._bus = None
         self._reduced = self._effective_reduced()
 
     @property
@@ -165,10 +235,14 @@ class MotionPolicy(QObject):
             self.changed.emit()
 
     def eventFilter(self, obj, event):  # noqa: N802
-        if (not self._closed and obj is self._app and event.type() == QEvent.DynamicPropertyChange
-                and bytes(event.propertyName()) == _FORCE_PROPERTY.encode("ascii")):
+        if (
+            obj is self._app
+            and not self._closed
+            and event.type() == _DYN_PROP_CHANGE
+            and bytes(event.propertyName()) == _FORCE_PROPERTY_BYTES
+        ):
             self.refresh()
-        return super().eventFilter(obj, event)
+        return False
 
     def close(self) -> None:
         """Detach only this policy's observers; never delete shared Qt hints."""
@@ -183,10 +257,15 @@ class MotionPolicy(QObject):
                 pass
         self._connections.clear()
         if self._filter_installed:
-            try:
-                self._app.removeEventFilter(self)
-            except (AttributeError, RuntimeError, TypeError):
-                pass
+            bus = getattr(self, "_bus", None)
+            if bus is not None:
+                bus.unsubscribe(self)
+                self._bus = None
+            else:
+                try:
+                    self._app.removeEventFilter(self)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
             self._filter_installed = False
         # Retain the wrapper references through QObject teardown, including when
         # close() is called before the QApplication exits.

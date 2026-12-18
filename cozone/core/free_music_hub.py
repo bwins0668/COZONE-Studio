@@ -3525,7 +3525,7 @@ class FreeMusicHub:
             or type(self)._resolve_live_clusters is not FreeMusicHub._resolve_live_clusters
         ):
             return True
-        mod = _load_live_clusters_module()
+        mod = sys.modules.get("cozone.core.music_live_clusters")
         if mod is not None:
             fn = getattr(mod, "resolve_via_live_lossless_clusters", None)
             if callable(fn) and (
@@ -3547,7 +3547,7 @@ class FreeMusicHub:
             or type(self)._resolve_universal_fallback is not FreeMusicHub._resolve_universal_fallback
         ):
             return True
-        mod = _load_ytdlp_fallback_module()
+        mod = sys.modules.get("cozone.core.music_ytdlp_fallback")
         if mod is not None:
             fn = getattr(mod, "resolve_via_universal_fallback", None)
             if callable(fn) and (

@@ -6,6 +6,8 @@ completely import-clean and headless-testable.
 """
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import html as _html
@@ -17,6 +19,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
+import weakref
 import xml.etree.ElementTree as _ET
 
 from .live_catalog import PublicHTTPURLError, validate_public_http_url
@@ -537,6 +540,38 @@ _SETTINGS_CACHE_LOCK = threading.Lock()
 _SETTINGS_CACHE_KEY: tuple[int, str, int, int] | None = None
 _SETTINGS_CACHE_OBJ: Any = None
 _HTTP_TLS = threading.local()
+_MAX_HTTP_SESSIONS = 64
+_HTTP_SESSIONS_LOCK = threading.Lock()
+_HTTP_SESSIONS: OrderedDict[int, tuple[weakref.ref[threading.Thread], Any]] = OrderedDict()
+
+
+def _close_vhub_session_quietly(sess: Any) -> None:
+    if sess is None:
+        return
+    try:
+        setattr(sess, "_vhub_closed", True)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        sess.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def close_all_vhub_http_sessions() -> int:
+    """Close and forget all tracked thread-local vhub HTTP sessions (registered via atexit)."""
+    with _HTTP_SESSIONS_LOCK:
+        sessions = [sess for _, sess in _HTTP_SESSIONS.values()]
+        _HTTP_SESSIONS.clear()
+    cur = getattr(_HTTP_TLS, "session", None)
+    if cur is not None:
+        _HTTP_TLS.session = None
+    for sess in sessions:
+        _close_vhub_session_quietly(sess)
+    return len(sessions)
+
+
+atexit.register(close_all_vhub_http_sessions)
 
 
 def get_vhub_proxy_url() -> str:
@@ -572,18 +607,46 @@ def get_vhub_proxy_url() -> str:
 
 
 def get_vhub_http_session() -> Any:
-    """Return a shared thread-local keep-alive ``requests.Session`` (pool size 24)."""
+    """Return a shared thread-local keep-alive ``requests.Session`` (pool size 24), with bounded lifecycle cleanup."""
     sess = getattr(_HTTP_TLS, "session", None)
-    if sess is None:
-        import requests
-        from requests.adapters import HTTPAdapter
+    if sess is not None and not getattr(sess, "_vhub_closed", False):
+        return sess
+    import requests
+    from requests.adapters import HTTPAdapter
 
-        sess = requests.Session()
-        sess.trust_env = False
-        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
-        _HTTP_TLS.session = sess
+    sess = requests.Session()
+    sess.trust_env = False
+    adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    _HTTP_TLS.session = sess
+
+    cur_thread = threading.current_thread()
+    tid = threading.get_ident()
+    to_close: list[Any] = []
+    with _HTTP_SESSIONS_LOCK:
+        # Prune exited threads so short-lived ThreadPoolExecutor workers never leak sessions.
+        dead_keys = []
+        for k, (tref, old_sess) in _HTTP_SESSIONS.items():
+            t = tref()
+            if t is None or not t.is_alive():
+                dead_keys.append(k)
+        for k in dead_keys:
+            _, old_sess = _HTTP_SESSIONS.pop(k)
+            to_close.append(old_sess)
+
+        prev = _HTTP_SESSIONS.pop(tid, None)
+        if prev is not None and prev[1] is not sess:
+            to_close.append(prev[1])
+
+        _HTTP_SESSIONS[tid] = (weakref.ref(cur_thread), sess)
+        while len(_HTTP_SESSIONS) > _MAX_HTTP_SESSIONS:
+            _, (_, evicted_sess) = _HTTP_SESSIONS.popitem(last=False)
+            if evicted_sess is not sess:
+                to_close.append(evicted_sess)
+
+    for old_sess in to_close:
+        _close_vhub_session_quietly(old_sess)
     return sess
 
 

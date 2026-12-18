@@ -116,25 +116,19 @@ def test_region_naming_contract_and_normalize_region_name(example_dns):
     assert parsed[0].country == "香港"
 
 
-def test_macau_official_web_fallback_prepended_in_load_source(monkeypatch):
-    assert hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
-    mo_channels = live_catalog.MACAU_OFFICIAL_CHANNELS
-    assert len(mo_channels) >= 2
-    assert all(ch.source_type == "official_web" and ch.country == "澳门" for ch in mo_channels)
-    urls = {ch.url for ch in mo_channels}
-    assert any("tdm.com.mo" in u for u in urls)
-    assert any("lotustv.cc" in u for u in urls)
+def test_macau_pure_native_fallback_in_load_source(monkeypatch):
+    assert not hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
 
-    # Even if upstream M3U fetch fails, load_source("mo") still returns Macau official_web entries
+    # Even if upstream M3U fetch fails, load_source("mo") still returns pure-native Macau HLS seeds
     def fail_fetch(*_a, **_kw):
         raise OSError("offline")
 
     monkeypatch.setattr(live_catalog, "fetch_document", fail_fetch)
     mo_source = next(s for s in live_catalog.GLOBAL_PUBLIC_SOURCES if s.key == "mo")
     loaded = live_catalog.load_source(mo_source)
-    assert len(loaded) >= len(mo_channels)
-    assert loaded[0].source_type == "official_web"
-    assert loaded[0].country == "澳门"
+    assert len(loaded) >= 4
+    assert all(ch.source_type in {"hls", "stream", "youtube_live"} for ch in loaded)
+    assert all(ch.country == "澳门" for ch in loaded)
 
 
 # ---------------------------------------------------------------------------

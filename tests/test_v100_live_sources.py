@@ -26,8 +26,6 @@ from cozone.core import live_catalog, live_epg
 from cozone.core.live_catalog import (
     FEATURED_LIVE_CHANNELS,
     GLOBAL_PUBLIC_SOURCES,
-    JAPAN_OFFICIAL_CHANNELS,
-    MACAU_OFFICIAL_CHANNELS,
     MAINLAND_VERIFIED_CHANNELS,
     RADIO_COMPANION_CHANNELS,
     REGIONAL_VERIFIED_CHANNELS,
@@ -115,10 +113,6 @@ def _all_builtin_channels() -> list[tuple[str, LiveChannel]]:
         items.append(("featured", ch))
     for ch in RADIO_COMPANION_CHANNELS:
         items.append(("radio", ch))
-    for ch in MACAU_OFFICIAL_CHANNELS:
-        items.append(("macau_official", ch))
-    for ch in JAPAN_OFFICIAL_CHANNELS:
-        items.append(("japan_official", ch))
     return items
 
 
@@ -134,8 +128,8 @@ def test_regional_channel_inventories_and_dead_url_purge() -> None:
         "hk": 22,
         "mo": 4,
         "kr": 30,
-        "sg": 10,
-        "my": 8,
+        "sg": 9,
+        "my": 6,
         "us": 28,
         "gb": 26,
         "eu": 28,
@@ -151,12 +145,13 @@ def test_regional_channel_inventories_and_dead_url_purge() -> None:
     assert len(MAINLAND_VERIFIED_CHANNELS) >= 50
     assert len(FEATURED_LIVE_CHANNELS) >= 60
     assert len(RADIO_COMPANION_CHANNELS) >= 16
-    assert len(JAPAN_OFFICIAL_CHANNELS) == 4
-    assert len(MACAU_OFFICIAL_CHANNELS) >= 3
+    assert not hasattr(live_catalog, "JAPAN_OFFICIAL_CHANNELS")
+    assert not hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
 
     all_entries = _all_builtin_channels()
     seen_keys: set[str] = set()
     for pool_name, ch in all_entries:
+        assert ch.source_type in {"hls", "stream", "youtube_live"}, f"Non-native source_type on {ch.key}: {ch.source_type}"
         assert ch.key and ch.key not in seen_keys, f"Duplicate channel key {ch.key!r} in {pool_name}"
         seen_keys.add(ch.key)
         assert validate_public_http_url(ch.url, resolve_dns=False) == ch.url

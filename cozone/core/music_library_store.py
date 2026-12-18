@@ -8,7 +8,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import random
 import re
 import secrets
 import sqlite3
@@ -21,32 +20,28 @@ import weakref
 
 from . import cue_sheet as _cue_sheet
 from . import settings as _settings
-from .durable import quarantine_corrupt_sqlite
+from . import sqlite_base as _sqlite_base
 from .live_ffmpeg_bridge import resolve_ffmpeg_exe
 
 _log = logging.getLogger("cozone.music_library_store")
 
-SQLITE_BUSY_TIMEOUT_MS = 5000
-_LOCK_RETRY_TIMEOUT_SEC = 5.0
+SQLITE_BUSY_TIMEOUT_MS = _sqlite_base.DEFAULT_BUSY_TIMEOUT_MS
+_LOCK_RETRY_TIMEOUT_SEC = _sqlite_base.DEFAULT_LOCK_RETRY_TIMEOUT_SEC
 _T = TypeVar("_T")
 
 _MUSIC_STORES_LOCK = threading.Lock()
 _LIVE_MUSIC_STORES: weakref.WeakSet[MusicLibraryStore] = weakref.WeakSet()
 
-_MUSIC_DB_INIT_LOCKS_GUARD = threading.Lock()
-_MUSIC_DB_INIT_LOCKS: dict[str, threading.RLock] = {}
-
-
-def _music_db_init_lock(db_path: Path) -> threading.RLock:
-    key = os.path.normcase(os.path.abspath(str(db_path)))
-    with _MUSIC_DB_INIT_LOCKS_GUARD:
-        lock = _MUSIC_DB_INIT_LOCKS.get(key)
-        if lock is None:
-            if len(_MUSIC_DB_INIT_LOCKS) > 512:
-                _MUSIC_DB_INIT_LOCKS.clear()
-            lock = threading.RLock()
-            _MUSIC_DB_INIT_LOCKS[key] = lock
-        return lock
+_SQLITE_MAGIC = _sqlite_base.SQLITE_MAGIC
+_music_db_init_lock = _sqlite_base.get_db_init_lock
+_is_locked_sqlite_error = _sqlite_base.is_locked_sqlite_error
+_is_corrupt_sqlite_error = _sqlite_base.is_corrupt_sqlite_error
+_exec = _sqlite_base.exec_sql
+_query_one = _sqlite_base.query_one
+_query_all = _sqlite_base.query_all
+_has_invalid_sqlite_header = _sqlite_base.has_invalid_sqlite_header
+_abort_corrupt_conn = _sqlite_base.abort_corrupt_conn
+_close_healthy_conn = _sqlite_base.close_healthy_conn
 
 
 def _close_all_music_stores() -> None:
@@ -62,162 +57,8 @@ def _close_all_music_stores() -> None:
 atexit.register(_close_all_music_stores)
 
 
-def _is_locked_sqlite_error(exc: BaseException) -> bool:
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-        return True
-    msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
-
-
-def _is_corrupt_sqlite_error(exc: BaseException) -> bool:
-    if not isinstance(exc, sqlite3.DatabaseError):
-        return False
-    if _is_locked_sqlite_error(exc):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-        return True
-    msg = str(exc).lower()
-    return any(
-        token in msg
-        for token in (
-            "file is not a database",
-            "database disk image is malformed",
-            "malformed database schema",
-            "corrupt",
-            "not a database",
-        )
-    )
-
-
-def _exec(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> None:
-    cur = conn.execute(sql, params)
-    try:
-        cur.fetchall()
-    finally:
-        cur.close()
-
-
-def _query_one(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> sqlite3.Row | None:
-    cur = conn.execute(sql, params)
-    try:
-        return cur.fetchone()
-    finally:
-        cur.close()
-
-
-def _query_all(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> list[sqlite3.Row]:
-    cur = conn.execute(sql, params)
-    try:
-        return cur.fetchall()
-    finally:
-        cur.close()
-
-
-_SQLITE_MAGIC = b"SQLite format 3\x00"
-
-
-def _has_invalid_sqlite_header(db_path: Path) -> str | None:
-    """Return a corruption reason if ``db_path`` is a non-empty file without a valid 100-byte SQLite header."""
-    try:
-        if not db_path.is_file():
-            return None
-        st = db_path.stat()
-        if st.st_size == 0:
-            return None
-        if st.st_size < 100:
-            return "file is not a database (truncated SQLite header)"
-        with db_path.open("rb") as fh:
-            head = fh.read(16)
-        if head != _SQLITE_MAGIC:
-            return "file is not a database"
-    except OSError:
-        return None
-    return None
-
-
-def _abort_corrupt_conn(conn: sqlite3.Connection | None, db_path: Path | None = None) -> None:
-    if conn is None:
-        return
-    held_sides: list[tuple[Path, Path]] = []
-    if db_path is not None:
-        for suf in ("-wal", "-shm", "-journal"):
-            side = Path(f"{db_path}{suf}")
-            hold = Path(f"{db_path}{suf}.{os.getpid()}.{threading.get_ident()}.hold")
-            try:
-                if side.is_file():
-                    with side.open("rb") as rfh, hold.open("wb") as wfh:
-                        wfh.write(rfh.read(64 * 1024 * 1024))
-                    held_sides.append((side, hold))
-            except OSError:
-                try:
-                    hold.unlink(missing_ok=True)
-                except OSError:
-                    pass
-    try:
-        if conn.in_transaction:
-            conn.rollback()
-    except Exception:
-        pass
-    try:
-        _exec(conn, "PRAGMA mmap_size=0")
-    except Exception:
-        pass
-    try:
-        conn.close()
-    except Exception:
-        pass
-    for side, hold in held_sides:
-        try:
-            if not os.path.lexists(side) and os.path.lexists(hold):
-                os.replace(hold, side)
-            else:
-                hold.unlink(missing_ok=True)
-        except OSError:
-            try:
-                hold.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def _close_healthy_conn(conn: sqlite3.Connection | None) -> None:
-    if conn is None:
-        return
-    try:
-        if conn.in_transaction:
-            conn.rollback()
-    except Exception:
-        pass
-    for sql in ("PRAGMA busy_timeout=100", "PRAGMA mmap_size=0", "PRAGMA wal_checkpoint(TRUNCATE)"):
-        try:
-            _exec(conn, sql)
-        except Exception:
-            pass
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
 def _retry_locked_op(conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-    deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT_SEC
-    delay = 0.004
-    while True:
-        try:
-            return fn(conn)
-        except sqlite3.OperationalError as exc:
-            if conn.in_transaction:
-                try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-            if not _is_locked_sqlite_error(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(delay * (0.75 + 0.5 * random.random()))
-            delay = min(delay * 1.6, 0.05)
+    return _sqlite_base.retry_locked_op(conn, fn, timeout_sec=_LOCK_RETRY_TIMEOUT_SEC)
 
 AUDIO_EXTENSIONS: frozenset[str] = frozenset(
     {".flac", ".wav", ".dsf", ".dff", ".ape", ".alac", ".m4a", ".mp3", ".ogg", ".opus", ".aiff", ".aif"}
@@ -628,10 +469,11 @@ class MusicLibraryStore:
 
     @staticmethod
     def _configure_and_create_schema(conn: sqlite3.Connection) -> None:
-        _exec(conn, f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-        _retry_locked_op(conn, lambda c: _exec(c, "PRAGMA journal_mode=WAL"))
-        _exec(conn, "PRAGMA synchronous=NORMAL")
-        _exec(conn, "PRAGMA temp_store=MEMORY")
+        _sqlite_base.configure_sqlite_pragmas(
+            conn,
+            busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS,
+            retry_timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+        )
 
         chk = _retry_locked_op(conn, lambda c: _query_one(c, "PRAGMA quick_check(1)"))
         if chk is None or str(chk[0]).strip().lower() != "ok":
@@ -822,7 +664,7 @@ class MusicLibraryStore:
         _retry_locked_op(conn, _create_tables)
 
     def _quarantine_and_log_locked(self, exc: BaseException) -> Path | None:
-        quarantined = quarantine_corrupt_sqlite(self.db_path)
+        quarantined = _sqlite_base.quarantine_corrupt_db(self.db_path, style="bak")
         self.last_quarantined_path = quarantined
         if quarantined is not None:
             _log.warning(
@@ -874,46 +716,19 @@ class MusicLibraryStore:
                 raise exc
             self._ensure_conn_locked()
 
+    def _reset_conn_locked(self) -> None:
+        self._conn = None
+
     def _run_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        with self._lock:
-            healed = False
-            deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT_SEC
-            delay = 0.004
-            while True:
-                conn = self._ensure_conn_locked()
-                try:
-                    return fn(conn)
-                except sqlite3.ProgrammingError as exc:
-                    if "closed" in str(exc).lower() and not self._closed:
-                        self._conn = None
-                        continue
-                    raise
-                except sqlite3.OperationalError as exc:
-                    if conn.in_transaction:
-                        try:
-                            conn.rollback()
-                        except sqlite3.Error:
-                            pass
-                    if _is_locked_sqlite_error(exc) and time.monotonic() < deadline:
-                        time.sleep(delay * (0.75 + 0.5 * random.random()))
-                        delay = min(delay * 1.6, 0.05)
-                        continue
-                    if not healed and _is_corrupt_sqlite_error(exc):
-                        healed = True
-                        self._heal_corrupt_locked(exc)
-                        continue
-                    raise
-                except sqlite3.DatabaseError as exc:
-                    if conn.in_transaction:
-                        try:
-                            conn.rollback()
-                        except sqlite3.Error:
-                            pass
-                    if not healed and _is_corrupt_sqlite_error(exc):
-                        healed = True
-                        self._heal_corrupt_locked(exc)
-                        continue
-                    raise
+        return _sqlite_base.run_with_lock_retry(
+            self._lock,
+            self._ensure_conn_locked,
+            fn,
+            is_closed=lambda: self._closed,
+            reset_conn=self._reset_conn_locked,
+            heal_corrupt=self._heal_corrupt_locked,
+            timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+        )
 
     def _init_schema(self) -> None:
         with self._lock:

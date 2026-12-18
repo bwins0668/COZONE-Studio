@@ -474,13 +474,20 @@ class CinemaSourcesPanel(QWidget):
         add_card.hide()
         root.addWidget(add_card)
 
-        self._render_table()
+        self._table_rendered_once = False
+        self._table_theme_dirty = False
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
 
     @property
     def is_batch_probing(self) -> bool:
         return bool(self._batch_probing)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if getattr(self, "_table_theme_dirty", False) and not getattr(self, "_shut", False):
+            self._table_theme_dirty = False
+            self._render_table()
 
     def apply_theme(self, *_args) -> None:
         if getattr(self, "_shut", False):
@@ -497,6 +504,18 @@ class CinemaSourcesPanel(QWidget):
                 f"color: {pal['empty_fg'].name()}; background: {pal['card2'].name()}; "
                 f"border: 1px solid {pal['border'].name()}; border-radius: 8px; padding: 8px 12px;"
             )
+            win = self.window()
+            if (
+                self._table_rendered_once
+                and not self.isVisible()
+                and win is not None
+                and win is not self
+                and win.isVisible()
+            ):
+                self._table_theme_dirty = True
+                return
+            self._table_theme_dirty = False
+            self._table_rendered_once = True
             self._render_table()
         except RuntimeError:
             unbind = getattr(self, "_unbind_theme", None)

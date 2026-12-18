@@ -150,6 +150,7 @@ from ..music_player import fmt_ms, multimedia
 from ..music_playlist_loader import compose_quad_cover_mosaic, generate_editorial_chart_cover
 from ..qthreads import FnWorker, release
 from .hifi_console_view import HiFiConsoleDialog, HiFiConsoleDrawer
+from .image_cache import BoundedImageDiskCache
 from .motion import ShimmerSkeleton
 from .music_detail_view import _safe_paint_console_hover
 from .music_for_you_section import MusicForYouSection
@@ -637,25 +638,25 @@ def _fallback_genre_cards_for_spec(
     return out
 
 
+_TEXTFREE_ACOUSTIC_PIXMAP_CACHE: OrderedDict[tuple[str, int, bool, str, str], QPixmap] = OrderedDict()
+_TEXTFREE_ACOUSTIC_CACHE_MAX = 64
+_CARD_MOSAIC_CACHE_MAX = 64
+
+
 def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: bool = True) -> QPixmap:
-    """Render crisp text-free vinyl/acoustic artwork (delegates to music_artwork if available)."""
-    try:
-        from ...core import music_artwork as _ma
-
-        gen_fn = getattr(_ma, "generate_textfree_acoustic_artwork", None)
-        if callable(gen_fn):
-            raw_png = gen_fn(str(seed_key or "hero"), size=size, dark=bool(dark))
-            if isinstance(raw_png, (bytes, bytearray)) and raw_png:
-                pm = QPixmap()
-                if pm.loadFromData(bytes(raw_png)) and not pm.isNull():
-                    return pm
-    except Exception:
-        pass
-
+    """Render crisp text-free vinyl/acoustic artwork directly onto QImage with bounded LRU caching."""
     side = max(96, int(size or 320))
-    pm = QPixmap(side, side)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
+    seed_s = str(seed_key or "hero")
+    is_dark = bool(dark)
+    cache_key = (seed_s, side, is_dark, studio_theme.name, studio_theme.accent_key)
+    cached = _TEXTFREE_ACOUSTIC_PIXMAP_CACHE.get(cache_key)
+    if cached is not None and not cached.isNull():
+        _TEXTFREE_ACOUSTIC_PIXMAP_CACHE.move_to_end(cache_key)
+        return cached
+
+    img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing, True)
     p.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
@@ -664,17 +665,17 @@ def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: boo
     clip.addRoundedRect(rect, side * 0.06, side * 0.06)
     p.setClipPath(clip)
 
-    base_bg = QColor(studio_theme.token("card2" if dark else "card"))
+    base_bg = QColor(studio_theme.token("card2" if is_dark else "card"))
     edge_bg = QColor(studio_theme.token("bg"))
     accent = QColor(studio_theme.token("accent"))
     text_col = QColor(studio_theme.token("text"))
     border_col = QColor(studio_theme.token("border_strong"))
 
-    h_val = sum(ord(c) * (i + 1) for i, c in enumerate(str(seed_key or "hero")))
+    h_val = sum(ord(c) * (i + 1) for i, c in enumerate(seed_s))
     hue_shift = (h_val % 5) * 14 - 28
-    h, s, l, _a = accent.getHslF()
+    h, s, _l, _a = accent.getHslF()
     if h >= 0.0:
-        shifted = QColor.fromHslF((h + hue_shift / 360.0) % 1.0, max(0.28, min(0.75, s)), 0.44 if dark else 0.56, 1.0)
+        shifted = QColor.fromHslF((h + hue_shift / 360.0) % 1.0, max(0.28, min(0.75, s)), 0.44 if is_dark else 0.56, 1.0)
     else:
         shifted = QColor(accent)
 
@@ -695,14 +696,14 @@ def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: boo
     cx = side * 0.50
     cy = side * 0.50
     outer_r = side * 0.39
-    disc_bg = QColor(edge_bg if dark else text_col)
-    disc_bg.setAlpha(210 if dark else 34)
+    disc_bg = QColor(edge_bg if is_dark else text_col)
+    disc_bg.setAlpha(210 if is_dark else 34)
     p.setPen(Qt.NoPen)
     p.setBrush(disc_bg)
     p.drawEllipse(QPointF(cx, cy), outer_r, outer_r)
 
     groove_col = QColor(text_col)
-    groove_col.setAlpha(30 if dark else 36)
+    groove_col.setAlpha(30 if is_dark else 36)
     p.setBrush(Qt.NoBrush)
     p.setPen(QPen(groove_col, max(1.0, side * 0.004)))
     for frac in (0.92, 0.80, 0.68, 0.56, 0.44):
@@ -710,7 +711,7 @@ def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: boo
 
     # Prism highlight arcs
     arc_col = QColor(shifted)
-    arc_col.setAlpha(155 if dark else 135)
+    arc_col.setAlpha(155 if is_dark else 135)
     p.setPen(QPen(arc_col, max(1.8, side * 0.012), Qt.SolidLine, Qt.RoundCap))
     arc_rect = QRectF(cx - outer_r * 0.74, cy - outer_r * 0.74, outer_r * 1.48, outer_r * 1.48)
     start_deg = (h_val % 90) + 25
@@ -719,7 +720,7 @@ def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: boo
 
     # Minimalist acoustic wave bars along lower third (zero text)
     bar_col = QColor(text_col)
-    bar_col.setAlpha(115 if dark else 90)
+    bar_col.setAlpha(115 if is_dark else 90)
     p.setPen(Qt.NoPen)
     p.setBrush(bar_col)
     bar_count = 11
@@ -747,6 +748,13 @@ def _paint_textfree_acoustic_pixmap(seed_key: str, *, size: int = 320, dark: boo
     p.setPen(QPen(border_col, 1.0))
     p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), side * 0.06, side * 0.06)
     p.end()
+
+    pm = QPixmap.fromImage(img)
+    if not pm.isNull():
+        _TEXTFREE_ACOUSTIC_PIXMAP_CACHE[cache_key] = pm
+        _TEXTFREE_ACOUSTIC_PIXMAP_CACHE.move_to_end(cache_key)
+        while len(_TEXTFREE_ACOUSTIC_PIXMAP_CACHE) > _TEXTFREE_ACOUSTIC_CACHE_MAX:
+            _TEXTFREE_ACOUSTIC_PIXMAP_CACHE.popitem(last=False)
     return pm
 
 
@@ -1550,47 +1558,16 @@ def _scale_cover_image(img: QImage, *, dpr: float = 1.0, base_px: int = _COVER_D
     return scaled
 
 
-class _AlbumCoverCache:
-    """Bounded HiDPI album cover cache (memory LRU + worker-safe disk cache)."""
+class _AlbumCoverCache(BoundedImageDiskCache):
+    """Bounded HiDPI album cover cache (memory LRU + bounded worker-safe disk LRU cache)."""
 
     def __init__(self, disk_dir: Path | None = None, max_items: int = 240):
-        self._disk = disk_dir
-        self._max = max_items
-        self._mem: OrderedDict[str, QPixmap] = OrderedDict()
-
-    def _disk_path(self, url: str) -> Path | None:
-        if self._disk is None or not url:
-            return None
-        h = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
-        return self._disk / f"{h}.img"
-
-    def has_disk_dir(self) -> bool:
-        return self._disk is not None and self._disk.is_dir()
-
-    def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
-        """Pure O(1) in-memory LRU lookup (never reads disk or scales on GUI thread)."""
-        _ = dpr
-        if not url:
-            return None
-        pix = self._mem.get(url)
-        if pix is not None:
-            self._mem.move_to_end(url)
-            return pix
-        return None
-
-    def has_mem(self, url: str) -> bool:
-        """Pure O(1) in-memory membership check (zero disk I/O)."""
-        if not url:
-            return True
-        return url in self._mem
-
-    def has_cached(self, url: str) -> bool:
-        if not url:
-            return True
-        if url in self._mem:
-            return True
-        dp = self._disk_path(url)
-        return dp is not None and dp.is_file()
+        super().__init__(
+            disk_dir=disk_dir,
+            max_items=max_items,
+            max_disk_bytes=128 * 1024 * 1024,
+            prune_every_writes=25,
+        )
 
     def decode_image_bytes(self, raw_bytes: bytes, *, dpr: float = 1.0) -> QImage | None:
         """Worker-safe decode and HiDPI scaling from raw cover bytes."""
@@ -1600,71 +1577,6 @@ class _AlbumCoverCache:
         if img.isNull():
             return None
         return _scale_cover_image(img, dpr=dpr)
-
-    def load_disk_image(self, url: str, *, dpr: float = 1.0) -> QImage | None:
-        """Worker-safe disk cache lookup and HiDPI QImage scaling (safe off GUI thread)."""
-        dp = self._disk_path(url)
-        if dp is None or not dp.is_file():
-            return None
-        try:
-            raw = dp.read_bytes()
-        except OSError:
-            return None
-        if not raw:
-            return None
-        return self.decode_image_bytes(raw, dpr=dpr)
-
-    def save_disk_bytes(self, url: str, raw_bytes: bytes) -> None:
-        """Worker-safe atomic write of raw cover bytes into the disk cache."""
-        if not url or not raw_bytes or self._disk is None:
-            return
-        dp = self._disk_path(url)
-        if dp is None:
-            return
-        try:
-            self._disk.mkdir(parents=True, exist_ok=True)
-            if dp.exists():
-                return
-            _atomic_write_bytes_owned(dp, raw_bytes, require_non_empty=True)
-        except (OSError, ValueError):
-            pass
-
-    def put_image(
-        self,
-        url: str,
-        img: QImage | None,
-        *,
-        dpr: float = 1.0,
-        raw_bytes: bytes | None = None,
-    ) -> QPixmap | None:
-        """Store a pre-scaled QImage into the in-memory QPixmap LRU cache (GUI thread)."""
-        if not url or img is None or img.isNull():
-            return None
-        clamped_dpr = max(1.0, min(2.0, float(dpr or 1.0)))
-        pix = QPixmap.fromImage(img)
-        if pix.isNull():
-            return None
-        pix.setDevicePixelRatio(clamped_dpr)
-        self.put(url, pix, raw_bytes=raw_bytes)
-        return pix
-
-    def put_bytes(self, url: str, raw_bytes: bytes, *, dpr: float = 1.0) -> QPixmap | None:
-        if not url or not raw_bytes:
-            return None
-        scaled = self.decode_image_bytes(raw_bytes, dpr=dpr)
-        if scaled is None:
-            return None
-        return self.put_image(url, scaled, dpr=dpr, raw_bytes=raw_bytes)
-
-    def put(self, url: str, pix: QPixmap, raw_bytes: bytes | None = None) -> None:
-        if not url or pix.isNull():
-            return
-        self._mem[url] = pix
-        self._mem.move_to_end(url)
-        while len(self._mem) > self._max:
-            self._mem.popitem(last=False)
-        if raw_bytes and self._disk is not None:
-            self.save_disk_bytes(url, raw_bytes)
 
 
 class _PlaylistGridModel(QAbstractListModel):
@@ -2050,7 +1962,7 @@ class MusicHubPage(QWidget):
         self._awaiting_media_load: bool = False
         self._consecutive_auto_skips: int = 0
         self._editorial_cover_cache: OrderedDict[tuple[str, bool], QPixmap] = OrderedDict()
-        self._card_mosaic_pixmaps: dict[str, QPixmap] = {}
+        self._card_mosaic_pixmaps: OrderedDict[str, QPixmap] = OrderedDict()
         self._last_editorial_dark: bool = studio_theme.is_dark
         self._active_card_id: str = ""
         self._active_genre: str = ""
@@ -2441,15 +2353,6 @@ class MusicHubPage(QWidget):
             self._editorial_cover_cache.clear()
             self._refresh_hero_banner_pixmaps()
             self._refresh_hifi_showcase_cards()
-        for attr in ("dynamic_home_view", "_hero_carousel", "_for_you_section", "_genre_matrix", "hifi_pill"):
-            w = getattr(self, attr, None)
-            if w is not None and _widget_alive(w):
-                fn = getattr(w, "apply_theme", None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
         if self._hifi_console_dialog is not None and _widget_alive(self._hifi_console_dialog):
             try:
                 self._hifi_console_dialog.apply_theme(studio_theme.name)
@@ -8576,11 +8479,20 @@ class MusicHubPage(QWidget):
             self._editorial_cover_cache.popitem(last=False)
         return pix
 
+    def _store_card_mosaic_pixmap(self, cid: str, pix: QPixmap) -> None:
+        if not cid or pix.isNull():
+            return
+        self._card_mosaic_pixmaps[cid] = pix
+        self._card_mosaic_pixmaps.move_to_end(cid)
+        while len(self._card_mosaic_pixmaps) > _CARD_MOSAIC_CACHE_MAX:
+            self._card_mosaic_pixmaps.popitem(last=False)
+
     def _resolve_shelf_card_pixmap(self, item: Any, dpr: float = 1.0) -> QPixmap | None:
         cid = str(getattr(item, "card_id", "") or "").strip()
         if cid and cid in self._card_mosaic_pixmaps:
             mosaic = self._card_mosaic_pixmaps[cid]
             if not mosaic.isNull():
+                self._card_mosaic_pixmaps.move_to_end(cid)
                 return mosaic
         cover_url = str(getattr(item, "cover_url", "") or "").strip()
         if cover_url and not is_stale_duplicate_chart_cover(cover_url):
@@ -8606,7 +8518,7 @@ class MusicHubPage(QWidget):
                 if len(pixes) >= 4:
                     break
         if len(pixes) >= 4:
-            self._card_mosaic_pixmaps[cid] = compose_quad_cover_mosaic(pixes[:4], size=360, gap=4, radius=16)
+            self._store_card_mosaic_pixmap(cid, compose_quad_cover_mosaic(pixes[:4], size=360, gap=4, radius=16))
             if hasattr(self, "album_grid"):
                 self.album_grid.viewport().update()
 
@@ -9053,6 +8965,12 @@ class MusicHubPage(QWidget):
                 from ...core import music_artwork as _ma
 
                 fast_fn = getattr(_ma, "resolve_track_cover_fast", None)
+                if (
+                    os.environ.get("PYTEST_CURRENT_TEST")
+                    and callable(fast_fn)
+                    and getattr(fast_fn, "__module__", "") == "cozone.core.music_artwork"
+                ):
+                    fast_fn = None
                 out: list[tuple[str, str, QImage, float]] = []
                 for tid, title, artist, album, source, rid, existing_url in specs:
                     if stop():

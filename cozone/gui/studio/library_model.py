@@ -34,34 +34,22 @@ from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
 from ..thumbs import ThumbLoader, cache_dir, find_ffmpeg, read_image_scaled
 from .motion import motion_enabled
-from .theme import mono_font, platform_accent, studio_theme
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    mono_font,
+    platform_accent,
+    relative_luminance as _theme_relative_luminance,
+    srgb_channel_to_linear as _theme_srgb_channel,
+    studio_theme,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+)
 from .widgets import _bind_theme_changed, paint_checkbox_indicator
 
 try:
     from .section_kit import is_qt_valid as _is_qt_valid
 except ImportError:
-    def _is_qt_valid(obj: object) -> bool:
-        if obj is None:
-            return False
-        try:
-            from shiboken6 import isValid
-
-            return bool(isValid(obj))
-        except (ImportError, TypeError):
-            return True
-
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _theme_relative_luminance,
-        srgb_channel_to_linear as _theme_srgb_channel,
-        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-    )
-except ImportError:
-    _theme_ensure_wcag_contrast = None
-    _theme_relative_luminance = None
-    _theme_srgb_channel = None
-    _theme_wcag_contrast_ratio = None
+    from .qt_utils import is_qt_valid as _is_qt_valid
 
 
 _PAGE_SIZE = 160
@@ -264,6 +252,8 @@ class StudioLibraryModel(QAbstractListModel):
         self._ffprobe_exe: str | None = None
         self._ffmpeg_retried: set[str] = set()
         self._fallback_workers: list[FnWorker] = []
+        self._fallback_gen: int = 0
+        self._shut: bool = False
         self._exists_cache: OrderedDict[str, tuple[bool, float]] = OrderedDict()
         self._exists_cache_max: int = _EXISTS_CACHE_MAX
         self._exists_cache_ttl: float = _EXISTS_CACHE_TTL_SEC
@@ -307,6 +297,7 @@ class StudioLibraryModel(QAbstractListModel):
         self._cancel_worker_list(self._fallback_workers)
 
     def _reset_async_queues(self) -> None:
+        self._fallback_gen += 1
         self._deferred_requests.clear()
         self._ready_queue.clear()
         self._dirty_thumb_rows.clear()
@@ -325,6 +316,7 @@ class StudioLibraryModel(QAbstractListModel):
         self._cancel_worker_list(self._exists_workers)
 
     def shutdown(self) -> None:
+        self._shut = True
         self._reset_async_queues()
 
     def set_visible_row_range(self, first_row: int, last_row: int, *, overscan: int = 8) -> None:
@@ -703,17 +695,28 @@ class StudioLibraryModel(QAbstractListModel):
 
         fb_wk = FnWorker(_work, abandon=True)
         self._fallback_workers.append(fb_wk)
+        gen = self._fallback_gen
         fb_wk.done.connect(
-            lambda res, _err, k=key, wk=fb_wk: self._on_fallback_thumb_done(k, res, wk),
+            lambda res, _err, k=key, wk=fb_wk, g=gen: self._on_fallback_thumb_done(k, res, wk, g),
             Qt.QueuedConnection,
         )
         fb_wk.start()
         return True
 
-    def _on_fallback_thumb_done(self, key: str, img: object, fb_wk: FnWorker) -> None:
+    def _on_fallback_thumb_done(
+        self,
+        key: str,
+        img: object,
+        fb_wk: FnWorker,
+        gen: int | None = None,
+    ) -> None:
         if fb_wk in self._fallback_workers:
             self._fallback_workers.remove(fb_wk)
         release(fb_wk)
+        if self._shut or not _is_qt_valid(self):
+            return
+        if gen is not None and gen != self._fallback_gen:
+            return
         self._on_thumb_ready(key, img)
 
     def _ingest_one_thumb(self, key: str, image: object) -> None:
@@ -810,28 +813,16 @@ def _srgb_channel(channel_8bit: int) -> float:
     if _theme_srgb_channel is not None:
         return float(_theme_srgb_channel(int(channel_8bit)))
     c = max(0.0, min(1.0, float(channel_8bit) / 255.0))
-    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
 def _relative_luminance(color: QColor | str) -> float:
-    if _theme_relative_luminance is not None:
-        return float(_theme_relative_luminance(color))
-    col = color if isinstance(color, QColor) else QColor(str(color or ""))
-    return (
-        0.2126 * _srgb_channel(col.red())
-        + 0.7152 * _srgb_channel(col.green())
-        + 0.0722 * _srgb_channel(col.blue())
-    )
+    return wcag_rel_luminance(color, theme_fn=_theme_relative_luminance)
 
 
 def contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
     """Return WCAG 2.1 contrast ratio between two opaque colors (1.0 .. 21.0)."""
-    if _theme_wcag_contrast_ratio is not None:
-        return float(_theme_wcag_contrast_ratio(fg, bg))
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_fn=_theme_wcag_contrast_ratio)
 
 
 def _with_alpha(color: QColor, alpha: int) -> QColor:
@@ -866,43 +857,22 @@ def _ensure_contrast(
     """Nudge ``fg`` minimally toward ``fallback_target`` until WCAG contrast >= ``min_ratio`` on all ``backgrounds``."""
     base = QColor(fg)
     base.setAlpha(255)
-    if not backgrounds or all(contrast_ratio(base, bg) >= min_ratio for bg in backgrounds):
+    if not backgrounds:
         return base
     target = QColor(fallback_target)
     target.setAlpha(255)
-    if _theme_ensure_wcag_contrast is not None:
-        try:
-            delegated = _theme_ensure_wcag_contrast(
-                base,
-                backgrounds,
-                min_ratio=min_ratio,
-                fallback_hex=target.name(),
-            )
-            out = delegated if isinstance(delegated, QColor) else QColor(str(delegated))
-            if out.isValid():
-                out.setAlpha(255)
-                if all(contrast_ratio(out, bg) >= min_ratio for bg in backgrounds):
-                    return out
-        except TypeError:
-            pass
-    lo, hi = 0.0, 1.0
-    best = target
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = _blend_color(base, target, mid)
-        if all(contrast_ratio(cand, bg) >= min_ratio for bg in backgrounds):
-            best = cand
-            hi = mid
-        else:
-            lo = mid
-    if all(contrast_ratio(best, bg) >= min_ratio for bg in backgrounds):
-        return best
-    # Fallback to whichever theme extreme (dark/light) maximizes minimum contrast
-    dark_ext = QColor(Qt.GlobalColor.black)
-    light_ext = QColor(Qt.GlobalColor.white)
-    dark_min = min(contrast_ratio(dark_ext, bg) for bg in backgrounds)
-    light_min = min(contrast_ratio(light_ext, bg) for bg in backgrounds)
-    return dark_ext if dark_min >= light_min else light_ext
+    res = wcag_ensure_contrast(
+        base,
+        backgrounds,
+        min_ratio=min_ratio,
+        fallback_hex=target.name(),
+        want_qcolor=True,
+        theme_fn=_theme_ensure_wcag_contrast,
+        ratio_fn=contrast_ratio,
+    )
+    out = res if isinstance(res, QColor) else QColor(str(res))
+    out.setAlpha(255)
+    return out
 
 
 def _pick_contrast_fg(bg: QColor, candidates: tuple[QColor, ...], *, min_ratio: float = 4.5) -> QColor:

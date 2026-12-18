@@ -258,7 +258,7 @@ def test_cozone_iss_utf8_bom_and_ultra64_solid_compression_directives(tmp_path: 
     assert setup.get("solidcompression") == "yes"
     assert setup.get("lzmadictionarysize") == "65536"
     assert setup.get("lzmauseseparateprocess") == "yes"
-    assert setup.get("lzmanumblockthreads") == "16"
+    assert setup.get("lzmanumblockthreads") == "4"
 
     # Legacy fast/non-solid settings must be retired
     assert "Compression=lzma2/fast" not in text

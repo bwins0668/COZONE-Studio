@@ -4,8 +4,6 @@ from __future__ import annotations
 import re
 import sys
 from urllib.parse import urlsplit
-import weakref
-
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -43,25 +41,34 @@ from ...core.platform_groups import ALL_NETDISK_SET, LOGIN_PROMPT_NETDISK_KEYS
 from ...core.path_preview import describe_path
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...engines.netdisk import text_pwd
-from ..task_model import fmt_bytes
-from ..theme import _luminance as _rel_luminance, contrast as _wcag_contrast
 from .motion import _qt_valid, animate_property, attach_console_hover, motion_enabled, spring_curve, stop_animations_for
+from .qt_utils import fmt_bytes
 from .search_history_bar import SearchHistoryBar
-from .theme import format_shortcut_display, mono_font, studio_theme
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    format_shortcut_display,
+    mono_font,
+    relative_luminance as _rel_luminance,  # noqa: F401
+    studio_theme,
+    wcag_contrast_ratio as _wcag_contrast,  # noqa: F401
+)
 from .widgets import PlatformAvatar, StatusBadge, _bind_theme_changed, attach_elevation
 
 _CONTRAST_FALLBACK_TOKENS: tuple[str, ...] = ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
 
 
 def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallback_hex: str = "") -> str:
-    fg, bg = QColor(fg_hex), QColor(bg_hex)
+    bg = QColor(bg_hex)
     if not bg.isValid():
+        fg = QColor(fg_hex)
         return fg.name() if fg.isValid() else studio_theme.token("text")
-    for cand in (fg, QColor(fallback_hex) if fallback_hex else QColor()):
-        if cand.isValid() and _wcag_contrast(cand, bg) >= min_ratio:
-            return cand.name()
-    valid = [c for tok in _CONTRAST_FALLBACK_TOKENS if (c := QColor(studio_theme.token(tok))).isValid()]
-    return max(valid, key=lambda c: _wcag_contrast(c, bg)).name() if valid else studio_theme.token("text")
+    res = _theme_ensure_wcag_contrast(
+        fg_hex,
+        bg_hex,
+        min_ratio=min_ratio,
+        fallback_hex=fallback_hex or studio_theme.token("text"),
+    )
+    return res.name() if isinstance(res, QColor) else str(res)
 
 
 def _measure_text_height(font: QFont, sample: str = "粘贴下载链接中文Agqy0123") -> int:

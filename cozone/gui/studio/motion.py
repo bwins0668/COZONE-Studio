@@ -41,6 +41,12 @@ except ImportError:  # pragma: no cover - PySide6 ships shiboken6
 from ..frame_clock import FrameClock
 from ..motion_policy import MotionPolicy
 from . import theme as _studio_theme_mod
+from .qt_utils import (
+    is_qt_valid as _qt_utils_is_valid,
+    wcag_contrast as _qt_wcag_contrast,
+    wcag_ensure_contrast as _qt_wcag_ensure_contrast,
+    wcag_rel_luminance as _qt_wcag_rel_luminance,
+)
 from .theme import apply_windows_titlebar, studio_theme
 
 # Standard Linear / Raycast timing grammar (ms)
@@ -88,12 +94,7 @@ def _qt_valid(obj: Any) -> bool:
             return bool(sk_fn(obj))
         except Exception:
             pass
-    if _shiboken6 is not None:
-        try:
-            return bool(_shiboken6.isValid(obj))
-        except TypeError:
-            return True
-    return True
+    return _qt_utils_is_valid(obj)
 
 
 def _as_qcolor(col: str | QColor) -> QColor:
@@ -102,33 +103,12 @@ def _as_qcolor(col: str | QColor) -> QColor:
 
 def _rel_luminance(col: str | QColor) -> float:
     """WCAG 2.1 relative luminance; delegates to theme.relative_luminance when available."""
-    fn = getattr(_studio_theme_mod, "relative_luminance", None)
-    if callable(fn):
-        try:
-            return float(fn(col))
-        except Exception:
-            pass
-    c = _as_qcolor(col)
-    if not c.isValid():
-        return 0.0
-
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
+    return _qt_wcag_rel_luminance(col, theme_mod=_studio_theme_mod)
 
 
 def _wcag_contrast(fg: str | QColor, bg: str | QColor) -> float:
     """WCAG 2.1 contrast ratio; delegates to theme.wcag_contrast_ratio when available."""
-    fn = getattr(_studio_theme_mod, "wcag_contrast_ratio", None)
-    if callable(fn):
-        try:
-            return float(fn(fg, bg))
-        except Exception:
-            pass
-    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
+    return _qt_wcag_contrast(fg, bg, theme_mod=_studio_theme_mod)
 
 
 def _ensure_contrast(
@@ -139,35 +119,17 @@ def _ensure_contrast(
     fallback_hex: str = "",
 ) -> str:
     """Ensure foreground color string meets WCAG contrast against background."""
-    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            res = fn(fg_hex, bg_hex, min_ratio=min_ratio, fallback_hex=fallback_hex or None)
-            if isinstance(res, QColor) and res.isValid():
-                return res.name()
-            if isinstance(res, str) and res:
-                return res
-        except Exception:
-            pass
-    fg = _as_qcolor(fg_hex)
-    bg = _as_qcolor(bg_hex)
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
-        return fg.name()
-    if fallback_hex:
-        fb = _as_qcolor(fallback_hex)
-        if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
-            return fb.name()
-    candidates = [
-        QColor(studio_theme.token(tok))
-        for tok in ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
-    ]
-    valid_cands = [c for c in candidates if c.isValid()]
-    if not bg.isValid():
-        if fg.isValid():
-            return fg.name()
-        return valid_cands[0].name() if valid_cands else studio_theme.token("text")
-    best = max(valid_cands, key=lambda c: _wcag_contrast(c, bg))
-    return best.name()
+    return str(
+        _qt_wcag_ensure_contrast(
+            fg_hex,
+            bg_hex,
+            min_ratio=min_ratio,
+            fallback_hex=fallback_hex or studio_theme.token("text"),
+            want_qcolor=False,
+            theme_mod=_studio_theme_mod,
+            ratio_fn=_wcag_contrast,
+        )
+    )
 
 
 def _contrast_color(
@@ -178,28 +140,17 @@ def _contrast_color(
     fallback: QColor | None = None,
 ) -> QColor:
     """Ensure QColor foreground meets WCAG contrast against background."""
-    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            fb_hex = fallback.name() if (fallback is not None and fallback.isValid()) else None
-            res = fn(fg, bg, min_ratio=min_ratio, fallback_hex=fb_hex)
-            if isinstance(res, QColor) and res.isValid():
-                return res
-            if isinstance(res, str) and res:
-                c = QColor(res)
-                if c.isValid():
-                    return c
-        except Exception:
-            pass
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
-        return fg
-    if fallback is not None and fallback.isValid() and bg.isValid() and _wcag_contrast(fallback, bg) >= min_ratio:
-        return fallback
-    light = QColor(255, 255, 255)
-    dark = QColor(9, 9, 11)
-    if not bg.isValid():
-        return fg if fg.isValid() else light
-    return light if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark
+    fb_hex = fallback.name() if (fallback is not None and fallback.isValid()) else None
+    res = _qt_wcag_ensure_contrast(
+        fg,
+        bg,
+        min_ratio=min_ratio,
+        fallback_hex=fb_hex,
+        want_qcolor=True,
+        theme_mod=_studio_theme_mod,
+        ratio_fn=_wcag_contrast,
+    )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 
 def _widget_window_minimized(widget: QWidget | None) -> bool:

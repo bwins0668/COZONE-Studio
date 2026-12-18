@@ -1,21 +1,27 @@
-"""Regression suite for v1.2.1 Live Hub comprehensive playback audit.
+"""Regression suite for v1.2.1+ Pure-Native Live Hub comprehensive playback audit.
 
 Covers:
 1. LocalCinemaProxy radio streaming (audio/* Content-Type preservation, low-latency 4KB first chunk,
-   duplicate Content-Type normalization, .pls/.m3u radio playlist following, no timeshift capture).
+   duplicate Content-Type normalization, .pls/.m3u/.xspf/.asx radio playlist following, HTML 502 guard).
 2. LocalCinemaProxy YouTube Live HLS segment routing (path containing /playlist/index.m3u8/.../file/seg.ts
    must NOT be misclassified as a playlist or rejected with 403).
 3. live_probe mid-frame Icecast/Shoutcast MP3 & .pls playlist recognition without false positives.
-4. live_youtube_resolver ID extraction, master HLS manifest selection, caching, offline detection, cancel.
-5. LiveWebPlayerWidget replacing MediaCapturePanel (zero 网页嗅探 UI, Referer protection, media focus).
-6. LiveHubPage zero-conflict switching (rapid A->B->C cancellation, probe pause during playback,
-   radio stage activation, audio-only confirmation, player-aware failover watchdog, durable recents).
-7. live_epg progressive cache trimming under MAX_EPG_CACHE_BYTES.
+4. live_youtube_resolver ID & channel-handle URL extraction/normalization, js_runtime.ytdlp_params()
+   merging with deno fallback, master HLS manifest selection, caching, offline detection, cancel.
+5. 100% pure-native Live Hub AST & catalog audit: ZERO QWebEngine, ZERO LiveWebPlayerWidget,
+   ZERO MediaCapturePanel, ZERO official_web in live modules & all built-in pools.
+6. LiveHubPage zero-conflict switching (rapid A->B->C cancellation, pure-native error + retry_current
+   with use_cache=False, legacy live_prefs.json migration, radio stage, player-aware failover watchdog).
+7. live_epg progressive cache trimming, LiveLogoStore lock/throttled eviction/session pooling,
+   bounded _failed & _substring_cache, and famelack_catalog .json.xz preferential loading.
 """
 
 from __future__ import annotations
 
+import ast
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import lzma
 from pathlib import Path
 import re
 import threading
@@ -25,7 +31,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from cozone.core import live_epg, live_probe, live_youtube_resolver
+from cozone.core import famelack_catalog, live_catalog, live_epg, live_probe, live_youtube_resolver
 from cozone.core.cinema_proxy import (
     LocalCinemaProxy,
     _extract_radio_playlist_url,
@@ -34,17 +40,18 @@ from cozone.core.cinema_proxy import (
     _proxy_filename,
 )
 from cozone.core.live_catalog import LiveChannel
-from cozone.core.live_epg import EpgProgram, LiveEpgService
+from cozone.core.live_epg import EpgProgram, LiveEpgService, LiveLogoStore
 from cozone.core.live_health import LiveHealthStore
 from cozone.core.live_youtube_resolver import (
     YouTubeLiveResolveResult,
     clear_youtube_resolve_cache,
     extract_youtube_video_id,
     is_youtube_live_embed_url,
+    is_youtube_live_url,
+    normalize_youtube_live_url,
     resolve_youtube_live_hls,
 )
 from cozone.core.settings import Settings
-from cozone.gui.studio.live_web_player import LiveWebPlayerWidget, _prepare_embed_url
 
 
 def _make_valid_mp3_frame() -> bytes:
@@ -261,27 +268,329 @@ def _ensure_qapp():
     return QApplication.instance() or QApplication([])
 
 
-def test_live_web_player_replaces_sniffer_and_prepares_embed_urls():
-    _ensure_qapp()
-    assert "autoplay=1" in _prepare_embed_url("https://www.youtube-nocookie.com/embed/r8N6IsoIkTk")
-    assert _prepare_embed_url("https://plus.nhk.jp/") == "https://plus.nhk.jp/"
+def test_strict_ast_zero_webengine_and_zero_official_web_across_live_modules():
+    """Enforce 100% pure-native Live Hub: ZERO QWebEngine / LiveWebPlayerWidget / MediaCapturePanel / official_web."""
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "cozone/gui/studio/live_web_player.py").exists()
 
-    # Build without starting real Chromium renderer so unit test stays fast and deterministic
-    w = LiveWebPlayerWidget(enable_webengine=False)
+    live_modules = (
+        "cozone/core/live_catalog.py",
+        "cozone/core/famelack_catalog.py",
+        "cozone/core/live_youtube_resolver.py",
+        "cozone/core/live_epg.py",
+        "cozone/gui/studio/live_list_view.py",
+        "cozone/gui/studio/page_live.py",
+    )
+    forbidden_tokens = (
+        "QWebEngine",
+        "LiveWebPlayerWidget",
+        "MediaCapturePanel",
+        "live_web_player",
+    )
+    for rel in live_modules:
+        src = (root / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for tok in forbidden_tokens:
+                        assert tok not in alias.name, f"Forbidden import {alias.name!r} in {rel}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for tok in forbidden_tokens:
+                    assert tok not in mod, f"Forbidden from-import {mod!r} in {rel}"
+                for alias in node.names:
+                    for tok in forbidden_tokens:
+                        assert tok not in alias.name, f"Forbidden imported name {alias.name!r} in {rel}"
+            elif isinstance(node, ast.Name):
+                for tok in forbidden_tokens:
+                    assert tok not in node.id, f"Forbidden name {node.id!r} in {rel}"
+            elif isinstance(node, ast.Attribute):
+                for tok in forbidden_tokens:
+                    assert tok not in node.attr, f"Forbidden attr {node.attr!r} in {rel}"
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value != "official_web", f"Forbidden 'official_web' literal in {rel}"
+                for tok in forbidden_tokens:
+                    assert tok not in node.value, f"Forbidden string {tok!r} in {rel}"
+
+    # Verify ZERO official_web entries in ANY built-in live pool (curated + Famelack TV/Radio/Webcams)
+    builtin = live_catalog.all_builtin_live_channels(include_official_web=True, deduplicate_urls=False)
+    assert builtin
+    assert all(ch.source_type in {"hls", "stream", "youtube_live"} for ch in builtin)
+    assert all(ch.source_type != "official_web" for ch in builtin)
+    for mode in ("tv", "radio", "webcams"):
+        fl_chs = famelack_catalog.get_famelack_channels(mode)
+        assert fl_chs
+        assert all(ch.source_type in {"hls", "stream", "youtube_live"} for ch in fl_chs)
+        assert all(ch.source_type != "official_web" for ch in fl_chs)
+    assert len(famelack_catalog.get_famelack_channels("webcams")) == 3812
+    assert all(
+        ch.source_type == "youtube_live" and is_youtube_live_url(ch.url)
+        for ch in famelack_catalog.get_famelack_channels("webcams")
+    )
+
+
+def test_youtube_live_url_normalization_and_js_runtime_ytdlp_params(monkeypatch):
+    # Support both 11-char IDs and channel live URLs (@handle/live, /channel/UC.../live, /c/.../live, /user/.../live, embed/live_stream)
+    samples = [
+        ("https://www.youtube-nocookie.com/embed/r8N6IsoIkTk?autoplay=1", "https://www.youtube.com/watch?v=r8N6IsoIkTk"),
+        ("https://youtu.be/r8N6IsoIkTk", "https://www.youtube.com/watch?v=r8N6IsoIkTk"),
+        ("https://www.youtube.com/live/r8N6IsoIkTk?feature=share", "https://www.youtube.com/watch?v=r8N6IsoIkTk"),
+        ("https://www.youtube.com/@ANNnewsCH/live", "https://www.youtube.com/@ANNnewsCH/live"),
+        ("https://www.youtube.com/channel/UCGCZAYq5Xxojl_tSXcVJhiQ/live", "https://www.youtube.com/channel/UCGCZAYq5Xxojl_tSXcVJhiQ/live"),
+        ("https://www.youtube.com/c/France24_en/live", "https://www.youtube.com/c/France24_en/live"),
+        ("https://www.youtube.com/user/AlJazeeraEnglish/live", "https://www.youtube.com/user/AlJazeeraEnglish/live"),
+        (
+            "https://www.youtube.com/embed/live_stream?channel=UCGCZAYq5Xxojl_tSXcVJhiQ",
+            "https://www.youtube.com/channel/UCGCZAYq5Xxojl_tSXcVJhiQ/live",
+        ),
+    ]
+    for raw, expected in samples:
+        assert is_youtube_live_url(raw) is True, raw
+        assert is_youtube_live_embed_url(raw) is True, raw
+        assert normalize_youtube_live_url(raw) == expected
+
+    assert is_youtube_live_url("https://www.twitch.tv/live") is False
+    assert is_youtube_live_url("https://example.com/stream.m3u8") is False
+
+    # Verify js_runtime.ytdlp_params() merges into yt-dlp options and falls back gracefully when deno missing
+    clear_youtube_resolve_cache()
+    captured_opts = []
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            captured_opts.append(dict(opts))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {
+                "id": "CHANLIVE123",
+                "title": "ANN News Live",
+                "is_live": True,
+                "manifest_url": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/CHANLIVE123/index.m3u8",
+            }
+
+    import cozone.engines.js_runtime as js_rt
+
+    monkeypatch.setattr(live_catalog, "validate_public_http_url", lambda u, **kw: u)
+    monkeypatch.setattr(
+        js_rt,
+        "ytdlp_params",
+        lambda: {"js_runtimes": {"deno": {"path": "C:/fake/deno.exe"}}, "remote_components": ["ejs:github"]},
+    )
+    monkeypatch.setattr("yt_dlp.YoutubeDL", _FakeYDL)
+    res = resolve_youtube_live_hls("https://www.youtube.com/@ANNnewsCH/live", use_cache=False)
+    assert res.ok is True
+    assert res.video_id == "CHANLIVE123"
+    assert captured_opts[-1]["js_runtimes"] == {"deno": {"path": "C:/fake/deno.exe"}}
+    assert captured_opts[-1]["remote_components"] == ["ejs:github"]
+
+    # Graceful fallback when js_runtime.ytdlp_params() returns {} (deno absent)
+    monkeypatch.setattr(js_rt, "ytdlp_params", lambda: {})
+    res2 = resolve_youtube_live_hls("https://www.youtube.com/@ANNnewsCH/live", use_cache=False)
+    assert res2.ok is True
+    assert "js_runtimes" not in captured_opts[-1]
+
+
+def test_cinema_proxy_xspf_asx_radio_and_html_502_guard(monkeypatch):
+    # Unit test .xspf and .asx extraction
+    xspf = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<playlist version="1"><trackList><track>'
+        b"<location>https://radio.example.com/stream.mp3?a=1&amp;b=2</location>"
+        b"</track></trackList></playlist>"
+    )
+    assert (
+        _extract_radio_playlist_url(xspf, "https://radio.example.com/listen.xspf")
+        == "https://radio.example.com/stream.mp3?a=1&b=2"
+    )
+    asx = b'<asx version="3.0"><entry><ref href="https://radio.example.com/live.aac" /></entry></asx>'
+    assert _extract_radio_playlist_url(asx, "https://radio.example.com/listen.asx") == "https://radio.example.com/live.aac"
+    # HTML page must NOT be extracted as radio stream
+    assert (
+        _extract_radio_playlist_url(b"<html><body><a href='https://x.com/a.mp3'>x</a></body></html>", "https://x.com/p.asx")
+        == ""
+    )
+
+    mp3_payload = _make_valid_mp3_frame() * 12
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            addr = self.server.server_address
+            port = addr[1] if isinstance(addr, tuple) else 0
+            base = f"http://127.0.0.1:{port}"
+            if self.path == "/radio.xspf":
+                body = (
+                    f'<?xml version="1.0"?><playlist><trackList><track>'
+                    f"<location>{base}/audio.mp3</location>"
+                    f"</track></trackList></playlist>"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xspf+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/radio.asx":
+                body = f'<asx version="3.0"><entry><ref href="{base}/audio.mp3"/></entry></asx>'.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-ms-asf")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/audio.mp3":
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(mp3_payload)))
+                self.end_headers()
+                self.wfile.write(mp3_payload)
+            elif self.path == "/html-error":
+                body = b"<!DOCTYPE html><html><body>404 stream offline</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    proxy = LocalCinemaProxy()
     try:
-        texts = " ".join(lbl.text() for lbl in w.findChildren(type(w._title_lbl)))
-        btn_texts = " ".join(btn.text() for btn in w.findChildren(type(w._ext_btn)))
-        combined = texts + " " + btn_texts
-        for forbidden in ("分析页面", "录制播放", "尚未分析", "保存所选", "网页嗅探"):
-            assert forbidden not in combined
-        w.set_channel_title("NHK 総合")
-        w.url_edit.setText("https://plus.nhk.jp/")
-        w.open_in_browser()
-        assert w._current_url == "https://plus.nhk.jp/"
-        w.cancel_capture()
+        base = f"http://127.0.0.1:{server.server_port}"
+        for path in ("/radio.xspf", "/radio.asx"):
+            proxied = proxy.register_stream(f"{base}{path}", public_only=False)
+            r = requests.get(proxied, timeout=5)
+            assert r.status_code == 200
+            assert r.headers.get("Content-Type") == "audio/mpeg"
+            assert r.content == mp3_payload
+
+        # public_only=True rejects non-icy text/html upstream quickly with HTTP 502!
+        monkeypatch.setattr(live_catalog, "validate_public_http_url", lambda u, **kw: u)
+        proxied_html = proxy.register_stream(f"{base}/html-error", public_only=True)
+        r_html = requests.get(proxied_html, timeout=5)
+        assert r_html.status_code == 502
     finally:
-        w.close_capture()
-        w.close()
+        proxy.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+def test_famelack_catalog_xz_preferred_with_gz_fallback(tmp_path, monkeypatch):
+    sample_payload = {
+        "v": 1,
+        "modes": {
+            "tv": {
+                "cats": ["news"],
+                "items": [
+                    ["xz1", "XZ Test TV", "jp", ["jpn"], ["https://example.com/xz.m3u8"], [], False, [0]],
+                ],
+            },
+            "radio": {"cats": [], "items": []},
+            "webcams": {"cats": [], "items": []},
+        },
+    }
+    xz_path = tmp_path / "famelack_catalog.json.xz"
+    xz_path.write_bytes(lzma.compress(json.dumps(sample_payload).encode("utf-8")))
+    monkeypatch.setattr(famelack_catalog, "_catalog_resource_path", lambda: xz_path)
+    loaded = famelack_catalog._load_bundled_raw.__wrapped__()
+    assert loaded["modes"]["tv"]["items"][0][0] == "xz1"
+    assert loaded["modes"]["tv"]["items"][0][1] == "XZ Test TV"
+
+
+def test_live_epg_logo_store_bounds_and_pooled_session(tmp_path, monkeypatch):
+    store = LiveLogoStore(cache_dir=tmp_path / "logos")
+    try:
+        # 1) Throttled eviction (every 16 writes) + lock + safe missing-file handling
+        monkeypatch.setattr(live_epg, "MAX_LOGO_DISK_FILES", 20)
+        for i in range(32):
+            store._put_disk(f"https://example.com/logo{i}.png", b"\x89PNG\r\n\x1a\n" + bytes([i]) * 20)
+        disk_files = [p for p in store.cache_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
+        assert len(disk_files) <= 20
+
+        # 2) Pooled _PublicSession reuse across prefetch calls
+        created_sessions = []
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"Content-Type": "image/png"}
+
+            def iter_content(self, chunk_size=8192):
+                yield b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+            def close(self):
+                pass
+
+        class _FakeSess:
+            def __init__(self, *args, **kwargs):
+                self.trust_env = False
+                self.cookies = SimpleNamespace(set_policy=lambda p: None)
+                created_sessions.append(self)
+
+            def mount(self, prefix, adapter):
+                pass
+
+            def get(self, url, **kwargs):
+                return _FakeResp()
+
+            def close(self):
+                pass
+
+        from cozone.core import cinema_proxy as _cp
+
+        monkeypatch.setattr(_cp, "_PublicSession", _FakeSess)
+        monkeypatch.setattr(live_catalog, "validate_public_http_url", lambda u, **kw: u)
+        done_ev = threading.Event()
+        seen = []
+        for idx in range(3):
+            store.prefetch(
+                f"https://example.com/pooled-{idx}.png",
+                on_ready=lambda u: (seen.append(u), done_ev.set() if len(seen) >= 3 else None),
+            )
+        assert done_ev.wait(timeout=3.0)
+        assert len(created_sessions) == 1  # single pooled session reused!
+
+        # 3) Bounded _failed map
+        monkeypatch.setattr(live_epg, "MAX_LOGO_FAILED_ENTRIES", 16)
+        with store._lock:
+            for i in range(40):
+                store._record_failed_locked(f"https://example.com/fail-{i}.png")
+            assert len(store._failed) <= 16
+    finally:
+        store.shutdown()
+
+    # 4) Bounded LiveEpgService._substring_cache (<= MAX_EPG_SUBSTRING_CACHE)
+    svc = LiveEpgService(cache_path=tmp_path / "epg_bounds.json", logo_dir=tmp_path / "logos2")
+    try:
+        with svc._lock:
+            svc._channels["c1"] = {"names": ["Sample Channel"], "icon": ""}
+            svc._norm_index["samplechannel"] = ["c1"]
+        for i in range(live_epg.MAX_EPG_SUBSTRING_CACHE + 64):
+            ch = LiveChannel(
+                key=f"k-{i}",
+                name=f"NonMatchingStationNumber{i}",
+                provider="Test",
+                country="日本",
+                language="日语",
+                category="新闻",
+                url=f"https://example.com/{i}.m3u8",
+                source_type="hls",
+            )
+            svc.get_snapshot(ch)
+        with svc._lock:
+            assert len(svc._substring_cache) <= live_epg.MAX_EPG_SUBSTRING_CACHE
+    finally:
+        svc.shutdown()
 
 
 def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path, monkeypatch):
@@ -344,20 +653,59 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
         def shutdown(self):
             pass
 
+    prefs_path = tmp_path / "live_prefs.json"
+    # Pre-seed legacy live_prefs.json with youtube official_web -> must migrate to youtube_live!
+    prefs_path.write_text(
+        json.dumps(
+            {
+                "last_watched_channel": {
+                    "key": "fl-webcams-legacy",
+                    "name": "Legacy Venice",
+                    "provider": "Famelack Webcams",
+                    "country": "意大利",
+                    "language": "",
+                    "category": "街景",
+                    "url": "https://www.youtube-nocookie.com/embed/r8N6IsoIkTk",
+                    "source_type": "official_web",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
     page = LiveHubPage(
         _FakeHost(),
         health_store=LiveHealthStore(tmp_path / "health.json"),
         epg_service=LiveEpgService(cache_path=tmp_path / "epg.json"),
+        prefs_path=prefs_path,
         auto_probe=False,
     )
     try:
         assert page.failover_timeout_sec == pytest.approx(DEFAULT_FAILOVER_TIMEOUT_SEC)
 
-        # 1) _ensure_browser returns LiveWebPlayerWidget (NOT MediaCapturePanel!)
-        monkeypatch.setattr("cozone.gui.studio.live_web_player._HAS_WEBENGINE", False)
-        browser = page._ensure_browser()
-        assert isinstance(browser, LiveWebPlayerWidget)
-        assert type(browser).__name__ != "MediaCapturePanel"
+        # 1) Pure-native Live Hub has ZERO embedded browser & migrated legacy YT official_web -> youtube_live!
+        assert not hasattr(page, "_browser")
+        assert not hasattr(page, "_ensure_browser")
+        assert not hasattr(page, "open_official")
+        assert page._dir_tab_btn.text() == "来源目录"
+        assert page._last_watched_channel is not None
+        assert page._last_watched_channel.source_type == "youtube_live"
+        assert json.loads(prefs_path.read_text(encoding="utf-8"))["last_watched_channel"]["source_type"] == "youtube_live"
+
+        # Non-YT legacy official_web snapshot is ignored and cleared
+        page._last_watched_channel = None
+        page._hydrate_last_watched_from_prefs(
+            {
+                "last_watched_channel": {
+                    "key": "jp-nhk-plus",
+                    "name": "NHK+",
+                    "url": "https://plus.nhk.jp/",
+                    "source_type": "official_web",
+                }
+            }
+        )
+        assert page._last_watched_snapshot is None
+        assert page._last_watched_channel is None
 
         # 2) Inject fake player widget for fast deterministic playback assertions
         from PySide6.QtWidgets import QWidget
@@ -397,7 +745,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
         assert page._current_channel is radio_ch  # NOT prematurely killed while buffering!
 
         # 5) YouTube webcam resolves via background worker -> native CinemaPlayerWidget HLS
-        #    and saves durable youtube-nocookie URL in last_watched_channel!
+        #    and saves durable youtube-nocookie URL with youtube_live source_type in last_watched_channel!
         webcam_ch = LiveChannel(
             key="fl-webcams-venice",
             name="Grand Canal Venice",
@@ -406,7 +754,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
             language="",
             category="街景",
             url="https://www.youtube-nocookie.com/embed/r8N6IsoIkTk",
-            source_type="official_web",
+            source_type="youtube_live",
         )
 
         def _fake_resolve(url, **kwargs):
@@ -431,7 +779,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
         page._on_playback_started()
         assert page._last_watched_snapshot is not None
         assert page._last_watched_snapshot["url"] == "https://www.youtube-nocookie.com/embed/r8N6IsoIkTk"
-        assert page._last_watched_snapshot["source_type"] == "official_web"
+        assert page._last_watched_snapshot["source_type"] == "youtube_live"
 
         # 6) Rapid A -> B switching cancels A so stale resolve callback never hijacks B!
         slow_gate = threading.Event()
@@ -443,7 +791,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
             language="",
             category="街景",
             url="https://www.youtube-nocookie.com/embed/SLOWCAMA123",
-            source_type="official_web",
+            source_type="youtube_live",
         )
         cam_b = LiveChannel(
             key="fl-webcams-fastB",
@@ -453,7 +801,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
             language="",
             category="街景",
             url="https://www.youtube-nocookie.com/embed/FASTCAMB123",
-            source_type="official_web",
+            source_type="youtube_live",
         )
 
         def _raced_resolve(url, **kwargs):
@@ -487,7 +835,7 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
         assert fake.played[-1][0] == "Fast Cam B"
         assert all(title != "Slow Cam A" for title, _u in fake.played[played_before:])
 
-        # 7) Offline webcam shows friendly message instead of opening web sniffer
+        # 7) Offline & transient YouTube errors stay purely native on placeholder + retry_current(use_cache=False)
         offline_cam = LiveChannel(
             key="fl-webcams-off",
             name="Offline Cam",
@@ -496,12 +844,24 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
             language="",
             category="街景",
             url="https://www.youtube-nocookie.com/embed/OFFCAM12345",
-            source_type="official_web",
+            source_type="youtube_live",
         )
-        monkeypatch.setattr(
-            "cozone.gui.studio.page_live.resolve_youtube_live_hls",
-            lambda url, **kw: YouTubeLiveResolveResult(ok=False, offline=True, error="该实景/直播当前未开播或已结束"),
-        )
+        retry_calls = []
+
+        def _fail_then_ok(url, **kw):
+            retry_calls.append((url, kw.get("use_cache")))
+            if len(retry_calls) == 1:
+                return YouTubeLiveResolveResult(ok=False, offline=True, error="该实景/直播当前未开播或已结束")
+            if len(retry_calls) == 2:
+                return YouTubeLiveResolveResult(ok=False, offline=False, error="网络超时")
+            return YouTubeLiveResolveResult(
+                ok=True,
+                hls_url="https://manifest.googlevideo.com/api/manifest/hls_variant/id/OFFCAM12345/index.m3u8",
+                video_id="OFFCAM12345",
+                is_live=True,
+            )
+
+        monkeypatch.setattr("cozone.gui.studio.page_live.resolve_youtube_live_hls", _fail_then_ok)
         page.play_channel(offline_cam)
         deadline = time.monotonic() + 2.0
         while page._is_resolving_youtube and time.monotonic() < deadline:
@@ -510,41 +870,32 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
         assert page.stage.currentWidget() is page.placeholder
         assert "未开播" in page._failure_message
 
-        # 8) pause_if_playing pauses BOTH player AND embedded web player (zero audio leak!)
-        web_paused = []
-        monkeypatch.setattr(browser, "pause_playback", lambda: web_paused.append(True))
+        # Transient error stays on placeholder (NO browser fallback!)
+        page.retry_current()
+        deadline = time.monotonic() + 2.0
+        while page._is_resolving_youtube and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert page.stage.currentWidget() is page.placeholder
+        assert "网络超时" in page._failure_message
+        assert retry_calls[-1] == (offline_cam.url, False)
+
+        # Second retry succeeds and plays natively
+        played_before_retry = len(fake.played)
+        page.retry_current()
+        deadline = time.monotonic() + 2.0
+        while len(fake.played) <= played_before_retry and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert retry_calls[-1] == (offline_cam.url, False)
+        assert fake.played[-1][0] == "Offline Cam"
+
+        # 8) pause_if_playing pauses native player cleanly
+        pauses_before = fake.paused
         page.pause_if_playing()
-        assert web_paused == [True]
+        assert fake.paused == pauses_before + 1
 
-        # 9) Synthetic Qt6 hideEvent during first QWebEngineView surface upgrade must NOT abort open_official
-        from PySide6.QtGui import QHideEvent
-
-        page._catalog_mode = "radio"
-        official_nhk = LiveChannel(
-            key="official-nhk",
-            name="NHK 総合",
-            provider="NHK",
-            country="日本",
-            language="日本語",
-            category="官方",
-            url="https://plus.nhk.jp/",
-            source_type="official_web",
-        )
-        assert page._is_radio_channel(official_nhk) is False
-        monkeypatch.setattr(browser, "_browser_supported", True)
-        orig_open_in_browser = browser.open_in_browser
-
-        def _open_with_synthetic_hide():
-            page.hideEvent(QHideEvent())
-            return orig_open_in_browser()
-
-        monkeypatch.setattr(browser, "open_in_browser", _open_with_synthetic_hide)
-        page.open_official(official_nhk)
-        assert page._current_channel is official_nhk
-        assert page.stage.currentWidget() is browser
-        assert "实时电台广播" not in page.epg_now_lbl.text()
-
-        # 10) Radio & webcam channels suppress TV XMLTV EPG lookup
+        # 9) Radio & webcam channels suppress TV XMLTV EPG lookup
         page._current_channel = radio_ch
         page._update_epg_and_detail_cards()
         assert "实时电台广播" in page.epg_now_lbl.text()
@@ -554,37 +905,6 @@ def test_live_hub_page_webcam_native_hls_radio_stage_and_zero_conflict(tmp_path,
     finally:
         page.shutdown()
         page.close()
-
-
-def test_live_web_player_youtube_embed_uses_https_iframe_wrapper():
-    _ensure_qapp()
-    w = LiveWebPlayerWidget(enable_webengine=False)
-    try:
-        captured = {}
-
-        class _FakePage:
-            def setAudioMuted(self, flag):
-                captured["muted"] = flag
-
-        class _FakeView:
-            def setHtml(self, html, base_url):
-                captured["html"] = html
-                captured["base_url"] = base_url.toString()
-
-            def setUrl(self, url):
-                captured["url"] = url.toString()
-
-        w._page = _FakePage()
-        w._view = _FakeView()
-        w.url_edit.setText("https://www.youtube-nocookie.com/embed/r8N6IsoIkTk")
-        w.open_in_browser()
-        assert captured.get("base_url") == "https://famelack.com/"
-        assert "<iframe" in captured.get("html", "")
-        assert "r8N6IsoIkTk" in captured.get("html", "")
-        assert "url" not in captured
-    finally:
-        w.close_capture()
-        w.close()
 
 
 def test_live_epg_progressive_cache_trim_under_cap(tmp_path, monkeypatch):
@@ -617,7 +937,7 @@ def test_live_ui_files_have_no_bom_crlf_or_hardcoded_hex_colors():
     hex_re = re.compile(r"#[0-9a-fA-F]{6}\b")
     for rel in (
         "cozone/gui/studio/page_live.py",
-        "cozone/gui/studio/live_web_player.py",
+        "cozone/gui/studio/live_list_view.py",
         "cozone/core/live_youtube_resolver.py",
     ):
         raw = (root / rel).read_bytes()

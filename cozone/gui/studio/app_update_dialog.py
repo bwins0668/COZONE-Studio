@@ -44,6 +44,7 @@ from ...core.app_updater import (
 from ..guards import settle_default
 from ..qthreads import FnWorker, disconnect_all, release
 from . import theme as _theme_mod
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .theme import mono_font, studio_theme
 from .widgets import (
     StatusBadge,
@@ -188,25 +189,11 @@ class _DownloadSpeedTracker:
 
 
 def _relative_luminance(color: QColor | str) -> float:
-    helper = getattr(_theme_mod, "relative_luminance", None)
-    if callable(helper):
-        return float(helper(color))
-    c = color if isinstance(color, QColor) else QColor(color)
-
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
+    return wcag_rel_luminance(color, theme_mod=_theme_mod)
 
 
 def _contrast_ratio(fg_hex: str | QColor, bg_hex: str | QColor) -> float:
-    helper = getattr(_theme_mod, "wcag_contrast_ratio", None)
-    if callable(helper):
-        return float(helper(fg_hex, bg_hex))
-    l1 = _relative_luminance(fg_hex)
-    l2 = _relative_luminance(bg_hex)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg_hex, bg_hex, theme_mod=_theme_mod)
 
 
 def _ensure_min_contrast(
@@ -216,31 +203,18 @@ def _ensure_min_contrast(
     dark_bg: bool = False,
     minimum: float = 4.5,
 ) -> str:
-    helper = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(helper):
-        resolved = helper(
+    _ = dark_bg
+    return str(
+        wcag_ensure_contrast(
             fg_hex,
             bg_hex,
             min_ratio=minimum,
             fallback_hex=studio_theme.token("text"),
+            want_qcolor=False,
+            theme_mod=_theme_mod,
+            ratio_fn=_contrast_ratio,
         )
-        res_hex = resolved.name() if isinstance(resolved, QColor) else str(resolved)
-        if _contrast_ratio(res_hex, bg_hex) >= minimum:
-            return res_hex
-    if _contrast_ratio(fg_hex, bg_hex) >= minimum:
-        return fg_hex
-    candidate = QColor(fg_hex)
-    if candidate.isValid():
-        for _ in range(10):
-            candidate = candidate.lighter(115) if dark_bg else candidate.darker(112)
-            cand_name = candidate.name()
-            if _contrast_ratio(cand_name, bg_hex) >= minimum:
-                return cand_name
-    for role in ("text", "accent_fg", "surface", "bg"):
-        tok = studio_theme.token(role)
-        if _contrast_ratio(tok, bg_hex) >= minimum:
-            return tok
-    return studio_theme.token("text")
+    )
 
 
 class _CheckWorker(QThread):

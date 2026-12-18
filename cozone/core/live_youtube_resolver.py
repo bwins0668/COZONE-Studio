@@ -1,8 +1,9 @@
-"""Resolve YouTube live / webcam embed URLs to native HLS (.m3u8) streams via built-in yt-dlp.
+"""Resolve YouTube live / webcam URLs to native HLS (.m3u8) streams via built-in extractor.
 
-Used by LiveHubPage so Famelack's 3,812 global webcams and 607 YouTube live TV channels
-play natively inside CinemaPlayerWidget (hardware-accelerated 1080p + audio, fullscreen,
-PiP, recording, proxy support) with zero Chromium/WebEngine overhead and zero 网页嗅探 UI.
+Used by LiveHubPage so Famelack's 3,812 global webcams, 607 YouTube live TV channels,
+and curated regional YouTube live streams play 100% natively inside CinemaPlayerWidget
+(hardware-accelerated 1080p + audio, fullscreen, PiP, recording, proxy support) with
+zero embedded browser overhead.
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ _YT_HOSTS = frozenset({
     "youtu.be",
 })
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_HANDLE_RE = re.compile(r"^@[A-Za-z0-9._-]{1,64}$")
+_YT_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{4,64}$")
+_YT_SLUG_RE = re.compile(r"^[A-Za-z0-9._%-]{1,128}$")
 
 _LIVE_CACHE_TTL_SEC = 300.0
 _OFFLINE_CACHE_TTL_SEC = 60.0
@@ -86,6 +90,8 @@ def extract_youtube_video_id(url: str) -> str:
         return cand if _YT_ID_RE.match(cand) else ""
     if len(parts) >= 2 and parts[0].lower() in {"embed", "live", "shorts", "v"}:
         cand = parts[1]
+        if parts[0].lower() == "embed" and cand.lower() == "live_stream":
+            return ""
         return cand if _YT_ID_RE.match(cand) else ""
     if parts and parts[0].lower() == "watch":
         vals = parse_qs(sp.query or "").get("v") or []
@@ -94,9 +100,86 @@ def extract_youtube_video_id(url: str) -> str:
     return ""
 
 
+def normalize_youtube_live_url(url: str) -> str:
+    """Normalize a YouTube live/webcam URL (11-char video ID or channel live URL) to a canonical watch/live URL.
+
+    Supports:
+    - 11-char video ID URLs (youtu.be/<id>, /watch?v=<id>, /embed/<id>, /live/<id>, /shorts/<id>, /v/<id>)
+    - Channel live URLs (/@handle/live, /channel/UC.../live, /c/.../live, /user/.../live)
+    - Channel live embed URLs (/embed/live_stream?channel=UC...)
+
+    Returns ``""`` when *url* is not a supported YouTube live URL.
+    """
+    vid = extract_youtube_video_id(url)
+    if vid:
+        return f"https://www.youtube.com/watch?v={vid}"
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+    except ValueError:
+        return ""
+    if sp.scheme.lower() not in {"http", "https"}:
+        return ""
+    host = (sp.hostname or "").lower().rstrip(".")
+    if host not in _YT_HOSTS or host == "youtu.be":
+        return ""
+    parts = [p for p in (sp.path or "").split("/") if p]
+    if not parts:
+        return ""
+    if len(parts) == 2 and parts[1].lower() == "live" and _YT_HANDLE_RE.match(parts[0]):
+        return f"https://www.youtube.com/{parts[0]}/live"
+    if len(parts) == 3 and parts[2].lower() == "live":
+        kind = parts[0].lower()
+        slug = parts[1]
+        if kind == "channel" and _YT_CHANNEL_ID_RE.match(slug):
+            return f"https://www.youtube.com/channel/{slug}/live"
+        if kind in {"c", "user"} and _YT_SLUG_RE.match(slug):
+            return f"https://www.youtube.com/{kind}/{slug}/live"
+    if len(parts) >= 2 and parts[0].lower() == "embed" and parts[1].lower() == "live_stream":
+        vals = parse_qs(sp.query or "").get("channel") or []
+        cid = vals[0].strip() if vals else ""
+        if _YT_CHANNEL_ID_RE.match(cid):
+            return f"https://www.youtube.com/channel/{cid}/live"
+    return ""
+
+
+def is_youtube_live_url(url: str) -> bool:
+    """Return True if *url* is a YouTube video or channel live URL eligible for native HLS resolution."""
+    return bool(normalize_youtube_live_url(url))
+
+
 def is_youtube_live_embed_url(url: str) -> bool:
-    """Return True if *url* is a YouTube video/embed URL eligible for native HLS resolution."""
-    return bool(extract_youtube_video_id(url))
+    """Backward-compatible alias for :func:`is_youtube_live_url`."""
+    return is_youtube_live_url(url)
+
+
+def _js_runtime_ydl_opts() -> dict:
+    """Merge COZONE's bundled JS-runtime yt-dlp options when deno is present; degrade gracefully otherwise."""
+    try:
+        from ..engines import js_runtime
+
+        params = js_runtime.ytdlp_params()
+    except Exception:
+        return {}
+    if not isinstance(params, dict):
+        return {}
+    opts: dict = {}
+    js_rt = params.get("js_runtimes")
+    if isinstance(js_rt, dict):
+        valid_rt = {
+            k: v
+            for k, v in js_rt.items()
+            if isinstance(v, dict) and str(v.get("path") or "").strip()
+        }
+        if valid_rt:
+            opts["js_runtimes"] = valid_rt
+            if "remote_components" in params:
+                opts["remote_components"] = params["remote_components"]
+    if params.get("cachedir"):
+        opts["cachedir"] = params["cachedir"]
+    return opts
 
 
 def clear_youtube_resolve_cache() -> None:
@@ -205,14 +288,15 @@ def resolve_youtube_live_hls(
     use_cache: bool = True,
 ) -> YouTubeLiveResolveResult:
     """Resolve a YouTube live/webcam URL to a validated public HLS .m3u8 URL."""
-    vid = extract_youtube_video_id(url)
-    if not vid:
+    target_url = normalize_youtube_live_url(url)
+    if not target_url:
         return YouTubeLiveResolveResult(ok=False, error="不是有效的 YouTube 直播链接")
+    vid = extract_youtube_video_id(url)
     if _is_cancelled(cancel):
         return YouTubeLiveResolveResult(ok=False, video_id=vid, error="已取消解析")
 
     proxy_norm = str(proxy or "").strip()
-    cache_key = (vid, proxy_norm)
+    cache_key = (vid or target_url.casefold(), proxy_norm)
     if use_cache:
         cached = _cache_get(cache_key)
         if cached is not None:
@@ -223,7 +307,6 @@ def resolve_youtube_live_hls(
     except ImportError:
         return YouTubeLiveResolveResult(ok=False, video_id=vid, error="内置解析组件不可用")
 
-    watch_url = f"https://www.youtube.com/watch?v={vid}"
     ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -234,12 +317,13 @@ def resolve_youtube_live_hls(
         "retries": 1,
         "extractor_retries": 1,
     }
+    ydl_opts.update(_js_runtime_ydl_opts())
     if proxy_norm:
         ydl_opts["proxy"] = proxy_norm
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(watch_url, download=False)
+            info = ydl.extract_info(target_url, download=False)
     except Exception as exc:
         if _is_cancelled(cancel):
             return YouTubeLiveResolveResult(ok=False, video_id=vid, error="已取消解析")
@@ -257,6 +341,7 @@ def resolve_youtube_live_hls(
     if not isinstance(info, dict):
         return YouTubeLiveResolveResult(ok=False, video_id=vid, error="未获取到直播流信息")
 
+    resolved_vid = vid or str(info.get("id") or "").strip()
     title = str(info.get("title") or "").strip()
     live_status = str(info.get("live_status") or "").strip().lower()
     is_live = bool(info.get("is_live")) or live_status == "is_live"
@@ -267,7 +352,7 @@ def resolve_youtube_live_hls(
         msg = "该实景/直播当前未开播或已结束" if offline else "未找到可播放的 HLS 直播流"
         res = YouTubeLiveResolveResult(
             ok=False,
-            video_id=vid,
+            video_id=resolved_vid,
             title=title,
             is_live=is_live,
             offline=offline,
@@ -280,13 +365,13 @@ def resolve_youtube_live_hls(
     try:
         live_catalog.validate_public_http_url(hls_url)
     except live_catalog.PublicHTTPURLError as exc:
-        _LOG.warning("Rejected non-public YouTube HLS URL for %s: %s", vid, exc)
-        return YouTubeLiveResolveResult(ok=False, video_id=vid, title=title, error="直播流地址未通过安全校验")
+        _LOG.warning("Rejected non-public YouTube HLS URL for %s: %s", resolved_vid or target_url, exc)
+        return YouTubeLiveResolveResult(ok=False, video_id=resolved_vid, title=title, error="直播流地址未通过安全校验")
 
     res = YouTubeLiveResolveResult(
         ok=True,
         hls_url=hls_url,
-        video_id=vid,
+        video_id=resolved_vid,
         title=title,
         is_live=is_live,
         offline=False,

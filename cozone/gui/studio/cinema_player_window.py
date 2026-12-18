@@ -1085,6 +1085,13 @@ class CinemaPlayerWindow(QWidget):
                 clk.close()
             except Exception:
                 pass
+        pol = getattr(self, "_og_motion_policy", None)
+        if pol is not None:
+            self._og_motion_policy = None
+            try:
+                pol.close()
+            except Exception:
+                pass
         self._close_progress_store()
         try:
             self.hide()

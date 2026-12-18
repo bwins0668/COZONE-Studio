@@ -53,6 +53,7 @@ except Exception:  # noqa: BLE001
 from . import motion as _studio_motion_mod
 from . import section_kit as _section_kit_mod
 from . import theme as _studio_theme_mod
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .db_section import (
     DbSectionProvider,
     call_section_enter,
@@ -192,7 +193,7 @@ class _PortalRevealVeil(WindowThemeVeil):
 
     def retire_after(self, delay_ms: int) -> None:
         """Hide and delete this veil after its fade had time to settle."""
-        QTimer.singleShot(max(0, int(delay_ms)) + 60, self._retire)
+        QTimer.singleShot(max(0, int(delay_ms)) + 60, self, self._retire)
 
     def _retire(self) -> None:
         try:
@@ -1488,26 +1489,11 @@ def close_portal(studio: QWidget) -> None:
 
 
 def _relative_luminance(col: QColor | str) -> float:
-    fn = getattr(_studio_theme_mod, "relative_luminance", None)
-    if callable(fn):
-        return float(fn(col))
-    c = col if isinstance(col, QColor) else QColor(str(col or ""))
-    if not c.isValid():
-        return 0.0
-
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
+    return wcag_rel_luminance(col, theme_mod=_studio_theme_mod)
 
 
 def _contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
-    fn = getattr(_studio_theme_mod, "wcag_contrast_ratio", None)
-    if callable(fn):
-        return float(fn(fg, bg))
-    l1, l2 = _relative_luminance(fg), _relative_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_mod=_studio_theme_mod)
 
 
 def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float = 4.5) -> QColor:
@@ -1515,32 +1501,16 @@ def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float =
     bg_c = QColor(bg) if isinstance(bg, QColor) else QColor(str(bg or ""))
     if not out.isValid() or not bg_c.isValid():
         return out
-    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        res = fn(out, bg_c, min_ratio=min_ratio)
-        return res if isinstance(res, QColor) else QColor(str(res))
-    if _contrast_ratio(out, bg_c) >= min_ratio:
-        return out
-    target = QColor(0, 0, 0) if _relative_luminance(bg_c) >= 0.179 else QColor(255, 255, 255)
-    lo, hi = 0.0, 1.0
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(out.red() + (target.red() - out.red()) * mid)),
-            int(round(out.green() + (target.green() - out.green()) * mid)),
-            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
-            out.alpha(),
-        )
-        if _contrast_ratio(cand, bg_c) >= min_ratio:
-            hi = mid
-        else:
-            lo = mid
-    return QColor(
-        int(round(out.red() + (target.red() - out.red()) * hi)),
-        int(round(out.green() + (target.green() - out.green()) * hi)),
-        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
-        out.alpha(),
+    res = wcag_ensure_contrast(
+        out,
+        bg_c,
+        min_ratio=min_ratio,
+        preserve_alpha=True,
+        want_qcolor=True,
+        theme_mod=_studio_theme_mod,
+        ratio_fn=_contrast_ratio,
     )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 
 _portal_rel_lum = _relative_luminance

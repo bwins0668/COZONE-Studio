@@ -411,14 +411,16 @@ def _builtin_live_channels() -> dict[str, tuple[str, str, str, str]]:
     try:
         from . import live_catalog as _lc
 
-        groups = (
+        groups = [
             getattr(_lc, "FEATURED_LIVE_CHANNELS", ()),
             getattr(_lc, "MAINLAND_VERIFIED_CHANNELS", ()),
-            getattr(_lc, "REGIONAL_VERIFIED_CHANNELS", ()),
-            getattr(_lc, "JAPAN_OFFICIAL_CHANNELS", ()),
-            getattr(_lc, "MACAU_OFFICIAL_CHANNELS", ()),
             getattr(_lc, "RADIO_COMPANION_CHANNELS", ()),
-        )
+        ]
+        regional = getattr(_lc, "REGIONAL_VERIFIED_CHANNELS", {})
+        if isinstance(regional, dict):
+            groups.extend(regional.values())
+        elif isinstance(regional, (tuple, list)):
+            groups.append(regional)
         for group in groups:
             for ch in group:
                 key = str(getattr(ch, "key", "") or "").strip()

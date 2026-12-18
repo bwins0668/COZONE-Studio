@@ -16,6 +16,7 @@ Pure-Python 3.12 stdlib controller designed for COZONE's audiophile music hub:
 """
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field
@@ -241,6 +242,38 @@ def describe_mode(mode_id: str) -> dict[str, Any]:
     raise ValueError(f"Unsupported radio mode: {mode_id!r}")
 
 
+_GENRE_TAGGER_LOCK = threading.Lock()
+_GENRE_TAGGER_CLS: Any = None
+_GENRE_TAGGER_INSTANCE: Any = None
+
+_MAX_DAILY_CACHE_DAYS = 14
+_MAX_SESSION_UNPLAYABLE_IDS = 4096
+
+
+def _get_genre_tagger(tagger_cls: Any) -> Any:
+    """Return a cached module-level singleton for ``tagger_cls`` (invalidated if class object changes)."""
+    global _GENRE_TAGGER_CLS, _GENRE_TAGGER_INSTANCE
+    inst = _GENRE_TAGGER_INSTANCE
+    if inst is not None and _GENRE_TAGGER_CLS is tagger_cls:
+        return inst
+    with _GENRE_TAGGER_LOCK:
+        inst = _GENRE_TAGGER_INSTANCE
+        if inst is not None and _GENRE_TAGGER_CLS is tagger_cls:
+            return inst
+        inst = tagger_cls()
+        _GENRE_TAGGER_CLS = tagger_cls
+        _GENRE_TAGGER_INSTANCE = inst
+        return inst
+
+
+def _reset_genre_tagger_cache() -> None:
+    """Clear the cached GenreAcousticTagger singleton (primarily for tests)."""
+    global _GENRE_TAGGER_CLS, _GENRE_TAGGER_INSTANCE
+    with _GENRE_TAGGER_LOCK:
+        _GENRE_TAGGER_CLS = None
+        _GENRE_TAGGER_INSTANCE = None
+
+
 def _lazy_classify_genre(title: str, artist: str, album: str, default_genre: str) -> tuple[str, float]:
     """Use M13 taxonomy tagger when available, otherwise lightweight keyword fallback."""
     try:
@@ -248,7 +281,7 @@ def _lazy_classify_genre(title: str, artist: str, album: str, default_genre: str
 
         tagger_cls = getattr(_tax, "GenreAcousticTagger", None)
         if tagger_cls is not None:
-            vec = tagger_cls().classify_track(title=title, artist=artist, album=album)
+            vec = _get_genre_tagger(tagger_cls).classify_track(title=title, artist=artist, album=album)
             gid = str(getattr(vec, "primary_genre", "") or "").strip().lower()
             score = float(getattr(vec, "hifi_stage_score", 0.55) or 0.55)
             if gid in GENRE_PLAYLIST_DISCOVERY_MAP:
@@ -761,10 +794,10 @@ class SmartHiFiRadioController:
         self._skip_mood_count: int = 0
         self._pivot_count: int = 0
 
-        # Daily Mix 30 deterministic state + manual refresh overrides
-        self._daily_refresh_nonce: dict[str, int] = {}
-        self._daily_mix_cache: dict[str, list[RadioTrack]] = {}
-        self._daily_previous_ids: dict[str, set[str]] = {}
+        # Daily Mix 30 deterministic state + manual refresh overrides (bounded by _MAX_DAILY_CACHE_DAYS)
+        self._daily_refresh_nonce: OrderedDict[str, int] = OrderedDict()
+        self._daily_mix_cache: OrderedDict[str, list[RadioTrack]] = OrderedDict()
+        self._daily_previous_ids: OrderedDict[str, set[str]] = OrderedDict()
 
         # Bounded background prefetch bookkeeping (generation-guarded)
         self._prefetch_futures: dict[tuple[int, str], Future[Any]] = {}
@@ -1647,11 +1680,18 @@ class SmartHiFiRadioController:
             prev_cached = self._daily_mix_cache.get(resolved_date)
             if prev_cached:
                 self._daily_previous_ids[resolved_date] = {t.track_id for t in prev_cached}
+                self._daily_previous_ids.move_to_end(resolved_date)
+                while len(self._daily_previous_ids) > _MAX_DAILY_CACHE_DAYS:
+                    self._daily_previous_ids.popitem(last=False)
             self._daily_refresh_nonce[resolved_date] = self._daily_refresh_nonce.get(resolved_date, 0) + 1
+            self._daily_refresh_nonce.move_to_end(resolved_date)
+            while len(self._daily_refresh_nonce) > _MAX_DAILY_CACHE_DAYS:
+                self._daily_refresh_nonce.popitem(last=False)
             self._daily_mix_cache.pop(resolved_date, None)
 
         nonce = self._daily_refresh_nonce.get(resolved_date, 0)
         if candidates is None and not refresh and resolved_date in self._daily_mix_cache:
+            self._daily_mix_cache.move_to_end(resolved_date)
             cached = [
                 t for t in self._daily_mix_cache[resolved_date]
                 if t.track_id not in self._disliked_ids and not self._is_track_unplayable_locked(t)
@@ -1730,8 +1770,14 @@ class SmartHiFiRadioController:
             ordered.append(remaining.pop(pick_idx))
 
         self._daily_previous_ids[resolved_date] = {t.track_id for t in ordered}
+        self._daily_previous_ids.move_to_end(resolved_date)
+        while len(self._daily_previous_ids) > _MAX_DAILY_CACHE_DAYS:
+            self._daily_previous_ids.popitem(last=False)
         if candidates is None:
             self._daily_mix_cache[resolved_date] = list(ordered)
+            self._daily_mix_cache.move_to_end(resolved_date)
+            while len(self._daily_mix_cache) > _MAX_DAILY_CACHE_DAYS:
+                self._daily_mix_cache.popitem(last=False)
         return list(ordered[:target_limit])
 
     # ---- bounded background prefetch (generation-guarded & cancellation-safe) ----
@@ -1910,6 +1956,7 @@ SmartRadioSession = SmartHiFiRadioController
 
 _SESSION_UNPLAYABLE_LOCK = threading.RLock()
 _SESSION_UNPLAYABLE_IDS: set[str] = set()
+_SESSION_UNPLAYABLE_ORDER: deque[str] = deque()
 
 
 def mark_track_unplayable(
@@ -1927,7 +1974,12 @@ def mark_track_unplayable(
     tid = str(target or "").strip()
     if tid:
         with _SESSION_UNPLAYABLE_LOCK:
-            _SESSION_UNPLAYABLE_IDS.add(tid)
+            if tid not in _SESSION_UNPLAYABLE_IDS:
+                _SESSION_UNPLAYABLE_IDS.add(tid)
+                _SESSION_UNPLAYABLE_ORDER.append(tid)
+                while len(_SESSION_UNPLAYABLE_IDS) > _MAX_SESSION_UNPLAYABLE_IDS and _SESSION_UNPLAYABLE_ORDER:
+                    oldest = _SESSION_UNPLAYABLE_ORDER.popleft()
+                    _SESSION_UNPLAYABLE_IDS.discard(oldest)
 
 
 def get_session_unplayable_tracks() -> frozenset[str]:
@@ -1938,6 +1990,7 @@ def get_session_unplayable_tracks() -> frozenset[str]:
 def clear_session_unplayable_tracks() -> None:
     with _SESSION_UNPLAYABLE_LOCK:
         _SESSION_UNPLAYABLE_IDS.clear()
+        _SESSION_UNPLAYABLE_ORDER.clear()
 
 
 __all__ = [

@@ -32,20 +32,15 @@ from ...core.media_discovery import redact_url as _core_redact_url
 from ...core.settings import app_dir
 from ...core.vhub_missav import COVER_UA
 from ...core.vhub_models import get_vhub_proxy_url
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .section_kit import ElidedLabel
-from .theme import studio_theme
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    relative_luminance as _theme_relative_luminance,
+    studio_theme,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+)
 from .widgets import EmptyState, _bind_theme_changed, apply_studio_chrome
-
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _theme_relative_luminance,
-        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-    )
-except ImportError:  # fallback before canonical theme WCAG helpers are present
-    _theme_ensure_wcag_contrast = None  # type: ignore[assignment]
-    _theme_relative_luminance = None  # type: ignore[assignment]
-    _theme_wcag_contrast_ratio = None  # type: ignore[assignment]
 
 try:
     from .section_kit import (
@@ -93,56 +88,26 @@ def redact_log_text(text: str) -> str:
 
 
 def _relative_luminance(color: QColor) -> float:
-    if _theme_relative_luminance is not None:
-        return float(_theme_relative_luminance(color))
-
-    def _lin(c: float) -> float:
-        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(color.redF()) + 0.7152 * _lin(color.greenF()) + 0.0722 * _lin(color.blueF())
+    return wcag_rel_luminance(color, theme_fn=_theme_relative_luminance)
 
 
 def _contrast_ratio(fg: QColor, bg: QColor) -> float:
-    if _theme_wcag_contrast_ratio is not None:
-        return float(_theme_wcag_contrast_ratio(fg, bg))
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_fn=_theme_wcag_contrast_ratio)
 
 
 def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
     """Return ``fg`` nudged minimally toward dark/light ink if needed to satisfy ``min_ratio``."""
     out = QColor(fg)
-    if _theme_ensure_wcag_contrast is not None:
-        res = _theme_ensure_wcag_contrast(out, bg, min_ratio=min_ratio)
-        res_col = res if isinstance(res, QColor) else QColor(res)
-        if res_col.alpha() != out.alpha():
-            res_col.setAlpha(out.alpha())
-        return res_col
-    if _contrast_ratio(out, bg) >= min_ratio:
-        return out
-    bg_lum = _relative_luminance(bg)
-    target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
-    lo, hi = 0.0, 1.0
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(out.red() + (target.red() - out.red()) * mid)),
-            int(round(out.green() + (target.green() - out.green()) * mid)),
-            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
-            out.alpha(),
-        )
-        if _contrast_ratio(cand, bg) >= min_ratio:
-            hi = mid
-        else:
-            lo = mid
-    return QColor(
-        int(round(out.red() + (target.red() - out.red()) * hi)),
-        int(round(out.green() + (target.green() - out.green()) * hi)),
-        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
-        out.alpha(),
+    res = wcag_ensure_contrast(
+        out,
+        bg,
+        min_ratio=min_ratio,
+        preserve_alpha=True,
+        want_qcolor=True,
+        theme_fn=_theme_ensure_wcag_contrast,
+        ratio_fn=_contrast_ratio,
     )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 AD_AND_POPUP_DOMAIN_BLOCKLIST: tuple[str, ...] = (
     "googletagmanager.com",

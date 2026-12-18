@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-import plistlib
 import posixpath
 import re
 import sys
@@ -78,6 +77,8 @@ def _darwin_read_plist_args() -> list[str]:
     try:
         if plist_path.is_symlink() or not plist_path.is_file():
             return []
+        import plistlib
+
         data = plistlib.loads(plist_path.read_bytes())
         if not isinstance(data, dict) or data.get("RunAtLoad") is not True:
             return []
@@ -141,6 +142,8 @@ def set_enabled(enabled: bool) -> bool:
                     "RunAtLoad": True,
                     "ProcessType": "Interactive",
                 }
+                import plistlib
+
                 raw = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
                 tmp = plist_path.with_name(f".{plist_path.name}.{os.getpid()}.tmp")
                 try:

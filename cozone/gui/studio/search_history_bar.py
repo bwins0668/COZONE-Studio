@@ -17,8 +17,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme as _theme_mod
-from .motion import _qt_valid
-from .skeleton_views import clear_layout_safely
+from .qt_utils import (
+    clear_layout_safely,
+    is_qt_valid as _qt_valid,
+    wcag_contrast,
+    wcag_ensure_contrast,
+    wcag_rel_luminance,
+)
 from .theme import studio_theme
 from .widgets import _bind_theme_changed
 
@@ -28,30 +33,11 @@ def _to_qcolor(col: QColor | str) -> QColor:
 
 
 def _rel_luminance(col: QColor | str) -> float:
-    fn = getattr(_theme_mod, "relative_luminance", None)
-    if callable(fn):
-        try:
-            return float(fn(col))
-        except Exception:
-            pass
-    c = _to_qcolor(col)
-
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
+    return wcag_rel_luminance(col, theme_mod=_theme_mod)
 
 
 def _wcag_contrast(fg: QColor | str, bg: QColor | str) -> float:
-    fn = getattr(_theme_mod, "wcag_contrast_ratio", None)
-    if callable(fn):
-        try:
-            return float(fn(fg, bg))
-        except Exception:
-            pass
-    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_mod=_theme_mod)
 
 
 _contrast_ratio = _wcag_contrast
@@ -65,60 +51,32 @@ def _ensure_multi_bg_contrast(
     fallback_hex: str = "",
 ) -> str:
     """Return a foreground hex color guaranteeing WCAG >= ``min_ratio`` against all ``bg_hexes``."""
-    bgs = [QColor(h) for h in bg_hexes if QColor(h).isValid()]
-    fg = QColor(fg_hex)
-    if not bgs:
-        return fg.name() if fg.isValid() else QColor(255, 255, 255).name()
-    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            res = fn(
-                fg_hex,
-                tuple(bg.name() for bg in bgs),
-                min_ratio=min_ratio,
-                fallback_hex=fallback_hex or None,
-            )
-            cand = res if isinstance(res, QColor) else QColor(str(res))
-            if cand.isValid() and all(_wcag_contrast(cand, bg) >= min_ratio for bg in bgs):
-                return cand.name()
-        except Exception:
-            pass
-    if fg.isValid() and all(_wcag_contrast(fg, bg) >= min_ratio for bg in bgs):
-        return fg.name()
-    if fallback_hex:
-        fb = QColor(fallback_hex)
-        if fb.isValid() and all(_wcag_contrast(fb, bg) >= min_ratio for bg in bgs):
-            return fb.name()
-    light = QColor(255, 255, 255)
-    dark = QColor(9, 9, 11)
-    min_light = min(_wcag_contrast(light, bg) for bg in bgs)
-    min_dark = min(_wcag_contrast(dark, bg) for bg in bgs)
-    return light.name() if min_light >= min_dark else dark.name()
+    return str(
+        wcag_ensure_contrast(
+            fg_hex,
+            tuple(bg_hexes),
+            min_ratio=min_ratio,
+            fallback_hex=fallback_hex or None,
+            want_qcolor=False,
+            theme_mod=_theme_mod,
+            ratio_fn=_wcag_contrast,
+        )
+    )
 
 
 def _ensure_min_contrast(fg_hex: str, bg_hex: str, *, minimum: float = 4.5) -> str:
     """Return a foreground hex color achieving at least ``minimum`` WCAG contrast against ``bg_hex``."""
-    fg = QColor(fg_hex)
-    bg = QColor(bg_hex)
-    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= minimum:
-        return fg.name()
-    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            res = fn(fg_hex, bg_hex, min_ratio=minimum, fallback_hex=studio_theme.token("text"))
-            cand = res if isinstance(res, QColor) else QColor(str(res))
-            if cand.isValid() and bg.isValid() and _wcag_contrast(cand, bg) >= minimum:
-                return cand.name()
-        except Exception:
-            pass
-    if fg.isValid() and bg.isValid():
-        bg_dark = _rel_luminance(bg) < 0.35
-        cur = QColor(fg)
-        for _ in range(10):
-            cur = cur.lighter(115) if bg_dark else cur.darker(115)
-            if _wcag_contrast(cur, bg) >= minimum:
-                return cur.name()
-    return _ensure_multi_bg_contrast(fg_hex, (bg_hex,), min_ratio=minimum, fallback_hex=studio_theme.token("text"))
+    return str(
+        wcag_ensure_contrast(
+            fg_hex,
+            bg_hex,
+            min_ratio=minimum,
+            fallback_hex=studio_theme.token("text"),
+            want_qcolor=False,
+            theme_mod=_theme_mod,
+            ratio_fn=_wcag_contrast,
+        )
+    )
 
 
 class SearchHistoryBar(QWidget):

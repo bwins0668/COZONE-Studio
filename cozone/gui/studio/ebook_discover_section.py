@@ -1153,6 +1153,8 @@ class EbookDiscoverSection(QWidget):
                 self._active_worker = None
                 self._active_cancel_event = None
             release(worker)
+        if self._shut or not is_qt_valid(self):
+            return
         validated = self._validate_callback_key(req_key, expected_mode="category", worker=worker)
         if validated is None:
             return
@@ -1225,6 +1227,8 @@ class EbookDiscoverSection(QWidget):
                 self._active_worker = None
                 self._active_cancel_event = None
             release(worker)
+        if self._shut or not is_qt_valid(self):
+            return
         validated = self._validate_callback_key(req_key, expected_mode="search", worker=worker)
         if validated is None:
             return
@@ -1306,6 +1310,7 @@ class EbookDiscoverSection(QWidget):
                 sources = []
         else:
             sources = list(sources_snapshot)
+        self._last_sources_snapshot = list(sources)
 
         while self._src_flow.count():
             self._src_flow.takeAt(0)

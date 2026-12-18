@@ -222,26 +222,44 @@ def test_cozone_macos_spec_ast_and_bundle_plist_contracts():
     assert "CORE_KEEP_FRAMEWORKS" in assigns
     core_keep = tuple(ast.literal_eval(assigns["CORE_KEEP_FRAMEWORKS"]))
     assert "qtconcurrent.framework" in core_keep
+    assert "qtpdf.framework" in core_keep
+    assert "qtpdfwidgets.framework" not in core_keep
+    assert "cozone/resources/p5_cover_mask.bin" in source
+    assert "cozone/resources/famelack_catalog.json.xz" in source
 
 
 def test_cozone_macos_spec_retired_ui_modules_sync_with_win_spec():
-    def _extract_retired(spec_path: Path) -> tuple[str, ...]:
+    def _extract_tuple(spec_path: Path, var_name: str) -> tuple[str, ...]:
         tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=spec_path.name)
         for node in tree.body:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "RETIRED_UI_MODULES":
+                    if isinstance(target, ast.Name) and target.id == var_name:
                         return tuple(ast.literal_eval(node.value))
-        raise AssertionError(f"RETIRED_UI_MODULES not found in {spec_path}")
+        raise AssertionError(f"{var_name} not found in {spec_path}")
 
-    macos_retired = _extract_retired(MACOS_SPEC_PATH)
-    win_retired = _extract_retired(REPO_ROOT / "COZONE.spec")
+    win_spec = REPO_ROOT / "COZONE.spec"
+    macos_retired = _extract_tuple(MACOS_SPEC_PATH, "RETIRED_UI_MODULES")
+    win_retired = _extract_tuple(win_spec, "RETIRED_UI_MODULES")
     assert len(macos_retired) == 25
     assert "cozone.gui.ui" not in macos_retired
     assert macos_retired == win_retired
     for mod in macos_retired:
         mod_file = REPO_ROOT / (mod.replace(".", "/") + ".py")
         assert mod_file.is_file(), f"Retired module {mod} missing in source repo"
+
+    macos_dead = _extract_tuple(MACOS_SPEC_PATH, "DEAD_RUNTIME_MODULES")
+    win_dead = _extract_tuple(win_spec, "DEAD_RUNTIME_MODULES")
+    assert macos_dead == win_dead
+    for mod in macos_dead:
+        mod_file = REPO_ROOT / (mod.replace(".", "/") + ".py")
+        assert mod_file.is_file(), f"Dead module {mod} missing in source repo"
+
+    macos_dev = _extract_tuple(MACOS_SPEC_PATH, "DEV_TOOL_EXCLUDES")
+    win_dev = _extract_tuple(win_spec, "DEV_TOOL_EXCLUDES")
+    assert macos_dev == win_dev
+    assert "yt_dlp.__pyinstaller" in macos_dev
+    assert "yt_dlp.update" not in macos_dev
 
 
 def test_macos_entitlements_plist_valid_and_grants_required_keys():
@@ -259,7 +277,7 @@ def test_macos_entitlements_plist_valid_and_grants_required_keys():
         assert data.get(key) is True, f"Missing or disabled entitlement {key!r} in {ENTITLEMENTS_PATH}"
 
 
-def test_build_macos_sh_strict_lf_and_bash_structure():
+def test_build_macos_sh_strict_lf_and_bash_structure(tmp_path: Path):
     raw = BUILD_SH_PATH.read_bytes()
     assert b"\r\n" not in raw and b"\r" not in raw, "scripts/build_macos.sh must use LF (\\n) line endings only"
     text = raw.decode("utf-8")
@@ -310,6 +328,22 @@ def test_build_macos_sh_strict_lf_and_bash_structure():
     if bash_bin:
         proc = subprocess.run([bash_bin, "-n", str(BUILD_SH_PATH)], capture_output=True, text=True, timeout=15)
         assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
+        # Verify current-version external test doc is resolved BEFORE legacy docs/v100-external-test.md
+        lookup_idx = text.index('VER_COMPACT="${VERSION//./}"')
+        lookup_end = text.index("\nrun_privacy_gate()", lookup_idx)
+        lookup_snippet = text[lookup_idx:lookup_end]
+        fake_repo = tmp_path / "fake_repo"
+        (fake_repo / "docs").mkdir(parents=True)
+        (fake_repo / "docs" / "v100-external-test.md").write_text("v1.0.0\n", encoding="utf-8")
+        (fake_repo / "docs" / "v122-external-test.md").write_text("v1.2.2\n", encoding="utf-8")
+        probe = (
+            f'set -euo pipefail\nREPO_ROOT="{fake_repo.as_posix()}"\nVERSION="1.2.2"\n'
+            f'{lookup_snippet}\nprintf "%s" "${{EXTERNAL_TEST_DOC}}"\n'
+        )
+        res = subprocess.run([bash_bin, "--noprofile", "--norc", "-c", probe], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.endswith("/docs/v122-external-test.md"), res.stdout
 
 
 def test_github_workflow_macos_dmg_matrix_and_artifacts():

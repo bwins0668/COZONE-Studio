@@ -2681,8 +2681,17 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
             retired = [st for st in self.tasks.values() if st.status == QUEUED and self._retire_bt(st)]
             self._prune_task_threads_locked()
             self._prune_sites(self.clock())
+            has_queued = any(st.status == QUEUED for st in self.tasks.values())
+            has_local_state = bool(
+                self._disk_holds or self._root_holds or self._net_holds or self._told or self._overs
+            )
         for st in retired:
             self.on_change(st)
+        if not has_queued:
+            if has_local_state:
+                self._drop_unused_gates()
+                self._report_overs()
+            return
         max_tasks, limits = self.get_limits()
         max_tasks = _as_int(max_tasks, 6)
         if not isinstance(limits, dict):

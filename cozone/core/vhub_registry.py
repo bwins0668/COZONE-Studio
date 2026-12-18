@@ -188,6 +188,8 @@ class _BuiltinRegistration:
 _REGISTRY_LOCK = threading.RLock()
 _HEALTH = SiteHealthTracker()
 _BUILTIN_REGS: dict[str, _BuiltinRegistration] = {}
+_DEFAULTS_REGISTERED = False
+_DEFAULTS_FACTORY: Any = None
 _CUSTOM_ADAPTER_CACHE: dict[tuple[str, str, str], VhubSiteAdapter] = {}
 _STORE_CACHE_KEY: tuple[str, int, int] | None = None
 _STORE_CACHE_DATA: dict[str, Any] | None = None
@@ -383,14 +385,22 @@ def create_builtin_adapters() -> list[VhubSiteAdapter]:
 
 
 def _ensure_defaults_registered() -> None:
+    global _DEFAULTS_REGISTERED, _DEFAULTS_FACTORY
+    if _DEFAULTS_REGISTERED and _BUILTIN_REGS and _DEFAULTS_FACTORY is create_builtin_adapters:
+        return
     with _REGISTRY_LOCK:
-        for adapter in create_builtin_adapters():
+        if _DEFAULTS_REGISTERED and _BUILTIN_REGS and _DEFAULTS_FACTORY is create_builtin_adapters:
+            return
+        factory = create_builtin_adapters
+        for adapter in factory():
             if adapter.key not in _BUILTIN_REGS:
                 register_builtin_adapter(
                     adapter,
                     default_enabled=True,
                     reason=_BUILTIN_REASONS.get(adapter.key, ""),
                 )
+        _DEFAULTS_REGISTERED = True
+        _DEFAULTS_FACTORY = factory
 
 
 def _clone_store(store: dict[str, Any]) -> dict[str, Any]:
@@ -545,9 +555,24 @@ def _adapter_requires_webengine(adapter: VhubSiteAdapter) -> bool:
     return bool(getattr(adapter, "requires_webengine_catalog", False) or getattr(adapter, "requires_webengine_stream", False))
 
 
+def reset_registry() -> None:
+    """Clear built-in registration guard, custom adapter cache, store cache, and health metrics."""
+    global _DEFAULTS_REGISTERED, _DEFAULTS_FACTORY
+    with _REGISTRY_LOCK:
+        _DEFAULTS_REGISTERED = False
+        _DEFAULTS_FACTORY = None
+        _BUILTIN_REGS.clear()
+        _CUSTOM_ADAPTER_CACHE.clear()
+        _invalidate_store_cache()
+        _HEALTH.reset()
+
+
 def reload_registry() -> None:
     """Clear cached custom adapters, store cache, and health metrics and re-verify defaults."""
+    global _DEFAULTS_REGISTERED, _DEFAULTS_FACTORY
     with _REGISTRY_LOCK:
+        _DEFAULTS_REGISTERED = False
+        _DEFAULTS_FACTORY = None
         _CUSTOM_ADAPTER_CACHE.clear()
         _invalidate_store_cache()
         _HEALTH.reset()
@@ -1030,6 +1055,7 @@ __all__ = [
     "register_builtin_adapter",
     "reload_registry",
     "remove_custom_source",
+    "reset_registry",
     "set_source_enabled",
     "sources_path",
     "top_fast_maccms_sources",

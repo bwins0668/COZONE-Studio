@@ -50,7 +50,6 @@ from .motion import (
     sync_window_motion_policy,
 )
 from .omnibar import OmniBar, _has_raw_playback_error, is_cnhifi_url
-from .page_cinema import CinemaHubPage
 from .theme import apply_windows_titlebar, format_shortcut_display, mono_font, studio_theme
 from .widgets import (
     AnimatedNavRail,
@@ -70,6 +69,7 @@ if TYPE_CHECKING:
     from .mini_pill import MiniFloatingPill, QuickHelpOverlay
     from .omnibar import WorkspaceSwitcherPopover
     from .page_capture import CapturePage
+    from .page_cinema import CinemaHubPage
     from .page_control_center import ControlCenterPage
     from .page_discover import DiscoverHubPage
     from .page_ebook import EbookHubPage
@@ -85,6 +85,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AccountsDialog": (".accounts_overlay", "AccountsDialog"),
     "CapturePage": (".page_capture", "CapturePage"),
+    "CinemaHubPage": (".page_cinema", "CinemaHubPage"),
     "ControlCenterPage": (".page_control_center", "ControlCenterPage"),
     "DiscoverHubPage": (".page_discover", "DiscoverHubPage"),
     "EbookHubPage": (".page_ebook", "EbookHubPage"),
@@ -207,6 +208,9 @@ _LAZY_PAGE_KEYS: frozenset[str] = frozenset(
 _RAIL_BTN_H_COLLAPSED: int = 42
 _RAIL_BTN_H_EXPANDED: int = 36
 
+_KEY_PRESS = QEvent.KeyPress
+_KEY_RELEASE = QEvent.KeyRelease
+
 _MEDIA_KEY_ACTIONS: dict[int, str] = {
     int(Qt.Key_MediaTogglePlayPause): "toggle_play",
     int(Qt.Key_MediaPlay): "play",
@@ -316,10 +320,9 @@ class GlobalMediaKeyFilter(QObject):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         ev_type = event.type()
-        if ev_type == QEvent.KeyRelease:
-            self._prop_state = None
-            return False
-        if ev_type != QEvent.KeyPress:
+        if ev_type != _KEY_PRESS:
+            if self._prop_state is not None and ev_type == _KEY_RELEASE:
+                self._prop_state = None
             return False
         if not isinstance(watched, QWidget) and watched is not self._installed_app:
             return False
@@ -1172,7 +1175,7 @@ class StudioWindow(QMainWindow):
         if hasattr(self.omnibar, "resume_requested"):
             self.omnibar.resume_requested.connect(self._on_global_resume_requested)
             self.omnibar.refresh_resume_suggestions()
-            QTimer.singleShot(0, self.omnibar.refresh_resume_suggestions)
+            QTimer.singleShot(0, self.omnibar, self.omnibar.refresh_resume_suggestions)
 
         # IntentPopover actions
         self.popover.submit_requested.connect(self._submit_from_omnibar)
@@ -1588,9 +1591,28 @@ class StudioWindow(QMainWindow):
     def _toggle_workspace_popover(self) -> None:
         self.workspace_popover.toggle()
 
+    def _bind_cinema_player_window(self, pg) -> None:
+        if pg is None:
+            return
+        pwin = getattr(pg, "_player_win", None)
+        if pwin is None or not _qt_valid(pwin) or getattr(pwin, "_studio_win_bound", False):
+            return
+        try:
+            pwin._studio_win_bound = True
+        except Exception:
+            pass
+        pwin.installEventFilter(self)
+        if hasattr(pwin, "closed_by_user"):
+            pwin.closed_by_user.connect(lambda: self._sync_cinema_watch_live_indicator(False))
+        if hasattr(pwin, "back_requested"):
+            pwin.back_requested.connect(lambda: self._sync_cinema_watch_live_indicator())
+
     def _ensure_cinema_page(self) -> CinemaHubPage:
         if self.page_cinema is None:
-            pg = CinemaHubPage(self.host, self.stack)
+            cls = globals().get("CinemaHubPage")
+            if cls is None:
+                from .page_cinema import CinemaHubPage as cls
+            pg = cls(self.host, self.stack)
             pg.download_links_requested.connect(self._admit_from_cinema)
             pg.watchlist_badge_changed.connect(self._set_cinema_watchlist_badge)
             pg.section_changed.connect(self._sync_cinema_nav_selection)
@@ -1599,13 +1621,7 @@ class StudioWindow(QMainWindow):
                 pg.pip_requested.connect(lambda: self._toggle_pip("cinema"))
             if hasattr(pg, "search_4k_requested"):
                 pg.search_4k_requested.connect(self._search_4k_from_cinema)
-            pwin = getattr(pg, "_player_win", None)
-            if pwin is not None:
-                pwin.installEventFilter(self)
-                if hasattr(pwin, "closed_by_user"):
-                    pwin.closed_by_user.connect(lambda: self._sync_cinema_watch_live_indicator(False))
-                if hasattr(pwin, "back_requested"):
-                    pwin.back_requested.connect(lambda: self._sync_cinema_watch_live_indicator())
+            self._bind_cinema_player_window(pg)
             self.stack.addWidget(pg)
             self.page_cinema = pg
             self._sync_cinema_watch_live_indicator()
@@ -1784,6 +1800,8 @@ class StudioWindow(QMainWindow):
             return False
 
     def _sync_cinema_watch_live_indicator(self, active: bool | None = None) -> None:
+        if self.page_cinema is not None:
+            self._bind_cinema_player_window(self.page_cinema)
         btn = self._nav_buttons.get("cinema_watch")
         if btn is None:
             return
@@ -1812,7 +1830,7 @@ class StudioWindow(QMainWindow):
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.page_live and event.type() == QEvent.Hide:
-            if not self._is_pip_keeping("live") and not getattr(self.page_live, "_opening_web_view", False):
+            if not self._is_pip_keeping("live"):
                 self._stop_live_playback()
         elif (
             not self._shut
@@ -3197,8 +3215,7 @@ class StudioWindow(QMainWindow):
                         QTimer.singleShot(0, self, self._close_db_portal_if_still_hidden)
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
-                if not getattr(self.page_live, "_opening_web_view", False):
-                    self._stop_live_playback()
+                self._stop_live_playback()
                 self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
             finally:
@@ -4341,6 +4358,7 @@ class StudioWindow(QMainWindow):
 
         self._update_mini_pill_metrics()
         self._refresh_disk_bar()
+        self._sync_net_recovery_timer()
 
     @staticmethod
     def _sample_disk_usage(root: str) -> tuple[int, int] | None:
@@ -4915,7 +4933,21 @@ class StudioWindow(QMainWindow):
         self._net_recovery_timer = QTimer(self)
         self._net_recovery_timer.setInterval(45_000)
         self._net_recovery_timer.timeout.connect(self._check_network_recovery)
-        self._net_recovery_timer.start()
+        self._sync_net_recovery_timer()
+
+    def _sync_net_recovery_timer(self) -> None:
+        tmr = getattr(self, "_net_recovery_timer", None)
+        if tmr is None or not _qt_valid(tmr):
+            return
+        if self._shut or getattr(self, "_closing", False):
+            if tmr.isActive():
+                tmr.stop()
+            return
+        has_candidates = bool(self._net_recovery_candidates())
+        if has_candidates and not tmr.isActive():
+            tmr.start()
+        elif not has_candidates and tmr.isActive():
+            tmr.stop()
 
     def _net_recovery_candidates(self) -> list[str]:
         from ...core.scheduler import FAILED
@@ -4948,6 +4980,7 @@ class StudioWindow(QMainWindow):
             return 0
         candidates = self._net_recovery_candidates()
         if not candidates:
+            self._sync_net_recovery_timer()
             return 0
         if callable(probe_fn):
             try:

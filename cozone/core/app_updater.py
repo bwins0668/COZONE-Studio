@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import weakref
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -367,6 +368,31 @@ def _http_get_validated(
                     raise AppUpdateError(f"重定向响应缺少 Location: {current}")
                 current = _validate_url(urllib.parse.urljoin(current, loc))
                 continue
+            if not stream:
+                session.close()
+                return resp
+            orig_close = getattr(resp, "close", None)
+            closed_flag = False
+            finalizer = None
+
+            def _close_resp_and_session() -> None:
+                nonlocal closed_flag
+                if closed_flag:
+                    return
+                closed_flag = True
+                if finalizer is not None:
+                    finalizer.detach()
+                try:
+                    if callable(orig_close):
+                        orig_close()
+                finally:
+                    session.close()
+
+            try:
+                finalizer = weakref.finalize(resp, session.close)
+                resp.close = _close_resp_and_session  # type: ignore[method-assign]
+            except (AttributeError, TypeError):
+                pass
             return resp
         raise AppUpdateError("更新请求重定向次数过多")
     except AppUpdateError:

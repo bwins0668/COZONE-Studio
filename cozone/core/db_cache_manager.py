@@ -28,7 +28,6 @@ import zipfile
 import certifi
 import requests
 from requests.adapters import HTTPAdapter
-from yt_dlp.aes import aes_cbc_decrypt_bytes
 
 from . import durable, settings
 from .live_ffmpeg_bridge import ffmpeg_creationflags, resolve_ffmpeg_exe
@@ -41,6 +40,34 @@ from .vhub_models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_AES_CBC_DECRYPT_FN: Callable[[bytes, bytes, bytes], bytes] | None = None
+
+
+def _aes_cbc_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+    """Lazy wrapper around ``yt_dlp.aes.aes_cbc_decrypt_bytes`` to avoid cold-importing yt_dlp."""
+    global _AES_CBC_DECRYPT_FN
+    override = globals().get("aes_cbc_decrypt_bytes")
+    if callable(override):
+        return override(data, key, iv)
+    fn = _AES_CBC_DECRYPT_FN
+    if fn is None:
+        from yt_dlp.aes import aes_cbc_decrypt_bytes as _decrypt
+
+        _AES_CBC_DECRYPT_FN = _decrypt
+        fn = _decrypt
+    return fn(data, key, iv)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "aes_cbc_decrypt_bytes":
+        global _AES_CBC_DECRYPT_FN
+        if _AES_CBC_DECRYPT_FN is None:
+            from yt_dlp.aes import aes_cbc_decrypt_bytes as _decrypt
+
+            _AES_CBC_DECRYPT_FN = _decrypt
+        return _AES_CBC_DECRYPT_FN
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 CACHE_STATE_FILENAME = "db_cache_state.json"
 
@@ -2335,7 +2362,7 @@ class PortalCacheManager:
                         raise RuntimeError("HLS 初始化分片为空")
                     if imap.key is not None and imap.key.method == "AES-128":
                         iv = imap.key.iv if imap.key.iv is not None else (0).to_bytes(16, "big")
-                        raw_init = _pkcs7_unpad(aes_cbc_decrypt_bytes(raw_init, key_cache[imap.key.uri], iv))
+                        raw_init = _pkcs7_unpad(_aes_cbc_decrypt(raw_init, key_cache[imap.key.uri], iv))
                     tmp_init = tmp_dir / f"init_{idx_m:03d}.seg.tmp"
                     tmp_init.write_bytes(raw_init)
                     os.replace(tmp_init, init_path)
@@ -2409,7 +2436,7 @@ class PortalCacheManager:
                     if len(raw_data) % 16 != 0:
                         raise RuntimeError(f"加密分片 #{seg.index} 长度非 16 字节对齐")
                     iv = seg.key.iv if seg.key.iv is not None else seg.seq.to_bytes(16, "big")
-                    raw_data = _pkcs7_unpad(aes_cbc_decrypt_bytes(raw_data, key_cache[seg.key.uri], iv))
+                    raw_data = _pkcs7_unpad(_aes_cbc_decrypt(raw_data, key_cache[seg.key.uri], iv))
                     if not raw_data:
                         raise RuntimeError(f"分片 #{seg.index} 解密结果为空")
 

@@ -7,6 +7,8 @@ from typing import Callable
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPoint,
     QPointF,
     QPropertyAnimation,
@@ -41,8 +43,22 @@ from .motion import (
     motion_enabled,
     spring_curve,
 )
+from .qt_utils import is_qt_valid as _is_qt_valid, safe_disconnect as _safe_disconnect
 from .theme import mono_font, platform_accent, studio_theme
-from .widgets_palette import GlobalCommandPalette as GlobalCommandPalette, _CommandListHost as _CommandListHost
+
+
+class _DeferredThemeShowFilter(QObject):
+    """Tiny per-widget show-event hook installed lazily only when a theme refresh is deferred."""
+
+    def __init__(self, parent: QWidget, flush_cb: Callable[[], None]) -> None:
+        super().__init__(parent)
+        self._flush_cb = flush_cb
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        _ = obj
+        if event is not None and event.type() == QEvent.Type.Show:
+            self._flush_cb()
+        return False
 
 
 def attach_elevation(widget: QWidget, *, blur: int = 26, y_offset: int = 6, alpha: int = 95) -> None:
@@ -54,38 +70,74 @@ def attach_elevation(widget: QWidget, *, blur: int = 26, y_offset: int = 6, alph
 
 
 def _bind_theme_changed(widget: QWidget, method_name: str) -> None:
-    """Safely bind ``studio_theme.theme_changed`` to ``widget.<method_name>`` with weakref + destroyed unbind."""
+    """Safely bind ``studio_theme.theme_changed`` to ``widget.<method_name>`` with weakref, destroyed unbind & hidden-child deferral."""
     ref = weakref.ref(widget)
     bound = [True]
+    pending = [False]
+    show_filter: list[_DeferredThemeShowFilter | None] = [None]
 
     def _unbind(*_args) -> None:
         if not bound[0]:
             return
         bound[0] = False
-        try:
-            studio_theme.theme_changed.disconnect(_on_theme)
-        except (RuntimeError, TypeError):
-            pass
-
-    def _on_theme(_name: str = "") -> None:
+        pending[0] = False
+        _safe_disconnect(studio_theme.theme_changed, _on_theme)
+        flt = show_filter[0]
+        show_filter[0] = None
         w = ref()
-        if w is None:
-            _unbind()
-            return
-        try:
-            from shiboken6 import isValid
+        if flt is not None and _is_qt_valid(w) and _is_qt_valid(flt):
+            try:
+                w.removeEventFilter(flt)
+            except RuntimeError:
+                pass
 
-            if not isValid(w):
-                _unbind()
-                return
-        except (ImportError, TypeError):
-            pass
+    def _invoke(w: QWidget) -> None:
         try:
             fn = getattr(w, method_name, None)
             if callable(fn):
                 fn()
         except RuntimeError:
             _unbind()
+
+    def _flush_deferred() -> None:
+        if not pending[0]:
+            return
+        pending[0] = False
+        w = ref()
+        if not _is_qt_valid(w):
+            _unbind()
+            return
+        assert w is not None
+        _invoke(w)
+
+    def _on_theme(_name: str = "") -> None:
+        w = ref()
+        if not _is_qt_valid(w):
+            _unbind()
+            return
+        assert w is not None
+        defer = False
+        try:
+            if isinstance(w, QWidget) and not w.isVisible():
+                win = w.window()
+                if win is not None and win is not w and _is_qt_valid(win) and win.isVisible():
+                    defer = True
+        except RuntimeError:
+            _unbind()
+            return
+        if defer:
+            pending[0] = True
+            if show_filter[0] is None:
+                try:
+                    flt = _DeferredThemeShowFilter(w, _flush_deferred)
+                    w.installEventFilter(flt)
+                    show_filter[0] = flt
+                except RuntimeError:
+                    pending[0] = False
+                    _unbind()
+            return
+        pending[0] = False
+        _invoke(w)
 
     studio_theme.theme_changed.connect(_on_theme)
     try:
@@ -2584,3 +2636,15 @@ from .widgets_dialogs import (  # noqa: E402, F401
     studio_confirm,
     studio_prompt,
 )
+
+_LAZY_PALETTE_EXPORTS = frozenset({"GlobalCommandPalette", "_CommandListHost"})
+
+
+def __getattr__(name: str):
+    if name in _LAZY_PALETTE_EXPORTS:
+        from . import widgets_palette as _widgets_palette
+
+        val = getattr(_widgets_palette, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

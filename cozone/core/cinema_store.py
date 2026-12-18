@@ -7,22 +7,21 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
-import random
 import sqlite3
 import threading
 import time
 from typing import Callable, TypeVar
 import weakref
 
+from . import sqlite_base as _sqlite_base
 from .cinema_models import CinemaItem, extract_year, make_item_key, normalize_cinema_title
-from .durable import quarantine_corrupt_sqlite
 from .settings import app_dir
 
 _log = logging.getLogger("cozone.cinema_store")
 
 CINEMA_DB_FILENAME = "cinema_state.db"
-SQLITE_BUSY_TIMEOUT_MS = 5000
-_LOCK_RETRY_TIMEOUT_SEC = 5.0
+SQLITE_BUSY_TIMEOUT_MS = _sqlite_base.DEFAULT_BUSY_TIMEOUT_MS
+_LOCK_RETRY_TIMEOUT_SEC = _sqlite_base.DEFAULT_LOCK_RETRY_TIMEOUT_SEC
 _MAX_META_CACHE_ENTRIES = 4096
 _HISTORY_CACHE_MIN_FETCH = 128
 
@@ -31,20 +30,16 @@ _T = TypeVar("_T")
 _STORES_LOCK = threading.Lock()
 _LIVE_CINEMA_STORES: weakref.WeakSet[CinemaStore] = weakref.WeakSet()
 
-_DB_INIT_LOCKS_GUARD = threading.Lock()
-_DB_INIT_LOCKS: dict[str, threading.RLock] = {}
-
-
-def _db_init_lock(db_path: Path) -> threading.RLock:
-    key = os.path.normcase(os.path.abspath(str(db_path)))
-    with _DB_INIT_LOCKS_GUARD:
-        lock = _DB_INIT_LOCKS.get(key)
-        if lock is None:
-            if len(_DB_INIT_LOCKS) > 512:
-                _DB_INIT_LOCKS.clear()
-            lock = threading.RLock()
-            _DB_INIT_LOCKS[key] = lock
-        return lock
+_SQLITE_MAGIC = _sqlite_base.SQLITE_MAGIC
+_db_init_lock = _sqlite_base.get_db_init_lock
+_is_locked_sqlite_error = _sqlite_base.is_locked_sqlite_error
+_is_corrupt_sqlite_error = _sqlite_base.is_corrupt_sqlite_error
+_exec = _sqlite_base.exec_sql
+_query_one = _sqlite_base.query_one
+_query_all = _sqlite_base.query_all
+_has_invalid_sqlite_header = _sqlite_base.has_invalid_sqlite_header
+_abort_corrupt_conn = _sqlite_base.abort_corrupt_conn
+_close_healthy_conn = _sqlite_base.close_healthy_conn
 
 
 def _close_all_cinema_stores() -> None:
@@ -60,162 +55,8 @@ def _close_all_cinema_stores() -> None:
 atexit.register(_close_all_cinema_stores)
 
 
-def _is_locked_sqlite_error(exc: BaseException) -> bool:
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-        return True
-    msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
-
-
-def _is_corrupt_sqlite_error(exc: BaseException) -> bool:
-    if not isinstance(exc, sqlite3.DatabaseError):
-        return False
-    if _is_locked_sqlite_error(exc):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-        return True
-    msg = str(exc).lower()
-    return any(
-        token in msg
-        for token in (
-            "file is not a database",
-            "database disk image is malformed",
-            "malformed database schema",
-            "corrupt",
-            "not a database",
-        )
-    )
-
-
-def _exec(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> None:
-    cur = conn.execute(sql, params)
-    try:
-        cur.fetchall()
-    finally:
-        cur.close()
-
-
-def _query_one(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> sqlite3.Row | None:
-    cur = conn.execute(sql, params)
-    try:
-        return cur.fetchone()
-    finally:
-        cur.close()
-
-
-def _query_all(conn: sqlite3.Connection, sql: str, params: tuple | list = ()) -> list[sqlite3.Row]:
-    cur = conn.execute(sql, params)
-    try:
-        return cur.fetchall()
-    finally:
-        cur.close()
-
-
-_SQLITE_MAGIC = b"SQLite format 3\x00"
-
-
-def _has_invalid_sqlite_header(db_path: Path) -> str | None:
-    """Return a corruption reason if ``db_path`` is a non-empty file without a valid 100-byte SQLite header."""
-    try:
-        if not db_path.is_file():
-            return None
-        st = db_path.stat()
-        if st.st_size == 0:
-            return None
-        if st.st_size < 100:
-            return "file is not a database (truncated SQLite header)"
-        with db_path.open("rb") as fh:
-            head = fh.read(16)
-        if head != _SQLITE_MAGIC:
-            return "file is not a database"
-    except OSError:
-        return None
-    return None
-
-
-def _abort_corrupt_conn(conn: sqlite3.Connection | None, db_path: Path | None = None) -> None:
-    if conn is None:
-        return
-    held_sides: list[tuple[Path, Path]] = []
-    if db_path is not None:
-        for suf in ("-wal", "-shm", "-journal"):
-            side = Path(f"{db_path}{suf}")
-            hold = Path(f"{db_path}{suf}.{os.getpid()}.{threading.get_ident()}.hold")
-            try:
-                if side.is_file():
-                    with side.open("rb") as rfh, hold.open("wb") as wfh:
-                        wfh.write(rfh.read(64 * 1024 * 1024))
-                    held_sides.append((side, hold))
-            except OSError:
-                try:
-                    hold.unlink(missing_ok=True)
-                except OSError:
-                    pass
-    try:
-        if conn.in_transaction:
-            conn.rollback()
-    except Exception:
-        pass
-    try:
-        _exec(conn, "PRAGMA mmap_size=0")
-    except Exception:
-        pass
-    try:
-        conn.close()
-    except Exception:
-        pass
-    for side, hold in held_sides:
-        try:
-            if not os.path.lexists(side) and os.path.lexists(hold):
-                os.replace(hold, side)
-            else:
-                hold.unlink(missing_ok=True)
-        except OSError:
-            try:
-                hold.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def _close_healthy_conn(conn: sqlite3.Connection | None) -> None:
-    if conn is None:
-        return
-    try:
-        if conn.in_transaction:
-            conn.rollback()
-    except Exception:
-        pass
-    for sql in ("PRAGMA busy_timeout=100", "PRAGMA mmap_size=0", "PRAGMA wal_checkpoint(TRUNCATE)"):
-        try:
-            _exec(conn, sql)
-        except Exception:
-            pass
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
 def _retry_locked_op(conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-    deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT_SEC
-    delay = 0.004
-    while True:
-        try:
-            return fn(conn)
-        except sqlite3.OperationalError as exc:
-            if conn.in_transaction:
-                try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-            if not _is_locked_sqlite_error(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(delay * (0.75 + 0.5 * random.random()))
-            delay = min(delay * 1.6, 0.05)
+    return _sqlite_base.retry_locked_op(conn, fn, timeout_sec=_LOCK_RETRY_TIMEOUT_SEC)
 
 
 @dataclass(frozen=True)
@@ -289,12 +130,15 @@ class CinemaStore:
         self._closed = False
         self.last_quarantined_path: Path | None = None
         self._meta_cache: OrderedDict[str, dict | None] = OrderedDict()
+        self._meta_gen: int = 0
         self._history_cache: tuple[WatchHistoryEntry, ...] | None = None
         self._history_cache_limit: int = 0
         self._history_cache_complete: bool = False
+        self._history_gen: int = 0
         self._watchlist_cache: tuple[WatchlistEntry, ...] | None = None
         self._watchlist_keys_cache: frozenset[str] | None = None
         self._updates_count_cache: int | None = None
+        self._watchlist_gen: int = 0
         with _STORES_LOCK:
             _LIVE_CINEMA_STORES.add(self)
         self._ensure_schema()
@@ -303,16 +147,19 @@ class CinemaStore:
         self._history_cache = None
         self._history_cache_limit = 0
         self._history_cache_complete = False
+        self._history_gen += 1
 
     def _invalidate_watchlist_cache_locked(self) -> None:
         self._watchlist_cache = None
         self._watchlist_keys_cache = None
         self._updates_count_cache = None
+        self._watchlist_gen += 1
 
     def _invalidate_all_caches_locked(self) -> None:
         self._invalidate_history_cache_locked()
         self._invalidate_watchlist_cache_locked()
         self._meta_cache.clear()
+        self._meta_gen += 1
 
     def _invalidate_peer_caches(self, *, history: bool = False, watchlist: bool = False) -> None:
         with _STORES_LOCK:
@@ -331,10 +178,11 @@ class CinemaStore:
 
     @staticmethod
     def _configure_and_create_schema(conn: sqlite3.Connection) -> None:
-        _exec(conn, f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-        _retry_locked_op(conn, lambda c: _exec(c, "PRAGMA journal_mode=WAL"))
-        _exec(conn, "PRAGMA synchronous=NORMAL")
-        _exec(conn, "PRAGMA temp_store=MEMORY")
+        _sqlite_base.configure_sqlite_pragmas(
+            conn,
+            busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS,
+            retry_timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+        )
 
         chk = _retry_locked_op(conn, lambda c: _query_one(c, "PRAGMA quick_check(1)"))
         if chk is None or str(chk[0]).strip().lower() != "ok":
@@ -431,7 +279,7 @@ class CinemaStore:
 
     def _quarantine_and_log_locked(self, exc: BaseException) -> Path | None:
         self._invalidate_all_caches_locked()
-        quarantined = quarantine_corrupt_sqlite(self.db_path)
+        quarantined = _sqlite_base.quarantine_corrupt_db(self.db_path, style="bak")
         self.last_quarantined_path = quarantined
         if quarantined is not None:
             _log.warning(
@@ -483,46 +331,19 @@ class CinemaStore:
                 raise exc
             self._ensure_conn_locked()
 
+    def _reset_conn_locked(self) -> None:
+        self._conn = None
+
     def _run_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        with self._lock:
-            healed = False
-            deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT_SEC
-            delay = 0.004
-            while True:
-                conn = self._ensure_conn_locked()
-                try:
-                    return fn(conn)
-                except sqlite3.ProgrammingError as exc:
-                    if "closed" in str(exc).lower() and not self._closed:
-                        self._conn = None
-                        continue
-                    raise
-                except sqlite3.OperationalError as exc:
-                    if conn.in_transaction:
-                        try:
-                            conn.rollback()
-                        except sqlite3.Error:
-                            pass
-                    if _is_locked_sqlite_error(exc) and time.monotonic() < deadline:
-                        time.sleep(delay * (0.75 + 0.5 * random.random()))
-                        delay = min(delay * 1.6, 0.05)
-                        continue
-                    if not healed and _is_corrupt_sqlite_error(exc):
-                        healed = True
-                        self._heal_corrupt_locked(exc)
-                        continue
-                    raise
-                except sqlite3.DatabaseError as exc:
-                    if conn.in_transaction:
-                        try:
-                            conn.rollback()
-                        except sqlite3.Error:
-                            pass
-                    if not healed and _is_corrupt_sqlite_error(exc):
-                        healed = True
-                        self._heal_corrupt_locked(exc)
-                        continue
-                    raise
+        return _sqlite_base.run_with_lock_retry(
+            self._lock,
+            self._ensure_conn_locked,
+            fn,
+            is_closed=lambda: self._closed,
+            reset_conn=self._reset_conn_locked,
+            heal_corrupt=self._heal_corrupt_locked,
+            timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+        )
 
     def _connect(self) -> sqlite3.Connection:
         with self._lock:
@@ -587,10 +408,10 @@ class CinemaStore:
                     params,
                 )
 
-        with self._lock:
-            try:
-                self._run_locked(_op)
-            finally:
+        try:
+            self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_history_cache_locked()
         self._invalidate_peer_caches(history=True)
 
@@ -676,29 +497,32 @@ class CinemaStore:
             cached = self._history_cache
             if cached is not None and (self._history_cache_complete or lim <= self._history_cache_limit):
                 return list(cached[:lim])
-            fetch_lim = max(lim, _HISTORY_CACHE_MIN_FETCH)
-            rows = self._run_locked(
-                lambda conn: _query_all(
-                    conn,
-                    "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
-                    (fetch_lim,),
-                )
+            gen = self._history_gen
+        fetch_lim = max(lim, _HISTORY_CACHE_MIN_FETCH)
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
+                (fetch_lim,),
             )
-            entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
-            self._history_cache = entries
-            self._history_cache_limit = fetch_lim
-            self._history_cache_complete = len(entries) < fetch_lim
-            return list(entries[:lim])
+        )
+        entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
+        with self._lock:
+            if self._history_gen == gen and not self._closed:
+                self._history_cache = entries
+                self._history_cache_limit = fetch_lim
+                self._history_cache_complete = len(entries) < fetch_lim
+        return list(entries[:lim])
 
     def delete_history(self, item_key: str) -> None:
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM watch_history WHERE item_key = ?", (item_key,))
 
-        with self._lock:
-            try:
-                self._run_locked(_op)
-            finally:
+        try:
+            self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_history_cache_locked()
         self._invalidate_peer_caches(history=True)
 
@@ -707,10 +531,10 @@ class CinemaStore:
             with conn:
                 _exec(conn, "DELETE FROM watch_history")
 
-        with self._lock:
-            try:
-                self._run_locked(_op)
-            finally:
+        try:
+            self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_history_cache_locked()
         self._invalidate_peer_caches(history=True)
 
@@ -755,46 +579,66 @@ class CinemaStore:
         muted: bool | None = None,
     ) -> dict[str, object]:
         key = str(item_key or "_global_").strip() or "_global_"
-        with self._lock:
-            cur = self.get_series_prefs(key)
-            intro = max(0, min(600, int(cur["skip_intro_sec"] if skip_intro_sec is None else skip_intro_sec)))
-            outro = max(0, min(600, int(cur["skip_outro_sec"] if skip_outro_sec is None else skip_outro_sec)))
-            rate = max(0.5, min(3.0, float(cur["playback_rate"] if playback_rate is None else playback_rate)))
-            aspect = str(cur["aspect_mode"] if aspect_mode is None else aspect_mode)
-            if aspect not in ("fit", "fill", "16:9", "4:3"):
-                aspect = "fit"
-            vol = max(0, min(100, int(cur["volume"] if volume is None else volume)))
-            is_muted = bool(cur["muted"] if muted is None else muted)
-            now = time.time()
+        now = time.time()
 
-            def _op(conn: sqlite3.Connection) -> None:
-                with conn:
-                    _exec(
-                        conn,
-                        """
-                        INSERT INTO series_prefs (item_key, skip_intro_sec, skip_outro_sec, playback_rate, aspect_mode, volume, muted, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(item_key) DO UPDATE SET
-                            skip_intro_sec=excluded.skip_intro_sec,
-                            skip_outro_sec=excluded.skip_outro_sec,
-                            playback_rate=excluded.playback_rate,
-                            aspect_mode=excluded.aspect_mode,
-                            volume=excluded.volume,
-                            muted=excluded.muted,
-                            updated_at=excluded.updated_at
-                        """,
-                        (key, intro, outro, rate, aspect, vol, 1 if is_muted else 0, now),
-                    )
+        def _op(conn: sqlite3.Connection) -> dict[str, object]:
+            with conn:
+                row = _query_one(conn, "SELECT * FROM series_prefs WHERE item_key = ?", (key,))
+                glob = _query_one(conn, "SELECT * FROM series_prefs WHERE item_key = '_global_'")
+                base = row if row is not None else glob
+                if base is None:
+                    cur = {
+                        "skip_intro_sec": 0,
+                        "skip_outro_sec": 0,
+                        "playback_rate": 1.0,
+                        "aspect_mode": "fit",
+                        "volume": 85,
+                        "muted": False,
+                    }
+                else:
+                    vol_src = glob if glob is not None else base
+                    cur = {
+                        "skip_intro_sec": max(0, int(base["skip_intro_sec"] or 0)),
+                        "skip_outro_sec": max(0, int(base["skip_outro_sec"] or 0)),
+                        "playback_rate": float(base["playback_rate"] or 1.0),
+                        "aspect_mode": str(base["aspect_mode"] or "fit"),
+                        "volume": max(0, min(100, int(vol_src["volume"] if vol_src["volume"] is not None else 85))),
+                        "muted": bool(vol_src["muted"] or 0),
+                    }
+                intro = max(0, min(600, int(cur["skip_intro_sec"] if skip_intro_sec is None else skip_intro_sec)))
+                outro = max(0, min(600, int(cur["skip_outro_sec"] if skip_outro_sec is None else skip_outro_sec)))
+                rate = max(0.5, min(3.0, float(cur["playback_rate"] if playback_rate is None else playback_rate)))
+                aspect = str(cur["aspect_mode"] if aspect_mode is None else aspect_mode)
+                if aspect not in ("fit", "fill", "16:9", "4:3"):
+                    aspect = "fit"
+                vol = max(0, min(100, int(cur["volume"] if volume is None else volume)))
+                is_muted = bool(cur["muted"] if muted is None else muted)
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO series_prefs (item_key, skip_intro_sec, skip_outro_sec, playback_rate, aspect_mode, volume, muted, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(item_key) DO UPDATE SET
+                        skip_intro_sec=excluded.skip_intro_sec,
+                        skip_outro_sec=excluded.skip_outro_sec,
+                        playback_rate=excluded.playback_rate,
+                        aspect_mode=excluded.aspect_mode,
+                        volume=excluded.volume,
+                        muted=excluded.muted,
+                        updated_at=excluded.updated_at
+                    """,
+                    (key, intro, outro, rate, aspect, vol, 1 if is_muted else 0, now),
+                )
+                return {
+                    "skip_intro_sec": intro,
+                    "skip_outro_sec": outro,
+                    "playback_rate": rate,
+                    "aspect_mode": aspect,
+                    "volume": vol,
+                    "muted": is_muted,
+                }
 
-            self._run_locked(_op)
-        return {
-            "skip_intro_sec": intro,
-            "skip_outro_sec": outro,
-            "playback_rate": rate,
-            "aspect_mode": aspect,
-            "volume": vol,
-            "muted": is_muted,
-        }
+        return self._run_locked(_op)
 
     def record_search(self, keyword: str) -> None:
         from .search_history_store import should_record_query
@@ -870,14 +714,19 @@ class CinemaStore:
                 if time.time() - float(cached.get("updated_at") or 0.0) > max_age_sec:
                     return None
                 return dict(cached)
-            row = self._run_locked(
-                lambda conn: _query_one(conn, "SELECT * FROM metadata_cache WHERE title_key = ?", (key,))
-            )
-            if row is None:
-                self._put_meta_mem_locked(key, None)
-                return None
-            record = dict(row)
-            self._put_meta_mem_locked(key, record)
+            gen = self._meta_gen
+        row = self._run_locked(
+            lambda conn: _query_one(conn, "SELECT * FROM metadata_cache WHERE title_key = ?", (key,))
+        )
+        if row is None:
+            with self._lock:
+                if self._meta_gen == gen and not self._closed:
+                    self._put_meta_mem_locked(key, None)
+            return None
+        record = dict(row)
+        with self._lock:
+            if self._meta_gen == gen and not self._closed:
+                self._put_meta_mem_locked(key, record)
         if time.time() - float(record.get("updated_at") or 0.0) > max_age_sec:
             return None
         return dict(record)
@@ -910,27 +759,30 @@ class CinemaStore:
             "actor": a_val,
             "updated_at": now,
         }
-        with self._lock:
-            def _op(conn: sqlite3.Connection) -> None:
-                with conn:
-                    _exec(
-                        conn,
-                        """
-                        INSERT INTO metadata_cache (title_key, rating, poster_url, summary, director, actor, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(title_key) DO UPDATE SET
-                            rating=excluded.rating,
-                            poster_url=excluded.poster_url,
-                            summary=excluded.summary,
-                            director=excluded.director,
-                            actor=excluded.actor,
-                            updated_at=excluded.updated_at
-                        """,
-                        (key, r_val, p_val, s_val, d_val, a_val, now),
-                    )
 
-            self._run_locked(_op)
-            self._put_meta_mem_locked(key, record)
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO metadata_cache (title_key, rating, poster_url, summary, director, actor, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(title_key) DO UPDATE SET
+                        rating=excluded.rating,
+                        poster_url=excluded.poster_url,
+                        summary=excluded.summary,
+                        director=excluded.director,
+                        actor=excluded.actor,
+                        updated_at=excluded.updated_at
+                    """,
+                    (key, r_val, p_val, s_val, d_val, a_val, now),
+                )
+
+        self._run_locked(_op)
+        with self._lock:
+            self._meta_gen += 1
+            if not self._closed:
+                self._put_meta_mem_locked(key, record)
 
     def put_cached_metadata(
         self,
@@ -1069,10 +921,10 @@ class CinemaStore:
                 )
                 return True
 
-        with self._lock:
-            try:
-                added = self._run_locked(_op)
-            finally:
+        try:
+            added = self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_watchlist_cache_locked()
         self._invalidate_peer_caches(watchlist=True)
         return added
@@ -1082,26 +934,29 @@ class CinemaStore:
             cached = self._watchlist_cache
             if cached is not None:
                 return list(cached)
-            rows = self._run_locked(
-                lambda conn: _query_all(
-                    conn,
-                    "SELECT * FROM watchlist ORDER BY has_update DESC, added_at DESC",
-                )
+            gen = self._watchlist_gen
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                "SELECT * FROM watchlist ORDER BY has_update DESC, added_at DESC",
             )
-            out: list[WatchlistEntry] = []
-            updates = 0
-            for r in rows:
-                d = dict(r)
-                has_upd = bool(d.get("has_update"))
-                d["has_update"] = has_upd
-                if has_upd:
-                    updates += 1
-                out.append(WatchlistEntry(**d))
-            entries = tuple(out)
-            self._watchlist_cache = entries
-            self._watchlist_keys_cache = frozenset(e.item_key for e in entries)
-            self._updates_count_cache = updates
-            return list(entries)
+        )
+        out: list[WatchlistEntry] = []
+        updates = 0
+        for r in rows:
+            d = dict(r)
+            has_upd = bool(d.get("has_update"))
+            d["has_update"] = has_upd
+            if has_upd:
+                updates += 1
+            out.append(WatchlistEntry(**d))
+        entries = tuple(out)
+        with self._lock:
+            if self._watchlist_gen == gen and not self._closed:
+                self._watchlist_cache = entries
+                self._watchlist_keys_cache = frozenset(e.item_key for e in entries)
+                self._updates_count_cache = updates
+        return list(entries)
 
     def mark_update(self, item_key: str, latest_remarks: str) -> bool:
         now = time.time()
@@ -1121,10 +976,10 @@ class CinemaStore:
                 )
                 return changed
 
-        with self._lock:
-            try:
-                changed = self._run_locked(_op)
-            finally:
+        try:
+            changed = self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_watchlist_cache_locked()
         self._invalidate_peer_caches(watchlist=True)
         return changed
@@ -1138,10 +993,10 @@ class CinemaStore:
                     (item_key,),
                 )
 
-        with self._lock:
-            try:
-                self._run_locked(_op)
-            finally:
+        try:
+            self._run_locked(_op)
+        finally:
+            with self._lock:
                 self._invalidate_watchlist_cache_locked()
         self._invalidate_peer_caches(watchlist=True)
 
@@ -1153,9 +1008,12 @@ class CinemaStore:
                 cnt = sum(1 for e in self._watchlist_cache if e.has_update)
                 self._updates_count_cache = cnt
                 return cnt
-            row = self._run_locked(
-                lambda conn: _query_one(conn, "SELECT COUNT(*) AS n FROM watchlist WHERE has_update = 1")
-            )
-            cnt = int(row["n"]) if row else 0
-            self._updates_count_cache = cnt
-            return cnt
+            gen = self._watchlist_gen
+        row = self._run_locked(
+            lambda conn: _query_one(conn, "SELECT COUNT(*) AS n FROM watchlist WHERE has_update = 1")
+        )
+        cnt = int(row["n"]) if row else 0
+        with self._lock:
+            if self._watchlist_gen == gen and not self._closed:
+                self._updates_count_cache = cnt
+        return cnt

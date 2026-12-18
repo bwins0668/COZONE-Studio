@@ -27,13 +27,13 @@ def test_m3u_manifests_are_metadata_but_audio_payloads_are_not():
     assert _payload_mime("audio/mpeg") is True
 
 
-def test_japan_pilot_uses_official_pages_and_marks_restrictions():
-    channels = {item.key: item for item in live_catalog.JAPAN_OFFICIAL_CHANNELS}
-    assert channels["jp-nhk-world"].availability == "global"
-    assert channels["jp-nhk-world"].url.startswith("https://www3.nhk.or.jp/")
-    assert channels["jp-nhk-plus"].auth_required is True
-    assert channels["jp-tver"].availability == "japan_only"
-    assert all(item.source_type == "official_web" for item in channels.values())
+def test_builtin_live_pools_are_100_percent_pure_native():
+    assert not hasattr(live_catalog, "JAPAN_OFFICIAL_CHANNELS")
+    assert not hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
+    channels = live_catalog.all_builtin_live_channels(include_official_web=True, deduplicate_urls=False)
+    assert len(channels) >= 260
+    assert all(ch.source_type in {"hls", "stream", "youtube_live"} for ch in channels)
+    assert all(ch.source_type != "official_web" for ch in channels)
 
 
 def test_global_directory_contains_bounded_public_playlist_presets():
@@ -55,15 +55,18 @@ def test_global_directory_contains_bounded_public_playlist_presets():
     assert len(live_catalog.FEATURED_LIVE_CHANNELS) >= 20
 
 
-def test_parse_m3u_classifies_youtube_as_official_web_and_cleans_noise_tags():
+def test_parse_m3u_classifies_youtube_as_youtube_live_filters_web_wrappers_and_cleans_noise_tags():
     text = """#EXTM3U
 #EXTINF:-1 group-title="News",CTV News [Geo-blocked] Ⓨ
 https://www.youtube.com/watch?v=TCnaIE_SAtM
+#EXTINF:-1 group-title="Gaming",Twitch Wrapper
+https://www.twitch.tv/somechannel
 #EXTINF:-1 group-title="General",RTHK TV 31 (1080p) [Not 24/7]
 https://example.com/rthk.m3u8
 """
     channels = parse_m3u(text, provider="测试源", default_country="台湾")
-    assert channels[0].source_type == "official_web"
+    assert len(channels) == 2
+    assert channels[0].source_type == "youtube_live"
     assert channels[0].name == "CTV News"
     assert channels[0].country == "台湾"
     assert channels[1].source_type == "hls"
@@ -98,7 +101,7 @@ def test_parse_m3u_rejects_empty_or_non_http_playlists():
 
 
 def test_channel_dict_round_trip_ignores_unknown_fields():
-    channel = live_catalog.JAPAN_OFFICIAL_CHANNELS[0]
+    channel = live_catalog.FEATURED_LIVE_CHANNELS[0]
     restored = LiveChannel.from_dict({**channel.to_dict(), "future": True})
     assert restored == channel
 

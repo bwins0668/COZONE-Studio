@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QListView, QStyle, QStyledItemDelegate, QWidget
 
 from ...core.live_health import LOCAL_MEASURED_LABEL, UNPROBED_LABEL, format_latency_badge
-from .theme import mono_font, studio_theme
+from .theme import mono_font, relative_luminance, studio_theme, wcag_contrast_ratio
 from .widgets import _bind_theme_changed
 
 try:
@@ -64,40 +64,9 @@ class VirtualChannelRow:
         return base
 
 
-def _srgb_linear(channel: int) -> float:
-    c = max(0.0, min(1.0, float(channel) / 255.0))
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def relative_luminance(color: QColor) -> float:
-    return (
-        0.2126 * _srgb_linear(color.red())
-        + 0.7152 * _srgb_linear(color.green())
-        + 0.0722 * _srgb_linear(color.blue())
-    )
-
-
-def _composite_over(fg: QColor, bg: QColor) -> QColor:
-    alpha = fg.alphaF()
-    if alpha >= 0.999:
-        return QColor(fg.red(), fg.green(), fg.blue())
-    inv = 1.0 - alpha
-    return QColor(
-        int(round(fg.red() * alpha + bg.red() * inv)),
-        int(round(fg.green() * alpha + bg.green() * inv)),
-        int(round(fg.blue() * alpha + bg.blue() * inv)),
-    )
-
-
 def contrast_ratio(fg: QColor, bg: QColor) -> float:
-    """Compute WCAG 2.1 contrast ratio between ``fg`` and ``bg``."""
-    solid_bg = QColor(bg.red(), bg.green(), bg.blue())
-    solid_fg = _composite_over(fg, solid_bg)
-    l1 = relative_luminance(solid_fg)
-    l2 = relative_luminance(solid_bg)
-    lighter = max(l1, l2)
-    darker = min(l1, l2)
-    return (lighter + 0.05) / (darker + 0.05)
+    """Compute WCAG 2.1 contrast ratio between ``fg`` and ``bg`` using shared theme math."""
+    return wcag_contrast_ratio(fg, bg)
 
 
 def _ensure_min_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.6) -> QColor:
@@ -630,7 +599,7 @@ class LiveChannelDelegate(QStyledItemDelegate):
         # Theme-aware status dot
         dot_cx = rect.left() + 8
         dot_cy = rect.center().y()
-        if row.status_key in {"verified", "web"}:
+        if row.status_key in {"verified", "youtube_live"}:
             painter.setBrush(pal["dot_ok"])
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(QPoint(dot_cx, dot_cy), 3.0, 3.0)
@@ -761,8 +730,8 @@ class LiveChannelDelegate(QStyledItemDelegate):
             meta_bits.append(LOCAL_MEASURED_LABEL)
         if row.requires_proxy:
             meta_bits.append("需代理")
-        elif row.status_key == "web":
-            meta_bits.append("网页")
+        elif row.status_key == "youtube_live":
+            meta_bits.append("原生直连")
         has_epg = bool(row.epg_now and row.epg_now != "暂无节目单")
         if has_epg:
             meta_bits.append(row.epg_now)
@@ -828,6 +797,8 @@ class VirtualChannelListView(QListView):
         return self._delegate.compute_metrics(self.font()).row_height
 
     def apply_theme(self) -> None:
+        self._theme_dirty = False
+        self._applied_theme_sig = (studio_theme.name, studio_theme.accent_key)
         self._delegate.invalidate_theme_cache()
         row_h = self.current_row_height()
         vbar = self.verticalScrollBar()
@@ -837,14 +808,33 @@ class VirtualChannelListView(QListView):
         if self.viewport() is not None:
             self.viewport().update()
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if getattr(self, "_theme_dirty", False):
+            self.apply_theme()
+
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
-        if event is not None and event.type() in {
-            QEvent.Type.FontChange,
-            QEvent.Type.StyleChange,
-            QEvent.Type.PaletteChange,
-        }:
-            self.apply_theme()
+        if event is None:
+            return
+        et = event.type()
+        if et == QEvent.Type.FontChange:
+            if self.isVisible():
+                self.apply_theme()
+            else:
+                self._theme_dirty = True
+                self._delegate.invalidate_theme_cache()
+        elif et in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
+            cur_sig = (studio_theme.name, studio_theme.accent_key)
+            if cur_sig != getattr(self, "_applied_theme_sig", None):
+                if self.isVisible():
+                    self._applied_theme_sig = cur_sig
+                    self._delegate.invalidate_theme_cache()
+                    if self.viewport() is not None:
+                        self.viewport().update()
+                else:
+                    self._theme_dirty = True
+                    self._delegate.invalidate_theme_cache()
 
     @property
     def channel_model(self) -> LiveChannelListModel:

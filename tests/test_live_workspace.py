@@ -47,7 +47,16 @@ def _wait_until(qapp, predicate, timeout_ms=5000):
     assert predicate()
 
 
-def _channel(key="nhk", *, name="NHK Public", country="日本", category="新闻", url="https://media.example.com/live.m3u8", **kwargs):
+def _channel(
+    key="nhk",
+    *,
+    name="NHK Public",
+    country="日本",
+    category="新闻",
+    url="https://media.example.com/live.m3u8",
+    source_type="hls",
+    **kwargs,
+):
     from cozone.core.live_catalog import LiveChannel
 
     return LiveChannel(
@@ -58,16 +67,18 @@ def _channel(key="nhk", *, name="NHK Public", country="日本", category="新闻
         language="日语",
         category=category,
         url=url,
-        source_type="hls",
+        source_type=source_type,
         **kwargs,
     )
 
 
-def test_live_page_renders_official_pilot_and_global_directory(qapp):
+def test_live_page_renders_pure_native_global_directory(qapp):
     page = _page(qapp)
     try:
-        assert len(page._official_cards) == 4
-        assert {"jp-nhk-world", "jp-nhk-plus", "jp-abema", "jp-tver"} <= set(page._official_cards)
+        assert not hasattr(page, "_official_cards")
+        assert not hasattr(page, "_browser")
+        assert not hasattr(page, "open_official")
+        assert page._dir_tab_btn.text() == "来源目录"
         assert {"world-all", "jp", "cn", "kr", "us", "gb", "news", "sports", "documentary", "music"} <= set(page._source_cards)
         assert page.import_edit.placeholderText() == "" and page.import_edit.accessibleName()
         assert page.channel_list.count() == 0
@@ -167,50 +178,52 @@ def test_live_routes_public_streams_and_blocks_protected_entries(qapp):
         calls.clear()
         page.play_channel(_channel("protected", auth_required=True))
         assert not calls
-        assert "官方登录" in page.status_lbl.text()
+        assert "登录" in page.status_lbl.text()
     finally:
         page.shutdown()
         page.close()
 
 
-def test_live_opens_official_pages_in_embedded_browser(qapp, monkeypatch):
-    from PySide6.QtWidgets import QLineEdit, QWidget
-
-    from cozone.core.live_catalog import JAPAN_OFFICIAL_CHANNELS
+def test_live_youtube_channel_plays_natively_without_browser(qapp, monkeypatch):
+    from cozone.core.live_youtube_resolver import YouTubeLiveResolveResult
 
     page = _page(qapp)
-    opened = []
-    cancelled = []
+    player = _install_player(page)
+    yt_ch = _channel(
+        "yt-news",
+        name="ANN News Live",
+        url="https://www.youtube.com/@ANNnewsCH/live",
+        source_type="youtube_live",
+    )
+    resolve_calls = []
 
-    class BrowserPanel(QWidget):
-        url_edit = QLineEdit()
+    def _fake_resolve(url, **kwargs):
+        resolve_calls.append((url, kwargs.get("use_cache")))
+        if len(resolve_calls) == 1:
+            return YouTubeLiveResolveResult(ok=False, error="解析超时")
+        return YouTubeLiveResolveResult(
+            ok=True,
+            hls_url="https://manifest.googlevideo.com/api/manifest/hls_variant/id/TEST1234567/index.m3u8",
+            video_id="TEST1234567",
+            is_live=True,
+        )
 
-        def open_in_browser(self):
-            opened.append(self.url_edit.text())
-
-        def cancel_capture(self):
-            cancelled.append(True)
-
-        def close_capture(self):
-            pass
-
-    page._browser = BrowserPanel()
-    page.stage.addWidget(page._browser)
+    monkeypatch.setattr("cozone.gui.studio.page_live.resolve_youtube_live_hls", _fake_resolve)
     try:
-        page.open_official(JAPAN_OFFICIAL_CHANNELS[0])
-        assert opened == [JAPAN_OFFICIAL_CHANNELS[0].url]
-        assert page.stage.currentWidget() is page._browser
-        assert "NHK WORLD-JAPAN" in page.status_lbl.text()
+        assert not hasattr(page, "_browser")
+        assert not hasattr(page, "_ensure_browser")
+        page.play_channel(yt_ch)
+        _wait_until(qapp, lambda: not page._is_resolving_youtube)
+        assert page.stage.currentWidget() is page.placeholder
+        assert "解析超时" in page._failure_message
+        assert resolve_calls == [(yt_ch.url, True)]
 
-        def unavailable():
-            raise RuntimeError("WebEngine unavailable")
-
-        monkeypatch.setattr(page, "_ensure_browser", unavailable)
-        page.open_official(JAPAN_OFFICIAL_CHANNELS[1])
-        assert "无法打开内嵌官方页面" in page.status_lbl.text()
-        assert "RuntimeError" not in page.status_lbl.text() and "外部浏览器" in page.status_lbl.text()
+        # retry_current looks up original YouTube source and re-resolves with use_cache=False
+        page.retry_current()
+        _wait_until(qapp, lambda: player.playing)
+        assert resolve_calls[-1] == (yt_ch.url, False)
+        assert page.stage.currentWidget() is player
         page.stop_playback()
-        assert cancelled == [True, True, True]
         assert page.stage.currentWidget() is page.placeholder
     finally:
         page.shutdown()
@@ -420,39 +433,39 @@ def test_live_ignores_callbacks_from_previous_playback_attempt(qapp, tmp_path):
         page.close()
 
 
-def test_switching_from_official_browser_to_channel_cancels_browser(qapp):
-    from PySide6.QtWidgets import QLineEdit
-
-    from cozone.core.live_catalog import JAPAN_OFFICIAL_CHANNELS
+def test_switching_from_youtube_resolve_to_direct_channel_cancels_resolve(qapp, monkeypatch):
+    import threading
+    from cozone.core.live_youtube_resolver import YouTubeLiveResolveResult
 
     page = _page(qapp)
-    cancelled = []
-
-    class BrowserPanel(QWidget):
-        url_edit = QLineEdit()
-
-        def open_in_browser(self):
-            pass
-
-        def cancel_capture(self):
-            cancelled.append(True)
-
-        def close_capture(self):
-            pass
-
-    page._browser = BrowserPanel()
-    page.stage.addWidget(page._browser)
     player = _install_player(page)
+    gate = threading.Event()
+
+    def _slow_resolve(url, **kwargs):
+        gate.wait(timeout=1.0)
+        return YouTubeLiveResolveResult(
+            ok=True,
+            hls_url="https://manifest.googlevideo.com/api/manifest/hls_variant/id/SLOW1234567/index.m3u8",
+            video_id="SLOW1234567",
+            is_live=True,
+        )
+
+    monkeypatch.setattr("cozone.gui.studio.page_live.resolve_youtube_live_hls", _slow_resolve)
     try:
-        page.open_official(JAPAN_OFFICIAL_CHANNELS[0])
-        assert page.stage.currentWidget() is page._browser
+        yt_ch = _channel("yt-slow", name="YT Slow", url="https://www.youtube.com/watch?v=SLOW1234567", source_type="youtube_live")
+        page.play_channel(yt_ch)
+        assert page._is_resolving_youtube is True
 
-        page.play_channel(_channel())
+        direct = _channel("direct-fast", name="Direct Fast")
+        page.play_channel(direct)
+        gate.set()
 
-        assert cancelled == [True, True]
+        assert page._is_resolving_youtube is False
         assert page.stage.currentWidget() is player
         assert player.playing
+        assert page._current_channel is direct
     finally:
+        gate.set()
         page.shutdown()
         page.close()
 

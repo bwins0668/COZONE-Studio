@@ -1514,7 +1514,7 @@ class DbP5VodSection(DbSectionPage):
             )
 
         self._resync_card_grid()
-        QTimer.singleShot(0, self._resync_card_grid)
+        QTimer.singleShot(0, self, self._resync_card_grid)
         self.card_view.viewport().update()
         self.skeleton.update()
         if self._account_dialog is not None:

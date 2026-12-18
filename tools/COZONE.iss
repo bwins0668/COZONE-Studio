@@ -1,7 +1,7 @@
 ﻿; Compile with tools\build_installer.ps1. Keep this AppId stable across versions
 ; and same-version repairs so the per-user uninstaller stays registered once.
 #ifndef CozoneVersion
-  #define CozoneVersion "1.2.1"
+  #define CozoneVersion "1.2.2"
 #endif
 #ifndef CozoneOutput
   #ifdef OutputDir
@@ -58,7 +58,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 LZMADictionarySize=65536
 LZMAUseSeparateProcess=yes
-LZMANumBlockThreads=16
+LZMANumBlockThreads=4
 CloseApplications=force
 CloseApplicationsFilter=*.exe,*.dll,*.pyd,*.chm
 RestartApplications=no
@@ -78,7 +78,10 @@ Name: "desktopicon"; Description: "创建桌面快捷方式「COZONE 最新版�
 [Files]
 ; Only product-owned files are replaced/uninstalled. Never recursively clean {app}
 ; and never touch %APPDATA%\COZONE or %LOCALAPPDATA%\COZONE.
-Source: "{#CozoneBundle}\*"; Excludes: "\NOTICE"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Already-compressed / high-entropy assets are stored with nocompression below so they do not pollute the 64 MB LZMA2 dictionary.
+Source: "{#CozoneBundle}\*"; Excludes: "\NOTICE,\_internal\cozone\resources\p5_cover_mask.bin,\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#CozoneBundle}\_internal\cozone\resources\p5_cover_mask.bin"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
+Source: "{#CozoneBundle}\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 #if CozoneSources != ""
 ; This immutable, already-compressed GPL source companion is part of the single EXE.

@@ -107,24 +107,11 @@ except ImportError:
             except OSError:
                 pass
 
-try:
-    from .theme import (
-        ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-        relative_luminance as _theme_relative_luminance,
-        srgb_channel_to_linear as _theme_srgb_channel,
-        wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-    )
-except ImportError:
-    _theme_ensure_wcag_contrast = None
-    _theme_relative_luminance = None
-    _theme_srgb_channel = None
-    _theme_wcag_contrast_ratio = None
-
-from .library_model import (
-    _ensure_contrast as _lib_ensure_contrast,
-    _relative_luminance as _lib_relative_luminance,
-    _srgb_channel as _lib_srgb_channel,
-    contrast_ratio as _lib_contrast_ratio,
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    relative_luminance as _theme_relative_luminance,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
 )
 
 IMPORT_MAX_BYTES = 2 * 1024 * 1024
@@ -166,32 +153,30 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 def _rel_luminance(rgb: tuple[int, int, int] | str | QColor) -> float:
     if isinstance(rgb, (tuple, list)) and len(rgb) >= 3:
-        lin = _theme_srgb_channel or _lib_srgb_channel
-        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
-        return 0.2126 * float(lin(r)) + 0.7152 * float(lin(g)) + 0.0722 * float(lin(b))
-    if _theme_relative_luminance is not None:
-        return float(_theme_relative_luminance(rgb))
-    return float(_lib_relative_luminance(rgb))
+        col = QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        return wcag_rel_luminance(col, theme_fn=_theme_relative_luminance)
+    return wcag_rel_luminance(rgb, theme_fn=_theme_relative_luminance)
 
 
 def wcag_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     """Compute WCAG 2.1 contrast ratio between two ``#rrggbb`` hex colors."""
-    if _theme_wcag_contrast_ratio is not None:
-        return float(_theme_wcag_contrast_ratio(fg_hex, bg_hex))
-    return float(_lib_contrast_ratio(fg_hex, bg_hex))
+    return wcag_contrast(fg_hex, bg_hex, theme_fn=_theme_wcag_contrast_ratio)
 
 
 def ensure_wcag_contrast(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
     """Return ``fg_hex`` adjusted minimally toward black or white so contrast on ``bg_hex`` meets ``min_ratio``."""
     if wcag_contrast_ratio(fg_hex, bg_hex) >= min_ratio:
         return fg_hex
-    if _theme_ensure_wcag_contrast is not None:
-        res = _theme_ensure_wcag_contrast(fg_hex, bg_hex, min_ratio=min_ratio)
-        return res.name() if isinstance(res, QColor) else str(res)
-    bg_col = QColor(bg_hex)
-    fg_col = QColor(fg_hex)
-    target = QColor(Qt.GlobalColor.black) if _lib_relative_luminance(bg_col) >= 0.5 else QColor(Qt.GlobalColor.white)
-    return _lib_ensure_contrast(fg_col, (bg_col,), fallback_target=target, min_ratio=min_ratio).name()
+    return str(
+        wcag_ensure_contrast(
+            fg_hex,
+            bg_hex,
+            min_ratio=min_ratio,
+            want_qcolor=False,
+            theme_fn=_theme_ensure_wcag_contrast,
+            ratio_fn=wcag_contrast_ratio,
+        )
+    )
 
 
 def format_relative_check_time(ts: float, *, now: float | None = None, empty: str = "尚未检查") -> str:

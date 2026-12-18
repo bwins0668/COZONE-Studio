@@ -12,8 +12,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import gzip
-import io
-import os
 from pathlib import Path
 import socket
 import threading
@@ -22,17 +20,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from cozone.core import live_catalog, live_epg, live_health, live_probe
+from cozone.core import live_catalog, live_epg, live_probe
 from cozone.core.live_catalog import (
     FEATURED_LIVE_CHANNELS,
     GLOBAL_PUBLIC_SOURCES,
-    JAPAN_OFFICIAL_CHANNELS,
-    MACAU_OFFICIAL_CHANNELS,
     MAINLAND_VERIFIED_CHANNELS,
     RADIO_COMPANION_CHANNELS,
     REGIONAL_VERIFIED_CHANNELS,
     LiveChannel,
-    LiveSource,
     PublicHTTPURLError,
     all_builtin_live_channels,
     load_source,
@@ -56,7 +51,7 @@ from cozone.core.live_epg import (
     epg_urls_for_region,
     normalize_epg_name,
 )
-from cozone.core.live_health import LiveHealth, LiveHealthStatus, LiveHealthStore
+from cozone.core.live_health import LiveHealthStatus, LiveHealthStore
 from cozone.core.live_probe import (
     MAX_CACHED_PROBE_SESSIONS,
     PROBE_POOL_CONNECTIONS,
@@ -136,8 +131,9 @@ def test_builtin_catalog_exceeds_260_verified_streams_and_preserves_all_categori
     assert len(MAINLAND_VERIFIED_CHANNELS) >= 75
     assert len(FEATURED_LIVE_CHANNELS) >= 62
     assert len(RADIO_COMPANION_CHANNELS) >= 22
-    assert len(MACAU_OFFICIAL_CHANNELS) >= 3
-    assert len(JAPAN_OFFICIAL_CHANNELS) == 4
+    assert not hasattr(live_catalog, "MACAU_OFFICIAL_CHANNELS")
+    assert not hasattr(live_catalog, "JAPAN_OFFICIAL_CHANNELS")
+    assert all(ch.source_type in {"hls", "stream", "youtube_live"} for ch in all_entries)
     for reg_key in ("tw", "hk", "mo", "jp", "kr", "sg", "my", "us", "gb", "eu", "ca_au", "news", "documentary", "movies", "music"):
         assert len(REGIONAL_VERIFIED_CHANNELS.get(reg_key, ())) >= 4, f"Missing regional pool {reg_key}"
 

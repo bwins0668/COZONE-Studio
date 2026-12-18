@@ -1063,6 +1063,8 @@ class _PeekBannerCard(QFrame):
         self.setAccessibleName("上一张专题预览" if self._side == "left" else "下一张专题预览")
         self._item: HeroBannerItem | None = None
         self._pixmap: QPixmap | None = None
+        self._scaled_cache_key: tuple[int, int, int, float] | None = None
+        self._scaled_cache_pm: QPixmap | None = None
         self._ambient: dict[str, QColor] = compute_ambient_palette(QColor(studio_theme.token("accent")))
         self._tokens: dict[str, str] = resolved_tokens(studio_theme.name, studio_theme.accent_key)
         self._is_dark: bool = studio_theme.is_dark
@@ -1082,7 +1084,11 @@ class _PeekBannerCard(QFrame):
         is_dark: bool,
     ) -> None:
         self._item = item
-        self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        new_pm = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        if new_pm is not self._pixmap:
+            self._pixmap = new_pm
+            self._scaled_cache_key = None
+            self._scaled_cache_pm = None
         self._ambient = ambient
         self._tokens = tokens
         self._is_dark = bool(is_dark)
@@ -1123,8 +1129,13 @@ class _PeekBannerCard(QFrame):
             dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
             tw = max(1, int(round(rect.width() * dpr)))
             th = max(1, int(round(rect.height() * dpr)))
-            scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            scaled.setDevicePixelRatio(dpr)
+            cache_key = (id(self._pixmap), tw, th, dpr)
+            scaled = self._scaled_cache_pm if self._scaled_cache_key == cache_key else None
+            if scaled is None or scaled.isNull():
+                scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                scaled.setDevicePixelRatio(dpr)
+                self._scaled_cache_key = cache_key
+                self._scaled_cache_pm = scaled
             sx = (scaled.width() / dpr - rect.width()) * 0.5
             sy = (scaled.height() / dpr - rect.height()) * 0.5
             p.drawPixmap(QPointF(rect.x() - sx, rect.y() - sy), scaled)

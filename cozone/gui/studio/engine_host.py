@@ -10,7 +10,6 @@ import sqlite3
 import sys
 import threading
 import time
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -30,7 +29,7 @@ from ...core.input_analysis import analyse_input, apply_netdisk_code, candidates
 from ...core.library import AsyncIndexer, Library, library_file
 from ...core.models import LONG_PLATFORMS, LinkKind, Platform, TaskOptions, TaskSpec
 from ...core.notify_policy import NotifyPolicy
-from ...engines.netdisk import pwd_from_query, text_pwd
+from ...core.netdisk_pwd import pwd_from_query, text_pwd
 from ...core.scheduler import (
     BT_STOP_GRACE,
     CANCELED,
@@ -55,10 +54,11 @@ from ...core.settings import (
 )
 from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.subscriptions import SubscriptionStore, sub_backoff_active
+from urllib.parse import quote
+
 from ..bulk_input import link_key
 from ..health_dialog import HealthWorker
 from ..library_restore import damaged_library
-from ..mw_input import compact_magnet
 from ..task_archive import (
     ARCHIVE_DAYS_DEFAULT,
     ARCHIVE_KEEP_DEFAULT,
@@ -78,22 +78,19 @@ from .queue_persistence import (
     write_delta_records,
 )
 
+from .qt_utils import safe_disconnect as _safe_disconnect
+
 _log = logging.getLogger("cozone.studio")
 
 
-def _safe_disconnect(signal, slot=None) -> None:
-    """Disconnect a Qt signal without failing on missing connections or deleted C++ objects."""
-    if signal is None:
-        return
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            if slot is None:
-                signal.disconnect()
-            else:
-                signal.disconnect(slot)
-    except (RuntimeError, TypeError):
-        pass
+def compact_magnet(info: TM.TorrentInfo) -> str:
+    """Compact magnet URI for a stored .torrent (hashes + display name only)."""
+    parts = [f"xt=urn:btih:{info.btih}"] if info.btih else []
+    if info.btmh:
+        parts.append(f"xt=urn:btmh:{info.btmh}")
+    if info.name:
+        parts.append("dn=" + quote(info.name, safe=""))
+    return "magnet:?" + "&".join(parts)
 
 
 @dataclass

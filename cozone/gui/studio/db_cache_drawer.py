@@ -56,7 +56,7 @@ from ...core.db_cache_manager import (
 from . import motion as _studio_motion_mod
 from . import section_kit as _section_kit_mod
 from . import theme as _studio_theme_mod
-from .skeleton_views import clear_layout_safely
+from .qt_utils import clear_layout_safely, wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .theme import (
     DARK_THEMES,
     STUDIO_THEMES,
@@ -141,27 +141,11 @@ def _qt_valid(obj: Any) -> bool:
 
 
 def _relative_luminance(color: QColor | str) -> float:
-    fn = getattr(_studio_theme_mod, "relative_luminance", None)
-    if callable(fn):
-        return float(fn(color))
-    c = color if isinstance(color, QColor) else QColor(str(color or ""))
-    if not c.isValid():
-        return 0.0
-
-    def _lin(ch: float) -> float:
-        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.redF()) + 0.7152 * _lin(c.greenF()) + 0.0722 * _lin(c.blueF())
+    return wcag_rel_luminance(color, theme_mod=_studio_theme_mod)
 
 
 def _contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
-    fn = getattr(_studio_theme_mod, "wcag_contrast_ratio", None)
-    if callable(fn):
-        return float(fn(fg, bg))
-    l1 = _relative_luminance(fg)
-    l2 = _relative_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_mod=_studio_theme_mod)
 
 
 def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float = 4.5) -> QColor:
@@ -170,33 +154,16 @@ def _ensure_wcag_contrast(fg: QColor | str, bg: QColor | str, min_ratio: float =
     bg_c = QColor(bg) if isinstance(bg, QColor) else QColor(str(bg or ""))
     if not out.isValid() or not bg_c.isValid():
         return out
-    fn = getattr(_studio_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        res = fn(out, bg_c, min_ratio=min_ratio)
-        return res if isinstance(res, QColor) else QColor(str(res))
-    if _contrast_ratio(out, bg_c) >= min_ratio:
-        return out
-    bg_lum = _relative_luminance(bg_c)
-    target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
-    lo, hi = 0.0, 1.0
-    for _ in range(14):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(out.red() + (target.red() - out.red()) * mid)),
-            int(round(out.green() + (target.green() - out.green()) * mid)),
-            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
-            out.alpha(),
-        )
-        if _contrast_ratio(cand, bg_c) >= min_ratio:
-            hi = mid
-        else:
-            lo = mid
-    return QColor(
-        int(round(out.red() + (target.red() - out.red()) * hi)),
-        int(round(out.green() + (target.green() - out.green()) * hi)),
-        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
-        out.alpha(),
+    res = wcag_ensure_contrast(
+        out,
+        bg_c,
+        min_ratio=min_ratio,
+        preserve_alpha=True,
+        want_qcolor=True,
+        theme_mod=_studio_theme_mod,
+        ratio_fn=_contrast_ratio,
     )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 
 def _query_disk_free_bytes(path: str | Path) -> int | None:

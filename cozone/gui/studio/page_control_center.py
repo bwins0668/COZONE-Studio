@@ -1773,7 +1773,7 @@ class ControlCenterPage(QWidget):
         self.source_pool_grid.setSpacing(8)
         cl_pool.addLayout(self.source_pool_grid)
         lay.addWidget(c_pool)
-        self.refresh_source_pool_health()
+        # Deferred until Health tab opens (refresh_health_and_updates calls refresh_source_pool_health).
 
         # Unified 6-SQLite Subsystem Health Matrix Card
         c_sub = StudioCard(w)

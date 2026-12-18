@@ -73,9 +73,36 @@ RETIRED_UI_MODULES = (
     "cozone.gui.subscriptions_dialog",
     "cozone.gui.workspace_shell",
 )
+# Verified unreachable dead modules (exact sync with COZONE.spec).
+DEAD_RUNTIME_MODULES = (
+    "cozone.core.music_local_hifi_scanner",
+    "cozone.core.shuge_provider",
+    "cozone.core.run_summary",
+    "cozone.core.subscription_updates",
+    "cozone.core.onboarding",
+    "cozone.gui.media_capabilities_dialog",
+    "cozone.gui.cookie_dialog",
+    "cozone.gui.collection_table_model",
+    "cozone.gui.mw_input",
+)
+# Build/dev tooling and CLI/updater entrypoints never needed in frozen COZONE.app.
+# Filtering yt_dlp.__pyinstaller prevents collect_submodules("yt_dlp") from pulling PyInstaller/pefile/packaging.
+# Note: yt_dlp.update stays because yt_dlp/__init__.py & YoutubeDL.py import it unconditionally at top level.
+DEV_TOOL_EXCLUDES = (
+    "PyInstaller",
+    "pefile",
+    "packaging",
+    "altgraph",
+    "win32ctypes",
+    "ordlookup",
+    "yt_dlp.__pyinstaller",
+    "yt_dlp.__main__",
+    "gallery_dl.update",
+    "gallery_dl.__main__",
+)
 BT_MODULES = ("cozone.engines.bt_engine", "cozone.engines.bt_session")
 BT_EXCLUDES = ("libtorrent", *BT_MODULES) if LITE else ()
-BUNDLE_EXCLUDES = (*BT_EXCLUDES, *RETIRED_UI_MODULES)
+BUNDLE_EXCLUDES = (*BT_EXCLUDES, *RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES, *DEV_TOOL_EXCLUDES)
 
 hidden = [
     name
@@ -91,7 +118,11 @@ datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
 ]
 if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
     datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
-if (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
+if (HERE / "cozone/resources/p5_cover_mask.bin").is_file():
+    datas.append(("cozone/resources/p5_cover_mask.bin", "cozone/resources"))
+if (HERE / "cozone/resources/famelack_catalog.json.xz").is_file():
+    datas.append(("cozone/resources/famelack_catalog.json.xz", "cozone/resources"))
+elif (HERE / "cozone/resources/famelack_catalog.json.gz").is_file():
     datas.append(("cozone/resources/famelack_catalog.json.gz", "cozone/resources"))
 # Include audited cross-platform runtime resources (cozone/resources/*, _vendor/*, notices) while
 # omitting Windows-only .exe binaries so macOS codesign --deep --strict stays clean and lean.
@@ -208,6 +239,10 @@ excludes = [
     "pkg_resources",
     "pydoc",
     "doctest",
+    "idlelib",
+    "lib2to3",
+    "ensurepip",
+    "venv",
     *BUNDLE_EXCLUDES,
 ]
 if LITE:
@@ -380,11 +415,10 @@ LITE_DROP = (
     "qtwebengineprocess",
 )
 # Keep C++ frameworks needed unconditionally on macOS (e.g. QtMultimedia.framework links @rpath/QtConcurrent,
-# and native PDFium reader uses QtPdf.framework + QtPdfWidgets.framework in both full and lite bundles).
+# and native PDFium reader uses QtPdf.framework in both full and lite bundles; QtPdfWidgets is unused).
 CORE_KEEP_FRAMEWORKS = (
     "qtconcurrent.framework",
     "qtpdf.framework",
-    "qtpdfwidgets.framework",
 )
 # Keep QtWebEngineCore.framework's transitive C++ framework dependencies intact in the full build.
 WEBENGINE_KEEP_FRAMEWORKS = (
@@ -409,7 +443,7 @@ MEDIA_DROP = (
     if MEDIA_BACKEND == "ffmpeg"
     else ("ffmpegmediaplugin", "libavcodec.", "libavformat.", "libavutil.", "libswresample.", "libswscale.")
 )
-KEEP_QM = ("qtbase_", "qtwebengine_", "qt_zh", "qt_en")
+KEEP_QM = ("qtbase_zh_cn.qm",)
 
 
 def _keep(entry) -> bool:
@@ -437,7 +471,7 @@ def _keep(entry) -> bool:
         return base in ("en-us.pak", "zh-cn.pak")
     if "/translations/" in name and name.endswith(".qm"):
         base = name.rsplit("/", 1)[-1]
-        return base.startswith(KEEP_QM) and ("_zh" in base or "_en" in base)
+        return base in KEEP_QM
     if any(k in name for k in COMMON_DROP):
         return False
     if any(k in name for k in MEDIA_DROP):

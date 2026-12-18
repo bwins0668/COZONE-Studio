@@ -1,7 +1,6 @@
 """CNHiFi Hi-Res album browser."""
 from __future__ import annotations
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace as dc_replace
 import hashlib
@@ -10,8 +9,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import secrets
-import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable
@@ -69,11 +66,18 @@ from ...core.cnhifi_music_provider import (
 )
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
+from .image_cache import BoundedImageDiskCache
 from .music_detail_view import (
     CNHIFI_QUALITY_TIERS,
     AlbumDetailView,
     _normalize_quality_tier,
     _safe_paint_console_hover,
+)
+from .qt_utils import (
+    is_qt_valid as _is_qt_valid,
+    wcag_contrast,
+    wcag_ensure_contrast,
+    wcag_rel_luminance,
 )
 from .search_history_bar import SearchHistoryBar
 from . import theme as _theme_mod
@@ -730,30 +734,12 @@ def _quarantine_corrupt_cover(path: Path) -> Path | None:
 
 def _srgb_luminance(col: QColor | str) -> float:
     """Compute WCAG relative luminance, delegating to ``theme.relative_luminance`` when available."""
-    shared_fn = getattr(_theme_mod, "relative_luminance", None)
-    if callable(shared_fn):
-        return float(shared_fn(col))
-    c = col if isinstance(col, QColor) else QColor(col)
-    chan_fn = getattr(_theme_mod, "srgb_channel_to_linear", None)
-    if callable(chan_fn):
-        return 0.2126 * float(chan_fn(c.red())) + 0.7152 * float(chan_fn(c.green())) + 0.0722 * float(chan_fn(c.blue()))
-
-    def _lin(ch: int) -> float:
-        v = ch / 255.0
-        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(c.red()) + 0.7152 * _lin(c.green()) + 0.0722 * _lin(c.blue())
+    return wcag_rel_luminance(col, theme_mod=_theme_mod)
 
 
 def _wcag_contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
     """Compute WCAG contrast ratio, delegating to ``theme.wcag_contrast_ratio`` when available."""
-    shared_fn = getattr(_theme_mod, "wcag_contrast_ratio", None)
-    if callable(shared_fn):
-        return float(shared_fn(fg, bg))
-    l1 = _srgb_luminance(fg)
-    l2 = _srgb_luminance(bg)
-    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg, bg, theme_mod=_theme_mod)
 
 
 def _ensure_wcag_fg(fg: QColor | str, bg: QColor | str, *, min_ratio: float = 4.5) -> QColor:
@@ -761,25 +747,15 @@ def _ensure_wcag_fg(fg: QColor | str, bg: QColor | str, *, min_ratio: float = 4.
     cand = QColor(fg)
     bg_c = QColor(bg)
     bg_opaque = QColor(bg_c.red(), bg_c.green(), bg_c.blue())
-    shared_fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(shared_fn):
-        try:
-            resolved = shared_fn(cand, bg_opaque, min_ratio=min_ratio)
-            out = resolved if isinstance(resolved, QColor) else QColor(resolved)
-            if out.isValid() and _wcag_contrast_ratio(out, bg_opaque) >= min_ratio:
-                return out
-        except (TypeError, ValueError) as exc:
-            _log.debug("theme.ensure_wcag_contrast fallback engaged: %s", exc)
-    if _wcag_contrast_ratio(cand, bg_opaque) >= min_ratio:
-        return cand
-    bg_is_light = _srgb_luminance(bg_opaque) > 0.35
-    for factor in (115, 130, 150, 175, 210):
-        step = cand.darker(factor) if bg_is_light else cand.lighter(factor)
-        if _wcag_contrast_ratio(step, bg_opaque) >= min_ratio:
-            return step
-    text_tok = QColor(studio_theme.token("text"))
-    bg_tok = QColor(studio_theme.token("bg"))
-    return text_tok if _wcag_contrast_ratio(text_tok, bg_opaque) >= _wcag_contrast_ratio(bg_tok, bg_opaque) else bg_tok
+    res = wcag_ensure_contrast(
+        cand,
+        bg_opaque,
+        min_ratio=min_ratio,
+        want_qcolor=True,
+        theme_mod=_theme_mod,
+        ratio_fn=_wcag_contrast_ratio,
+    )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 
 _SPEC_BIT_DEPTH_RE = re.compile(r"\b(\d{1,2})\s*bit\b", re.I)
@@ -1009,96 +985,27 @@ def _themed_error_banner_colors() -> tuple[QColor, QColor, QColor]:
     return fg, bg, border
 
 
-class _CnHifiCoverCache:
-    """Bounded HiDPI cover cache (memory LRU + atomic disk cache with corrupt quarantine)."""
+class _CnHifiCoverCache(BoundedImageDiskCache):
+    """Bounded HiDPI cover cache (memory LRU + bounded atomic disk LRU cache with corrupt quarantine)."""
 
     def __init__(self, disk_dir: Path | None = None, max_items: int = 160):
-        self._disk = disk_dir
-        self._max = max_items
-        self._mem: OrderedDict[str, QPixmap] = OrderedDict()
+        super().__init__(
+            disk_dir=disk_dir,
+            max_items=max_items,
+            max_disk_bytes=128 * 1024 * 1024,
+            prune_every_writes=25,
+            validate_bytes=_is_valid_image_bytes,
+            quarantine_corrupt=_quarantine_corrupt_cover,
+        )
 
-    def _disk_path(self, url: str) -> Path | None:
-        if self._disk is None or not url:
+    def decode_image_bytes(self, raw_bytes: bytes, *, dpr: float = 1.0) -> QImage | None:
+        if not raw_bytes:
             return None
-        h = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
-        return self._disk / f"{h}.img"
-
-    def has_disk_dir(self) -> bool:
-        return self._disk is not None and self._disk.is_dir()
-
-    def peek(self, url: str) -> QPixmap | None:
-        """Pure O(1) RAM-only LRU lookup (zero disk I/O — safe during paint())."""
-        if not url:
+        img = QImage.fromData(raw_bytes)
+        if img.isNull():
             return None
-        pix = self._mem.get(url)
-        if pix is not None:
-            self._mem.move_to_end(url)
-            return pix
-        return None
-
-    def load_disk_bytes(self, url: str) -> bytes:
-        """Worker-safe raw disk cache read with corrupt-file quarantine (call off the GUI thread)."""
-        dp = self._disk_path(url)
-        if dp is None or not dp.is_file():
-            return b""
-        try:
-            raw = dp.read_bytes()
-        except OSError as exc:
-            _log.debug("Failed reading cover disk cache %s: %s", dp.name, exc)
-            return b""
-        if not _is_valid_image_bytes(raw):
-            _quarantine_corrupt_cover(dp)
-            return b""
-        return raw
-
-    def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
-        if not url:
-            return None
-        pix = self.peek(url)
-        if pix is not None:
-            return pix
-        raw = self.load_disk_bytes(url)
-        if raw:
-            img = QImage.fromData(raw)
-            if not img.isNull():
-                sz = int(round(_COVER_DRAW * max(1.0, min(2.0, dpr))))
-                scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                pix = QPixmap.fromImage(scaled)
-                pix.setDevicePixelRatio(max(1.0, min(2.0, dpr)))
-                self.put(url, pix)
-                return pix
-            dp = self._disk_path(url)
-            if dp is not None:
-                _quarantine_corrupt_cover(dp)
-        return None
-
-    def put(self, url: str, pix: QPixmap, raw_bytes: bytes | None = None) -> None:
-        if not url or pix.isNull():
-            return
-        self._mem[url] = pix
-        self._mem.move_to_end(url)
-        while len(self._mem) > self._max:
-            self._mem.popitem(last=False)
-        if raw_bytes and _is_valid_image_bytes(raw_bytes) and self._disk is not None:
-            tmp: Path | None = None
-            try:
-                self._disk.mkdir(parents=True, exist_ok=True)
-                dp = self._disk_path(url)
-                if dp is not None and not dp.exists():
-                    tmp = dp.parent / f".{dp.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
-                    with open(tmp, "wb") as fh:
-                        fh.write(raw_bytes)
-                        fh.flush()
-                    os.replace(tmp, dp)
-                    tmp = None
-            except OSError as exc:
-                _log.debug("Cover disk cache atomic persist skipped: %s", exc)
-            finally:
-                if tmp is not None:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        sz = max(1, int(round(_COVER_DRAW * max(1.0, min(2.0, float(dpr or 1.0))))))
+        return img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
 
 
 class _CnHifiAlbumModel(QAbstractListModel):
@@ -2619,15 +2526,19 @@ class CnHifiStandalonePage(QWidget):
                     acc = None
 
             _SKIP_RESOLVE_TITLES = frozenset(("", "Hi-Res", "hi-res", "HI-RES", "CNHiFi 专辑详情"))
+            sz = max(1, int(round(_COVER_DRAW * dpr)))
+            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
-            def _one(entry: tuple[str, str, str, str]) -> tuple[str, str, bytes] | None:
+            def _one(entry: tuple[str, str, str, str]) -> tuple[str, str, QImage] | None:
                 key, url, title, artist = entry
                 if stop():
                     return None
                 final_url = url
                 raw = b""
+                from_disk = False
                 if final_url:
                     raw = self._cover_cache.load_disk_bytes(final_url)
+                    from_disk = bool(raw)
                 if not raw and final_url and can_network:
                     cookie_hdr = ""
                     if acc is not None and hasattr(acc, "same_origin_cookie_header"):
@@ -2658,16 +2569,40 @@ class CnHifiStandalonePage(QWidget):
                         proxy=proxy,
                     )
                     if resolved and not stop():
-                        raw = self._cover_cache.load_disk_bytes(resolved) or fetch_cover_bytes(
-                            resolved, timeout=4.5, proxy=proxy
-                        )
+                        disk_raw = self._cover_cache.load_disk_bytes(resolved)
+                        if disk_raw:
+                            raw = disk_raw
+                            from_disk = True
+                        else:
+                            raw = fetch_cover_bytes(resolved, timeout=4.5, proxy=proxy)
+                            from_disk = False
                         if raw:
                             final_url = resolved
-                if raw and final_url:
-                    return (key, final_url, raw)
-                return None
+                if not raw or not final_url or stop():
+                    return None
+                img = QImage.fromData(raw)
+                if img.isNull():
+                    if from_disk:
+                        dp = self._cover_cache._disk_path(final_url)
+                        if dp is not None and dp.is_file():
+                            _quarantine_corrupt_cover(dp)
+                    return None
+                if not in_pytest:
+                    host_low = (urlsplit(final_url).hostname or "").lower()
+                    if (
+                        (host_low == "cnhifi.net" or host_low.endswith(".cnhifi.net"))
+                        and img.width() < 64
+                        and img.height() < 64
+                    ):
+                        return None
+                if not from_disk:
+                    self._cover_cache.save_disk_bytes(final_url, raw)
+                scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                if scaled.isNull():
+                    return None
+                return (key, final_url, scaled)
 
-            out: list[tuple[str, str, bytes]] = []
+            out: list[tuple[str, str, QImage]] = []
             with ThreadPoolExecutor(max_workers=min(6, len(pending))) as pool:
                 for res in pool.map(_one, pending):
                     if stop():
@@ -2679,25 +2614,15 @@ class CnHifiStandalonePage(QWidget):
         def _done(results, _err):
             for key, _url, _t, _a in pending:
                 self._cover_inflight.discard(key)
-            if not results:
+            if self._closed or not _is_qt_valid(self) or not results:
                 return
-            sz = int(round(_COVER_DRAW * dpr))
             updated = False
             cur_detail = self.detail_view.current_detail() if hasattr(self, "detail_view") else None
             cur_detail_key = _item_cache_key(cur_detail) if cur_detail is not None else ""
-            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-            for key, final_url, raw_bytes in results:
-                img = QImage.fromData(raw_bytes)
-                if img.isNull():
+            for key, final_url, scaled_img in results:
+                pix = self._cover_cache.put_image(final_url, scaled_img, dpr=dpr)
+                if pix is None:
                     continue
-                if not in_pytest:
-                    host_low = (urlsplit(final_url).hostname or "").lower()
-                    if (host_low == "cnhifi.net" or host_low.endswith(".cnhifi.net")) and img.width() < 64 and img.height() < 64:
-                        continue
-                scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                pix = QPixmap.fromImage(scaled)
-                pix.setDevicePixelRatio(dpr)
-                self._cover_cache.put(final_url, pix, raw_bytes=raw_bytes)
                 self._resolved_covers[key] = final_url
                 updated = True
                 if detail_gen == self._detail_gen and cur_detail_key and key == cur_detail_key:

@@ -196,15 +196,23 @@ PYEOF
 
 echo "Building COZONE v${VERSION} for macOS (${ARCH})"
 
-# Resolve external-test documentation (v1.0.0 uses docs/v100-external-test.md; pre-bump branches fall back cleanly).
-EXTERNAL_TEST_DOC="${REPO_ROOT}/docs/v100-external-test.md"
-if [[ ! -f "${EXTERNAL_TEST_DOC}" ]]; then
-    VER_CODE="$("${PY}" -c 'import sys; p = sys.argv[1].split("."); print(f"v{p[0]}{int(p[1]):02d}-external-test.md")' "${VERSION}")"
-    if [[ -f "${REPO_ROOT}/docs/${VER_CODE}" ]]; then
-        EXTERNAL_TEST_DOC="${REPO_ROOT}/docs/${VER_CODE}"
-    else
-        EXTERNAL_TEST_DOC="$(ls -1 "${REPO_ROOT}"/docs/v*-external-test.md | sort | tail -n 1)"
+# Resolve external-test documentation: prefer the current version's doc (e.g. docs/v122-external-test.md)
+# before falling back to newest docs/v*-external-test.md or legacy docs/v100-external-test.md.
+VER_COMPACT="${VERSION//./}"
+EXTERNAL_TEST_DOC=""
+for _cand in \
+    "${REPO_ROOT}/docs/v${VERSION}-external-test.md" \
+    "${REPO_ROOT}/docs/v${VER_COMPACT}-external-test.md"; do
+    if [[ -f "${_cand}" ]]; then
+        EXTERNAL_TEST_DOC="${_cand}"
+        break
     fi
+done
+if [[ -z "${EXTERNAL_TEST_DOC}" ]]; then
+    EXTERNAL_TEST_DOC="$(ls -1 "${REPO_ROOT}"/docs/v*-external-test.md 2>/dev/null | sort | tail -n 1 || true)"
+fi
+if [[ -z "${EXTERNAL_TEST_DOC}" || ! -f "${EXTERNAL_TEST_DOC}" ]]; then
+    EXTERNAL_TEST_DOC="${REPO_ROOT}/docs/v100-external-test.md"
 fi
 
 run_privacy_gate() {

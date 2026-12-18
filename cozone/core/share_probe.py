@@ -1,6 +1,7 @@
 """Cross-engine read-only share probing, TTL negative cache, and self-healing verification."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 import ipaddress
@@ -138,17 +139,22 @@ def _is_private_host(url: str, *, resolve_dns: bool = True) -> bool:
     return False
 
 
+_MAX_PLATFORM_SEMAPHORES = 64
+_SEMAPHORE_LOCK = threading.Lock()
+_PLATFORM_SEMAPHORES: OrderedDict[str, threading.Semaphore] = OrderedDict()
+
+
 def _platform_semaphore(platform: str) -> threading.Semaphore:
     with _SEMAPHORE_LOCK:
         sem = _PLATFORM_SEMAPHORES.get(platform)
-        if sem is None:
-            sem = threading.Semaphore(2)
-            _PLATFORM_SEMAPHORES[platform] = sem
+        if sem is not None:
+            _PLATFORM_SEMAPHORES.move_to_end(platform)
+            return sem
+        sem = threading.Semaphore(2)
+        _PLATFORM_SEMAPHORES[platform] = sem
+        while len(_PLATFORM_SEMAPHORES) > _MAX_PLATFORM_SEMAPHORES:
+            _PLATFORM_SEMAPHORES.popitem(last=False)
         return sem
-
-
-_SEMAPHORE_LOCK = threading.Lock()
-_PLATFORM_SEMAPHORES: dict[str, threading.Semaphore] = {}
 
 
 @dataclass(frozen=True)
@@ -519,24 +525,25 @@ def probe_netdisk_hit(
         from .netdisk_preview import _make_resolver, apply_cookie_spec
 
         sess = requests.Session()
-        sess.trust_env = False
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
-        if cookie_spec:
-            apply_cookie_spec(sess, cookie_spec)
-
-        def _check():
-            if stop is not None and (stop() if callable(stop) else stop.is_set()):
-                raise RuntimeError("已取消分享探活")
-
-        http = NetdiskHttp(sess, check=_check, timeout=timeout)
-        resolver = resolver_factory(plat, url, http) if callable(resolver_factory) else _make_resolver(plat, url, http)
-        candidates = generate_password_candidates(hit)
-        attempts = list(candidates) if candidates else [""]
-        # Avoid wasting more than 3 code attempts (account safety & speed)
-        attempts = attempts[:3]
-
+        resolver = None
         try:
+            sess.trust_env = False
+            if proxy:
+                sess.proxies = {"http": proxy, "https": proxy}
+            if cookie_spec:
+                apply_cookie_spec(sess, cookie_spec)
+
+            def _check():
+                if stop is not None and (stop() if callable(stop) else stop.is_set()):
+                    raise RuntimeError("已取消分享探活")
+
+            http = NetdiskHttp(sess, check=_check, timeout=timeout)
+            resolver = resolver_factory(plat, url, http) if callable(resolver_factory) else _make_resolver(plat, url, http)
+            candidates = generate_password_candidates(hit)
+            attempts = list(candidates) if candidates else [""]
+            # Avoid wasting more than 3 code attempts (account safety & speed)
+            attempts = attempts[:3]
+
             last_pwd_err = ""
             for pwd in attempts:
                 _check()
@@ -790,10 +797,12 @@ def detect_local_capability(settings_obj=None, *, query_baidu_quota: bool = Fals
             from .netdisk_preview import apply_cookie_spec
 
             sess = requests.Session()
-            sess.trust_env = False
-            apply_cookie_spec(sess, s.cookie_spec("baidu"))
-            total, used = BaiduResolver(NetdiskHttp(sess, check=lambda: None, timeout=4.0)).query_quota()
-            sess.close()
+            try:
+                sess.trust_env = False
+                apply_cookie_spec(sess, s.cookie_spec("baidu"))
+                total, used = BaiduResolver(NetdiskHttp(sess, check=lambda: None, timeout=4.0)).query_quota()
+            finally:
+                sess.close()
             if total > 0:
                 baidu_free = max(0, int(total) - int(used))
                 _BAIDU_QUOTA_CACHE["free"] = baidu_free

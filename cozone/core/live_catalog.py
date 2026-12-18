@@ -506,45 +506,6 @@ def has_public_ipv6_egress() -> bool:
     return ok
 
 
-MACAU_OFFICIAL_CHANNELS: tuple[LiveChannel, ...] = (
-    LiveChannel(
-        key="mo-tdm-official",
-        name="澳广视 TDM 官方直播",
-        provider="澳门官方",
-        country="澳门",
-        language="粤语 / 中文 / 葡语",
-        category="综合 · 新闻",
-        url="https://www.tdm.com.mo/zh-hant/live",
-        source_type="official_web",
-        availability="global",
-        notes="澳门广播电视股份有限公司（TDM）官方多频道直播入口。",
-    ),
-    LiveChannel(
-        key="mo-tdm-ch2-official",
-        name="澳门资讯 TDM 官方直播",
-        provider="澳门官方",
-        country="澳门",
-        language="粤语 / 中文",
-        category="新闻资讯",
-        url="https://www.tdm.com.mo/zh-hant/live?Channel=2&type=tv",
-        source_type="official_web",
-        availability="global",
-        notes="澳广视澳门资讯台官方直播入口。",
-    ),
-    LiveChannel(
-        key="mo-lotustv-official",
-        name="澳门莲花卫视官网",
-        provider="澳门官方",
-        country="澳门",
-        language="中文 / 粤语",
-        category="综合 · 文化",
-        url="http://www.lotustv.cc/",
-        source_type="official_web",
-        availability="global",
-        notes="澳门莲花卫视官方网站直播入口。",
-    ),
-)
-
 MAINLAND_VERIFIED_CHANNELS: tuple[LiveChannel, ...] = (
     # ---- 央视 CCTV / CGTN（v0.83 IPv4 4x2.2s 滑窗实测） ----
     LiveChannel(
@@ -1032,36 +993,32 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             language='中文', category='综合频道', url='https://live.ntdtv.com/aplive200/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/iyFXcDy.png', notes='台湾精选（v0.86 实测 1015ms）', tvg_id='NTDTVAsiaPacific.us@SD',
         ),
         LiveChannel(
-            key='reg-tw-yt-cti', name='中天新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.ctinews.com/live', source_type='official_web', notes='中天新闻官方网页 24 小时直播',
-        ),
-        LiveChannel(
             key='reg-tw-yt-tvbs', name='TVBS 新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@TVBSNEWS01/live', source_type='official_web', notes='TVBS 新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@TVBSNEWS01/live', source_type='youtube_live', notes='TVBS 新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-ebc', name='东森新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@newsebc/live', source_type='official_web', notes='东森新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@newsebc/live', source_type='youtube_live', notes='东森新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-ftv', name='民视新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@FTV_News/live', source_type='official_web', notes='民视新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@FTV_News/live', source_type='youtube_live', notes='民视新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-set', name='三立新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@setn/live', source_type='official_web', notes='三立新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@setn/live', source_type='youtube_live', notes='三立新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-cts', name='华视新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@CTS_NEWS/live', source_type='official_web', notes='华视新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@CTS_NEWS/live', source_type='youtube_live', notes='华视新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-pts', name='公视新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@PNNPTS/live', source_type='official_web', notes='公视新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@PNNPTS/live', source_type='youtube_live', notes='公视新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-yt-mnews', name='镜新闻 24H 官方直播', provider='台湾精选', country='台湾',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@mnews-tw/live', source_type='official_web', notes='镜新闻 YouTube 官方 24 小时直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@mnews-tw/live', source_type='youtube_live', notes='镜新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-tw-s12-ntd-cn', name='NTD TV Asia-Pacific 线路2', provider='台湾精选', country='台湾',
@@ -1182,24 +1139,8 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             language='英语', category='财经商业', url='https://bloomberg.com/media-manifest/streams/asia.m3u8', source_type='hls', notes='彭博亚洲财经公开流（v1.0 实测 765ms）',
         ),
         LiveChannel(
-            key='reg-hk-rthk31-web', name='港台电视 31 官方直播', provider='香港精选', country='香港',
-            language='粤语', category='综合频道', url='https://www.rthk.hk/tv', source_type='official_web', notes='香港电台 RTHK TV 31 官方网页直播',
-        ),
-        LiveChannel(
-            key='reg-hk-rthk32-web', name='港台电视 32 官方直播', provider='香港精选', country='香港',
-            language='粤语', category='新闻资讯', url='https://www.rthk.hk/tv/dtt32', source_type='official_web', notes='香港电台 RTHK TV 32 实时资讯直播',
-        ),
-        LiveChannel(
-            key='reg-hk-hoy78-web', name='HOY 资讯台 78台', provider='香港精选', country='香港',
-            language='粤语', category='新闻资讯', url='https://hoy.tv/live?channel_no=78', source_type='official_web', notes='香港 HOY 资讯台 78 台官方直播',
-        ),
-        LiveChannel(
-            key='reg-hk-now-news', name='Now 新闻台 24H', provider='香港精选', country='香港',
-            language='粤语', category='新闻资讯', url='https://news.now.com/home/live', source_type='official_web', notes='香港 Now 新闻台官方 24 小时直播',
-        ),
-        LiveChannel(
             key='reg-hk-yt-phoenix', name='凤凰卫视官方 24H 直播', provider='香港精选', country='香港',
-            language='中文', category='新闻资讯', url='https://www.youtube.com/@phoenixtv/live', source_type='official_web', notes='凤凰卫视 YouTube 官方直播',
+            language='中文', category='新闻资讯', url='https://www.youtube.com/@phoenixtv/live', source_type='youtube_live', notes='凤凰卫视 YouTube 原生直播',
         ),
         LiveChannel(
             key='reg-hk-s12-kix', name='KIX 动作电影台 (1080p)', provider='香港精选', country='香港',
@@ -1315,55 +1256,27 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         ),
         LiveChannel(
             key='reg-jp-yt-ann', name='ANNnewsCH 24H 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@ANNnewsCH/live', source_type='official_web', notes='朝日电视台 ANN 新闻 YouTube 官方 24 小时直播',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@ANNnewsCH/live', source_type='youtube_live', notes='朝日电视台 ANN 新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-jp-yt-tbs', name='TBS NEWS DIG 24H 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@tbsnewsdig/live', source_type='official_web', notes='TBS NEWS DIG YouTube 官方 24 小时直播',
-        ),
-        LiveChannel(
-            key='reg-jp-yt-txbiz', name='テレ東BIZ 24H 官方直播', provider='日本精选', country='日本',
-            language='日语', category='财经商业', url='https://txbiz.tv-tokyo.co.jp/live', source_type='official_web', notes='东京电视台财经新闻官方直播',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@tbsnewsdig/live', source_type='youtube_live', notes='TBS NEWS DIG YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-jp-yt-ntv24', name='日テレNEWS24 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@ntv_news/live', source_type='official_web', notes='日本电视台 NEWS24 YouTube 官方直播',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@ntv_news/live', source_type='youtube_live', notes='日本电视台 NEWS24 YouTube 原生直播',
         ),
         LiveChannel(
             key='reg-jp-yt-fnn', name='FNNプライムオンライン 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@FNNnewsCH/live', source_type='official_web', notes='富士新闻网 FNN YouTube 官方直播',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@FNNnewsCH/live', source_type='youtube_live', notes='富士新闻网 FNN YouTube 原生直播',
         ),
         LiveChannel(
             key='reg-jp-yt-wni', name='Weathernews LiVE 24H 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@weathernews/live', source_type='official_web', notes='Weathernews 气象新闻 YouTube 官方 24 小时直播',
-        ),
-        LiveChannel(
-            key='reg-jp-abema-news', name='ABEMA NEWS 24H', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://abema.tv/now-on-air/abema-news', source_type='official_web', notes='ABEMA 官方 24 小时新闻直播频道',
-        ),
-        LiveChannel(
-            key='reg-jp-abema-anime', name='ABEMA アニメ频道', provider='日本精选', country='日本',
-            language='日语', category='动漫少儿', url='https://abema.tv/now-on-air/abema-anime', source_type='official_web', notes='ABEMA 官方动漫直播频道',
-        ),
-        LiveChannel(
-            key='reg-jp-abema-special', name='ABEMA SPECIAL 综合', provider='日本精选', country='日本',
-            language='日语', category='综艺娱乐', url='https://abema.tv/now-on-air/abema-special', source_type='official_web', notes='ABEMA 官方综艺综合频道',
-        ),
-        LiveChannel(
-            key='reg-jp-abema-fighting', name='ABEMA 格闘频道', provider='日本精选', country='日本',
-            language='日语', category='体育赛事', url='https://abema.tv/now-on-air/fighting-sports', source_type='official_web', notes='ABEMA 官方格斗体育直播频道',
-        ),
-        LiveChannel(
-            key='reg-jp-abema-shogi', name='ABEMA 将棋频道', provider='日本精选', country='日本',
-            language='日语', category='纪录科教', url='https://abema.tv/now-on-air/shogi', source_type='official_web', notes='ABEMA 官方将棋赛事直播频道',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@weathernews/live', source_type='youtube_live', notes='Weathernews 气象新闻 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-jp-yt-ytv', name='読売テレビニュース 官方直播', provider='日本精选', country='日本',
-            language='日语', category='新闻资讯', url='https://www.youtube.com/@ytv_news/live', source_type='official_web', notes='读卖电视台新闻 YouTube 官方直播',
-        ),
-        LiveChannel(
-            key='reg-jp-mcas-mx', name='TOKYO MX 官方入口', provider='日本精选', country='日本',
-            language='日语', category='综合频道', url='https://s.mxtv.jp/', source_type='official_web', notes='东京都会电视台 TOKYO MX 官方网站入口',
+            language='日语', category='新闻资讯', url='https://www.youtube.com/@ytv_news/live', source_type='youtube_live', notes='读卖电视台新闻 YouTube 原生直播',
         ),
         LiveChannel(
             key='reg-jp-s12-nhkworld-5', name='NHK WORLD-JAPAN 线路5', provider='日本精选', country='日本',
@@ -1586,20 +1499,8 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             language='英语', category='财经商业', url='https://freem3u.xyz/api/live/play.m3u8?vid=9855', source_type='hls', notes='CNBC 亚洲财经高清流（v1.0 实测 1297ms）',
         ),
         LiveChannel(
-            key='reg-sg-mewatch-ch5', name='新传媒 5频道 (meWATCH)', provider='新加坡精选', country='新加坡',
-            language='英语', category='综合频道', url='https://www.mewatch.sg/channels/channel-5/97098', source_type='official_web', notes='新传媒 Channel 5 官方直播入口',
-        ),
-        LiveChannel(
-            key='reg-sg-mewatch-ch8', name='新传媒 8频道 (meWATCH)', provider='新加坡精选', country='新加坡',
-            language='中文', category='综合频道', url='https://www.mewatch.sg/channels/channel-8/97104', source_type='official_web', notes='新传媒 Channel 8 官方华语直播入口',
-        ),
-        LiveChannel(
-            key='reg-sg-mewatch-chu', name='新传媒 U频道 (meWATCH)', provider='新加坡精选', country='新加坡',
-            language='中文', category='综合频道', url='https://www.mewatch.sg/channels/channel-u/97129', source_type='official_web', notes='新传媒 Channel U 官方直播入口',
-        ),
-        LiveChannel(
             key='reg-sg-yt-cna', name='CNA 24H 官方直播', provider='新加坡精选', country='新加坡',
-            language='英语', category='新闻资讯', url='https://www.youtube.com/@channelnewsasia/live', source_type='official_web', notes='CNA 亚洲新闻台 YouTube 官方 24 小时直播',
+            language='英语', category='新闻资讯', url='https://www.youtube.com/@channelnewsasia/live', source_type='youtube_live', notes='CNA 亚洲新闻台 YouTube 原生 24 小时直播',
         ),
         LiveChannel(
             key='reg-sg-s12-kcm', name='KCM Asia (1080p)', provider='新加坡精选', country='新加坡',
@@ -1625,19 +1526,11 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         ),
         LiveChannel(
             key='reg-my-yt-awani', name='Astro AWANI 24H 官方直播', provider='马来西亚精选', country='马来西亚',
-            language='马来语 / 英语', category='新闻资讯', url='https://www.youtube.com/@astroawani/live', source_type='official_web', notes='马来西亚 Astro AWANI 24 小时新闻直播',
+            language='马来语 / 英语', category='新闻资讯', url='https://www.youtube.com/@astroawani/live', source_type='youtube_live', notes='马来西亚 Astro AWANI 原生 24 小时新闻直播',
         ),
         LiveChannel(
             key='reg-my-yt-bernama', name='Bernama TV 官方直播', provider='马来西亚精选', country='马来西亚',
-            language='马来语 / 英语', category='新闻资讯', url='https://www.youtube.com/@BernamaTV/live', source_type='official_web', notes='马新社 Bernama TV 官方直播',
-        ),
-        LiveChannel(
-            key='reg-my-rtm-tv1', name='RTM TV1 官方直播', provider='马来西亚精选', country='马来西亚',
-            language='马来语', category='综合频道', url='https://rtmklik.rtm.gov.my/live/tv1', source_type='official_web', notes='马来西亚广播电视台 RTM TV1 官方直播',
-        ),
-        LiveChannel(
-            key='reg-my-rtm-sukan', name='Sukan RTM 体育官方直播', provider='马来西亚精选', country='马来西亚',
-            language='马来语', category='体育赛事', url='https://rtmklik.rtm.gov.my/live/sukanrtm', source_type='official_web', notes='马来西亚 RTM 官方体育频道直播',
+            language='马来语 / 英语', category='新闻资讯', url='https://www.youtube.com/@BernamaTV/live', source_type='youtube_live', notes='马新社 Bernama TV 原生直播',
         ),
     ),
     "us": (
@@ -2697,58 +2590,6 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
     ),
 }
 
-JAPAN_OFFICIAL_CHANNELS = (
-    LiveChannel(
-        key="jp-nhk-world",
-        name="NHK WORLD-JAPAN",
-        provider="NHK",
-        country="日本",
-        language="英语 / 多语言",
-        category="新闻 · 纪录片",
-        url="https://www3.nhk.or.jp/nhkworld/en/live_tv/",
-        source_type="official_web",
-        availability="global",
-        notes="NHK 海外国际频道，提供直播与短期回放；不等同于日本本土综合台。",
-    ),
-    LiveChannel(
-        key="jp-nhk-plus",
-        name="NHK+",
-        provider="NHK",
-        country="日本",
-        language="日语",
-        category="综合 · 直播",
-        url="https://plus.nhk.jp/",
-        source_type="official_web",
-        availability="japan_only",
-        auth_required=True,
-        notes="日本国内官方服务，需登录并符合 NHK 收视合约；海外可用性以官方提示为准。",
-    ),
-    LiveChannel(
-        key="jp-abema",
-        name="ABEMA",
-        provider="ABEMA",
-        country="日本",
-        language="日语",
-        category="新闻 · 动漫 · 综艺 · 体育",
-        url="https://abema.tv/",
-        source_type="official_web",
-        availability="region_restricted",
-        notes="约 25 个官方频道，基本免费含广告；部分内容需会员或按次付费。",
-    ),
-    LiveChannel(
-        key="jp-tver",
-        name="TVer",
-        provider="TVer",
-        country="日本",
-        language="日语",
-        category="民放直播 · 回看",
-        url="https://tver.jp/live",
-        source_type="official_web",
-        availability="japan_only",
-        notes="日本民营电视台官方直播与回看平台，主要限日本国内访问。",
-    ),
-)
-
 FEATURED_LIVE_CHANNELS: tuple[LiveChannel, ...] = (
     # ---- 台湾 ----
     LiveChannel(
@@ -3563,6 +3404,21 @@ def _channel_key(provider, url):
     return "live-" + digest
 
 
+def _classify_stream_source(stream_url: str, geo_hint: str = "") -> tuple[str | None, str]:
+    """Classify a playlist stream URL as native ``hls``/``stream``/``youtube_live``, or ``None`` to drop web wrappers."""
+    from .live_youtube_resolver import is_youtube_live_url
+
+    if is_youtube_live_url(stream_url):
+        notes = f"YouTube 原生直播 | {geo_hint}" if geo_hint else "YouTube 原生直播"
+        return "youtube_live", notes
+    stream_host = (urlsplit(stream_url).hostname or "").lower().rstrip(".")
+    if stream_host in _WEB_LIVE_HOSTS:
+        return None, ""
+    low = stream_url.lower()
+    source_type = "hls" if (".m3u8" in low or "manifest" in low) else "stream"
+    return source_type, geo_hint
+
+
 def parse_m3u(text: str, *, provider: str, default_country: str = "国际") -> tuple[LiveChannel, ...]:
     if not isinstance(text, str) or not text.strip():
         raise LiveCatalogError("播放列表为空")
@@ -3592,13 +3448,11 @@ def parse_m3u(text: str, *, provider: str, default_country: str = "国际") -> t
         logo = _http_url(attrs.get("tvg-logo") or attrs.get("logo"))
         tvg_id = _clean(attrs.get("tvg-id"), 128)
         referrer = _http_url(options.get("http-referrer") or attrs.get("http-referrer"))
-        stream_host = (urlsplit(stream).hostname or "").lower()
-        if stream_host in _WEB_LIVE_HOSTS:
-            source_type = "official_web"
-            notes = "官方网页直播（点击在内嵌浏览器观看）"
-        else:
-            source_type = "hls" if ".m3u8" in stream.lower() or "manifest" in stream.lower() else "stream"
-            notes = geo_hint
+        source_type, notes = _classify_stream_source(stream, geo_hint)
+        if source_type is None:
+            pending = None
+            options = {}
+            return
         if orig_hint:
             notes = f"{notes} | {orig_hint}" if notes else orig_hint
         channels.append(LiveChannel(
@@ -3709,13 +3563,9 @@ def parse_txt_playlist(text: str, *, provider: str, default_country: str = "国�
                 ch_name = f"{base_name} {label}" if label else f"{base_name} 线路{idx + 1}"
             else:
                 ch_name = base_name
-            stream_host = (urlsplit(stream).hostname or "").lower()
-            if stream_host in _WEB_LIVE_HOSTS:
-                source_type = "official_web"
-                notes = "官方网页直播（点击在内嵌浏览器观看）"
-            else:
-                source_type = "hls" if ".m3u8" in stream.lower() or "manifest" in stream.lower() else "stream"
-                notes = geo_hint
+            source_type, notes = _classify_stream_source(stream, geo_hint)
+            if source_type is None:
+                continue
             if orig_hint:
                 notes = f"{notes} | {orig_hint}" if notes else orig_hint
             channels.append(LiveChannel(
@@ -3826,11 +3676,6 @@ def load_source(source: LiveSource, *, cancel=None, timeout=8.0) -> tuple[LiveCh
     }
     merged: list[LiveChannel] = []
     seen_urls: set[str] = set()
-    if source.key == "mo":
-        for ch in MACAU_OFFICIAL_CHANNELS:
-            if ch.url not in seen_urls:
-                seen_urls.add(ch.url)
-                merged.append(ch)
     if source.key == "cn":
         for ch in MAINLAND_VERIFIED_CHANNELS:
             if ch.url not in seen_urls:
@@ -3968,17 +3813,15 @@ _LOGICAL_STATION_SYNONYMS: dict[str, str] = {
 
 def all_builtin_live_channels(
     *,
-    include_official_web: bool = True,
+    include_official_web: bool = False,  # noqa: ARG001 - kept for backward-compat callers; built-in pool is 100% native
     deduplicate_urls: bool = False,
 ) -> tuple[LiveChannel, ...]:
-    """Return all built-in curated/verified LiveChannel entries across mainland, regional, featured, and radio."""
+    """Return all built-in pure-native LiveChannel entries across mainland, regional, featured, and radio."""
     ordered: list[LiveChannel] = []
     seen_urls: set[str] = set()
 
     def _extend(items) -> None:
         for ch in items:
-            if not include_official_web and ch.source_type == "official_web":
-                continue
             if deduplicate_urls:
                 if ch.url in seen_urls:
                     continue
@@ -3990,9 +3833,6 @@ def all_builtin_live_channels(
         _extend(pool)
     _extend(FEATURED_LIVE_CHANNELS)
     _extend(RADIO_COMPANION_CHANNELS)
-    if include_official_web:
-        _extend(MACAU_OFFICIAL_CHANNELS)
-        _extend(JAPAN_OFFICIAL_CHANNELS)
     return tuple(ordered)
 
 

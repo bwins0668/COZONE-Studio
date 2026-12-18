@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from .motion import animate_property, animate_spring, motion_enabled, spring_curve
-from .theme import mono_font, studio_theme
+from .theme import mono_font, studio_theme, wcag_contrast_ratio as _wcag_contrast
 
 CommandCallback = Callable[[], object]
 CommandEntry = tuple[str, str, CommandCallback]
@@ -91,18 +91,6 @@ _SUBVIEW_PREFIXES: tuple[str, ...] = (
 )
 _WS_SHORTCUT_RE = re.compile(r"^\s*(?:Ctrl\+Shift\+|⌘⇧)[1-5]\s*$", re.IGNORECASE)
 _SUBVIEW_SHORTCUT_RE = re.compile(r"^\s*(?:Ctrl\+|⌘)[1-6]\s*$", re.IGNORECASE)
-
-
-def _srgb_linear(ch: int) -> float:
-    s = max(0.0, min(1.0, float(ch) / 255.0))
-    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
-
-
-def _wcag_contrast(fg: QColor, bg: QColor) -> float:
-    l1 = 0.2126 * _srgb_linear(fg.red()) + 0.7152 * _srgb_linear(fg.green()) + 0.0722 * _srgb_linear(fg.blue())
-    l2 = 0.2126 * _srgb_linear(bg.red()) + 0.7152 * _srgb_linear(bg.green()) + 0.0722 * _srgb_linear(bg.blue())
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
 
 
 def _pick_wcag_token(fg_role: str, bg_role: str, *, fallback_role: str = "text", min_ratio: float = 4.5) -> str:

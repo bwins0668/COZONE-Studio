@@ -44,7 +44,7 @@ def live_page(request, tmp_path):
 
 
 def test_bundled_famelack_resource_counts_and_spec_registration() -> None:
-    res_path = REPO_ROOT / "cozone" / "resources" / "famelack_catalog.json.gz"
+    res_path = REPO_ROOT / "cozone" / "resources" / "famelack_catalog.json.xz"
     assert res_path.is_file()
     # Compact compressed archive should stay well below 2.5 MiB.
     assert 500_000 < res_path.stat().st_size < 2_500_000
@@ -63,7 +63,7 @@ def test_bundled_famelack_resource_counts_and_spec_registration() -> None:
 
     for spec_name in ("COZONE.spec", "COZONE-macos.spec"):
         text = (REPO_ROOT / spec_name).read_text(encoding="utf-8")
-        assert "cozone/resources/famelack_catalog.json.gz" in text
+        assert "cozone/resources/famelack_catalog.json.xz" in text
 
 
 def test_all_bundled_channels_public_urls_regions_and_backup_roundtrip() -> None:
@@ -85,9 +85,11 @@ def test_all_bundled_channels_public_urls_regions_and_backup_roundtrip() -> None
             if multi_line_sample is None and ch.backup_urls:
                 multi_line_sample = ch
             if mode == "webcams":
-                assert ch.source_type == "official_web"
+                assert ch.source_type == "youtube_live"
                 if webcam_sample is None:
                     webcam_sample = ch
+            else:
+                assert ch.source_type in {"hls", "stream", "youtube_live"}
 
     assert multi_line_sample is not None
     assert webcam_sample is not None
@@ -106,7 +108,7 @@ def test_all_bundled_channels_public_urls_regions_and_backup_roundtrip() -> None
     assert fl.localize_famelack_country("jp") == "日本"
 
 
-def test_youtube_nocookie_classified_as_official_web_and_global_sources_order() -> None:
+def test_youtube_nocookie_classified_as_youtube_live_and_global_sources_order() -> None:
     m3u = (
         "#EXTM3U\n"
         '#EXTINF:-1 group-title="Webcams",Mt Fuji Live\n'
@@ -114,7 +116,7 @@ def test_youtube_nocookie_classified_as_official_web_and_global_sources_order() 
     )
     parsed = parse_m3u(m3u, provider="Test")
     assert len(parsed) == 1
-    assert parsed[0].source_type == "official_web"
+    assert parsed[0].source_type == "youtube_live"
 
     # Existing index 0 / 1 contracts must never shift.
     assert GLOBAL_PUBLIC_SOURCES[0].key == "featured"
@@ -245,7 +247,7 @@ def test_live_page_modes_categories_filtering_and_perf(live_page: LiveHubPage) -
     live_page.show_famelack_mode("webcams", "space")
     assert live_page.famelack_category_combo.count() == 21  # all + 20 webcam categories
     assert len(live_page._channels) == fl.get_famelack_category_counts("webcams")["space"]
-    assert all(ch.source_type == "official_web" for ch in live_page._channels)
+    assert all(ch.source_type == "youtube_live" for ch in live_page._channels)
     assert live_page._channel_model.row_at(0).category_label == "太空视角"
     assert emitted_modes[-1] == "live_webcams"
 
@@ -258,8 +260,9 @@ def test_live_page_modes_categories_filtering_and_perf(live_page: LiveHubPage) -
 
 
 def test_live_page_directory_78_category_chips_and_global_search(live_page: LiveHubPage) -> None:
-    # Open Tab 1 (来源与官方台) to build directory cards including all 78 category chips
+    # Open Tab 1 (来源目录) to build directory cards including all 78 category chips
     live_page.show_sources_view()
+    assert live_page._dir_tab_btn.text() == "来源目录"
     assert len(live_page._famelack_dir_category_btns) == 78
 
     # Verify zero colored emojis on ANY QPushButton inside LiveHubPage
@@ -292,6 +295,8 @@ def test_live_page_directory_78_category_chips_and_global_search(live_page: Live
 
 
 def test_live_webcam_playback_status_and_nav_rail_contract(live_page: LiveHubPage, monkeypatch) -> None:
+    from cozone.core.live_youtube_resolver import YouTubeLiveResolveResult
+
     # Verify StudioWindow nav rail order preserves Ctrl+2 -> live_fav and adds global live entries
     nav_keys = [k for k, _l, _i in _LIVE_NAV_ITEMS]
     assert nav_keys[:3] == ["live_home", "live_fav", "live_sources"]
@@ -301,27 +306,19 @@ def test_live_webcam_playback_status_and_nav_rail_contract(live_page: LiveHubPag
         assert k in _SHORT_NAV_LABELS
         assert "发现" not in _SHORT_NAV_LABELS[k]
 
-    # Verify webcam official_web playback uses embedded browser & webcam status
-    opened_urls: list[str] = []
+    # Verify webcam youtube_live playback resolves purely natively with ZERO embedded browser
+    assert not hasattr(live_page, "_browser")
+    assert not hasattr(live_page, "open_official")
+    resolved_urls: list[str] = []
 
-    class _FakeBrowser(QPushButton):
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self._browser_supported = True
-            self.url_edit = SimpleNamespace(
-                _text="",
-                setText=lambda t: setattr(self.url_edit, "_text", t),
-            )
+    def _fake_resolve(url, **kwargs):
+        resolved_urls.append(url)
+        return YouTubeLiveResolveResult(ok=False, offline=True, error="该实景/直播当前未开播或已结束")
 
-        def open_in_browser(self):
-            opened_urls.append(self.url_edit._text)
-
-    fake_browser = _FakeBrowser(live_page.stage)
-    live_page.stage.addWidget(fake_browser)
-    monkeypatch.setattr(live_page, "_ensure_browser", lambda: fake_browser)
+    monkeypatch.setattr("cozone.gui.studio.page_live.resolve_youtube_live_hls", _fake_resolve)
 
     cam = fl.get_famelack_channels("webcams", "space")[0]
-    live_page.open_official(cam)
-    assert opened_urls == [cam.url]
-    assert "已打开" in live_page.status_lbl.text()
-    assert "实景镜头" in live_page.status_lbl.text()
+    assert cam.source_type == "youtube_live"
+    live_page.play_channel(cam)
+    assert "正在解析实景直播流" in live_page.status_lbl.text() or "未开播" in live_page.status_lbl.text()
+    assert live_page.stage.currentWidget() is live_page.placeholder

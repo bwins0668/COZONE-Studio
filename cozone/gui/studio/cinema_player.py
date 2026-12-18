@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 import warnings
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -56,7 +57,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core import dlna_cast, live_catalog
+if TYPE_CHECKING:
+    from ...core import dlna_cast
 from ...core.cinema_models import (
     CinemaItem,
     PlayEpisode,
@@ -65,7 +67,6 @@ from ...core.cinema_models import (
     match_episode_index,
     rank_backup_routes,
 )
-from ...core.cinema_proxy import LocalCinemaProxy
 from ...core.cinema_subtitles import (
     OnlineSubtitleHit,
     SubtitleTrack,
@@ -870,6 +871,8 @@ class CinemaPlayerWidget(QFrame):
         self.setObjectName("studioSurfaceCard")
         self.setMouseTracking(True)
         self._host = host_obj
+        from ...core.cinema_proxy import LocalCinemaProxy
+
         self._proxy = LocalCinemaProxy()
         self._live_mode = bool(live_mode)
         self._stall_failover_ms: int = max(50, int(stall_failover_ms))
@@ -2250,6 +2253,8 @@ class CinemaPlayerWidget(QFrame):
         self._dlna_banner.show()
 
     def _validate_dlna_media_url(self, raw_url: str) -> str:
+        from ...core import dlna_cast, live_catalog
+
         cleaned = dlna_cast.validate_media_url(raw_url)
         live_catalog.validate_public_http_url(cleaned, resolve_dns=False)
         return cleaned
@@ -2263,6 +2268,8 @@ class CinemaPlayerWidget(QFrame):
         """Validate the raw upstream public HTTP(S) URL and push it to ``device`` off-thread."""
         if self._shut or device is None:
             return False
+        from ...core import dlna_cast
+
         target_url = str(raw_url or self._cur_raw_url or "").strip()
         cast_title = str(
             title or self._cur_cast_title or (self._cur_item.title if self._cur_item is not None else "媒体播放")
@@ -2319,6 +2326,8 @@ class CinemaPlayerWidget(QFrame):
         self._dlna_device = None
         self._update_dlna_banner()
         if dev is not None:
+            from ...core import dlna_cast
+
             worker = FnWorker(lambda _stop, d=dev: dlna_cast.stop_cast(d), abandon=True)
             self._dlna_workers.append(worker)
 
@@ -2442,6 +2451,8 @@ class CinemaPlayerWidget(QFrame):
             rescan_btn.setEnabled(False)
             cast_btn.setEnabled(False)
             status_lbl.setText("正在扫描局域网 DLNA / UPnP 电视设备…")
+            from ...core import dlna_cast
+
             wk = FnWorker(lambda _stop: dlna_cast.discover_dlna_devices(timeout=2.0), abandon=True)
             scan_slot[0] = wk
             _connect_worker_done(wk, dlg, lambda res, err, w=wk: _on_scan_done(res, err, w))

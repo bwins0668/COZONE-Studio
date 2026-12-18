@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QLabel, QListWidget, QListWidgetItem, QPushButton,
 
 from ...core import bt_policy
 from . import theme as _theme_mod
-from .theme import TOKENS, studio_theme
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import studio_theme
 from .widgets import StudioCard, _bind_theme_changed
 
 
@@ -35,23 +36,7 @@ def _color_to_rgb(color: str | QColor) -> tuple[int, int, int]:
 
 def _relative_luminance(color: str | QColor) -> float:
     """Compute WCAG 2.1 relative luminance, delegating to theme.relative_luminance when available."""
-    fn = getattr(_theme_mod, "relative_luminance", None)
-    if callable(fn):
-        try:
-            return float(fn(color))
-        except Exception:
-            if isinstance(color, QColor) and color.isValid():
-                try:
-                    return float(fn(color.name()))
-                except Exception:
-                    pass
-    r, g, b = _color_to_rgb(color)
-
-    def _lin(channel: int) -> float:
-        c = channel / 255.0
-        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+    return wcag_rel_luminance(color, theme_mod=_theme_mod)
 
 
 _srgb_luminance = _relative_luminance
@@ -59,22 +44,7 @@ _srgb_luminance = _relative_luminance
 
 def wcag_contrast_ratio(fg_hex: str | QColor, bg_hex: str | QColor) -> float:
     """Compute WCAG 2.1 contrast ratio between two hex or QColor values."""
-    fn = getattr(_theme_mod, "wcag_contrast_ratio", None)
-    if callable(fn):
-        try:
-            return float(fn(fg_hex, bg_hex))
-        except Exception:
-            if isinstance(fg_hex, QColor) or isinstance(bg_hex, QColor):
-                try:
-                    f_arg = fg_hex.name() if isinstance(fg_hex, QColor) and fg_hex.isValid() else fg_hex
-                    b_arg = bg_hex.name() if isinstance(bg_hex, QColor) and bg_hex.isValid() else bg_hex
-                    return float(fn(f_arg, b_arg))
-                except Exception:
-                    pass
-    l1 = _relative_luminance(fg_hex)
-    l2 = _relative_luminance(bg_hex)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
+    return wcag_contrast(fg_hex, bg_hex, theme_mod=_theme_mod)
 
 
 _wcag_contrast = wcag_contrast_ratio
@@ -84,26 +54,16 @@ def ensure_wcag_foreground(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5) 
     """Return fg_hex if it meets min_ratio against bg_hex; otherwise choose highest-contrast fallback."""
     if wcag_contrast_ratio(fg_hex, bg_hex) >= min_ratio:
         return fg_hex
-    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            res = fn(fg_hex, bg_hex, min_ratio=min_ratio)
-            res_hex = res.name() if isinstance(res, QColor) else str(res)
-            if res_hex and wcag_contrast_ratio(res_hex, bg_hex) >= min_ratio:
-                return res_hex
-        except Exception:
-            pass
-    candidates = (
-        studio_theme.token("text"),
-        studio_theme.token("accent_fg"),
-        studio_theme.token("bg"),
-        studio_theme.token("surface"),
-        TOKENS["alabaster"]["text"],
-        TOKENS["alabaster"]["surface"],
-        TOKENS["obsidian"]["text"],
-        TOKENS["obsidian"]["bg"],
+    return str(
+        wcag_ensure_contrast(
+            fg_hex,
+            bg_hex,
+            min_ratio=min_ratio,
+            want_qcolor=False,
+            theme_mod=_theme_mod,
+            ratio_fn=wcag_contrast_ratio,
+        )
     )
-    return max(candidates, key=lambda cand: wcag_contrast_ratio(cand, bg_hex))
 
 
 def _theme_table_bg_hexes() -> tuple[str, ...]:
@@ -118,35 +78,18 @@ def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | None = None, *, min
     """Calibrate *fg_hex* toward theme primary text only when needed to satisfy WCAG AA >= 4.5:1."""
     fg = QColor(fg_hex)
     raw_bgs = tuple(b for b in (bg_hexes if bg_hexes is not None else _theme_table_bg_hexes()) if b)
-    bgs = [QColor(b) for b in raw_bgs]
-    if not bgs or all(_wcag_contrast(fg, bg) >= min_ratio for bg in bgs):
+    if not raw_bgs:
         return fg
-    anchor_hex = studio_theme.token("text")
-    fn = getattr(_theme_mod, "ensure_wcag_contrast", None)
-    if callable(fn):
-        try:
-            res = fn(fg, tuple(bgs), min_ratio=min_ratio, fallback_hex=anchor_hex)
-            cand = res if isinstance(res, QColor) else QColor(str(res))
-            if cand.isValid() and all(_wcag_contrast(cand, bg) >= min_ratio for bg in bgs):
-                return cand
-        except Exception:
-            pass
-    anchor = QColor(anchor_hex)
-    lo, hi = 0.0, 1.0
-    best = anchor
-    for _ in range(12):
-        mid = (lo + hi) * 0.5
-        cand = QColor(
-            int(round(fg.red() + (anchor.red() - fg.red()) * mid)),
-            int(round(fg.green() + (anchor.green() - fg.green()) * mid)),
-            int(round(fg.blue() + (anchor.blue() - fg.blue()) * mid)),
-        )
-        if all(_wcag_contrast(cand, bg) >= min_ratio for bg in bgs):
-            best = cand
-            hi = mid
-        else:
-            lo = mid
-    return best
+    res = wcag_ensure_contrast(
+        fg,
+        raw_bgs,
+        min_ratio=min_ratio,
+        fallback_hex=studio_theme.token("text"),
+        want_qcolor=True,
+        theme_mod=_theme_mod,
+        ratio_fn=_wcag_contrast,
+    )
+    return res if isinstance(res, QColor) else QColor(str(res))
 
 
 def is_bt_policy_error_message(message: str) -> bool:
