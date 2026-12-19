@@ -1096,10 +1096,10 @@ def test_nav_rail_disambiguation_workspace_ctrl2_discover_dedup_and_music_bottom
 
         win.switch_workspace("music", target_page="music_discover")
         qapp.processEvents()
-        win._switch_workspace_nav_index(2)
+        win._switch_workspace_nav_index(1)
         qapp.processEvents()
         assert win._current_workspace == "music"
-        assert win._current_page == "music_cnhifi"
+        assert win._current_page == "music_discover"
 
         win.switch_workspace("grab", target_page="capture")
         qapp.processEvents()
@@ -1162,39 +1162,11 @@ def test_nav_rail_disambiguation_workspace_ctrl2_discover_dedup_and_music_bottom
         assert win._current_workspace == "music"
         assert "music" not in disc._widgets
 
-        # D. MusicHubPage hides bottom_bar on music_player, shows on music_discover,
-        #    and pause_if_playing() cancels pending _stream_worker.
-        music_page.set_section("music_player")
-        qapp.processEvents()
-        assert music_page.bottom_bar.isHidden() is True
-
-        music_page.set_section("music_discover")
-        qapp.processEvents()
-        assert music_page.bottom_bar.isHidden() is False
-
-        worker_started = threading.Event()
-        worker_release = threading.Event()
-        late_done_hits: list[int] = []
-
-        def _slow_stream_work(stop):
-            worker_started.set()
-            worker_release.wait(timeout=3.0)
-            return QUrl("https://cdn.example.invalid/late-track.flac")
-
-        music_page._spawn_stream_worker(_slow_stream_work, lambda _r, _e: late_done_hits.append(1))
-        assert worker_started.wait(timeout=3.0)
-        assert music_page._stream_worker is not None
-        seq_before = music_page._resolve_seq
-
+        # D. MusicHubPage is now a pure Music Downloader with zero bottom playback bar or audio stream worker.
+        assert not hasattr(music_page, "bottom_bar")
+        assert music_page.is_playing() is False
         music_page.pause_if_playing()
         qapp.processEvents()
-        assert music_page._resolve_seq > seq_before
-        assert music_page._stream_worker is None
-
-        worker_release.set()
-        time.sleep(0.05)
-        _flush_qt(qapp, rounds=4)
-        assert late_done_hits == []
     finally:
         win.shutdown()
         win.close()

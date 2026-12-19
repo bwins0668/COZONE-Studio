@@ -1296,7 +1296,7 @@ class WorkspaceSwitcherPopover(QFrame):
     _MODULES: tuple[tuple[str, str, str, str, str], ...] = (
         ("cinema", "影院", "film", "豆瓣热榜、新番和在线播放", "Ctrl+Shift+1"),
         ("live", "直播", "tv", "电视、电台和节目表", "Ctrl+Shift+2"),
-        ("music", "音乐", "music", "搜索、播放和下载音乐", "Ctrl+Shift+3"),
+        ("music", "音乐", "music", "搜索并多档音质下载音乐（聚合 / CNHiFi）", "Ctrl+Shift+3"),
         ("grab", "采集", "download", "链接采集、搜索和传输", "Ctrl+Shift+4"),
         ("ebook", "电子书", "book", "在线阅读、离线书架与多格式导出", "Ctrl+Shift+5"),
     )

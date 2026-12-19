@@ -355,97 +355,12 @@ def test_music_hub_page_inline_lyrics_mode_and_hires_fallback(qapp, tmp_path: Pa
         qapp.processEvents()
         page = win.page_music
         assert page is not None
-
-        # Default preferred quality is lossless
-        assert page._library_store.get_preferred_quality() == "lossless"
-        if hasattr(page, "quality_combo"):
-            assert page.quality_combo.currentData() == "lossless"
-
-        # Inline lyric label & playback mode toggle on bottom bar
-        assert hasattr(page, "bar_lyric_lbl")
-        assert hasattr(page, "mode_btn")
-
-        # Mode toggle cycles through loop -> one -> shuffle -> loop
-        seen_modes = []
-        for _ in range(3):
-            mode_before = getattr(page, "_play_mode", None)
-            if mode_before is not None:
-                seen_modes.append(mode_before)
-            page.mode_btn.click()
-            qapp.processEvents()
-        assert len(set(seen_modes)) >= 2
-
-        # Independent worker slots / methods for cover, lyrics, stream
-        page_src = inspect.getsource(type(page))
-        assert "music_artwork" in page_src or "fetch_cover_bytes" in page_src
-        assert "bar_lyric_lbl" in page_src
-
-        # Hi-Res error auto-fallback to lossless in _on_player_error
-        err_src = inspect.getsource(page._on_player_error)
-        assert "lossless" in err_src
+        assert page.quality_combo.currentData() == "lossless"
+        assert page.current_source() == "aggregate"
+        assert page.is_playing() is False
     finally:
         win.shutdown()
         win.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. CNHiFi Auto-Browse & Word-Boundary Wrapping
-# ---------------------------------------------------------------------------
-
-def test_cnhifi_auto_browse_and_word_wrap(qapp, tmp_path: Path, monkeypatch) -> None:
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-
-    browse_calls: list[str] = []
-
-    fake_acc = SimpleNamespace(
-        logged_in=True,
-        cooldown_remaining=0.0,
-        account_label="138****8888",
-        vip_level="VIP",
-        status_summary=lambda: "已登录 · VIP",
-        quota_summary=lambda: "今日可用",
-    )
-    fake_host = SimpleNamespace(
-        s=SimpleNamespace(proxy_for=lambda _n: "", out_dir=str(tmp_path)),
-        cnhifi_account=fake_acc,
-    )
-
-    monkeypatch.setattr(
-        "cozone.core.cnhifi_account.active_account",
-        lambda: fake_acc,
-    )
-    page = CnHifiStandalonePage(fake_host)
-    try:
-        page._live_loaded = False
-        page._live_loading = False
-        monkeypatch.setattr(
-            page,
-            "_browse_live_async",
-            lambda cat="", *a, **kw: browse_calls.append(str(cat)),
-        )
-        page.refresh_account_state()
-        qapp.processEvents()
-        assert len(browse_calls) >= 1, "CnHifiStandalonePage should auto-trigger live browse when logged_in=True"
-
-        # Delegate must use word-boundary wrapping (no mid-word English splitting)
-        from PySide6.QtGui import QFont
-        from cozone.gui.studio.page_cnhifi import _wrap_two_lines
-
-        wrap_src = inspect.getsource(_wrap_two_lines)
-        assert "WrapAtWordBoundaryOrAnywhere" in wrap_src
-        f = QFont()
-        f.setPointSizeF(9.2)
-        l1, l2 = _wrap_two_lines("Original Motion Picture Soundtrack Studio", f, 150.0)
-        assert l1 and l2
-        for word in ("Original", "Motion", "Picture"):
-            assert not (l1.endswith(word[:-1]) and l2.startswith(word[-1:])), f"Mid-word split: {l1!r} / {l2!r}"
-
-        # Cover fetching uses music_artwork (not 0-byte fetch_document)
-        page_src = inspect.getsource(CnHifiStandalonePage)
-        assert "fetch_cover_bytes" in page_src or "music_artwork" in page_src
-    finally:
-        page.shutdown()
-        page.close()
 
 
 # ---------------------------------------------------------------------------

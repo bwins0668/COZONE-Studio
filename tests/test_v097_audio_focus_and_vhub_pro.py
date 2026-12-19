@@ -572,19 +572,14 @@ def test_studio_cross_workspace_media_focus_and_cold_boot_lazy_hydration(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """StudioWindow arbitrates focus across Music/Cinema/Live/Portal/PiP while keeping cold-boot lazy hydration."""
+    """StudioWindow arbitrates focus across Cinema/Live/Portal/PiP while keeping cold-boot lazy hydration."""
     from cozone.core.cinema_models import CinemaItem
-    from cozone.core.free_music_hub import FreeMusicHub
     from cozone.core.javdb_models import JavdbStreamCandidate
     from cozone.core.live_catalog import LiveChannel
     from cozone.gui.studio import media_focus as mf
     from cozone.gui.studio.javdb_player_window import JavdbPlayerWindow
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-    from cozone.gui.studio.page_music import _MusicQueueTrack
 
     _stub_isolated_play_episode(monkeypatch)
-    monkeypatch.setattr(FreeMusicHub, "featured_cards", lambda _self, _cat="all": [])
-    monkeypatch.setattr(CnHifiStandalonePage, "_hydrate_covers_async", lambda _self, *_a, **_kw: None)
     win = _make_studio_window(tmp_path, monkeypatch)
     portal_win: JavdbPlayerWindow | None = None
     try:
@@ -594,66 +589,23 @@ def test_studio_cross_workspace_media_focus_and_cold_boot_lazy_hydration(
         assert win.page_music is None
         assert win.page_live is None
 
-        # Hydrate MusicHubPage via StudioWindow's lazy factory (keeps _pip_window & _page_discover None).
+        # Hydrating MusicHubPage (pure downloader) keeps _pip_window & _page_discover None and never plays audio.
         music = win._ensure_music_page()
         assert win._pip_window is None
         assert win._page_discover is None
-        music._player = None
-        music._queue = [
-            _MusicQueueTrack(
-                track_id="trk-01",
-                title="测试乐曲",
-                artist="测试乐手",
-                url="https://fixture-music.example/track-01.flac",
-                source="local",
-            )
-        ]
-        music._queue_index = 0
-        # Ensure we are not on music workspace so mini_player displays active playback state.
-        assert win._current_workspace == "cinema"
+        assert music.is_playing() is False
 
-        # Start music -> claims "music" and shows playing on mini_player.
-        music.toggle_play()
-        qapp.processEvents()
-        assert music.is_playing() is True
-        assert mf.active_media_owner() == "music"
-        assert win.mini_player._playing is True
-        assert win._pip_window is None
-        assert win._page_discover is None
-
-        # 1. Playing in CinemaHubPage pauses active music and refreshes mini_player.
+        # 1. Playing in CinemaHubPage claims cinema focus.
         cinema_mp = _FakeMp(win.page_cinema.player)
         win.page_cinema.player._mp = cinema_mp
         win.page_cinema._hook_player_media_state()
         cinema_mp.play()
         qapp.processEvents()
         assert mf.active_media_owner() == "cinema"
-        assert music.is_playing() is False
-        assert win.mini_player._playing is False
         assert win._pip_window is None
         assert win._page_discover is None
 
-        # 2. Resuming music pauses non-fullscreen CinemaHubPage.
-        assert win._cinema_fullscreen is False
-        music.toggle_play()
-        qapp.processEvents()
-        assert mf.active_media_owner() == "music"
-        assert music.is_playing() is True
-        assert win.mini_player._playing is True
-        assert cinema_mp.playbackState() == QMediaPlayer.PlaybackState.PausedState
-        assert cinema_mp.pause_calls >= 1
-
-        # Verify fullscreen CinemaHubPage is protected when _on_media_focus_changed fires.
-        cinema_mp.play()
-        mf.release_media_focus("cinema")
-        win._cinema_fullscreen = True
-        cinema_pauses_before = cinema_mp.pause_calls
-        win._on_media_focus_changed("music")
-        assert cinema_mp.pause_calls == cinema_pauses_before
-        win._cinema_fullscreen = False
-        cinema_mp.pause()
-
-        # 3. Playing in LiveHubPage pauses active music and refreshes mini_player.
+        # 2. Playing in LiveHubPage pauses non-fullscreen CinemaHubPage and claims live focus.
         live = win._ensure_live_page()
         assert win._pip_window is None
         assert win._page_discover is None
@@ -675,21 +627,11 @@ def test_studio_cross_workspace_media_focus_and_cold_boot_lazy_hydration(
         qapp.processEvents()
         assert mf.active_media_owner() == "live"
         assert fake_live_player.is_playing() is True
-        assert music.is_playing() is False
-        assert win.mini_player._playing is False
+        assert cinema_mp.playbackState() == QMediaPlayer.PlaybackState.PausedState
         assert win._pip_window is None
         assert win._page_discover is None
 
-        # 4. Resuming music pauses non-fullscreen LiveHubPage.
-        assert win._live_fullscreen is False
-        music.toggle_play()
-        qapp.processEvents()
-        assert mf.active_media_owner() == "music"
-        assert music.is_playing() is True
-        assert fake_live_player.is_playing() is False
-        assert fake_live_player.pause_calls >= 1
-
-        # 5. Playing in JavdbPlayerWindow (portal) pauses active music and refreshes mini_player.
+        # 3. Playing in JavdbPlayerWindow (portal) pauses live and claims portal focus.
         portal_win = JavdbPlayerWindow(lambda: None, parent_window=win)
         item = CinemaItem(
             key="portal-k1",
@@ -708,23 +650,14 @@ def test_studio_cross_workspace_media_focus_and_cold_boot_lazy_hydration(
         assert portal_win.play(item, [cand], headers_for=lambda _u: {}) is True
         qapp.processEvents()
         assert mf.active_media_owner() == "portal"
-        assert music.is_playing() is False
-        assert win.mini_player._playing is False
+        assert fake_live_player.is_playing() is False
         portal_mp = portal_win.player._mp
         assert isinstance(portal_mp, _FakeMp)
         assert portal_mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        # Lazy hydration STILL intact after all cinema/live/portal transitions!
         assert win._pip_window is None
         assert win._page_discover is None
 
-        # Resuming music pauses active portal player.
-        music.toggle_play()
-        qapp.processEvents()
-        assert mf.active_media_owner() == "music"
-        assert music.is_playing() is True
-        assert portal_mp.playbackState() == QMediaPlayer.PlaybackState.PausedState
-
-        # 6. Active MiniPiPWindow: resuming PiP pauses music; resuming music pauses active PiP.
+        # 4. Active MiniPiPWindow claims pip focus and pauses portal cleanly.
         pip = win.pip_window
         fake_pip_player = _FakePiPPlayer(playing=False)
         pip.attach("cinema", fake_pip_player, title="小窗测试")
@@ -734,15 +667,7 @@ def test_studio_cross_workspace_media_focus_and_cold_boot_lazy_hydration(
         qapp.processEvents()
         assert fake_pip_player.is_playing() is True
         assert mf.active_media_owner() == "pip"
-        assert music.is_playing() is False
-        assert win.mini_player._playing is False
-
-        music.toggle_play()
-        qapp.processEvents()
-        assert mf.active_media_owner() == "music"
-        assert music.is_playing() is True
-        assert fake_pip_player.is_playing() is False
-        assert fake_pip_player.pause_calls >= 1
+        assert portal_mp.playbackState() == QMediaPlayer.PlaybackState.PausedState
 
         pip.detach()
         assert pip.is_active is False

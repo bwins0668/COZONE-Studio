@@ -75,7 +75,6 @@ RETIRED_UI_MODULES = (
 )
 # Verified unreachable dead modules (exact sync with COZONE.spec).
 DEAD_RUNTIME_MODULES = (
-    "cozone.core.music_local_hifi_scanner",
     "cozone.core.shuge_provider",
     "cozone.core.run_summary",
     "cozone.core.subscription_updates",

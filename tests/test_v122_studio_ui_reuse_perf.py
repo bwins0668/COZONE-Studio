@@ -136,12 +136,8 @@ print("OK")
 def test_bounded_image_disk_cache_zero_io_get_and_disk_pruning(qapp, tmp_path: Path, monkeypatch) -> None:
     from cozone.gui.studio.cinema_poster_wall import _PosterCache
     from cozone.gui.studio.image_cache import BoundedImageDiskCache
-    from cozone.gui.studio.page_cnhifi import _CnHifiCoverCache
-    from cozone.gui.studio.page_music import _AlbumCoverCache
 
     assert issubclass(_PosterCache, BoundedImageDiskCache)
-    assert issubclass(_AlbumCoverCache, BoundedImageDiskCache)
-    assert issubclass(_CnHifiCoverCache, BoundedImageDiskCache)
 
     png = _make_png_bytes(64, 64)
     # Pad valid PNG trailing bytes? Use distinct valid PNG payloads around ~600B each and tiny 1.8KB disk cap
@@ -331,91 +327,6 @@ def test_cinema_lazy_views_and_single_sources_table_render(qapp, tmp_path: Path,
         qapp.processEvents()
 
 
-# --------------------------------------------------------------------------- 5. Music mosaic LRU & DPR paint caches
-
-
-def test_music_acoustic_pixmap_lru_and_mosaic_cap(qapp) -> None:
-    from cozone.gui.studio import page_music as pm_mod
-    from cozone.gui.studio.page_music import (
-        _CARD_MOSAIC_CACHE_MAX,
-        _TEXTFREE_ACOUSTIC_CACHE_MAX,
-        _paint_textfree_acoustic_pixmap,
-    )
-
-    pm1 = _paint_textfree_acoustic_pixmap("seed-alpha", size=128, dark=True)
-    pm2 = _paint_textfree_acoustic_pixmap("seed-alpha", size=128, dark=True)
-    assert not pm1.isNull()
-    assert pm1 is pm2, "_paint_textfree_acoustic_pixmap should hit LRU cache on repeat call"
-
-    for i in range(_TEXTFREE_ACOUSTIC_CACHE_MAX + 12):
-        _paint_textfree_acoustic_pixmap(f"seed-bulk-{i}", size=96, dark=True)
-    assert len(pm_mod._TEXTFREE_ACOUSTIC_PIXMAP_CACHE) <= _TEXTFREE_ACOUSTIC_CACHE_MAX
-
-    # Exercise _store_card_mosaic_pixmap LRU bound directly without full page audio init
-    class _DummyPage:
-        _card_mosaic_pixmaps = __import__("collections").OrderedDict()
-
-    dummy = _DummyPage()
-    base_pm = QPixmap(16, 16)
-    base_pm.fill(QColor(80, 140, 220))
-    for i in range(_CARD_MOSAIC_CACHE_MAX + 20):
-        pm_mod.MusicHubPage._store_card_mosaic_pixmap(dummy, f"card_{i}", base_pm)
-    assert len(dummy._card_mosaic_pixmaps) == _CARD_MOSAIC_CACHE_MAX
-    assert "card_0" not in dummy._card_mosaic_pixmaps
-    assert f"card_{_CARD_MOSAIC_CACHE_MAX + 19}" in dummy._card_mosaic_pixmaps
-
-
-def test_music_widgets_cache_scaled_pixmap_across_repaints(qapp) -> None:
-    from cozone.gui.studio.music_for_you_section import _TrackCoverThumb
-    from cozone.gui.studio.music_hero_carousel import HeroBannerItem, _PeekBannerCard, compute_ambient_palette
-    from cozone.gui.studio.music_home_view import _AcousticEmblemTile
-    from cozone.gui.studio.theme import resolved_tokens, studio_theme
-
-    class _CountingPixmap(QPixmap):
-        def __init__(self, w: int, h: int):
-            super().__init__(w, h)
-            self.fill(QColor(70, 130, 210))
-            self.scale_calls = 0
-
-        def scaled(self, *args, **kwargs):  # type: ignore[override]
-            self.scale_calls += 1
-            return super().scaled(*args, **kwargs)
-
-    # 1) _TrackCoverThumb
-    pm_a = _CountingPixmap(120, 120)
-    thumb = _TrackCoverThumb(size_px=44)
-    thumb.set_pixmap(pm_a)
-    thumb.grab()
-    thumb.grab()
-    assert pm_a.scale_calls == 1, f"_TrackCoverThumb should cache scaled pixmap across repaints, got {pm_a.scale_calls}"
-
-    # 2) _PeekBannerCard
-    pm_b = _CountingPixmap(240, 140)
-    peek = _PeekBannerCard("left")
-    peek.resize(160, 120)
-    toks = resolved_tokens(studio_theme.name, studio_theme.accent_key)
-    amb = compute_ambient_palette(QColor(toks["accent"]))
-    item = HeroBannerItem(banner_id="hero1", title="Test", subtitle="Sub", badge_text="Tag", cover_url="")
-    peek.set_banner(item, pm_b, amb, toks, is_dark=studio_theme.is_dark)
-    peek.grab()
-    peek.grab()
-    assert pm_b.scale_calls == 1, f"_PeekBannerCard should cache scaled pixmap across repaints, got {pm_b.scale_calls}"
-
-    # 3) _AcousticEmblemTile
-    pm_c = _CountingPixmap(160, 160)
-    tile = _AcousticEmblemTile("test-seed", pixmap=pm_c)
-    tile.resize(QSize(56, 56))
-    tile.grab()
-    tile.grab()
-    assert pm_c.scale_calls == 1, f"_AcousticEmblemTile should cache scaled pixmap across repaints, got {pm_c.scale_calls}"
-    assert tile._scaled_cache_key is not None and tile._scaled_cache_key[3] >= 1.0
-
-    for w in (thumb, peek, tile):
-        w.close()
-        w.deleteLater()
-    qapp.processEvents()
-
-
 # --------------------------------------------------------------------------- 6. LibraryModel & Ebook guards + encoding
 
 
@@ -462,7 +373,6 @@ def test_modified_studio_files_no_bom_pure_lf_and_p5_no_hex() -> None:
         "cozone/gui/studio/widgets.py",
         "cozone/gui/studio/page_cinema.py",
         "cozone/gui/studio/page_music.py",
-        "cozone/gui/studio/page_cnhifi.py",
         "cozone/gui/studio/page_ebook.py",
     ):
         raw = (REPO_ROOT / rel).read_bytes()

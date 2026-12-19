@@ -283,25 +283,28 @@ def test_music_and_cnhifi_search_history_integration(qapp: QApplication, tmp_pat
     opts = Settings(out_dir=str(tmp_path / "dl"))
     host = StudioHost(opts)
     page = MusicHubPage(host)
-    monkeypatch.setattr(page, "_spawn_search_worker", lambda _w, _d: None)
-    monkeypatch.setattr(page.cnhifi_page, "_spawn_worker", lambda _w, _d, **_k: None)
+    monkeypatch.setattr(page, "_start_search", lambda _kw: None)
     try:
-        # Music search records keywords and skips URLs
-        page._run_discover_search("周杰伦")
-        page._run_discover_search(_mk_url("https", "y.qq.com", "/n/ryqq/playlist/123"))
-        assert page.search_history_bar.chip_queries() == ["周杰伦"]
+        # Aggregate music search records keywords and skips URLs
+        page.set_source("aggregate")
+        page.search_input.setText("周杰伦")
+        page._on_search_clicked()
+        page.search_input.setText(_mk_url("https", "y.qq.com", "/n/ryqq/playlist/123"))
+        page._on_search_clicked()
+        assert shared_search_history_store().list_recent("music") == ["周杰伦"]
 
-        # CNHiFi search records keywords and skips CNHiRes URLs
-        page.cnhifi_page._run_search("贝多芬交响曲")
-        page.cnhifi_page._run_search(_mk_url("https", "cnhires.com", "/album/42"))
-        assert page.cnhifi_page.search_history_bar.chip_queries() == ["贝多芬交响曲"]
+        # CNHiFi search records keywords and skips CNHiFi URLs
+        page.set_source("cnhifi")
+        page.search_input.setText("贝多芬交响曲")
+        page._on_search_clicked()
+        page.search_input.setText(_mk_url("https", "www.cnhifi.com", "/show/?id=42"))
+        page._on_search_clicked()
+        assert shared_search_history_store().list_recent("cnhifi") == ["贝多芬交响曲"]
 
-        # Removing from shared store + cascading refresh_search_history clears both UIs
         shared_search_history_store().clear("music")
         shared_search_history_store().clear("cnhifi")
-        page.refresh_search_history()
-        assert page.search_history_bar.chip_queries() == []
-        assert page.cnhifi_page.search_history_bar.chip_queries() == []
+        assert shared_search_history_store().list_recent("music") == []
+        assert shared_search_history_store().list_recent("cnhifi") == []
     finally:
         page.shutdown()
         page.close()

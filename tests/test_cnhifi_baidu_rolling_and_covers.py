@@ -710,100 +710,13 @@ def test_cnhifi_ui_download_handoff_auth_badges_and_accounts_focus(tmp_path: Pat
     assert app is not None
 
     from cozone.gui.studio.accounts_overlay import AccountsDialog
-    from cozone.gui.studio.music_detail_view import AlbumDetailView
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-    from cozone.gui.studio.page_music import MusicHubPage
 
-    admitted: list[str] = []
     settings = Settings()
     fake_host = SimpleNamespace(
         s=settings,
-        admit_text=lambda text, **_kw: admitted.append(text),
+        admit_text=lambda text, **_kw: None,
         refresh_queued_specs=lambda: None,
     )
-
-    page = CnHifiStandalonePage(fake_host)
-    try:
-        emitted_dl: list[tuple[str, str]] = []
-        page.download_requested.connect(lambda u, c: emitted_dl.append((u, c)))
-
-        detail = HiResAlbumDetail(
-            site_id="cnhires",
-            item_id="501",
-            title="2026 Winter With US : Christmas Recipe - EP",
-            artist="Various Artists",
-            mirrors=(
-                HiResNetdiskMirror(
-                    platform="baidu",
-                    platform_label="百度网盘",
-                    url="https://pan.baidu.com/s/1Ch4uCR72YciM4Wn4x3bnHQ?pwd=mxps",
-                    access_code="mxps",
-                    unzip_password="cndsd.com",
-                ),
-            ),
-        )
-        mixed_detail = HiResAlbumDetail(
-            site_id="cnhires",
-            item_id="501",
-            title="2026 Winter With US : Christmas Recipe - EP",
-            artist="Various Artists",
-            mirrors=(
-                HiResNetdiskMirror(
-                    platform="quark",
-                    platform_label="夸克网盘",
-                    url="https://pan.quark.cn/s/realquark999",
-                    access_code="q999",
-                    unzip_password="cndsd.com",
-                ),
-                detail.mirrors[0],
-            ),
-        )
-        # Showcase must never ship fake demo mirrors, and Baidu Netdisk must rank #1 over Quark
-        assert all(not item.mirrors for item in page._showcase)
-        page._on_detail_download_auto(mixed_detail)
-        assert len(emitted_dl) == 1
-        share_url, combined_code = emitted_dl[0]
-        assert "pan.baidu.com/s/1Ch4uCR72YciM4Wn4x3bnHQ" in share_url
-        assert "mxps" in combined_code
-        assert "cndsd.com" in combined_code
-
-        # Feed through MusicHubPage._on_cnhifi_download_requested and verify candidates_from_text
-        stub_music = SimpleNamespace(
-            _host=fake_host,
-            _emit_toast=lambda _msg: None,
-            submitted=SimpleNamespace(emit=lambda: None),
-        )
-        MusicHubPage._on_cnhifi_download_requested(stub_music, share_url, combined_code)
-        assert len(admitted) == 1
-        cands = candidates_from_text(admitted[0], revision=1)
-        assert cands and cands[0].unpack_password == "cndsd.com"
-    finally:
-        page.close()
-        page.deleteLater()
-
-    # AlbumDetailView netdisk connectivity badges & play_mirror_requested signal
-    dv = AlbumDetailView()
-    try:
-        played_mirrors: list[tuple[object, object]] = []
-        dv.play_mirror_requested.connect(lambda d, m: played_mirrors.append((d, m)))
-        dv.set_netdisk_auth_map({"baidu": False})
-        dv.set_detail(detail)
-        btn_texts_unauth = [b.text() for b in dv.findChildren(type(dv.back_btn))]
-        assert "滚动防爆播放" in btn_texts_unauth
-        assert "登录此网盘" in btn_texts_unauth
-
-        dv.set_netdisk_auth_map({"baidu": True})
-        btn_texts_auth = [b.text() for b in dv.findChildren(type(dv.back_btn))]
-        assert "滚动防爆播放" in btn_texts_auth
-        assert "登录此网盘" not in btn_texts_auth
-        for b in dv.findChildren(type(dv.back_btn)):
-            if b.text() == "滚动防爆播放":
-                b.click()
-                break
-        assert len(played_mirrors) == 1
-    finally:
-        dv.close()
-        dv.deleteLater()
 
     # AccountsDialog quick-login button on focus_platform="cnhifi" preserves _grid.count() contract
     dlg = AccountsDialog(fake_host, focus_platform="cnhifi")
@@ -1082,8 +995,6 @@ def test_slice_timeout_skips_full_download_and_rar_eta_guard(tmp_path: Path, mon
 # ---------------------------------------------------------------------------
 
 def test_cnhifi_tracklist_unescapes_entities_and_strips_hidden_watermarks():
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-
     raw_html = """
     <html><body>
       <h1 class="details_name">Flauta Andina - 20th Century Music for Flute &amp; Piano</h1>
@@ -1107,33 +1018,6 @@ def test_cnhifi_tracklist_unescapes_entities_and_strips_hidden_watermarks():
     assert "Suite for Flute & Piano: II. El pajonal (Jacinto Freire)" in titles
     assert "Suite for Flute & Piano: III. El Cóndor (Jacinto Freire)" in titles
     assert all("&amp;" not in t and "47940" not in t for t in titles)
-
-    # Strict FreeMusicHub verification rejects unrelated same-title track ("lofi/16")
-    wrong_cand = SimpleNamespace(title="Christmas Recipe", artist="lofi/16", duration_s=200)
-    right_cand = SimpleNamespace(title="Christmas Recipe", artist="Apink / Whee In", duration_s=200)
-    desc = "Apink(초롱, 보미, 남주, 하영), 휘인(Whee In), 후이(HUI) Christmas Recipe"
-    assert (
-        CnHifiStandalonePage._is_verified_online_match(
-            wrong_cand,
-            want_title="Christmas Recipe",
-            want_dur=0,
-            artist_raw="Various Artists",
-            description=desc,
-            normalize_fn=MSB._normalize_track_key,
-        )
-        is False
-    )
-    assert (
-        CnHifiStandalonePage._is_verified_online_match(
-            right_cand,
-            want_title="Christmas Recipe",
-            want_dur=0,
-            artist_raw="Various Artists",
-            description=desc,
-            normalize_fn=MSB._normalize_track_key,
-        )
-        is True
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1290,12 +1174,6 @@ def test_parallel_16way_range_slicing_across_mirrors_reassembles_ae2_wav(tmp_pat
 # ---------------------------------------------------------------------------
 
 def test_cnhifi_stylesheet_hidden_uid_watermark_stripped():
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance() or QApplication([])
-    assert app is not None
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-
     html_doc = """
     <html>
       <head>
@@ -1322,24 +1200,3 @@ def test_cnhifi_stylesheet_hidden_uid_watermark_stripped():
     titles = [str(t["title"]) for t in meta["tracks"]]
     assert "我要夏天 (feat. 杨瑞代)" in titles
     assert "鞋子特大号" in titles
-
-    # Honest fallback copy when user IS logged into Baidu
-    authed_host = SimpleNamespace(
-        s=SimpleNamespace(
-            cookie_spec=lambda p: {"mode": "file", "file": "x"} if p == "baidu" else None,
-            proxy_for=lambda _k: None,
-        )
-    )
-    stub = SimpleNamespace(_host=authed_host)
-    msg_authed = CnHifiStandalonePage._format_audition_fallback_status(stub, "速度较慢", "baidu")
-    assert "原盘直连受限" in msg_authed
-    assert "网盘未连通" not in msg_authed
-    assert "登录此网盘" not in msg_authed
-
-    unauthed_host = SimpleNamespace(
-        s=SimpleNamespace(cookie_spec=lambda _p: None, proxy_for=lambda _k: None)
-    )
-    stub_no = SimpleNamespace(_host=unauthed_host)
-    msg_no = CnHifiStandalonePage._format_audition_fallback_status(stub_no, "未登录", "baidu")
-    assert "网盘未登录" in msg_no
-    assert "登录此网盘" in msg_no

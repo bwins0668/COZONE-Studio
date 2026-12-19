@@ -191,14 +191,14 @@ def test_four_workspaces_music_hub_and_lazy_hydration(qapp, tmp_path: Path, monk
         if tab_keys:
             assert tab_keys == ["magnet", "netdisk", "ebooks"]
 
-        # Switch to COZONE 音乐 workspace
+        # Switch to COZONE 音乐 workspace (streamlined single-page Music Downloader)
         win.switch_workspace("music")
         qapp.processEvents()
         assert win._current_workspace == "music"
         assert win.page_music is not None
         assert win._ws_rail_buttons["music"].isChecked() is True
-        for k in ("music_discover", "music_cnhifi", "music_player", "music_library"):
-            assert k in win._nav_buttons
+        assert "music_discover" in win._nav_buttons
+        assert win.page_music.current_source() == "aggregate"
 
         # OmniBar music search emits music_search_requested
         received: list[str] = []

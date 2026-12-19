@@ -861,13 +861,22 @@ def test_gate3_full_app_four_theme_pixel_contrast_anti_slop_and_timers(
         assert static_card._console_hover is None
         assert interactive_card._console_hover is not None
 
-        # Populate MusicHubPage track_table & show tracklist subview so play_all_btn & track_table paint offscreen.
-        music.track_table.setRowCount(2)
-        music._set_table_row(0, "Nocturne in E-Flat", "Chopin", "Nocturnes", "FLAC · 96kHz/24bit", "04:32")
-        music._set_table_row(1, "Clair de Lune", "Debussy", "Suite bergamasque", "DSD64", "05:08")
-        music.discover_stack.setCurrentIndex(1)
-        music.pos_slider.setValue(450)
-        music.bar_lyric_lbl.setText("月光洒落在安静的钢琴键上")
+        # Populate streamlined MusicHubPage downloader with sample aggregate tracks so rows paint offscreen.
+        from cozone.core import music_downloader as MD
+        from cozone.core.free_music_hub import FreeMusicTrack
+
+        music._on_search_done(
+            MD.MusicSearchResult(
+                "aggregate",
+                "Chopin",
+                tracks=(
+                    FreeMusicTrack("wy:1", "wy", "1", "Nocturne in E-Flat", "Chopin", "Nocturnes", 272, "", "网易云"),
+                    FreeMusicTrack("wy:2", "wy", "2", "Clair de Lune", "Debussy", "Suite bergamasque", 308, "", "网易云"),
+                ),
+            ),
+            None,
+            "aggregate",
+        )
 
         rendered_widgets: list[tuple[str, QWidget]] = [
             ("MusicHubPage", music),
@@ -898,39 +907,17 @@ def test_gate3_full_app_four_theme_pixel_contrast_anti_slop_and_timers(
             expected_text = studio_theme.token("text").lower()
             expected_accent = studio_theme.token("accent").lower()
 
-            # 2a. Music play_all_btn & play_btn pixel contrast (no black-on-black in alabaster/paper!).
-            for btn_label, btn in (("play_all_btn", music.play_all_btn), ("play_btn", music.play_btn)):
+            # 2a. Music downloader primary search button pixel contrast (no black-on-black in alabaster/paper!).
+            for btn_label, btn in (("search_btn", music.search_btn),):
                 bright_px, dark_px, _min_l, _max_l = _rendered_luminance_counts(btn)
-                icon_lum = _icon_mean_luminance(btn, size=14 if btn_label == "play_all_btn" else 18)
                 if not is_dark:
-                    assert dark_px > bright_px, f"{theme_name}/{btn_label}: expected dark #09090b button fill"
-                    assert bright_px >= 20, f"{theme_name}/{btn_label}: icon/text invisible on dark fill"
-                    assert icon_lum >= 0.80, f"{theme_name}/{btn_label}: icon too dark ({icon_lum:.2f}) on #09090b"
+                    assert dark_px > bright_px, f"{theme_name}/{btn_label}: expected dark button fill"
+                    assert bright_px >= 20, f"{theme_name}/{btn_label}: text invisible on dark fill"
                 else:
-                    assert bright_px > dark_px, f"{theme_name}/{btn_label}: expected bright #ffffff button fill"
-                    assert dark_px >= 20, f"{theme_name}/{btn_label}: icon/text invisible on bright fill"
-                    assert icon_lum <= 0.20, f"{theme_name}/{btn_label}: icon too bright ({icon_lum:.2f}) on #ffffff"
+                    assert bright_px > dark_px, f"{theme_name}/{btn_label}: expected bright button fill"
+                    assert dark_px >= 20, f"{theme_name}/{btn_label}: text invisible on bright fill"
 
-            # 2b. track_table / bar_lyric_lbl / pos_slider switch off #F4F4F6 light-on-light values in light themes.
-            row0_title_fg = music.track_table.item(0, 1).foreground().color()
-            assert row0_title_fg.name().lower() == expected_text
-            lyric_qss = music.bar_lyric_lbl.styleSheet().lower()
-            slider_qss = music.pos_slider.styleSheet().lower()
-            assert expected_text in lyric_qss
-            assert expected_accent in slider_qss
             if not is_dark:
-                for col_idx in range(music.track_table.columnCount()):
-                    cell_item = music.track_table.item(0, col_idx)
-                    assert cell_item is not None
-                    cell_hex = cell_item.foreground().color().name().lower()
-                    assert cell_hex not in ("#f4f4f6", "#f5f5f7")
-                    assert _rel_luminance(cell_item.foreground().color()) < 0.35
-                assert _rel_luminance(row0_title_fg) < 0.15
-                assert "#f4f4f6" not in lyric_qss and "#f5f5f7" not in lyric_qss
-                assert "#f4f4f6" not in slider_qss and "#f5f5f7" not in slider_qss
-                # Verify rendered lyric label actually paints dark text pixels (not light-on-light).
-                _lb, ld, _lmin, _lmax = _rendered_luminance_counts(music.bar_lyric_lbl)
-                assert ld >= 12, f"{theme_name}: bar_lyric_lbl painted no dark text pixels"
                 # Hero banner paints an obsidian #08080b backdrop, so eyebrow text must stay bright in light themes.
                 assert "#f4f4f6" in cinema.hero_banner.eyebrow_lbl.styleSheet().lower()
 
@@ -968,11 +955,7 @@ def test_gate3_full_app_four_theme_pixel_contrast_anti_slop_and_timers(
 
         # 3. Zero stray ticking timers after on_leave() / hide() / close() / shutdown().
         # Start active timers first to prove hide()/on_leave() genuinely stops them.
-        music.set_section("music_player")
-        qapp.processEvents()
-        music.visualizer.set_playing(True)
-        qapp.processEvents()
-        assert music.visualizer.is_timer_running() is True
+        assert not hasattr(music, "visualizer")
 
         live._bg_health_timer.start()
         live._epg_refresh_timer.start()

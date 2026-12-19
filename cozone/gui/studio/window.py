@@ -132,10 +132,7 @@ _LIVE_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
 )
 
 _MUSIC_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
-    ("music_discover", "在线音乐", "music"),
-    ("music_cnhifi", "CNHiFi 专区", "disc"),
-    ("music_player", "正在播放", "play"),
-    ("music_library", "本地与收藏", "heart"),
+    ("music_discover", "音乐下载", "download"),
 )
 
 _EBOOK_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -172,11 +169,11 @@ _SHORT_NAV_LABELS: dict[str, str] = {
     "live_tv": "电视",
     "live_radio": "电台",
     "live_webcams": "实景",
-    "music_discover": "乐库",
-    "music_cnhifi": "CNHiFi",
-    "music_player": "播放",
-    "music_library": "曲库",
-    "music_sources": "CNHiFi",
+    "music_discover": "下载",
+    "music_cnhifi": "下载",
+    "music_player": "下载",
+    "music_library": "下载",
+    "music_sources": "下载",
     "ebook_discover": "书城",
     "ebook_shelf": "书架",
     "ebook_reader": "阅读",
@@ -1506,11 +1503,6 @@ class StudioWindow(QMainWindow):
             self._focus_visible_widget(getattr(pc, "search_edit", None))
         elif cur in _MUSIC_NAV_KEYS or self._current_workspace == "music":
             pm = self._ensure_music_page()
-            cnhifi = getattr(pm, "cnhifi_page", None)
-            if cur == "music_cnhifi" and cnhifi is not None and self._focus_visible_widget(getattr(cnhifi, "search_input", None)):
-                return
-            if cur == "music_library" and self._focus_visible_widget(getattr(pm, "lib_search", None)):
-                return
             if self._focus_visible_widget(getattr(pm, "search_input", None)):
                 return
             self.switch_page("music_discover")
@@ -1650,12 +1642,6 @@ class StudioWindow(QMainWindow):
             pg = MusicHubPage(self.host, self.stack)
             if hasattr(pg, "section_changed"):
                 pg.section_changed.connect(self._sync_music_nav_selection)
-            if hasattr(pg, "music_state_changed"):
-                pg.music_state_changed.connect(self._refresh_mini_player)
-            if hasattr(pg, "playback_error"):
-                pg.playback_error.connect(lambda *_a: self._refresh_mini_player())
-            if hasattr(pg, "hifi_telemetry_changed"):
-                pg.hifi_telemetry_changed.connect(lambda *_a: self._refresh_mini_player())
             if hasattr(pg, "open_accounts_requested"):
                 pg.open_accounts_requested.connect(self.open_accounts)
             if hasattr(pg, "submitted"):
@@ -2084,8 +2070,8 @@ class StudioWindow(QMainWindow):
             pg.search_books(keyword)
 
     def _sync_music_nav_selection(self, section: str) -> None:
-        if section == "music_sources":
-            section = "music_cnhifi"
+        if section in ("music_sources", "music_cnhifi", "music_player", "music_library"):
+            section = "music_discover"
         if self._current_workspace != "music" or section not in _MUSIC_NAV_KEYS:
             return
         self._current_page = section
@@ -2097,29 +2083,17 @@ class StudioWindow(QMainWindow):
 
     def _search_in_music(self, keyword: str) -> None:
         text = str(keyword or "").strip()
-        if is_cnhifi_url(text):
-            self.switch_workspace("music", target_page="music_cnhifi")
-            pg = self._ensure_music_page()
-            cnhifi_pg = getattr(pg, "cnhifi_page", None) if pg is not None else None
-            if cnhifi_pg is not None and hasattr(cnhifi_pg, "search_keyword"):
-                cnhifi_pg.search_keyword(text)
-                return
-            if pg is not None and hasattr(pg, "search_keyword"):
-                pg.search_keyword(text)
-            return
-        self.switch_workspace("music", target_page="music_discover")
-        pg = self._ensure_music_page()
-        if pg is not None and hasattr(pg, "search_keyword"):
-            pg.search_keyword(text)
-
-    def _open_music_radar(self) -> None:
         self.switch_workspace("music", target_page="music_discover")
         pg = self._ensure_music_page()
         if pg is None:
             return
-        start_fn = getattr(pg, "start_personal_fm", None) or getattr(pg, "_on_start_personal_fm", None)
-        if callable(start_fn):
-            start_fn()
+        if is_cnhifi_url(text) and hasattr(pg, "set_source"):
+            pg.set_source("cnhifi")
+        if hasattr(pg, "search_keyword"):
+            pg.search_keyword(text)
+
+    def _open_music_radar(self) -> None:
+        self.switch_workspace("music", target_page="music_discover")
 
     def _play_stream_in_cinema(self, url: str) -> None:
         target = str(url or "").strip()
@@ -2222,48 +2196,17 @@ class StudioWindow(QMainWindow):
             if fp.is_file():
                 resolved.append(fp)
         if not resolved:
-            self._flash_toast("未找到可播放的本地音频文件")
+            self._flash_toast("未找到本地音频文件")
             return 0
-        self._stop_library_lightbox()
-        self.switch_workspace("music", target_page="music_player")
-        pg = self._ensure_music_page()
-        if pg is None:
+        # Music playback was intentionally removed (music workspace is now a pure downloader).
+        # Open the local audio file cleanly in the user's system default player instead.
+        try:
+            os.startfile(str(resolved[0]))  # type: ignore[attr-defined]
+            self._flash_toast(f"已调用系统播放器打开：{resolved[0].name}")
+            return len(resolved)
+        except Exception:
+            self._flash_toast("音乐板块已精简为下载器，请在本地文件夹使用系统播放器打开")
             return 0
-        custom_fn = getattr(pg, "enqueue_local_files", None)
-        if callable(custom_fn):
-            n = int(custom_fn([str(p) for p in resolved]) or 0)
-            self._flash_toast(f"已将 {n or len(resolved)} 首本地音频加入音乐队列")
-            return n or len(resolved)
-
-        from .page_music import _MusicQueueTrack
-
-        start_idx = len(pg._queue)
-        lossless_exts = {".flac", ".wav", ".ape", ".dsf", ".dff", ".alac"}
-        for fp in resolved:
-            ext = fp.suffix.lower()
-            codec = ext.lstrip(".").upper() or "AUDIO"
-            badge = f"无损 {codec}" if ext in lossless_exts else codec
-            pg._queue.append(
-                _MusicQueueTrack(
-                    track_id=f"local:{fp}",
-                    title=fp.stem or fp.name,
-                    artist="本地作品库",
-                    album=fp.parent.name,
-                    local_path=str(fp),
-                    source="local",
-                    source_label="本地作品库",
-                    spec_badge=badge,
-                    codec=codec,
-                    mode_label="本地作品库直放",
-                    lrc_lines=[],
-                )
-            )
-        pg._rebuild_queue_list()
-        pg._play_queue_index(start_idx)
-        if hasattr(pg, "set_section"):
-            pg.set_section("music_player")
-        self._flash_toast(f"已将 {len(resolved)} 首本地音频加入音乐队列")
-        return len(resolved)
 
     def _open_library_item_from_palette(self, item_id: int, fallback_query: str = "") -> None:
         self.switch_page("library")
@@ -2361,8 +2304,10 @@ class StudioWindow(QMainWindow):
         # E5 清场守卫：门户活着时切页先停泊门户，避免销毁重建卡顿
         if self._db_portal_active:
             self._park_db_portal()
-        if key == "music_sources":
-            key = "music_cnhifi"
+        raw_music_key = ""
+        if key in ("music_sources", "music_cnhifi", "music_player", "music_library"):
+            raw_music_key = key
+            key = "music_discover"
         if self._pending_refresh_page and self._pending_refresh_page != key:
             self._pending_refresh_page = ""
             self._page_refresh_timer.stop()
@@ -2432,7 +2377,7 @@ class StudioWindow(QMainWindow):
             self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
             self.stack.setCurrentWidget(pg)
             if hasattr(pg, "set_section"):
-                pg.set_section(key)
+                pg.set_section(raw_music_key or key)
             self._sync_cinema_watch_live_indicator()
             self._refresh_nav_icons()
             self._refresh_mini_player()
@@ -3392,14 +3337,12 @@ class StudioWindow(QMainWindow):
                     if "网盘搜源记录" not in failed_scopes:
                         failed_scopes.append("网盘搜源记录")
         pm = getattr(self, "page_music", None)
-        cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
         pe = getattr(self, "_page_ebook", None)
         pe_disc = getattr(pe, "discover_sec", None) if pe is not None else None
         pages = (
             getattr(self, "page_cinema", None),
             getattr(self, "page_live", None),
             pm,
-            cnhifi_pg,
             pe,
             pe_disc,
             getattr(self, "_page_cinema", None),
@@ -3452,11 +3395,13 @@ class StudioWindow(QMainWindow):
         elif sc == "music":
             self._search_in_music(kw)
         elif sc == "cnhifi":
-            self.switch_workspace("music", target_page="music_cnhifi")
+            self.switch_workspace("music", target_page="music_discover")
             pm = self._ensure_music_page()
-            cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
-            if cnhifi_pg is not None and hasattr(cnhifi_pg, "search_keyword"):
-                cnhifi_pg.search_keyword(kw)
+            if pm is not None:
+                if hasattr(pm, "set_source"):
+                    pm.set_source("cnhifi")
+                if hasattr(pm, "search_keyword"):
+                    pm.search_keyword(kw)
         elif sc == "ebook":
             self.switch_workspace("ebook", target_page="ebook_discover")
             self.page_ebook.search_books(kw)
@@ -3637,10 +3582,9 @@ class StudioWindow(QMainWindow):
         if self._page_sniff is not None:
             self._page_sniff.refresh_proxy()
         pm = getattr(self, "page_music", None)
-        cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
-        if cnhifi_pg is not None and hasattr(cnhifi_pg, "refresh_account_state"):
+        if pm is not None and hasattr(pm, "_refresh_cnhifi_account_badge"):
             try:
-                cnhifi_pg.refresh_account_state()
+                pm._refresh_cnhifi_account_badge()
             except Exception:
                 pass
         self._disk_sample_at = 0.0
@@ -3863,9 +3807,8 @@ class StudioWindow(QMainWindow):
             ("订阅追更", fmt("Ctrl+5"), lambda: self.switch_page("subscriptions")),
             ("作品库", fmt("Ctrl+6"), lambda: self.switch_page("library")),
             ("控制中心", fmt("Ctrl+7"), lambda: self._open_control_section_from_palette("general", "")),
-            ("音乐 · CNHiFi 专区", "母带专辑与无损镜像", lambda: self.switch_workspace("music", target_page="music_cnhifi")),
-            ("音乐 · 正在播放", "歌词舞台与播放队列", lambda: self.switch_workspace("music", target_page="music_player")),
-            ("音乐 · 本地与收藏", "本地无损曲库与红心收藏", lambda: self.switch_workspace("music", target_page="music_library")),
+            ("音乐 · 音乐下载（聚合 / CNHiFi）", "多档音质与滚动防爆本地下载", lambda: self.switch_workspace("music", target_page="music_discover")),
+            ("音乐 · CNHiFi 滚动防爆下载", "母带专辑与网盘零爆盘直下本地", lambda: self.switch_workspace("music", target_page="music_cnhifi")),
             ("影院 · 追剧与历史", "追剧单与观看播放历史续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
             ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda: self.switch_workspace("live", target_page="live_fav")),
             ("直播 · 全球电视（29 分类）", "全球 175 国 7,392 个公开电视频道", lambda: self.switch_workspace("live", target_page="live_tv")),
@@ -5054,10 +4997,7 @@ class StudioWindow(QMainWindow):
             if bid and hasattr(self.page_ebook, "open_book_by_id"):
                 self.page_ebook.open_book_by_id(bid)
         elif ws == "music":
-            self.switch_workspace("music", target_page="music_player")
-            pg = self._ensure_music_page()
-            if not getattr(pg, "_queue", None) and hasattr(pg, "_restore_last_session"):
-                pg._restore_last_session()
+            self.switch_workspace("music", target_page="music_discover")
         elif ws == "live":
             self.switch_workspace("live", target_page="live_home")
 

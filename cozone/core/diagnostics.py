@@ -1374,23 +1374,13 @@ def collect_hifi_audio_summary(
     except Exception:  # noqa: BLE001
         pass
 
+    # HiFi WASAPI acoustic console removed in v1.2.4 (music workspace slimmed to pure downloader).
     wasapi_supported = False
     usb_dac_present = False
-    try:
-        from . import hifi_wasapi_engine as _wasapi
-
-        backend_ok = bool(_wasapi.Win32WasapiBackend().is_available)
-        if endpoints is not None:
-            ep_list = list(endpoints)
-        else:
-            ep_list = list(_wasapi.enumerate_hifi_endpoints(probe_exclusive_rates=False, timeout=2.0))
-        wasapi_supported = bool(
-            backend_ok or any(bool(getattr(ep, "supports_exclusive", False)) for ep in ep_list)
-        )
+    if endpoints is not None:
+        ep_list = list(endpoints)
+        wasapi_supported = any(bool(getattr(ep, "supports_exclusive", False)) for ep in ep_list)
         usb_dac_present = any(bool(getattr(ep, "is_usb_dac", False)) for ep in ep_list)
-    except Exception:  # noqa: BLE001
-        wasapi_supported = False
-        usb_dac_present = False
 
     music_taste_tables_ok = _inspect_music_taste_tables_readonly(base / "music_library.db")
 

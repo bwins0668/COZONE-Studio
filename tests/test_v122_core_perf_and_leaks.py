@@ -25,7 +25,6 @@ from cozone.core import (
     dlna_cast,
     live_health,
     login_guard,
-    music_smart_radio,
     netdisk_pwd,
     share_probe,
     sqlite_base,
@@ -70,97 +69,6 @@ def _can_acquire_from_other_thread(lock: threading.Lock | threading.RLock) -> bo
     t.join(timeout=5.0)
     assert not t.is_alive()
     return result[0]
-
-
-# ---------------------------------------------------------------------------
-# 1. music_smart_radio: singleton GenreAcousticTagger + bounded caches
-# ---------------------------------------------------------------------------
-
-
-def test_smart_radio_genre_tagger_singleton_cached_and_respects_monkeypatch(monkeypatch) -> None:
-    from cozone.core import music_genre_taxonomy
-
-    music_smart_radio._reset_genre_tagger_cache()
-    init_calls = 0
-
-    class _SpyTagger(music_genre_taxonomy.GenreAcousticTagger):
-        def __init__(self) -> None:
-            nonlocal init_calls
-            init_calls += 1
-            super().__init__()
-
-    monkeypatch.setattr(music_genre_taxonomy, "GenreAcousticTagger", _SpyTagger)
-    try:
-        for idx in range(50):
-            genre, score = music_smart_radio._lazy_classify_genre(
-                f"Symphony No.{idx}", "Berlin Philharmonic", "Live Concert", "classical"
-            )
-            assert genre
-            assert score > 0.0
-        assert init_calls == 1, f"Expected singleton GenreAcousticTagger (1 init), got {init_calls}"
-
-        # Swapping the class object transparently invalidates the singleton (test seam safety).
-        alt_inits = 0
-
-        class _AltTagger:
-            def __init__(self) -> None:
-                nonlocal alt_inits
-                alt_inits += 1
-
-            def classify_track(self, *, title: str, artist: str, album: str):
-                return types.SimpleNamespace(primary_genre="jazz_blues", hifi_stage_score=0.88)
-
-        monkeypatch.setattr(music_genre_taxonomy, "GenreAcousticTagger", _AltTagger)
-        g2, s2 = music_smart_radio._lazy_classify_genre("Blue in Green", "Miles Davis", "Kind of Blue", "cpop")
-        assert g2 == "jazz_blues"
-        assert s2 == pytest.approx(0.88)
-        assert alt_inits == 1
-    finally:
-        music_smart_radio._reset_genre_tagger_cache()
-
-
-def test_smart_radio_daily_caches_and_unplayable_ids_bounded() -> None:
-    ctrl = music_smart_radio.SmartHiFiRadioController()
-    pool = [
-        music_smart_radio.RadioTrack(
-            track_id=f"trk-{i}",
-            title=f"Track {i}",
-            artist=f"Artist {i % 5}",
-            album=f"Album {i % 3}",
-            genre_id="cpop",
-        )
-        for i in range(40)
-    ]
-    ctrl._supplied_candidates = list(pool)
-
-    # Exercise more distinct calendar dates than _MAX_DAILY_CACHE_DAYS with refreshes.
-    total_days = music_smart_radio._MAX_DAILY_CACHE_DAYS + 8
-    for day in range(1, total_days + 1):
-        date_key = f"2026-01-{day:02d}"
-        tracks = ctrl.daily_mix_tracks(date_key=date_key, limit=10, refresh=False)
-        assert len(tracks) == 10
-        refreshed = ctrl.daily_mix_tracks(date_key=date_key, limit=10, refresh=True)
-        assert len(refreshed) == 10
-
-    assert len(ctrl._daily_mix_cache) <= music_smart_radio._MAX_DAILY_CACHE_DAYS
-    assert len(ctrl._daily_previous_ids) <= music_smart_radio._MAX_DAILY_CACHE_DAYS
-    assert len(ctrl._daily_refresh_nonce) <= music_smart_radio._MAX_DAILY_CACHE_DAYS
-    assert f"2026-01-{total_days:02d}" in ctrl._daily_mix_cache
-    assert "2026-01-01" not in ctrl._daily_mix_cache
-
-    # Exercise bounded _SESSION_UNPLAYABLE_IDS.
-    music_smart_radio.clear_session_unplayable_tracks()
-    try:
-        cap = music_smart_radio._MAX_SESSION_UNPLAYABLE_IDS
-        for idx in range(cap + 250):
-            music_smart_radio.mark_track_unplayable(f"unplayable-{idx}")
-        unplayable = music_smart_radio.get_session_unplayable_tracks()
-        assert len(unplayable) <= cap
-        assert f"unplayable-{cap + 249}" in unplayable
-        assert "unplayable-0" not in unplayable
-    finally:
-        music_smart_radio.clear_session_unplayable_tracks()
-        assert len(music_smart_radio.get_session_unplayable_tracks()) == 0
 
 
 # ---------------------------------------------------------------------------

@@ -138,7 +138,6 @@ def _install_offline_studio_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
     from cozone.gui.studio import (
         db_portal,
         page_cinema,
-        page_cnhifi,
         page_live,
         vhub_browser,
         vhub_section,
@@ -164,11 +163,6 @@ def _install_offline_studio_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda *_a, **_kw: ([], [], False),
     )
     monkeypatch.setattr(free_music_hub.FreeMusicHub, "featured_cards", lambda _self, _cat="all": [])
-    monkeypatch.setattr(
-        page_cnhifi.CnHifiStandalonePage,
-        "_hydrate_covers_async",
-        lambda _self, *_a, **_kw: None,
-    )
 
     # Enforce Lite-safe offline path so WebEngine is never imported in the main process.
     monkeypatch.setattr(vhub_browser, "webengine_available", lambda: False)

@@ -151,10 +151,8 @@ def test_omnibar_and_studio_window_route_all_cnhifi_mirrors_to_cnhifi_workspace(
     win = _make_studio_window(qapp, tmp_path, monkeypatch)
     try:
         music_pg = win._ensure_music_page()
-        cnhifi_calls: list[str] = []
-        discover_calls: list[str] = []
-        monkeypatch.setattr(music_pg.cnhifi_page, "search_keyword", cnhifi_calls.append)
-        monkeypatch.setattr(music_pg, "_run_discover_search", discover_calls.append)
+        search_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(music_pg, "_start_search", lambda kw: search_calls.append((music_pg.current_source(), kw)))
         admitted_calls: list[str] = []
         monkeypatch.setattr(
             win.host,
@@ -190,11 +188,11 @@ def test_omnibar_and_studio_window_route_all_cnhifi_mirrors_to_cnhifi_workspace(
             _flush(qapp)
 
             assert win._current_workspace == "music", f"Expected music workspace for {url}"
-            assert win._current_page == "music_cnhifi", f"Expected music_cnhifi page for {url}"
-            assert music_pg._current_section == "music_cnhifi"
-            assert cnhifi_calls[-1] == url
+            assert win._current_page == "music_discover", f"Expected music_discover page for {url}"
+            assert music_pg.current_source() == "cnhifi"
+            assert search_calls[-1] == ("cnhifi", url)
 
-        # Clicking the explicit open_music_btn in IntentPopover also routes into CNHiFi workspace
+        # Clicking the explicit open_music_btn in IntentPopover also routes into CNHiFi source
         win.switch_workspace("grab", target_page="capture")
         _flush(qapp)
         btn_url = "https://www.cnhifi.com/show/?id=5555"
@@ -204,21 +202,21 @@ def test_omnibar_and_studio_window_route_all_cnhifi_mirrors_to_cnhifi_workspace(
         win.popover.open_music_btn.click()
         _flush(qapp)
         assert win._current_workspace == "music"
-        assert win._current_page == "music_cnhifi"
-        assert cnhifi_calls[-1] == btn_url
+        assert win._current_page == "music_discover"
+        assert music_pg.current_source() == "cnhifi"
+        assert search_calls[-1] == ("cnhifi", btn_url)
 
-        assert discover_calls == []
         assert admitted_calls == []
 
         # Netdisk share mentioning cnhifi must NOT be hijacked into CNHiFi routing
-        before_cnt = len(cnhifi_calls)
+        before_cnt = len(search_calls)
         win.switch_workspace("grab", target_page="capture")
         _flush(qapp)
         win.omnibar.input.setText("https://pan.baidu.com/s/1demo999 cnhifi.flac 提取码: abcd")
         win.omnibar._emit_analyse()
         _flush(qapp)
         assert win.popover.open_music_btn.isHidden()
-        assert len(cnhifi_calls) == before_cnt
+        assert len(search_calls) == before_cnt
     finally:
         _close_win(win, qapp)
 
@@ -231,10 +229,8 @@ def test_command_palette_routes_www_cnhifi_com_and_hr_cnhifi_net_to_cnhifi_works
     win = _make_studio_window(qapp, tmp_path, monkeypatch)
     try:
         music_pg = win._ensure_music_page()
-        cnhifi_calls: list[str] = []
-        discover_calls: list[str] = []
-        monkeypatch.setattr(music_pg.cnhifi_page, "search_keyword", cnhifi_calls.append)
-        monkeypatch.setattr(music_pg, "_run_discover_search", discover_calls.append)
+        search_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(music_pg, "_start_search", lambda kw: search_calls.append((music_pg.current_source(), kw)))
 
         pal = win.cmd_palette
         for url in (
@@ -259,10 +255,9 @@ def test_command_palette_routes_www_cnhifi_com_and_hr_cnhifi_net_to_cnhifi_works
             assert pal.activate_selected() is True
             _flush(qapp)
             assert win._current_workspace == "music"
-            assert win._current_page == "music_cnhifi"
-            assert cnhifi_calls[-1] == url
-
-        assert discover_calls == []
+            assert win._current_page == "music_discover"
+            assert music_pg.current_source() == "cnhifi"
+            assert search_calls[-1] == ("cnhifi", url)
     finally:
         _close_win(win, qapp)
 

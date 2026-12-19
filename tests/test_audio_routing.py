@@ -431,7 +431,6 @@ def test_every_player_audio_output_site_is_wired():
         "gui/viewer_player.py",
         "gui/studio/cinema_player.py",
         "gui/studio/library_lightbox.py",
-        "gui/studio/page_music.py",
         "gui/studio/vhub_widgets.py",
     }
     found_set_audio = set()

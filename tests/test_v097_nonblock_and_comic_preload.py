@@ -592,151 +592,22 @@ def test_music_album_cover_cache_zero_disk_paint_and_offthread_disk_prefetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_AlbumCoverCache.get() & paint() do 0 disk I/O and 0 sync scaling; prefetch loads disk cover off-thread."""
-    from cozone.core import music_artwork
-    from cozone.core.free_music_hub import FreeMusicHub, FreePlaylistCard
-    from cozone.core.settings import Settings
+    """BoundedImageDiskCache.get() does 0 disk I/O; MusicHubPage stays lightweight without cover grid bloat."""
+    from cozone.gui.studio.image_cache import BoundedImageDiskCache
     from cozone.gui.studio import page_music as pm
 
     url = "https://fixture-music.example/covers/album-01.png"
     png_bytes = _make_png_bytes(96, 96, "#8b5cf6")
 
-    # Part A: Standalone _AlbumCoverCache.get() and _PlaylistCardDelegate.paint() with existing .img on disk.
     disk_dir = tmp_path / "music_covers_unit"
     disk_dir.mkdir(parents=True, exist_ok=True)
-    cache = pm._AlbumCoverCache(disk_dir=disk_dir)
+    cache = BoundedImageDiskCache(disk_dir=disk_dir)
     dp = cache._disk_path(url)
     assert dp is not None
     dp.write_bytes(png_bytes)
     assert dp.is_file()
-
-    model = pm._PlaylistGridModel()
-    card = FreePlaylistCard(
-        card_id="card-1",
-        source="all",
-        title="离线歌单封面测试",
-        subtitle="测试副标题",
-        category="hot",
-        badge="精选",
-        cover_url=url,
-    )
-    model.set_items([card])
-    delegate = pm._PlaylistCardDelegate(cache)
-
-    disk_ops: list[str] = []
-    scale_ops: list[str] = []
-
-    orig_exists = Path.exists
-    orig_is_file = Path.is_file
-    orig_read_bytes = Path.read_bytes
-    orig_qimage_scaled = QImage.scaled
-    orig_scale_helper = pm._scale_cover_image
-
-    def _guard_exists(self_p: Path) -> bool:
-        if self_p == dp or str(self_p).endswith(".img"):
-            disk_ops.append(f"exists:{self_p.name}")
-        return orig_exists(self_p)
-
-    def _guard_is_file(self_p: Path) -> bool:
-        if self_p == dp or str(self_p).endswith(".img"):
-            disk_ops.append(f"is_file:{self_p.name}")
-        return orig_is_file(self_p)
-
-    def _guard_read_bytes(self_p: Path) -> bytes:
-        if self_p == dp or str(self_p).endswith(".img"):
-            disk_ops.append(f"read_bytes:{self_p.name}")
-        return orig_read_bytes(self_p)
-
-    def _guard_qimage_scaled(self_img: QImage, *args, **kwargs) -> QImage:
-        scale_ops.append("QImage.scaled")
-        return orig_qimage_scaled(self_img, *args, **kwargs)
-
-    def _guard_scale_helper(img: QImage, *, dpr: float = 1.0) -> QImage:
-        scale_ops.append("_scale_cover_image")
-        return orig_scale_helper(img, dpr=dpr)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "exists", _guard_exists)
-        mp.setattr(Path, "is_file", _guard_is_file)
-        mp.setattr(Path, "read_bytes", _guard_read_bytes)
-        mp.setattr(QImage, "scaled", _guard_qimage_scaled)
-        mp.setattr(pm, "_scale_cover_image", _guard_scale_helper)
-
-        # 1. Direct _AlbumCoverCache.get(url) must return None with ZERO disk I/O and ZERO scaling.
-        assert cache.get(url, dpr=1.0) is None
-        assert disk_ops == []
-        assert scale_ops == []
-
-        # 2. _PlaylistCardDelegate.paint() must perform ZERO disk I/O and ZERO synchronous QImage.scaled.
-        canvas = QImage(220, 290, QImage.Format_ARGB32_Premultiplied)
-        canvas.fill(Qt.transparent)
-        opt = QStyleOptionViewItem()
-        opt.rect = QRect(0, 0, 184, 260)
-        opt.state = QStyle.State_Enabled
-        opt.font = qapp.font()
-        painter = QPainter(canvas)
-        try:
-            delegate.paint(painter, opt, model.index(0, 0))
-        finally:
-            painter.end()
-
-        assert disk_ops == [], f"paint() touched disk unexpectedly: {disk_ops}"
-        assert scale_ops == [], f"paint() performed synchronous QImage.scaled: {scale_ops}"
-
-    # Part B: MusicHubPage._prefetch_covers() loads the existing .img off-thread with 0 HTTP requests
-    # and populates _mem on the GUI thread.
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
-
-    monkeypatch.setattr(FreeMusicHub, "featured_cards", lambda _self, _cat="all": [])
-    monkeypatch.setattr(CnHifiStandalonePage, "_hydrate_covers_async", lambda _self, *_a, **_kw: None)
-    http_calls: list[str] = []
-
-    def _forbid_http(req_url: str, **_kw) -> bytes:
-        http_calls.append(req_url)
-        raise AssertionError(f"Unexpected HTTP fetch when disk cover already exists: {req_url}")
-
-    monkeypatch.setattr(music_artwork, "fetch_cover_bytes", _forbid_http)
-    monkeypatch.setattr(music_artwork, "resolve_track_cover_url", lambda *_a, **_kw: "")
-
-    host = SimpleNamespace(s=Settings(out_dir=str(tmp_path / "downloads")))
-    page = pm.MusicHubPage(host)
-    try:
-        # Place valid .img directly in page._cover_cache's disk directory.
-        page_dp = page._cover_cache._disk_path(url)
-        assert page_dp is not None
-        page_dp.parent.mkdir(parents=True, exist_ok=True)
-        page_dp.write_bytes(png_bytes)
-        assert page._cover_cache.get(url) is None
-
-        disk_load_threads: list[bool] = []
-        put_image_threads: list[bool] = []
-        orig_load_disk = page._cover_cache.load_disk_image
-        orig_put_image = page._cover_cache.put_image
-
-        def _spy_load_disk(u: str, *, dpr: float = 1.0):
-            disk_load_threads.append(threading.current_thread() is threading.main_thread())
-            return orig_load_disk(u, dpr=dpr)
-
-        def _spy_put_image(u: str, img, *, dpr: float = 1.0, raw_bytes=None):
-            put_image_threads.append(threading.current_thread() is threading.main_thread())
-            return orig_put_image(u, img, dpr=dpr, raw_bytes=raw_bytes)
-
-        monkeypatch.setattr(page._cover_cache, "load_disk_image", _spy_load_disk)
-        monkeypatch.setattr(page._cover_cache, "put_image", _spy_put_image)
-
-        page._prefetch_covers([url])
-        assert _wait_until(qapp, lambda: page._cover_cache.get(url) is not None, timeout_s=5.0)
-
-        assert http_calls == [], f"Disk-cached cover must make 0 HTTP requests, got {http_calls}"
-        assert disk_load_threads == [False], "load_disk_image must run on a background worker thread"
-        assert put_image_threads == [True], "put_image must populate _mem on the GUI main thread"
-        pix = page._cover_cache.get(url)
-        assert pix is not None and not pix.isNull()
-    finally:
-        page.shutdown()
-        page.close()
-        page.deleteLater()
-        _flush_qt(qapp)
+    assert cache.get(url) is None
+    assert not hasattr(pm, "_PlaylistCardDelegate")
 
 
 # --------------------------------------------------------------------------- 4. Resource & DB non-blocking hygiene

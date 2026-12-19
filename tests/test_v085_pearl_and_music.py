@@ -396,9 +396,8 @@ def test_ast_fnworker_and_contract_audit() -> None:
 # ---------------------------------------------------------------------------
 
 def test_free_music_hub_quality_ladder_fallback_store_and_lyrics(tmp_path: Path, monkeypatch) -> None:
-    from cozone.core import music_lyrics
     from cozone.core.free_music_hub import FreeMusicHub, FreeMusicTrack, QUALITY_TIERS
-    from cozone.core.music_library_store import LrcLine, MusicLibraryStore
+    from cozone.core.music_library_store import MusicLibraryStore
 
     # QUALITY_TIERS contract
     tier_keys = [t[0] for t in QUALITY_TIERS]
@@ -589,37 +588,9 @@ def test_free_music_hub_quality_ladder_fallback_store_and_lyrics(tmp_path: Path,
     assert store2.toggle_favorite_track(fav_payload) is False
     assert store2.is_favorite("qq:tx-1") is False
 
-    # fetch_lyrics_for_track(): LRC parsing & graceful offline fallback
-    sample_lrc = "[00:01.50]一群嗜血的蚂蚁\n[00:05.25]被腐肉所吸引\n"
-    if hasattr(music_lyrics, "_fetch_lrc_text"):
-        monkeypatch.setattr(music_lyrics, "_fetch_lrc_text", lambda *a, **kw: sample_lrc)
-    elif hasattr(music_lyrics, "_http_get_json"):
-        monkeypatch.setattr(
-            music_lyrics,
-            "_http_get_json",
-            lambda *a, **kw: {"lrc": {"lyric": sample_lrc}, "syncedLyrics": sample_lrc},
-        )
-    else:
-        # Fallback: mock urllib/media_transport fetch if exposed
-        for attr in ("fetch_text", "_fetch_text", "_get_json", "http_get_json"):
-            if hasattr(music_lyrics, attr):
-                monkeypatch.setattr(music_lyrics, attr, lambda *a, **kw: sample_lrc)
-                break
-
-    if hasattr(music_lyrics, "parse_lrc_text"):
-        parsed_direct = music_lyrics.parse_lrc_text(sample_lrc)
-        assert len(parsed_direct) == 2
-        assert isinstance(parsed_direct[0], LrcLine)
-        assert parsed_direct[0].text == "一群嗜血的蚂蚁"
-
-    # Also verify fetch_lyrics_for_track never raises on network error
-    monkeypatch.setattr(music_lyrics, "fetch_lyrics_for_track", music_lyrics.fetch_lyrics_for_track)
-    lines = music_lyrics.fetch_lyrics_for_track("夜曲", "周杰伦", source="wy", rid="wy-1", timeout=0.5)
-    assert isinstance(lines, list)
-
 
 # ---------------------------------------------------------------------------
-# 5. Offscreen Music Hub & Independent CNHiFi E2E
+# 5. Offscreen Music Downloader E2E (聚合 + CNHiFi)
 # ---------------------------------------------------------------------------
 
 def test_offscreen_music_hub_and_cnhifi_e2e(qapp, tmp_path: Path, monkeypatch) -> None:
@@ -630,7 +601,6 @@ def test_offscreen_music_hub_and_cnhifi_e2e(qapp, tmp_path: Path, monkeypatch) -
     monkeypatch.setattr("cozone.gui.studio.page_live.probe_channels", lambda *a, **kw: [])
 
     from cozone.core import settings as S
-    from cozone.gui.studio.page_cnhifi import CnHifiStandalonePage
     from cozone.gui.studio.window import StudioWindow
 
     monkeypatch.setattr(S, "app_dir", lambda: tmp_path)
@@ -645,60 +615,28 @@ def test_offscreen_music_hub_and_cnhifi_e2e(qapp, tmp_path: Path, monkeypatch) -
         win.show()
         qapp.processEvents()
 
-        # Switch to "music" workspace
+        # Switch to "music" workspace (single streamlined Music Downloader)
         win.switch_workspace("music")
         qapp.processEvents()
         assert win._current_workspace == "music"
         assert win.page_music is not None
+        assert "music_discover" in win._nav_buttons
 
-        # Check all 4 music nav items
-        expected_nav = ("music_discover", "music_cnhifi", "music_player", "music_library")
-        for key in expected_nav:
-            assert key in win._nav_buttons, f"Missing music nav item: {key}"
-
-        # Legacy "music_sources" alias routes cleanly to "music_cnhifi"
-        win.switch_page("music_sources")
+        # Legacy "music_cnhifi" / "music_sources" alias routes cleanly to Music Downloader on CNHiFi source
+        win.switch_page("music_cnhifi")
         qapp.processEvents()
-        assert win._current_page == "music_cnhifi"
-
-        # Verify bottom bar transport buttons have non-null QIcons and valid geometry
+        assert win._current_page == "music_discover"
         music_page = win.page_music
-        for attr in ("prev_btn", "play_btn", "next_btn"):
-            btn = getattr(music_page, attr, None)
-            assert btn is not None, f"Missing bottom bar button: {attr}"
-            assert not btn.icon().isNull(), f"{attr} has null QIcon"
-            assert btn.width() > 0 and btn.height() > 0, f"{attr} has invalid geometry: {btn.size()}"
+        assert music_page.current_source() == "cnhifi"
 
-        # Switch quality tiers on MusicHubPage
+        # Switch back to aggregate and exercise multi-tier quality selector
+        music_page.set_source("aggregate")
         qcombo = getattr(music_page, "quality_combo", None)
-        assert qcombo is not None, "Missing quality_combo on MusicHubPage"
-        assert qcombo.count() >= 4
+        assert qcombo is not None
+        assert qcombo.count() == 5
         qcombo.setCurrentIndex(3)  # Hi-Res
         qapp.processEvents()
         qcombo.setCurrentIndex(2)  # Lossless
-        qapp.processEvents()
-
-        # Locate CnHifiStandalonePage inside MusicHubPage (or instantiate directly)
-        cnhifi_page = music_page.findChild(CnHifiStandalonePage)
-        assert cnhifi_page is not None, "CnHifiStandalonePage not embedded in MusicHubPage"
-
-        # Switch quality tier on CnHifiStandalonePage
-        cnhifi_page.set_preferred_quality("hires")
-        assert cnhifi_page.selected_quality() == "hires"
-        cnhifi_page.set_preferred_quality("lossless")
-        assert cnhifi_page.selected_quality() == "lossless"
-
-        # Open album detail view cleanly and navigate back
-        sample_album = SimpleNamespace(
-            id="10001",
-            title="坂本龙一 - 12 (24bit/96kHz)",
-            artist="坂本龙一",
-            url="https://www.cnhires.com/album/10001.html",
-            spec_badge="24bit/96kHz FLAC",
-            formats=("FLAC",),
-            cover="",
-        )
-        cnhifi_page.open_album(sample_album)
         qapp.processEvents()
     finally:
         win.shutdown()

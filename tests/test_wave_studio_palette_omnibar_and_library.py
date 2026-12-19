@@ -766,18 +766,14 @@ def test_library_to_cinema_and_music_one_click_handoff(
         assert pg.lightbox.open_cinema_btn.isHidden()
         assert not pg.lightbox.enqueue_music_btn.isHidden()
 
-        # Stub MusicHubPage media playback so offscreen doesn't spawn audio threads
-        music = win._ensure_music_page()
-        monkeypatch.setattr(music, "_start_media_source", lambda *a, **kw: None)
-        monkeypatch.setattr(music, "_fetch_online_lyrics_if_needed", lambda *a, **kw: None)
-
+        # Music playback is removed; enqueue_music_btn hands off local audio cleanly to system player (os.startfile)
+        opened_files: list[str] = []
+        if hasattr(os, "startfile"):
+            monkeypatch.setattr(os, "startfile", lambda p: opened_files.append(str(p)))
         pg.lightbox.enqueue_music_btn.click()
         _flush(qapp)
-        assert win._current_workspace == "music"
-        assert win._current_page == "music_player"
-        queued_paths = [os.path.normcase(os.path.abspath(tr.local_path)) for tr in music._queue if tr.local_path]
-        assert os.path.normcase(os.path.abspath(str(aud_path))) in queued_paths
-        assert os.path.normcase(os.path.abspath(str(dsf_path))) in queued_paths
+        if hasattr(os, "startfile"):
+            assert any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(str(aud_path))) for p in opened_files)
     finally:
         MF.reset_media_focus_for_tests()
         _close_win(win, qapp)

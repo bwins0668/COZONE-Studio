@@ -84,7 +84,6 @@ RETIRED_UI_MODULES = (
 # Verified unreachable dead modules (zero runtime reachability from run_cozone.py / __main__ / app.py / studio/**;
 # kept in source repo for legacy unit tests, excluded from shipped PYZ).
 DEAD_RUNTIME_MODULES = (
-    "cozone.core.music_local_hifi_scanner",
     "cozone.core.shuge_provider",
     "cozone.core.run_summary",
     "cozone.core.subscription_updates",

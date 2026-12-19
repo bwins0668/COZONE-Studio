@@ -284,26 +284,15 @@ def test_b16_ctrl_f_and_escape_focus_across_all_five_workspaces(studio_env) -> N
     assert win._current_page == "live_home"
     assert app.focusWidget() is win.page_live.search_edit and app.focusWidget().isVisible()
 
-    win.switch_workspace("music", target_page="music_library")
+    win.switch_workspace("music", target_page="music_discover")
     _flush(app)
     music = win.page_music
-    music._on_lib_subtab_changed("local")
-    _flush(app)
-    music.lib_add_dir_btn.setFocus()
-    win._focus_page_search()
-    _flush(app)
-    fw = app.focusWidget()
-    assert fw is music.lib_search and fw.isVisible()
-    QTest.keyClicks(fw, "lossless")
-    assert music.lib_search.text() == "lossless"
-    _maybe_shot(win, "B16-music-local-focus.png")
-
-    win.switch_workspace("music", target_page="music_player")
-    _flush(app)
     win._focus_page_search()
     _flush(app)
     assert win._current_page == "music_discover"
     assert app.focusWidget() is music.search_input and app.focusWidget().isVisible()
+    QTest.keyClicks(music.search_input, "lossless")
+    assert music.search_input.text() == "lossless"
 
     for sec in ("ebook_discover", "ebook_shelf", "ebook_sources", "ebook_reader"):
         win.switch_workspace("ebook", target_page=sec)
