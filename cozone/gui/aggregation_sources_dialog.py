@@ -31,7 +31,7 @@ _PROVIDER = {
     "wikisource": "公开中文书库",
     "incompetech_music": "公开完整音乐", "openstax_books": "公开教材",
     "bilibili_music": "公开视频音轨", "netease_music": "公开免费音乐",
-    "ccmixter_music": "公开混音音乐", "podcast_rss": "公开播客音频", "cnhifi_music": "会员 Hi-Res 音频",
+    "ccmixter_music": "公开混音音乐", "podcast_rss": "公开播客音频",
     "shuge": "公开古籍",
     "doab_books": "公开学术图书", "arxiv_books": "公开论文预印本",
     "json": "JSON 接口", "opds": "OPDS 书目", "qingmusic": "来源说明",

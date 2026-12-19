@@ -379,54 +379,6 @@ def test_compose_quad_cover_mosaic_bytes_2_3_4_and_fallbacks() -> None:
 # ============================================================================
 
 
-def test_cnhifi_referer_headers_and_cookie_scoping(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    app_root = tmp_path / "r11_cnhifi_ref"
-    app_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(S, "app_dir", lambda: app_root)
-    MA.clear_cover_cache()
-
-    assert MA._referer_for_host("cnhifi.com") == "https://www.cnhifi.com/"
-    assert MA._referer_for_host("www.cnhifi.com") == "https://www.cnhifi.com/"
-    assert MA._referer_for_host("img.cnhifi.com") == "https://www.cnhifi.com/"
-    assert MA._referer_for_host("hr.cnhifi.net") == "https://hr.cnhifi.net/"
-    assert MA._referer_for_host("hires.cnhifi.net") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("cnhires.com") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("cndsd.com") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("hires-1317126120.cos.ap-guangzhou.myqcloud.com") == "https://hires.cnhifi.net/"
-    assert MA._referer_for_host("example.org") == ""
-
-    # Verify fetch_cnhifi_cover_bytes sends host-appropriate Referer + cookie on www.cnhifi.com & hr.cnhifi.net
-    # and NEVER leaks cookies to unrelated hosts.
-    cover_png = _png_bytes(64, 64, (80, 140, 210))
-    recorded: list[tuple[str, str, str]] = []
-
-    def _fake_pinned(url: str, *, referer=None, cookie_header: str = "", **_kw) -> tuple[int, bytes, str]:
-        recorded.append((url, str(referer or ""), str(cookie_header or "")))
-        if not cookie_header:
-            return 403, b"", url
-        return 200, cover_png, url
-
-    monkeypatch.setattr(MA, "_pinned_request", _fake_pinned)
-
-    for target_url, expected_ref in (
-        ("https://www.cnhifi.com/upload/album_1.png", "https://www.cnhifi.com/"),
-        ("https://hr.cnhifi.net/upload/album_2.png", "https://hr.cnhifi.net/"),
-        ("https://hires.cnhifi.net/upload/album_3.png", "https://hires.cnhifi.net/"),
-    ):
-        recorded.clear()
-        got = MA.fetch_cnhifi_cover_bytes(target_url, cookie_header="acc=demo; uid=1")
-        assert got == cover_png
-        assert any(ref == expected_ref and ck == "acc=demo; uid=1" for _u, ref, ck in recorded)
-
-    recorded.clear()
-    blocked = MA.fetch_cnhifi_cover_bytes("https://cdn.example.org/other.png", cookie_header="acc=secret")
-    assert blocked == b""
-    assert all(ck == "" for _u, _ref, ck in recorded)
-
-
 # ============================================================================
 # 5. music_playlist_loader: Fast Artwork Fallback on Chart Cover Failure / Timeout
 # ============================================================================

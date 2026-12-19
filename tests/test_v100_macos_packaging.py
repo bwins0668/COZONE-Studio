@@ -440,19 +440,19 @@ def test_release_preflight_rejects_bad_windows_manifest_or_tag(tmp_path):
     assert marker and "gh release" not in preflight
     assets = tmp_path / "release-assets"
     assets.mkdir()
-    exe = assets / "COZONE-Setup-win64-v1.2.4.exe"
+    exe = assets / "COZONE-Setup-win64-v1.2.5.exe"
     exe.write_bytes(b"installer")
     macos_sums_lines: list[str] = []
     for arch in ["arm64", "x86_64"]:
-        dmg = assets / f"COZONE-macos-{arch}-v1.2.4.dmg"
+        dmg = assets / f"COZONE-macos-{arch}-v1.2.5.dmg"
         dmg.write_bytes(b"dmg")
         macos_sums_lines.append(f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  {dmg.name}")
     macos_manifest = assets / "SHA256SUMS-macos.txt"
     macos_manifest.write_bytes(("\n".join(macos_sums_lines) + "\n").encode())
-    (assets / "COZONE-win64-v1.2.4.zip").write_bytes(b"old portable")
+    (assets / "COZONE-win64-v1.2.5.zip").write_bytes(b"old portable")
     manifest = assets / "SHA256SUMS-win64.txt"
 
-    def run(tag="v1.2.4"):
+    def run(tag="v1.2.5"):
         return subprocess.run(
             [bash, "--noprofile", "--norc", "-c", preflight], cwd=tmp_path, env=dict(os.environ, TAG_NAME=tag),
             capture_output=True, text=True, timeout=15,
@@ -463,11 +463,11 @@ def test_release_preflight_rejects_bad_windows_manifest_or_tag(tmp_path):
     valid = run()
     assert valid.returncode == 0, valid.stderr
     assert exe.name in valid.stdout and manifest.name in valid.stdout
-    assert "COZONE-macos-arm64-v1.2.4.dmg" in valid.stdout
-    assert "COZONE-macos-x86_64-v1.2.4.dmg" in valid.stdout
+    assert "COZONE-macos-arm64-v1.2.5.dmg" in valid.stdout
+    assert "COZONE-macos-x86_64-v1.2.5.dmg" in valid.stdout
     assert macos_manifest.name in valid.stdout
     assert ".zip" not in valid.stdout
-    assert run("v1.2.5").returncode != 0
+    assert run("v1.2.6").returncode != 0
     exe.write_bytes(b"different")
     assert run().returncode != 0
     exe.unlink()

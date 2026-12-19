@@ -1095,8 +1095,8 @@ _WORKSPACE_HELP_CONTEXT: dict[str, tuple[str, str, str]] = {
     ),
     "music": (
         "当前工作台：音乐（Ctrl+Shift+3）",
-        "子导航：Ctrl+1 在线音乐 · Ctrl+2 CNHiFi 专区 · Ctrl+3 正在播放 · Ctrl+4 本地与收藏",
-        "首次操作示例：按 Ctrl+F 搜索歌曲/歌单链接，或在本地与收藏中添加本地无损曲库目录。",
+        "子导航：Ctrl+1 音乐下载（聚合多平台搜索与多档音质本地下载）",
+        "首次操作示例：输入歌名、歌手或粘贴网易云 / QQ 音乐歌单链接，选好音质后点击下载即可。",
     ),
     "grab": (
         "当前工作台：采集（Ctrl+Shift+4）",

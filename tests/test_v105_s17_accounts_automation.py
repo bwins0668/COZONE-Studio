@@ -740,9 +740,9 @@ def test_s17_dirty_prompt_dialog_buttons_and_ui_traversal_guard(tmp_path: Path, 
         dlg.close()
         dlg.deleteLater()
 
-    # 3. AccountsDialog detects tampered DPAPI cnhifi_account.bin without deleting it
+    # 3. AccountsDialog detects tampered DPAPI zlib_account.bin without deleting it
     host = _make_isolated_host(tmp_path, monkeypatch)
-    bad_bin = tmp_path / "cnhifi_account.bin"
+    bad_bin = tmp_path / "zlib_account.bin"
     bad_bin.write_bytes(b"CORRUPT_DPAPI_PAYLOAD")
     acc = AccountsDialog(host)
     try:

@@ -214,8 +214,6 @@ def test_omnibar_scrape_btn_friendly_label_token_login_and_music_routing(
         monkeypatch.setattr(win.host, "admit_text", lambda text, **kw: (admitted_calls.append(text), (0, 0, []))[1])
 
         for url in (
-            "https://hires.cnhifi.net/show/?id=1001",
-            "https://www.cnhires.com/album/10001.html",
             "https://y.qq.com/n/ryqq/playlist/123456",
             "https://music.163.com/#/song?id=186016",
         ):
@@ -650,9 +648,7 @@ def test_ctrl_k_universal_intent_routing_deep_jumps_federated_and_live_transport
 
         # 2) Deep-jump commands discoverable via pinyin/CJK aliases
         for query, expected_lbl in (
-            ("cnhifi", "音乐 · CNHiFi 专区"),
-            ("zzbf", "音乐 · 正在播放"),
-            ("bdsc", "音乐 · 本地与收藏"),
+            ("yyxz", "音乐 · 音乐下载"),
             ("zj", "影院 · 追剧与历史"),
             ("wdsc", "直播 · 我的收藏"),
         ):
@@ -661,11 +657,8 @@ def test_ctrl_k_universal_intent_routing_deep_jumps_federated_and_live_transport
             assert expected_lbl in labels, f"Expected {expected_lbl!r} for query {query!r}, got {labels}"
 
         # 3) URL & Share-text universal intent synthesis (top-ranked #0!)
-        pal._rebuild("https://hires.cnhifi.net/show/?id=1001")
-        assert pal._entries[0][0] == "在 CNHiFi 母带专区打开专辑"
-
         pal._rebuild("https://y.qq.com/n/ryqq/playlist/999")
-        assert pal._entries[0][0] == "在音乐工作区打开链接"
+        assert pal._entries[0][0] == "在音乐下载器打开链接"
 
         pal._rebuild("https://pan.quark.cn/s/abc123 提取码: 8k9p 解压码: z123")
         assert pal._entries[0][0] == "立即加入传输队列（自动提取码与解压密码库）"
@@ -686,7 +679,7 @@ def test_ctrl_k_universal_intent_routing_deep_jumps_federated_and_live_transport
         pal._rebuild("星际穿越")
         fed_labels = [lbl for lbl, _h, _fn in pal._entries]
         assert "在影院搜影片『星际穿越』" in fed_labels
-        assert "在音乐 / CNHiFi 搜『星际穿越』" in fed_labels
+        assert "在音乐搜『星际穿越』" in fed_labels
         assert "全网三源齐搜『星际穿越』" in fed_labels
     finally:
         MF.reset_media_focus_for_tests()

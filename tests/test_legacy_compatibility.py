@@ -7,9 +7,8 @@ import pytest
 
 from cozone.core import autostart, config_backup, data_migration, netdisk_search_store
 from cozone.core.automation_rules import _PasswordVaultSecrets
-from cozone.core.cnhifi_account import _Secrets as CnhifiSecrets
 from cozone.core.legacy_names import (
-    LEGACY_APP_NAME, LEGACY_CNHIFI_ENTROPY, LEGACY_PROXY_ENTROPY, LEGACY_RUN_VALUE,
+    LEGACY_APP_NAME, LEGACY_PROXY_ENTROPY, LEGACY_RUN_VALUE,
     LEGACY_TRANSFER_ROOT, LEGACY_VAULT_ENTROPY, LEGACY_ZLIB_ENTROPY, TRANSFER_ROOT, legacy_schema,
 )
 from cozone.core.proxy_secrets import DPAPISecrets, ProxySecretError
@@ -21,7 +20,7 @@ from cozone.gui import app
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI")
 @pytest.mark.parametrize(("factory", "previous"), [(DPAPISecrets, LEGACY_PROXY_ENTROPY),
-     (_PasswordVaultSecrets, LEGACY_VAULT_ENTROPY), (CnhifiSecrets, LEGACY_CNHIFI_ENTROPY),
+     (_PasswordVaultSecrets, LEGACY_VAULT_ENTROPY),
      (ZlibSecrets, LEGACY_ZLIB_ENTROPY)])
 def test_dpapi_reads_old_entropy_and_writes_new_entropy(factory, previous, tmp_path):
     class OldSecrets(DPAPISecrets):

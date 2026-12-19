@@ -1,26 +1,29 @@
-"""Minimalist Pure Music Downloader Workspace (MusicHubPage).
+"""Pure Multi-Platform Aggregate Music Downloader Page for COZONE Studio.
 
-Replaces the legacy music player / HiFi acoustic console / dynamic recommendation hall
-with a clean, focused, lightweight local music downloader:
-- Strictly 2 search sources: ``聚合`` (multi-platform lossless) and ``CNHiFi`` (Hi-Res/DSD).
-- Multi-tier selectable audio quality download (128k / 320k / FLAC / Hi-Res / Master-DSD).
-- CNHiFi rolling anti-overflow download directly to the local music directory
-  (single-track temp transfer -> local save -> immediate cloud temp cleanup / remote ZIP
-  Range track-by-track extraction -> immediate staging cleanup).
-- Zero playback engine, zero mini-player trigger, zero acoustic console.
+CNHiFi and all audio playback / acoustic console features have been completely removed.
+Provides a fast, zero-clutter aggregate music downloader:
+- Single search bar supporting song/artist/album queries AND direct NetEase / QQ Music
+  playlist & album URLs, with fast first-wave streaming results.
+- Platform filter pills (全部 / QQ音乐 / 网易云 / 酷狗 / 酷我 / 咪咕).
+- 5 selectable audio quality tiers (128k / 320k / 无损 FLAC / Hi-Res 母带 / 臻品母带).
+- True concurrent multi-track download queue (3 parallel workers) where clicking
+  additional tracks appends smoothly without cancelling in-flight downloads.
+- Per-row live progress bar, real-time MB/s speed, transparent downgrade indicator,
+  automatic FLAC/MP3 title+artist+album+cover tagging, individual cancel/retry,
+  and one-click Windows Explorer file reveal.
 """
 from __future__ import annotations
 
-import logging
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
-from typing import Any
 
-from PySide6.QtCore import QEvent, QMargins, QObject, Qt, Signal
-from PySide6.QtGui import QGuiApplication
+import shiboken6
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,681 +32,824 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from ...core import cnhifi_account, music_downloader as MD
-from ...core.free_music_hub import FreeMusicHub, FreeMusicTrack
-from ...core.hires_site_template import HiResAlbumDetail
-from ...core.music_providers import CatalogItem
-from ..cnhifi_login_dialog import CnhifiLoginDialog
-from ..qthreads import FnWorker, disconnect_all, release
-from . import theme
-from .omnibar import is_cnhifi_url
+from ...core import music_downloader as MD
+from ...core.free_music_hub import FreeMusicTrack
+from ...core.search_history_store import shared_search_history_store, should_record_query
+from ...core.settings import app_dir as _cozone_app_dir
+from .theme import mono_font, studio_theme
+from .widgets import _bind_theme_changed
 
-_log = logging.getLogger("cozone.studio.page_music")
-
-# Expose strictly the 2 user-facing sources for UI & contract verification.
-VISIBLE_MUSIC_SOURCES: tuple[tuple[str, str], ...] = MD.MUSIC_DOWNLOAD_SOURCES
-
-
-def _format_duration(seconds: int) -> str:
-    sec = max(0, int(seconds or 0))
-    if sec <= 0:
-        return "--:--"
-    m, s = divmod(sec, 60)
-    if m >= 60:
-        h, m = divmod(m, 60)
-        return f"{h:d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+_PREFS_FILENAME = "music_downloader_prefs.json"
+_QUICK_SEED_QUERIES: tuple[str, ...] = (
+    "周杰伦 晴天",
+    "陈奕迅 十年",
+    "蔡琴 渡口",
+    "林俊杰 江南",
+    "Beyond 海阔天空",
+    "王菲 红豆",
+)
 
 
-def _open_local_path(target: Path) -> None:
-    """Open a downloaded file's folder (or the folder itself) in the OS file manager."""
+def _compact_path_label(path: Path, max_chars: int = 22) -> str:
+    raw = str(path)
+    if len(raw) <= max_chars:
+        return raw
+    parts = path.parts
+    if len(parts) >= 2:
+        tail = str(Path(*parts[-2:]))
+        if len(tail) + 2 <= max_chars:
+            return f"…/{tail}"
+    name = path.name or raw
+    if len(name) + 2 <= max_chars:
+        return f"…/{name}"
+    return "…" + raw[-(max_chars - 1) :]
+
+
+def _open_folder_in_explorer(folder: Path) -> None:
     try:
-        p = Path(target)
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _reveal_file_in_explorer(file_path: Path) -> None:
+    try:
+        p = Path(file_path)
         if not p.exists():
-            p = p.parent
+            _open_folder_in_explorer(p.parent)
+            return
         if sys.platform == "win32":
-            if p.is_file():
-                subprocess.Popen(["explorer", "/select,", str(p)], close_fds=True)
-            else:
-                os.startfile(str(p))  # type: ignore[attr-defined]
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(str(p))}"])
         elif sys.platform == "darwin":
-            cmd = ["open", "-R", str(p)] if p.is_file() else ["open", str(p)]
-            subprocess.Popen(cmd, close_fds=True)
+            subprocess.Popen(["open", "-R", str(p)])
         else:
-            folder = p.parent if p.is_file() else p
-            subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
-    except Exception as exc:  # noqa: BLE001
-        _log.debug("Failed to open local path %s: %s", target, exc)
-
-
-class _DownloadSignalBridge(QObject):
-    """Thread-safe signal bridge from background download worker to GUI thread."""
-
-    progress = Signal(str, int, int, str)  # job_id, current, total, status_text
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.parent)))
+    except Exception:  # noqa: BLE001
+        _open_folder_in_explorer(Path(file_path).parent)
 
 
 class _AggregateTrackRow(QFrame):
-    """Compact flat result row for an aggregated track with per-row quality & download button."""
+    """Single aggregate track row with live inline progress, quality selector & action button."""
 
-    download_requested = Signal(int, str)  # row_index, quality_key
-    open_saved_requested = Signal(str)  # local file path
-    checked_changed = Signal()
+    download_requested = Signal(str, str)  # track_id, quality_key
+    cancel_requested = Signal(str)         # task_id
+    reveal_requested = Signal(str)         # file_path
+    selection_changed = Signal()
 
-    def __init__(self, row_index: int, track: FreeMusicTrack, default_quality: str, parent=None):
+    def __init__(
+        self,
+        index: int,
+        track: FreeMusicTrack,
+        *,
+        default_quality: str,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setObjectName("musicDlTrackRow")
-        self.row_index = row_index
+        self.row_index = index
         self.track = track
-        self._saved_path: Path | None = None
-        self._downloading = False
+        self.track_id = track.track_id
+        self._task_id: str = ""
+        self._state: str = "idle"  # idle | queued | resolving | downloading | tagging | done | skipped | failed | cancelled
+        self._saved_path: str = ""
+        self._user_overrode_quality: bool = False
+
+        self.setObjectName("musicDlTrackRow")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(58)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(10)
 
-        self.chk = QCheckBox(self)
-        self.chk.setAccessibleName(f"选择 {track.title}")
-        self.chk.toggled.connect(lambda _c: self.checked_changed.emit())
-        lay.addWidget(self.chk, 0, Qt.AlignVCenter)
+        self.check = QCheckBox(self)
+        self.check.setObjectName("musicDlRowCheck")
+        self.check.setToolTip("勾选用于批量下载")
+        self.check.stateChanged.connect(lambda _s: self.selection_changed.emit())
+        lay.addWidget(self.check, 0, Qt.AlignVCenter)
 
-        self.idx_lbl = QLabel(f"{row_index + 1:02d}", self)
-        self.idx_lbl.setProperty("role", "muted")
+        self.idx_lbl = QLabel(f"{index + 1:02d}", self)
+        self.idx_lbl.setObjectName("musicDlRowIdx")
+        self.idx_lbl.setFont(mono_font(9.0))
         self.idx_lbl.setFixedWidth(26)
         self.idx_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.idx_lbl, 0, Qt.AlignVCenter)
 
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
+        # Title + artist/album/source metadata
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(3)
 
-        self.title_lbl = QLabel(track.title or "未命名曲目", self)
+        self.title_lbl = QLabel(track.title or "未知歌曲", self)
         self.title_lbl.setObjectName("musicDlRowTitle")
         self.title_lbl.setTextFormat(Qt.PlainText)
-        self.title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        text_col.addWidget(self.title_lbl)
+        tf = QFont(self.title_lbl.font())
+        tf.setWeight(QFont.Weight.DemiBold)
+        self.title_lbl.setFont(tf)
+        self.title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.title_lbl.setToolTip(f"{track.artist} - {track.title}" if track.artist else track.title)
+        info_col.addWidget(self.title_lbl)
 
-        sub_row = QHBoxLayout()
-        sub_row.setContentsMargins(0, 0, 0, 0)
-        sub_row.setSpacing(8)
-        parts = [p for p in (track.artist, track.album, track.source_label) if str(p or "").strip()]
-        self.sub_lbl = QLabel(" · ".join(parts) if parts else track.source_label, self)
-        self.sub_lbl.setProperty("role", "muted")
+        sub_parts = [p for p in (track.artist, track.album, track.source_label or track.source) if p]
+        self.sub_lbl = QLabel(" · ".join(sub_parts) or "聚合源", self)
+        self.sub_lbl.setObjectName("musicDlRowSub")
         self.sub_lbl.setTextFormat(Qt.PlainText)
-        sub_row.addWidget(self.sub_lbl, 0)
+        self.sub_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        info_col.addWidget(self.sub_lbl)
+        lay.addLayout(info_col, 1)
 
-        self.status_lbl = QLabel("", self)
-        self.status_lbl.setObjectName("musicDlRowStatus")
-        self.status_lbl.setTextFormat(Qt.PlainText)
-        self.status_lbl.hide()
-        sub_row.addWidget(self.status_lbl, 0)
-        sub_row.addStretch(1)
-        text_col.addLayout(sub_row)
-        lay.addLayout(text_col, 1)
+        # Inline live progress & state feedback column (only shown once interacted with)
+        self.state_box = QWidget(self)
+        self.state_box.setObjectName("musicDlRowStateBox")
+        self.state_box.setMinimumWidth(168)
+        self.state_box.setMaximumWidth(250)
+        self.state_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        st_lay = QVBoxLayout(self.state_box)
+        st_lay.setContentsMargins(4, 2, 4, 2)
+        st_lay.setSpacing(6)
 
-        self.dur_lbl = QLabel(_format_duration(track.duration_s), self)
-        self.dur_lbl.setObjectName("musicDlRowDuration")
-        self.dur_lbl.setProperty("role", "muted")
-        self.dur_lbl.setFixedWidth(52)
+        self.state_lbl = QLabel("", self.state_box)
+        self.state_lbl.setObjectName("musicDlRowStateLbl")
+        self.state_lbl.setTextFormat(Qt.PlainText)
+        self.state_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        st_lay.addWidget(self.state_lbl)
+
+        self.row_progress = QProgressBar(self.state_box)
+        self.row_progress.setObjectName("musicDlRowProgress")
+        self.row_progress.setFixedHeight(6)
+        self.row_progress.setTextVisible(False)
+        self.row_progress.setRange(0, 100)
+        self.row_progress.hide()
+        st_lay.addWidget(self.row_progress)
+
+        self.state_box.hide()
+        lay.addWidget(self.state_box, 0, Qt.AlignVCenter)
+
+        self.dur_lbl = QLabel(MD.format_duration(track.duration_s), self)
+        self.dur_lbl.setObjectName("musicDlRowDur")
+        self.dur_lbl.setFont(mono_font(9.0))
+        self.dur_lbl.setFixedWidth(48)
         self.dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.dur_lbl, 0, Qt.AlignVCenter)
 
-        self.row_quality = QComboBox(self)
-        self.row_quality.setObjectName("musicDlRowQuality")
-        self.row_quality.setAccessibleName("单曲下载音质")
-        self.row_quality.setFixedWidth(134)
-        for q_key, q_label, _q_short in MD.MUSIC_QUALITY_TIERS:
-            self.row_quality.addItem(q_label, q_key)
-        self.set_quality(default_quality)
-        lay.addWidget(self.row_quality, 0, Qt.AlignVCenter)
+        self.quality_combo = QComboBox(self)
+        self.quality_combo.setObjectName("musicDlRowQuality")
+        self.quality_combo.setMinimumWidth(116)
+        self.quality_combo.setMinimumHeight(30)
+        self.quality_combo.setCursor(Qt.PointingHandCursor)
+        for q_key, q_label, _short in MD.MUSIC_QUALITY_TIERS:
+            self.quality_combo.addItem(q_label, q_key)
+        self.set_quality(default_quality, is_global_sync=True)
+        self.quality_combo.activated.connect(self._on_quality_activated)
+        lay.addWidget(self.quality_combo, 0, Qt.AlignVCenter)
 
         self.dl_btn = QPushButton("下载", self)
         self.dl_btn.setObjectName("musicDlRowBtn")
-        self.dl_btn.setProperty("tier", "primary")
-        self.dl_btn.setFixedWidth(84)
+        self.dl_btn.setMinimumWidth(78)
         self.dl_btn.setMinimumHeight(30)
         self.dl_btn.setCursor(Qt.PointingHandCursor)
-        self.dl_btn.clicked.connect(self._on_btn_clicked)
+        self.dl_btn.clicked.connect(self._on_action_clicked)
         lay.addWidget(self.dl_btn, 0, Qt.AlignVCenter)
 
-    def set_quality(self, quality_key: str) -> None:
-        norm = MD.normalize_quality(quality_key)
-        idx = self.row_quality.findData(norm)
-        if idx >= 0:
-            self.row_quality.setCurrentIndex(idx)
+    def _on_quality_activated(self, _index: int) -> None:
+        self._user_overrode_quality = True
 
     def selected_quality(self) -> str:
-        return MD.normalize_quality(str(self.row_quality.currentData() or MD.DEFAULT_DOWNLOAD_QUALITY))
+        return MD.normalize_quality(str(self.quality_combo.currentData() or MD.DEFAULT_DOWNLOAD_QUALITY))
 
-    def _on_btn_clicked(self) -> None:
-        if self._saved_path is not None and self._saved_path.exists():
-            self.open_saved_requested.emit(str(self._saved_path))
+    def set_quality(self, quality: str, *, is_global_sync: bool = False) -> None:
+        if is_global_sync and self._user_overrode_quality:
             return
-        if self._downloading:
+        q = MD.normalize_quality(quality)
+        for i in range(self.quality_combo.count()):
+            if self.quality_combo.itemData(i) == q:
+                self.quality_combo.setCurrentIndex(i)
+                break
+
+    def _on_action_clicked(self) -> None:
+        if self._state in ("queued", "resolving", "downloading", "tagging") and self._task_id:
+            self.cancel_requested.emit(self._task_id)
+        elif self._state in ("done", "skipped") and self._saved_path:
+            self.reveal_requested.emit(self._saved_path)
+        else:
+            self.download_requested.emit(self.track_id, self.selected_quality())
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            if self._state in ("done", "skipped") and self._saved_path:
+                self.reveal_requested.emit(self._saved_path)
+            elif self._state in ("idle", "failed", "cancelled"):
+                self.download_requested.emit(self.track_id, self.selected_quality())
+            event.accept()
             return
-        self.download_requested.emit(self.row_index, self.selected_quality())
+        super().mouseDoubleClickEvent(event)
 
-    def set_downloading(self, status_text: str) -> None:
-        self._downloading = True
-        self.dl_btn.setEnabled(False)
-        self.dl_btn.setText("下载中")
-        self.status_lbl.setText(status_text[:34])
-        self.status_lbl.show()
+    def apply_snapshot(self, snap: MD.DownloadTaskSnapshot) -> None:
+        self._task_id = snap.task_id
+        self._state = snap.state
+        self.state_box.show()
 
-    def set_completed(self, saved_path: Path, badge: str = "") -> None:
-        self._downloading = False
-        self._saved_path = saved_path
-        self.dl_btn.setEnabled(True)
-        self.dl_btn.setProperty("tier", "secondary")
-        self.dl_btn.style().unpolish(self.dl_btn)
-        self.dl_btn.style().polish(self.dl_btn)
-        self.dl_btn.setText("打开文件")
-        self.status_lbl.setText(f"已保存{(' · ' + badge) if badge else ''}")
-        self.status_lbl.show()
+        if snap.result is not None and snap.result.saved_paths:
+            self._saved_path = str(snap.result.saved_paths[0])
 
-    def set_failed(self, err_text: str) -> None:
-        self._downloading = False
-        self.dl_btn.setEnabled(True)
-        self.dl_btn.setText("重试")
-        self.status_lbl.setText((err_text or "下载失败")[:36])
-        self.status_lbl.show()
+        if snap.state == "queued":
+            self.state_lbl.setProperty("tone", "muted")
+            self.state_lbl.setText("排队中…")
+            self.row_progress.setRange(0, 0)
+            self.row_progress.show()
+            self.dl_btn.setText("取消")
+            self.dl_btn.setProperty("tone", "cancel")
+            self.quality_combo.setEnabled(False)
+        elif snap.state in ("resolving", "tagging"):
+            self.state_lbl.setProperty("tone", "accent")
+            self.state_lbl.setText(snap.stage_text or "解析中…")
+            self.row_progress.setRange(0, 0)
+            self.row_progress.show()
+            self.dl_btn.setText("取消")
+            self.dl_btn.setProperty("tone", "cancel")
+            self.quality_combo.setEnabled(False)
+        elif snap.state == "downloading":
+            self.state_lbl.setProperty("tone", "accent")
+            self.state_lbl.setText(snap.stage_text or "下载中…")
+            if snap.total_bytes > 0:
+                self.row_progress.setRange(0, 100)
+                self.row_progress.setValue(snap.progress_pct)
+            else:
+                self.row_progress.setRange(0, 0)
+            self.row_progress.show()
+            self.dl_btn.setText("取消")
+            self.dl_btn.setProperty("tone", "cancel")
+            self.quality_combo.setEnabled(False)
+        elif snap.state in ("done", "skipped"):
+            is_down = bool(snap.result is not None and snap.result.downgraded)
+            self.state_lbl.setProperty("tone", "warn" if is_down else "ok")
+            self.state_lbl.setText(snap.stage_text or "已完成")
+            self.state_lbl.setToolTip(self._saved_path or snap.stage_text)
+            self.row_progress.setRange(0, 100)
+            self.row_progress.setValue(100)
+            self.row_progress.hide()
+            self.dl_btn.setText("定位文件")
+            self.dl_btn.setProperty("tone", "done")
+            self.quality_combo.setEnabled(True)
+        elif snap.state == "failed":
+            self.state_lbl.setProperty("tone", "danger")
+            err_txt = snap.stage_text or "下载失败"
+            self.state_lbl.setText(err_txt[:26] + ("…" if len(err_txt) > 26 else ""))
+            self.state_lbl.setToolTip(err_txt)
+            self.row_progress.hide()
+            self.dl_btn.setText("重试")
+            self.dl_btn.setProperty("tone", "retry")
+            self.quality_combo.setEnabled(True)
+        else:  # cancelled
+            self.state_lbl.setProperty("tone", "muted")
+            self.state_lbl.setText("已取消")
+            self.row_progress.hide()
+            self.dl_btn.setText("重试")
+            self.dl_btn.setProperty("tone", "idle")
+            self.quality_combo.setEnabled(True)
 
-
-class _CnhifiAlbumRow(QFrame):
-    """Compact flat result row for a CNHiFi Hi-Res album with rolling local download."""
-
-    inspect_requested = Signal(int)
-    rolling_download_requested = Signal(int)
-
-    def __init__(self, row_index: int, album: CatalogItem, spec_badge: str, parent=None):
-        super().__init__(parent)
-        self.setObjectName("musicDlAlbumRow")
-        self.row_index = row_index
-        self.album = album
-        self.spec_badge = spec_badge
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 9, 12, 9)
-        lay.setSpacing(10)
-
-        idx_lbl = QLabel(f"{row_index + 1:02d}", self)
-        idx_lbl.setProperty("role", "muted")
-        idx_lbl.setFixedWidth(26)
-        idx_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        lay.addWidget(idx_lbl, 0, Qt.AlignVCenter)
-
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
-
-        self.title_lbl = QLabel(album.title or "CNHiFi 专辑", self)
-        self.title_lbl.setObjectName("musicDlRowTitle")
-        self.title_lbl.setTextFormat(Qt.PlainText)
-        text_col.addWidget(self.title_lbl)
-
-        artist = ", ".join(album.creators) if album.creators else ""
-        sub_parts = [p for p in (artist, album.year, "CNHiFi 母带库") if str(p or "").strip()]
-        self.sub_lbl = QLabel(" · ".join(sub_parts), self)
-        self.sub_lbl.setProperty("role", "muted")
-        self.sub_lbl.setTextFormat(Qt.PlainText)
-        text_col.addWidget(self.sub_lbl)
-        lay.addLayout(text_col, 1)
-
-        if spec_badge:
-            self.spec_lbl = QLabel(spec_badge, self)
-            self.spec_lbl.setObjectName("musicDlSpecBadge")
-            self.spec_lbl.setTextFormat(Qt.PlainText)
-            self.spec_lbl.setAlignment(Qt.AlignCenter)
-            lay.addWidget(self.spec_lbl, 0, Qt.AlignVCenter)
-
-        self.inspect_btn = QPushButton("选曲 / 镜像", self)
-        self.inspect_btn.setObjectName("musicDlInspectBtn")
-        self.inspect_btn.setMinimumHeight(30)
-        self.inspect_btn.setCursor(Qt.PointingHandCursor)
-        self.inspect_btn.clicked.connect(lambda: self.inspect_requested.emit(self.row_index))
-        lay.addWidget(self.inspect_btn, 0, Qt.AlignVCenter)
-
-        self.rolling_btn = QPushButton("滚动防爆下载", self)
-        self.rolling_btn.setObjectName("musicDlRollingBtn")
-        self.rolling_btn.setProperty("tier", "primary")
-        self.rolling_btn.setMinimumHeight(30)
-        self.rolling_btn.setMinimumWidth(112)
-        self.rolling_btn.setCursor(Qt.PointingHandCursor)
-        self.rolling_btn.clicked.connect(lambda: self.rolling_download_requested.emit(self.row_index))
-        lay.addWidget(self.rolling_btn, 0, Qt.AlignVCenter)
+        for w in (self.state_lbl, self.dl_btn):
+            w.style().unpolish(w)
+            w.style().polish(w)
 
 
 class MusicHubPage(QWidget):
-    """Pure Music Downloader page — search box + 2 sources (聚合 / CNHiFi) + multi-tier & rolling local download."""
+    """Pure Multi-Platform Aggregate Music Downloader Studio Page (CNHiFi-free)."""
 
+    music_state_changed = Signal()
     section_changed = Signal(str)
-    open_accounts_requested = Signal()
-    submitted = Signal()
 
-    def __init__(self, host: Any = None, parent: QWidget | None = None):
+    # Internal thread-safe UI dispatch signals
+    _sig_search_first_wave = Signal(int, object)     # gen, tuple[FreeMusicTrack, ...]
+    _sig_search_done = Signal(int, object, str)      # gen, MusicSearchResult | None, err
+    _sig_task_update = Signal(object)                # DownloadTaskSnapshot
+    _sig_summary_update = Signal(object)             # QueueSummary
+
+    def __init__(self, host_obj, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("musicDownloaderPage")
-        self.host = host
-        self._settings = getattr(host, "settings", None)
-        self._hub = FreeMusicHub()
-
+        self._host = host_obj
+        self._closed = False
         self._source: str = "aggregate"
-        self._quality: str = MD.DEFAULT_DOWNLOAD_QUALITY
-        self._dest_dir: Path = MD.default_music_download_dir(self._settings)
+        self._platform_filter: str = "all"
+        self._prefs_data: dict[str, object] = self._load_prefs()
 
-        self._tracks: list[FreeMusicTrack] = []
-        self._track_rows: list[_AggregateTrackRow] = []
-        self._albums: list[CatalogItem] = []
-        self._album_badges: list[str] = []
-        self._active_album_detail: HiResAlbumDetail | None = None
-        self._active_detail_album: CatalogItem | None = None
+        saved_q = str(self._prefs_data.get("default_quality", MD.DEFAULT_DOWNLOAD_QUALITY) or "")
+        self._quality: str = MD.normalize_quality(saved_q)
+        self._organize_by_artist: bool = bool(self._prefs_data.get("organize_by_artist", False))
 
-        self._search_worker: FnWorker | None = None
-        self._detail_worker: FnWorker | None = None
-        self._dl_worker: FnWorker | None = None
-        self._dl_stop_event: threading.Event | None = None
-        self._active_job_id: str = ""
-        self._last_saved_dir: Path | None = None
+        saved_dir = str(self._prefs_data.get("download_dir", "") or "").strip()
+        if saved_dir and Path(saved_dir).parent.exists():
+            self._download_dir: Path = Path(saved_dir)
+        else:
+            self._download_dir = MD.default_music_download_dir(getattr(host_obj, "s", None))
 
-        self._dl_bridge = _DownloadSignalBridge(self)
-        self._dl_bridge.progress.connect(self._on_download_progress_ui)
+        # Search state
+        self._search_gen: int = 0
+        self._search_stop: threading.Event | None = None
+        self._last_query: str = ""
+        self._all_tracks: list[FreeMusicTrack] = []
+        self._source_counts: dict[str, int] = {}
+        self._track_rows: dict[str, _AggregateTrackRow] = {}
+        self._track_snapshots: dict[str, MD.DownloadTaskSnapshot] = {}
 
+        # Concurrent download queue (3 parallel workers)
+        self._queue = MD.AggregateDownloadQueue(
+            max_workers=MD.DEFAULT_CONCURRENT_DOWNLOADS,
+            proxy_getter=self._proxy_for_sites,
+            on_task_update=self._emit_task_update_threadsafe,
+            on_summary_update=self._emit_summary_update_threadsafe,
+        )
+
+        self.setObjectName("musicDownloaderPage")
         self._build_ui()
-        self._refresh_source_ui()
-        self._refresh_cnhifi_account_badge()
-        self.apply_theme()
 
-    # ------------------------------------------------------------------
-    # Compatibility surface expected by StudioWindow / audits
-    # ------------------------------------------------------------------
+        self._sig_search_first_wave.connect(self._on_search_first_wave, Qt.QueuedConnection)
+        self._sig_search_done.connect(self._on_search_done, Qt.QueuedConnection)
+        self._sig_task_update.connect(self._on_task_update, Qt.QueuedConnection)
+        self._sig_summary_update.connect(self._on_summary_update, Qt.QueuedConnection)
+
+        self._unbind_theme = _bind_theme_changed(self, "_apply_theme")
+        self._apply_theme()
+        self._refresh_empty_chips()
+
+    # ------------------------------------------------------------------ Window & public API
     def is_playing(self) -> bool:
         return False
 
     def pause_if_playing(self) -> None:
-        """No-op: music playback is intentionally removed (pure downloader)."""
         return None
 
-    def current_track_summary(self) -> None:
-        return None
+    def now_playing_summary(self) -> dict[str, object]:
+        return {
+            "playing": False,
+            "paused": False,
+            "title": "",
+            "artist": "",
+            "album": "",
+            "source_label": "",
+            "badge_text": "",
+            "error": "",
+        }
+
+    def active_section(self) -> str:
+        return "music_discover"
+
+    def open_section(self, _section: str = "music_discover", *, animate: bool = True) -> None:
+        del animate
+        self.section_changed.emit("music_discover")
+        if hasattr(self, "search_input") and shiboken6.isValid(self.search_input):
+            self.search_input.setFocus()
+
+    @property
+    def search_edit(self) -> QLineEdit:
+        return self.search_input
 
     def current_source(self) -> str:
-        return self._source
+        return "aggregate"
 
-    def current_quality(self) -> str:
+    def set_source(self, _source: str) -> None:
+        self._source = "aggregate"
+
+    # ------------------------------------------------------------------ Prefs persistence (app_dir isolated)
+    def _prefs_path(self) -> Path:
+        return _cozone_app_dir() / _PREFS_FILENAME
+
+    def _load_prefs(self) -> dict[str, object]:
+        try:
+            p = self._prefs_path()
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:  # noqa: BLE001
+            pass
+        return {}
+
+    def _save_pref(self, key: str, value: object) -> None:
+        self._prefs_data[key] = value
+        try:
+            p = self._prefs_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._prefs_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def selected_quality(self) -> str:
         return self._quality
 
-    def set_section(self, section: str) -> None:
-        sec = str(section or "").strip().lower()
-        if sec in ("music_cnhifi", "music_sources", "cnhifi"):
-            self.set_source("cnhifi")
-        else:
-            self._refresh_source_ui()
+    def set_selected_quality(self, quality: str, *, persist: bool = True) -> None:
+        q = MD.normalize_quality(quality)
+        self._quality = q
+        if persist:
+            self._save_pref("default_quality", q)
+        if hasattr(self, "quality_combo") and shiboken6.isValid(self.quality_combo):
+            for i in range(self.quality_combo.count()):
+                if self.quality_combo.itemData(i) == q:
+                    self.quality_combo.blockSignals(True)
+                    self.quality_combo.setCurrentIndex(i)
+                    self.quality_combo.blockSignals(False)
+                    break
+        for row in self._track_rows.values():
+            if shiboken6.isValid(row):
+                row.set_quality(q, is_global_sync=True)
 
-    def set_source(self, source: str) -> None:
-        norm = MD.normalize_source(source)
-        if norm == self._source:
-            self._refresh_source_ui()
+    def selected_platform_filter(self) -> str:
+        return self._platform_filter
+
+    def set_platform_filter(self, platform: str) -> None:
+        p = str(platform or "all").strip().lower() or "all"
+        self._platform_filter = p
+        self._update_filter_pills_checked()
+        self._rebuild_visible_rows()
+
+    def set_organize_by_artist(self, enabled: bool) -> None:
+        self._organize_by_artist = bool(enabled)
+        self._save_pref("organize_by_artist", self._organize_by_artist)
+        if hasattr(self, "artist_folder_chk") and shiboken6.isValid(self.artist_folder_chk):
+            self.artist_folder_chk.blockSignals(True)
+            self.artist_folder_chk.setChecked(self._organize_by_artist)
+            self.artist_folder_chk.blockSignals(False)
+
+    def download_dir(self) -> Path:
+        return self._download_dir
+
+    def set_download_dir(self, path: str | Path, *, persist: bool = True) -> None:
+        clean = str(path or "").strip()
+        if not clean:
             return
-        self._source = norm
-        self._hide_detail_panel()
-        self._refresh_source_ui()
-        # Re-run search smoothly if there is already a keyword in the search box.
-        kw = self.search_input.text().strip()
-        if kw:
-            self._start_search(kw)
-        else:
-            self._clear_results_list()
-            self._show_empty_state()
+        self._download_dir = Path(clean)
+        if persist:
+            self._save_pref("download_dir", str(self._download_dir))
+        if hasattr(self, "dir_btn") and shiboken6.isValid(self.dir_btn):
+            self.dir_btn.setText(f"保存至：{_compact_path_label(self._download_dir)}")
+            self.dir_btn.setToolTip("更改音乐下载目录")
 
-    def set_quality(self, quality: str) -> None:
-        norm = MD.normalize_quality(quality)
-        self._quality = norm
-        idx = self.quality_combo.findData(norm)
-        if idx >= 0 and self.quality_combo.currentIndex() != idx:
-            self.quality_combo.setCurrentIndex(idx)
-        for row in self._track_rows:
-            row.set_quality(norm)
-
-    def search_keyword(self, keyword: str) -> None:
+    def search_keyword(self, keyword: str, *, auto_play: bool = False) -> None:
+        del auto_play
         text = str(keyword or "").strip()
         if not text:
+            if hasattr(self, "search_input") and shiboken6.isValid(self.search_input):
+                self.search_input.setFocus()
             return
-        if is_cnhifi_url(text) and self._source != "cnhifi":
-            self._source = "cnhifi"
-            self._refresh_source_ui()
         self.search_input.setText(text)
-        self._start_search(text)
+        self._on_search_clicked()
 
-    def shutdown(self) -> None:
-        if self._dl_stop_event is not None:
-            self._dl_stop_event.set()
-        for attr in ("_search_worker", "_detail_worker", "_dl_worker"):
-            w = getattr(self, attr, None)
-            if w is not None:
-                disconnect_all(w.done)
-                w.cancel()
-                release(w)
-                setattr(self, attr, None)
+    def _proxy_for_sites(self) -> str | None:
+        s = getattr(self._host, "s", None)
+        if s is not None and callable(getattr(s, "proxy_for", None)):
+            try:
+                return s.proxy_for("sites")
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
-    def closeEvent(self, event) -> None:  # noqa: N802
-        self.shutdown()
-        super().closeEvent(event)
+    def _toast(self, msg: str) -> None:
+        sig = getattr(self._host, "toast_requested", None)
+        if sig is not None:
+            try:
+                sig.emit(str(msg))
+            except Exception:  # noqa: BLE001
+                pass
 
-    # ------------------------------------------------------------------
-    # UI Construction (Clean Search Box + 2 Sources + Flat Results List)
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 16)
+        root.setContentsMargins(20, 16, 20, 14)
         root.setSpacing(12)
 
-        # ---- Top Search Card (Strictly Search Box + 2 Sources + Multi-tier Quality)
+        # Top Search & Controls Card
         self.search_card = QFrame(self)
         self.search_card.setObjectName("musicDlSearchCard")
         sc_lay = QVBoxLayout(self.search_card)
         sc_lay.setContentsMargins(16, 14, 16, 12)
         sc_lay.setSpacing(10)
 
-        bar = QHBoxLayout()
-        bar.setSpacing(10)
+        # Title + Destination Row
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        head_row.setSpacing(10)
 
-        # 2-source segmented pill: 聚合 | CNHiFi
-        self.source_group = QFrame(self.search_card)
-        self.source_group.setObjectName("musicDlSourceGroup")
-        sg_lay = QHBoxLayout(self.source_group)
-        sg_lay.setContentsMargins(3, 3, 3, 3)
-        sg_lay.setSpacing(2)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
 
-        self.source_aggregate_btn = QPushButton("聚合", self.source_group)
-        self.source_aggregate_btn.setObjectName("musicDlSourceAgg")
-        self.source_aggregate_btn.setCheckable(True)
-        self.source_aggregate_btn.setMinimumHeight(32)
-        self.source_aggregate_btn.setMinimumWidth(68)
-        self.source_aggregate_btn.setCursor(Qt.PointingHandCursor)
-        self.source_aggregate_btn.clicked.connect(lambda: self.set_source("aggregate"))
-        sg_lay.addWidget(self.source_aggregate_btn)
+        self.page_title_lbl = QLabel("音乐下载器", self.search_card)
+        self.page_title_lbl.setObjectName("musicDlPageTitle")
+        tf = QFont(self.page_title_lbl.font())
+        tf.setPointSizeF(max(13.0, tf.pointSizeF() + 3.0))
+        tf.setWeight(QFont.Weight.DemiBold)
+        self.page_title_lbl.setFont(tf)
+        title_col.addWidget(self.page_title_lbl)
 
-        self.source_cnhifi_btn = QPushButton("CNHiFi", self.source_group)
-        self.source_cnhifi_btn.setObjectName("musicDlSourceCnhifi")
-        self.source_cnhifi_btn.setCheckable(True)
-        self.source_cnhifi_btn.setMinimumHeight(32)
-        self.source_cnhifi_btn.setMinimumWidth(78)
-        self.source_cnhifi_btn.setCursor(Qt.PointingHandCursor)
-        self.source_cnhifi_btn.clicked.connect(lambda: self.set_source("cnhifi"))
-        sg_lay.addWidget(self.source_cnhifi_btn)
-        bar.addWidget(self.source_group, 0, Qt.AlignVCenter)
+        self.page_sub_lbl = QLabel(
+            "多平台聚合搜歌 · 支持歌单链接 · 5 档音质并发直下本地",
+            self.search_card,
+        )
+        self.page_sub_lbl.setObjectName("musicDlPageSub")
+        self.page_sub_lbl.setWordWrap(True)
+        title_col.addWidget(self.page_sub_lbl)
+        head_row.addLayout(title_col, 1)
 
-        # Main Search Input
-        self.search_input = QLineEdit(self.search_card)
-        self.search_input.setObjectName("musicDlSearchInput")
-        self.search_input.setAccessibleName("音乐下载搜索框")
-        self.search_input.setPlaceholderText("")
-        self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumHeight(38)
-        self.search_input.returnPressed.connect(self._on_search_clicked)
-        bar.addWidget(self.search_input, 1)
-
-        # Multi-tier Quality Selector (active in 聚合 mode)
-        self.quality_combo = QComboBox(self.search_card)
-        self.quality_combo.setObjectName("musicDlQualityCombo")
-        self.quality_combo.setAccessibleName("默认下载音质")
-        self.quality_combo.setMinimumHeight(38)
-        self.quality_combo.setMinimumWidth(142)
-        for q_key, q_label, _q_short in MD.MUSIC_QUALITY_TIERS:
-            self.quality_combo.addItem(q_label, q_key)
-        default_idx = self.quality_combo.findData(self._quality)
-        if default_idx >= 0:
-            self.quality_combo.setCurrentIndex(default_idx)
-        self.quality_combo.currentIndexChanged.connect(self._on_global_quality_changed)
-        bar.addWidget(self.quality_combo, 0, Qt.AlignVCenter)
-
-        # Search Primary Button
-        self.search_btn = QPushButton("搜索", self.search_card)
-        self.search_btn.setObjectName("musicDlSearchBtn")
-        self.search_btn.setProperty("tier", "primary")
-        self.search_btn.setMinimumHeight(38)
-        self.search_btn.setMinimumWidth(84)
-        self.search_btn.setCursor(Qt.PointingHandCursor)
-        self.search_btn.clicked.connect(self._on_search_clicked)
-        bar.addWidget(self.search_btn, 0, Qt.AlignVCenter)
-        sc_lay.addLayout(bar)
-
-        # Utility row: status on left, save directory + batch / CNHiFi account actions on right
-        util_row = QHBoxLayout()
-        util_row.setSpacing(8)
-
-        self.status_lbl = QLabel("选择搜索源并输入关键词开始下载", self.search_card)
-        self.status_lbl.setObjectName("musicDlStatusLabel")
-        self.status_lbl.setProperty("role", "muted")
-        self.status_lbl.setTextFormat(Qt.PlainText)
-        self.status_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        util_row.addWidget(self.status_lbl, 1)
-
-        # Batch controls (aggregate mode)
-        self.select_all_chk = QCheckBox("全选", self.search_card)
-        self.select_all_chk.setObjectName("musicDlSelectAll")
-        self.select_all_chk.toggled.connect(self._on_select_all_toggled)
-        self.select_all_chk.hide()
-        util_row.addWidget(self.select_all_chk, 0, Qt.AlignVCenter)
-
-        self.batch_dl_btn = QPushButton("批量下载", self.search_card)
-        self.batch_dl_btn.setObjectName("musicDlBatchBtn")
-        self.batch_dl_btn.setProperty("tier", "primary")
-        self.batch_dl_btn.setMinimumHeight(28)
-        self.batch_dl_btn.setCursor(Qt.PointingHandCursor)
-        self.batch_dl_btn.clicked.connect(self._on_batch_download_clicked)
-        self.batch_dl_btn.hide()
-        util_row.addWidget(self.batch_dl_btn, 0, Qt.AlignVCenter)
-
-        # CNHiFi account & Netdisk account buttons (CNHiFi mode)
-        self.cnhifi_account_btn = QPushButton("CNHiFi 账号", self.search_card)
-        self.cnhifi_account_btn.setObjectName("musicDlCnhifiAccountBtn")
-        self.cnhifi_account_btn.setMinimumHeight(28)
-        self.cnhifi_account_btn.setCursor(Qt.PointingHandCursor)
-        self.cnhifi_account_btn.clicked.connect(self._open_cnhifi_login)
-        self.cnhifi_account_btn.hide()
-        util_row.addWidget(self.cnhifi_account_btn, 0, Qt.AlignVCenter)
-
-        self.netdisk_account_btn = QPushButton("网盘账号", self.search_card)
-        self.netdisk_account_btn.setObjectName("musicDlNetdiskAccountBtn")
-        self.netdisk_account_btn.setMinimumHeight(28)
-        self.netdisk_account_btn.setCursor(Qt.PointingHandCursor)
-        self.netdisk_account_btn.clicked.connect(lambda: self.open_accounts_requested.emit())
-        self.netdisk_account_btn.hide()
-        util_row.addWidget(self.netdisk_account_btn, 0, Qt.AlignVCenter)
-
-        # Save directory buttons (always accessible)
-        self.change_dir_btn = QPushButton("保存位置", self.search_card)
-        self.change_dir_btn.setObjectName("musicDlChangeDirBtn")
-        self.change_dir_btn.setMinimumHeight(28)
-        self.change_dir_btn.setCursor(Qt.PointingHandCursor)
-        self.change_dir_btn.setToolTip("选择保存目录")
-        self.change_dir_btn.clicked.connect(self._choose_dest_dir)
-        util_row.addWidget(self.change_dir_btn, 0, Qt.AlignVCenter)
+        self.dir_btn = QPushButton(f"保存至：{_compact_path_label(self._download_dir)}", self.search_card)
+        self.dir_btn.setObjectName("musicDlDirBtn")
+        self.dir_btn.setMinimumHeight(30)
+        self.dir_btn.setCursor(Qt.PointingHandCursor)
+        self.dir_btn.setToolTip("更改音乐下载目录")
+        self.dir_btn.clicked.connect(self._choose_download_dir)
+        head_row.addWidget(self.dir_btn, 0, Qt.AlignVCenter)
 
         self.open_dir_btn = QPushButton("打开目录", self.search_card)
         self.open_dir_btn.setObjectName("musicDlOpenDirBtn")
-        self.open_dir_btn.setMinimumHeight(28)
+        self.open_dir_btn.setMinimumHeight(30)
         self.open_dir_btn.setCursor(Qt.PointingHandCursor)
-        self.open_dir_btn.clicked.connect(self._open_dest_dir)
-        util_row.addWidget(self.open_dir_btn, 0, Qt.AlignVCenter)
+        self.open_dir_btn.clicked.connect(lambda: _open_folder_in_explorer(self._download_dir))
+        head_row.addWidget(self.open_dir_btn, 0, Qt.AlignVCenter)
+        sc_lay.addLayout(head_row)
 
+        # Primary Search Input + Quality Selector + Search CTA
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+
+        self.search_input = QLineEdit(self.search_card)
+        self.search_input.setObjectName("musicDlSearchEdit")
+        self.search_input.setAccessibleName("搜索歌曲、歌手或歌单链接")
+        self.search_input.setMinimumHeight(38)
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setPlaceholderText("")
+        self.search_input.returnPressed.connect(self._on_search_clicked)
+        search_row.addWidget(self.search_input, 1)
+
+        self.quality_combo = QComboBox(self.search_card)
+        self.quality_combo.setObjectName("musicDlQualityCombo")
+        self.quality_combo.setMinimumWidth(148)
+        self.quality_combo.setMinimumHeight(38)
+        self.quality_combo.setCursor(Qt.PointingHandCursor)
+        self.quality_combo.setToolTip("默认下载音质，单曲可另选")
+        for q_key, q_label, _short in MD.MUSIC_QUALITY_TIERS:
+            self.quality_combo.addItem(q_label, q_key)
+        self.quality_combo.currentIndexChanged.connect(self._on_global_quality_changed)
+        search_row.addWidget(self.quality_combo, 0, Qt.AlignVCenter)
+
+        self.search_btn = QPushButton("搜索", self.search_card)
+        self.search_btn.setObjectName("musicDlSearchBtn")
+        self.search_btn.setMinimumWidth(86)
+        self.search_btn.setMinimumHeight(38)
+        self.search_btn.setCursor(Qt.PointingHandCursor)
+        self.search_btn.clicked.connect(self._on_search_clicked)
+        search_row.addWidget(self.search_btn, 0, Qt.AlignVCenter)
+        sc_lay.addLayout(search_row)
+
+        # Platform Filter + Batch Actions Bar
+        util_row = QHBoxLayout()
+        util_row.setContentsMargins(0, 2, 0, 0)
+        util_row.setSpacing(6)
+
+        self.status_lbl = QLabel("输入歌名、歌手或歌单链接即可搜索并并发下载", self.search_card)
+        self.status_lbl.setObjectName("musicDlStatusLbl")
+        self.status_lbl.setTextFormat(Qt.PlainText)
+        util_row.addWidget(self.status_lbl, 0, Qt.AlignVCenter)
+
+        self.filter_bar = QWidget(self.search_card)
+        fb_lay = QHBoxLayout(self.filter_bar)
+        fb_lay.setContentsMargins(6, 0, 0, 0)
+        fb_lay.setSpacing(4)
+        self._filter_btns: dict[str, QPushButton] = {}
+        for p_key, p_label in MD.AGGREGATE_PLATFORM_FILTERS:
+            btn = QPushButton(p_label, self.filter_bar)
+            btn.setObjectName("musicDlFilterPill")
+            btn.setCheckable(True)
+            btn.setChecked(p_key == "all")
+            btn.setMinimumHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=p_key: self.set_platform_filter(k))
+            fb_lay.addWidget(btn)
+            self._filter_btns[p_key] = btn
+        self.filter_bar.hide()
+        util_row.addWidget(self.filter_bar, 0, Qt.AlignVCenter)
+
+        util_row.addStretch(1)
+
+        self.artist_folder_chk = QCheckBox("按歌手建目录", self.search_card)
+        self.artist_folder_chk.setObjectName("musicDlArtistDirChk")
+        self.artist_folder_chk.setChecked(self._organize_by_artist)
+        self.artist_folder_chk.setToolTip("按歌手自动建子目录归类")
+        self.artist_folder_chk.toggled.connect(self.set_organize_by_artist)
+        util_row.addWidget(self.artist_folder_chk, 0, Qt.AlignVCenter)
+
+        self.select_all_btn = QPushButton("全选", self.search_card)
+        self.select_all_btn.setObjectName("musicDlUtilBtn")
+        self.select_all_btn.setMinimumHeight(28)
+        self.select_all_btn.setCursor(Qt.PointingHandCursor)
+        self.select_all_btn.clicked.connect(self._toggle_select_all)
+        self.select_all_btn.hide()
+        util_row.addWidget(self.select_all_btn, 0, Qt.AlignVCenter)
+
+        self.batch_dl_btn = QPushButton("批量下载", self.search_card)
+        self.batch_dl_btn.setObjectName("musicDlBatchBtn")
+        self.batch_dl_btn.setMinimumHeight(28)
+        self.batch_dl_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_dl_btn.clicked.connect(self._download_selected_tracks)
+        self.batch_dl_btn.hide()
+        util_row.addWidget(self.batch_dl_btn, 0, Qt.AlignVCenter)
         sc_lay.addLayout(util_row)
+
         root.addWidget(self.search_card, 0)
 
-        # ---- Main Area: Flat Results List + Optional CNHiFi Detail Drawer
-        self.body_splitter = QSplitter(Qt.Vertical, self)
-        self.body_splitter.setChildrenCollapsible(False)
+        # Results Scroll Area
+        self.results_scroll = QScrollArea(self)
+        self.results_scroll.setObjectName("musicDlResultsScroll")
+        self.results_scroll.setWidgetResizable(True)
+        self.results_scroll.setFrameShape(QFrame.NoFrame)
 
-        self.results_container = QWidget(self.body_splitter)
-        rc_lay = QVBoxLayout(self.results_container)
-        rc_lay.setContentsMargins(0, 0, 0, 0)
-        rc_lay.setSpacing(0)
+        self.results_container = QWidget(self.results_scroll)
+        self.results_container.setObjectName("musicDlResultsContainer")
+        self.results_lay = QVBoxLayout(self.results_container)
+        self.results_lay.setContentsMargins(0, 2, 0, 8)
+        self.results_lay.setSpacing(6)
 
-        # Calm minimal empty state (no marketing wall)
-        self.empty_box = QFrame(self.results_container)
-        self.empty_box.setObjectName("musicDlEmptyBox")
-        eb_lay = QVBoxLayout(self.empty_box)
-        eb_lay.setContentsMargins(24, 48, 24, 48)
-        eb_lay.setSpacing(6)
-        eb_lay.setAlignment(Qt.AlignCenter)
+        # Clean Idle / Empty Onboarding Panel (quick history + seed chips)
+        self.empty_panel = QFrame(self.results_container)
+        self.empty_panel.setObjectName("musicDlEmptyPanel")
+        self.empty_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        ep_lay = QVBoxLayout(self.empty_panel)
+        ep_lay.setContentsMargins(24, 28, 24, 30)
+        ep_lay.setSpacing(14)
+        ep_lay.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
 
-        self.empty_title = QLabel("音乐下载器", self.empty_box)
-        self.empty_title.setObjectName("musicDlEmptyTitle")
-        self.empty_title.setAlignment(Qt.AlignCenter)
-        eb_lay.addWidget(self.empty_title)
+        self.empty_title_lbl = QLabel("搜索歌曲或粘贴歌单链接开始下载", self.empty_panel)
+        self.empty_title_lbl.setObjectName("musicDlEmptyTitle")
+        etf = QFont(self.empty_title_lbl.font())
+        etf.setPointSizeF(max(11.5, etf.pointSizeF() + 1.5))
+        etf.setWeight(QFont.Weight.DemiBold)
+        self.empty_title_lbl.setFont(etf)
+        self.empty_title_lbl.setAlignment(Qt.AlignCenter)
+        ep_lay.addWidget(self.empty_title_lbl)
 
-        self.empty_desc = QLabel(
-            "聚合支持 128k / 320k / FLAC / Hi-Res / 母带 多档音质直下本地\n"
-            "CNHiFi 支持 Hi-Res / DSD 专辑滚动防爆下载，逐首转存并自动清理云盘临时文件",
-            self.empty_box,
+        self.empty_hint_lbl = QLabel(
+            "自动聚合 QQ音乐 · 网易云 · 酷狗 · 酷我 · 咪咕 · 3 路并发直下 · 断点续传 · 写入歌曲封面标签",
+            self.empty_panel,
         )
-        self.empty_desc.setProperty("role", "muted")
-        self.empty_desc.setAlignment(Qt.AlignCenter)
-        self.empty_desc.setWordWrap(True)
-        self.empty_desc.setMinimumWidth(560)
-        eb_lay.addWidget(self.empty_desc)
-        rc_lay.addWidget(self.empty_box, 1)
+        self.empty_hint_lbl.setObjectName("musicDlEmptyHint")
+        self.empty_hint_lbl.setAlignment(Qt.AlignCenter)
+        self.empty_hint_lbl.setWordWrap(True)
+        ep_lay.addWidget(self.empty_hint_lbl)
 
-        self.results_list = QListWidget(self.results_container)
-        self.results_list.setObjectName("musicDlResultsList")
-        self.results_list.setSelectionMode(QListWidget.NoSelection)
-        self.results_list.setFocusPolicy(Qt.NoFocus)
-        self.results_list.setSpacing(0)
-        self.results_list.setContentsMargins(0, 0, 0, 0)
-        self.results_list.hide()
-        rc_lay.addWidget(self.results_list, 1)
+        self.recent_group = QWidget(self.empty_panel)
+        self.recent_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        rg_lay = QVBoxLayout(self.recent_group)
+        rg_lay.setContentsMargins(0, 6, 0, 4)
+        rg_lay.setSpacing(8)
+        self.recent_hdr = QLabel("最近搜索", self.recent_group)
+        self.recent_hdr.setObjectName("musicDlChipHdr")
+        self.recent_hdr.setAlignment(Qt.AlignCenter)
+        rg_lay.addWidget(self.recent_hdr)
+        self.recent_chips_row = QHBoxLayout()
+        self.recent_chips_row.setContentsMargins(0, 2, 0, 2)
+        self.recent_chips_row.setSpacing(8)
+        self.recent_chips_row.setAlignment(Qt.AlignCenter)
+        rg_lay.addLayout(self.recent_chips_row)
+        self.recent_group.hide()
+        ep_lay.addWidget(self.recent_group)
 
-        # ---- Expandable CNHiFi Album Detail & Rolling Track Picker Panel
-        self.detail_panel = QFrame(self.body_splitter)
-        self.detail_panel.setObjectName("musicDlDetailPanel")
-        dp_lay = QVBoxLayout(self.detail_panel)
-        dp_lay.setContentsMargins(14, 12, 14, 12)
-        dp_lay.setSpacing(8)
+        self.seed_group = QWidget(self.empty_panel)
+        self.seed_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        sg_lay = QVBoxLayout(self.seed_group)
+        sg_lay.setContentsMargins(0, 6, 0, 4)
+        sg_lay.setSpacing(8)
+        self.seed_hdr = QLabel("热门试音快捷搜", self.seed_group)
+        self.seed_hdr.setObjectName("musicDlChipHdr")
+        self.seed_hdr.setAlignment(Qt.AlignCenter)
+        sg_lay.addWidget(self.seed_hdr)
+        seed_chips_row = QHBoxLayout()
+        seed_chips_row.setContentsMargins(0, 2, 0, 2)
+        seed_chips_row.setSpacing(8)
+        seed_chips_row.setAlignment(Qt.AlignCenter)
+        for q_text in _QUICK_SEED_QUERIES:
+            chip = QPushButton(q_text, self.seed_group)
+            chip.setObjectName("musicDlQuickChip")
+            chip.setFixedHeight(32)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(lambda _c=False, kw=q_text: self.search_keyword(kw))
+            seed_chips_row.addWidget(chip)
+        sg_lay.addLayout(seed_chips_row)
+        ep_lay.addWidget(self.seed_group)
 
-        dp_hdr = QHBoxLayout()
-        dp_hdr.setSpacing(8)
-        self.detail_title_lbl = QLabel("", self.detail_panel)
-        self.detail_title_lbl.setObjectName("musicDlDetailTitle")
-        self.detail_title_lbl.setTextFormat(Qt.PlainText)
-        dp_hdr.addWidget(self.detail_title_lbl, 1)
+        self.results_lay.addWidget(self.empty_panel)
+        self.results_lay.addStretch(1)
+        self.results_scroll.setWidget(self.results_container)
+        root.addWidget(self.results_scroll, 1)
 
-        self.detail_spec_lbl = QLabel("", self.detail_panel)
-        self.detail_spec_lbl.setObjectName("musicDlSpecBadge")
-        self.detail_spec_lbl.setTextFormat(Qt.PlainText)
-        dp_hdr.addWidget(self.detail_spec_lbl, 0)
+        # Bottom Live Concurrent Queue Dock (shown whenever downloads exist)
+        self.queue_dock = QFrame(self)
+        self.queue_dock.setObjectName("musicDlQueueDock")
+        qd_lay = QVBoxLayout(self.queue_dock)
+        qd_lay.setContentsMargins(14, 12, 14, 12)
+        qd_lay.setSpacing(8)
 
-        self.detail_close_btn = QPushButton("收起", self.detail_panel)
-        self.detail_close_btn.setMinimumHeight(26)
-        self.detail_close_btn.setCursor(Qt.PointingHandCursor)
-        self.detail_close_btn.clicked.connect(self._hide_detail_panel)
-        dp_hdr.addWidget(self.detail_close_btn, 0)
-        dp_lay.addLayout(dp_hdr)
+        qd_top = QHBoxLayout()
+        qd_top.setContentsMargins(0, 0, 0, 0)
+        qd_top.setSpacing(10)
 
-        dp_mirror_row = QHBoxLayout()
-        dp_mirror_row.setSpacing(8)
-        dp_mirror_row.addWidget(QLabel("网盘镜像：", self.detail_panel), 0)
-        self.mirror_combo = QComboBox(self.detail_panel)
-        self.mirror_combo.setObjectName("musicDlMirrorCombo")
-        self.mirror_combo.setMinimumWidth(220)
-        dp_mirror_row.addWidget(self.mirror_combo, 1)
+        self.queue_title_lbl = QLabel("下载队列就绪", self.queue_dock)
+        self.queue_title_lbl.setObjectName("musicDlQueueTitle")
+        self.queue_title_lbl.setTextFormat(Qt.PlainText)
+        qd_top.addWidget(self.queue_title_lbl, 1)
 
-        self.copy_mirror_btn = QPushButton("复制链接与提取码", self.detail_panel)
-        self.copy_mirror_btn.setMinimumHeight(28)
-        self.copy_mirror_btn.setCursor(Qt.PointingHandCursor)
-        self.copy_mirror_btn.clicked.connect(self._copy_selected_mirror)
-        dp_mirror_row.addWidget(self.copy_mirror_btn, 0)
+        self.queue_speed_lbl = QLabel("", self.queue_dock)
+        self.queue_speed_lbl.setObjectName("musicDlQueueSpeed")
+        self.queue_speed_lbl.setFont(mono_font(9.0, bold=True))
+        qd_top.addWidget(self.queue_speed_lbl, 0)
 
-        self.detail_rolling_dl_btn = QPushButton("滚动防爆下载选中到本地", self.detail_panel)
-        self.detail_rolling_dl_btn.setObjectName("musicDlDetailRollingBtn")
-        self.detail_rolling_dl_btn.setProperty("tier", "primary")
-        self.detail_rolling_dl_btn.setMinimumHeight(28)
-        self.detail_rolling_dl_btn.setCursor(Qt.PointingHandCursor)
-        self.detail_rolling_dl_btn.clicked.connect(self._start_detail_rolling_download)
-        dp_mirror_row.addWidget(self.detail_rolling_dl_btn, 0)
-        dp_lay.addLayout(dp_mirror_row)
+        self.retry_failed_btn = QPushButton("重试失败", self.queue_dock)
+        self.retry_failed_btn.setObjectName("musicDlQueueActionBtn")
+        self.retry_failed_btn.setMinimumHeight(26)
+        self.retry_failed_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_failed_btn.clicked.connect(self._retry_all_failed)
+        self.retry_failed_btn.hide()
+        qd_top.addWidget(self.retry_failed_btn, 0)
 
-        self.detail_hint_lbl = QLabel("", self.detail_panel)
-        self.detail_hint_lbl.setProperty("role", "muted")
-        self.detail_hint_lbl.setWordWrap(True)
-        self.detail_hint_lbl.setTextFormat(Qt.PlainText)
-        dp_lay.addWidget(self.detail_hint_lbl)
+        self.cancel_all_btn = QPushButton("全部取消", self.queue_dock)
+        self.cancel_all_btn.setObjectName("musicDlQueueCancelBtn")
+        self.cancel_all_btn.setMinimumHeight(26)
+        self.cancel_all_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_all_btn.clicked.connect(self._cancel_all_downloads)
+        qd_top.addWidget(self.cancel_all_btn, 0)
 
-        self.detail_tracks_list = QListWidget(self.detail_panel)
-        self.detail_tracks_list.setObjectName("musicDlDetailTracks")
-        self.detail_tracks_list.setMaximumHeight(168)
-        dp_lay.addWidget(self.detail_tracks_list)
+        self.clear_done_btn = QPushButton("收起", self.queue_dock)
+        self.clear_done_btn.setObjectName("musicDlQueueActionBtn")
+        self.clear_done_btn.setMinimumHeight(26)
+        self.clear_done_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_done_btn.clicked.connect(self._dismiss_queue_dock)
+        self.clear_done_btn.hide()
+        qd_top.addWidget(self.clear_done_btn, 0)
+        qd_lay.addLayout(qd_top)
 
-        self.detail_panel.hide()
-        root.addWidget(self.body_splitter, 1)
+        self.queue_progress = QProgressBar(self.queue_dock)
+        self.queue_progress.setObjectName("musicDlQueueProgress")
+        self.queue_progress.setFixedHeight(7)
+        self.queue_progress.setTextVisible(False)
+        self.queue_progress.setRange(0, 100)
+        qd_lay.addWidget(self.queue_progress)
 
-        # ---- Bottom Active Download Strip (hidden when idle; zero player!)
-        self.progress_bar_card = QFrame(self)
-        self.progress_bar_card.setObjectName("musicDlProgressCard")
-        pb_lay = QHBoxLayout(self.progress_bar_card)
-        pb_lay.setContentsMargins(14, 10, 14, 10)
-        pb_lay.setSpacing(10)
+        self.queue_dock.hide()
+        root.addWidget(self.queue_dock, 0)
 
-        self.dl_status_lbl = QLabel("", self.progress_bar_card)
-        self.dl_status_lbl.setObjectName("musicDlActiveStatus")
-        self.dl_status_lbl.setTextFormat(Qt.PlainText)
-        self.dl_status_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        pb_lay.addWidget(self.dl_status_lbl, 1)
+        # Sync initial quality combo value without creating a file on pure reads
+        self.set_selected_quality(self._quality, persist=False)
 
-        self.dl_progress = QProgressBar(self.progress_bar_card)
-        self.dl_progress.setObjectName("musicDlProgressBar")
-        self.dl_progress.setFixedWidth(180)
-        self.dl_progress.setFixedHeight(8)
-        self.dl_progress.setTextVisible(False)
-        self.dl_progress.setRange(0, 100)
-        pb_lay.addWidget(self.dl_progress, 0, Qt.AlignVCenter)
+    def _refresh_empty_chips(self) -> None:
+        while self.recent_chips_row.count():
+            item = self.recent_chips_row.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.deleteLater()
+        try:
+            recents = list(shared_search_history_store().list_recent("music", limit=6))
+        except Exception:  # noqa: BLE001
+            recents = []
+        if not recents:
+            self.recent_group.hide()
+            return
+        for kw in recents:
+            btn = QPushButton(kw[:22], self.recent_group)
+            btn.setObjectName("musicDlQuickChip")
+            btn.setFixedHeight(32)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"搜索：{kw}")
+            btn.clicked.connect(lambda _c=False, text=kw: self.search_keyword(text))
+            self.recent_chips_row.addWidget(btn)
+        self.recent_group.show()
 
-        self.dl_action_btn = QPushButton("取消", self.progress_bar_card)
-        self.dl_action_btn.setObjectName("musicDlCancelBtn")
-        self.dl_action_btn.setMinimumHeight(28)
-        self.dl_action_btn.setCursor(Qt.PointingHandCursor)
-        self.dl_action_btn.clicked.connect(self._on_progress_action_clicked)
-        pb_lay.addWidget(self.dl_action_btn, 0, Qt.AlignVCenter)
-
-        self.dl_open_btn = QPushButton("打开位置", self.progress_bar_card)
-        self.dl_open_btn.setObjectName("musicDlDoneOpenBtn")
-        self.dl_open_btn.setMinimumHeight(28)
-        self.dl_open_btn.setCursor(Qt.PointingHandCursor)
-        self.dl_open_btn.clicked.connect(self._open_last_saved_dir)
-        self.dl_open_btn.hide()
-        pb_lay.addWidget(self.dl_open_btn, 0, Qt.AlignVCenter)
-
-        self.progress_bar_card.hide()
-        root.addWidget(self.progress_bar_card, 0)
-
-    # ------------------------------------------------------------------
-    # Theming (Native Dark & Soft Sand Light tokens — zero pure white/black)
-    # ------------------------------------------------------------------
-    def apply_theme(self, theme_name: str = "") -> None:
-        th_name = theme_name or getattr(theme.studio_theme, "name", "obsidian")
-        acc_key = getattr(theme.studio_theme, "accent", "cobalt")
-        t = theme.resolved_tokens(th_name, acc_key)
-        bg = t["bg"]
-        card = t["card"]
-        card2 = t["card2"]
-        inp = t["input"]
-        border = t["border"]
-        border_h = t.get("border_strong", border)
-        text = t["text"]
-        muted = t["muted"]
-        accent = t["accent"]
-        accent_fg = t["accent_fg"]
-        accent_soft = t.get("accent_bg", card2)
-        track_bg = t.get("track", card2)
+    def _apply_theme(self) -> None:
+        t = studio_theme.token
+        bg = t("bg")
+        surface = t("card")
+        surface2 = t("card2")
+        inp = t("input")
+        border = t("border")
+        border_strong = t("border_strong")
+        track_bg = t("track")
+        text = t("text")
+        text2 = t("text")
+        muted = t("muted")
+        accent = t("accent")
+        accent_hover = t("accent_hover")
+        accent_text = t("accent_fg")
+        accent_tint = t("accent_bg")
+        ok = t("ok")
+        warn = t("warn")
+        danger = t("err")
 
         self.setStyleSheet(
             f"""
@@ -711,693 +857,566 @@ class MusicHubPage(QWidget):
                 background: {bg};
                 color: {text};
             }}
-            QFrame#musicDlSearchCard, QFrame#musicDlDetailPanel, QFrame#musicDlProgressCard {{
-                background: {card};
+            QFrame#musicDlSearchCard, QFrame#musicDlQueueDock, QFrame#musicDlEmptyPanel {{
+                background: {surface};
                 border: 1px solid {border};
                 border-radius: 12px;
             }}
-            QFrame#musicDlSourceGroup {{
-                background: {card2};
-                border: 1px solid {border};
-                border-radius: 9px;
-            }}
-            QPushButton#musicDlSourceAgg, QPushButton#musicDlSourceCnhifi {{
+            QLabel#musicDlPageTitle, QLabel#musicDlEmptyTitle {{
+                color: {text};
                 background: transparent;
+            }}
+            QLabel#musicDlPageSub, QLabel#musicDlStatusLbl, QLabel#musicDlEmptyHint,
+            QLabel#musicDlChipHdr, QLabel#musicDlRowSub, QLabel#musicDlRowIdx, QLabel#musicDlRowDur {{
                 color: {muted};
-                border: none;
-                border-radius: 6px;
-                padding: 4px 12px;
-                font-weight: 600;
+                background: transparent;
             }}
-            QPushButton#musicDlSourceAgg:checked, QPushButton#musicDlSourceCnhifi:checked {{
-                background: {accent};
-                color: {accent_fg};
-            }}
-            QLineEdit#musicDlSearchInput {{
+            QLineEdit#musicDlSearchEdit {{
                 background: {inp};
                 color: {text};
-                border: 1px solid {border};
+                border: 1px solid {border_strong};
                 border-radius: 9px;
-                padding: 6px 12px;
-                font-size: 13px;
+                padding: 4px 12px;
+                selection-background-color: {accent};
+                selection-color: {accent_text};
             }}
-            QLineEdit#musicDlSearchInput:focus {{
+            QLineEdit#musicDlSearchEdit:focus {{
                 border: 1px solid {accent};
             }}
-            QComboBox#musicDlQualityCombo, QComboBox#musicDlRowQuality, QComboBox#musicDlMirrorCombo {{
-                background: {inp};
+            QComboBox#musicDlQualityCombo, QComboBox#musicDlRowQuality {{
+                background: {surface2};
                 color: {text};
-                border: 1px solid {border};
+                border: 1px solid {border_strong};
                 border-radius: 8px;
-                padding: 4px 10px;
+                padding: 3px 10px;
             }}
-            QListWidget#musicDlResultsList, QListWidget#musicDlDetailTracks {{
+            QComboBox#musicDlQualityCombo:hover, QComboBox#musicDlRowQuality:hover {{
+                border-color: {accent};
+            }}
+            QComboBox#musicDlQualityCombo QAbstractItemView,
+            QComboBox#musicDlRowQuality QAbstractItemView {{
+                background: {surface};
+                color: {text};
+                border: 1px solid {border_strong};
+                selection-background-color: {accent_tint};
+                selection-color: {accent};
+            }}
+            QPushButton#musicDlSearchBtn, QPushButton#musicDlBatchBtn {{
+                background: {accent};
+                color: {accent_text};
+                border: none;
+                border-radius: 8px;
+                padding: 4px 14px;
+                font-weight: 600;
+            }}
+            QPushButton#musicDlSearchBtn:hover, QPushButton#musicDlBatchBtn:hover {{
+                background: {accent_hover};
+            }}
+            QPushButton#musicDlDirBtn, QPushButton#musicDlOpenDirBtn, QPushButton#musicDlUtilBtn,
+            QPushButton#musicDlQuickChip, QPushButton#musicDlQueueActionBtn {{
+                background: {surface2};
+                color: {text2};
+                border: 1px solid {border_strong};
+                border-radius: 8px;
+                padding: 4px 12px;
+            }}
+            QPushButton#musicDlDirBtn:hover, QPushButton#musicDlOpenDirBtn:hover,
+            QPushButton#musicDlUtilBtn:hover, QPushButton#musicDlQuickChip:hover,
+            QPushButton#musicDlQueueActionBtn:hover {{
+                border-color: {accent};
+                color: {text};
+            }}
+            QPushButton#musicDlFilterPill {{
+                background: {surface2};
+                color: {text2};
+                border: 1px solid {border_strong};
+                border-radius: 13px;
+                padding: 2px 10px;
+            }}
+            QPushButton#musicDlFilterPill:checked {{
+                background: {accent_tint};
+                color: {accent};
+                border-color: {accent};
+                font-weight: 600;
+            }}
+            QCheckBox#musicDlArtistDirChk {{
+                color: {text2};
+                spacing: 6px;
+            }}
+            QScrollArea#musicDlResultsScroll, QWidget#musicDlResultsContainer {{
                 background: transparent;
                 border: none;
-                outline: none;
-                padding: 0px;
             }}
-            QListWidget#musicDlResultsList::item {{
-                background: transparent;
-                border: none;
-                padding: 0px 0px 6px 0px;
-                margin: 0px;
-            }}
-            QFrame#musicDlTrackRow, QFrame#musicDlAlbumRow {{
-                background: {card};
+            QFrame#musicDlTrackRow {{
+                background: {surface};
                 border: 1px solid {border};
                 border-radius: 10px;
             }}
-            QFrame#musicDlTrackRow:hover, QFrame#musicDlAlbumRow:hover {{
-                border-color: {border_h};
+            QFrame#musicDlTrackRow:hover {{
+                border-color: {accent};
+                background: {surface2};
             }}
-            QLabel#musicDlRowTitle, QLabel#musicDlDetailTitle {{
+            QLabel#musicDlRowTitle {{
                 color: {text};
-                font-weight: 600;
-                font-size: 13px;
-            }}
-            QLabel#musicDlRowStatus {{
-                background: {accent_soft};
-                color: {accent};
-                border-radius: 4px;
-                padding: 1px 6px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#musicDlEmptyTitle {{
-                color: {text};
-                font-size: 18px;
-                font-weight: 600;
-            }}
-            QLabel#musicDlSpecBadge {{
-                background: {accent_soft};
-                color: {accent};
-                border: 1px solid {border};
-                border-radius: 6px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#musicDlRowDuration {{
-                font-family: "Cascadia Mono", "Consolas", monospace;
-                font-size: 12px;
-            }}
-            QCheckBox#musicDlSelectAll::indicator:indeterminate {{
-                background: {accent};
-                border: 1px solid {accent};
-                border-radius: 3px;
-            }}
-            QFrame#musicDlEmptyBox {{
                 background: transparent;
-                border: none;
             }}
-            QProgressBar#musicDlProgressBar {{
+            QLabel#musicDlRowStateLbl[tone="accent"] {{
+                color: {accent};
+                background: transparent;
+            }}
+            QLabel#musicDlRowStateLbl[tone="ok"] {{
+                color: {ok};
+                background: transparent;
+            }}
+            QLabel#musicDlRowStateLbl[tone="warn"] {{
+                color: {warn};
+                background: transparent;
+            }}
+            QLabel#musicDlRowStateLbl[tone="danger"] {{
+                color: {danger};
+                background: transparent;
+            }}
+            QLabel#musicDlRowStateLbl[tone="muted"] {{
+                color: {muted};
+                background: transparent;
+            }}
+            QPushButton#musicDlRowBtn {{
+                background: {accent_tint};
+                color: {accent};
+                border: 1px solid {accent};
+                border-radius: 8px;
+                padding: 3px 12px;
+                font-weight: 600;
+            }}
+            QPushButton#musicDlRowBtn:hover {{
+                background: {accent};
+                color: {accent_text};
+            }}
+            QPushButton#musicDlRowBtn[tone="done"] {{
+                background: transparent;
+                color: {ok};
+                border: 1px solid {ok};
+            }}
+            QPushButton#musicDlRowBtn[tone="done"]:hover {{
+                background: {ok};
+                color: {accent_text};
+            }}
+            QPushButton#musicDlRowBtn[tone="cancel"], QPushButton#musicDlQueueCancelBtn {{
+                background: transparent;
+                color: {danger};
+                border: 1px solid {danger};
+                border-radius: 8px;
+                padding: 3px 11px;
+                font-weight: 600;
+            }}
+            QPushButton#musicDlRowBtn[tone="cancel"]:hover, QPushButton#musicDlQueueCancelBtn:hover {{
+                background: {danger};
+                color: {accent_text};
+            }}
+            QPushButton#musicDlRowBtn[tone="retry"] {{
+                background: transparent;
+                color: {warn};
+                border: 1px solid {warn};
+            }}
+            QProgressBar#musicDlRowProgress, QProgressBar#musicDlQueueProgress {{
                 background: {track_bg};
-                border: 1px solid {border_h};
-                border-radius: 4px;
+                border: 1px solid {border_strong};
+                border-radius: 3px;
             }}
-            QProgressBar#musicDlProgressBar::chunk {{
+            QProgressBar#musicDlRowProgress::chunk, QProgressBar#musicDlQueueProgress::chunk {{
                 background: {accent};
                 border-radius: 3px;
+            }}
+            QLabel#musicDlQueueTitle {{
+                color: {text};
+                font-weight: 600;
+                background: transparent;
+            }}
+            QLabel#musicDlQueueSpeed {{
+                color: {accent};
+                background: transparent;
             }}
             """
         )
 
-    # ------------------------------------------------------------------
-    # Source / Directory / Account Helpers
-    # ------------------------------------------------------------------
-    def _refresh_source_ui(self) -> None:
-        is_agg = self._source == "aggregate"
-        self.source_aggregate_btn.setChecked(is_agg)
-        self.source_cnhifi_btn.setChecked(not is_agg)
-        self.quality_combo.setVisible(is_agg)
-        self.cnhifi_account_btn.setVisible(not is_agg)
-        self.netdisk_account_btn.setVisible(not is_agg)
-        if not is_agg:
-            self._refresh_cnhifi_account_badge()
-        if not self._tracks and not self._albums:
-            self.status_lbl.setText(
-                "选择搜索源并输入关键词开始下载"
-                if is_agg
-                else "CNHiFi 搜索专辑或粘贴详情链接，滚动防爆直下本地"
-            )
-        self._update_batch_controls()
-        self.change_dir_btn.setToolTip("选择保存目录")
-
-    def _refresh_cnhifi_account_badge(self) -> None:
-        try:
-            acct = cnhifi_account.active_account()
-            if acct is not None and acct.logged_in:
-                rem = getattr(acct, "cooldown_remaining", 0.0)
-                if rem > 0:
-                    mins = max(1, int((rem + 59) // 60))
-                    self.cnhifi_account_btn.setText(f"CNHiFi 冷却({mins}m)")
-                else:
-                    self.cnhifi_account_btn.setText("CNHiFi 已登录")
-                return
-        except Exception:  # noqa: BLE001
-            pass
-        self.cnhifi_account_btn.setText("CNHiFi 账号")
-
-    def _open_cnhifi_login(self) -> None:
-        dlg = CnhifiLoginDialog(self)
-        dlg.changed.connect(self._refresh_cnhifi_account_badge)
-        dlg.exec()
-        self._refresh_cnhifi_account_badge()
-
-    def _choose_dest_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self,
-            "选择音乐本地保存目录",
-            str(self._dest_dir),
-        )
-        if chosen:
-            self._dest_dir = Path(chosen)
-            self.change_dir_btn.setToolTip("选择保存目录")
-            self.status_lbl.setText(f"已将下载目录设为：{self._dest_dir}")
-
-    def _open_dest_dir(self) -> None:
-        self._dest_dir.mkdir(parents=True, exist_ok=True)
-        _open_local_path(self._dest_dir)
-
-    def _open_last_saved_dir(self) -> None:
-        target = self._last_saved_dir if (self._last_saved_dir and self._last_saved_dir.exists()) else self._dest_dir
-        target.mkdir(parents=True, exist_ok=True)
-        _open_local_path(target)
-
-    def _on_global_quality_changed(self) -> None:
+    # ------------------------------------------------------------------ Actions & Search
+    def _on_global_quality_changed(self, _index: int) -> None:
         q = MD.normalize_quality(str(self.quality_combo.currentData() or MD.DEFAULT_DOWNLOAD_QUALITY))
         self._quality = q
-        for row in self._track_rows:
-            row.set_quality(q)
+        self._save_pref("default_quality", q)
+        for row in self._track_rows.values():
+            if shiboken6.isValid(row):
+                row.set_quality(q, is_global_sync=True)
 
-    # ------------------------------------------------------------------
-    # Search Flow (Strictly 聚合 or CNHiFi)
-    # ------------------------------------------------------------------
+    def _choose_download_dir(self) -> None:
+        picked = QFileDialog.getExistingDirectory(
+            self,
+            "选择音乐下载保存目录",
+            str(self._download_dir),
+        )
+        if picked:
+            self.set_download_dir(picked)
+            self._toast(f"音乐下载目录已设为：{picked}")
+
+    def _cancel_search(self) -> None:
+        ev = self._search_stop
+        if ev is not None:
+            ev.set()
+            self._search_stop = None
+
     def _on_search_clicked(self) -> None:
         kw = self.search_input.text().strip()
         if not kw:
-            self.status_lbl.setText("请先输入歌名、歌手或专辑关键词")
             self.search_input.setFocus()
             return
-        if is_cnhifi_url(kw) and self._source != "cnhifi":
-            self._source = "cnhifi"
-            self._refresh_source_ui()
-        if not is_cnhifi_url(kw) and not kw.lower().startswith(("http://", "https://")):
+        if should_record_query(kw) and not MD.is_playlist_or_album_query(kw):
             try:
-                from cozone.core.search_history_store import shared_search_history_store
-                shared_search_history_store().record("cnhifi" if self._source == "cnhifi" else "music", kw)
-            except Exception:
+                shared_search_history_store().record("music", kw)
+            except Exception:  # noqa: BLE001
                 pass
         self._start_search(kw)
 
-    def _start_search(self, keyword: str) -> None:
-        if self._search_worker is not None:
-            disconnect_all(self._search_worker.done)
-            self._search_worker.cancel()
-            release(self._search_worker)
-            self._search_worker = None
-
-        src = self._source
-        self._hide_detail_panel()
-        self.search_btn.setEnabled(False)
-        self.search_btn.setText("搜索中…")
-        self.status_lbl.setText(f"正在「{'聚合' if src == 'aggregate' else 'CNHiFi'}」中搜索：{keyword}…")
-
-        def _work(stop_fn):
-            return MD.search_music(src, keyword, limit=30, hub=self._hub, stop=stop_fn)
-
-        w = FnWorker(_work, abandon=True)
-        w.done.connect(lambda res, err, _s=src: self._on_search_done(res, err, _s), Qt.QueuedConnection)
-        self._search_worker = w
-        w.start()
-
-    def _on_search_done(self, res: Any, err: Any, expected_source: str) -> None:
-        if self._search_worker is not None:
-            release(self._search_worker)
-            self._search_worker = None
-        self.search_btn.setEnabled(True)
-        self.search_btn.setText("搜索")
-        if expected_source != self._source:
+    def _start_search(self, kw: str | None = None) -> None:
+        text = (kw if kw is not None else self.search_input.text()).strip()
+        if not text:
+            self.search_input.setFocus()
             return
+        self._cancel_search()
+        self._search_gen += 1
+        gen = self._search_gen
+        stop_ev = threading.Event()
+        self._search_stop = stop_ev
+        self._last_query = text
+        self._platform_filter = "all"
+
+        self.search_btn.setEnabled(False)
+        is_pl = MD.is_playlist_or_album_query(text)
+        self.status_lbl.setText("正在解析歌单 / 专辑曲目…" if is_pl else f"正在聚合搜索「{text}」…")
+        proxy = self._proxy_for_sites()
+
+        def _on_first_wave(tracks_tuple: tuple[FreeMusicTrack, ...]) -> None:
+            if stop_ev.is_set() or self._closed:
+                return
+            try:
+                if shiboken6.isValid(self):
+                    self._sig_search_first_wave.emit(gen, tracks_tuple)
+            except RuntimeError:
+                pass
+
+        def _worker() -> None:
+            try:
+                res = MD.search_music(
+                    text,
+                    limit=50 if is_pl else 36,
+                    proxy=proxy,
+                    stop=stop_ev,
+                    on_first_wave=_on_first_wave,
+                )
+                err = ""
+            except InterruptedError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                res = None
+                err = str(exc) or "搜索失败，请检查网络或代理设置"
+            if stop_ev.is_set() or self._closed:
+                return
+            try:
+                if shiboken6.isValid(self):
+                    self._sig_search_done.emit(gen, res, err)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name=f"cozone-music-search-{gen}", daemon=True).start()
+
+    def _on_search_first_wave(self, gen: int, tracks_obj: object) -> None:
+        if self._closed or gen != self._search_gen or not shiboken6.isValid(self):
+            return
+        tracks = list(tracks_obj) if isinstance(tracks_obj, (list, tuple)) else []
+        if not tracks:
+            return
+        self._all_tracks = tracks
+        self._recompute_source_counts()
+        self._rebuild_visible_rows()
+        self.status_lbl.setText(f"已展示首批 {len(tracks)} 首，正在合并更多平台…")
+
+    def _on_search_done(self, gen: int, res_obj: object, err: str) -> None:
+        if self._closed or gen != self._search_gen or not shiboken6.isValid(self):
+            return
+        self.search_btn.setEnabled(True)
         if err:
             self.status_lbl.setText(f"搜索失败：{err}")
+            self._toast(f"音乐搜索失败：{err}")
             return
-        if not isinstance(res, MD.MusicSearchResult):
-            self.status_lbl.setText("未获取到搜索结果")
-            return
+        res = res_obj if isinstance(res_obj, MD.MusicSearchResult) else None
+        tracks = list(res.tracks) if res is not None else []
+        self._all_tracks = tracks
+        self._recompute_source_counts()
+        self._rebuild_visible_rows()
+        self._refresh_empty_chips()
 
-        self._clear_results_list()
-        if res.source == "aggregate":
-            self._tracks = list(res.tracks)
-            if not self._tracks:
-                self._show_empty_state()
-                self.status_lbl.setText(res.warnings[0] if res.warnings else "未找到匹配歌曲")
-                return
-            self._populate_aggregate_rows()
-            self.status_lbl.setText(
-                f"聚合找到 {len(self._tracks)} 首歌曲 · 当前默认音质：{MD.quality_label(self._quality)}"
-            )
-            return
-
-        # CNHiFi results
-        self._albums = list(res.albums)
-        self._album_badges = list(res.spec_badges)
-        if not self._albums:
-            self._show_empty_state()
-            self.status_lbl.setText(res.warnings[0] if res.warnings else "CNHiFi 暂无匹配专辑")
-            return
-        self._populate_cnhifi_rows()
-        warn_tail = f"（{res.warnings[0]}）" if res.warnings else ""
-        self.status_lbl.setText(f"CNHiFi 找到 {len(self._albums)} 张母带专辑 · 支持滚动防爆下载到本地{warn_tail}")
-
-    def _clear_results_list(self) -> None:
-        self.results_list.clear()
-        self._tracks.clear()
-        self._track_rows.clear()
-        self._albums.clear()
-        self._album_badges.clear()
-        self._update_batch_controls()
-
-    def _show_empty_state(self) -> None:
-        self.results_list.hide()
-        self.empty_box.show()
-        self._update_batch_controls()
-
-    def _populate_aggregate_rows(self) -> None:
-        self.empty_box.hide()
-        self.results_list.show()
-        self._track_rows.clear()
-        for idx, tr in enumerate(self._tracks):
-            row = _AggregateTrackRow(idx, tr, self._quality, self.results_list)
-            row.download_requested.connect(self._on_single_track_download)
-            row.open_saved_requested.connect(lambda p: _open_local_path(Path(p)))
-            row.checked_changed.connect(self._update_batch_controls)
-            item = QListWidgetItem(self.results_list)
-            sh = row.sizeHint()
-            item.setSizeHint(sh.grownBy(QMargins(0, 0, 0, 6)))
-            self.results_list.addItem(item)
-            self.results_list.setItemWidget(item, row)
-            self._track_rows.append(row)
-        self._update_batch_controls()
-
-    def _populate_cnhifi_rows(self) -> None:
-        self.empty_box.hide()
-        self.results_list.show()
-        for idx, alb in enumerate(self._albums):
-            badge = self._album_badges[idx] if idx < len(self._album_badges) else ""
-            row = _CnhifiAlbumRow(idx, alb, badge, self.results_list)
-            row.inspect_requested.connect(self._on_cnhifi_inspect)
-            row.rolling_download_requested.connect(self._on_cnhifi_quick_rolling_download)
-            item = QListWidgetItem(self.results_list)
-            sh = row.sizeHint()
-            item.setSizeHint(sh.grownBy(QMargins(0, 0, 0, 6)))
-            self.results_list.addItem(item)
-            self.results_list.setItemWidget(item, row)
-        self._update_batch_controls()
-
-    # ------------------------------------------------------------------
-    # Batch Selection & Direct Multi-Tier Downloads (聚合)
-    # ------------------------------------------------------------------
-    def _update_batch_controls(self) -> None:
-        show_batch = self._source == "aggregate" and bool(self._track_rows)
-        self.select_all_chk.setVisible(show_batch)
-        if not show_batch:
-            self.batch_dl_btn.hide()
-            return
-        total_n = len(self._track_rows)
-        checked_n = sum(1 for r in self._track_rows if r.chk.isChecked())
-        self.select_all_chk.blockSignals(True)
-        self.select_all_chk.setTristate(checked_n > 0 and checked_n < total_n)
-        if checked_n == 0:
-            self.select_all_chk.setCheckState(Qt.Unchecked)
-        elif checked_n == total_n:
-            self.select_all_chk.setCheckState(Qt.Checked)
+        if not tracks:
+            self.status_lbl.setText(f"未找到与「{self._last_query}」匹配的歌曲，可换个关键词重试")
+        elif res is not None and res.is_playlist:
+            self.status_lbl.setText(f"已解析歌单/专辑共 {len(tracks)} 首 · 勾选可批量下载")
         else:
-            self.select_all_chk.setCheckState(Qt.PartiallyChecked)
-        self.select_all_chk.blockSignals(False)
-        self.batch_dl_btn.setVisible(checked_n > 0)
-        self.batch_dl_btn.setText(f"批量下载选中 ({checked_n})")
+            src_n = len(self._source_counts)
+            src_txt = f"（覆盖 {src_n} 个平台）" if src_n > 1 else ""
+            self.status_lbl.setText(f"找到 {len(tracks)} 首{src_txt} · 双击行或点下载即可加入并发队列")
 
-    def _on_select_all_toggled(self, checked: bool) -> None:
-        self.select_all_chk.setTristate(False)
-        for row in self._track_rows:
-            row.chk.blockSignals(True)
-            row.chk.setChecked(checked)
-            row.chk.blockSignals(False)
-        self._update_batch_controls()
+    def _recompute_source_counts(self) -> None:
+        counts: dict[str, int] = {}
+        for tr in self._all_tracks:
+            s = str(tr.source or "").lower()
+            if s:
+                counts[s] = counts.get(s, 0) + 1
+        self._source_counts = counts
+        self._refresh_filter_pills()
 
-    def _on_single_track_download(self, row_index: int, quality_key: str) -> None:
-        if not (0 <= row_index < len(self._tracks)):
+    def _refresh_filter_pills(self) -> None:
+        total = len(self._all_tracks)
+        if total == 0:
+            self.filter_bar.hide()
             return
-        self._start_aggregate_download_jobs([(row_index, self._tracks[row_index], quality_key)])
-
-    def _on_batch_download_clicked(self) -> None:
-        jobs: list[tuple[int, FreeMusicTrack, str]] = []
-        for idx, row in enumerate(self._track_rows):
-            if row.chk.isChecked() and idx < len(self._tracks):
-                jobs.append((idx, self._tracks[idx], row.selected_quality()))
-        if not jobs:
-            return
-        self._start_aggregate_download_jobs(jobs)
-
-    def _start_aggregate_download_jobs(self, jobs: list[tuple[int, FreeMusicTrack, str]]) -> None:
-        self._cancel_active_download(silent=True)
-        stop_ev = threading.Event()
-        self._dl_stop_event = stop_ev
-        job_id = f"agg_{id(stop_ev)}"
-        self._active_job_id = job_id
-        dest = self._dest_dir
-        total_jobs = len(jobs)
-
-        self._show_progress_card(f"准备下载 {total_jobs} 首歌曲（保存到 {dest}）…", running=True)
-        for row_idx, _tr, _q in jobs:
-            if 0 <= row_idx < len(self._track_rows):
-                self._track_rows[row_idx].set_downloading("排队中…")
-
-        def _work(worker_stop):
-            results: list[tuple[int, MD.MusicDownloadResult]] = []
-            for pos, (r_idx, track, q_key) in enumerate(jobs, start=1):
-                if stop_ev.is_set() or worker_stop():
-                    break
-
-                def _cb(done_b: int, tot_b: int, msg: str, _pos=pos, _tot=total_jobs, _t=track.title) -> None:
-                    pct = int(done_b * 100 / tot_b) if tot_b > 0 else 0
-                    self._dl_bridge.progress.emit(
-                        job_id,
-                        pct,
-                        100,
-                        f"[{_pos}/{_tot}] {_t} · {msg}",
-                    )
-
-                res = MD.download_aggregated_track(
-                    track,
-                    quality=q_key,
-                    dest_dir=dest,
-                    settings=self._settings,
-                    hub=self._hub,
-                    stop=lambda: stop_ev.is_set() or worker_stop(),
-                    on_progress=_cb,
-                )
-                results.append((r_idx, res))
-            return results
-
-        w = FnWorker(_work, abandon=False)
-        w.done.connect(lambda res, err, _jid=job_id: self._on_aggregate_jobs_done(res, err, _jid), Qt.QueuedConnection)
-        self._dl_worker = w
-        w.start()
-
-    def _on_aggregate_jobs_done(self, results: Any, err: Any, job_id: str) -> None:
-        if self._dl_worker is not None:
-            release(self._dl_worker)
-            self._dl_worker = None
-        if job_id != self._active_job_id:
-            return
-        if err:
-            self._finish_progress_card(f"下载异常：{err}", ok=False)
-            return
-
-        ok_count = 0
-        fail_count = 0
-        last_dir: Path | None = None
-        for r_idx, dl_res in list(results or ()):
-            if not isinstance(dl_res, MD.MusicDownloadResult):
+        visible_extra = 0
+        for p_key, p_label in MD.AGGREGATE_PLATFORM_FILTERS:
+            btn = self._filter_btns.get(p_key)
+            if btn is None:
                 continue
-            row = self._track_rows[r_idx] if 0 <= r_idx < len(self._track_rows) else None
-            if dl_res.ok and dl_res.saved_paths:
-                ok_count += 1
-                last_dir = dl_res.saved_paths[0].parent
-                if row is not None:
-                    row.set_completed(dl_res.saved_paths[0], dl_res.quality_label)
+            if p_key == "all":
+                btn.setText(f"全部 {total}")
+                btn.show()
             else:
-                fail_count += 1
-                if row is not None:
-                    row.set_failed(dl_res.error or "下载失败")
-
-        self._last_saved_dir = last_dir or self._dest_dir
-        if ok_count and not fail_count:
-            self._finish_progress_card(f"下载完成：成功保存 {ok_count} 首到 {self._last_saved_dir}", ok=True)
-        elif ok_count:
-            self._finish_progress_card(f"已完成 {ok_count} 首，{fail_count} 首失败（可在对应行重试）", ok=True)
-        else:
-            self._finish_progress_card("下载未成功，请切换音质或更换结果重试", ok=False)
-
-    # ------------------------------------------------------------------
-    # CNHiFi Album Inspection & Rolling Anti-Overflow Local Download
-    # ------------------------------------------------------------------
-    def _on_cnhifi_inspect(self, row_index: int) -> None:
-        if not (0 <= row_index < len(self._albums)):
-            return
-        album = self._albums[row_index]
-        self._fetch_cnhifi_detail_async(album, auto_download=False)
-
-    def _on_cnhifi_quick_rolling_download(self, row_index: int) -> None:
-        if not (0 <= row_index < len(self._albums)):
-            return
-        album = self._albums[row_index]
-        self._fetch_cnhifi_detail_async(album, auto_download=True)
-
-    def _fetch_cnhifi_detail_async(self, album: CatalogItem, *, auto_download: bool) -> None:
-        if self._detail_worker is not None:
-            disconnect_all(self._detail_worker.done)
-            self._detail_worker.cancel()
-            release(self._detail_worker)
-            self._detail_worker = None
-
-        self._active_detail_album = album
-        self.status_lbl.setText(f"正在读取 CNHiFi 专辑详情与网盘镜像：{album.title}…")
-
-        def _work(stop_fn):
-            return MD.fetch_cnhifi_detail(album, stop=stop_fn)
-
-        w = FnWorker(_work, abandon=True)
-        w.done.connect(lambda res, err, _auto=auto_download: self._on_cnhifi_detail_done(res, err, _auto), Qt.QueuedConnection)
-        self._detail_worker = w
-        w.start()
-
-    def _on_cnhifi_detail_done(self, detail: Any, err: Any, auto_download: bool) -> None:
-        if self._detail_worker is not None:
-            release(self._detail_worker)
-            self._detail_worker = None
-        if err:
-            self.status_lbl.setText(f"读取 CNHiFi 详情失败：{err}")
-            return
-        if not isinstance(detail, HiResAlbumDetail):
-            self.status_lbl.setText("未能解析 CNHiFi 专辑详情")
-            return
-
-        self._active_album_detail = detail
-        self._populate_detail_panel(detail)
-
-        if auto_download:
-            if not detail.mirrors:
-                self.status_lbl.setText(
-                    detail.vip_note or "请先点击右上角「CNHiFi 账号」登录后再启动滚动防爆下载"
-                )
-                return
-            self._start_cnhifi_rolling_download(detail, selected_indices=None, preferred_platforms=())
-
-    def _populate_detail_panel(self, detail: HiResAlbumDetail) -> None:
-        self.detail_title_lbl.setText(detail.title)
-        self.detail_spec_lbl.setText(detail.spec_badge or "Hi-Res")
-        self.detail_spec_lbl.setVisible(bool(detail.spec_badge))
-
-        self.mirror_combo.clear()
-        for m in detail.mirrors:
-            extras: list[str] = []
-            if m.access_code:
-                extras.append(f"提取码:{m.access_code}")
-            if m.unzip_password:
-                extras.append("含解压密码")
-            label = f"{m.platform_label}" + (f"（{' · '.join(extras)}）" if extras else "")
-            self.mirror_combo.addItem(label, m)
-
-        has_mirrors = bool(detail.mirrors)
-        self.copy_mirror_btn.setEnabled(has_mirrors)
-        self.detail_rolling_dl_btn.setEnabled(has_mirrors)
-
-        if has_mirrors:
-            self.detail_hint_lbl.setText(
-                "滚动防爆下载：逐首临时转存网盘 → 下载到本地音乐文件夹 → 立即删除云端临时转存（ZIP 专辑自动 Range 逐首切片落盘），零占网盘空间。"
-            )
-        elif detail.vip_required:
-            self.detail_hint_lbl.setText(
-                detail.vip_note or "该专辑网盘镜像需要登录 CNHiFi 会员账号后显示；点击上方「CNHiFi 账号」即可登录。"
-            )
-        else:
-            self.detail_hint_lbl.setText("该专辑暂未检测到网盘镜像链接。")
-
-        self.detail_tracks_list.clear()
-        for t in detail.tracks:
-            item = QListWidgetItem(f"{t.index:02d}. {t.title}")
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
-            self.detail_tracks_list.addItem(item)
-        self.detail_tracks_list.setVisible(bool(detail.tracks))
-
-        self.detail_panel.show()
-        self.status_lbl.setText(
-            f"已加载「{detail.title}」· {len(detail.mirrors)} 个网盘镜像 · {len(detail.tracks)} 首曲目"
-        )
-
-    def _hide_detail_panel(self) -> None:
-        self.detail_panel.hide()
-        self._active_album_detail = None
-
-    def _copy_selected_mirror(self) -> None:
-        m = self.mirror_combo.currentData()
-        if m is None:
-            return
-        parts = [str(getattr(m, "url", "") or "").strip()]
-        code = str(getattr(m, "access_code", "") or "").strip()
-        pwd = str(getattr(m, "unzip_password", "") or "").strip()
-        if code:
-            parts.append(f"提取码：{code}")
-        if pwd:
-            parts.append(f"解压密码：{pwd}")
-        text = " ".join(p for p in parts if p)
-        cb = QGuiApplication.clipboard()
-        if cb is not None:
-            cb.setText(text)
-        self.status_lbl.setText("已复制网盘链接与提取码到剪贴板")
-
-    def _start_detail_rolling_download(self) -> None:
-        detail = self._active_album_detail
-        if detail is None or not detail.mirrors:
-            return
-        selected: list[int] = []
-        if self.detail_tracks_list.count() > 0:
-            for i in range(self.detail_tracks_list.count()):
-                it = self.detail_tracks_list.item(i)
-                if it is not None and it.checkState() == Qt.Checked:
-                    selected.append(i)
-        chosen_mirror = self.mirror_combo.currentData()
-        pref = (str(getattr(chosen_mirror, "platform", "") or ""),) if chosen_mirror is not None else ()
-        self._start_cnhifi_rolling_download(
-            detail,
-            selected_indices=(selected if selected else None),
-            preferred_platforms=tuple(p for p in pref if p),
-        )
-
-    def _start_cnhifi_rolling_download(
-        self,
-        detail: HiResAlbumDetail,
-        *,
-        selected_indices: list[int] | None,
-        preferred_platforms: tuple[str, ...],
-    ) -> None:
-        self._cancel_active_download(silent=True)
-        stop_ev = threading.Event()
-        self._dl_stop_event = stop_ev
-        job_id = f"cnhifi_{id(stop_ev)}"
-        self._active_job_id = job_id
-        dest = self._dest_dir
-
-        self._show_progress_card(f"正在启动滚动防爆下载：{detail.title}（零占网盘空间）…", running=True)
-
-        def _work(worker_stop):
-            def _cb(done_t: int, tot_t: int, cur_b: int, tot_b: int, msg: str) -> None:
-                if tot_t > 0:
-                    base_pct = int(done_t * 100 / tot_t)
-                    if tot_b > 0 and done_t < tot_t:
-                        base_pct = min(99, int(((done_t + min(1.0, cur_b / tot_b)) * 100) / tot_t))
-                    self._dl_bridge.progress.emit(job_id, base_pct, 100, msg)
-                elif tot_b > 0:
-                    self._dl_bridge.progress.emit(job_id, min(99, int(cur_b * 100 / tot_b)), 100, msg)
+                cnt = self._source_counts.get(p_key, 0)
+                if cnt > 0:
+                    btn.setText(f"{p_label} {cnt}")
+                    btn.show()
+                    visible_extra += 1
                 else:
-                    self._dl_bridge.progress.emit(job_id, 0, 0, msg)
+                    btn.hide()
+        self.filter_bar.setVisible(visible_extra >= 2)
+        self._update_filter_pills_checked()
 
-            return MD.download_cnhifi_album_rolling(
-                detail,
-                dest_dir=dest,
-                selected_indices=selected_indices,
-                preferred_platforms=preferred_platforms,
-                settings=self._settings,
-                stop=lambda: stop_ev.is_set() or worker_stop(),
-                on_progress=_cb,
-            )
+    def _update_filter_pills_checked(self) -> None:
+        for p_key, btn in self._filter_btns.items():
+            btn.setChecked(p_key == self._platform_filter)
 
-        w = FnWorker(_work, abandon=False)
-        w.done.connect(lambda res, err, _jid=job_id: self._on_cnhifi_rolling_done(res, err, _jid), Qt.QueuedConnection)
-        self._dl_worker = w
-        w.start()
+    def _clear_track_rows(self) -> None:
+        for row in self._track_rows.values():
+            if shiboken6.isValid(row):
+                row.setParent(None)
+                row.deleteLater()
+        self._track_rows.clear()
 
-    def _on_cnhifi_rolling_done(self, res: Any, err: Any, job_id: str) -> None:
-        if self._dl_worker is not None:
-            release(self._dl_worker)
-            self._dl_worker = None
-        if job_id != self._active_job_id:
-            return
-        if err:
-            self._finish_progress_card(f"滚动防爆下载异常：{err}", ok=False)
-            return
-        if not isinstance(res, MD.MusicDownloadResult):
-            self._finish_progress_card("滚动防爆下载未返回有效结果", ok=False)
-            return
-
-        if res.ok and res.saved_paths:
-            self._last_saved_dir = res.dest_dir or res.saved_paths[0].parent
-            self._finish_progress_card(
-                f"滚动防爆下载完成：已保存 {len(res.saved_paths)} 首无损音轨到 {self._last_saved_dir}（云盘临时文件已清理）",
-                ok=True,
-            )
-            return
-
-        if res.cancelled:
-            self._finish_progress_card("已取消滚动防爆下载", ok=False)
-            return
-
-        hint_tail = ""
-        if res.login_hint == "cnhifi":
-            hint_tail = "（请点击上方「CNHiFi 账号」登录）"
-        elif res.login_hint:
-            hint_tail = "（请点击上方「网盘账号」登录对应网盘）"
-        self._finish_progress_card(f"{res.error or '滚动防爆下载失败'}{hint_tail}", ok=False)
-
-    # ------------------------------------------------------------------
-    # Bottom Download Progress Strip (Zero Playback!)
-    # ------------------------------------------------------------------
-    def _show_progress_card(self, text: str, *, running: bool) -> None:
-        self.dl_status_lbl.setText(text)
-        self.dl_progress.setRange(0, 0 if running else 100)
-        self.dl_action_btn.setText("取消" if running else "关闭")
-        self.dl_open_btn.setVisible(not running)
-        self.progress_bar_card.show()
-
-    def _on_download_progress_ui(self, job_id: str, cur: int, total: int, text: str) -> None:
-        if job_id != self._active_job_id:
-            return
-        self.dl_status_lbl.setText(text)
-        if total > 0:
-            self.dl_progress.setRange(0, total)
-            self.dl_progress.setValue(max(0, min(cur, total)))
+    def _rebuild_visible_rows(self) -> None:
+        self._clear_track_rows()
+        if self._platform_filter == "all":
+            shown = list(self._all_tracks)
         else:
-            self.dl_progress.setRange(0, 0)
+            shown = [
+                tr for tr in self._all_tracks
+                if str(tr.source or "").lower() == self._platform_filter
+            ]
 
-    def _finish_progress_card(self, text: str, *, ok: bool) -> None:
-        self.dl_status_lbl.setText(text)
-        self.dl_progress.setRange(0, 100)
-        self.dl_progress.setValue(100 if ok else 0)
-        self.dl_action_btn.setText("关闭")
-        self.dl_open_btn.setVisible(ok)
-        self.progress_bar_card.show()
+        has_rows = bool(shown)
+        self.empty_panel.setVisible(not has_rows)
+        self.select_all_btn.setVisible(has_rows)
+        self.batch_dl_btn.setVisible(has_rows)
+        if not has_rows:
+            self._update_batch_button()
+            return
 
-    def _on_progress_action_clicked(self) -> None:
-        if self._dl_worker is not None:
-            self._cancel_active_download(silent=False)
+        # Insert track rows right before the trailing stretch
+        insert_pos = max(0, self.results_lay.count() - 1)
+        for idx, track in enumerate(shown):
+            row = _AggregateTrackRow(
+                idx,
+                track,
+                default_quality=self._quality,
+                parent=self.results_container,
+            )
+            row.download_requested.connect(self._on_row_download_requested)
+            row.cancel_requested.connect(self._on_row_cancel_requested)
+            row.reveal_requested.connect(lambda p: _reveal_file_in_explorer(Path(p)))
+            row.selection_changed.connect(self._update_batch_button)
+            existing_snap = self._track_snapshots.get(track.track_id)
+            if existing_snap is not None:
+                row.apply_snapshot(existing_snap)
+            self.results_lay.insertWidget(insert_pos + idx, row)
+            self._track_rows[track.track_id] = row
+
+        self._update_batch_button()
+
+    def _update_batch_button(self) -> None:
+        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        checked = sum(1 for r in rows if r.check.isChecked())
+        if checked > 0:
+            self.batch_dl_btn.setText(f"批量下载 ({checked})")
+            self.batch_dl_btn.setEnabled(True)
         else:
-            self.progress_bar_card.hide()
+            self.batch_dl_btn.setText("全部下载")
+            self.batch_dl_btn.setEnabled(bool(rows))
+        self.select_all_btn.setText("取消全选" if (rows and checked == len(rows)) else "全选")
 
-    def _cancel_active_download(self, *, silent: bool) -> None:
-        if self._dl_stop_event is not None:
-            self._dl_stop_event.set()
-        if self._dl_worker is not None:
-            disconnect_all(self._dl_worker.done)
-            self._dl_worker.cancel()
-            release(self._dl_worker)
-            self._dl_worker = None
-        if not silent:
-            self._finish_progress_card("已取消当前下载任务", ok=False)
+    def _toggle_select_all(self) -> None:
+        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        if not rows:
+            return
+        all_checked = all(r.check.isChecked() for r in rows)
+        for r in rows:
+            r.check.blockSignals(True)
+            r.check.setChecked(not all_checked)
+            r.check.blockSignals(False)
+        self._update_batch_button()
+
+    # ------------------------------------------------------------------ Concurrent Downloads
+    def _enqueue_track(self, track: FreeMusicTrack, quality: str) -> str | None:
+        try:
+            return self._queue.enqueue(
+                track,
+                dest_dir=self._download_dir,
+                quality=quality,
+                skip_existing=True,
+                organize_by_artist=self._organize_by_artist,
+                embed_metadata=True,
+                fetch_cover=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._toast(f"加入下载队列失败：{exc}")
+            return None
+
+    def _on_row_download_requested(self, track_id: str, quality: str) -> None:
+        row = self._track_rows.get(track_id)
+        if row is None or not shiboken6.isValid(row):
+            return
+        self._enqueue_track(row.track, quality)
+
+    def _on_row_cancel_requested(self, task_id: str) -> None:
+        self._queue.cancel_task(task_id)
+
+    def _download_selected_tracks(self) -> None:
+        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        picked = [r for r in rows if r.check.isChecked()]
+        if not picked:
+            picked = rows
+        if not picked:
+            return
+        count = 0
+        for row in picked:
+            if self._enqueue_track(row.track, row.selected_quality()):
+                count += 1
+        if count > 0:
+            self._toast(f"已将 {count} 首加入并发下载队列（最多 {self._queue.max_workers} 路并发）")
+
+    def _retry_all_failed(self) -> None:
+        requeued = self._queue.retry_failed()
+        if requeued:
+            self._toast(f"已重新加入 {len(requeued)} 首失败任务")
+
+    def _cancel_all_downloads(self) -> None:
+        n = self._queue.cancel_all()
+        if n > 0:
+            self._toast(f"已取消 {n} 个下载任务")
+
+    def _dismiss_queue_dock(self) -> None:
+        self._queue.clear_finished()
+        if self._queue.summary().total == 0:
+            self.queue_dock.hide()
+
+    def _emit_task_update_threadsafe(self, snap: MD.DownloadTaskSnapshot) -> None:
+        if self._closed:
+            return
+        try:
+            if shiboken6.isValid(self):
+                self._sig_task_update.emit(snap)
+        except RuntimeError:
+            pass
+
+    def _emit_summary_update_threadsafe(self, summary: MD.QueueSummary) -> None:
+        if self._closed:
+            return
+        try:
+            if shiboken6.isValid(self):
+                self._sig_summary_update.emit(summary)
+        except RuntimeError:
+            pass
+
+    def _on_task_update(self, snap_obj: object) -> None:
+        if self._closed or not shiboken6.isValid(self):
+            return
+        if not isinstance(snap_obj, MD.DownloadTaskSnapshot):
+            return
+        prev = self._track_snapshots.get(snap_obj.track.track_id)
+        if (
+            prev is not None
+            and prev.task_id == snap_obj.task_id
+            and prev.state in ("done", "skipped", "failed", "cancelled")
+            and snap_obj.state not in ("done", "skipped", "failed", "cancelled")
+        ):
+            return
+        self._track_snapshots[snap_obj.track.track_id] = snap_obj
+        row = self._track_rows.get(snap_obj.track.track_id)
+        if row is not None and shiboken6.isValid(row):
+            row.apply_snapshot(snap_obj)
+
+    def _on_summary_update(self, summary_obj: object) -> None:
+        del summary_obj
+        if self._closed or not shiboken6.isValid(self):
+            return
+        s = self._queue.summary()
+        if s.total == 0:
+            self.queue_dock.hide()
+            return
+        self.queue_dock.show()
+
+        parts: list[str] = []
+        if s.active > 0:
+            parts.append(f"下载中 {s.active}")
+        if s.queued > 0:
+            parts.append(f"排队 {s.queued}")
+        if s.done > 0:
+            parts.append(f"已完成 {s.done}")
+        if s.skipped > 0:
+            parts.append(f"已跳过 {s.skipped}")
+        if s.failed > 0:
+            parts.append(f"失败 {s.failed}")
+        if s.cancelled > 0 and s.active == 0 and s.queued == 0:
+            parts.append(f"已取消 {s.cancelled}")
+        self.queue_title_lbl.setText(" · ".join(parts) or "下载队列")
+
+        if s.active > 0 and s.total_speed_bps > 0:
+            self.queue_speed_lbl.setText(MD.format_speed(s.total_speed_bps))
+            self.queue_speed_lbl.show()
+        else:
+            self.queue_speed_lbl.hide()
+
+        running = s.active + s.queued
+        self.cancel_all_btn.setVisible(running > 0)
+        self.retry_failed_btn.setVisible(s.failed > 0)
+        if s.failed > 0:
+            self.retry_failed_btn.setText(f"重试失败 ({s.failed})")
+        self.clear_done_btn.setVisible(running == 0)
+
+        if running == 0:
+            self.queue_progress.setRange(0, 100)
+            self.queue_progress.setValue(100)
+        elif s.total_bytes_known > 0:
+            self.queue_progress.setRange(0, 100)
+            pct = max(1, min(99, int(s.total_bytes_done * 100 / s.total_bytes_known)))
+            self.queue_progress.setValue(pct)
+        else:
+            self.queue_progress.setRange(0, 0)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._cancel_search()
+        self._queue.shutdown()
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:  # noqa: BLE001
+                pass
+            self._unbind_theme = None
 
 
-__all__ = ["MusicHubPage", "VISIBLE_MUSIC_SOURCES"]
+__all__ = ["MusicHubPage"]

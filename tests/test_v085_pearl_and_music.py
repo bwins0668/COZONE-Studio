@@ -622,14 +622,14 @@ def test_offscreen_music_hub_and_cnhifi_e2e(qapp, tmp_path: Path, monkeypatch) -
         assert win.page_music is not None
         assert "music_discover" in win._nav_buttons
 
-        # Legacy "music_cnhifi" / "music_sources" alias routes cleanly to Music Downloader on CNHiFi source
+        # Legacy "music_cnhifi" / "music_sources" alias routes cleanly to pure aggregate Music Downloader
         win.switch_page("music_cnhifi")
         qapp.processEvents()
         assert win._current_page == "music_discover"
         music_page = win.page_music
-        assert music_page.current_source() == "cnhifi"
+        assert music_page.current_source() == "aggregate"
 
-        # Switch back to aggregate and exercise multi-tier quality selector
+        # Exercise multi-tier quality selector
         music_page.set_source("aggregate")
         qcombo = getattr(music_page, "quality_combo", None)
         assert qcombo is not None

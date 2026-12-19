@@ -689,8 +689,8 @@ def collect_live_pool() -> list[PoolSourceItem]:
 
 
 def collect_music_radio_pool() -> list[PoolSourceItem]:
-    """3. ``music_radio`` pool from ``free_music_hub`` + optional ``cnhifi_music_provider.BUILTIN_AUDIOPHILE_RADIOS``."""
-    from cozone.core import cnhifi_music_provider, free_music_hub, qing_gateway
+    """3. ``music_radio`` pool from ``free_music_hub`` + optional ``BUILTIN_AUDIOPHILE_RADIOS``."""
+    from cozone.core import free_music_hub, qing_gateway
 
     items: list[PoolSourceItem] = []
 
@@ -781,9 +781,9 @@ def collect_music_radio_pool() -> list[PoolSourceItem]:
             )
         )
 
-    # 3d. Dynamic compatibility read for BUILTIN_AUDIOPHILE_RADIOS in cnhifi_music_provider (or free_music_hub)
+    # 3d. Dynamic compatibility read for BUILTIN_AUDIOPHILE_RADIOS in free_music_hub
     seen_radio_containers: set[int] = set()
-    for mod in (cnhifi_music_provider, free_music_hub):
+    for mod in (free_music_hub,):
         raw_radios = getattr(mod, "BUILTIN_AUDIOPHILE_RADIOS", None)
         if raw_radios is None:
             getter = getattr(mod, "builtin_audiophile_radios", None)

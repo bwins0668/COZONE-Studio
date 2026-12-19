@@ -514,8 +514,6 @@ def _cover_request_headers(url: str) -> dict[str, str]:
         hdrs["Referer"] = "https://music.163.com/"
     elif host.endswith("kuwo.cn"):
         hdrs["Referer"] = "https://www.kuwo.cn/"
-    elif "cnhifi" in host or "cnhires" in host:
-        hdrs["Referer"] = "https://www.cnhifi.com/"
     return hdrs
 
 

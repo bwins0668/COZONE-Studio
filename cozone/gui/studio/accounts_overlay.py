@@ -141,14 +141,9 @@ def _probe_dpapi_account_store(path: Path, *, kind: str) -> tuple[str, str]:
             return ("read_only", "只读") if read_only else ("ok", "")
         if len(raw) > 256 * 1024:
             return ("decrypt_failed", "凭据文件超出安全大小上限")
-        if kind == "cnhifi":
-            from ...core.cnhifi_account import _CnhifiSecrets
+        from ...core.zlib_account import _Secrets
 
-            plain = _CnhifiSecrets().unprotect(raw.decode("ascii")).decode("utf-8")
-        else:
-            from ...core.zlib_account import _ZlibSecrets
-
-            plain = _ZlibSecrets().unprotect(raw.decode("ascii")).decode("utf-8")
+        plain = _Secrets().unprotect(raw.decode("ascii")).decode("utf-8")
         data = json.loads(plain)
         if not isinstance(data, dict):
             return ("decrypt_failed", "凭据结构无效")
@@ -259,20 +254,12 @@ class AccountsDialog(QDialog):
             self,
         )
         self._header_buttons: list[QPushButton] = []
-        if self._focus_platform == "cnhifi":
-            self.cnhifi_quick_btn = QPushButton("登录 CNHiFi 会员…", self)
-            self.cnhifi_quick_btn.setProperty("tier", "primary")
-            self.cnhifi_quick_btn.setCursor(Qt.PointingHandCursor)
-            self.cnhifi_quick_btn.clicked.connect(self._open_cnhifi_login)
-            self._header.add_action(self.cnhifi_quick_btn)
-            self._header_buttons.append(self.cnhifi_quick_btn)
 
         self.ext_members_btn = QPushButton("扩展会员", self)
         self.ext_members_btn.setProperty("pill", True)
         self.ext_members_btn.setCursor(Qt.PointingHandCursor)
         self.ext_members_btn.setToolTip("管理独立站点会员凭据")
         ext_menu = QMenu(self.ext_members_btn)
-        ext_menu.addAction("CNHiFi Hi-Res 会员…", self._open_cnhifi_login)
         ext_menu.addAction("Z-Library 书库账号…", self._open_zlib_login)
         self.ext_members_btn.setMenu(ext_menu)
         self._header.add_action(self.ext_members_btn)
@@ -625,7 +612,6 @@ class AccountsDialog(QDialog):
             issues.append(("err", "解压密码库校验异常；原始文件已保留，请检查权限或备份后重新配置。"))
 
         for fname, label, kind in (
-            ("cnhifi_account.bin", "CNHiFi 会员", "cnhifi"),
             ("zlib_account.bin", "Z-Library", "zlib"),
         ):
             st, _ = _probe_dpapi_account_store(base / fname, kind=kind)
@@ -1023,15 +1009,6 @@ class AccountsDialog(QDialog):
         from ..zlib_login_dialog import ZlibLoginDialog
 
         dlg = ZlibLoginDialog(self, proxy=self._host.s.proxy_for("sites"))
-        dlg.exec()
-        dlg.deleteLater()
-        self.refresh()
-
-    def _open_cnhifi_login(self) -> None:
-        from ..cnhifi_login_dialog import CnhifiLoginDialog
-
-        dlg = CnhifiLoginDialog(self, proxy=self._host.s.proxy_for("sites"))
-        dlg.changed.connect(self.credentials_changed)
         dlg.exec()
         dlg.deleteLater()
         self.refresh()

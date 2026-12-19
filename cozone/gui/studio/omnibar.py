@@ -83,28 +83,7 @@ def _scaled_mono_font(widget: QWidget, ratio: float = 0.90, *, bold: bool = Fals
         base_pt = 9.5 * max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
     return mono_font(round(max(7.8, base_pt * ratio), 2), bold=bold)
 
-_CNHIFI_DOMAIN_MARKERS: tuple[str, ...] = (
-    "www.cnhifi.com",
-    "cnhifi.com",
-    "hr.cnhifi.net",
-    "hires.cnhifi.net",
-    "cnhifi.net",
-    "cnhires.com",
-)
-_CNHIFI_HOSTS: frozenset[str] = frozenset({
-    "www.cnhifi.com",
-    "cnhifi.com",
-    "hr.cnhifi.net",
-    "hires.cnhifi.net",
-    "www.cnhifi.net",
-    "cnhifi.net",
-    "cnhires.com",
-    "www.cnhires.com",
-})
 _MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
-    *_CNHIFI_DOMAIN_MARKERS,
-    "cnhires",
-    "cnhifi",
     "y.qq.com",
     "music.163.com",
     "kugou.com",
@@ -123,7 +102,7 @@ _MUSIC_AUDIO_MARKERS: tuple[str, ...] = (
     ".ape",
 )
 _RAW_PLAYBACK_ERROR_RE = re.compile(
-    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|CnhifiAccountError|"
+    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|"
     r"RuntimeError|ValueError|OSError|TimeoutError|ConnectionError)\s*:",
     re.IGNORECASE,
 )
@@ -134,43 +113,6 @@ _FAILED_PLAYBACK_TEXT_RE = re.compile(
 _STALE_PLAYING_SEG_RE = re.compile(
     r"(?:^|\s*[·|]\s*)(?:♪\s*)?(?:正在播放|播放中)(?=$|\s*[·|]\s*)"
 )
-
-
-def is_cnhifi_url(text: str) -> bool:
-    """Return True if *text* contains an official CNHiFi / CNHiRes mirror URL."""
-    raw = str(text or "").strip()
-    if not raw:
-        return False
-    low = raw.lower()
-    if not any(m in low for m in _CNHIFI_DOMAIN_MARKERS):
-        return False
-    urls = re.findall(r"https?://[^\s<>\"'\]\)]+", raw, flags=re.IGNORECASE)
-    if urls:
-        for u in urls:
-            try:
-                host = (urlsplit(u).hostname or "").strip().lower()
-            except ValueError:
-                host = ""
-            if host in _CNHIFI_HOSTS:
-                return True
-        return False
-    for tok in re.split(r"[\s,;，；]+", low):
-        cand = tok.strip("()[]<>\"'：: ")
-        if not cand:
-            continue
-        for sep in ("：", ":"):
-            if sep in cand and not cand.startswith(("http:", "https:")):
-                prefix, rest = cand.split(sep, 1)
-                if any(m in rest for m in _CNHIFI_DOMAIN_MARKERS):
-                    cand = rest.strip()
-                    break
-        try:
-            host = (urlsplit(f"https://{cand}").hostname or "").strip().lower()
-        except ValueError:
-            host = cand.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-        if host in _CNHIFI_HOSTS:
-            return True
-    return False
 
 
 def _has_raw_playback_error(text: str) -> bool:
@@ -242,7 +184,7 @@ def is_music_url(text: str) -> bool:
     low = str(text or "").strip().lower()
     if not low:
         return False
-    return is_cnhifi_url(low) or any(m in low for m in _MUSIC_DOMAIN_MARKERS) or any(m in low for m in _MUSIC_AUDIO_MARKERS)
+    return any(m in low for m in _MUSIC_DOMAIN_MARKERS) or any(m in low for m in _MUSIC_AUDIO_MARKERS)
 
 
 def _is_music_route_target(text: str, cands) -> bool:
@@ -252,7 +194,7 @@ def _is_music_route_target(text: str, cands) -> bool:
     if any(getattr(c, "platform", "") in ALL_NETDISK_SET or getattr(c, "platform", "") == "bt" for c in (cands or ())):
         return False
     has_url = low.startswith(("http://", "https://")) or "http://" in low or "https://" in low
-    has_music_domain = is_cnhifi_url(low) or any(m in low for m in _MUSIC_DOMAIN_MARKERS)
+    has_music_domain = any(m in low for m in _MUSIC_DOMAIN_MARKERS)
     return has_url or has_music_domain
 
 
@@ -265,7 +207,7 @@ class IntentPopover(QFrame):
     netdisk_discover_requested = Signal(str)  # keyword -> Discover Hub Netdisk tab
     discover_all_requested = Signal(str) # keyword -> Federated 4-tab search
     scrape_web_requested = Signal(str)   # webpage URL -> batch scrape netdisk/magnet shares
-    music_open_requested = Signal(str)   # CNHiFi / Music URL -> open directly in Music / CNHiFi
+    music_open_requested = Signal(str)   # Music URL -> open directly in Music Downloader
     resume_requested = Signal(object)    # ResumeEntry -> instant cross-workspace resume
 
     def __init__(self, host: QWidget, anchor: QWidget):
@@ -388,12 +330,12 @@ class IntentPopover(QFrame):
         self.scrape_web_btn.hide()
         bottom.addWidget(self.scrape_web_btn)
 
-        self.open_music_btn = QPushButton("在音乐 / CNHiFi 打开", self)
+        self.open_music_btn = QPushButton("在音乐下载器打开", self)
         self.open_music_btn.setProperty("tier", "primary")
         self.open_music_btn.setFocusPolicy(Qt.StrongFocus)
-        self.open_music_btn.setAccessibleName("在音乐或CNHiFi打开")
+        self.open_music_btn.setAccessibleName("在音乐下载器打开")
         self.open_music_btn.setCursor(Qt.PointingHandCursor)
-        self.open_music_btn.setToolTip("在音乐或 CNHiFi 打开")
+        self.open_music_btn.setToolTip("在音乐下载器打开并解析")
         self.open_music_btn.clicked.connect(
             lambda: (self.dismiss(), self.music_open_requested.emit(self._raw))
         )
@@ -961,32 +903,18 @@ class IntentPopover(QFrame):
         count = int(info.get("count", 0))
         plats = list(info.get("platforms") or ())
         if count == 0:
-            if is_cnhifi_url(self._raw):
-                self.avatar.set_platform("unknown", "音")
-                self.title_lbl.setText("识别到 CNHiFi 母带")
-                self.kind_badge.set_badge("音乐 / CNHiFi", "ok")
-                self.path_lbl.setText(f"链接：{self._raw[:80]}")
-                self.pwd_edit.hide()
-                self.login_hint_btn.hide()
-                self.scrape_web_btn.hide()
-                self.open_music_btn.show()
-                self.discover_netdisk_btn.hide()
-                self.discover_btn.hide()
-                self.discover_all_btn.hide()
-                self.submit_btn.hide()
-            else:
-                self.avatar.set_platform("unknown", "搜")
-                self.title_lbl.setText("未找到链接，可搜索关键词")
-                self.kind_badge.set_badge(f"{len(ALL_NETDISK_SET)}大网盘 / 磁力 / 电子书", "muted")
-                self.path_lbl.setText(f"关键词：{self._raw[:80]}")
-                self.pwd_edit.hide()
-                self.login_hint_btn.hide()
-                self.scrape_web_btn.hide()
-                self.open_music_btn.hide()
-                self.discover_netdisk_btn.show()
-                self.discover_btn.show()
-                self.discover_all_btn.show()
-                self.submit_btn.hide()
+            self.avatar.set_platform("unknown", "搜")
+            self.title_lbl.setText("未找到链接，可搜索关键词")
+            self.kind_badge.set_badge(f"{len(ALL_NETDISK_SET)}大网盘 / 磁力 / 电子书", "muted")
+            self.path_lbl.setText(f"关键词：{self._raw[:80]}")
+            self.pwd_edit.hide()
+            self.login_hint_btn.hide()
+            self.scrape_web_btn.hide()
+            self.open_music_btn.hide()
+            self.discover_netdisk_btn.show()
+            self.discover_btn.show()
+            self.discover_all_btn.show()
+            self.submit_btn.hide()
         else:
             self.discover_netdisk_btn.hide()
             self.discover_all_btn.hide()
@@ -1004,12 +932,11 @@ class IntentPopover(QFrame):
             self._scrape_target = scrape_cand
             self.scrape_web_btn.setVisible(bool(scrape_cand))
             music_target = _is_music_route_target(self._raw, cands)
-            cnhifi_target = music_target and is_cnhifi_url(self._raw)
             self.open_music_btn.setVisible(music_target)
             self.submit_btn.setProperty("tier", "secondary" if music_target else "primary")
             self.submit_btn.style().unpolish(self.submit_btn)
             self.submit_btn.style().polish(self.submit_btn)
-            label = "CNHiFi 母带" if cnhifi_target and not PF.is_known(p0) else _friendly_platform_label(p0)
+            label = _friendly_platform_label(p0)
             short = PF.short(p0) if PF.is_known(p0) else ("音" if music_target else "网")
             self.avatar.set_platform(p0, short)
             if len(plats) > 1 or count > 1:
@@ -1020,7 +947,7 @@ class IntentPopover(QFrame):
             else:
                 self.title_lbl.setText(f"识别到 {label}")
                 badge_txt = (
-                    "音乐 / CNHiFi"
+                    "音乐下载"
                     if music_target
                     else ("BT / 磁力" if p0 == "bt" else ("自动还原链接" if info.get("restored_count") else "链接就绪"))
                 )
@@ -1296,7 +1223,7 @@ class WorkspaceSwitcherPopover(QFrame):
     _MODULES: tuple[tuple[str, str, str, str, str], ...] = (
         ("cinema", "影院", "film", "豆瓣热榜、新番和在线播放", "Ctrl+Shift+1"),
         ("live", "直播", "tv", "电视、电台和节目表", "Ctrl+Shift+2"),
-        ("music", "音乐", "music", "搜索并多档音质下载音乐（聚合 / CNHiFi）", "Ctrl+Shift+3"),
+        ("music", "音乐", "music", "多平台聚合搜索与多档音质本地下载", "Ctrl+Shift+3"),
         ("grab", "采集", "download", "链接采集、搜索和传输", "Ctrl+Shift+4"),
         ("ebook", "电子书", "book", "在线阅读、离线书架与多格式导出", "Ctrl+Shift+5"),
     )

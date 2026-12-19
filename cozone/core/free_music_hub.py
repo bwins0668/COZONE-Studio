@@ -152,7 +152,6 @@ _SOURCE_LABELS: dict[str, str] = {
     "mg": "咪咕音乐",
     "tidal": "TIDAL Hi-Res",
     "qobuz": "Qobuz Hi-Res",
-    "cnhifi": "CNHiFi 母带",
     "meting": "Meting集群",
     "deezer": "Deezer",
     "itunes": "iTunes",
@@ -177,7 +176,6 @@ _SOURCE_RANK: dict[str, int] = {
     "kw": 2,
     "kg": 3,
     "mg": 4,
-    "cnhifi": 4,
     "tidal": 4,
     "qobuz": 4,
     "meting": 5,
@@ -4108,7 +4106,6 @@ class FreeMusicHub:
                                 track=track,
                                 quality=tier_key,
                                 stop=s,
-                                explicit_cnhifi_request=(True if allow_netdisk_probe else None),
                             )
                         ),
                         priority=spec.priority,
@@ -4214,11 +4211,7 @@ class FreeMusicHub:
             return None
         if isinstance(raw, ResolvedStream):
             return raw if _is_valid_extra_resolver_url(raw.url) else None
-        fallback_src = (
-            "cnhifi"
-            if "cnhifi" in str(resolver_name or "").lower()
-            else (_normalize_source(default_source) or "cnhifi")
-        )
+        fallback_src = _normalize_source(default_source) or "qq"
         if isinstance(raw, str):
             url = raw.strip()
             if not _is_valid_extra_resolver_url(url):
@@ -4680,7 +4673,6 @@ class FreeMusicHub:
                                 track=track,
                                 quality=tier_key,
                                 stop=s,
-                                explicit_cnhifi_request=(True if allow_netdisk_probe else None),
                             )
                         ),
                         priority=spec.priority,

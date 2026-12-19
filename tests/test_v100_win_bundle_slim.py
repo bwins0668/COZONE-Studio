@@ -494,7 +494,6 @@ def test_closure_covers_all_cli_entrypoints_dynamic_registries_and_shared_helper
         "cozone.gui.simple_collection",
         "cozone.gui.ebook_workspace",
         "cozone.gui.cookie_dialog",
-        "cozone.gui.cnhifi_login_dialog",
         "cozone.gui.bt_files_dialog",
         "cozone.gui.viewer_media",
         "cozone.gui.qthreads",

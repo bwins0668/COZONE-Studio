@@ -251,10 +251,6 @@ def worker_headers(policy, current):
         from .zlib_account import worker_headers as _zlib_headers
 
         return _zlib_headers(policy, current)
-    if policy["policy"] == "cnhifi":
-        from .cnhifi_account import worker_headers as _cnhifi_headers
-
-        return _cnhifi_headers(policy, current)
     _need(current == policy["url"], "公开来源拒绝跨端点或跨域重定向")
     if policy["policy"] == "netease_public":
         return {"User-Agent": f"COZONE/{__version__}", "Referer": "https://music.163.com/",
@@ -276,11 +272,6 @@ def worker_response(policy, response, current):
 
         _zlib_response(policy, response, current)
         return
-    if policy["policy"] == "cnhifi":
-        from .cnhifi_account import worker_response as _cnhifi_response
-
-        _cnhifi_response(policy, response, current)
-        return
     if policy["policy"] == "bilibili":
         policy["state"] = _merge_cookies(policy["state"], response, current)
 
@@ -290,10 +281,6 @@ def worker_result(policy, body):
         from .zlib_account import worker_result as _zlib_result
 
         return _zlib_result(policy, body)
-    if policy["policy"] == "cnhifi":
-        from .cnhifi_account import worker_result as _cnhifi_result
-
-        return _cnhifi_result(policy, body)
     state = policy["state"]
     if policy["policy"] == "bilibili" and policy["endpoint"] == "fingerprint":
         try:

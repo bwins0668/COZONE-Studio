@@ -118,7 +118,6 @@ def _total(options):
 
 
 class MusicWorkspace(SimpleCollectionWorkspace):
-    cnhifi_account_requested = Signal()
     netdisk_handoff_requested = Signal(object, object, bool)  # item, DownloadOption, pick_files
     netdisk_lossless_search_requested = Signal(str)  # keyword -> 15-netdisk lossless search
     KIND = 'music'
@@ -137,7 +136,7 @@ class MusicWorkspace(SimpleCollectionWorkspace):
                    '改编', '钢琴', '钢琴版', '吉他', '教学', '铃声', '片段', '试听', 'ktv', '合集', '串烧',
                    '小时', '纯音乐', 'reaction', '弹唱', '指弹', '倍速', '降调', '升调', '童声', '童声版',
                    '翻自', '翻奏', '原唱', '深情版', '治愈版', '合唱版', '0.8x', '1.2x', '片段版')
-    _SOURCE_ORDER = {'cnhifi_music': 0, 'qing_kg': 0, 'qing_tx': 0, 'qing_wy': 1, 'qing_kw': 2,
+    _SOURCE_ORDER = {'qing_kg': 0, 'qing_tx': 0, 'qing_wy': 1, 'qing_kw': 2,
                      'netease_music': 3, 'bilibili_music': 4}
 
     def _row_values(self, item, provider_name):
@@ -263,10 +262,6 @@ class MusicWorkspace(SimpleCollectionWorkspace):
         self.netdisk_lossless_btn.setToolTip('搜索网盘中的无损原盘')
         self.netdisk_lossless_btn.clicked.connect(self._trigger_netdisk_lossless_search)
         fav_row.addWidget(self.netdisk_lossless_btn)
-        self.cnhifi_account_button = QPushButton('CNHiFi 账号', bar)
-        self.cnhifi_account_button.setObjectName('musicCnhifiAccount')
-        self.cnhifi_account_button.clicked.connect(lambda: self.cnhifi_account_requested.emit())
-        fav_row.addWidget(self.cnhifi_account_button)
         layout.addLayout(fav_row)
 
         self._playlist_drawer = QWidget(bar)
@@ -323,7 +318,6 @@ class MusicWorkspace(SimpleCollectionWorkspace):
                 self.playlist_back,
                 self.favorites_button,
                 self.favorite_save_button,
-                self.cnhifi_account_button,
                 self.select_all_button,
             ):
                 b.setProperty('pill', True)
@@ -963,33 +957,13 @@ class MusicWorkspace(SimpleCollectionWorkspace):
         super().close_workspace()
 
     def refresh_account_button(self):
-        button = getattr(self, 'cnhifi_account_button', None)
-        if button is None:
-            return
-        from ..core import cnhifi_account
-
-        account = cnhifi_account.active_account()
-        logged = account is not None and account.logged_in
-        cd = account.cooldown_remaining if account is not None else 0.0
-        if logged and cd > 0:
-            button.setText('CNHiFi 冷却保护中')
-        elif logged:
-            vip = account.vip_level or 'VIP'
-            button.setText(f'CNHiFi 已登录 ({vip[:12]})')
-        else:
-            button.setText('CNHiFi 账号')
-        button.setToolTip(
-            f'已登录：{account.account_label or "VIP 账号"}（串行限速）。管理账号或核验 VIP。'
-            if logged
-            else '登录本人 VIP 账号，网盘下载自动限速。'
-        )
+        return None
 
     @staticmethod
     def _is_netdisk_option(option) -> bool:
         return (
             getattr(option, 'format', '') == 'netdisk'
             or getattr(option, 'mime', '') == 'application/x-cozone-netdisk'
-            or 'cnhifi:netdisk' in getattr(option, 'evidence', ())
         )
 
     def _enqueue(self, item, choice):

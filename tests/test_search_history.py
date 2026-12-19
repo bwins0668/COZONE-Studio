@@ -293,18 +293,8 @@ def test_music_and_cnhifi_search_history_integration(qapp: QApplication, tmp_pat
         page._on_search_clicked()
         assert shared_search_history_store().list_recent("music") == ["周杰伦"]
 
-        # CNHiFi search records keywords and skips CNHiFi URLs
-        page.set_source("cnhifi")
-        page.search_input.setText("贝多芬交响曲")
-        page._on_search_clicked()
-        page.search_input.setText(_mk_url("https", "www.cnhifi.com", "/show/?id=42"))
-        page._on_search_clicked()
-        assert shared_search_history_store().list_recent("cnhifi") == ["贝多芬交响曲"]
-
         shared_search_history_store().clear("music")
-        shared_search_history_store().clear("cnhifi")
         assert shared_search_history_store().list_recent("music") == []
-        assert shared_search_history_store().list_recent("cnhifi") == []
     finally:
         page.shutdown()
         page.close()

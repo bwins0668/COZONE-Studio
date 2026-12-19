@@ -50,7 +50,6 @@ ALL_PAGES: tuple[str, ...] = (
     "cinema",
     "live",
     "music",
-    "cnhifi",
     "ebook_discover",
     "ebook_shelf",
     "ebook_reader_reflow",
@@ -2040,7 +2039,6 @@ def _navigate_to_page(win: Any, app: QApplication, page_key: str) -> QWidget:
         "cinema": "cinema_discover",
         "live": "live_home",
         "music": "music_discover",
-        "cnhifi": "music_cnhifi",
         "ebook_discover": "ebook_discover",
         "ebook_shelf": "ebook_shelf",
         "ebook_reader_reflow": "ebook_reader",
@@ -2856,7 +2854,7 @@ def run_visual_audit(
             # Audit ALL 4 responsive window sizes across representative multi-density pages
             size_pages = [
                 p
-                for p in ("capture", "transfers", "discover", "cinema", "live", "music", "cnhifi", "ebook_shelf", "ebook_sources", "control")
+                for p in ("capture", "transfers", "discover", "cinema", "live", "music", "ebook_shelf", "ebook_sources", "control")
                 if p in main_pages_list
             ] or main_pages_list[:4]
             studio_theme.apply(primary_theme, reduced_motion=True, motion_feel="reduced", app=qapp)

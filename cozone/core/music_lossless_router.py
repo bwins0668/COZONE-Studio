@@ -30,7 +30,6 @@ from urllib.parse import urlsplit
 MIN_FULL_TRACK_BYTES: int = 1_200_000
 
 _NETDISK_RESOLVER_NAME_TOKENS: tuple[str, ...] = (
-    "cnhifi_direct_master",
     "direct_master",
     "netdisk",
     "baidu",
@@ -39,10 +38,7 @@ _NETDISK_RESOLVER_NAME_TOKENS: tuple[str, ...] = (
     "115",
     "aliyun",
 )
-_NETDISK_RESOLVER_MODULE_TOKENS: tuple[str, ...] = (
-    "cnhifi_direct_bridge",
-    "music_stream_bridge",
-)
+_NETDISK_RESOLVER_MODULE_TOKENS: tuple[str, ...] = ()
 
 LOSSLESS_TIER_ORDER: tuple[str, ...] = (
     "dsd_master",
@@ -203,17 +199,14 @@ def is_rejected_trial_stream(stream: Any, *, min_bytes: int | None = None) -> bo
 
 
 def is_netdisk_probe_resolver(name: str, fn: Callable[..., Any] | None = None) -> bool:
-    """Return True when an extra resolver probes netdisk providers (Baidu/Quark/115/CNHiFi bridge)."""
+    """Return True when an extra resolver probes netdisk providers (Baidu/Quark/115)."""
     if fn is not None:
         for attr in ("_is_netdisk_probe", "is_netdisk_probe"):
             flag = getattr(fn, attr, None)
             if isinstance(flag, bool):
                 return flag
         mod = str(getattr(fn, "__module__", "") or "").lower()
-        qname = str(getattr(fn, "__qualname__", "") or "").lower()
         if any(tok in mod for tok in _NETDISK_RESOLVER_MODULE_TOKENS):
-            return True
-        if "cnhifidirectmasterbridge" in qname:
             return True
     low_name = str(name or "").strip().lower()
     return any(tok in low_name for tok in _NETDISK_RESOLVER_NAME_TOKENS)
@@ -260,7 +253,6 @@ def invoke_resolver_callable(
     track: Any = None,
     quality: str = "lossless",
     stop: Callable[[], bool] | None = None,
-    explicit_cnhifi_request: bool | None = None,
 ) -> Any:
     """Adaptively invoke a cluster or extra lossless resolver callback across common signatures."""
     try:
@@ -312,8 +304,6 @@ def invoke_resolver_callable(
                     kwargs["stop"] = stop
             elif "cancel" in kw_names:
                 kwargs["cancel"] = stop
-        if explicit_cnhifi_request is not None and "explicit_cnhifi_request" in kw_names:
-            kwargs["explicit_cnhifi_request"] = bool(explicit_cnhifi_request)
         return fn(*args, **kwargs)
 
     # Candidate callable (no track argument; takes () or (stop) or (stop=...)/(cancel=...))

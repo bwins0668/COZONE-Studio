@@ -721,7 +721,7 @@ def default_automation_presets() -> tuple[AutomationRule, ...]:
             enabled=False,
             platforms=("baidu", "quark", "uc", "aliyun", "pan123", "lanzou", "ctfile"),
             file_kinds=("archive", "audio"),
-            keyword_regex=r"(flac|wav|dsd|dsf|dff|hi-?res|24bit|96khz|无损|cnhifi)",
+            keyword_regex=r"(flac|wav|dsd|dsf|dff|hi-?res|24bit|96khz|无损)",
             actions=("auto_unpack", "categorize_move", "notify"),
         ),
     )

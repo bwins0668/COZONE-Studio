@@ -49,7 +49,7 @@ from .motion import (
     motion_enabled,
     sync_window_motion_policy,
 )
-from .omnibar import OmniBar, _has_raw_playback_error, is_cnhifi_url
+from .omnibar import OmniBar, _has_raw_playback_error
 from .theme import apply_windows_titlebar, format_shortcut_display, mono_font, studio_theme
 from .widgets import (
     AnimatedNavRail,
@@ -2087,8 +2087,6 @@ class StudioWindow(QMainWindow):
         pg = self._ensure_music_page()
         if pg is None:
             return
-        if is_cnhifi_url(text) and hasattr(pg, "set_source"):
-            pg.set_source("cnhifi")
         if hasattr(pg, "search_keyword"):
             pg.search_keyword(text)
 
@@ -3394,14 +3392,6 @@ class StudioWindow(QMainWindow):
             self._search_in_live(kw)
         elif sc == "music":
             self._search_in_music(kw)
-        elif sc == "cnhifi":
-            self.switch_workspace("music", target_page="music_discover")
-            pm = self._ensure_music_page()
-            if pm is not None:
-                if hasattr(pm, "set_source"):
-                    pm.set_source("cnhifi")
-                if hasattr(pm, "search_keyword"):
-                    pm.search_keyword(kw)
         elif sc == "ebook":
             self.switch_workspace("ebook", target_page="ebook_discover")
             self.page_ebook.search_books(kw)
@@ -3581,12 +3571,6 @@ class StudioWindow(QMainWindow):
             self._page_discover.refresh_contexts(reload_sources=False)
         if self._page_sniff is not None:
             self._page_sniff.refresh_proxy()
-        pm = getattr(self, "page_music", None)
-        if pm is not None and hasattr(pm, "_refresh_cnhifi_account_badge"):
-            try:
-                pm._refresh_cnhifi_account_badge()
-            except Exception:
-                pass
         self._disk_sample_at = 0.0
         if not self._rail_collapsed:
             self._refresh_disk_bar()
@@ -3807,8 +3791,7 @@ class StudioWindow(QMainWindow):
             ("订阅追更", fmt("Ctrl+5"), lambda: self.switch_page("subscriptions")),
             ("作品库", fmt("Ctrl+6"), lambda: self.switch_page("library")),
             ("控制中心", fmt("Ctrl+7"), lambda: self._open_control_section_from_palette("general", "")),
-            ("音乐 · 音乐下载（聚合 / CNHiFi）", "多档音质与滚动防爆本地下载", lambda: self.switch_workspace("music", target_page="music_discover")),
-            ("音乐 · CNHiFi 滚动防爆下载", "母带专辑与网盘零爆盘直下本地", lambda: self.switch_workspace("music", target_page="music_cnhifi")),
+            ("音乐 · 音乐下载", "聚合多平台搜索与多档音质本地下载", lambda: self.switch_workspace("music", target_page="music_discover")),
             ("影院 · 追剧与历史", "追剧单与观看播放历史续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
             ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda: self.switch_workspace("live", target_page="live_fav")),
             ("直播 · 全球电视（29 分类）", "全球 175 国 7,392 个公开电视频道", lambda: self.switch_workspace("live", target_page="live_tv")),
@@ -3900,14 +3883,12 @@ class StudioWindow(QMainWindow):
                 and first_url.lower().startswith(("http://", "https://"))
                 and (".m3u8" in first_url.lower() or ".m3u" in first_url.lower())
             )
-            is_cnhifi_link = is_cnhifi_url(q_raw) or is_cnhifi_url(first_url)
             is_music_share = (
                 not has_netdisk
                 and not has_bt
                 and not has_m3u
                 and (
-                    is_cnhifi_link
-                    or any(d in low for d in ("y.qq.com", "music.163.com", "kugou.com", "kuwo.cn", "music.apple.com", "open.spotify.com", "ximalaya.com", "xiaoyuzhoufm.com"))
+                    any(d in low for d in ("y.qq.com", "music.163.com", "kugou.com", "kuwo.cn", "music.apple.com", "open.spotify.com", "ximalaya.com", "xiaoyuzhoufm.com"))
                     or (first_url.lower().startswith(("http://", "https://")) and is_music_url(first_url))
                 )
             )
@@ -3923,18 +3904,11 @@ class StudioWindow(QMainWindow):
                     lambda u=first_url: self._open_m3u_in_live(u),
                 ))
             elif is_music_share:
-                if is_cnhifi_link:
-                    out.append((
-                        "在 CNHiFi 母带专区打开专辑",
-                        "CNHiFi 母带专辑与镜像",
-                        lambda t=q_raw: self._search_in_music(t),
-                    ))
-                else:
-                    out.append((
-                        "在音乐工作区打开链接",
-                        "解析音乐 / 歌单链接",
-                        lambda t=q_raw: self._search_in_music(t),
-                    ))
+                out.append((
+                    "在音乐下载器打开链接",
+                    "解析音乐 / 歌单链接",
+                    lambda t=q_raw: self._search_in_music(t),
+                ))
             elif has_netdisk or has_bt:
                 plats = list(info.get("platforms") or ())
                 plat_txt = " · ".join(_PF.label(p) if _PF.is_known(p) else p for p in plats[:3]) or "网盘 / 磁力"
@@ -4116,8 +4090,8 @@ class StudioWindow(QMainWindow):
                 lambda kw=q_raw: self._search_in_cinema(kw),
             ))
             out.append((
-                f"在音乐 / CNHiFi 搜『{short_q}』",
-                "聚合无损音乐检索",
+                f"在音乐搜『{short_q}』",
+                "聚合多平台无损音乐下载",
                 lambda kw=q_raw: self._search_in_music(kw),
             ))
             out.append((

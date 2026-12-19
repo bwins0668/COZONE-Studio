@@ -502,7 +502,7 @@ def _open_response(request, deadline):
                     _validate_response(response, request["max_bytes"], True)
                     handed_off = True
                     return current, connection, response
-                if (public_policy["policy"] in ("zlibrary", "cnhifi")
+                if (public_policy["policy"] == "zlibrary"
                         and response.status in (301, 302, 303, 307, 308)
                         and public_policy.get("capture_redirect")):
                     # The login POST ends in a redirect; capture its Set-Cookie
@@ -519,8 +519,6 @@ def _open_response(request, deadline):
                     raise MediaTransportError("拒绝媒体HTTPS降级重定向")
                 current, redirects = redirected[0], redirects + 1
                 continue
-            if response.status in (403, 429) and public_policy is not None and public_policy.get("policy") == "cnhifi":
-                raise MediaTransportError(f"媒体返回HTTP {response.status}")
             if response.status == 429:
                 delay = _http._retry_delay(response.headers.get("Retry-After"))
                 if delay is None or delay > 3 or retries >= 1 or time.monotonic() + delay >= deadline:
@@ -730,7 +728,7 @@ def worker_main():
         ):
             raise MediaTransportError("媒体后台操作无效")
         _metadata_user_agent(request)  # strict before scope, file or network access
-        if "public_session" in request or "_public_policy" in request or "zlib_session" in request or "cnhifi_session" in request:
+        if "public_session" in request or "_public_policy" in request or "zlib_session" in request:
             # Caller-provided private context is not trusted, even if otherwise
             # shaped like a policy. The only context is freshly validated here.
             if "_public_policy" in request:
@@ -739,10 +737,6 @@ def worker_main():
                 from .zlib_account import worker_policy as zlib_worker_policy
 
                 request["_public_policy"] = zlib_worker_policy(request)
-            elif "cnhifi_session" in request:
-                from .cnhifi_account import worker_policy as cnhifi_worker_policy
-
-                request["_public_policy"] = cnhifi_worker_policy(request)
             else:
                 from .public_source_session import worker_policy
 

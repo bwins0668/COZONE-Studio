@@ -296,13 +296,6 @@ def resolve_playback(item, preference, providers, gateway, *, proxy=None, stop=N
     option = pick_stream_option(options, preference)
     if option is not None:
         return option.url, level_label('auto' if preference == 'auto' else preference)
-    if item.provider_id == 'cnhifi_music':
-        for candidate in options if isinstance(options, (tuple, list)) else ():
-            if (isinstance(candidate, DownloadOption) and not candidate.redacted and candidate.url
-                    and 'cnhifi:audition_stream' in candidate.evidence):
-                parsed = urlsplit(candidate.url)
-                if parsed.scheme in ('http', 'https') and parsed.hostname:
-                    return candidate.url, '站内试听'
     raise PlaybackError('来源没有返回可直接播放的公开音频文件')
 
 

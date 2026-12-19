@@ -130,13 +130,6 @@ _DEAD_COVER_URLS: OrderedDict[str, float] = OrderedDict()
 _DEAD_URL_TTL_S = 600.0
 _DEAD_URL_MAX = 256
 
-_CNHIFI_COOKIE_HOSTS: frozenset[str] = frozenset({
-    "hires.cnhifi.net",
-    "hr.cnhifi.net",
-    "www.cnhifi.com",
-    "cnhifi.com",
-})
-
 _KUWO_SHORT_COVER_RE = re.compile(r"^\d{2,4}/([\w/.-]{4,200}\.(?:jpg|jpeg|png|webp))$", re.IGNORECASE)
 _KUWO_SIZE_SEG_RE = re.compile(r"(/star/albumcover/)(?:70|120|240|300)/", re.IGNORECASE)
 
@@ -228,22 +221,6 @@ def _referer_for_host(host: str) -> str:
         return "https://music.163.com/"
     if h == "kuwo.cn" or h.endswith(".kuwo.cn"):
         return "https://www.kuwo.cn/"
-    if h == "cnhifi.com" or h == "www.cnhifi.com" or h.endswith(".cnhifi.com"):
-        return "https://www.cnhifi.com/"
-    if h == "hr.cnhifi.net":
-        return "https://hr.cnhifi.net/"
-    if (
-        h == "hires.cnhifi.net"
-        or h == "cnhifi.net"
-        or h.endswith(".cnhifi.net")
-        or h == "cnhires.com"
-        or h.endswith(".cnhires.com")
-        or h == "cndsd.com"
-        or h.endswith(".cndsd.com")
-    ):
-        return "https://hires.cnhifi.net/"
-    if h.endswith(".myqcloud.com") and any(tok in h for tok in ("hires", "cnhi", "cndsd")):
-        return "https://hires.cnhifi.net/"
     return ""
 
 
@@ -585,10 +562,6 @@ def _pinned_request(
         eff_referer = _referer_for_host(host) if referer is None else referer
         if eff_referer:
             req_headers["Referer"] = eff_referer
-        if _hop == 0 and cookie_header and host.lower() in _CNHIFI_COOKIE_HOSTS:
-            safe_cookie = cookie_header.replace("\r", "").replace("\n", "").strip()
-            if safe_cookie:
-                req_headers["Cookie"] = safe_cookie
         if body is not None and content_type:
             req_headers["Content-Type"] = content_type
 
@@ -1157,49 +1130,6 @@ def fetch_cover_bytes(
         failed_url=url,
     )
     return fb_bytes
-
-
-def fetch_cnhifi_cover_bytes(
-    url: str,
-    *,
-    cookie_header: str = "",
-    timeout: float = 4.5,
-    proxy: str | None = None,
-) -> bytes:
-    """Fetch a CNHiFi cover image, retrying with same-origin cookies only on ``hires.cnhifi.net``."""
-    data = fetch_cover_bytes(url, timeout=timeout, proxy=proxy)
-    if data or not cookie_header:
-        return data
-    try:
-        text = str(url or "").strip()
-        if text.startswith("//"):
-            text = "https:" + text
-        try:
-            validated = validate_public_http_url(text, resolve_dns=False)
-        except PublicHTTPURLError:
-            return b""
-        target_host = (urlsplit(validated).hostname or "").lower()
-        if target_host not in _CNHIFI_COOKIE_HOSTS:
-            return b""
-        url_hash = hashlib.sha256(validated.encode("utf-8")).hexdigest()[:32]
-        status, body, _final = _pinned_request(
-            validated,
-            method="GET",
-            accept="image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8,*/*;q=0.5",
-            accept_encoding="identity",
-            referer=_referer_for_host(target_host) or "https://hires.cnhifi.net/",
-            cookie_header=cookie_header,
-            max_bytes=MAX_COVER_BYTES,
-            timeout=timeout,
-            proxy=proxy,
-        )
-        if status != 200 or not is_valid_image_bytes(body):
-            return b""
-        _ram_cover_put(url_hash, body)
-        _disk_cover_write(url_hash, body)
-        return body
-    except Exception:
-        return b""
 
 
 def _fetch_json_pinned(
@@ -2669,7 +2599,6 @@ __all__ = [
     "clear_cover_cache",
     "compose_quad_cover_mosaic",
     "extract_dominant_ambient_rgb",
-    "fetch_cnhifi_cover_bytes",
     "fetch_cover_bytes",
     "fetch_track_cover_bytes",
     "generate_textfree_acoustic_artwork",

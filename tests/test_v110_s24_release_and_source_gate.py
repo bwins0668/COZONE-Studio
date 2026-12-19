@@ -290,7 +290,7 @@ def test_source_pool_gate_excludes_disabled_pansou_local_but_catches_enabled_loc
 def test_source_pool_gate_dynamic_audiophile_radios_and_open_comics_compat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cozone.core import cnhifi_music_provider
+    from cozone.core import free_music_hub
 
     @dataclass(frozen=True)
     class _FakeRadio:
@@ -303,7 +303,7 @@ def test_source_pool_gate_dynamic_audiophile_radios_and_open_comics_compat(
         _FakeRadio("radio_linn_jazz", "Linn Jazz Studio", "https://radio.linn.co.uk/jazz"),
         {"id": "radio_somafm_groovesalad", "title": "SomaFM Groove Salad", "url": "https://ice2.somafm.com/groovesalad-256-mp3"},
     )
-    monkeypatch.setattr(cnhifi_music_provider, "BUILTIN_AUDIOPHILE_RADIOS", fake_radios, raising=False)
+    monkeypatch.setattr(free_music_hub, "BUILTIN_AUDIOPHILE_RADIOS", fake_radios, raising=False)
     music_items = source_pool_gate.collect_music_radio_pool()
     music_ids = {it.source_id for it in music_items}
     assert {"radio_linn_jazz", "radio_somafm_groovesalad"}.issubset(music_ids)

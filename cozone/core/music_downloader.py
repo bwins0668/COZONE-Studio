@@ -1,60 +1,79 @@
-"""Minimalist, pure Music Downloader & CNHiFi Rolling Anti-Overflow Local Downloader.
+"""Pure Multi-Platform Aggregate Music Downloader for COZONE.
 
-Exposes strictly two search sources:
-1. ``aggregate`` (聚合): multi-platform lossless search + multi-tier quality download
-   (128k / 320k / FLAC / Hi-Res / Master-DSD) saved directly to the local music folder.
-2. ``cnhifi`` (CNHiFi): Hi-Res / DSD album search & rolling anti-overflow local download
-   (repurposing the rolling single-file transfer-locate-delete & remote ZIP HTTP-Range
-   extraction mechanism to save lossless files straight to local storage without
-   overflowing netdisk quota or local temp caches).
-
-Zero playback engines, zero WASAPI/DoP/DSP consoles, zero recommendation/lyric bloat.
+Focused single-purpose aggregate downloader (CNHiFi & playback engines completely removed):
+- Multi-platform parallel search (QQ / NetEase / Kugou / Kuwo / Migu / IA) with fast
+  first-wave streaming callback and direct NetEase / QQ playlist & album URL loading.
+- Selectable 5-tier audio quality download (128k / 320k / FLAC / Hi-Res / Master-DSD)
+  with transparent downgrade reporting.
+- Resilient streaming download: HTTP Range resume across transient drops, magic-byte audio
+  format verification, VIP 30s preview/HTML rejection, and automatic cross-tier /
+  cross-source fallback.
+- Pure-Python zero-dependency FLAC (Vorbis Comment + Front Cover PICTURE) and MP3
+  (ID3v2.3 UTF-16LE + APIC) metadata & cover-art auto-embedding.
+- True concurrent download queue (default 3 parallel workers) with per-task progress,
+  live speed (bytes/sec), individual cancel, retry, and smart existing-file skip.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+import inspect
 import logging
 import os
 from pathlib import Path
 import re
-import shutil
-import tempfile
+import struct
 import threading
 import time
-from typing import Callable, Iterable, Sequence
+from typing import Callable
 from urllib.parse import urlsplit
+import uuid
 
 import requests
 
-from ..engines.netdisk import pwd_from_query
-from . import archive_extract, music_stream_bridge as MSB, router
-from .cnhifi_music_provider import (
-    CnhifiMusicProvider,
-    cnhifi_item_spec_badge,
-    extract_cnhires_item_id,
-)
 from .free_music_hub import (
     FreeMusicHub,
     FreeMusicTrack,
     HIFI_QUALITY_TIERS,
     ResolvedStream,
+    _is_playlist_input,
 )
-from .audio_quality import AudioQuality
-from .hires_site_template import HiResAlbumDetail, HiResNetdiskMirror, HiResTrack
-from .music_providers import CatalogItem
+from . import music_artwork
 
 _log = logging.getLogger("cozone.music_downloader")
 
-# Strictly 2 user-facing search sources as requested: 聚合 & CNHiFi.
+# Pure single-source aggregate downloader.
 MUSIC_DOWNLOAD_SOURCES: tuple[tuple[str, str], ...] = (
     ("aggregate", "聚合"),
-    ("cnhifi", "CNHiFi"),
 )
 
-# Selectable multi-tier audio qualities for aggregation downloads.
+# Selectable multi-tier audio qualities for aggregate downloads.
 MUSIC_QUALITY_TIERS: tuple[tuple[str, str, str], ...] = HIFI_QUALITY_TIERS
 
+# Quick platform filter tabs for search results.
+AGGREGATE_PLATFORM_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("qq", "QQ音乐"),
+    ("wy", "网易云"),
+    ("kg", "酷狗"),
+    ("kw", "酷我"),
+    ("mg", "咪咕"),
+)
+
 DEFAULT_DOWNLOAD_QUALITY: str = "lossless"
+DEFAULT_CONCURRENT_DOWNLOADS: int = 3
+MAX_CONCURRENT_DOWNLOADS: int = 4
+
+_QUALITY_ORDER: tuple[str, ...] = ("standard", "exhigh", "lossless", "hires", "dsd_master")
+_QUALITY_RANK: dict[str, int] = {k: idx for idx, k in enumerate(_QUALITY_ORDER)}
+_FALLBACK_LADDER: dict[str, tuple[str, ...]] = {
+    "dsd_master": ("hires", "lossless", "exhigh", "standard"),
+    "hires": ("lossless", "exhigh", "standard"),
+    "lossless": ("exhigh", "standard"),
+    "exhigh": ("standard",),
+    "standard": (),
+}
 
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _HTML_SNIFF_PREFIXES = (
@@ -69,7 +88,24 @@ _HTML_SNIFF_PREFIXES = (
     b'{"msg":',
 )
 _MIN_VALID_AUDIO_BYTES = 16 * 1024
-_STREAM_CHUNK_BYTES = 128 * 1024
+_STREAM_CHUNK_BYTES = 32 * 1024
+_MAX_COVER_EMBED_BYTES = 2 * 1024 * 1024
+
+_KNOWN_AUDIO_EXTS: frozenset[str] = frozenset({
+    "flac",
+    "wav",
+    "mp3",
+    "m4a",
+    "aac",
+    "ogg",
+    "opus",
+    "dsf",
+    "dff",
+    "ape",
+    "wv",
+    "alac",
+    "aiff",
+})
 
 
 @dataclass(frozen=True)
@@ -77,9 +113,9 @@ class MusicSearchResult:
     source: str
     query: str
     tracks: tuple[FreeMusicTrack, ...] = ()
-    albums: tuple[CatalogItem, ...] = ()
-    spec_badges: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    source_counts: dict[str, int] = field(default_factory=dict)
+    is_playlist: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,21 +125,64 @@ class MusicDownloadResult:
     title: str
     saved_paths: tuple[Path, ...] = ()
     dest_dir: Path | None = None
+    requested_quality: str = ""
+    actual_quality: str = ""
     quality_label: str = ""
     codec: str = ""
     source_label: str = ""
     total_bytes: int = 0
-    rolling_used: bool = False
+    elapsed_s: float = 0.0
+    avg_speed_bps: float = 0.0
+    downgraded: bool = False
+    tagged: bool = False
     skipped_existing: int = 0
     error: str = ""
-    login_hint: str = ""
     cancelled: bool = False
 
 
-def normalize_source(raw: str | None) -> str:
-    val = str(raw or "").strip().lower()
-    if val in ("cnhifi", "hifi", "music_cnhifi", "music_sources"):
-        return "cnhifi"
+@dataclass(frozen=True)
+class DownloadTaskSnapshot:
+    task_id: str
+    track: FreeMusicTrack
+    requested_quality: str
+    state: str  # queued | resolving | downloading | tagging | done | skipped | failed | cancelled
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    stage_text: str = ""
+    result: MusicDownloadResult | None = None
+
+    @property
+    def progress_pct(self) -> int:
+        if self.state in ("done", "skipped"):
+            return 100
+        if self.total_bytes > 0:
+            return max(0, min(99, int(self.downloaded_bytes * 100 / self.total_bytes)))
+        return 0
+
+
+@dataclass(frozen=True)
+class QueueSummary:
+    active: int = 0
+    queued: int = 0
+    done: int = 0
+    skipped: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    total_speed_bps: float = 0.0
+    total_bytes_done: int = 0
+    total_bytes_known: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.active + self.queued + self.done + self.skipped + self.failed + self.cancelled
+
+    @property
+    def finished(self) -> int:
+        return self.done + self.skipped + self.failed + self.cancelled
+
+
+def normalize_source(_raw: str | None = None) -> str:
     return "aggregate"
 
 
@@ -111,6 +190,10 @@ def normalize_quality(raw: str | None) -> str:
     val = str(raw or "").strip().lower()
     valid = {tier[0] for tier in MUSIC_QUALITY_TIERS}
     return val if val in valid else DEFAULT_DOWNLOAD_QUALITY
+
+
+def quality_rank(quality: str) -> int:
+    return _QUALITY_RANK.get(normalize_quality(quality), 2)
 
 
 def quality_label(quality: str) -> str:
@@ -129,6 +212,39 @@ def quality_short_badge(quality: str) -> str:
     return "FLAC"
 
 
+def is_playlist_or_album_query(query: str) -> bool:
+    return bool(_is_playlist_input(str(query or "").strip()))
+
+
+def format_bytes(size: int | float) -> str:
+    val = max(0.0, float(size or 0))
+    if val < 1024:
+        return f"{int(val)} B"
+    if val < 1024 * 1024:
+        return f"{val / 1024:.1f} KB"
+    if val < 1024 * 1024 * 1024:
+        return f"{val / (1024 * 1024):.1f} MB"
+    return f"{val / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_speed(bps: float) -> str:
+    val = max(0.0, float(bps or 0.0))
+    if val < 1024:
+        return f"{int(val)} B/s"
+    if val < 1024 * 1024:
+        return f"{val / 1024:.0f} KB/s"
+    return f"{val / (1024 * 1024):.1f} MB/s"
+
+
+def format_duration(seconds: int | float) -> str:
+    sec = max(0, int(seconds or 0))
+    if sec <= 0:
+        return "--:--"
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
 def sanitize_filename(name: str, *, fallback: str = "audio", max_len: int = 120) -> str:
     clean = _UNSAFE_FILENAME_RE.sub("_", str(name or "").strip())
     clean = re.sub(r"\s+", " ", clean).strip(" .")
@@ -140,7 +256,7 @@ def sanitize_filename(name: str, *, fallback: str = "audio", max_len: int = 120)
 
 
 def default_music_download_dir(settings=None) -> Path:
-    """Resolve user's music download directory cleanly without touching user settings."""
+    """Resolve user's music download directory cleanly without mutating user settings."""
     if settings is not None:
         custom = str(getattr(settings, "music_download_dir", "") or "").strip()
         if custom:
@@ -167,29 +283,50 @@ def _check_stopped(stop) -> None:
         raise InterruptedError("下载已取消")
 
 
-def _infer_audio_extension(codec: str, url: str, content_type: str = "") -> str:
+def _sniff_audio_magic(head: bytes) -> str:
+    """Detect real audio container from magic bytes so mislabeled CDNs still save cleanly."""
+    if not head or len(head) < 4:
+        return ""
+    if head.startswith(b"fLaC"):
+        return "flac"
+    if head.startswith(b"ID3"):
+        return "mp3"
+    if head.startswith(b"OggS"):
+        return "ogg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        return "m4a"
+    if head.startswith(b"DSD "):
+        return "dsf"
+    if head.startswith(b"FRM8"):
+        return "dff"
+    if head.startswith(b"MAC "):
+        return "ape"
+    if head.startswith(b"wvpk"):
+        return "wv"
+    if len(head) >= 12 and head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return "aiff"
+    # Raw MPEG ADTS / MP3 frame sync (0xFFEx / 0xFFFx)
+    if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        layer = (head[1] >> 1) & 0x03
+        if layer == 0:
+            return "aac"
+        return "mp3"
+    return ""
+
+
+def _infer_audio_extension(codec: str, url: str, content_type: str = "", magic_head: bytes = b"") -> str:
+    sniffed = _sniff_audio_magic(magic_head)
+    if sniffed in _KNOWN_AUDIO_EXTS:
+        return sniffed
     c = str(codec or "").strip().lower().lstrip(".")
-    known = {
-        "flac",
-        "wav",
-        "mp3",
-        "m4a",
-        "aac",
-        "ogg",
-        "opus",
-        "dsf",
-        "dff",
-        "ape",
-        "wv",
-        "alac",
-        "aiff",
-    }
-    if c in known:
+    if c in _KNOWN_AUDIO_EXTS:
         return "m4a" if c == "alac" else c
     if c in ("mpeg", "mpga"):
         return "mp3"
     path_ext = Path(urlsplit(str(url or "")).path).suffix.lower().lstrip(".")
-    if path_ext in known:
+    if path_ext in _KNOWN_AUDIO_EXTS:
         return path_ext
     ct = str(content_type or "").lower()
     if "flac" in ct:
@@ -225,14 +362,82 @@ def _unique_dest_path(dest_dir: Path, stem: str, ext: str) -> Path:
     return dest_dir / f"{stem}_{int(time.time())}.{clean_ext}"
 
 
-def _build_track_filename(track: FreeMusicTrack, stream: ResolvedStream, content_type: str = "") -> tuple[str, str]:
+def _track_target_dir(dest_dir: Path, track: FreeMusicTrack, *, organize_by_artist: bool) -> Path:
+    base = Path(dest_dir)
+    if not organize_by_artist:
+        return base
+    artist = sanitize_filename(track.artist, fallback="未知歌手", max_len=48)
+    return base / artist
+
+
+def _build_track_filename(
+    track: FreeMusicTrack,
+    stream: ResolvedStream,
+    content_type: str = "",
+    magic_head: bytes = b"",
+) -> tuple[str, str]:
     artist = sanitize_filename(track.artist, fallback="", max_len=48)
     title = sanitize_filename(track.title, fallback="track", max_len=72)
-    ext = _infer_audio_extension(stream.codec, stream.url, content_type)
-    badge = sanitize_filename(stream.badge_text or quality_short_badge(stream.actual_quality), fallback="", max_len=24)
+    ext = _infer_audio_extension(stream.codec, stream.url, content_type, magic_head=magic_head)
+    badge = sanitize_filename(
+        stream.badge_text or quality_short_badge(stream.actual_quality),
+        fallback="",
+        max_len=24,
+    )
     base = f"{artist} - {title}" if artist else title
     stem = f"{base} [{badge}]" if badge else base
     return sanitize_filename(stem, fallback=title, max_len=140), ext
+
+
+def _find_existing_track_file(
+    target_dir: Path,
+    track: FreeMusicTrack,
+    requested_quality: str,
+) -> Path | None:
+    """Locate an already-downloaded valid audio file matching this track & tier."""
+    if not target_dir.exists() or not target_dir.is_dir():
+        return None
+    artist = sanitize_filename(track.artist, fallback="", max_len=48)
+    title = sanitize_filename(track.title, fallback="track", max_len=72)
+    base = f"{artist} - {title}" if artist else title
+    req_badge = sanitize_filename(quality_short_badge(requested_quality), fallback="", max_len=24)
+
+    candidate_stems: list[str] = []
+    if req_badge:
+        candidate_stems.append(sanitize_filename(f"{base} [{req_badge}]", fallback=title, max_len=140))
+    candidate_stems.append(sanitize_filename(base, fallback=title, max_len=140))
+
+    preferred_exts = ("flac", "wav", "dsf", "dff", "m4a", "mp3", "ogg", "opus")
+    for stem in candidate_stems:
+        for ext in preferred_exts:
+            cand = target_dir / f"{stem}.{ext}"
+            try:
+                if cand.is_file() and cand.stat().st_size >= _MIN_VALID_AUDIO_BYTES:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _emit_progress(cb: Callable | None, downloaded: int, total: int, speed_bps: float) -> None:
+    if not callable(cb):
+        return
+    try:
+        params = inspect.signature(cb).parameters
+        positional = [
+            p for p in params.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_var = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+        if has_var or len(positional) >= 3:
+            cb(downloaded, total, speed_bps)
+        else:
+            cb(downloaded, total)
+    except Exception:  # noqa: BLE001
+        try:
+            cb(downloaded, total)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _stream_url_to_file(
@@ -242,15 +447,16 @@ def _stream_url_to_file(
     headers: dict[str, str] | None = None,
     proxy: str | None = None,
     stop=None,
-    on_progress: Callable[[int, int], None] | None = None,
+    on_progress: Callable | None = None,
     http_session: requests.Session | None = None,
     timeout: float = 25.0,
     min_bytes: int = _MIN_VALID_AUDIO_BYTES,
-) -> tuple[int, str]:
-    """Stream *url* atomically to *dest_path* via a sibling ``.part`` file."""
+    max_retries: int = 3,
+) -> tuple[int, str, bytes]:
+    """Stream *url* atomically to *dest_path* with HTTP Range resume & real-time speed."""
     _check_stopped(stop)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dest_path.with_name(f".{dest_path.name}.part")
+    part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
     own_sess = http_session is None
     sess = http_session if http_session is not None else requests.Session()
     if own_sess:
@@ -258,51 +464,115 @@ def _stream_url_to_file(
         if proxy:
             sess.proxies = {"http": proxy, "https": proxy}
 
-    req_headers = {
+    base_headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept": "*/*",
     }
     if headers:
-        req_headers.update({str(k): str(v) for k, v in headers.items() if k and v is not None})
+        base_headers.update({str(k): str(v) for k, v in headers.items() if k and v is not None})
 
     written = 0
+    total = 0
     content_type = ""
-    try:
-        with sess.get(url, headers=req_headers, stream=True, timeout=timeout, allow_redirects=True) as resp:
-            if resp.status_code >= 400:
-                raise RuntimeError(f"音频直链返回 HTTP {resp.status_code}")
-            content_type = str(resp.headers.get("Content-Type", "") or "")
-            total = 0
-            try:
-                total = max(0, int(resp.headers.get("Content-Length", "0") or 0))
-            except ValueError:
-                total = 0
+    magic_head = b""
+    attempts = max(1, int(max_retries))
+    last_exc: Exception | None = None
 
-            first_chunk_checked = False
-            with open(part_path, "wb") as fp:
-                for chunk in resp.iter_content(chunk_size=_STREAM_CHUNK_BYTES):
-                    _check_stopped(stop)
-                    if not chunk:
-                        continue
-                    if not first_chunk_checked:
-                        first_chunk_checked = True
-                        if _looks_like_error_payload(chunk[:128], content_type):
-                            raise RuntimeError("返回内容为网页/错误响应而非有效音频文件")
-                    fp.write(chunk)
-                    written += len(chunk)
-                    if callable(on_progress):
+    speed_bps = 0.0
+    last_emit_ts = 0.0
+    win_ts = time.monotonic()
+    win_bytes = 0
+
+    try:
+        for attempt in range(attempts):
+            _check_stopped(stop)
+            req_headers = dict(base_headers)
+            resume_offset = written if (written > 0 and part_path.exists()) else 0
+            if resume_offset > 0:
+                req_headers["Range"] = f"bytes={resume_offset}-"
+
+            try:
+                with sess.get(url, headers=req_headers, stream=True, timeout=timeout, allow_redirects=True) as resp:
+                    status = int(resp.status_code)
+                    if status == 416 and total > 0 and written >= total:
+                        break
+                    if status >= 400:
+                        if status in (401, 403, 404, 410):
+                            raise RuntimeError(f"音频直链返回 HTTP {status}")
+                        raise requests.RequestException(f"HTTP {status}")
+
+                    resumed = (status == 206 and resume_offset > 0)
+                    if not resumed:
+                        written = 0
+                        magic_head = b""
+                    content_type = str(resp.headers.get("Content-Type", "") or content_type)
+                    if resumed:
+                        cr = str(resp.headers.get("Content-Range", "") or "")
+                        if "/" in cr:
+                            try:
+                                total = max(total, int(cr.rsplit("/", 1)[-1].strip()))
+                            except ValueError:
+                                pass
+                    else:
                         try:
-                            on_progress(written, total)
-                        except Exception:  # noqa: BLE001
-                            pass
+                            total = max(0, int(resp.headers.get("Content-Length", "0") or 0))
+                        except ValueError:
+                            total = 0
+
+                    mode = "ab" if resumed else "wb"
+                    first_chunk_checked = bool(resumed and magic_head)
+                    with open(part_path, mode) as fp:
+                        for chunk in resp.iter_content(chunk_size=_STREAM_CHUNK_BYTES):
+                            _check_stopped(stop)
+                            if not chunk:
+                                continue
+                            if not first_chunk_checked:
+                                first_chunk_checked = True
+                                magic_head = bytes(chunk[:64])
+                                if _looks_like_error_payload(magic_head, content_type):
+                                    raise RuntimeError("返回内容为网页/错误响应而非有效音频文件")
+                            fp.write(chunk)
+                            clen = len(chunk)
+                            written += clen
+                            win_bytes += clen
+
+                            now = time.monotonic()
+                            dt = now - win_ts
+                            if dt >= 0.25:
+                                inst = win_bytes / dt
+                                speed_bps = inst if speed_bps <= 0 else (speed_bps * 0.45 + inst * 0.55)
+                                win_ts = now
+                                win_bytes = 0
+                            if now - last_emit_ts >= 0.12 or (total > 0 and written >= total):
+                                last_emit_ts = now
+                                _emit_progress(on_progress, written, total, speed_bps)
+
+                # If server declared Content-Length and we stopped short, retry with Range
+                if total > 0 and written < total and attempt + 1 < attempts:
+                    time.sleep(0.45 * (attempt + 1))
+                    continue
+                last_exc = None
+                break
+            except InterruptedError:
+                raise
+            except (requests.RequestException, OSError) as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    break
+                time.sleep(min(1.5, 0.5 * (attempt + 1)))
+
+        if last_exc is not None:
+            raise RuntimeError(f"下载连接中断：{last_exc}") from last_exc
 
         if written < max(1, int(min_bytes)):
             raise RuntimeError(f"下载文件过小（{written} 字节），疑似无效或受限音频")
 
+        _emit_progress(on_progress, written, total or written, speed_bps)
         os.replace(part_path, dest_path)
-        return written, content_type
+        return written, content_type, magic_head
     except BaseException:
         try:
             if part_path.exists():
@@ -318,742 +588,993 @@ def _stream_url_to_file(
                 pass
 
 
-def build_cnhifi_album_detail(
-    meta: dict[str, object],
-    *,
-    item: CatalogItem | None = None,
-    item_id: str = "",
-) -> HiResAlbumDetail:
-    """Convert ``CnhifiMusicProvider.detail_metadata`` dict into ``HiResAlbumDetail``."""
-    raw_mirrors_obj = meta.get("mirrors")
-    raw_mirrors = list(raw_mirrors_obj) if isinstance(raw_mirrors_obj, (list, tuple)) else []
-    mirrors: list[HiResNetdiskMirror] = []
-    default_unzip = str(meta.get("unzip_password") or "").strip()
-    for m in raw_mirrors:
-        if isinstance(m, HiResNetdiskMirror):
-            mirrors.append(m)
-            continue
-        if not isinstance(m, dict):
-            continue
-        url = str(m.get("url") or "").strip()
-        if not url:
-            continue
-        plat = str(m.get("platform") or "").strip().lower() or "netdisk"
-        plat_label = str(m.get("platform_label") or plat).strip()
-        mirrors.append(
-            HiResNetdiskMirror(
-                platform=plat,
-                platform_label=plat_label,
-                url=url,
-                access_code=str(m.get("access_code") or "").strip() or pwd_from_query(url),
-                unzip_password=str(m.get("unzip_password") or default_unzip).strip(),
-                note=str(m.get("note") or "").strip(),
-                vip_required=bool(m.get("vip_required", False)),
-            )
-        )
+# ---------------------------------------------------------------------------
+# Pure-Python Audio Metadata & Cover Art Embedding (FLAC & MP3 — zero deps!)
+# ---------------------------------------------------------------------------
+def _detect_image_info(img: bytes) -> tuple[str, int, int]:
+    """Return (mime, width, height) for PNG or JPEG image bytes."""
+    if not img or len(img) < 24:
+        return "", 0, 0
+    if img.startswith(b"\x89PNG\r\n\x1a\n") and img[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", img[16:24])
+        return "image/png", int(w), int(h)
+    if img.startswith(b"\xff\xd8"):
+        pos = 2
+        n = len(img)
+        while pos + 9 < n:
+            if img[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and img[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = img[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", img[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if pos + 7 <= n:
+                    h, w = struct.unpack(">HH", img[pos + 3 : pos + 7])
+                    return "image/jpeg", int(w), int(h)
+            pos += seg_len
+        return "image/jpeg", 0, 0
+    return "", 0, 0
 
-    raw_tracks_obj = meta.get("tracks")
-    raw_tracks = list(raw_tracks_obj) if isinstance(raw_tracks_obj, (list, tuple)) else []
-    tracks: list[HiResTrack] = []
-    for idx, t in enumerate(raw_tracks, start=1):
-        if isinstance(t, HiResTrack):
-            tracks.append(t)
-        elif isinstance(t, dict):
-            tracks.append(
-                HiResTrack(
-                    index=int(t.get("index") or idx),
-                    title=str(t.get("title") or t.get("name") or f"Track {idx}").strip(),
-                    duration_sec=int(t.get("duration_sec") or 0),
-                    spec=str(t.get("spec") or "").strip(),
+
+def _build_vorbis_comment_block(title: str, artist: str, album: str) -> bytes:
+    vendor = b"COZONE Aggregate Downloader"
+    comments: list[bytes] = []
+    if title:
+        comments.append(f"TITLE={title}".encode("utf-8"))
+    if artist:
+        comments.append(f"ARTIST={artist}".encode("utf-8"))
+    if album:
+        comments.append(f"ALBUM={album}".encode("utf-8"))
+    out = bytearray()
+    out += struct.pack("<I", len(vendor)) + vendor
+    out += struct.pack("<I", len(comments))
+    for c in comments:
+        out += struct.pack("<I", len(c)) + c
+    return bytes(out)
+
+
+def _build_flac_picture_block(cover_bytes: bytes) -> bytes:
+    mime, width, height = _detect_image_info(cover_bytes)
+    if not mime:
+        return b""
+    mime_b = mime.encode("ascii")
+    desc_b = b"Front Cover"
+    return (
+        struct.pack(">I", 3)  # Type 3: Cover (front)
+        + struct.pack(">I", len(mime_b))
+        + mime_b
+        + struct.pack(">I", len(desc_b))
+        + desc_b
+        + struct.pack(">IIII", width, height, 24, 0)
+        + struct.pack(">I", len(cover_bytes))
+        + cover_bytes
+    )
+
+
+def _tag_flac_file(file_path: Path, track: FreeMusicTrack, cover_bytes: bytes = b"") -> bool:
+    """Safely inject Vorbis Comment & Front Cover PICTURE into a FLAC file."""
+    try:
+        with open(file_path, "rb") as fp:
+            if fp.read(4) != b"fLaC":
+                return False
+            blocks: list[tuple[int, bytes]] = []
+            has_title = False
+            has_picture = False
+            while True:
+                hdr = fp.read(4)
+                if len(hdr) < 4:
+                    return False
+                is_last = bool(hdr[0] & 0x80)
+                btype = hdr[0] & 0x7F
+                blen = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+                payload = fp.read(blen)
+                if len(payload) < blen:
+                    return False
+                if btype == 4:  # VORBIS_COMMENT
+                    low = payload.lower()
+                    if b"title=" in low and b"artist=" in low:
+                        has_title = True
+                        blocks.append((btype, payload))
+                elif btype == 6:  # PICTURE
+                    has_picture = True
+                    blocks.append((btype, payload))
+                elif btype != 1:  # skip old PADDING; rebuild cleanly
+                    blocks.append((btype, payload))
+                if is_last:
+                    break
+            audio_offset = fp.tell()
+
+        need_vc = not has_title and bool(track.title or track.artist or track.album)
+        pic_payload = b""
+        if not has_picture and cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES:
+            pic_payload = _build_flac_picture_block(cover_bytes)
+        if not need_vc and not pic_payload:
+            return False
+
+        if need_vc:
+            vc = _build_vorbis_comment_block(
+                str(track.title or "").strip(),
+                str(track.artist or "").strip(),
+                str(track.album or "").strip(),
+            )
+            blocks.append((4, vc))
+        if pic_payload:
+            blocks.append((6, pic_payload))
+
+        tmp_path = file_path.with_name(f".{file_path.name}.tag.tmp")
+        try:
+            with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+                dst.write(b"fLaC")
+                last_idx = len(blocks) - 1
+                for idx, (btype, payload) in enumerate(blocks):
+                    if len(payload) > 0xFFFFFF:
+                        continue
+                    flag = (0x80 if idx == last_idx else 0x00) | (btype & 0x7F)
+                    dst.write(bytes((flag, (len(payload) >> 16) & 0xFF, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF)))
+                    dst.write(payload)
+                src.seek(audio_offset)
+                while True:
+                    buf = src.read(256 * 1024)
+                    if not buf:
+                        break
+                    dst.write(buf)
+            if tmp_path.stat().st_size >= file_path.stat().st_size - 4096:
+                os.replace(tmp_path, file_path)
+                return True
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _syncsafe_u32(val: int) -> bytes:
+    return bytes((
+        (val >> 21) & 0x7F,
+        (val >> 14) & 0x7F,
+        (val >> 7) & 0x7F,
+        val & 0x7F,
+    ))
+
+
+def _id3v23_text_frame(frame_id: str, text: str) -> bytes:
+    clean = str(text or "").strip()
+    if not clean:
+        return b""
+    # Encoding 0x01 = UTF-16 with BOM (universal Chinese support in Windows Explorer / players)
+    body = b"\x01" + clean.encode("utf-16")
+    return frame_id.encode("ascii") + struct.pack(">I", len(body)) + b"\x00\x00" + body
+
+
+def _id3v23_apic_frame(cover_bytes: bytes) -> bytes:
+    mime, _w, _h = _detect_image_info(cover_bytes)
+    if not mime:
+        return b""
+    body = b"\x00" + mime.encode("ascii") + b"\x00\x03\x00" + cover_bytes
+    return b"APIC" + struct.pack(">I", len(body)) + b"\x00\x00" + body
+
+
+def _tag_mp3_file(file_path: Path, track: FreeMusicTrack, cover_bytes: bytes = b"") -> bool:
+    """Inject UTF-16 ID3v2.3 Title/Artist/Album + Cover Art if missing on an MP3 file."""
+    try:
+        with open(file_path, "rb") as fp:
+            head = fp.read(10)
+            audio_offset = 0
+            if len(head) == 10 and head[:3] == b"ID3":
+                tag_size = (
+                    ((head[6] & 0x7F) << 21)
+                    | ((head[7] & 0x7F) << 14)
+                    | ((head[8] & 0x7F) << 7)
+                    | (head[9] & 0x7F)
                 )
-            )
-        elif isinstance(t, str) and t.strip():
-            tracks.append(HiResTrack(index=idx, title=t.strip()))
+                existing_tag = fp.read(min(tag_size, 512 * 1024))
+                has_title = b"TIT2" in existing_tag or b"TT2" in existing_tag
+                has_pic = b"APIC" in existing_tag or b"PIC" in existing_tag
+                if has_title and (has_pic or not cover_bytes):
+                    return False
+                audio_offset = 10 + tag_size
+            elif len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+                audio_offset = 0
+            else:
+                return False
 
-    resolved_id = (
-        str(item_id or "").strip()
-        or (str(item.item_id) if item is not None else "")
-        or extract_cnhires_item_id(str(meta.get("source_url") or ""))
-    )
-    item_artist = ", ".join(item.creators) if item is not None and item.creators else ""
-    title = str(meta.get("title") or (item.title if item is not None else "") or "CNHiFi 专辑").strip()
-    artist = str(meta.get("artist") or item_artist or "").strip()
-    spec_badge = str(meta.get("spec_badge") or "").strip()
-    if not spec_badge and item is not None:
-        spec_badge = cnhifi_item_spec_badge(item)
-    raw_q = meta.get("quality")
-    q_obj: AudioQuality | None = raw_q if isinstance(raw_q, AudioQuality) else None
+        frames = bytearray()
+        frames += _id3v23_text_frame("TIT2", track.title)
+        frames += _id3v23_text_frame("TPE1", track.artist)
+        frames += _id3v23_text_frame("TALB", track.album)
+        if cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES:
+            frames += _id3v23_apic_frame(cover_bytes)
+        if not frames:
+            return False
 
-    return HiResAlbumDetail(
-        site_id="cnhifi_music",
-        item_id=resolved_id,
-        title=title,
-        artist=artist,
-        cover_url=str(meta.get("cover_url") or (item.artwork_url if item is not None else "") or "").strip(),
-        source_url=str(meta.get("source_url") or (item.source_url if item is not None else "") or "").strip(),
-        spec_badge=spec_badge,
-        quality=q_obj,
-        release_info=str(meta.get("release_info") or "").strip(),
-        description=str(meta.get("description") or "").strip(),
-        tracks=tuple(tracks),
-        audition_url="",  # Playback intentionally removed
-        mirrors=tuple(mirrors),
-        vip_required=bool(meta.get("vip_required", False)),
-        vip_note=str(meta.get("vip_note") or "").strip(),
-    )
+        id3_header = b"ID3\x03\x00\x00" + _syncsafe_u32(len(frames))
+        tmp_path = file_path.with_name(f".{file_path.name}.tag.tmp")
+        try:
+            with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+                dst.write(id3_header)
+                dst.write(frames)
+                src.seek(audio_offset)
+                while True:
+                    buf = src.read(256 * 1024)
+                    if not buf:
+                        break
+                    dst.write(buf)
+            if tmp_path.stat().st_size >= _MIN_VALID_AUDIO_BYTES:
+                os.replace(tmp_path, file_path)
+                return True
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
-def search_music(
-    source: str,
-    query: str,
+def embed_audio_metadata(
+    file_path: Path,
+    track: FreeMusicTrack,
     *,
-    limit: int = 30,
-    hub: FreeMusicHub | None = None,
-    cnhifi_provider: CnhifiMusicProvider | None = None,
-    stop=None,
+    cover_bytes: bytes = b"",
+    ext: str = "",
+) -> bool:
+    """Best-effort pure-Python metadata & cover art embedding (FLAC / MP3)."""
+    resolved_ext = (ext or file_path.suffix.lstrip(".")).lower()
+    if resolved_ext == "flac":
+        return _tag_flac_file(file_path, track, cover_bytes=cover_bytes)
+    if resolved_ext == "mp3":
+        return _tag_mp3_file(file_path, track, cover_bytes=cover_bytes)
+    return False
+
+
+def _best_effort_fetch_cover(track: FreeMusicTrack, *, proxy: str | None = None, stop=None) -> bytes:
+    url = str(getattr(track, "cover_url", "") or "").strip()
+    if not url or _is_stopped(stop):
+        return b""
+    try:
+        raw = music_artwork.fetch_cover_bytes(url, timeout=2.5, proxy=proxy)
+        if raw and len(raw) <= _MAX_COVER_EMBED_BYTES:
+            return bytes(raw)
+    except Exception:  # noqa: BLE001
+        return b""
+    return b""
+
+
+# ---------------------------------------------------------------------------
+# Search API (Pure Aggregate)
+# ---------------------------------------------------------------------------
+def search_music(
+    query_or_source: str,
+    query: str | None = None,
+    *,
+    source_filter: str = "all",
+    limit: int = 36,
     proxy: str | None = None,
+    stop=None,
+    hub: FreeMusicHub | None = None,
+    on_first_wave: Callable[[tuple[FreeMusicTrack, ...]], None] | None = None,
+    federated_timeout_s: float = 5.5,
+    first_wave_grace_s: float = 1.2,
 ) -> MusicSearchResult:
-    """Search either ``aggregate`` (聚合) or ``cnhifi`` (CNHiFi)."""
-    src = normalize_source(source)
-    kw = str(query or "").strip()
-    if not kw:
-        return MusicSearchResult(source=src, query="", warnings=("请输入歌名、歌手或专辑关键词。",))
+    """Search aggregate multi-platform tracks or load a NetEase / QQ playlist URL.
+
+    Accepts both ``search_music("晴天")`` and backward-compatible ``search_music("aggregate", "晴天")``.
+    """
+    if query is None:
+        q = str(query_or_source or "").strip()
+    else:
+        q = str(query or "").strip()
+
+    if not q:
+        return MusicSearchResult(source="aggregate", query="", tracks=(), source_counts={})
 
     _check_stopped(stop)
-    cap = max(1, min(int(limit or 30), 60))
+    is_pl = is_playlist_or_album_query(q)
+    active_hub = hub if hub is not None else FreeMusicHub(proxy=proxy)
+    cap = max(1, min(int(limit or 36), 200))
 
-    if src == "aggregate":
-        active_hub = hub if hub is not None else FreeMusicHub()
-        tracks = active_hub.search_tracks(kw, limit=cap, stop=stop)
-        warnings: tuple[str, ...] = () if tracks else ("未在聚合音乐源中找到匹配歌曲，请换个关键词重试。",)
-        return MusicSearchResult(
-            source="aggregate",
-            query=kw,
-            tracks=tuple(tracks),
-            warnings=warnings,
-        )
+    def _wrapped_first_wave(rows: list[FreeMusicTrack]) -> None:
+        if callable(on_first_wave) and rows and not _is_stopped(stop):
+            try:
+                on_first_wave(tuple(rows))
+            except Exception:  # noqa: BLE001
+                pass
 
-    # CNHiFi source: supports direct album URL/ID paste OR keyword search.
-    prov = cnhifi_provider if cnhifi_provider is not None else CnhifiMusicProvider(allow_public_search=True)
-    direct_id = extract_cnhires_item_id(kw)
-    if direct_id:
-        meta = prov.detail_metadata(direct_id, cancel=stop, proxy=proxy)
-        title = str(meta.get("title") or f"CNHiFi 专辑 {direct_id}").strip()
-        artist = str(meta.get("artist") or "").strip()
-        spec = str(meta.get("spec_badge") or "").strip()
-        item = CatalogItem(
-            provider_id="cnhifi_music",
-            item_id=direct_id,
-            kind="music",
-            title=title,
-            creators=((artist,) if artist else ()),
-            source_url=str(meta.get("source_url") or kw).strip(),
-            artwork_url=str(meta.get("cover_url") or "").strip(),
+    tracks = tuple(
+        active_hub.search_tracks(
+            q,
+            source_filter=source_filter or "all",
+            limit=cap,
+            stop=stop,
+            federated_timeout_s=federated_timeout_s,
+            first_wave_grace_s=first_wave_grace_s,
+            on_first_wave=_wrapped_first_wave if callable(on_first_wave) else None,
         )
-        return MusicSearchResult(
-            source="cnhifi",
-            query=kw,
-            albums=(item,),
-            spec_badges=(spec or cnhifi_item_spec_badge(item),),
-            warnings=(),
-        )
-
-    page = prov.search(kw, limit=cap, cancel=stop, proxy=proxy, allow_public=True)
-    albums = tuple(page.items or ())
-    badges = tuple(cnhifi_item_spec_badge(it) for it in albums)
-    warns = tuple(page.warnings or ())
-    if not albums and not warns:
-        warns = ("CNHiFi 暂无匹配专辑，请尝试简化歌手或专辑名称。",)
+    )
+    counts = dict(Counter(str(t.source or "").lower() for t in tracks if t.source))
     return MusicSearchResult(
-        source="cnhifi",
-        query=kw,
-        albums=albums,
-        spec_badges=badges,
-        warnings=warns,
+        source="aggregate",
+        query=q,
+        tracks=tracks,
+        source_counts=counts,
+        is_playlist=is_pl,
     )
 
 
-def fetch_cnhifi_detail(
-    item_or_id: CatalogItem | str,
-    *,
-    cnhifi_provider: CnhifiMusicProvider | None = None,
-    stop=None,
-    proxy: str | None = None,
-) -> HiResAlbumDetail:
-    prov = cnhifi_provider if cnhifi_provider is not None else CnhifiMusicProvider(allow_public_search=True)
-    meta = prov.detail_metadata(item_or_id, cancel=stop, proxy=proxy)
-    item = item_or_id if isinstance(item_or_id, CatalogItem) else None
-    item_id = "" if item is not None else str(item_or_id or "").strip()
-    return build_cnhifi_album_detail(meta, item=item, item_id=item_id)
+# ---------------------------------------------------------------------------
+# Download API (Resilient Multi-Tier + Cross-Source Fallback + Tagging)
+# ---------------------------------------------------------------------------
+def _is_truncated_vip_preview(track: FreeMusicTrack, actual_quality: str, written_bytes: int) -> bool:
+    """Detect 30-second VIP preview stubs on full-length songs (> 2 min)."""
+    dur = int(getattr(track, "duration_s", 0) or 0)
+    if dur < 120:
+        return False
+    # For lossless (>500kbps) a 2+ minute track is always > 5 MB; < 800 KB is definitely a stub.
+    if actual_quality in ("lossless", "hires", "dsd_master") and written_bytes < 800 * 1024:
+        return True
+    # For 320k (~40 KB/s), a 2+ minute track is > 4.5 MB; < 450 KB (~11s) is a stub.
+    if actual_quality == "exhigh" and written_bytes < 450 * 1024:
+        return True
+    return False
 
 
 def download_aggregated_track(
     track: FreeMusicTrack,
     *,
+    dest_dir: Path,
     quality: str = DEFAULT_DOWNLOAD_QUALITY,
-    dest_dir: Path | str | None = None,
-    settings=None,
-    hub: FreeMusicHub | None = None,
+    proxy: str | None = None,
     stop=None,
-    on_progress: Callable[[int, int, str], None] | None = None,
+    on_progress: Callable | None = None,
+    on_stage: Callable[[str], None] | None = None,
+    hub: FreeMusicHub | None = None,
     http_session: requests.Session | None = None,
-    min_bytes: int = _MIN_VALID_AUDIO_BYTES,
+    skip_existing: bool = True,
+    organize_by_artist: bool = False,
+    embed_metadata: bool = True,
+    fetch_cover: bool = True,
 ) -> MusicDownloadResult:
-    """Resolve and directly save an aggregated track at the requested quality tier."""
+    """Resolve and download one aggregated track with retry, fallback, and metadata tagging."""
+    t_start = time.monotonic()
     req_q = normalize_quality(quality)
-    target_dir = Path(dest_dir) if dest_dir is not None else default_music_download_dir(settings)
-    active_hub = hub if hub is not None else FreeMusicHub()
+    target_dir = _track_target_dir(Path(dest_dir), track, organize_by_artist=organize_by_artist)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    title_disp = f"{track.artist} - {track.title}" if track.artist else track.title
 
-    def _emit(done: int, total: int, msg: str) -> None:
-        if callable(on_progress):
+    def _stage(msg: str) -> None:
+        if callable(on_stage):
             try:
-                on_progress(done, total, msg)
+                on_stage(msg)
             except Exception:  # noqa: BLE001
                 pass
 
     try:
         _check_stopped(stop)
-        _emit(0, 0, f"正在解析「{quality_label(req_q)}」直链…")
-        stream = active_hub.resolve_stream(track, quality=req_q, stop=stop)
-        _check_stopped(stop)
+        if skip_existing:
+            existing = _find_existing_track_file(target_dir, track, req_q)
+            if existing is not None:
+                size_b = existing.stat().st_size
+                return MusicDownloadResult(
+                    ok=True,
+                    source="aggregate",
+                    title=title_disp,
+                    saved_paths=(existing,),
+                    dest_dir=target_dir,
+                    requested_quality=req_q,
+                    actual_quality=req_q,
+                    quality_label=quality_short_badge(req_q),
+                    codec=existing.suffix.lstrip("."),
+                    source_label=track.source_label or "聚合",
+                    total_bytes=size_b,
+                    elapsed_s=round(time.monotonic() - t_start, 2),
+                    skipped_existing=1,
+                )
 
-        stem, ext = _build_track_filename(track, stream)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        existing_exact = target_dir / f"{stem}.{ext}"
-        if existing_exact.is_file() and existing_exact.stat().st_size >= min_bytes:
-            size_now = existing_exact.stat().st_size
-            _emit(size_now, size_now, "本地已存在完整文件")
+        active_hub = hub if hub is not None else FreeMusicHub(proxy=proxy)
+        tier_attempts: list[str] = [req_q, *_FALLBACK_LADDER.get(req_q, ())]
+        tried_urls: set[str] = set()
+        last_err = ""
+        saved_path: Path | None = None
+        saved_stream: ResolvedStream | None = None
+        saved_bytes = 0
+        saved_ext = ""
+
+        # Candidate tracks: primary track first, plus on-demand cross-source mirror if primary fails
+        candidate_tracks: list[FreeMusicTrack] = [track]
+        cross_searched = False
+
+        idx = 0
+        while idx < len(candidate_tracks) and saved_path is None:
+            cand_track = candidate_tracks[idx]
+            idx += 1
+            for tier_idx, attempt_q in enumerate(tier_attempts):
+                _check_stopped(stop)
+                if tier_idx == 0 and idx == 1:
+                    _stage(f"正在解析 {quality_short_badge(attempt_q)} 音源…")
+                else:
+                    _stage(f"自动切换 {cand_track.source_label or '备用源'} · {quality_short_badge(attempt_q)}…")
+
+                try:
+                    stream = active_hub.resolve_stream(
+                        cand_track,
+                        quality=attempt_q,
+                        stop=stop,
+                        allow_netdisk_probe=False,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)
+                    continue
+
+                if not stream or not str(stream.url or "").strip():
+                    last_err = "音源未返回有效音频直链"
+                    continue
+                if stream.url in tried_urls:
+                    continue
+                tried_urls.add(stream.url)
+
+                stem, init_ext = _build_track_filename(track, stream)
+                dest_path = (
+                    (target_dir / f"{stem}.{init_ext}")
+                    if skip_existing
+                    else _unique_dest_path(target_dir, stem, init_ext)
+                )
+                if skip_existing and dest_path.is_file():
+                    try:
+                        if dest_path.stat().st_size >= _MIN_VALID_AUDIO_BYTES:
+                            return MusicDownloadResult(
+                                ok=True,
+                                source="aggregate",
+                                title=title_disp,
+                                saved_paths=(dest_path,),
+                                dest_dir=target_dir,
+                                requested_quality=req_q,
+                                actual_quality=normalize_quality(stream.actual_quality),
+                                quality_label=stream.badge_text or quality_short_badge(stream.actual_quality),
+                                codec=dest_path.suffix.lstrip("."),
+                                source_label=stream.source_label or cand_track.source_label or "聚合",
+                                total_bytes=dest_path.stat().st_size,
+                                elapsed_s=round(time.monotonic() - t_start, 2),
+                                downgraded=quality_rank(stream.actual_quality) < quality_rank(req_q),
+                                skipped_existing=1,
+                            )
+                    except OSError:
+                        pass
+
+                _stage(f"正在下载 {stream.badge_text or quality_short_badge(stream.actual_quality)}…")
+                try:
+                    written, content_type, magic_head = _stream_url_to_file(
+                        stream.url,
+                        dest_path,
+                        headers=dict(stream.headers or {}),
+                        proxy=proxy,
+                        stop=stop,
+                        on_progress=on_progress,
+                        http_session=http_session,
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)
+                    continue
+
+                actual_q = normalize_quality(stream.actual_quality)
+                if _is_truncated_vip_preview(track, actual_q, written):
+                    # Discard tiny VIP preview stub and try next tier/source
+                    try:
+                        dest_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    last_err = "检测到 VIP 试听片段，正在切换完整音源"
+                    continue
+
+                real_ext = _infer_audio_extension(stream.codec, stream.url, content_type, magic_head=magic_head)
+                if real_ext and real_ext != dest_path.suffix.lstrip(".").lower():
+                    corrected = _unique_dest_path(target_dir, dest_path.stem, real_ext)
+                    try:
+                        os.replace(dest_path, corrected)
+                        dest_path = corrected
+                    except OSError:
+                        pass
+
+                saved_path = dest_path
+                saved_stream = stream
+                saved_bytes = written
+                saved_ext = dest_path.suffix.lstrip(".").lower()
+                break
+
+            # If primary track completely failed across all tiers, look up 1-2 alternate platform mirrors
+            if saved_path is None and not cross_searched and not _is_stopped(stop):
+                cross_searched = True
+                alt_query = f"{track.artist} {track.title}".strip() or track.title
+                if alt_query:
+                    try:
+                        _stage("正在检索备用平台音源…")
+                        alts = active_hub.search_tracks(
+                            alt_query,
+                            limit=8,
+                            stop=stop,
+                            federated_timeout_s=3.0,
+                            first_wave_grace_s=0.6,
+                        )
+                        for alt in alts:
+                            if alt.track_id == track.track_id:
+                                continue
+                            if alt.source != track.source and len(candidate_tracks) < 3:
+                                candidate_tracks.append(alt)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if saved_path is None or saved_stream is None:
             return MusicDownloadResult(
-                ok=True,
+                ok=False,
                 source="aggregate",
-                title=track.title,
-                saved_paths=(existing_exact,),
+                title=title_disp,
                 dest_dir=target_dir,
-                quality_label=stream.badge_text or quality_label(stream.actual_quality),
-                codec=stream.codec or ext,
-                source_label=stream.source_label or track.source_label,
-                total_bytes=size_now,
-                skipped_existing=1,
+                requested_quality=req_q,
+                error=last_err or "未解析到可下载的完整音频直链",
             )
 
-        out_path = _unique_dest_path(target_dir, stem, ext)
-        q_txt = stream.badge_text or quality_label(stream.actual_quality)
-        _emit(0, 0, f"正在下载 [{q_txt}]…")
+        tagged = False
+        if embed_metadata and saved_ext in ("flac", "mp3") and not _is_stopped(stop):
+            _stage("正在写入歌名与封面标签…")
+            cover_bytes = (
+                _best_effort_fetch_cover(track, proxy=proxy, stop=stop)
+                if fetch_cover
+                else b""
+            )
+            tagged = embed_audio_metadata(saved_path, track, cover_bytes=cover_bytes, ext=saved_ext)
+            try:
+                saved_bytes = saved_path.stat().st_size
+            except OSError:
+                pass
 
-        def _cb(done: int, total: int) -> None:
-            if total > 0:
-                pct = min(100, int(done * 100 / total))
-                _emit(done, total, f"下载中 {pct}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)")
-            else:
-                _emit(done, 0, f"下载中 {done / 1048576:.1f} MB")
-
-        written, _ct = _stream_url_to_file(
-            stream.url,
-            out_path,
-            headers=dict(stream.headers or {}),
-            stop=stop,
-            on_progress=_cb,
-            http_session=http_session,
-            min_bytes=min_bytes,
-        )
-        _emit(written, written, f"已保存：{out_path.name}")
+        elapsed = max(0.01, time.monotonic() - t_start)
+        actual_q = normalize_quality(saved_stream.actual_quality)
+        downgraded = quality_rank(actual_q) < quality_rank(req_q)
         return MusicDownloadResult(
             ok=True,
             source="aggregate",
-            title=track.title,
-            saved_paths=(out_path,),
+            title=title_disp,
+            saved_paths=(saved_path,),
             dest_dir=target_dir,
-            quality_label=q_txt,
-            codec=stream.codec or ext,
-            source_label=stream.source_label or track.source_label,
-            total_bytes=written,
+            requested_quality=req_q,
+            actual_quality=actual_q,
+            quality_label=saved_stream.badge_text or quality_short_badge(actual_q),
+            codec=saved_ext or saved_stream.codec,
+            source_label=saved_stream.source_label or track.source_label or "聚合",
+            total_bytes=saved_bytes,
+            elapsed_s=round(elapsed, 2),
+            avg_speed_bps=saved_bytes / elapsed,
+            downgraded=downgraded,
+            tagged=tagged,
         )
     except InterruptedError:
         return MusicDownloadResult(
             ok=False,
             source="aggregate",
-            title=track.title,
+            title=title_disp,
             dest_dir=target_dir,
-            error="已取消下载",
+            requested_quality=req_q,
             cancelled=True,
+            error="下载已取消",
         )
     except Exception as exc:  # noqa: BLE001
+        _log.warning("aggregate music download failed for %s: %s", title_disp, exc)
         return MusicDownloadResult(
             ok=False,
             source="aggregate",
-            title=track.title,
+            title=title_disp,
             dest_dir=target_dir,
-            error=str(exc) or type(exc).__name__,
+            requested_quality=req_q,
+            error=str(exc) or "下载失败",
         )
 
 
-def _album_folder_name(detail: HiResAlbumDetail) -> str:
-    artist = sanitize_filename(detail.artist, fallback="", max_len=40)
-    title = sanitize_filename(detail.title, fallback="CNHiFi专辑", max_len=72)
-    spec = sanitize_filename(detail.spec_badge, fallback="", max_len=28)
-    base = f"{artist} - {title}" if artist and artist.lower() not in title.lower() else title
-    if spec:
-        return sanitize_filename(f"{base} [{spec}]", fallback=base, max_len=120)
-    return base
+# ---------------------------------------------------------------------------
+# Concurrent Aggregate Download Queue (Non-blocking, Per-Task Cancel & Retry)
+# ---------------------------------------------------------------------------
+@dataclass
+class _QueueRecord:
+    task_id: str
+    track: FreeMusicTrack
+    requested_quality: str
+    dest_dir: Path
+    skip_existing: bool
+    organize_by_artist: bool
+    embed_metadata: bool
+    fetch_cover: bool
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    state: str = "queued"
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    stage_text: str = "排队中…"
+    result: MusicDownloadResult | None = None
+    future: Future | None = None
 
 
-def _select_indices(total: int, selected_indices: Sequence[int] | None) -> list[int]:
-    if total <= 0:
-        return []
-    if selected_indices is None:
-        return list(range(total))
-    picked = sorted({int(i) for i in selected_indices if 0 <= int(i) < total})
-    return picked if picked else list(range(total))
+class AggregateDownloadQueue:
+    """Thread-safe concurrent download manager for aggregate music tracks.
 
-
-def download_cnhifi_album_rolling(
-    detail: HiResAlbumDetail,
-    *,
-    dest_dir: Path | str | None = None,
-    selected_indices: Sequence[int] | None = None,
-    preferred_platforms: Iterable[str] = (),
-    settings=None,
-    stop=None,
-    on_progress: Callable[[int, int, int, int, str], None] | None = None,
-    list_files_fn=None,
-    resolver_factory=None,
-    http_range_get=None,
-    http_session: requests.Session | None = None,
-    download_fn=None,
-    min_bytes: int = 1024,
-) -> MusicDownloadResult:
-    """Download a CNHiFi Hi-Res album locally using the rolling anti-overflow mechanism.
-
-    How rolling anti-overflow local download works:
-    - **Path A (Unpacked audio files in netdisk share)**: resolves ONE file at a time via
-      ``_resolve_cdn_link_with_mirrors`` (which temporarily transfers only that single track
-      into ``/COZONE临时转存``, gets the CDN download link, and IMMEDIATELY deletes the cloud
-      temp copy in ``finally``), then streams that single track straight into ``album_dir``.
-      Cloud storage footprint never exceeds a single track!
-    - **Path B (Remote ``.zip`` archive in netdisk share)**: obtains a rolling CDN link
-      (cleaning cloud temp copy immediately), inspects the ZIP central directory via HTTP
-      Range EOCD, and extracts ONE audio track at a time via ``unpack_single_zip_track_via_range``
-      into an ephemeral scratch dir, moving each finished lossless track into ``album_dir``
-      and wiping its staging copy before starting the next track. Zero cloud overflow AND
-      zero local temp cache bloat!
-    - **Path C (``.rar`` / ``.7z`` archive or ZIP Range fallback)**: downloads via rolling
-      CDN link into a temporary folder, unpacks with the auto-extracted ``unzip_password``,
-      moves extracted audio files into ``album_dir``, and immediately removes the temporary
-      archive in ``finally``.
+    Adding new tracks appends to the queue and runs up to ``max_workers`` tracks in
+    parallel without ever cancelling in-flight downloads.
     """
-    base_dir = Path(dest_dir) if dest_dir is not None else default_music_download_dir(settings)
-    album_dir = base_dir / _album_folder_name(detail)
 
-    def _emit(done_t: int, total_t: int, cur_b: int, total_b: int, msg: str) -> None:
-        if callable(on_progress):
+    def __init__(
+        self,
+        *,
+        max_workers: int = DEFAULT_CONCURRENT_DOWNLOADS,
+        proxy_getter: Callable[[], str | None] | None = None,
+        hub_factory: Callable[[], FreeMusicHub] | None = None,
+        on_task_update: Callable[[DownloadTaskSnapshot], None] | None = None,
+        on_summary_update: Callable[[QueueSummary], None] | None = None,
+    ) -> None:
+        self._max_workers = max(1, min(int(max_workers or DEFAULT_CONCURRENT_DOWNLOADS), MAX_CONCURRENT_DOWNLOADS))
+        self._proxy_getter = proxy_getter
+        self._hub_factory = hub_factory
+        self._on_task_update = on_task_update
+        self._on_summary_update = on_summary_update
+        self._lock = threading.RLock()
+        self._records: dict[str, _QueueRecord] = {}
+        self._closed = False
+        self._pool = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="cozone-music-dl",
+        )
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
+
+    def _snapshot(self, rec: _QueueRecord) -> DownloadTaskSnapshot:
+        return DownloadTaskSnapshot(
+            task_id=rec.task_id,
+            track=rec.track,
+            requested_quality=rec.requested_quality,
+            state=rec.state,
+            downloaded_bytes=rec.downloaded_bytes,
+            total_bytes=rec.total_bytes,
+            speed_bps=rec.speed_bps,
+            stage_text=rec.stage_text,
+            result=rec.result,
+        )
+
+    def summary(self) -> QueueSummary:
+        with self._lock:
+            active = queued = done = skipped = failed = cancelled = 0
+            total_speed = 0.0
+            bytes_done = 0
+            bytes_known = 0
+            for rec in self._records.values():
+                st = rec.state
+                if st == "queued":
+                    queued += 1
+                elif st in ("resolving", "downloading", "tagging"):
+                    active += 1
+                    total_speed += max(0.0, rec.speed_bps)
+                    bytes_done += max(0, rec.downloaded_bytes)
+                    bytes_known += max(rec.total_bytes, rec.downloaded_bytes)
+                elif st == "done":
+                    done += 1
+                    tb = rec.result.total_bytes if rec.result is not None else rec.downloaded_bytes
+                    bytes_done += max(0, tb)
+                    bytes_known += max(0, tb)
+                elif st == "skipped":
+                    skipped += 1
+                elif st == "failed":
+                    failed += 1
+                elif st == "cancelled":
+                    cancelled += 1
+            return QueueSummary(
+                active=active,
+                queued=queued,
+                done=done,
+                skipped=skipped,
+                failed=failed,
+                cancelled=cancelled,
+                total_speed_bps=total_speed,
+                total_bytes_done=bytes_done,
+                total_bytes_known=bytes_known,
+            )
+
+    def _emit(self, snap: DownloadTaskSnapshot) -> None:
+        if callable(self._on_task_update):
             try:
-                on_progress(done_t, total_t, cur_b, total_b, msg)
+                self._on_task_update(snap)
+            except Exception:  # noqa: BLE001
+                pass
+        if callable(self._on_summary_update):
+            try:
+                self._on_summary_update(self.summary())
             except Exception:  # noqa: BLE001
                 pass
 
-    if not detail.mirrors:
-        hint = "cnhifi" if detail.vip_required else ""
-        msg = (
-            detail.vip_note
-            or "该专辑网盘镜像需要登录 CNHiFi 会员账号后获取提取码。"
-            if detail.vip_required
-            else "该专辑暂无可用的网盘镜像链接。"
-        )
-        return MusicDownloadResult(
-            ok=False,
-            source="cnhifi",
-            title=detail.title,
-            dest_dir=album_dir,
-            error=msg,
-            login_hint=hint,
-        )
+    def active_task_for_track(self, track_id: str) -> DownloadTaskSnapshot | None:
+        with self._lock:
+            for rec in reversed(list(self._records.values())):
+                if rec.track.track_id == track_id and rec.state in ("queued", "resolving", "downloading", "tagging"):
+                    return self._snapshot(rec)
+        return None
 
-    ranked = MSB._rank_mirrors(detail.mirrors, preferred_platforms=preferred_platforms, settings=settings)
-    last_error = ""
-    last_login_hint = ""
+    def enqueue(
+        self,
+        track: FreeMusicTrack,
+        *,
+        dest_dir: Path,
+        quality: str = DEFAULT_DOWNLOAD_QUALITY,
+        skip_existing: bool = True,
+        organize_by_artist: bool = False,
+        embed_metadata: bool = True,
+        fetch_cover: bool = True,
+    ) -> str:
+        """Append *track* to the concurrent download queue without cancelling running tasks."""
+        req_q = normalize_quality(quality)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("下载队列已关闭")
+            # Avoid duplicate active download of the exact same track
+            for existing in self._records.values():
+                if (
+                    existing.track.track_id == track.track_id
+                    and existing.state in ("queued", "resolving", "downloading", "tagging")
+                ):
+                    return existing.task_id
 
-    try:
-        for mirror in ranked:
-            _check_stopped(stop)
-            plat = mirror.platform.lower()
-            plat_label = mirror.platform_label or plat
-            cookie_spec = MSB._safe_cookie_spec(settings, plat)
-            has_auth = MSB.has_netdisk_auth(settings, plat)
-            access_code = str(mirror.access_code or "").strip() or pwd_from_query(mirror.url)
-
-            cooled, _rem_s = MSB.is_netdisk_provider_cooled_down(plat)
-            if cooled:
-                last_error = MSB.format_netdisk_rate_limit_message(plat, MSB._get_netdisk_cooldown_duration(plat))
-                _emit(0, 0, 0, 0, last_error)
-                continue
-
-            if (
-                settings is not None
-                and not has_auth
-                and plat not in MSB.LOGIN_FREE_PLATFORMS
-                and list_files_fn is None
-                and resolver_factory is None
-            ):
-                last_error = f"{plat_label} 尚未登录，无法启用滚动防爆下载"
-                last_login_hint = plat
-                continue
-
-            proxy_candidates = (
-                [MSB._safe_proxy_for(settings, plat)]
-                if (list_files_fn is not None or resolver_factory is not None)
-                else MSB._candidate_proxies_for(settings, plat)
+            task_id = uuid.uuid4().hex[:12]
+            rec = _QueueRecord(
+                task_id=task_id,
+                track=track,
+                requested_quality=req_q,
+                dest_dir=Path(dest_dir),
+                skip_existing=bool(skip_existing),
+                organize_by_artist=bool(organize_by_artist),
+                embed_metadata=bool(embed_metadata),
+                fetch_cover=bool(fetch_cover),
             )
+            self._records[task_id] = rec
+            rec.future = self._pool.submit(self._run_task, rec)
+            snap = self._snapshot(rec)
 
-            for p_idx, proxy in enumerate(proxy_candidates):
-                _check_stopped(stop)
-                try:
-                    _emit(
-                        0,
-                        0,
-                        0,
-                        0,
-                        f"正在连接{plat_label}读取原盘文件列表…" if p_idx == 0 else f"正在通过代理重试{plat_label}…",
-                    )
-                    preview = MSB._call_list_files(
-                        list_files_fn,
-                        mirror.url,
-                        access_code,
-                        cookie_spec=cookie_spec,
-                        proxy=proxy,
-                        stop=stop,
-                        resolver_factory=resolver_factory,
-                        platform=plat,
-                    )
-                    files = list(getattr(preview, "files", ()) or ())
-                    if not files:
-                        last_error = f"{plat_label} 分享目录为空"
-                        break
+        self._emit(snap)
+        return task_id
 
-                    album_dir.mkdir(parents=True, exist_ok=True)
+    def _run_task(self, rec: _QueueRecord) -> None:
+        if rec.stop_event.is_set() or self._closed:
+            with self._lock:
+                rec.state = "cancelled"
+                rec.speed_bps = 0.0
+                rec.stage_text = "已取消"
+                snap = self._snapshot(rec)
+            self._emit(snap)
+            return
 
-                    # ---- Path A: Unpacked audio files in share (strict 1-by-1 rolling transfer-download-delete)
-                    audio_files = [
-                        f
-                        for f in files
-                        if not getattr(f, "is_dir", False) and MSB._ext_of(f.name) in MSB.ALL_AUDIO_EXTS
-                    ]
-                    if audio_files:
-                        indices = _select_indices(len(audio_files), selected_indices)
-                        saved: list[Path] = []
-                        total_written = 0
-                        skipped = 0
-                        total_n = len(indices)
+        with self._lock:
+            rec.state = "resolving"
+            rec.stage_text = f"解析 {quality_short_badge(rec.requested_quality)}…"
+            snap = self._snapshot(rec)
+        self._emit(snap)
 
-                        for pos, idx in enumerate(indices, start=1):
-                            _check_stopped(stop)
-                            nf = audio_files[idx]
-                            safe_name = sanitize_filename(Path(nf.name).stem, fallback=f"track_{pos:02d}")
-                            ext = MSB._ext_of(nf.name) or "flac"
-                            out_path = album_dir / f"{safe_name}.{ext}"
-                            known_sz = max(0, int(getattr(nf, "size", 0) or 0))
-                            if out_path.is_file() and out_path.stat().st_size >= max(min_bytes, int(known_sz * 0.95)):
-                                saved.append(out_path)
-                                total_written += out_path.stat().st_size
-                                skipped += 1
-                                _emit(pos, total_n, out_path.stat().st_size, out_path.stat().st_size, f"已跳过本地已有 ({pos}/{total_n})：{out_path.name}")
-                                continue
+        proxy = None
+        if callable(self._proxy_getter):
+            try:
+                proxy = self._proxy_getter()
+            except Exception:  # noqa: BLE001
+                proxy = None
+        hub = None
+        if callable(self._hub_factory):
+            try:
+                hub = self._hub_factory()
+            except Exception:  # noqa: BLE001
+                hub = None
 
-                            _emit(pos - 1, total_n, 0, known_sz, f"滚动防爆转存 ({pos}/{total_n} · 零占网盘)：{nf.name}")
-                            cdn_url, cdn_headers, _cdn_mirrors = MSB._resolve_cdn_link_with_mirrors(
-                                plat,
-                                mirror.url,
-                                access_code,
-                                nf,
-                                cookie_spec=cookie_spec,
-                                proxy=proxy,
-                                stop=stop,
-                                resolver_factory=resolver_factory,
-                                use_session_cache=False,
-                            )
+        def _on_stage(msg: str) -> None:
+            with self._lock:
+                if rec.stop_event.is_set():
+                    return
+                if "写入" in msg:
+                    rec.state = "tagging"
+                elif "下载" in msg:
+                    rec.state = "downloading"
+                else:
+                    rec.state = "resolving"
+                rec.stage_text = msg
+                s = self._snapshot(rec)
+            self._emit(s)
 
-                            def _track_cb(done_b: int, tot_b: int, _p=pos, _n=total_n, _fn=nf.name) -> None:
-                                eff_tot = tot_b or known_sz
-                                pct = f" {min(100, int(done_b * 100 / eff_tot))}%" if eff_tot > 0 else ""
-                                _emit(_p - 1, _n, done_b, eff_tot, f"滚动下载 ({_p}/{_n}){pct}：{_fn}")
+        def _on_progress(done_b: int, total_b: int, speed_bps: float = 0.0) -> None:
+            with self._lock:
+                if rec.stop_event.is_set():
+                    return
+                rec.state = "downloading"
+                rec.downloaded_bytes = max(0, int(done_b))
+                rec.total_bytes = max(0, int(total_b))
+                rec.speed_bps = max(0.0, float(speed_bps))
+                if rec.total_bytes > 0:
+                    pct = min(99, int(rec.downloaded_bytes * 100 / rec.total_bytes))
+                    spd = f" · {format_speed(rec.speed_bps)}" if rec.speed_bps > 0 else ""
+                    rec.stage_text = f"下载中 {pct}%{spd}"
+                else:
+                    rec.stage_text = f"已下载 {format_bytes(rec.downloaded_bytes)}"
+                s = self._snapshot(rec)
+            self._emit(s)
 
-                            if callable(download_fn):
-                                download_fn(cdn_url, out_path, cdn_headers)
-                                written = out_path.stat().st_size if out_path.is_file() else 0
-                            else:
-                                written, _ct = _stream_url_to_file(
-                                    cdn_url,
-                                    out_path,
-                                    headers=cdn_headers,
-                                    proxy=proxy,
-                                    stop=stop,
-                                    on_progress=_track_cb,
-                                    http_session=http_session,
-                                    min_bytes=min_bytes,
-                                )
-                            saved.append(out_path)
-                            total_written += written
-                            _emit(pos, total_n, written, written, f"已落盘 ({pos}/{total_n} · 云盘临时文件已清理)：{out_path.name}")
-
-                        return MusicDownloadResult(
-                            ok=True,
-                            source="cnhifi",
-                            title=detail.title,
-                            saved_paths=tuple(saved),
-                            dest_dir=album_dir,
-                            quality_label=detail.spec_badge or "Hi-Res 原盘",
-                            codec=MSB._ext_of(saved[0].name) if saved else "",
-                            source_label=f"CNHiFi · {plat_label}（滚动防爆）",
-                            total_bytes=total_written,
-                            rolling_used=True,
-                            skipped_existing=skipped,
-                        )
-
-                    # ---- Path B & C: Archive (.zip / .rar / .7z) inside netdisk share
-                    archives = [
-                        f
-                        for f in files
-                        if not getattr(f, "is_dir", False) and MSB._ext_of(f.name) in MSB.ARCHIVE_EXTS
-                    ]
-                    if archives:
-                        archives.sort(key=lambda f: (MSB._ext_of(f.name) != "zip", -int(getattr(f, "size", 0) or 0)))
-                        arch = archives[0]
-                        arch_ext = MSB._ext_of(arch.name)
-                        arch_size = max(0, int(getattr(arch, "size", 0) or 0))
-                        share_base = router.unwrap_share_url(str(mirror.url or "").strip()).split("?", 1)[0]
-                        arch_id = str(getattr(arch, "fid", "") or getattr(arch, "token", "") or arch.name)
-                        cache_ident = f"{plat}|{share_base}|{arch_id}|{arch_size}"
-
-                        _emit(0, 0, 0, arch_size, f"正在获取{plat_label}滚动直链（自动清理云盘临时转存）…")
-                        cdn_url, cdn_headers, cdn_mirrors = MSB._resolve_cdn_link_with_mirrors(
-                            plat,
-                            mirror.url,
-                            access_code,
-                            arch,
-                            cookie_spec=cookie_spec,
-                            proxy=proxy,
-                            stop=stop,
-                            resolver_factory=resolver_factory,
-                        )
-                        eff_workers = MSB.effective_netdisk_max_workers([cdn_url, *cdn_mirrors], provider=plat)
-
-                        # Path B: Remote .zip HTTP Range EOCD track-by-track rolling extraction to album_dir
-                        if arch_ext == "zip":
-                            _emit(0, 0, 0, 0, "正在远程读取 ZIP 曲目表（免整包缓存）…")
-                            zip_tracks: list[dict[str, object]] = []
-                            try:
-                                zip_tracks = MSB.inspect_remote_zip_tracks(
-                                    cdn_url,
-                                    headers=cdn_headers,
-                                    http_range_get=http_range_get,
-                                    proxy=proxy,
-                                    file_size=arch_size,
-                                    stop=stop,
-                                    provider=plat,
-                                )
-                            except MSB.NetdiskRateLimitError:
-                                raise
-                            except Exception:  # noqa: BLE001
-                                zip_tracks = []
-
-                            audio_entries = [e for e in zip_tracks if e.get("is_audio")]
-                            if audio_entries:
-                                indices = _select_indices(len(audio_entries), selected_indices)
-                                saved_zip: list[Path] = []
-                                total_written = 0
-                                skipped = 0
-                                total_n = len(indices)
-                                range_ok = True
-                                scratch_root = Path(tempfile.mkdtemp(prefix="cz_rolling_zip_", dir=str(album_dir)))
-                                try:
-                                    for pos, idx in enumerate(indices, start=1):
-                                        _check_stopped(stop)
-                                        entry = audio_entries[idx]
-                                        raw_base = str(entry.get("basename") or Path(str(entry.get("name") or "")).name)
-                                        safe_stem = sanitize_filename(Path(raw_base).stem, fallback=f"track_{pos:02d}")
-                                        ext = MSB._ext_of(raw_base) or "flac"
-                                        final_path = album_dir / f"{safe_stem}.{ext}"
-                                        raw_sz = entry.get("size")
-                                        uncomp_sz = max(0, int(raw_sz) if isinstance(raw_sz, (int, float, str)) else 0)
-                                        if final_path.is_file() and final_path.stat().st_size >= max(min_bytes, int(uncomp_sz * 0.95)):
-                                            saved_zip.append(final_path)
-                                            total_written += final_path.stat().st_size
-                                            skipped += 1
-                                            _emit(pos, total_n, final_path.stat().st_size, final_path.stat().st_size, f"已跳过本地已有 ({pos}/{total_n})：{final_path.name}")
-                                            continue
-
-                                        _emit(pos - 1, total_n, 0, uncomp_sz, f"滚动切片抽取 ({pos}/{total_n} · 零缓存溢出)：{raw_base}")
-                                        track_stage = scratch_root / f"t_{pos}"
-                                        try:
-                                            unpacked = MSB.unpack_single_zip_track_via_range(
-                                                cdn_url,
-                                                zip_tracks,
-                                                detail=detail,
-                                                track_index=idx,
-                                                filename=arch.name,
-                                                headers=cdn_headers,
-                                                mirror_urls=cdn_mirrors,
-                                                unzip_password=mirror.unzip_password,
-                                                cache_identity=cache_ident,
-                                                staging_dir=track_stage,
-                                                cinema_proxy=None,
-                                                stop=stop,
-                                                http_range_get=http_range_get,
-                                                proxy=proxy,
-                                                on_status=lambda m, _p=pos, _n=total_n: _emit(_p - 1, _n, 0, uncomp_sz, m),
-                                                max_workers=eff_workers,
-                                                provider=plat,
-                                            )
-                                            src_file = Path(str(unpacked.get("local_path") or ""))
-                                            if not src_file.is_file():
-                                                raise RuntimeError("切片抽取未生成有效本地文件")
-                                            shutil.move(str(src_file), str(final_path))
-                                            sz = final_path.stat().st_size
-                                            saved_zip.append(final_path)
-                                            total_written += sz
-                                            _emit(pos, total_n, sz, sz, f"已落盘 ({pos}/{total_n})：{final_path.name}")
-                                        except MSB.NetdiskRateLimitError:
-                                            raise
-                                        except Exception as slice_exc:  # noqa: BLE001
-                                            if "密码" in str(slice_exc) or "分卷" in str(slice_exc):
-                                                raise
-                                            _log.debug("ZIP Range single-track download fell back to full unpack: %s", slice_exc)
-                                            range_ok = False
-                                            break
-                                        finally:
-                                            shutil.rmtree(track_stage, ignore_errors=True)
-                                finally:
-                                    shutil.rmtree(scratch_root, ignore_errors=True)
-
-                                if range_ok and saved_zip:
-                                    return MusicDownloadResult(
-                                        ok=True,
-                                        source="cnhifi",
-                                        title=detail.title,
-                                        saved_paths=tuple(saved_zip),
-                                        dest_dir=album_dir,
-                                        quality_label=detail.spec_badge or "Hi-Res 原盘",
-                                        codec=MSB._ext_of(saved_zip[0].name) if saved_zip else "",
-                                        source_label=f"CNHiFi · {plat_label}（滚动切片防爆）",
-                                        total_bytes=total_written,
-                                        rolling_used=True,
-                                        skipped_existing=skipped,
-                                    )
-
-                        # Path C: Rolling full-archive download -> auto-password unpack -> immediate archive cleanup
-                        tmp_unpack = Path(tempfile.mkdtemp(prefix="cz_rolling_arch_", dir=str(album_dir)))
-                        try:
-                            arch_local = tmp_unpack / sanitize_filename(Path(arch.name).stem, fallback="album")
-                            arch_local = arch_local.with_suffix(f".{arch_ext}")
-
-                            def _arch_cb(done_b: int, tot_b: int) -> None:
-                                eff_tot = tot_b or arch_size
-                                pct = f" {min(100, int(done_b * 100 / eff_tot))}%" if eff_tot > 0 else ""
-                                _emit(0, 1, done_b, eff_tot, f"滚动下载原盘压缩包{pct}（解压后自动删临时包）：{arch.name}")
-
-                            if callable(download_fn):
-                                download_fn(cdn_url, arch_local, cdn_headers)
-                            else:
-                                _stream_url_to_file(
-                                    cdn_url,
-                                    arch_local,
-                                    headers=cdn_headers,
-                                    proxy=proxy,
-                                    stop=stop,
-                                    on_progress=_arch_cb,
-                                    http_session=http_session,
-                                    min_bytes=min_bytes,
-                                )
-
-                            _emit(0, 1, arch_size, arch_size, "正在自动解压无损曲目并清理临时压缩包…")
-                            extract_out = tmp_unpack / "out"
-                            pwds = [p for p in (mirror.unzip_password,) if p]
-                            _dest, _cnt, _used = archive_extract.extract_archive_with_passwords(
-                                arch_local,
-                                extract_out,
-                                passwords=pwds,
-                            )
-                            extracted_audio = sorted(
-                                p
-                                for p in extract_out.rglob("*")
-                                if p.is_file() and MSB._ext_of(p.name) in MSB.ALL_AUDIO_EXTS
-                            )
-                            if not extracted_audio:
-                                raise RuntimeError("压缩包解压完成，但未在其中找到音频文件")
-
-                            indices = _select_indices(len(extracted_audio), selected_indices)
-                            saved_arch: list[Path] = []
-                            total_written = 0
-                            for pos, idx in enumerate(indices, start=1):
-                                src_p = extracted_audio[idx]
-                                dst_p = _unique_dest_path(
-                                    album_dir,
-                                    sanitize_filename(src_p.stem, fallback=f"track_{pos:02d}"),
-                                    MSB._ext_of(src_p.name) or "flac",
-                                )
-                                shutil.move(str(src_p), str(dst_p))
-                                saved_arch.append(dst_p)
-                                total_written += dst_p.stat().st_size
-
-                            _emit(len(saved_arch), len(saved_arch), total_written, total_written, f"已保存 {len(saved_arch)} 首无损音轨（临时压缩包已清理）")
-                            return MusicDownloadResult(
-                                ok=True,
-                                source="cnhifi",
-                                title=detail.title,
-                                saved_paths=tuple(saved_arch),
-                                dest_dir=album_dir,
-                                quality_label=detail.spec_badge or "Hi-Res 原盘",
-                                codec=MSB._ext_of(saved_arch[0].name) if saved_arch else "",
-                                source_label=f"CNHiFi · {plat_label}（滚动解压防爆）",
-                                total_bytes=total_written,
-                                rolling_used=True,
-                            )
-                        finally:
-                            shutil.rmtree(tmp_unpack, ignore_errors=True)
-
-                    last_error = f"{plat_label} 分享目录中未找到音频或压缩包文件"
-                    break
-                except InterruptedError:
-                    raise
-                except MSB.NetdiskRateLimitError as exc:
-                    last_error = MSB.format_netdisk_rate_limit_message(plat, exc.cooldown_s or MSB.NETDISK_COOLDOWN_DEFAULT_S)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_error = str(exc) or type(exc).__name__
-                    continue
-    except InterruptedError:
-        return MusicDownloadResult(
-            ok=False,
-            source="cnhifi",
-            title=detail.title,
-            dest_dir=album_dir,
-            error="已取消下载",
-            cancelled=True,
+        res = download_aggregated_track(
+            rec.track,
+            dest_dir=rec.dest_dir,
+            quality=rec.requested_quality,
+            proxy=proxy,
+            stop=rec.stop_event,
+            on_progress=_on_progress,
+            on_stage=_on_stage,
+            hub=hub,
+            skip_existing=rec.skip_existing,
+            organize_by_artist=rec.organize_by_artist,
+            embed_metadata=rec.embed_metadata,
+            fetch_cover=rec.fetch_cover,
         )
 
-    return MusicDownloadResult(
-        ok=False,
-        source="cnhifi",
-        title=detail.title,
-        dest_dir=album_dir,
-        error=last_error or "所有网盘镜像均暂不可用，请确认网盘账号登录状态后重试。",
-        login_hint=last_login_hint,
-    )
+        with self._lock:
+            rec.result = res
+            rec.speed_bps = 0.0
+            if res.cancelled or rec.stop_event.is_set():
+                rec.state = "cancelled"
+                rec.stage_text = "已取消"
+            elif res.ok and res.skipped_existing > 0:
+                rec.state = "skipped"
+                rec.downloaded_bytes = res.total_bytes
+                rec.total_bytes = res.total_bytes
+                rec.stage_text = f"已存在 · {format_bytes(res.total_bytes)}"
+            elif res.ok:
+                rec.state = "done"
+                rec.downloaded_bytes = res.total_bytes
+                rec.total_bytes = res.total_bytes
+                short_q = quality_short_badge(res.actual_quality)
+                if res.downgraded:
+                    rec.stage_text = f"降级 {short_q} · {format_bytes(res.total_bytes)}"
+                else:
+                    rec.stage_text = f"已完成 {short_q} · {format_bytes(res.total_bytes)}"
+            else:
+                rec.state = "failed"
+                rec.stage_text = res.error or "下载失败"
+            snap = self._snapshot(rec)
+        self._emit(snap)
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._lock:
+            rec = self._records.get(task_id)
+            if rec is None or rec.state in ("done", "skipped", "failed", "cancelled"):
+                return False
+            rec.stop_event.set()
+            if rec.state == "queued":
+                if rec.future is not None:
+                    rec.future.cancel()
+                rec.state = "cancelled"
+                rec.speed_bps = 0.0
+                rec.stage_text = "已取消"
+                snap = self._snapshot(rec)
+            else:
+                rec.stage_text = "正在取消…"
+                snap = self._snapshot(rec)
+        self._emit(snap)
+        return True
+
+    def cancel_all(self) -> int:
+        cancelled_snaps: list[DownloadTaskSnapshot] = []
+        with self._lock:
+            for rec in self._records.values():
+                if rec.state in ("queued", "resolving", "downloading", "tagging"):
+                    rec.stop_event.set()
+                    if rec.state == "queued":
+                        if rec.future is not None:
+                            rec.future.cancel()
+                        rec.state = "cancelled"
+                        rec.speed_bps = 0.0
+                        rec.stage_text = "已取消"
+                    else:
+                        rec.stage_text = "正在取消…"
+                    cancelled_snaps.append(self._snapshot(rec))
+        for snap in cancelled_snaps:
+            self._emit(snap)
+        return len(cancelled_snaps)
+
+    def retry_task(self, task_id: str, *, quality: str | None = None, dest_dir: Path | None = None) -> str | None:
+        with self._lock:
+            rec = self._records.get(task_id)
+            if rec is None:
+                return None
+            track = rec.track
+            q = normalize_quality(quality or rec.requested_quality)
+            d = Path(dest_dir) if dest_dir is not None else rec.dest_dir
+            skip = rec.skip_existing
+            org = rec.organize_by_artist
+            emb = rec.embed_metadata
+            cov = rec.fetch_cover
+            if rec.state in ("failed", "cancelled"):
+                self._records.pop(task_id, None)
+        return self.enqueue(
+            track,
+            dest_dir=d,
+            quality=q,
+            skip_existing=skip,
+            organize_by_artist=org,
+            embed_metadata=emb,
+            fetch_cover=cov,
+        )
+
+    def retry_failed(self) -> list[str]:
+        with self._lock:
+            failed_ids = [
+                tid for tid, rec in self._records.items() if rec.state in ("failed", "cancelled")
+            ]
+        requeued: list[str] = []
+        for tid in failed_ids:
+            new_id = self.retry_task(tid)
+            if new_id:
+                requeued.append(new_id)
+        return requeued
+
+    def clear_finished(self) -> None:
+        with self._lock:
+            for tid in [
+                k for k, rec in self._records.items() if rec.state in ("done", "skipped", "failed", "cancelled")
+            ]:
+                self._records.pop(tid, None)
+        if callable(self._on_summary_update):
+            try:
+                self._on_summary_update(self.summary())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+        self.cancel_all()
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 __all__ = [
+    "AGGREGATE_PLATFORM_FILTERS",
+    "AggregateDownloadQueue",
+    "DEFAULT_CONCURRENT_DOWNLOADS",
     "DEFAULT_DOWNLOAD_QUALITY",
+    "DownloadTaskSnapshot",
+    "MAX_CONCURRENT_DOWNLOADS",
     "MUSIC_DOWNLOAD_SOURCES",
     "MUSIC_QUALITY_TIERS",
     "MusicDownloadResult",
     "MusicSearchResult",
-    "build_cnhifi_album_detail",
+    "QueueSummary",
     "default_music_download_dir",
     "download_aggregated_track",
-    "download_cnhifi_album_rolling",
-    "fetch_cnhifi_detail",
+    "embed_audio_metadata",
+    "format_bytes",
+    "format_duration",
+    "format_speed",
+    "is_playlist_or_album_query",
     "normalize_quality",
     "normalize_source",
     "quality_label",
+    "quality_rank",
     "quality_short_badge",
     "sanitize_filename",
     "search_music",

@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
 
 from cozone.core import settings as _settings
 from cozone.core.aggregation_models import CatalogItem, ProviderInfo, SearchPage
-from cozone.core.cnhifi_direct_bridge import CnHifiDirectMasterBridge, CnHifiMasterEntry
 from cozone.gui.studio.discover_admission import wcag_contrast_ratio
 from cozone.gui.studio.mini_pill import MiniFloatingPill, MiniPill
 from cozone.gui.studio.page_discover import (
@@ -132,7 +131,6 @@ class _FakeMusicController(QWidget):
         self.proxy = None
         self.registry = None
         self.provider_infos = (
-            ProviderInfo(id="cnhifi_music", name="CNHiFi 母带", kind="music"),
             ProviderInfo(id="qing_tx", name="QQ音乐", kind="music"),
             ProviderInfo(id="qing_wy", name="网易云音乐", kind="music"),
             ProviderInfo(id="netease_music", name="网易公开源", kind="music"),
@@ -163,49 +161,6 @@ class _FakeMusicController(QWidget):
 
     def close(self):
         self.state = "idle"
-
-
-class _MockCnHifiBridge:
-    """Thread-safe injectable mock matching CnHifiDirectMasterBridge contract."""
-
-    def __init__(
-        self,
-        entries: list[CnHifiMasterEntry] | None = None,
-        *,
-        configured: bool = True,
-        delay_s: float = 0.0,
-        gate: threading.Event | None = None,
-    ):
-        self._entries = list(entries or [])
-        self._configured = bool(configured)
-        self._delay_s = float(delay_s)
-        self._gate = gate
-        self.calls: list[str] = []
-        self.cancelled_calls: int = 0
-
-    def is_configured(self) -> bool:
-        return self._configured
-
-    def search_master_entries(self, query: str, *, limit: int = 12, stop=None, timeout_s=None):
-        self.calls.append(query)
-        if self._gate is not None:
-            deadline = time.monotonic() + (float(timeout_s) if timeout_s else 1.5)
-            while not self._gate.is_set() and time.monotonic() < deadline:
-                if stop is not None and stop.is_set():
-                    self.cancelled_calls += 1
-                    return []
-                time.sleep(0.01)
-        elif self._delay_s > 0:
-            end = time.monotonic() + self._delay_s
-            while time.monotonic() < end:
-                if stop is not None and stop.is_set():
-                    self.cancelled_calls += 1
-                    return []
-                time.sleep(0.01)
-        if stop is not None and stop.is_set():
-            self.cancelled_calls += 1
-            return []
-        return list(self._entries[:limit])
 
 
 def _sample_music_catalog() -> list[CatalogItem]:
@@ -242,7 +197,7 @@ def _sample_music_catalog() -> list[CatalogItem]:
             description="Hi-Res 高解析",
         ),
         CatalogItem(
-            provider_id="cnhifi_music",
+            provider_id="qing_tx",
             item_id="master_1",
             kind="music",
             title="渡口 · 蔡琴发烧金曲母带典藏",
@@ -251,10 +206,9 @@ def _sample_music_catalog() -> list[CatalogItem]:
             duration=248,
             formats=("FLAC 24bit/192kHz",),
             description="FLAC 24bit/192kHz",
-            evidence=("cnhifi:spec:FLAC 24bit/192kHz",),
         ),
         CatalogItem(
-            provider_id="cnhifi_music",
+            provider_id="qing_wy",
             item_id="dsd_1",
             kind="music",
             title="渡口 (SACD-DSD64 原盘)",
@@ -263,40 +217,6 @@ def _sample_music_catalog() -> list[CatalogItem]:
             duration=248,
             formats=("SACD DSD64",),
             description="SACD DSD64",
-            evidence=("cnhifi:spec:SACD DSD64",),
-        ),
-    ]
-
-
-def _sample_cnhifi_entries() -> list[CnHifiMasterEntry]:
-    return [
-        CnHifiMasterEntry(
-            entry_id="1001",
-            title="渡口 · 蔡琴发烧金曲母带典藏",
-            artist="蔡琴",
-            album="民歌蔡琴 (24bit/192kHz Master)",
-            format_badge="FLAC 24bit/192kHz",
-            sample_rate_hz=192000,
-            bit_depth=24,
-            is_dsd=False,
-            dsd_rate_label="",
-            cover_url="",
-            source_url="https://hires.cnhifi.net/show/?id=1001",
-            file_size_text="1.86 GB",
-        ),
-        CnHifiMasterEntry(
-            entry_id="1008",
-            title="渡口 · SACD DSD128 母带复刻",
-            artist="蔡琴",
-            album="民歌蔡琴 DSD128",
-            format_badge="SACD DSD128",
-            sample_rate_hz=5644800,
-            bit_depth=1,
-            is_dsd=True,
-            dsd_rate_label="DSD128",
-            cover_url="",
-            source_url="https://hires.cnhifi.net/show/?id=1008",
-            file_size_text="3.40 GB",
         ),
     ]
 
@@ -369,13 +289,7 @@ def test_classify_music_quality_badge_tiers_and_false_positive_guard() -> None:
     assert by_id["flac_1"] == MusicQualityBadge(tier="flac", label="FLAC", detail="FLAC", rank=1, verified_master=False)
     assert by_id["hires_1"] is not None and by_id["hires_1"].tier == "hires" and by_id["hires_1"].label == "Hi-Res"
     assert by_id["master_1"] is not None and by_id["master_1"].tier == "master" and by_id["master_1"].label == "Master"
-    assert by_id["master_1"].verified_master is True
     assert by_id["dsd_1"] is not None and by_id["dsd_1"].tier == "dsd" and by_id["dsd_1"].label == "DSD64"
-    assert by_id["dsd_1"].verified_master is True
-
-    # Direct CnHifiMasterEntry classification
-    entry_badge = classify_music_quality_badge(_sample_cnhifi_entries()[1])
-    assert entry_badge is not None and entry_badge.tier == "dsd" and entry_badge.label == "DSD128"
 
     # Guard against 24/7 or dates false-matching Hi-Res
     lofi = CatalogItem(
@@ -392,7 +306,7 @@ def test_classify_music_quality_badge_tiers_and_false_positive_guard() -> None:
 def test_rank_music_catalog_items_prioritizes_dsd_master_hires_flac_and_dedups() -> None:
     items = _sample_music_catalog()
     dup_master = CatalogItem(
-        provider_id="cnhifi_music",
+        provider_id="qing_tx",
         item_id="master_1",
         kind="music",
         title="渡口 · 蔡琴发烧金曲母带典藏",
@@ -401,7 +315,7 @@ def test_rank_music_catalog_items_prioritizes_dsd_master_hires_flac_and_dedups()
         formats=(),
     )
     unrelated_dsd = CatalogItem(
-        provider_id="cnhifi_music",
+        provider_id="qing_wy",
         item_id="dsd_unrelated",
         kind="music",
         title="完全无关交响曲 [DSD256]",
@@ -424,7 +338,7 @@ def test_rank_music_catalog_items_prioritizes_dsd_master_hires_flac_and_dedups()
 
 def test_discover_music_tab_surfaces_quality_badges_and_hifi_summary(app: QApplication) -> None:
     host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=_MockCnHifiBridge(configured=False))
+    page = DiscoverHubPage(host)
     mw, ctrl = _attach_real_music_workspace(page)
     try:
         page.resize(960, 640)
@@ -477,160 +391,9 @@ def test_discover_music_tab_surfaces_quality_badges_and_hifi_summary(app: QAppli
         _flush(app)
 
 
-def test_discover_music_cnhifi_direct_bridge_non_blocking_merge(app: QApplication) -> None:
-    gate = threading.Event()
-    mock_bridge = _MockCnHifiBridge(_sample_cnhifi_entries(), configured=True, gate=gate)
-    host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=mock_bridge)
-    mw, ctrl = _attach_real_music_workspace(page)
-    try:
-        page.resize(960, 640)
-        page.show()
-        page.ensure_tab("music")
-        _flush(app)
-
-        # Start search: main results complete BEFORE CNHiFi gate opens -> must NEVER block!
-        page.search_keyword("渡口", tab="music")
-        base_items = [
-            CatalogItem(
-                provider_id="netease_music",
-                item_id="mp3_base",
-                kind="music",
-                title="渡口",
-                creators=("蔡琴",),
-                album="民歌蔡琴",
-                duration=248,
-                formats=("MP3 320k",),
-            ),
-            CatalogItem(
-                provider_id="qing_wy",
-                item_id="flac_base",
-                kind="music",
-                title="渡口 (FLAC)",
-                creators=("蔡琴",),
-                album="民歌蔡琴",
-                duration=248,
-                formats=("FLAC",),
-            ),
-        ]
-        ctrl.emit_pages(base_items)
-        _flush(app, 6)
-
-        # Main results already shown immediately without waiting on CNHiFi!
-        assert page.tab_state("music") == "ok"
-        assert mw.results_table.rowCount() == 2
-        assert page.music_cnhifi_status_lbl.text() == "CNHiFi 检索中…"
-
-        # Now release CNHiFi direct master lane -> merges asynchronously & ranks masters at top!
-        gate.set()
-        assert _wait_until(app, lambda: mw.results_table.rowCount() == 4, timeout_s=2.0)
-
-        assert mock_bridge.calls == ["渡口"]
-        badges = page.music_result_badges()
-        assert [lbl for _t, lbl in badges] == ["DSD128", "Master", "FLAC"]
-        assert page.tab_count("music") == 4
-        assert page.music_cnhifi_status_lbl.text() == "CNHiFi 母带 +2"
-        assert page.music_hifi_summary()["cnhifi_masters"] == 2
-    finally:
-        gate.set()
-        page.shutdown()
-        page.close()
-        page.deleteLater()
-        _flush(app)
-
-
-def test_discover_music_cnhifi_stale_generation_cancelled_and_dropped(app: QApplication) -> None:
-    gate1 = threading.Event()
-    bridge1 = _MockCnHifiBridge(_sample_cnhifi_entries(), configured=True, gate=gate1)
-    host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=bridge1)
-    mw, ctrl = _attach_real_music_workspace(page)
-    try:
-        page.ensure_tab("music")
-        page.search_keyword("旧歌A", tab="music")
-        gen1 = page.active_generation("music")
-        _wait_until(app, lambda: len(bridge1.calls) >= 1, timeout_s=1.0)
-
-        # Supersede with Search 2 using unconfigured bridge
-        page.set_cnhifi_bridge(_MockCnHifiBridge(configured=False))
-        page.search_keyword("新歌B", tab="music")
-        gen2 = page.active_generation("music")
-        assert gen2 > gen1
-
-        # Deliver Search 2 main result
-        ctrl.emit_pages(
-            [
-                CatalogItem(
-                    provider_id="qing_wy",
-                    item_id="new_flac",
-                    kind="music",
-                    title="新歌B",
-                    creators=("歌手B",),
-                    formats=("FLAC",),
-                )
-            ]
-        )
-        _flush(app, 6)
-        assert mw.results_table.rowCount() == 1
-
-        # Release Search 1's blocked CNHiFi thread & inject direct stale callback -> MUST be dropped!
-        gate1.set()
-        page._on_cnhifi_lane_ready(gen1, "旧歌A", tuple(_sample_cnhifi_entries()))
-        _flush(app, 6)
-        assert mw.results_table.rowCount() == 1
-        assert [lbl for _t, lbl in page.music_result_badges()] == ["FLAC"]
-    finally:
-        gate1.set()
-        page.shutdown()
-        page.close()
-        page.deleteLater()
-        _flush(app)
-
-
-def test_discover_music_cnhifi_real_bridge_with_mock_provider(app: QApplication) -> None:
-    """Exercise the real CnHifiDirectMasterBridge class backed by a mock provider."""
-    class _FakeProvider:
-        def search(self, query: str, limit: int = 12, **_kw):
-            return SimpleNamespace(
-                items=[
-                    CatalogItem(
-                        provider_id="cnhifi_music",
-                        item_id="9001",
-                        kind="music",
-                        title=f"{query} [DSD64 SACD]",
-                        creators=("Miles Davis",),
-                        album="Kind of Blue",
-                        formats=("SACD DSD64",),
-                    )
-                ]
-            )
-
-    real_bridge = CnHifiDirectMasterBridge(
-        provider=_FakeProvider(),
-        search_timeout_s=1.0,
-        include_offline_showcase=False,
-    )
-    host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=real_bridge)
-    mw, ctrl = _attach_real_music_workspace(page)
-    try:
-        page.ensure_tab("music")
-        page.search_keyword("Kind of Blue", tab="music")
-        ctrl.emit_pages([])  # Empty primary search -> CNHiFi direct master still surfaces!
-        assert _wait_until(app, lambda: mw.results_table.rowCount() == 1, timeout_s=2.0)
-        assert page.tab_state("music") == "ok"
-        assert page.tab_count("music") == 1
-        assert page.music_result_badges() == [("Kind of Blue [DSD64 SACD]", "DSD64")]
-    finally:
-        page.shutdown()
-        page.close()
-        page.deleteLater()
-        _flush(app)
-
-
 def test_discover_music_radar_chip_signal_and_visibility(app: QApplication) -> None:
     host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=_MockCnHifiBridge(configured=False))
+    page = DiscoverHubPage(host)
     mw, ctrl = _attach_real_music_workspace(page)
     radar_hits: list[bool] = []
     page.open_music_radar_requested.connect(lambda: radar_hits.append(True))
@@ -651,7 +414,7 @@ def test_discover_music_radar_chip_signal_and_visibility(app: QApplication) -> N
         _flush(app)
         assert not page.music_hifi_bar.isHidden()
         assert page.music_radar_btn.isVisible()
-        assert page.music_radar_btn.text() == "私人 HiFi 雷达"
+        assert page.music_radar_btn.text() == "音乐下载器"
         assert page.music_radar_btn.accessibleName().strip() != ""
         assert bool(page.music_radar_btn.focusPolicy() & Qt.TabFocus)
         assert len(re.sub(r"\s+", "", page.music_radar_btn.toolTip())) <= 20
@@ -682,7 +445,7 @@ def test_discover_music_four_themes_wcag_contrast_and_zero_clipping(
     _flush(app)
 
     host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=_MockCnHifiBridge(configured=False))
+    page = DiscoverHubPage(host)
     mw, ctrl = _attach_real_music_workspace(page)
     try:
         page.resize(940, 620)
@@ -931,7 +694,7 @@ def test_static_and_runtime_tooltips_at_most_20_chars_and_zero_hype_copy(app: QA
         assert brand_violations(rel, tree) == [], f"Disallowed brand word in {rel}"
 
     host = _make_stub_host()
-    page = DiscoverHubPage(host, cnhifi_bridge=_MockCnHifiBridge(configured=False))
+    page = DiscoverHubPage(host)
     mw, ctrl = _attach_real_music_workspace(page)
     pill = MiniFloatingPill(None)
     try:
@@ -1068,15 +831,14 @@ def test_render_m26_discover_and_minipill_screenshots(
     for theme_name in ("obsidian", "alabaster"):
         studio_theme.apply(theme_name, app=app)
         host = _make_stub_host()
-        mock_bridge = _MockCnHifiBridge(_sample_cnhifi_entries(), configured=True)
-        page = DiscoverHubPage(host, cnhifi_bridge=mock_bridge)
+        page = DiscoverHubPage(host)
         mw, ctrl = _attach_real_music_workspace(page)
         try:
             page.resize(1040, 660)
             page.show()
             page.ensure_tab("music")
             page.search_keyword("渡口", tab="music")
-            ctrl.emit_pages(_sample_music_catalog()[:3])
+            ctrl.emit_pages(_sample_music_catalog())
             assert _wait_until(app, lambda: mw.results_table.rowCount() == 5, timeout_s=2.0)
             _flush(app, 6)
 

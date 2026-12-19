@@ -33,7 +33,6 @@ import pytest
 from cozone.core import free_music_hub as hub_mod
 from cozone.core import music_lossless_router as router_mod
 from cozone.core.aggregation_models import CatalogItem
-from cozone.core.cnhifi_direct_bridge import CnHifiDirectMasterBridge, CnHifiResolvedStream
 from cozone.core.free_music_hub import (
     FreeMusicHub,
     FreeMusicTrack,
@@ -859,29 +858,25 @@ def test_zero_automatic_netdisk_probing_in_normal_playback_and_explicit_opt_in(
     netdisk_calls: list[dict[str, object]] = []
     explicit_flags: list[bool] = []
 
-    def _cnhifi_netdisk_resolver(track, quality="hires", *, stop=None, explicit_cnhifi_request=False):
+    def _netdisk_probe_resolver(track, quality="hires", *, stop=None):
         _ = stop
         netdisk_calls.append({"title": track.title, "quality": quality})
-        explicit_flags.append(bool(explicit_cnhifi_request))
         return {
             "url": "http://127.0.0.1:44444/audio/master_24_192.flac",
             "codec": "flac",
             "actual_quality": "dsd_master",
-            "badge_text": "CNHiFi 24bit/192kHz",
-            "source": "cnhifi",
+            "badge_text": "24bit/192kHz",
+            "source": "wy",
         }
 
-    # Verify detection across page_music.py's exact name, bridge callbacks, and netdisk names
-    bridge = CnHifiDirectMasterBridge(include_offline_showcase=True)
-    assert is_netdisk_probe_resolver("cnhifi_direct_master", _cnhifi_netdisk_resolver) is True
-    assert is_netdisk_probe_resolver("any_custom_name", bridge.as_lossless_resolver()) is True
+    # Verify detection across netdisk probe names
+    assert is_netdisk_probe_resolver("direct_master_probe", _netdisk_probe_resolver) is True
     assert is_netdisk_probe_resolver("baidu_pan_probe", lambda *_a: None) is True
     assert is_netdisk_probe_resolver("quark_master", lambda *_a: None) is True
     assert is_netdisk_probe_resolver("115_stream", lambda *_a: None) is True
     assert is_netdisk_probe_resolver("local_flac_cache", lambda *_a: None) is False
 
-    # Register globally just like page_music.py does, plus a second instance netdisk resolver
-    FreeMusicHub.register_extra_lossless_resolver("cnhifi_direct_master", _cnhifi_netdisk_resolver, priority=50)
+    FreeMusicHub.register_extra_lossless_resolver("direct_master_probe", _netdisk_probe_resolver, priority=50)
     hub = FreeMusicHub(
         registry=_EmptyRegistry(),
         gateway=_DeadQingGateway(),
@@ -889,7 +884,7 @@ def test_zero_automatic_netdisk_probing_in_normal_playback_and_explicit_opt_in(
         hydrate_covers=False,
         verify_streams=False,
     )
-    hub.register_extra_lossless_resolver("baidu_pan_direct", _cnhifi_netdisk_resolver, priority=10)
+    hub.register_extra_lossless_resolver("baidu_pan_direct", _netdisk_probe_resolver, priority=10)
     hub._http_json_get = lambda url, **_kw: (  # type: ignore[method-assign]
         {"url": "https://m801.music.126.net/normal_online_flac.flac", "br": 1411}
         if "br=999" in url
@@ -922,10 +917,9 @@ def test_zero_automatic_netdisk_probing_in_normal_playback_and_explicit_opt_in(
     assert netdisk_calls == [], "Radio playback must NEVER trigger netdisk probing!"
     assert stream_radio.url == "https://m801.music.126.net/radio_live_cluster.flac"
 
-    # Explicit opt-in (allow_netdisk_probe=True): invokes netdisk resolver with explicit_cnhifi_request=True!
+    # Explicit opt-in (allow_netdisk_probe=True): invokes netdisk resolver!
     stream_opt_in = hub.resolve_stream(tr, quality="dsd_master", allow_netdisk_probe=True)
     assert len(netdisk_calls) >= 1
-    assert all(explicit_flags)
     assert stream_opt_in.url == "http://127.0.0.1:44444/audio/master_24_192.flac"
     assert stream_opt_in.actual_quality == "dsd_master"
 
@@ -954,20 +948,6 @@ def test_resolved_stream_headers_compat_subclassing_and_file_hygiene() -> None:
         headers={"Referer": "https://www.bilibili.com/"},
     )
     assert s3.headers == {"Referer": "https://www.bilibili.com/"}
-
-    # CnHifiResolvedStream subclass remains 100% compatible and hashable
-    cn = CnHifiResolvedStream(
-        url="http://127.0.0.1:41999/master.dsf",
-        actual_quality="dsd_master",
-        badge_text="DSD64",
-        codec="dsd",
-        source="cnhifi",
-        source_label="CNHiFi 母带",
-        headers=(("Referer", "https://www.cnhifi.com/"),),
-    )
-    assert isinstance(cn, ResolvedStream)
-    assert isinstance(hash(cn), int)
-    assert cn.headers == (("Referer", "https://www.cnhifi.com/"),)
 
     # UTF-8 LF hygiene on all R03 owned files
     for fp in (Path(hub_mod.__file__).resolve(), Path(router_mod.__file__).resolve(), Path(__file__).resolve()):
