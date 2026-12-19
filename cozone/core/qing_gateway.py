@@ -33,7 +33,7 @@ from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
 APP_ID = "qingmusic-desktop"
 SIGN_SECRET = "qm-gw-7c1f4e9a2b8d5360e1a7c4f9b2d8036c"
 APP_VERSION = "1.0.3"
-BASES = ("https://musicserver.haitangw.cc/v1", "https://qt.haitangw.net/v1")
+BASES = ("https://qt.haitangw.net/v1", "https://musicserver.haitangw.cc/v1")
 MAX_BODY = 64 * 1024
 FAST_TIMEOUT_S = 1.8
 DEFAULT_TIMEOUT = FAST_TIMEOUT_S

@@ -27,6 +27,7 @@ from PySide6.QtGui import QDesktopServices, QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -521,6 +522,45 @@ class MusicHubPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _open_music_sources(self) -> None:
+        """Open 音乐来源管理 so QingTing music.json lines can be enabled/imported."""
+        from ...core.aggregation_sources import SourceStore
+        from ..aggregation_sources_dialog import AggregationSourcesDialog
+
+        dlg = None
+        accepted = False
+        try:
+            store = SourceStore(_cozone_app_dir())
+            proxy = self._proxy_for_sites()
+            try:
+                dlg = AggregationSourcesDialog(
+                    self, kind="music", store=store, proxy=proxy, restrict_music_to_qing=False
+                )
+            except TypeError as exc:
+                if "restrict_music_to_qing" not in str(exc):
+                    raise
+                dlg = AggregationSourcesDialog(self, kind="music", store=store, proxy=proxy)
+            accepted = dlg.exec() == QDialog.Accepted
+        except Exception as exc:  # noqa: BLE001
+            self._toast(f"无法打开音源管理：{exc}")
+            return
+        finally:
+            if dlg is not None:
+                try:
+                    if hasattr(dlg, "shutdown"):
+                        dlg.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    dlg.deleteLater()
+                except Exception:  # noqa: BLE001
+                    pass
+        if accepted:
+            self._toast("音源设置已保存，正在刷新当前搜索")
+            kw = str(getattr(self, "_last_query", "") or self.search_input.text()).strip()
+            if kw:
+                self._start_search(kw)
+
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -559,6 +599,14 @@ class MusicHubPage(QWidget):
         self.page_sub_lbl.setWordWrap(True)
         title_col.addWidget(self.page_sub_lbl)
         head_row.addLayout(title_col, 1)
+
+        self.sources_btn = QPushButton("音源管理", self.search_card)
+        self.sources_btn.setObjectName("musicDlSourcesBtn")
+        self.sources_btn.setMinimumHeight(30)
+        self.sources_btn.setCursor(Qt.PointingHandCursor)
+        self.sources_btn.setToolTip("管理音乐来源与青听音源")
+        self.sources_btn.clicked.connect(self._open_music_sources)
+        head_row.addWidget(self.sources_btn, 0, Qt.AlignVCenter)
 
         self.dir_btn = QPushButton(f"保存至：{_compact_path_label(self._download_dir)}", self.search_card)
         self.dir_btn.setObjectName("musicDlDirBtn")
@@ -912,17 +960,17 @@ class MusicHubPage(QWidget):
             QPushButton#musicDlSearchBtn:hover, QPushButton#musicDlBatchBtn:hover {{
                 background: {accent_hover};
             }}
-            QPushButton#musicDlDirBtn, QPushButton#musicDlOpenDirBtn, QPushButton#musicDlUtilBtn,
-            QPushButton#musicDlQuickChip, QPushButton#musicDlQueueActionBtn {{
+            QPushButton#musicDlSourcesBtn, QPushButton#musicDlDirBtn, QPushButton#musicDlOpenDirBtn,
+            QPushButton#musicDlUtilBtn, QPushButton#musicDlQuickChip, QPushButton#musicDlQueueActionBtn {{
                 background: {surface2};
                 color: {text2};
                 border: 1px solid {border_strong};
                 border-radius: 8px;
                 padding: 4px 12px;
             }}
-            QPushButton#musicDlDirBtn:hover, QPushButton#musicDlOpenDirBtn:hover,
-            QPushButton#musicDlUtilBtn:hover, QPushButton#musicDlQuickChip:hover,
-            QPushButton#musicDlQueueActionBtn:hover {{
+            QPushButton#musicDlSourcesBtn:hover, QPushButton#musicDlDirBtn:hover,
+            QPushButton#musicDlOpenDirBtn:hover, QPushButton#musicDlUtilBtn:hover,
+            QPushButton#musicDlQuickChip:hover, QPushButton#musicDlQueueActionBtn:hover {{
                 border-color: {accent};
                 color: {text};
             }}

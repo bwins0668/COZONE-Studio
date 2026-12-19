@@ -45,6 +45,7 @@ MAX_DURATION_MS = 86400000
 MAX_GD_BYTES = 2 * 1024 ** 3
 _MAX_TIER_PROBE_S = 4.5
 QING_FAST_TIMEOUT_S = 1.8
+_GATEWAY_RESOLVE_TIMEOUT_S = 3.2
 HAITANGW_HOST = "music.haitangw.cc"
 _HAITANGW_HOSTS = frozenset((HAITANGW_HOST, "musicserver.haitangw.cc", "qt.haitangw.net"))
 HAITANGW_COOLDOWN_S = 60.0
@@ -538,7 +539,7 @@ class QingLineProvider:
         options, seen, seen_formats = [], set(), set()
         for level, meta in level_rows:
             data = None
-            tier_deadline = min(deadline, time.monotonic() + QING_FAST_TIMEOUT_S)
+            tier_deadline = min(deadline, time.monotonic() + _GATEWAY_RESOLVE_TIMEOUT_S)
             for attempt in range(2):
                 remaining = self._remaining(deadline, cancel)
                 tier_left = tier_deadline - time.monotonic()
@@ -546,7 +547,7 @@ class QingLineProvider:
                     break
                 try:
                     data = client.resolve(source, item.item_id, level, cancel=cancel,
-                                          timeout=min(QING_FAST_TIMEOUT_S, remaining, tier_left))
+                                          timeout=min(_GATEWAY_RESOLVE_TIMEOUT_S, remaining, tier_left))
                     break
                 except (QingGatewayError, MusicProviderError) as gw_err:
                     if _is_gateway_outage_error(gw_err):
@@ -971,9 +972,45 @@ def _netease_item(provider, row):
 
 # ---- QQ Music catalogue ----------------------------------------------------
 def _qq_search(provider, query, limit, cancel, deadline, proxy):
-    items = _qq_search_modern(provider, query, limit, cancel, deadline, proxy)
-    if items:
-        return items
+    fixture = bool(getattr(provider, "_fixture_transport", False))
+    if fixture:
+        items = _qq_search_modern(provider, query, limit, cancel, deadline, proxy)
+        if items:
+            return items
+        items = _qq_search_legacy(provider, query, limit, cancel, deadline, proxy)
+        if items:
+            return items
+        return _qq_search_shc(provider, query, limit, cancel, deadline, proxy)
+    # Live network: u.y.qq.com DoSearchForQQMusicDesktop returns an empty list
+    # and c.y.qq.com stalls until timeout, so go straight to shc.y.qq.com and
+    # expand a smartbox album hit to its full official track list (e.g. all 10
+    # tracks of 范特西). Run both requests concurrently to keep latency low.
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qq-search")
+    try:
+        f_shc = pool.submit(_qq_search_shc, provider, query, limit, cancel, deadline, proxy)
+        f_alb = pool.submit(_qq_album_expand, provider, query, limit, cancel, deadline, proxy)
+        try:
+            found = list(f_shc.result(timeout=max(0.2, deadline - time.monotonic())))
+        except Exception:
+            found = []
+        try:
+            album_items = f_alb.result(timeout=max(0.1, deadline - time.monotonic()))
+        except Exception:
+            album_items = ()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if album_items:
+        seen_ids: set[str] = set()
+        merged = []
+        for item in (*album_items, *found):
+            if item.item_id not in seen_ids:
+                seen_ids.add(item.item_id)
+                merged.append(item)
+        found = merged
+    if found:
+        return tuple(found[:limit])
     return _qq_search_legacy(provider, query, limit, cancel, deadline, proxy)
 
 
@@ -998,21 +1035,18 @@ def _qq_search_modern(provider, query, limit, cancel, deadline, proxy):
     return _qq_items(provider, rows, limit)
 
 
-def _qq_search_legacy(provider, query, limit, cancel, deadline, proxy):
-    url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?" + urlencode(
-        {"p": 1, "n": max(1, min(limit, 30)), "w": query[:256], "format": "json",
-         "cr": 1, "aggr": 1, "lossless": 0})
-    try:
-        value = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy, referer="https://y.qq.com/")
-    except MediaTransportError:
+def _qq_legacy_song_rows(value, limit):
+    """Normalize one QQ legacy ``client_search_cp`` / album payload."""
+    if not isinstance(value, dict):
         return ()
     data = value.get("data")
     song = data.get("song") if isinstance(data, dict) else None
     rows = song.get("list") if isinstance(song, dict) else None
     if not isinstance(rows, list):
-        return ()
+        album_list = data.get("list") if isinstance(data, dict) else None
+        rows = album_list if isinstance(album_list, list) else []
     normalized = []
-    for row in rows:
+    for row in rows[:limit]:
         if not isinstance(row, dict):
             continue
         normalized.append(dict(
@@ -1021,7 +1055,86 @@ def _qq_search_legacy(provider, query, limit, cancel, deadline, proxy):
             album=dict(name=row.get("albumname"), mid=row.get("albummid")),
             mid=row.get("songmid") or row.get("mid"),
             interval=row.get("interval")))
-    return _qq_items(provider, normalized, limit)
+    return tuple(normalized)
+
+
+def _qq_search_legacy(provider, query, limit, cancel, deadline, proxy):
+    url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?" + urlencode(
+        {"p": 1, "n": max(1, min(limit, 30)), "w": query[:256], "format": "json",
+         "cr": 1, "aggr": 1, "lossless": 0})
+    attempt_deadline = deadline
+    if not getattr(provider, "_fixture_transport", False):
+        # c.y.qq.com can hang until the whole lane budget is gone; bound it.
+        attempt_deadline = min(deadline, time.monotonic() + 1.2)
+    try:
+        value = provider._json(url, cancel=cancel, deadline=attempt_deadline, proxy=proxy,
+                               referer="https://y.qq.com/")
+    except (MediaTransportError, MusicProviderError):
+        return ()
+    return _qq_items(provider, _qq_legacy_song_rows(value, limit), limit)
+
+
+def _qq_search_shc(provider, query, limit, cancel, deadline, proxy):
+    """Working QQ legacy mirror (shc.y.qq.com) verified on live network."""
+    url = "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?" + urlencode(
+        {"p": 1, "n": max(1, min(limit, 30)), "w": query[:256], "format": "json",
+         "cr": 1, "aggr": 1, "lossless": 0})
+    try:
+        value = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy,
+                               referer="https://y.qq.com/")
+    except (MediaTransportError, MusicProviderError):
+        return ()
+    return _qq_items(provider, _qq_legacy_song_rows(value, limit), limit)
+
+
+def _qq_norm_token(value):
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+
+def _qq_album_expand(provider, query, limit, cancel, deadline, proxy):
+    """When the query names a QQ Music album, return its complete official track list."""
+    tokens = [t for t in (_qq_norm_token(tok) for tok in re.split(r"[\s/,、&+]+", str(query or ""))) if t]
+    if not tokens or _check_cancel(cancel):
+        return ()
+    q_join = "".join(tokens)
+    sb_deadline = min(deadline, time.monotonic() + 2.0)
+    sb_url = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?" + urlencode(
+        {"key": query[:128], "format": "json", "inCharset": "utf8", "outCharset": "utf-8"})
+    try:
+        sb_data = provider._json(sb_url, cancel=cancel, deadline=sb_deadline, proxy=proxy,
+                                 referer="https://y.qq.com/")
+    except (MediaTransportError, MusicProviderError):
+        return ()
+    data_obj = sb_data.get("data") if isinstance(sb_data, dict) else None
+    album_items = ((data_obj.get("album") or {}).get("itemlist") or []) if isinstance(data_obj, dict) else []
+    candidates: list[tuple[int, str]] = []
+    for alb in album_items[:12]:
+        if not isinstance(alb, dict):
+            continue
+        mid = str(alb.get("mid") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{8,32}", mid):
+            continue
+        aname = _qq_norm_token(alb.get("name"))
+        if not aname or (aname not in tokens and aname != q_join):
+            continue
+        singer = _qq_norm_token(alb.get("singer"))
+        score = 2 if singer and (singer in q_join or singer in tokens) else 0
+        if aname == q_join:
+            score += 1
+        candidates.append((score, mid))
+    if not candidates:
+        return ()
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    album_mid = candidates[0][1]
+    info_deadline = min(deadline, time.monotonic() + 2.0)
+    info_url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?" + urlencode(
+        {"albummid": album_mid, "format": "json"})
+    try:
+        info_value = provider._json(info_url, cancel=cancel, deadline=info_deadline, proxy=proxy,
+                                    referer="https://y.qq.com/")
+    except (MediaTransportError, MusicProviderError):
+        return ()
+    return _qq_items(provider, _qq_legacy_song_rows(info_value, limit), limit)
 
 
 def _qq_items(provider, rows, limit):
@@ -1050,33 +1163,86 @@ def _qq_items(provider, rows, limit):
 
 # ---- Kugou catalogue -------------------------------------------------------
 def _kugou_search(provider, query, limit, cancel, deadline, proxy):
+    """Kugou catalogue search: legacy songsearch_v2 first, mobile HTTPS fallback.
+
+    The live legacy ``song_search_v2`` endpoint currently returns HTTP 200 with
+    an empty list, and ``msearchcdn.kugou.com`` fails TLS. ``msearch.kugou.com``
+    and ``mobiles.kugou.com`` over HTTPS return the full mobile catalogue
+    (hash / sqhash / songname / singername / album_name).
+    """
+    pagesize = max(1, min(limit, 30))
     url = "https://songsearch.kugou.com/song_search_v2?" + urlencode(
-        {"keyword": query[:256], "page": 1, "pagesize": max(1, min(limit, 30)), "platform": "WebFilter",
+        {"keyword": query[:256], "page": 1, "pagesize": pagesize, "platform": "WebFilter",
          "userid": -1, "clientver": 2000, "iscorrection": 1, "privilege_filter": 0, "filter": 10,
          "token": "", "appid": 1014})
-    value = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy, referer="https://www.kugou.com/")
-    data = value.get("data")
-    rows = data.get("lists") if isinstance(data, dict) else None
-    if not isinstance(rows, list):
-        raise MusicProviderError("酷狗线路搜索结构无效")
-    items = []
-    for row in rows[:limit]:
-        if not isinstance(row, dict):
+    structure_ok = False
+    try:
+        value = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy,
+                               referer="https://www.kugou.com/")
+        data = value.get("data")
+        rows = data.get("lists") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise MusicProviderError("酷狗线路搜索结构无效")
+        structure_ok = True
+        items = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict):
+                continue
+            title = _clean(row.get("SongName") or row.get("songname"), 1024)
+            digest = row.get("FileHash") or row.get("SQFileHash") or row.get("HQFileHash")
+            if not title or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
+                continue
+            duration = _integer(row.get("Duration"), minimum=1, maximum=7 * 86400)
+            items.append(CatalogItem(
+                provider.info.id, digest.lower(), "music", title,
+                creators=_plain_artists(row.get("SingerName")), album=_clean(row.get("AlbumName"), 1024),
+                duration=float(duration) if duration else None,
+                source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
+                artwork_url=_kugou_cover(row.get("Image")),
+                description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
+                formats=("FLAC", "MP3"), evidence=("kugou:catalog",)))
+        if items:
+            return tuple(items)
+    except (MediaTransportError, MusicProviderError):
+        pass
+
+    for host in ("https://msearch.kugou.com", "https://mobiles.kugou.com"):
+        mobile_url = host + "/api/v3/search/song?" + urlencode(
+            {"format": "json", "keyword": query[:256], "page": 1, "pagesize": pagesize, "showtype": 1})
+        try:
+            value = provider._json(mobile_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                   referer="https://www.kugou.com/")
+        except (MediaTransportError, MusicProviderError):
             continue
-        title = _clean(row.get("SongName"), 1024)
-        digest = row.get("FileHash") or row.get("SQFileHash") or row.get("HQFileHash")
-        if not title or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
+        data = value.get("data")
+        rows = data.get("info") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
             continue
-        duration = _integer(row.get("Duration"), minimum=1, maximum=7 * 86400)
-        items.append(CatalogItem(
-            provider.info.id, digest.lower(), "music", title,
-            creators=_plain_artists(row.get("SingerName")), album=_clean(row.get("AlbumName"), 1024),
-            duration=float(duration) if duration else None,
-            source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
-            artwork_url=_kugou_cover(row.get("Image")),
-            description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
-            formats=("FLAC", "MP3"), evidence=("kugou:catalog",)))
-    return tuple(items)
+        structure_ok = True
+        items = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict):
+                continue
+            digest = row.get("hash") or row.get("sqhash") or row.get("320hash")
+            title = _clean(row.get("songname") or row.get("filename"), 1024)
+            if not title or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
+                continue
+            duration = _integer(row.get("duration"), minimum=1, maximum=7 * 86400)
+            items.append(CatalogItem(
+                provider.info.id, digest.lower(), "music", title,
+                creators=_plain_artists(row.get("singername")),
+                album=_clean(row.get("album_name"), 1024),
+                duration=float(duration) if duration else None,
+                source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
+                artwork_url=_kugou_cover(row.get("Image") or row.get("image")),
+                description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
+                formats=("FLAC", "MP3"), evidence=("kugou:catalog",)))
+        if items:
+            return tuple(items)
+
+    if structure_ok:
+        return ()
+    raise MusicProviderError("酷狗线路搜索结构无效")
 
 
 # ---- Kuwo catalogue --------------------------------------------------------

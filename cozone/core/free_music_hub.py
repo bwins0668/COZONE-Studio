@@ -90,12 +90,12 @@ _QUALITY_LADDERS: dict[str, tuple[str, ...]] = {
 }
 
 _TIER_TIMEOUTS_S: dict[str, float] = {
-    "dsd_master": 1.6,
-    "jymaster": 1.6,
-    "hires": 1.8,
-    "lossless": 1.8,
-    "exhigh": 2.2,
-    "standard": 2.2,
+    "dsd_master": 3.4,
+    "jymaster": 3.4,
+    "hires": 3.2,
+    "lossless": 3.0,
+    "exhigh": 3.0,
+    "standard": 3.0,
 }
 
 _QING_GATEWAY_TRIP_TOKENS: tuple[str, ...] = (
@@ -232,9 +232,9 @@ _SHORT_TRACK_DURATION_LIMIT_S = 65
 _SHORT_TRACK_MIN_BYTES = 32_768
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)\b", re.IGNORECASE)
 _GATEWAY_STATUS_RE = re.compile(r"(?:HTTP[/\s:]*|status[=:\s]+|error\s+)(401|403|407|5\d\d)\b", re.IGNORECASE)
-_PER_SOURCE_SEARCH_TIMEOUT_S = 3.5
-_FEDERATED_SEARCH_TIMEOUT_S = 5.5
-_FIRST_WAVE_GRACE_S = 0.35
+_PER_SOURCE_SEARCH_TIMEOUT_S = 4.5
+_FEDERATED_SEARCH_TIMEOUT_S = 6.0
+_FIRST_WAVE_GRACE_S = 3.2
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1360,6 +1360,7 @@ def deduplicate_and_rank_tracks(
         base = _compute_base_title(tr.title)
         norm_title = _normalize(tr.title)
         norm_artist = _normalize(tr.artist)
+        norm_album = _normalize(tr.album or "")
 
         score = 0.0
         # Studio purity bonus (penalize Live / Cover / DJ / 3D / Remix unless requested)
@@ -1376,10 +1377,17 @@ def deduplicate_and_rank_tracks(
         if query_tokens:
             artist_hits = sum(1 for tok in query_tokens if tok and norm_artist and (tok in norm_artist or norm_artist in tok))
             title_hits = sum(1 for tok in query_tokens if tok and base and (tok == base or tok in base or base in tok))
+            album_hits = sum(1 for tok in query_tokens if tok and norm_album and (tok in norm_album or norm_album in tok))
             if artist_hits:
-                score += 24.0 + min(artist_hits, 3) * 4.0
+                score += 52.0 + min(artist_hits, 3) * 4.0
             if title_hits:
                 score += 20.0
+            if album_hits:
+                score += 14.0 + min(album_hits, 3) * 3.0
+            # A query token exactly equal to the album name (e.g. 范特西 vs 依然范特西)
+            # marks the official album release; rank its studio tracks above covers/junk.
+            if norm_album and any(tok == norm_album for tok in query_tokens):
+                score += 30.0
             if base and base == norm_title and title_hits:
                 score += 6.0
 
@@ -3442,8 +3450,8 @@ class FreeMusicHub:
                     pending_primary = pending & primary_futs
                     pending_meta = pending & meta_futs
                     if (
-                        non_empty_primary_sources >= min_sources_for_quorum
-                        and collected_primary_tracks >= cap
+                        not pending_primary
+                        and collected_primary_tracks > 0
                         and (not pending_meta or primary_tracks_missing_meta == 0)
                     ):
                         lane_cancel_ev.set()

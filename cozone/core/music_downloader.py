@@ -870,8 +870,8 @@ def search_music(
     stop=None,
     hub: FreeMusicHub | None = None,
     on_first_wave: Callable[[tuple[FreeMusicTrack, ...]], None] | None = None,
-    federated_timeout_s: float = 5.5,
-    first_wave_grace_s: float = 1.2,
+    federated_timeout_s: float = 6.0,
+    first_wave_grace_s: float = 3.2,
 ) -> MusicSearchResult:
     """Search aggregate multi-platform tracks or load a NetEase / QQ playlist URL.
 
