@@ -1,8 +1,8 @@
-# COZONE v1.2.6（Windows / macOS）
+# COZONE v1.2.6（Windows x64）
 
 当前版本：**v1.2.6**。
 
-COZONE 是面向桌面端的综合媒体播放、电视直播、极简无损音乐下载、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
+COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简无损音乐下载、公开网络内容采集与电子书阅读管理应用（仅面向 Windows x64 构建与发行，永不构建 macOS 产物）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
 ## 工作台与门户架构
 
@@ -24,15 +24,10 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、极简无损音�
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
 | Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.2.6.exe` | 含五大主工作台、纯聚合并发音乐下载器、动态嗅探与内置 BT 引擎，彻底移除 CNHiFi 与冗余播放模块并采用 LZMA2 Ultra64 固实压缩进一步缩减体积，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.2.6.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.2.6.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-
-macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
 - **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.2.6.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v126-external-test.md](docs/v126-external-test.md)，安装目录同步提供 `外测说明.md`）。
-- **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
   - `Ctrl+1..6`（macOS `⌘1..6`）：切换当前活动工作台内子导航；`Ctrl+7`（`⌘7`）进入控制中心
