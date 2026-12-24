@@ -18,12 +18,14 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+import errno
 import inspect
 import logging
 import os
 from pathlib import Path
 import re
 import struct
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -65,6 +67,16 @@ DEFAULT_DOWNLOAD_QUALITY: str = "lossless"
 DEFAULT_CONCURRENT_DOWNLOADS: int = 3
 MAX_CONCURRENT_DOWNLOADS: int = 4
 
+MUSIC_NAMING_TEMPLATES: tuple[tuple[str, str], ...] = (
+    ("artist_title", "歌手 - 歌名"),
+    ("title_artist", "歌名 - 歌手"),
+    ("album_numbered", "歌手/专辑/01 - 歌名"),
+)
+DEFAULT_NAMING_TEMPLATE: str = "artist_title"
+VIP_PREVIEW_MAX_DURATION_S: float = 45.0
+FULL_TRACK_MIN_EXPECTED_DURATION_S: float = 90.0
+_HEADERLESS_MP3_MIN_DURATION_S: float = 32.0
+
 _QUALITY_ORDER: tuple[str, ...] = ("standard", "exhigh", "lossless", "hires", "dsd_master")
 _QUALITY_RANK: dict[str, int] = {k: idx for idx, k in enumerate(_QUALITY_ORDER)}
 _FALLBACK_LADDER: dict[str, tuple[str, ...]] = {
@@ -76,6 +88,17 @@ _FALLBACK_LADDER: dict[str, tuple[str, ...]] = {
 }
 
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_YEAR_4DIGIT_RE = re.compile(r"\b(\d{4})\b")
 _HTML_SNIFF_PREFIXES = (
     b"<!doctype",
     b"<html",
@@ -119,6 +142,24 @@ class MusicSearchResult:
 
 
 @dataclass(frozen=True)
+class AudioIntegrityReport:
+    ok: bool
+    codec: str = ""
+    size_bytes: int = 0
+    duration_s: float | None = None
+    duration_source: str = ""  # flac_streaminfo | mp3_xing | mp3_vbri | mp3_frames | wav_header | ""
+    sample_rate: int = 0
+    bitrate_bps: int = 0
+    total_samples: int = 0
+    frame_count: int = 0
+    reason: str = ""
+    is_vip_preview: bool = False
+
+    def __bool__(self) -> bool:
+        return bool(self.ok)
+
+
+@dataclass(frozen=True)
 class MusicDownloadResult:
     ok: bool
     source: str
@@ -138,6 +179,9 @@ class MusicDownloadResult:
     skipped_existing: int = 0
     error: str = ""
     cancelled: bool = False
+    lrc_path: Path | None = None
+    lyrics_embedded: bool = False
+    duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -245,13 +289,26 @@ def format_duration(seconds: int | float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def normalize_naming_template(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    valid = {item[0] for item in MUSIC_NAMING_TEMPLATES}
+    return val if val in valid else DEFAULT_NAMING_TEMPLATE
+
+
 def sanitize_filename(name: str, *, fallback: str = "audio", max_len: int = 120) -> str:
     clean = _UNSAFE_FILENAME_RE.sub("_", str(name or "").strip())
     clean = re.sub(r"\s+", " ", clean).strip(" .")
-    if not clean:
+    if not clean or clean in (".", ".."):
         clean = fallback
+    base = clean.split(".", 1)[0].strip().lower()
+    if base in _WIN_RESERVED_DEVICE_NAMES:
+        clean = f"_{clean}"
     if len(clean) > max_len:
         clean = clean[:max_len].rstrip(" .")
+        if not clean or clean in (".", ".."):
+            clean = fallback
+        elif clean.split(".", 1)[0].strip().lower() in _WIN_RESERVED_DEVICE_NAMES:
+            clean = f"_{clean}"[:max_len].rstrip(" .")
     return clean or fallback
 
 
@@ -362,8 +419,103 @@ def _unique_dest_path(dest_dir: Path, stem: str, ext: str) -> Path:
     return dest_dir / f"{stem}_{int(time.time())}.{clean_ext}"
 
 
-def _track_target_dir(dest_dir: Path, track: FreeMusicTrack, *, organize_by_artist: bool) -> Path:
+def _clean_audio_ext(ext: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "", str(ext or "").strip().lower().lstrip("."))
+    return cleaned[:12] or "flac"
+
+
+def _clamp_stem_for_windows_path(target_dir: Path, stem: str, clean_ext: str, *, max_total_len: int = 235) -> str:
+    """Keep full output path safely under Windows MAX_PATH leaving room for conflict & .part suffixes."""
+    overhead = len(str(target_dir)) + 1 + 1 + len(clean_ext) + 12
+    avail = max(16, max_total_len - overhead)
+    if len(stem) <= avail:
+        return stem
+    return sanitize_filename(stem[:avail], fallback="track", max_len=avail)
+
+
+def render_music_output_path(
+    dest_dir: Path | str,
+    track: FreeMusicTrack,
+    ext: str,
+    *,
+    naming_template: str = DEFAULT_NAMING_TEMPLATE,
+    track_number: int = 0,
+    quality_badge: str = "",
+    organize_by_artist: bool = False,
+    avoid_conflict: bool = True,
+) -> Path:
+    """Render a Windows-safe music output path using the selected naming template.
+
+    Supported templates:
+    - ``artist_title``: ``<dest>/<Artist> - <Title>.<ext>``
+    - ``title_artist``: ``<dest>/<Title> - <Artist>.<ext>``
+    - ``album_numbered``: ``<dest>/<Artist>/<Album>/<01> - <Title>.<ext>``
+
+    Sanitizes every path component against Windows invalid characters, trailing dots/spaces,
+    path traversal segments, and reserved device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9),
+    and avoids overwriting existing files when ``avoid_conflict=True``.
+    """
+    base_dir = Path(dest_dir)
+    template = normalize_naming_template(naming_template)
+    clean_ext = _clean_audio_ext(ext)
+
+    raw_artist = str(getattr(track, "artist", "") or "").strip()
+    raw_title = str(getattr(track, "title", "") or "").strip()
+    raw_album = str(getattr(track, "album", "") or "").strip()
+    raw_track_no = int(track_number or 0) or int(getattr(track, "track_number", 0) or 0)
+    eff_track_no = max(0, raw_track_no)
+
+    base_len = len(str(base_dir))
+    avail_after_base = max(64, 235 - base_len)
+    artist = sanitize_filename(raw_artist, fallback="", max_len=48) if raw_artist else ""
+    title = sanitize_filename(raw_title, fallback="track", max_len=72)
+    badge = sanitize_filename(quality_badge, fallback="", max_len=24) if quality_badge else ""
+
+    if template == "album_numbered":
+        folder_budget = max(16, avail_after_base - 36)
+        artist_cap = min(48, max(8, folder_budget // 2))
+        album_cap = min(64, max(8, folder_budget - artist_cap))
+        artist_dir = sanitize_filename(raw_artist, fallback="未知歌手", max_len=artist_cap)
+        album_dir = sanitize_filename(raw_album, fallback="未知专辑", max_len=album_cap)
+        target_dir = base_dir / artist_dir / album_dir
+        stem_base = f"{eff_track_no:02d} - {title}" if eff_track_no > 0 else title
+    elif template == "title_artist":
+        artist_cap = min(48, max(8, avail_after_base - 40))
+        target_dir = (
+            base_dir / sanitize_filename(raw_artist, fallback="未知歌手", max_len=artist_cap)
+            if organize_by_artist
+            else base_dir
+        )
+        stem_base = f"{title} - {artist}" if artist else title
+    else:  # artist_title
+        artist_cap = min(48, max(8, avail_after_base - 40))
+        target_dir = (
+            base_dir / sanitize_filename(raw_artist, fallback="未知歌手", max_len=artist_cap)
+            if organize_by_artist
+            else base_dir
+        )
+        stem_base = f"{artist} - {title}" if artist else title
+
+    stem = f"{stem_base} [{badge}]" if badge else stem_base
+    stem = sanitize_filename(stem, fallback=title, max_len=140)
+    stem = _clamp_stem_for_windows_path(target_dir, stem, clean_ext)
+    if avoid_conflict:
+        return _unique_dest_path(target_dir, stem, clean_ext)
+    return target_dir / f"{stem}.{clean_ext}"
+
+
+def _track_target_dir(
+    dest_dir: Path,
+    track: FreeMusicTrack,
+    *,
+    organize_by_artist: bool,
+    naming_template: str = DEFAULT_NAMING_TEMPLATE,
+) -> Path:
     base = Path(dest_dir)
+    if normalize_naming_template(naming_template) == "album_numbered":
+        artist = sanitize_filename(track.artist, fallback="未知歌手", max_len=48)
+        album = sanitize_filename(track.album, fallback="未知专辑", max_len=64)
+        return base / artist / album
     if not organize_by_artist:
         return base
     artist = sanitize_filename(track.artist, fallback="未知歌手", max_len=48)
@@ -375,37 +527,57 @@ def _build_track_filename(
     stream: ResolvedStream,
     content_type: str = "",
     magic_head: bytes = b"",
+    *,
+    naming_template: str = DEFAULT_NAMING_TEMPLATE,
+    track_number: int = 0,
 ) -> tuple[str, str]:
-    artist = sanitize_filename(track.artist, fallback="", max_len=48)
-    title = sanitize_filename(track.title, fallback="track", max_len=72)
     ext = _infer_audio_extension(stream.codec, stream.url, content_type, magic_head=magic_head)
     badge = sanitize_filename(
         stream.badge_text or quality_short_badge(stream.actual_quality),
         fallback="",
         max_len=24,
     )
-    base = f"{artist} - {title}" if artist else title
-    stem = f"{base} [{badge}]" if badge else base
-    return sanitize_filename(stem, fallback=title, max_len=140), ext
+    rendered = render_music_output_path(
+        Path("."),
+        track,
+        ext,
+        naming_template=naming_template,
+        track_number=track_number,
+        quality_badge=badge,
+        organize_by_artist=False,
+        avoid_conflict=False,
+    )
+    return rendered.stem, ext
 
 
 def _find_existing_track_file(
     target_dir: Path,
     track: FreeMusicTrack,
     requested_quality: str,
+    *,
+    naming_template: str = DEFAULT_NAMING_TEMPLATE,
+    track_number: int = 0,
 ) -> Path | None:
-    """Locate an already-downloaded valid audio file matching this track & tier."""
+    """Locate an already-downloaded valid audio file matching this track, tier & naming template."""
     if not target_dir.exists() or not target_dir.is_dir():
         return None
-    artist = sanitize_filename(track.artist, fallback="", max_len=48)
-    title = sanitize_filename(track.title, fallback="track", max_len=72)
-    base = f"{artist} - {title}" if artist else title
     req_badge = sanitize_filename(quality_short_badge(requested_quality), fallback="", max_len=24)
+    template = normalize_naming_template(naming_template)
 
     candidate_stems: list[str] = []
-    if req_badge:
-        candidate_stems.append(sanitize_filename(f"{base} [{req_badge}]", fallback=title, max_len=140))
-    candidate_stems.append(sanitize_filename(base, fallback=title, max_len=140))
+    for badge in ([req_badge, ""] if req_badge else [""]):
+        p = render_music_output_path(
+            Path("."),
+            track,
+            "flac",
+            naming_template=template,
+            track_number=track_number,
+            quality_badge=badge,
+            organize_by_artist=False,
+            avoid_conflict=False,
+        )
+        if p.stem not in candidate_stems:
+            candidate_stems.append(p.stem)
 
     preferred_exts = ("flac", "wav", "dsf", "dff", "m4a", "mp3", "ogg", "opus")
     for stem in candidate_stems:
@@ -417,6 +589,616 @@ def _find_existing_track_file(
             except OSError:
                 continue
     return None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Audio Frame & Header Duration Integrity Verification
+# ---------------------------------------------------------------------------
+_MPEG_BITRATES_KBPS: dict[tuple[int, int], tuple[int, ...]] = {
+    # (version_id, layer_id) -> 16-entry ISO bitrate table (kbps)
+    # version_id: 3=MPEG1, 2=MPEG2, 0=MPEG2.5; layer_id: 3=L1, 2=L2, 1=L3
+    (3, 3): (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0),
+    (3, 2): (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0),
+    (3, 1): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    (2, 3): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0),
+    (2, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+    (2, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+    (0, 3): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0),
+    (0, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+    (0, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+}
+_MPEG_SAMPLE_RATES: dict[int, tuple[int, int, int]] = {
+    3: (44100, 48000, 32000),
+    2: (22050, 24000, 16000),
+    0: (11025, 12000, 8000),
+}
+
+
+def _from_syncsafe_u32(raw: bytes) -> int:
+    if len(raw) < 4:
+        return 0
+    return (
+        ((raw[0] & 0x7F) << 21)
+        | ((raw[1] & 0x7F) << 14)
+        | ((raw[2] & 0x7F) << 7)
+        | (raw[3] & 0x7F)
+    )
+
+
+def _decode_mpeg_frame_header(hdr: bytes) -> tuple[int, int, int, int, int, int, int, int] | None:
+    """Decode a 4-byte MPEG audio frame header.
+
+    Returns ``(version_id, layer_id, bitrate_bps, sample_rate, padding, channel_mode,
+    samples_per_frame, frame_len)`` or ``None`` if invalid.
+    """
+    if len(hdr) < 4 or hdr[0] != 0xFF or (hdr[1] & 0xE0) != 0xE0:
+        return None
+    version_id = (hdr[1] >> 3) & 0x03
+    layer_id = (hdr[1] >> 1) & 0x03
+    if version_id == 1 or layer_id == 0:
+        return None
+    br_idx = (hdr[2] >> 4) & 0x0F
+    sr_idx = (hdr[2] >> 2) & 0x03
+    if br_idx in (0, 15) or sr_idx == 3:
+        return None
+    br_table = _MPEG_BITRATES_KBPS.get((version_id, layer_id))
+    sr_table = _MPEG_SAMPLE_RATES.get(version_id)
+    if br_table is None or sr_table is None:
+        return None
+    bitrate_bps = br_table[br_idx] * 1000
+    sample_rate = sr_table[sr_idx]
+    if bitrate_bps <= 0 or sample_rate <= 0:
+        return None
+    padding = (hdr[2] >> 1) & 0x01
+    channel_mode = (hdr[3] >> 6) & 0x03
+
+    if layer_id == 3:  # Layer I
+        samples_per_frame = 384
+        frame_len = ((12 * bitrate_bps // sample_rate) + padding) * 4
+    elif layer_id == 2:  # Layer II
+        samples_per_frame = 1152
+        frame_len = (144 * bitrate_bps // sample_rate) + padding
+    else:  # Layer III
+        samples_per_frame = 1152 if version_id == 3 else 576
+        coeff = 144 if version_id == 3 else 72
+        frame_len = (coeff * bitrate_bps // sample_rate) + padding
+
+    if frame_len < 16 or frame_len > 16384:
+        return None
+    return (
+        version_id,
+        layer_id,
+        bitrate_bps,
+        sample_rate,
+        padding,
+        channel_mode,
+        samples_per_frame,
+        frame_len,
+    )
+
+
+def _parse_flac_streaminfo(file_path: Path) -> dict[str, object]:
+    """Parse FLAC container metadata blocks & STREAMINFO for exact duration & structural integrity."""
+    out: dict[str, object] = {"valid": False}
+    try:
+        file_size = file_path.stat().st_size
+        if file_size < 42:
+            out["reason"] = "FLAC 文件头不完整"
+            return out
+        with open(file_path, "rb") as fp:
+            if fp.read(4) != b"fLaC":
+                out["reason"] = "缺少 fLaC 文件魔数"
+                return out
+            block_idx = 0
+            sample_rate = 0
+            channels = 0
+            bits_per_sample = 0
+            total_samples = 0
+            while True:
+                hdr = fp.read(4)
+                if len(hdr) < 4:
+                    out["reason"] = "FLAC 元数据块头被截断"
+                    return out
+                is_last = bool(hdr[0] & 0x80)
+                btype = hdr[0] & 0x7F
+                blen = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+                if block_idx == 0:
+                    if btype != 0 or blen < 34:
+                        out["reason"] = "FLAC 缺少有效的 STREAMINFO 头"
+                        return out
+                    payload = fp.read(blen)
+                    if len(payload) < 34:
+                        out["reason"] = "FLAC STREAMINFO 块被截断"
+                        return out
+                    val = int.from_bytes(payload[10:18], "big")
+                    sample_rate = (val >> 44) & 0xFFFFF
+                    channels = ((val >> 41) & 0x07) + 1
+                    bits_per_sample = ((val >> 36) & 0x1F) + 1
+                    total_samples = val & 0xFFFFFFFFF
+                else:
+                    if fp.tell() + blen > file_size:
+                        out["reason"] = "FLAC 元数据块长度超出文件大小"
+                        return out
+                    fp.seek(blen, os.SEEK_CUR)
+                block_idx += 1
+                if is_last:
+                    break
+            audio_offset = fp.tell()
+            if audio_offset >= file_size:
+                out["reason"] = "FLAC 文件缺少音频帧数据"
+                return out
+
+        duration_s: float | None = None
+        if sample_rate > 0 and total_samples > 0:
+            duration_s = round(total_samples / float(sample_rate), 3)
+        out.update(
+            {
+                "valid": True,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "bits_per_sample": bits_per_sample,
+                "total_samples": total_samples,
+                "duration_s": duration_s,
+                "duration_source": "flac_streaminfo" if duration_s is not None else "",
+                "audio_bytes": file_size - audio_offset,
+            }
+        )
+        return out
+    except OSError as exc:
+        out["reason"] = f"无法读取 FLAC 文件：{exc}"
+        return out
+
+
+def _parse_xing_or_vbri(frame0: bytes, version_id: int, channel_mode: int, has_crc: bool) -> dict[str, object]:
+    """Parse Xing / Info / VBRI header inside the first MPEG audio frame."""
+    crc_off = 2 if has_crc else 0
+    if version_id == 3:  # MPEG 1
+        side_info = 17 if channel_mode == 3 else 32
+    else:  # MPEG 2 / 2.5
+        side_info = 9 if channel_mode == 3 else 17
+
+    xing_pos = 4 + crc_off + side_info
+    tag_pos = -1
+    if xing_pos + 8 <= len(frame0) and frame0[xing_pos : xing_pos + 4] in (b"Xing", b"Info"):
+        tag_pos = xing_pos
+    else:
+        search_end = min(len(frame0), 120)
+        for marker in (b"Xing", b"Info"):
+            idx = frame0.find(marker, 4, search_end)
+            if idx >= 4 and idx + 8 <= len(frame0):
+                tag_pos = idx
+                break
+
+    if tag_pos >= 0:
+        flags = struct.unpack(">I", frame0[tag_pos + 4 : tag_pos + 8])[0]
+        cur = tag_pos + 8
+        xing_frames = 0
+        xing_bytes = 0
+        if flags & 0x0001:
+            if cur + 4 > len(frame0):
+                return {}
+            xing_frames = struct.unpack(">I", frame0[cur : cur + 4])[0]
+            cur += 4
+        if flags & 0x0002:
+            if cur + 4 > len(frame0):
+                return {}
+            xing_bytes = struct.unpack(">I", frame0[cur : cur + 4])[0]
+        return {
+            "kind": "mp3_xing",
+            "frames": xing_frames,
+            "bytes": xing_bytes,
+        }
+
+    vbri_pos = 4 + crc_off + 32
+    if vbri_pos + 18 <= len(frame0) and frame0[vbri_pos : vbri_pos + 4] == b"VBRI":
+        vbri_bytes = struct.unpack(">I", frame0[vbri_pos + 10 : vbri_pos + 14])[0]
+        vbri_frames = struct.unpack(">I", frame0[vbri_pos + 14 : vbri_pos + 18])[0]
+        return {
+            "kind": "mp3_vbri",
+            "frames": vbri_frames,
+            "bytes": vbri_bytes,
+        }
+    return {}
+
+
+def _parse_mp3_duration(file_path: Path) -> dict[str, object]:
+    """Parse MP3 Xing/Info/VBRI header or MPEG audio frame chain for duration & integrity."""
+    out: dict[str, object] = {"valid": False}
+    try:
+        file_size = file_path.stat().st_size
+        if file_size < 32:
+            out["reason"] = "MP3 文件过小"
+            return out
+
+        with open(file_path, "rb") as fp:
+            audio_start = 0
+            # Skip one or more stacked ID3v2 headers
+            for _ in range(4):
+                fp.seek(audio_start)
+                hdr10 = fp.read(10)
+                if len(hdr10) == 10 and hdr10[:3] == b"ID3":
+                    tag_size = _from_syncsafe_u32(hdr10[6:10])
+                    footer = 10 if (hdr10[5] & 0x10) else 0
+                    audio_start += 10 + tag_size + footer
+                    if audio_start >= file_size:
+                        out["reason"] = "MP3 仅含 ID3 标签而缺少音频帧"
+                        return out
+                else:
+                    break
+
+            audio_end = file_size
+            if file_size - audio_start >= 128:
+                fp.seek(file_size - 128)
+                if fp.read(3) == b"TAG":
+                    audio_end = file_size - 128
+
+            audio_avail = audio_end - audio_start
+            if audio_avail < 24:
+                out["reason"] = "MP3 音频数据区过短"
+                return out
+
+            scan_len = min(audio_avail, 65536)
+            fp.seek(audio_start)
+            buf = fp.read(scan_len)
+
+            first_off = -1
+            first_dec: tuple[int, int, int, int, int, int, int, int] | None = None
+            first_xing: dict[str, object] = {}
+            pos = 0
+            n = len(buf)
+            while pos + 4 <= n:
+                idx = buf.find(b"\xff", pos)
+                if idx < 0 or idx + 4 > n:
+                    break
+                dec = _decode_mpeg_frame_header(buf[idx : idx + 4])
+                if dec is not None:
+                    v_id, l_id, _br, _sr, _pad, ch_mode, _spf, flen = dec
+                    has_crc = (buf[idx + 1] & 0x01) == 0
+                    frame0 = buf[idx : min(n, idx + flen)]
+                    xing = _parse_xing_or_vbri(frame0, v_id, ch_mode, has_crc)
+                    if xing:
+                        first_off = idx
+                        first_dec = dec
+                        first_xing = xing
+                        break
+                    nxt = idx + flen
+                    if nxt + 4 <= n:
+                        dec2 = _decode_mpeg_frame_header(buf[nxt : nxt + 4])
+                        if dec2 is not None and dec2[0] == v_id and dec2[1] == l_id:
+                            first_off = idx
+                            first_dec = dec
+                            break
+                    elif audio_start + nxt >= audio_end:
+                        first_off = idx
+                        first_dec = dec
+                        break
+                pos = idx + 1
+
+            if first_dec is None or first_off < 0:
+                out["reason"] = "未检测到有效的 MPEG 音频帧同步头"
+                return out
+
+            v_id, l_id, br0, sr0, _pad0, _ch0, spf0, flen0 = first_dec
+            frame0_abs = audio_start + first_off
+            audio_bytes = max(0, audio_end - frame0_abs)
+
+            if first_xing:
+                x_frames = int(first_xing.get("frames") or 0)
+                x_bytes = int(first_xing.get("bytes") or 0)
+                x_kind = str(first_xing.get("kind") or "mp3_xing")
+                if x_bytes >= 64 * 1024 and audio_bytes < int(x_bytes * 0.85):
+                    out["reason"] = f"MP3 流被截断（实际 {audio_bytes} 字节，头声明 {x_bytes} 字节）"
+                    return out
+                if x_frames > 0:
+                    dur_s = round((x_frames * spf0) / float(sr0), 3)
+                    avg_br = int(round((audio_bytes * 8.0) / dur_s)) if dur_s > 0 else br0
+                    out.update(
+                        {
+                            "valid": True,
+                            "sample_rate": sr0,
+                            "bitrate_bps": avg_br,
+                            "frame_count": x_frames,
+                            "duration_s": dur_s,
+                            "duration_source": x_kind,
+                            "audio_bytes": audio_bytes,
+                        }
+                    )
+                    return out
+
+            # Sample consecutive frames inside scan buffer to detect CBR vs unindexed VBR
+            sample_bitrates: set[int] = {br0}
+            cur = first_off + flen0
+            sampled = 1
+            while sampled < 16 and cur + 4 <= n:
+                d_next = _decode_mpeg_frame_header(buf[cur : cur + 4])
+                if d_next is None or d_next[0] != v_id or d_next[1] != l_id:
+                    break
+                sample_bitrates.add(d_next[2])
+                cur += d_next[7]
+                sampled += 1
+
+            if len(sample_bitrates) == 1:
+                est_frames = max(1, int(round(audio_bytes / float(flen0))))
+                dur_s = round((audio_bytes * 8.0) / float(br0), 3)
+                out.update(
+                    {
+                        "valid": True,
+                        "sample_rate": sr0,
+                        "bitrate_bps": br0,
+                        "frame_count": est_frames,
+                        "duration_s": dur_s,
+                        "duration_source": "mp3_frames",
+                        "audio_bytes": audio_bytes,
+                    }
+                )
+                return out
+
+            # Unindexed VBR: walk MPEG frames sequentially to calculate exact duration
+            total_frames = 0
+            total_dur = 0.0
+            abs_pos = frame0_abs
+            while abs_pos + 4 <= audio_end:
+                fp.seek(abs_pos)
+                chunk = fp.read(min(65536, audio_end - abs_pos))
+                if len(chunk) < 4:
+                    break
+                cpos = 0
+                clen = len(chunk)
+                progressed = False
+                while cpos + 4 <= clen:
+                    d_cur = _decode_mpeg_frame_header(chunk[cpos : cpos + 4])
+                    if d_cur is None:
+                        break
+                    total_frames += 1
+                    total_dur += d_cur[6] / float(d_cur[3])
+                    cpos += d_cur[7]
+                    progressed = True
+                if not progressed:
+                    break
+                abs_pos += cpos
+
+            if total_frames <= 0:
+                out["reason"] = "无法解析 VBR MP3 帧序列"
+                return out
+            dur_s = round(total_dur, 3)
+            avg_br = int(round((audio_bytes * 8.0) / dur_s)) if dur_s > 0 else br0
+            out.update(
+                {
+                    "valid": True,
+                    "sample_rate": sr0,
+                    "bitrate_bps": avg_br,
+                    "frame_count": total_frames,
+                    "duration_s": dur_s,
+                    "duration_source": "mp3_frames",
+                    "audio_bytes": audio_bytes,
+                }
+            )
+            return out
+    except OSError as exc:
+        out["reason"] = f"无法读取 MP3 文件：{exc}"
+        return out
+
+
+def _parse_wav_info(file_path: Path) -> dict[str, object]:
+    """Parse RIFF/WAVE fmt + data headers for duration verification."""
+    out: dict[str, object] = {"valid": False}
+    try:
+        file_size = file_path.stat().st_size
+        if file_size < 44:
+            out["reason"] = "WAV 文件头不完整"
+            return out
+        with open(file_path, "rb") as fp:
+            head = fp.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                out["reason"] = "无效的 RIFF/WAVE 头"
+                return out
+            sample_rate = 0
+            byte_rate = 0
+            data_size = 0
+            while fp.tell() + 8 <= file_size:
+                chdr = fp.read(8)
+                if len(chdr) < 8:
+                    break
+                cid = chdr[:4]
+                clen = struct.unpack("<I", chdr[4:8])[0]
+                if cid == b"fmt " and clen >= 16:
+                    fmt = fp.read(16)
+                    if len(fmt) < 16:
+                        break
+                    sample_rate = struct.unpack("<I", fmt[4:8])[0]
+                    byte_rate = struct.unpack("<I", fmt[8:12])[0]
+                    rem = clen - 16 + (clen & 1)
+                    if rem > 0:
+                        fp.seek(rem, os.SEEK_CUR)
+                elif cid == b"data":
+                    avail = max(0, file_size - fp.tell())
+                    data_size = min(clen, avail) if clen > 0 else avail
+                    break
+                else:
+                    fp.seek(clen + (clen & 1), os.SEEK_CUR)
+        if sample_rate <= 0 or byte_rate <= 0 or data_size <= 0:
+            out["reason"] = "WAV 缺少有效的 fmt/data 块"
+            return out
+        dur_s = round(data_size / float(byte_rate), 3)
+        out.update(
+            {
+                "valid": True,
+                "sample_rate": sample_rate,
+                "bitrate_bps": byte_rate * 8,
+                "duration_s": dur_s,
+                "duration_source": "wav_header",
+                "audio_bytes": data_size,
+            }
+        )
+        return out
+    except OSError as exc:
+        out["reason"] = f"无法读取 WAV 文件：{exc}"
+        return out
+
+
+def verify_downloaded_audio_integrity(
+    file_path: Path | str,
+    *,
+    expected_duration_s: int | float = 0,
+    actual_quality: str = "",
+    expected_ext: str = "",
+    content_type: str = "",
+    min_bytes: int = _MIN_VALID_AUDIO_BYTES,
+    vip_preview_max_s: float = VIP_PREVIEW_MAX_DURATION_S,
+    min_expected_full_s: float = FULL_TRACK_MIN_EXPECTED_DURATION_S,
+    declared_content_length: int = 0,
+) -> AudioIntegrityReport:
+    """Verify downloaded audio container integrity & exact duration before atomic commit.
+
+    Parses FLAC ``STREAMINFO`` (``total_samples / sample_rate``), MP3 ``Xing``/``Info``/``VBRI``
+    and MPEG audio frames, and WAV headers so disguised ``<45s`` VIP preview clips or
+    truncated CDN streams (when ``expected_duration_s >= 90s``) are rejected prior to
+    ``os.replace`` from ``.part``.
+
+    For headerless raw CBR/VBR MP3 streams lacking Xing/Info/VBRI metadata, rejects clips
+    shorter than ``min(vip_preview_max_s, 32.0)`` seconds (catching all 15s/18s/30s VIP
+    previews & truncated transfers while preserving backward compatibility with unindexed
+    legacy CBR fixtures).
+    """
+    path = Path(file_path)
+    try:
+        size_bytes = path.stat().st_size
+    except OSError as exc:
+        return AudioIntegrityReport(ok=False, reason=f"音频文件不存在或不可读：{exc}")
+
+    if size_bytes < max(1, int(min_bytes)):
+        return AudioIntegrityReport(
+            ok=False,
+            size_bytes=size_bytes,
+            reason=f"下载文件过小（{size_bytes} 字节），疑似无效或受限音频",
+        )
+
+    if declared_content_length > 0 and size_bytes < int(declared_content_length):
+        return AudioIntegrityReport(
+            ok=False,
+            size_bytes=size_bytes,
+            reason=f"音频流未完整下载（{size_bytes}/{int(declared_content_length)} 字节），疑似 CDN 截断",
+        )
+
+    try:
+        with open(path, "rb") as fp:
+            head = fp.read(64)
+    except OSError as exc:
+        return AudioIntegrityReport(ok=False, size_bytes=size_bytes, reason=f"无法读取音频文件头：{exc}")
+
+    if _looks_like_error_payload(head, content_type):
+        return AudioIntegrityReport(
+            ok=False,
+            size_bytes=size_bytes,
+            reason="返回内容为网页/错误响应而非有效音频文件",
+        )
+
+    sniffed = _sniff_audio_magic(head)
+    codec = sniffed or _clean_audio_ext(expected_ext or path.suffix)
+
+    duration_s: float | None = None
+    duration_source = ""
+    sample_rate = 0
+    bitrate_bps = 0
+    total_samples = 0
+    frame_count = 0
+
+    if codec == "flac":
+        info = _parse_flac_streaminfo(path)
+        if not info.get("valid"):
+            return AudioIntegrityReport(
+                ok=False,
+                codec="flac",
+                size_bytes=size_bytes,
+                reason=str(info.get("reason") or "FLAC 容器校验失败"),
+            )
+        duration_s = info.get("duration_s")  # type: ignore[assignment]
+        duration_source = str(info.get("duration_source") or "")
+        sample_rate = int(info.get("sample_rate") or 0)
+        total_samples = int(info.get("total_samples") or 0)
+    elif codec == "mp3":
+        info = _parse_mp3_duration(path)
+        if not info.get("valid"):
+            return AudioIntegrityReport(
+                ok=False,
+                codec="mp3",
+                size_bytes=size_bytes,
+                reason=str(info.get("reason") or "MP3 帧校验失败"),
+            )
+        duration_s = info.get("duration_s")  # type: ignore[assignment]
+        duration_source = str(info.get("duration_source") or "")
+        sample_rate = int(info.get("sample_rate") or 0)
+        bitrate_bps = int(info.get("bitrate_bps") or 0)
+        frame_count = int(info.get("frame_count") or 0)
+    elif codec == "wav":
+        info = _parse_wav_info(path)
+        if not info.get("valid"):
+            return AudioIntegrityReport(
+                ok=False,
+                codec="wav",
+                size_bytes=size_bytes,
+                reason=str(info.get("reason") or "WAV 头校验失败"),
+            )
+        duration_s = info.get("duration_s")  # type: ignore[assignment]
+        duration_source = str(info.get("duration_source") or "")
+        sample_rate = int(info.get("sample_rate") or 0)
+        bitrate_bps = int(info.get("bitrate_bps") or 0)
+
+    exp_dur = float(expected_duration_s or 0.0)
+    if exp_dur >= float(min_expected_full_s):
+        if duration_s is not None and duration_s > 0:
+            cutoff_s = (
+                min(float(vip_preview_max_s), _HEADERLESS_MP3_MIN_DURATION_S)
+                if duration_source == "mp3_frames"
+                else float(vip_preview_max_s)
+            )
+            if duration_s < cutoff_s:
+                return AudioIntegrityReport(
+                    ok=False,
+                    codec=codec,
+                    size_bytes=size_bytes,
+                    duration_s=duration_s,
+                    duration_source=duration_source,
+                    sample_rate=sample_rate,
+                    bitrate_bps=bitrate_bps,
+                    total_samples=total_samples,
+                    frame_count=frame_count,
+                    is_vip_preview=True,
+                    reason=(
+                        f"检测到 VIP 试听或截断片段（实测 {duration_s:.1f}s < {cutoff_s:.0f}s，"
+                        f"预期 {int(exp_dur)}s）"
+                    ),
+                )
+        elif exp_dur >= 120.0:
+            norm_q = str(actual_quality or "").strip().lower()
+            if norm_q in ("lossless", "hires", "dsd_master") and size_bytes < 800 * 1024:
+                return AudioIntegrityReport(
+                    ok=False,
+                    codec=codec,
+                    size_bytes=size_bytes,
+                    is_vip_preview=True,
+                    reason=f"检测到疑似 VIP 试听无损片段（{size_bytes} 字节）",
+                )
+            if norm_q == "exhigh" and size_bytes < 450 * 1024:
+                return AudioIntegrityReport(
+                    ok=False,
+                    codec=codec,
+                    size_bytes=size_bytes,
+                    is_vip_preview=True,
+                    reason=f"检测到疑似 VIP 试听高品片段（{size_bytes} 字节）",
+                )
+
+    return AudioIntegrityReport(
+        ok=True,
+        codec=codec,
+        size_bytes=size_bytes,
+        duration_s=duration_s,
+        duration_source=duration_source,
+        sample_rate=sample_rate,
+        bitrate_bps=bitrate_bps,
+        total_samples=total_samples,
+        frame_count=frame_count,
+    )
 
 
 def _emit_progress(cb: Callable | None, downloaded: int, total: int, speed_bps: float) -> None:
@@ -440,6 +1222,35 @@ def _emit_progress(cb: Callable | None, downloaded: int, total: int, speed_bps: 
             pass
 
 
+def _fsync_best_effort(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (
+            errno.EINVAL,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        ):
+            raise
+
+
+def _is_enospc_error(exc: BaseException | None) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno == errno.ENOSPC:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+class _AudioIntegrityError(RuntimeError):
+    def __init__(self, report: AudioIntegrityReport) -> None:
+        super().__init__(report.reason or "音频完整性校验失败")
+        self.report = report
+
+
 def _stream_url_to_file(
     url: str,
     dest_path: Path,
@@ -452,8 +1263,10 @@ def _stream_url_to_file(
     timeout: float = 25.0,
     min_bytes: int = _MIN_VALID_AUDIO_BYTES,
     max_retries: int = 3,
+    validator: Callable[[Path, int, str, bytes, int], None] | None = None,
+    resolve_final_path: Callable[[str, bytes], Path] | None = None,
 ) -> tuple[int, str, bytes]:
-    """Stream *url* atomically to *dest_path* with HTTP Range resume & real-time speed."""
+    """Stream *url* atomically to *dest_path* with HTTP Range resume, pre-commit validation & ENOSPC cleanup."""
     _check_stopped(stop)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
@@ -549,16 +1362,27 @@ def _stream_url_to_file(
                             if now - last_emit_ts >= 0.12 or (total > 0 and written >= total):
                                 last_emit_ts = now
                                 _emit_progress(on_progress, written, total, speed_bps)
+                        fp.flush()
+                        _fsync_best_effort(fp.fileno())
 
                 # If server declared Content-Length and we stopped short, retry with Range
-                if total > 0 and written < total and attempt + 1 < attempts:
-                    time.sleep(0.45 * (attempt + 1))
-                    continue
+                if total > 0 and written < total:
+                    if attempt + 1 < attempts:
+                        time.sleep(0.45 * (attempt + 1))
+                        continue
+                    raise RuntimeError(f"下载未完整（{written}/{total} 字节），疑似 CDN 截断")
                 last_exc = None
                 break
             except InterruptedError:
                 raise
-            except (requests.RequestException, OSError) as exc:
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    break
+                time.sleep(min(1.5, 0.5 * (attempt + 1)))
+            except requests.RequestException as exc:
                 last_exc = exc
                 if attempt + 1 >= attempts:
                     break
@@ -570,8 +1394,13 @@ def _stream_url_to_file(
         if written < max(1, int(min_bytes)):
             raise RuntimeError(f"下载文件过小（{written} 字节），疑似无效或受限音频")
 
+        if callable(validator):
+            validator(part_path, written, content_type, magic_head, total)
+
+        final_dest = resolve_final_path(content_type, magic_head) if callable(resolve_final_path) else dest_path
+        final_dest.parent.mkdir(parents=True, exist_ok=True)
         _emit_progress(on_progress, written, total or written, speed_bps)
-        os.replace(part_path, dest_path)
+        os.replace(part_path, final_dest)
         return written, content_type, magic_head
     except BaseException:
         try:
@@ -589,57 +1418,106 @@ def _stream_url_to_file(
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Audio Metadata & Cover Art Embedding (FLAC & MP3 — zero deps!)
+# Pure-Python Audio Metadata, Synced LRC Lyrics & Cover Art Embedding (FLAC & MP3)
 # ---------------------------------------------------------------------------
 def _detect_image_info(img: bytes) -> tuple[str, int, int]:
-    """Return (mime, width, height) for PNG or JPEG image bytes."""
-    if not img or len(img) < 24:
-        return "", 0, 0
-    if img.startswith(b"\x89PNG\r\n\x1a\n") and img[12:16] == b"IHDR":
-        w, h = struct.unpack(">II", img[16:24])
-        return "image/png", int(w), int(h)
-    if img.startswith(b"\xff\xd8"):
-        pos = 2
-        n = len(img)
-        while pos + 9 < n:
-            if img[pos] != 0xFF:
-                pos += 1
-                continue
-            while pos < n and img[pos] == 0xFF:
-                pos += 1
-            if pos >= n:
-                break
-            marker = img[pos]
-            pos += 1
-            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
-                continue
-            if pos + 2 > n:
-                break
-            seg_len = struct.unpack(">H", img[pos : pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > n:
-                break
-            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                if pos + 7 <= n:
-                    h, w = struct.unpack(">HH", img[pos + 3 : pos + 7])
-                    return "image/jpeg", int(w), int(h)
-            pos += seg_len
-        return "image/jpeg", 0, 0
-    return "", 0, 0
+    """Return (mime, width, height) for PNG, JPEG, WebP, or GIF cover bytes."""
+    return music_artwork.inspect_image_info(img)
 
 
-def _build_vorbis_comment_block(title: str, artist: str, album: str) -> bytes:
-    vendor = b"COZONE Aggregate Downloader"
-    comments: list[bytes] = []
-    if title:
-        comments.append(f"TITLE={title}".encode("utf-8"))
-    if artist:
-        comments.append(f"ARTIST={artist}".encode("utf-8"))
-    if album:
-        comments.append(f"ALBUM={album}".encode("utf-8"))
+def _extract_year_4digit(date_text: str) -> str:
+    clean = str(date_text or "").strip()
+    if not clean:
+        return ""
+    m = _YEAR_4DIGIT_RE.search(clean)
+    return m.group(1) if m else ""
+
+
+def _parse_vorbis_comment_block(payload: bytes) -> tuple[str, list[tuple[str, str]]]:
+    """Parse a FLAC VORBIS_COMMENT block into ``(vendor, [(key, value), ...])``."""
+    vendor = "COZONE Aggregate Downloader"
+    comments: list[tuple[str, str]] = []
+    if len(payload) < 8:
+        return vendor, comments
+    try:
+        vlen = struct.unpack_from("<I", payload, 0)[0]
+        pos = 4
+        if pos + vlen > len(payload):
+            return vendor, comments
+        parsed_vendor = payload[pos : pos + vlen].decode("utf-8", errors="replace").strip()
+        if parsed_vendor:
+            vendor = parsed_vendor
+        pos += vlen
+        if pos + 4 > len(payload):
+            return vendor, comments
+        count = struct.unpack_from("<I", payload, pos)[0]
+        pos += 4
+        for _ in range(min(count, 4096)):
+            if pos + 4 > len(payload):
+                break
+            clen = struct.unpack_from("<I", payload, pos)[0]
+            pos += 4
+            if pos + clen > len(payload):
+                break
+            item = payload[pos : pos + clen].decode("utf-8", errors="replace")
+            pos += clen
+            if "=" in item:
+                k, v = item.split("=", 1)
+                k_clean = k.strip().upper()
+                if k_clean:
+                    comments.append((k_clean, v))
+    except (struct.error, ValueError):
+        pass
+    return vendor, comments
+
+
+def _build_vorbis_comment_block(
+    title: str,
+    artist: str,
+    album: str,
+    *,
+    lyrics_lrc: str = "",
+    track_number: int = 0,
+    date: str = "",
+    existing_comments: list[tuple[str, str]] | None = None,
+    vendor: str = "COZONE Aggregate Downloader",
+) -> bytes:
+    vendor_b = str(vendor or "COZONE Aggregate Downloader").encode("utf-8")
+    merged: list[tuple[str, str]] = list(existing_comments or [])
+    existing_keys = {k.upper() for k, _ in merged}
+
+    def _fill_missing(key: str, val: str) -> None:
+        clean = str(val or "").strip()
+        if clean and key not in existing_keys:
+            merged.append((key, clean))
+            existing_keys.add(key)
+
+    def _upsert(key: str, val: str) -> None:
+        clean = str(val or "")
+        if not clean.strip():
+            return
+        nonlocal merged
+        merged = [(k, v) for k, v in merged if k.upper() != key]
+        merged.append((key, clean))
+        existing_keys.add(key)
+
+    _fill_missing("TITLE", title)
+    _fill_missing("ARTIST", artist)
+    _fill_missing("ALBUM", album)
+    if int(track_number or 0) > 0:
+        _upsert("TRACKNUMBER", str(int(track_number)))
+    clean_date = str(date or "").strip()
+    if clean_date:
+        _upsert("DATE", clean_date)
+    clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+    if clean_lrc:
+        _upsert("LYRICS", clean_lrc)
+
+    encoded = [f"{k}={v}".encode("utf-8") for k, v in merged if k]
     out = bytearray()
-    out += struct.pack("<I", len(vendor)) + vendor
-    out += struct.pack("<I", len(comments))
-    for c in comments:
+    out += struct.pack("<I", len(vendor_b)) + vendor_b
+    out += struct.pack("<I", len(encoded))
+    for c in encoded:
         out += struct.pack("<I", len(c)) + c
     return bytes(out)
 
@@ -662,15 +1540,26 @@ def _build_flac_picture_block(cover_bytes: bytes) -> bytes:
     )
 
 
-def _tag_flac_file(file_path: Path, track: FreeMusicTrack, cover_bytes: bytes = b"") -> bool:
-    """Safely inject Vorbis Comment & Front Cover PICTURE into a FLAC file."""
+def _tag_flac_file(
+    file_path: Path,
+    track: FreeMusicTrack,
+    cover_bytes: bytes = b"",
+    *,
+    lyrics_lrc: str = "",
+    track_number: int = 0,
+    date: str = "",
+) -> bool:
+    """Safely inject/update FLAC Vorbis Comment (TITLE/ARTIST/ALBUM/LYRICS/TRACKNUMBER/DATE) & PICTURE."""
+    tmp_path: Path | None = None
     try:
+        orig_size = file_path.stat().st_size
         with open(file_path, "rb") as fp:
             if fp.read(4) != b"fLaC":
                 return False
-            blocks: list[tuple[int, bytes]] = []
-            has_title = False
-            has_picture = False
+            streaminfo_block: tuple[int, bytes] | None = None
+            other_blocks: list[tuple[int, bytes]] = []
+            picture_blocks: list[tuple[int, bytes]] = []
+            existing_vc_payload: bytes | None = None
             while True:
                 hdr = fp.read(4)
                 if len(hdr) < 4:
@@ -681,65 +1570,111 @@ def _tag_flac_file(file_path: Path, track: FreeMusicTrack, cover_bytes: bytes = 
                 payload = fp.read(blen)
                 if len(payload) < blen:
                     return False
-                if btype == 4:  # VORBIS_COMMENT
-                    low = payload.lower()
-                    if b"title=" in low and b"artist=" in low:
-                        has_title = True
-                        blocks.append((btype, payload))
+                if btype == 0 and streaminfo_block is None:
+                    streaminfo_block = (0, payload)
+                elif btype == 4:  # VORBIS_COMMENT
+                    existing_vc_payload = payload
                 elif btype == 6:  # PICTURE
-                    has_picture = True
-                    blocks.append((btype, payload))
+                    picture_blocks.append((6, payload))
                 elif btype != 1:  # skip old PADDING; rebuild cleanly
-                    blocks.append((btype, payload))
+                    other_blocks.append((btype, payload))
                 if is_last:
                     break
             audio_offset = fp.tell()
 
-        need_vc = not has_title and bool(track.title or track.artist or track.album)
-        pic_payload = b""
-        if not has_picture and cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES:
-            pic_payload = _build_flac_picture_block(cover_bytes)
-        if not need_vc and not pic_payload:
+        if streaminfo_block is None or audio_offset > orig_size:
             return False
 
-        if need_vc:
-            vc = _build_vorbis_comment_block(
-                str(track.title or "").strip(),
-                str(track.artist or "").strip(),
-                str(track.album or "").strip(),
-            )
-            blocks.append((4, vc))
-        if pic_payload:
-            blocks.append((6, pic_payload))
+        vendor = "COZONE Aggregate Downloader"
+        existing_comments: list[tuple[str, str]] = []
+        if existing_vc_payload is not None:
+            vendor, existing_comments = _parse_vorbis_comment_block(existing_vc_payload)
 
-        tmp_path = file_path.with_name(f".{file_path.name}.tag.tmp")
-        try:
-            with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
-                dst.write(b"fLaC")
-                last_idx = len(blocks) - 1
-                for idx, (btype, payload) in enumerate(blocks):
-                    if len(payload) > 0xFFFFFF:
-                        continue
-                    flag = (0x80 if idx == last_idx else 0x00) | (btype & 0x7F)
-                    dst.write(bytes((flag, (len(payload) >> 16) & 0xFF, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF)))
-                    dst.write(payload)
-                src.seek(audio_offset)
-                while True:
-                    buf = src.read(256 * 1024)
-                    if not buf:
-                        break
-                    dst.write(buf)
-            if tmp_path.stat().st_size >= file_path.stat().st_size - 4096:
-                os.replace(tmp_path, file_path)
-                return True
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        clean_title = str(getattr(track, "title", "") or "").strip()
+        clean_artist = str(getattr(track, "artist", "") or "").strip()
+        clean_album = str(getattr(track, "album", "") or "").strip()
+        clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+        eff_track_no = max(0, int(track_number or 0))
+        clean_date = str(date or "").strip()
+
+        new_vc_payload = _build_vorbis_comment_block(
+            clean_title,
+            clean_artist,
+            clean_album,
+            lyrics_lrc=clean_lrc,
+            track_number=eff_track_no,
+            date=clean_date,
+            existing_comments=existing_comments,
+            vendor=vendor,
+        )
+        vc_changed = (
+            existing_vc_payload is None
+            and bool(clean_title or clean_artist or clean_album or clean_lrc or eff_track_no or clean_date)
+        ) or (existing_vc_payload is not None and new_vc_payload != existing_vc_payload)
+
+        new_pic_payload = b""
+        if not picture_blocks and cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES:
+            new_pic_payload = _build_flac_picture_block(cover_bytes)
+
+        if not vc_changed and not new_pic_payload:
+            return False
+
+        blocks: list[tuple[int, bytes]] = [streaminfo_block, *other_blocks]
+        if vc_changed:
+            if len(new_vc_payload) <= 0xFFFFFF:
+                blocks.append((4, new_vc_payload))
+        elif existing_vc_payload is not None:
+            blocks.append((4, existing_vc_payload))
+        blocks.extend(picture_blocks)
+        if new_pic_payload and len(new_pic_payload) <= 0xFFFFFF:
+            blocks.append((6, new_pic_payload))
+
+        written_blocks = [(bt, pl) for bt, pl in blocks if len(pl) <= 0xFFFFFF]
+        expected_audio_bytes = orig_size - audio_offset
+        expected_total = 4 + sum(4 + len(pl) for _bt, pl in written_blocks) + expected_audio_bytes
+
+        tmp_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex[:8]}.tag.tmp")
+        with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+            dst.write(b"fLaC")
+            last_idx = len(written_blocks) - 1
+            for idx, (btype, payload) in enumerate(written_blocks):
+                flag = (0x80 if idx == last_idx else 0x00) | (btype & 0x7F)
+                dst.write(
+                    bytes(
+                        (
+                            flag,
+                            (len(payload) >> 16) & 0xFF,
+                            (len(payload) >> 8) & 0xFF,
+                            len(payload) & 0xFF,
+                        )
+                    )
+                )
+                dst.write(payload)
+            src.seek(audio_offset)
+            while True:
+                buf = src.read(256 * 1024)
+                if not buf:
+                    break
+                dst.write(buf)
+            dst.flush()
+            _fsync_best_effort(dst.fileno())
+
+        if tmp_path.stat().st_size == expected_total:
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+            return True
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
+        return False
     except Exception:  # noqa: BLE001
         return False
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return False
 
 
@@ -752,13 +1687,30 @@ def _syncsafe_u32(val: int) -> bytes:
     ))
 
 
-def _id3v23_text_frame(frame_id: str, text: str) -> bytes:
+def _id3v23_text_frame(frame_id: str, text: str, *, ascii_only: bool = False) -> bytes:
     clean = str(text or "").strip()
     if not clean:
         return b""
-    # Encoding 0x01 = UTF-16 with BOM (universal Chinese support in Windows Explorer / players)
+    if ascii_only:
+        try:
+            body = b"\x00" + clean.encode("latin-1")
+            return frame_id.encode("ascii") + struct.pack(">I", len(body)) + b"\x00\x00" + body
+        except UnicodeEncodeError:
+            pass
+    # Encoding 0x01 = UTF-16 with BOM (universal CJK support in Windows Explorer / players)
     body = b"\x01" + clean.encode("utf-16")
     return frame_id.encode("ascii") + struct.pack(">I", len(body)) + b"\x00\x00" + body
+
+
+def _id3v23_uslt_frame(lyrics_text: str, *, language: str = "und") -> bytes:
+    clean = music_artwork.normalize_lrc_lyrics(lyrics_text)
+    if not clean:
+        return b""
+    lang_clean = re.sub(r"[^a-z]", "", str(language or "und").strip().lower())
+    lang3 = (lang_clean[:3] if len(lang_clean) >= 3 else "und").encode("ascii")
+    # ID3v2.3 USLT: encoding(0x01 UTF-16) + 3-byte lang + empty UTF-16 descriptor (\x00\x00) + UTF-16 BOM lyrics
+    body = b"\x01" + lang3 + b"\x00\x00" + clean.encode("utf-16")
+    return b"USLT" + struct.pack(">I", len(body)) + b"\x00\x00" + body
 
 
 def _id3v23_apic_frame(cover_bytes: bytes) -> bytes:
@@ -769,63 +1721,454 @@ def _id3v23_apic_frame(cover_bytes: bytes) -> bytes:
     return b"APIC" + struct.pack(">I", len(body)) + b"\x00\x00" + body
 
 
-def _tag_mp3_file(file_path: Path, track: FreeMusicTrack, cover_bytes: bytes = b"") -> bool:
-    """Inject UTF-16 ID3v2.3 Title/Artist/Album + Cover Art if missing on an MP3 file."""
+def _parse_id3v2_frames(raw_tag: bytes, version_major: int) -> list[tuple[str, bytes]]:
+    """Parse ID3v2.3 / ID3v2.4 frames into ``[(frame_id, body_bytes), ...]``."""
+    frames: list[tuple[str, bytes]] = []
+    if version_major not in (3, 4):
+        return frames
+    pos = 0
+    n = len(raw_tag)
+    while pos + 10 <= n:
+        fid_raw = raw_tag[pos : pos + 4]
+        if fid_raw == b"\x00\x00\x00\x00":
+            break
+        try:
+            fid = fid_raw.decode("ascii")
+        except UnicodeDecodeError:
+            break
+        if not fid.isalnum():
+            break
+        fsize = (
+            _from_syncsafe_u32(raw_tag[pos + 4 : pos + 8])
+            if version_major == 4
+            else struct.unpack(">I", raw_tag[pos + 4 : pos + 8])[0]
+        )
+        pos += 10
+        if fsize <= 0 or pos + fsize > n:
+            break
+        body = raw_tag[pos : pos + fsize]
+        pos += fsize
+        # Convert v2.4 UTF-8 text frames (0x03) to v2.3 UTF-16 (0x01) when preserving
+        if version_major == 4 and fid.startswith("T") and body and body[0] == 0x03:
+            text = body[1:].rstrip(b"\x00").decode("utf-8", errors="replace")
+            body = b"\x01" + text.encode("utf-16")
+        frames.append((fid, body))
+    return frames
+
+
+def _pack_id3v23_frame(frame_id: str, body: bytes) -> bytes:
+    if not body:
+        return b""
+    return frame_id.encode("ascii") + struct.pack(">I", len(body)) + b"\x00\x00" + body
+
+
+def _tag_mp3_file(
+    file_path: Path,
+    track: FreeMusicTrack,
+    cover_bytes: bytes = b"",
+    *,
+    lyrics_lrc: str = "",
+    track_number: int = 0,
+    date: str = "",
+    language: str = "und",
+) -> bool:
+    """Inject/update UTF-16 ID3v2.3 tags (TIT2/TPE1/TALB/TRCK/TYER/USLT/APIC) on an MP3 file."""
+    tmp_path: Path | None = None
     try:
+        orig_size = file_path.stat().st_size
+        existing_frames: list[tuple[str, bytes]] = []
+        audio_offset = 0
+        had_id3 = False
+
         with open(file_path, "rb") as fp:
             head = fp.read(10)
-            audio_offset = 0
             if len(head) == 10 and head[:3] == b"ID3":
-                tag_size = (
-                    ((head[6] & 0x7F) << 21)
-                    | ((head[7] & 0x7F) << 14)
-                    | ((head[8] & 0x7F) << 7)
-                    | (head[9] & 0x7F)
-                )
-                existing_tag = fp.read(min(tag_size, 512 * 1024))
-                has_title = b"TIT2" in existing_tag or b"TT2" in existing_tag
-                has_pic = b"APIC" in existing_tag or b"PIC" in existing_tag
-                if has_title and (has_pic or not cover_bytes):
+                had_id3 = True
+                ver_major = head[3]
+                flags = head[5]
+                tag_size = _from_syncsafe_u32(head[6:10])
+                footer = 10 if (flags & 0x10) else 0
+                audio_offset = 10 + tag_size + footer
+                if audio_offset > orig_size:
                     return False
-                audio_offset = 10 + tag_size
+                if tag_size <= 8 * 1024 * 1024 and ver_major in (3, 4) and (flags & 0x80) == 0:
+                    raw_tag = fp.read(tag_size)
+                    # Skip ID3v2.3/2.4 extended header if present (bit 6)
+                    start_off = 0
+                    if (flags & 0x40) and len(raw_tag) >= 4:
+                        ext_sz = (
+                            _from_syncsafe_u32(raw_tag[:4])
+                            if ver_major == 4
+                            else struct.unpack(">I", raw_tag[:4])[0] + 4
+                        )
+                        if 0 < ext_sz < len(raw_tag):
+                            start_off = ext_sz
+                    existing_frames = _parse_id3v2_frames(raw_tag[start_off:], ver_major)
             elif len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
                 audio_offset = 0
             else:
                 return False
 
+        expected_audio_bytes = orig_size - audio_offset
+        if expected_audio_bytes <= 0:
+            return False
+
+        clean_title = str(getattr(track, "title", "") or "").strip()
+        clean_artist = str(getattr(track, "artist", "") or "").strip()
+        clean_album = str(getattr(track, "album", "") or "").strip()
+        clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+        eff_track_no = max(0, int(track_number or 0))
+        year4 = _extract_year_4digit(date)
+
+        existing_ids = {fid for fid, _ in existing_frames}
+        has_new_cover = bool(cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES and _detect_image_info(cover_bytes)[0])
+
+        replace_ids: set[str] = set()
+        additions: list[bytes] = []
+
+        if clean_title and "TIT2" not in existing_ids:
+            additions.append(_id3v23_text_frame("TIT2", clean_title))
+        if clean_artist and "TPE1" not in existing_ids:
+            additions.append(_id3v23_text_frame("TPE1", clean_artist))
+        if clean_album and "TALB" not in existing_ids:
+            additions.append(_id3v23_text_frame("TALB", clean_album))
+        if eff_track_no > 0:
+            replace_ids.add("TRCK")
+            additions.append(_id3v23_text_frame("TRCK", str(eff_track_no), ascii_only=True))
+        if year4:
+            replace_ids.add("TYER")
+            additions.append(_id3v23_text_frame("TYER", year4, ascii_only=True))
+        if clean_lrc:
+            replace_ids.add("USLT")
+            additions.append(_id3v23_uslt_frame(clean_lrc, language=language))
+        if has_new_cover:
+            replace_ids.add("APIC")
+            additions.append(_id3v23_apic_frame(cover_bytes))
+
+        additions = [a for a in additions if a]
+        if not additions:
+            return False
+
         frames = bytearray()
-        frames += _id3v23_text_frame("TIT2", track.title)
-        frames += _id3v23_text_frame("TPE1", track.artist)
-        frames += _id3v23_text_frame("TALB", track.album)
-        if cover_bytes and len(cover_bytes) <= _MAX_COVER_EMBED_BYTES:
-            frames += _id3v23_apic_frame(cover_bytes)
+        for fid, body in existing_frames:
+            if fid in replace_ids:
+                continue
+            frames += _pack_id3v23_frame(fid, body)
+        for packed in additions:
+            frames += packed
+
         if not frames:
             return False
 
+        # Avoid rewriting identical tags when already ID3v2.3
+        if had_id3 and existing_frames:
+            orig_repacked = b"".join(_pack_id3v23_frame(fid, body) for fid, body in existing_frames)
+            if bytes(frames) == orig_repacked:
+                return False
+
         id3_header = b"ID3\x03\x00\x00" + _syncsafe_u32(len(frames))
-        tmp_path = file_path.with_name(f".{file_path.name}.tag.tmp")
-        try:
-            with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
-                dst.write(id3_header)
-                dst.write(frames)
-                src.seek(audio_offset)
-                while True:
-                    buf = src.read(256 * 1024)
-                    if not buf:
-                        break
-                    dst.write(buf)
-            if tmp_path.stat().st_size >= _MIN_VALID_AUDIO_BYTES:
-                os.replace(tmp_path, file_path)
-                return True
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        expected_total = 10 + len(frames) + expected_audio_bytes
+        tmp_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex[:8]}.tag.tmp")
+        with open(file_path, "rb") as src, open(tmp_path, "wb") as dst:
+            dst.write(id3_header)
+            dst.write(frames)
+            src.seek(audio_offset)
+            while True:
+                buf = src.read(256 * 1024)
+                if not buf:
+                    break
+                dst.write(buf)
+            dst.flush()
+            _fsync_best_effort(dst.fileno())
+
+        if tmp_path.stat().st_size == expected_total:
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+            return True
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
+        return False
     except Exception:  # noqa: BLE001
         return False
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return False
+
+
+def write_lrc_sidecar(
+    audio_path: Path | str,
+    lyrics_lrc: str,
+    *,
+    track: FreeMusicTrack | None = None,
+    include_headers: bool = False,
+    encoding: str = "utf-8",
+) -> Path | None:
+    """Atomically write a synced ``.lrc`` sidecar file next to *audio_path*.
+
+    Uses a same-directory temp file + ``flush`` + ``fsync`` + ``os.replace`` so partial
+    or ENOSPC-interrupted writes never corrupt or leave orphaned ``.part`` files behind.
+    Returns the written ``.lrc`` :class:`Path`, or ``None`` when *lyrics_lrc* is empty.
+    """
+    normalized = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+    if not normalized:
+        return None
+
+    content = normalized
+    if include_headers and track is not None:
+        low = normalized.lower()
+        hdrs: list[str] = []
+        if track.title and "[ti:" not in low:
+            hdrs.append(f"[ti:{str(track.title).strip()}]")
+        if track.artist and "[ar:" not in low:
+            hdrs.append(f"[ar:{str(track.artist).strip()}]")
+        if track.album and "[al:" not in low:
+            hdrs.append(f"[al:{str(track.album).strip()}]")
+        if hdrs:
+            content = "\n".join(hdrs) + "\n" + normalized
+
+    payload = (content + "\n").encode(encoding)
+    lrc_path = Path(audio_path).with_suffix(".lrc")
+    lrc_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fd = -1
+    tmp_path: Path | None = None
+    committed = False
+    try:
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{lrc_path.name}.",
+            suffix=".part",
+            dir=str(lrc_path.parent),
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            _fsync_best_effort(fh.fileno())
+        os.replace(tmp_path, lrc_path)
+        committed = True
+        return lrc_path
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed and tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def embed_lyrics_and_tags(
+    file_path: Path | str,
+    track: FreeMusicTrack,
+    *,
+    lyrics_lrc: str = "",
+    lyrics: str = "",
+    cover_bytes: bytes = b"",
+    track_number: int = 0,
+    date: str = "",
+    year: str = "",
+    language: str = "und",
+    ext: str = "",
+    write_sidecar: bool = False,
+) -> bool:
+    """Pure-Python metadata, cover-art & synced ``.lrc`` lyrics tagger for FLAC & MP3.
+
+    - FLAC: Vorbis Comment (``TITLE``, ``ARTIST``, ``ALBUM``, ``LYRICS``, ``TRACKNUMBER``,
+      ``DATE``) + Front Cover ``PICTURE`` block.
+    - MP3: ID3v2.3 (``TIT2``, ``TPE1``, ``TALB``, ``USLT``, ``TRCK``, ``TYER``, ``APIC``).
+    - Optional atomic ``.lrc`` sidecar writing when ``write_sidecar=True``.
+    """
+    path = Path(file_path)
+    resolved_ext = (ext or path.suffix.lstrip(".")).strip().lower()
+    eff_lyrics = music_artwork.normalize_lrc_lyrics(
+        lyrics_lrc
+        or lyrics
+        or str(getattr(track, "lyrics_lrc", "") or "")
+        or str(getattr(track, "lyrics", "") or "")
+    )
+    eff_track_no = max(0, int(track_number or 0) or int(getattr(track, "track_number", 0) or 0))
+    eff_date = str(
+        date
+        or year
+        or getattr(track, "date", "")
+        or getattr(track, "year", "")
+        or ""
+    ).strip()
+
+    tagged = False
+    if resolved_ext == "flac":
+        tagged = _tag_flac_file(
+            path,
+            track,
+            cover_bytes=cover_bytes,
+            lyrics_lrc=eff_lyrics,
+            track_number=eff_track_no,
+            date=eff_date,
+        )
+    elif resolved_ext == "mp3":
+        tagged = _tag_mp3_file(
+            path,
+            track,
+            cover_bytes=cover_bytes,
+            lyrics_lrc=eff_lyrics,
+            track_number=eff_track_no,
+            date=eff_date,
+            language=language,
+        )
+
+    sidecar_written = False
+    if write_sidecar and eff_lyrics:
+        sidecar_written = write_lrc_sidecar(path, eff_lyrics, track=track) is not None
+
+    return bool(tagged or sidecar_written)
+
+
+def _decode_id3_text_body(body: bytes) -> str:
+    if not body:
+        return ""
+    enc = body[0]
+    raw = body[1:]
+    try:
+        if enc == 0:
+            return raw.rstrip(b"\x00").decode("latin-1", errors="replace")
+        if enc == 1:
+            return raw.decode("utf-16", errors="replace").rstrip("\x00")
+        if enc == 2:
+            return raw.decode("utf-16-be", errors="replace").rstrip("\x00")
+        if enc == 3:
+            return raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _decode_id3_uslt_body(body: bytes) -> tuple[str, str, str]:
+    """Decode an ID3v2 USLT frame body into ``(language, descriptor, lyrics_text)``."""
+    if len(body) < 5:
+        return "", "", ""
+    enc = body[0]
+    lang = body[1:4].decode("ascii", errors="replace")
+    rest = body[4:]
+    try:
+        if enc in (0, 3):
+            codec = "latin-1" if enc == 0 else "utf-8"
+            sep = rest.find(b"\x00")
+            if sep < 0:
+                return lang, "", rest.decode(codec, errors="replace")
+            return (
+                lang,
+                rest[:sep].decode(codec, errors="replace"),
+                rest[sep + 1 :].decode(codec, errors="replace").rstrip("\x00"),
+            )
+        if enc in (1, 2):
+            codec = "utf-16" if enc == 1 else "utf-16-be"
+            sep = -1
+            for i in range(0, len(rest) - 1, 2):
+                if rest[i] == 0 and rest[i + 1] == 0:
+                    sep = i
+                    break
+            if sep < 0:
+                return lang, "", rest.decode(codec, errors="replace").rstrip("\x00")
+            desc = rest[:sep].decode(codec, errors="replace") if sep > 0 else ""
+            lyrics = rest[sep + 2 :].decode(codec, errors="replace").rstrip("\x00")
+            return lang, desc, lyrics
+    except Exception:  # noqa: BLE001
+        return lang, "", ""
+    return lang, "", ""
+
+
+def read_embedded_tags(file_path: Path | str) -> dict[str, object]:
+    """Pure-Python tag reader for FLAC (Vorbis Comment + PICTURE) & MP3 (ID3v2.3/2.4)."""
+    path = Path(file_path)
+    out: dict[str, object] = {
+        "format": "",
+        "title": "",
+        "artist": "",
+        "album": "",
+        "lyrics": "",
+        "track_number": "",
+        "date": "",
+        "has_picture": False,
+        "picture_mime": "",
+    }
+    try:
+        with open(path, "rb") as fp:
+            head = fp.read(10)
+            if head.startswith(b"fLaC"):
+                out["format"] = "flac"
+                fp.seek(4)
+                comments_map: dict[str, str] = {}
+                while True:
+                    hdr = fp.read(4)
+                    if len(hdr) < 4:
+                        break
+                    is_last = bool(hdr[0] & 0x80)
+                    btype = hdr[0] & 0x7F
+                    blen = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+                    payload = fp.read(blen)
+                    if len(payload) < blen:
+                        break
+                    if btype == 4:
+                        _vendor, pairs = _parse_vorbis_comment_block(payload)
+                        for k, v in pairs:
+                            comments_map[k.upper()] = v
+                    elif btype == 6 and len(payload) >= 8:
+                        out["has_picture"] = True
+                        mlen = struct.unpack_from(">I", payload, 4)[0]
+                        if 8 + mlen <= len(payload):
+                            out["picture_mime"] = payload[8 : 8 + mlen].decode("ascii", errors="replace")
+                    if is_last:
+                        break
+                out["title"] = comments_map.get("TITLE", "")
+                out["artist"] = comments_map.get("ARTIST", "")
+                out["album"] = comments_map.get("ALBUM", "")
+                out["lyrics"] = comments_map.get("LYRICS", "")
+                out["track_number"] = comments_map.get("TRACKNUMBER", "")
+                out["date"] = comments_map.get("DATE", "")
+                out["comments"] = comments_map
+                return out
+
+            if len(head) == 10 and head[:3] == b"ID3":
+                out["format"] = "mp3"
+                ver_major = head[3]
+                tag_size = _from_syncsafe_u32(head[6:10])
+                raw_tag = fp.read(min(tag_size, 8 * 1024 * 1024))
+                frames = _parse_id3v2_frames(raw_tag, ver_major)
+                out["frame_ids"] = [fid for fid, _ in frames]
+                for fid, body in frames:
+                    if fid == "TIT2":
+                        out["title"] = _decode_id3_text_body(body)
+                    elif fid == "TPE1":
+                        out["artist"] = _decode_id3_text_body(body)
+                    elif fid == "TALB":
+                        out["album"] = _decode_id3_text_body(body)
+                    elif fid == "TRCK":
+                        out["track_number"] = _decode_id3_text_body(body)
+                    elif fid in ("TYER", "TDRC"):
+                        out["date"] = _decode_id3_text_body(body)
+                    elif fid == "USLT":
+                        lang, _desc, lrc = _decode_id3_uslt_body(body)
+                        out["lyrics"] = lrc
+                        out["lyrics_language"] = lang
+                    elif fid == "APIC":
+                        out["has_picture"] = True
+                        if len(body) > 2:
+                            sep = body.find(b"\x00", 1)
+                            if sep > 1:
+                                out["picture_mime"] = body[1:sep].decode("ascii", errors="replace")
+                return out
+    except OSError:
+        pass
+    return out
 
 
 def embed_audio_metadata(
@@ -834,14 +2177,21 @@ def embed_audio_metadata(
     *,
     cover_bytes: bytes = b"",
     ext: str = "",
+    lyrics_lrc: str = "",
+    track_number: int = 0,
+    date: str = "",
 ) -> bool:
-    """Best-effort pure-Python metadata & cover art embedding (FLAC / MP3)."""
-    resolved_ext = (ext or file_path.suffix.lstrip(".")).lower()
-    if resolved_ext == "flac":
-        return _tag_flac_file(file_path, track, cover_bytes=cover_bytes)
-    if resolved_ext == "mp3":
-        return _tag_mp3_file(file_path, track, cover_bytes=cover_bytes)
-    return False
+    """Best-effort pure-Python metadata, lyrics & cover art embedding (FLAC / MP3)."""
+    return embed_lyrics_and_tags(
+        file_path,
+        track,
+        lyrics_lrc=lyrics_lrc,
+        cover_bytes=cover_bytes,
+        track_number=track_number,
+        date=date,
+        ext=ext,
+        write_sidecar=False,
+    )
 
 
 def _best_effort_fetch_cover(track: FreeMusicTrack, *, proxy: str | None = None, stop=None) -> bytes:
@@ -921,6 +2271,23 @@ def search_music(
 # ---------------------------------------------------------------------------
 # Download API (Resilient Multi-Tier + Cross-Source Fallback + Tagging)
 # ---------------------------------------------------------------------------
+def _best_effort_fetch_lyrics(track: FreeMusicTrack, *, proxy: str | None = None, stop=None) -> str:
+    if _is_stopped(stop):
+        return ""
+    inline = str(getattr(track, "lyrics_lrc", "") or getattr(track, "lyrics", "") or "").strip()
+    if inline:
+        return music_artwork.normalize_lrc_lyrics(inline)
+    try:
+        return music_artwork.fetch_track_lrc(
+            source=str(getattr(track, "source", "") or ""),
+            rid=str(getattr(track, "rid", "") or ""),
+            timeout=2.5,
+            proxy=proxy,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _is_truncated_vip_preview(track: FreeMusicTrack, actual_quality: str, written_bytes: int) -> bool:
     """Detect 30-second VIP preview stubs on full-length songs (> 2 min)."""
     dur = int(getattr(track, "duration_s", 0) or 0)
@@ -950,11 +2317,27 @@ def download_aggregated_track(
     organize_by_artist: bool = False,
     embed_metadata: bool = True,
     fetch_cover: bool = True,
+    naming_template: str = DEFAULT_NAMING_TEMPLATE,
+    track_number: int = 0,
+    date: str = "",
+    lyrics_lrc: str = "",
+    embed_lyrics: bool = True,
+    lrc_sidecar: bool = False,
+    fetch_lyrics: bool = False,
 ) -> MusicDownloadResult:
-    """Resolve and download one aggregated track with retry, fallback, and metadata tagging."""
+    """Resolve and download one aggregated track with integrity verification, fallback, tagging & LRC."""
     t_start = time.monotonic()
     req_q = normalize_quality(quality)
-    target_dir = _track_target_dir(Path(dest_dir), track, organize_by_artist=organize_by_artist)
+    eff_template = normalize_naming_template(naming_template)
+    eff_track_no = max(0, int(track_number or 0) or int(getattr(track, "track_number", 0) or 0))
+    eff_date = str(date or getattr(track, "date", "") or getattr(track, "year", "") or "").strip()
+    base_dest_dir = Path(dest_dir)
+    target_dir = _track_target_dir(
+        base_dest_dir,
+        track,
+        organize_by_artist=organize_by_artist,
+        naming_template=eff_template,
+    )
     target_dir.mkdir(parents=True, exist_ok=True)
     title_disp = f"{track.artist} - {track.title}" if track.artist else track.title
 
@@ -968,7 +2351,13 @@ def download_aggregated_track(
     try:
         _check_stopped(stop)
         if skip_existing:
-            existing = _find_existing_track_file(target_dir, track, req_q)
+            existing = _find_existing_track_file(
+                target_dir,
+                track,
+                req_q,
+                naming_template=eff_template,
+                track_number=eff_track_no,
+            )
             if existing is not None:
                 size_b = existing.stat().st_size
                 return MusicDownloadResult(
@@ -993,15 +2382,24 @@ def download_aggregated_track(
         last_err = ""
         saved_path: Path | None = None
         saved_stream: ResolvedStream | None = None
+        saved_track: FreeMusicTrack = track
         saved_bytes = 0
         saved_ext = ""
+        saved_duration_s: float | None = None
+        disk_full = False
 
-        # Candidate tracks: primary track first, plus on-demand cross-source mirror if primary fails
+        # Candidate tracks: primary track first, then any attached cross-platform candidates (C08),
+        # plus on-demand cross-source mirrors if earlier candidates fail.
         candidate_tracks: list[FreeMusicTrack] = [track]
+        seen_track_ids: set[str] = {track.track_id}
+        for attached in getattr(track, "candidate_tracks", ()) or ():
+            if isinstance(attached, FreeMusicTrack) and attached.track_id not in seen_track_ids:
+                seen_track_ids.add(attached.track_id)
+                candidate_tracks.append(attached)
         cross_searched = False
 
         idx = 0
-        while idx < len(candidate_tracks) and saved_path is None:
+        while idx < len(candidate_tracks) and saved_path is None and not disk_full:
             cand_track = candidate_tracks[idx]
             idx += 1
             for tier_idx, attempt_q in enumerate(tier_attempts):
@@ -1029,11 +2427,21 @@ def download_aggregated_track(
                     continue
                 tried_urls.add(stream.url)
 
-                stem, init_ext = _build_track_filename(track, stream)
-                dest_path = (
-                    (target_dir / f"{stem}.{init_ext}")
-                    if skip_existing
-                    else _unique_dest_path(target_dir, stem, init_ext)
+                badge = sanitize_filename(
+                    stream.badge_text or quality_short_badge(stream.actual_quality),
+                    fallback="",
+                    max_len=24,
+                )
+                init_ext = _infer_audio_extension(stream.codec, stream.url)
+                dest_path = render_music_output_path(
+                    base_dest_dir,
+                    track,
+                    init_ext,
+                    naming_template=eff_template,
+                    track_number=eff_track_no,
+                    quality_badge=badge,
+                    organize_by_artist=organize_by_artist,
+                    avoid_conflict=not skip_existing,
                 )
                 if skip_existing and dest_path.is_file():
                     try:
@@ -1043,7 +2451,7 @@ def download_aggregated_track(
                                 source="aggregate",
                                 title=title_disp,
                                 saved_paths=(dest_path,),
-                                dest_dir=target_dir,
+                                dest_dir=dest_path.parent,
                                 requested_quality=req_q,
                                 actual_quality=normalize_quality(stream.actual_quality),
                                 quality_label=stream.badge_text or quality_short_badge(stream.actual_quality),
@@ -1057,9 +2465,51 @@ def download_aggregated_track(
                     except OSError:
                         pass
 
+                actual_q = normalize_quality(stream.actual_quality)
+                verified_reports: list[AudioIntegrityReport] = []
+                committed_paths: list[Path] = []
+
+                def _validate_before_commit(
+                    part_path: Path,
+                    _written: int,
+                    ctype: str,
+                    mhead: bytes,
+                    declared_total: int,
+                ) -> None:
+                    real_ext = _infer_audio_extension(stream.codec, stream.url, ctype, magic_head=mhead)
+                    report = verify_downloaded_audio_integrity(
+                        part_path,
+                        expected_duration_s=track.duration_s or cand_track.duration_s,
+                        actual_quality=actual_q,
+                        expected_ext=real_ext,
+                        content_type=ctype,
+                        declared_content_length=declared_total,
+                    )
+                    if not report.ok:
+                        raise _AudioIntegrityError(report)
+                    verified_reports.append(report)
+
+                def _resolve_commit_path(ctype: str, mhead: bytes) -> Path:
+                    real_ext = _infer_audio_extension(stream.codec, stream.url, ctype, magic_head=mhead)
+                    if real_ext and real_ext != dest_path.suffix.lstrip(".").lower():
+                        final_p = render_music_output_path(
+                            base_dest_dir,
+                            track,
+                            real_ext,
+                            naming_template=eff_template,
+                            track_number=eff_track_no,
+                            quality_badge=badge,
+                            organize_by_artist=organize_by_artist,
+                            avoid_conflict=not skip_existing,
+                        )
+                    else:
+                        final_p = dest_path
+                    committed_paths.append(final_p)
+                    return final_p
+
                 _stage(f"正在下载 {stream.badge_text or quality_short_badge(stream.actual_quality)}…")
                 try:
-                    written, content_type, magic_head = _stream_url_to_file(
+                    written, _content_type, _magic_head = _stream_url_to_file(
                         stream.url,
                         dest_path,
                         headers=dict(stream.headers or {}),
@@ -1067,40 +2517,40 @@ def download_aggregated_track(
                         stop=stop,
                         on_progress=on_progress,
                         http_session=http_session,
+                        validator=_validate_before_commit,
+                        resolve_final_path=_resolve_commit_path,
                     )
                 except InterruptedError:
                     raise
+                except _AudioIntegrityError as exc:
+                    last_err = str(exc) or "检测到 VIP 试听片段，正在切换完整音源"
+                    continue
+                except OSError as exc:
+                    if _is_enospc_error(exc):
+                        disk_full = True
+                        last_err = "磁盘空间不足（ENOSPC），已清理临时文件"
+                        break
+                    last_err = str(exc)
+                    continue
                 except Exception as exc:  # noqa: BLE001
+                    if _is_enospc_error(exc):
+                        disk_full = True
+                        last_err = "磁盘空间不足（ENOSPC），已清理临时文件"
+                        break
                     last_err = str(exc)
                     continue
 
-                actual_q = normalize_quality(stream.actual_quality)
-                if _is_truncated_vip_preview(track, actual_q, written):
-                    # Discard tiny VIP preview stub and try next tier/source
-                    try:
-                        dest_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    last_err = "检测到 VIP 试听片段，正在切换完整音源"
-                    continue
-
-                real_ext = _infer_audio_extension(stream.codec, stream.url, content_type, magic_head=magic_head)
-                if real_ext and real_ext != dest_path.suffix.lstrip(".").lower():
-                    corrected = _unique_dest_path(target_dir, dest_path.stem, real_ext)
-                    try:
-                        os.replace(dest_path, corrected)
-                        dest_path = corrected
-                    except OSError:
-                        pass
-
-                saved_path = dest_path
+                saved_path = committed_paths[-1] if committed_paths else dest_path
                 saved_stream = stream
+                saved_track = cand_track
                 saved_bytes = written
-                saved_ext = dest_path.suffix.lstrip(".").lower()
+                saved_ext = saved_path.suffix.lstrip(".").lower()
+                if verified_reports:
+                    saved_duration_s = verified_reports[-1].duration_s
                 break
 
             # If primary track completely failed across all tiers, look up 1-2 alternate platform mirrors
-            if saved_path is None and not cross_searched and not _is_stopped(stop):
+            if saved_path is None and not disk_full and not cross_searched and not _is_stopped(stop):
                 cross_searched = True
                 alt_query = f"{track.artist} {track.title}".strip() or track.title
                 if alt_query:
@@ -1114,9 +2564,10 @@ def download_aggregated_track(
                             first_wave_grace_s=0.6,
                         )
                         for alt in alts:
-                            if alt.track_id == track.track_id:
+                            if alt.track_id in seen_track_ids:
                                 continue
-                            if alt.source != track.source and len(candidate_tracks) < 3:
+                            if alt.source != track.source and len(candidate_tracks) < 5:
+                                seen_track_ids.add(alt.track_id)
                                 candidate_tracks.append(alt)
                     except Exception:  # noqa: BLE001
                         pass
@@ -1131,19 +2582,50 @@ def download_aggregated_track(
                 error=last_err or "未解析到可下载的完整音频直链",
             )
 
+        eff_lyrics = music_artwork.normalize_lrc_lyrics(
+            lyrics_lrc
+            or str(getattr(track, "lyrics_lrc", "") or "")
+            or str(getattr(track, "lyrics", "") or "")
+        )
+        if not eff_lyrics and fetch_lyrics and (embed_lyrics or lrc_sidecar) and not _is_stopped(stop):
+            eff_lyrics = _best_effort_fetch_lyrics(saved_track, proxy=proxy, stop=stop)
+
         tagged = False
+        lyrics_embedded = False
         if embed_metadata and saved_ext in ("flac", "mp3") and not _is_stopped(stop):
-            _stage("正在写入歌名与封面标签…")
+            _stage("正在写入歌名、歌词与封面标签…")
             cover_bytes = (
                 _best_effort_fetch_cover(track, proxy=proxy, stop=stop)
                 if fetch_cover
                 else b""
             )
-            tagged = embed_audio_metadata(saved_path, track, cover_bytes=cover_bytes, ext=saved_ext)
+            tag_lrc = eff_lyrics if embed_lyrics else ""
+            try:
+                tagged = embed_lyrics_and_tags(
+                    saved_path,
+                    track,
+                    lyrics_lrc=tag_lrc,
+                    cover_bytes=cover_bytes,
+                    track_number=eff_track_no,
+                    date=eff_date,
+                    ext=saved_ext,
+                    write_sidecar=False,
+                )
+                lyrics_embedded = bool(tagged and tag_lrc)
+            except OSError:
+                tagged = False
+                lyrics_embedded = False
             try:
                 saved_bytes = saved_path.stat().st_size
             except OSError:
                 pass
+
+        lrc_written_path: Path | None = None
+        if lrc_sidecar and eff_lyrics and not _is_stopped(stop):
+            try:
+                lrc_written_path = write_lrc_sidecar(saved_path, eff_lyrics, track=track)
+            except OSError:
+                lrc_written_path = None
 
         elapsed = max(0.01, time.monotonic() - t_start)
         actual_q = normalize_quality(saved_stream.actual_quality)
@@ -1153,7 +2635,7 @@ def download_aggregated_track(
             source="aggregate",
             title=title_disp,
             saved_paths=(saved_path,),
-            dest_dir=target_dir,
+            dest_dir=saved_path.parent,
             requested_quality=req_q,
             actual_quality=actual_q,
             quality_label=saved_stream.badge_text or quality_short_badge(actual_q),
@@ -1164,6 +2646,9 @@ def download_aggregated_track(
             avg_speed_bps=saved_bytes / elapsed,
             downgraded=downgraded,
             tagged=tagged,
+            lrc_path=lrc_written_path,
+            lyrics_embedded=lyrics_embedded,
+            duration_s=saved_duration_s,
         )
     except InterruptedError:
         return MusicDownloadResult(
@@ -1200,6 +2685,13 @@ class _QueueRecord:
     organize_by_artist: bool
     embed_metadata: bool
     fetch_cover: bool
+    naming_template: str = DEFAULT_NAMING_TEMPLATE
+    track_number: int = 0
+    date: str = ""
+    lyrics_lrc: str = ""
+    embed_lyrics: bool = True
+    lrc_sidecar: bool = False
+    fetch_lyrics: bool = False
     stop_event: threading.Event = field(default_factory=threading.Event)
     state: str = "queued"
     downloaded_bytes: int = 0
@@ -1323,9 +2815,17 @@ class AggregateDownloadQueue:
         organize_by_artist: bool = False,
         embed_metadata: bool = True,
         fetch_cover: bool = True,
+        naming_template: str = DEFAULT_NAMING_TEMPLATE,
+        track_number: int = 0,
+        date: str = "",
+        lyrics_lrc: str = "",
+        embed_lyrics: bool = True,
+        lrc_sidecar: bool = False,
+        fetch_lyrics: bool = False,
     ) -> str:
         """Append *track* to the concurrent download queue without cancelling running tasks."""
         req_q = normalize_quality(quality)
+        eff_tpl = normalize_naming_template(naming_template)
         with self._lock:
             if self._closed:
                 raise RuntimeError("下载队列已关闭")
@@ -1347,6 +2847,13 @@ class AggregateDownloadQueue:
                 organize_by_artist=bool(organize_by_artist),
                 embed_metadata=bool(embed_metadata),
                 fetch_cover=bool(fetch_cover),
+                naming_template=eff_tpl,
+                track_number=max(0, int(track_number or 0)),
+                date=str(date or "").strip(),
+                lyrics_lrc=str(lyrics_lrc or ""),
+                embed_lyrics=bool(embed_lyrics),
+                lrc_sidecar=bool(lrc_sidecar),
+                fetch_lyrics=bool(fetch_lyrics),
             )
             self._records[task_id] = rec
             rec.future = self._pool.submit(self._run_task, rec)
@@ -1428,6 +2935,13 @@ class AggregateDownloadQueue:
             organize_by_artist=rec.organize_by_artist,
             embed_metadata=rec.embed_metadata,
             fetch_cover=rec.fetch_cover,
+            naming_template=rec.naming_template,
+            track_number=rec.track_number,
+            date=rec.date,
+            lyrics_lrc=rec.lyrics_lrc,
+            embed_lyrics=rec.embed_lyrics,
+            lrc_sidecar=rec.lrc_sidecar,
+            fetch_lyrics=rec.fetch_lyrics,
         )
 
         with self._lock:
@@ -1506,6 +3020,13 @@ class AggregateDownloadQueue:
             org = rec.organize_by_artist
             emb = rec.embed_metadata
             cov = rec.fetch_cover
+            tpl = rec.naming_template
+            tr_no = rec.track_number
+            dt = rec.date
+            lrc = rec.lyrics_lrc
+            emb_lrc = rec.embed_lyrics
+            sidecar = rec.lrc_sidecar
+            fetch_lrc = rec.fetch_lyrics
             if rec.state in ("failed", "cancelled"):
                 self._records.pop(task_id, None)
         return self.enqueue(
@@ -1516,6 +3037,13 @@ class AggregateDownloadQueue:
             organize_by_artist=org,
             embed_metadata=emb,
             fetch_cover=cov,
+            naming_template=tpl,
+            track_number=tr_no,
+            date=dt,
+            lyrics_lrc=lrc,
+            embed_lyrics=emb_lrc,
+            lrc_sidecar=sidecar,
+            fetch_lyrics=fetch_lrc,
         )
 
     def retry_failed(self) -> list[str]:
@@ -1555,27 +3083,38 @@ class AggregateDownloadQueue:
 __all__ = [
     "AGGREGATE_PLATFORM_FILTERS",
     "AggregateDownloadQueue",
+    "AudioIntegrityReport",
     "DEFAULT_CONCURRENT_DOWNLOADS",
     "DEFAULT_DOWNLOAD_QUALITY",
+    "DEFAULT_NAMING_TEMPLATE",
     "DownloadTaskSnapshot",
+    "FULL_TRACK_MIN_EXPECTED_DURATION_S",
     "MAX_CONCURRENT_DOWNLOADS",
     "MUSIC_DOWNLOAD_SOURCES",
+    "MUSIC_NAMING_TEMPLATES",
     "MUSIC_QUALITY_TIERS",
     "MusicDownloadResult",
     "MusicSearchResult",
     "QueueSummary",
+    "VIP_PREVIEW_MAX_DURATION_S",
     "default_music_download_dir",
     "download_aggregated_track",
     "embed_audio_metadata",
+    "embed_lyrics_and_tags",
     "format_bytes",
     "format_duration",
     "format_speed",
     "is_playlist_or_album_query",
+    "normalize_naming_template",
     "normalize_quality",
     "normalize_source",
     "quality_label",
     "quality_rank",
     "quality_short_badge",
+    "read_embedded_tags",
+    "render_music_output_path",
     "sanitize_filename",
     "search_music",
+    "verify_downloaded_audio_integrity",
+    "write_lrc_sidecar",
 ]
