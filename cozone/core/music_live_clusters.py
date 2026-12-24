@@ -182,13 +182,26 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _ssl_context() -> ssl.SSLContext:
-    try:
-        import certifi
+_SSL_CONTEXT_LOCK = threading.Lock()
+_CACHED_SSL_CONTEXT: ssl.SSLContext | None = None
 
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        return ssl.create_default_context()
+
+def _ssl_context() -> ssl.SSLContext:
+    global _CACHED_SSL_CONTEXT
+    ctx = _CACHED_SSL_CONTEXT
+    if ctx is not None:
+        return ctx
+    with _SSL_CONTEXT_LOCK:
+        ctx = _CACHED_SSL_CONTEXT
+        if ctx is None:
+            try:
+                import certifi
+
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                ctx = ssl.create_default_context()
+            _CACHED_SSL_CONTEXT = ctx
+        return ctx
 
 
 def _normalize_proxy(proxy: str | None) -> str | None:
@@ -797,8 +810,15 @@ class BileizhenNeteaseCluster:
             if status != 200:
                 return "", "", False
             ct = _header_get(resp_headers, "Content-Type").lower()
-            head = resp.read(65536)
+            head = resp.read(_RANGE_PROBE_BYTES)
             final_url = str(getattr(resp, "url", "") or "").strip()
+            if _detect_audio_magic(head, ct):
+                return (final_url or url), "", False
+            # Small JSON response only; never buffer 64KB of raw audio bytes on direct streams.
+            if not ct.startswith("audio/"):
+                rest = resp.read(16384)
+                if rest:
+                    head += rest
         except (TimeoutError, URLError, OSError, ssl.SSLError):
             return "", "", True
         finally:
@@ -807,8 +827,6 @@ class BileizhenNeteaseCluster:
             except Exception:
                 pass
 
-        if _detect_audio_magic(head, ct):
-            return (final_url or url), "", False
         try:
             payload = json.loads(head.decode("utf-8-sig"))
         except (ValueError, UnicodeError):
