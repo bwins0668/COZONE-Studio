@@ -70,6 +70,10 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 CACHE_STATE_FILENAME = "db_cache_state.json"
+HLS_SEGMENT_WORKERS = 4
+HLS_MANIFEST_FILENAME = "segment_manifest.part.json"
+MIN_FREE_DISK_BYTES = 128 * 1024 * 1024
+LOW_DISK_WARN_BYTES = 2 * (1024 ** 3)
 
 SECTION_SUBFOLDERS: dict[str, str] = {
     "vhub": "聚合视频",
@@ -122,15 +126,24 @@ _SENSITIVE_HEADER_NAMES = frozenset(
         "x-api-key",
         "api-key",
         "x-session-token",
+        "x-csrf-token",
+        "x-xsrf-token",
     }
 )
 _SENSITIVE_HEADER_TOKEN_RE = re.compile(
-    r"(?:^|[-_])(auth|authorization|cookie|token|secret|passwd|password|credential|apikey)(?:$|[-_])",
+    r"(?:authorization|cookie|token|secret|passwd|password|credential|apikey|api[-_]?key|bearer|session)"
+    r"|(?:^|[-_])(auth|sig|sign|jwt|oauth|csrf|xsrf|sid)(?:$|[-_])",
     re.IGNORECASE,
 )
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"(?:token|secret|passwd|password|cookie|apikey|credential|signature|oauth|jwt)"
-    r"|(?:^|[-_])(auth|authorization|key|sig|sign|pass|pwd|session|sid|ticket|policy|expires|exp|hash|st)(?:$|[-_])",
+    r"(?:token|secret|passwd|password|cookie|apikey|api[-_]?key|credential|signature|oauth|jwt|bearer|hmac)"
+    r"|(?:^|[-_])(auth|authorization|key|sig|sign|pass|pwd|session|sid|ticket|policy|expires|exp|hash|st|nonce)(?:$|[-_])",
+    re.IGNORECASE,
+)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_BEARER_IN_TEXT_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_HDR_SECRET_IN_TEXT_RE = re.compile(
+    r"\b(Authorization|Cookie|Set-Cookie|Token|X-Token|X-Auth-Token)\s*[:=]\s*[^\s,;\"']+",
     re.IGNORECASE,
 )
 
@@ -261,12 +274,108 @@ def _sanitize_headers_for_disk(headers: dict[str, str] | None) -> dict[str, str]
         val = str(v or "").strip()
         if not val:
             continue
+        if _BEARER_IN_TEXT_RE.search(val):
+            continue
         if val.lower().startswith(("http://", "https://")):
             val = _sanitize_url_for_disk(val)
             if not val:
                 continue
         out[key] = val
     return out
+
+
+def _sanitize_error_for_disk(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    scrubbed = _URL_IN_TEXT_RE.sub(lambda m: _sanitize_url_for_disk(m.group(0)) or "<url>", raw)
+    scrubbed = _BEARER_IN_TEXT_RE.sub("Bearer ***", scrubbed)
+    scrubbed = _HDR_SECRET_IN_TEXT_RE.sub(lambda m: f"{m.group(1)}: ***", scrubbed)
+    return scrubbed
+
+
+def _format_size_short(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    if val < 1024.0:
+        return f"{int(val)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}"
+    return f"{val:.1f} TB"
+
+
+class StreamingAes128Decryptor:
+    """Incremental O(chunk_size) AES-128-CBC + PKCS#7 streaming decryptor."""
+
+    def __init__(self, key: bytes, iv: bytes) -> None:
+        if not isinstance(key, (bytes, bytearray)) or len(key) != 16:
+            raise ValueError(f"HLS AES-128 密钥长度无效（{len(key) if isinstance(key, (bytes, bytearray)) else 0} 字节）")
+        if not isinstance(iv, (bytes, bytearray)) or len(iv) != 16:
+            raise ValueError(f"HLS AES-128 IV 长度无效（{len(iv) if isinstance(iv, (bytes, bytearray)) else 0} 字节）")
+        self._key = bytes(key)
+        self._iv = bytes(iv)
+        self._carry = bytearray()
+        self._total_in = 0
+        self._finished = False
+
+    def update(self, chunk: bytes) -> bytes:
+        if self._finished:
+            raise RuntimeError("AES-128 解密流已结束")
+        if not chunk:
+            return b""
+        self._total_in += len(chunk)
+        self._carry.extend(chunk)
+        if len(self._carry) <= 16:
+            return b""
+        # Keep the final 1..16 bytes buffered until finalize() so PKCS#7 unpadding runs only on the last block.
+        process_len = ((len(self._carry) - 1) // 16) * 16
+        if process_len <= 0:
+            return b""
+        block = bytes(self._carry[:process_len])
+        del self._carry[:process_len]
+        plain = _aes_cbc_decrypt(block, self._key, self._iv)
+        self._iv = block[-16:]
+        return plain
+
+    def finalize(self) -> bytes:
+        if self._finished:
+            return b""
+        self._finished = True
+        if self._total_in == 0:
+            return b""
+        if len(self._carry) != 16:
+            raise RuntimeError("加密分片长度非 16 字节对齐")
+        final_block = bytes(self._carry)
+        self._carry.clear()
+        return _pkcs7_unpad(_aes_cbc_decrypt(final_block, self._key, self._iv))
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(128 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _normalize_origin(url: str) -> tuple[str, str, int] | None:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        sp = urlsplit(raw)
+        scheme = (sp.scheme or "").lower()
+        host = (sp.hostname or "").strip().lower().rstrip(".")
+        if scheme not in {"http", "https"} or not host:
+            return None
+        port = sp.port if sp.port is not None else (443 if scheme == "https" else 80)
+        return (scheme, host, int(port))
+    except ValueError:
+        return None
 
 
 def _detect_image_ext(data: bytes) -> str:
@@ -405,7 +514,7 @@ class PortalCacheSettings:
     output_dir: str = ""
     organize_by_section: bool = True
     max_concurrent_tasks: int = 2
-    segment_workers: int = 8
+    segment_workers: int = HLS_SEGMENT_WORKERS
     remux_to_mp4: bool = True
     save_cover_sidecar: bool = True
     comic_format: str = "cbz"
@@ -414,7 +523,7 @@ class PortalCacheSettings:
         self.output_dir = str(self.output_dir or "").strip()
         self.organize_by_section = bool(self.organize_by_section)
         self.max_concurrent_tasks = _clamp_int(self.max_concurrent_tasks, 1, 4, default=2)
-        self.segment_workers = _clamp_int(self.segment_workers, 1, 16, default=8)
+        self.segment_workers = _clamp_int(self.segment_workers, 1, 16, default=HLS_SEGMENT_WORKERS)
         self.remux_to_mp4 = bool(self.remux_to_mp4)
         self.save_cover_sidecar = bool(self.save_cover_sidecar)
         fmt = str(self.comic_format or "cbz").strip().lower()
@@ -515,6 +624,7 @@ class PortalCacheTask:
         stream_val = _sanitize_url_for_disk(self.stream_url) if redact_secrets else self.stream_url
         cover_val = _sanitize_url_for_disk(self.cover_url) if redact_secrets else self.cover_url
         hdrs = _sanitize_headers_for_disk(self.headers) if redact_secrets else dict(self.headers)
+        err_val = _sanitize_error_for_disk(self.error) if redact_secrets else self.error
         return {
             "task_id": self.task_id,
             "section_key": self.section_key,
@@ -534,7 +644,7 @@ class PortalCacheTask:
             "bytes_written": self.bytes_written,
             "speed_bps": round(self.speed_bps, 2),
             "progress_pct": round(self.progress_pct, 2),
-            "error": self.error,
+            "error": err_val,
             "is_preview": self.is_preview,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -656,7 +766,9 @@ class PortalCacheManager:
         *,
         state_path: Path | str | None = None,
         allow_loopback_for_tests: bool = False,
+        allowed_test_origins: tuple[str, ...] | list[str] | set[str] | None = None,
         ffmpeg_exe: str | None = None,
+        min_free_disk_bytes: int = MIN_FREE_DISK_BYTES,
     ) -> None:
         self._state_path: Path = (
             Path(state_path)
@@ -664,7 +776,14 @@ class PortalCacheManager:
             else (Path(settings.app_dir()) / CACHE_STATE_FILENAME)
         )
         self._allow_loopback = bool(allow_loopback_for_tests)
+        parsed_origins: set[tuple[str, str, int]] = set()
+        for raw_orig in allowed_test_origins or ():
+            norm = _normalize_origin(str(raw_orig or ""))
+            if norm is not None and _is_loopback_host(norm[1]):
+                parsed_origins.add(norm)
+        self._allowed_test_origins: frozenset[tuple[str, str, int]] = frozenset(parsed_origins)
         self._ffmpeg_exe: str | None = None if ffmpeg_exe is None else str(ffmpeg_exe).strip()
+        self._min_free_disk_bytes: int = max(0, int(min_free_disk_bytes))
 
         self._lock = threading.RLock()
         self._settings = PortalCacheSettings()
@@ -708,6 +827,21 @@ class PortalCacheManager:
                 task = PortalCacheTask.from_dict(item)
                 if not task.task_id:
                     continue
+                clean_headers = _sanitize_headers_for_disk(task.headers)
+                clean_stream = _sanitize_url_for_disk(task.stream_url) if task.stream_url else ""
+                clean_cover = _sanitize_url_for_disk(task.cover_url) if task.cover_url else ""
+                clean_err = _sanitize_error_for_disk(task.error) if task.error else ""
+                if (
+                    clean_headers != task.headers
+                    or clean_stream != task.stream_url
+                    or clean_cover != task.cover_url
+                    or clean_err != task.error
+                ):
+                    task.headers = clean_headers
+                    task.stream_url = clean_stream
+                    task.cover_url = clean_cover
+                    task.error = clean_err
+                    mutated = True
                 if task.status in {"running", "queued"}:
                     task.status = "paused"
                     task.speed_bps = 0.0
@@ -795,6 +929,35 @@ class PortalCacheManager:
         """Return free disk bytes on the drive backing the effective cache directory."""
         return query_free_disk_bytes(self.effective_output_dir(custom_dir))
 
+    def check_disk_space(
+        self,
+        target_dir: Path | str,
+        *,
+        estimated_bytes: int = 0,
+        min_free_bytes: int | None = None,
+    ) -> tuple[bool, int | None, int]:
+        """Precheck free disk space on ``target_dir`` -> ``(ok, free_bytes, required_bytes)``."""
+        floor = self._min_free_disk_bytes if min_free_bytes is None else max(0, int(min_free_bytes))
+        est = max(0, int(estimated_bytes or 0))
+        required = (est + floor) if est > 0 else floor
+        free_bytes = query_free_disk_bytes(target_dir)
+        if free_bytes is None or required <= 0:
+            return True, free_bytes, required
+        return (free_bytes >= required), free_bytes, required
+
+    def _ensure_disk_space(
+        self,
+        target_dir: Path | str,
+        *,
+        estimated_bytes: int = 0,
+    ) -> None:
+        ok, free_bytes, required = self.check_disk_space(target_dir, estimated_bytes=estimated_bytes)
+        if not ok and free_bytes is not None:
+            raise RuntimeError(
+                f"目标磁盘可用空间不足（可用 {_format_size_short(free_bytes)}，"
+                f"至少需要 {_format_size_short(required)}）"
+            )
+
     @staticmethod
     def _snapshot(task: PortalCacheTask) -> PortalCacheTask:
         return replace(task, headers=dict(task.headers))
@@ -854,6 +1017,13 @@ class PortalCacheManager:
 
     # ------------------------------------------------------------------ URL & FFmpeg helpers
     def _validate_url(self, url: str) -> str:
+        if self._allowed_test_origins:
+            origin = _normalize_origin(url)
+            if origin is not None and _is_loopback_host(origin[1]):
+                if origin in self._allowed_test_origins:
+                    return validate_vhub_url(url, allow_loopback_for_tests=True)
+                raise ValueError("仅允许访问已注入的本地测试服务器地址")
+            return validate_vhub_url(url, allow_loopback_for_tests=False)
         return validate_vhub_url(url, allow_loopback_for_tests=self._allow_loopback)
 
     def _resolve_ffmpeg(self) -> str:
@@ -1615,7 +1785,7 @@ class PortalCacheManager:
             if snap_int is not None:
                 self._notify("task_updated", snap_int)
         except Exception as exc:  # noqa: BLE001
-            err_msg = str(exc).strip() or type(exc).__name__
+            err_msg = _sanitize_error_for_disk(str(exc).strip() or type(exc).__name__)
             snap_fail: PortalCacheTask | None = None
             with self._lock:
                 task = self._tasks.get(task_id)
@@ -1728,6 +1898,74 @@ class PortalCacheManager:
                     raise RuntimeError("响应内容超过大小上限")
             resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
             return bytes(buf), final_url, resp_headers
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _http_stream_to_file(
+        self,
+        url: str,
+        dest_part_path: Path,
+        *,
+        headers: dict[str, str],
+        session: requests.Session,
+        task_id: str,
+        gen: int,
+        max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
+        aes_key: bytes | None = None,
+        aes_iv: bytes | None = None,
+    ) -> tuple[int, str]:
+        """Stream an HTTP body (with optional incremental AES-128-CBC decryption) to ``dest_part_path``."""
+        resp, _final_url = self._http_open(
+            url,
+            headers=headers,
+            session=session,
+            task_id=task_id,
+            gen=gen,
+            extra_headers=extra_headers,
+        )
+        decryptor = (
+            StreamingAes128Decryptor(aes_key, aes_iv)
+            if (aes_key is not None and aes_iv is not None)
+            else None
+        )
+        hasher = hashlib.sha256()
+        total_in = 0
+        total_out = 0
+        try:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            with dest_part_path.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=_DIRECT_CHUNK_SIZE):
+                    self._check_interrupted(task_id, gen)
+                    if not chunk:
+                        continue
+                    total_in += len(chunk)
+                    if total_in > max_bytes:
+                        raise RuntimeError("响应内容超过大小上限")
+                    if decryptor is not None:
+                        out_chunk = decryptor.update(chunk)
+                    else:
+                        out_chunk = chunk
+                    if out_chunk:
+                        fh.write(out_chunk)
+                        hasher.update(out_chunk)
+                        total_out += len(out_chunk)
+                if decryptor is not None:
+                    tail = decryptor.finalize()
+                    if tail:
+                        fh.write(tail)
+                        hasher.update(tail)
+                        total_out += len(tail)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            return total_out, hasher.hexdigest()
         finally:
             try:
                 resp.close()
@@ -1891,6 +2129,7 @@ class PortalCacheManager:
         else:
             target_dir = base_dir
         target_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_disk_space(target_dir)
 
         safe_title = _sanitize_filename(title, "video")
         sh = _short_hash(task_id)
@@ -2052,6 +2291,9 @@ class PortalCacheManager:
             else:
                 total_bytes = content_len if content_len > 0 else 0
 
+            if total_bytes > existing_size:
+                self._ensure_disk_space(target_dir, estimated_bytes=(total_bytes - existing_size))
+
             chunk_iter = resp.iter_content(chunk_size=_DIRECT_CHUNK_SIZE)
             first_chunk = b""
             for chunk in chunk_iter:
@@ -2145,7 +2387,7 @@ class PortalCacheManager:
                 owned_path=owned_output,
                 allow_overwrite=force_flag,
             )
-            os.replace(part_path, final_path)
+            durable.fsync_replace(part_path, final_path)
             completed = True
             self._unregister_temp_path(task_id, gen, part_path)
             return final_path, bytes_written, bytes_written
@@ -2284,6 +2526,41 @@ class PortalCacheManager:
             raise RuntimeError("HLS 播放列表未包含可用分片")
         return segments, init_maps
 
+    @staticmethod
+    def _hls_playlist_fingerprint(
+        segments: list[_HlsSegment],
+        init_maps: list[_HlsMap],
+    ) -> str:
+        """Compute a secret-free SHA-256 fingerprint for segment-manifest resume matching."""
+        h = hashlib.sha256()
+        h.update(f"segs={len(segments)};maps={len(init_maps)}\n".encode("utf-8"))
+        for m in init_maps:
+            clean_m = _sanitize_url_for_disk(m.uri)
+            sp = urlsplit(clean_m)
+            h.update(f"M:{sp.path}:{m.byterange}\n".encode("utf-8"))
+        for seg in segments:
+            clean_s = _sanitize_url_for_disk(seg.url)
+            sp = urlsplit(clean_s)
+            key_flag = "A" if (seg.key is not None and seg.key.method == "AES-128") else "N"
+            h.update(f"S:{seg.index}:{seg.seq}:{key_flag}:{sp.path}:{seg.byterange}\n".encode("utf-8"))
+        return h.hexdigest()
+
+    @staticmethod
+    def _purge_stale_part_files(tmp_dir: Path) -> None:
+        try:
+            with os.scandir(tmp_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == HLS_MANIFEST_FILENAME:
+                        continue
+                    if name.endswith((".part", ".tmp")):
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
     def _download_hls(
         self,
         *,
@@ -2313,7 +2590,104 @@ class PortalCacheManager:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         self._register_temp_path(task_id, gen, tmp_dir)
 
+        manifest_path = tmp_dir / HLS_MANIFEST_FILENAME
+        fingerprint = self._hls_playlist_fingerprint(segments, init_maps)
+        manifest_lock = threading.Lock()
+
+        # Remove orphaned partial segment files from any prior abrupt stop/crash.
+        self._purge_stale_part_files(tmp_dir)
+
+        # Load & validate atomic .part segment-manifest for pause/restart resume.
+        loaded_manifest_res = durable.read_json(
+            manifest_path,
+            expect=dict,
+            retries=durable.GUI_RETRIES,
+            max_wait=durable.GUI_MAX_WAIT,
+        )
+        loaded_manifest = loaded_manifest_res.data if isinstance(loaded_manifest_res.data, dict) else {}
+        manifest_valid = (
+            bool(loaded_manifest)
+            and loaded_manifest.get("task_id") == task_id
+            and loaded_manifest.get("total_segments") == total_segs
+            and loaded_manifest.get("playlist_fingerprint") == fingerprint
+        )
+        if loaded_manifest and not manifest_valid:
+            # Playlist changed across runs — discard incompatible checkpoint segments.
+            try:
+                with os.scandir(tmp_dir) as it:
+                    for entry in it:
+                        if entry.name.endswith(".seg") or entry.name == HLS_MANIFEST_FILENAME:
+                            Path(entry.path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            loaded_manifest = {}
+
+        manifest_state: dict[str, Any] = {
+            "schema": _STATE_SCHEMA_VERSION,
+            "task_id": task_id,
+            "playlist_fingerprint": fingerprint,
+            "total_segments": total_segs,
+            "init_maps": dict(loaded_manifest.get("init_maps") or {}) if manifest_valid else {},
+            "completed": dict(loaded_manifest.get("completed") or {}) if manifest_valid else {},
+            "updated_at": time.time(),
+        }
+
+        def _flush_manifest_locked() -> None:
+            manifest_state["updated_at"] = time.time()
+            snap_payload = {
+                "schema": manifest_state["schema"],
+                "task_id": manifest_state["task_id"],
+                "playlist_fingerprint": manifest_state["playlist_fingerprint"],
+                "total_segments": manifest_state["total_segments"],
+                "init_maps": dict(manifest_state["init_maps"]),
+                "completed": dict(manifest_state["completed"]),
+                "updated_at": manifest_state["updated_at"],
+            }
+            try:
+                durable.atomic_write_json(
+                    manifest_path,
+                    snap_payload,
+                    retries=durable.BACKGROUND_RETRIES,
+                    max_wait=durable.BACKGROUND_MAX_WAIT,
+                )
+            except OSError as exc:
+                logger.debug("写入 HLS 分片清单失败：%s", exc)
+
+        def _verify_cached_seg(seg_path: Path, entry: Any) -> tuple[bool, int, str]:
+            try:
+                if not seg_path.is_file():
+                    return False, 0, ""
+                sz = seg_path.stat().st_size
+                if sz <= 0:
+                    return False, 0, ""
+            except OSError:
+                return False, 0, ""
+            digest = _file_sha256(seg_path)
+            if isinstance(entry, dict):
+                exp_sz = _safe_nonneg_int(entry.get("size"), 0)
+                exp_sha = str(entry.get("sha256") or "").strip().lower()
+                if (exp_sz > 0 and sz != exp_sz) or (exp_sha and digest.lower() != exp_sha):
+                    try:
+                        seg_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return False, 0, ""
+            return True, sz, digest
+
         keep_tmp = False
+        worker_sessions: list[requests.Session] = []
+        worker_sessions_lock = threading.Lock()
+        tls_sess = threading.local()
+
+        def _worker_session() -> requests.Session:
+            s = getattr(tls_sess, "session", None)
+            if s is None:
+                s = self._create_http_session()
+                tls_sess.session = s
+                with worker_sessions_lock:
+                    worker_sessions.append(s)
+            return s
+
         try:
             # Fetch & cache AES-128 keys
             key_cache: dict[str, bytes] = {}
@@ -2338,50 +2712,101 @@ class PortalCacheManager:
                     raise RuntimeError(f"HLS AES-128 密钥长度无效（{len(kdata)} 字节）")
                 key_cache[key_uri] = kdata
 
-            # Fetch init map segment(s) if present (fMP4 / CMAF)
+            # Fetch init map segment(s) if present (fMP4 / CMAF) using atomic .part + streaming AES-128
             init_files: list[Path] = []
+            manifest_dirty = False
             for idx_m, imap in enumerate(init_maps):
                 self._check_interrupted(task_id, gen)
-                init_path = tmp_dir / f"init_{idx_m:03d}.seg"
-                if not (init_path.is_file() and init_path.stat().st_size > 0):
+                init_name = f"init_{idx_m:03d}.seg"
+                init_path = tmp_dir / init_name
+                map_key_str = str(idx_m)
+                ok_init, init_sz, init_sha = _verify_cached_seg(
+                    init_path,
+                    manifest_state["init_maps"].get(map_key_str),
+                )
+                if not ok_init:
                     extra = (
                         {"Range": f"bytes={imap.byterange[0]}-{imap.byterange[0] + imap.byterange[1] - 1}"}
                         if imap.byterange is not None
                         else None
                     )
-                    raw_init, _, _ = self._http_fetch_bytes(
-                        imap.uri,
-                        headers=headers,
-                        session=session,
-                        task_id=task_id,
-                        gen=gen,
-                        max_bytes=16 * 1024 * 1024,
-                        extra_headers=extra,
+                    init_part = tmp_dir / f"{init_name}.{threading.get_ident()}.part"
+                    aes_k = key_cache[imap.key.uri] if (imap.key is not None and imap.key.method == "AES-128") else None
+                    aes_iv = (
+                        (imap.key.iv if imap.key.iv is not None else (0).to_bytes(16, "big"))
+                        if aes_k is not None
+                        else None
                     )
-                    if not raw_init:
-                        raise RuntimeError("HLS 初始化分片为空")
-                    if imap.key is not None and imap.key.method == "AES-128":
-                        iv = imap.key.iv if imap.key.iv is not None else (0).to_bytes(16, "big")
-                        raw_init = _pkcs7_unpad(_aes_cbc_decrypt(raw_init, key_cache[imap.key.uri], iv))
-                    tmp_init = tmp_dir / f"init_{idx_m:03d}.seg.tmp"
-                    tmp_init.write_bytes(raw_init)
-                    os.replace(tmp_init, init_path)
+                    try:
+                        init_sz, init_sha = self._http_stream_to_file(
+                            imap.uri,
+                            init_part,
+                            headers=headers,
+                            session=session,
+                            task_id=task_id,
+                            gen=gen,
+                            max_bytes=16 * 1024 * 1024,
+                            extra_headers=extra,
+                            aes_key=aes_k,
+                            aes_iv=aes_iv,
+                        )
+                        if init_sz <= 0:
+                            raise RuntimeError("HLS 初始化分片为空")
+                        os.replace(init_part, init_path)
+                    finally:
+                        try:
+                            init_part.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    with manifest_lock:
+                        manifest_state["init_maps"][map_key_str] = {
+                            "file": init_name,
+                            "size": init_sz,
+                            "sha256": init_sha,
+                        }
+                        manifest_dirty = True
+                elif map_key_str not in manifest_state["init_maps"]:
+                    with manifest_lock:
+                        manifest_state["init_maps"][map_key_str] = {
+                            "file": init_name,
+                            "size": init_sz,
+                            "sha256": init_sha,
+                        }
+                        manifest_dirty = True
                 init_files.append(init_path)
 
-            # Determine existing checkpointed segments for resume
+            # Determine verified checkpointed segments for resume
             done_count = 0
             bytes_total = sum(p.stat().st_size for p in init_files if p.is_file())
             pending_segs: list[_HlsSegment] = []
             for seg in segments:
-                seg_file = tmp_dir / f"{seg.index:06d}.seg"
-                try:
-                    if seg_file.is_file() and seg_file.stat().st_size > 0:
-                        done_count += 1
-                        bytes_total += seg_file.stat().st_size
-                        continue
-                except OSError:
-                    pass
+                seg_name = f"{seg.index:06d}.seg"
+                seg_file = tmp_dir / seg_name
+                seg_key_str = str(seg.index)
+                ok_seg, seg_sz, seg_sha = _verify_cached_seg(
+                    seg_file,
+                    manifest_state["completed"].get(seg_key_str),
+                )
+                if ok_seg:
+                    done_count += 1
+                    bytes_total += seg_sz
+                    if seg_key_str not in manifest_state["completed"]:
+                        manifest_state["completed"][seg_key_str] = {
+                            "file": seg_name,
+                            "size": seg_sz,
+                            "sha256": seg_sha,
+                            "seq": seg.seq,
+                        }
+                        manifest_dirty = True
+                    continue
+                if seg_key_str in manifest_state["completed"]:
+                    manifest_state["completed"].pop(seg_key_str, None)
+                    manifest_dirty = True
                 pending_segs.append(seg)
+
+            if manifest_dirty or not manifest_path.is_file():
+                with manifest_lock:
+                    _flush_manifest_locked()
 
             self._update_progress(
                 task_id,
@@ -2397,33 +2822,56 @@ class PortalCacheManager:
             session_bytes = 0
             t0 = time.monotonic()
 
-            def _fetch_one(seg: _HlsSegment) -> int:
+            def _fetch_one(seg: _HlsSegment) -> tuple[int, str]:
                 self._check_interrupted(task_id, gen)
                 extra = (
                     {"Range": f"bytes={seg.byterange[0]}-{seg.byterange[0] + seg.byterange[1] - 1}"}
                     if seg.byterange is not None
                     else None
                 )
+                aes_k = key_cache[seg.key.uri] if (seg.key is not None and seg.key.method == "AES-128") else None
+                aes_iv = (
+                    (seg.key.iv if seg.key.iv is not None else seg.seq.to_bytes(16, "big"))
+                    if aes_k is not None
+                    else None
+                )
+                seg_name = f"{seg.index:06d}.seg"
+                seg_file = tmp_dir / seg_name
+                seg_part = tmp_dir / f"{seg_name}.{threading.get_ident()}.part"
+                sess_local = _worker_session()
                 last_exc: Exception | None = None
-                raw_data = b""
+                seg_sz = 0
+                seg_sha = ""
                 for attempt in range(_SEGMENT_RETRIES + 1):
                     self._check_interrupted(task_id, gen)
                     try:
-                        raw_data, _, _ = self._http_fetch_bytes(
+                        seg_sz, seg_sha = self._http_stream_to_file(
                             seg.url,
+                            seg_part,
                             headers=headers,
-                            session=session,
+                            session=sess_local,
                             task_id=task_id,
                             gen=gen,
                             max_bytes=64 * 1024 * 1024,
                             extra_headers=extra,
+                            aes_key=aes_k,
+                            aes_iv=aes_iv,
                         )
-                        if not raw_data:
+                        if seg_sz <= 0:
                             raise RuntimeError(f"分片 #{seg.index} 为空")
+                        os.replace(seg_part, seg_file)
                         break
                     except _TaskInterrupted:
+                        try:
+                            seg_part.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         raise
                     except Exception as exc:  # noqa: BLE001
+                        try:
+                            seg_part.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         last_exc = exc
                         if attempt >= _SEGMENT_RETRIES:
                             raise
@@ -2431,36 +2879,19 @@ class PortalCacheManager:
                 else:
                     if last_exc is not None:
                         raise last_exc
-
-                if seg.key is not None and seg.key.method == "AES-128":
-                    if len(raw_data) % 16 != 0:
-                        raise RuntimeError(f"加密分片 #{seg.index} 长度非 16 字节对齐")
-                    iv = seg.key.iv if seg.key.iv is not None else seg.seq.to_bytes(16, "big")
-                    raw_data = _pkcs7_unpad(_aes_cbc_decrypt(raw_data, key_cache[seg.key.uri], iv))
-                    if not raw_data:
-                        raise RuntimeError(f"分片 #{seg.index} 解密结果为空")
-
-                seg_file = tmp_dir / f"{seg.index:06d}.seg"
-                seg_tmp = tmp_dir / f"{seg.index:06d}.seg.{threading.get_ident()}.tmp"
-                try:
-                    with seg_tmp.open("wb") as fh:
-                        fh.write(raw_data)
-                        fh.flush()
-                    os.replace(seg_tmp, seg_file)
-                finally:
-                    try:
-                        seg_tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                return len(raw_data)
+                return seg_sz, seg_sha
 
             if pending_segs:
-                max_workers = max(1, min(cfg.segment_workers, len(pending_segs)))
+                # Bounded 4-segment parallel prefetch pool (respecting lower explicit settings like 1).
+                max_workers = max(
+                    1,
+                    min(int(cfg.segment_workers or HLS_SEGMENT_WORKERS), HLS_SEGMENT_WORKERS, len(pending_segs)),
+                )
                 pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"hls-{short_hash}")
                 try:
-                    in_flight: dict[Future[int], _HlsSegment] = {}
+                    in_flight: dict[Future[tuple[int, str]], _HlsSegment] = {}
                     seg_iter = iter(pending_segs)
-                    window = max_workers * 2
+                    window = max_workers
 
                     def _refill() -> None:
                         while len(in_flight) < window and not self._is_stopped(task_id, gen):
@@ -2475,13 +2906,22 @@ class PortalCacheManager:
                     while in_flight:
                         done_set, _ = wait(list(in_flight.keys()), timeout=0.1, return_when=FIRST_COMPLETED)
                         for fut in done_set:
-                            in_flight.pop(fut, None)
+                            seg_obj = in_flight.pop(fut, None)
                             try:
-                                seg_sz = fut.result()
+                                seg_sz, seg_sha = fut.result()
                             except BaseException as exc:  # noqa: BLE001
                                 if first_err is None:
                                     first_err = exc
                                 continue
+                            if seg_obj is not None:
+                                with manifest_lock:
+                                    manifest_state["completed"][str(seg_obj.index)] = {
+                                        "file": f"{seg_obj.index:06d}.seg",
+                                        "size": seg_sz,
+                                        "sha256": seg_sha,
+                                        "seq": seg_obj.seq,
+                                    }
+                                    _flush_manifest_locked()
                             with prog_lock:
                                 done_count += 1
                                 bytes_total += seg_sz
@@ -2512,6 +2952,14 @@ class PortalCacheManager:
 
             self._check_interrupted(task_id, gen)
 
+            # Disk-space precheck before concatenation and optional zero-reencode MP4 remux
+            exe = self._resolve_ffmpeg() if cfg.remux_to_mp4 else ""
+            will_remux = bool(cfg.remux_to_mp4 and exe)
+            self._ensure_disk_space(
+                target_dir,
+                estimated_bytes=(bytes_total * 2 if will_remux else bytes_total),
+            )
+
             # Concatenate init map(s) + ordered segments
             is_fmp4 = bool(init_files)
             concat_path = tmp_dir / ("concat.mp4" if is_fmp4 else "concat.ts")
@@ -2530,10 +2978,9 @@ class PortalCacheManager:
             if concat_bytes <= 0:
                 raise RuntimeError("合并后的视频内容为空")
 
-            # Optional lossless FFmpeg remux to MP4 (+faststart)
+            # Optional lossless zero-reencode FFmpeg remux to MP4 (+faststart)
             final_path: Path | None = None
-            exe = self._resolve_ffmpeg() if cfg.remux_to_mp4 else ""
-            if cfg.remux_to_mp4 and exe:
+            if will_remux:
                 out_tmp_mp4 = target_dir / f".{stem}.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
                 try:
                     ok = self._run_ffmpeg_remux(exe, concat_path, out_tmp_mp4, task_id, gen)
@@ -2543,7 +2990,7 @@ class PortalCacheManager:
                             owned_path=owned_output,
                             allow_overwrite=force_flag,
                         )
-                        os.replace(out_tmp_mp4, final_path)
+                        durable.fsync_replace(out_tmp_mp4, final_path)
                 finally:
                     try:
                         out_tmp_mp4.unlink(missing_ok=True)
@@ -2563,7 +3010,7 @@ class PortalCacheManager:
                         owned_path=owned_output,
                         allow_overwrite=force_flag,
                     )
-                    os.replace(out_tmp_raw, final_path)
+                    durable.fsync_replace(out_tmp_raw, final_path)
                 finally:
                     try:
                         out_tmp_raw.unlink(missing_ok=True)
@@ -2575,15 +3022,84 @@ class PortalCacheManager:
         except _TaskInterrupted as sig:
             if sig.reason in {"paused", "shutdown"}:
                 keep_tmp = True
+                with manifest_lock:
+                    _flush_manifest_locked()
             raise
         except Exception:
-            # Keep checkpointed segments on failure so retry_task can reuse them
+            # Keep checkpointed segments & atomic manifest on failure so retry_task can reuse them
             keep_tmp = True
+            with manifest_lock:
+                _flush_manifest_locked()
             raise
         finally:
+            for ws in worker_sessions:
+                self._close_http_session(ws)
             if not keep_tmp:
                 self._cleanup_paths([tmp_dir])
                 self._unregister_temp_path(task_id, gen, tmp_dir)
+
+    def _run_ffmpeg_remux_once(
+        self,
+        cmd: list[str],
+        task_id: str,
+        gen: int,
+    ) -> tuple[bool, str]:
+        self._check_interrupted(task_id, gen)
+        flags = ffmpeg_creationflags()
+        proc: subprocess.Popen | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=flags,
+            )
+        except OSError as exc:
+            logger.debug("启动 FFmpeg 封装失败，回退原始流：%s", exc)
+            return False, str(exc)
+
+        with self._lock:
+            rt = self._runtime.get(task_id)
+            if rt is not None and rt.generation == gen:
+                rt.active_procs.add(proc)
+
+        deadline = time.monotonic() + _FFMPEG_TIMEOUT_S
+        try:
+            while proc.poll() is None:
+                if self._is_stopped(task_id, gen):
+                    self._terminate_proc(proc)
+                    self._check_interrupted(task_id, gen)
+                    return False, "interrupted"
+                if time.monotonic() >= deadline:
+                    self._terminate_proc(proc)
+                    logger.warning("FFmpeg 无损封装超时，回退原始流")
+                    return False, "timeout"
+                time.sleep(0.05)
+            _, stderr_raw = proc.communicate(timeout=2.0)
+            err_txt = (stderr_raw or b"").decode("utf-8", errors="replace").strip()[-300:]
+            if proc.returncode != 0:
+                logger.debug("FFmpeg 封装返回非零(%s)，回退原始流：%s", proc.returncode, err_txt)
+                return False, err_txt
+            return True, ""
+        except _TaskInterrupted:
+            self._terminate_proc(proc)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._terminate_proc(proc)
+            logger.debug("FFmpeg 封装异常，回退原始流：%s", exc)
+            return False, str(exc)
+        finally:
+            if proc is not None:
+                try:
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                with self._lock:
+                    rt = self._runtime.get(task_id)
+                    if rt is not None:
+                        rt.active_procs.discard(proc)
 
     def _run_ffmpeg_remux(
         self,
@@ -2593,8 +3109,7 @@ class PortalCacheManager:
         task_id: str,
         gen: int,
     ) -> bool:
-        self._check_interrupted(task_id, gen)
-        cmd = [
+        base_cmd = [
             ffmpeg_exe,
             "-y",
             "-hide_banner",
@@ -2608,61 +3123,29 @@ class PortalCacheManager:
             "+faststart",
             str(out_tmp_mp4),
         ]
-        flags = ffmpeg_creationflags()
-        proc: subprocess.Popen | None = None
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=flags,
-            )
-        except OSError as exc:
-            logger.debug("启动 FFmpeg 封装失败，回退原始流：%s", exc)
-            return False
-
-        with self._lock:
-            rt = self._runtime.get(task_id)
-            if rt is not None and rt.generation == gen:
-                rt.active_procs.add(proc)
-
-        deadline = time.monotonic() + _FFMPEG_TIMEOUT_S
-        try:
-            while proc.poll() is None:
-                if self._is_stopped(task_id, gen):
-                    self._terminate_proc(proc)
-                    self._check_interrupted(task_id, gen)
-                    return False
-                if time.monotonic() >= deadline:
-                    self._terminate_proc(proc)
-                    logger.warning("FFmpeg 无损封装超时，回退原始流")
-                    return False
-                time.sleep(0.05)
-            _, stderr_raw = proc.communicate(timeout=2.0)
-            if proc.returncode != 0:
-                err_txt = (stderr_raw or b"").decode("utf-8", errors="replace").strip()[-300:]
-                logger.debug("FFmpeg 封装返回非零(%s)，回退原始流：%s", proc.returncode, err_txt)
-                return False
+        ok, err_txt = self._run_ffmpeg_remux_once(base_cmd, task_id, gen)
+        if ok:
             return True
-        except _TaskInterrupted:
-            self._terminate_proc(proc)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._terminate_proc(proc)
-            logger.debug("FFmpeg 封装异常，回退原始流：%s", exc)
-            return False
-        finally:
-            if proc is not None:
-                try:
-                    if proc.stderr is not None:
-                        proc.stderr.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                with self._lock:
-                    rt = self._runtime.get(task_id)
-                    if rt is not None:
-                        rt.active_procs.discard(proc)
+        if concat_path.suffix.lower() == ".ts" and "aac_adtstoasc" in err_txt.lower():
+            retry_cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(concat_path),
+                "-c",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc",
+                "-movflags",
+                "+faststart",
+                str(out_tmp_mp4),
+            ]
+            ok2, _ = self._run_ffmpeg_remux_once(retry_cmd, task_id, gen)
+            return ok2
+        return False
 
     # ------------------------------------------------------------------ comic engine
     def _run_comic_task(self, task_id: str, gen: int) -> None:
@@ -2723,6 +3206,7 @@ class PortalCacheManager:
         chapter_stem = f"{_sanitize_filename(chapter_title, 'chapter', max_len=64)}__{sh}"
         total_pages = len(pages)
         total_bytes = sum(len(data) for _, data in pages)
+        self._ensure_disk_space(comic_dir, estimated_bytes=total_bytes)
 
         if comic_fmt == "folder":
             final_path = self._write_comic_folder(
@@ -2992,11 +3476,16 @@ atexit.register(reset_shared_portal_cache_manager)
 
 __all__ = [
     "CACHE_STATE_FILENAME",
+    "HLS_MANIFEST_FILENAME",
+    "HLS_SEGMENT_WORKERS",
+    "LOW_DISK_WARN_BYTES",
+    "MIN_FREE_DISK_BYTES",
     "PortalCacheManager",
     "PortalCacheSettings",
     "PortalCacheTask",
     "SECTION_FILTER_ALIASES",
     "SECTION_SUBFOLDERS",
+    "StreamingAes128Decryptor",
     "query_free_disk_bytes",
     "reset_shared_portal_cache_manager",
     "resolve_default_cache_dir",

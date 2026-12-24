@@ -47,6 +47,8 @@ except Exception:  # noqa: BLE001
     shiboken6 = None  # type: ignore[assignment]
 
 from ...core.db_cache_manager import (
+    HLS_SEGMENT_WORKERS,
+    LOW_DISK_WARN_BYTES,
     SECTION_FILTER_ALIASES,
     SECTION_SUBFOLDERS,
     PortalCacheManager,
@@ -71,6 +73,7 @@ from .widgets import PillSegment, StudioCard, apply_studio_chrome
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DbCacheDrawer",
     "PortalCacheDialog",
     "open_path_in_explorer",
     "open_portal_cache_dialog",
@@ -91,7 +94,7 @@ _SECTION_ALIAS_TO_FILTER: dict[str, str] = {
     for alias in aliases
 }
 
-_LOW_DISK_WARN_BYTES = 2 * (1024 ** 3)
+_LOW_DISK_WARN_BYTES = LOW_DISK_WARN_BYTES
 
 _STATUS_FILTER_ITEMS: list[tuple[str, str]] = [
     ("all", "全部"),
@@ -649,6 +652,17 @@ class PortalCacheDialog(QDialog):
         self.concurrency_combo.currentIndexChanged.connect(self._on_concurrency_changed)
         opt_row.addWidget(self.concurrency_combo)
 
+        self.hls_workers_badge = QLabel(f"HLS {HLS_SEGMENT_WORKERS} 路并行", self.settings_card)
+        self.hls_workers_badge.setObjectName("dbCacheHlsWorkersBadge")
+        self.hls_workers_badge.setTextFormat(Qt.PlainText)
+        self.hls_workers_badge.setFixedHeight(28)
+        self.hls_workers_badge.setAlignment(Qt.AlignVCenter | Qt.AlignCenter)
+        self.hls_workers_badge.setFont(mono_font(8.2))
+        self.hls_workers_badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.hls_workers_badge.setToolTip("HLS 分片并行预取路数")
+        self.hls_workers_badge.setAccessibleName(f"HLS {HLS_SEGMENT_WORKERS} 路并行")
+        opt_row.addWidget(self.hls_workers_badge)
+
         opt_row.addStretch(1)
         slay.addLayout(opt_row)
         root.addWidget(self.settings_card)
@@ -907,6 +921,9 @@ class PortalCacheDialog(QDialog):
             f"QLabel#dbCacheDiskSpaceLabel {{"
             f" background: {card2_c.name()}; color: {muted_card2_c.name()};"
             f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 9px; font-weight: 500; }}"
+            f"QLabel#dbCacheHlsWorkersBadge {{"
+            f" background: {card2_c.name()}; color: {muted_card2_c.name()};"
+            f" border: 1px solid {border_tok}; border-radius: 7px; padding: 0px 8px; font-weight: 500; }}"
             f"QLabel#dbCacheDiskSpaceLabel[lowSpace=\"true\"] {{"
             f" background: {warn_bg_c.name()}; color: {warn_badge_fg_c.name()};"
             f" border: 1px solid {border_strong_tok}; font-weight: 600; }}"
@@ -977,6 +994,10 @@ class PortalCacheDialog(QDialog):
             f" QFrame#dbCacheSectionSegment QPushButton:checked,"
             f" QFrame#dbCacheStatusSegment QPushButton:checked {{"
             f" background: transparent; border: none; color: {text_pill_c.name()}; font-weight: 600; }}"
+            f"QMenu {{ background: {menu_c.name()}; color: {text_menu_c.name()};"
+            f" border: 1px solid {border_strong_tok}; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}"
+            f"QMenu::item:selected {{ background: {hov_c.name()}; color: {text_hov_c.name()}; }}"
         )
 
         self.pick_dir_btn.setIcon(studio_icon("folder", pri_fg_c.name(), 13))
@@ -1048,6 +1069,10 @@ class PortalCacheDialog(QDialog):
             conc_idx = self.concurrency_combo.findData(int(cfg.max_concurrent_tasks or 2))
             if conc_idx >= 0:
                 self.concurrency_combo.setCurrentIndex(conc_idx)
+            eff_hls = max(1, min(int(getattr(cfg, "segment_workers", HLS_SEGMENT_WORKERS) or HLS_SEGMENT_WORKERS), HLS_SEGMENT_WORKERS))
+            badge_txt = f"HLS {eff_hls} 路并行"
+            self.hls_workers_badge.setText(badge_txt)
+            self.hls_workers_badge.setAccessibleName(badge_txt)
         finally:
             for widget in (
                 self.organize_check,
@@ -1427,3 +1452,6 @@ class PortalCacheDialog(QDialog):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.shutdown()
         super().closeEvent(event)
+
+
+DbCacheDrawer = PortalCacheDialog
