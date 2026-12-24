@@ -5,8 +5,10 @@ from collections import OrderedDict, deque
 from dataclasses import asdict, is_dataclass
 import hashlib
 import inspect
+import logging
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Callable
 import weakref
 
@@ -47,6 +49,8 @@ from .motion import attach_console_hover
 from .qt_utils import wcag_contrast, wcag_rel_luminance
 from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
+
+_log = logging.getLogger("cozone.ebook_widgets")
 
 # Editorial hardcover jacket palettes: (top_rgb, bottom_rgb, rule_rgb, title_rgb, author_rgb)
 # Strictly monochrome / warm editorial tones — zero electric cyan or blue, WCAG >= 5.2:1 text contrast.
@@ -1120,8 +1124,8 @@ class AsyncCoverPool(QObject):
                     if store is not None and book_id and hasattr(store, "set_book_cover_path"):
                         try:
                             store.set_book_cover_path(book_id, path_str)
-                        except Exception:
-                            pass
+                        except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+                            _log.debug("set_book_cover_path skipped: %s", exc)
                 for ref in refs:
                     w = ref()
                     if w is not None and shiboken6.isValid(w) and w.cover_key == key:
