@@ -42,7 +42,11 @@ from ..frame_clock import FrameClock
 from ..motion_policy import MotionPolicy
 from . import theme as _studio_theme_mod
 from .qt_utils import (
+    is_alive_qobject,
     is_qt_valid as _qt_utils_is_valid,
+    safe_disconnect,
+    safe_stop_animation,
+    safe_stop_timer,
     wcag_contrast as _qt_wcag_contrast,
     wcag_ensure_contrast as _qt_wcag_ensure_contrast,
     wcag_rel_luminance as _qt_wcag_rel_luminance,
@@ -92,9 +96,68 @@ def _qt_valid(obj: Any) -> bool:
     if callable(sk_fn):
         try:
             return bool(sk_fn(obj))
-        except Exception:
+        except (RuntimeError, TypeError):
             pass
     return _qt_utils_is_valid(obj)
+
+
+def _safe_set_attr(obj: Any, name: str, value: Any) -> None:
+    if obj is None:
+        return
+    try:
+        setattr(obj, name, value)
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+
+
+def _safe_delete_later(obj: Any) -> None:
+    if is_alive_qobject(obj):
+        try:
+            obj.deleteLater()
+        except (RuntimeError, TypeError):
+            pass
+
+
+def _safe_install_event_filter(target: Any, flt: Any) -> bool:
+    if not is_alive_qobject(target) or not is_alive_qobject(flt):
+        return False
+    try:
+        target.installEventFilter(flt)
+        return True
+    except (RuntimeError, TypeError):
+        return False
+
+
+def _safe_remove_event_filter(target: Any, flt: Any) -> None:
+    if is_alive_qobject(target) and is_alive_qobject(flt):
+        try:
+            target.removeEventFilter(flt)
+        except (RuntimeError, TypeError):
+            pass
+
+
+def _safe_connect_destroyed(obj: Any, slot: Callable[..., Any]) -> bool:
+    if not is_alive_qobject(obj):
+        return False
+    try:
+        obj.destroyed.connect(slot)
+        return True
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
+def _is_window_active_or_unowned(top: Any) -> bool:
+    app = QGuiApplication.instance()
+    active_win = QApplication.activeWindow() if isinstance(app, QApplication) else None
+    if active_win is None or active_win is top:
+        return True
+    return bool(
+        isinstance(top, QWidget)
+        and isinstance(active_win, QWidget)
+        and is_alive_qobject(top)
+        and is_alive_qobject(active_win)
+        and top.isAncestorOf(active_win)
+    )
 
 
 def _as_qcolor(col: str | QColor) -> QColor:
@@ -186,23 +249,17 @@ def _widget_window_inactive(widget: QWidget | None) -> bool:
 
 def _set_window_inactive(win: QObject | None, inactive: bool, *, clear_app: bool = False) -> None:
     """Atomically synchronize host-window and FrameClock inactive flags regardless of eventFilter order."""
-    if not _qt_valid(win):
+    if not is_alive_qobject(win):
         return
     flag = bool(inactive)
-    try:
-        setattr(win, "_og_window_inactive", flag)
-    except Exception:
-        pass
+    _safe_set_attr(win, "_og_window_inactive", flag)
     clk = getattr(win, "_og_frame_clock", None) or getattr(win, "frame_clock", None)
     if clk is None and isinstance(win, QWidget):
         clk = window_frame_clock(win)
-    if isinstance(clk, FrameClock) and _qt_valid(clk) and not getattr(clk, "_closed", False):
-        try:
-            setattr(clk, "_window_inactive", flag)
-            if not flag and clear_app:
-                setattr(clk, "_app_inactive", False)
-        except Exception:
-            pass
+    if isinstance(clk, FrameClock) and is_alive_qobject(clk) and not getattr(clk, "_closed", False):
+        _safe_set_attr(clk, "_window_inactive", flag)
+        if not flag and clear_app:
+            _safe_set_attr(clk, "_app_inactive", False)
 
 
 def _bind_widget_theme(widget: QWidget, on_change: Callable[[QWidget], None]) -> Callable[[], None]:
@@ -214,14 +271,11 @@ def _bind_widget_theme(widget: QWidget, on_change: Callable[[QWidget], None]) ->
         if not bound[0]:
             return
         bound[0] = False
-        try:
-            studio_theme.theme_changed.disconnect(_on_theme)
-        except (RuntimeError, TypeError):
-            pass
+        safe_disconnect(studio_theme.theme_changed, _on_theme)
 
     def _on_theme(_name: str = "") -> None:
         w = ref()
-        if w is None or not _qt_valid(w):
+        if not is_alive_qobject(w):
             _unbind()
             return
         try:
@@ -230,10 +284,7 @@ def _bind_widget_theme(widget: QWidget, on_change: Callable[[QWidget], None]) ->
             _unbind()
 
     studio_theme.theme_changed.connect(_on_theme)
-    try:
-        widget.destroyed.connect(_unbind)
-    except (AttributeError, RuntimeError, TypeError):
-        pass
+    _safe_connect_destroyed(widget, _unbind)
     return _unbind
 
 
@@ -243,7 +294,7 @@ def _bind_clock_policy(
     on_change: Callable[[QWidget], None],
 ) -> Callable[[], None] | None:
     """Weakly bind a FrameClock MotionPolicy.changed signal to ``widget``."""
-    if clk is None or not _qt_valid(widget):
+    if clk is None or not is_alive_qobject(widget):
         return None
     policy = getattr(clk, "policy", None)
     sig = getattr(policy, "changed", None)
@@ -256,14 +307,11 @@ def _bind_clock_policy(
         if not bound[0]:
             return
         bound[0] = False
-        try:
-            sig.disconnect(_on_policy)
-        except (RuntimeError, TypeError):
-            pass
+        safe_disconnect(sig, _on_policy)
 
     def _on_policy(*_args) -> None:
         w = ref()
-        if w is None or not _qt_valid(w):
+        if not is_alive_qobject(w):
             _unbind()
             return
         try:
@@ -273,7 +321,7 @@ def _bind_clock_policy(
 
     try:
         sig.connect(_on_policy)
-        widget.destroyed.connect(_unbind)
+        _safe_connect_destroyed(widget, _unbind)
         return _unbind
     except (AttributeError, RuntimeError, TypeError):
         return None
@@ -304,24 +352,16 @@ class _WindowMotionGuard(QObject):
                 new_win = None
         if old_win is new_win:
             return
-        if _qt_valid(old_win) and _qt_valid(self):
-            try:
-                old_win.removeEventFilter(self)
-            except Exception:
-                pass
+        _safe_remove_event_filter(old_win, self)
         self._watched_win_ref = None
-        if _qt_valid(new_win) and _qt_valid(self):
-            try:
-                new_win.installEventFilter(self)
-                self._watched_win_ref = weakref.ref(new_win)
-            except Exception:
-                self._watched_win_ref = None
+        if _safe_install_event_filter(new_win, self):
+            self._watched_win_ref = weakref.ref(new_win)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if self._closed:
+        if self._closed or not is_alive_qobject(self):
             return False
         w = self._widget_ref()
-        if not _qt_valid(w):
+        if not is_alive_qobject(w):
             self.close()
             return False
         etype = event.type()
@@ -337,15 +377,11 @@ class _WindowMotionGuard(QObject):
             if _widget_window_minimized(w):
                 self._on_pause()
             else:
+                if is_alive_qobject(watched) and _is_window_active_or_unowned(watched):
+                    _set_window_inactive(watched, False, clear_app=True)
                 self._on_sync()
         elif etype == QEvent.Show:
-            app = QGuiApplication.instance()
-            active_win = QApplication.activeWindow() if isinstance(app, QApplication) else None
-            if _qt_valid(watched) and (
-                active_win is None
-                or active_win is watched
-                or (isinstance(watched, QWidget) and isinstance(active_win, QWidget) and watched.isAncestorOf(active_win))
-            ):
+            if is_alive_qobject(watched) and _is_window_active_or_unowned(watched):
                 _set_window_inactive(watched, False, clear_app=True)
             self._on_sync()
         return False
@@ -356,16 +392,8 @@ class _WindowMotionGuard(QObject):
         self._closed = True
         old_win = self._watched_win_ref() if self._watched_win_ref is not None else None
         self._watched_win_ref = None
-        if _qt_valid(old_win) and _qt_valid(self):
-            try:
-                old_win.removeEventFilter(self)
-            except Exception:
-                pass
-        if _qt_valid(self):
-            try:
-                self.deleteLater()
-            except Exception:
-                pass
+        _safe_remove_event_filter(old_win, self)
+        _safe_delete_later(self)
 
 
 def _is_reduced_motion() -> bool:
@@ -518,12 +546,13 @@ class PhysicsSpring:
 
 
 class _StudioFrameClock(FrameClock):
-    """FrameClock subclass that immediately halts its QTimer on window deactivate, close, or app background."""
+    """FrameClock subclass that immediately halts its QTimer on window hide, minimize, deactivate, or close."""
 
     def __init__(self, window, policy=None, parent=None, *, clock=None, allow_offscreen=False):
         self._window_inactive: bool = False
         self._app_inactive: bool = False
         self._hiding_window: bool = False
+        self._window_hidden: bool = False
         self._app_state_bound: bool = False
         super().__init__(window, policy=policy, parent=parent, clock=clock, allow_offscreen=allow_offscreen)
         app = QGuiApplication.instance()
@@ -533,28 +562,18 @@ class _StudioFrameClock(FrameClock):
                 self._app_state_bound = True
             except (AttributeError, RuntimeError, TypeError):
                 pass
-        if _qt_valid(window):
+        if is_alive_qobject(window):
             try:
                 top = window if isinstance(window, QWindow) else window.window()
-                if _qt_valid(top) and top.isVisible():
-                    active_win = QApplication.activeWindow() if isinstance(app, QApplication) else None
-                    if (
-                        active_win is not None
-                        and active_win is not top
-                        and not (
-                            isinstance(top, QWidget)
-                            and isinstance(active_win, QWidget)
-                            and top.isAncestorOf(active_win)
-                        )
-                    ):
-                        self._window_inactive = True
-                        setattr(top, "_og_window_inactive", True)
+                if is_alive_qobject(top) and top.isVisible() and not _is_window_active_or_unowned(top):
+                    self._window_inactive = True
+                    _safe_set_attr(top, "_og_window_inactive", True)
             except RuntimeError:
                 pass
         self._synchronize()
 
     def _on_app_state_changed(self, state) -> None:
-        if self._closed:
+        if self._closed or not is_alive_qobject(self):
             return
         inactive = state != Qt.ApplicationActive
         if inactive != self._app_inactive:
@@ -562,7 +581,7 @@ class _StudioFrameClock(FrameClock):
             self._synchronize()
 
     def _eligible(self) -> tuple[bool, str]:
-        if self._hiding_window:
+        if self._hiding_window or self._window_hidden:
             return False, "hidden"
         ready, reason = super()._eligible()
         if not ready:
@@ -572,9 +591,11 @@ class _StudioFrameClock(FrameClock):
         return True, "active"
 
     def eventFilter(self, watched, event):  # noqa: N802
-        if not self._closed and watched in (self._window, self._top_window):
+        if self._closed or not is_alive_qobject(self):
+            return False
+        if watched in (self._window, self._top_window):
             kind = event.type()
-            top = self._top_window if _qt_valid(self._top_window) else self._window
+            top = self._top_window if is_alive_qobject(self._top_window) else self._window
             if kind in (QEvent.WindowDeactivate, QEvent.ApplicationDeactivate):
                 _set_window_inactive(top, True)
                 self._window_inactive = True
@@ -585,20 +606,29 @@ class _StudioFrameClock(FrameClock):
                 self._app_inactive = False
                 self._synchronize()
             elif kind in (QEvent.Hide, QEvent.Close):
+                self._window_hidden = True
                 self._hiding_window = True
                 try:
                     self._synchronize()
                 finally:
                     self._hiding_window = False
                 return False
+            elif kind == QEvent.WindowStateChange:
+                if is_alive_qobject(top):
+                    try:
+                        minimized = bool(top.windowState() & Qt.WindowMinimized)
+                        visible = bool(top.isVisible())
+                    except RuntimeError:
+                        minimized = True
+                        visible = False
+                    if not minimized and visible:
+                        self._window_hidden = False
+                        if _is_window_active_or_unowned(top):
+                            _set_window_inactive(top, False, clear_app=True)
+                            self._window_inactive = False
             elif kind == QEvent.Show:
-                app = QGuiApplication.instance()
-                active_win = QApplication.activeWindow() if isinstance(app, QApplication) else None
-                if active_win is None or active_win is top or (
-                    isinstance(top, QWidget)
-                    and isinstance(active_win, QWidget)
-                    and top.isAncestorOf(active_win)
-                ):
+                self._window_hidden = False
+                if is_alive_qobject(top) and _is_window_active_or_unowned(top):
                     _set_window_inactive(top, False, clear_app=True)
                     self._window_inactive = False
         return super().eventFilter(watched, event)
@@ -608,11 +638,11 @@ class _StudioFrameClock(FrameClock):
             self._app_state_bound = False
             app = QGuiApplication.instance()
             if app is not None:
-                try:
-                    app.applicationStateChanged.disconnect(self._on_app_state_changed)
-                except (RuntimeError, TypeError):
-                    pass
-        super().close(*_args)
+                safe_disconnect(app.applicationStateChanged, self._on_app_state_changed)
+        if is_alive_qobject(self):
+            super().close(*_args)
+        else:
+            self._closed = True
 
 
 def _effective_motion_policy_args(settings: Any = None) -> tuple[str, int]:
@@ -638,7 +668,7 @@ def attach_window_frame_clock(
 ) -> FrameClock:
     """Create and mount one shared QPC FrameClock + MotionPolicy on ``window``."""
     existing = getattr(window, "_og_frame_clock", None)
-    if isinstance(existing, FrameClock) and _qt_valid(existing) and not getattr(existing, "_closed", False):
+    if isinstance(existing, FrameClock) and is_alive_qobject(existing) and not getattr(existing, "_closed", False):
         return existing
     mode, fps = _effective_motion_policy_args(settings)
     policy = MotionPolicy({"motion_mode": mode, "animation_fps": fps}, parent=window)
@@ -655,21 +685,21 @@ def attach_window_frame_clock(
 
 def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> None:
     """Synchronize mounted window MotionPolicy and active motion widgets with Settings and studio_theme."""
-    if not _qt_valid(window):
+    if not is_alive_qobject(window):
         return
     assert window is not None
     policy = getattr(window, "_og_motion_policy", None)
-    if policy is not None and _qt_valid(policy):
+    if policy is not None and is_alive_qobject(policy):
         mode, fps = _effective_motion_policy_args(settings)
         policy.set_preferences(mode, fps)
     reduced = _is_reduced_motion()
     targets: list[QWidget] = [window]
     try:
-        targets.extend(w for w in window.findChildren(QWidget) if _qt_valid(w))
+        targets.extend(w for w in window.findChildren(QWidget) if is_alive_qobject(w))
     except RuntimeError:
         pass
     for w in targets:
-        if not _qt_valid(w):
+        if not is_alive_qobject(w):
             continue
         if reduced:
             sp_store = getattr(w, "_og_spring_anims", None)
@@ -678,7 +708,7 @@ def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> N
                     if drv is not None and not getattr(drv, "_closed", True):
                         try:
                             drv.stop(invoke_finished=True)
-                        except Exception:
+                        except (RuntimeError, TypeError):
                             pass
             for attr in ("_og_prop_anims", "_og_var_anims"):
                 store = getattr(w, attr, None)
@@ -688,20 +718,11 @@ def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> N
                             continue
                         store.pop(_k, None)
                         snap_fn = getattr(anim, "_og_snap_fn", None)
-                        try:
-                            setattr(anim, "_og_cancelled", True)
-                        except Exception:
-                            pass
-                        if _qt_valid(anim):
-                            try:
-                                anim.stop()
-                                anim.deleteLater()
-                            except Exception:
-                                pass
-                        if callable(snap_fn) and _qt_valid(w):
+                        safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
+                        if callable(snap_fn) and is_alive_qobject(w):
                             try:
                                 snap_fn()
-                            except Exception:
+                            except (RuntimeError, TypeError):
                                 pass
             tmr_store = getattr(w, "_og_delay_timers", None)
             if isinstance(tmr_store, dict):
@@ -712,32 +733,24 @@ def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> N
                         continue
                     tmr_store.pop(_k, None)
                     snap_fn = getattr(tmr, "_og_snap_fn", None)
-                    try:
-                        setattr(tmr, "_og_cancelled", True)
-                    except Exception:
-                        pass
-                    if _qt_valid(tmr):
-                        try:
-                            tmr.stop()
-                            tmr.deleteLater()
-                        except Exception:
-                            pass
-                    if callable(snap_fn) and _qt_valid(w):
+                    safe_stop_timer(tmr, delete_later=True, cancel_attr="_og_cancelled")
+                    if callable(snap_fn) and is_alive_qobject(w):
                         try:
                             snap_fn()
-                        except Exception:
+                        except (RuntimeError, TypeError):
                             pass
             ch = getattr(w, "_console_hover", None)
-            if isinstance(ch, ConsoleHoverController) and not ch._closed:
+            if isinstance(ch, ConsoleHoverController) and not ch._closed and is_alive_qobject(ch):
                 try:
                     ch._retarget(1.0 if ch.hovered else 0.0)
-                except Exception:
+                except (RuntimeError, TypeError):
                     pass
         sync_fn = getattr(w, "_sync_motion_state", None)
-        if callable(sync_fn):
+        if callable(sync_fn) and is_alive_qobject(w):
             try:
                 sync_fn()
-                w.update()
+                if is_alive_qobject(w):
+                    w.update()
             except RuntimeError:
                 pass
         bindings = getattr(w, "_og_clock_bindings", None)
@@ -745,20 +758,20 @@ def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> N
             for b in list(bindings):
                 try:
                     b._sync_activity()
-                except Exception:
+                except (RuntimeError, TypeError):
                     pass
 
 
 def window_frame_clock(widget: QWidget | None) -> FrameClock | None:
     """Resolve the shared FrameClock attached to ``widget``'s window or ancestors."""
-    if not _qt_valid(widget):
+    if not is_alive_qobject(widget):
         return None
     seen: set[int] = set()
     cur: QObject | None = widget
-    while _qt_valid(cur) and id(cur) not in seen:
+    while is_alive_qobject(cur) and id(cur) not in seen:
         seen.add(id(cur))
         clk = getattr(cur, "_og_frame_clock", None) or getattr(cur, "frame_clock", None)
-        if isinstance(clk, FrameClock) and _qt_valid(clk) and not getattr(clk, "_closed", False):
+        if isinstance(clk, FrameClock) and is_alive_qobject(clk) and not getattr(clk, "_closed", False):
             return clk
         try:
             cur = cur.parent()
@@ -768,9 +781,9 @@ def window_frame_clock(widget: QWidget | None) -> FrameClock | None:
         win = widget.window() if isinstance(widget, QWidget) else None
     except RuntimeError:
         win = None
-    if _qt_valid(win) and win is not widget:
+    if is_alive_qobject(win) and win is not widget:
         clk = getattr(win, "_og_frame_clock", None) or getattr(win, "frame_clock", None)
-        if isinstance(clk, FrameClock) and _qt_valid(clk) and not getattr(clk, "_closed", False):
+        if isinstance(clk, FrameClock) and is_alive_qobject(clk) and not getattr(clk, "_closed", False):
             return clk
     return None
 
@@ -828,7 +841,7 @@ class _ClockBinding:
         self._window_inactive: bool = False
         self._filter: _ClockBindingFilter | None = None
         self._watched_win_ref: weakref.ReferenceType[QWidget] | None = None
-        if _qt_valid(widget):
+        if is_alive_qobject(widget):
             try:
                 self._ever_shown = bool(widget.isVisible())
             except RuntimeError:
@@ -838,66 +851,59 @@ class _ClockBinding:
                 bindings = []
                 setattr(widget, "_og_clock_bindings", bindings)
             bindings.append(self)
-            try:
-                self_ref = weakref.ref(self)
+            self_ref = weakref.ref(self)
 
-                def _on_destroyed(*_args) -> None:
-                    b = self_ref()
-                    if b is not None:
-                        b.close()
+            def _on_destroyed(*_args) -> None:
+                b = self_ref()
+                if b is not None:
+                    b.close()
 
-                widget.destroyed.connect(_on_destroyed)
-            except Exception:
-                pass
+            _safe_connect_destroyed(widget, _on_destroyed)
             try:
                 flt = _ClockBindingFilter(self, widget)
-                widget.installEventFilter(flt)
+            except (RuntimeError, TypeError):
+                flt = None
+            if flt is not None and _safe_install_event_filter(widget, flt):
                 self._filter = flt
                 self._rebind_window_filter()
-            except Exception:
+            else:
+                _safe_delete_later(flt)
                 self._filter = None
             top = self._top_window()
-            if _qt_valid(top) and bool(getattr(top, "_og_window_inactive", False)):
+            if is_alive_qobject(top) and bool(getattr(top, "_og_window_inactive", False)):
                 self._window_inactive = True
         else:
             self._closed = True
 
     def _top_window(self) -> QWidget | None:
-        if not _qt_valid(self._widget) or not isinstance(self._widget, QWidget):
+        if not is_alive_qobject(self._widget) or not isinstance(self._widget, QWidget):
             return None
         try:
             win = self._widget.window()
-            return win if _qt_valid(win) else None
+            return win if is_alive_qobject(win) else None
         except RuntimeError:
             return None
 
     def _rebind_window_filter(self) -> None:
         flt = self._filter
-        if self._closed or flt is None or not _qt_valid(flt):
+        if self._closed or not is_alive_qobject(flt):
             return
         old_win = self._watched_win_ref() if self._watched_win_ref is not None else None
         top = self._top_window()
-        target = top if (_qt_valid(top) and top is not self._widget) else None
+        target = top if (is_alive_qobject(top) and top is not self._widget) else None
         if old_win is target:
             return
-        if _qt_valid(old_win) and old_win is not self._widget:
-            try:
-                old_win.removeEventFilter(flt)
-            except Exception:
-                pass
+        if is_alive_qobject(old_win) and old_win is not self._widget:
+            _safe_remove_event_filter(old_win, flt)
         self._watched_win_ref = None
-        if target is not None:
-            try:
-                target.installEventFilter(flt)
-                self._watched_win_ref = weakref.ref(target)
-            except Exception:
-                self._watched_win_ref = None
+        if target is not None and _safe_install_event_filter(target, flt):
+            self._watched_win_ref = weakref.ref(target)
 
     def _detach_clock(self) -> None:
-        if self._clock is not None and _qt_valid(self._clock) and self._token is not None:
+        if self._clock is not None and is_alive_qobject(self._clock) and self._token is not None:
             try:
                 self._clock.unsubscribe(self._token)
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         self._token = None
         self._clock = None
@@ -969,18 +975,18 @@ class _ClockBinding:
         self._stop_fallback()
         if (
             self._clock is not None
-            and _qt_valid(self._clock)
+            and is_alive_qobject(self._clock)
             and self._token is not None
             and not getattr(self._clock, "_closed", False)
         ):
             try:
                 self._clock.update_active(self._token, False)
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
 
     def _dispatch_tick(self, now: float) -> None:
-        if self._closed or not self._desired_active or not _qt_valid(self._widget):
-            if self._closed or not _qt_valid(self._widget):
+        if self._closed or not self._desired_active or not is_alive_qobject(self._widget):
+            if self._closed or not is_alive_qobject(self._widget):
                 self.close()
             else:
                 self._pause_transport()
@@ -996,7 +1002,7 @@ class _ClockBinding:
         self._callback(now)
 
     def _on_fallback(self) -> None:
-        if self._closed or not _qt_valid(self._widget):
+        if self._closed or not is_alive_qobject(self._widget):
             self.close()
             return
         if not self._desired_active or not self._can_run():
@@ -1009,15 +1015,10 @@ class _ClockBinding:
         self._callback(time.perf_counter())
 
     def _stop_fallback(self) -> None:
-        tmr = self._fallback_timer
-        if tmr is not None and _qt_valid(tmr):
-            try:
-                tmr.stop()
-            except Exception:
-                pass
+        safe_stop_timer(self._fallback_timer)
 
     def _sync_activity(self, *, hiding: bool = False) -> None:
-        if self._closed or not _qt_valid(self._widget):
+        if self._closed or not is_alive_qobject(self._widget):
             self.close()
             return
         clk = self._ensure_clock()
@@ -1026,20 +1027,25 @@ class _ClockBinding:
             return
         if clk is not None:
             self._stop_fallback()
-            if self._token is None:
-                self_ref = weakref.ref(self)
+            try:
+                if self._token is None:
+                    self_ref = weakref.ref(self)
 
-                def _weak_dispatch(now: float) -> None:
-                    b = self_ref()
-                    if b is not None:
-                        b._dispatch_tick(now)
+                    def _weak_dispatch(now: float) -> None:
+                        b = self_ref()
+                        if b is not None:
+                            b._dispatch_tick(now)
 
-                self._token = clk.subscribe(_weak_dispatch, active=True)
-            else:
-                clk.update_active(self._token, True)
+                    self._token = clk.subscribe(_weak_dispatch, active=True)
+                else:
+                    clk.update_active(self._token, True)
+            except (RuntimeError, TypeError):
+                self._detach_clock()
+                self._active = False
+                return
             self._active = True
             return
-        if self._fallback_timer is None or not _qt_valid(self._fallback_timer):
+        if not is_alive_qobject(self._fallback_timer):
             tmr = QTimer(self._widget)
             tmr.setInterval(16)
             self_ref = weakref.ref(self)
@@ -1056,7 +1062,7 @@ class _ClockBinding:
         self._active = True
 
     def _on_lifecycle_event(self, watched, etype) -> None:
-        if self._closed or not _qt_valid(self._widget):
+        if self._closed or not is_alive_qobject(self._widget):
             self.close()
             return
         top = self._top_window()
@@ -1076,26 +1082,27 @@ class _ClockBinding:
             _set_window_inactive(top, False, clear_app=True)
             self._sync_activity()
         elif etype == QEvent.WindowStateChange:
+            if is_alive_qobject(top):
+                try:
+                    restored = not bool(top.windowState() & Qt.WindowMinimized) and bool(top.isVisible())
+                except RuntimeError:
+                    restored = False
+                if restored and _is_window_active_or_unowned(top):
+                    self._window_inactive = False
+                    _set_window_inactive(top, False, clear_app=True)
             self._sync_activity()
         elif etype in (QEvent.Show, QEvent.ShowToParent):
             if watched is self._widget:
                 self._ever_shown = True
                 self._seen_hide_or_close = False
-            if _qt_valid(top) and watched is top:
-                app = QGuiApplication.instance()
-                active_win = QApplication.activeWindow() if isinstance(app, QApplication) else None
-                if active_win is None or active_win is top or (
-                    isinstance(top, QWidget)
-                    and isinstance(active_win, QWidget)
-                    and top.isAncestorOf(active_win)
-                ):
-                    self._window_inactive = False
-                    _set_window_inactive(top, False, clear_app=True)
+            if is_alive_qobject(top) and watched is top and _is_window_active_or_unowned(top):
+                self._window_inactive = False
+                _set_window_inactive(top, False, clear_app=True)
             self._rebind_window_filter()
             self._sync_activity()
 
     def set_active(self, active: bool) -> None:
-        if self._closed or not _qt_valid(self._widget):
+        if self._closed or not is_alive_qobject(self._widget):
             self.close()
             return
         want = bool(active)
@@ -1116,30 +1123,16 @@ class _ClockBinding:
         self._filter = None
         old_win = self._watched_win_ref() if self._watched_win_ref is not None else None
         self._watched_win_ref = None
-        if flt is not None and _qt_valid(flt):
-            if _qt_valid(old_win) and old_win is not self._widget:
-                try:
-                    old_win.removeEventFilter(flt)
-                except Exception:
-                    pass
-            if _qt_valid(self._widget):
-                try:
-                    self._widget.removeEventFilter(flt)
-                except Exception:
-                    pass
-            try:
-                flt.deleteLater()
-            except Exception:
-                pass
+        if is_alive_qobject(flt):
+            if is_alive_qobject(old_win) and old_win is not self._widget:
+                _safe_remove_event_filter(old_win, flt)
+            _safe_remove_event_filter(self._widget, flt)
+            _safe_delete_later(flt)
         tmr = self._fallback_timer
         self._fallback_timer = None
-        if tmr is not None and _qt_valid(tmr):
-            try:
-                tmr.deleteLater()
-            except Exception:
-                pass
+        safe_stop_timer(tmr, delete_later=True)
         self._detach_clock()
-        if _qt_valid(self._widget):
+        if is_alive_qobject(self._widget):
             bindings = getattr(self._widget, "_og_clock_bindings", None)
             if isinstance(bindings, list):
                 try:
@@ -1215,23 +1208,20 @@ class _SpringDriver:
             for a, b in zip(s_vals, e_vals)
         ]
         self._binding = _ClockBinding(parent, self._tick, on_reduced=self._finish)
-        if not _qt_valid(parent):
+        if not is_alive_qobject(parent):
             self.stop(invoke_finished=False)
             return
         if all(sp.settled for sp in self._springs) or _is_reduced_motion():
             self._finish()
             return
-        try:
-            drv_ref = weakref.ref(self)
+        drv_ref = weakref.ref(self)
 
-            def _on_destroyed(*_args) -> None:
-                drv = drv_ref()
-                if drv is not None:
-                    drv.stop(invoke_finished=False)
+        def _on_destroyed(*_args) -> None:
+            drv = drv_ref()
+            if drv is not None:
+                drv.stop(invoke_finished=False)
 
-            parent.destroyed.connect(_on_destroyed)
-        except Exception:
-            pass
+        _safe_connect_destroyed(parent, _on_destroyed)
         try:
             drv_ref_t = weakref.ref(self)
             bound_t = [True]
@@ -1240,10 +1230,7 @@ class _SpringDriver:
                 if not bound_t[0]:
                     return
                 bound_t[0] = False
-                try:
-                    studio_theme.theme_changed.disconnect(_on_theme_t)
-                except (RuntimeError, TypeError):
-                    pass
+                safe_disconnect(studio_theme.theme_changed, _on_theme_t)
 
             def _on_theme_t(_name: str = "") -> None:
                 drv = drv_ref_t()
@@ -1255,13 +1242,16 @@ class _SpringDriver:
 
             studio_theme.theme_changed.connect(_on_theme_t)
             self._theme_unbind = _unbind_t
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError):
             self._theme_unbind = None
         try:
             guard = _SpringHideGuard(self, parent)
-            parent.installEventFilter(guard)
+        except (RuntimeError, TypeError):
+            guard = None
+        if guard is not None and _safe_install_event_filter(parent, guard):
             self._hide_guard = guard
-        except Exception:
+        else:
+            _safe_delete_later(guard)
             self._hide_guard = None
         self._binding.set_active(True)
 
@@ -1362,32 +1352,25 @@ class _SpringDriver:
         if callable(unbind_t):
             try:
                 unbind_t()
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
-        parent_alive = _qt_valid(self.parent)
+        parent_alive = is_alive_qobject(self.parent)
         guard = self._hide_guard
         self._hide_guard = None
         if guard is not None:
             guard._driver = None
-            if parent_alive and _qt_valid(guard):
-                try:
-                    self.parent.removeEventFilter(guard)
-                except Exception:
-                    pass
-            if _qt_valid(guard):
-                try:
-                    guard.deleteLater()
-                except Exception:
-                    pass
+            if parent_alive:
+                _safe_remove_event_filter(self.parent, guard)
+            _safe_delete_later(guard)
         self._binding.set_active(False)
         self._binding.close()
         if parent_alive:
             store = getattr(self.parent, "_og_spring_anims", None)
             if isinstance(store, dict) and store.get(self.key) is self:
                 store.pop(self.key, None)
-        if invoke_finished and _qt_valid(self.parent):
+        if invoke_finished and is_alive_qobject(self.parent):
             self.on_value(self._pack(tuple(sp.target for sp in self._springs)))
-            if callable(self.on_finished) and _qt_valid(self.parent):
+            if callable(self.on_finished) and is_alive_qobject(self.parent):
                 self.on_finished()
 
 
@@ -1442,7 +1425,7 @@ def animate_property(
     on_finished: Callable[[], None] | None = None,
 ) -> QPropertyAnimation | None:
     """Safely animate a Qt property on ``target``, cancelling any overlapping animation on the same key."""
-    if not _qt_valid(target):
+    if not is_alive_qobject(target):
         return None
     store = getattr(target, "_og_prop_anims", None)
     if store is None:
@@ -1450,25 +1433,16 @@ def animate_property(
         setattr(target, "_og_prop_anims", store)
     prev = store.pop(prop_name, None)
     if prev is not None:
-        try:
-            setattr(prev, "_og_cancelled", True)
-        except Exception:
-            pass
-        if _qt_valid(prev):
-            try:
-                prev.stop()
-                prev.deleteLater()
-            except Exception:
-                pass
+        safe_stop_animation(prev, delete_later=True, cancel_attr="_og_cancelled")
 
     eff_dur = scaled_duration(int(duration))
     if not motion_enabled(target) or eff_dur <= 0:
-        if _qt_valid(target):
+        if is_alive_qobject(target):
             try:
                 target.setProperty(prop_name.decode("ascii", "ignore"), end)
             except RuntimeError:
                 return None
-            if callable(on_finished) and _qt_valid(target):
+            if callable(on_finished) and is_alive_qobject(target):
                 on_finished()
         return None
 
@@ -1483,40 +1457,43 @@ def animate_property(
     def _cancel_on_destroy(*_args) -> None:
         a = anim_ref()
         if a is not None:
-            try:
-                setattr(a, "_og_cancelled", True)
-            except Exception:
-                pass
+            _safe_set_attr(a, "_og_cancelled", True)
 
-    try:
-        target.destroyed.connect(_cancel_on_destroy)
-    except Exception:
-        pass
-
-    def _done() -> None:
-        if getattr(anim, "_og_cancelled", False):
-            return
-        if _qt_valid(target):
-            if store.get(prop_name) is anim:
-                store.pop(prop_name, None)
-            if callable(on_finished) and _qt_valid(target):
-                on_finished()
-        if _qt_valid(anim):
-            try:
-                anim.deleteLater()
-            except Exception:
-                pass
+    _safe_connect_destroyed(target, _cancel_on_destroy)
 
     def _snap_prop() -> None:
-        if _qt_valid(target):
+        if is_alive_qobject(target):
             try:
                 target.setProperty(prop_name.decode("ascii", "ignore"), end)
             except RuntimeError:
                 return
-            if callable(on_finished) and _qt_valid(target):
+            if callable(on_finished) and is_alive_qobject(target):
                 on_finished()
 
+    def _on_val(_val: Any) -> None:
+        if getattr(anim, "_og_cancelled", False):
+            return
+        if not is_alive_qobject(target):
+            safe_stop_animation(anim, cancel_attr="_og_cancelled")
+            return
+        if _is_reduced_motion():
+            if store.get(prop_name) is anim:
+                store.pop(prop_name, None)
+            safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
+            _snap_prop()
+
+    def _done() -> None:
+        if getattr(anim, "_og_cancelled", False):
+            return
+        if is_alive_qobject(target):
+            if store.get(prop_name) is anim:
+                store.pop(prop_name, None)
+            if callable(on_finished) and is_alive_qobject(target):
+                on_finished()
+        _safe_delete_later(anim)
+
     setattr(anim, "_og_snap_fn", _snap_prop)
+    anim.valueChanged.connect(_on_val)
     anim.finished.connect(_done)
     store[prop_name] = anim
     anim.start()
@@ -1535,7 +1512,7 @@ def animate_variant(
     on_finished: Callable[[], None] | None = None,
 ) -> QVariantAnimation | None:
     """Animate an arbitrary interpolated value (float, QRectF, QColor) without QGraphicsEffect overhead."""
-    if not _qt_valid(parent):
+    if not is_alive_qobject(parent):
         return None
     store = getattr(parent, "_og_var_anims", None)
     if store is None:
@@ -1543,22 +1520,13 @@ def animate_variant(
         setattr(parent, "_og_var_anims", store)
     prev = store.pop(key, None)
     if prev is not None:
-        try:
-            setattr(prev, "_og_cancelled", True)
-        except Exception:
-            pass
-        if _qt_valid(prev):
-            try:
-                prev.stop()
-                prev.deleteLater()
-            except Exception:
-                pass
+        safe_stop_animation(prev, delete_later=True, cancel_attr="_og_cancelled")
 
     eff_dur = scaled_duration(int(duration))
     if not motion_enabled(parent) or eff_dur <= 0:
-        if _qt_valid(parent):
+        if is_alive_qobject(parent):
             on_value(end)
-            if callable(on_finished) and _qt_valid(parent):
+            if callable(on_finished) and is_alive_qobject(parent):
                 on_finished()
         return None
 
@@ -1573,39 +1541,22 @@ def animate_variant(
     def _cancel_on_destroy(*_args) -> None:
         a = anim_ref()
         if a is not None:
-            try:
-                setattr(a, "_og_cancelled", True)
-            except Exception:
-                pass
+            _safe_set_attr(a, "_og_cancelled", True)
 
-    try:
-        parent.destroyed.connect(_cancel_on_destroy)
-    except Exception:
-        pass
+    _safe_connect_destroyed(parent, _cancel_on_destroy)
 
     def _on_val(val: Any) -> None:
         if getattr(anim, "_og_cancelled", False):
             return
-        if not _qt_valid(parent):
-            setattr(anim, "_og_cancelled", True)
-            if _qt_valid(anim):
-                try:
-                    anim.stop()
-                except Exception:
-                    pass
+        if not is_alive_qobject(parent):
+            safe_stop_animation(anim, cancel_attr="_og_cancelled")
             return
         if _is_reduced_motion():
-            setattr(anim, "_og_cancelled", True)
             if store.get(key) is anim:
                 store.pop(key, None)
-            if _qt_valid(anim):
-                try:
-                    anim.stop()
-                    anim.deleteLater()
-                except Exception:
-                    pass
+            safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
             on_value(end)
-            if callable(on_finished) and _qt_valid(parent):
+            if callable(on_finished) and is_alive_qobject(parent):
                 on_finished()
             return
         on_value(val)
@@ -1613,21 +1564,17 @@ def animate_variant(
     def _done() -> None:
         if getattr(anim, "_og_cancelled", False):
             return
-        if _qt_valid(parent):
+        if is_alive_qobject(parent):
             if store.get(key) is anim:
                 store.pop(key, None)
-            if callable(on_finished) and _qt_valid(parent):
+            if callable(on_finished) and is_alive_qobject(parent):
                 on_finished()
-        if _qt_valid(anim):
-            try:
-                anim.deleteLater()
-            except Exception:
-                pass
+        _safe_delete_later(anim)
 
     def _snap_var() -> None:
-        if _qt_valid(parent):
+        if is_alive_qobject(parent):
             on_value(end)
-            if callable(on_finished) and _qt_valid(parent):
+            if callable(on_finished) and is_alive_qobject(parent):
                 on_finished()
 
     setattr(anim, "_og_snap_fn", _snap_var)
@@ -1647,7 +1594,7 @@ def schedule_guarded_delay(
     snap_in_reduced: bool = True,
 ) -> QTimer | None:
     """Run ``callback`` after ``delay_ms`` guarded by ``shiboken6.isValid(widget)``; snaps in reduced motion."""
-    if not _qt_valid(widget):
+    if not is_alive_qobject(widget):
         return None
     store = getattr(widget, "_og_delay_timers", None)
     if not isinstance(store, dict):
@@ -1656,20 +1603,11 @@ def schedule_guarded_delay(
     timer_key = key if key is not None else f"_anon_{id(callback)}_{time.monotonic_ns()}"
     prev = store.pop(timer_key, None)
     if prev is not None:
-        try:
-            setattr(prev, "_og_cancelled", True)
-        except Exception:
-            pass
-        if _qt_valid(prev):
-            try:
-                prev.stop()
-                prev.deleteLater()
-            except Exception:
-                pass
+        safe_stop_timer(prev, delete_later=True, cancel_attr="_og_cancelled")
 
     ms = max(0, int(delay_ms))
     if ms <= 0 or (snap_in_reduced and _is_reduced_motion()):
-        if _qt_valid(widget):
+        if is_alive_qobject(widget):
             callback()
         return None
 
@@ -1682,33 +1620,22 @@ def schedule_guarded_delay(
     def _cancel_on_destroy(*_args) -> None:
         t = tmr_ref()
         if t is not None:
-            try:
-                setattr(t, "_og_cancelled", True)
-            except Exception:
-                pass
+            _safe_set_attr(t, "_og_cancelled", True)
 
-    try:
-        widget.destroyed.connect(_cancel_on_destroy)
-    except Exception:
-        pass
+    _safe_connect_destroyed(widget, _cancel_on_destroy)
 
     def _fire() -> None:
         if getattr(tmr, "_og_cancelled", False):
             return
-        alive = _qt_valid(widget)
+        alive = is_alive_qobject(widget)
         if alive and store.get(timer_key) is tmr:
             store.pop(timer_key, None)
-        if _qt_valid(tmr):
-            try:
-                tmr.stop()
-                tmr.deleteLater()
-            except Exception:
-                pass
+        safe_stop_timer(tmr, delete_later=True)
         if alive:
             callback()
 
     setattr(tmr, "_og_snap_in_reduced", bool(snap_in_reduced))
-    setattr(tmr, "_og_snap_fn", lambda: callback() if _qt_valid(widget) else None)
+    setattr(tmr, "_og_snap_fn", lambda: callback() if is_alive_qobject(widget) else None)
     tmr.timeout.connect(_fire)
     store[timer_key] = tmr
     tmr.start()
@@ -1717,19 +1644,19 @@ def schedule_guarded_delay(
 
 def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> int:
     """Actively tear down all property, variant, spring, delay-timer & hover animations on ``widget``."""
-    if not _qt_valid(widget):
+    if not is_alive_qobject(widget):
         return 0
     targets: list[QWidget] = [widget]
     if recursive:
         try:
-            targets.extend(w for w in widget.findChildren(QWidget) if _qt_valid(w))
+            targets.extend(w for w in widget.findChildren(QWidget) if is_alive_qobject(w))
         except RuntimeError:
             pass
 
     stopped = 0
     seen_anims: set[int] = set()
     for w in targets:
-        if not _qt_valid(w):
+        if not is_alive_qobject(w):
             continue
 
         # 1. Property & variant animations
@@ -1741,17 +1668,8 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                     if anim is None:
                         continue
                     seen_anims.add(id(anim))
-                    try:
-                        setattr(anim, "_og_cancelled", True)
-                    except Exception:
-                        pass
-                    if _qt_valid(anim):
-                        try:
-                            anim.stop()
-                            anim.deleteLater()
-                            stopped += 1
-                        except Exception:
-                            pass
+                    if safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled"):
+                        stopped += 1
 
         # 2. Spring drivers
         sp_store = getattr(w, "_og_spring_anims", None)
@@ -1763,7 +1681,7 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                         if not getattr(drv, "_closed", True):
                             stopped += 1
                         drv.stop(invoke_finished=False)
-                    except Exception:
+                    except (RuntimeError, TypeError):
                         pass
 
         # 3. Guarded delay timers
@@ -1773,18 +1691,8 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                 tmr_store.pop(_k, None)
                 if tmr is None:
                     continue
-                try:
-                    setattr(tmr, "_og_cancelled", True)
-                except Exception:
-                    pass
-                if _qt_valid(tmr):
-                    try:
-                        if tmr.isActive():
-                            stopped += 1
-                        tmr.stop()
-                        tmr.deleteLater()
-                    except Exception:
-                        pass
+                if safe_stop_timer(tmr, delete_later=True, cancel_attr="_og_cancelled"):
+                    stopped += 1
 
         # 4. Managed FrameClock bindings
         bindings = getattr(w, "_og_clock_bindings", None)
@@ -1794,7 +1702,7 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                     if getattr(b, "active", False):
                         stopped += 1
                     b.close()
-                except Exception:
+                except (RuntimeError, TypeError):
                     pass
             bindings.clear()
 
@@ -1807,10 +1715,9 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
 
         # 6. ShimmerSkeleton / LoadingPulseBar / SkeletonView / Veil helpers
         if isinstance(w, ShimmerSkeleton):
-            if _qt_valid(w._anim):
+            if is_alive_qobject(w._anim):
                 seen_anims.add(id(w._anim))
-                if w._anim.state() == QVariantAnimation.Running:
-                    w._anim.stop()
+                if safe_stop_animation(w._anim):
                     stopped += 1
             if w._clock_binding is not None:
                 if w._clock_binding.active:
@@ -1821,13 +1728,13 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
             if callable(was_anim):
                 try:
                     was_anim = bool(was_anim())
-                except Exception:
+                except (RuntimeError, TypeError):
                     was_anim = False
             try:
                 w._stop_motion()
                 if was_anim:
                     stopped += 1
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         elif isinstance(w, _CrossfadeVeil):
             w.cancel()
@@ -1838,15 +1745,11 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
         # 7. Any remaining direct running QAbstractAnimation children owned by w
         try:
             for anim in w.findChildren(QAbstractAnimation, options=Qt.FindDirectChildrenOnly):
-                if id(anim) in seen_anims or not _qt_valid(anim):
+                if id(anim) in seen_anims or not is_alive_qobject(anim):
                     continue
                 if anim.state() == QAbstractAnimation.Running:
-                    try:
-                        setattr(anim, "_og_cancelled", True)
-                    except Exception:
-                        pass
-                    anim.stop()
-                    stopped += 1
+                    if safe_stop_animation(anim, cancel_attr="_og_cancelled"):
+                        stopped += 1
         except RuntimeError:
             pass
 
@@ -1897,20 +1800,32 @@ class WindowThemeVeil(QWidget):
         self._opacity: float = 0.0
         self.hide()
 
+    def _stop_veil_anim(self) -> None:
+        store = getattr(self, "_og_var_anims", None)
+        if isinstance(store, dict):
+            anim = store.pop("theme_veil", None)
+            if anim is not None:
+                safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
+
     def capture_and_run(self, switch_fn: Callable[[], None], *, duration: int = 215) -> None:
-        if not _qt_valid(self):
+        if not is_alive_qobject(self):
             switch_fn()
             return
+        self._stop_veil_anim()
         host = self.parentWidget()
         if self.isVisible():
             self.hide()
         self._pix = None
-        if not _qt_valid(host) or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
+        self._opacity = 0.0
+        if not is_alive_qobject(host) or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
             switch_fn()
             return
-        snap = host.grab()
+        try:
+            snap = host.grab()
+        except (RuntimeError, TypeError):
+            snap = QPixmap()
         switch_fn()
-        if snap.isNull() or not _qt_valid(self) or not _qt_valid(host):
+        if snap.isNull() or not is_alive_qobject(self) or not is_alive_qobject(host) or _is_reduced_motion():
             return
         self._pix = snap
         self._opacity = 1.0
@@ -1919,13 +1834,13 @@ class WindowThemeVeil(QWidget):
         self.raise_()
 
         def _tick(val) -> None:
-            if not _qt_valid(self):
+            if not is_alive_qobject(self):
                 return
             self._opacity = max(0.0, 1.0 - float(val))
             self.update()
 
         def _end() -> None:
-            if not _qt_valid(self):
+            if not is_alive_qobject(self):
                 return
             self._pix = None
             self._opacity = 0.0
@@ -1943,20 +1858,7 @@ class WindowThemeVeil(QWidget):
         )
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        store = getattr(self, "_og_var_anims", None)
-        if isinstance(store, dict):
-            anim = store.pop("theme_veil", None)
-            if anim is not None:
-                try:
-                    setattr(anim, "_og_cancelled", True)
-                except Exception:
-                    pass
-                if _qt_valid(anim):
-                    try:
-                        anim.stop()
-                        anim.deleteLater()
-                    except Exception:
-                        pass
+        self._stop_veil_anim()
         self._pix = None
         self._opacity = 0.0
         super().hideEvent(event)
@@ -1989,19 +1891,10 @@ class _CrossfadeVeil(QWidget):
         if isinstance(store, dict):
             anim = store.pop("veil", None)
             if anim is not None:
-                try:
-                    setattr(anim, "_og_cancelled", True)
-                except Exception:
-                    pass
-                if _qt_valid(anim):
-                    try:
-                        anim.stop()
-                        anim.deleteLater()
-                    except Exception:
-                        pass
+                safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
 
     def cancel(self) -> None:
-        if not _qt_valid(self):
+        if not is_alive_qobject(self):
             return
         self._stop_anim()
         self._old_pix = None
@@ -2030,10 +1923,10 @@ class _CrossfadeVeil(QWidget):
         direction: int = 1,
         duration: int | None = None,
     ) -> None:
-        if not _qt_valid(self):
+        if not is_alive_qobject(self):
             return
         parent = self.parentWidget()
-        if not _qt_valid(parent):
+        if not is_alive_qobject(parent):
             return
         if _is_reduced_motion():
             self.cancel()
@@ -2055,13 +1948,13 @@ class _CrossfadeVeil(QWidget):
         )
 
         def _tick(val) -> None:
-            if not _qt_valid(self):
+            if not is_alive_qobject(self):
                 return
             self._progress = max(0.0, min(1.0, float(val)))
             self.update()
 
         def _end() -> None:
-            if not _qt_valid(self):
+            if not is_alive_qobject(self):
                 return
             self._old_pix = None
             self._new_pix = None
@@ -2119,7 +2012,7 @@ class FadeSlideStack(QStackedWidget):
         self._last_used_surface_veil: bool = False
 
     def _has_native_web_surface(self, widget: QWidget | None) -> bool:
-        if widget is None:
+        if not is_alive_qobject(widget):
             return False
         name = widget.__class__.__name__.lower()
         if "sniff" in name or "webengine" in name:
@@ -2129,7 +2022,7 @@ class FadeSlideStack(QStackedWidget):
             try:
                 if fn():
                     return True
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         web_cls = _loaded_qt_class("PySide6.QtWebEngineWidgets", "QWebEngineView")
         if web_cls is not None and (isinstance(widget, web_cls) or bool(widget.findChildren(web_cls))):
@@ -2137,7 +2030,7 @@ class FadeSlideStack(QStackedWidget):
         return False
 
     def _has_native_video_surface(self, widget: QWidget | None, *, visible_only: bool = False) -> bool:
-        if widget is None:
+        if not is_alive_qobject(widget):
             return False
         name = widget.__class__.__name__.lower()
         if ("videowidget" in name or "videosurface" in name) and (not visible_only or widget.isVisible()):
@@ -2157,21 +2050,23 @@ class FadeSlideStack(QStackedWidget):
         return False
 
     def _has_heavy_item_view(self, widget: QWidget | None) -> bool:
-        if widget is None:
+        if not is_alive_qobject(widget):
             return False
         views = [widget] if isinstance(widget, QAbstractItemView) else []
         views.extend(widget.findChildren(QAbstractItemView))
         for view in views:
+            if not is_alive_qobject(view):
+                continue
             try:
                 model = view.model()
-                if model is not None and model.rowCount() > _MAX_SNAPSHOT_ITEM_ROWS:
+                if model is not None and _qt_valid(model) and model.rowCount() > _MAX_SNAPSHOT_ITEM_ROWS:
                     return True
-            except Exception:
+            except (RuntimeError, TypeError):
                 continue
         return False
 
     def _should_skip_outgoing_grab(self, widget: QWidget | None) -> bool:
-        if widget is None or _GRAB_BUDGET_MS <= 0.0:
+        if not is_alive_qobject(widget) or _GRAB_BUDGET_MS <= 0.0:
             return True
         if self.height() > _MAX_SNAPSHOT_HEIGHT_PX or widget.height() > _MAX_SNAPSHOT_HEIGHT_PX:
             return True
@@ -2187,16 +2082,19 @@ class FadeSlideStack(QStackedWidget):
         return False
 
     def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if not is_alive_qobject(self):
+            return
         old_idx = self.currentIndex()
         if index == old_idx or index < 0 or index >= self.count():
             super().setCurrentIndex(index)
             return
-        self._veil.cancel()
+        if is_alive_qobject(self._veil):
+            self._veil.cancel()
         old_w = self.currentWidget()
         new_w = self.widget(index)
         can_anim = (
             motion_enabled(self)
-            and old_w is not None
+            and is_alive_qobject(old_w)
             and old_w.isVisible()
             and self.width() > 60
             and self.height() > 60
@@ -2204,11 +2102,11 @@ class FadeSlideStack(QStackedWidget):
             and not self._has_native_video_surface(new_w, visible_only=True)
         )
         old_snap: QPixmap | None = None
-        if can_anim and not self._should_skip_outgoing_grab(old_w):
+        if can_anim and is_alive_qobject(old_w) and not self._should_skip_outgoing_grab(old_w):
             t0 = time.perf_counter()
             try:
                 cand = old_w.grab()
-            except Exception:
+            except (RuntimeError, TypeError):
                 cand = None
             old_grab_ms = (time.perf_counter() - t0) * 1000.0
             if old_grab_ms > _GRAB_BUDGET_MS:
@@ -2222,7 +2120,9 @@ class FadeSlideStack(QStackedWidget):
         super().setCurrentIndex(index)
         # Never call incoming/new_w.grab() to avoid double full-tree software rasterization.
         self._last_had_new_pix = False
-        if not can_anim:
+        if not is_alive_qobject(self) or not is_alive_qobject(self._veil):
+            return
+        if not can_anim or _is_reduced_motion():
             self._last_used_surface_veil = False
             return
         direction = 1 if index > old_idx else -1
@@ -2234,6 +2134,8 @@ class FadeSlideStack(QStackedWidget):
             self._veil.start_surface_veil(direction=direction, duration=MOTION_SURFACE_VEIL)
 
     def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
+        if not is_alive_qobject(self):
+            return
         idx = self.indexOf(widget)
         if idx >= 0:
             self.setCurrentIndex(idx)
@@ -2242,7 +2144,7 @@ class FadeSlideStack(QStackedWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if _qt_valid(self._veil) and self._veil.isVisible():
+        if is_alive_qobject(self._veil) and self._veil.isVisible():
             self._veil.setGeometry(0, 0, self.width(), self.height())
 
 
@@ -2288,8 +2190,7 @@ class ShimmerSkeleton(QWidget):
     def _stop_motion(self) -> None:
         if self._clock_binding is not None:
             self._clock_binding.set_active(False)
-        if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
-            self._anim.stop()
+        safe_stop_animation(self._anim)
 
     def _sync_motion_state(self) -> None:
         clk = window_frame_clock(self)
@@ -2323,14 +2224,14 @@ class ShimmerSkeleton(QWidget):
         if guard is not None:
             try:
                 guard.close()
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         binding = getattr(self, "_clock_binding", None)
         self._clock_binding = None
         if binding is not None:
             try:
                 binding.close()
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         pub = getattr(self, "_policy_unbind", None)
         self._policy_unbind = None
@@ -2340,7 +2241,7 @@ class ShimmerSkeleton(QWidget):
         if callable(unbind):
             self._unbind_theme = None
             unbind()
-        if _qt_valid(self) and self.isVisible():
+        if is_alive_qobject(self) and self.isVisible():
             self.hide()
 
     def _on_tick(self, val) -> None:
@@ -2510,8 +2411,7 @@ class LoadingPulseBar(QWidget):
     def _stop_motion(self) -> None:
         if self._clock_binding is not None:
             self._clock_binding.set_active(False)
-        if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
-            self._anim.stop()
+        safe_stop_animation(self._anim)
 
     def _sync_motion_state(self) -> None:
         clk = window_frame_clock(self)
@@ -2604,7 +2504,7 @@ class LoadingPulseBar(QWidget):
         if guard is not None:
             try:
                 guard.close()
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
         if self._clock_binding is not None:
             self._clock_binding.close()
@@ -2702,6 +2602,11 @@ class CollapsibleSection(QWidget):
             h = max(40, self._content.sizeHint().height())
 
         if not animate or not motion_enabled(self):
+            store = getattr(self, "_og_prop_anims", None)
+            if isinstance(store, dict):
+                prev = store.pop(b"maximumHeight", None)
+                if prev is not None:
+                    safe_stop_animation(prev, delete_later=True, cancel_attr="_og_cancelled")
             if target_exp:
                 self._content.show()
                 self.setMaximumHeight(16777215)
@@ -2793,17 +2698,8 @@ class DialogRevealFilter(QObject):
             if isinstance(store, dict):
                 anim = store.pop(b"windowOpacity", None)
                 if anim is not None:
-                    try:
-                        setattr(anim, "_og_cancelled", True)
-                    except Exception:
-                        pass
-                    if _qt_valid(anim):
-                        try:
-                            anim.stop()
-                            anim.deleteLater()
-                        except Exception:
-                            pass
-            if _qt_valid(target) and target.windowOpacity() < 0.99:
+                    safe_stop_animation(anim, delete_later=True, cancel_attr="_og_cancelled")
+            if is_alive_qobject(target) and target.windowOpacity() < 0.99:
                 target.setWindowOpacity(1.0)
         return False
 
@@ -2844,7 +2740,7 @@ def paint_console_hover(
         tok_col = studio_theme.color("console_rim")
         if tok_col.isValid():
             rim_col = tok_col
-    except Exception:
+    except (KeyError, AttributeError, RuntimeError, TypeError, ValueError):
         pass
     rad = max(2.0, min(float(radius), r.width() * 0.5, r.height() * 0.5))
 
@@ -2946,19 +2842,19 @@ class ConsoleHoverController(QObject):
             max_settle_sec=MOTION_SPRING_MAX_SETTLE_SEC,
         )
         self._binding = _ClockBinding(widget, self._on_frame_tick)
+        if not is_alive_qobject(widget):
+            self._closed = True
+            return
         widget.setAttribute(Qt.WA_Hover, True)
-        widget.installEventFilter(self)
-        try:
-            ctrl_ref = weakref.ref(self)
+        _safe_install_event_filter(widget, self)
+        ctrl_ref = weakref.ref(self)
 
-            def _on_widget_destroyed(*_args) -> None:
-                ctrl = ctrl_ref()
-                if ctrl is not None:
-                    ctrl.close()
+        def _on_widget_destroyed(*_args) -> None:
+            ctrl = ctrl_ref()
+            if ctrl is not None:
+                ctrl.close()
 
-            widget.destroyed.connect(_on_widget_destroyed)
-        except Exception:
-            pass
+        _safe_connect_destroyed(widget, _on_widget_destroyed)
 
     @property
     def hover_t(self) -> float:
@@ -3053,26 +2949,26 @@ class ConsoleHoverController(QObject):
         self._spring.settled = True
         self._last_ts = None
         self._binding.set_active(False)
-        if callable(self._on_update) and _qt_valid(self._widget):
+        if callable(self._on_update) and is_alive_qobject(self._widget):
             try:
                 self._on_update(0.0)
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
 
     def _notify(self) -> None:
-        if not _qt_valid(self._widget):
+        if not is_alive_qobject(self._widget):
             self.close()
             return
         if callable(self._on_update):
             try:
                 self._on_update(self.hover_t)
-            except Exception:
+            except (RuntimeError, TypeError):
                 pass
-        if _qt_valid(self._widget):
+        if is_alive_qobject(self._widget):
             try:
                 self._widget.update()
-            except Exception:
-                pass
+            except RuntimeError:
+                self.close()
 
     def set_hover_state(
         self,
@@ -3169,11 +3065,7 @@ class ConsoleHoverController(QObject):
         if self._closed:
             return
         self._closed = True
-        if _qt_valid(self._widget) and _qt_valid(self):
-            try:
-                self._widget.removeEventFilter(self)
-            except Exception:
-                pass
+        _safe_remove_event_filter(self._widget, self)
         self._binding.set_active(False)
         self._binding.close()
 

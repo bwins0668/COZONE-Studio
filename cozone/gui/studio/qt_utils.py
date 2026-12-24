@@ -6,7 +6,7 @@ import sys
 from typing import Any
 import warnings
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSize, Qt
+from PySide6.QtCore import QAbstractAnimation, QCoreApplication, QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import QLabel, QLayout, QStyle, QStyleOption, QWidget
 
@@ -31,13 +31,29 @@ __all__ = [
     "ElidedLabel",
     "clear_layout_safely",
     "fmt_bytes",
+    "is_alive_qobject",
     "is_qt_valid",
     "retire_layout_widget",
     "safe_disconnect",
+    "safe_stop_animation",
+    "safe_stop_timer",
     "wcag_contrast",
     "wcag_ensure_contrast",
     "wcag_rel_luminance",
 ]
+
+
+def is_alive_qobject(obj: Any) -> bool:
+    """Return True iff ``obj`` is a live ``QObject`` whose C++ instance has not been deleted."""
+    if not isinstance(obj, QObject):
+        return False
+    if _shiboken6 is not None:
+        return bool(_shiboken6.isValid(obj))
+    try:
+        obj.objectName()
+        return True
+    except RuntimeError:
+        return False
 
 
 def is_qt_valid(obj: Any) -> bool:
@@ -59,11 +75,74 @@ def safe_disconnect(signal: Any, slot: Any | None = None) -> bool:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            if slot is None:
-                signal.disconnect()
-            else:
-                signal.disconnect(slot)
-        return True
+            res = signal.disconnect() if slot is None else signal.disconnect(slot)
+        return True if res is None else bool(res)
+    except (RuntimeError, TypeError, AttributeError):
+        return False
+
+
+def safe_stop_timer(
+    timer: Any,
+    *,
+    delete_later: bool = False,
+    cancel_attr: str | None = None,
+) -> bool:
+    """Safely stop a live ``QTimer`` (optionally setting ``cancel_attr`` and calling ``deleteLater``).
+
+    Returns True when an active timer was stopped, False when ``timer`` is None,
+    deleted, or already inactive.
+    """
+    if timer is None:
+        return False
+    if cancel_attr:
+        try:
+            setattr(timer, cancel_attr, True)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+    if not is_alive_qobject(timer):
+        return False
+    try:
+        is_active = getattr(timer, "isActive", None)
+        was_active = bool(is_active()) if callable(is_active) else False
+        if was_active:
+            timer.stop()
+        if delete_later:
+            timer.deleteLater()
+        return was_active
+    except (RuntimeError, TypeError, AttributeError):
+        return False
+
+
+def safe_stop_animation(
+    anim: Any,
+    *,
+    delete_later: bool = False,
+    cancel_attr: str | None = None,
+) -> bool:
+    """Safely stop a live ``QAbstractAnimation`` (optionally setting ``cancel_attr`` and calling ``deleteLater``).
+
+    Returns True when a running or paused animation was stopped, False when ``anim``
+    is None, deleted, or already stopped.
+    """
+    if anim is None:
+        return False
+    if cancel_attr:
+        try:
+            setattr(anim, cancel_attr, True)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+    if not is_alive_qobject(anim):
+        return False
+    try:
+        state_fn = getattr(anim, "state", None)
+        was_active = bool(
+            callable(state_fn) and state_fn() != QAbstractAnimation.State.Stopped
+        )
+        if was_active:
+            anim.stop()
+        if delete_later:
+            anim.deleteLater()
+        return was_active
     except (RuntimeError, TypeError, AttributeError):
         return False
 
