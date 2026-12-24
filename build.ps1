@@ -327,15 +327,26 @@ function Invoke-PyInstaller([string]$dist, [string]$work) {
     }
     $pythonBase = $pythonBase.Trim()
     $savedPath = $env:PATH
+    $savedPyzLevel = $env:PYINSTALLER_ZLIB_COMPRESSION_LEVEL
     try {
         # PyInstaller searches PATH for DLLs. Editor runtimes, Git and other apps can supply unrelated copies
         # (including api-ms-win-* shims) which must never enter a release. The spec still rejects foreign binaries.
         $env:PATH = @([IO.Path]::GetFullPath((Split-Path -Parent $py)), $pythonBase,
                       (Join-Path $pythonBase "DLLs"), (Join-Path $env:SystemRoot "System32"), $env:SystemRoot) -join ";"
+        # Store PYZ entries at zlib level 0 so Inno Setup's LZMA2 Ultra64 64 MB solid dictionary compresses all
+        # bytecode jointly (~10+ MB smaller Setup EXE and zero inflate overhead at runtime).
+        if ([string]::IsNullOrWhiteSpace($env:PYINSTALLER_ZLIB_COMPRESSION_LEVEL)) {
+            $env:PYINSTALLER_ZLIB_COMPRESSION_LEVEL = "0"
+        }
         & $py -m PyInstaller COZONE.spec --noconfirm --clean --distpath $dist --workpath $work
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $dist" }
     } finally {
         $env:PATH = $savedPath
+        if ($null -eq $savedPyzLevel) {
+            Remove-Item Env:PYINSTALLER_ZLIB_COMPRESSION_LEVEL -ErrorAction SilentlyContinue
+        } else {
+            $env:PYINSTALLER_ZLIB_COMPRESSION_LEVEL = $savedPyzLevel
+        }
     }
 }
 
