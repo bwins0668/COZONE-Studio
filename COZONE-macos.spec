@@ -45,7 +45,7 @@ COLLECT_NAME = "COZONE-Lite" if LITE else "COZONE"
 # ---- Generate Apple .icns icon in PyInstaller workpath from assets/cozone.png
 _icns_path = write_icns(HERE / "assets" / "cozone.png", Path(workpath) / "cozone.icns")  # noqa: F821
 
-# ---- Variant-gated BT & retired legacy pre-Studio UI modules (exact 25-module sync with COZONE.spec)
+# ---- Variant-gated BT & retired legacy pre-Studio UI modules (exact 27-module sync with COZONE.spec)
 RETIRED_UI_MODULES = (
     "cozone.gui.main_window",
     "cozone.gui.mw_bulk",
@@ -72,13 +72,19 @@ RETIRED_UI_MODULES = (
     "cozone.gui.subscription_update_dialog",
     "cozone.gui.subscriptions_dialog",
     "cozone.gui.workspace_shell",
+    "cozone.gui.capture_guide",
+    "cozone.gui.input_controller",
 )
-# Verified unreachable dead modules (exact sync with COZONE.spec).
+# Verified unreachable dead modules (exact 12-module sync with COZONE.spec).
 DEAD_RUNTIME_MODULES = (
     "cozone.core.shuge_provider",
     "cozone.core.run_summary",
     "cozone.core.subscription_updates",
     "cozone.core.onboarding",
+    "cozone.core.podcast_rss",
+    "cozone.core.site_session_base",
+    "cozone.engines.secp256k1",
+    "cozone.db_module",
     "cozone.gui.media_capabilities_dialog",
     "cozone.gui.cookie_dialog",
     "cozone.gui.collection_table_model",

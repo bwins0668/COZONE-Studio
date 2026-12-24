@@ -239,7 +239,7 @@ def test_cozone_macos_spec_retired_ui_modules_sync_with_win_spec():
     win_spec = REPO_ROOT / "COZONE.spec"
     macos_retired = _extract_tuple(MACOS_SPEC_PATH, "RETIRED_UI_MODULES")
     win_retired = _extract_tuple(win_spec, "RETIRED_UI_MODULES")
-    assert len(macos_retired) == 25
+    assert len(macos_retired) == 27
     assert "cozone.gui.ui" not in macos_retired
     assert macos_retired == win_retired
     for mod in macos_retired:
@@ -251,7 +251,8 @@ def test_cozone_macos_spec_retired_ui_modules_sync_with_win_spec():
     assert macos_dead == win_dead
     for mod in macos_dead:
         mod_file = REPO_ROOT / (mod.replace(".", "/") + ".py")
-        assert mod_file.is_file(), f"Dead module {mod} missing in source repo"
+        pkg_init = REPO_ROOT / mod.replace(".", "/") / "__init__.py"
+        assert mod_file.is_file() or pkg_init.is_file(), f"Dead module {mod} missing in source repo"
 
     macos_dev = _extract_tuple(MACOS_SPEC_PATH, "DEV_TOOL_EXCLUDES")
     win_dev = _extract_tuple(win_spec, "DEV_TOOL_EXCLUDES")

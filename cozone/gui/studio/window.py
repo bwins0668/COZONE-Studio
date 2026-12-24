@@ -1646,9 +1646,54 @@ class StudioWindow(QMainWindow):
                 pg.open_accounts_requested.connect(self.open_accounts)
             if hasattr(pg, "submitted"):
                 pg.submitted.connect(lambda: (self.switch_workspace("grab"), self.switch_page("transfers")))
+            if hasattr(pg, "_sig_summary_update"):
+                pg._sig_summary_update.connect(self._on_music_download_summary_updated)
             self.stack.addWidget(pg)
             self.page_music = pg
         return self.page_music
+
+    def _on_music_download_summary_updated(self, summary: object) -> None:
+        if self._shut or summary is None:
+            return
+        active = int(getattr(summary, "active", 0) or 0)
+        queued = int(getattr(summary, "queued", 0) or 0)
+        done = int(getattr(summary, "done", 0) or 0) + int(getattr(summary, "skipped", 0) or 0)
+        failed = int(getattr(summary, "failed", 0) or 0)
+        speed_bps = float(getattr(summary, "total_speed_bps", 0.0) or 0.0)
+        recent_title = ""
+        quality_label = ""
+        pm = self.page_music
+        if pm is not None:
+            hist_store = getattr(pm, "_history_store", None)
+            if hist_store is not None and hasattr(hist_store, "entries"):
+                try:
+                    entries = hist_store.entries()
+                    if entries:
+                        top = entries[0]
+                        recent_title = str(getattr(top, "title", "") or "")
+                        quality_label = str(getattr(top, "quality", "") or "")
+                except (AttributeError, IndexError, RuntimeError):
+                    pass
+        if hasattr(self, "omnibar") and hasattr(self.omnibar, "set_music_download_queue"):
+            self.omnibar.set_music_download_queue(
+                active=active,
+                queued=queued,
+                done=done,
+                failed=failed,
+                speed_bps=speed_bps,
+                recent_title=recent_title,
+                quality_label=quality_label,
+            )
+        if self._mini_pill is not None and hasattr(self._mini_pill, "set_music_download_hint"):
+            self._mini_pill.set_music_download_hint(
+                active=active,
+                queued=queued,
+                done=done,
+                failed=failed,
+                speed_bps=speed_bps,
+                recent_title=recent_title,
+                quality_label=quality_label,
+            )
 
     def _is_pip_keeping(self, ws_id: str) -> bool:
         return bool(
@@ -4144,6 +4189,12 @@ class StudioWindow(QMainWindow):
             avg_pct=avg_pct,
             paused=bool(self.sched.paused),
         )
+        pm = self.page_music
+        if pm is not None and hasattr(pm, "_queue") and hasattr(pm._queue, "summary"):
+            try:
+                self._on_music_download_summary_updated(pm._queue.summary())
+            except (AttributeError, RuntimeError):
+                pass
 
     def _cycle_theme(self) -> None:
         order = ("obsidian", "alabaster")

@@ -2058,12 +2058,16 @@ class MusicHubPage(QWidget):
             for key, val in optional_map.items():
                 if accepts_var_kw or key in params:
                     kwargs[key] = val
-            # Alternate alias support if core adopts write_lrc_sidecar / write_lrc naming
+            # Alternate alias support for C06 (lrc_sidecar / fetch_lyrics) and legacy mocks
             if not accepts_var_kw:
-                if "write_lrc_sidecar" in params and "save_lrc_sidecar" not in kwargs:
+                if "lrc_sidecar" in params and "save_lrc_sidecar" not in kwargs:
+                    kwargs["lrc_sidecar"] = bool(save_lrc_sidecar)
+                elif "write_lrc_sidecar" in params and "save_lrc_sidecar" not in kwargs:
                     kwargs["write_lrc_sidecar"] = bool(save_lrc_sidecar)
                 elif "write_lrc" in params and "save_lrc_sidecar" not in kwargs:
                     kwargs["write_lrc"] = bool(save_lrc_sidecar)
+                if "fetch_lyrics" in params and (bool(save_lrc_sidecar) or bool(embed_lyrics)):
+                    kwargs["fetch_lyrics"] = True
         except (TypeError, ValueError):
             pass
         return kwargs

@@ -1424,7 +1424,10 @@ class CinemaHubPage(QWidget):
             win.hide_for_navigation()
         self.set_section("cinema_discover")
         self._refresh_continue_bar()
-        self._refresh_watchlist_views(refresh_continue_bar=False)
+        try:
+            self._refresh_watchlist_views(refresh_continue_bar=False)
+        except TypeError:
+            self._refresh_watchlist_views()
         self._sync_watch_placeholder()
         if prev_key:
             self._schedule_grid_repaint(item_key=prev_key)
@@ -1444,7 +1447,10 @@ class CinemaHubPage(QWidget):
         if not self._is_pip_active():
             self.stop_and_cancel_playback()
         self._refresh_continue_bar()
-        self._refresh_watchlist_views(refresh_continue_bar=False)
+        try:
+            self._refresh_watchlist_views(refresh_continue_bar=False)
+        except TypeError:
+            self._refresh_watchlist_views()
         self._sync_watch_placeholder()
         if prev_key:
             self._schedule_grid_repaint(item_key=prev_key)
@@ -5414,10 +5420,12 @@ class CinemaHubPage(QWidget):
         for w in list(self._active_workers):
             release(w)
         self._active_workers.clear()
-        try:
-            self._poster_pool.shutdown(wait=False, cancel_futures=True)
-        except (RuntimeError, OSError) as exc:
-            _log.debug("poster pool shutdown failed: %s", exc)
+        pool_shutdown = getattr(self._poster_pool, "shutdown", None)
+        if callable(pool_shutdown):
+            try:
+                pool_shutdown(wait=False, cancel_futures=True)
+            except (RuntimeError, OSError) as exc:
+                _log.debug("poster pool shutdown failed: %s", exc)
         lock = getattr(self, "_poster_sessions_lock", None)
         if lock is not None:
             with lock:

@@ -506,6 +506,7 @@ def test_vhub_section_toolbar_context_menu_local_playback_and_cleanup(
         actions = {a.text(): a for a in menu.actions() if not a.isSeparator()}
         assert set(actions.keys()) == {
             "在线播放",
+            "切换备用源",
             "播放本地缓存",
             "缓存到本地",
             "选择目录并缓存…",

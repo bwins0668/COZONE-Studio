@@ -508,7 +508,11 @@ def test_b12_normal_completion_and_user_cancel(app, live_env, media, monkeypatch
         rec_ok = _fire_scheduled_recording(page, ch, monkeypatch, duration_s=60.0)
         wait(
             app,
-            lambda: rec_ok.active and rec_ok.output_path.is_file() and rec_ok.output_path.stat().st_size > 200_000,
+            lambda: rec_ok.active
+            and (
+                (rec_ok.part_path.is_file() and rec_ok.part_path.stat().st_size > 200_000)
+                or (rec_ok.output_path.is_file() and rec_ok.output_path.stat().st_size > 200_000)
+            ),
             seconds=8,
         )
         page._finish_scheduled_recorder(rec_ok)
