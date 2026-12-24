@@ -9,12 +9,13 @@ zero embedded browser overhead.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
+import math
 import re
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 from . import live_catalog
 
@@ -36,6 +37,14 @@ _YT_SLUG_RE = re.compile(r"^[A-Za-z0-9._%-]{1,128}$")
 _LIVE_CACHE_TTL_SEC = 300.0
 _OFFLINE_CACHE_TTL_SEC = 60.0
 _CACHE_MAX_ITEMS = 128
+
+DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC = 300.0
+_MIN_VALID_EPOCH_SEC = 1_000_000_000.0
+_MAX_VALID_EPOCH_SEC = 10_000_000_000.0
+_MIN_VALID_EPOCH_MS = 1_000_000_000_000.0
+_MAX_VALID_EPOCH_MS = 10_000_000_000_000.0
+_EPOCH_DIGITS_RE = re.compile(r"^\d{9,13}(?:\.\d+)?$")
+_EXPIRE_SEGMENT_RE = re.compile(r"^(expire|expires)[=:](\d{9,13}(?:\.\d+)?)$", re.IGNORECASE)
 
 _OFFLINE_MARKERS = (
     "this live event will begin",
@@ -64,6 +73,19 @@ class YouTubeLiveResolveResult:
     offline: bool = False
     error: str = ""
     headers: dict[str, str] | None = None
+    expires_at: float | None = None
+
+    def needs_refresh(
+        self,
+        *,
+        margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+        now: float | None = None,
+    ) -> bool:
+        if self.hls_url:
+            return needs_proactive_refresh(self.hls_url, margin_seconds=margin_seconds, now=now)
+        if self.expires_at is not None and math.isfinite(self.expires_at):
+            return _coerce_now(now) >= (self.expires_at - _coerce_margin(margin_seconds))
+        return False
 
 
 _CACHE_LOCK = threading.Lock()
@@ -155,6 +177,160 @@ def is_youtube_live_embed_url(url: str) -> bool:
     return is_youtube_live_url(url)
 
 
+def _coerce_now(now: float | None) -> float:
+    if now is None:
+        return time.time()
+    try:
+        val = float(now)
+    except (TypeError, ValueError, OverflowError):
+        return time.time()
+    return val if math.isfinite(val) else time.time()
+
+
+def _coerce_margin(margin_seconds: float) -> float:
+    try:
+        val = float(margin_seconds)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC
+    if not math.isfinite(val):
+        return DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC
+    return max(0.0, val)
+
+
+def _parse_epoch_token(raw: str) -> float | None:
+    text = str(raw or "").strip()
+    if not text or not _EPOCH_DIGITS_RE.fullmatch(text):
+        return None
+    try:
+        val = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val):
+        return None
+    if _MIN_VALID_EPOCH_SEC <= val <= _MAX_VALID_EPOCH_SEC:
+        return val
+    if _MIN_VALID_EPOCH_MS <= val <= _MAX_VALID_EPOCH_MS:
+        return val / 1000.0
+    return None
+
+
+def _extract_epoch_from_path_segments(segments: list[str]) -> float | None:
+    fallback_expires: float | None = None
+    count = len(segments)
+    for idx, seg in enumerate(segments):
+        low = seg.lower()
+        if low in {"expire", "expires"} and idx + 1 < count:
+            parsed = _parse_epoch_token(segments[idx + 1])
+            if parsed is not None:
+                if low == "expire":
+                    return parsed
+                if fallback_expires is None:
+                    fallback_expires = parsed
+        for part in seg.split(";"):
+            match = _EXPIRE_SEGMENT_RE.fullmatch(part.strip())
+            if match:
+                parsed = _parse_epoch_token(match.group(2))
+                if parsed is not None:
+                    if match.group(1).lower() == "expire":
+                        return parsed
+                    if fallback_expires is None:
+                        fallback_expires = parsed
+    return fallback_expires
+
+
+def extract_hls_expiry_epoch(url: str) -> float | None:
+    """Parse Unix epoch expiry (seconds) from ``expire`` query or ``/expire/<ts>/`` path parameters.
+
+    Supports standard YouTube / googlevideo HLS manifest URLs (both query parameters such as
+    ``?expire=1760000000`` and path parameters such as ``/expire/1760000000/``) as well as
+    ``expires`` query/path parameters. Returns ``None`` when no valid Unix epoch is present.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        sp = urlsplit(raw)
+    except ValueError:
+        return None
+    if sp.scheme.lower() not in {"http", "https"} or not sp.hostname:
+        return None
+
+    # 1. Query string parameters (?expire=176... or ?expires=176...)
+    fallback_query: float | None = None
+    if sp.query:
+        for key, value in parse_qsl(sp.query, keep_blank_values=False):
+            low = key.strip().lower()
+            if low not in {"expire", "expires"}:
+                continue
+            parsed = _parse_epoch_token(value)
+            if parsed is not None:
+                if low == "expire":
+                    return parsed
+                if fallback_query is None:
+                    fallback_query = parsed
+
+    # 2. Path segments (/expire/176.../ or /expire=176.../)
+    if sp.path:
+        raw_segments = [unquote(seg) for seg in sp.path.split("/") if seg]
+        found = _extract_epoch_from_path_segments(raw_segments)
+        if found is not None:
+            return found
+        # Fallback for percent-encoded slashes (%2Fexpire%2F176...%2F)
+        decoded_path = unquote(sp.path)
+        if decoded_path != sp.path:
+            decoded_segments = [seg for seg in decoded_path.split("/") if seg]
+            found = _extract_epoch_from_path_segments(decoded_segments)
+            if found is not None:
+                return found
+
+    return fallback_query
+
+
+def seconds_until_hls_expiry(url: str, *, now: float | None = None) -> float | None:
+    """Return remaining seconds until *url*'s embedded expiry epoch, or ``None`` if absent."""
+    expiry = extract_hls_expiry_epoch(url)
+    if expiry is None:
+        return None
+    return expiry - _coerce_now(now)
+
+
+def needs_proactive_refresh(
+    url: str,
+    *,
+    margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+    now: float | None = None,
+) -> bool:
+    """Return True when *url* has an expiry epoch within *margin_seconds* (default 5 min) of *now*."""
+    expiry = extract_hls_expiry_epoch(url)
+    if expiry is None:
+        return False
+    current = _coerce_now(now)
+    margin = _coerce_margin(margin_seconds)
+    return current >= (expiry - margin)
+
+
+def next_proactive_refresh_delay(
+    url: str,
+    *,
+    margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+    now: float | None = None,
+    min_delay_seconds: float = 0.0,
+) -> float | None:
+    """Return seconds to wait before proactively refreshing *url*, or ``None`` if *url* has no expiry."""
+    expiry = extract_hls_expiry_epoch(url)
+    if expiry is None:
+        return None
+    current = _coerce_now(now)
+    margin = _coerce_margin(margin_seconds)
+    try:
+        floor = max(0.0, float(min_delay_seconds))
+    except (TypeError, ValueError, OverflowError):
+        floor = 0.0
+    if not math.isfinite(floor):
+        floor = 0.0
+    return max(floor, (expiry - margin) - current)
+
+
 def _js_runtime_ydl_opts() -> dict:
     """Merge COZONE's bundled JS-runtime yt-dlp options when deno is present; degrade gracefully otherwise."""
     try:
@@ -187,14 +363,24 @@ def clear_youtube_resolve_cache() -> None:
         _CACHE.clear()
 
 
-def _cache_get(key: tuple[str, str]) -> YouTubeLiveResolveResult | None:
-    now = time.monotonic()
+def _cache_get(
+    key: tuple[str, str],
+    *,
+    margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+    now: float | None = None,
+) -> YouTubeLiveResolveResult | None:
+    now_mono = time.monotonic()
     with _CACHE_LOCK:
         entry = _CACHE.get(key)
         if entry is None:
             return None
         expires_at, res = entry
-        if now >= expires_at:
+        if now_mono >= expires_at:
+            _CACHE.pop(key, None)
+            return None
+        if res.ok and res.hls_url and needs_proactive_refresh(
+            res.hls_url, margin_seconds=margin_seconds, now=now
+        ):
             _CACHE.pop(key, None)
             return None
         _CACHE.move_to_end(key)
@@ -202,7 +388,18 @@ def _cache_get(key: tuple[str, str]) -> YouTubeLiveResolveResult | None:
 
 
 def _cache_put(key: tuple[str, str], res: YouTubeLiveResolveResult, ttl: float) -> None:
-    expires_at = time.monotonic() + max(5.0, float(ttl))
+    eff_ttl = float(ttl)
+    if res.ok and res.hls_url:
+        until_refresh = next_proactive_refresh_delay(
+            res.hls_url, margin_seconds=DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC
+        )
+        if until_refresh is not None:
+            if until_refresh <= 0.0:
+                with _CACHE_LOCK:
+                    _CACHE.pop(key, None)
+                return
+            eff_ttl = min(eff_ttl, until_refresh)
+    expires_at = time.monotonic() + max(5.0, eff_ttl)
     with _CACHE_LOCK:
         _CACHE[key] = (expires_at, res)
         _CACHE.move_to_end(key)
@@ -377,7 +574,256 @@ def resolve_youtube_live_hls(
         offline=False,
         error="",
         headers=headers or None,
+        expires_at=extract_hls_expiry_epoch(hls_url),
     )
     if use_cache:
         _cache_put(cache_key, res, _LIVE_CACHE_TTL_SEC)
+    else:
+        with _CACHE_LOCK:
+            had_stale = cache_key in _CACHE
+        if had_stale:
+            _cache_put(cache_key, res, _LIVE_CACHE_TTL_SEC)
     return res
+
+
+def refresh_youtube_live_hls_if_needed(
+    source_url: str,
+    current_hls_url: str,
+    *,
+    margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+    now: float | None = None,
+    proxy: str | None = None,
+    timeout_sec: float = 10.0,
+    cancel=None,
+    resolver=None,
+) -> YouTubeLiveResolveResult | None:
+    """Proactively re-resolve *source_url* when *current_hls_url* is within *margin_seconds* of expiry.
+
+    Returns ``None`` when *current_hls_url* is still fresh (zero upstream requests).
+    Returns a fresh :class:`YouTubeLiveResolveResult` (bypassing stale cache) when refresh is needed.
+    """
+    current = str(current_hls_url or "").strip()
+    if current and not needs_proactive_refresh(current, margin_seconds=margin_seconds, now=now):
+        return None
+    if _is_cancelled(cancel):
+        return YouTubeLiveResolveResult(
+            ok=False,
+            video_id=extract_youtube_video_id(source_url),
+            error="已取消解析",
+        )
+    if resolver is None:
+        return resolve_youtube_live_hls(
+            source_url,
+            proxy=proxy,
+            timeout_sec=timeout_sec,
+            cancel=cancel,
+            use_cache=False,
+        )
+    res = resolver(
+        source_url,
+        proxy=proxy,
+        timeout_sec=timeout_sec,
+        cancel=cancel,
+        use_cache=False,
+    )
+    if isinstance(res, YouTubeLiveResolveResult) and res.ok and res.hls_url:
+        try:
+            live_catalog.validate_public_http_url(res.hls_url, resolve_dns=False)
+        except live_catalog.PublicHTTPURLError:
+            return YouTubeLiveResolveResult(
+                ok=False,
+                video_id=res.video_id or extract_youtube_video_id(source_url),
+                title=res.title,
+                error="直播流地址未通过安全校验",
+            )
+        if res.expires_at is None:
+            parsed_exp = extract_hls_expiry_epoch(res.hls_url)
+            if parsed_exp is not None:
+                res = replace(res, expires_at=parsed_exp)
+    return res
+
+
+proactive_refresh_youtube_live_hls = refresh_youtube_live_hls_if_needed
+
+
+class YouTubeHlsProactiveRefresher:
+    """Schedules and executes proactive pre-expiry HLS URL refreshes for long-running webcam playback."""
+
+    def __init__(
+        self,
+        source_url: str,
+        current_hls_url: str = "",
+        *,
+        margin_seconds: float = DEFAULT_PROACTIVE_REFRESH_MARGIN_SEC,
+        proxy: str | None = None,
+        timeout_sec: float = 10.0,
+        resolver=None,
+        min_reschedule_sec: float = 5.0,
+    ) -> None:
+        self._source_url = str(source_url or "").strip()
+        self._current_hls_url = str(current_hls_url or "").strip()
+        self._margin_seconds = _coerce_margin(margin_seconds)
+        self._proxy = proxy
+        self._timeout_sec = float(timeout_sec)
+        self._resolver = resolver
+        self._min_reschedule_sec = max(0.05, float(min_reschedule_sec))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._timer: threading.Timer | None = None
+        self._refresh_count = 0
+        self._last_error = ""
+
+    @property
+    def source_url(self) -> str:
+        return self._source_url
+
+    @property
+    def current_hls_url(self) -> str:
+        with self._lock:
+            return self._current_hls_url
+
+    @property
+    def current_expiry_epoch(self) -> float | None:
+        return extract_hls_expiry_epoch(self.current_hls_url)
+
+    @property
+    def refresh_count(self) -> int:
+        with self._lock:
+            return self._refresh_count
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    def update_hls_url(self, hls_url: str) -> float | None:
+        cleaned = str(hls_url or "").strip()
+        with self._lock:
+            self._current_hls_url = cleaned
+        return extract_hls_expiry_epoch(cleaned)
+
+    def needs_refresh(self, *, now: float | None = None) -> bool:
+        url = self.current_hls_url
+        if not url:
+            return False
+        return needs_proactive_refresh(url, margin_seconds=self._margin_seconds, now=now)
+
+    def seconds_until_refresh(self, *, now: float | None = None) -> float | None:
+        url = self.current_hls_url
+        if not url:
+            return None
+        return next_proactive_refresh_delay(url, margin_seconds=self._margin_seconds, now=now)
+
+    def refresh_if_needed(
+        self,
+        *,
+        now: float | None = None,
+        force: bool = False,
+    ) -> YouTubeLiveResolveResult | None:
+        if self._stop_event.is_set():
+            return None
+        current = self.current_hls_url
+        if not force and current and not needs_proactive_refresh(
+            current, margin_seconds=self._margin_seconds, now=now
+        ):
+            return None
+        res = refresh_youtube_live_hls_if_needed(
+            self._source_url,
+            "" if force else current,
+            margin_seconds=self._margin_seconds,
+            now=now,
+            proxy=self._proxy,
+            timeout_sec=self._timeout_sec,
+            cancel=self._stop_event,
+            resolver=self._resolver,
+        )
+        if res is None:
+            return None
+        with self._lock:
+            if self._stop_event.is_set():
+                return res
+            if res.ok and res.hls_url:
+                self._current_hls_url = res.hls_url
+                self._refresh_count += 1
+                self._last_error = ""
+            else:
+                self._last_error = str(res.error or "")
+        return res
+
+    def start(
+        self,
+        on_refreshed=None,
+        on_error=None,
+        *,
+        now_fn=time.time,
+    ) -> bool:
+        """Arm a daemon timer to refresh the HLS manifest ``margin_seconds`` before expiry."""
+        with self._lock:
+            if self._stop_event.is_set():
+                return False
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            delay = next_proactive_refresh_delay(
+                self._current_hls_url,
+                margin_seconds=self._margin_seconds,
+                now=now_fn(),
+            )
+            if delay is None:
+                return False
+            timer = threading.Timer(
+                delay,
+                self._on_timer,
+                args=(on_refreshed, on_error, now_fn),
+            )
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+            return True
+
+    def _on_timer(self, on_refreshed, on_error, now_fn) -> None:
+        if self._stop_event.is_set():
+            return
+        res = self.refresh_if_needed(now=now_fn())
+        if res is None or self._stop_event.is_set():
+            return
+        if res.ok and res.hls_url:
+            if callable(on_refreshed):
+                try:
+                    on_refreshed(res)
+                except Exception:
+                    _LOG.debug("Proactive HLS refresh callback failed", exc_info=True)
+            if not self._stop_event.is_set():
+                with self._lock:
+                    next_delay = next_proactive_refresh_delay(
+                        self._current_hls_url,
+                        margin_seconds=self._margin_seconds,
+                        now=now_fn(),
+                        min_delay_seconds=self._min_reschedule_sec,
+                    )
+                    if next_delay is not None and not self._stop_event.is_set():
+                        timer = threading.Timer(
+                            next_delay,
+                            self._on_timer,
+                            args=(on_refreshed, on_error, now_fn),
+                        )
+                        timer.daemon = True
+                        self._timer = timer
+                        timer.start()
+        elif callable(on_error):
+            try:
+                on_error(res)
+            except Exception:
+                _LOG.debug("Proactive HLS refresh error callback failed", exc_info=True)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            timer = self._timer
+            self._timer = None
+        if timer is not None:
+            timer.cancel()

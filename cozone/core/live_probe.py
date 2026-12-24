@@ -4,7 +4,8 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import inspect
 import re
 import threading
 import time
@@ -12,7 +13,13 @@ from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit
 
 from .aggregation_http import fetch_document
-from .live_catalog import LiveChannel
+from .live_catalog import (
+    LiveChannel,
+    PublicHTTPURLError,
+    filter_active_category_channels,
+    rank_channels_by_health,
+    validate_public_http_url,
+)
 from .live_health import LiveHealth, LiveHealthStatus, LiveHealthStore, classify_live_failure
 from .media_transport import _payload_mime
 
@@ -22,6 +29,7 @@ _PROBE_SESSIONS: OrderedDict[str, object] = OrderedDict()
 _FAST_MEDIA_PREFIX_BYTES = 8192
 
 MAX_PROBE_CHANNELS = 80
+ACTIVE_CATEGORY_PROBE_WORKERS = 8
 PROBE_POOL_CONNECTIONS = 24
 PROBE_POOL_MAXSIZE = 24
 MAX_CACHED_PROBE_SESSIONS = 4
@@ -81,24 +89,76 @@ class LiveProbeResult:
         )
 
 
+class ProbeCancelToken:
+    """Thread-safe cancellation token accepted by probe_channel, probe_channels, and probe_active_category."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._event.wait(timeout)
+
+    def __call__(self) -> bool:
+        return self._event.is_set()
+
+
+@dataclass(frozen=True)
+class ActiveCategoryProbeReport:
+    category: str
+    results: tuple[LiveProbeResult, ...]
+    ranked_channels: tuple[LiveChannel, ...]
+    cancelled: bool = False
+    persisted: bool = False
+    skipped_ssrf_keys: tuple[str, ...] = ()
+    probed_count: int = 0
+    reachable_count: int = 0
+    failed_count: int = 0
+
+
 def _cancelled(cancel) -> bool:
     if cancel is None:
         return False
     try:
-        return bool(cancel())
+        if callable(cancel):
+            return bool(cancel())
+        if hasattr(cancel, "is_set"):
+            return bool(cancel.is_set())
+        if hasattr(cancel, "is_cancelled"):
+            attr = cancel.is_cancelled
+            return bool(attr() if callable(attr) else attr)
+        if hasattr(cancel, "cancelled"):
+            attr = cancel.cancelled
+            return bool(attr() if callable(attr) else attr)
+        return bool(cancel)
     except Exception:
         return True
 
 
-def _http_url(value) -> bool:
+def _validate_public_probe_url(
+    value,
+    *,
+    resolve_dns: bool,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
     try:
-        parsed = urlsplit(str(value or ""))
-        return (
-            parsed.scheme in {"http", "https"} and bool(parsed.hostname)
-            and not parsed.username and not parsed.password
-        )
-    except (TypeError, ValueError):
-        return False
+        validate_public_http_url(str(value or ""), resolve_dns=resolve_dns, deadline=deadline)
+    except PublicHTTPURLError as exc:
+        return False, str(exc) or "URL 不是公开地址"
+    return True, ""
+
+
+def _http_url(value) -> bool:
+    ok, _err = _validate_public_probe_url(value, resolve_dns=False)
+    return ok
 
 
 def _is_hls_url(url) -> bool:
@@ -691,17 +751,22 @@ def _media_segment_uri(text: str) -> str:
     return ""
 
 
-def _hls_probe(channel, url, response, *, timeout, cancel, proxy=None, deadline=None):
+def _hls_probe(channel, url, response, *, timeout, cancel, proxy=None, deadline=None, resolve_dns: bool = False):
     text = _decode_playlist(response)
     if not text.lstrip().startswith("#EXTM3U"):
         return LiveHealthStatus.FAILED, "HLS 清单无效", "", "", 0
     base = getattr(response, "url", "") or url
     media_uri, resolution, codec, bitrate = _master_media_uri(text)
     if media_uri:
+        if _cancelled(cancel):
+            return LiveHealthStatus.FAILED, "已取消检测", "", "", 0
         media_url = urljoin(base, media_uri)
-        if not _http_url(media_url):
-            return LiveHealthStatus.FAILED, "HLS 子清单地址无效", "", "", 0
+        ok_media, media_err = _validate_public_probe_url(media_url, resolve_dns=resolve_dns, deadline=deadline)
+        if not ok_media:
+            return LiveHealthStatus.FAILED, media_err or "HLS 子清单地址无效", "", "", 0
         media_response = _request(media_url, channel, timeout=timeout, cancel=cancel, max_bytes=_PLAYLIST_BYTES, proxy=proxy, deadline=deadline)
+        if _cancelled(cancel):
+            return LiveHealthStatus.FAILED, "已取消检测", "", "", 0
         if _response_status(media_response) != 200:
             status, message = classify_live_failure(_response_status(media_response))
             return status, message, "", "", 0
@@ -714,10 +779,15 @@ def _hls_probe(channel, url, response, *, timeout, cancel, proxy=None, deadline=
     segment_uri = _media_segment_uri(text)
     if not segment_uri:
         return LiveHealthStatus.FAILED, "HLS 清单中没有分片", "", "", 0
+    if _cancelled(cancel):
+        return LiveHealthStatus.FAILED, "已取消检测", resolution, codec, bitrate
     segment_url = urljoin(base, segment_uri)
-    if not _http_url(segment_url):
-        return LiveHealthStatus.FAILED, "HLS 分片地址无效", "", "", 0
+    ok_seg, seg_err = _validate_public_probe_url(segment_url, resolve_dns=resolve_dns, deadline=deadline)
+    if not ok_seg:
+        return LiveHealthStatus.FAILED, seg_err or "HLS 分片地址无效", resolution, codec, bitrate
     segment_response = _request(segment_url, channel, timeout=timeout, cancel=cancel, max_bytes=_PREFIX_BYTES, proxy=proxy, deadline=deadline)
+    if _cancelled(cancel):
+        return LiveHealthStatus.FAILED, "已取消检测", resolution, codec, bitrate
     if _response_status(segment_response) != 200:
         status, message = classify_live_failure(_response_status(segment_response))
         return status, message, resolution, codec, bitrate
@@ -727,17 +797,24 @@ def _hls_probe(channel, url, response, *, timeout, cancel, proxy=None, deadline=
     return LiveHealthStatus.REACHABLE, "", resolution, codec, bitrate
 
 
-def _probe_channel(channel: LiveChannel, *, timeout: float, cancel, proxy=None) -> LiveProbeResult:
+def _probe_channel(
+    channel: LiveChannel,
+    *,
+    timeout: float,
+    cancel,
+    proxy=None,
+    resolve_dns: bool = False,
+) -> LiveProbeResult:
     started = time.monotonic()
     # One hard wall-clock budget shared by the whole master -> variant -> segment chain.
     deadline = started + max(2.5, float(timeout) + 1.5)
     key = str(getattr(channel, "key", "") or "")
 
-    def result(status, message="", resolution="", codec="", bitrate=0):
+    def result(status, message="", resolution="", codec="", bitrate=0, *, measured: bool = True):
         return LiveProbeResult(
             key=key,
             status=status,
-            latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+            latency_ms=max(1, int((time.monotonic() - started) * 1000)) if measured else 0,
             message=message,
             resolution=resolution,
             codec=codec,
@@ -745,25 +822,26 @@ def _probe_channel(channel: LiveChannel, *, timeout: float, cancel, proxy=None) 
         )
 
     if _cancelled(cancel):
-        return result(LiveHealthStatus.FAILED, "已取消检测")
+        return result(LiveHealthStatus.FAILED, "已取消检测", measured=False)
     source_type = str(getattr(channel, "source_type", "") or "").casefold()
     availability = str(getattr(channel, "availability", "") or "").casefold()
     if (
         getattr(channel, "auth_required", False) or source_type in {"auth_required", "needs_auth"}
         or availability in {"needs_auth", "auth_required"}
     ):
-        return result(LiveHealthStatus.AUTH_REQUIRED, "需要登录或鉴权")
+        return result(LiveHealthStatus.AUTH_REQUIRED, "需要登录或鉴权", measured=False)
     if (
         getattr(channel, "premium", False) or source_type in {"protected", "premium"}
         or availability in {"protected", "premium"}
     ):
-        return result(LiveHealthStatus.RESTRICTED, "内容受会员或权限限制")
+        return result(LiveHealthStatus.RESTRICTED, "内容受会员或权限限制", measured=False)
     url = str(getattr(channel, "url", "") or "")
-    if not _http_url(url):
-        return result(LiveHealthStatus.FAILED, "仅支持 HTTP(S) 直播地址")
+    ok_url, url_err = _validate_public_probe_url(url, resolve_dns=resolve_dns, deadline=deadline)
+    if not ok_url:
+        return result(LiveHealthStatus.FAILED, url_err or "URL 不是公开地址", measured=False)
     response = _request(url, channel, timeout=timeout, cancel=cancel, max_bytes=_PLAYLIST_BYTES, proxy=proxy, deadline=deadline)
     if _cancelled(cancel):
-        return result(LiveHealthStatus.FAILED, "已取消检测")
+        return result(LiveHealthStatus.FAILED, "已取消检测", measured=False)
     status = _response_status(response)
     if status != 200:
         failure, message = classify_live_failure(status)
@@ -779,24 +857,49 @@ def _probe_channel(channel: LiveChannel, *, timeout: float, cancel, proxy=None) 
         or body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U")
     )
     if hls:
-        return result(*_hls_probe(channel, url, response, timeout=timeout, cancel=cancel, proxy=proxy, deadline=deadline))
+        return result(
+            *_hls_probe(
+                channel,
+                url,
+                response,
+                timeout=timeout,
+                cancel=cancel,
+                proxy=proxy,
+                deadline=deadline,
+                resolve_dns=resolve_dns,
+            )
+        )
     valid, message = _valid_payload(response)
     if not valid:
         return result(LiveHealthStatus.FAILED, message)
     return result(LiveHealthStatus.REACHABLE)
 
 
-def probe_channel(channel: LiveChannel, *, timeout: float = 3.0, cancel=None, proxy=None) -> LiveProbeResult:
+def probe_channel(
+    channel: LiveChannel,
+    *,
+    timeout: float = 3.0,
+    cancel=None,
+    proxy=None,
+    resolve_dns: bool | None = None,
+) -> LiveProbeResult:
     """Probe headers and a bounded prefix; success never claims media decoding."""
     started = time.monotonic()
     key = str(getattr(channel, "key", "") or "")
+    eff_resolve_dns = (fetch_document is _DEFAULT_FETCH_DOCUMENT) if resolve_dns is None else bool(resolve_dns)
     try:
         timeout = float(timeout)
         if not 0.1 <= timeout <= 120:
             timeout = 3.0
         if _cancelled(cancel):
             raise _ProbeCancelled
-        return _probe_channel(channel, timeout=timeout, cancel=cancel, proxy=proxy)
+        return _probe_channel(
+            channel,
+            timeout=timeout,
+            cancel=cancel,
+            proxy=proxy,
+            resolve_dns=eff_resolve_dns,
+        )
     except _ProbeCancelled:
         status, message = LiveHealthStatus.FAILED, "已取消检测"
     except Exception as error:
@@ -806,7 +909,7 @@ def probe_channel(channel: LiveChannel, *, timeout: float = 3.0, cancel=None, pr
     return LiveProbeResult(
         key=key,
         status=status,
-        latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+        latency_ms=0 if _cancelled(cancel) else max(1, int((time.monotonic() - started) * 1000)),
         message=message,
     )
 
@@ -889,6 +992,255 @@ def probe_channels(
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="live-probe") as executor:
         results = tuple(executor.map(task, values))
     if health_store is not None and results and not _cancelled(cancel):
-        existing = health_store.all()
-        health_store.update_many(res.to_health(existing.get(res.key)) for res in results if res.key)
+        if hasattr(health_store, "apply_probe_results"):
+            health_store.apply_probe_results(results, flush_immediately=True)
+        else:
+            existing = health_store.all()
+            health_store.update_many(res.to_health(existing.get(res.key)) for res in results if res.key)
     return results
+
+
+def _build_probe_invoker(probe_fn):
+    sig = inspect.signature(probe_fn)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    allowed = set(params.keys())
+
+    def _invoke(channel, *, timeout: float, cancel, proxy, resolve_dns: bool) -> LiveProbeResult:
+        kwargs: dict = {}
+        all_kw = {
+            "timeout": timeout,
+            "cancel": cancel,
+            "proxy": proxy,
+            "resolve_dns": resolve_dns,
+        }
+        if accepts_var_kw:
+            kwargs = all_kw
+        else:
+            for name, val in all_kw.items():
+                if name in allowed:
+                    kwargs[name] = val
+        return probe_fn(channel, **kwargs)
+
+    return _invoke
+
+
+def probe_active_category(
+    channels,
+    *,
+    category: str = "",
+    max_workers: int = ACTIVE_CATEGORY_PROBE_WORKERS,
+    timeout: float = 3.0,
+    cancel=None,
+    on_result=None,
+    proxy: str | None = None,
+    health_store: LiveHealthStore | None = None,
+    resolve_dns: bool = True,
+    max_channels: int = MAX_PROBE_CHANNELS,
+    per_host_limit: int | None = None,
+    persist_partial_on_cancel: bool = False,
+    now: float | None = None,
+    probe_fn=None,
+) -> ActiveCategoryProbeReport:
+    """Concurrently probe active-category channels with a bounded <=8-worker pool, strict SSRF check & atomic save.
+
+    - Strictly caps concurrency to ``1 <= workers <= ACTIVE_CATEGORY_PROBE_WORKERS (8)``.
+    - Enforces public-IP SSRF validation on every channel URL before any probe or socket work.
+    - Supports cancellation via :class:`ProbeCancelToken`, :class:`threading.Event`, or callable.
+    - Atomically persists completed health state to *health_store* (temp file + ``os.replace``).
+    - Returns ``ranked_channels`` with fastest live streams/mirrors floated up and unreachable ones demoted.
+    """
+    cat_label = str(category or "").strip()
+    category_channels = filter_active_category_channels(channels, category=cat_label, direct_only=True)
+    effective_now = time.time() if now is None else float(now)
+    if not category_channels:
+        return ActiveCategoryProbeReport(
+            category=cat_label,
+            results=(),
+            ranked_channels=(),
+            cancelled=_cancelled(cancel),
+            persisted=False,
+        )
+
+    try:
+        cap = max(1, min(MAX_PROBE_CHANNELS, int(max_channels)))
+    except (TypeError, ValueError, OverflowError):
+        cap = MAX_PROBE_CHANNELS
+    targets = category_channels[:cap]
+
+    try:
+        workers = max(1, min(ACTIVE_CATEGORY_PROBE_WORKERS, int(max_workers)))
+    except (TypeError, ValueError, OverflowError):
+        workers = ACTIVE_CATEGORY_PROBE_WORKERS
+    workers = min(workers, len(targets))
+
+    try:
+        eff_timeout = float(timeout)
+        if not 0.1 <= eff_timeout <= 120.0:
+            eff_timeout = 3.0
+    except (TypeError, ValueError, OverflowError):
+        eff_timeout = 3.0
+
+    if _cancelled(cancel):
+        ranked = rank_channels_by_health(category_channels, health_store=health_store, now=effective_now)
+        return ActiveCategoryProbeReport(
+            category=cat_label,
+            results=(),
+            ranked_channels=ranked,
+            cancelled=True,
+            persisted=False,
+        )
+
+    host_limit: int | None = None
+    if per_host_limit is not None:
+        try:
+            host_limit = max(1, min(ACTIVE_CATEGORY_PROBE_WORKERS, int(per_host_limit)))
+        except (TypeError, ValueError, OverflowError):
+            host_limit = None
+
+    host_locks: dict[str, threading.Semaphore] = {}
+    host_locks_guard = threading.Lock()
+    work_iter = iter(enumerate(targets))
+    iter_lock = threading.Lock()
+    results_by_idx: dict[int, LiveProbeResult] = {}
+    skipped_ssrf: list[tuple[int, str]] = []
+    results_lock = threading.Lock()
+    invoker = _build_probe_invoker(probe_fn) if probe_fn is not None else None
+
+    def _host_sem(channel: LiveChannel) -> threading.Semaphore | None:
+        if host_limit is None:
+            return None
+        try:
+            host = (urlsplit(str(getattr(channel, "url", ""))).hostname or "").casefold()
+        except (TypeError, ValueError):
+            host = ""
+        with host_locks_guard:
+            return host_locks.setdefault(host, threading.Semaphore(host_limit))
+
+    def _notify(res: LiveProbeResult) -> None:
+        if on_result is None:
+            return
+        try:
+            on_result(res)
+        except Exception:
+            pass
+
+    def _probe_one(idx: int, channel: LiveChannel) -> LiveProbeResult | None:
+        if _cancelled(cancel):
+            return None
+        key = str(getattr(channel, "key", "") or "")
+        deadline = time.monotonic() + max(2.5, eff_timeout + 1.5)
+        ok_url, ssrf_msg = _validate_public_probe_url(
+            getattr(channel, "url", ""),
+            resolve_dns=resolve_dns,
+            deadline=deadline,
+        )
+        if not ok_url:
+            with results_lock:
+                skipped_ssrf.append((idx, key))
+            return LiveProbeResult(
+                key=key,
+                status=LiveHealthStatus.FAILED,
+                latency_ms=0,
+                message=ssrf_msg or "URL 不是公开地址",
+                checked_at=effective_now,
+            )
+
+        sem = _host_sem(channel)
+        if sem is not None:
+            while not sem.acquire(timeout=0.05):
+                if _cancelled(cancel):
+                    return None
+        try:
+            if _cancelled(cancel):
+                return None
+            if invoker is not None:
+                res = invoker(
+                    channel,
+                    timeout=eff_timeout,
+                    cancel=cancel,
+                    proxy=proxy,
+                    resolve_dns=resolve_dns,
+                )
+            else:
+                res = probe_channel(
+                    channel,
+                    timeout=eff_timeout,
+                    cancel=cancel,
+                    proxy=proxy,
+                    resolve_dns=resolve_dns,
+                )
+                if now is not None:
+                    res = replace(res, checked_at=effective_now)
+        except Exception as exc:
+            if _cancelled(cancel):
+                return None
+            status, msg = classify_live_failure(error=exc)
+            res = LiveProbeResult(key=key, status=status, latency_ms=0, message=msg, checked_at=effective_now)
+        finally:
+            if sem is not None:
+                sem.release()
+
+        if _cancelled(cancel) and res.status == LiveHealthStatus.FAILED and "取消" in (res.message or ""):
+            return None
+        return res
+
+    def _worker_loop() -> None:
+        while not _cancelled(cancel):
+            with iter_lock:
+                item = next(work_iter, None)
+            if item is None:
+                return
+            idx, channel = item
+            res = _probe_one(idx, channel)
+            if res is None:
+                continue
+            with results_lock:
+                results_by_idx[idx] = res
+            _notify(res)
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="live-cat-probe") as executor:
+        futs = [executor.submit(_worker_loop) for _ in range(workers)]
+        for fut in futs:
+            fut.result()
+
+    ordered_results = tuple(results_by_idx[i] for i in sorted(results_by_idx))
+    skipped_ssrf_keys = tuple(k for _i, k in sorted(skipped_ssrf) if k)
+    was_cancelled = _cancelled(cancel)
+
+    persisted = False
+    if health_store is not None and ordered_results and (not was_cancelled or persist_partial_on_cancel):
+        health_store.apply_probe_results(ordered_results, flush_immediately=True)
+        persisted = not bool(getattr(health_store, "last_write_error", ""))
+
+    batch_health_map: dict[str, LiveHealth] = {}
+    for res in ordered_results:
+        if not res.key:
+            continue
+        prev = health_store.get(res.key) if health_store is not None else None
+        if persisted and health_store is not None:
+            batch_health_map[res.key] = health_store.get(res.key)
+        else:
+            batch_health_map[res.key] = res.to_health(prev)
+
+    ranked_channels = rank_channels_by_health(
+        category_channels,
+        health_store=health_store,
+        health_map=batch_health_map,
+        now=effective_now,
+    )
+    reachable_count = sum(
+        1 for r in ordered_results if r.status in {LiveHealthStatus.REACHABLE, LiveHealthStatus.VERIFIED}
+    )
+    failed_count = sum(1 for r in ordered_results if r.status in _FAILURE_STATUSES)
+    return ActiveCategoryProbeReport(
+        category=cat_label,
+        results=ordered_results,
+        ranked_channels=ranked_channels,
+        cancelled=was_cancelled,
+        persisted=persisted,
+        skipped_ssrf_keys=skipped_ssrf_keys,
+        probed_count=len(ordered_results),
+        reachable_count=reachable_count,
+        failed_count=failed_count,
+    )

@@ -4002,3 +4002,96 @@ def ordered_backup_urls_for_channel(
         now=now,
     )
     return tuple(ch.url for ch in ordered_channels)
+
+
+def filter_active_category_channels(
+    channels,
+    category: str = "",
+    *,
+    direct_only: bool = True,
+) -> tuple[LiveChannel, ...]:
+    """Select channels belonging to *category* (empty/'全部'/'all' selects all) while preserving order."""
+    target = str(category or "").strip()
+    target_cf = target.casefold()
+    match_all = not target or target_cf in {"all", "全部", "全部分类"}
+    target_is_standard = target in STANDARD_LIVE_CATEGORIES
+    selected: list[LiveChannel] = []
+    for ch in channels:
+        if not isinstance(ch, LiveChannel):
+            continue
+        if direct_only:
+            if getattr(ch, "source_type", "") not in {"hls", "stream"}:
+                continue
+            if getattr(ch, "auth_required", False) or getattr(ch, "premium", False):
+                continue
+            avail = str(getattr(ch, "availability", "") or "").casefold()
+            if avail in {"protected", "needs_auth", "auth_required"}:
+                continue
+        if not match_all:
+            raw_cat = str(getattr(ch, "category", "") or "").strip()
+            raw_grp = str(getattr(ch, "group", "") or "").strip()
+            cat_match = raw_cat.casefold() == target_cf or raw_grp.casefold() == target_cf
+            if not cat_match and target_is_standard:
+                cat_match = normalize_live_category(raw_cat, getattr(ch, "name", "")) == target
+            if not cat_match:
+                continue
+        selected.append(ch)
+    return tuple(selected)
+
+
+def _lookup_channel_health(
+    channel: LiveChannel,
+    health_store=None,
+    health_map: dict[str, LiveHealth] | None = None,
+) -> LiveHealth:
+    key = str(getattr(channel, "key", "") or "")
+    url = str(getattr(channel, "url", "") or "")
+    if health_map:
+        for lookup in (key, url):
+            if lookup and lookup in health_map:
+                rec = health_map[lookup]
+                if isinstance(rec, LiveHealth):
+                    return rec
+    if health_store is not None:
+        return _best_health_for_keys(health_store, [key] if key else [], url)
+    return LiveHealth(key=key)
+
+
+def rank_channels_by_health(
+    channels,
+    health_store=None,
+    *,
+    health_map: dict[str, LiveHealth] | None = None,
+    now: float | None = None,
+) -> tuple[LiveChannel, ...]:
+    """Rank channels so fastest reachable streams/mirrors float up and unreachable ones demote cleanly."""
+    items = tuple(ch for ch in channels if isinstance(ch, LiveChannel))
+    if not items:
+        return ()
+    if health_store is None and not health_map:
+        return items
+    indexed = list(enumerate(items))
+    indexed.sort(
+        key=lambda pair: _lookup_channel_health(
+            pair[1], health_store=health_store, health_map=health_map
+        ).failover_sort_key(now=now, default_order=pair[0])
+    )
+    return tuple(ch for _idx, ch in indexed)
+
+
+def best_mirror_for_channel(
+    channel: LiveChannel,
+    health_store=None,
+    *,
+    channels=None,
+    now: float | None = None,
+) -> LiveChannel:
+    """Return the fastest healthy sibling mirror for *channel* (or *channel* if none found)."""
+    ranked = ordered_backup_channels_for_channel(
+        channel,
+        health_store=health_store,
+        channels=channels,
+        include_primary=True,
+        now=now,
+    )
+    return ranked[0] if ranked else channel
