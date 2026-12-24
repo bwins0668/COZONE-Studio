@@ -15,6 +15,7 @@ error must fall back to another resolver rather than fabricate a file.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -34,10 +35,15 @@ APP_ID = "qingmusic-desktop"
 SIGN_SECRET = "qm-gw-7c1f4e9a2b8d5360e1a7c4f9b2d8036c"
 APP_VERSION = "1.0.3"
 BASES = ("https://qt.haitangw.net/v1", "https://musicserver.haitangw.cc/v1")
+PRIMARY_BASE = BASES[0]
 MAX_BODY = 64 * 1024
 FAST_TIMEOUT_S = 1.8
 DEFAULT_TIMEOUT = FAST_TIMEOUT_S
 CIRCUIT_BREAKER_COOLDOWN_S = 60.0
+SOFT_BREAKER_COOLDOWN_S = 45.0
+EWMA_ALPHA = 0.3
+DEFAULT_UNMEASURED_EWMA_MS = 180.0
+PRIMARY_PREFERENCE_BONUS_MS = 40.0
 # 直链缓存只保 60 秒：CDN 地址过期很快，播放失败重解析时还要能绕过它。
 CACHE_TTL_S = 60
 SOURCES = ("wy", "qq", "kw", "kg", "mg", "bili")
@@ -59,6 +65,8 @@ _TRIP_TEXT_TOKENS = (
     "未发放访问券",
     "暂时不可用",
     "无法连接青听音乐网关",
+    "返回的数据无法解析",
+    "响应超过大小上限",
 )
 _TRIP_ASCII_TOKENS = ("timed out", "timeout")
 _TRIP_STATUS_RE = re.compile(r"(?<!\d)(?:403|500|502|503|504)(?!\d)")
@@ -151,7 +159,7 @@ def reset_gateway_circuit_breaker() -> None:
     with _SHARED_LOCK:
         shared_clients = list(_SHARED.values())
     for client in shared_clients:
-        client.reset_circuit()
+        client.reset_circuit(clear_stats=True)
 
 
 def should_trip_gateway_error(error_msg: str | BaseException | None) -> bool:
@@ -421,10 +429,77 @@ def _json(raw):
     return value if isinstance(value, dict) else None
 
 
+@dataclass(frozen=True)
+class GatewayNodeHealth:
+    """Immutable snapshot of one QingMusic gateway node's EWMA & soft-breaker state."""
+
+    base: str
+    state: str
+    ewma_ms: float | None
+    samples: int
+    failures: int
+    consecutive_failures: int
+    open_until: float
+    remaining_cooldown_s: float
+    last_error: str
+    is_primary: bool
+
+
+class _GatewayNodeState:
+    __slots__ = (
+        "base",
+        "key",
+        "ewma_ms",
+        "samples",
+        "failures",
+        "consecutive_failures",
+        "open_until",
+        "last_error",
+        "probe_in_flight",
+    )
+
+    def __init__(self, base: str):
+        self.base = base
+        self.key = _normalize_base_key(base)
+        self.ewma_ms: float | None = None
+        self.samples: int = 0
+        self.failures: int = 0
+        self.consecutive_failures: int = 0
+        self.open_until: float = 0.0
+        self.last_error: str = ""
+        self.probe_in_flight: bool = False
+
+    def state_at(self, now: float) -> str:
+        if self.open_until > 0.0:
+            if now < self.open_until:
+                return "open"
+            return "half_open"
+        return "closed"
+
+
+def _clear_shared_base_cooldown(base: str) -> None:
+    key = _normalize_base_key(base)
+    if not key:
+        return
+    with _GATEWAY_BREAKER_LOCK:
+        global _GATEWAY_GLOBAL_COOLDOWN_UNTIL
+        _GATEWAY_BASE_COOLDOWN_UNTIL.pop(key, None)
+        _GATEWAY_GLOBAL_COOLDOWN_UNTIL = 0.0
+
+
 class QingGateway:
     """One process-local anonymous gateway session; construction never fetches."""
 
-    def __init__(self, *, proxy=None, opener=None, cooldown_s=CIRCUIT_BREAKER_COOLDOWN_S):
+    def __init__(
+        self,
+        *,
+        proxy=None,
+        opener=None,
+        cooldown_s=CIRCUIT_BREAKER_COOLDOWN_S,
+        soft_cooldown_s=SOFT_BREAKER_COOLDOWN_S,
+        bases=None,
+        ewma_alpha=EWMA_ALPHA,
+    ):
         if proxy is not None and (not isinstance(proxy, str) or len(proxy) > 2048):
             raise QingGatewayError("网关代理设置无效")
         self.proxy = (proxy or "").strip() or None
@@ -439,12 +514,218 @@ class QingGateway:
         self._cache = {}
         self._custom_opener = opener is not None
         self._cooldown_s = max(0.0, float(cooldown_s))
+        self._soft_cooldown_s = max(0.0, float(soft_cooldown_s))
+        alpha = float(ewma_alpha)
+        if not math.isfinite(alpha) or not 0.0 < alpha <= 1.0:
+            alpha = EWMA_ALPHA
+        self._ewma_alpha = alpha
+        raw_bases = BASES if bases is None else tuple(str(b).strip().rstrip("/") for b in bases if str(b).strip())
+        if not raw_bases:
+            raw_bases = BASES
+        self._bases: tuple[str, ...] = tuple(dict.fromkeys(raw_bases))
+        primary_key = _normalize_base_key(PRIMARY_BASE)
+        has_qt = any(_normalize_base_key(b) == primary_key for b in self._bases)
+        self._primary_key = primary_key if has_qt else _normalize_base_key(self._bases[0])
+        self._nodes: dict[str, _GatewayNodeState] = {
+            _normalize_base_key(base): _GatewayNodeState(base) for base in self._bases
+        }
         self._base_cooldown_until: dict[str, float] = {}
         self._all_bases_cooldown_until: float = 0.0
         self._opener = opener or self._build_opener(self.proxy)
 
+    def _node_for(self, base: str) -> _GatewayNodeState | None:
+        key = _normalize_base_key(base)
+        if not key:
+            return None
+        node = self._nodes.get(key)
+        if node is None:
+            node = _GatewayNodeState(base)
+            self._nodes[key] = node
+        return node
+
+    def _is_primary_key(self, key: str) -> bool:
+        return bool(key) and key == self._primary_key
+
+    def node_state(self, base: str, *, now: float | None = None) -> str:
+        """Return soft circuit-breaker state (``closed``, ``open``, or ``half_open``) for *base*."""
+        ts = time.monotonic() if now is None else float(now)
+        key = _normalize_base_key(base)
+        if not key:
+            return "closed"
+        with self._lock:
+            node = self._nodes.get(key)
+            if node is not None:
+                state = node.state_at(ts)
+                if state == "open":
+                    return "open"
+                if state == "half_open":
+                    return "half_open"
+            until = self._base_cooldown_until.get(key)
+            if until is not None and ts < until:
+                return "open"
+        if not self._custom_opener and is_gateway_tripped(base):
+            return "open"
+        return "closed"
+
+    def ewma_latency_ms(self, base: str) -> float | None:
+        """Return the EWMA response latency in milliseconds for *base*, or ``None`` if unmeasured."""
+        key = _normalize_base_key(base)
+        if not key:
+            return None
+        with self._lock:
+            node = self._nodes.get(key)
+            return None if node is None else node.ewma_ms
+
+    def node_health(
+        self,
+        base: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> GatewayNodeHealth | dict[str, GatewayNodeHealth]:
+        """Return an immutable health/EWMA snapshot for one node or all configured nodes."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            def _snapshot(node: _GatewayNodeState) -> GatewayNodeHealth:
+                state = node.state_at(ts)
+                rem = max(0.0, node.open_until - ts) if state == "open" else 0.0
+                return GatewayNodeHealth(
+                    base=node.base,
+                    state=state,
+                    ewma_ms=node.ewma_ms,
+                    samples=node.samples,
+                    failures=node.failures,
+                    consecutive_failures=node.consecutive_failures,
+                    open_until=node.open_until if state == "open" else 0.0,
+                    remaining_cooldown_s=rem,
+                    last_error=node.last_error,
+                    is_primary=self._is_primary_key(node.key),
+                )
+
+            if base is not None:
+                node = self._node_for(base)
+                if node is None:
+                    raise QingGatewayError("无效的网关节点地址")
+                return _snapshot(node)
+            return {b: _snapshot(self._nodes[_normalize_base_key(b)]) for b in self._bases}
+
+    def record_node_latency(self, base: str, latency_ms: float) -> float:
+        """Record a healthy response latency sample for *base*, closing any half-open/open breaker."""
+        sample = max(0.0, float(latency_ms))
+        if not math.isfinite(sample):
+            sample = DEFAULT_UNMEASURED_EWMA_MS
+        with self._lock:
+            node = self._node_for(base)
+            if node is None:
+                return sample
+            if node.ewma_ms is None:
+                node.ewma_ms = sample
+            else:
+                node.ewma_ms = (self._ewma_alpha * sample) + ((1.0 - self._ewma_alpha) * node.ewma_ms)
+            node.samples += 1
+            node.consecutive_failures = 0
+            node.open_until = 0.0
+            node.probe_in_flight = False
+            self._base_cooldown_until.pop(node.key, None)
+            self._all_bases_cooldown_until = 0.0
+            ewma = node.ewma_ms
+        if not self._custom_opener:
+            _clear_shared_base_cooldown(base)
+        return ewma
+
+    def record_node_failure(
+        self,
+        base: str,
+        reason: str = "",
+        *,
+        cooldown_s: float | None = None,
+    ) -> None:
+        """Record a timeout/HTTP/JSON failure on *base* and open its 45s soft circuit breaker."""
+        dur = self._soft_cooldown_s if cooldown_s is None else max(0.0, float(cooldown_s))
+        now = time.monotonic()
+        with self._lock:
+            node = self._node_for(base)
+            if node is not None:
+                node.failures += 1
+                node.consecutive_failures += 1
+                node.last_error = str(reason or "")[:160]
+                node.probe_in_flight = False
+                if dur > 0.0:
+                    node.open_until = now + dur
+                    self._base_cooldown_until[node.key] = node.open_until
+                else:
+                    node.open_until = 0.0
+                    self._base_cooldown_until.pop(node.key, None)
+        if not self._custom_opener:
+            trip_gateway(base, cooldown_s=dur)
+
+    def _effective_ewma_score(self, node: _GatewayNodeState) -> float:
+        base_score = DEFAULT_UNMEASURED_EWMA_MS if node.ewma_ms is None else node.ewma_ms
+        if self._is_primary_key(node.key):
+            return max(0.0, base_score - PRIMARY_PREFERENCE_BONUS_MS)
+        return base_score
+
+    def ranked_bases(self, *, now: float | None = None) -> tuple[str, ...]:
+        """Return eligible gateway bases ordered by primary preference, EWMA latency, and breaker state.
+
+        - Nodes whose 45s soft breaker is ``open`` are excluded immediately (zero stall).
+        - When ``qt.haitangw.net`` (primary) enters ``half_open`` after 45s, it is placed first
+          for a single recovery probe so it can seamlessly reclaim priority once healthy.
+        - Among healthy (``closed``) nodes, ``qt.haitangw.net`` is prioritized when healthy and
+          within ``PRIMARY_PREFERENCE_BONUS_MS``; substantially faster nodes win via EWMA ranking.
+        """
+        ts = time.monotonic() if now is None else float(now)
+        eligible: list[tuple[tuple[int, float, int], str]] = []
+        with self._lock:
+            for idx, base in enumerate(self._bases):
+                node = self._nodes[_normalize_base_key(base)]
+                state = node.state_at(ts)
+                if state == "open":
+                    continue
+                if not self._custom_opener and state == "closed" and is_gateway_tripped(base):
+                    continue
+                if state == "half_open" and node.probe_in_flight:
+                    continue
+                is_primary = self._is_primary_key(node.key)
+                if state == "half_open":
+                    # Give primary half-open nodes first recovery probe; keep secondary half-open
+                    # nodes behind healthy closed nodes unless they are the only option.
+                    tier = 0 if is_primary else 2
+                else:
+                    tier = 1
+                score = self._effective_ewma_score(node)
+                eligible.append(((tier, score, idx), base))
+        eligible.sort(key=lambda item: item[0])
+        return tuple(base for _, base in eligible)
+
+    def _acquire_candidate_bases(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return ``(candidates, half_open_probed)`` while marking any half-open probes in flight."""
+        ts = time.monotonic()
+        with self._lock:
+            candidates = self.ranked_bases(now=ts)
+            probed: list[str] = []
+            for base in candidates:
+                node = self._nodes[_normalize_base_key(base)]
+                if node.state_at(ts) == "half_open" and not node.probe_in_flight:
+                    node.probe_in_flight = True
+                    probed.append(base)
+            return candidates, tuple(probed)
+
+    def _release_probes(self, probed: tuple[str, ...]) -> None:
+        if not probed:
+            return
+        with self._lock:
+            for base in probed:
+                node = self._nodes.get(_normalize_base_key(base))
+                if node is not None:
+                    node.probe_in_flight = False
+
+    def _all_nodes_open(self, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            return bool(self._nodes) and all(node.state_at(ts) == "open" for node in self._nodes.values())
+
     def is_circuit_open(self, base: str | None = None) -> bool:
-        """Return True when this gateway (or *base*) is inside its 60s circuit-breaker cooldown."""
+        """Return True when this gateway (global 60s) or *base* (per-node 45s soft) is open."""
         now = time.monotonic()
         with self._lock:
             if self._all_bases_cooldown_until > 0.0:
@@ -453,6 +734,12 @@ class QingGateway:
                 self._all_bases_cooldown_until = 0.0
             key = _normalize_base_key(base)
             if key:
+                node = self._nodes.get(key)
+                if node is not None and node.open_until > 0.0:
+                    if now < node.open_until:
+                        return True
+                    self._base_cooldown_until.pop(key, None)
+                    return False
                 until = self._base_cooldown_until.get(key)
                 if until is not None:
                     if now < until:
@@ -463,33 +750,47 @@ class QingGateway:
         return False
 
     def trip_circuit(self, base: str | None = None, *, cooldown_s: float | None = None) -> None:
-        """Open the circuit breaker for *base* (or all bases when None) for *cooldown_s*."""
+        """Open the circuit breaker for *base* (default 45s soft) or all bases when None (default 60s)."""
+        key = _normalize_base_key(base)
+        if key:
+            self.record_node_failure(base, cooldown_s=cooldown_s)
+            return
         dur = self._cooldown_s if cooldown_s is None else max(0.0, float(cooldown_s))
         now = time.monotonic()
-        key = _normalize_base_key(base)
         with self._lock:
-            if not key:
-                self._all_bases_cooldown_until = (now + dur) if dur > 0.0 else 0.0
-            elif dur <= 0.0:
-                self._base_cooldown_until.pop(key, None)
-            else:
-                self._base_cooldown_until[key] = now + dur
+            self._all_bases_cooldown_until = (now + dur) if dur > 0.0 else 0.0
         if not self._custom_opener:
-            trip_gateway(base, cooldown_s=dur)
+            trip_gateway(None, cooldown_s=dur)
 
     def _clear_base_cooldown(self, base: str) -> None:
         key = _normalize_base_key(base)
         if not key:
             return
         with self._lock:
+            node = self._nodes.get(key)
+            if node is not None:
+                node.open_until = 0.0
+                node.consecutive_failures = 0
+                node.probe_in_flight = False
             self._base_cooldown_until.pop(key, None)
             self._all_bases_cooldown_until = 0.0
+        if not self._custom_opener:
+            _clear_shared_base_cooldown(base)
 
-    def reset_circuit(self) -> None:
-        """Reset all per-base and global cooldown timers on this gateway instance."""
+    def reset_circuit(self, *, clear_stats: bool = False) -> None:
+        """Reset all per-base and global cooldown timers (and optionally EWMA stats)."""
         with self._lock:
             self._base_cooldown_until.clear()
             self._all_bases_cooldown_until = 0.0
+            for node in self._nodes.values():
+                node.open_until = 0.0
+                node.consecutive_failures = 0
+                node.probe_in_flight = False
+                if clear_stats:
+                    node.ewma_ms = None
+                    node.samples = 0
+                    node.failures = 0
+                    node.last_error = ""
 
     @staticmethod
     def _build_opener(proxy):
@@ -524,10 +825,17 @@ class QingGateway:
             raise QingGatewayError("网关请求超时")
         return left
 
-    def _post(self, base, path, payload, *, ticket, cancel, deadline):
+    @staticmethod
+    def _node_timeout_slice(remaining: float, remaining_nodes: int) -> float:
+        if remaining_nodes <= 1:
+            return remaining
+        return min(remaining, max(0.15, remaining / float(remaining_nodes)))
+
+    def _post(self, base, path, payload, *, ticket, cancel, deadline, attempt_timeout=None):
         url = base + path
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         remaining = self._remaining(deadline, cancel)
+        req_timeout = remaining if attempt_timeout is None else min(remaining, max(0.05, float(attempt_timeout)))
         # The signature covers the full request path, including the /v1 prefix;
         # it is not the gateway-relative "/gateway/ticket" segment.
         signed_path = urlsplit(url).path or "/"
@@ -535,7 +843,7 @@ class QingGateway:
         headers["X-Qing-Device-Id"] = self.device_id
         request = Request(url, data=body, headers=headers, method="POST")
         try:
-            response = self._opener.open(request, timeout=remaining)
+            response = self._opener.open(request, timeout=req_timeout)
         except HTTPError as error:
             raw = b""
             try:
@@ -570,43 +878,61 @@ class QingGateway:
         if self.is_circuit_open():
             raise QingGatewayError("青听音乐网关暂时不可用（熔断冷却中）")
         payload = {"deviceId": self.device_id, "appVersion": APP_VERSION, "platform": "win32"}
-        eligible_bases = [base for base in BASES if not self.is_circuit_open(base)]
+        eligible_bases, probed = self._acquire_candidate_bases()
         if not eligible_bases:
             self.trip_circuit()
             raise QingGatewayError("青听音乐网关暂时不可用（熔断冷却中）")
         last = None
         outage_bases = 0
-        for base in eligible_bases:
-            try:
-                status, value = self._post(base, "/gateway/ticket", payload, ticket="",
-                                           cancel=cancel, deadline=deadline)
-            except QingGatewayError as error:
-                if "已取消" in str(error):
-                    raise
-                last = error
-                if should_trip_gateway_error(error):
-                    self.trip_circuit(base)
+        try:
+            for idx, base in enumerate(eligible_bases):
+                remaining = self._remaining(deadline, cancel)
+                node_timeout = self._node_timeout_slice(remaining, len(eligible_bases) - idx)
+                t0 = time.monotonic()
+                try:
+                    status, value = self._post(
+                        base,
+                        "/gateway/ticket",
+                        payload,
+                        ticket="",
+                        cancel=cancel,
+                        deadline=deadline,
+                        attempt_timeout=node_timeout,
+                    )
+                except QingGatewayError as error:
+                    if "已取消" in str(error):
+                        raise
+                    last = error
+                    self.record_node_failure(base, str(error))
                     outage_bases += 1
-                if time.monotonic() >= deadline:
-                    self.trip_circuit()
-                    raise
-                continue
-            ticket = value.get("ticket") if isinstance(value, dict) else None
-            expires = value.get("expiresAt") if isinstance(value, dict) else None
-            if status in (200, 201) and isinstance(ticket, str) and ticket:
-                self._clear_base_cooldown(base)
-                with self._lock:
-                    self._ticket = ticket
-                    self._ticket_expiry = (expires / 1000 if isinstance(expires, (int, float)) and expires > 0
-                                           else time.time() + 3600)
-                return ticket
-            if status == 403 or status >= 500:
-                self.trip_circuit(base)
+                    if time.monotonic() >= deadline:
+                        if self._all_nodes_open():
+                            self.trip_circuit()
+                        raise
+                    continue
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                ticket = value.get("ticket") if isinstance(value, dict) else None
+                expires = value.get("expiresAt") if isinstance(value, dict) else None
+                if status in (200, 201) and isinstance(ticket, str) and ticket:
+                    self.record_node_latency(base, elapsed_ms)
+                    with self._lock:
+                        self._ticket = ticket
+                        self._ticket_expiry = (
+                            expires / 1000
+                            if isinstance(expires, (int, float)) and expires > 0
+                            else time.time() + 3600
+                        )
+                    return ticket
+                if status == 403 or status >= 500:
+                    err_msg = "青听音乐网关未发放访问券（HTTP %d）" % status
+                else:
+                    err_msg = "青听音乐网关未发放访问券"
+                self.record_node_failure(base, err_msg)
                 outage_bases += 1
-                last = QingGatewayError("青听音乐网关未发放访问券（HTTP %d）" % status)
-            else:
-                last = QingGatewayError("青听音乐网关未发放访问券")
-        if outage_bases >= len(eligible_bases):
+                last = QingGatewayError(err_msg)
+        finally:
+            self._release_probes(probed)
+        if outage_bases >= len(eligible_bases) and self._all_nodes_open():
             self.trip_circuit()
         raise last or QingGatewayError("青听音乐网关未发放访问券")
 
@@ -650,64 +976,97 @@ class QingGateway:
             raise QingGatewayError("青听音乐网关暂时不可用（熔断冷却中）")
         payload = {"source": source, "rid": rid, "level": level}
         last = None
-        for _attempt in range(2):
+        for attempt in range(2):
             ticket = self.ticket(cancel=cancel, deadline=deadline)
-            eligible_bases = [base for base in BASES if not self.is_circuit_open(base)]
+            eligible_bases, probed = self._acquire_candidate_bases()
             if not eligible_bases:
                 self.trip_circuit()
                 raise QingGatewayError("青听音乐网关暂时不可用（熔断冷却中）")
             outage_bases = 0
-            for base in eligible_bases:
-                try:
-                    status, value = self._post(base, "/music/resolve-url", payload, ticket=ticket,
-                                               cancel=cancel, deadline=deadline)
-                except QingGatewayError as error:
-                    if "已取消" in str(error):
-                        raise
-                    last = error
-                    if should_trip_gateway_error(error):
-                        self.trip_circuit(base)
+            retry_ticket = False
+            try:
+                for idx, base in enumerate(eligible_bases):
+                    remaining = self._remaining(deadline, cancel)
+                    node_timeout = self._node_timeout_slice(remaining, len(eligible_bases) - idx)
+                    t0 = time.monotonic()
+                    try:
+                        status, value = self._post(
+                            base,
+                            "/music/resolve-url",
+                            payload,
+                            ticket=ticket,
+                            cancel=cancel,
+                            deadline=deadline,
+                            attempt_timeout=node_timeout,
+                        )
+                    except QingGatewayError as error:
+                        if "已取消" in str(error):
+                            raise
+                        last = error
+                        self.record_node_failure(base, str(error))
                         outage_bases += 1
-                    if time.monotonic() >= deadline:
-                        self.trip_circuit()
-                        raise
-                    continue
-                code = value.get("code")
-                if status in (200, 201) and code in (0, "0"):
-                    data = value.get("data")
-                    if not isinstance(data, dict) or not isinstance(data.get("url"), str):
-                        raise QingGatewayError("青听音乐网关没有返回播放地址")
-                    self._clear_base_cooldown(base)
-                    normalized = normalize_gateway_metadata(data, level)
-                    with self._lock:
-                        if len(self._cache) > 512:
-                            self._cache.clear()
-                        self._cache[cache_key] = (time.time() + CACHE_TTL_S, normalized)
-                    return dict(normalized)
-                if status in (401, 403) or code in ("APP_UPGRADE_REQUIRED", "TICKET_EXPIRED"):
-                    last = QingGatewayError("青听音乐网关访问券已失效")
-                    with self._lock:
-                        self._ticket = ""
-                    break
-                if code == "UPSTREAM_NO_RESOURCE":
-                    raise QingGatewayError("该曲目在青听音乐网关没有可用完整文件")
-                if status >= 500 or code in ("NETWORK_UNREACHABLE", "UPSTREAM_TIMEOUT",
-                                             "UPSTREAM_NETWORK_ERROR", "UPSTREAM_UNAVAILABLE"):
-                    self.trip_circuit(base)
-                    outage_bases += 1
-                    if status >= 500:
-                        last = QingGatewayError("青听音乐网关暂时不可用（HTTP %d）" % status)
-                    else:
-                        last = QingGatewayError("青听音乐网关暂时不可用")
-                    continue
-                message = value.get("message")
-                raise QingGatewayError(str(message)[:120] if isinstance(message, str) and message
-                                       else "青听音乐网关解析失败")
-            else:
-                if outage_bases >= len(eligible_bases):
-                    self.trip_circuit()
-                break
-            continue
+                        if time.monotonic() >= deadline:
+                            if self._all_nodes_open():
+                                self.trip_circuit()
+                            raise
+                        continue
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    code = value.get("code")
+                    if status in (200, 201) and code in (0, "0"):
+                        data = value.get("data")
+                        if not isinstance(data, dict) or not isinstance(data.get("url"), str) or not data.get("url").strip():
+                            err_msg = "青听音乐网关没有返回播放地址"
+                            self.record_node_failure(base, err_msg)
+                            outage_bases += 1
+                            last = QingGatewayError(err_msg)
+                            continue
+                        self.record_node_latency(base, elapsed_ms)
+                        normalized = normalize_gateway_metadata(data, level)
+                        with self._lock:
+                            if len(self._cache) > 512:
+                                self._cache.clear()
+                            self._cache[cache_key] = (time.time() + CACHE_TTL_S, normalized)
+                        return dict(normalized)
+                    if status in (401, 403) or code in ("APP_UPGRADE_REQUIRED", "TICKET_EXPIRED"):
+                        last = QingGatewayError("青听音乐网关访问券已失效")
+                        if attempt == 0:
+                            with self._lock:
+                                self._ticket = ""
+                            retry_ticket = True
+                            break
+                        self.record_node_failure(base, str(last))
+                        outage_bases += 1
+                        continue
+                    if code == "UPSTREAM_NO_RESOURCE":
+                        self.record_node_latency(base, elapsed_ms)
+                        raise QingGatewayError("该曲目在青听音乐网关没有可用完整文件")
+                    if (
+                        status >= 500
+                        or code in ("NETWORK_UNREACHABLE", "UPSTREAM_TIMEOUT",
+                                    "UPSTREAM_NETWORK_ERROR", "UPSTREAM_UNAVAILABLE")
+                        or code is None
+                    ):
+                        if status >= 500:
+                            err_msg = "青听音乐网关暂时不可用（HTTP %d）" % status
+                        elif code is None:
+                            err_msg = "青听音乐网关返回的数据无法解析"
+                        else:
+                            err_msg = "青听音乐网关暂时不可用"
+                        self.record_node_failure(base, err_msg)
+                        outage_bases += 1
+                        last = QingGatewayError(err_msg)
+                        continue
+                    message = value.get("message")
+                    raise QingGatewayError(
+                        str(message)[:120] if isinstance(message, str) and message else "青听音乐网关解析失败"
+                    )
+            finally:
+                self._release_probes(probed)
+            if retry_ticket:
+                continue
+            if outage_bases >= len(eligible_bases) and self._all_nodes_open():
+                self.trip_circuit()
+            break
         raise last or QingGatewayError("青听音乐网关解析失败")
 
 
@@ -717,11 +1076,17 @@ __all__ = [
     "CACHE_TTL_S",
     "CIRCUIT_BREAKER_COOLDOWN_S",
     "DEFAULT_TIMEOUT",
+    "DEFAULT_UNMEASURED_EWMA_MS",
+    "EWMA_ALPHA",
     "FAST_TIMEOUT_S",
+    "GatewayNodeHealth",
     "LEVELS",
     "MASTER_LEVELS",
+    "PRIMARY_BASE",
+    "PRIMARY_PREFERENCE_BONUS_MS",
     "QingGateway",
     "QingGatewayError",
+    "SOFT_BREAKER_COOLDOWN_S",
     "SOURCES",
     "SUPPORTED_LEVELS",
     "is_gateway_tripped",

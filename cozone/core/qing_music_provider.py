@@ -19,6 +19,8 @@ real bytes before anything is published.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import html
 import json
 import math
@@ -43,6 +45,8 @@ MAX_BODY = 2 * 1024 * 1024
 MAX_LIMIT = 50
 MAX_DURATION_MS = 86400000
 MAX_GD_BYTES = 2 * 1024 ** 3
+PLAYLIST_BATCH_SIZE = 100
+PLAYLIST_MAX_TRACKS = 2000
 _MAX_TIER_PROBE_S = 4.5
 QING_FAST_TIMEOUT_S = 1.8
 _GATEWAY_RESOLVE_TIMEOUT_S = 3.2
@@ -51,6 +55,15 @@ _HAITANGW_HOSTS = frozenset((HAITANGW_HOST, "musicserver.haitangw.cc", "qt.haita
 HAITANGW_COOLDOWN_S = 60.0
 QING_TIMEOUT_THRESHOLD = 2
 _MIGU_SEARCH_URL = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do"
+_MIGU_ALBUM_SONG_URLS = (
+    "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/queryAlbumSongs.do",
+    "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryAlbumSongs.do",
+)
+_TRACK_NUMBER_EVIDENCE_PREFIX = "track_number:"
+_TRACK_DISC_PAIR_RE = re.compile(r"^\s*(?:cd|disc)?\s*(\d{1,2})\s*[-_.:]\s*(\d{1,4})\s*$", re.IGNORECASE)
+_TRACK_NUM_FRACTION_RE = re.compile(r"^\s*(?:track|no\.?|#)?\s*(\d{1,4})(?:\s*/\s*\d{1,4})?\s*$", re.IGNORECASE)
+_DIGITS_ID_RE = re.compile(r"[0-9]{1,20}\Z", re.ASCII)
+_ALBUM_MID_RE = re.compile(r"[A-Za-z0-9]{8,32}\Z", re.ASCII)
 _METING_FALLBACK_ENDPOINTS = (
     "https://api.qijieya.cn/meting/",
     "https://api.i-meto.com/meting/api",
@@ -272,6 +285,241 @@ def _kugou_cover(value):
     return _https(value)
 
 
+def _parse_track_number_value(value) -> tuple[int | None, int | None]:
+    """Parse ``(disc_number, track_number)`` from int or common string representations."""
+    if isinstance(value, bool) or value is None:
+        return None, None
+    if isinstance(value, int):
+        return (None, value) if 1 <= value <= 9999 else (None, None)
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            parsed = int(value)
+            return (None, parsed) if 1 <= parsed <= 9999 else (None, None)
+        return None, None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None, None
+        pair = _TRACK_DISC_PAIR_RE.match(raw)
+        if pair:
+            disc = int(pair.group(1))
+            track = int(pair.group(2))
+            if 1 <= track <= 9999:
+                return (disc if 1 <= disc <= 99 else None), track
+            return None, None
+        match = _TRACK_NUM_FRACTION_RE.match(raw)
+        if match:
+            track = int(match.group(1))
+            if 1 <= track <= 9999:
+                return None, track
+    return None, None
+
+
+def _parse_disc_number(row: dict) -> int:
+    if not isinstance(row, dict):
+        return 1
+    for key in ("disc_number", "discNumber", "disc_no", "discNo", "disc", "cd", "cd_index", "cdIndex", "index_cd", "CD"):
+        val = row.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        parsed = _integer(val, minimum=1, maximum=99)
+        if parsed is not None:
+            return parsed
+        if isinstance(val, str):
+            m = re.search(r"(\d{1,2})", val)
+            if m:
+                n = int(m.group(1))
+                if 1 <= n <= 99:
+                    return n
+    return 1
+
+
+def _parse_track_position(row: dict) -> tuple[int, int | None]:
+    """Extract ``(disc_number, track_number)`` from a raw provider song dict."""
+    if not isinstance(row, dict):
+        return 1, None
+    disc = _parse_disc_number(row)
+    for key in (
+        "track_number",
+        "trackNumber",
+        "track_no",
+        "trackNo",
+        "trackNum",
+        "TrackNum",
+        "TRACKNUM",
+        "track",
+        "index_album",
+        "no",
+        "album_track_num",
+        "album_audio_order",
+        "songOrder",
+        "song_order",
+        "MUSICINDEX",
+        "index",
+        "INDEX",
+        "sort",
+    ):
+        if key not in row:
+            continue
+        parsed_disc, parsed_track = _parse_track_number_value(row.get(key))
+        if parsed_track is not None:
+            return (parsed_disc if parsed_disc is not None else disc), parsed_track
+    return disc, None
+
+
+def extract_track_number(item_or_row) -> int | None:
+    """Extract 1-based ``track_number`` metadata from a :class:`CatalogItem` or song dict."""
+    if isinstance(item_or_row, CatalogItem):
+        for tag in item_or_row.evidence:
+            if isinstance(tag, str) and tag.startswith(_TRACK_NUMBER_EVIDENCE_PREFIX):
+                _, parsed = _parse_track_number_value(tag[len(_TRACK_NUMBER_EVIDENCE_PREFIX):])
+                if parsed is not None:
+                    return parsed
+        return None
+    if isinstance(item_or_row, dict):
+        return _parse_track_position(item_or_row)[1]
+    return None
+
+
+def _evidence_with_track_number(
+    evidence: tuple[str, ...] | list[str],
+    track_number: int | None,
+    *extra: str,
+) -> tuple[str, ...]:
+    merged: list[str] = [str(tag) for tag in evidence if tag]
+    for tag in extra:
+        if tag and tag not in merged:
+            merged.append(tag)
+    if type(track_number) is int and 1 <= track_number <= 9999:
+        tag = f"{_TRACK_NUMBER_EVIDENCE_PREFIX}{track_number}"
+        if tag not in merged:
+            merged.append(tag)
+    return tuple(dict.fromkeys(merged))
+
+
+def _order_album_entries(entries: list[tuple[int, int | None, int, object]]) -> list[tuple[int, object]]:
+    """Stably order official album rows by ``(disc, track_number, original_index)`` and preserve 1-based track numbers.
+
+    * Single-disc albums with unique explicit positive track numbers keep those exact track numbers.
+    * Multi-disc albums or rows missing explicit track numbers are sorted cleanly by disc/track
+      and assigned sequential 1-based track numbers so no album track loses ordering metadata.
+    """
+    if not entries:
+        return []
+    ordered = sorted(
+        entries,
+        key=lambda entry: (entry[1] is None, entry[0], entry[1] or 0, entry[2]),
+    )
+    discs = {entry[0] for entry in ordered}
+    explicit_nums = [entry[1] for entry in ordered if entry[1] is not None]
+    keep_explicit = (
+        len(discs) <= 1
+        and len(explicit_nums) == len(ordered)
+        and len(set(explicit_nums)) == len(explicit_nums)
+    )
+    result: list[tuple[int, object]] = []
+    for idx, (_disc, explicit_no, _orig_idx, payload) in enumerate(ordered, start=1):
+        effective_no = explicit_no if (keep_explicit and explicit_no is not None) else idx
+        result.append((effective_no, payload))
+    return result
+
+
+def _norm_album_token(value) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+
+def _match_official_album(query: str, candidates: list[tuple[str, str, str, object]]):
+    """Score candidate official albums ``(album_id, album_name, singer_name, payload)`` against *query*."""
+    tokens = [t for t in (_norm_album_token(tok) for tok in re.split(r"[\s/,、&+]+", str(query or ""))) if t]
+    if not tokens:
+        return None
+    q_join = "".join(tokens)
+    scored: list[tuple[tuple[int, int, int, int], tuple[str, str, str, object]]] = []
+    for idx, cand in enumerate(candidates):
+        album_id, album_name, singer_name, _payload = cand
+        aname = _norm_album_token(album_name)
+        sname = _norm_album_token(singer_name)
+        if not album_id or not aname:
+            continue
+        exact_token = aname in tokens or aname == q_join
+        concat_match = bool(sname and len(aname) >= 2 and sname in q_join and aname in q_join)
+        if not exact_token and not concat_match:
+            continue
+        artist_hit = 1 if (sname and (sname in q_join or sname in tokens)) else 0
+        exact_full = 1 if aname == q_join else 0
+        scored.append(((artist_hit, 1 if exact_token else 0, exact_full, -idx), cand))
+    if not scored:
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return scored[0][1]
+
+
+@dataclass(frozen=True)
+class QingPlaylistResult:
+    """Full multi-batch hydrated playlist result for NetEase (``wy``) or QQ Music (``tx``)."""
+
+    source: str
+    playlist_id: str
+    title: str
+    creator: str = ""
+    cover_url: str = ""
+    description: str = ""
+    total: int = 0
+    tracks: tuple[CatalogItem, ...] = ()
+    batches_fetched: int = 1
+    truncated: bool = False
+
+    @property
+    def track_count(self) -> int:
+        return len(self.tracks)
+
+
+def _parse_playlist_ref(ref: str, *, expected_source: str | None = None) -> tuple[str, str]:
+    """Parse a playlist ID, ``wy:``/``qq:`` prefix, or NetEase/QQ playlist URL into ``(source, id)``."""
+    raw = str(ref or "").strip()
+    if not raw:
+        raise MusicProviderError("歌单标识不能为空")
+    expected = "tx" if expected_source == "qq" else expected_source
+    if _DIGITS_ID_RE.fullmatch(raw):
+        if expected not in ("wy", "tx"):
+            raise MusicProviderError("纯数字歌单 ID 需要指定来源（wy 或 tx）")
+        return expected, raw
+    lowered = raw.lower()
+    for prefix, src in (("wy:", "wy"), ("qq:", "tx"), ("tx:", "tx")):
+        if lowered.startswith(prefix):
+            val = raw[len(prefix):].strip()
+            if not _DIGITS_ID_RE.fullmatch(val):
+                raise MusicProviderError("歌单 ID 应为数字")
+            if expected and expected != src:
+                raise MusicProviderError("歌单来源与当前线路不匹配")
+            return src, val
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    query = parse_qs(parsed.query)
+    if parsed.fragment.startswith("/") or "?" in parsed.fragment:
+        frag = urlsplit("https://x" + parsed.fragment if parsed.fragment.startswith("/") else parsed.fragment)
+        for k, vals in parse_qs(frag.query).items():
+            query.setdefault(k, vals)
+    if host.endswith("music.163.com"):
+        pid = (query.get("id") or [""])[0].strip()
+        if not _DIGITS_ID_RE.fullmatch(pid):
+            raise MusicProviderError("网易云歌单链接缺少有效的数字 ID")
+        if expected and expected != "wy":
+            raise MusicProviderError("歌单来源与当前线路不匹配")
+        return "wy", pid
+    if host.endswith("qq.com"):
+        match = re.search(r"/playlist/([0-9]{1,20})", parsed.path)
+        if match is None:
+            match = re.search(r"/taoge[^0-9]*([0-9]{1,20})", parsed.path)
+        pid = match.group(1) if match else (query.get("id") or query.get("disstid") or [""])[0].strip()
+        if not _DIGITS_ID_RE.fullmatch(pid):
+            raise MusicProviderError("QQ音乐歌单链接缺少有效的数字 ID")
+        if expected and expected != "tx":
+            raise MusicProviderError("歌单来源与当前线路不匹配")
+        return "tx", pid
+    raise MusicProviderError("无法识别歌单标识；请提供网易云/QQ音乐歌单链接、wy:/qq: 前缀或数字 ID")
+
+
 def _kuwo_cover(value):
     """Kuwo's ``web_albumpic_short`` is ``120/47/9/….jpg`` under its album-cover CDN."""
     if not isinstance(value, str):
@@ -349,7 +597,7 @@ class QingLineProvider:
     """One imported QingTing line with bounded search and a resolver detail step."""
 
     def __init__(self, *, source_id, provider_id, name, homepage="", description="", fetch=None,
-                 gateway=None, probe=None, meting_fallback=None):
+                 gateway=None, probe=None, meting_fallback=None, expand_albums=None):
         line = _LINES.get(source_id)
         if line is None:
             raise MusicProviderError("该青听线路尚无公开检索实现")
@@ -359,6 +607,7 @@ class QingLineProvider:
             raise MusicProviderError("青听网关解析器无效")
         self._fetch = fetch if fetch is not None else fetch_document
         self._fixture_transport = fetch is not None
+        self._expand_albums = None if expand_albums is None else bool(expand_albums)
         self._meting_fallback = (not self._fixture_transport) if meting_fallback is None else bool(meting_fallback)
         self._source_id = source_id
         self._line = line
@@ -367,6 +616,11 @@ class QingLineProvider:
         self._probe = probe if callable(probe) else probe_media
         self.info = ProviderInfo(provider_id, name, "music", homepage=homepage or line.homepage,
                                  description=description or line.description)
+
+    def _should_expand_albums(self) -> bool:
+        if self._expand_albums is not None:
+            return self._expand_albums
+        return not self._fixture_transport
 
     # ---- bounded source reads ----
     def _deadline(self, timeout):
@@ -460,6 +714,56 @@ class QingLineProvider:
         warning = ("本线路的完整文件经公开聚合接口解析；链接有效期与地区可用性由来源决定，"
                    "音质为来源标称，保存时按实际字节核验。")
         return SearchPage(self.info.id, tuple(unique[:limit]), "", (warning,), len(items) > limit)
+
+    def playlist(
+        self,
+        playlist_ref: str,
+        *,
+        max_tracks: int = PLAYLIST_MAX_TRACKS,
+        batch_size: int = PLAYLIST_BATCH_SIZE,
+        cancel=None,
+        timeout: float = 25,
+        proxy=None,
+    ) -> QingPlaylistResult:
+        """Fetch a full NetEase (``wy``) or QQ Music (``tx``) playlist with multi-batch hydration."""
+        if self._source_id not in ("wy", "tx"):
+            raise MusicProviderError("当前青听线路暂不支持歌单分页读取")
+        source, pid = _parse_playlist_ref(playlist_ref, expected_source=self._source_id)
+        deadline = self._deadline(timeout)
+        cap = max(1, min(int(max_tracks), PLAYLIST_MAX_TRACKS))
+        chunk = max(1, min(int(batch_size), 200))
+        if source == "wy":
+            return _netease_playlist_full(
+                self, pid, max_tracks=cap, batch_size=chunk, cancel=cancel, deadline=deadline, proxy=proxy
+            )
+        return _qq_playlist_full(
+            self, pid, max_tracks=cap, batch_size=chunk, cancel=cancel, deadline=deadline, proxy=proxy
+        )
+
+    def album_tracks(
+        self,
+        album_id: str,
+        *,
+        limit: int = MAX_LIMIT,
+        cancel=None,
+        timeout: float = 25,
+        proxy=None,
+    ) -> tuple[CatalogItem, ...]:
+        """Fetch cleanly ordered official album tracks with ``track_number`` metadata preserved."""
+        clean_id = str(album_id or "").strip()
+        if not clean_id:
+            raise MusicProviderError("专辑标识不能为空")
+        deadline = self._deadline(timeout)
+        cap = max(1, min(int(limit), 200))
+        if self._source_id == "kg":
+            return _kugou_album_tracks(self, clean_id, limit=cap, cancel=cancel, deadline=deadline, proxy=proxy)
+        if self._source_id == "kw":
+            return _kuwo_album_tracks(self, clean_id, limit=cap, cancel=cancel, deadline=deadline, proxy=proxy)
+        if self._source_id == "tx":
+            return _qq_album_tracks(self, clean_id, limit=cap, cancel=cancel, deadline=deadline, proxy=proxy)
+        if self._source_id == "wy":
+            return _netease_album_tracks(self, clean_id, limit=cap, cancel=cancel, deadline=deadline, proxy=proxy)
+        raise MusicProviderError("当前青听线路暂不支持专辑曲目读取")
 
     # ---- detail ----
     def detail(self, item, *, cancel=None, timeout=25, proxy=None):
@@ -961,19 +1265,195 @@ def _netease_search(provider, query, limit, cancel, deadline, proxy):
                  _netease_rows(provider, query, limit, cancel=cancel, deadline=deadline, proxy=proxy))
 
 
-def _netease_item(provider, row):
+def _netease_song_row(song: dict, *, fallback_cover: str = "") -> dict | None:
+    if not isinstance(song, dict):
+        return None
+    identity = _integer(song.get("id"), minimum=1, maximum=2 ** 53 - 1)
+    title = _clean(song.get("name"), 1024)
+    if identity is None or not title:
+        return None
+    album = song.get("al") if isinstance(song.get("al"), dict) else song.get("album")
+    album = album if isinstance(album, dict) else {}
+    artists = song.get("ar") if isinstance(song.get("ar"), list) else song.get("artists")
+    duration = _integer(
+        song.get("dt") if song.get("dt") is not None else song.get("duration"),
+        minimum=1,
+        maximum=MAX_DURATION_MS,
+    )
+    pic = album.get("picUrl") if isinstance(album.get("picUrl"), str) else ""
+    disc, track_no = _parse_track_position(song)
+    return dict(
+        id=identity,
+        title=title,
+        creators=_plain_artists(artists),
+        album=_clean(album.get("name"), 1024),
+        duration=duration / 1000 if duration else None,
+        artwork=_https(pic) or fallback_cover,
+        fee=_integer(song.get("fee")),
+        disc_number=disc,
+        track_number=track_no,
+    )
+
+
+def _netease_item(provider, row, *, track_number: int | None = None, extra_evidence: tuple[str, ...] = ()):
+    effective_no = track_number if track_number is not None else row.get("track_number")
+    evidence = _evidence_with_track_number(("netease:catalog",), effective_no, *extra_evidence)
     return CatalogItem(
         provider.info.id, str(row["id"]), "music", row["title"], creators=row["creators"],
         album=row["album"], duration=row["duration"],
         source_url="https://music.163.com/song?id=" + str(row["id"]), artwork_url=row["artwork"],
         description="网易云目录条目；完整文件由公开聚合接口解析，会员、版权和地区限制按读取结果显示。",
-        formats=("FLAC", "MP3"), evidence=("netease:catalog",))
+        formats=("FLAC", "MP3"), evidence=evidence)
+
+
+def _netease_album_tracks(provider, album_id: str, *, limit: int = MAX_LIMIT, cancel, deadline, proxy):
+    if not _DIGITS_ID_RE.fullmatch(album_id):
+        raise MusicProviderError("网易云专辑 ID 应为数字")
+    value = None
+    for url in (
+        f"https://music.163.com/api/v1/album/{album_id}",
+        f"https://music.163.com/api/album/{album_id}",
+    ):
+        try:
+            candidate = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                       referer="https://music.163.com/")
+            if isinstance(candidate, dict) and (candidate.get("songs") or isinstance(candidate.get("album"), dict)):
+                value = candidate
+                break
+        except MediaCancelled:
+            raise
+        except (MediaTransportError, MusicProviderError):
+            continue
+    if not isinstance(value, dict):
+        raise MusicProviderError("网易云专辑不存在或接口无响应")
+    album = value.get("album") if isinstance(value.get("album"), dict) else {}
+    cover = _https(album.get("picUrl") if isinstance(album.get("picUrl"), str) else "")
+    raw_songs = value.get("songs") if isinstance(value.get("songs"), list) else []
+    if not raw_songs and isinstance(album.get("songs"), list):
+        raw_songs = album["songs"]
+    entries = []
+    for idx, song in enumerate(raw_songs):
+        row = _netease_song_row(song, fallback_cover=cover)
+        if row is None:
+            continue
+        entries.append((row["disc_number"], row["track_number"], idx, row))
+    ordered = _order_album_entries(entries)
+    items, seen = [], set()
+    for track_no, row in ordered:
+        sid = str(row["id"])
+        if sid in seen:
+            continue
+        seen.add(sid)
+        items.append(_netease_item(provider, row, track_number=track_no, extra_evidence=("netease:official_album",)))
+        if len(items) >= limit:
+            break
+    return tuple(items)
+
+
+def _netease_playlist_full(
+    provider,
+    playlist_id: str,
+    *,
+    max_tracks: int,
+    batch_size: int,
+    cancel,
+    deadline,
+    proxy,
+) -> QingPlaylistResult:
+    """Hydrate a NetEase playlist across all trackId batches without truncating at page 1."""
+    detail_url = f"https://music.163.com/api/v6/playlist/detail?id={playlist_id}&n=1000&s=0&t=0"
+    value = provider._json(detail_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                           referer="https://music.163.com/")
+    playlist = value.get("playlist") if isinstance(value, dict) else None
+    if not isinstance(playlist, dict):
+        raise MusicProviderError("网易云歌单不存在、是私密歌单或需要登录")
+    cover = _https(playlist.get("coverImgUrl") if isinstance(playlist.get("coverImgUrl"), str) else "")
+    initial_rows = playlist.get("tracks") if isinstance(playlist.get("tracks"), list) else []
+    by_id: dict[str, dict] = {}
+    fallback_order: list[str] = []
+    for raw_song in initial_rows:
+        row = _netease_song_row(raw_song, fallback_cover=cover)
+        if row is None:
+            continue
+        sid = str(row["id"])
+        if sid not in by_id:
+            by_id[sid] = row
+            fallback_order.append(sid)
+
+    ordered_ids: list[int] = []
+    seen_ordered: set[int] = set()
+    raw_track_ids = playlist.get("trackIds") if isinstance(playlist.get("trackIds"), list) else ()
+    for entry in raw_track_ids:
+        ident = entry.get("id") if isinstance(entry, dict) else entry
+        parsed_id = _integer(ident, minimum=1, maximum=2 ** 53 - 1)
+        if parsed_id is not None and parsed_id not in seen_ordered:
+            seen_ordered.add(parsed_id)
+            ordered_ids.append(parsed_id)
+
+    target_ids = ordered_ids[:max_tracks]
+    missing_ids = [tid for tid in target_ids if str(tid) not in by_id]
+    batches_fetched = 1
+    chunk = max(1, min(int(batch_size), 200))
+    for start in range(0, len(missing_ids), chunk):
+        provider._remaining(deadline, cancel)
+        batch = missing_ids[start:start + chunk]
+        if not batch:
+            continue
+        batch_url = "https://music.163.com/api/song/detail?ids=" + quote(
+            json.dumps(batch, separators=(",", ":"))
+        )
+        batch_payload = provider._json(batch_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                       referer="https://music.163.com/")
+        batches_fetched += 1
+        songs = batch_payload.get("songs") if isinstance(batch_payload, dict) else None
+        if not isinstance(songs, list) and isinstance(batch_payload, dict):
+            songs = batch_payload.get("data") if isinstance(batch_payload.get("data"), list) else []
+        for raw_song in songs or ():
+            row = _netease_song_row(raw_song, fallback_cover=cover)
+            if row is not None:
+                by_id[str(row["id"])] = row
+
+    final_ids: list[str] = [str(tid) for tid in target_ids if str(tid) in by_id]
+    if not final_ids:
+        final_ids = fallback_order[:max_tracks]
+    else:
+        seen_final = set(final_ids)
+        for sid in fallback_order:
+            if sid not in seen_final and len(final_ids) < max_tracks:
+                seen_final.add(sid)
+                final_ids.append(sid)
+
+    tracks: list[CatalogItem] = []
+    for idx, sid in enumerate(final_ids[:max_tracks], start=1):
+        row = by_id.get(sid)
+        if row is not None:
+            tracks.append(
+                _netease_item(provider, row, track_number=idx, extra_evidence=("netease:playlist",))
+            )
+
+    creator_obj = playlist.get("creator") if isinstance(playlist.get("creator"), dict) else {}
+    declared_total = _integer(playlist.get("trackCount"), minimum=0, maximum=10_000_000) or 0
+    total = max(declared_total, len(ordered_ids), len(tracks))
+    truncated = len(ordered_ids) > max_tracks or (total > len(tracks) and len(tracks) >= max_tracks)
+    return QingPlaylistResult(
+        source="wy",
+        playlist_id=str(playlist_id),
+        title=_clean(playlist.get("name"), 1024) or "未命名歌单",
+        creator=_clean(creator_obj.get("nickname"), 512),
+        cover_url=cover,
+        description=_clean(playlist.get("description"), 2048),
+        total=total,
+        tracks=tuple(tracks),
+        batches_fetched=batches_fetched,
+        truncated=truncated,
+    )
 
 
 # ---- QQ Music catalogue ----------------------------------------------------
 def _qq_search(provider, query, limit, cancel, deadline, proxy):
     fixture = bool(getattr(provider, "_fixture_transport", False))
-    if fixture:
+    expand = provider._should_expand_albums() if hasattr(provider, "_should_expand_albums") else (not fixture)
+    if fixture and not expand:
         items = _qq_search_modern(provider, query, limit, cancel, deadline, proxy)
         if items:
             return items
@@ -985,8 +1465,6 @@ def _qq_search(provider, query, limit, cancel, deadline, proxy):
     # and c.y.qq.com stalls until timeout, so go straight to shc.y.qq.com and
     # expand a smartbox album hit to its full official track list (e.g. all 10
     # tracks of 范特西). Run both requests concurrently to keep latency low.
-    from concurrent.futures import ThreadPoolExecutor
-
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qq-search")
     try:
         f_shc = pool.submit(_qq_search_shc, provider, query, limit, cancel, deadline, proxy)
@@ -1036,7 +1514,7 @@ def _qq_search_modern(provider, query, limit, cancel, deadline, proxy):
 
 
 def _qq_legacy_song_rows(value, limit):
-    """Normalize one QQ legacy ``client_search_cp`` / album payload."""
+    """Normalize one QQ legacy ``client_search_cp`` / album / playlist payload."""
     if not isinstance(value, dict):
         return ()
     data = value.get("data")
@@ -1049,12 +1527,21 @@ def _qq_legacy_song_rows(value, limit):
     for row in rows[:limit]:
         if not isinstance(row, dict):
             continue
+        album_obj = row.get("album") if isinstance(row.get("album"), dict) else {}
+        disc, track_no = _parse_track_position(row)
         normalized.append(dict(
-            name=row.get("songname") or row.get("name"),
+            id=row.get("songid") or row.get("id"),
+            name=row.get("songname") or row.get("name") or row.get("title"),
             singer=row.get("singer"),
-            album=dict(name=row.get("albumname"), mid=row.get("albummid")),
+            album=dict(
+                name=album_obj.get("name") or row.get("albumname"),
+                mid=album_obj.get("mid") or album_obj.get("pmid") or row.get("albummid"),
+            ),
             mid=row.get("songmid") or row.get("mid"),
-            interval=row.get("interval")))
+            interval=row.get("interval") if row.get("interval") is not None else row.get("duration"),
+            disc_number=disc,
+            track_number=track_no,
+        ))
     return tuple(normalized)
 
 
@@ -1088,7 +1575,28 @@ def _qq_search_shc(provider, query, limit, cancel, deadline, proxy):
 
 
 def _qq_norm_token(value):
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+    return _norm_album_token(value)
+
+
+def _qq_album_tracks(provider, album_mid: str, *, limit: int = MAX_LIMIT, cancel, deadline, proxy):
+    if not _ALBUM_MID_RE.fullmatch(album_mid):
+        raise MusicProviderError("QQ音乐专辑 mid 格式不正确")
+    info_url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?" + urlencode(
+        {"albummid": album_mid, "format": "json"})
+    info_value = provider._json(info_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                referer="https://y.qq.com/")
+    rows = _qq_legacy_song_rows(info_value, max(limit, 200))
+    entries = [
+        (row.get("disc_number", 1), row.get("track_number"), idx, row)
+        for idx, row in enumerate(rows)
+    ]
+    ordered = _order_album_entries(entries)
+    ordered_rows = []
+    for track_no, row in ordered[:limit]:
+        copied = dict(row)
+        copied["track_number"] = track_no
+        ordered_rows.append(copied)
+    return _qq_items(provider, ordered_rows, limit, extra_evidence=("qq:official_album",))
 
 
 def _qq_album_expand(provider, query, limit, cancel, deadline, proxy):
@@ -1096,7 +1604,6 @@ def _qq_album_expand(provider, query, limit, cancel, deadline, proxy):
     tokens = [t for t in (_qq_norm_token(tok) for tok in re.split(r"[\s/,、&+]+", str(query or ""))) if t]
     if not tokens or _check_cancel(cancel):
         return ()
-    q_join = "".join(tokens)
     sb_deadline = min(deadline, time.monotonic() + 2.0)
     sb_url = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?" + urlencode(
         {"key": query[:128], "format": "json", "inCharset": "utf8", "outCharset": "utf-8"})
@@ -1107,69 +1614,502 @@ def _qq_album_expand(provider, query, limit, cancel, deadline, proxy):
         return ()
     data_obj = sb_data.get("data") if isinstance(sb_data, dict) else None
     album_items = ((data_obj.get("album") or {}).get("itemlist") or []) if isinstance(data_obj, dict) else []
-    candidates: list[tuple[int, str]] = []
+    candidates = []
     for alb in album_items[:12]:
         if not isinstance(alb, dict):
             continue
         mid = str(alb.get("mid") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9]{8,32}", mid):
+        if not _ALBUM_MID_RE.fullmatch(mid):
             continue
-        aname = _qq_norm_token(alb.get("name"))
-        if not aname or (aname not in tokens and aname != q_join):
-            continue
-        singer = _qq_norm_token(alb.get("singer"))
-        score = 2 if singer and (singer in q_join or singer in tokens) else 0
-        if aname == q_join:
-            score += 1
-        candidates.append((score, mid))
-    if not candidates:
+        candidates.append((mid, str(alb.get("name") or ""), str(alb.get("singer") or ""), alb))
+    matched = _match_official_album(query, candidates)
+    if matched is None:
         return ()
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    album_mid = candidates[0][1]
+    album_mid = matched[0]
     info_deadline = min(deadline, time.monotonic() + 2.0)
-    info_url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?" + urlencode(
-        {"albummid": album_mid, "format": "json"})
     try:
-        info_value = provider._json(info_url, cancel=cancel, deadline=info_deadline, proxy=proxy,
-                                    referer="https://y.qq.com/")
+        return _qq_album_tracks(provider, album_mid, limit=limit, cancel=cancel, deadline=info_deadline, proxy=proxy)
     except (MediaTransportError, MusicProviderError):
         return ()
-    return _qq_items(provider, _qq_legacy_song_rows(info_value, limit), limit)
 
 
-def _qq_items(provider, rows, limit):
+def _qq_items(provider, rows, limit, *, fallback_cover: str = "", extra_evidence: tuple[str, ...] = ()):
     items = []
     for row in rows[:limit]:
         if not isinstance(row, dict):
             continue
-        title = _clean(row.get("name") or row.get("title"), 1024)
+        title = _clean(row.get("name") or row.get("title") or row.get("songname"), 1024)
         album = row.get("album") if isinstance(row.get("album"), dict) else {}
-        album_name = _clean(album.get("name"), 1024)
+        album_name = _clean(album.get("name") or row.get("albumname"), 1024)
         mid = row.get("mid") or row.get("songmid") or ""
         if not isinstance(mid, str) or not re.fullmatch(r"[A-Za-z0-9]{8,32}", mid) or not title:
             continue
-        duration = _integer(row.get("interval"), minimum=1, maximum=7 * 86400)
+        duration = _integer(
+            row.get("interval") if row.get("interval") is not None else row.get("duration"),
+            minimum=1,
+            maximum=7 * 86400,
+        )
         album_mid = album.get("mid") or album.get("pmid") or row.get("albummid") or ""
-        artwork = ("https://y.gtimg.cn/music/photo_new/T002R500x500M000" + album_mid + ".jpg"
-                   if isinstance(album_mid, str) and re.fullmatch(r"[A-Za-z0-9]{8,32}", album_mid) else "")
+        artwork = (
+            "https://y.gtimg.cn/music/photo_new/T002R500x500M000" + album_mid + ".jpg"
+            if isinstance(album_mid, str) and re.fullmatch(r"[A-Za-z0-9]{8,32}", album_mid)
+            else fallback_cover
+        )
+        _, track_no = _parse_track_position(row)
+        evidence = _evidence_with_track_number(("qq:catalog",), track_no, *extra_evidence)
         items.append(CatalogItem(
             provider.info.id, mid, "music", title, creators=_plain_artists(row.get("singer")),
             album=album_name, duration=float(duration) if duration else None,
             source_url="https://y.qq.com/n/ryqq/songDetail/" + mid, artwork_url=artwork,
             description="QQ音乐目录条目；完整文件通过同曲匹配到免登录来源后解析。",
-            formats=("FLAC", "MP3"), evidence=("qq:catalog",)))
+            formats=("FLAC", "MP3"), evidence=evidence))
     return tuple(items)
 
 
-# ---- Kugou catalogue -------------------------------------------------------
-def _kugou_search(provider, query, limit, cancel, deadline, proxy):
-    """Kugou catalogue search: legacy songsearch_v2 first, mobile HTTPS fallback.
+def _qq_parse_id_sequence(value, *, is_mid: bool = False) -> list[str]:
+    raw_items: list[str] = []
+    if isinstance(value, str):
+        raw_items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        for entry in value:
+            if isinstance(entry, dict):
+                cand = entry.get("songmid") or entry.get("mid") if is_mid else (entry.get("songid") or entry.get("id"))
+            else:
+                cand = entry
+            if isinstance(cand, (str, int)) and not isinstance(cand, bool):
+                raw_items.append(str(cand).strip())
+    result: list[str] = []
+    seen: set[str] = set()
+    pattern = _ALBUM_MID_RE if is_mid else _DIGITS_ID_RE
+    for tok in raw_items:
+        if tok and tok not in seen and pattern.fullmatch(tok):
+            seen.add(tok)
+            result.append(tok)
+    return result
 
-    The live legacy ``song_search_v2`` endpoint currently returns HTTP 200 with
-    an empty list, and ``msearchcdn.kugou.com`` fails TLS. ``msearch.kugou.com``
-    and ``mobiles.kugou.com`` over HTTPS return the full mobile catalogue
-    (hash / sqhash / songname / singername / album_name).
-    """
+
+def _qq_extract_playlist_rows(payload: dict) -> tuple[dict, list[dict]]:
+    if not isinstance(payload, dict):
+        return {}, []
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    cdlist = data.get("cdlist") if isinstance(data, dict) and isinstance(data.get("cdlist"), list) else []
+    if cdlist and isinstance(cdlist[0], dict):
+        pl = cdlist[0]
+        rows = pl.get("songlist") if isinstance(pl.get("songlist"), list) else []
+        return pl, [r for r in rows if isinstance(r, dict)]
+    if isinstance(data, dict) and isinstance(data.get("songlist"), list):
+        return data, [r for r in data["songlist"] if isinstance(r, dict)]
+    if isinstance(payload.get("cdlist"), list) and payload["cdlist"] and isinstance(payload["cdlist"][0], dict):
+        pl = payload["cdlist"][0]
+        rows = pl.get("songlist") if isinstance(pl.get("songlist"), list) else []
+        return pl, [r for r in rows if isinstance(r, dict)]
+    return {}, []
+
+
+def _qq_playlist_full(
+    provider,
+    playlist_id: str,
+    *,
+    max_tracks: int,
+    batch_size: int,
+    cancel,
+    deadline,
+    proxy,
+) -> QingPlaylistResult:
+    """Hydrate a QQ Music playlist across all pages and songid/songmid batches without page-1 truncation."""
+    chunk = max(1, min(int(batch_size), 200))
+    hosts = ("https://c.y.qq.com", "https://shc.y.qq.com")
+    working_host = hosts[0]
+    first_payload = None
+    last_err = None
+    for host in hosts:
+        page1_url = host + "/v8/fcg-bin/fcg_v8_playlist_cp.fcg?" + urlencode({
+            "id": playlist_id,
+            "format": "json",
+            "newsong": 1,
+            "platform": "jqspaframe.json",
+            "song_begin": 0,
+            "song_num": chunk,
+        })
+        try:
+            first_payload = provider._json(page1_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                           referer="https://y.qq.com/")
+            working_host = host
+            break
+        except MediaCancelled:
+            raise
+        except (MediaTransportError, MusicProviderError) as exc:
+            last_err = exc
+            continue
+    if first_payload is None:
+        raise last_err or MusicProviderError("QQ音乐歌单接口无响应")
+
+    pl_meta, initial_rows = _qq_extract_playlist_rows(first_payload)
+    if not pl_meta:
+        raise MusicProviderError("QQ音乐歌单不存在、未公开或接口受限")
+
+    cover = _https(pl_meta.get("logo")) or _https(pl_meta.get("dir_pic_url2"))
+    declared_songnum = _integer(
+        pl_meta.get("songnum") if pl_meta.get("songnum") is not None else pl_meta.get("total_song_num"),
+        minimum=0,
+        maximum=10_000_000,
+    ) or 0
+    all_songmids = _qq_parse_id_sequence(pl_meta.get("songmids") or pl_meta.get("songmid_list"), is_mid=True)
+    all_songids = _qq_parse_id_sequence(pl_meta.get("songids") or pl_meta.get("songid_list"), is_mid=False)
+
+    ordered_rows: list[dict] = []
+    seen_mids: set[str] = set()
+    seen_ids: set[str] = set()
+
+    def _ingest_rows(raw_rows: list[dict]) -> int:
+        added = 0
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get("songmid") or raw.get("mid") or "").strip()
+            if not mid or not _ALBUM_MID_RE.fullmatch(mid) or mid in seen_mids:
+                continue
+            seen_mids.add(mid)
+            sid_val = raw.get("songid") if raw.get("songid") is not None else raw.get("id")
+            if isinstance(sid_val, (str, int)) and not isinstance(sid_val, bool):
+                sid_s = str(sid_val).strip()
+                if sid_s:
+                    seen_ids.add(sid_s)
+            ordered_rows.append(raw)
+            added += 1
+            if len(ordered_rows) >= max_tracks:
+                break
+        return added
+
+    _ingest_rows(initial_rows)
+    batches_fetched = 1
+    declared_total = max(declared_songnum, len(all_songmids), len(all_songids), len(ordered_rows))
+    target = min(declared_total, max_tracks) if declared_total > 0 else max_tracks
+
+    # Phase 1: Paginate via song_begin / song_num across multiple pages
+    offset = len(initial_rows)
+    effective_page_size = max(1, min(chunk, len(initial_rows) or chunk))
+    max_pages = max(4, (target // effective_page_size) + 4)
+    pages_tried = 0
+    while len(ordered_rows) < target and offset > 0 and pages_tried < max_pages:
+        provider._remaining(deadline, cancel)
+        req_num = min(chunk, target - len(ordered_rows))
+        page_url = working_host + "/v8/fcg-bin/fcg_v8_playlist_cp.fcg?" + urlencode({
+            "id": playlist_id,
+            "format": "json",
+            "newsong": 1,
+            "platform": "jqspaframe.json",
+            "onlysong": 1,
+            "song_begin": offset,
+            "song_num": req_num,
+        })
+        try:
+            page_payload = provider._json(page_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                          referer="https://y.qq.com/")
+        except MediaCancelled:
+            raise
+        except (MediaTransportError, MusicProviderError):
+            break
+        batches_fetched += 1
+        pages_tried += 1
+        _meta, page_rows = _qq_extract_playlist_rows(page_payload)
+        if not page_rows:
+            break
+        added = _ingest_rows(page_rows)
+        if added <= 0:
+            break
+        offset += len(page_rows)
+
+    # Phase 2: If playlist truncated songlist on page 1 but exposed full songmids/songids,
+    # batch-hydrate the remaining entries via fcg_play_single_song.fcg.
+    if len(ordered_rows) < target and (all_songmids or all_songids):
+        use_mids = bool(all_songmids)
+        missing_keys = (
+            [m for m in all_songmids if m not in seen_mids]
+            if use_mids
+            else [s for s in all_songids if s not in seen_ids]
+        )
+        need = max(0, target - len(ordered_rows))
+        missing_keys = missing_keys[:need]
+        for start in range(0, len(missing_keys), chunk):
+            provider._remaining(deadline, cancel)
+            batch_keys = missing_keys[start:start + chunk]
+            if not batch_keys:
+                continue
+            param_name = "songmid" if use_mids else "songid"
+            hydrate_url = working_host + "/v8/fcg-bin/fcg_play_single_song.fcg?" + urlencode({
+                param_name: ",".join(batch_keys),
+                "format": "json",
+            })
+            try:
+                hydrate_payload = provider._json(hydrate_url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                                 referer="https://y.qq.com/")
+            except MediaCancelled:
+                raise
+            except (MediaTransportError, MusicProviderError):
+                break
+            batches_fetched += 1
+            hydrated_rows = hydrate_payload.get("data") if isinstance(hydrate_payload, dict) else None
+            if not isinstance(hydrated_rows, list) and isinstance(hydrate_payload, dict):
+                hydrated_rows = hydrate_payload.get("songs") if isinstance(hydrate_payload.get("songs"), list) else []
+            if not hydrated_rows:
+                continue
+            # Preserve requested batch_keys order when hydrating
+            by_key: dict[str, dict] = {}
+            for row in hydrated_rows:
+                if not isinstance(row, dict):
+                    continue
+                k = str(row.get("mid") or row.get("songmid") or "").strip() if use_mids else str(
+                    row.get("id") if row.get("id") is not None else (row.get("songid") or "")
+                ).strip()
+                if k:
+                    by_key[k] = row
+            batch_ordered = [by_key[k] for k in batch_keys if k in by_key]
+            if not batch_ordered:
+                batch_ordered = [r for r in hydrated_rows if isinstance(r, dict)]
+            _ingest_rows(batch_ordered)
+
+    numbered_rows = []
+    for idx, raw in enumerate(ordered_rows[:max_tracks], start=1):
+        copied = dict(raw)
+        copied["track_number"] = idx
+        numbered_rows.append(copied)
+    tracks = _qq_items(
+        provider,
+        numbered_rows,
+        max_tracks,
+        fallback_cover=cover,
+        extra_evidence=("qq:playlist",),
+    )
+    if not tracks:
+        raise MusicProviderError("QQ音乐歌单里没有可解析的歌曲")
+    total = max(declared_total, len(tracks))
+    truncated = total > len(tracks) and len(tracks) >= max_tracks
+    return QingPlaylistResult(
+        source="tx",
+        playlist_id=str(playlist_id),
+        title=_clean(pl_meta.get("dissname"), 1024) or "未命名歌单",
+        creator=_clean(pl_meta.get("nickname"), 512),
+        cover_url=cover,
+        description=_clean(pl_meta.get("desc"), 2048),
+        total=total,
+        tracks=tracks,
+        batches_fetched=batches_fetched,
+        truncated=truncated,
+    )
+
+
+# ---- Kugou catalogue -------------------------------------------------------
+def _kugou_song_item(
+    provider,
+    row: dict,
+    *,
+    album_fallback: str = "",
+    artist_fallback: str = "",
+    cover_fallback: str = "",
+    track_number: int | None = None,
+    official_album: bool = False,
+) -> CatalogItem | None:
+    if not isinstance(row, dict):
+        return None
+    digest = (
+        row.get("FileHash")
+        or row.get("SQFileHash")
+        or row.get("HQFileHash")
+        or row.get("hash")
+        or row.get("sqhash")
+        or row.get("320hash")
+    )
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
+        return None
+    raw_title = row.get("SongName") or row.get("songname") or row.get("name") or ""
+    raw_artist = row.get("SingerName") or row.get("singername") or row.get("author_name") or ""
+    filename = row.get("filename") or row.get("FileName") or ""
+    if not raw_title and isinstance(filename, str) and " - " in filename:
+        left, _, right = filename.partition(" - ")
+        raw_title = right
+        if not raw_artist:
+            raw_artist = left
+    elif not raw_title:
+        raw_title = filename
+    title = _clean(raw_title, 1024)
+    if not title:
+        return None
+    creators = _plain_artists(raw_artist or artist_fallback)
+    album_name = _clean(row.get("AlbumName") or row.get("album_name") or album_fallback, 1024)
+    duration = _integer(
+        row.get("Duration") if row.get("Duration") is not None else row.get("duration"),
+        minimum=1,
+        maximum=7 * 86400,
+    )
+    trans = row.get("trans_param") if isinstance(row.get("trans_param"), dict) else {}
+    cover_raw = (
+        row.get("Image")
+        or row.get("image")
+        or row.get("img")
+        or trans.get("union_cover")
+        or ""
+    )
+    artwork = _kugou_cover(cover_raw) or cover_fallback
+    _, parsed_no = _parse_track_position(row)
+    effective_no = track_number if track_number is not None else parsed_no
+    extra = ("kugou:official_album",) if official_album else ()
+    evidence = _evidence_with_track_number(("kugou:catalog",), effective_no, *extra)
+    return CatalogItem(
+        provider.info.id,
+        digest.lower(),
+        "music",
+        title,
+        creators=creators,
+        album=album_name,
+        duration=float(duration) if duration else None,
+        source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
+        artwork_url=artwork,
+        description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
+        formats=("FLAC", "MP3"),
+        evidence=evidence,
+    )
+
+
+def _kugou_album_tracks(
+    provider,
+    album_id: str,
+    *,
+    album_name: str = "",
+    artist_name: str = "",
+    cover_url: str = "",
+    limit: int = MAX_LIMIT,
+    cancel,
+    deadline,
+    proxy,
+) -> tuple[CatalogItem, ...]:
+    clean_id = str(album_id or "").strip()
+    if not _DIGITS_ID_RE.fullmatch(clean_id):
+        raise MusicProviderError("酷狗专辑 ID 应为数字")
+    rows = None
+    last_err = None
+    for host in ("https://mobilecdn.kugou.com", "https://msearch.kugou.com", "https://mobiles.kugou.com"):
+        url = host + "/api/v3/album/song?" + urlencode({
+            "albumid": clean_id,
+            "page": 1,
+            "pagesize": max(1, min(int(limit), 100)),
+            "version": 9108,
+        })
+        try:
+            value = provider._json(url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                   referer="https://www.kugou.com/")
+        except MediaCancelled:
+            raise
+        except (MediaTransportError, MusicProviderError) as exc:
+            last_err = exc
+            continue
+        data = value.get("data") if isinstance(value, dict) else None
+        cand_rows = data.get("info") if isinstance(data, dict) else None
+        if not isinstance(cand_rows, list) and isinstance(data, dict):
+            cand_rows = data.get("lists") if isinstance(data.get("lists"), list) else None
+        if isinstance(cand_rows, list):
+            rows = cand_rows
+            if not album_name and isinstance(data, dict):
+                album_name = _clean(data.get("albumname") or data.get("album_name"), 1024)
+            if not artist_name and isinstance(data, dict):
+                artist_name = _clean(data.get("singername"), 512)
+            if not cover_url and isinstance(data, dict):
+                cover_url = _kugou_cover(data.get("imgurl") or data.get("image") or "")
+            break
+    if rows is None:
+        if last_err is not None:
+            raise last_err
+        return ()
+
+    entries = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        disc, track_no = _parse_track_position(row)
+        entries.append((disc, track_no, idx, row))
+    ordered = _order_album_entries(entries)
+    items, seen = [], set()
+    for track_no, row in ordered:
+        item = _kugou_song_item(
+            provider,
+            row,
+            album_fallback=album_name,
+            artist_fallback=artist_name,
+            cover_fallback=cover_url,
+            track_number=track_no,
+            official_album=True,
+        )
+        if item is None or item.item_id in seen:
+            continue
+        seen.add(item.item_id)
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return tuple(items)
+
+
+def _kugou_album_expand(provider, query, limit, cancel, deadline, proxy) -> tuple[CatalogItem, ...]:
+    if _check_cancel(cancel):
+        return ()
+    alb_deadline = min(deadline, time.monotonic() + 2.0)
+    candidates = []
+    for host in ("https://msearch.kugou.com", "https://mobiles.kugou.com"):
+        search_url = host + "/api/v3/search/album?" + urlencode({
+            "format": "json",
+            "keyword": query[:128],
+            "page": 1,
+            "pagesize": 8,
+        })
+        try:
+            payload = provider._json(search_url, cancel=cancel, deadline=alb_deadline, proxy=proxy,
+                                     referer="https://www.kugou.com/")
+        except MediaCancelled:
+            raise
+        except (MediaTransportError, MusicProviderError):
+            continue
+        data = payload.get("data") if isinstance(payload, dict) else None
+        rows = data.get("info") if isinstance(data, dict) else None
+        if not isinstance(rows, list) and isinstance(data, dict):
+            rows = data.get("lists") if isinstance(data.get("lists"), list) else []
+        if not isinstance(rows, list):
+            continue
+        for alb in rows[:12]:
+            if not isinstance(alb, dict):
+                continue
+            aid = alb.get("albumid") if alb.get("albumid") is not None else alb.get("AlbumID")
+            aid_str = str(aid).strip() if isinstance(aid, (str, int)) and not isinstance(aid, bool) else ""
+            if not _DIGITS_ID_RE.fullmatch(aid_str):
+                continue
+            aname = str(alb.get("albumname") or alb.get("album_name") or alb.get("AlbumName") or "")
+            sname = str(alb.get("singername") or alb.get("SingerName") or "")
+            candidates.append((aid_str, aname, sname, alb))
+        if candidates:
+            break
+    matched = _match_official_album(query, candidates)
+    if matched is None:
+        return ()
+    aid_str, aname, sname, alb_meta = matched
+    cover = _kugou_cover(alb_meta.get("imgurl") or alb_meta.get("image") or "") if isinstance(alb_meta, dict) else ""
+    info_deadline = min(deadline, time.monotonic() + 2.0)
+    try:
+        return _kugou_album_tracks(
+            provider,
+            aid_str,
+            album_name=aname,
+            artist_name=sname,
+            cover_url=cover,
+            limit=limit,
+            cancel=cancel,
+            deadline=info_deadline,
+            proxy=proxy,
+        )
+    except MediaCancelled:
+        raise
+    except (MediaTransportError, MusicProviderError):
+        return ()
+
+
+def _kugou_song_search_only(provider, query, limit, cancel, deadline, proxy):
     pagesize = max(1, min(limit, 30))
     url = "https://songsearch.kugou.com/song_search_v2?" + urlencode(
         {"keyword": query[:256], "page": 1, "pagesize": pagesize, "platform": "WebFilter",
@@ -1186,23 +2126,13 @@ def _kugou_search(provider, query, limit, cancel, deadline, proxy):
         structure_ok = True
         items = []
         for row in rows[:limit]:
-            if not isinstance(row, dict):
-                continue
-            title = _clean(row.get("SongName") or row.get("songname"), 1024)
-            digest = row.get("FileHash") or row.get("SQFileHash") or row.get("HQFileHash")
-            if not title or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
-                continue
-            duration = _integer(row.get("Duration"), minimum=1, maximum=7 * 86400)
-            items.append(CatalogItem(
-                provider.info.id, digest.lower(), "music", title,
-                creators=_plain_artists(row.get("SingerName")), album=_clean(row.get("AlbumName"), 1024),
-                duration=float(duration) if duration else None,
-                source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
-                artwork_url=_kugou_cover(row.get("Image")),
-                description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
-                formats=("FLAC", "MP3"), evidence=("kugou:catalog",)))
+            item = _kugou_song_item(provider, row)
+            if item is not None:
+                items.append(item)
         if items:
-            return tuple(items)
+            return tuple(items), True
+    except MediaCancelled:
+        raise
     except (MediaTransportError, MusicProviderError):
         pass
 
@@ -1212,6 +2142,8 @@ def _kugou_search(provider, query, limit, cancel, deadline, proxy):
         try:
             value = provider._json(mobile_url, cancel=cancel, deadline=deadline, proxy=proxy,
                                    referer="https://www.kugou.com/")
+        except MediaCancelled:
+            raise
         except (MediaTransportError, MusicProviderError):
             continue
         data = value.get("data")
@@ -1221,32 +2153,241 @@ def _kugou_search(provider, query, limit, cancel, deadline, proxy):
         structure_ok = True
         items = []
         for row in rows[:limit]:
-            if not isinstance(row, dict):
-                continue
-            digest = row.get("hash") or row.get("sqhash") or row.get("320hash")
-            title = _clean(row.get("songname") or row.get("filename"), 1024)
-            if not title or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{16,64}", digest):
-                continue
-            duration = _integer(row.get("duration"), minimum=1, maximum=7 * 86400)
-            items.append(CatalogItem(
-                provider.info.id, digest.lower(), "music", title,
-                creators=_plain_artists(row.get("singername")),
-                album=_clean(row.get("album_name"), 1024),
-                duration=float(duration) if duration else None,
-                source_url="https://www.kugou.com/song/#hash=" + digest.lower(),
-                artwork_url=_kugou_cover(row.get("Image") or row.get("image")),
-                description="酷狗目录条目；完整文件通过同曲匹配到免登录来源后解析。",
-                formats=("FLAC", "MP3"), evidence=("kugou:catalog",)))
+            item = _kugou_song_item(provider, row)
+            if item is not None:
+                items.append(item)
         if items:
-            return tuple(items)
+            return tuple(items), True
 
+    return (), structure_ok
+
+
+def _kugou_search(provider, query, limit, cancel, deadline, proxy):
+    """Kugou catalogue search: legacy songsearch_v2 first, mobile HTTPS fallback, plus official album expansion."""
+    expand = provider._should_expand_albums() if hasattr(provider, "_should_expand_albums") else False
+    if not expand:
+        items, structure_ok = _kugou_song_search_only(provider, query, limit, cancel, deadline, proxy)
+        if items:
+            return items
+        if structure_ok:
+            return ()
+        raise MusicProviderError("酷狗线路搜索结构无效")
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kg-search")
+    try:
+        f_song = pool.submit(_kugou_song_search_only, provider, query, limit, cancel, deadline, proxy)
+        f_alb = pool.submit(_kugou_album_expand, provider, query, limit, cancel, deadline, proxy)
+        try:
+            found, structure_ok = f_song.result(timeout=max(0.2, deadline - time.monotonic()))
+        except Exception:
+            found, structure_ok = (), False
+        try:
+            album_items = f_alb.result(timeout=max(0.1, deadline - time.monotonic()))
+        except Exception:
+            album_items = ()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if album_items:
+        seen_ids: set[str] = set()
+        merged = []
+        for item in (*album_items, *found):
+            if item.item_id not in seen_ids:
+                seen_ids.add(item.item_id)
+                merged.append(item)
+        return tuple(merged[:limit])
+    if found:
+        return tuple(found[:limit])
     if structure_ok:
         return ()
     raise MusicProviderError("酷狗线路搜索结构无效")
 
 
 # ---- Kuwo catalogue --------------------------------------------------------
-def _kuwo_search(provider, query, limit, cancel, deadline, proxy):
+def _kuwo_song_item(
+    provider,
+    row: dict,
+    *,
+    album_fallback: str = "",
+    artist_fallback: str = "",
+    cover_fallback: str = "",
+    track_number: int | None = None,
+    official_album: bool = False,
+) -> CatalogItem | None:
+    if not isinstance(row, dict):
+        return None
+    title = _clean(row.get("SONGNAME") or row.get("name") or row.get("songname"), 1024)
+    raw_rid = row.get("MUSICRID") or row.get("musicrid") or row.get("rid") or row.get("id") or ""
+    rid_str = str(raw_rid).strip() if isinstance(raw_rid, (str, int)) and not isinstance(raw_rid, bool) else ""
+    match = re.fullmatch(r"(?:MUSIC_)?([0-9]{1,18})", rid_str)
+    if not title or match is None:
+        return None
+    song_id = match.group(1)
+    duration = _integer(
+        row.get("duration") if row.get("duration") is not None else row.get("DURATION"),
+        minimum=1,
+        maximum=7 * 86400,
+    )
+    cover_raw = (
+        row.get("web_albumpic_short")
+        or row.get("albumpic")
+        or row.get("pic")
+        or row.get("hts_MVPIC")
+        or ""
+    )
+    artwork = _kuwo_cover(cover_raw) or cover_fallback
+    creators = _plain_artists(row.get("ARTIST") or row.get("artist") or artist_fallback)
+    album_name = _clean(row.get("ALBUM") or row.get("album") or album_fallback, 1024)
+    _, parsed_no = _parse_track_position(row)
+    effective_no = track_number if track_number is not None else parsed_no
+    extra = ("kuwo:official_album",) if official_album else ()
+    evidence = _evidence_with_track_number(("kuwo:catalog",), effective_no, *extra)
+    return CatalogItem(
+        provider.info.id,
+        song_id,
+        "music",
+        title,
+        creators=creators,
+        album=album_name,
+        duration=float(duration) if duration else None,
+        source_url="https://www.kuwo.cn/play_detail/" + song_id,
+        artwork_url=artwork,
+        description="酷我目录条目；完整文件通过同曲匹配到免登录来源后解析。",
+        formats=("FLAC", "MP3"),
+        evidence=evidence,
+    )
+
+
+def _kuwo_album_tracks(
+    provider,
+    album_id: str,
+    *,
+    album_name: str = "",
+    artist_name: str = "",
+    cover_url: str = "",
+    limit: int = MAX_LIMIT,
+    cancel,
+    deadline,
+    proxy,
+) -> tuple[CatalogItem, ...]:
+    clean_id = str(album_id or "").strip()
+    if not _DIGITS_ID_RE.fullmatch(clean_id):
+        raise MusicProviderError("酷我专辑 ID 应为数字")
+    url = "https://search.kuwo.cn/r.s?" + urlencode({
+        "stype": "albuminfo",
+        "albumid": clean_id,
+        "pn": 0,
+        "rn": max(1, min(int(limit), 100)),
+        "rformat": "json",
+        "encoding": "utf8",
+        "show_copyright_off": 1,
+        "pcmp4": 1,
+        "vipver": "MUSIC_9.1.1.2_BCS2",
+    })
+    value = provider._kuwo(url, cancel=cancel, deadline=deadline, proxy=proxy, referer="https://www.kuwo.cn/")
+    rows = value.get("musiclist") if isinstance(value.get("musiclist"), list) else None
+    if rows is None:
+        data = value.get("data") if isinstance(value.get("data"), dict) else None
+        if isinstance(data, dict):
+            for key in ("musicList", "musiclist", "list"):
+                if isinstance(data.get(key), list):
+                    rows = data[key]
+                    break
+    if rows is None and isinstance(value.get("abslist"), list):
+        rows = value["abslist"]
+    if not isinstance(rows, list):
+        return ()
+
+    alb_title = _clean(album_name or value.get("name") or value.get("album"), 1024)
+    alb_artist = _clean(artist_name or value.get("artist"), 512)
+    alb_cover = cover_url or _kuwo_cover(value.get("img") or value.get("pic") or "")
+    entries = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        disc, track_no = _parse_track_position(row)
+        entries.append((disc, track_no, idx, row))
+    ordered = _order_album_entries(entries)
+    items, seen = [], set()
+    for track_no, row in ordered:
+        item = _kuwo_song_item(
+            provider,
+            row,
+            album_fallback=alb_title,
+            artist_fallback=alb_artist,
+            cover_fallback=alb_cover,
+            track_number=track_no,
+            official_album=True,
+        )
+        if item is None or item.item_id in seen:
+            continue
+        seen.add(item.item_id)
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return tuple(items)
+
+
+def _kuwo_album_expand(provider, query, limit, cancel, deadline, proxy) -> tuple[CatalogItem, ...]:
+    if _check_cancel(cancel):
+        return ()
+    alb_deadline = min(deadline, time.monotonic() + 2.0)
+    search_url = "https://search.kuwo.cn/r.s?" + urlencode({
+        "all": query[:128],
+        "ft": "album",
+        "itemset": "web_2013",
+        "client": "kt",
+        "pn": 0,
+        "rn": 8,
+        "rformat": "json",
+        "encoding": "utf8",
+    })
+    try:
+        payload = provider._kuwo(search_url, cancel=cancel, deadline=alb_deadline, proxy=proxy,
+                                 referer="https://www.kuwo.cn/")
+    except MediaCancelled:
+        raise
+    except (MediaTransportError, MusicProviderError):
+        return ()
+    rows = payload.get("albumlist") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return ()
+    candidates = []
+    for alb in rows[:12]:
+        if not isinstance(alb, dict):
+            continue
+        aid = alb.get("albumid") if alb.get("albumid") is not None else alb.get("id")
+        aid_str = str(aid).strip() if isinstance(aid, (str, int)) and not isinstance(aid, bool) else ""
+        if not _DIGITS_ID_RE.fullmatch(aid_str):
+            continue
+        aname = str(alb.get("name") or alb.get("album") or "")
+        sname = str(alb.get("artist") or "")
+        candidates.append((aid_str, aname, sname, alb))
+    matched = _match_official_album(query, candidates)
+    if matched is None:
+        return ()
+    aid_str, aname, sname, alb_meta = matched
+    cover = _kuwo_cover(alb_meta.get("pic") or alb_meta.get("img") or "") if isinstance(alb_meta, dict) else ""
+    info_deadline = min(deadline, time.monotonic() + 2.0)
+    try:
+        return _kuwo_album_tracks(
+            provider,
+            aid_str,
+            album_name=aname,
+            artist_name=sname,
+            cover_url=cover,
+            limit=limit,
+            cancel=cancel,
+            deadline=info_deadline,
+            proxy=proxy,
+        )
+    except MediaCancelled:
+        raise
+    except (MediaTransportError, MusicProviderError):
+        return ()
+
+
+def _kuwo_song_search_only(provider, query, limit, cancel, deadline, proxy):
     url = "https://search.kuwo.cn/r.s?" + urlencode(
         {"all": query[:256], "ft": "music", "itemset": "web_2013", "client": "kt", "pn": 0,
          "rn": max(1, min(limit, 30)), "rformat": "json", "encoding": "utf8"})
@@ -1256,25 +2397,45 @@ def _kuwo_search(provider, query, limit, cancel, deadline, proxy):
         raise MusicProviderError("酷我线路搜索结构无效")
     items = []
     for row in rows[:limit]:
-        if not isinstance(row, dict):
-            continue
-        title = _clean(row.get("SONGNAME"), 1024)
-        rid = str(row.get("MUSICRID") or "")
-        match = re.fullmatch(r"MUSIC_([0-9]{1,18})", rid)
-        if not title or match is None:
-            continue
-        duration = _integer(row.get("duration"), minimum=1, maximum=7 * 86400)
-        cover_raw = (row.get("web_albumpic_short") or row.get("albumpic")
-                     or row.get("pic") or row.get("hts_MVPIC") or "")
-        items.append(CatalogItem(
-            provider.info.id, match.group(1), "music", title,
-            creators=_plain_artists(row.get("ARTIST")), album=_clean(row.get("ALBUM"), 1024),
-            duration=float(duration) if duration else None,
-            source_url="https://www.kuwo.cn/play_detail/" + match.group(1),
-            artwork_url=_kuwo_cover(cover_raw),
-            description="酷我目录条目；完整文件通过同曲匹配到免登录来源后解析。",
-            formats=("FLAC", "MP3"), evidence=("kuwo:catalog",)))
+        item = _kuwo_song_item(provider, row)
+        if item is not None:
+            items.append(item)
     return tuple(items)
+
+
+def _kuwo_search(provider, query, limit, cancel, deadline, proxy):
+    expand = provider._should_expand_albums() if hasattr(provider, "_should_expand_albums") else False
+    if not expand:
+        return _kuwo_song_search_only(provider, query, limit, cancel, deadline, proxy)
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kw-search")
+    try:
+        f_song = pool.submit(_kuwo_song_search_only, provider, query, limit, cancel, deadline, proxy)
+        f_alb = pool.submit(_kuwo_album_expand, provider, query, limit, cancel, deadline, proxy)
+        song_exc = None
+        try:
+            found = f_song.result(timeout=max(0.2, deadline - time.monotonic()))
+        except Exception as exc:
+            found = ()
+            song_exc = exc
+        try:
+            album_items = f_alb.result(timeout=max(0.1, deadline - time.monotonic()))
+        except Exception:
+            album_items = ()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if album_items:
+        seen_ids: set[str] = set()
+        merged = []
+        for item in (*album_items, *found):
+            if item.item_id not in seen_ids:
+                seen_ids.add(item.item_id)
+                merged.append(item)
+        return tuple(merged[:limit])
+    if song_exc is not None and not found:
+        raise song_exc
+    return tuple(found[:limit])
 
 
 # ---- Migu 24-bit / ZQ Hi-Res catalogue & gateway provider ------------------
@@ -1502,6 +2663,7 @@ def normalize_migu_song(row: dict) -> dict | None:
         formats = ("FLAC", "MP3")
     else:
         formats = ("MP3",)
+    disc_number, track_number = _parse_track_position(row)
     return {
         "source": "mg",
         "rid": rid,
@@ -1515,6 +2677,8 @@ def normalize_migu_song(row: dict) -> dict | None:
         "quality_hint": quality_hint,
         "is_hires_24bit": is_hires_24bit,
         "formats": formats,
+        "track_number": track_number,
+        "disc_number": disc_number,
     }
 
 
@@ -1524,16 +2688,49 @@ def _extract_migu_rows(payload) -> list[dict]:
     song_result = payload.get("songResultData")
     if isinstance(song_result, dict) and isinstance(song_result.get("result"), list):
         return [r for r in song_result["result"] if isinstance(r, dict)]
-    if isinstance(payload.get("musics"), list):
-        return [r for r in payload["musics"] if isinstance(r, dict)]
+    for top_key in ("songList", "songs", "musics", "songItems"):
+        if isinstance(payload.get(top_key), list):
+            return [r for r in payload[top_key] if isinstance(r, dict)]
     data = payload.get("data")
     if isinstance(data, dict):
-        for key in ("songs", "list", "result", "musics"):
+        for key in ("songs", "songList", "songItems", "list", "result", "musics"):
             if isinstance(data.get(key), list):
                 return [r for r in data[key] if isinstance(r, dict)]
-    if isinstance(payload.get("result"), list):
-        return [r for r in payload["result"] if isinstance(r, dict)]
+    result = payload.get("result")
+    if isinstance(result, dict):
+        for key in ("songs", "songList", "songItems", "list"):
+            if isinstance(result.get(key), list):
+                return [r for r in result[key] if isinstance(r, dict)]
+    if isinstance(result, list):
+        return [r for r in result if isinstance(r, dict)]
     return []
+
+
+def _extract_migu_album_candidates(payload) -> list[tuple[str, str, str, dict]]:
+    if not isinstance(payload, dict):
+        return []
+    raw_albums = None
+    alb_result = payload.get("albumResultData")
+    if isinstance(alb_result, dict) and isinstance(alb_result.get("result"), list):
+        raw_albums = alb_result["result"]
+    elif isinstance(payload.get("albums"), list):
+        raw_albums = payload["albums"]
+    elif isinstance(payload.get("data"), dict) and isinstance(payload["data"].get("albums"), list):
+        raw_albums = payload["data"]["albums"]
+    if not isinstance(raw_albums, list):
+        return []
+    candidates: list[tuple[str, str, str, dict]] = []
+    for alb in raw_albums[:12]:
+        if not isinstance(alb, dict):
+            continue
+        raw_id = alb.get("id") or alb.get("albumId") or alb.get("album_id") or ""
+        aid = str(raw_id).strip() if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+        if not aid or not _MIGU_RID_RE.fullmatch(aid):
+            continue
+        aname = str(alb.get("name") or alb.get("title") or alb.get("albumName") or "")
+        singers = _plain_artists(alb.get("singers") or alb.get("singer") or alb.get("singerName") or alb.get("artist"))
+        candidates.append((aid, aname, " ".join(singers), alb))
+    return candidates
 
 
 class QingMiguProvider:
@@ -1555,6 +2752,7 @@ class QingMiguProvider:
         fetch=None,
         gateway=None,
         probe=None,
+        expand_albums=None,
     ):
         if fetch is not None and not callable(fetch):
             raise MusicProviderError("咪咕线路传输服务无效")
@@ -1562,10 +2760,16 @@ class QingMiguProvider:
             raise MusicProviderError("咪咕网关解析器无效")
         self._fetch = fetch if fetch is not None else fetch_document
         self._fixture_transport = fetch is not None
+        self._expand_albums = None if expand_albums is None else bool(expand_albums)
         self._gateway = gateway
         self._gateways: dict[str, QingGateway] = {}
         self._probe = probe if callable(probe) else probe_media
         self.info = ProviderInfo(provider_id, name, "music", homepage=homepage, description=description)
+
+    def _should_expand_albums(self) -> bool:
+        if self._expand_albums is not None:
+            return self._expand_albums
+        return not self._fixture_transport
 
     def _deadline(self, timeout):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 120:
@@ -1628,6 +2832,107 @@ class QingMiguProvider:
             client = self._gateways[key] = shared_gateway(proxy)
         return client
 
+    def _fetch_album_rows(
+        self,
+        album_id: str,
+        *,
+        album_name: str = "",
+        cover_url: str = "",
+        inline_songs: list[dict] | None = None,
+        limit: int = MAX_LIMIT,
+        cancel,
+        deadline,
+        proxy,
+    ) -> list[dict]:
+        clean_id = str(album_id or "").strip()
+        if not clean_id or not _MIGU_RID_RE.fullmatch(clean_id):
+            raise MusicProviderError("咪咕专辑标识无效")
+        raw_songs = [r for r in inline_songs if isinstance(r, dict)] if isinstance(inline_songs, list) else []
+        if not raw_songs:
+            for endpoint in _MIGU_ALBUM_SONG_URLS:
+                url = endpoint + "?" + urlencode({
+                    "albumId": clean_id,
+                    "pageNo": 1,
+                    "pageSize": max(1, min(int(limit), 100)),
+                })
+                try:
+                    payload = self._json(url, cancel=cancel, deadline=deadline, proxy=proxy,
+                                         referer="https://music.migu.cn/")
+                except MediaCancelled:
+                    raise
+                except (MediaTransportError, MusicProviderError):
+                    continue
+                extracted = _extract_migu_rows(payload)
+                if extracted:
+                    raw_songs = extracted
+                    break
+        if not raw_songs:
+            return []
+
+        entries = []
+        for idx, raw_row in enumerate(raw_songs):
+            parsed = normalize_migu_song(raw_row)
+            if parsed is None:
+                continue
+            if not parsed["album"] and album_name:
+                parsed["album"] = _clean(album_name, 1024)
+            if not parsed["cover_url"] and cover_url:
+                parsed["cover_url"] = cover_url
+            entries.append((parsed.get("disc_number", 1), parsed.get("track_number"), idx, parsed))
+        ordered = _order_album_entries(entries)
+        result, seen = [], set()
+        for track_no, parsed in ordered:
+            if parsed["rid"] in seen:
+                continue
+            seen.add(parsed["rid"])
+            updated = dict(parsed)
+            updated["track_number"] = track_no
+            updated["official_album"] = True
+            result.append(updated)
+            if len(result) >= limit:
+                break
+        return result
+
+    def _row_to_catalog_item(self, row: dict) -> CatalogItem:
+        evidence = [
+            "migu:catalog",
+            "migu:source:mg",
+            "migu:quality_hint:" + row["quality_hint"],
+        ]
+        if row.get("is_hires_24bit"):
+            evidence.append("migu:zq_24bit")
+        extra = ("migu:official_album",) if row.get("official_album") else ()
+        final_evidence = _evidence_with_track_number(evidence, row.get("track_number"), *extra)
+        return CatalogItem(
+            self.info.id,
+            row["rid"],
+            "music",
+            row["title"],
+            creators=row["creators"],
+            album=row["album"],
+            duration=row["duration"],
+            source_url=row["source_url"],
+            artwork_url=row["cover_url"],
+            description="咪咕音乐目录条目；24-bit ZQ/Hi-Res 与无损档位由青听网关或公开聚合接口解析。",
+            formats=row["formats"],
+            evidence=final_evidence,
+        )
+
+    def album_tracks(
+        self,
+        album_id: str,
+        *,
+        limit: int = MAX_LIMIT,
+        cancel=None,
+        timeout: float = 25,
+        proxy=None,
+    ) -> tuple[CatalogItem, ...]:
+        """Fetch cleanly ordered official Migu album tracks with ``track_number`` metadata preserved."""
+        deadline = self._deadline(timeout)
+        cap = max(1, min(int(limit), 200))
+        rows = self._fetch_album_rows(album_id, limit=cap, cancel=cancel, deadline=deadline, proxy=proxy)
+        return tuple(self._row_to_catalog_item(row) for row in rows[:cap])
+
     def search_rows(self, query, *, limit=25, cancel=None, timeout=25, proxy=None) -> tuple[dict, ...]:
         """Search Migu catalogue and return normalized song dicts with ``source='mg'`` & ``quality_hint``."""
         query, limit = _query_limit(query, limit)
@@ -1636,17 +2941,53 @@ class QingMiguProvider:
             "text": query[:256],
             "pageNo": 1,
             "pageSize": max(1, min(limit, 30)),
-            "searchSwitch": '{"song":1}',
+            "searchSwitch": '{"song":1,"album":1}',
         })
         payload = self._json(url, cancel=cancel, deadline=deadline, proxy=proxy, referer="https://music.migu.cn/")
         rows = _extract_migu_rows(payload)
+
+        album_rows: list[dict] = []
+        album_candidates = _extract_migu_album_candidates(payload)
+        if album_candidates and (self._should_expand_albums() or self._expand_albums is None):
+            matched = _match_official_album(query, album_candidates)
+            if matched is not None:
+                aid, aname, _sname, alb_meta = matched
+                alb_cover = _migu_cover(alb_meta.get("imgItems") or alb_meta.get("cover") or "")
+                inline = alb_meta.get("songItems") if isinstance(alb_meta.get("songItems"), list) else (
+                    alb_meta.get("songs") if isinstance(alb_meta.get("songs"), list) else None
+                )
+                try:
+                    album_rows = self._fetch_album_rows(
+                        aid,
+                        album_name=aname,
+                        cover_url=alb_cover,
+                        inline_songs=inline,
+                        limit=limit,
+                        cancel=cancel,
+                        deadline=min(deadline, time.monotonic() + 2.5),
+                        proxy=proxy,
+                    )
+                except MediaCancelled:
+                    raise
+                except (MediaTransportError, MusicProviderError):
+                    album_rows = []
+
         normalized, seen = [], set()
-        for raw_row in rows[:limit]:
+        for alb_row in album_rows:
+            if alb_row["rid"] in seen:
+                continue
+            seen.add(alb_row["rid"])
+            normalized.append(alb_row)
+            if len(normalized) >= limit:
+                return tuple(normalized)
+        for raw_row in rows:
             parsed = normalize_migu_song(raw_row)
             if parsed is None or parsed["rid"] in seen:
                 continue
             seen.add(parsed["rid"])
             normalized.append(parsed)
+            if len(normalized) >= limit:
+                break
         return tuple(normalized)
 
     def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None) -> SearchPage:
@@ -1654,29 +2995,7 @@ class QingMiguProvider:
         if cursor:
             raise MusicProviderError("咪咕线路暂不支持翻页，请重新搜索")
         rows = self.search_rows(query, limit=limit, cancel=cancel, timeout=timeout, proxy=proxy)
-        items = []
-        for row in rows[:limit]:
-            evidence = [
-                "migu:catalog",
-                "migu:source:mg",
-                "migu:quality_hint:" + row["quality_hint"],
-            ]
-            if row["is_hires_24bit"]:
-                evidence.append("migu:zq_24bit")
-            items.append(CatalogItem(
-                self.info.id,
-                row["rid"],
-                "music",
-                row["title"],
-                creators=row["creators"],
-                album=row["album"],
-                duration=row["duration"],
-                source_url=row["source_url"],
-                artwork_url=row["cover_url"],
-                description="咪咕音乐目录条目；24-bit ZQ/Hi-Res 与无损档位由青听网关或公开聚合接口解析。",
-                formats=row["formats"],
-                evidence=tuple(evidence),
-            ))
+        items = [self._row_to_catalog_item(row) for row in rows[:limit]]
         warning = (
             "本线路支持咪咕 24-bit ZQ/Hi-Res 与无损音质解析；音质为来源标称，保存时按实际字节核验。"
         )
@@ -1930,14 +3249,126 @@ def line_metadata(source_id):
                                           description=line.description)
 
 
+def fetch_netease_playlist(
+    playlist_ref: str,
+    *,
+    fetch=None,
+    provider: QingLineProvider | None = None,
+    max_tracks: int = PLAYLIST_MAX_TRACKS,
+    batch_size: int = PLAYLIST_BATCH_SIZE,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> QingPlaylistResult:
+    """Hydrate a full NetEase playlist (>100 / >500 tracks) via batched ``/api/song/detail`` calls."""
+    prov = provider or QingLineProvider(source_id="wy", provider_id="qing_wy", name="小云源 · 网易云", fetch=fetch)
+    return prov.playlist(
+        playlist_ref, max_tracks=max_tracks, batch_size=batch_size, cancel=cancel, timeout=timeout, proxy=proxy
+    )
+
+
+def fetch_qq_playlist(
+    playlist_ref: str,
+    *,
+    fetch=None,
+    provider: QingLineProvider | None = None,
+    max_tracks: int = PLAYLIST_MAX_TRACKS,
+    batch_size: int = PLAYLIST_BATCH_SIZE,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> QingPlaylistResult:
+    """Hydrate a full QQ Music playlist (>100 / >500 tracks) via paginated & batched hydration."""
+    prov = provider or QingLineProvider(source_id="tx", provider_id="qing_tx", name="小Q源 · QQ音乐", fetch=fetch)
+    return prov.playlist(
+        playlist_ref, max_tracks=max_tracks, batch_size=batch_size, cancel=cancel, timeout=timeout, proxy=proxy
+    )
+
+
+def fetch_qing_playlist(
+    playlist_ref: str,
+    *,
+    fetch=None,
+    max_tracks: int = PLAYLIST_MAX_TRACKS,
+    batch_size: int = PLAYLIST_BATCH_SIZE,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> QingPlaylistResult:
+    """Auto-detect NetEase vs QQ Music playlist reference and hydrate all batches."""
+    source, pid = _parse_playlist_ref(playlist_ref)
+    if source == "wy":
+        return fetch_netease_playlist(
+            pid, fetch=fetch, max_tracks=max_tracks, batch_size=batch_size, cancel=cancel, timeout=timeout, proxy=proxy
+        )
+    return fetch_qq_playlist(
+        pid, fetch=fetch, max_tracks=max_tracks, batch_size=batch_size, cancel=cancel, timeout=timeout, proxy=proxy
+    )
+
+
+def fetch_kugou_album_tracks(
+    album_id: str,
+    *,
+    fetch=None,
+    provider: QingLineProvider | None = None,
+    limit: int = MAX_LIMIT,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> tuple[CatalogItem, ...]:
+    """Fetch cleanly ordered Kugou official album tracks with ``track_number`` metadata preserved."""
+    prov = provider or QingLineProvider(source_id="kg", provider_id="qing_kg", name="小狗源 · 酷狗", fetch=fetch)
+    return prov.album_tracks(album_id, limit=limit, cancel=cancel, timeout=timeout, proxy=proxy)
+
+
+def fetch_kuwo_album_tracks(
+    album_id: str,
+    *,
+    fetch=None,
+    provider: QingLineProvider | None = None,
+    limit: int = MAX_LIMIT,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> tuple[CatalogItem, ...]:
+    """Fetch cleanly ordered Kuwo official album tracks with ``track_number`` metadata preserved."""
+    prov = provider or QingLineProvider(source_id="kw", provider_id="qing_kw", name="小窝源 · 酷我", fetch=fetch)
+    return prov.album_tracks(album_id, limit=limit, cancel=cancel, timeout=timeout, proxy=proxy)
+
+
+def fetch_migu_album_tracks(
+    album_id: str,
+    *,
+    fetch=None,
+    provider: QingMiguProvider | None = None,
+    limit: int = MAX_LIMIT,
+    cancel=None,
+    timeout: float = 25,
+    proxy=None,
+) -> tuple[CatalogItem, ...]:
+    """Fetch cleanly ordered Migu official album tracks with ``track_number`` metadata preserved."""
+    prov = provider or QingMiguProvider(fetch=fetch)
+    return prov.album_tracks(album_id, limit=limit, cancel=cancel, timeout=timeout, proxy=proxy)
+
+
 __all__ = [
     "HAITANGW_COOLDOWN_S",
     "HAITANGW_HOST",
     "LINE_IDS",
+    "PLAYLIST_BATCH_SIZE",
+    "PLAYLIST_MAX_TRACKS",
     "QING_FAST_TIMEOUT_S",
     "QING_TIMEOUT_THRESHOLD",
     "QingLineProvider",
     "QingMiguProvider",
+    "QingPlaylistResult",
+    "extract_track_number",
+    "fetch_kugou_album_tracks",
+    "fetch_kuwo_album_tracks",
+    "fetch_migu_album_tracks",
+    "fetch_netease_playlist",
+    "fetch_qing_playlist",
+    "fetch_qq_playlist",
     "is_qing_node_tripped",
     "line_metadata",
     "migu_quality_hint",
