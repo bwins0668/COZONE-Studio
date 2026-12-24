@@ -185,6 +185,9 @@ _SOURCE_RANK: dict[str, int] = {
     "podcast": 9,
 }
 _FALLBACK_ORDER: tuple[str, ...] = ("qq", "wy", "kw", "kg", "mg")
+CROSS_PLATFORM_SOURCES: tuple[str, ...] = ("qq", "wy", "kw", "kg", "mg")
+_CROSS_PLATFORM_SOURCE_SET: frozenset[str] = frozenset(CROSS_PLATFORM_SOURCES)
+CROSS_PLATFORM_DURATION_TOLERANCE_S: int = 3
 
 _METING_ENDPOINTS: tuple[str, ...] = (
     "https://api.qijieya.cn/meting/",
@@ -249,7 +252,7 @@ _PLAYLIST_URL_RE = re.compile(
 
 # Anti-spam & title normalization patterns
 _BRACKET_SUFFIX_RE = re.compile(
-    r"\s*[\(\[（【《][^)\]）】》]{1,48}[\)\]）】》]\s*",
+    r"\s*[\(\[（【《][^(\[（【《)\]）】》]{1,48}[\)\]）】》]\s*",
     re.UNICODE,
 )
 _TRAILING_NOISE_RE = re.compile(
@@ -285,6 +288,7 @@ _SOFT_VARIANT_MARKERS: tuple[str, ...] = (
     "live",
     "现场",
     "翻唱",
+    "原唱",
     "cover",
     "dj版",
     "dj舞曲",
@@ -305,6 +309,88 @@ _SOFT_VARIANT_MARKERS: tuple[str, ...] = (
     "demo",
 )
 
+_TRAILING_EDITION_MATCH_RE = re.compile(
+    r"\s*[-—–|/·]\s*(?:\d{4}\s*)?(?:remaster(?:ed)?|single\s+version|album\s+version|"
+    r"radio\s+edit|deluxe(?:\s+edition)?|bonus(?:\s+track)?|hi-?res|flac|无损版?|完整版|高清版).*$",
+    re.IGNORECASE | re.UNICODE,
+)
+_BRACKET_INNER_MATCH_RE = re.compile(
+    r"[\(\[（【《]([^(\[（【《)\]）】》]{1,64})[\)\]）】》]",
+    re.UNICODE,
+)
+_DISTINCT_PART_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:pt\.?|part|vol\.?|mov\.?|movement|no\.?\s*\d|op\.?\s*\d)(?:[^a-z0-9]|$)|"
+    r"第[一二三四五六七八九十0-9]+[乐章部集幕篇]",
+    re.IGNORECASE | re.UNICODE,
+)
+_ARTIST_SPLIT_MATCH_RE = re.compile(
+    r"\s*(?:/|／|、|&|,|，|;|；|\+|×|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*",
+    re.IGNORECASE | re.UNICODE,
+)
+_LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
+_LIVE_ASCII_RE = re.compile(
+    r"(?:[\(\[（【《][^)\]）】》]{0,48}(?<![a-z0-9])live(?![a-z0-9])[^)\]）】》]{0,48}[\)\]）】》]"
+    r"|(?:\s*[-—–|/·]\s*|\s+)live(?:\s*(?:版|现场|version|at\b.*))?\s*$"
+    r"|(?<![a-z0-9])live(?:版|现场)"
+    r"|(?<![a-z0-9])unplugged(?![a-z0-9]))",
+    re.IGNORECASE | re.UNICODE,
+)
+_LIVE_CJK_TOKENS: tuple[str, ...] = ("现场", "演唱会", "不插电", "音乐会")
+_COVER_ASCII_RE = re.compile(
+    r"(?:[\(\[（【《][^)\]）】》]{0,48}(?<![a-z0-9])cover(?![a-z0-9])[^)\]）】》]{0,48}[\)\]）】》]"
+    r"|(?:\s*[-—–|/·]\s*|\s+)cover(?:\s*(?:版|version|by\b.*))?\s*$"
+    r"|(?<![a-z0-9])cover版"
+    r"|(?<![a-z0-9])tribute(?![a-z0-9]))",
+    re.IGNORECASE | re.UNICODE,
+)
+_COVER_CJK_TOKENS: tuple[str, ...] = ("翻唱", "原唱")
+_VARIANT_OTHER_ASCII_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:remix|dj|karaoke|instrumental|acoustic|acappella|a\s+cappella|off\s+vocal|nightcore|sped\s+up|slowed)(?![a-z0-9])"
+    r"|[\(\[（【《][^)\]）】》]{0,48}(?<![a-z0-9])demo(?![a-z0-9])[^)\]）】》]{0,48}[\)\]）】》]"
+    r"|(?:\s*[-—–|/·]\s*|\s+)demo(?:\s*(?:版|version))?\s*$)",
+    re.IGNORECASE | re.UNICODE,
+)
+_VARIANT_OTHER_CJK_TOKENS: tuple[str, ...] = (
+    "dj版",
+    "dj舞曲",
+    "dj串烧",
+    "慢摇",
+    "串烧",
+    "3d环绕",
+    "环绕版",
+    "电音版",
+    "伴奏",
+    "纯音乐",
+    "消音",
+    "吉他版",
+    "钢琴版",
+    "弹唱",
+    "清唱",
+    "女声版",
+    "男声版",
+    "烟嗓版",
+    "治愈版",
+    "戏腔版",
+    "唢呐版",
+    "二胡版",
+    "加速版",
+    "降调版",
+    "升调版",
+    "铃声",
+    "片段",
+    "循环",
+)
+_ALBUM_VARIANT_CJK_TOKENS: tuple[str, ...] = (
+    "演唱会",
+    "现场版",
+    "翻唱",
+    "伴奏",
+    "dj舞曲",
+    "dj串烧",
+)
+_ARTIST_COVER_CJK_TOKENS: tuple[str, ...] = ("翻唱", "伴奏", "铃声", "原唱")
+_ASCII_WORD_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
 _COVER_CACHE_TTL_S = 24 * 3600.0
 _PER_TIER_TIMEOUT_S = 3.0
 
@@ -321,6 +407,7 @@ class FreeMusicTrack:
     cover_url: str = ""
     source_label: str = "QQ音乐"
     quality_hint: str = "FLAC"
+    candidate_tracks: tuple[FreeMusicTrack, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1299,23 +1386,315 @@ def _normalize(value: str) -> str:
     return _SEPARATORS_RE.sub("", text)
 
 
+def _strip_brackets_bounded(raw: str, *, preserve_distinct_parts: bool = False) -> str:
+    cleaned = raw
+    for _ in range(3):
+        if preserve_distinct_parts:
+            def _repl(match: re.Match[str]) -> str:
+                inner = match.group(1)
+                if _DISTINCT_PART_RE.search(inner):
+                    return match.group(0)
+                return " "
+
+            nxt = _BRACKET_INNER_MATCH_RE.sub(_repl, cleaned)
+        else:
+            nxt = _BRACKET_SUFFIX_RE.sub(" ", cleaned)
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
+
+
 def _compute_base_title(title: str) -> str:
     """Strip noise suffixes like (Live), (3D环绕版), (DJ版), (伴奏), 循环四遍, 翻唱, cover."""
     raw = unicodedata.normalize("NFKC", str(title or "")).strip()
     if not raw:
         return ""
-    cleaned = _BRACKET_SUFFIX_RE.sub(" ", raw)
+    cleaned = _strip_brackets_bounded(raw, preserve_distinct_parts=False)
     cleaned = _TRAILING_NOISE_RE.sub("", cleaned)
+    cleaned = _TRAILING_EDITION_MATCH_RE.sub("", cleaned)
     cleaned = _INLINE_NOISE_RE.sub(" ", cleaned)
     norm = _normalize(cleaned)
     return norm if norm else _normalize(raw)
 
 
+def _contains_marker_token(haystack: str, marker: str) -> bool:
+    if marker.isascii():
+        pat = _ASCII_WORD_RE_CACHE.get(marker)
+        if pat is None:
+            pat = re.compile(rf"(?<![a-z0-9]){re.escape(marker)}(?![a-z0-9])", re.IGNORECASE)
+            _ASCII_WORD_RE_CACHE[marker] = pat
+        return bool(pat.search(haystack))
+    return marker in haystack
+
+
 def _has_any_marker(haystack: str, markers: tuple[str, ...], query_lower: str) -> bool:
     for m in markers:
-        if m in haystack and m not in query_lower:
+        if m == "live":
+            if _LIVE_ASCII_RE.search(haystack) and not _contains_marker_token(query_lower, "live"):
+                return True
+            continue
+        if m == "cover":
+            if _COVER_ASCII_RE.search(haystack) and not _contains_marker_token(query_lower, "cover"):
+                return True
+            continue
+        if _contains_marker_token(haystack, m) and not _contains_marker_token(query_lower, m):
             return True
     return False
+
+
+def _is_non_mergeable_variant(track: FreeMusicTrack) -> bool:
+    """Guardrail: return True for covers, live recordings, remixes, DJ edits, instrumentals, or altered cuts."""
+    title_cf = unicodedata.normalize("NFKC", str(track.title or "")).casefold()
+    if (
+        _LIVE_ASCII_RE.search(title_cf)
+        or any(tok in title_cf for tok in _LIVE_CJK_TOKENS)
+        or _COVER_ASCII_RE.search(title_cf)
+        or any(tok in title_cf for tok in _COVER_CJK_TOKENS)
+        or _VARIANT_OTHER_ASCII_RE.search(title_cf)
+        or any(tok in title_cf for tok in _VARIANT_OTHER_CJK_TOKENS)
+    ):
+        return True
+    album_cf = unicodedata.normalize("NFKC", str(track.album or "")).casefold()
+    if album_cf and (
+        any(tok in album_cf for tok in _ALBUM_VARIANT_CJK_TOKENS)
+        or _LIVE_ASCII_RE.search(album_cf)
+        or _COVER_ASCII_RE.search(album_cf)
+    ):
+        return True
+    artist_cf = unicodedata.normalize("NFKC", str(track.artist or "")).casefold()
+    if artist_cf and (
+        any(tok in artist_cf for tok in _ARTIST_COVER_CJK_TOKENS)
+        or _COVER_ASCII_RE.search(artist_cf)
+    ):
+        return True
+    return False
+
+
+def _normalize_match_title(title: str) -> str:
+    """Normalize a studio song title for cross-platform matching without losing part/movement numbers."""
+    raw = unicodedata.normalize("NFKC", str(title or "")).strip()
+    if not raw:
+        return ""
+    cleaned = _strip_brackets_bounded(raw, preserve_distinct_parts=True)
+    cleaned = _TRAILING_EDITION_MATCH_RE.sub("", cleaned)
+    norm = _normalize(cleaned)
+    return norm if norm else _normalize(raw)
+
+
+def _normalize_artist_slots(artist: str) -> tuple[frozenset[str], ...]:
+    """Split and normalize artist string into per-artist alias sets (handling separators, aliases, and 'The ')."""
+    raw = unicodedata.normalize("NFKC", str(artist or "")).strip()
+    if not raw:
+        return ()
+    slots: list[frozenset[str]] = []
+    seen_slots: set[frozenset[str]] = set()
+    for chunk in _ARTIST_SPLIT_MATCH_RE.split(raw):
+        part = chunk.strip()
+        if not part:
+            continue
+        aliases: set[str] = set()
+        for inner in _BRACKET_INNER_MATCH_RE.findall(part):
+            for sub in _ARTIST_SPLIT_MATCH_RE.split(inner):
+                tok = _normalize(sub)
+                if tok:
+                    aliases.add(tok)
+                stripped_the = _LEADING_THE_RE.sub("", sub.strip())
+                tok_the = _normalize(stripped_the)
+                if tok_the:
+                    aliases.add(tok_the)
+        main = _BRACKET_INNER_MATCH_RE.sub(" ", part).strip()
+        main_tok = _normalize(main)
+        if main_tok:
+            aliases.add(main_tok)
+        main_no_the = _normalize(_LEADING_THE_RE.sub("", main))
+        if main_no_the:
+            aliases.add(main_no_the)
+        if aliases:
+            slot = frozenset(aliases)
+            if slot not in seen_slots:
+                seen_slots.add(slot)
+                slots.append(slot)
+    return tuple(slots)
+
+
+def _artists_match_for_cross_platform(
+    slots_a: tuple[frozenset[str], ...],
+    slots_b: tuple[frozenset[str], ...],
+) -> bool:
+    """Return True when two normalized artist-slot tuples match 1-to-1 regardless of order."""
+    if not slots_a or not slots_b or len(slots_a) != len(slots_b):
+        return False
+    n = len(slots_a)
+    if n == 1:
+        return bool(slots_a[0] & slots_b[0])
+    used = [False] * n
+
+    def _bt(idx: int) -> bool:
+        if idx == n:
+            return True
+        sa = slots_a[idx]
+        for j in range(n):
+            if not used[j] and (sa & slots_b[j]):
+                used[j] = True
+                if _bt(idx + 1):
+                    return True
+                used[j] = False
+        return False
+
+    return _bt(0)
+
+
+def _strip_track_candidates(track: FreeMusicTrack) -> FreeMusicTrack:
+    return replace(track, candidate_tracks=()) if track.candidate_tracks else track
+
+
+def _hint_is_lossless(quality_hint: str) -> bool:
+    low = str(quality_hint or "").strip().lower()
+    return any(tok in low for tok in ("flac", "hi-res", "hires", "dsd", "master", "wav", "无损", "母带"))
+
+
+def attach_cross_platform_candidates(
+    tracks: list[FreeMusicTrack] | tuple[FreeMusicTrack, ...],
+    *,
+    duration_tolerance_s: int = CROSS_PLATFORM_DURATION_TOLERANCE_S,
+) -> list[FreeMusicTrack]:
+    """Attach normalized cross-platform same-song candidates without erasing per-platform rows.
+
+    Matches studio tracks across QQ / NetEase / Kugou / Kuwo / Migu by normalized
+    ``artist + title + duration±3s``. Preserves every input row and its order so
+    platform filter pills keep all per-platform rows intact, while linking leaf
+    cross-platform candidate copies (``candidate_tracks``) in deterministic failover
+    order (lossless-capable first, then QQ -> NetEase -> Kuwo -> Kugou -> Migu).
+    """
+    items = [t for t in (tracks or ()) if isinstance(t, FreeMusicTrack)]
+    if not items:
+        return []
+
+    tol = max(0, int(duration_tolerance_s))
+    n = len(items)
+    srcs: list[str] = [""] * n
+    eligible: list[bool] = [False] * n
+    core_titles: list[str] = [""] * n
+    artist_slots_list: list[tuple[frozenset[str], ...]] = [()] * n
+    leaves: list[FreeMusicTrack] = [_strip_track_candidates(tr) for tr in items]
+    buckets: dict[str, list[int]] = {}
+
+    for i, tr in enumerate(items):
+        src = _normalize_source(tr.source)
+        srcs[i] = src
+        if src not in _CROSS_PLATFORM_SOURCE_SET or is_synthetic_track_id(src, tr.rid):
+            continue
+        if _is_non_mergeable_variant(tr):
+            continue
+        ct = _normalize_match_title(tr.title)
+        slots = _normalize_artist_slots(tr.artist) if ct else ()
+        if not ct or not slots:
+            continue
+        eligible[i] = True
+        core_titles[i] = ct
+        artist_slots_list[i] = slots
+        buckets.setdefault(ct, []).append(i)
+
+    out: list[FreeMusicTrack] = []
+    for i, tr in enumerate(items):
+        if not eligible[i]:
+            out.append(tr)
+            continue
+
+        src = srcs[i]
+        slots = artist_slots_list[i]
+        dur_a = int(tr.duration_s or 0)
+        best_by_source: dict[str, tuple[tuple[int, int, int, int], FreeMusicTrack]] = {}
+
+        for j in buckets.get(core_titles[i], ()):
+            if j == i:
+                continue
+            other = items[j]
+            other_src = srcs[j]
+            if other_src == src or other.track_id == tr.track_id:
+                continue
+            if not _artists_match_for_cross_platform(slots, artist_slots_list[j]):
+                continue
+            dur_b = int(other.duration_s or 0)
+            if dur_a > 0 and dur_b > 0 and abs(dur_a - dur_b) > tol:
+                continue
+            dur_diff = abs(dur_a - dur_b) if (dur_a > 0 and dur_b > 0) else (tol + 1)
+            lossless_pref = 0 if _hint_is_lossless(other.quality_hint) else 1
+            meta_neg = -(int(bool(other.cover_url)) + int(bool(other.album)) + int(dur_b > 0))
+            intra_key = (lossless_pref, dur_diff, meta_neg, j)
+            prev = best_by_source.get(other_src)
+            if prev is None or intra_key < prev[0]:
+                best_by_source[other_src] = (intra_key, leaves[j])
+
+        # Preserve any valid pre-attached cross-platform candidates for sources not already matched
+        for existing_idx, existing_cand in enumerate(getattr(tr, "candidate_tracks", ()) or ()):
+            if not isinstance(existing_cand, FreeMusicTrack):
+                continue
+            c_src = _normalize_source(existing_cand.source)
+            if (
+                c_src not in _CROSS_PLATFORM_SOURCE_SET
+                or c_src == src
+                or c_src in best_by_source
+                or existing_cand.track_id == tr.track_id
+                or is_synthetic_track_id(c_src, existing_cand.rid)
+                or _is_non_mergeable_variant(existing_cand)
+            ):
+                continue
+            dur_b = int(existing_cand.duration_s or 0)
+            if dur_a > 0 and dur_b > 0 and abs(dur_a - dur_b) > tol:
+                continue
+            dur_diff = abs(dur_a - dur_b) if (dur_a > 0 and dur_b > 0) else (tol + 1)
+            lossless_pref = 0 if _hint_is_lossless(existing_cand.quality_hint) else 1
+            meta_neg = -(int(bool(existing_cand.cover_url)) + int(bool(existing_cand.album)) + int(dur_b > 0))
+            best_by_source[c_src] = (
+                (lossless_pref, dur_diff, meta_neg, n + existing_idx),
+                _strip_track_candidates(existing_cand),
+            )
+
+        ordered_cands = tuple(
+            cand
+            for _src, (_key, cand) in sorted(
+                best_by_source.items(),
+                key=lambda kv: (
+                    kv[1][0][0],  # lossless-capable hint first
+                    _SOURCE_RANK.get(kv[0], 99),  # canonical platform failover order qq->wy->kw->kg->mg
+                    kv[1][0][1],  # closer duration
+                    kv[1][0][2],  # richer metadata
+                    kv[1][0][3],  # original index tiebreaker
+                ),
+            )
+        )
+        if ordered_cands != tr.candidate_tracks:
+            out.append(replace(tr, candidate_tracks=ordered_cands))
+        else:
+            out.append(tr)
+
+    return out
+
+
+def iter_candidate_tracks(track: FreeMusicTrack) -> tuple[FreeMusicTrack, ...]:
+    """Return ``(track, *attached_cross_platform_candidates)`` deduplicated for failover iteration."""
+    if not isinstance(track, FreeMusicTrack):
+        return ()
+    out: list[FreeMusicTrack] = [track]
+    seen_ids: set[str] = {track.track_id}
+    seen_pairs: set[tuple[str, str]] = {
+        (_normalize_source(track.source), str(track.rid or "").strip())
+    }
+    for cand in getattr(track, "candidate_tracks", ()) or ():
+        if not isinstance(cand, FreeMusicTrack):
+            continue
+        c_src = _normalize_source(cand.source)
+        c_rid = str(cand.rid or "").strip()
+        if not c_rid or is_synthetic_track_id(c_src, c_rid):
+            continue
+        if cand.track_id in seen_ids or (c_src, c_rid) in seen_pairs:
+            continue
+        seen_ids.add(cand.track_id)
+        seen_pairs.add((c_src, c_rid))
+        out.append(cand)
+    return tuple(out)
 
 
 def deduplicate_and_rank_tracks(
@@ -1323,14 +1702,17 @@ def deduplicate_and_rank_tracks(
     *,
     query: str = "",
     strict_unique_title: bool = False,
+    attach_candidates: bool | None = None,
 ) -> list[FreeMusicTrack]:
     """Anti-spam and original-artist deduplication / ranking engine.
 
     - Strips noise suffixes ((Live), (3D环绕版), (DJ版), (伴奏), 循环四遍, 翻唱, cover) to compute `base_title`.
     - Filters hard spam markers (循环, 百遍, 功放音箱, 车载, 试听：, 不出名, 伴奏, 铃声) unless requested in `query`.
     - When `strict_unique_title=True` (playlists/charts): allows at most 1 track per normalized `base_title`.
-    - When `strict_unique_title=False` (search): ranks original-artist studio versions first,
-      deduplicates `(base_title, artist)`, and caps same-title variants at max 2.
+    - When `strict_unique_title=False` (search): ranks official original-artist/album studio versions first,
+      deduplicates same-platform `(source, base_title, artist)` rows while preserving per-platform rows
+      across QQ/NetEase/Kugou/Kuwo/Migu for platform filter pills, caps distinct cover artists per title
+      at max 2, and attaches normalized cross-platform `candidate_tracks`.
     """
     items = [t for t in (tracks or ()) if isinstance(t, FreeMusicTrack)]
     if not items:
@@ -1352,8 +1734,9 @@ def deduplicate_and_rank_tracks(
 
     working = non_spam if non_spam else spam_fallback
 
-    def _score(entry: tuple[int, FreeMusicTrack]) -> tuple[float, int]:
-        idx, tr = entry
+    # Precompute normalized keys & scores once per track (eliminates duplicate NFKC/regex passes).
+    scored: list[tuple[tuple[float, int], int, FreeMusicTrack, str, str]] = []
+    for idx, tr in working:
         title_cf = unicodedata.normalize("NFKC", tr.title).casefold()
         artist_cf = unicodedata.normalize("NFKC", tr.artist).casefold()
         full_cf = f"{title_cf} {artist_cf}"
@@ -1373,7 +1756,7 @@ def deduplicate_and_rank_tracks(
         if _BRACKET_SUFFIX_RE.search(tr.title):
             score -= 4.0
 
-        # Query alignment bonus (original artist + exact title match)
+        # Query alignment bonus (original artist + exact title + exact official album match)
         if query_tokens:
             artist_hits = sum(1 for tok in query_tokens if tok and norm_artist and (tok in norm_artist or norm_artist in tok))
             title_hits = sum(1 for tok in query_tokens if tok and base and (tok == base or tok in base or base in tok))
@@ -1401,56 +1784,77 @@ def deduplicate_and_rank_tracks(
         if tr.album:
             score += 3.0
 
-        # Source priority tiebreaker (QQ > WY > KW > KG)
+        # Source priority tiebreaker (QQ > WY > KW > KG > MG)
         score += (5 - _SOURCE_RANK.get(tr.source, 5)) * 1.5
-        return (score, -idx)
+        scored.append(((score, -idx), idx, tr, base, norm_artist))
 
     # Chart preservation mode: strict_unique_title=True with no search query preserves chart order
     # while selecting the cleanest version per base_title.
     if strict_unique_title and not query_raw:
         best_by_base: dict[str, tuple[int, tuple[float, int], FreeMusicTrack]] = {}
         seen_ids: set[str] = set()
-        for idx, tr in working:
+        for sc, idx, tr, base, _norm_artist in scored:
             if tr.track_id in seen_ids:
                 continue
             seen_ids.add(tr.track_id)
-            base = _compute_base_title(tr.title) or tr.track_id
-            sc = _score((idx, tr))
-            prev = best_by_base.get(base)
+            key = base or tr.track_id
+            prev = best_by_base.get(key)
             if prev is None:
-                best_by_base[base] = (idx, sc, tr)
+                best_by_base[key] = (idx, sc, tr)
             else:
                 first_idx, prev_sc, _ = prev
                 if sc[0] > prev_sc[0]:
-                    best_by_base[base] = (first_idx, sc, tr)
+                    best_by_base[key] = (first_idx, sc, tr)
         ordered = sorted(best_by_base.values(), key=lambda item: item[0])
-        return [item[2] for item in ordered]
+        res = [item[2] for item in ordered]
+        return attach_cross_platform_candidates(res) if attach_candidates is True else res
 
     # Ranked mode (search or query-backed selection)
-    ranked = sorted(working, key=_score, reverse=True)
+    scored.sort(key=lambda item: item[0], reverse=True)
     result: list[FreeMusicTrack] = []
     seen_ids: set[str] = set()
-    seen_pairs: set[tuple[str, str]] = set()
-    title_counts: dict[str, int] = {}
-    max_per_title = 1 if strict_unique_title else 2
+    if strict_unique_title:
+        seen_pairs: set[tuple[str, str]] = set()
+        title_counts: dict[str, int] = {}
+        for _sc, _idx, tr, base, norm_artist in scored:
+            if tr.track_id in seen_ids:
+                continue
+            pair = (base, norm_artist)
+            if base and pair in seen_pairs:
+                continue
+            if base and title_counts.get(base, 0) >= 1:
+                continue
+            seen_ids.add(tr.track_id)
+            if base:
+                seen_pairs.add(pair)
+                title_counts[base] = title_counts.get(base, 0) + 1
+            result.append(tr)
+    else:
+        seen_source_pairs: set[tuple[str, str, str]] = set()
+        title_artists: dict[str, set[str]] = {}
+        max_artists_per_title = 2
+        for _sc, _idx, tr, base, norm_artist in scored:
+            if tr.track_id in seen_ids:
+                continue
+            norm_src = _normalize_source(tr.source)
+            src_pair = (norm_src, base, norm_artist)
+            if base and src_pair in seen_source_pairs:
+                continue
+            if base:
+                artist_key = norm_artist or tr.track_id
+                artists_seen = title_artists.get(base)
+                if artists_seen is not None and artist_key not in artists_seen and len(artists_seen) >= max_artists_per_title:
+                    continue
+                if artists_seen is None:
+                    title_artists[base] = {artist_key}
+                else:
+                    artists_seen.add(artist_key)
+                seen_source_pairs.add(src_pair)
+            seen_ids.add(tr.track_id)
+            result.append(tr)
 
-    for _idx, tr in ranked:
-        if tr.track_id in seen_ids:
-            continue
-        base = _compute_base_title(tr.title)
-        norm_artist = _normalize(tr.artist)
-        pair = (base, norm_artist)
-        if base and pair in seen_pairs:
-            continue
-        if base and title_counts.get(base, 0) >= max_per_title:
-            continue
-        seen_ids.add(tr.track_id)
-        if base:
-            seen_pairs.add(pair)
-            title_counts[base] = title_counts.get(base, 0) + 1
-        result.append(tr)
-
-    return result
+    do_attach = (not strict_unique_title) if attach_candidates is None else bool(attach_candidates)
+    return attach_cross_platform_candidates(result) if do_attach else result
 
 
 def _is_cancelled(stop) -> bool:
@@ -1992,12 +2396,12 @@ class FreeMusicHub:
         )
         self._cover_lock = threading.Lock()
         self._cover_cache: dict[str, tuple[float, str]] = {}
+        self._cover_cache_loaded = False
         self._preview_lock = threading.Lock()
         self._preview_urls: dict[str, str] = {}
         self._lossless_router = (
             lossless_router if lossless_router is not None else HedgedLosslessResolver()
         )
-        self._load_disk_cover_cache()
 
     @property
     def lossless_router(self) -> HedgedLosslessResolver:
@@ -2069,7 +2473,14 @@ class FreeMusicHub:
 
     # ---- cover RAM + disk cache ----
 
+    def _ensure_cover_cache_loaded(self) -> None:
+        if self._cover_cache_loaded:
+            return
+        self._load_disk_cover_cache()
+
     def _load_disk_cover_cache(self) -> None:
+        with self._cover_lock:
+            self._cover_cache_loaded = True
         try:
             if not self._cache_path.is_file():
                 return
@@ -2108,6 +2519,7 @@ class FreeMusicHub:
             pass
 
     def _get_cached_cover(self, card_id: str) -> str:
+        self._ensure_cover_cache_loaded()
         now = time.time()
         with self._cover_lock:
             entry = self._cover_cache.get(card_id)
@@ -2116,6 +2528,7 @@ class FreeMusicHub:
         return ""
 
     def _set_cached_cover(self, card_id: str, url: str) -> None:
+        self._ensure_cover_cache_loaded()
         clean = _upgrade_cover_url(url)
         if not clean:
             return
@@ -3287,7 +3700,11 @@ class FreeMusicHub:
         active: list[tuple[str, object]] = [(src, providers[src]) for src in target_sources if src in providers]
 
         has_live_builtin = any(self._is_live_builtin_provider(prov) for _, prov in active)
-        include_live_extras = (flt in ("", "all")) and (has_live_builtin or http_get is not None)
+        # Skip eager playback-only 30s preview lanes (Deezer/iTunes) & redundant Meting search
+        # when primary full-track providers are active; keep explicit http_get & empty-result failover.
+        include_live_extras = (flt in ("", "all")) and (
+            http_get is not None or (has_live_builtin and not active)
+        )
 
         if not active and not include_live_extras:
             return []
@@ -3448,19 +3865,9 @@ class FreeMusicHub:
                                 pass
 
                     pending_primary = pending & primary_futs
-                    pending_meta = pending & meta_futs
-                    if (
-                        not pending_primary
-                        and collected_primary_tracks > 0
-                        and (not pending_meta or primary_tracks_missing_meta == 0)
-                    ):
+                    if not pending_primary and collected_primary_tracks > 0:
                         lane_cancel_ev.set()
                         break
-
-                    if not pending_primary and collected_primary_tracks > 0 and pending_meta:
-                        meta_cap_deadline = time.monotonic() + min(grace_s, 0.20)
-                        if meta_cap_deadline < effective_deadline:
-                            effective_deadline = meta_cap_deadline
 
                     if non_empty_primary_sources >= min_sources_for_quorum or collected_primary_tracks >= min(cap, 10):
                         grace_deadline = time.monotonic() + min(grace_s, wall_budget)
@@ -3490,12 +3897,38 @@ class FreeMusicHub:
             else:
                 primary_combined.extend(by_source[src])
 
+        if not primary_combined and flt in ("", "all") and has_live_builtin and not include_live_extras and not _is_cancelled(stop):
+            # All primary full-track providers missed: on-demand Meting failover only when needed.
+            try:
+                fallback_rows = self._fetch_meting_rows(
+                    server="netease",
+                    req_type="search",
+                    item_id=query[:128],
+                    stop=stop,
+                    http_get=http_get,
+                    timeout=min(2.2, src_timeout),
+                )
+                primary_combined.extend(
+                    self._meting_rows_to_tracks(fallback_rows, server="netease", limit=per_source_limit)
+                )
+            except Exception:
+                pass
+
         if primary_combined:
-            combined = self._enrich_tracks_with_public_metadata(primary_combined, meta_pool)
+            combined = (
+                self._enrich_tracks_with_public_metadata(primary_combined, meta_pool)
+                if meta_pool
+                else primary_combined
+            )
         else:
             combined = preview_combined or list(metadata_supplement)
 
-        ranked = deduplicate_and_rank_tracks(combined, query=query, strict_unique_title=False)
+        ranked = deduplicate_and_rank_tracks(
+            combined,
+            query=query,
+            strict_unique_title=False,
+            attach_candidates=True,
+        )
         return ranked[:cap]
 
     # ---- stream verification, live clusters, synthetic-ID bypass & universal fallback ----
@@ -3736,6 +4169,17 @@ class FreeMusicHub:
         rid = str(track.rid or "").strip() if use_rid else ""
         if is_synthetic_track_id(src, rid):
             src, rid = "", ""
+        # Reuse a verified numeric NetEase ID from attached candidates when primary isn't NetEase
+        # so Bileizhen & OiAPI Music_163 skip extra find_netease_id() network round-trips.
+        if use_rid and src != "wy":
+            for cand in getattr(track, "candidate_tracks", ()) or ():
+                if not isinstance(cand, FreeMusicTrack):
+                    continue
+                c_src = _normalize_source(cand.source)
+                c_rid = str(cand.rid or "").strip()
+                if c_src == "wy" and c_rid.isascii() and c_rid.isdigit() and not is_synthetic_track_id(c_src, c_rid):
+                    src, rid = "wy", c_rid
+                    break
         try:
             return fn(
                 track.title,
@@ -4567,6 +5011,32 @@ class FreeMusicHub:
             return verified
         return None
 
+    @staticmethod
+    def _attached_cross_platform_candidates(
+        track: FreeMusicTrack,
+        primary_source: str,
+        primary_rid: str,
+    ) -> list[tuple[str, str, FreeMusicTrack]]:
+        """Extract ordered, deduplicated, non-synthetic cross-platform candidates from ``track.candidate_tracks``."""
+        out: list[tuple[str, str, FreeMusicTrack]] = []
+        seen_pairs: set[tuple[str, str]] = {(primary_source, primary_rid)}
+        seen_ids: set[str] = {track.track_id}
+        for cand in getattr(track, "candidate_tracks", ()) or ():
+            if not isinstance(cand, FreeMusicTrack):
+                continue
+            c_src = _normalize_source(cand.source)
+            c_rid = str(cand.rid or "").strip()
+            if c_src not in _CROSS_PLATFORM_SOURCE_SET or not c_rid:
+                continue
+            if is_synthetic_track_id(c_src, c_rid):
+                continue
+            if cand.track_id in seen_ids or (c_src, c_rid) in seen_pairs:
+                continue
+            seen_ids.add(cand.track_id)
+            seen_pairs.add((c_src, c_rid))
+            out.append((c_src, c_rid, cand))
+        return out
+
     def _pick_best_match(self, target: FreeMusicTrack, candidates: list[FreeMusicTrack]) -> FreeMusicTrack | None:
         if not candidates:
             return None
@@ -4665,6 +5135,10 @@ class FreeMusicHub:
         best_lossy_candidate: ResolvedStream | None = None
         use_live_clusters = self._should_use_live_clusters()
         use_universal_fallback = self._should_use_universal_fallback()
+        attached_candidates = self._attached_cross_platform_candidates(track, primary_source, clean_rid)
+        attached_sources = {c_src for c_src, _c_rid, _c_tr in attached_candidates}
+        lossless_ladder = tuple(t for t in ladder if t in LOSSLESS_QUALITY_SET)
+        lossy_ladder = tuple(t for t in ladder if t not in LOSSLESS_QUALITY_SET)
 
         # Phase 1A: Pluggable extra lossless/master resolvers (NEVER auto netdisk probe unless opted in!)
         if is_lossless_req:
@@ -4709,55 +5183,220 @@ class FreeMusicHub:
                     best_lossy_candidate = extra_lossy
 
         # Non-QingGateway test doubles (e.g. _FakeGateway): preserve full ladder semantics
+        # while transparently failing over across attached cross-platform candidates on lossless miss.
         if not is_real_qing:
-            if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg", "mg") and clean_rid:
-                resolved, last_err = self._try_resolve_on_source(
-                    gateway,
-                    primary_source,
-                    clean_rid,
-                    ladder,
-                    stop=stop,
-                    fallback_used=False,
-                    track=track,
-                    verify_streams=verify_streams,
-                )
-                if resolved is not None:
-                    return resolved
-                if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
-                    "无法连接青听音乐网关" in last_err
-                ):
-                    skip_qing_gateway = True
-
-            search_q = f"{track.title} {track.artist}".strip()
-            if search_q and not skip_qing_gateway:
-                for alt_source in _FALLBACK_ORDER:
-                    if alt_source == primary_source:
-                        continue
-                    if _is_cancelled(stop):
-                        raise PlaybackError("已取消解析")
-                    candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
-                    match = self._pick_best_match(track, candidates)
-                    if match is None:
-                        continue
-                    resolved, alt_err = self._try_resolve_on_source(
+            if attached_candidates and is_lossless_req:
+                # 1. Primary lossless tiers first
+                if not skip_qing_gateway and primary_source in _CROSS_PLATFORM_SOURCE_SET and clean_rid:
+                    resolved, last_err = self._try_resolve_on_source(
                         gateway,
-                        alt_source,
-                        match.rid,
+                        primary_source,
+                        clean_rid,
+                        lossless_ladder,
+                        stop=stop,
+                        fallback_used=False,
+                        track=track,
+                        verify_streams=verify_streams,
+                    )
+                    if resolved is not None:
+                        if is_stream_lossless(resolved):
+                            return resolved
+                        if best_lossy_candidate is None:
+                            best_lossy_candidate = resolved
+                    if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                        "无法连接青听音乐网关" in last_err
+                    ):
+                        skip_qing_gateway = True
+
+                # 2. Attached cross-platform candidates lossless tiers in deterministic order (0 search calls)
+                if not skip_qing_gateway:
+                    for cand_src, cand_rid, cand_tr in attached_candidates:
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            cand_src,
+                            cand_rid,
+                            lossless_ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=cand_tr,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            if is_stream_lossless(resolved):
+                                return resolved
+                            if best_lossy_candidate is None:
+                                best_lossy_candidate = resolved
+                        if alt_err:
+                            last_err = alt_err
+                        if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                            "无法连接青听音乐网关" in alt_err
+                        ):
+                            skip_qing_gateway = True
+                            break
+
+                # 3. Remaining unvisited platforms (if any) via on-demand search
+                searched_alt: list[tuple[str, str]] = []
+                search_q = f"{track.title} {track.artist}".strip()
+                if search_q and not skip_qing_gateway:
+                    for alt_source in _FALLBACK_ORDER:
+                        if alt_source == primary_source or alt_source in attached_sources:
+                            continue
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
+                        match = self._pick_best_match(track, candidates)
+                        if match is None or is_synthetic_track_id(alt_source, match.rid):
+                            continue
+                        searched_alt.append((alt_source, match.rid))
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            alt_source,
+                            match.rid,
+                            lossless_ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=match,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            if is_stream_lossless(resolved):
+                                return resolved
+                            if best_lossy_candidate is None:
+                                best_lossy_candidate = resolved
+                        if alt_err:
+                            last_err = alt_err
+                        if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                            "无法连接青听音乐网关" in alt_err
+                        ):
+                            skip_qing_gateway = True
+                            break
+
+                # 4. Lossy fallback ONLY after primary + all attached/remaining lossless attempts failed
+                if not skip_qing_gateway and lossy_ladder:
+                    if primary_source in _CROSS_PLATFORM_SOURCE_SET and clean_rid:
+                        resolved, q_err = self._try_resolve_on_source(
+                            gateway,
+                            primary_source,
+                            clean_rid,
+                            lossy_ladder,
+                            stop=stop,
+                            fallback_used=False,
+                            track=track,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if q_err:
+                            last_err = q_err
+                    for cand_src, cand_rid, cand_tr in attached_candidates:
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            cand_src,
+                            cand_rid,
+                            lossy_ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=cand_tr,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if alt_err:
+                            last_err = alt_err
+                    for alt_src, alt_rid in searched_alt:
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            alt_src,
+                            alt_rid,
+                            lossy_ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=track,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if alt_err:
+                            last_err = alt_err
+            else:
+                if not skip_qing_gateway and primary_source in _CROSS_PLATFORM_SOURCE_SET and clean_rid:
+                    resolved, last_err = self._try_resolve_on_source(
+                        gateway,
+                        primary_source,
+                        clean_rid,
                         ladder,
                         stop=stop,
-                        fallback_used=True,
+                        fallback_used=False,
                         track=track,
                         verify_streams=verify_streams,
                     )
                     if resolved is not None:
                         return resolved
-                    if alt_err:
-                        last_err = alt_err
                     if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
-                        "无法连接青听音乐网关" in alt_err
+                        "无法连接青听音乐网关" in last_err
                     ):
                         skip_qing_gateway = True
-                        break
+
+                if attached_candidates and not skip_qing_gateway:
+                    for cand_src, cand_rid, cand_tr in attached_candidates:
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            cand_src,
+                            cand_rid,
+                            ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=cand_tr,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if alt_err:
+                            last_err = alt_err
+                        if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                            "无法连接青听音乐网关" in alt_err
+                        ):
+                            skip_qing_gateway = True
+                            break
+
+                search_q = f"{track.title} {track.artist}".strip()
+                if search_q and not skip_qing_gateway:
+                    for alt_source in _FALLBACK_ORDER:
+                        if alt_source == primary_source or alt_source in attached_sources:
+                            continue
+                        if _is_cancelled(stop):
+                            raise PlaybackError("已取消解析")
+                        candidates = self.search_tracks(search_q, source_filter=alt_source, limit=6, stop=stop)
+                        match = self._pick_best_match(track, candidates)
+                        if match is None:
+                            continue
+                        resolved, alt_err = self._try_resolve_on_source(
+                            gateway,
+                            alt_source,
+                            match.rid,
+                            ladder,
+                            stop=stop,
+                            fallback_used=True,
+                            track=track,
+                            verify_streams=verify_streams,
+                        )
+                        if resolved is not None:
+                            return resolved
+                        if alt_err:
+                            last_err = alt_err
+                        if (not was_tripped_before and is_music_node_tripped(HAITANGW_HOST)) or (
+                            "无法连接青听音乐网关" in alt_err
+                        ):
+                            skip_qing_gateway = True
+                            break
 
             if use_live_clusters:
                 live_hit = self._try_resolve_via_live_clusters(
@@ -4803,10 +5442,67 @@ class FreeMusicHub:
             raise PlaybackError(last_err or "所有免费线路均未能解析出可播放音频直链")
 
         # Real QingGateway path
-        lossless_ladder = tuple(t for t in ladder if t in LOSSLESS_QUALITY_SET)
-        lossy_ladder = tuple(t for t in ladder if t not in LOSSLESS_QUALITY_SET)
         alt_matches: list[tuple[str, str]] = []
         search_q = f"{track.title} {track.artist}".strip()
+
+        def _race_alt_lossless_targets(targets: list[tuple[str, str]]) -> tuple[ResolvedStream | None, ResolvedStream | None]:
+            alt_cluster_cands: list[ClusterCandidate] = []
+            for idx, (alt_src, alt_rid) in enumerate(targets):
+                base_prio = 10 + idx * 2
+                if not skip_qing_gateway and alt_src in _CROSS_PLATFORM_SOURCE_SET:
+                    def _make_qing_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
+                        def _run(s=None):
+                            res_alt, _err = self._try_resolve_on_source(
+                                gateway,
+                                src_arg,
+                                rid_arg,
+                                lossless_ladder,
+                                stop=s,
+                                fallback_used=True,
+                                track=track,
+                                verify_streams=verify_streams,
+                            )
+                            return res_alt
+                        return _run
+
+                    alt_cluster_cands.append(
+                        ClusterCandidate(
+                            cluster=f"qing:{alt_src}",
+                            fn=_make_qing_alt(),
+                            priority=base_prio,
+                            lossless_capable=True,
+                        )
+                    )
+                if alt_src in _GDSTUDIO_SOURCE_MAP and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
+                    def _make_gd_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
+                        def _run(s=None):
+                            return self._try_resolve_via_gdstudio(
+                                src_arg,
+                                rid_arg,
+                                tier_key,
+                                stop=s,
+                                lossless_only=True,
+                                track=track,
+                                verify_streams=verify_streams,
+                            )
+                        return _run
+
+                    alt_cluster_cands.append(
+                        ClusterCandidate(
+                            cluster=f"gdstudio:{_GDSTUDIO_SOURCE_MAP[alt_src]}",
+                            fn=_make_gd_alt(),
+                            priority=base_prio + 1,
+                            lossless_capable=True,
+                        )
+                    )
+            if not alt_cluster_cands:
+                return None, None
+            return self._lossless_router.race_lossless(
+                alt_cluster_cands,
+                requested_tier=tier_key,
+                stop=stop,
+                min_bytes=min_bytes,
+            )
 
         if is_lossless_req:
             # Phase 1B: Live-verified lossless clusters priority (BileizhenNeteaseCluster + OiapiLosslessCluster)
@@ -4914,10 +5610,25 @@ class FreeMusicHub:
                 if gd_lossy is not None and best_lossy_candidate is None:
                     best_lossy_candidate = gd_lossy
 
-            # Phase 1E: Cross-provider lossless racing across qq/wy/kw/kg/mg (Qing lossless + GDStudio 999/740)
+            # Phase 1E-1: Fast lossless failover over attached cross-platform candidates (0 search calls)
+            if attached_candidates:
+                attached_pairs = [(c_src, c_rid) for c_src, c_rid, _c_tr in attached_candidates]
+                alt_matches.extend(attached_pairs)
+                att_lossless, att_lossy = _race_alt_lossless_targets(attached_pairs)
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if att_lossless is not None:
+                    return att_lossless
+                if att_lossy is not None and best_lossy_candidate is None:
+                    best_lossy_candidate = att_lossy
+                if is_music_node_tripped(HAITANGW_HOST):
+                    skip_qing_gateway = True
+
+            # Phase 1E-2: On-demand search & lossless racing ONLY for remaining unvisited platforms
+            searched_pairs: list[tuple[str, str]] = []
             if search_q:
                 for alt_source in _FALLBACK_ORDER:
-                    if alt_source == primary_source:
+                    if alt_source == primary_source or alt_source in attached_sources:
                         continue
                     if alt_source == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST):
                         continue
@@ -4927,71 +5638,17 @@ class FreeMusicHub:
                     match = self._pick_best_match(track, candidates)
                     if match is None or is_synthetic_track_id(alt_source, match.rid):
                         continue
+                    searched_pairs.append((alt_source, match.rid))
                     alt_matches.append((alt_source, match.rid))
 
-            if alt_matches:
-                alt_cluster_cands: list[ClusterCandidate] = []
-                for alt_src, alt_rid in alt_matches:
-                    if not skip_qing_gateway and alt_src in ("qq", "wy", "kw", "kg", "mg"):
-                        def _make_qing_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
-                            def _run(s=None):
-                                res_alt, _err = self._try_resolve_on_source(
-                                    gateway,
-                                    src_arg,
-                                    rid_arg,
-                                    lossless_ladder,
-                                    stop=s,
-                                    fallback_used=True,
-                                    track=track,
-                                    verify_streams=verify_streams,
-                                )
-                                return res_alt
-                            return _run
-
-                        alt_cluster_cands.append(
-                            ClusterCandidate(
-                                cluster=f"qing:{alt_src}",
-                                fn=_make_qing_alt(),
-                                priority=10,
-                                lossless_capable=True,
-                            )
-                        )
-                    if alt_src in _GDSTUDIO_SOURCE_MAP and not is_music_node_tripped(_GDSTUDIO_ENDPOINT):
-                        def _make_gd_alt(src_arg: str = alt_src, rid_arg: str = alt_rid):
-                            def _run(s=None):
-                                return self._try_resolve_via_gdstudio(
-                                    src_arg,
-                                    rid_arg,
-                                    tier_key,
-                                    stop=s,
-                                    lossless_only=True,
-                                    track=track,
-                                    verify_streams=verify_streams,
-                                )
-                            return _run
-
-                        alt_cluster_cands.append(
-                            ClusterCandidate(
-                                cluster=f"gdstudio:{_GDSTUDIO_SOURCE_MAP[alt_src]}",
-                                fn=_make_gd_alt(),
-                                priority=15,
-                                lossless_capable=True,
-                            )
-                        )
-
-                if alt_cluster_cands:
-                    alt_lossless, alt_lossy = self._lossless_router.race_lossless(
-                        alt_cluster_cands,
-                        requested_tier=tier_key,
-                        stop=stop,
-                        min_bytes=min_bytes,
-                    )
-                    if _is_cancelled(stop):
-                        raise PlaybackError("已取消解析")
-                    if alt_lossless is not None:
-                        return alt_lossless
-                    if alt_lossy is not None and best_lossy_candidate is None:
-                        best_lossy_candidate = alt_lossy
+            if searched_pairs:
+                alt_lossless, alt_lossy = _race_alt_lossless_targets(searched_pairs)
+                if _is_cancelled(stop):
+                    raise PlaybackError("已取消解析")
+                if alt_lossless is not None:
+                    return alt_lossless
+                if alt_lossy is not None and best_lossy_candidate is None:
+                    best_lossy_candidate = alt_lossy
                 if is_music_node_tripped(HAITANGW_HOST):
                     skip_qing_gateway = True
 
@@ -5113,9 +5770,33 @@ class FreeMusicHub:
                 if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err:
                     skip_qing_gateway = True
 
+            if attached_candidates:
+                for cand_src, cand_rid, cand_tr in attached_candidates:
+                    alt_matches.append((cand_src, cand_rid))
+                    if skip_qing_gateway:
+                        continue
+                    if _is_cancelled(stop):
+                        raise PlaybackError("已取消解析")
+                    resolved, alt_err = self._try_resolve_on_source(
+                        gateway,
+                        cand_src,
+                        cand_rid,
+                        ladder,
+                        stop=stop,
+                        fallback_used=True,
+                        track=cand_tr,
+                        verify_streams=verify_streams,
+                    )
+                    if resolved is not None:
+                        return resolved
+                    if alt_err:
+                        last_err = alt_err
+                    if is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in alt_err:
+                        skip_qing_gateway = True
+
             if search_q:
                 for alt_source in _FALLBACK_ORDER:
-                    if alt_source == primary_source:
+                    if alt_source == primary_source or alt_source in attached_sources:
                         continue
                     if alt_source == "kw" and is_music_node_tripped(KUWO_SEARCH_HOST):
                         continue
@@ -5211,6 +5892,8 @@ class FreeMusicHub:
 
 
 __all__ = [
+    "CROSS_PLATFORM_DURATION_TOLERANCE_S",
+    "CROSS_PLATFORM_SOURCES",
     "FreeMusicHub",
     "FreeMusicTrack",
     "FreePlaylistCard",
@@ -5224,6 +5907,7 @@ __all__ = [
     "MUSIC_GENRE_TAXONOMY",
     "QUALITY_TIERS",
     "ResolvedStream",
+    "attach_cross_platform_candidates",
     "build_meting_request_url",
     "deduplicate_and_rank_tracks",
     "ensure_meting_server_param",
@@ -5232,6 +5916,7 @@ __all__ = [
     "is_music_node_tripped",
     "is_synthetic_track_id",
     "is_trial_or_invalid_stream_url",
+    "iter_candidate_tracks",
     "music_genre_taxonomy",
     "normalize_meting_server",
     "reset_music_node_breakers",
