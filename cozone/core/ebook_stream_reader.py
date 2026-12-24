@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import errno
 import hashlib
 import inspect
@@ -51,6 +51,8 @@ DEFAULT_PREFETCH_WINDOW = 3
 DEFAULT_MEMORY_CACHE_CAPACITY = 16
 DEFAULT_MEMORY_CACHE_MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_HOST_DELAY_S = 0.25
+FULL_CACHE_MAX_WORKERS_PER_HOST = 3
+FULL_CACHE_DEFAULT_RETRIES = 2
 WIN32_CREATE_NO_WINDOW = 0x08000000
 ZERO_VISIBLE_SUBPROCESS_WINDOW = True
 DEFAULT_USER_AGENT = (
@@ -2592,6 +2594,910 @@ def prefetch_upcoming_chapters(
     return session.prefetch_upcoming_chapters(current_index, window=window, cancel=cancel)
 
 
+@dataclass(frozen=True)
+class FullBookCacheProgress:
+    """Immutable progress snapshot for full-book offline caching."""
+
+    book_id: str
+    cached_count: int
+    total_count: int
+    failed_indices: tuple[int, ...] = ()
+    state: str = "idle"
+    current_chapter_title: str = ""
+    last_error: str = ""
+
+    @property
+    def remaining_count(self) -> int:
+        return max(0, int(self.total_count) - int(self.cached_count))
+
+    @property
+    def is_complete(self) -> bool:
+        return self.total_count > 0 and self.cached_count >= self.total_count and not self.failed_indices
+
+    @property
+    def progress_tuple(self) -> tuple[int, int, tuple[int, ...]]:
+        return (int(self.cached_count), int(self.total_count), tuple(self.failed_indices))
+
+
+@dataclass
+class _BookCacheTask:
+    book_id: str
+    generation: int
+    pause_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    progress: FullBookCacheProgress = field(
+        default_factory=lambda: FullBookCacheProgress(book_id="", cached_count=0, total_count=0)
+    )
+    session: Any | None = None
+    owns_session: bool = False
+    thread: threading.Thread | None = None
+
+
+class FullBookCacheManager:
+    """Polite, bounded-concurrency (``max_workers<=3`` per host), cancellable full-book offline cache manager.
+
+    - Downloads uncached chapters of an online book using a shared per-host semaphore & polite delay pacer.
+    - Persists every verified non-empty chapter atomically to both disk cache (temp + fsync + replace) and
+      ``EbookStore`` SQLite WAL storage.
+    - Tracks ``(cached_count, total_count, failed_indices)`` live and persists resume state across restarts.
+    - Skips all already-cached chapters on incremental resume after pause, cancellation, or restart.
+    - Enables offline reading and multi-format export with zero network calls once cached.
+    """
+
+    DEFAULT_MAX_WORKERS_PER_HOST = FULL_CACHE_MAX_WORKERS_PER_HOST
+    DEFAULT_HOST_DELAY_S = DEFAULT_HOST_DELAY_S
+    DEFAULT_MAX_RETRIES = FULL_CACHE_DEFAULT_RETRIES
+
+    def __init__(
+        self,
+        store: EbookStore | Any | None = None,
+        *,
+        max_workers: int = FULL_CACHE_MAX_WORKERS_PER_HOST,
+        max_workers_per_host: int | None = None,
+        host_delay_s: float = DEFAULT_HOST_DELAY_S,
+        max_retries: int = FULL_CACHE_DEFAULT_RETRIES,
+        chapter_cache_root: Path | None = None,
+        session_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        raw_per_host = max_workers_per_host if max_workers_per_host is not None else max_workers
+        self._max_workers_per_host: int = max(
+            1,
+            min(int(raw_per_host or FULL_CACHE_MAX_WORKERS_PER_HOST), FULL_CACHE_MAX_WORKERS_PER_HOST),
+        )
+        self._max_workers: int = max(
+            1,
+            min(int(max_workers or self._max_workers_per_host), FULL_CACHE_MAX_WORKERS_PER_HOST * 3),
+        )
+        self._host_delay_s: float = max(0.0, float(host_delay_s))
+        self._max_retries: int = max(0, int(max_retries))
+        self._store = store
+        self._chapter_cache_root: Path | None = (
+            Path(chapter_cache_root) if chapter_cache_root is not None else None
+        )
+        self._session_factory = session_factory
+
+        self._lock = threading.RLock()
+        self._shutdown_event = threading.Event()
+        self._closed: bool = False
+        self._generation_counter: int = 0
+        self._tasks: dict[str, _BookCacheTask] = {}
+        self._listeners: list[Callable[[FullBookCacheProgress], Any]] = []
+        self._pacer = _HostPacer(
+            min_interval_s=self._host_delay_s,
+            max_per_host=self._max_workers_per_host,
+            stop_event=self._shutdown_event,
+        )
+
+    @property
+    def max_workers_per_host(self) -> int:
+        return self._max_workers_per_host
+
+    @property
+    def host_delay_s(self) -> float:
+        return self._host_delay_s
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __enter__(self) -> FullBookCacheManager:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def add_listener(self, callback: Callable[[FullBookCacheProgress], Any]) -> None:
+        if not callable(callback):
+            return
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[FullBookCacheProgress], Any]) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb is not callback]
+
+    def _emit_progress(
+        self,
+        progress: FullBookCacheProgress,
+        progress_cb: Callable[[FullBookCacheProgress], Any] | None = None,
+    ) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(progress)
+            except Exception as exc:
+                _log.debug("全本缓存进度回调异常 (%s): %s", progress.book_id, exc)
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(progress)
+            except Exception as exc:
+                _log.debug("全本缓存监听回调异常 (%s): %s", progress.book_id, exc)
+
+    def _hydrate_disk_cache_to_store(
+        self,
+        eff_store: Any,
+        book_id: str,
+        *,
+        total_count: int = 0,
+        cache_root: Path | None = None,
+    ) -> set[int]:
+        """Collect all verified cached chapter indices from SQLite and atomic disk cache."""
+        cached_set: set[int] = set()
+        existing_by_idx: dict[int, ChapterNode] = {}
+        if eff_store is not None and hasattr(eff_store, "list_chapters"):
+            try:
+                for ch in eff_store.list_chapters(book_id, include_content=True):
+                    existing_by_idx[int(ch.index)] = ch
+            except Exception as exc:
+                _log.debug("读取已缓存章节列表失败 (%s): %s", book_id, exc)
+
+        for idx, ch in existing_by_idx.items():
+            if (total_count <= 0 or 0 <= idx < total_count) and is_valid_chapter_body(ch):
+                cached_set.add(idx)
+
+        disk_dir = chapter_cache_dir(book_id, cache_dir=cache_root, create=False)
+        if disk_dir.is_dir():
+            indices_to_check: Iterable[int]
+            if total_count > 0:
+                indices_to_check = (i for i in range(total_count) if i not in cached_set)
+            else:
+                found: list[int] = []
+                try:
+                    for fp in sorted(disk_dir.glob("ch_*.json")):
+                        stem = fp.stem
+                        if stem.startswith("ch_") and stem[3:].isdigit():
+                            iv = int(stem[3:])
+                            if iv not in cached_set:
+                                found.append(iv)
+                except OSError:
+                    found = []
+                indices_to_check = found
+
+            for idx in indices_to_check:
+                disk_node = read_chapter_disk_cache(book_id, idx, cache_dir=cache_root)
+                if disk_node is None:
+                    continue
+                if eff_store is not None:
+                    try:
+                        if hasattr(eff_store, "save_chapter_atomic"):
+                            eff_store.save_chapter_atomic(book_id, disk_node)
+                        elif hasattr(eff_store, "save_single_chapter"):
+                            eff_store.save_single_chapter(book_id, disk_node)
+                    except Exception as exc:
+                        _log.debug("回填磁盘缓存章节失败 (%s #%d): %s", book_id, idx, exc)
+                cached_set.add(idx)
+        return cached_set
+
+    @staticmethod
+    def _persist_verified_chapter(
+        eff_store: Any,
+        book_id: str,
+        node: ChapterNode | None,
+        *,
+        cache_root: Path | None = None,
+    ) -> bool:
+        if node is None:
+            return False
+        ok, _reason = validate_chapter_body(node)
+        if not ok:
+            return False
+        written = write_chapter_disk_cache(book_id, node, cache_dir=cache_root)
+        if written is None:
+            return False
+        if eff_store is not None:
+            if hasattr(eff_store, "save_chapter_atomic"):
+                if not eff_store.save_chapter_atomic(book_id, node):
+                    return False
+            elif hasattr(eff_store, "save_single_chapter"):
+                eff_store.save_single_chapter(book_id, node)
+        return True
+
+    @staticmethod
+    def _save_store_state(eff_store: Any, progress: FullBookCacheProgress) -> None:
+        if eff_store is None or not progress.book_id:
+            return
+        try:
+            if hasattr(eff_store, "save_book_cache_state"):
+                eff_store.save_book_cache_state(
+                    progress.book_id,
+                    state=progress.state,
+                    cached_count=progress.cached_count,
+                    total_count=progress.total_count,
+                    failed_indices=progress.failed_indices,
+                    last_error=progress.last_error,
+                )
+            elif progress.is_complete and hasattr(eff_store, "set_book_status"):
+                eff_store.set_book_status(
+                    progress.book_id,
+                    "offline",
+                    total_chapters=progress.total_count,
+                )
+        except Exception as exc:
+            _log.debug("保存全本缓存进度状态失败 (%s): %s", progress.book_id, exc)
+
+    def _fetch_single_chapter(
+        self,
+        session: Any,
+        ch_idx: int,
+        ch_url: str,
+        ch_title: str,
+        *,
+        retries: int,
+        is_stopped: Callable[[], bool],
+        stop_event: threading.Event,
+    ) -> tuple[ChapterNode | None, str]:
+        last_err = ""
+        attempts = max(1, int(retries) + 1)
+        has_heal = hasattr(session, "_fetch_and_heal_chapter")
+        for attempt in range(attempts):
+            if is_stopped():
+                raise EbookStreamCancelled("全本缓存已暂停或取消")
+            if attempt > 0 and self._host_delay_s > 0.0:
+                backoff = min(0.25 * attempt, max(self._host_delay_s, 0.05))
+                self._pacer.wait_cancellable(backoff, cancel=is_stopped, cancel_event=stop_event)
+            try:
+                with self._pacer.slot(
+                    ch_url,
+                    pace=(self._host_delay_s > 0.0),
+                    interval_s=self._host_delay_s,
+                    cancel=is_stopped,
+                    cancel_event=stop_event,
+                ):
+                    if has_heal:
+                        node = session._fetch_and_heal_chapter(
+                            ch_idx,
+                            retries=0,
+                            pace=False,
+                            pace_interval_s=0.0,
+                            cancel=is_stopped,
+                            cancel_event=stop_event,
+                        )
+                    else:
+                        node = session.get_chapter(ch_idx, prefetch_ahead=0, cancel=is_stopped)
+                if node is not None:
+                    ok, reason = validate_chapter_body(node)
+                    if ok:
+                        return node, ""
+                    last_err = reason or "章节正文校验未通过"
+                else:
+                    last_err = "章节正文为空"
+            except EbookStreamCancelled:
+                raise
+            except Exception as exc:
+                if is_stopped():
+                    raise EbookStreamCancelled("全本缓存已暂停或取消") from exc
+                last_err = str(exc) or f"章节获取失败（{ch_title}）"
+        return None, last_err or f"章节获取失败（{ch_title}）"
+
+    def cache_book(
+        self,
+        session: EbookStreamSession | Any,
+        *,
+        max_workers: int | None = None,
+        progress_cb: Callable[[FullBookCacheProgress], Any] | None = None,
+        cancel: Callable[[], bool] | threading.Event | Any | None = None,
+        retries: int | None = None,
+        cache_cover: bool = True,
+        _task: _BookCacheTask | None = None,
+    ) -> FullBookCacheProgress:
+        """Synchronously download and atomically persist all uncached chapters of ``session``."""
+        if self._closed or self._shutdown_event.is_set():
+            raise EbookStreamCancelled("全本缓存管理器已关闭")
+
+        eff_store = self._store if self._store is not None else getattr(session, "store", None)
+        if hasattr(session, "ensure_registered") and callable(session.ensure_registered):
+            book_id = str(session.ensure_registered() or "").strip()
+        else:
+            book_id = str(getattr(session, "book_id", "") or "").strip()
+        if not book_id:
+            raise ValueError("无法确定书籍 book_id")
+
+        toc = list(getattr(session, "toc", ()) or ())
+        total_count = len(toc)
+        eff_cache_root = self._chapter_cache_root or getattr(session, "_chapter_cache_root", None)
+        ext_cancel_fn = _coerce_cancel_fn(cancel)
+        eff_retries = self._max_retries if retries is None else max(0, int(retries))
+
+        if _task is None:
+            with self._lock:
+                self._generation_counter += 1
+                gen = self._generation_counter
+                task = _BookCacheTask(
+                    book_id=book_id,
+                    generation=gen,
+                    session=session,
+                    owns_session=False,
+                    progress=FullBookCacheProgress(
+                        book_id=book_id,
+                        cached_count=0,
+                        total_count=total_count,
+                        state="caching",
+                    ),
+                )
+                self._tasks[book_id] = task
+        else:
+            task = _task
+
+        def _is_paused() -> bool:
+            return task.pause_event.is_set()
+
+        def _is_stopped() -> bool:
+            return (
+                self._closed
+                or self._shutdown_event.is_set()
+                or task.pause_event.is_set()
+                or task.cancel_event.is_set()
+                or bool(getattr(session, "closed", False))
+                or (ext_cancel_fn is not None and ext_cancel_fn())
+            )
+
+        # Cancel any background sliding-window prefetch on the session to avoid duplicate host traffic.
+        cancel_pf = getattr(session, "cancel_prefetch", None)
+        if callable(cancel_pf):
+            try:
+                cancel_pf()
+            except Exception:
+                pass
+
+        cached_set = self._hydrate_disk_cache_to_store(
+            eff_store,
+            book_id,
+            total_count=total_count,
+            cache_root=eff_cache_root,
+        )
+        missing_indices = [idx for idx in range(total_count) if idx not in cached_set]
+        failed_set: set[int] = set()
+        last_error = ""
+
+        # Already 100% cached -> zero network calls!
+        if total_count > 0 and not missing_indices:
+            done_prog = FullBookCacheProgress(
+                book_id=book_id,
+                cached_count=len(cached_set),
+                total_count=total_count,
+                failed_indices=(),
+                state="completed",
+                current_chapter_title=str(getattr(toc[-1], "title", "") or ""),
+            )
+            with self._lock:
+                task.progress = done_prog
+            self._save_store_state(eff_store, done_prog)
+            self._emit_progress(done_prog, progress_cb)
+            task.done_event.set()
+            return done_prog
+
+        if _is_stopped():
+            stop_state = "paused" if _is_paused() else "cancelled"
+            stop_prog = FullBookCacheProgress(
+                book_id=book_id,
+                cached_count=len(cached_set),
+                total_count=total_count,
+                failed_indices=(),
+                state=stop_state,
+            )
+            with self._lock:
+                task.progress = stop_prog
+            self._save_store_state(eff_store, stop_prog)
+            self._emit_progress(stop_prog, progress_cb)
+            task.done_event.set()
+            return stop_prog
+
+        init_prog = FullBookCacheProgress(
+            book_id=book_id,
+            cached_count=len(cached_set),
+            total_count=total_count,
+            failed_indices=(),
+            state="caching",
+        )
+        with self._lock:
+            task.progress = init_prog
+        self._save_store_state(eff_store, init_prog)
+        self._emit_progress(init_prog, progress_cb)
+
+        # Bound thread pool size strictly to max_workers_per_host per distinct host
+        distinct_hosts = {
+            _host_key(str(getattr(toc[idx], "url", "") or ""))
+            for idx in missing_indices
+        } or {"default"}
+        host_cap = self._max_workers_per_host * max(1, len(distinct_hosts))
+        req_workers = self._max_workers if max_workers is None else max(1, int(max_workers))
+        worker_count = max(1, min(req_workers, host_cap, len(missing_indices)))
+
+        stop_event = task.cancel_event
+        if _is_stopped():
+            stop_event.set()
+
+        def _sync_stop_event() -> bool:
+            if _is_stopped():
+                stop_event.set()
+                return True
+            return False
+
+        def _worker(ch_idx: int) -> tuple[int, ChapterNode | None, str]:
+            ref = toc[ch_idx]
+            ch_url = str(getattr(ref, "url", "") or "")
+            ch_title = str(getattr(ref, "title", "") or f"第{ch_idx + 1}章")
+            node, err = self._fetch_single_chapter(
+                session,
+                ch_idx,
+                ch_url,
+                ch_title,
+                retries=eff_retries,
+                is_stopped=_sync_stop_event,
+                stop_event=stop_event,
+            )
+            return ch_idx, node, err
+
+        executor = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ebook-fullcache")
+        missing_iter = iter(missing_indices)
+        pending: dict[Any, int] = {}
+
+        def _fill_pending() -> None:
+            while len(pending) < worker_count and not _sync_stop_event():
+                try:
+                    next_idx = next(missing_iter)
+                except StopIteration:
+                    break
+                fut = executor.submit(_worker, next_idx)
+                pending[fut] = next_idx
+
+        try:
+            _fill_pending()
+            while pending:
+                if _sync_stop_event():
+                    break
+                done_futs, _ = wait(
+                    tuple(pending.keys()),
+                    timeout=0.04,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    ch_idx = pending.pop(fut)
+                    ch_title = str(getattr(toc[ch_idx], "title", "") or f"第{ch_idx + 1}章")
+                    try:
+                        _idx, node, err = fut.result()
+                    except EbookStreamCancelled:
+                        continue
+                    except Exception as exc:
+                        node = None
+                        err = str(exc) or f"章节获取失败（{ch_title}）"
+
+                    if node is not None and self._persist_verified_chapter(
+                        eff_store,
+                        book_id,
+                        node,
+                        cache_root=eff_cache_root,
+                    ):
+                        cached_set.add(ch_idx)
+                        failed_set.discard(ch_idx)
+                    else:
+                        failed_set.add(ch_idx)
+                        if err:
+                            last_error = err
+
+                    cur_state = "paused" if _is_paused() else ("cancelled" if _sync_stop_event() else "caching")
+                    snap = FullBookCacheProgress(
+                        book_id=book_id,
+                        cached_count=len(cached_set),
+                        total_count=total_count,
+                        failed_indices=tuple(sorted(failed_set)),
+                        state=cur_state,
+                        current_chapter_title=ch_title,
+                        last_error=last_error,
+                    )
+                    with self._lock:
+                        task.progress = snap
+                    self._save_store_state(eff_store, snap)
+                    self._emit_progress(snap, progress_cb)
+
+                if not _sync_stop_event():
+                    _fill_pending()
+        finally:
+            if pending:
+                stop_event.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True)
+
+        # Finalize state
+        if _is_paused():
+            final_state = "paused"
+        elif _sync_stop_event():
+            final_state = "cancelled"
+        elif total_count > 0 and len(cached_set) >= total_count and not failed_set:
+            if cache_cover:
+                meta = getattr(session, "metadata", None)
+                need_cover = False
+                if isinstance(meta, BookMetadata):
+                    existing_book = eff_store.get_book(book_id) if (eff_store and hasattr(eff_store, "get_book")) else None
+                    cov_p = str((existing_book or {}).get("cover_path") or "").strip()
+                    need_cover = not (cov_p and Path(cov_p).is_file()) and bool(
+                        meta.cover_bytes or (meta.cover_url and not is_placeholder_cover_url(meta.cover_url))
+                    )
+                if need_cover and isinstance(meta, BookMetadata):
+                    try:
+                        resolve_and_cache_cover(
+                            meta,
+                            engine=getattr(session, "engine", None),
+                            fallback_cover_finder=getattr(session, "_fallback_cover_finder", None),
+                            store=eff_store,
+                            cancel=_sync_stop_event,
+                        )
+                    except EbookStreamCancelled:
+                        pass
+                    except Exception as exc:
+                        _log.debug("全本缓存封面阶段跳过 (%s): %s", book_id, exc)
+            final_state = "completed"
+        elif cached_set and failed_set:
+            final_state = "partial"
+        elif total_count == 0:
+            final_state = "failed"
+            last_error = last_error or "章节目录为空"
+        else:
+            final_state = "failed"
+
+        final_prog = FullBookCacheProgress(
+            book_id=book_id,
+            cached_count=len(cached_set),
+            total_count=total_count,
+            failed_indices=tuple(sorted(failed_set)),
+            state=final_state,
+            current_chapter_title=(
+                str(getattr(toc[-1], "title", "") or "") if final_state == "completed" and toc else ""
+            ),
+            last_error=last_error,
+        )
+        with self._lock:
+            task.progress = final_prog
+        self._save_store_state(eff_store, final_prog)
+        self._emit_progress(final_prog, progress_cb)
+        task.done_event.set()
+        return final_prog
+
+    def start(
+        self,
+        session_or_book_id: EbookStreamSession | Any | str,
+        *,
+        max_workers: int | None = None,
+        progress_cb: Callable[[FullBookCacheProgress], Any] | None = None,
+        retries: int | None = None,
+        cache_cover: bool = True,
+    ) -> FullBookCacheProgress:
+        """Start or incrementally resume full-book offline caching in a bounded background worker."""
+        if self._closed or self._shutdown_event.is_set():
+            raise EbookStreamCancelled("全本缓存管理器已关闭")
+
+        given_session: Any | None = None
+        if isinstance(session_or_book_id, str):
+            book_id = session_or_book_id.strip()
+        else:
+            given_session = session_or_book_id
+            if hasattr(given_session, "ensure_registered") and callable(given_session.ensure_registered):
+                book_id = str(given_session.ensure_registered() or "").strip()
+            else:
+                book_id = str(getattr(given_session, "book_id", "") or "").strip()
+
+        if not book_id:
+            raise ValueError("book_id 不能为空")
+
+        # Fast-path: already 100% cached in store -> zero network calls, no session open needed!
+        if given_session is None and self._store is not None and hasattr(self._store, "is_book_fully_cached"):
+            if self._store.is_book_fully_cached(book_id):
+                st = self._store.get_book_cache_state(book_id)
+                done_prog = FullBookCacheProgress(
+                    book_id=book_id,
+                    cached_count=int(st["cached_count"]),
+                    total_count=int(st["total_count"]),
+                    failed_indices=(),
+                    state="completed",
+                )
+                with self._lock:
+                    existing_t = self._tasks.get(book_id)
+                    if existing_t is not None:
+                        existing_t.progress = done_prog
+                        existing_t.done_event.set()
+                self._emit_progress(done_prog, progress_cb)
+                return done_prog
+
+        with self._lock:
+            prev = self._tasks.get(book_id)
+            if prev is not None and prev.thread is not None and prev.thread.is_alive():
+                if not prev.pause_event.is_set() and not prev.cancel_event.is_set():
+                    return prev.progress
+            reusable_session = given_session if given_session is not None else (
+                prev.session if (prev is not None and prev.session is not None and not getattr(prev.session, "closed", False)) else None
+            )
+            if reusable_session is None and self._session_factory is None:
+                raise ValueError("FullBookCacheManager 未配置 session_factory，请传入 EbookStreamSession")
+
+            # Seed initial cached/total counts from store so UI immediately shows accurate X/Y
+            init_cached = 0
+            init_total = len(getattr(reusable_session, "toc", ()) or ()) if reusable_session is not None else 0
+            if self._store is not None and hasattr(self._store, "get_book_cache_state"):
+                st = self._store.get_book_cache_state(book_id)
+                init_cached = int(st["cached_count"])
+                init_total = max(init_total, int(st["total_count"]))
+
+            self._generation_counter += 1
+            gen = self._generation_counter
+            init_prog = FullBookCacheProgress(
+                book_id=book_id,
+                cached_count=init_cached,
+                total_count=init_total,
+                failed_indices=(),
+                state="caching",
+            )
+            task = _BookCacheTask(
+                book_id=book_id,
+                generation=gen,
+                session=reusable_session,
+                owns_session=(reusable_session is None),
+                progress=init_prog,
+            )
+            self._tasks[book_id] = task
+
+        self._emit_progress(init_prog, progress_cb)
+
+        def _bg_runner() -> None:
+            sess = task.session
+            opened_here = False
+            try:
+                if sess is None:
+                    if task.pause_event.is_set() or task.cancel_event.is_set() or self._shutdown_event.is_set():
+                        stop_state = "paused" if task.pause_event.is_set() else "cancelled"
+                        stopped = replace(task.progress, state=stop_state)
+                        with self._lock:
+                            task.progress = stopped
+                        self._save_store_state(self._store, stopped)
+                        self._emit_progress(stopped, progress_cb)
+                        return
+                    assert self._session_factory is not None
+                    sess = self._session_factory(book_id)
+                    opened_here = True
+                    with self._lock:
+                        task.session = sess
+                        task.owns_session = True
+                self.cache_book(
+                    sess,
+                    max_workers=max_workers,
+                    progress_cb=progress_cb,
+                    retries=retries,
+                    cache_cover=cache_cover,
+                    _task=task,
+                )
+            except EbookStreamCancelled:
+                stop_state = "paused" if task.pause_event.is_set() else "cancelled"
+                stopped = replace(task.progress, state=stop_state)
+                with self._lock:
+                    task.progress = stopped
+                self._save_store_state(self._store, stopped)
+                self._emit_progress(stopped, progress_cb)
+            except Exception as exc:
+                err_msg = str(exc) or "全本缓存失败"
+                failed = replace(task.progress, state="failed", last_error=err_msg)
+                with self._lock:
+                    task.progress = failed
+                self._save_store_state(self._store, failed)
+                self._emit_progress(failed, progress_cb)
+            finally:
+                if opened_here and sess is not None and hasattr(sess, "close"):
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if task.session is sess:
+                            task.session = None
+                task.done_event.set()
+
+        th = threading.Thread(
+            target=_bg_runner,
+            name=f"ebook-cache-mgr-{gen}",
+            daemon=True,
+        )
+        with self._lock:
+            task.thread = th
+        th.start()
+        return init_prog
+
+    def pause(self, book_id: str) -> FullBookCacheProgress:
+        """Pause an active full-book cache job, keeping all atomically persisted chapters intact."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return FullBookCacheProgress(book_id="", cached_count=0, total_count=0, state="idle")
+        with self._lock:
+            task = self._tasks.get(bid)
+            if task is None:
+                return self.get_progress(bid)
+            task.pause_event.set()
+            task.cancel_event.set()
+            if task.progress.state == "caching":
+                task.progress = replace(task.progress, state="paused")
+            snap = task.progress
+        self._save_store_state(self._store, snap)
+        self._emit_progress(snap)
+        return snap
+
+    def resume(
+        self,
+        book_id: str,
+        session: EbookStreamSession | Any | None = None,
+        *,
+        max_workers: int | None = None,
+        progress_cb: Callable[[FullBookCacheProgress], Any] | None = None,
+        retries: int | None = None,
+        cache_cover: bool = True,
+    ) -> FullBookCacheProgress:
+        """Incrementally resume caching for ``book_id``, skipping all already-cached chapters."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            raise ValueError("book_id 不能为空")
+        # Wait briefly if a previous pausing worker thread is winding down
+        prev_thread: threading.Thread | None = None
+        with self._lock:
+            prev = self._tasks.get(bid)
+            if prev is not None and prev.thread is not None and prev.thread.is_alive():
+                if prev.pause_event.is_set() or prev.cancel_event.is_set():
+                    prev_thread = prev.thread
+        if prev_thread is not None and prev_thread is not threading.current_thread():
+            prev_thread.join(timeout=1.0)
+        target: Any = session if session is not None else bid
+        return self.start(
+            target,
+            max_workers=max_workers,
+            progress_cb=progress_cb,
+            retries=retries,
+            cache_cover=cache_cover,
+        )
+
+    def cancel(self, book_id: str) -> FullBookCacheProgress:
+        """Cancel an active full-book cache job without discarding already-cached chapters."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return FullBookCacheProgress(book_id="", cached_count=0, total_count=0, state="idle")
+        with self._lock:
+            task = self._tasks.get(bid)
+            if task is None:
+                return self.get_progress(bid)
+            task.cancel_event.set()
+            if task.progress.state == "caching":
+                task.progress = replace(task.progress, state="cancelled")
+            snap = task.progress
+        self._save_store_state(self._store, snap)
+        self._emit_progress(snap)
+        return snap
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            book_ids = list(self._tasks.keys())
+        for bid in book_ids:
+            self.cancel(bid)
+
+    def is_active(self, book_id: str) -> bool:
+        bid = str(book_id or "").strip()
+        with self._lock:
+            task = self._tasks.get(bid)
+            return bool(
+                task is not None
+                and task.thread is not None
+                and task.thread.is_alive()
+                and not task.pause_event.is_set()
+                and not task.cancel_event.is_set()
+            )
+
+    def wait(self, book_id: str, timeout: float | None = None) -> FullBookCacheProgress:
+        """Block until the background cache task for ``book_id`` completes or ``timeout`` elapses."""
+        bid = str(book_id or "").strip()
+        with self._lock:
+            task = self._tasks.get(bid)
+        if task is None:
+            return self.get_progress(bid)
+        task.done_event.wait(timeout=timeout)
+        if task.thread is not None and task.thread is not threading.current_thread():
+            task.thread.join(timeout=0.05 if timeout is not None else 1.0)
+        with self._lock:
+            return task.progress
+
+    def get_progress(self, book_id: str) -> FullBookCacheProgress:
+        """Return live in-memory progress or persisted SQLite cache progress after restart."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return FullBookCacheProgress(book_id="", cached_count=0, total_count=0, state="idle")
+        with self._lock:
+            task = self._tasks.get(bid)
+            if task is not None:
+                return task.progress
+        if self._store is not None and hasattr(self._store, "get_book_cache_state"):
+            st = self._store.get_book_cache_state(bid)
+            state_val = str(st.get("state") or "idle")
+            if state_val == "caching":
+                state_val = "paused"
+            return FullBookCacheProgress(
+                book_id=bid,
+                cached_count=int(st.get("cached_count") or 0),
+                total_count=int(st.get("total_count") or 0),
+                failed_indices=tuple(int(i) for i in (st.get("failed_indices") or ())),
+                state=state_val,
+                last_error=str(st.get("last_error") or ""),
+            )
+        return FullBookCacheProgress(book_id=bid, cached_count=0, total_count=0, state="idle")
+
+    def load_offline_document(self, book_id: str) -> BookDocument | None:
+        """Load a cached book strictly from local SQLite / atomic disk cache with zero network calls."""
+        bid = str(book_id or "").strip()
+        if not bid or self._store is None:
+            return None
+        self._hydrate_disk_cache_to_store(
+            self._store,
+            bid,
+            total_count=0,
+            cache_root=self._chapter_cache_root,
+        )
+        return self._store.load_book_document(bid)
+
+    def export_offline_book(
+        self,
+        book_id: str,
+        out_path: Path | str,
+        *,
+        fmt: str | None = None,
+        options: Any = None,
+        cancel: Any = None,
+    ) -> Path:
+        """Export an offline-cached book to any supported format with zero network calls."""
+        doc = self.load_offline_document(book_id)
+        if doc is None or not doc.chapters:
+            raise EbookStreamError("书籍尚未离线缓存，无法离线导出")
+        from .ebook_ast import ExportOptions
+        from .ebook_exporter import export_book
+
+        eff_options = options
+        if eff_options is None and fmt:
+            eff_options = ExportOptions(fmt=str(fmt).strip().lower().lstrip("."))
+        return export_book(doc, out_path, options=eff_options, cancel=cancel)
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Cancel all running jobs and wait briefly for background threads to exit cleanly."""
+        with self._lock:
+            self._closed = True
+            self._shutdown_event.set()
+            tasks = list(self._tasks.values())
+            for t in tasks:
+                t.cancel_event.set()
+            self._listeners.clear()
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        current = threading.current_thread()
+        for t in tasks:
+            th = t.thread
+            if th is not None and th is not current and th.is_alive():
+                rem = max(0.0, deadline - time.monotonic())
+                th.join(timeout=rem)
+
+
 __all__ = [
     "COVER_MIN_BYTES",
     "DEFAULT_MEMORY_CACHE_CAPACITY",
@@ -2600,6 +3506,10 @@ __all__ = [
     "EbookStreamCancelled",
     "EbookStreamError",
     "EbookStreamSession",
+    "FULL_CACHE_DEFAULT_RETRIES",
+    "FULL_CACHE_MAX_WORKERS_PER_HOST",
+    "FullBookCacheManager",
+    "FullBookCacheProgress",
     "chapter_cache_dir",
     "chapter_cache_path",
     "cover_cache_dir",

@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.ebook_importer import SUPPORTED_EBOOK_EXTS, import_local_ebooks, is_ebook_path
+from ...core.ebook_stream_reader import FullBookCacheManager, FullBookCacheProgress
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     AsyncCoverPool,
@@ -291,11 +292,22 @@ def _status_display(book: dict[str, Any]) -> tuple[str, str]:
     src_type = str(book.get("source_type") or "").strip().lower()
     if src_type == "local" or str(book.get("status") or "").strip().lower() == "local":
         return ("本地导入", "ok")
-    if _is_fully_offline(book):
-        return ("已离线", "ok")
+    cache_state = str(book.get("cache_state") or "").strip().lower()
     cached_ch = max(0, int(book.get("cached_chapter_count") or 0))
     total_ch = max(0, int(book.get("total_chapters") or 0))
-    if cached_ch > 0 and (total_ch <= 0 or cached_ch < total_ch):
+    if cache_state == "caching":
+        if total_ch > 0:
+            return (f"缓存中 {cached_ch}/{total_ch} 章", "accent")
+        return ("缓存中", "accent")
+    if _is_fully_offline(book):
+        return ("已离线", "ok")
+    if cache_state == "paused":
+        if total_ch > 0:
+            return (f"已暂停 {cached_ch}/{total_ch} 章", "warn")
+        return ("已暂停", "warn")
+    if cached_ch > 0 and total_ch > 0 and cached_ch < total_ch:
+        return (f"已缓存 {cached_ch}/{total_ch} 章", "accent")
+    if cached_ch > 0 and total_ch <= 0:
         return (f"已缓存 {cached_ch} 章", "accent")
     return ("在线章节", "muted")
 
@@ -312,12 +324,65 @@ def _progress_display(book: dict[str, Any]) -> str:
     return "未读"
 
 
+def _derive_book_cache_progress(
+    book: dict[str, Any],
+    live_progress: FullBookCacheProgress | None = None,
+) -> FullBookCacheProgress:
+    bid = str(book.get("book_id") or "").strip()
+    if live_progress is not None and live_progress.book_id == bid:
+        return live_progress
+    cached_ch = max(0, int(book.get("cached_chapter_count") or 0))
+    total_ch = max(0, int(book.get("total_chapters") or 0))
+    raw_failed = book.get("cache_failed_indices") or ()
+    failed_tuple = tuple(sorted({int(i) for i in raw_failed if int(i) >= 0}))
+    raw_state = str(book.get("cache_state") or "").strip().lower()
+    if raw_state == "caching":
+        raw_state = "paused"
+    if _is_fully_offline(book) or (total_ch > 0 and cached_ch >= total_ch and not failed_tuple):
+        eff_total = max(total_ch, cached_ch)
+        return FullBookCacheProgress(
+            book_id=bid,
+            cached_count=eff_total if eff_total > 0 else cached_ch,
+            total_count=eff_total,
+            failed_indices=(),
+            state="completed",
+        )
+    if raw_state in {"paused", "partial", "cancelled", "failed"}:
+        eff_state = raw_state
+    elif cached_ch > 0 and (total_ch <= 0 or cached_ch < total_ch):
+        eff_state = "paused"
+    else:
+        eff_state = "idle"
+    return FullBookCacheProgress(
+        book_id=bid,
+        cached_count=cached_ch,
+        total_count=total_ch,
+        failed_indices=failed_tuple,
+        state=eff_state,
+        last_error=str(book.get("cache_last_error") or ""),
+    )
+
+
+def _format_cache_count_label(progress: FullBookCacheProgress) -> str:
+    cached = max(0, int(progress.cached_count))
+    total = max(0, int(progress.total_count))
+    if total > 0:
+        return f"已缓存 {min(cached, total)}/{total} 章"
+    if progress.state == "caching":
+        return "正在获取目录…"
+    if cached > 0:
+        return f"已缓存 {cached} 章"
+    return "已缓存 0/0 章"
+
+
 class EbookShelfGridCard(QFrame):
-    """4-column shelf cover card with progress bar, offline badge, and 2px themed active border."""
+    """4-column shelf cover card with progress bar, offline cache controls, and 2px themed active border."""
 
     clicked = Signal(str, bool)
     double_clicked = Signal(str)
     context_action_requested = Signal(str, str)
+    cache_requested = Signal(str)
+    cache_pause_requested = Signal(str)
 
     def __init__(
         self,
@@ -336,6 +401,7 @@ class EbookShelfGridCard(QFrame):
         self._batch_checked = False
         self._raw_title = ""
         self._raw_author = ""
+        self._cache_progress: FullBookCacheProgress | None = None
 
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -387,6 +453,32 @@ class EbookShelfGridCard(QFrame):
         self.progress_bar.setFixedHeight(4)
         lay.addWidget(self.progress_bar)
 
+        self.cache_status_label = QLabel(self)
+        self.cache_status_label.setObjectName("ebookCardCacheStatus")
+        self.cache_status_label.setTextFormat(Qt.PlainText)
+        self.cache_status_label.setFont(mono_font(8.0))
+        self.cache_status_label.setProperty("role", "muted")
+        self.cache_status_label.setVisible(False)
+        lay.addWidget(self.cache_status_label)
+
+        self.cache_progress_bar = QProgressBar(self)
+        self.cache_progress_bar.setObjectName("ebookCardCacheBar")
+        self.cache_progress_bar.setRange(0, 100)
+        self.cache_progress_bar.setTextVisible(False)
+        self.cache_progress_bar.setFixedHeight(4)
+        self.cache_progress_bar.setVisible(False)
+        lay.addWidget(self.cache_progress_bar)
+
+        self.cache_action_btn = QPushButton("缓存全本", self)
+        self.cache_action_btn.setObjectName("ebookCardCacheBtn")
+        self.cache_action_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_action_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.cache_action_btn.setMinimumHeight(26)
+        self.cache_action_btn.setToolTip("离线缓存全部章节")
+        self.cache_action_btn.clicked.connect(self._on_cache_action_clicked)
+        self.cache_action_btn.setVisible(False)
+        lay.addWidget(self.cache_action_btn)
+
         _bind_theme_changed(self, "_on_theme_changed")
         self._apply_card_theme()
         self.set_book(book)
@@ -397,6 +489,9 @@ class EbookShelfGridCard(QFrame):
 
     def book(self) -> dict[str, Any]:
         return dict(self._book)
+
+    def cache_progress(self) -> FullBookCacheProgress | None:
+        return self._cache_progress
 
     def is_selected(self) -> bool:
         return self._selected
@@ -411,7 +506,101 @@ class EbookShelfGridCard(QFrame):
         self.setProperty("selected", sel)
         self.update()
 
-    def set_book(self, book: dict[str, Any]) -> None:
+    def _on_cache_action_clicked(self) -> None:
+        bid = self.book_id
+        if not bid:
+            return
+        prog = self._cache_progress
+        if prog is not None and prog.state == "caching":
+            self.cache_pause_requested.emit(bid)
+        else:
+            self.cache_requested.emit(bid)
+
+    def _sync_cache_button_metrics(self) -> None:
+        if not is_qt_valid(self) or not is_qt_valid(self.cache_action_btn):
+            return
+        bf = QFont(self.cache_action_btn.font())
+        bf.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(bf)
+        self.cache_action_btn.setMinimumHeight(max(26, fm.height() + 8))
+
+    def set_cache_progress(self, progress: FullBookCacheProgress | None) -> None:
+        self._cache_progress = progress
+        is_online = _is_online_book(self._book)
+        if not is_online:
+            self.cache_status_label.setVisible(False)
+            self.cache_progress_bar.setVisible(False)
+            self.cache_action_btn.setVisible(False)
+            return
+
+        eff = _derive_book_cache_progress(self._book, progress)
+        self._cache_progress = eff
+        state = eff.state
+        cached = max(0, int(eff.cached_count))
+        total = max(0, int(eff.total_count))
+        is_done = state == "completed" or (total > 0 and cached >= total and not eff.failed_indices)
+
+        if is_done:
+            self.offline_badge.set_badge("已离线", "ok")
+            if total > 0:
+                self.cache_status_label.setText(f"已缓存 {total}/{total} 章")
+                self.cache_status_label.setProperty("role", "muted")
+                self.cache_status_label.setVisible(True)
+            else:
+                self.cache_status_label.setVisible(False)
+            self.cache_progress_bar.setVisible(False)
+            self.cache_action_btn.setVisible(False)
+        elif state == "caching":
+            self.offline_badge.set_badge("缓存中", "accent")
+            self.cache_status_label.setText(_format_cache_count_label(eff))
+            self.cache_status_label.setProperty("role", "strong")
+            self.cache_status_label.setVisible(True)
+            self.cache_progress_bar.setRange(0, max(1, total))
+            self.cache_progress_bar.setValue(min(cached, max(1, total)))
+            self.cache_progress_bar.setVisible(True)
+            self.cache_action_btn.setText("暂停缓存")
+            self.cache_action_btn.setToolTip("暂停离线缓存")
+            self.cache_action_btn.setProperty("cacheState", "caching")
+            self.cache_action_btn.setVisible(True)
+        elif state in {"paused", "partial", "cancelled", "failed"} or (cached > 0 and (total <= 0 or cached < total)):
+            badge_txt = "已暂停" if state == "paused" else "部分缓存"
+            badge_role = "warn" if state in {"paused", "failed"} else "accent"
+            self.offline_badge.set_badge(badge_txt, badge_role)
+            self.cache_status_label.setText(_format_cache_count_label(eff))
+            self.cache_status_label.setProperty("role", "muted")
+            self.cache_status_label.setVisible(True)
+            if total > 0:
+                self.cache_progress_bar.setRange(0, total)
+                self.cache_progress_bar.setValue(min(cached, total))
+                self.cache_progress_bar.setVisible(True)
+            else:
+                self.cache_progress_bar.setVisible(False)
+            self.cache_action_btn.setText("继续缓存")
+            self.cache_action_btn.setToolTip("继续缓存剩余章节")
+            self.cache_action_btn.setProperty("cacheState", "paused")
+            self.cache_action_btn.setVisible(True)
+        else:
+            self.offline_badge.set_badge("在线", "muted")
+            if total > 0:
+                self.cache_status_label.setText(f"已缓存 0/{total} 章")
+                self.cache_status_label.setProperty("role", "muted")
+                self.cache_status_label.setVisible(True)
+            else:
+                self.cache_status_label.setVisible(False)
+            self.cache_progress_bar.setVisible(False)
+            self.cache_action_btn.setText("缓存全本")
+            self.cache_action_btn.setToolTip("离线缓存全部章节")
+            self.cache_action_btn.setProperty("cacheState", "idle")
+            self.cache_action_btn.setVisible(True)
+
+        self._sync_cache_button_metrics()
+        self.cache_status_label.style().unpolish(self.cache_status_label)
+        self.cache_status_label.style().polish(self.cache_status_label)
+        self.cache_action_btn.style().unpolish(self.cache_action_btn)
+        self.cache_action_btn.style().polish(self.cache_action_btn)
+        self.update()
+
+    def set_book(self, book: dict[str, Any], *, live_progress: FullBookCacheProgress | None = None) -> None:
         self._book = dict(book)
         self._raw_title = str(book.get("title") or "未命名书籍")
         fav_prefix = "★ " if book.get("is_favorite") else ""
@@ -432,6 +621,7 @@ class EbookShelfGridCard(QFrame):
         card_payload = dict(book)
         card_payload["offline"] = offline
         self._cover_pool.bind_widget(self.cover_widget, card_payload, store=self._store)
+        self.set_cache_progress(live_progress)
         self._elide_labels()
         self.update()
 
@@ -449,12 +639,27 @@ class EbookShelfGridCard(QFrame):
         muted_c = studio_theme.token("muted")
         track_c = studio_theme.token("track")
         acc_c = studio_theme.token("accent")
+        card2_c = studio_theme.token("card2")
+        hover_c = studio_theme.token("hover")
+        pressed_c = studio_theme.token("pressed")
+        border_strong_c = studio_theme.token("border_strong")
+        acc_bg_c = studio_theme.token("accent_bg")
         self.setStyleSheet(
             f"QFrame#ebookShelfGridCard QLabel[role=\"strong\"] {{ color: {text_c}; background: transparent; }}"
             f" QFrame#ebookShelfGridCard QLabel[role=\"muted\"] {{ color: {muted_c}; background: transparent; }}"
             f" QFrame#ebookShelfGridCard QProgressBar {{ background: {track_c}; border: none; border-radius: 2px; }}"
             f" QFrame#ebookShelfGridCard QProgressBar::chunk {{ background: {acc_c}; border-radius: 2px; }}"
+            f" QFrame#ebookShelfGridCard QPushButton#ebookCardCacheBtn {{"
+            f" background: {card2_c}; color: {text_c}; border: 1px solid {border_strong_c};"
+            f" border-radius: 6px; padding: 3px 8px; font-weight: 600; }}"
+            f" QFrame#ebookShelfGridCard QPushButton#ebookCardCacheBtn:hover {{"
+            f" background: {hover_c}; border-color: {acc_c}; }}"
+            f" QFrame#ebookShelfGridCard QPushButton#ebookCardCacheBtn:pressed {{"
+            f" background: {pressed_c}; }}"
+            f" QFrame#ebookShelfGridCard QPushButton#ebookCardCacheBtn[cacheState=\"caching\"] {{"
+            f" background: {acc_bg_c}; color: {text_c}; border: 1px solid {acc_c}; }}"
         )
+        self._sync_cache_button_metrics()
 
     def _on_theme_changed(self) -> None:
         if not is_qt_valid(self):
@@ -463,6 +668,12 @@ class EbookShelfGridCard(QFrame):
         self.cover_widget.update()
         self.offline_badge.update()
         self.update()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_cache_button_metrics()
+            self._elide_labels()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -486,8 +697,15 @@ class EbookShelfGridCard(QFrame):
         menu = QMenu(self)
         act_read = menu.addAction("继续阅读")
         act_cache = None
+        act_pause = None
         if _is_online_book(self._book) and not _is_fully_offline(self._book):
-            act_cache = menu.addAction("缓存全本")
+            prog = self._cache_progress
+            if prog is not None and prog.state == "caching":
+                act_pause = menu.addAction("暂停缓存")
+            elif prog is not None and (prog.cached_count > 0 or prog.state in {"paused", "partial", "cancelled", "failed"}):
+                act_cache = menu.addAction("继续缓存")
+            else:
+                act_cache = menu.addAction("缓存全本")
         fav_txt = "取消收藏" if self._book.get("is_favorite") else "收藏书籍"
         act_fav = menu.addAction(fav_txt)
         act_export = menu.addAction("导出格式")
@@ -499,6 +717,8 @@ class EbookShelfGridCard(QFrame):
             return
         if chosen is act_read:
             self.context_action_requested.emit(bid, "read")
+        elif act_pause is not None and chosen is act_pause:
+            self.context_action_requested.emit(bid, "cache_pause")
         elif act_cache is not None and chosen is act_cache:
             self.context_action_requested.emit(bid, "cache")
         elif chosen is act_fav:
@@ -870,10 +1090,13 @@ class EbookShelfSection(QWidget):
 
     open_book_requested = Signal(str, int)
     cache_online_book_requested = Signal(str)
+    cache_pause_requested = Signal(str)
+    cache_progress_changed = Signal(str, int, int, str)
     export_book_requested = Signal(list, str)
     go_discover_requested = Signal()
 
     _import_progress_sig = Signal(int, int, str)
+    _cache_progress_sig = Signal(object)
 
     def __init__(
         self,
@@ -881,6 +1104,8 @@ class EbookShelfSection(QWidget):
         store: EbookStore,
         cover_pool: AsyncCoverPool,
         parent: QWidget | None = None,
+        *,
+        cache_manager: FullBookCacheManager | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("ebookShelfSection")
@@ -907,9 +1132,21 @@ class EbookShelfSection(QWidget):
         self._last_toc_emit_target: tuple[str, int] = ("", -999)
         self._current_book_wants_cache: bool = False
         self._active_grid_cols: int = _GRID_COLUMNS
+        self._cache_progress_by_id: dict[str, FullBookCacheProgress] = {}
+        self._custom_cache_manager: bool = cache_manager is not None
+        self.cache_manager: FullBookCacheManager = (
+            cache_manager
+            if cache_manager is not None
+            else FullBookCacheManager(
+                store=self._store,
+                session_factory=self._open_online_session_for_book,
+            )
+        )
+        self.cache_manager.add_listener(self._on_manager_cache_progress)
 
         self.setAcceptDrops(True)
         self._import_progress_sig.connect(self._on_import_progress, Qt.QueuedConnection)
+        self._cache_progress_sig.connect(self.update_cache_progress, Qt.QueuedConnection)
 
         self._build_ui()
         _bind_theme_changed(self, "_apply_theme_styles")
@@ -1339,7 +1576,13 @@ class EbookShelfSection(QWidget):
         self.idle_icon_lbl.setPixmap(studio_theme.pixmap("book", "muted", 28))
 
         self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 13, color_override=pri_fg))
-        self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
+        cache_txt = self.cache_btn.text()
+        if cache_txt == "暂停缓存":
+            self.cache_btn.setIcon(studio_theme.icon("pause", "text", 13))
+        elif cache_txt == "继续缓存":
+            self.cache_btn.setIcon(studio_theme.icon("play", "text", 13))
+        else:
+            self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
         self._sync_fav_button_icon()
         self.remove_btn.setIcon(studio_theme.icon("trash", "muted", 13))
 
@@ -1424,10 +1667,16 @@ class EbookShelfSection(QWidget):
         by_id: dict[str, dict[str, Any]] = {}
         for row in raw_rows:
             norm = normalize_book_card_dict(row)
-            norm["offline"] = _is_fully_offline(norm)
             bid = str(norm.get("book_id") or "").strip()
             if not bid:
                 continue
+            live_prog = self._cache_progress_by_id.get(bid)
+            if live_prog is not None and (live_prog.state == "caching" or self.cache_manager.is_active(bid)):
+                norm["cached_chapter_count"] = max(int(norm.get("cached_chapter_count") or 0), live_prog.cached_count)
+                norm["total_chapters"] = max(int(norm.get("total_chapters") or 0), live_prog.total_count)
+                norm["cache_state"] = live_prog.state
+                norm["cache_failed_indices"] = list(live_prog.failed_indices)
+            norm["offline"] = _is_fully_offline(norm)
             normalized_rows.append(norm)
             by_id[bid] = norm
 
@@ -1517,6 +1766,12 @@ class EbookShelfSection(QWidget):
             return
         self._shut = True
         self._cancel_toc_worker()
+        try:
+            self.cache_manager.remove_listener(self._on_manager_cache_progress)
+            if not self._custom_cache_manager:
+                self.cache_manager.close(timeout=1.5)
+        except Exception:
+            pass
         workers = list(self._workers)
         self._workers.clear()
         for w in workers:
@@ -1528,6 +1783,207 @@ class EbookShelfSection(QWidget):
         for card in self._grid_cards.values():
             retire_child_widget(card)
         self._grid_cards.clear()
+
+    # ------------------------------------------------------------------ Full-Book Offline Cache Controls
+
+    def _open_online_session_for_book(self, book_id: str) -> Any:
+        row = self._store.get_book(book_id)
+        if not isinstance(row, dict):
+            raise ValueError("未找到书籍记录")
+        source_url = str(row.get("source_url") or row.get("book_url") or "").strip()
+        if not source_url:
+            raise ValueError("该书籍未关联在线书源地址")
+        item = {
+            "book_id": str(row.get("book_id") or book_id),
+            "title": str(row.get("title") or "未命名书籍"),
+            "author": str(row.get("author") or "佚名"),
+            "authors": list(row.get("authors") or ()),
+            "category": str(row.get("category") or ""),
+            "intro": str(row.get("description") or row.get("intro") or ""),
+            "cover_url": str(row.get("cover_url") or ""),
+            "cover_path": str(row.get("cover_path") or ""),
+            "book_url": source_url,
+            "source_url": source_url,
+            "source_id": str(row.get("provider_id") or row.get("source_id") or ""),
+            "source_name": str(row.get("source_name") or ""),
+            "format": str(row.get("format_name") or row.get("format") or "stream"),
+            "kind": "legado",
+        }
+        open_fn = getattr(self._hub, "open_online_session", None)
+        if not callable(open_fn):
+            raise ValueError("当前书源服务不支持在线章节流")
+        return open_fn(item, self._store)
+
+    def _can_manage_online_cache(self, book_id: str, session: Any | None = None) -> bool:
+        if session is not None:
+            return True
+        if self._custom_cache_manager:
+            return True
+        if not callable(getattr(self._hub, "open_online_session", None)):
+            return False
+        book = self._books_by_id.get(book_id) or self._store.get_book(book_id)
+        if not isinstance(book, dict):
+            return False
+        source_url = str(book.get("source_url") or book.get("book_url") or "").strip().lower()
+        fmt = str(book.get("format_name") or book.get("format") or "").strip().lower().lstrip(".")
+        if fmt not in {"", "stream", "online", "legado"} and any(
+            source_url.endswith(ext) for ext in SUPPORTED_EBOOK_EXTS
+        ):
+            return False
+        return bool(source_url)
+
+    def _on_manager_cache_progress(self, progress: FullBookCacheProgress) -> None:
+        if self._shut:
+            return
+        try:
+            self._cache_progress_sig.emit(progress)
+        except RuntimeError:
+            pass
+
+    def start_book_cache(self, book_id: str, session: Any | None = None) -> None:
+        """Start or incrementally resume bounded full-book offline caching for ``book_id``."""
+        bid = str(book_id or "").strip()
+        if not bid or self._shut:
+            return
+        if not self._can_manage_online_cache(bid, session=session):
+            self.cache_online_book_requested.emit(bid)
+            return
+        try:
+            prog = self.cache_manager.start(session if session is not None else bid)
+        except Exception:
+            self.cache_online_book_requested.emit(bid)
+            return
+        self.update_cache_progress(prog)
+
+    def pause_book_cache(self, book_id: str) -> None:
+        """Pause an active full-book cache job while retaining all atomically persisted chapters."""
+        bid = str(book_id or "").strip()
+        if not bid or self._shut:
+            return
+        prog = self.cache_manager.pause(bid)
+        self.update_cache_progress(prog)
+        self.cache_pause_requested.emit(bid)
+
+    def resume_book_cache(self, book_id: str, session: Any | None = None) -> None:
+        """Resume a paused or partial full-book cache job, skipping already-cached chapters."""
+        bid = str(book_id or "").strip()
+        if not bid or self._shut:
+            return
+        if not self._can_manage_online_cache(bid, session=session):
+            self.cache_online_book_requested.emit(bid)
+            return
+        try:
+            prog = self.cache_manager.resume(bid, session=session)
+        except Exception:
+            self.cache_online_book_requested.emit(bid)
+            return
+        self.update_cache_progress(prog)
+
+    def update_cache_progress(self, progress: FullBookCacheProgress) -> None:
+        """Apply live ``FullBookCacheProgress`` to matching card, list row, and right inspector."""
+        if self._shut or not isinstance(progress, FullBookCacheProgress):
+            return
+        bid = str(progress.book_id or "").strip()
+        if not bid:
+            return
+        self._cache_progress_by_id[bid] = progress
+
+        book = self._books_by_id.get(bid)
+        if book is not None:
+            book["cached_chapter_count"] = max(int(book.get("cached_chapter_count") or 0), int(progress.cached_count))
+            book["cached_chapters"] = book["cached_chapter_count"]
+            book["total_chapters"] = max(int(book.get("total_chapters") or 0), int(progress.total_count))
+            book["cache_state"] = progress.state
+            book["cache_failed_indices"] = list(progress.failed_indices)
+            book["cache_last_error"] = progress.last_error
+            if progress.is_complete:
+                book["status"] = "offline"
+                book["offline"] = True
+
+        card = self._grid_cards.get(bid)
+        if is_qt_valid(card):
+            if book is not None:
+                card._book.update(book)
+            card.set_cache_progress(progress)
+
+        for row_idx in range(self.list_table.rowCount()):
+            it_title = self.list_table.item(row_idx, 0)
+            if it_title is not None and str(it_title.data(Qt.UserRole) or "") == bid:
+                it_status = self.list_table.item(row_idx, 4)
+                if it_status is not None and book is not None:
+                    st_txt, _st_role = _status_display(book)
+                    it_status.setText(st_txt)
+                break
+
+        if bid == self._selected_book_id and book is not None:
+            self._sync_inspector_cache_controls(book, progress)
+            if progress.state == "completed":
+                self._populate_inspector(book)
+
+        self.cache_progress_changed.emit(
+            bid,
+            int(progress.cached_count),
+            int(progress.total_count),
+            str(progress.state),
+        )
+
+    def _on_card_cache_requested(self, book_id: str) -> None:
+        bid = str(book_id or "").strip()
+        if not bid:
+            return
+        self._set_selected_book(bid, sync_views=True)
+        prev = self._cache_progress_by_id.get(bid)
+        if prev is not None and prev.state in {"paused", "partial", "cancelled", "failed"}:
+            self.resume_book_cache(bid)
+        else:
+            self.start_book_cache(bid)
+
+    def _on_card_cache_pause_requested(self, book_id: str) -> None:
+        bid = str(book_id or "").strip()
+        if not bid:
+            return
+        self._set_selected_book(bid, sync_views=True)
+        self.pause_book_cache(bid)
+
+    def _sync_inspector_cache_controls(
+        self,
+        book: dict[str, Any],
+        progress: FullBookCacheProgress | None = None,
+    ) -> None:
+        eff = _derive_book_cache_progress(book, progress or self._cache_progress_by_id.get(str(book.get("book_id") or "")))
+        is_online = _is_online_book(book)
+        offline = _is_fully_offline(book) or eff.is_complete
+        self._current_book_wants_cache = bool(is_online and not offline)
+
+        if eff.state == "caching":
+            self.cache_btn.setText("暂停缓存")
+            self.cache_btn.setToolTip("暂停离线缓存")
+            self.cache_btn.setIcon(studio_theme.icon("pause", "text", 13))
+            self.cache_btn.setEnabled(True)
+            st_lbl = _format_cache_count_label(eff)
+            self.inspector_offline_badge.set_badge(st_lbl, "accent")
+            self.inspector_stats_lbl.setText(f"共 {eff.total_count} 章 · {st_lbl}")
+        elif self._current_book_wants_cache and (
+            eff.state in {"paused", "partial", "cancelled", "failed"} or eff.cached_count > 0
+        ):
+            self.cache_btn.setText("继续缓存")
+            self.cache_btn.setToolTip("继续缓存剩余章节")
+            self.cache_btn.setIcon(studio_theme.icon("play", "text", 13))
+            self.cache_btn.setEnabled(True)
+            st_txt, st_role = _status_display(book)
+            self.inspector_offline_badge.set_badge(st_txt, st_role)
+            fail_suffix = f" · 失败 {len(eff.failed_indices)}" if eff.failed_indices else ""
+            self.inspector_stats_lbl.setText(f"共 {eff.total_count} 章 · {_format_cache_count_label(eff)}{fail_suffix}")
+        else:
+            self.cache_btn.setText("缓存全本")
+            self.cache_btn.setToolTip("离线缓存全部章节")
+            self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
+            self.cache_btn.setEnabled(self._current_book_wants_cache)
+            st_txt, st_role = _status_display(book)
+            self.inspector_offline_badge.set_badge(st_txt, st_role)
+            if is_online and eff.total_count > 0:
+                self.inspector_stats_lbl.setText(f"共 {eff.total_count} 章 · {_format_cache_count_label(eff)}")
+        self._sync_responsive_layout()
 
     # ------------------------------------------------------------------ Filtering & Rendering
 
@@ -1606,6 +2062,7 @@ class EbookShelfSection(QWidget):
         host_vis = self.grid_host.isVisible()
         for idx, book in enumerate(books):
             bid = str(book["book_id"])
+            live_prog = self._cache_progress_by_id.get(bid)
             card = self._grid_cards.get(bid)
             if not is_qt_valid(card):
                 card = EbookShelfGridCard(
@@ -1617,12 +2074,16 @@ class EbookShelfSection(QWidget):
                 card.clicked.connect(self._on_grid_card_clicked)
                 card.double_clicked.connect(self._on_grid_card_double_clicked)
                 card.context_action_requested.connect(self._on_book_context_action)
+                card.cache_requested.connect(self._on_card_cache_requested)
+                card.cache_pause_requested.connect(self._on_card_cache_pause_requested)
                 self._grid_cards[bid] = card
+                if live_prog is not None:
+                    card.set_cache_progress(live_prog)
             else:
-                card.set_book(book)
+                card.set_book(book, live_progress=live_prog)
             card.set_selected(bid == selected_id, batch_checked=(bid in self._batch_checked_ids))
             row_idx, col_idx = divmod(idx, cols)
-            self.grid_layout.addWidget(card, row_idx, col_idx)
+            self.grid_layout.addWidget(card, row_idx, col_idx, Qt.AlignTop)
             if card.isHidden() or (host_vis and not card.isVisible()):
                 card.show()
 
@@ -1729,8 +2190,15 @@ class EbookShelfSection(QWidget):
         menu = QMenu(self)
         act_read = menu.addAction("继续阅读")
         act_cache = None
+        act_pause = None
         if _is_online_book(book) and not _is_fully_offline(book):
-            act_cache = menu.addAction("缓存全本")
+            live_prog = _derive_book_cache_progress(book, self._cache_progress_by_id.get(bid))
+            if live_prog.state == "caching":
+                act_pause = menu.addAction("暂停缓存")
+            elif live_prog.cached_count > 0 or live_prog.state in {"paused", "partial", "cancelled", "failed"}:
+                act_cache = menu.addAction("继续缓存")
+            else:
+                act_cache = menu.addAction("缓存全本")
         act_fav = menu.addAction("取消收藏" if book.get("is_favorite") else "收藏书籍")
         act_export = menu.addAction("导出格式")
         menu.addSeparator()
@@ -1739,6 +2207,8 @@ class EbookShelfSection(QWidget):
         chosen = menu.exec(self.list_table.viewport().mapToGlobal(pos))
         if chosen is act_read:
             self._on_book_context_action(bid, "read")
+        elif act_pause is not None and chosen is act_pause:
+            self._on_book_context_action(bid, "cache_pause")
         elif act_cache is not None and chosen is act_cache:
             self._on_book_context_action(bid, "cache")
         elif chosen is act_fav:
@@ -1755,7 +2225,9 @@ class EbookShelfSection(QWidget):
         if action == "read":
             self.open_book_requested.emit(book_id, -1)
         elif action == "cache":
-            self.cache_online_book_requested.emit(book_id)
+            self._on_card_cache_requested(book_id)
+        elif action == "cache_pause":
+            self.pause_book_cache(book_id)
         elif action == "fav":
             self._on_toggle_favorite_clicked()
         elif action == "export":
@@ -1821,16 +2293,12 @@ class EbookShelfSection(QWidget):
         self.inspector_progress_badge.set_badge(prog_txt, prog_role)
 
         offline = _is_fully_offline(book)
-        is_online = _is_online_book(book)
-        self._current_book_wants_cache = bool(is_online and not offline)
-        self.cache_btn.setEnabled(self._current_book_wants_cache)
-
         is_fav = bool(book.get("is_favorite"))
         with QSignalBlocker(self.fav_btn):
             self.fav_btn.setChecked(is_fav)
             self.fav_btn.setText("已收藏" if is_fav else "收藏")
         self._sync_fav_button_icon()
-        self._sync_responsive_layout()
+        self._sync_inspector_cache_controls(book)
 
         cover_payload = dict(book)
         cover_payload["offline"] = offline
@@ -2021,8 +2489,17 @@ class EbookShelfSection(QWidget):
             self.open_book_requested.emit(self._selected_book_id, -1)
 
     def _on_cache_book_clicked(self) -> None:
-        if self._selected_book_id:
-            self.cache_online_book_requested.emit(self._selected_book_id)
+        bid = self._selected_book_id
+        if not bid:
+            return
+        book = self._books_by_id.get(bid)
+        eff = _derive_book_cache_progress(book or {"book_id": bid}, self._cache_progress_by_id.get(bid))
+        if eff.state == "caching":
+            self.pause_book_cache(bid)
+        elif eff.state in {"paused", "partial", "cancelled", "failed"}:
+            self.resume_book_cache(bid)
+        else:
+            self.start_book_cache(bid)
 
     def _on_toggle_favorite_clicked(self) -> None:
         bid = self._selected_book_id
@@ -2040,6 +2517,11 @@ class EbookShelfSection(QWidget):
         bid = self._selected_book_id
         if not bid:
             return
+        try:
+            self.cache_manager.cancel(bid)
+        except Exception:
+            pass
+        self._cache_progress_by_id.pop(bid, None)
         self._local_toc_cache.pop(bid, None)
         self._batch_checked_ids.discard(bid)
         try:
@@ -2242,7 +2724,7 @@ class EbookShelfSection(QWidget):
         self.inspector_more_menu.clear()
         has_book = bool(self._selected_book_id and self._selected_book_id in self._books_by_id)
         if self._current_book_wants_cache:
-            act_cache = self.inspector_more_menu.addAction("缓存全本")
+            act_cache = self.inspector_more_menu.addAction(self.cache_btn.text() or "缓存全本")
             act_cache.setEnabled(has_book)
             act_cache.triggered.connect(self._on_cache_book_clicked)
 
@@ -2297,7 +2779,14 @@ class EbookShelfSection(QWidget):
         self.scope_segment.setVisible(not narrow_scope)
         self.scope_combo.setVisible(narrow_scope)
 
-        narrow_insp = insp_w < 340
+        insp_btn_need = (
+            self.read_btn.sizeHint().width()
+            + (self.cache_btn.sizeHint().width() if self._current_book_wants_cache else 0)
+            + self.fav_btn.sizeHint().width()
+            + self.remove_btn.sizeHint().width()
+            + 56
+        )
+        narrow_insp = insp_w < max(340, insp_btn_need)
         self.cache_btn.setVisible((not narrow_insp) and self._current_book_wants_cache)
         self.fav_btn.setVisible(not narrow_insp)
         self.remove_btn.setVisible(not narrow_insp)
