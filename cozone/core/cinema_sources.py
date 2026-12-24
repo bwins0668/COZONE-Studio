@@ -138,6 +138,18 @@ def summarize_source_latencies(
     return counts
 
 
+def is_health_entry_demoted(entry: dict) -> bool:
+    """Return True if a persisted cinema_health.json record reflects an unrecovered malformed/circuit-broken source."""
+    if not isinstance(entry, dict):
+        return False
+    try:
+        malformed_fail = float(entry.get("malformed_fail") or 0.0)
+        consec_fail = float(entry.get("consec_fail") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return malformed_fail > 0.0 or consec_fail >= 3.0
+
+
 def load_cached_source_latencies(base_dir: Path | None = None) -> dict[str, int]:
     """Read historical EWMA latencies from cinema_health.json without treating them as fresh local probes."""
     bd = Path(base_dir) if base_dir is not None else app_dir()
@@ -153,7 +165,7 @@ def load_cached_source_latencies(base_dir: Path | None = None) -> dict[str, int]
     now_wall = time.time()
     out: dict[str, int] = {}
     for sid, entry in data.items():
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_health_entry_demoted(entry):
             continue
         try:
             updated_at = float(entry.get("updated_at") or 0.0)
@@ -1008,11 +1020,13 @@ def _deserialize_source(raw: dict) -> CinemaSource | None:
 
 def parse_imported_vod_json(raw_text: str) -> tuple[list[CinemaSource], list[str]]:
     """Parse COZONE cinema packs OR LibreTV/MoonTV/TVBox-style VOD JSON configs."""
-    text = str(raw_text or "").strip()
+    text = str(raw_text or "").lstrip("\ufeff \t\r\n").strip()
     if not text:
         return [], ["导入内容为空"]
     if len(text.encode("utf-8", errors="ignore")) > MAX_CINEMA_PACK_BYTES:
         return [], ["导入文件超过 512KB 上限"]
+    if text[:128].lower().startswith(("<!doctype", "<html", "<head", "<body", "<script")):
+        return [], ["订阅源返回了 HTML 页面而非有效 JSON 片源清单"]
     try:
         data = json.loads(text)
     except ValueError as exc:
