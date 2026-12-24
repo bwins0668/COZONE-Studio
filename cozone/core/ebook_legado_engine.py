@@ -159,18 +159,63 @@ _LAZY_IMG_ATTRS: tuple[str, ...] = (
     "data-cover",
     "src",
 )
+_ZERO_WIDTH_SPAM_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]+")
 _AD_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^[\(（【\[]?\s*本章完\s*[\)）】\]]?$"),
-    re.compile(r"^(?:请记住本书首发域名|天才一秒记住本站地址|一秒记住【[^】]{1,30}】|笔趣阁手机版阅读网址).*$"),
-    re.compile(r"^(?:最新网址|永久网址|本站网址|手机阅读地址)\s*[:：]\s*\S+.*$"),
+    re.compile(r"^[\(（【\[]?\s*(?:本章完|全文完|本卷完|未完待续(?:\.{0,6}|…{0,2}))\s*[\)）】\]]?$"),
+    re.compile(r"^(?:请记住本书首发域名|天才一秒记住本站地址|一秒记住【[^】]{1,30}】|笔趣阁手机版阅读网址|记住本站网址).*$"),
+    re.compile(r"^(?:最新网址|永久网址|本站网址|手机阅读地址|备用网址|手机版访问|永久地址|手机站地址)\s*[:：]\s*\S+.*$"),
     re.compile(r"^喜欢《[^》]{1,40}》请大家收藏.*$"),
-    re.compile(r"^章节错误[,，]?\s*点此报送.*$"),
+    re.compile(r"^(?:章节错误|内容错误|报错章)[,，]?\s*(?:点此报送|请举报|请点击).*$"),
     re.compile(r"^正在手打中[,，]?\s*请稍等片刻.*$"),
+    re.compile(r"^(?:内容更新后[,，]?\s*)?请重新刷新页面[,，]?\s*即可获取最新更新.*$"),
+    re.compile(r"^[\(（【\[]?\s*本章未完[,，]?\s*(?:请点击下一页(?:继续阅读)?|请翻页|点击下一页继续阅读)\s*[\)）】\]]?[。!！]*$"),
+    re.compile(r"^(?:网页版章节内容慢|手机用户请浏览|请下载.{1,20}app阅读最新内容|手机站全新改版升级地址).*$", re.IGNORECASE),
+    re.compile(r"^(?:小提示|温馨提示)\s*[:：]\s*(?:按回车|方向键|请收藏|如果章节错误|看书|本站).*$"),
+    re.compile(r"^(?:快捷键|方向键左右|按左右键|按\s*enter\s*键).*翻页.*$", re.IGNORECASE),
+    re.compile(r"^(?:提供无弹窗全文字在线阅读|无弹窗免费阅读|最快更新.*最新章节|更新最快.*小说网).*$"),
+    re.compile(r"^(?:求收藏|求推荐票|求月票|加入书签|投推荐票|推荐本书|返回书页|章节目录|上一章|下一章|返回目录)(?:\s*[/|｜·]\s*(?:求收藏|求推荐票|求月票|加入书签|投推荐票|推荐本书|返回书页|章节目录|上一章|下一章|返回目录))*$"),
+    re.compile(r"^(?:本书首发来自|首发网站|最新章节请访问|全文免费阅读请访问)\s*[:：]?\s*\S+.*$"),
+    re.compile(
+        r"^[\(（\[【]?\s*(?:https?://)?(?:www\.|m\.|wap\.)?[a-z0-9-]+\."
+        r"(?:com|net|org|cn|cc|la|me|info|tv|co|xyz|top|vip|tw|hk|io|invalid)"
+        r"(?:/[^\s\)）\]】]*)?\s*[\)）\]】]?$",
+        re.IGNORECASE,
+    ),
+)
+_INLINE_AD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"[\(（\[【]\s*(?:https?://)?(?:www\.|m\.|wap\.)?[a-z0-9-]+\."
+        r"(?:com|net|org|cn|cc|la|me|info|tv|co|xyz|top|vip|tw|hk|io|invalid)"
+        r"(?:/[^\s\)）\]】]*)?\s*[\)）\]】]",
+        re.IGNORECASE,
+    ),
+    re.compile(r"[\(（【\[]\s*本章未完[,，]?\s*(?:请点击下一页(?:继续阅读)?|请翻页|点击下一页继续阅读)\s*[\)）】\]]"),
+    re.compile(r"[\(（【\[]\s*本章完\s*[\)）】\]]"),
+    re.compile(r"(?:请记住本书首发域名|天才一秒记住本站地址)\s*[:：]?\s*[A-Za-z0-9._/:%-]+[。!！]?"),
+    re.compile(r"一秒记住【[^】]{1,30}】[^。\n]{0,40}(?:免费阅读|无弹窗|小说网)[^。\n]{0,12}[。!！]?"),
+    re.compile(r"手机用户请浏览\s*\S+\s*阅读[,，]?更优质的阅读体验[。!！]?"),
+    re.compile(r"网页版章节内容慢[,，]?请下载\S+阅读最新内容[。!！]?"),
+    re.compile(r"正在手打中[,，]?请稍等片刻[,，]?内容更新后[,，]?请重新刷新页面[,，]?即可获取最新更新[。!！]?"),
 )
 _HARD_PAYWALL_RE = re.compile(
     r"试读(?:已)?结束|请登录(?:后)?(?:继续)?阅读|订阅本章|购买本章|本章为\s*VIP|"
     r"VIP\s*章节(?:需要|请)?订阅|付费章节|充值后(?:继续)?阅读|"
     r"网页可能只提供片段|网页字体有变化|请前往.*官方阅读",
+    re.IGNORECASE,
+)
+_LATIN1_MOJIBAKE_RE = re.compile(
+    r"(?:[ÃÂâïåæçèéä][\x80-\xbf]|Ã[¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿])"
+)
+_GBK_MOJIBAKE_CHARS: frozenset[str] = frozenset(
+    "锛銆鈥鐨鏄鍦绗绔娴鍥鍙缁鐢鎴璇寮鍐鎮鍓灏鍒锘锟拷"
+)
+_NORMAL_CN_PUNCT_CHARS: frozenset[str] = frozenset("，。、：；？！“”‘’《》【】（）")
+_JSON_ERROR_ENVELOPE_RE = re.compile(
+    r'^\s*\{\s*"(?:code|status|error|err|errno|msg|message)"\s*:',
+    re.IGNORECASE,
+)
+_JS_DUMP_MARKERS_RE = re.compile(
+    r"\b(?:function\s*\(|var\s+_0x|window\.location|document\.write|document\.cookie|eval\s*\(|return\s+false;)",
     re.IGNORECASE,
 )
 _HTML_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -181,11 +226,14 @@ _HTML_SCRIPT_STYLE_STRIP_RE = re.compile(
 )
 _ANTIBOT_HTML_ACTIVE_RE = re.compile(
     r"/cdn-cgi/l/chk_jschl|"
-    r"\bcf_chl_opt\b|\b_cf_chl_tk\b|window\._cf_chl|"
+    r"/cdn-cgi/challenge-platform/h/|"
+    r"\bcf_chl_opt\b|\b_cf_chl_tk\b|\b__cf_chl_(?:rt_|f_)?tk\b|window\._cf_chl|"
     r"\bcf-browser-verification\b|\bcf-challenge-running\b|\bcf-turnstile\b|"
-    r"""id\s*=\s*["']challenge-form["']|"""
+    r"\bcf-error-overview\b|\bcf-im-under-attack\b|"
+    r"""id\s*=\s*["'](?:challenge-form|challenge-running|challenge-stage|challenge-error-text|cf-wrapper|cf-error-details|waf_nc_h5)["']|"""
+    r"""class\s*=\s*["'][^"']*\b(?:g-recaptcha|h-captcha|cf-turnstile|cf-browser-verification)\b[^"']*["']|"""
     r"""name\s*=\s*["'](?:jschl_vc|jschl_answer)["']|"""
-    r"\bddos-guard\b|\bacw_sc__v2\b",
+    r"\bddos-guard\b|\bacw_sc__v2\b|\baliyun_waf\b|\bsafeline_waf\b",
     re.IGNORECASE,
 )
 _ANTIBOT_HTML_PASSIVE_RE = re.compile(
@@ -199,13 +247,15 @@ _ANTIBOT_TITLE_STRONG_RE = re.compile(
     r"please\s+wait\.{0,3}\s*\|\s*cloudflare|"
     r"checking\s+your\s+browser|"
     r"verify\s+you\s+are\s+human|"
-    r"ddos-guard|"
+    r"(?:bot|human)\s+verification|"
+    r"ddos-guard|ddos\s+protection|"
     r"error\s+(?:1020|52[0-6])\b|"
-    r"安全验证|人机验证|访问验证|网站防火墙|百度安全验证",
+    r"429\s+too\s+many\s+requests|"
+    r"安全验证|人机验证|访问验证|网站防火墙|百度安全验证|正在检查您的浏览器|网站安全狗|宝塔防火墙|云锁|加速乐",
     re.IGNORECASE,
 )
 _ERROR_TITLE_SHELL_RE = re.compile(
-    r"\b(?:403\s+forbidden|404\s+not\s+found|500\s+internal\s+server\s+error|"
+    r"\b(?:403\s+forbidden|404\s+not\s+found|429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|"
     r"502\s+bad\s+gateway|503\s+service(?:\s+temporarily)?\s+unavailable|"
     r"504\s+gateway\s+time-?out|access\s+denied|security\s+check|one\s+more\s+step)\b",
     re.IGNORECASE,
@@ -213,6 +263,10 @@ _ERROR_TITLE_SHELL_RE = re.compile(
 _ANTIBOT_TEXT_STRONG_RE = re.compile(
     r"checking\s+your\s+browser\s+before\s+accessing|"
     r"checking\s+if\s+the\s+site\s+connection\s+is\s+secure|"
+    r"needs\s+to\s+review\s+the\s+security\s+of\s+your\s+connection|"
+    r"performing\s+security\s+verification|"
+    r"this\s+website\s+uses\s+a\s+security\s+service\s+to\s+protect\s+itself|"
+    r"sorry,\s*you\s+have\s+been\s+blocked|"
     r"enable\s+javascript\s+and\s+cookies\s+to\s+continue|"
     r"ddos\s+protection\s+by\s+cloudflare|"
     r"performance\s*(?:&amp;|&)\s*security\s+by\s+cloudflare|"
@@ -222,19 +276,21 @@ _ANTIBOT_TEXT_STRONG_RE = re.compile(
     r"verify\s+you\s+are\s+human\s+by\s+completing\s+the\s+action|"
     r"just\s+a\s+moment\.\.\.|"
     r"\bcf-browser-verification\b|\bcf_chl_opt\b|"
-    r"正在检测您的浏览器|请完成安全验证|请完成人机验证|请开启\s*javascript|请启用\s*javascript|"
+    r"正在检测您的浏览器|正在检查您的浏览器|请完成安全验证|请完成人机验证|请开启\s*javascript|请启用\s*javascript|"
     r"系统检测到异常访问|网站防火墙(?:已)?拦截|访问频率过快.*验证|百度安全验证",
     re.IGNORECASE,
 )
 _ERROR_SHELL_TEXT_RE = re.compile(
-    r"(?:^|\n)\s*(?:403\s+forbidden|404\s+not\s+found|500\s+internal\s+server\s+error|"
+    r"(?:^|\n)\s*(?:403\s+forbidden|404\s+not\s+found|429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|"
     r"502\s+bad\s+gateway|503\s+service(?:\s+temporarily)?\s+unavailable|"
     r"504\s+gateway\s+time-?out|access\s+denied|bad\s+gateway|"
     r"service\s+(?:temporarily\s+)?unavailable|gateway\s+time-?out|"
     r"error\s+(?:1020|52[0-6]))\b|"
     r"(?:^|\n)\s*(?:nginx|openresty|apache|cloudflare|microsoft-iis)(?:/[0-9.]+)?\s*(?:$|\n)|"
-    r"^(?:页面不存在|您访问的页面不存在|未找到该页面|章节不存在|服务器内部错误|"
-    r"系统维护中|站点维护中|服务暂时不可用|拒绝访问)[！!。.\s]*$",
+    r"^(?:页面不存在|您访问的页面不存在|未找到该页面|章节不存在|该章节不存在|此章节已被删除|章节审核中|"
+    r"章节内容丢失|章节内容为空|内容已被屏蔽|暂无内容|内容加载失败|加载失败[,，]?请刷新|请刷新重试|"
+    r"本章内容正在加载(?:中)?|正在加载中[,，]?请稍候|服务器内部错误|"
+    r"系统维护中|站点维护中|服务暂时不可用|拒绝访问)[！!。.\s…]*$",
     re.IGNORECASE,
 )
 _NON_WORD_ONLY_RE = re.compile(r"^[\W_]+$", re.UNICODE)
@@ -581,6 +637,24 @@ def _query_encoding_name(name: str) -> str:
         return "utf-8"
 
 
+def _looks_like_utf8_as_gbk_mojibake(text: str) -> bool:
+    if not text:
+        return False
+    if text.count("锟斤拷") >= 2:
+        return True
+    non_ws = re.sub(r"\s+", "", text)
+    if len(non_ws) < 12:
+        return False
+    moji_hits = sum(1 for ch in non_ws if ch in _GBK_MOJIBAKE_CHARS)
+    if moji_hits < 6:
+        return False
+    ratio = moji_hits / len(non_ws)
+    if ratio < 0.08:
+        return False
+    cn_punct = sum(1 for ch in non_ws if ch in _NORMAL_CN_PUNCT_CHARS)
+    return cn_punct == 0 or moji_hits >= cn_punct * 3
+
+
 def decode_response_bytes(
     raw: bytes,
     resp_headers: dict[str, str] | None = None,
@@ -594,6 +668,22 @@ def decode_response_bytes(
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16", errors="replace")
 
+    def _try_decode_prefer_clean(enc_name: str) -> str | None:
+        norm = _normalize_encoding_name(enc_name)
+        try:
+            decoded = raw.decode(norm)
+        except UnicodeDecodeError:
+            return None
+        # Guard against mislabeled `<meta charset="gbk">` or header on UTF-8 bytes
+        if norm == "gb18030" and _looks_like_utf8_as_gbk_mojibake(decoded):
+            try:
+                utf8_cand = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return decoded
+            if not _looks_like_utf8_as_gbk_mojibake(utf8_cand):
+                return utf8_cand
+        return decoded
+
     # 1. Explicit non-ISO-8859-1 header charset
     if resp_headers:
         ctype = resp_headers.get("content-type") or resp_headers.get("Content-Type") or ""
@@ -601,20 +691,18 @@ def decode_response_bytes(
         if m_hdr:
             hdr_enc = m_hdr.group(1).strip().lower()
             if hdr_enc not in ("iso-8859-1", "latin1", "latin-1"):
-                norm = _normalize_encoding_name(hdr_enc)
-                try:
-                    return raw.decode(norm)
-                except UnicodeDecodeError:
-                    pass
+                cand = _try_decode_prefer_clean(hdr_enc)
+                if cand is not None:
+                    return cand
 
-    # 2. HTML <meta charset=...> declaration in head prefix
+    # 2. HTML <meta charset=...> declaration in head prefix (fall through on mismatch instead of U+FFFD flood)
+    meta_enc_norm = ""
     m_meta = _META_CHARSET_RE.search(raw[:4096])
     if m_meta:
-        meta_enc = _normalize_encoding_name(m_meta.group(1).decode("ascii", errors="ignore"))
-        try:
-            return raw.decode(meta_enc)
-        except UnicodeDecodeError:
-            return raw.decode(meta_enc, errors="replace")
+        meta_enc_norm = _normalize_encoding_name(m_meta.group(1).decode("ascii", errors="ignore"))
+        cand = _try_decode_prefer_clean(meta_enc_norm)
+        if cand is not None:
+            return cand
 
     # 3. Strict UTF-8 (valid multi-byte UTF-8 almost never false-matches GBK prose)
     try:
@@ -624,11 +712,9 @@ def decode_response_bytes(
 
     # 4. Configured source charset hint (e.g. gbk / gb18030 / big5)
     if hint_charset:
-        norm_hint = _normalize_encoding_name(hint_charset)
-        try:
-            return raw.decode(norm_hint)
-        except UnicodeDecodeError:
-            pass
+        cand = _try_decode_prefer_clean(hint_charset)
+        if cand is not None:
+            return cand
 
     # 5. Strict GB18030 before statistical fallback
     try:
@@ -639,6 +725,8 @@ def decode_response_bytes(
     best = charset_normalizer.from_bytes(raw).best()
     if best is not None:
         return str(best)
+    if meta_enc_norm:
+        return raw.decode(meta_enc_norm, errors="replace")
     return raw.decode("gb18030", errors="replace")
 
 
@@ -2748,22 +2836,89 @@ def _locate_cover_elements(
     return []
 
 
+def is_garbled_chapter_text(text: str) -> tuple[bool, str]:
+    """Detect PUA font-obfuscation, replacement-char floods, mojibake, binary corruption, and code dumps."""
+    if not text or not text.strip():
+        return True, "章节正文为空"
+    if "\x00" in text:
+        return True, "章节正文包含空字节损坏内容"
+
+    non_ws = re.sub(r"\s+", "", text)
+    if not non_ws:
+        return True, "章节正文为空"
+
+    n_chars = len(non_ws)
+    ctrl_count = sum(1 for ch in text if ord(ch) < 32 and ch not in ("\t", "\n", "\r"))
+    if ctrl_count >= 4 or (ctrl_count >= 2 and ctrl_count / max(1, n_chars) >= 0.01):
+        return True, "章节正文包含异常控制字符"
+
+    repl_count = non_ws.count("\ufffd")
+    if repl_count >= 5 or (repl_count >= 3 and repl_count / n_chars >= 0.008):
+        return True, "章节正文包含大量解码乱码字符"
+
+    pua_count = sum(
+        1
+        for ch in non_ws
+        if (0xE000 <= ord(ch) <= 0xF8FF) or (0xF0000 <= ord(ch) <= 0x10FFFD)
+    )
+    if pua_count >= 8 or (pua_count >= 3 and pua_count / n_chars >= 0.01):
+        return True, "章节正文存在字体加密乱码"
+
+    if text.count("锟斤拷") >= 2 or text.count("烫烫烫") >= 2 or text.count("屯屯屯") >= 2:
+        return True, "章节正文存在编码错位乱码"
+
+    if _looks_like_utf8_as_gbk_mojibake(text):
+        return True, "章节正文存在编码错位乱码"
+
+    latin1_hits = len(_LATIN1_MOJIBAKE_RE.findall(text))
+    if latin1_hits >= 6 and (latin1_hits * 2) / n_chars >= 0.02:
+        return True, "章节正文存在字符集乱码"
+
+    stripped = text.strip()
+    if n_chars <= 400 and stripped.startswith("{") and stripped.endswith("}") and _JSON_ERROR_ENVELOPE_RE.match(stripped):
+        return True, "章节返回异常接口错误数据"
+
+    if n_chars <= 800 and len(_JS_DUMP_MARKERS_RE.findall(text)) >= 2:
+        return True, "章节返回异常脚本代码"
+
+    return False, ""
+
+
+def strip_ad_snippets(text: str) -> str:
+    """Remove zero-width spam, inline site-injection ads, and full-line ad/nav boilerplate."""
+    if not text:
+        return ""
+    cleaned = _ZERO_WIDTH_SPAM_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    out_lines: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.replace("\xa0", " ").replace("\u3000", " ").strip()
+        line = re.sub(r"[ \t\f\v]+", " ", line)
+        if not line:
+            continue
+        if any(pat.match(line) for pat in _AD_LINE_PATTERNS):
+            continue
+        for inline_pat in _INLINE_AD_PATTERNS:
+            line = inline_pat.sub("", line)
+        line = re.sub(r"[ \t\f\v]+", " ", line).strip()
+        if not line:
+            continue
+        if any(pat.match(line) for pat in _AD_LINE_PATTERNS):
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def is_trial_or_truncated_text(text: str) -> bool:
-    """Detect PUA font-obfuscated garbled text or VIP/trial paywall truncations."""
+    """Detect PUA font-obfuscated garbled text, mojibake, or VIP/trial paywall truncations."""
     if not text or not text.strip():
         return True
     non_ws = re.sub(r"\s+", "", text)
     if not non_ws:
         return True
 
-    pua_count = sum(
-        1
-        for ch in non_ws
-        if (0xE000 <= ord(ch) <= 0xF8FF)
-        or (0xF0000 <= ord(ch) <= 0x10FFFD)
-        or ch == "\ufffd"
-    )
-    if pua_count >= 8 or (pua_count >= 3 and pua_count / len(non_ws) >= 0.01):
+    garbled, _ = is_garbled_chapter_text(text)
+    if garbled:
         return True
 
     if _HARD_PAYWALL_RE.search(text):
@@ -2850,7 +3005,7 @@ def is_antibot_challenge_html(
 
 
 def is_invalid_chapter_content(content_text: str, content_html: str = "") -> tuple[bool, str]:
-    """Validate extracted chapter body so anti-bot challenges or empty error shells are never cached."""
+    """Validate extracted chapter body so anti-bot challenges, garble, or empty shells are never cached."""
     raw_text = str(content_text or "")
     raw_html = str(content_html or "")
 
@@ -2886,6 +3041,10 @@ def is_invalid_chapter_content(content_text: str, content_html: str = "") -> tup
 
     if len(non_ws) <= 600 and _ERROR_SHELL_TEXT_RE.search(effective_text):
         return True, "检测到错误页空壳内容"
+
+    garbled, garble_reason = is_garbled_chapter_text(effective_text)
+    if garbled:
+        return True, garble_reason
 
     return False, ""
 
@@ -3041,6 +3200,7 @@ def _normalize_chapter_paragraphs(
         joined_raw = re.sub(r"<[^>]+>", "", joined_raw)
 
     unescaped = html.unescape(joined_raw)
+    unescaped = _ZERO_WIDTH_SPAM_RE.sub("", unescaped)
     unescaped = unescaped.replace("\r\n", "\n").replace("\r", "\n")
 
     if replace_regex:
@@ -3051,6 +3211,13 @@ def _normalize_chapter_paragraphs(
     for idx, raw_line in enumerate(unescaped.split("\n")):
         line = raw_line.replace("\xa0", " ").replace("\u3000", " ").strip()
         line = re.sub(r"[ \t\f\v]+", " ", line)
+        if not line:
+            continue
+        if any(pat.match(line) for pat in _AD_LINE_PATTERNS):
+            continue
+        for inline_pat in _INLINE_AD_PATTERNS:
+            line = inline_pat.sub("", line)
+        line = re.sub(r"[ \t\f\v]+", " ", line).strip()
         if not line:
             continue
         if any(pat.match(line) for pat in _AD_LINE_PATTERNS):
