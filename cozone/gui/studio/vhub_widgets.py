@@ -23,8 +23,10 @@ from collections.abc import Callable, Sequence
 import logging
 import math
 import os
+import threading
 import time
 from typing import Any
+import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -69,8 +71,10 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -2760,6 +2764,39 @@ VhubCardGrid = VhubCardView
 
 # --------------------------------------------------------------------------- _VhubHoverPreviewOverlay
 
+#: Strict process-wide cap on concurrent hover-preview decoders (always at most 1).
+MAX_ACTIVE_HOVER_PREVIEWS = 1
+
+_ACTIVE_HOVER_PREVIEW_LOCK = threading.RLock()
+_ACTIVE_HOVER_PREVIEW_REF: weakref.ref["_VhubHoverPreviewOverlay"] | None = None
+
+
+def active_hover_preview_count() -> int:
+    """Return the number of currently active hover-preview decoders across the process (0 or 1)."""
+    global _ACTIVE_HOVER_PREVIEW_REF
+    with _ACTIVE_HOVER_PREVIEW_LOCK:
+        ref = _ACTIVE_HOVER_PREVIEW_REF
+        if ref is None:
+            return 0
+        inst = ref()
+        if inst is None or inst.active_decoder_count <= 0:
+            _ACTIVE_HOVER_PREVIEW_REF = None
+            return 0
+        return 1
+
+
+def stop_all_hover_previews() -> int:
+    """Deterministically stop any active hover preview across all mounted VHub views."""
+    global _ACTIVE_HOVER_PREVIEW_REF
+    with _ACTIVE_HOVER_PREVIEW_LOCK:
+        ref = _ACTIVE_HOVER_PREVIEW_REF
+        inst = ref() if ref is not None else None
+        _ACTIVE_HOVER_PREVIEW_REF = None
+    if inst is not None and inst.active_decoder_count > 0:
+        inst.stop()
+        return 1
+    return 0
+
 
 def _is_offscreen_qpa() -> bool:
     if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
@@ -2775,9 +2812,11 @@ def _is_offscreen_qpa() -> bool:
 class _VhubHoverPreviewOverlay(QObject):
     """Single shared, zero-leak muted hover video preview controller for VhubCardView.
 
+    Enforces a strict process-wide single-active decoder cap (``MAX_ACTIVE_HOVER_PREVIEWS = 1``).
     Activates only after ``HOVER_PREVIEW_DELAY_MS`` (450 ms) dwell when preview is
-    enabled and the host section is visible; tears down in 0 ms on leave, scroll,
-    click, toggle-off, or hide. Strictly muted and never claims global media focus.
+    enabled and the host section is visible; tears down deterministically in ``< 100 ms``
+    on leave, scroll-out, click, toggle-off, hideEvent, or tab switch.
+    Strictly muted and never claims global media focus.
     """
 
     DELAY_MS = HOVER_PREVIEW_DELAY_MS
@@ -2808,9 +2847,11 @@ class _VhubHoverPreviewOverlay(QObject):
         self._pending_row: int = -1
         self._pending_url: str = ""
         self._active: bool = False
+        self._decoder_active: bool = False
         self._active_row: int = -1
         self._active_url: str = ""
         self._active_proxied_url: str = ""
+        self._last_teardown_ms: float = 0.0
 
         self._proxy: Any = None
         self._player: Any = None
@@ -2819,6 +2860,8 @@ class _VhubHoverPreviewOverlay(QObject):
         self._has_native_loops: bool = False
         self._shut: bool = False
         self._watched_scroll: Any = None
+        self._watched_hscroll: Any = None
+        self._watched_tab_containers: list[Any] = []
         self._event_filter_targets: list[QObject] = []
 
         card_view._card_delegate.set_providers(
@@ -2828,6 +2871,14 @@ class _VhubHoverPreviewOverlay(QObject):
         if sb is not None:
             sb.valueChanged.connect(self._on_view_scrolled)
             self._watched_scroll = sb
+        hsb = card_view.horizontalScrollBar()
+        if hsb is not None:
+            hsb.valueChanged.connect(self._on_view_scrolled)
+            self._watched_hscroll = hsb
+        card_view.metrics_changed.connect(self._on_view_scrolled)
+        card_view._card_model.rowsRemoved.connect(self._on_view_scrolled)
+        card_view._card_model.layoutChanged.connect(self._on_view_scrolled)
+
         targets: list[QObject] = [card_view]
         vp = card_view.viewport()
         if vp is not None:
@@ -2840,28 +2891,104 @@ class _VhubHoverPreviewOverlay(QObject):
                 self._event_filter_targets.append(target)
             except (RuntimeError, TypeError, AttributeError):
                 pass
+        self._bind_ancestor_tab_switches()
 
-    def _on_view_scrolled(self, *_args) -> None:
-        if self._timer.isActive() or self._active or self._pending_row >= 0:
+    def _unbind_ancestor_tab_switches(self) -> None:
+        containers = list(self._watched_tab_containers)
+        self._watched_tab_containers.clear()
+        for box in containers:
+            if _is_valid_qobject(box):
+                _safe_disconnect(getattr(box, "currentChanged", None), self._on_ancestor_tab_switched)
+
+    def _bind_ancestor_tab_switches(self) -> None:
+        if self._shut:
+            return
+        self._unbind_ancestor_tab_switches()
+        cur = self._owner.parentWidget() if (self._owner is not None and _is_valid_qobject(self._owner)) else None
+        depth = 0
+        while cur is not None and depth < 16:
+            if isinstance(cur, (QTabWidget, QStackedWidget)):
+                try:
+                    cur.currentChanged.connect(self._on_ancestor_tab_switched)
+                    self._watched_tab_containers.append(cur)
+                except (RuntimeError, TypeError):
+                    pass
+            cur = cur.parentWidget()
+            depth += 1
+
+    def _on_ancestor_tab_switched(self, *_args) -> None:
+        if self._timer.isActive() or self._active or self._decoder_active or self._pending_row >= 0:
             self.stop()
 
+    def _on_view_scrolled(self, *_args) -> None:
+        if self._timer.isActive() or self._active or self._decoder_active or self._pending_row >= 0:
+            self.stop()
+
+    def check_active_row_visible(self) -> bool:
+        """Stop preview immediately if the active card has scrolled out of the visible viewport."""
+        if not self._active or self._active_row < 0:
+            return False
+        if not self._owner.isVisible() or not self._view.isVisible():
+            self.stop()
+            return False
+        rect = self._view.cover_rect_for_row(self._active_row)
+        vp = self._view.viewport()
+        if rect.isEmpty() or vp is None or not vp.rect().intersects(rect):
+            self.stop()
+            return False
+        return True
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if not self._shut and (self._timer.isActive() or self._active or self._pending_row >= 0):
+        if not self._shut:
             etype = event.type()
-            if etype in (
+            if etype in (QEvent.ParentChange, QEvent.Show):
+                self._bind_ancestor_tab_switches()
+            if (self._timer.isActive() or self._active or self._decoder_active or self._pending_row >= 0) and etype in (
                 QEvent.Wheel,
                 QEvent.Leave,
                 QEvent.HoverLeave,
                 QEvent.Hide,
+                QEvent.HideToParent,
                 QEvent.Close,
                 QEvent.WindowDeactivate,
             ):
                 self.stop()
         return super().eventFilter(watched, event)
 
+    def _claim_single_active_slot(self) -> None:
+        """Enforce process-wide cap of 1 active hover-preview decoder before activating ``self``."""
+        global _ACTIVE_HOVER_PREVIEW_REF
+        prev: _VhubHoverPreviewOverlay | None = None
+        with _ACTIVE_HOVER_PREVIEW_LOCK:
+            if _ACTIVE_HOVER_PREVIEW_REF is not None:
+                cand = _ACTIVE_HOVER_PREVIEW_REF()
+                if cand is not None and cand is not self:
+                    prev = cand
+            _ACTIVE_HOVER_PREVIEW_REF = weakref.ref(self)
+        if prev is not None:
+            prev.stop()
+            with _ACTIVE_HOVER_PREVIEW_LOCK:
+                _ACTIVE_HOVER_PREVIEW_REF = weakref.ref(self)
+
+    def _release_single_active_slot(self) -> None:
+        global _ACTIVE_HOVER_PREVIEW_REF
+        with _ACTIVE_HOVER_PREVIEW_LOCK:
+            if _ACTIVE_HOVER_PREVIEW_REF is not None:
+                cand = _ACTIVE_HOVER_PREVIEW_REF()
+                if cand is None or cand is self:
+                    _ACTIVE_HOVER_PREVIEW_REF = None
+
     @property
     def is_preview_active(self) -> bool:
         return bool(self._active)
+
+    @property
+    def active_decoder_count(self) -> int:
+        return 1 if (self._active or self._decoder_active or self._player is not None) else 0
+
+    @property
+    def last_teardown_ms(self) -> float:
+        return float(self._last_teardown_ms)
 
     @property
     def active_preview_row(self) -> int:
@@ -2915,6 +3042,10 @@ class _VhubHoverPreviewOverlay(QObject):
             return
         if self._view.hovered_row() != row:
             return
+        rect = self._view.cover_rect_for_row(row)
+        vp = self._view.viewport()
+        if rect.isEmpty() or vp is None or not vp.rect().intersects(rect):
+            return
         item = self._view._card_model.item_at(row)
         if item is None or self._view._card_model.is_resolving(row):
             return
@@ -2946,7 +3077,9 @@ class _VhubHoverPreviewOverlay(QObject):
                     pass
             return
 
+        self._claim_single_active_slot()
         self._active = True
+        self._decoder_active = True
         self._active_row = row
         self._active_url = safe_url
         self._active_proxied_url = proxied_url
@@ -3064,7 +3197,8 @@ class _VhubHoverPreviewOverlay(QObject):
             self._view.update(self._view._card_model.index(row, 0))
 
     def stop(self) -> None:
-        """Immediate 0ms teardown of timer, player source, video surface, and state."""
+        """Deterministic <100ms teardown of timer, decoder, video surface, proxy stream, and global slot."""
+        t0 = time.perf_counter()
         self._preview_gen += 1
         self._timer.stop()
         self._pending_row = -1
@@ -3073,29 +3207,19 @@ class _VhubHoverPreviewOverlay(QObject):
         was_active = self._active
         prev_proxied_url = self._active_proxied_url
         self._active = False
+        self._decoder_active = False
         self._active_row = -1
         self._active_url = ""
         self._active_proxied_url = ""
+        self._release_single_active_slot()
 
         if self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
             try:
                 self._proxy.cancel_stream(prev_proxied_url or "")
             except Exception:  # noqa: BLE001
                 pass
-        if self._player is not None:
-            try:
-                self._player.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self._player.setSource(QUrl())
-            except Exception:  # noqa: BLE001
-                pass
-        if self._video_widget is not None:
-            try:
-                self._video_widget.hide()
-            except Exception:  # noqa: BLE001
-                pass
+        if self._player is not None or self._audio_output is not None or self._video_widget is not None:
+            self._teardown_native_player()
         if self._proxy is not None:
             try:
                 self._proxy.trim_caches()
@@ -3103,6 +3227,7 @@ class _VhubHoverPreviewOverlay(QObject):
                 pass
         if was_active and prev_row >= 0:
             self._repaint_row(prev_row)
+        self._last_teardown_ms = (time.perf_counter() - t0) * 1000.0
 
     def _teardown_native_player(self) -> None:
         mp = self._player
@@ -3145,7 +3270,13 @@ class _VhubHoverPreviewOverlay(QObject):
                 pass
 
     def shutdown(self) -> None:
-        if self._shut and self._proxy is None and self._player is None and not self._event_filter_targets:
+        if (
+            self._shut
+            and self._proxy is None
+            and self._player is None
+            and not self._event_filter_targets
+            and not self._watched_tab_containers
+        ):
             return
         self._shut = True
         self.stop()
@@ -3154,6 +3285,17 @@ class _VhubHoverPreviewOverlay(QObject):
         self._watched_scroll = None
         if sb is not None:
             _safe_disconnect(getattr(sb, "valueChanged", None), self._on_view_scrolled)
+        hsb = self._watched_hscroll
+        self._watched_hscroll = None
+        if hsb is not None:
+            _safe_disconnect(getattr(hsb, "valueChanged", None), self._on_view_scrolled)
+        if _is_valid_qobject(self._view):
+            _safe_disconnect(getattr(self._view, "metrics_changed", None), self._on_view_scrolled)
+            mdl = getattr(self._view, "_card_model", None)
+            if mdl is not None and _is_valid_qobject(mdl):
+                _safe_disconnect(getattr(mdl, "rowsRemoved", None), self._on_view_scrolled)
+                _safe_disconnect(getattr(mdl, "layoutChanged", None), self._on_view_scrolled)
+        self._unbind_ancestor_tab_switches()
         targets = list(self._event_filter_targets)
         self._event_filter_targets.clear()
         for target in targets:
@@ -3170,6 +3312,172 @@ class _VhubHoverPreviewOverlay(QObject):
                 proxy.stop()
             except Exception:  # noqa: BLE001
                 pass
+
+
+# --------------------------------------------------------------------------- VhubAltSourceStrip
+
+
+class VhubAltSourceStrip(QFrame):
+    """Compact theme-aware cross-source quick line switcher bar for healthy alternate mirrors."""
+
+    alternate_selected = Signal(object)  # VhubAlternateSource
+    dismissed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("vhubAltSourceStrip")
+        self.setFixedHeight(36)
+        self._alternates: list[Any] = []
+        self._pill_buttons: list[QPushButton] = []
+        self._shut = False
+        self._unbind_theme: Callable[[], None] | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 8, 4)
+        lay.setSpacing(6)
+
+        self._label = QLabel("备用线路：", self)
+        self._label.setObjectName("vhubAltSourceLabel")
+        self._label.setTextFormat(Qt.PlainText)
+        lay.addWidget(self._label, 0, Qt.AlignVCenter)
+
+        self._pills_host = QWidget(self)
+        self._pills_lay = QHBoxLayout(self._pills_host)
+        self._pills_lay.setContentsMargins(0, 0, 0, 0)
+        self._pills_lay.setSpacing(6)
+        lay.addWidget(self._pills_host, 1, Qt.AlignVCenter)
+
+        self.close_btn = QPushButton("收起", self)
+        self.close_btn.setObjectName("vhubAltSourceCloseBtn")
+        self.close_btn.setProperty("tier", "ghost")
+        self.close_btn.setAutoDefault(False)
+        self.close_btn.setFixedHeight(24)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.setToolTip("收起备用线路")
+        self.close_btn.setAccessibleName("收起备用线路")
+        self.close_btn.clicked.connect(self._on_dismiss)
+        lay.addWidget(self.close_btn, 0, Qt.AlignVCenter)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+        self.hide()
+
+    def apply_theme(self) -> None:
+        if self._shut:
+            return
+        strip_bg = studio_theme.color("card" if not studio_theme.is_dark else "surface")
+        pill_bg = studio_theme.color("card2" if studio_theme.is_dark else "input")
+        hov_bg = studio_theme.color("hover")
+        border_tok = studio_theme.token("qss_border")
+        label_fg = _ensure_wcag_contrast(studio_theme.color("muted"), strip_bg, 4.5)
+        pill_fg = _ensure_wcag_contrast(studio_theme.color("accent"), pill_bg, 4.5)
+        hov_fg = _ensure_wcag_contrast(studio_theme.color("text"), hov_bg, 4.5)
+        close_fg = _ensure_wcag_contrast(studio_theme.color("muted"), strip_bg, 4.5)
+        self.setStyleSheet(
+            f"QFrame#vhubAltSourceStrip {{"
+            f" background: {strip_bg.name()};"
+            f" border: 1px solid {border_tok};"
+            f" border-radius: 9px;"
+            f" }}"
+            f"QLabel#vhubAltSourceLabel {{ color: {label_fg.name()}; font-weight: 600; background: transparent; }}"
+            f"QPushButton[vhubAltPill=\"true\"] {{"
+            f" background: {pill_bg.name()};"
+            f" color: {pill_fg.name()};"
+            f" border: 1px solid {border_tok};"
+            f" border-radius: 12px;"
+            f" padding: 2px 10px;"
+            f" font-weight: 600;"
+            f" }}"
+            f"QPushButton[vhubAltPill=\"true\"]:hover {{"
+            f" background: {hov_bg.name()};"
+            f" color: {hov_fg.name()};"
+            f" }}"
+            f"QPushButton#vhubAltSourceCloseBtn {{"
+            f" background: transparent;"
+            f" color: {close_fg.name()};"
+            f" border: none;"
+            f" padding: 0px 8px;"
+            f" }}"
+            f"QPushButton#vhubAltSourceCloseBtn:hover {{"
+            f" background: {hov_bg.name()};"
+            f" color: {hov_fg.name()};"
+            f" border-radius: 6px;"
+            f" }}"
+        )
+
+    def _clear_pills(self) -> None:
+        self._pill_buttons.clear()
+        while self._pills_lay.count():
+            it = self._pills_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def set_alternates(self, title_hint: str, alternates: Sequence[Any]) -> None:
+        self._clear_pills()
+        self._alternates = list(alternates or ())
+        if not self._alternates:
+            self.hide()
+            return
+        hint = " ".join(str(title_hint or "").split())[:22]
+        self._label.setText(f"备用线路 · {hint}：" if hint else "备用线路：")
+        for idx, alt in enumerate(self._alternates[:6]):
+            stitle = str(getattr(alt, "site_title", "") or getattr(alt, "site_key", "") or f"线路{idx + 1}").strip()
+            lat = getattr(alt, "latency_ms", None)
+            caption = f"{stitle} · {int(lat)}ms" if isinstance(lat, (int, float)) and lat > 0 else stitle
+            btn = QPushButton(caption, self._pills_host)
+            btn.setObjectName(f"vhubAltPill_{idx}")
+            btn.setProperty("vhubAltPill", True)
+            btn.setAutoDefault(False)
+            btn.setFixedHeight(24)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip("切换至该健康备用源")
+            btn.setAccessibleName(f"切换备用源 {stitle}")
+            btn.clicked.connect(lambda _c=False, a=alt: self.alternate_selected.emit(a))
+            self._pills_lay.addWidget(btn)
+            self._pill_buttons.append(btn)
+        self._pills_lay.addStretch(1)
+        self.apply_theme()
+        self.show()
+
+    def alternates(self) -> list[Any]:
+        return list(self._alternates)
+
+    def pill_buttons(self) -> list[QPushButton]:
+        return list(self._pill_buttons)
+
+    def clear(self) -> None:
+        self._alternates.clear()
+        self._clear_pills()
+        self.hide()
+
+    def _on_dismiss(self) -> None:
+        self.clear()
+        self.dismissed.emit()
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
+        self.clear()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
 
 
 # --------------------------------------------------------------------------- VhubGridSkeleton

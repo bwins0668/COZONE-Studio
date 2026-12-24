@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import replace
 from html import unescape as html_unescape
 from html.parser import HTMLParser
@@ -40,6 +41,7 @@ from PySide6.QtCore import QDateTime, QObject, SIGNAL, Qt, QTimer, QUrl, Signal
 
 from .vhub_models import (
     DEFAULT_DESKTOP_UA,
+    DEFAULT_HTTP_TIMEOUT,
     FORBIDDEN_HOST_SUFFIXES,
     FORBIDDEN_SITE_TOKENS,
     VhubCatalogPage,
@@ -60,6 +62,7 @@ from .vhub_models import (
     parse_maccms_payload_dict,
     parse_maccms_xml_payload,
     validate_vhub_url,
+    vhub_http_get,
 )
 
 logger = logging.getLogger(__name__)
@@ -801,6 +804,558 @@ def extract_static_streams(
     )
 
 
+# ---------------------------------------------------------------------- Disguised image-header TS tolerance & adaptive Referer/Origin fallback
+
+_TS_SYNC_BYTE = 0x47
+_TS_PACKET_SIZE = 188
+_DISGUISED_IMAGE_EXTS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico")
+_SENSITIVE_CROSS_ORIGIN_HDRS = frozenset({"cookie", "authorization"})
+_ADAPTIVE_RETRY_STATUSES = frozenset({401, 403, 405, 451})
+
+
+def _has_image_magic_prefix(data: bytes) -> bool:
+    if not data or len(data) < 2:
+        return False
+    if data.startswith(b"\x89PNG"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data.startswith(b"BM"):
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def find_ts_sync_offset(data: bytes, *, max_scan: int = 4096) -> int:
+    """Locate the first valid MPEG-TS 188-byte sync offset (``0x47`` stride), or ``-1``.
+
+    Requires 3 consecutive MPEG-TS sync bytes (``off``, ``off + 188``, ``off + 376``)
+    whenever the payload is at least 3 packets long so genuine compressed images
+    (PNG/JPEG/WebP/GIF) never trigger accidental 2-byte collisions.
+    """
+    n = len(data)
+    if n < _TS_PACKET_SIZE * 2:
+        return -1
+    scan_cap = max(0, int(max_scan))
+    if n >= _TS_PACKET_SIZE * 3:
+        limit = min(scan_cap, n - (_TS_PACKET_SIZE * 2))
+        for off in range(0, limit):
+            if (
+                data[off] == _TS_SYNC_BYTE
+                and data[off + _TS_PACKET_SIZE] == _TS_SYNC_BYTE
+                and data[off + (_TS_PACKET_SIZE * 2)] == _TS_SYNC_BYTE
+            ):
+                return off
+        return -1
+    # Short 2-packet probe (376 <= n < 564): require exact packet-aligned tail after an image prefix
+    if _has_image_magic_prefix(data):
+        limit2 = min(scan_cap, 512, n - _TS_PACKET_SIZE)
+        for off in range(1, limit2):
+            if (
+                data[off] == _TS_SYNC_BYTE
+                and data[off + _TS_PACKET_SIZE] == _TS_SYNC_BYTE
+                and ((n - off) % _TS_PACKET_SIZE) == 0
+            ):
+                return off
+    return -1
+
+
+def strip_disguised_image_ts_header(data: bytes, *, max_scan: int = 4096) -> bytes:
+    """Strip prepended fake PNG/GIF/JPEG/BMP/WebP wrapper headers before MPEG-TS sync packets.
+
+    Clean MPEG-TS payloads (already starting at ``0x47`` with 188-byte stride) and
+    genuine image files without embedded TS packets are returned unchanged.
+    """
+    if not data:
+        return data
+    if data[0] == _TS_SYNC_BYTE and (len(data) < (_TS_PACKET_SIZE + 1) or data[_TS_PACKET_SIZE] == _TS_SYNC_BYTE):
+        return data
+    if not _has_image_magic_prefix(data):
+        return data
+    off = find_ts_sync_offset(data, max_scan=max_scan)
+    if off > 0:
+        return data[off:]
+    return data
+
+
+def is_disguised_ts_segment(data: bytes, *, max_scan: int = 4096) -> bool:
+    """Return True if ``data`` starts with an image magic header disguising MPEG-TS packets."""
+    if not data or not _has_image_magic_prefix(data):
+        return False
+    return find_ts_sync_offset(data, max_scan=max_scan) > 0
+
+
+def normalize_ts_segment_bytes(data: bytes, *, max_scan: int = 4096) -> tuple[bytes, bool]:
+    """Return ``(normalized_bytes, was_disguised)`` strictly in memory."""
+    stripped = strip_disguised_image_ts_header(data, max_scan=max_scan)
+    return (stripped, len(stripped) != len(data))
+
+
+def detect_disguised_ts_playlist(m3u8_text: str) -> bool:
+    """Return True if an HLS ``#EXTM3U`` playlist serves media segments under disguised image extensions."""
+    text = str(m3u8_text or "").lstrip("\ufeff")
+    if "#EXTM3U" not in text[:256].upper():
+        return False
+    expect_seg = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            expect_seg = True
+            continue
+        if line.startswith("#"):
+            continue
+        if expect_seg:
+            expect_seg = False
+            try:
+                path_low = (urlsplit(line).path or "").lower()
+            except ValueError:
+                path_low = line.lower()
+            if path_low.endswith(_DISGUISED_IMAGE_EXTS):
+                return True
+    return False
+
+
+def _origin_of(url: str) -> str:
+    try:
+        sp = urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    scheme = (sp.scheme or "").lower()
+    if scheme not in ("http", "https") or not sp.netloc:
+        return ""
+    return f"{scheme}://{sp.netloc}"
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _copy_safe_base_headers(
+    base_headers: dict[str, str] | None,
+    *,
+    drop_referer_origin: bool = False,
+    drop_sensitive: bool = False,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if base_headers:
+        for k, v in base_headers.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if not ks or not vs:
+                continue
+            low = ks.lower()
+            if drop_referer_origin and low in ("referer", "origin"):
+                continue
+            if drop_sensitive and low in _SENSITIVE_CROSS_ORIGIN_HDRS:
+                continue
+            out[ks] = vs
+    if not any(k.lower() == "user-agent" for k in out):
+        out["User-Agent"] = DEFAULT_DESKTOP_UA
+    return out
+
+
+def build_adaptive_header_fallbacks(
+    stream_url: str,
+    *,
+    referer_url: str = "",
+    base_headers: dict[str, str] | None = None,
+    allow_loopback_for_tests: bool = False,
+    resolve_dns: bool = False,
+) -> list[dict[str, str]]:
+    """Build ordered Referer/Origin header fallback profiles for a validated public stream URL.
+
+    Strictly validates ``stream_url`` against SSRF / compliance policies first and
+    strips ``Cookie`` / ``Authorization`` whenever switching across origins.
+    """
+    safe_stream = validate_vhub_url(
+        stream_url,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+    if is_blocked_ad_url(safe_stream):
+        raise ValueError("广告或弹窗域名已被拦截")
+
+    safe_ref = ""
+    raw_ref = str(referer_url or "").strip()
+    if not raw_ref and base_headers:
+        for k, v in base_headers.items():
+            if str(k or "").lower() == "referer" and str(v or "").strip():
+                raw_ref = str(v).strip()
+                break
+    if raw_ref:
+        try:
+            cand_ref = validate_vhub_url(
+                raw_ref,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+                resolve_dns=resolve_dns,
+            )
+            if not is_blocked_ad_url(cand_ref):
+                safe_ref = cand_ref
+        except ValueError:
+            safe_ref = ""
+
+    stream_origin = _origin_of(safe_stream)
+    ref_origin = _origin_of(safe_ref) if safe_ref else ""
+    same_host_as_ref = bool(safe_ref and _host_of(safe_stream) == _host_of(safe_ref))
+
+    candidates: list[dict[str, str]] = []
+    seen_sigs: set[tuple[tuple[str, str], ...]] = set()
+
+    def _add(hdrs: dict[str, str]) -> None:
+        sig = tuple(sorted((k.lower(), v) for k, v in hdrs.items()))
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            candidates.append(hdrs)
+
+    # 1. Exact page Referer + Origin (when available)
+    if safe_ref and ref_origin:
+        h1 = _copy_safe_base_headers(
+            base_headers,
+            drop_referer_origin=True,
+            drop_sensitive=not same_host_as_ref,
+        )
+        h1["Referer"] = safe_ref
+        h1["Origin"] = ref_origin
+        _add(h1)
+
+        # 2. Root Referer + Origin
+        h2 = _copy_safe_base_headers(
+            base_headers,
+            drop_referer_origin=True,
+            drop_sensitive=not same_host_as_ref,
+        )
+        h2["Referer"] = f"{ref_origin}/"
+        h2["Origin"] = ref_origin
+        _add(h2)
+
+    # 3. Stream CDN self-origin Referer + Origin
+    if stream_origin:
+        h3 = _copy_safe_base_headers(
+            base_headers,
+            drop_referer_origin=True,
+            drop_sensitive=not same_host_as_ref,
+        )
+        h3["Referer"] = f"{stream_origin}/"
+        h3["Origin"] = stream_origin
+        _add(h3)
+
+    # 4. Referer-only (omit Origin for CDNs rejecting cross-site Origin on GET)
+    if ref_origin:
+        h4 = _copy_safe_base_headers(
+            base_headers,
+            drop_referer_origin=True,
+            drop_sensitive=not same_host_as_ref,
+        )
+        h4["Referer"] = f"{ref_origin}/"
+        _add(h4)
+    elif stream_origin:
+        h4 = _copy_safe_base_headers(
+            base_headers,
+            drop_referer_origin=True,
+            drop_sensitive=True,
+        )
+        h4["Referer"] = f"{stream_origin}/"
+        _add(h4)
+
+    # 5. Headerless UA-only fallback (for hotlink-free CDNs rejecting foreign Referer/Origin)
+    h5 = _copy_safe_base_headers(
+        base_headers,
+        drop_referer_origin=True,
+        drop_sensitive=True,
+    )
+    _add(h5)
+    return candidates
+
+
+def validate_stream_result_ssrf(
+    result: VhubStreamResult,
+    *,
+    allow_loopback_for_tests: bool = False,
+    resolve_dns: bool = False,
+) -> VhubStreamResult:
+    """Enforce SSRF public-IP and compliance validation on all URLs in a ``VhubStreamResult``."""
+    if not isinstance(result, VhubStreamResult):
+        raise ValueError("无效的媒体流结果")
+    safe_primary = validate_vhub_url(
+        result.url,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+    if is_blocked_ad_url(safe_primary):
+        raise ValueError("广告或弹窗流地址已被拦截")
+
+    safe_cands: list[VhubStreamCandidate] = []
+    seen_cands: set[str] = set()
+    for cand in result.candidates or ():
+        try:
+            cu = validate_vhub_url(
+                cand.url,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+                resolve_dns=resolve_dns,
+            )
+        except ValueError:
+            continue
+        if is_blocked_ad_url(cu) or cu in seen_cands:
+            continue
+        seen_cands.add(cu)
+        safe_cands.append(replace(cand, url=cu))
+    if safe_primary not in seen_cands:
+        safe_cands.insert(
+            0,
+            VhubStreamCandidate(
+                url=safe_primary,
+                label="HLS 高清" if result.is_hls else "MP4 高清",
+                quality="HD",
+                is_hls=result.is_hls,
+            ),
+        )
+
+    safe_subs: list[VhubSubtitleTrack] = []
+    seen_subs: set[str] = set()
+    for sub in result.subtitles or ():
+        try:
+            su = validate_vhub_url(
+                sub.url,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+                resolve_dns=resolve_dns,
+            )
+        except ValueError:
+            continue
+        if is_blocked_ad_url(su) or su in seen_subs:
+            continue
+        seen_subs.add(su)
+        safe_subs.append(replace(sub, url=su))
+
+    safe_preview = ""
+    if result.preview_url:
+        try:
+            pu = validate_vhub_url(
+                result.preview_url,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+                resolve_dns=resolve_dns,
+            )
+            if not is_blocked_ad_url(pu):
+                safe_preview = pu
+        except ValueError:
+            safe_preview = ""
+
+    return replace(
+        result,
+        url=safe_primary,
+        candidates=tuple(safe_cands),
+        subtitles=tuple(safe_subs),
+        preview_url=safe_preview,
+    )
+
+
+def resolve_adaptive_stream_headers(
+    stream_url: str,
+    *,
+    referer_url: str = "",
+    base_headers: dict[str, str] | None = None,
+    session: Any = None,
+    stop: Callable[[], bool] | None = None,
+    allow_loopback_for_tests: bool = False,
+    resolve_dns: bool = False,
+    timeout: float | tuple[float, float] = DEFAULT_HTTP_TIMEOUT,
+    max_probe_bytes: int = 65536,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Probe a validated stream URL across adaptive Referer/Origin header fallbacks strictly in memory.
+
+    Enforces SSRF public-IP validation on both the target URL and any redirect destination,
+    detects disguised image-header TS payloads/playlists, and never writes resolved URLs
+    or samples to disk.
+    """
+    safe_url = validate_vhub_url(
+        stream_url,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+    profiles = build_adaptive_header_fallbacks(
+        safe_url,
+        referer_url=referer_url,
+        base_headers=base_headers,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+
+    last_err = "请求失败"
+    cap = max(1024, int(max_probe_bytes or 65536))
+    for idx, hdrs in enumerate(profiles):
+        if stop is not None and stop():
+            raise RuntimeError("自适应请求头探测已取消")
+        resp = None
+        try:
+            resp = vhub_http_get(
+                safe_url,
+                headers=hdrs,
+                timeout=timeout,
+                session=session,
+                is_maccms=False,
+            )
+            status = int(getattr(resp, "status_code", 200) or 200)
+            final_url = str(getattr(resp, "url", "") or safe_url)
+            if final_url and final_url != safe_url:
+                validate_vhub_url(
+                    final_url,
+                    allow_loopback_for_tests=allow_loopback_for_tests,
+                    resolve_dns=resolve_dns,
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(16 * 1024):
+                if stop is not None and stop():
+                    raise RuntimeError("自适应请求头探测已取消")
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= cap:
+                        break
+            sample = b"".join(chunks)[:cap]
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)[:120] or "网络错误"
+            continue
+        finally:
+            if resp is not None:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if status in _ADAPTIVE_RETRY_STATUSES:
+            last_err = f"HTTP {status}"
+            continue
+        if status >= 400:
+            last_err = f"HTTP {status}"
+            continue
+
+        sample_low = sample[:512].lstrip().lower()
+        if sample_low.startswith((b"<!doctype html", b"<html")):
+            last_err = "返回 HTML 非媒体流"
+            continue
+
+        disguised_ts = False
+        ts_offset = -1
+        if b"#extm3u" in sample[:256].lower():
+            disguised_ts = detect_disguised_ts_playlist(sample.decode("utf-8", errors="ignore"))
+        elif sample:
+            normalized, was_disguised = normalize_ts_segment_bytes(sample)
+            disguised_ts = was_disguised
+            if was_disguised:
+                ts_offset = len(sample) - len(normalized)
+            elif sample[0] == _TS_SYNC_BYTE:
+                ts_offset = 0
+
+        return (
+            dict(hdrs),
+            {
+                "status_code": status,
+                "fallback_index": idx,
+                "final_url": final_url,
+                "disguised_ts": disguised_ts,
+                "ts_sync_offset": ts_offset,
+                "sample_len": len(sample),
+                "in_memory_only": True,
+            },
+        )
+
+    raise RuntimeError(f"自适应请求头回退失败：{last_err}")
+
+
+def probe_and_normalize_ts_segment(
+    segment_url: str,
+    *,
+    referer_url: str = "",
+    base_headers: dict[str, str] | None = None,
+    session: Any = None,
+    stop: Callable[[], bool] | None = None,
+    allow_loopback_for_tests: bool = False,
+    resolve_dns: bool = False,
+    timeout: float | tuple[float, float] = DEFAULT_HTTP_TIMEOUT,
+    max_bytes: int = 256 * 1024,
+) -> tuple[bytes, dict[str, str], bool]:
+    """Fetch one TS segment with SSRF validation & adaptive Referer fallback, stripping disguised image headers in memory."""
+    safe_url = validate_vhub_url(
+        segment_url,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+    profiles = build_adaptive_header_fallbacks(
+        safe_url,
+        referer_url=referer_url,
+        base_headers=base_headers,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        resolve_dns=resolve_dns,
+    )
+    cap = max(4096, int(max_bytes or 256 * 1024))
+    last_err = "分片获取失败"
+    for hdrs in profiles:
+        if stop is not None and stop():
+            raise RuntimeError("分片获取已取消")
+        resp = None
+        try:
+            resp = vhub_http_get(
+                safe_url,
+                headers=hdrs,
+                timeout=timeout,
+                session=session,
+                is_maccms=False,
+            )
+            status = int(getattr(resp, "status_code", 200) or 200)
+            final_url = str(getattr(resp, "url", "") or safe_url)
+            if final_url and final_url != safe_url:
+                validate_vhub_url(
+                    final_url,
+                    allow_loopback_for_tests=allow_loopback_for_tests,
+                    resolve_dns=resolve_dns,
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(32 * 1024):
+                if stop is not None and stop():
+                    raise RuntimeError("分片获取已取消")
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= cap:
+                        break
+            raw = b"".join(chunks)[:cap]
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)[:120] or "网络错误"
+            continue
+        finally:
+            if resp is not None:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if status in _ADAPTIVE_RETRY_STATUSES or status >= 400:
+            last_err = f"HTTP {status}"
+            continue
+
+        normalized, was_disguised = normalize_ts_segment_bytes(raw)
+        return (normalized, dict(hdrs), was_disguised)
+
+    raise RuntimeError(f"TS 分片自适应拉取失败：{last_err}")
+
+
 # ---------------------------------------------------------------------- Tier-2 helpers (lazy WebEngine)
 _HIDDEN_PAGES_LOCK = threading.Lock()
 _LIVE_HIDDEN_PAGES: dict[int, tuple[Any, Any]] = {}
@@ -1055,6 +1610,7 @@ class VhubStreamResolver(QObject):
     POLL_MS = 600
     CHALLENGE_THRESHOLD_S = 6.0
     WEBENGINE_TIMEOUT_S = 22.0
+    _MEMORY_CACHE_MAX = 64
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -1064,6 +1620,7 @@ class VhubStreamResolver(QObject):
         self._active_adapter: VhubSiteAdapter | None = None
         self._active_profile: Any = None
         self._active_cookies: dict[str, str] = {}
+        self._resolved_memory_cache: OrderedDict[str, VhubStreamResult] = OrderedDict()
         self._worker: Any = None
         self._page: Any = None
         self._interceptor: Any = None
@@ -1075,6 +1632,51 @@ class VhubStreamResolver(QObject):
         self._poll = QTimer(self)
         self._poll.setInterval(self.POLL_MS)
         self._poll.timeout.connect(self._poll_tier2)
+
+    def in_memory_cache_size(self) -> int:
+        """Number of resolved stream results currently cached strictly in memory."""
+        return len(self._resolved_memory_cache)
+
+    def clear_in_memory_cache(self) -> None:
+        self._resolved_memory_cache.clear()
+
+    def _remember_in_memory(self, item: VhubVideoItem | None, result: VhubStreamResult) -> None:
+        if item is None:
+            return
+        cache_key = f"{str(getattr(item, 'site_key', '') or '').strip()}::{str(getattr(item, 'url', '') or '').strip()}"
+        if not cache_key.strip(":"):
+            return
+        self._resolved_memory_cache[cache_key] = result
+        self._resolved_memory_cache.move_to_end(cache_key)
+        while len(self._resolved_memory_cache) > self._MEMORY_CACHE_MAX:
+            self._resolved_memory_cache.popitem(last=False)
+
+    def resolve_adaptive_headers(
+        self,
+        result: VhubStreamResult,
+        *,
+        referer_url: str = "",
+        session: Any = None,
+        stop: Callable[[], bool] | None = None,
+        allow_loopback_for_tests: bool = False,
+        resolve_dns: bool = False,
+    ) -> tuple[VhubStreamResult, dict[str, Any]]:
+        """Validate ``result`` against SSRF rules and probe adaptive Referer/Origin fallbacks in memory."""
+        validated = validate_stream_result_ssrf(
+            result,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            resolve_dns=resolve_dns,
+        )
+        headers, info = resolve_adaptive_stream_headers(
+            validated.url,
+            referer_url=referer_url,
+            base_headers=validated.headers,
+            session=session,
+            stop=stop,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            resolve_dns=resolve_dns,
+        )
+        return replace(validated, headers=headers), info
 
     def resolve_async(
         self,
@@ -1172,6 +1774,7 @@ class VhubStreamResolver(QObject):
 
     def shutdown(self) -> None:
         self._cleanup_active()
+        self._resolved_memory_cache.clear()
 
     # ------------------------------------------------------------------ internals
     def _cleanup_active(self) -> None:
@@ -1225,8 +1828,16 @@ class VhubStreamResolver(QObject):
         if status == "cancelled":
             return
         if status == "ok" and isinstance(data, VhubStreamResult):
+            allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+            try:
+                safe_result = validate_stream_result_ssrf(data, allow_loopback_for_tests=allow_lb)
+            except ValueError as exc:
+                self._cleanup_active()
+                self.failed.emit(req_id, str(exc))
+                return
+            self._remember_in_memory(item, safe_result)
             self._cleanup_active()
-            self.resolved.emit(req_id, data)
+            self.resolved.emit(req_id, safe_result)
             return
 
         # Tier-1 missed / hit challenge / failed -> check Tier-2 WebEngine fallback
@@ -1434,8 +2045,16 @@ class VhubStreamResolver(QObject):
             title=item.title,
             code=item.code or extract_av_code(item.title),
         )
+        allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+        try:
+            safe_result = validate_stream_result_ssrf(result, allow_loopback_for_tests=allow_lb)
+        except ValueError as exc:
+            self._cleanup_active()
+            self.failed.emit(req_id, str(exc))
+            return
+        self._remember_in_memory(item, safe_result)
         self._cleanup_active()
-        self.resolved.emit(req_id, result)
+        self.resolved.emit(req_id, safe_result)
 
     def _poll_tier2(self) -> None:
         if not self._active_id or self._page is None or self._active_item is None:
@@ -1530,8 +2149,16 @@ class VhubStreamResolver(QObject):
             merged_headers = self._merge_tier2_cookie_header(result.headers, result.url)
             if merged_headers != result.headers:
                 result = replace(result, headers=merged_headers)
+            allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+            try:
+                safe_result = validate_stream_result_ssrf(result, allow_loopback_for_tests=allow_lb)
+            except ValueError as exc:
+                self._cleanup_active()
+                self.failed.emit(req_id, str(exc))
+                return
+            self._remember_in_memory(item, safe_result)
             self._cleanup_active()
-            self.resolved.emit(req_id, result)
+            self.resolved.emit(req_id, safe_result)
 
     @staticmethod
     def _default_headers(referer_url: str) -> dict[str, str]:
@@ -2034,12 +2661,21 @@ __all__ = [
     "AD_AND_POPUP_DOMAIN_BLOCKLIST",
     "VhubCatalogLoader",
     "VhubStreamResolver",
+    "build_adaptive_header_fallbacks",
+    "detect_disguised_ts_playlist",
     "extract_static_streams",
+    "find_ts_sync_offset",
     "is_blocked_ad_url",
+    "is_disguised_ts_segment",
     "is_maccms_xml_text",
+    "normalize_ts_segment_bytes",
     "parse_maccms_payload_dict",
     "parse_maccms_xml_payload",
+    "probe_and_normalize_ts_segment",
+    "resolve_adaptive_stream_headers",
     "shutdown_all_hidden_pages",
+    "strip_disguised_image_ts_header",
     "unpack_dean_edwards",
+    "validate_stream_result_ssrf",
     "webengine_available",
 ]
