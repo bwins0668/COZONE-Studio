@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from collections import OrderedDict
+import ctypes
 import json
 import logging
 import os
@@ -101,7 +102,161 @@ _log = logging.getLogger("cozone.cinema_player")
 
 CREATE_NO_WINDOW_FLAG = 0x08000000
 DEFAULT_STALL_FAILOVER_MS = 4500
+NEXT_EPISODE_PREFETCH_WINDOW_MS = 45_000
+NEXT_EPISODE_PREFETCH_TTL_S = 180.0
 _SEEK_STEP_MS = 5_000
+
+_HW_DECODE_ERROR_TOKENS: tuple[str, ...] = (
+    "d3d11va",
+    "dxva",
+    "dxva2",
+    "nvdec",
+    "cuvid",
+    "cuda",
+    "qsv",
+    "vaapi",
+    "vdpau",
+    "videotoolbox",
+    "mediacodec",
+    "hwaccel",
+    "hw_decode",
+    "hwdevice",
+    "hardware decod",
+    "hardware accel",
+    "gpu decod",
+    "surface format",
+    "pixel format",
+    "unsupported profile",
+    "exotic codec",
+)
+_EXOTIC_CODEC_TOKENS: tuple[str, ...] = (
+    "av1",
+    "av01",
+    "hevc",
+    "h265",
+    "h.265",
+    "main10",
+    "10bit",
+    "10-bit",
+    "12bit",
+    "vp9",
+    "dolby",
+    "dvhe",
+    "dvh1",
+    "hdr10",
+    "prores",
+    "dnxhd",
+    "yuv420p10",
+    "p010",
+)
+_DECODE_FAULT_HINTS: tuple[str, ...] = (
+    "decod",
+    "codec",
+    "format",
+    "profile",
+    "unsupported",
+    "fail",
+    "error",
+    "init",
+    "hw",
+    "hardware",
+)
+
+
+def is_hw_decode_failure(err: object, err_str: str, *, codec_hint: str = "") -> bool:
+    """Return True when a playback error indicates hardware decode failure or an exotic codec fault."""
+    msg = str(err_str or "").strip().lower()
+    hint = str(codec_hint or "").strip().lower()
+    if any(tok in msg for tok in _HW_DECODE_ERROR_TOKENS):
+        return True
+    err_name = str(getattr(err, "name", "") or err or "").lower()
+    is_format_err = "formaterror" in err_name
+    if any(tok in msg for tok in _EXOTIC_CODEC_TOKENS) and (
+        is_format_err or any(fh in msg for fh in _DECODE_FAULT_HINTS)
+    ):
+        return True
+    if hint and any(tok in hint for tok in _EXOTIC_CODEC_TOKENS) and (
+        is_format_err or "decod" in msg or "unsupported" in msg or "pixel" in msg
+    ):
+        return True
+    return False
+
+
+def _lower_current_thread_priority() -> None:
+    """Best-effort lower OS thread priority for background episode prefetch."""
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.GetCurrentThread()
+            k32.SetThreadPriority(handle, -1)  # THREAD_PRIORITY_BELOW_NORMAL
+            return
+        except Exception:
+            pass
+    time.sleep(0)
+
+
+def _extract_track_meta_str(md: object, key_name: str) -> str:
+    """Safely extract a human-readable track metadata string from QMediaMetaData, dict, or mock."""
+    if md is None:
+        return ""
+    if isinstance(md, dict):
+        for k in (key_name, key_name.lower()):
+            val = md.get(k)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+    key_enum = getattr(md, "Key", None)
+    key_obj = getattr(key_enum, key_name, None) if key_enum is not None else None
+    if key_obj is not None:
+        str_fn = getattr(md, "stringValue", None)
+        if callable(str_fn):
+            try:
+                raw_s = str(str_fn(key_obj) or "").strip()
+                if raw_s and raw_s.lower() not in ("anylanguage", "c", "none"):
+                    return raw_s
+            except Exception:
+                pass
+        val_fn = getattr(md, "value", None)
+        if callable(val_fn):
+            try:
+                raw_v = val_fn(key_obj)
+                if raw_v is not None:
+                    if hasattr(raw_v, "name"):
+                        nm = str(raw_v.name or "").strip()
+                        if nm and nm.lower() not in ("anylanguage", "c"):
+                            return nm
+                    txt = str(raw_v).strip()
+                    if "." in txt and txt.split(".")[0].endswith("Language"):
+                        txt = txt.rsplit(".", 1)[-1]
+                    if txt and txt.lower() not in ("anylanguage", "c", "none"):
+                        return txt
+            except Exception:
+                pass
+    attr_val = getattr(md, key_name.lower(), None)
+    return str(attr_val).strip() if attr_val is not None and str(attr_val).strip() else ""
+
+
+def _describe_media_track(md: object, idx: int, *, kind: str) -> dict[str, object]:
+    """Build a normalized descriptor dict for an embedded audio or subtitle track."""
+    prefix = "音轨" if kind == "audio" else "字幕"
+    title = _extract_track_meta_str(md, "Title")
+    lang = _extract_track_meta_str(md, "Language")
+    codec = _extract_track_meta_str(md, "AudioCodec" if kind == "audio" else "Description")
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if lang and lang.lower() not in (title.lower() if title else ""):
+        parts.append(lang)
+    if codec and codec.lower() not in " ".join(parts).lower():
+        parts.append(codec[:16])
+    label = " · ".join(parts) if parts else f"{prefix} {idx + 1}"
+    return {
+        "index": int(idx),
+        "label": label,
+        "language": lang,
+        "title": title,
+        "codec": codec,
+    }
 
 
 def _win32_creationflags(flags: int = 0) -> int:
@@ -822,6 +977,8 @@ class CinemaPlayerWidget(QFrame):
     progress_snapshot = Signal(object, str, int, str, str, int, int)
     episode_finished = Signal()
     prewarm_next_requested = Signal()
+    next_episode_prefetched = Signal(str, str)  # (episode_url, proxy_url)
+    software_decode_fallback_triggered = Signal(str, int)  # (reason, resume_ms)
     prev_episode_requested = Signal()
     next_episode_requested = Signal()
     playback_failed = Signal(str)
@@ -928,7 +1085,23 @@ class CinemaPlayerWidget(QFrame):
         self._prewarm_lock = threading.Lock()
         self._prewarm_inflight: set[tuple[str, str]] = set()
         self._prewarmed_next: tuple[str, str] = ("", "")  # (episode_url, prewarmed_proxy_url)
+        self._prewarmed_next_meta: tuple[int, float] = (0, 0.0)  # (prefetch_gen, created_ts)
+        self._prefetch_gen: int = 0
+        self._prefetch_future = None
+        self._prefetch_target_url: str = ""
+        self._prefetch_ep_name: str = ""
+        self._prefetch_inflight: set[str] = set()
         self._prewarmed_pool: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+        self._sw_decode_active: bool = False
+        self._sw_decode_retried: bool = False
+        self._sw_decode_retry_count: int = 0
+        self._sw_decode_reason: str = ""
+        self._saved_hw_decode_env: tuple[bool, str] | None = None
+        self._active_embedded_audio_idx: int = -1
+        self._active_embedded_sub_idx: int = -1
+        self._preferred_audio_lang: str = ""
+        self._preferred_sub_lang: str = ""
+        self._tracks_syncing: bool = False
         self._shut = False
         self._shutdown_done = False
         self._last_diag_code = ""
@@ -1474,6 +1647,7 @@ class CinemaPlayerWidget(QFrame):
         self._bookmarks.io_error.connect(self._on_bookmarks_io_error)
         self._frame_transform.transform_changed.connect(self._on_frame_transform_changed)
         self._intro_outro.changed.connect(self._on_intro_outro_memory_changed)
+        self.next_episode_prefetched.connect(self._on_prefetch_ready_ui, Qt.QueuedConnection)
 
         self._setup_shortcuts()
         for child_ctrl in (
@@ -2024,6 +2198,7 @@ class CinemaPlayerWidget(QFrame):
         mode = self._sleep_timer.mode
         if mode == "end":
             self._next_banner.hide()
+            self.cancel_next_episode_prefetch(reset_emitted=True)
             self.show_osd("定时休眠：播完本集自动停播")
             self.status_message.emit("定时休眠已设为：播完本集自动停播")
         elif mode == "timer":
@@ -2702,6 +2877,7 @@ class CinemaPlayerWidget(QFrame):
         self._auto_next = val
         if not val:
             self._next_banner.hide()
+            self.cancel_next_episode_prefetch(reset_emitted=True)
         self._save_toggle_prefs()
         self._emit_prefs()
         self.auto_next_changed.emit(val)
@@ -2773,6 +2949,9 @@ class CinemaPlayerWidget(QFrame):
             self._skip_intro_sec = clamped_i
             self._skip_outro_sec = clamped_o
             self._outro_triggered = False
+            eff_end = self._effective_episode_end_ms()
+            if eff_end > 0 and (eff_end - self.current_position_ms()) > NEXT_EPISODE_PREFETCH_WINDOW_MS:
+                self.cancel_next_episode_prefetch(reset_emitted=True)
         if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
             self._intro_outro.set_timings(target_key, clamped_i, clamped_o)
         if target_key == cur_key:
@@ -2814,6 +2993,9 @@ class CinemaPlayerWidget(QFrame):
         if target_key == cur_key:
             self._skip_outro_sec = clamped
             self._outro_triggered = False
+            eff_end = self._effective_episode_end_ms()
+            if eff_end > 0 and (eff_end - self.current_position_ms()) > NEXT_EPISODE_PREFETCH_WINDOW_MS:
+                self.cancel_next_episode_prefetch(reset_emitted=True)
         if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
             self._intro_outro.set_outro(target_key, clamped)
         if target_key == cur_key:
@@ -2961,50 +3143,134 @@ class CinemaPlayerWidget(QFrame):
         style_dialog_buttons(primary=(ok_btn,), ghost=(cancel_btn,))
         dlg.exec()
 
+    def embedded_audio_tracks(self) -> list[dict[str, object]]:
+        """Safely enumerate embedded audio tracks from the active media player."""
+        mp = self._mp
+        if self._shut or mp is None or not _qt_valid(mp) or not hasattr(mp, "audioTracks"):
+            return []
+        try:
+            raw = list(mp.audioTracks() or ())
+        except Exception as exc:
+            _diag_log("E_TRACKS_ENUM", exc, warn=False)
+            return []
+        return [_describe_media_track(md, idx, kind="audio") for idx, md in enumerate(raw)]
+
+    def embedded_subtitle_tracks(self) -> list[dict[str, object]]:
+        """Safely enumerate embedded subtitle tracks from the active media player."""
+        mp = self._mp
+        if self._shut or mp is None or not _qt_valid(mp) or not hasattr(mp, "subtitleTracks"):
+            return []
+        try:
+            raw = list(mp.subtitleTracks() or ())
+        except Exception as exc:
+            _diag_log("E_TRACKS_ENUM", exc, warn=False)
+            return []
+        return [_describe_media_track(md, idx, kind="subtitle") for idx, md in enumerate(raw)]
+
+    def active_audio_track(self) -> int:
+        mp = self._mp
+        if self._shut or mp is None or not _qt_valid(mp) or not hasattr(mp, "activeAudioTrack"):
+            return self._active_embedded_audio_idx
+        try:
+            return int(mp.activeAudioTrack())
+        except Exception as exc:
+            _diag_log("E_TRACKS_ENUM", exc, warn=False)
+            return self._active_embedded_audio_idx
+
+    def active_subtitle_track(self) -> int:
+        mp = self._mp
+        if self._shut or mp is None or not _qt_valid(mp) or not hasattr(mp, "activeSubtitleTrack"):
+            return self._active_embedded_sub_idx
+        try:
+            return int(mp.activeSubtitleTrack())
+        except Exception as exc:
+            _diag_log("E_TRACKS_ENUM", exc, warn=False)
+            return self._active_embedded_sub_idx
+
+    def track_selection_state(self) -> dict[str, object]:
+        return {
+            "audio_tracks": self.embedded_audio_tracks(),
+            "subtitle_tracks": self.embedded_subtitle_tracks(),
+            "active_audio": self.active_audio_track(),
+            "active_subtitle": self.active_subtitle_track(),
+            "preferred_audio_lang": self._preferred_audio_lang,
+            "preferred_subtitle_lang": self._preferred_sub_lang,
+            "active_external_subtitle": self._active_ext_sub_idx,
+        }
+
+    def _on_tracks_changed(self) -> None:
+        if self._shut or self._tracks_syncing or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp):
+            return
+        self._tracks_syncing = True
+        try:
+            audio_tracks = self.embedded_audio_tracks()
+            if audio_tracks:
+                cur_a = self.active_audio_track()
+                if cur_a < 0 or cur_a >= len(audio_tracks):
+                    fallback_a = 0
+                    if self._preferred_audio_lang:
+                        want = self._preferred_audio_lang.lower()
+                        for tr in audio_tracks:
+                            if want in str(tr.get("language") or "").lower():
+                                fallback_a = int(tr["index"])
+                                break
+                    self.select_audio_track(fallback_a, str(audio_tracks[fallback_a]["label"]), announce=False)
+                else:
+                    self._active_embedded_audio_idx = cur_a
+
+            sub_tracks = self.embedded_subtitle_tracks()
+            cur_s = self.active_subtitle_track()
+            if cur_s >= len(sub_tracks):
+                matched_s = -1
+                if sub_tracks and self._sub_track is None and self._preferred_sub_lang:
+                    want_s = self._preferred_sub_lang.lower()
+                    for tr in sub_tracks:
+                        if want_s in str(tr.get("language") or "").lower():
+                            matched_s = int(tr["index"])
+                            break
+                if matched_s >= 0:
+                    self.select_subtitle_track(matched_s, str(sub_tracks[matched_s]["label"]), announce=False)
+                else:
+                    self.select_subtitle_track(-1, "关闭", announce=False, update_preferred=False)
+            elif sub_tracks and cur_s < 0 and self._sub_track is None and self._preferred_sub_lang:
+                want_s = self._preferred_sub_lang.lower()
+                for tr in sub_tracks:
+                    if want_s in str(tr.get("language") or "").lower():
+                        self.select_subtitle_track(int(tr["index"]), str(tr["label"]), announce=False)
+                        break
+            else:
+                self._active_embedded_sub_idx = cur_s
+        finally:
+            self._tracks_syncing = False
+
     def _populate_tracks_submenu(self, menu: QMenu) -> None:
-        if self._mp is not None:
-            try:
-                audio_tracks = list(self._mp.audioTracks()) if hasattr(self._mp, "audioTracks") else []
-                cur_a = self._mp.activeAudioTrack() if hasattr(self._mp, "activeAudioTrack") else -1
-                if audio_tracks:
-                    am = menu.addMenu(f"音轨 ({len(audio_tracks)})")
-                    for idx, md in enumerate(audio_tracks):
-                        t_lbl = f"音轨 {idx + 1}"
-                        try:
-                            lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
-                            title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
-                            t_lbl = " · ".join(x for x in (title, lang) if x) or t_lbl
-                        except Exception as exc:
-                            _diag_log("E_TRACKS_ENUM", exc, warn=False)
-                        act = am.addAction(t_lbl)
-                        act.setCheckable(True)
-                        act.setChecked(idx == cur_a)
-                        act.triggered.connect(lambda _c=False, i=idx, name=t_lbl: self._select_audio_track(i, name))
-            except Exception as exc:
-                _diag_log("E_TRACKS_ENUM", exc, warn=False)
-            try:
-                sub_tracks = list(self._mp.subtitleTracks()) if hasattr(self._mp, "subtitleTracks") else []
-                cur_s = self._mp.activeSubtitleTrack() if hasattr(self._mp, "activeSubtitleTrack") else -1
-                if sub_tracks:
-                    sm = menu.addMenu(f"内嵌字幕 ({len(sub_tracks)})")
-                    off_act = sm.addAction("关闭字幕")
-                    off_act.setCheckable(True)
-                    off_act.setChecked(cur_s < 0)
-                    off_act.triggered.connect(lambda _c=False: self._select_subtitle_track(-1, "关闭"))
-                    for idx, md in enumerate(sub_tracks):
-                        s_lbl = f"字幕 {idx + 1}"
-                        try:
-                            lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
-                            title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
-                            s_lbl = " · ".join(x for x in (title, lang) if x) or s_lbl
-                        except Exception as exc:
-                            _diag_log("E_TRACKS_ENUM", exc, warn=False)
-                        act = sm.addAction(s_lbl)
-                        act.setCheckable(True)
-                        act.setChecked(idx == cur_s)
-                        act.triggered.connect(lambda _c=False, i=idx, name=s_lbl: self._select_subtitle_track(i, name))
-            except Exception as exc:
-                _diag_log("E_TRACKS_ENUM", exc, warn=False)
+        if self._mp is not None and _qt_valid(self._mp):
+            audio_tracks = self.embedded_audio_tracks()
+            cur_a = self.active_audio_track()
+            if audio_tracks:
+                am = menu.addMenu(f"音轨 ({len(audio_tracks)})")
+                for tr in audio_tracks:
+                    idx = int(tr["index"])
+                    t_lbl = str(tr["label"])
+                    act = am.addAction(t_lbl)
+                    act.setCheckable(True)
+                    act.setChecked(idx == cur_a)
+                    act.triggered.connect(lambda _c=False, i=idx, name=t_lbl: self._select_audio_track(i, name))
+            sub_tracks = self.embedded_subtitle_tracks()
+            cur_s = self.active_subtitle_track()
+            if sub_tracks:
+                sm = menu.addMenu(f"内嵌字幕 ({len(sub_tracks)})")
+                off_act = sm.addAction("关闭字幕")
+                off_act.setCheckable(True)
+                off_act.setChecked(cur_s < 0)
+                off_act.triggered.connect(lambda _c=False: self._select_subtitle_track(-1, "关闭"))
+                for tr in sub_tracks:
+                    idx = int(tr["index"])
+                    s_lbl = str(tr["label"])
+                    act = sm.addAction(s_lbl)
+                    act.setCheckable(True)
+                    act.setChecked(idx == cur_s)
+                    act.triggered.connect(lambda _c=False, i=idx, name=s_lbl: self._select_subtitle_track(i, name))
         if self._ext_sub_tracks:
             em = menu.addMenu(f"外挂字幕 ({len(self._ext_sub_tracks)})")
             off_ext = em.addAction("关闭外挂字幕")
@@ -3135,27 +3401,170 @@ class CinemaPlayerWidget(QFrame):
         except Exception as exc:
             _diag_log("E_ASPECT_APPLY", exc, warn=False)
 
-    def _select_audio_track(self, idx: int, name: str) -> None:
-        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setActiveAudioTrack"):
-            try:
-                self._mp.setActiveAudioTrack(idx)
-                self.show_osd(f"音轨：{name}")
-            except Exception as exc:
-                self._last_diag_code = "E_AUDIO_TRACK_SELECT"
-                _diag_log("E_AUDIO_TRACK_SELECT", exc)
+    def select_audio_track(self, idx: int, name: str = "", *, announce: bool = True) -> bool:
+        """Hardened embedded audio track switch with bounds validation and safe rollback."""
+        if self._shut or self._mp is None or not _qt_valid(self._mp) or not hasattr(self._mp, "setActiveAudioTrack"):
+            return False
+        try:
+            target_idx = int(idx)
+        except (TypeError, ValueError):
+            self._last_diag_code = "E_AUDIO_TRACK_SELECT"
+            _diag_log("E_AUDIO_TRACK_SELECT", f"invalid audio track index: {idx!r}")
+            if announce:
+                self.show_osd("音轨不可用")
+            self.status_message.emit("切换音轨失败（E_AUDIO_TRACK_SELECT）：无效音轨编号")
+            return False
+
+        has_enum = hasattr(self._mp, "audioTracks")
+        tracks = self.embedded_audio_tracks() if has_enum else []
+        if target_idx < -1 or (has_enum and target_idx >= 0 and target_idx >= len(tracks)):
+            self._last_diag_code = "E_AUDIO_TRACK_SELECT"
+            _diag_log("E_AUDIO_TRACK_SELECT", f"audio track index {target_idx} out of range (count={len(tracks)})")
+            if announce:
+                self.show_osd("音轨不可用")
+            self.status_message.emit(f"切换音轨失败（E_AUDIO_TRACK_SELECT）：音轨 {target_idx} 不存在")
+            return False
+
+        prev_idx = self.active_audio_track()
+        label = str(name or "").strip()
+        if not label:
+            if target_idx < 0:
+                label = "关闭"
+            elif 0 <= target_idx < len(tracks):
+                label = str(tracks[target_idx]["label"])
+            else:
+                label = f"音轨 {target_idx + 1}"
+
+        try:
+            self._mp.setActiveAudioTrack(target_idx)
+        except Exception as exc:
+            self._last_diag_code = "E_AUDIO_TRACK_SELECT"
+            _diag_log("E_AUDIO_TRACK_SELECT", exc)
+            fallback = (
+                prev_idx
+                if (has_enum and 0 <= prev_idx < len(tracks) and prev_idx != target_idx)
+                else (0 if (has_enum and tracks and target_idx != 0) else -1)
+            )
+            if fallback >= 0:
+                try:
+                    self._mp.setActiveAudioTrack(fallback)
+                    self._active_embedded_audio_idx = fallback
+                except Exception:
+                    pass
+            if announce:
                 self.show_osd("切换音轨失败")
-                self.status_message.emit(f"切换音轨失败（E_AUDIO_TRACK_SELECT）：{exc}")
+            self.status_message.emit(f"切换音轨失败（E_AUDIO_TRACK_SELECT）：{exc}")
+            return False
+
+        if has_enum and target_idx >= 0 and tracks and hasattr(self._mp, "activeAudioTrack"):
+            actual = self.active_audio_track()
+            if actual < 0:
+                fallback = prev_idx if (0 <= prev_idx < len(tracks) and prev_idx != target_idx) else 0
+                try:
+                    self._mp.setActiveAudioTrack(fallback)
+                    self._active_embedded_audio_idx = fallback
+                except Exception:
+                    pass
+                self._last_diag_code = "E_AUDIO_TRACK_SELECT"
+                _diag_log("E_AUDIO_TRACK_SELECT", f"backend dropped audio track {target_idx}, restored {fallback}")
+                if announce:
+                    self.show_osd("音轨不可用，已恢复默认音轨")
+                self.status_message.emit(f"切换音轨失败（E_AUDIO_TRACK_SELECT）：已恢复音轨 {fallback + 1}")
+                return False
+
+        self._active_embedded_audio_idx = target_idx
+        if 0 <= target_idx < len(tracks):
+            lang = str(tracks[target_idx].get("language") or "").strip()
+            if lang:
+                self._preferred_audio_lang = lang
+        if announce:
+            self.show_osd(f"音轨：{label}")
+        return True
+
+    def _select_audio_track(self, idx: int, name: str) -> None:
+        self.select_audio_track(idx, name, announce=True)
+
+    def select_subtitle_track(
+        self,
+        idx: int,
+        name: str = "",
+        *,
+        announce: bool = True,
+        update_preferred: bool = True,
+    ) -> bool:
+        """Hardened embedded subtitle track switch with bounds validation, rollback & overlay dedup."""
+        if self._shut or self._mp is None or not _qt_valid(self._mp) or not hasattr(self._mp, "setActiveSubtitleTrack"):
+            return False
+        try:
+            target_idx = int(idx)
+        except (TypeError, ValueError):
+            self._last_diag_code = "E_SUBTITLE_TRACK_SELECT"
+            _diag_log("E_SUBTITLE_TRACK_SELECT", f"invalid subtitle track index: {idx!r}")
+            if announce:
+                self.show_osd("字幕轨道不可用")
+            self.status_message.emit("切换字幕轨道失败（E_SUBTITLE_TRACK_SELECT）：无效轨道编号")
+            return False
+
+        has_enum = hasattr(self._mp, "subtitleTracks")
+        tracks = self.embedded_subtitle_tracks() if has_enum else []
+        if target_idx < -1 or (has_enum and target_idx >= 0 and target_idx >= len(tracks)):
+            self._last_diag_code = "E_SUBTITLE_TRACK_SELECT"
+            _diag_log("E_SUBTITLE_TRACK_SELECT", f"subtitle track index {target_idx} out of range (count={len(tracks)})")
+            if announce:
+                self.show_osd("字幕轨道不可用")
+            self.status_message.emit(f"切换字幕轨道失败（E_SUBTITLE_TRACK_SELECT）：字幕轨 {target_idx} 不存在")
+            return False
+
+        prev_idx = self.active_subtitle_track()
+        label = str(name or "").strip()
+        if not label:
+            if target_idx < 0:
+                label = "关闭"
+            elif 0 <= target_idx < len(tracks):
+                label = str(tracks[target_idx]["label"])
+            else:
+                label = f"字幕 {target_idx + 1}"
+
+        try:
+            self._mp.setActiveSubtitleTrack(target_idx)
+        except Exception as exc:
+            self._last_diag_code = "E_SUBTITLE_TRACK_SELECT"
+            _diag_log("E_SUBTITLE_TRACK_SELECT", exc)
+            fallback = (
+                prev_idx
+                if (has_enum and -1 <= prev_idx < len(tracks) and prev_idx != target_idx)
+                else -1
+            )
+            if fallback != target_idx:
+                try:
+                    self._mp.setActiveSubtitleTrack(fallback)
+                    self._active_embedded_sub_idx = fallback
+                except Exception:
+                    pass
+            if announce:
+                self.show_osd("切换字幕轨道失败")
+            self.status_message.emit(f"切换字幕轨道失败（E_SUBTITLE_TRACK_SELECT）：{exc}")
+            return False
+
+        self._active_embedded_sub_idx = target_idx
+        if target_idx >= 0:
+            # Prevent double-rendered captions when switching from an external overlay to an embedded track.
+            if self._sub_track is not None or self._active_ext_sub_idx >= 0:
+                self._active_ext_sub_idx = -1
+                self._sub_track = None
+                self._subtitle_overlay.set_cue(self._stage_stack, "")
+            if update_preferred and 0 <= target_idx < len(tracks):
+                lang = str(tracks[target_idx].get("language") or "").strip()
+                if lang:
+                    self._preferred_sub_lang = lang
+        elif update_preferred:
+            self._preferred_sub_lang = ""
+        if announce:
+            self.show_osd(f"字幕：{label}")
+        return True
 
     def _select_subtitle_track(self, idx: int, name: str) -> None:
-        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setActiveSubtitleTrack"):
-            try:
-                self._mp.setActiveSubtitleTrack(idx)
-                self.show_osd(f"字幕：{name}")
-            except Exception as exc:
-                self._last_diag_code = "E_SUBTITLE_TRACK_SELECT"
-                _diag_log("E_SUBTITLE_TRACK_SELECT", exc)
-                self.show_osd("切换字幕轨道失败")
-                self.status_message.emit(f"切换字幕轨道失败（E_SUBTITLE_TRACK_SELECT）：{exc}")
+        self.select_subtitle_track(idx, name, announce=True)
 
     @property
     def external_subtitles(self) -> list[tuple[str, str, str]]:
@@ -3380,6 +3789,17 @@ class CinemaPlayerWidget(QFrame):
             self._active_ext_sub_idx = -1
             self._subtitle_overlay.set_cue(self._stage_stack, "")
             return
+        if (
+            self._mp is not None
+            and _qt_valid(self._mp)
+            and hasattr(self._mp, "setActiveSubtitleTrack")
+            and self.active_subtitle_track() >= 0
+        ):
+            try:
+                self._mp.setActiveSubtitleTrack(-1)
+                self._active_embedded_sub_idx = -1
+            except Exception:
+                pass
         track.offset_ms = 0
         label = name or track.source_name or "外挂字幕"
         if self._active_ext_sub_idx < 0 and self._ext_sub_tracks and label:
@@ -3791,6 +4211,13 @@ class CinemaPlayerWidget(QFrame):
             and self._ctrl_bar.geometry().top() >= bh + 6
         ):
             ceil_y = min(ceil_y, self._ctrl_bar.geometry().top() + 2)
+        if (
+            hasattr(self, "_next_banner")
+            and _qt_valid(self._next_banner)
+            and not self._next_banner.isHidden()
+            and self._next_banner.geometry().top() >= bh + 6
+        ):
+            ceil_y = min(ceil_y, self._next_banner.geometry().top() + 2)
         return ceil_y
 
     def _vertical_scrub_floor(self, bh: int, ceil_y: int) -> int:
@@ -4002,6 +4429,8 @@ class CinemaPlayerWidget(QFrame):
                 mp.bufferProgressChanged.connect(self._on_buffer_progress)
             if hasattr(mp, "metaDataChanged"):
                 mp.metaDataChanged.connect(self._refresh_media_info)
+            if hasattr(mp, "tracksChanged"):
+                mp.tracksChanged.connect(self._on_tracks_changed)
             self._mp = mp
             self._audio_out = ao
             try:
@@ -4029,6 +4458,168 @@ class CinemaPlayerWidget(QFrame):
             self._mp = None
             self._audio_out = None
             return None
+
+    def is_software_decode_active(self) -> bool:
+        return bool(self._sw_decode_active)
+
+    def software_decode_state(self) -> dict[str, object]:
+        return {
+            "active": bool(self._sw_decode_active),
+            "retried": bool(self._sw_decode_retried),
+            "retry_count": int(self._sw_decode_retry_count),
+            "reason": str(self._sw_decode_reason),
+        }
+
+    def _enable_software_decode_env(self) -> None:
+        key = "QT_FFMPEG_DECODING_HW_DEVICE_TYPES"
+        if self._saved_hw_decode_env is None:
+            self._saved_hw_decode_env = (key in os.environ, os.environ.get(key, ""))
+        os.environ[key] = ""
+
+    def _restore_software_decode_env(self) -> None:
+        saved, self._saved_hw_decode_env = self._saved_hw_decode_env, None
+        if saved is None:
+            return
+        was_present, orig_val = saved
+        key = "QT_FFMPEG_DECODING_HW_DEVICE_TYPES"
+        if was_present:
+            os.environ[key] = orig_val
+        else:
+            os.environ.pop(key, None)
+
+    def _rebuild_media_player_for_sw_decode(self):
+        """Recreate real QMediaPlayer under CPU software decoding without reparenting QVideoWidget."""
+        cur_mp = self._mp
+        if cur_mp is None or not _qt_valid(cur_mp):
+            return self._ensure_player()
+        from ..audio_routing import follow_default_audio_output, unfollow_default_audio_output
+        from ..music_player import multimedia
+
+        mm = multimedia()
+        if mm is None:
+            return cur_mp
+        QMediaPlayer, QAudioOutput = mm
+        if not isinstance(cur_mp, QMediaPlayer):
+            return cur_mp
+
+        self._disconnect_media_player_signals()
+        old_ao = self._audio_out
+        try:
+            cur_mp.stop()
+            cur_mp.setSource(QUrl())
+        except Exception as exc:
+            _diag_log("E_SW_DECODE_REBUILD", exc, warn=False)
+        if old_ao is not None and _qt_valid(old_ao):
+            try:
+                unfollow_default_audio_output(old_ao)
+            except Exception:
+                pass
+        try:
+            cur_mp.deleteLater()
+        except RuntimeError:
+            pass
+        if old_ao is not None and _qt_valid(old_ao):
+            try:
+                old_ao.deleteLater()
+            except RuntimeError:
+                pass
+
+        try:
+            mp = QMediaPlayer(self)
+            ao = QAudioOutput(self)
+            ao.setVolume(self.vol_slider.value() / 100.0)
+            ao.setMuted(bool(self.mute_btn.isChecked()))
+            mp.setAudioOutput(ao)
+            follow_default_audio_output(ao, player=mp)
+            mp.positionChanged.connect(self._on_pos)
+            mp.durationChanged.connect(self._on_dur)
+            mp.playbackStateChanged.connect(self._on_state)
+            mp.mediaStatusChanged.connect(self._on_media_status)
+            mp.errorOccurred.connect(self._on_error)
+            if hasattr(mp, "seekableChanged"):
+                mp.seekableChanged.connect(self._on_seekable_changed)
+            if hasattr(mp, "bufferProgressChanged"):
+                mp.bufferProgressChanged.connect(self._on_buffer_progress)
+            if hasattr(mp, "metaDataChanged"):
+                mp.metaDataChanged.connect(self._refresh_media_info)
+            if hasattr(mp, "tracksChanged"):
+                mp.tracksChanged.connect(self._on_tracks_changed)
+            self._mp = mp
+            self._audio_out = ao
+            if self._video_widget is not None and _qt_valid(self._video_widget):
+                mp.setVideoOutput(self._video_widget)
+                self._apply_aspect_mode()
+            if self._frame_transform.active:
+                self._frame_transform.sync()
+            return mp
+        except Exception as exc:
+            _diag_log("E_SW_DECODE_REBUILD", exc)
+            self._mp = None
+            self._audio_out = None
+            return None
+
+    def _attempt_software_decode_retry(self, *, reason: str, resume_ms: int = 0) -> bool:
+        """Bounded single-attempt automatic fallback to CPU software decoding on HW/exotic codec errors."""
+        if (
+            self._shut
+            or not _qt_valid(self)
+            or self._sw_decode_retried
+            or self._user_paused_or_stopped
+            or self._cur_episode is None
+            or self._mp is None
+        ):
+            return False
+        target_url = str(self._cur_proxy_url or getattr(self._cur_episode, "url", "") or "").strip()
+        if not target_url:
+            return False
+
+        self._sw_decode_retried = True
+        self._sw_decode_active = True
+        self._sw_decode_retry_count += 1
+        self._sw_decode_reason = str(reason or "hardware decode failed").strip()
+        self._last_diag_code = "E_HW_DECODE_FALLBACK"
+        _diag_log("E_HW_DECODE_FALLBACK", f"reason={self._sw_decode_reason} resume_ms={resume_ms}")
+
+        self._enable_software_decode_env()
+        mp = self._rebuild_media_player_for_sw_decode()
+        if mp is None or not _qt_valid(mp):
+            return False
+
+        saved = 0 if self._live_mode else max(0, int(resume_ms or 0))
+        if not self._live_mode:
+            self._dur_ms = 0
+            self._intro_applied = False
+            self._cancel_auto_seek()
+            self._pending_seek_ms = saved
+            self._auto_failover_seeking = saved > 0
+            self._last_valid_pos_ms = saved
+
+        self._load_watchdog.stop()
+        self._buffer_stall_timer.stop()
+        self._is_buffering_state = False
+        try:
+            mp.stop()
+            mp.setSource(QUrl())
+            mp.setSource(QUrl(target_url))
+            if hasattr(mp, "setPlaybackRate"):
+                try:
+                    mp.setPlaybackRate(1.0 if self._live_mode else self._RATES[self._rate_idx])
+                except Exception:
+                    pass
+            mp.play()
+        except Exception as exc:
+            _diag_log("E_SW_DECODE_RETRY", exc)
+            return False
+
+        self._load_watchdog.start(self._effective_load_timeout_ms(_is_retry=True))
+        self._stall_since = time.monotonic()
+        self._last_stall_pos = saved
+        self._stall_timer.start(1000 if self._live_mode else self._vod_stall_poll_interval_ms())
+        self.state_badge.setText("软解兼容")
+        self.show_osd("硬件解码失败，已切换软件解码重试", duration_ms=2200)
+        self.status_message.emit("硬件解码失败，已自动切换软件解码重试（E_HW_DECODE_FALLBACK）")
+        self.software_decode_fallback_triggered.emit(self._sw_decode_reason, saved)
+        return True
 
     def _begin_temp_boost(self) -> None:
         if self._mp is None or not self.is_playing():
@@ -4797,17 +5388,130 @@ class CinemaPlayerWidget(QFrame):
         self.status_message.emit(f"缩略图已导出：{out_path}")
         return str(out_path)
 
-    def prewarm_next_episode(self, ep_url: str, *, headers: dict[str, str] | None = None) -> str:
-        """Background-prewarm the next episode's manifest + first 2 TS segments for 0s autoplay transition."""
-        u = str(ep_url or "").strip()
-        if not u or self._shut:
-            return ""
+    @property
+    def prefetch_generation(self) -> int:
         with self._prewarm_lock:
-            if self._prewarmed_next[0] == u and self._prewarmed_next[1]:
-                return self._prewarmed_next[1]
+            return int(self._prefetch_gen)
+
+    def prewarmed_next_info(self) -> dict[str, object]:
+        with self._prewarm_lock:
+            ep_u, p_u = self._prewarmed_next
+            gen, ts = self._prewarmed_next_meta
+            return {
+                "episode_url": ep_u,
+                "proxy_url": p_u,
+                "episode_name": self._prefetch_ep_name,
+                "target_url": self._prefetch_target_url,
+                "generation": int(self._prefetch_gen),
+                "cached_generation": int(gen),
+                "created_at": float(ts),
+                "inflight": bool(self._prefetch_inflight),
+            }
+
+    def _effective_episode_end_ms(self) -> int:
+        if self._live_mode or self._dur_ms <= 0:
+            return 0
+        outro_ms = int(self._skip_outro_sec) * 1000
+        intro_ms = int(self._skip_intro_sec) * 1000
+        if outro_ms > 0 and self._dur_ms > outro_ms + max(5_000, intro_ms):
+            return self._dur_ms - outro_ms
+        return self._dur_ms
+
+    def cancel_next_episode_prefetch(self, *, reset_emitted: bool = True) -> int:
+        """Invalidate pending/cached next-episode prefetch via generation token & release proxy session."""
+        with self._prewarm_lock:
+            self._prefetch_gen += 1
+            new_gen = self._prefetch_gen
+            stale_url = self._prewarmed_next[1]
+            fut = self._prefetch_future
+            self._prefetch_future = None
+            self._prewarmed_next = ("", "")
+            self._prewarmed_next_meta = (0, 0.0)
+            self._prefetch_target_url = ""
+            self._prefetch_ep_name = ""
+            self._prefetch_inflight.clear()
+        if reset_emitted:
+            self._prewarm_next_emitted = False
+            if not self._shut and _qt_valid(self) and hasattr(self, "_next_banner") and _qt_valid(self._next_banner):
+                self._next_banner.hide()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        if stale_url:
+            self._cancel_proxy_stream(stale_url)
+        return new_gen
+
+    def _on_prefetch_ready_ui(self, ep_url: str, proxy_url: str) -> None:
+        if self._shut or not _qt_valid(self) or self._live_mode or not proxy_url:
+            return
+        with self._prewarm_lock:
+            cur_ep_u, cur_p_u = self._prewarmed_next
+            ep_name = self._prefetch_ep_name
+        if cur_ep_u != ep_url or cur_p_u != proxy_url:
+            return
+        if self._auto_next and self._sleep_timer.mode != "end" and ep_name:
+            self._next_banner_lbl.setText(f"片尾将连播「{ep_name}」（已预热）")
+            self._next_banner.show()
+
+    def prewarm_next_episode(
+        self,
+        ep_url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        background: bool = True,
+        episode_name: str = "",
+    ) -> str:
+        """Low-priority background prefetch of next episode's M3U8 manifest & proxy session with generation cancellation."""
+        u = str(ep_url or "").strip()
+        if not u or self._shut or u.lower().startswith("file:"):
+            return ""
+        now = time.monotonic()
+        stale_to_cancel = ""
+        old_fut = None
+        with self._prewarm_lock:
+            cur_ep_u, cur_p_u = self._prewarmed_next
+            _meta_gen, meta_ts = self._prewarmed_next_meta
+            if (
+                cur_ep_u == u
+                and cur_p_u
+                and (meta_ts <= 0.0 or (now - meta_ts) < NEXT_EPISODE_PREFETCH_TTL_S)
+            ):
+                if episode_name and not self._prefetch_ep_name:
+                    self._prefetch_ep_name = str(episode_name)
+                return cur_p_u
+            if u in self._prefetch_inflight and self._prefetch_target_url == u:
+                if episode_name and not self._prefetch_ep_name:
+                    self._prefetch_ep_name = str(episode_name)
+                return ""
+            if cur_p_u and cur_ep_u != u:
+                stale_to_cancel = cur_p_u
+                self._prewarmed_next = ("", "")
+                self._prewarmed_next_meta = (0, 0.0)
+            if self._prefetch_target_url and self._prefetch_target_url != u:
+                old_fut = self._prefetch_future
+                self._prefetch_future = None
+            self._prefetch_gen += 1
+            gen = self._prefetch_gen
+            self._prefetch_target_url = u
+            self._prefetch_ep_name = str(episode_name or self._prefetch_ep_name or "")
+            self._prefetch_inflight.add(u)
+
+        if old_fut is not None:
+            try:
+                old_fut.cancel()
+            except Exception:
+                pass
+        if stale_to_cancel:
+            self._cancel_proxy_stream(stale_to_cancel)
+
         proxy_addr = None
         trusted_proxy = None
-        if self._live_mode:
+        is_live = bool(self._live_mode)
+        filter_ads = bool(self._filter_ads)
+        hdrs_copy = dict(headers) if headers else None
+        if is_live:
             trusted_proxy = self._live_proxy
         elif self._host is not None and hasattr(self._host, "s"):
             try:
@@ -4815,13 +5519,106 @@ class CinemaPlayerWidget(QFrame):
             except Exception as exc:
                 _diag_log("E_PREWARM_PROXY", exc, warn=False)
                 proxy_addr = None
-        purl = self._proxy.prewarm_next_stream(
-            u, headers=headers, proxy=proxy_addr, filter_ads=self._filter_ads, ad_strip=self._filter_ads,
-            public_only=self._live_mode, trusted_proxy=trusted_proxy,
+
+        result_box: list[str] = [""]
+
+        def _bg_prewarm() -> None:
+            if background:
+                _lower_current_thread_priority()
+            created_purl = ""
+            stale_old = ""
+            accepted = False
+            try:
+                with self._prewarm_lock:
+                    if self._shut or gen != self._prefetch_gen:
+                        return
+                created_purl = self._proxy.prewarm_next_stream(
+                    u,
+                    headers=hdrs_copy,
+                    proxy=proxy_addr,
+                    filter_ads=filter_ads,
+                    ad_strip=filter_ads,
+                    public_only=is_live,
+                    trusted_proxy=trusted_proxy,
+                )
+                with self._prewarm_lock:
+                    if self._shut or gen != self._prefetch_gen or not created_purl:
+                        return
+                    prev_p = self._prewarmed_next[1]
+                    if prev_p and prev_p != created_purl:
+                        stale_old = prev_p
+                    self._prewarmed_next = (u, created_purl)
+                    self._prewarmed_next_meta = (gen, time.monotonic())
+                    result_box[0] = created_purl
+                    accepted = True
+            except Exception as exc:
+                _diag_log("E_PREWARM_BG", exc, warn=False)
+            finally:
+                with self._prewarm_lock:
+                    self._prefetch_inflight.discard(u)
+                    if not accepted and self._prefetch_target_url == u and gen == self._prefetch_gen:
+                        self._prefetch_target_url = ""
+                if not accepted and created_purl:
+                    self._cancel_proxy_stream(created_purl)
+                if stale_old:
+                    self._cancel_proxy_stream(stale_old)
+                if accepted and created_purl and not self._shut and _qt_valid(self):
+                    try:
+                        self.next_episode_prefetched.emit(u, created_purl)
+                    except RuntimeError:
+                        pass
+
+        if not background:
+            _bg_prewarm()
+            return result_box[0]
+
+        pool = getattr(self._proxy, "_prefetch_pool", None)
+        if pool is not None:
+            try:
+                fut = pool.submit(_bg_prewarm)
+                with self._prewarm_lock:
+                    if gen == self._prefetch_gen:
+                        self._prefetch_future = fut
+                return result_box[0]
+            except RuntimeError:
+                pass
+        th = threading.Thread(target=_bg_prewarm, name="cozone-ep-prefetch", daemon=True)
+        th.start()
+        return result_box[0]
+
+    def prefetch_next_episode(self, *, background: bool = True) -> str:
+        """Prefetch the next episode on the current route in the background."""
+        if self._live_mode or self._shut:
+            return ""
+        next_ep = self._find_next_episode_on_current_route()
+        if next_ep is None or not next_ep.url:
+            return ""
+        self.show_next_episode_banner(next_ep.name)
+        return self.prewarm_next_episode(
+            next_ep.url,
+            headers=self._cur_headers,
+            background=background,
+            episode_name=next_ep.name,
         )
+
+    def _maybe_schedule_self_next_prefetch(self) -> None:
+        if self._live_mode or self._shut or not self._auto_next or self._sleep_timer.mode == "end":
+            return
+        next_ep = self._find_next_episode_on_current_route()
+        if next_ep is None or not next_ep.url or next_ep.url.lower().startswith("file:"):
+            return
         with self._prewarm_lock:
-            self._prewarmed_next = (u, purl)
-        return purl
+            if self._prefetch_target_url == next_ep.url or self._prewarmed_next[0] == next_ep.url:
+                if next_ep.name and not self._prefetch_ep_name:
+                    self._prefetch_ep_name = next_ep.name
+                return
+        self.show_next_episode_banner(next_ep.name)
+        self.prewarm_next_episode(
+            next_ep.url,
+            headers=self._cur_headers,
+            background=True,
+            episode_name=next_ep.name,
+        )
 
     def prewarm_live_channel(self, url: str, *, headers: dict[str, str] | None = None) -> str:
         """Background-prewarm a live channel's manifest + edge segments off the GUI thread (TTL 18s)."""
@@ -5064,6 +5861,11 @@ class CinemaPlayerWidget(QFrame):
                 self._auto_failover_seeking = False
             self._mid_retries = 0
             self._remux_retried = False
+            self._sw_decode_retried = False
+            self._sw_decode_active = False
+            self._sw_decode_reason = ""
+            self._active_embedded_audio_idx = -1
+            self._active_embedded_sub_idx = -1
             self._cancel_ext_sub_worker()
             if self._ext_sub_tracks:
                 self._ext_sub_tracks.clear()
@@ -5162,31 +5964,65 @@ class CinemaPlayerWidget(QFrame):
 
         # Local cached MP4 fast-path: bypass HTTP proxy completely for 0ms local playback
         pool_reused = False
+        stale_prewarm_url = ""
+        stale_prewarm_fut = None
         if not self._live_mode and str(episode.url or "").lower().startswith("file:"):
             with self._prewarm_lock:
+                self._prefetch_gen += 1
+                stale_prewarm_url = self._prewarmed_next[1]
+                stale_prewarm_fut = self._prefetch_future
+                self._prefetch_future = None
                 self._prewarmed_next = ("", "")
+                self._prewarmed_next_meta = (0, 0.0)
+                self._prefetch_target_url = ""
+                self._prefetch_ep_name = ""
+                self._prefetch_inflight.clear()
             self._cur_proxy_url = episode.url
         else:
+            now_mono = time.monotonic()
             with self._prewarm_lock:
                 if not _is_retry and self._live_mode:
                     pool_key = (episode.url, str(trusted_proxy or ""))
                     pooled = self._prewarmed_pool.pop(pool_key, None)
                     if pooled is not None:
-                        if (time.monotonic() - pooled[1]) < 18.0 and pooled[0]:
+                        if (now_mono - pooled[1]) < 18.0 and pooled[0]:
                             self._cur_proxy_url = pooled[0]
                             if self._prewarmed_next[0] == episode.url:
                                 self._prewarmed_next = ("", "")
+                                self._prewarmed_next_meta = (0, 0.0)
                             pool_reused = True
                         elif self._prewarmed_next[0] == episode.url:
+                            stale_prewarm_url = self._prewarmed_next[1]
                             self._prewarmed_next = ("", "")
+                            self._prewarmed_next_meta = (0, 0.0)
                 if not pool_reused:
-                    # Reuse prewarmed proxy stream if this episode was pre-fetched in background!
-                    if not _is_retry and self._prewarmed_next[0] == episode.url and self._prewarmed_next[1]:
-                        self._cur_proxy_url = self._prewarmed_next[1]
+                    # Reuse prewarmed proxy stream if this episode was pre-fetched and still fresh!
+                    pw_ep_u, pw_proxy_u = self._prewarmed_next
+                    _pw_gen, pw_ts = self._prewarmed_next_meta
+                    pw_fresh = pw_ts <= 0.0 or (now_mono - pw_ts) < NEXT_EPISODE_PREFETCH_TTL_S
+                    if not _is_retry and pw_ep_u == episode.url and pw_proxy_u and pw_fresh:
+                        self._cur_proxy_url = pw_proxy_u
                         self._prewarmed_next = ("", "")
+                        self._prewarmed_next_meta = (0, 0.0)
                         pool_reused = True
                     else:
+                        if pw_proxy_u:
+                            stale_prewarm_url = pw_proxy_u
                         self._prewarmed_next = ("", "")
+                        self._prewarmed_next_meta = (0, 0.0)
+                self._prefetch_gen += 1
+                stale_prewarm_fut = self._prefetch_future
+                self._prefetch_future = None
+                self._prefetch_target_url = ""
+                self._prefetch_ep_name = ""
+                self._prefetch_inflight.clear()
+            if stale_prewarm_fut is not None:
+                try:
+                    stale_prewarm_fut.cancel()
+                except Exception:
+                    pass
+            if stale_prewarm_url and stale_prewarm_url != self._cur_proxy_url:
+                self._cancel_proxy_stream(stale_prewarm_url)
             if not pool_reused:
                 try:
                     self._cur_proxy_url = self._proxy.register_stream(
@@ -5213,6 +6049,13 @@ class CinemaPlayerWidget(QFrame):
                     self._stage_stack.setCurrentWidget(self._placeholder)
                     self.status_message.emit(f"当前频道地址不受支持：{exc}")
                     return False
+        if stale_prewarm_fut is not None and str(episode.url or "").lower().startswith("file:"):
+            try:
+                stale_prewarm_fut.cancel()
+            except Exception:
+                pass
+        if stale_prewarm_url and str(episode.url or "").lower().startswith("file:"):
+            self._cancel_proxy_stream(stale_prewarm_url)
 
         if self._live_mode:
             self._base_live_proxy_url = self._cur_proxy_url
@@ -5283,6 +6126,12 @@ class CinemaPlayerWidget(QFrame):
         self._auto_failover_seeking = False
         self._tried_failover_routes.clear()
         self._tried_failover_route_keys.clear()
+        self._sw_decode_retried = False
+        self._sw_decode_active = False
+        self._sw_decode_reason = ""
+        self._active_embedded_audio_idx = -1
+        self._active_embedded_sub_idx = -1
+        self.cancel_next_episode_prefetch(reset_emitted=True)
         self._cancel_auto_seek()
         self._save_timer.stop()
         self._disarm_playback_watchdogs()
@@ -5595,6 +6444,17 @@ class CinemaPlayerWidget(QFrame):
         clamped = max(0, min(self._dur_ms, int(target_ms))) if self._dur_ms > 0 else max(0, int(target_ms))
         if not self._live_mode:
             self._last_valid_pos_ms = clamped
+            eff_end_ms = self._effective_episode_end_ms()
+            if (
+                self._prewarm_next_emitted
+                or self._prefetch_target_url
+                or self._prewarmed_next[1]
+            ) and (
+                eff_end_ms <= 0
+                or (eff_end_ms - clamped) > NEXT_EPISODE_PREFETCH_WINDOW_MS
+                or clamped <= 1000
+            ):
+                self.cancel_next_episode_prefetch(reset_emitted=True)
         self._seek_hold_until = time.monotonic() + 0.65
         self._last_stall_pos = clamped
         self._stall_since = time.monotonic()
@@ -5732,7 +6592,11 @@ class CinemaPlayerWidget(QFrame):
         if self._live_mode or self._sleep_timer.mode == "end":
             return
         if self._auto_next and next_ep_name:
-            self._next_banner_lbl.setText(f"片尾将连播「{next_ep_name}」")
+            with self._prewarm_lock:
+                self._prefetch_ep_name = str(next_ep_name)
+                warm_ready = bool(self._prewarmed_next[1])
+            suffix = "（已预热）" if warm_ready else ""
+            self._next_banner_lbl.setText(f"片尾将连播「{next_ep_name}」{suffix}")
             self._next_banner.show()
 
     def show_friendly_error(self, title: str, detail: str = "", *, no_routes: bool = False) -> None:
@@ -5809,17 +6673,7 @@ class CinemaPlayerWidget(QFrame):
         if now - self._last_hud_refresh >= 2.0 and (self._live_mode or self._dur_ms > 0):
             self._last_hud_refresh = now
             self._refresh_media_info()
-        # Seamless autoplay prewarm: 45s before episode end, prewarm next episode's manifest + first 2 TS chunks!
-        if (
-            not self._live_mode
-            and self._auto_next
-            and not self._prewarm_next_emitted
-            and self._dur_ms > 120_000
-            and pos_i >= self._dur_ms - 45_000
-        ):
-            self._prewarm_next_emitted = True
-            self.prewarm_next_requested.emit()
-        # Skip outro automation
+        # Skip outro automation (checked before prefetch so hitting outro directly advances cleanly)
         outro_ms = int(self._skip_outro_sec) * 1000
         intro_ms = int(self._skip_intro_sec) * 1000
         if (
@@ -5833,6 +6687,24 @@ class CinemaPlayerWidget(QFrame):
         ):
             self._outro_triggered = True
             self._advance_to_next_episode_or_emit(from_outro=True)
+            return
+        # Low-priority background next-episode prefetch when remaining <= 45s to episode end or outro threshold
+        eff_end_ms = self._effective_episode_end_ms()
+        if (
+            not self._live_mode
+            and self._auto_next
+            and self._sleep_timer.mode != "end"
+            and not self._user_paused_or_stopped
+            and not self._resume_unfinished()
+            and not self._auto_seek_kind
+            and not self._prewarm_next_emitted
+            and eff_end_ms > 0
+            and pos_i > 0
+            and (eff_end_ms - pos_i) <= NEXT_EPISODE_PREFETCH_WINDOW_MS
+        ):
+            self._prewarm_next_emitted = True
+            self.prewarm_next_requested.emit()
+            self._maybe_schedule_self_next_prefetch()
 
     def _advance_to_next_episode_or_emit(self, *, from_outro: bool = False) -> None:
         self._emit_progress()
@@ -6183,6 +7055,14 @@ class CinemaPlayerWidget(QFrame):
         if self._live_mode and not self._accept_live_callbacks:
             return
         saved_pos = 0 if self._live_mode else self._vod_failover_pos_ms()
+        if (
+            not self._sw_decode_retried
+            and self._cur_episode is not None
+            and self._mp is not None
+            and is_hw_decode_failure(_err, str(err_str or ""), codec_hint=self._video_codec_hint)
+        ):
+            if self._attempt_software_decode_retry(reason=str(err_str or ""), resume_ms=saved_pos):
+                return
         if not self._live_mode:
             self._last_valid_pos_ms = saved_pos
             if self._execute_seamless_route_failover(str(err_str or "线路加载失败"), saved_pos):
@@ -6400,6 +7280,7 @@ class CinemaPlayerWidget(QFrame):
         self._auto_next = bool(checked)
         if not checked:
             self._next_banner.hide()
+            self.cancel_next_episode_prefetch(reset_emitted=True)
         self._save_toggle_prefs()
         self._emit_prefs()
         self.auto_next_changed.emit(self._auto_next)
@@ -6493,6 +7374,7 @@ class CinemaPlayerWidget(QFrame):
                 ("seekableChanged", self._on_seekable_changed),
                 ("bufferProgressChanged", self._on_buffer_progress),
                 ("metaDataChanged", self._refresh_media_info),
+                ("tracksChanged", self._on_tracks_changed),
             ):
                 sig = getattr(mp, sig_name, None)
                 if sig is not None:
@@ -6572,12 +7454,24 @@ class CinemaPlayerWidget(QFrame):
                     overlay.shutdown()
                 except RuntimeError:
                     pass
+        self.cancel_next_episode_prefetch(reset_emitted=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            try:
+                self.next_episode_prefetched.disconnect(self._on_prefetch_ready_ui)
+            except (RuntimeError, TypeError):
+                pass
         with self._prewarm_lock:
             self._prewarmed_pool.clear()
             self._prewarm_inflight.clear()
             self._prewarmed_next = ("", "")
+            self._prewarmed_next_meta = (0, 0.0)
+            self._prefetch_target_url = ""
+            self._prefetch_ep_name = ""
+            self._prefetch_inflight.clear()
         if _qt_valid(self):
             self.stop_playback()
+        self._restore_software_decode_env()
         if self._audio_out is not None and _qt_valid(self._audio_out):
             from ..audio_routing import unfollow_default_audio_output
 

@@ -30,7 +30,15 @@ from ...core import settings as _settings
 from ..viewer_media import UI_STATE_FILE
 from .cinema_player import CinemaPlayerWidget, _is_text_entry_widget
 from .motion import attach_window_frame_clock
-from .player_tools import SKIP_MAX_SEC, SKIP_MIN_SEC, atomic_write_text, clamp_skip_seconds
+from .player_tools import (
+    SKIP_MAX_SEC,
+    SKIP_MIN_SEC,
+    atomic_write_text,
+    clamp_rect_to_available_screens,
+    clamp_skip_seconds,
+    clamp_widget_to_available_screens,
+    sanitize_window_geometry_payload,
+)
 from .theme import studio_theme
 from .widgets import StudioCard, ToastBanner, _bind_theme_changed, apply_studio_chrome
 
@@ -61,63 +69,17 @@ def clamp_to_available_screen(
     screens=None,
     primary_screen=None,
     min_size: QSize = MIN_SIZE,
+    saved_dpr: float | None = None,
 ) -> QRect:
     """Clamp a window geometry rectangle cleanly inside a visible screen's ``availableGeometry()``."""
-    live_screens = list(screens) if screens is not None else list(QGuiApplication.screens() or ())
-    prim = primary_screen if primary_screen is not None else QApplication.primaryScreen()
-    geos: list[QRect] = []
-    for scr in live_screens:
-        if scr is None:
-            continue
-        try:
-            g = scr.availableGeometry()
-        except Exception:
-            continue
-        if g.isValid() and g.width() > 0 and g.height() > 0:
-            geos.append(QRect(g))
-    prim_geo: QRect | None = None
-    if prim is not None:
-        try:
-            pg = prim.availableGeometry()
-            if pg.isValid() and pg.width() > 0 and pg.height() > 0:
-                prim_geo = QRect(pg)
-        except Exception:
-            prim_geo = None
-    if not geos and prim_geo is not None:
-        geos.append(prim_geo)
-    if not geos:
-        return QRect(rect)
-
-    src = QRect(rect)
-    target_geo: QRect | None = None
-    best_area = 0
-    if src.isValid():
-        for g in geos:
-            inter = src.intersected(g)
-            area = max(0, inter.width()) * max(0, inter.height())
-            if area > best_area:
-                best_area = area
-                target_geo = g
-    if target_geo is None:
-        target_geo = prim_geo if prim_geo is not None else geos[0]
-
-    min_w = min(min_size.width(), target_geo.width())
-    min_h = min(min_size.height(), target_geo.height())
-    raw_w = int(src.width()) if src.isValid() and src.width() > 0 else DEFAULT_SIZE.width()
-    raw_h = int(src.height()) if src.isValid() and src.height() > 0 else DEFAULT_SIZE.height()
-    w = max(min_w, min(raw_w, target_geo.width()))
-    h = max(min_h, min(raw_h, target_geo.height()))
-    max_x = target_geo.left() + max(0, target_geo.width() - w)
-    max_y = target_geo.top() + max(0, target_geo.height() - h)
-    if best_area <= 0 and src.isValid() and not target_geo.contains(src.center()):
-        out = QRect(0, 0, w, h)
-        out.moveCenter(target_geo.center())
-        x = max(target_geo.left(), min(out.left(), max_x))
-        y = max(target_geo.top(), min(out.top(), max_y))
-    else:
-        x = max(target_geo.left(), min(int(src.left()) if src.isValid() else target_geo.left(), max_x))
-        y = max(target_geo.top(), min(int(src.top()) if src.isValid() else target_geo.top(), max_y))
-    return QRect(x, y, w, h)
+    return clamp_rect_to_available_screens(
+        rect,
+        screens=screens,
+        primary_screen=primary_screen,
+        min_size=min_size,
+        default_size=DEFAULT_SIZE,
+        saved_dpr=saved_dpr,
+    )
 
 
 def clamp_geometry_to_screen(
@@ -125,6 +87,7 @@ def clamp_geometry_to_screen(
     screen,
     *,
     min_size: QSize = MIN_SIZE,
+    saved_dpr: float | None = None,
 ) -> QRect:
     """Clamp a window geometry rectangle cleanly inside ``screen.availableGeometry()``."""
     if screen is None:
@@ -134,6 +97,7 @@ def clamp_geometry_to_screen(
         screens=[screen],
         primary_screen=screen,
         min_size=min_size,
+        saved_dpr=saved_dpr,
     )
 
 
@@ -180,6 +144,8 @@ class CinemaPlayerWindow(QWidget):
         self._drawer_open = False
         self._progress_store = None
         self._syncing_skip_spins = False
+        self._screen_signals_bound = False
+        self._tracked_screen = None
 
         attach_window_frame_clock(self, getattr(host_obj, "s", None))
 
@@ -348,6 +314,7 @@ class CinemaPlayerWindow(QWidget):
         self.apply_theme()
         apply_studio_chrome(self, animate=False)
         self._load_window_state()
+        self._bind_screen_signals()
         self._init_done = True
 
     # ------------------------------------------------------------------ state & geometry
@@ -361,32 +328,111 @@ class CinemaPlayerWindow(QWidget):
     def _window_state_path(self) -> Path:
         return Path(self._effective_base_dir()) / WINDOW_STATE_FILE
 
+    def _bind_screen_signals(self) -> None:
+        app = QGuiApplication.instance()
+        if app is not None and not self._screen_signals_bound:
+            self._screen_signals_bound = True
+            for sig_name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
+                sig = getattr(app, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.connect(self._on_screens_changed)
+                    except (RuntimeError, TypeError):
+                        pass
+        self._rebind_tracked_screen()
+
+    def _rebind_tracked_screen(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        new_scr = self.screen() if hasattr(self, "screen") else None
+        if new_scr is None:
+            new_scr = QApplication.primaryScreen()
+        if new_scr is self._tracked_screen:
+            return
+        self._unbind_tracked_screen()
+        if new_scr is not None and _qt_valid(new_scr):
+            self._tracked_screen = new_scr
+            for sig_name in ("availableGeometryChanged", "logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
+                sig = getattr(new_scr, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.connect(self._on_screens_changed)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def _unbind_tracked_screen(self) -> None:
+        scr, self._tracked_screen = self._tracked_screen, None
+        if scr is not None and _qt_valid(scr):
+            for sig_name in ("availableGeometryChanged", "logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
+                sig = getattr(scr, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self._on_screens_changed)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def _unbind_screen_signals(self) -> None:
+        self._unbind_tracked_screen()
+        if self._screen_signals_bound:
+            self._screen_signals_bound = False
+            app = QGuiApplication.instance()
+            if app is not None and _qt_valid(app):
+                for sig_name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
+                    sig = getattr(app, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect(self._on_screens_changed)
+                        except (RuntimeError, TypeError):
+                            pass
+
+    def _on_screens_changed(self, *_args) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self._rebind_tracked_screen()
+        if self._fullscreen or self.isFullScreen() or self.isMinimized():
+            return
+        if self._placed or self.isVisible():
+            self.clamp_to_available_screen()
+
     def clamp_to_available_screen(
         self,
         *,
         screens=None,
         primary_screen=None,
         rect: QRect | None = None,
+        saved_dpr: float | None = None,
     ) -> QRect:
         """Clamp window size and position safely inside an available screen's geometry."""
         if not _qt_valid(self):
             return QRect()
         target_rect = QRect(rect) if rect is not None else QRect(self.geometry())
         prim = primary_screen if primary_screen is not None else self._target_screen(target_rect)
-        clamped = clamp_to_available_screen(
-            target_rect,
+        apply_geo = not self._fullscreen and not self.isFullScreen() and not self.isMinimized()
+        clamped = clamp_widget_to_available_screens(
+            self,
             screens=screens,
             primary_screen=prim,
+            rect=target_rect,
             min_size=MIN_SIZE,
+            default_size=DEFAULT_SIZE,
+            saved_dpr=saved_dpr,
+            apply_geometry=apply_geo,
         )
-        if not self._fullscreen and not self.isFullScreen() and not self.isMinimized():
-            eff_min_w = min(MIN_SIZE.width(), max(1, clamped.width()))
-            eff_min_h = min(MIN_SIZE.height(), max(1, clamped.height()))
-            if self.minimumWidth() != eff_min_w or self.minimumHeight() != eff_min_h:
-                self.setMinimumSize(eff_min_w, eff_min_h)
-            if clamped != self.geometry():
-                self.setGeometry(clamped)
+        if apply_geo and not self.isMaximized() and clamped.isValid():
+            self._normal_geometry = QRect(clamped)
         return clamped
+
+    def prefetch_next_episode(self, *, background: bool = True) -> str:
+        """Trigger low-priority background prefetch for the next episode on the current route."""
+        if self._shut or not _qt_valid(self) or not hasattr(self, "player") or not _qt_valid(self.player):
+            return ""
+        return self.player.prefetch_next_episode(background=background)
+
+    def cancel_next_episode_prefetch(self) -> int:
+        """Cancel any pending or cached next-episode prefetch and release its proxy session."""
+        if not hasattr(self, "player") or not _qt_valid(self.player):
+            return 0
+        return self.player.cancel_next_episode_prefetch(reset_emitted=True)
 
     def _ensure_progress_store(self):
         if self._progress_store is None:
@@ -509,17 +555,14 @@ class CinemaPlayerWindow(QWidget):
             fp = self._window_state_path()
             if fp.is_file():
                 data = json.loads(fp.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    w = int(data.get("width") or 0)
-                    h = int(data.get("height") or 0)
-                    if w > 0 and h > 0:
-                        raw_rect = QRect(int(data.get("x") or 0), int(data.get("y") or 0), w, h)
-                        clamped = self.clamp_to_available_screen(rect=raw_rect)
-                        self._normal_geometry = QRect(clamped)
-                        self._placed = True
-                        loaded_geo = True
-                    if "on_top" in data:
-                        loaded_ontop = bool(data.get("on_top"))
+                raw_rect, saved_dpr, parsed_ontop = sanitize_window_geometry_payload(data)
+                if raw_rect is not None:
+                    clamped = self.clamp_to_available_screen(rect=raw_rect, saved_dpr=saved_dpr)
+                    self._normal_geometry = QRect(clamped)
+                    self._placed = True
+                    loaded_geo = True
+                if parsed_ontop is not None:
+                    loaded_ontop = parsed_ontop
         except Exception:
             pass
         try:
@@ -539,12 +582,15 @@ class CinemaPlayerWindow(QWidget):
                 self._refresh_header_icons()
             if loaded_geo and self._normal_geometry is not None:
                 g = self._normal_geometry
+                scr = self._target_screen(g)
+                dpr = round(float(scr.devicePixelRatio()), 3) if scr is not None else 1.0
                 self._last_saved_state = {
                     "x": int(g.x()),
                     "y": int(g.y()),
                     "width": int(g.width()),
                     "height": int(g.height()),
                     "on_top": bool(self.on_top),
+                    "dpr": dpr,
                 }
         except Exception:
             pass
@@ -562,12 +608,15 @@ class CinemaPlayerWindow(QWidget):
                 rect = QRect(self._normal_geometry)
             else:
                 rect = QRect(self.geometry())
+            scr = self._target_screen(rect)
+            dpr = round(float(scr.devicePixelRatio()), 3) if scr is not None else 1.0
             payload: dict[str, object] = {
                 "x": int(rect.x()),
                 "y": int(rect.y()),
                 "width": int(rect.width()),
                 "height": int(rect.height()),
                 "on_top": bool(self.on_top),
+                "dpr": dpr,
             }
             fp = self._window_state_path()
             ini_fp = Path(self._effective_base_dir()) / UI_STATE_FILE
@@ -647,6 +696,7 @@ class CinemaPlayerWindow(QWidget):
         if self._fullscreen:
             self.set_fullscreen(False)
         if hasattr(self, "player") and _qt_valid(self.player):
+            self.player.cancel_next_episode_prefetch(reset_emitted=True)
             self.player.suspend_idle_timers(flush=True, remember_for_show=True)
         if not self.isHidden():
             self.hide()
@@ -928,6 +978,7 @@ class CinemaPlayerWindow(QWidget):
         if self._shut or not _qt_valid(self):
             return
         self._placed = True
+        self._rebind_tracked_screen()
         if not self._fullscreen and not self.isFullScreen() and not self.isMinimized():
             cur = self.geometry()
             live_screens = list(QGuiApplication.screens() or ())
@@ -1031,6 +1082,7 @@ class CinemaPlayerWindow(QWidget):
                 self.set_fullscreen(False)
             self._save_window_state()
             if hasattr(self, "player") and _qt_valid(self.player):
+                self.player.cancel_next_episode_prefetch(reset_emitted=True)
                 self.player.suspend_idle_timers(flush=False, remember_for_show=False)
             self.hide()
             event.accept()
@@ -1052,9 +1104,15 @@ class CinemaPlayerWindow(QWidget):
         if self._shut:
             return
         self._remove_key_filter()
+        self._unbind_screen_signals()
         self.flush_playback_progress()
         self._save_window_state()
         self.clear_toasts()
+        if hasattr(self, "player") and _qt_valid(self.player):
+            try:
+                self.player.cancel_next_episode_prefetch(reset_emitted=True)
+            except RuntimeError:
+                pass
         self._shut = True
         self._media_key_handler = None
         unbind = getattr(self, "_unbind_theme", None)
