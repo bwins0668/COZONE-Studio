@@ -8,8 +8,10 @@ Used by:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import marshal
 import os
 import re
 import shutil
@@ -87,6 +89,15 @@ _ALLOWED_BUNDLE_BIN_PATHS = frozenset(
 _FFMPEG_EXE_RE = re.compile(r"^ffmpeg(?:[-._].+)?\.exe$", re.IGNORECASE)
 _BARE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _REAL_FULL_ZIP_MIN_BYTES = 10 * 1024 * 1024
+_PYZ_MAGIC = b"PYZ\x00"
+_MACOS_ACTIVE_ASSET_RE = re.compile(
+    r"\b(?:COZONE-macos-[A-Za-z0-9._-]+\.dmg|SHA256SUMS-macos(?:-[A-Za-z0-9._-]+)?\.txt)\b",
+    re.IGNORECASE,
+)
+_MACOS_WORKFLOW_TEXT_RE = re.compile(
+    r"build_macos\.sh|COZONE-macos-|SHA256SUMS-macos",
+    re.IGNORECASE,
+)
 
 
 class ReleaseGateError(RuntimeError):
@@ -634,6 +645,15 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         ):
             if prev_114 in text:
                 raise ReleaseGateError(f"外测说明仍残留旧版 1.1.4 检查要求: {prev_114}")
+    if _version_tuple(ver) >= (1, 3, 0):
+        for prev_126 in (
+            "确认当前显示的版本号为 `1.2.6`",
+            '输出 JSON 中版本为 `"1.2.6"`',
+            "版本号（`1.2.6`）",
+            "COZONE-Setup-win64-v1.2.6.exe",
+        ):
+            if prev_126 in text:
+                raise ReleaseGateError(f"外测说明仍残留旧版 1.2.6 检查要求: {prev_126}")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),
@@ -649,6 +669,323 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         if theme not in text:
             raise ReleaseGateError(f"外测说明缺少四主题检查项: {theme}")
     check_forbidden_disclosure(text, "外测说明")
+
+
+def load_spec_retired_modules(
+    spec_path: Path | None = None,
+    *,
+    include_dead: bool = True,
+    include_dev: bool = False,
+) -> tuple[str, ...]:
+    """Load retired/excluded module prefixes from ``COZONE.spec`` via AST."""
+    spec = (spec_path or (REPO_ROOT / "COZONE.spec")).resolve()
+    if not spec.is_file():
+        raise ReleaseGateError(f"缺少打包配置文件: {spec}")
+    try:
+        tree = ast.parse(spec.read_text(encoding="utf-8-sig"), filename=str(spec))
+    except (OSError, SyntaxError) as exc:
+        raise ReleaseGateError(f"解析 {spec.name} 失败: {exc}") from exc
+
+    want_vars = ["RETIRED_UI_MODULES"]
+    if include_dead:
+        want_vars.append("DEAD_RUNTIME_MODULES")
+    if include_dev:
+        want_vars.append("DEV_TOOL_EXCLUDES")
+
+    found: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id in want_vars:
+                try:
+                    raw_val = ast.literal_eval(node.value)
+                except (ValueError, SyntaxError) as exc:
+                    raise ReleaseGateError(f"{spec.name} 中 {target.id} 不是常量元组: {exc}") from exc
+                if not isinstance(raw_val, (tuple, list)):
+                    raise ReleaseGateError(f"{spec.name} 中 {target.id} 必须为元组或列表")
+                found[target.id] = tuple(str(x).strip() for x in raw_val if str(x).strip())
+
+    if "RETIRED_UI_MODULES" not in found:
+        raise ReleaseGateError(f"{spec.name} 未定义 RETIRED_UI_MODULES")
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for var_name in want_vars:
+        for mod in found.get(var_name, ()):
+            if mod not in seen:
+                seen.add(mod)
+                ordered.append(mod)
+    return tuple(ordered)
+
+
+def _parse_pyz_toc_from_bytes(blob: bytes) -> set[str] | None:
+    """Extract module names from a raw PYZ archive or embedded ``PYZ\\x00`` stream."""
+    pos = blob.find(_PYZ_MAGIC)
+    while pos >= 0:
+        if pos + 12 <= len(blob):
+            toc_offset = struct.unpack("!i", blob[pos + 8 : pos + 12])[0]
+            toc_start = pos + toc_offset
+            if 12 <= toc_offset and toc_start < len(blob):
+                try:
+                    toc = marshal.loads(blob[toc_start:])
+                except (ValueError, EOFError, TypeError):
+                    toc = None
+                if isinstance(toc, dict) and all(isinstance(k, str) for k in toc):
+                    return set(toc.keys())
+                if isinstance(toc, (list, tuple)) and toc:
+                    names: set[str] = set()
+                    valid = True
+                    for item in toc:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[0], str):
+                            names.add(item[0])
+                        else:
+                            valid = False
+                            break
+                    if valid and names:
+                        return names
+        pos = blob.find(_PYZ_MAGIC, pos + 4)
+    return None
+
+
+def _extract_pyz_via_carchive(exe_path: Path) -> set[str] | None:
+    """Read embedded PYZ module TOC from a PyInstaller executable via ``CArchiveReader`` when available."""
+    try:
+        from PyInstaller.archive.readers import CArchiveReader
+    except ImportError:
+        return None
+    try:
+        archive = CArchiveReader(str(exe_path))
+        embedded = [name for name, entry in archive.toc.items() if entry[-1] in ("z", b"z")]
+        if not embedded:
+            return None
+        modules: set[str] = set()
+        for emb_name in embedded:
+            emb = archive.open_embedded_archive(emb_name)
+            toc = getattr(emb, "toc", None)
+            if isinstance(toc, dict):
+                modules.update(str(k) for k in toc.keys())
+        return modules if modules else None
+    except Exception:
+        return None
+
+
+def extract_pyz_module_names(target: Path) -> set[str]:
+    """Extract embedded PYZ module names from ``COZONE.exe``, a dist folder, a ``.pyz`` file, or a release ``.zip``."""
+    resolved = Path(target).resolve()
+    if resolved.is_dir():
+        cand = resolved / "COZONE.exe"
+        if not cand.is_file():
+            cand = resolved / "COZONE" / "COZONE.exe"
+        if not cand.is_file():
+            raise ReleaseGateError(f"目录内未找到 COZONE.exe，无法检查 PYZ 模块清单: {resolved}")
+        resolved = cand
+    if not resolved.is_file():
+        raise ReleaseGateError(f"PYZ 校验目标不存在: {resolved}")
+
+    if resolved.suffix.lower() == ".zip":
+        try:
+            with zipfile.ZipFile(resolved, "r") as zf:
+                exe_members = [
+                    n for n in zf.namelist()
+                    if os.path.basename(n.replace("\\", "/")).lower() == "cozone.exe"
+                ]
+                if not exe_members:
+                    raise ReleaseGateError(f"ZIP 内未找到 COZONE.exe: {resolved}")
+                exe_bytes = zf.read(exe_members[0])
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ReleaseGateError(f"无法读取 ZIP 中的 COZONE.exe ({exc}): {resolved}") from exc
+        with tempfile.TemporaryDirectory(prefix="cozone-pyz-check-") as td:
+            tmp_exe = Path(td) / "COZONE.exe"
+            tmp_exe.write_bytes(exe_bytes)
+            mods = _extract_pyz_via_carchive(tmp_exe)
+        if mods is not None:
+            return mods
+        mods = _parse_pyz_toc_from_bytes(exe_bytes)
+        if mods is not None:
+            return mods
+        raise ReleaseGateError(f"无法从 ZIP 内 COZONE.exe 解析 PYZ 模块清单: {resolved}")
+
+    if resolved.suffix.lower() != ".pyz":
+        mods = _extract_pyz_via_carchive(resolved)
+        if mods is not None:
+            return mods
+
+    raw_bytes = resolved.read_bytes()
+    mods = _parse_pyz_toc_from_bytes(raw_bytes)
+    if mods is not None:
+        return mods
+    raise ReleaseGateError(f"无法从目标提取 PYZ 模块清单（非有效 PyInstaller/PYZ 归档）: {resolved}")
+
+
+def verify_pyz_no_retired_modules(
+    target: Path,
+    *,
+    spec_path: Path | None = None,
+    retired_modules: Iterable[str] | None = None,
+    include_dead: bool = True,
+    include_dev: bool = False,
+) -> dict[str, object]:
+    """Verify a frozen ``COZONE.exe``, dist folder, or ``.pyz`` archive leaks zero retired/dead modules."""
+    if retired_modules is not None:
+        forbidden = tuple(dict.fromkeys(str(m).strip() for m in retired_modules if str(m).strip()))
+    else:
+        forbidden = load_spec_retired_modules(
+            spec_path=spec_path,
+            include_dead=include_dead,
+            include_dev=include_dev,
+        )
+    if not forbidden:
+        raise ReleaseGateError("退役模块检查列表为空")
+
+    modules = extract_pyz_module_names(target)
+    leaked = sorted(
+        name
+        for name in modules
+        if any(name == pref or name.startswith(pref + ".") for pref in forbidden)
+    )
+    if leaked:
+        sample = ", ".join(leaked[:12])
+        raise ReleaseGateError(f"PYZ 归档泄露已退役模块 ({len(leaked)} 项): {sample}")
+
+    return {
+        "ok": True,
+        "target": str(Path(target).resolve()),
+        "total_pyz_modules": len(modules),
+        "checked_retired_count": len(forbidden),
+        "leaked_modules": [],
+    }
+
+
+def verify_windows_only_workflows(repo_root: Path) -> dict[str, object]:
+    """Verify ``.github/workflows`` contains zero macOS build workflows, scripts, DMG assets, or runners."""
+    repo = Path(repo_root).resolve()
+    wf_dir = repo / ".github" / "workflows"
+    violations: list[str] = []
+    checked = 0
+
+    if wf_dir.is_dir():
+        if (wf_dir / "build-macos-dmg.yml").exists():
+            violations.append(".github/workflows/build-macos-dmg.yml 必须保持删除（严禁构建 macOS）")
+
+        yaml_mod = None
+        try:
+            from cozone._vendor import yaml as _vendor_yaml
+
+            yaml_mod = _vendor_yaml
+        except ImportError:
+            yaml_mod = None
+
+        for wf in sorted(wf_dir.glob("*.y*ml")):
+            if not wf.is_file():
+                continue
+            checked += 1
+            rel = wf.relative_to(repo).as_posix()
+            text = wf.read_text(encoding="utf-8", errors="replace")
+            if _MACOS_WORKFLOW_TEXT_RE.search(text):
+                violations.append(f"{rel} 引用了已禁用的 macOS 构建脚本或 DMG/清单产物")
+            if yaml_mod is not None:
+                try:
+                    doc = yaml_mod.safe_load(text) or {}
+                except Exception as exc:
+                    violations.append(f"{rel} YAML 解析失败: {exc}")
+                    continue
+                jobs = doc.get("jobs") if isinstance(doc, dict) else {}
+                if isinstance(jobs, dict):
+                    for job_name, job_cfg in jobs.items():
+                        if not isinstance(job_cfg, dict):
+                            continue
+                        runs_on = str(job_cfg.get("runs-on") or "")
+                        if "macos" in runs_on.lower():
+                            violations.append(f"{rel}:{job_name} 使用了禁止的 macOS runner ({runs_on})")
+                        strat = job_cfg.get("strategy")
+                        matrix = strat.get("matrix") if isinstance(strat, dict) else None
+                        if matrix is not None and "macos" in json.dumps(matrix, ensure_ascii=False).lower():
+                            violations.append(f"{rel}:{job_name} strategy.matrix 含禁止的 macOS 目标")
+            elif re.search(r"runs-on\s*:\s*[^\r\n#]*macos", text, re.IGNORECASE):
+                violations.append(f"{rel} 使用了禁止的 macOS runner")
+
+    if violations:
+        raise ReleaseGateError(f"Windows-only 工作流门禁失败 ({len(violations)} 项): " + "; ".join(violations[:8]))
+    return {
+        "ok": True,
+        "workflows_dir": str(wf_dir),
+        "workflows_checked": checked,
+        "violations": [],
+    }
+
+
+def verify_windows_only_doc_hygiene(
+    repo_root: Path,
+    version: str | None = None,
+    *,
+    check_readme: bool = True,
+) -> dict[str, object]:
+    """Verify release docs enforce Windows-only Setup EXE delivery with zero macOS DMG or retired ZIP drift."""
+    repo = Path(repo_root).resolve()
+    ver = validate_version_str(version or _read_repo_package_version(repo) or cozone.__version__)
+    violations: list[str] = []
+
+    ext_doc = resolve_external_test_doc(repo, ver)
+    ext_txt = ext_doc.read_text(encoding="utf-8")
+    verify_external_test_doc_content(ext_txt, ver)
+
+    ext_macos_assets = sorted({m.group(0) for m in _MACOS_ACTIVE_ASSET_RE.finditer(ext_txt)})
+    if ext_macos_assets:
+        violations.append(f"{ext_doc.name} 含有已禁用的 macOS 发行资产: {', '.join(ext_macos_assets)}")
+    if "build_macos.sh" in ext_txt:
+        violations.append(f"{ext_doc.name} 引用了 build_macos.sh")
+    if _version_tuple(ver) >= (1, 3, 0) and "COZONE.app" in ext_txt:
+        violations.append(f"{ext_doc.name} 仍残留 macOS COZONE.app 启动说明")
+
+    readme_checked = False
+    readme_path = repo / "README.md"
+    if check_readme and readme_path.is_file():
+        readme_checked = True
+        readme_txt = readme_path.read_text(encoding="utf-8")
+        current_part = readme_txt.partition("## 历史版本记录")[0]
+        check_readme_forbidden_disclosure(readme_txt, ver, label="README.md")
+        readme_macos = sorted({m.group(0) for m in _MACOS_ACTIVE_ASSET_RE.finditer(current_part)})
+        if readme_macos:
+            violations.append(f"README.md 当前版本说明含有已禁用的 macOS 发行资产: {', '.join(readme_macos)}")
+        if "build_macos.sh" in current_part or "COZONE.app" in current_part:
+            violations.append("README.md 当前版本说明含有已禁用的 macOS 构建/运行指引")
+        if _version_tuple(ver) >= (1, 0, 9):
+            inline_zips = sorted({m.group(0) for m in _WIN_INLINE_ZIP_MENTION_RE.finditer(current_part)})
+            if inline_zips:
+                violations.append(f"README.md 当前版本说明残留已退役的 Windows ZIP 包名: {', '.join(inline_zips)}")
+
+    broken = find_broken_markdown_links(repo, [ext_doc] + ([readme_path] if readme_checked else []))
+    if broken:
+        sample = ", ".join(f"{m} -> {t}" for m, t in broken[:6])
+        violations.append(f"发布文档存在失效本地相对链接: {sample}")
+
+    if violations:
+        raise ReleaseGateError(f"Windows-only 文档卫生门禁失败 ({len(violations)} 项): " + "; ".join(violations[:8]))
+    return {
+        "ok": True,
+        "version": ver,
+        "external_test_doc": ext_doc.name,
+        "readme_checked": readme_checked,
+        "violations": [],
+    }
+
+
+def verify_windows_only_hygiene(
+    repo_root: Path,
+    version: str | None = None,
+    *,
+    check_readme: bool = True,
+) -> dict[str, object]:
+    """Run combined Windows-only GitHub Actions workflow & release documentation hygiene checks."""
+    wf_res = verify_windows_only_workflows(repo_root)
+    doc_res = verify_windows_only_doc_hygiene(repo_root, version, check_readme=check_readme)
+    return {
+        "ok": True,
+        "version": doc_res["version"],
+        "workflows": wf_res,
+        "docs": doc_res,
+    }
 
 
 def verify_repo_docs(repo_root: Path, version: str) -> dict[str, object]:
@@ -1147,6 +1484,8 @@ def write_release_manifest(
     *,
     tag: str = "",
     strict_payload: bool | None = None,
+    check_pyz_retired: bool = False,
+    spec_path: Path | None = None,
 ) -> dict[str, object]:
     """Generate ``release/SHA256SUMS-win64.txt`` for the built variants without deleting historical archives."""
     ver = validate_version_str(version)
@@ -1186,6 +1525,9 @@ def write_release_manifest(
         _check_installer(setup)
         folder = root / ("dist-full" + ("-" + tag if tag else "")) / "COZONE"
         files = _installer_payload(folder, ver)
+        pyz_check: dict[str, object] | None = None
+        if check_pyz_retired:
+            pyz_check = verify_pyz_no_retired_modules(folder / "COZONE.exe", spec_path=spec_path)
         digest = sha256_file(setup)
         manifest = release_dir / WIN_MANIFEST_NAME
         manifest.write_text(f"{digest}  {setup_name}\n", encoding="utf-8", newline="\n")
@@ -1209,7 +1551,7 @@ def write_release_manifest(
         if not existing_zips_before.issubset(existing_zips_after):
             deleted = sorted(existing_zips_before - existing_zips_after)
             raise ReleaseGateError(f"严禁删除历史发行包，检测到文件丢失: {deleted}")
-        return {
+        result_obj: dict[str, object] = {
             "version": ver,
             "manifest": str(manifest),
             "installer": setup_name,
@@ -1219,6 +1561,9 @@ def write_release_manifest(
             "forbidden_state_hits": 0,
             "forbidden_disclosure_hits": 0,
         }
+        if pyz_check is not None:
+            result_obj["pyz_retired_check"] = pyz_check
+        return result_obj
 
     suffix = f"-{tag}" if tag else ""
     lines: list[str] = []
@@ -1450,6 +1795,8 @@ def verify_delivery_package(
     strict_payload: bool | None = None,
     companion_sha256: str | None = None,
     max_setup_mb: float | None = None,
+    check_pyz_retired: bool = False,
+    spec_path: Path | None = None,
 ) -> dict[str, object]:
     """End-to-end postflight verification of ``release/SHA256SUMS-win64.txt``, portable pack dir, and shortcut."""
     ver = validate_version_str(version)
@@ -1481,6 +1828,7 @@ def verify_delivery_package(
     pack_ext_md = pdir / "外测说明.md"
     expected_comp_sha = str(companion_sha256 if companion_sha256 is not None else COMPANION_SHA256).strip().lower()
     runtime_executables: dict[str, str] = {}
+    pyz_retired_check: dict[str, object] | None = None
     if installer:
         verify_no_windows_zip_packages(pdir, allow_historical_before=None, context=f"桌面安装包目录 ({pdir})")
         for req in (pdir / full_name, pack_sums, pack_guide_txt, pack_ext_md):
@@ -1506,6 +1854,8 @@ def verify_delivery_package(
         payload = _installer_payload(source, ver)
         if payload != recorded.get("files"):
             raise ReleaseGateError("安装器输入目录与构建时文件摘要不一致")
+        if check_pyz_retired:
+            pyz_retired_check = verify_pyz_no_retired_modules(source / "COZONE.exe", spec_path=spec_path)
         runtime_executables = verify_runtime_executables(["COZONE/" + rel for rel in payload])
         expected_pack_entries = {full_name: digest}
     else:
@@ -1619,7 +1969,7 @@ def verify_delivery_package(
             raise ReleaseGateError(f"桌面快捷方式不应带额外启动参数: {shortcut_info['args']!r}")
 
     if installer:
-        return {
+        out_res: dict[str, object] = {
             "ok": True,
             "verified_at": datetime.now(timezone.utc).isoformat(),
             "version": ver,
@@ -1637,6 +1987,9 @@ def verify_delivery_package(
             "sidecars_verified": sidecars_verified,
             "shortcut": shortcut_info,
         }
+        if pyz_retired_check is not None:
+            out_res["pyz_retired_check"] = pyz_retired_check
+        return out_res
     return {
         "ok": True,
         "verified_at": datetime.now(timezone.utc).isoformat(),
@@ -1983,6 +2336,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_man.add_argument("--variant", action="append", dest="variants", default=None)
     p_man.add_argument("--tag", default="")
     p_man.add_argument("--strict-payload", action="store_true", default=False)
+    p_man.add_argument("--check-pyz-retired", action="store_true", default=False)
+    p_man.add_argument("--spec", type=Path, default=None)
 
     p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-*.txt via app_updater")
     p_vman.add_argument("--root", required=True, type=Path)
@@ -2006,6 +2361,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--no-install", action="store_true")
     p_del.add_argument("--variant", action="append", dest="variants", default=None)
     p_del.add_argument("--strict-payload", action="store_true", default=False)
+    p_del.add_argument("--check-pyz-retired", action="store_true", default=False)
+    p_del.add_argument("--spec", type=Path, default=None)
     p_del.add_argument(
         "--max-setup-mb",
         type=float,
@@ -2013,6 +2370,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 510 for v1.1.5)",
     )
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
+
+    p_pyz = sub.add_parser("check-pyz", help="Verify frozen COZONE.exe or PYZ archive leaks zero retired modules")
+    p_pyz.add_argument("--target", required=True, type=Path)
+    p_pyz.add_argument("--spec", type=Path, default=None)
+    p_pyz.add_argument("--include-dev", action="store_true", default=False)
+    p_pyz.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write JSON audit report to disk")
+
+    p_win = sub.add_parser("check-windows-only", help="Verify Windows-only GitHub workflows and release doc hygiene")
+    p_win.add_argument("--repo", type=Path, default=REPO_ROOT)
+    p_win.add_argument("--version", default=None)
+    p_win.add_argument("--skip-readme", action="store_true", default=False)
+    p_win.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write JSON audit report to disk")
 
     p_st = sub.add_parser("self-test", help="Run isolated positive and negative release gate self-tests")
     p_st.add_argument("--version", default=argparse.SUPPRESS, help="Target version for self-test (e.g. 1.1.0)")
@@ -2042,6 +2411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 variants,
                 tag=args.tag,
                 strict_payload=True if args.strict_payload else None,
+                check_pyz_retired=bool(args.check_pyz_retired),
+                spec_path=args.spec,
             )
         elif args.cmd == "verify-manifest":
             variants = args.variants or ["full"]
@@ -2083,6 +2454,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 variants=variants,
                 strict_payload=True if args.strict_payload else None,
                 max_setup_mb=args.max_setup_mb,
+                check_pyz_retired=bool(args.check_pyz_retired),
+                spec_path=args.spec,
+            )
+        elif args.cmd == "check-pyz":
+            res = verify_pyz_no_retired_modules(
+                args.target,
+                spec_path=args.spec,
+                include_dev=bool(args.include_dev),
+            )
+        elif args.cmd == "check-windows-only":
+            res = verify_windows_only_hygiene(
+                args.repo,
+                version=args.version,
+                check_readme=not bool(args.skip_readme),
             )
         elif args.cmd == "self-test":
             res = run_self_test(version=getattr(args, "version", None))

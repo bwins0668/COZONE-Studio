@@ -1,22 +1,28 @@
-"""COZONE Studio Automated 4-Theme x 4-Size x Multi-DPI Visual Contrast, Clipping & Rogue Popup Audit Engine 2.0.
+"""COZONE Studio Automated Dual-Theme x 4-Size x 4-DPI Visual Contrast, Clipping, Hex-Leak & Rogue Popup Audit Engine 2.1.
 
 Pure stdlib + PySide6 audit harness that drives a real offscreen ``StudioWindow``
-(plus standalone ``CinemaPlayerWindow``) across all 4 studio themes (cold-start +
-runtime hot-switch), 4 responsive window sizes, 4 DPI scales, and all core Studio
-pages/overlays while enforcing zero unauthorized top-level popups via ``UnauthorizedPopupSpy``.
+(plus standalone ``CinemaPlayerWindow``) across v1.2.3+ Dual-Theme (``obsidian``
+Dark + ``alabaster`` Soft Sand Light, cold-start + runtime hot-switch), 4 responsive
+window sizes (``940x620``, ``1100x700``, ``1260x830``, ``1440x900``), 4 DPI scales
+(``1.0``, ``1.25``, ``1.5``, ``2.0``), and all core Studio pages/overlays (Pure
+Aggregate Music Downloader, Live Hub, Cinema, Ebook, Capture/Transfers/Library, and
+Control Center) while enforcing WCAG 2.1 >= 4.5:1 contrast, zero text clip, zero
+cross-theme hex leaks, and zero unauthorized top-level popups via ``UnauthorizedPopupSpy``.
 
 CLI:
-    python -B -X utf8 tools/studio_visual_audit.py --out-dir <dir> [--fail-on-rogue-popups]
+    python -B -X utf8 tools/studio_visual_audit.py --out-dir <dir> [--fail-on-rogue-popups] [--fail-on-hex-leaks]
 """
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from functools import lru_cache
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -28,6 +34,8 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 import weakref
 
+_LOG = logging.getLogger(__name__)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -37,8 +45,24 @@ if str(REPO_ROOT) not in sys.path:
 # Constants
 # ---------------------------------------------------------------------------
 ALL_THEMES: tuple[str, ...] = ("obsidian", "alabaster")
+DUAL_THEMES: tuple[str, ...] = ALL_THEMES
 ALL_SIZES: tuple[str, ...] = ("940x620", "1100x700", "1260x830", "1440x900")
 ALL_DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
+
+CORE_WORKBENCH_PAGES: tuple[str, ...] = (
+    "cinema",
+    "live",
+    "music",
+    "ebook_discover",
+    "ebook_shelf",
+    "ebook_reader_reflow",
+    "ebook_reader_pdf",
+    "ebook_sources",
+    "capture",
+    "transfers",
+    "library",
+    "control",
+)
 
 ALL_PAGES: tuple[str, ...] = (
     "capture",
@@ -63,6 +87,8 @@ ALL_PAGES: tuple[str, ...] = (
 DPI_PROBE_PAGES: tuple[str, ...] = (
     "capture",
     "transfers",
+    "music",
+    "live",
     "ebook_sources",
     "control",
 )
@@ -92,7 +118,8 @@ def _windows_shell_folder(csidl: int) -> str | None:
         rc = ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
         if rc == 0 and buf.value:
             return _norm_path(buf.value)
-    except Exception:
+    except (OSError, AttributeError, ValueError) as exc:
+        _LOG.debug("SHGetFolderPathW(%s) lookup failed: %s", csidl, exc)
         return None
     return None
 
@@ -796,8 +823,8 @@ def _sample_widget_pixmap_bg(
             if root.rect().contains(mapped) and mapped.width() >= 6 and mapped.height() >= 6:
                 sample_host = root
                 sample_rect = mapped
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError) as exc:
+            _LOG.debug("mapTo(root) skipped for %s: %s", type(ref_widget).__name__, exc)
 
     if sample_host.width() < 6 or sample_host.height() < 6:
         return None
@@ -811,7 +838,8 @@ def _sample_widget_pixmap_bg(
             img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
             if grab_cache is not None:
                 grab_cache[wid] = img
-        except Exception:
+        except (RuntimeError, ValueError) as exc:
+            _LOG.debug("pixmap grab failed for %s: %s", type(sample_host).__name__, exc)
             return None
 
     w = img.width()
@@ -871,14 +899,16 @@ def _custom_studio_widget_colors(widget: QWidget) -> tuple[QColor | None, QColor
                 QColor(studio_theme.token(fg_map.get(role, "accent"))),
                 QColor(studio_theme.token(bg_map.get(role, "accent_bg"))),
             )
-        except Exception:
+        except (ImportError, KeyError, RuntimeError, ValueError) as exc:
+            _LOG.debug("StatusBadge token lookup failed: %s", exc)
             return None, None
     if cls_name == "_HealthCell":
         try:
             from cozone.gui.studio.theme import studio_theme
 
             return None, QColor(studio_theme.token("card2"))
-        except Exception:
+        except (ImportError, KeyError, RuntimeError, ValueError) as exc:
+            _LOG.debug("_HealthCell token lookup failed: %s", exc)
             return None, None
     return None, None
 
@@ -944,7 +974,8 @@ def resolve_effective_background(
                 try:
                     tl = widget.mapTo(node, widget.rect().topLeft())
                     sub_rect = QRect(tl, widget.size())
-                except Exception:
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("custom paint mapTo failed for %s: %s", type(node).__name__, exc)
                     sub_rect = None
             sampled = _sample_widget_pixmap_bg(
                 node,
@@ -1224,7 +1255,8 @@ def audit_left_edge_clipping(
             continue
         try:
             pos = w.mapTo(viewport, QPoint(0, 0))
-        except Exception:
+        except (RuntimeError, TypeError, ValueError) as exc:
+            _LOG.debug("left-edge mapTo skipped for %s: %s", type(w).__name__, exc)
             continue
         if int(pos.x()) < 0:
             violations.append(
@@ -1438,6 +1470,150 @@ def measure_workspace_switch_latency(
     }
 
 
+_STRICT_HEX_LITERAL_RE = re.compile(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{8}\b")
+_QSS_TEXT_LEAK_RE = re.compile(r"(?:color|background(?:-color)?)\s*:\s*#[0-9a-fA-F]{3,8}\b", re.IGNORECASE)
+# Always-dark cinematic poster backdrop overlays that intentionally paint a dark scrim in all themes.
+_DARK_MEDIA_BACKDROP_NAMES: frozenset[str] = frozenset({"cozoneHeroBanner"})
+
+
+def _is_hex_leak_exempt(widget: QWidget) -> bool:
+    cur: QWidget | None = widget
+    while cur is not None:
+        if bool(cur.property("ignore_hex_leak")):
+            return True
+        if cur.objectName() in _DARK_MEDIA_BACKDROP_NAMES:
+            return True
+        cur = cur.parentWidget()
+    return False
+
+
+@lru_cache(maxsize=8)
+def _cross_theme_forbidden_hexes(active_theme: str) -> frozenset[str]:
+    """Return opposite-theme exclusive palette hex literals for dual-theme hex-leak auditing."""
+    theme_key = str(active_theme or "").strip().lower()
+    if theme_key not in ALL_THEMES:
+        return frozenset()
+    try:
+        from cozone.gui.studio.theme import TOKENS
+    except ImportError:
+        return frozenset()
+    obs = {
+        v.lower()
+        for v in TOKENS.get("obsidian", {}).values()
+        if isinstance(v, str) and _STRICT_HEX_LITERAL_RE.fullmatch(v.strip())
+    }
+    alb = {
+        v.lower()
+        for v in TOKENS.get("alabaster", {}).values()
+        if isinstance(v, str) and _STRICT_HEX_LITERAL_RE.fullmatch(v.strip())
+    }
+    neutral = {"#ffffff", "#000000"}
+    if theme_key == "alabaster":
+        return frozenset(obs - alb - neutral)
+    if theme_key == "obsidian":
+        return frozenset(alb - obs - neutral)
+    return frozenset()
+
+
+def audit_widget_hex_leaks(
+    root: QWidget,
+    *,
+    page: str,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+    visible_widgets: Sequence[QWidget] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect cross-theme inline QSS hex leaks and raw QSS color strings leaked into visible widgets."""
+    widgets = list(visible_widgets) if visible_widgets is not None else _walk_visible_widgets(root)
+    forbidden_hexes = _cross_theme_forbidden_hexes(theme)
+    violations: list[dict[str, Any]] = []
+
+    for w in widgets:
+        if not _is_hex_leak_exempt(w):
+            raw_qss = w.styleSheet()
+            if raw_qss and forbidden_hexes:
+                cleaned = _CSS_COMMENT_RE.sub("", raw_qss)
+                found_hexes = sorted({m.group(0).lower() for m in _STRICT_HEX_LITERAL_RE.finditer(cleaned)})
+                leaked = [hx for hx in found_hexes if hx in forbidden_hexes]
+                for hx in leaked:
+                    violations.append(
+                        {
+                            "kind": "hex_leak",
+                            "source": "stylesheet",
+                            "page": page,
+                            "theme": theme,
+                            "theme_mode": theme_mode,
+                            "size": size_label,
+                            "dpi_scale": float(dpi_scale),
+                            "widget_class": type(w).__name__,
+                            "objectName": _widget_object_label(w),
+                            "leaked_hex": hx,
+                        }
+                    )
+        if isinstance(w, (QLabel, QPushButton, QToolButton)):
+            text = _widget_readable_text(w)
+            if text and _QSS_TEXT_LEAK_RE.search(text):
+                violations.append(
+                    {
+                        "kind": "hex_leak",
+                        "source": "text",
+                        "page": page,
+                        "theme": theme,
+                        "theme_mode": theme_mode,
+                        "size": size_label,
+                        "dpi_scale": float(dpi_scale),
+                        "widget_class": type(w).__name__,
+                        "objectName": _widget_object_label(w),
+                        "leaked_hex": text[:80],
+                    }
+                )
+    return violations
+
+
+def scan_studio_hex_leaks(paths: Sequence[Path] | None = None) -> list[dict[str, Any]]:
+    """Static AST check confirming Studio page modules contain zero hardcoded ``#RRGGBB``/``#AARRGGBB`` literals."""
+    studio_dir = REPO_ROOT / "cozone" / "gui" / "studio"
+    targets = list(paths) if paths is not None else sorted(studio_dir.glob("page_*.py"))
+    findings: list[dict[str, Any]] = []
+    for path in targets:
+        resolved = Path(path).resolve()
+        if not resolved.is_file() or resolved.name == "theme.py":
+            continue
+        source = resolved.read_text(encoding="utf-8-sig")
+        tree = ast.parse(source, filename=str(resolved))
+        doc_nodes = {
+            stmt.value
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
+            and isinstance(stmt := node.body[0], ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        }
+        try:
+            rel_label = resolved.relative_to(REPO_ROOT).as_posix()
+        except ValueError:
+            rel_label = resolved.name
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node not in doc_nodes
+            ):
+                for m in _STRICT_HEX_LITERAL_RE.finditer(node.value):
+                    findings.append(
+                        {
+                            "file": rel_label,
+                            "line": int(getattr(node, "lineno", 0) or 0),
+                            "hex": m.group(0).lower(),
+                            "snippet": node.value[:80],
+                        }
+                    )
+    return findings
+
+
 def evaluate_v115_regressions(report: Mapping[str, Any]) -> list[str]:
     """Return human-readable failure reasons for v1.1.5 visual regression gates."""
     failures: list[str] = []
@@ -1598,6 +1774,15 @@ def audit_widget_tree(
         dpi_scale=dpi_scale,
         visible_widgets=visible_widgets,
     )
+    hex_leak_violations = audit_widget_hex_leaks(
+        root,
+        page=page,
+        theme=theme,
+        theme_mode=theme_mode,
+        size_label=size_label,
+        dpi_scale=dpi_scale,
+        visible_widgets=visible_widgets,
+    )
 
     return {
         "inspected_widgets": len(visible_widgets),
@@ -1607,6 +1792,7 @@ def audit_widget_tree(
         "overlap_violations": overlap_violations,
         "clip_violations": clip_violations,
         "left_edge_clip_violations": left_edge_clip_violations,
+        "hex_leak_violations": hex_leak_violations,
     }
 
 
@@ -1864,8 +2050,8 @@ def _ensure_offscreen_system_fonts() -> None:
             fpath = fonts_dir / fname
             if fpath.is_file():
                 QFontDatabase.addApplicationFont(str(fpath))
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError) as exc:
+        _LOG.debug("Offscreen Windows font registration skipped: %s", exc)
 
 
 def _ensure_qss_cache_anchor() -> None:
@@ -1898,8 +2084,8 @@ def _silence_studio_modals() -> None:
 
         studio_widgets.studio_alert = lambda *a, **k: None
         studio_widgets.studio_confirm = lambda *a, **k: True
-    except Exception:
-        pass
+    except (ImportError, AttributeError) as exc:
+        _LOG.debug("Studio modal silencing skipped: %s", exc)
 
 
 def _quiesce_page_timers(win: Any) -> None:
@@ -1923,6 +2109,9 @@ def _quiesce_page_timers(win: Any) -> None:
         getattr(win, "page_live", None),
         getattr(win, "page_music", None),
         getattr(win, "_page_ebook", None),
+        getattr(win, "_page_capture", None),
+        getattr(win, "_page_transfers", None),
+        getattr(win, "_page_library", None),
         getattr(win, "_page_discover", None),
         getattr(win, "_page_control", None),
     ]
@@ -1932,15 +2121,15 @@ def _quiesce_page_timers(win: Any) -> None:
         if hasattr(obj, "_auto_probe"):
             try:
                 obj._auto_probe = False
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                _LOG.debug("Failed to disable _auto_probe on %s: %s", type(obj).__name__, exc)
         for attr in timer_attrs:
             tmr = getattr(obj, attr, None)
             if tmr is not None and hasattr(tmr, "stop"):
                 try:
                     tmr.stop()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    _LOG.debug("Failed to stop timer %s on %s: %s", attr, type(obj).__name__, exc)
 
 
 def _create_studio_window(app: QApplication, *, theme: str, sandbox_downloads: Path) -> Any:
@@ -1992,13 +2181,13 @@ def _shutdown_studio_window(app: QApplication, win: Any) -> None:
         try:
             win.close()
             win.deleteLater()
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            _LOG.debug("StudioWindow close/deleteLater already finalized: %s", exc)
         _flush_events(app, 6)
         try:
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            _LOG.debug("DeferredDelete flush skipped during window teardown: %s", exc)
 
 
 def _dismiss_overlays(win: Any, app: QApplication) -> None:
@@ -2093,6 +2282,7 @@ def _audit_transfers_substates(
         "overlap_violations": [],
         "clip_violations": [],
         "left_edge_clip_violations": [],
+        "hex_leak_violations": [],
     }
     pt = getattr(win, "page_transfers", None)
     sub_seg = getattr(pt, "sub_seg", None)
@@ -2125,6 +2315,7 @@ def _audit_transfers_substates(
             out["overlap_violations"].extend(res["overlap_violations"])
             out["clip_violations"].extend(res["clip_violations"])
             out["left_edge_clip_violations"].extend(res.get("left_edge_clip_violations", ()))
+            out["hex_leak_violations"].extend(res.get("hex_leak_violations", ()))
     finally:
         sub_seg.set_current(prev_sub, emit=True)
         _flush_events(app, 3)
@@ -2148,6 +2339,7 @@ def _audit_control_substates(
         "overlap_violations": [],
         "clip_violations": [],
         "left_edge_clip_violations": [],
+        "hex_leak_violations": [],
     }
     pc = getattr(win, "page_control", None)
     sub_seg = getattr(pc, "sub_seg", None)
@@ -2180,6 +2372,7 @@ def _audit_control_substates(
             out["overlap_violations"].extend(res["overlap_violations"])
             out["clip_violations"].extend(res["clip_violations"])
             out["left_edge_clip_violations"].extend(res.get("left_edge_clip_violations", ()))
+            out["hex_leak_violations"].extend(res.get("hex_leak_violations", ()))
     finally:
         pc.select_tab(prev_sub)
         _flush_events(app, 3)
@@ -2196,19 +2389,21 @@ def audit_cinema_player_window(
     size_label: str = "1180x720",
     spy: UnauthorizedPopupSpy | None = None,
 ) -> dict[str, Any]:
-    """Offline 4-theme visual contrast, clipping & overlap audit for standalone CinemaPlayerWindow."""
+    """Offline Dual-Theme visual contrast, clipping, hex-leak & overlap audit for standalone CinemaPlayerWindow."""
     from cozone.gui.studio.theme import studio_theme
 
     contrast_items: list[dict[str, Any]] = []
     disabled_items: list[dict[str, Any]] = []
     overlap_items: list[dict[str, Any]] = []
     clip_items: list[dict[str, Any]] = []
+    hex_leak_items: list[dict[str, Any]] = []
 
     try:
         from cozone.gui.studio.cinema_player_window import CinemaPlayerWindow
 
         cpw = CinemaPlayerWindow(host_obj, parent_window, base_dir=base_dir)
     except Exception as exc:
+        _LOG.warning("CinemaPlayerWindow audit instantiation skipped: %s", exc)
         return {
             "window_class": "CinemaPlayerWindow",
             "instantiated": False,
@@ -2219,6 +2414,7 @@ def audit_cinema_player_window(
             "disabled_contrast_items": [],
             "overlap_violations": [],
             "clip_violations": [],
+            "hex_leak_violations": [],
         }
 
     if spy is not None:
@@ -2258,6 +2454,7 @@ def audit_cinema_player_window(
             disabled_items.extend(res_main["disabled_contrast_items"])
             overlap_items.extend(res_main["overlap_violations"])
             clip_items.extend(res_main["clip_violations"])
+            hex_leak_items.extend(res_main.get("hex_leak_violations", ()))
 
             drawer = getattr(cpw, "_watch_side", None)
             if isinstance(drawer, QWidget):
@@ -2278,19 +2475,20 @@ def audit_cinema_player_window(
                 disabled_items.extend(res_drawer["disabled_contrast_items"])
                 overlap_items.extend(res_drawer["overlap_violations"])
                 clip_items.extend(res_drawer["clip_violations"])
+                hex_leak_items.extend(res_drawer.get("hex_leak_violations", ()))
                 drawer.hide()
                 _flush_events(app, 2)
     finally:
         try:
             if hasattr(cpw, "shutdown"):
                 cpw.shutdown()
-        except Exception:
-            pass
+        except (RuntimeError, OSError, AttributeError) as exc:
+            _LOG.debug("CinemaPlayerWindow.shutdown cleanup ignored: %s", exc)
         try:
             cpw.close()
             cpw.deleteLater()
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            _LOG.debug("CinemaPlayerWindow close/deleteLater already finalized: %s", exc)
         if spy is not None:
             spy.revoke_window(cpw)
         _flush_events(app, 4)
@@ -2305,6 +2503,7 @@ def audit_cinema_player_window(
         "disabled_contrast_items": disabled_items,
         "overlap_violations": overlap_items,
         "clip_violations": clip_items,
+        "hex_leak_violations": hex_leak_items,
     }
 
 
@@ -2408,6 +2607,7 @@ def _run_dpi_worker_in_process(
     all_overlap: list[dict[str, Any]] = []
     all_clip: list[dict[str, Any]] = []
     all_left_edge_clip: list[dict[str, Any]] = []
+    all_hex_leaks: list[dict[str, Any]] = []
     tooltip_check: dict[str, Any] = {}
     try:
         win.resize(w_px, h_px)
@@ -2435,6 +2635,7 @@ def _run_dpi_worker_in_process(
             all_overlap.extend(res["overlap_violations"])
             all_clip.extend(res["clip_violations"])
             all_left_edge_clip.extend(res.get("left_edge_clip_violations", ()))
+            all_hex_leaks.extend(res.get("hex_leak_violations", ()))
     finally:
         _dismiss_overlays(win, app)
         _shutdown_studio_window(app, win)
@@ -2450,6 +2651,7 @@ def _run_dpi_worker_in_process(
         "overlap_violations": all_overlap,
         "clip_violations": all_clip,
         "left_edge_clip_violations": all_left_edge_clip,
+        "hex_leak_violations": all_hex_leaks,
         "rogue_popup_violations": spy.violations,
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2572,6 +2774,19 @@ def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 it.get("viewport_objectName"),
                 it.get("viewport_x"),
             )
+        elif kind == "hex_leak":
+            key = (
+                kind,
+                it.get("source"),
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("leaked_hex"),
+            )
         else:
             key = (
                 kind,
@@ -2603,10 +2818,11 @@ def run_visual_audit(
     audit_secondary_windows: bool = True,
     fail_on_rogue_popups: bool = False,
     fail_on_v115_regressions: bool = False,
+    fail_on_hex_leaks: bool = False,
     measure_workspace_switch: bool = True,
     app: QApplication | None = None,
 ) -> dict[str, Any]:
-    """Execute the full 2.0 visual contrast, overlap, clipping, rogue popup, and v1.1.5 audit matrix."""
+    """Execute the full Dual-Theme x 4-Size x 4-DPI visual contrast, overlap, clipping, hex-leak, and popup audit matrix."""
     started = time.monotonic()
     assert_sandbox_env()
 
@@ -2632,6 +2848,7 @@ def run_visual_audit(
     overlap_items: list[dict[str, Any]] = []
     clip_items: list[dict[str, Any]] = []
     left_edge_clip_items: list[dict[str, Any]] = []
+    hex_leak_items: list[dict[str, Any]] = []
     rogue_items: list[dict[str, Any]] = []
     dedup_samples: list[dict[str, Any]] = []
     tooltip_samples: list[dict[str, Any]] = []
@@ -2660,7 +2877,10 @@ def run_visual_audit(
         # Phase 1: Cold-Start Direct Instantiation across ALL themes
         # ------------------------------------------------------------------
         main_pages_list = [p for p in pages_list if p != "cinema_player_window"]
-        cold_pages = [p for p in ("cinema", "capture", "transfers", "control") if p in main_pages_list] or main_pages_list[:3]
+        cold_pages = [
+            p for p in ("cinema", "live", "music", "capture", "transfers", "library", "control")
+            if p in main_pages_list
+        ] or main_pages_list[:3]
         for theme_name in themes_list:
             spy.set_context(
                 view="cold_start:init",
@@ -2691,6 +2911,7 @@ def run_visual_audit(
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
+                    hex_leak_items.extend(res.get("hex_leak_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 dedup_res = check_omnibar_workspace_dedup(win)
@@ -2712,8 +2933,8 @@ def run_visual_audit(
                 spy.revoke_window(win)
 
         # ------------------------------------------------------------------
-        # Phase 2: Runtime Hot-Switch across ALL themes x ALL pages + ALL 4 sizes
-        #          + Standalone Secondary Window (CinemaPlayerWindow) 4-theme audit
+        # Phase 2: Runtime Hot-Switch across Dual Themes x ALL pages + ALL 4 sizes
+        #          + Standalone Secondary Window (CinemaPlayerWindow) Dual-Theme audit
         # ------------------------------------------------------------------
         primary_theme = themes_list[0]
         spy.set_context(
@@ -2752,6 +2973,7 @@ def run_visual_audit(
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
+                    hex_leak_items.extend(res.get("hex_leak_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                     if pg == "transfers":
@@ -2769,6 +2991,7 @@ def run_visual_audit(
                         overlap_items.extend(sub_res["overlap_violations"])
                         clip_items.extend(sub_res["clip_violations"])
                         left_edge_clip_items.extend(sub_res.get("left_edge_clip_violations", ()))
+                        hex_leak_items.extend(sub_res.get("hex_leak_violations", ()))
                         spy.set_context(view=pg, theme=theme_name)
                     elif pg == "control":
                         ctrl_res = _audit_control_substates(
@@ -2785,13 +3008,16 @@ def run_visual_audit(
                         overlap_items.extend(ctrl_res["overlap_violations"])
                         clip_items.extend(ctrl_res["clip_violations"])
                         left_edge_clip_items.extend(ctrl_res.get("left_edge_clip_violations", ()))
+                        hex_leak_items.extend(ctrl_res.get("hex_leak_violations", ()))
                         spy.set_context(view=pg, theme=theme_name)
 
-                    # Save representative screenshots of key views on primary theme + light theme
+                    # Save representative screenshots of key views on obsidian & alabaster
                     if theme_name in ("obsidian", "alabaster") and pg in (
                         "capture",
                         "transfers",
+                        "library",
                         "cinema",
+                        "live",
                         "music",
                         "ebook_shelf",
                         "ebook_reader_reflow",
@@ -2824,7 +3050,7 @@ def run_visual_audit(
             if measure_workspace_switch:
                 ws_perf = measure_workspace_switch_latency(win, qapp, spy=spy)
 
-            # Secondary standalone window 4-theme audit (CinemaPlayerWindow)
+            # Secondary standalone window Dual-Theme audit (CinemaPlayerWindow)
             if audit_secondary_windows or "cinema_player_window" in pages_list:
                 cpw_res = audit_cinema_player_window(
                     qapp,
@@ -2841,6 +3067,7 @@ def run_visual_audit(
                     "contrast_violations": len(cpw_res["contrast_violations"]),
                     "overlap_violations": len(cpw_res["overlap_violations"]),
                     "clip_violations": len(cpw_res["clip_violations"]),
+                    "hex_leak_violations": len(cpw_res.get("hex_leak_violations", ())),
                 }
                 if not cpw_res["instantiated"]:
                     secondary_windows_report["CinemaPlayerWindow"]["reason"] = cpw_res.get("reason", "")
@@ -2850,11 +3077,12 @@ def run_visual_audit(
                 disabled_items.extend(cpw_res["disabled_contrast_items"])
                 overlap_items.extend(cpw_res["overlap_violations"])
                 clip_items.extend(cpw_res["clip_violations"])
+                hex_leak_items.extend(cpw_res.get("hex_leak_violations", ()))
 
             # Audit ALL 4 responsive window sizes across representative multi-density pages
             size_pages = [
                 p
-                for p in ("capture", "transfers", "discover", "cinema", "live", "music", "ebook_shelf", "ebook_sources", "control")
+                for p in ("capture", "transfers", "library", "discover", "cinema", "live", "music", "ebook_shelf", "ebook_sources", "control")
                 if p in main_pages_list
             ] or main_pages_list[:4]
             studio_theme.apply(primary_theme, reduced_motion=True, motion_feel="reduced", app=qapp)
@@ -2882,6 +3110,7 @@ def run_visual_audit(
                     overlap_items.extend(res["overlap_violations"])
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
+                    hex_leak_items.extend(res.get("hex_leak_violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 sname = f"S23_size_{sz}_{primary_theme}.png"
@@ -2928,6 +3157,7 @@ def run_visual_audit(
                 overlap_items.extend(worker_res["overlap_violations"])
                 clip_items.extend(worker_res["clip_violations"])
                 left_edge_clip_items.extend(worker_res.get("left_edge_clip_violations", ()))
+                hex_leak_items.extend(worker_res.get("hex_leak_violations", ()))
                 rogue_items.extend(worker_res.get("rogue_popup_violations", ()))
                 if isinstance(worker_res.get("tooltip_size"), dict) and worker_res["tooltip_size"]:
                     tooltip_samples.append(worker_res["tooltip_size"])
@@ -2941,8 +3171,9 @@ def run_visual_audit(
     overlap_dedup = _dedupe_violations(overlap_items)
     clip_dedup = _dedupe_violations(clip_items)
     left_edge_dedup = _dedupe_violations(left_edge_clip_items)
+    hex_leak_dedup = _dedupe_violations(hex_leak_items)
     rogue_dedup = _dedupe_violations(rogue_items)
-    all_violations = contrast_dedup + overlap_dedup + clip_dedup + rogue_dedup
+    all_violations = contrast_dedup + overlap_dedup + clip_dedup + hex_leak_dedup + rogue_dedup
 
     checked_dedup = [s for s in dedup_samples if s.get("checked")]
     omnibar_dedup_ok = all(bool(s.get("ok")) for s in checked_dedup) if checked_dedup else True
@@ -2954,6 +3185,7 @@ def run_visual_audit(
         "overlap_violations": len(overlap_dedup),
         "clip_violations": len(clip_dedup),
         "left_edge_clip_violations": len(left_edge_dedup),
+        "hex_leak_violations": len(hex_leak_dedup),
         "disabled_contrast_count": len(disabled_dedup),
         "rogue_popups": len(rogue_dedup),
         "rogue_top_level_popups": len(rogue_dedup),
@@ -2966,7 +3198,7 @@ def run_visual_audit(
 
     report: dict[str, Any] = {
         "schema_version": 2,
-        "engine_version": "2.0",
+        "engine_version": "2.1",
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "themes": themes_list,
         "theme_modes_tested": ["cold_start", "hot_switch"],
@@ -2981,6 +3213,8 @@ def run_visual_audit(
         "clip_violations": len(clip_dedup),
         "left_edge_clip_violations": len(left_edge_dedup),
         "left_edge_clip_items": left_edge_dedup,
+        "hex_leak_violations": len(hex_leak_dedup),
+        "hex_leak_items": hex_leak_dedup,
         "omnibar_workspace_dedup": omnibar_dedup_ok,
         "omnibar_workspace_dedup_details": {
             "ok": omnibar_dedup_ok,
@@ -3005,6 +3239,7 @@ def run_visual_audit(
         "screenshots": screenshots,
         "fail_on_rogue_popups": bool(fail_on_rogue_popups),
         "fail_on_v115_regressions": bool(fail_on_v115_regressions),
+        "fail_on_hex_leaks": bool(fail_on_hex_leaks),
     }
 
     report_file = out_path / "visual-audit-report.json"
@@ -3025,22 +3260,22 @@ def _safe_exit(code: int) -> None:
     if sys.platform == "win32" and has_webengine:
         try:
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            _LOG.debug("DeferredDelete flush skipped during safe exit: %s", exc)
         try:
             k32 = ctypes.windll.kernel32
             k32.GetCurrentProcess.restype = ctypes.c_void_p
             k32.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint)
             k32.TerminateProcess(k32.GetCurrentProcess(), int(code) & 0xFFFFFFFF)
-        except Exception:
-            pass
+        except (OSError, AttributeError, ValueError) as exc:
+            _LOG.debug("TerminateProcess failed, falling back to os._exit: %s", exc)
         os._exit(code)
     raise SystemExit(code)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="COZONE Studio 4-Theme x 4-Size x Multi-DPI Automated Visual Contrast & Clipping Audit Engine"
+        description="COZONE Studio Dual-Theme x 4-Size x 4-DPI Automated Visual Contrast, Clipping & Hex-Leak Audit Engine"
     )
     ap.add_argument("--out-dir", type=Path, help="Output directory for visual-audit-report.json and PNG screenshots.")
     ap.add_argument("--screens-dir", type=Path, default=None, help="Optional extra directory to mirror S23_*.png screenshots.")
@@ -3058,6 +3293,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--fail-on-v115-regressions",
         action="store_true",
         help="Return non-zero exit code if omnibar_workspace_dedup, left_edge_clip_violations, or tooltip_size_ok fails.",
+    )
+    ap.add_argument(
+        "--fail-on-hex-leaks",
+        action="store_true",
+        help="Return non-zero exit code if any cross-theme QSS/text hex leak is detected.",
     )
     ap.add_argument("--dpi-worker", type=float, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dpi-result", type=Path, default=None, help=argparse.SUPPRESS)
@@ -3107,24 +3347,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_dpi_subprocesses=not args.no_dpi_subprocesses,
         fail_on_rogue_popups=bool(args.fail_on_rogue_popups),
         fail_on_v115_regressions=bool(args.fail_on_v115_regressions),
+        fail_on_hex_leaks=bool(args.fail_on_hex_leaks),
     )
     rogue_cnt = int(report.get("summary", {}).get("rogue_popups", 0))
     left_edge_cnt = int(report.get("left_edge_clip_violations", 0))
+    hex_leak_cnt = int(report.get("hex_leak_violations", 0))
     dedup_ok = report.get("omnibar_workspace_dedup", True)
     tip_ok = report.get("tooltip_size_ok", True)
     ws_p95 = report.get("workspace_switch_p95_ms", 0.0)
     print(
-        f"[S23 AUDIT 2.0] themes={len(report['themes'])} sizes={len(report['sizes'])} "
+        f"[S23 AUDIT 2.1] themes={len(report['themes'])} sizes={len(report['sizes'])} "
         f"dpi={len(report['dpi_scales'])} pages={len(report['pages_audited'])} "
         f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
         f"clip={report['clip_violations']} left_edge_clip={left_edge_cnt} "
-        f"omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} ws_p95_ms={ws_p95} "
-        f"rogue_popups={rogue_cnt} disabled_low_contrast={report['disabled_contrast_count']} "
+        f"hex_leaks={hex_leak_cnt} omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} "
+        f"ws_p95_ms={ws_p95} rogue_popups={rogue_cnt} "
+        f"disabled_low_contrast={report['disabled_contrast_count']} "
         f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
     )
     if args.fail_on_rogue_popups and rogue_cnt > 0:
         print(
             f"[S08 ROGUE POPUP GATE FAILED] {rogue_cnt} unauthorized top-level popup(s) captured.",
+            file=sys.stderr,
+        )
+        return 1
+    if args.fail_on_hex_leaks and hex_leak_cnt > 0:
+        print(
+            f"[S24 HEX LEAK GATE FAILED] {hex_leak_cnt} cross-theme hex leak(s) detected.",
             file=sys.stderr,
         )
         return 1
