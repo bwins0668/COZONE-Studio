@@ -10,14 +10,16 @@ Key v2.0 upgrades:
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -66,6 +68,7 @@ from ...core.cinema_models import (
 from ...core.cinema_providers import (
     fetch_cinema_detail,
     fetch_playable_catalog_page,
+    get_source_latency_ms,
     match_playable_routes,
     search_cinema_sources,
     verify_stream_url,
@@ -102,13 +105,79 @@ from .cinema_poster_wall import (
     _PosterCache,
     _fmt_relative_time,
     _scale_crop_qimage,
+    aggregate_cinema_search_results,
+    cinema_search_group_key,
+    format_poster_route_badge,
+    format_poster_source_latency_badge,
     format_resume_badge,
     merge_poster_card_item,
+    normalize_cinema_media_type,
+    normalize_cinema_search_title,
+    resolve_poster_wall_palette,
 )
 from .cinema_sources_dialog import CinemaSourcesPanel
+from .qt_utils import wcag_ensure_contrast
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import FlowLayout, StudioCard, _bind_theme_changed
+
+try:
+    import shiboken6 as _shiboken6
+except ImportError:  # pragma: no cover - PySide6 ships shiboken6
+    _shiboken6 = None
+
+_log = logging.getLogger("cozone.page_cinema")
+
+
+def _qt_valid(obj: object) -> bool:
+    """Return True when ``obj`` is a live Qt wrapper (or a non-Qt Python object)."""
+    if obj is None:
+        return False
+    if _shiboken6 is not None:
+        try:
+            return bool(_shiboken6.isValid(obj))
+        except TypeError:
+            return True
+    return True
+
+
+def _stop_cache_recorder(rec: object) -> None:
+    if rec is None:
+        return
+    try:
+        rec.stop(cancel=True)  # type: ignore[attr-defined]
+    except TypeError:
+        try:
+            rec.stop()  # type: ignore[attr-defined]
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            _log.debug("cache recorder fallback stop failed: %s", exc)
+    except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+        _log.debug("cache recorder cancel stop failed: %s", exc)
+
+
+def _release_cache_proxy_url(proxy_obj: object, url: str, *, unpin: bool = True) -> None:
+    if proxy_obj is None or not url:
+        return
+    try:
+        if unpin and hasattr(proxy_obj, "unpin_stream"):
+            proxy_obj.unpin_stream(url)
+        if hasattr(proxy_obj, "cancel_stream"):
+            proxy_obj.cancel_stream(url)
+    except (OSError, RuntimeError, AttributeError, ValueError) as exc:
+        _log.debug("release cache proxy stream %s failed: %s", url, exc)
+
+
+@dataclass
+class _ContinueCardSlot:
+    item_key: str
+    entry: WatchHistoryEntry
+    card: QFrame
+    thumb_lbl: QLabel
+    go_btn: QPushButton
+    prog_lbl: QLabel
+    progress_bar: QProgressBar
+    remove_btn: QPushButton
+    poster_url: str = ""
 
 try:
     from . import media_focus as media_focus_mod
@@ -211,6 +280,8 @@ class CinemaHubPage(QWidget):
         self._curated_sub_buttons: dict[str, QPushButton] = {}
         self._active_ep_btn: QPushButton | None = None
         self._continue_thumb_labels: dict[str, list[tuple[QLabel, int, int]]] = {}
+        self._continue_card_slots: list[_ContinueCardSlot] = []
+        self._continue_card_by_key: dict[str, _ContinueCardSlot] = {}
         self._watchlist_thumb_labels: dict[str, list[tuple[QLabel, int, int]]] = {}
         self._current_category = "all"
         self._current_page = 1
@@ -497,10 +568,12 @@ class CinemaHubPage(QWidget):
         self._pending_stream_items.clear()
         self._pending_stream_progress = None
         self._pending_search_batch = None
-        try:
-            self._stream_flush_timer.stop()
-        except Exception:
-            pass
+        tmr = getattr(self, "_stream_flush_timer", None)
+        if _qt_valid(tmr):
+            try:
+                tmr.stop()
+            except RuntimeError as exc:
+                _log.debug("stop stream flush timer failed: %s", exc)
 
     def _flush_stream_updates(self) -> None:
         if self._shut:
@@ -529,7 +602,11 @@ class CinemaHubPage(QWidget):
                 b_gen, b_items, done_n, total_n = sb
                 if b_gen == self._req_gen:
                     if b_items:
-                        self.apply_streaming_wave(b_items, final_wave=False)
+                        agg_batch = aggregate_cinema_search_results(
+                            b_items,
+                            source_latencies=self._known_source_latencies(),
+                        )
+                        self.apply_streaming_wave(agg_batch, final_wave=False, aggregate_search=True)
                     shown_cnt = len(self.grid_model.all_items()) or len(b_items)
                     self.catalog_status_lbl.setText(
                         f"正在搜索「{self._current_keyword}」· 已找到 {shown_cnt} 部（{done_n}/{total_n}）"
@@ -550,7 +627,7 @@ class CinemaHubPage(QWidget):
                 self._polish_player_transport_buttons()
                 self._apply_watch_theme_styles()
             self._refresh_search_chips()
-            self._refresh_continue_bar()
+            self._refresh_continue_bar(force_restyle=True)
         except RuntimeError:
             pass
 
@@ -1234,16 +1311,19 @@ class CinemaHubPage(QWidget):
     def _is_pip_active(self) -> bool:
         if getattr(self, "_pip_keep_alive", False):
             return True
+        if not _qt_valid(self):
+            return False
         try:
             win = self.window()
         except RuntimeError:
             return False
-        if win is not None and win is not self:
+        if win is not None and win is not self and _qt_valid(win):
             fn = getattr(win, "_is_pip_keeping", None)
             if callable(fn):
                 try:
                     return bool(fn("cinema"))
-                except Exception:
+                except (RuntimeError, AttributeError, TypeError) as exc:
+                    _log.debug("_is_pip_keeping probe failed: %s", exc)
                     return False
         return False
 
@@ -1336,19 +1416,22 @@ class CinemaHubPage(QWidget):
     def _on_player_back_requested(self) -> None:
         if getattr(self, "_shut", False):
             return
+        prev_key = self._cur_item.key if self._cur_item is not None else ""
         if not self._is_pip_active():
             self.stop_and_cancel_playback()
         win = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
-        if win is not None:
+        if win is not None and _qt_valid(win):
             win.hide_for_navigation()
         self.set_section("cinema_discover")
         self._refresh_continue_bar()
-        self._refresh_watchlist_views()
+        self._refresh_watchlist_views(refresh_continue_bar=False)
         self._sync_watch_placeholder()
+        if prev_key:
+            self._schedule_grid_repaint(item_key=prev_key)
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 main_win = self.window()
-                if main_win is not None and main_win is not self and main_win.isVisible():
+                if main_win is not None and main_win is not self and _qt_valid(main_win) and main_win.isVisible():
                     main_win.raise_()
                     main_win.activateWindow()
             except RuntimeError:
@@ -1357,11 +1440,14 @@ class CinemaHubPage(QWidget):
     def _on_player_window_closed(self) -> None:
         if getattr(self, "_shut", False):
             return
+        prev_key = self._cur_item.key if self._cur_item is not None else ""
         if not self._is_pip_active():
             self.stop_and_cancel_playback()
         self._refresh_continue_bar()
-        self._refresh_watchlist_views()
+        self._refresh_watchlist_views(refresh_continue_bar=False)
         self._sync_watch_placeholder()
+        if prev_key:
+            self._schedule_grid_repaint(item_key=prev_key)
 
     def _can_auto_play_watch(self, gen: int, orig_key: str | None = None) -> bool:
         if getattr(self, "_shut", False) or gen != self._play_gen:
@@ -1376,14 +1462,15 @@ class CinemaHubPage(QWidget):
         if sub_wk is not None:
             if sub_wk in self._active_workers:
                 self._active_workers.remove(sub_wk)
-            try:
-                sub_wk.cancel()
-            except Exception:
-                pass
-            try:
-                disconnect_all(sub_wk.done)
-            except Exception:
-                pass
+            if _qt_valid(sub_wk):
+                try:
+                    sub_wk.cancel()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("cancel subtitle worker failed: %s", exc)
+                try:
+                    disconnect_all(sub_wk.done)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _log.debug("disconnect subtitle worker failed: %s", exc)
             release(sub_wk)
 
     def _cancel_playback_workers(self) -> None:
@@ -1394,29 +1481,30 @@ class CinemaHubPage(QWidget):
         for w in workers:
             if w in self._active_workers:
                 self._active_workers.remove(w)
-            try:
-                w.cancel()
-            except Exception:
-                pass
-            try:
-                disconnect_all(w.done)
-            except Exception:
-                pass
+            if _qt_valid(w):
+                try:
+                    w.cancel()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("cancel playback worker failed: %s", exc)
+                try:
+                    disconnect_all(w.done)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _log.debug("disconnect playback worker failed: %s", exc)
             release(w)
 
     def _disarm_player_timers(self) -> None:
         if not getattr(self, "_watch_built", False):
             return
         player = self.__dict__.get("player")
-        if player is None:
+        if not _qt_valid(player):
             return
         for tname in ("_load_watchdog", "_stall_timer", "_save_timer", "_fs_hide_timer", "_boost_hold_timer"):
             tmr = getattr(player, tname, None)
-            if tmr is not None:
+            if _qt_valid(tmr):
                 try:
                     tmr.stop()
-                except Exception:
-                    pass
+                except RuntimeError as exc:
+                    _log.debug("stop player timer %s failed: %s", tname, exc)
 
     def stop_and_cancel_playback(self) -> None:
         """Cancel pending playback resolution/failover work, stop the player, and release media focus."""
@@ -1672,7 +1760,8 @@ class CinemaHubPage(QWidget):
             if callable(fn):
                 try:
                     resume_pending = bool(fn())
-                except Exception:
+                except (RuntimeError, AttributeError, TypeError) as exc:
+                    _log.debug("_resume_unfinished check failed: %s", exc)
                     resume_pending = False
         if self._last_ep_pos_key == ep_key and resume_pending:
             self._last_ep_pos_ms = max(self._last_ep_pos_ms, pos_i)
@@ -1737,7 +1826,8 @@ class CinemaHubPage(QWidget):
         if self._host is not None and hasattr(self._host, "s"):
             try:
                 return self._host.s.proxy_for("sites") or None
-            except Exception:
+            except (RuntimeError, AttributeError, TypeError, ValueError) as exc:
+                _log.debug("proxy lookup failed: %s", exc)
                 return None
         return None
 
@@ -2168,20 +2258,69 @@ class CinemaHubPage(QWidget):
         else:
             self._show_empty_state("当前年份/筛选条件下暂无匹配影片，可切回「全部年份」。")
 
-    def _upsert_raw_discover_items(self, items: Sequence[CinemaItem]) -> None:
+    def _known_source_latencies(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for src in self._sources:
+            ms = get_source_latency_ms(src.id)
+            if ms > 0:
+                out[src.id] = ms
+        return out
+
+    def _upsert_raw_discover_items(
+        self,
+        items: Sequence[CinemaItem],
+        *,
+        aggregate_by_identity: bool = False,
+    ) -> None:
         if not items:
             return
         key_to_idx = {cur.key: idx for idx, cur in enumerate(self._raw_discover_items) if cur.key}
+        group_to_idx: dict[tuple[str, str, str], int] = {}
+        title_to_idxs: dict[str, list[tuple[tuple[str, str, str], int]]] = {}
+        if aggregate_by_identity:
+            for idx, cur in enumerate(self._raw_discover_items):
+                gk = cinema_search_group_key(cur)
+                if gk[0]:
+                    group_to_idx.setdefault(gk, idx)
+                    title_to_idxs.setdefault(gk[0], []).append((gk, idx))
+
+        def _find_agg_idx(gk: tuple[str, str, str]) -> int | None:
+            exact = group_to_idx.get(gk)
+            if exact is not None:
+                return exact
+            nt, ny, nm = gk
+            cands = [
+                idx
+                for (ot, oy, om), idx in title_to_idxs.get(nt, ())
+                if (not ny or not oy or ny == oy) and (not nm or not om or nm == om)
+            ]
+            return cands[0] if len(cands) == 1 else None
+
         for it in items:
             if it is None or it.key == "__skeleton__" or not it.key:
                 continue
             existing_idx = key_to_idx.get(it.key)
+            gkey = cinema_search_group_key(it) if aggregate_by_identity else ("", "", "")
+            if existing_idx is None and aggregate_by_identity and gkey[0]:
+                existing_idx = _find_agg_idx(gkey)
             if existing_idx is not None:
-                merged, changed = merge_poster_card_item(self._raw_discover_items[existing_idx], it)
+                merged, changed = merge_poster_card_item(
+                    self._raw_discover_items[existing_idx],
+                    it,
+                    prefer_clean_title=aggregate_by_identity,
+                )
                 if changed:
                     self._raw_discover_items[existing_idx] = merged
+                    if aggregate_by_identity:
+                        new_gk = cinema_search_group_key(merged)
+                        if new_gk[0]:
+                            group_to_idx[new_gk] = existing_idx
             else:
-                key_to_idx[it.key] = len(self._raw_discover_items)
+                new_idx = len(self._raw_discover_items)
+                key_to_idx[it.key] = new_idx
+                if aggregate_by_identity and gkey[0]:
+                    group_to_idx[gkey] = new_idx
+                    title_to_idxs.setdefault(gkey[0], []).append((gkey, new_idx))
                 self._raw_discover_items.append(it)
 
     def apply_streaming_wave(
@@ -2190,14 +2329,26 @@ class CinemaHubPage(QWidget):
         *,
         final_wave: bool = False,
         empty_hint: str = "",
+        aggregate_search: bool | None = None,
     ) -> tuple[int, int]:
         """Incrementally merge a streaming wave of cards into the poster wall without reset or scroll bounce."""
         sb = self._discover_scroll.verticalScrollBar() if hasattr(self, "_discover_scroll") else None
         saved_scroll = int(sb.value()) if sb is not None else 0
 
-        self._upsert_raw_discover_items(items)
-        wave_filtered = self._filter_sort_items(list(items))
-        inserted, updated = self.grid_model.upsert_items(wave_filtered, trim_skeletons=final_wave)
+        use_agg = bool(self._current_keyword) if aggregate_search is None else bool(aggregate_search)
+        eff_items: Sequence[CinemaItem] = (
+            aggregate_cinema_search_results(items, source_latencies=self._known_source_latencies())
+            if (use_agg and items)
+            else items
+        )
+
+        self._upsert_raw_discover_items(eff_items, aggregate_by_identity=use_agg)
+        wave_filtered = self._filter_sort_items(list(eff_items))
+        inserted, updated = self.grid_model.upsert_items(
+            wave_filtered,
+            trim_skeletons=final_wave,
+            aggregate_by_identity=use_agg,
+        )
 
         sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "default"
         if final_wave and sort_mode and sort_mode != "default" and self._raw_discover_items:
@@ -2238,8 +2389,13 @@ class CinemaHubPage(QWidget):
         return (inserted, updated)
 
     def _show_grid_items(self, items: list[CinemaItem], empty_hint: str) -> None:
-        self._raw_discover_items = list(items)
-        shown = self._filter_sort_items(items)
+        eff_items = (
+            aggregate_cinema_search_results(items, source_latencies=self._known_source_latencies())
+            if (self._current_keyword and items)
+            else list(items)
+        )
+        self._raw_discover_items = list(eff_items)
+        shown = self._filter_sort_items(eff_items)
         self.grid_model.set_items(shown)
         if hasattr(self, "hero_banner"):
             show_hero = (not bool(self._current_keyword)) and bool(shown)
@@ -2499,23 +2655,23 @@ class CinemaHubPage(QWidget):
     def delete_search_history_item(self, keyword: str) -> None:
         try:
             self._store.delete_recent_search(keyword)
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            _log.debug("delete_recent_search failed: %s", exc)
         try:
             shared_search_history_store().remove("cinema", keyword)
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            _log.debug("shared search history remove failed: %s", exc)
         self._refresh_search_chips()
 
     def clear_search_history(self) -> None:
         try:
             self._store.clear_search_history()
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            _log.debug("clear_search_history failed: %s", exc)
         try:
             shared_search_history_store().clear("cinema")
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            _log.debug("shared search history clear failed: %s", exc)
         self._refresh_search_chips()
 
     def _clear_search(self) -> None:
@@ -2563,8 +2719,8 @@ class CinemaHubPage(QWidget):
             self._store.record_search(kw)
             shared_search_history_store().record("cinema", kw)
             self._refresh_search_chips()
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            _log.debug("record search history failed: %s", exc)
         self._cancel_catalog_worker()
         self._clear_pending_stream_updates()
         self._current_keyword = kw
@@ -2627,12 +2783,17 @@ class CinemaHubPage(QWidget):
                 self._show_empty_state(f"搜索失败：{err}")
                 return
             items, _statuses, _filtered = res
-            self.catalog_status_lbl.setText(f"「{q}」共 {len(items)} 部可播")
+            agg_items = aggregate_cinema_search_results(
+                items,
+                source_latencies=self._known_source_latencies(),
+            )
             empty_msg = f"未找到「{q}」的可播资源\n\n可换简短片名重试，或在「免登片源」添加接口。"
             if self.grid_model.all_items():
-                self.apply_streaming_wave(items, final_wave=True, empty_hint=empty_msg)
+                self.apply_streaming_wave(agg_items, final_wave=True, empty_hint=empty_msg, aggregate_search=True)
             else:
-                self._show_grid_items(items, empty_msg)
+                self._show_grid_items(agg_items, empty_msg)
+            shown_n = len(self.grid_model.all_items())
+            self.catalog_status_lbl.setText(f"「{q}」共 {shown_n} 部可播")
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
@@ -2689,8 +2850,8 @@ class CinemaHubPage(QWidget):
                     if cached_img is not None and not cached_img.isNull():
                         self._poster_ready.emit(url, cached_img, b"", dpr)
                         return
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError) as exc:
+                    _log.debug("poster disk cache load failed for %s: %s", url, exc)
             try:
                 sess = self._get_poster_session(proxy)
                 r = sess.get(url, headers=_poster_request_headers(url), timeout=7.0, stream=True)
@@ -2706,19 +2867,20 @@ class CinemaHubPage(QWidget):
                                     save_disk(url, data)
                                     self._poster_ready.emit(url, cropped, b"", dpr)
                                     return
-                                except Exception:
-                                    pass
+                                except (OSError, ValueError, RuntimeError) as exc:
+                                    _log.debug("poster disk cache save failed for %s: %s", url, exc)
                             self._poster_ready.emit(url, cropped, data, dpr)
                             return
                 finally:
                     r.close()
-            except Exception:
-                pass
+            except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+                _log.debug("poster fetch failed for %s: %s", url, exc)
             self._poster_ready.emit(url, QImage(), b"", dpr)
 
         try:
             self._poster_pool.submit(_job)
-        except Exception:
+        except (RuntimeError, OSError) as exc:
+            _log.debug("poster pool submit failed for %s: %s", url, exc)
             self._poster_inflight.discard(url)
 
     def _on_poster_loaded(self, url: str, img: QImage, raw: bytes, dpr: float) -> None:
@@ -2811,10 +2973,11 @@ class CinemaHubPage(QWidget):
         self._render_watch_meta(item)
 
         # Load per-series (or global) playback preferences (skip intro/outro, speed, aspect)
-        try:
-            self.player.apply_series_prefs(self._store.get_series_prefs(item.key))
-        except Exception:
-            pass
+        if _qt_valid(self.player):
+            try:
+                self.player.apply_series_prefs(self._store.get_series_prefs(item.key))
+            except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("apply_series_prefs failed for %s: %s", item.key, exc)
 
         if item.playable:
             self._populate_routes(
@@ -2990,8 +3153,8 @@ class CinemaHubPage(QWidget):
                 volume=int(prefs.get("volume", 85)),
                 muted=bool(prefs.get("muted", False)),
             )
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log.debug("flush pending series prefs failed for %s: %s", key, exc)
 
     def _format_route_label(self, rt: PlayRoute) -> str:
         # Clean consumer-friendly label without raw internal codec/m3u8 suffixes
@@ -3001,6 +3164,9 @@ class CinemaHubPage(QWidget):
         bits = [clean_name]
         if rt.quality:
             bits.append(rt.quality)
+        lat_ms = int(getattr(rt, "latency_ms", 0) or 0)
+        if lat_ms > 0:
+            bits.append(f"{lat_ms}ms")
         return f"{' · '.join(bits)}（{len(rt.episodes)} 集）"
 
     def _local_cache_path(self, item: CinemaItem, ep: PlayEpisode) -> Path:
@@ -3058,15 +3224,7 @@ class CinemaHubPage(QWidget):
         for ev in list(self._cache_cancel_events):
             ev.set()
         for rec in list(self._cache_recorders):
-            try:
-                rec.stop(cancel=True)
-            except TypeError:
-                try:
-                    rec.stop()
-                except Exception:
-                    pass
-            except Exception:
-                pass
+            _stop_cache_recorder(rec)
 
     def recache_current_episode_local(self) -> None:
         """Atomically re-cache the current episode from upstream without pre-deleting existing MP4."""
@@ -3179,13 +3337,7 @@ class CinemaHubPage(QWidget):
         except Exception as exc:
             if dedicated_proxy_url:
                 self._cache_proxy_urls.discard(dedicated_proxy_url)
-                try:
-                    if pinned and hasattr(self.player._proxy, "unpin_stream"):
-                        self.player._proxy.unpin_stream(dedicated_proxy_url)
-                    if hasattr(self.player._proxy, "cancel_stream"):
-                        self.player._proxy.cancel_stream(dedicated_proxy_url)
-                except Exception:
-                    pass
+                _release_cache_proxy_url(getattr(self.player, "_proxy", None), dedicated_proxy_url, unpin=pinned)
             self._flash_toast(f"本地缓存初始化失败：{exc}")
             return
 
@@ -3260,10 +3412,7 @@ class CinemaHubPage(QWidget):
                 return (out_path, size, dur, "", rc)
             except BaseException:
                 if rec is not None:
-                    try:
-                        _stop_rec(rec, is_cancel=True)
-                    except Exception:
-                        pass
+                    _stop_cache_recorder(rec)
                 try:
                     part_path.unlink(missing_ok=True)
                 except OSError:
@@ -3274,13 +3423,7 @@ class CinemaHubPage(QWidget):
                 if rec is not None:
                     self._cache_recorders.discard(rec)
                 self._cache_proxy_urls.discard(dedicated_proxy_url)
-                try:
-                    if hasattr(self.player._proxy, "unpin_stream"):
-                        self.player._proxy.unpin_stream(dedicated_proxy_url)
-                    if hasattr(self.player._proxy, "cancel_stream"):
-                        self.player._proxy.cancel_stream(dedicated_proxy_url)
-                except Exception:
-                    pass
+                _release_cache_proxy_url(getattr(self.player, "_proxy", None), dedicated_proxy_url, unpin=True)
 
         w = FnWorker(_work, abandon=True)
         self._active_workers.append(w)
@@ -3340,12 +3483,13 @@ class CinemaHubPage(QWidget):
         if item.download_links:
             self.send_pan_btn.setText(f"网盘原盘下载 ({len(item.download_links)})")
         # Apply per-series remembered skip intro/outro & playback rate
-        try:
-            prefs = self._store.get_series_prefs(item.key)
-            if prefs and hasattr(self.player, "apply_prefs"):
-                self.player.apply_prefs(prefs)
-        except Exception:
-            pass
+        if _qt_valid(self.player):
+            try:
+                prefs = self._store.get_series_prefs(item.key)
+                if prefs and hasattr(self.player, "apply_prefs"):
+                    self.player.apply_prefs(prefs)
+            except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("apply_prefs failed for %s: %s", item.key, exc)
         self._enrich_watch_meta_async(item)
 
     def _enrich_watch_meta_async(self, item: CinemaItem) -> None:
@@ -3398,8 +3542,8 @@ class CinemaHubPage(QWidget):
                     director=res.director,
                     actor=res.actor,
                 )
-            except Exception:
-                pass
+            except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                _log.debug("save_cached_metadata failed for %s: %s", title_key, exc)
             _apply_meta(
                 {
                     "rating": res.rating,
@@ -3424,8 +3568,8 @@ class CinemaHubPage(QWidget):
                     vod_id=item.vod_id,
                     source_id=item.source_id,
                 )
-            except Exception:
-                pass
+            except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+                _log.debug("find_progress failed for %s: %s", item.key, exc)
         return self._store.get_progress(item.key)
 
     def _populate_routes(
@@ -3980,17 +4124,17 @@ class CinemaHubPage(QWidget):
                 player_ep is cur_ep
                 or self._episode_identity(player_item, player_ep, -1) == cur_id
             )
-            if same_ep:
+            if same_ep and _qt_valid(self.player):
                 player_tracks_ep = True
                 try:
                     candidates.append(max(0, int(self.player.current_position_ms() or 0)))
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                    _log.debug("read current_position_ms failed: %s", exc)
                 for attr in ("_last_valid_pos_ms", "_pending_seek_ms"):
                     try:
                         candidates.append(max(0, int(getattr(self.player, attr, 0) or 0)))
-                    except Exception:
-                        pass
+                    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                        _log.debug("read player %s failed: %s", attr, exc)
         if self._cur_item is not None and self._last_ep_pos_key == cur_id:
             candidates.append(max(0, int(self._last_ep_pos_ms or 0)))
         # The saved history position is only a fallback until the player is tracking this episode:
@@ -4502,107 +4646,284 @@ class CinemaHubPage(QWidget):
         self._refresh_continue_bar()
         self._schedule_grid_repaint(item_key=item_key, full=True)
 
-    def _refresh_continue_bar(self) -> None:
-        if not hasattr(self, "_continue_cards_lay"):
+    def _continue_card_styles(self) -> tuple[str, str, str, str, str]:
+        pal = resolve_poster_wall_palette()
+        card_col = pal["card"]
+        card2_col = pal["card2"]
+        hover_col = studio_theme.color("hover")
+        border_col = pal["border"]
+        border_strong_col = pal["border_strong"]
+        txt_col = wcag_ensure_contrast(studio_theme.color("text"), (card_col, hover_col), min_ratio=4.5, want_qcolor=True)
+        muted_col = wcag_ensure_contrast(studio_theme.color("muted"), (card_col, hover_col), min_ratio=4.5, want_qcolor=True)
+        accent_col = wcag_ensure_contrast(
+            studio_theme.color("accent"),
+            (card_col, hover_col, card2_col),
+            min_ratio=4.5,
+            want_qcolor=True,
+        )
+        card_qss = (
+            f"QFrame#cinemaContinueCard {{ background: {card_col.name()}; border: 1px solid {border_col.name()}; border-radius: 8px; }}"
+            f"QFrame#cinemaContinueCard:hover {{ background: {hover_col.name()}; border-color: {border_strong_col.name()}; }}"
+        )
+        go_qss = (
+            f"QPushButton {{ padding: 0px 2px; border: none; background: transparent; color: {txt_col.name()}; "
+            "text-align: left; font-size: 12px; font-weight: 600; } "
+            f"QPushButton:hover {{ color: {accent_col.name()}; background: transparent; }}"
+        )
+        meta_qss = f"QLabel {{ color: {muted_col.name()}; background: transparent; font-size: 11px; padding: 0px 2px; }}"
+        pb_qss = (
+            f"QProgressBar {{ background: {card2_col.name()}; border: none; border-radius: 2px; }}"
+            f"QProgressBar::chunk {{ background: {accent_col.name()}; border-radius: 2px; }}"
+        )
+        x_qss = (
+            f"QPushButton {{ padding: 0px; border: none; background: transparent; color: {muted_col.name()}; "
+            "font-size: 14px; border-radius: 6px; } "
+            f"QPushButton:hover {{ background: {hover_col.name()}; color: {txt_col.name()}; }}"
+        )
+        return (card_qss, go_qss, meta_qss, pb_qss, x_qss)
+
+    def _rebuild_continue_thumb_registry(self) -> None:
+        reg: dict[str, list[tuple[QLabel, int, int]]] = {}
+        for slot in self._continue_card_slots:
+            if slot.poster_url and _qt_valid(slot.thumb_lbl):
+                reg.setdefault(slot.poster_url, []).append((slot.thumb_lbl, 36, 52))
+        self._continue_thumb_labels = reg
+
+    def _retire_continue_slot(self, slot: _ContinueCardSlot) -> None:
+        if _qt_valid(slot.card):
+            try:
+                self._continue_cards_lay.removeWidget(slot.card)
+                slot.card.hide()
+                slot.card.setParent(None)
+                slot.card.deleteLater()
+            except RuntimeError as exc:
+                _log.debug("retire continue card failed: %s", exc)
+
+    def _create_continue_slot(
+        self,
+        entry: WatchHistoryEntry,
+        styles: tuple[str, str, str, str, str],
+    ) -> _ContinueCardSlot:
+        card_qss, go_qss, meta_qss, pb_qss, x_qss = styles
+        card = QFrame(self._continue_bar)
+        card.setObjectName("cinemaContinueCard")
+        card.setStyleSheet(card_qss)
+        card.setFixedHeight(66)
+        card.setMinimumWidth(200)
+        card.setMaximumWidth(276)
+        cl = QHBoxLayout(card)
+        cl.setContentsMargins(8, 6, 8, 6)
+        cl.setSpacing(8)
+        thumb_lbl = self._make_thumb_label(
+            entry.poster_url,
+            card,
+            w=36,
+            h=52,
+            bucket="continue",
+            object_name="cinemaContinueThumb",
+        )
+        cl.addWidget(thumb_lbl)
+
+        resume_lbl_txt, pct = self._format_continue_progress_label(entry)
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 1, 0, 1)
+        info_col.setSpacing(2)
+        t_txt = entry.title if len(entry.title) <= 12 else (entry.title[:11] + "…")
+        go_btn = QPushButton(t_txt, card)
+        go_btn.setProperty("tier", "ghost")
+        go_btn.setStyleSheet(go_qss)
+        go_btn.setFixedHeight(20)
+        go_btn.setCursor(Qt.PointingHandCursor)
+        go_btn.setToolTip("点击直达宽屏续播")
+        info_col.addWidget(go_btn)
+
+        prog_lbl = QLabel(resume_lbl_txt, card)
+        prog_lbl.setObjectName("cinemaContinueProgressLbl")
+        prog_lbl.setTextFormat(Qt.PlainText)
+        prog_lbl.setStyleSheet(meta_qss)
+        prog_lbl.setFixedHeight(16)
+        info_col.addWidget(prog_lbl)
+
+        pb = QProgressBar(card)
+        pb.setRange(0, 100)
+        pb.setValue(max(0, min(100, pct)))
+        pb.setTextVisible(False)
+        pb.setFixedHeight(5)
+        pb.setStyleSheet(pb_qss)
+        info_col.addWidget(pb)
+        cl.addLayout(info_col, 1)
+
+        x_btn = QPushButton("×", card)
+        x_btn.setProperty("tier", "ghost")
+        x_btn.setStyleSheet(x_qss)
+        x_btn.setFixedSize(22, 22)
+        x_btn.setCursor(Qt.PointingHandCursor)
+        x_btn.setToolTip("从继续观看移除")
+        cl.addWidget(x_btn)
+
+        slot = _ContinueCardSlot(
+            item_key=entry.item_key,
+            entry=entry,
+            card=card,
+            thumb_lbl=thumb_lbl,
+            go_btn=go_btn,
+            prog_lbl=prog_lbl,
+            progress_bar=pb,
+            remove_btn=x_btn,
+            poster_url=str(entry.poster_url or "").strip(),
+        )
+        go_btn.clicked.connect(lambda _c=False, s=slot: self._resume_history_entry(s.entry))
+        x_btn.clicked.connect(lambda _c=False, s=slot: self._delete_history_item(s.item_key))
+        self._bind_card_click(card, lambda s=slot: self._resume_history_entry(s.entry), ignore_widgets=(x_btn, go_btn))
+        return slot
+
+    def _apply_continue_slot_data(
+        self,
+        slot: _ContinueCardSlot,
+        entry: WatchHistoryEntry,
+        *,
+        restyle_qss: tuple[str, str, str, str, str] | None = None,
+    ) -> None:
+        eff_poster = str(entry.poster_url or "").strip() or slot.poster_url
+        if eff_poster != entry.poster_url:
+            entry = replace(entry, poster_url=eff_poster)
+        slot.entry = entry
+        if restyle_qss is not None:
+            card_qss, go_qss, meta_qss, pb_qss, x_qss = restyle_qss
+            slot.card.setStyleSheet(card_qss)
+            slot.go_btn.setStyleSheet(go_qss)
+            slot.prog_lbl.setStyleSheet(meta_qss)
+            slot.progress_bar.setStyleSheet(pb_qss)
+            slot.remove_btn.setStyleSheet(x_qss)
+
+        t_txt = entry.title if len(entry.title) <= 12 else (entry.title[:11] + "…")
+        if slot.go_btn.text() != t_txt:
+            slot.go_btn.setText(t_txt)
+
+        resume_lbl_txt, pct = self._format_continue_progress_label(entry)
+        if slot.prog_lbl.text() != resume_lbl_txt:
+            slot.prog_lbl.setText(resume_lbl_txt)
+        clamped_pct = max(0, min(100, pct))
+        if slot.progress_bar.value() != clamped_pct:
+            slot.progress_bar.setValue(clamped_pct)
+
+        if eff_poster != slot.poster_url or restyle_qss is not None:
+            slot.poster_url = eff_poster
+            slot.thumb_lbl.setProperty("posterUrl", eff_poster)
+            loaded = self._apply_thumb_visual(slot.thumb_lbl, eff_poster, 36, 52)
+            self._rebuild_continue_thumb_registry()
+            if eff_poster and not loaded:
+                self._request_poster(eff_poster)
+
+    def _update_continue_card_in_place(self, entry: WatchHistoryEntry) -> bool:
+        """Update an existing Continue Watching card in-place (<50ms, zero flicker) on live progress events."""
+        if self._shut or not hasattr(self, "_continue_cards_lay") or not _qt_valid(self._continue_bar):
+            return False
+        slot = self._continue_card_by_key.get(entry.item_key)
+        if (
+            slot is not None
+            and _qt_valid(slot.card)
+            and _qt_valid(slot.go_btn)
+            and _qt_valid(slot.prog_lbl)
+            and _qt_valid(slot.progress_bar)
+            and _qt_valid(slot.thumb_lbl)
+        ):
+            self._apply_continue_slot_data(slot, entry)
+            if self._continue_card_slots and self._continue_card_slots[0] is not slot and slot in self._continue_card_slots:
+                self._continue_bar.setUpdatesEnabled(False)
+                try:
+                    self._continue_card_slots.remove(slot)
+                    self._continue_card_slots.insert(0, slot)
+                    self._continue_cards_lay.removeWidget(slot.card)
+                    self._continue_cards_lay.insertWidget(0, slot.card)
+                finally:
+                    self._continue_bar.setUpdatesEnabled(True)
+            if self._continue_bar.isHidden():
+                self._continue_bar.show()
+            return True
+        if not self._is_low_signal_history_entry(entry) or not self._continue_card_slots:
+            self._refresh_continue_bar()
+            return entry.item_key in self._continue_card_by_key
+        return False
+
+    def _refresh_continue_bar(self, *, force_restyle: bool = False) -> None:
+        if self._shut or not hasattr(self, "_continue_cards_lay") or not _qt_valid(self._continue_bar):
             return
-        self._continue_thumb_labels.clear()
-        self._clear_layout_widgets(self._continue_cards_lay)
         all_hist = self._store.list_history(limit=80)
         self._rebuild_history_cache(all_hist)
         hist = self._select_continue_history(all_hist, limit=4)
         if not hist:
+            if self._continue_card_slots:
+                for old_slot in self._continue_card_slots:
+                    self._retire_continue_slot(old_slot)
+                self._continue_card_slots.clear()
+                self._continue_card_by_key.clear()
+            self._continue_thumb_labels.clear()
+            self._clear_layout_widgets(self._continue_cards_lay)
             self._continue_bar.hide()
             return
-        card_bg = studio_theme.token("card")
-        card2_bg = studio_theme.token("card2")
-        card_hover = studio_theme.token("hover")
-        card_border = studio_theme.token("border")
-        card_border_strong = studio_theme.token("border_strong")
-        txt_col = studio_theme.token("text")
-        muted_col = studio_theme.token("muted")
-        accent_col = studio_theme.token("accent")
-        card_qss = (
-            f"QFrame#cinemaContinueCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: 8px; }}"
-            f"QFrame#cinemaContinueCard:hover {{ background: {card_hover}; border-color: {card_border_strong}; }}"
-        )
-        go_qss = (
-            f"QPushButton {{ padding: 0px 2px; border: none; background: transparent; color: {txt_col}; "
-            "text-align: left; font-size: 12px; font-weight: 600; } "
-            f"QPushButton:hover {{ color: {accent_col}; background: transparent; }}"
-        )
-        meta_qss = f"QLabel {{ color: {muted_col}; background: transparent; font-size: 11px; padding: 0px 2px; }}"
-        pb_qss = (
-            f"QProgressBar {{ background: {card2_bg}; border: none; border-radius: 2px; }}"
-            f"QProgressBar::chunk {{ background: {accent_col}; border-radius: 2px; }}"
-        )
-        x_qss = (
-            f"QPushButton {{ padding: 0px; border: none; background: transparent; color: {muted_col}; "
-            "font-size: 14px; border-radius: 6px; } "
-            f"QPushButton:hover {{ background: {card_hover}; color: {txt_col}; }}"
-        )
-        for h in hist:
-            card = QFrame(self._continue_bar)
-            card.setObjectName("cinemaContinueCard")
-            card.setStyleSheet(card_qss)
-            card.setFixedHeight(66)
-            card.setMinimumWidth(200)
-            card.setMaximumWidth(276)
-            cl = QHBoxLayout(card)
-            cl.setContentsMargins(8, 6, 8, 6)
-            cl.setSpacing(8)
-            cl.addWidget(
-                self._make_thumb_label(
-                    h.poster_url,
-                    card,
-                    w=36,
-                    h=52,
-                    bucket="continue",
-                    object_name="cinemaContinueThumb",
-                )
-            )
 
-            resume_lbl_txt, pct = self._format_continue_progress_label(h)
-            info_col = QVBoxLayout()
-            info_col.setContentsMargins(0, 1, 0, 1)
-            info_col.setSpacing(2)
-            t_txt = h.title if len(h.title) <= 12 else (h.title[:11] + "…")
-            go_btn = QPushButton(t_txt, card)
-            go_btn.setProperty("tier", "ghost")
-            go_btn.setStyleSheet(go_qss)
-            go_btn.setFixedHeight(20)
-            go_btn.setCursor(Qt.PointingHandCursor)
-            go_btn.setToolTip("点击直达宽屏续播")
-            go_btn.clicked.connect(lambda _c=False, entry=h: self._resume_history_entry(entry))
-            info_col.addWidget(go_btn)
+        # Prune any deleted Qt wrappers before fast-path comparison
+        live_slots = [
+            s
+            for s in self._continue_card_slots
+            if _qt_valid(s.card) and _qt_valid(s.go_btn) and _qt_valid(s.prog_lbl) and _qt_valid(s.progress_bar)
+        ]
+        if len(live_slots) != len(self._continue_card_slots):
+            self._continue_card_slots = live_slots
+            self._continue_card_by_key = {s.item_key: s for s in live_slots}
 
-            prog_lbl = QLabel(resume_lbl_txt, card)
-            prog_lbl.setObjectName("cinemaContinueProgressLbl")
-            prog_lbl.setTextFormat(Qt.PlainText)
-            prog_lbl.setStyleSheet(meta_qss)
-            prog_lbl.setFixedHeight(16)
-            info_col.addWidget(prog_lbl)
+        target_keys = [h.item_key for h in hist]
+        current_keys = [s.item_key for s in self._continue_card_slots]
 
-            pb = QProgressBar(card)
-            pb.setRange(0, 100)
-            pb.setValue(max(0, min(100, pct)))
-            pb.setTextVisible(False)
-            pb.setFixedHeight(5)
-            pb.setStyleSheet(pb_qss)
-            info_col.addWidget(pb)
-            cl.addLayout(info_col, 1)
+        # Fast path: identical ordered card keys -> pure in-place updates (0 widget churn, 0 flicker)
+        if current_keys == target_keys and len(live_slots) == len(hist):
+            styles = self._continue_card_styles() if force_restyle else None
+            for slot, h in zip(self._continue_card_slots, hist):
+                self._apply_continue_slot_data(slot, h, restyle_qss=styles)
+            if self._continue_bar.isHidden():
+                self._continue_bar.show()
+            return
 
-            x_btn = QPushButton("×", card)
-            x_btn.setProperty("tier", "ghost")
-            x_btn.setStyleSheet(x_qss)
-            x_btn.setFixedSize(22, 22)
-            x_btn.setCursor(Qt.PointingHandCursor)
-            x_btn.setToolTip("从继续观看移除")
-            x_btn.clicked.connect(lambda _c=False, key=h.item_key: self._delete_history_item(key))
-            cl.addWidget(x_btn)
-            self._bind_card_click(card, lambda entry=h: self._resume_history_entry(entry), ignore_widgets=(x_btn, go_btn))
+        # Diff reconciliation path: reuse surviving card widgets, create only new cards, retire only removed cards
+        styles = self._continue_card_styles()
+        target_key_set = set(target_keys)
+        self._continue_bar.setUpdatesEnabled(False)
+        try:
+            for old_slot in list(self._continue_card_slots):
+                if old_slot.item_key not in target_key_set:
+                    self._retire_continue_slot(old_slot)
+                    self._continue_card_by_key.pop(old_slot.item_key, None)
 
-            self._continue_cards_lay.addWidget(card)
-        self._continue_cards_lay.addStretch(1)
+            # Detach layout items (reused cards stay alive and parented to _continue_bar; stretches are removed)
+            while self._continue_cards_lay.count():
+                li = self._continue_cards_lay.takeAt(0)
+                w = li.widget()
+                if w is not None and not any(s.card is w for s in self._continue_card_by_key.values()):
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+
+            new_slots: list[_ContinueCardSlot] = []
+            new_by_key: dict[str, _ContinueCardSlot] = {}
+            for h in hist:
+                existing = self._continue_card_by_key.get(h.item_key)
+                if existing is not None and _qt_valid(existing.card):
+                    self._apply_continue_slot_data(existing, h, restyle_qss=styles if force_restyle else None)
+                    slot = existing
+                else:
+                    slot = self._create_continue_slot(h, styles)
+                new_slots.append(slot)
+                new_by_key[h.item_key] = slot
+                self._continue_cards_lay.addWidget(slot.card)
+                slot.card.show()
+
+            self._continue_cards_lay.addStretch(1)
+            self._continue_card_slots = new_slots
+            self._continue_card_by_key = new_by_key
+            self._rebuild_continue_thumb_registry()
+        finally:
+            self._continue_bar.setUpdatesEnabled(True)
         self._continue_bar.show()
 
     def _on_progress_snapshot(
@@ -4636,10 +4957,12 @@ class CinemaHubPage(QWidget):
                 duration_ms=dur_ms,
             )
             if item is not None and item.key:
+                prev_hist = self._history_by_key.get(item.key)
+                eff_poster = item.poster_url or (prev_hist.poster_url if prev_hist is not None else "")
                 snap_entry = WatchHistoryEntry(
                     item_key=item.key,
                     title=item.title,
-                    poster_url=item.poster_url,
+                    poster_url=eff_poster,
                     source_id=item.source_id,
                     vod_id=item.vod_id,
                     detail_url=item.detail_url,
@@ -4655,9 +4978,10 @@ class CinemaHubPage(QWidget):
                 t_key = make_item_key(item.title, "")
                 if t_key:
                     self._history_by_title_key[t_key] = snap_entry
+                self._update_continue_card_in_place(snap_entry)
                 self._schedule_grid_repaint(item_key=item.key)
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+            _log.debug("record progress snapshot failed for %s: %s", getattr(item, "key", ""), exc)
 
     def _toggle_current_watchlist(self) -> None:
         if self._cur_item is None:
@@ -4910,7 +5234,8 @@ class CinemaHubPage(QWidget):
                         rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
                         if self._store.mark_update(e.item_key, rem):
                             updated += 1
-                except Exception:
+                except (requests.RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                    _log.debug("background watchlist check failed for %s: %s", e.title, exc)
                     continue
             return updated
 
@@ -4957,7 +5282,8 @@ class CinemaHubPage(QWidget):
                         rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
                         if self._store.mark_update(e.item_key, rem):
                             updated += 1
-                except Exception:
+                except (requests.RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                    _log.debug("watchlist check failed for %s: %s", e.title, exc)
                     continue
             return updated
 
@@ -5012,11 +5338,11 @@ class CinemaHubPage(QWidget):
             "_prefs_save_timer",
         ):
             tmr = getattr(self, timer_attr, None)
-            if tmr is not None:
+            if _qt_valid(tmr):
                 try:
                     tmr.stop()
-                except Exception:
-                    pass
+                except RuntimeError as exc:
+                    _log.debug("stop timer %s failed: %s", timer_attr, exc)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -5024,7 +5350,7 @@ class CinemaHubPage(QWidget):
         if (
             not getattr(self, "_shut", False)
             and self._current_section == "cinema_watch"
-            and pwin is not None
+            and _qt_valid(pwin)
             and not pwin.isVisible()
         ):
             self.show_player_window(activate=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
@@ -5032,27 +5358,33 @@ class CinemaHubPage(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_prefs()
         self._stop_timers()
-        if hasattr(self, "hero_banner"):
+        hb = getattr(self, "hero_banner", None)
+        hb_tmr = getattr(hb, "_auto_timer", None) if _qt_valid(hb) else None
+        if _qt_valid(hb_tmr):
             try:
-                self.hero_banner._auto_timer.stop()
-            except Exception:
-                pass
+                hb_tmr.stop()
+            except RuntimeError as exc:
+                _log.debug("stop hero banner timer on hide failed: %s", exc)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_prefs()
         self._stop_timers()
-        if hasattr(self, "hero_banner"):
+        hb = getattr(self, "hero_banner", None)
+        hb_tmr = getattr(hb, "_auto_timer", None) if _qt_valid(hb) else None
+        if _qt_valid(hb_tmr):
             try:
-                self.hero_banner._auto_timer.stop()
-            except Exception:
-                pass
+                hb_tmr.stop()
+            except RuntimeError as exc:
+                _log.debug("stop hero banner timer on close failed: %s", exc)
         super().closeEvent(event)
 
     def shutdown(self) -> None:
         self._flush_pending_prefs()
         self._shut = True
         self._active_ep_btn = None
+        self._continue_card_slots.clear()
+        self._continue_card_by_key.clear()
         self._continue_thumb_labels.clear()
         self._watchlist_thumb_labels.clear()
         release_media_focus("cinema")
@@ -5064,41 +5396,28 @@ class CinemaHubPage(QWidget):
             ev.set()
         self._cache_cancel_events.clear()
         for rec in list(getattr(self, "_cache_recorders", ())):
-            try:
-                rec.stop(cancel=True)
-            except TypeError:
-                try:
-                    rec.stop()
-                except Exception:
-                    pass
-            except Exception:
-                pass
+            _stop_cache_recorder(rec)
         self._cache_recorders.clear()
         if getattr(self, "_watch_built", False) and self.__dict__.get("player") is not None:
+            proxy_obj = getattr(self.player, "_proxy", None)
             for purl in list(getattr(self, "_cache_proxy_urls", ())):
-                try:
-                    if hasattr(self.player._proxy, "unpin_stream"):
-                        self.player._proxy.unpin_stream(purl)
-                    if hasattr(self.player._proxy, "cancel_stream"):
-                        self.player._proxy.cancel_stream(purl)
-                except Exception:
-                    pass
+                _release_cache_proxy_url(proxy_obj, purl, unpin=True)
         self._cache_proxy_urls.clear()
         self._stop_timers()
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
-        if hasattr(self, "hero_banner"):
+        if hasattr(self, "hero_banner") and _qt_valid(self.hero_banner):
             self.hero_banner.shutdown()
-        if hasattr(self, "grid_view") and hasattr(self.grid_view, "shutdown"):
+        if hasattr(self, "grid_view") and _qt_valid(self.grid_view) and hasattr(self.grid_view, "shutdown"):
             self.grid_view.shutdown()
         for w in list(self._active_workers):
             release(w)
         self._active_workers.clear()
         try:
             self._poster_pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        except (RuntimeError, OSError) as exc:
+            _log.debug("poster pool shutdown failed: %s", exc)
         lock = getattr(self, "_poster_sessions_lock", None)
         if lock is not None:
             with lock:
@@ -5110,15 +5429,15 @@ class CinemaHubPage(QWidget):
         for s in sessions:
             try:
                 s.close()
-            except Exception:
-                pass
-        if getattr(self, "_sources_built", False) and self.__dict__.get("sources_panel") is not None:
+            except (OSError, RuntimeError) as exc:
+                _log.debug("poster session close failed: %s", exc)
+        if getattr(self, "_sources_built", False) and _qt_valid(self.__dict__.get("sources_panel")):
             self.sources_panel.shutdown()
         if getattr(self, "_watch_built", False):
             pwin = self.__dict__.get("_player_win")
-            if pwin is not None:
+            if _qt_valid(pwin):
                 pwin.hide()
                 pwin.shutdown()
-            elif self.__dict__.get("player") is not None:
+            elif _qt_valid(self.__dict__.get("player")):
                 self.player.shutdown()
         self._store.close()

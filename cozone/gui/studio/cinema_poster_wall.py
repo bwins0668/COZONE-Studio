@@ -4,10 +4,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
+import logging
 from pathlib import Path
 import re
 import struct
 import time
+import unicodedata
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -49,7 +51,16 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.cinema_metadata import resolve_rating_badge
-from ...core.cinema_models import CinemaItem, detect_quality_badge
+from ...core.cinema_models import (
+    CinemaItem,
+    PlayRoute,
+    clean_cinema_title,
+    detect_quality_badge,
+    extract_season,
+    extract_year,
+    fold_trad_to_simp,
+    make_item_key,
+)
 from .image_cache import BoundedImageDiskCache
 from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .theme import (
@@ -66,13 +77,33 @@ from .theme import (
 from .widgets import _bind_theme_changed
 
 try:
+    import shiboken6 as _shiboken6
+except ImportError:  # pragma: no cover - PySide6 bundles shiboken6
+    _shiboken6 = None
+
+_log = logging.getLogger("cozone.cinema_poster_wall")
+
+
+def _qt_valid(obj: object) -> bool:
+    """Return True when ``obj`` is a live Qt wrapper (or plain Python object)."""
+    if obj is None:
+        return False
+    if _shiboken6 is not None:
+        try:
+            return bool(_shiboken6.isValid(obj))
+        except TypeError:
+            return True
+    return True
+
+
+try:
     from .motion import (
         bind_frame_clock as _bind_frame_clock,
         motion_enabled as _motion_enabled,
         paint_console_hover as _motion_paint_console_hover,
         window_frame_clock as _window_frame_clock,
     )
-except Exception:
+except (ImportError, AttributeError):
     _motion_paint_console_hover = None
     _bind_frame_clock = None
     _motion_enabled = None
@@ -425,14 +456,14 @@ def _paint_console_hover(
         try:
             from . import motion as _motion_mod
             fn = getattr(_motion_mod, "paint_console_hover", None)
-        except Exception:
+        except (ImportError, AttributeError):
             fn = None
     if callable(fn):
         try:
             fn(painter, rect, hover_t, cursor_pos, pressed=pressed, focused=focused, radius=radius)
             return
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("paint_console_hover delegate fallback: %s", exc)
 
     t = max(0.0, min(1.0, float(hover_t)))
     if t <= 0.01 and not focused:
@@ -490,10 +521,313 @@ _POSTER_DRAW_W = _CARD_W - 12
 _POSTER_DRAW_H = _POSTER_H
 _MAX_POSTER_DISK_BYTES = 150 * 1024 * 1024
 
+_EXTRA_T2S_TABLE = str.maketrans(
+    "慶體盜間電際復聯紀傳說戰華粵臺萬歲漢點畫邊離錯難驚駭謎偵賊獄審醫護衛軍團艦槍彈島峽嶺塵霧陰陽晝舊歡淚願憶傷殘絕斷續環節獎賞買賣貧貴賢賭賽贏輸轉輪輕載遠運過還這連選遺鄉鄰釋鎮鎖鏡鐘關閣聞閱陸陳隨隱雖雜雞露靜響頁頂項順須預領頭頻題顏顛類顧顯飯飲飾飽養餘館馳驅駁駐駕駛騎騙騷驟驛髮鬧鬱魔魯鮮鯨鳳鳴鴉鴨鴻鵝鶴鷹鹽麗麥麵黎黨齊齒齡龜後發裏裡眾當盡儘幹乾與專業叢絲兩嚴喪個豐臨為舉麼義烏喬習書亂於虧亞產畝億僅從倉儀們價優會傘偉倫偽側僑傑備傢傭傾債儲兒兌蘭興茲獸內岡冊寫農馮沖決況凍淨淒涼淩減湊凜幾憑凱鑿劃劉則剛創刪別劑勸辦務勵勁勞勢勳勻匯區協單盧卻廠廳厲壓厭廁廂廈廚廣莊廢廟棄張彌彎歸徹徵徑應懷態懇惡惱悶慘懲懶懼戶執擴掃揚擾撫拋搶報擔擬擁擇擋擠揮損搖搜擺攤敵數斂斃晉暈暢暫曆曉朧術權條楊構標樹橋檢檔欄櫻歐毀畢氣湯溝溫滄漲漸漿潔潛潤澤濃濟濤濫濱災煙煩熱燈燒營爍爺爾牆牘牽犧狀猶獵獻現瑪瓊療癡皚盤監睜瞞矚矯礦碼磚確礙禮禍禎禪種稱穩窮竊競筆築簡籌簽籃籠糧約級純紙紛納紐組細經給統綁維綿緊編緩緯練縛縣縫縮縱績織繞繪繼羅罰罷翹聰職肅勝腳脫臉臘騰艱艷榮藥萊葉蓋蓮蒼蘇薩處虛蟲衝裝補複襲規覽覺觀觸計訂訊討訓託訛訪設許訴診註証評詞詢試詩話該詳誤誰課調談請論講謝證識譜警譯議讀讓讚貞負財貢貨貫責費貼貿賀資賈賓質賴賺贊贈趕趙趨跡躍軌軒軟軸較輔輛輩輝輯轟辭辯達違遙遜適邁鄧鄭針釣銅銘銳銷鋒錢錦錫鍋鍵鍾鏈鑒閃閉閑闊闡陣階隻",
+    "庆体盗间电际复联纪传说战华粤台万岁汉点画边离错难惊骇谜侦贼狱审医护卫军团舰枪弹岛峡岭尘雾阴阳昼旧欢泪愿忆伤残绝断续环节奖赏买卖贫贵贤赌赛赢输转轮轻载远运过还这连选遗乡邻释镇锁镜钟关阁闻阅陆陈随隐虽杂鸡露静响页顶项顺须预领头频题颜颠类顾显饭饮饰饱养余馆驰驱驳驻驾驶骑骗骚骤驿发闹郁魔鲁鲜鲸凤鸣鸦鸭鸿鹅鹤鹰盐丽麦面黎党齐齿龄龟后发里里众当尽尽干干与专业丛丝两严丧个丰临为举么义乌乔习书乱于亏亚产亩亿仅从仓仪们价优会伞伟伦伪侧侨杰备家佣倾债储儿兑兰兴兹兽内冈册写农冯冲决况冻净凄凉凌减凑凛几凭凯凿划刘则刚创删别剂劝办务励劲劳势勋匀汇区协单卢却厂厅厉压厌厕厢厦厨广庄废庙弃张弥弯归彻征径应怀态恳恶恼闷惨惩懒惧户执扩扫扬扰抚抛抢报担拟拥择挡挤挥损摇搜摆摊敌数敛毙晋晕畅暂历晓胧术权条杨构标树桥检档栏樱欧毁毕气汤沟温沧涨渐浆洁潜润泽浓济涛滥滨灾烟烦热灯烧营烁爷尔墙牍牵牺状犹猎献现玛琼疗痴皑盘监睁瞒瞩矫矿码砖确碍礼祸祯禅种称稳穷窃竞笔筑简筹签篮笼粮约级纯纸纷纳纽组细经给统绑维绵紧编缓纬练缚县缝缩纵绩织绕绘继罗罚罢翘聪职肃胜脚脱脸腊腾艰艳荣药莱叶盖莲苍苏萨处虚虫冲装补复袭规览觉观触计订讯讨训托讹访设许诉诊注证评词询试诗话该详误谁课调谈请论讲谢证识谱警译议读让赞贞负财贡货贯责费贴贸贺资贾宾质赖赚赞赠赶赵趋迹跃轨轩软轴较辅辆辈辉辑轰辞辩达违遥逊适迈邓郑针钓铜铭锐销锋钱锦锡锅键钟链鉴闪闭闲阔阐阵阶只",
+)
+_SEARCH_SEASON_STRIP_RE = re.compile(
+    r"(?:第\s*[一二三四五六七八九十\d]{1,2}\s*[季部]|season\s*\d{1,2}|\bs0?\d{1,2}\b)",
+    re.I,
+)
+_SEARCH_STRIP_TAG_RE = re.compile(
+    r"(?:[\(（\[【].*?[\)）\]】]|(?:2160|1080|720|480)[pi]|4k|uhd|hdr10?\+?|imax|"
+    r"web[\s\-_.]?dl|webrip|blu[\s\-_.]?ray|bdrip|hdrip|remux|h\.?26[45]|hevc|x26[45]|"
+    r"aac|atmos|hd|bd|tc|ts|cam|国语|粤语|中字|中英双字|双语|字幕|未删减版?|完整版|"
+    r"加长版|导演剪辑版|修复版|高清|蓝光|超清|抢先版|正片|全集|独播)",
+    re.I,
+)
+_SEARCH_TRAIL_YEAR_RE = re.compile(r"(?:^|\s)(?:19|20)\d{2}\s*$")
+_SEARCH_NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+_SERIES_REMARKS_RE = re.compile(r"(?:更新至第?\s*\d+\s*[集话話期]|全\s*\d+\s*[集话話期]|共\s*\d+\s*[集话話期])")
+
+_MEDIA_TYPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("short_drama", ("短剧", "爽剧", "微短剧", "女频", "男频")),
+    ("anime", ("动漫", "动画", "番剧", "日漫", "国漫", "里番", "anime")),
+    ("documentary", ("纪录片", "记录片", "纪录", "人文", "探索", "documentary")),
+    ("variety", ("综艺", "真人秀", "脱口秀", "晚会", "演唱会", "variety")),
+    ("sports", ("体育", "赛事", "足球", "篮球", "nba", "英超", "欧冠", "sports")),
+    ("tv", ("连续剧", "电视剧", "剧集", "国产剧", "大陆剧", "欧美剧", "美剧", "日剧", "韩剧", "港剧", "台剧", "泰剧", "海外剧", "港台剧", "日韩剧", "剧", "series", "tv")),
+    ("movie", ("电影", "动作片", "科幻片", "喜剧片", "剧情片", "爱情片", "恐怖片", "战争片", "悬疑片", "犯罪片", "奇幻片", "冒险片", "惊悚片", "灾难片", "武侠片", "古装片", "理论片", "伦理片", "movie", "film")),
+)
+
+
+def normalize_cinema_search_title(title: str) -> str:
+    """Normalize a cinema title for cross-source deduplication (NFKC, T2S, tag-strip, season-preserving)."""
+    raw = unicodedata.normalize("NFKC", str(title or "")).strip()
+    if not raw:
+        return ""
+    folded = fold_trad_to_simp(raw).translate(_EXTRA_T2S_TABLE)
+    season = extract_season(folded)
+    cleaned = clean_cinema_title(folded)
+    base = _SEARCH_SEASON_STRIP_RE.sub(" ", cleaned) if season > 0 else cleaned
+    base = _SEARCH_STRIP_TAG_RE.sub(" ", base)
+    base = _SEARCH_TRAIL_YEAR_RE.sub("", base).strip()
+    norm = _SEARCH_NON_WORD_RE.sub("", base).lower().strip()
+    if not norm:
+        norm = _SEARCH_NON_WORD_RE.sub("", cleaned).lower().strip()
+    if not norm:
+        return ""
+    return f"{norm}:s{season}" if season > 0 else norm
+
+
+def normalize_cinema_media_type(item: CinemaItem) -> str:
+    """Classify a CinemaItem into a canonical media bucket (movie/tv/anime/variety/documentary/sports/short_drama)."""
+    cat = unicodedata.normalize("NFKC", str(getattr(item, "category", "") or "")).strip().lower()
+    cat = fold_trad_to_simp(cat).translate(_EXTRA_T2S_TABLE)
+    remarks = unicodedata.normalize("NFKC", str(getattr(item, "remarks", "") or "")).strip().lower()
+    title = unicodedata.normalize("NFKC", str(getattr(item, "title", "") or "")).strip().lower()
+    if cat:
+        for bucket, kws in _MEDIA_TYPE_RULES:
+            if any(k in cat for k in kws):
+                return bucket
+    if any(k in f"{title} {remarks}" for k in ("短剧", "爽剧", "微短剧")):
+        return "short_drama"
+    max_eps = max((len(rt.episodes) for rt in getattr(item, "routes", ()) or ()), default=0)
+    if max_eps > 1 or _SERIES_REMARKS_RE.search(remarks):
+        return "tv"
+    if max_eps == 1:
+        return "movie"
+    return ""
+
+
+def cinema_search_group_key(item: CinemaItem) -> tuple[str, str, str]:
+    """Return canonical ``(norm_title, norm_year, norm_media_type)`` aggregation identity for ``item``."""
+    norm_title = normalize_cinema_search_title(item.title)
+    if not norm_title:
+        norm_title = str(item.key or item.vod_id or "").strip().lower()
+    norm_year = extract_year(item.year) or extract_year(item.title)
+    norm_type = normalize_cinema_media_type(item)
+    return (norm_title, norm_year, norm_type)
+
+
+def _route_latency_sort_key(rt: PlayRoute, idx: int) -> tuple[int, int, int, int, int, int]:
+    lat = int(getattr(rt, "latency_ms", 0) or 0)
+    lat_tier = 0 if lat > 0 else 1
+    sort_lat = lat if lat > 0 else 999_999
+    has_m3u8 = 1 if any(".m3u8" in ep.url.lower() for ep in rt.episodes[:3]) else 0
+    q_rank, _ = detect_quality_badge(f"{rt.quality} {rt.name} {rt.episodes[0].name if rt.episodes else ''}")
+    return (lat_tier, sort_lat, -has_m3u8, -q_rank, -len(rt.episodes), idx)
+
+
+def _sort_routes_fastest_first(routes: tuple[PlayRoute, ...]) -> tuple[PlayRoute, ...]:
+    if len(routes) <= 1 or not any(int(getattr(rt, "latency_ms", 0) or 0) > 0 for rt in routes):
+        return routes
+    ranked = sorted(enumerate(routes), key=lambda pair: _route_latency_sort_key(pair[1], pair[0]))
+    return tuple(rt for _i, rt in ranked)
+
+
+def _choose_cleaner_display_title(cur_title: str, cand_title: str) -> str:
+    a = str(cur_title or "").strip()
+    b = str(cand_title or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+
+    def _noise_score(t: str) -> tuple[int, int, int, int]:
+        cleaned = clean_cinema_title(t)
+        stripped = _SEARCH_STRIP_TAG_RE.sub("", cleaned).strip()
+        extra = abs(len(t) - len(stripped))
+        has_brackets = 1 if any(ch in t for ch in "《》[]【】()") else 0
+        has_non_nfkc = 1 if unicodedata.normalize("NFKC", t) != t else 0
+        has_trad = 1 if fold_trad_to_simp(t).translate(_EXTRA_T2S_TABLE) != t else 0
+        return (has_brackets, extra, has_non_nfkc, has_trad)
+
+    return b if _noise_score(b) < _noise_score(a) else a
+
+
+def _hydrate_route_latencies(
+    item: CinemaItem,
+    source_latencies: dict[str, int] | None = None,
+) -> CinemaItem:
+    if not source_latencies or not item.routes:
+        return item
+    changed = False
+    new_routes: list[PlayRoute] = []
+    for rt in item.routes:
+        lat = int(getattr(rt, "latency_ms", 0) or 0)
+        if lat <= 0 and rt.source_id in source_latencies:
+            cand = int(source_latencies.get(rt.source_id) or 0)
+            if cand > 0:
+                rt = replace(rt, latency_ms=cand)
+                changed = True
+        new_routes.append(rt)
+    return replace(item, routes=tuple(new_routes)) if changed else item
+
+
+def _combine_item_routes(
+    existing_routes: tuple[PlayRoute, ...],
+    incoming_routes: tuple[PlayRoute, ...],
+) -> tuple[tuple[PlayRoute, ...], bool]:
+    """Attach all distinct alternate source lines and upgrade latency on duplicate URL sets."""
+    out: list[PlayRoute] = [rt for rt in existing_routes if rt.episodes]
+    changed = len(out) != len(existing_routes)
+    url_sig_to_idx: dict[tuple[str, ...], int] = {}
+    seen_urls: set[str] = set()
+    for idx, rt in enumerate(out):
+        sig = tuple(ep.url for ep in rt.episodes if ep.url)
+        if sig and sig not in url_sig_to_idx:
+            url_sig_to_idx[sig] = idx
+        seen_urls.update(sig)
+
+    for rt in incoming_routes:
+        if not rt.episodes:
+            continue
+        sig = tuple(ep.url for ep in rt.episodes if ep.url)
+        if not sig:
+            continue
+        dup_idx = url_sig_to_idx.get(sig)
+        if dup_idx is not None:
+            cur_rt = out[dup_idx]
+            cur_lat = int(getattr(cur_rt, "latency_ms", 0) or 0)
+            new_lat = int(getattr(rt, "latency_ms", 0) or 0)
+            if new_lat > 0 and (cur_lat <= 0 or new_lat < cur_lat):
+                out[dup_idx] = replace(
+                    cur_rt,
+                    latency_ms=new_lat,
+                    quality=cur_rt.quality or rt.quality,
+                )
+                changed = True
+            elif not cur_rt.quality and rt.quality:
+                out[dup_idx] = replace(cur_rt, quality=rt.quality)
+                changed = True
+            continue
+        has_new_url = any(u not in seen_urls for u in sig)
+        if has_new_url or not any((r.source_id, r.name) == (rt.source_id, rt.name) for r in out):
+            url_sig_to_idx[sig] = len(out)
+            out.append(rt)
+            seen_urls.update(sig)
+            changed = True
+
+    ordered = _sort_routes_fastest_first(tuple(out))
+    if ordered != existing_routes:
+        changed = True
+    return ordered, changed
+
+
+def aggregate_cinema_search_results(
+    items: Sequence[CinemaItem],
+    *,
+    source_latencies: dict[str, int] | None = None,
+) -> list[CinemaItem]:
+    """Collapse duplicate cross-source search hits sharing normalized ``(title, year/media_type)``.
+
+    Merges all alternate MacCMS source lines onto one primary poster card sorted fastest-latency-first,
+    reconciling sources with omitted year/media_type when an unambiguous concrete group exists.
+    """
+    raw_entries: list[tuple[int, CinemaItem, tuple[str, str, str]]] = []
+    for idx, raw_it in enumerate(items):
+        if raw_it is None or raw_it.key == "__skeleton__":
+            continue
+        it = _hydrate_route_latencies(raw_it, source_latencies)
+        if it.routes:
+            sorted_rts = _sort_routes_fastest_first(it.routes)
+            if sorted_rts != it.routes:
+                it = replace(it, routes=sorted_rts)
+        gkey = cinema_search_group_key(it)
+        if not gkey[0]:
+            continue
+        raw_entries.append((idx, it, gkey))
+
+    if not raw_entries:
+        return []
+
+    grouped: dict[tuple[str, str, str], tuple[int, CinemaItem]] = {}
+    for order_idx, it, gkey in raw_entries:
+        cur = grouped.get(gkey)
+        if cur is None:
+            canon_key = it.key or make_item_key(it.title, it.year, it.vod_id or it.detail_url)
+            grouped[gkey] = (order_idx, replace(it, key=canon_key) if canon_key != it.key else it)
+        else:
+            prev_ord, prev_it = cur
+            merged_it, _ = merge_poster_card_item(prev_it, it, prefer_clean_title=True)
+            grouped[gkey] = (min(prev_ord, order_idx), merged_it)
+
+    # Reconcile partial keys (missing year or media_type) into an unambiguous more-specific group with same title
+    keys_by_specificity = sorted(
+        grouped.keys(),
+        key=lambda k: ((1 if k[1] else 0) + (1 if k[2] else 0)),
+    )
+    for gkey in keys_by_specificity:
+        if gkey not in grouped:
+            continue
+        nt, ny, nm = gkey
+        if ny and nm:
+            continue
+        spec = (1 if ny else 0) + (1 if nm else 0)
+        candidates = [
+            other
+            for other in grouped
+            if other != gkey
+            and other[0] == nt
+            and ((1 if other[1] else 0) + (1 if other[2] else 0)) > spec
+            and (not ny or not other[1] or other[1] == ny)
+            and (not nm or not other[2] or other[2] == nm)
+        ]
+        if len(candidates) == 1:
+            target_key = candidates[0]
+            src_ord, src_it = grouped.pop(gkey)
+            dst_ord, dst_it = grouped[target_key]
+            merged_it, _ = merge_poster_card_item(dst_it, src_it, prefer_clean_title=True)
+            grouped[target_key] = (min(dst_ord, src_ord), merged_it)
+
+    ordered_groups = sorted(grouped.items(), key=lambda pair: pair[1][0])
+    used_keys: set[str] = set()
+    result: list[CinemaItem] = []
+    for gkey, (_ord, it) in ordered_groups:
+        if it.routes:
+            sorted_rts = _sort_routes_fastest_first(it.routes)
+            if sorted_rts != it.routes:
+                it = replace(it, routes=sorted_rts)
+            fastest = it.routes[0]
+            if int(getattr(fastest, "latency_ms", 0) or 0) > 0 and fastest.source_id:
+                it = replace(
+                    it,
+                    source_id=fastest.source_id,
+                    source_name=fastest.source_name or it.source_name,
+                )
+        if not it.key or it.key in used_keys:
+            nt, ny, nm = gkey
+            suffix = "|".join(part for part in (ny, nm) if part)
+            disamb = f"{nt}|{suffix}" if suffix else nt
+            if disamb in used_keys:
+                disamb = f"{disamb}|{len(used_keys)}"
+            it = replace(it, key=disamb)
+        used_keys.add(it.key)
+        result.append(it)
+    return result
+
+
+def format_poster_source_latency_badge(it: CinemaItem) -> str:
+    """Format compact cross-source count & fastest-latency corner badge (e.g. ``5源 · 180ms``)."""
+    playable_routes = [rt for rt in it.routes if rt.episodes]
+    if not playable_routes:
+        return ""
+    source_ids = {
+        (rt.source_id or rt.source_name or rt.name).strip()
+        for rt in playable_routes
+        if (rt.source_id or rt.source_name or rt.name).strip()
+    }
+    src_cnt = len(source_ids) or len(playable_routes)
+    fastest_ms = min(
+        (int(rt.latency_ms) for rt in playable_routes if int(getattr(rt, "latency_ms", 0) or 0) > 0),
+        default=0,
+    )
+    if fastest_ms > 0:
+        return f"{src_cnt}源 · {fastest_ms}ms"
+    return f"{src_cnt}源"
+
 
 def format_poster_route_badge(it: CinemaItem) -> str:
-    """Format the top-left poster card route-count & quality corner badge (e.g. ``6条线路`` or ``4K · 6条线路``)."""
+    """Format the top-left poster corner badge (``5源 · 180ms`` when latency-measured, else ``4K · 6条线路``)."""
     if it.playable and it.routes:
+        playable_routes = [rt for rt in it.routes if rt.episodes]
+        fastest_ms = min(
+            (int(rt.latency_ms) for rt in playable_routes if int(getattr(rt, "latency_ms", 0) or 0) > 0),
+            default=0,
+        )
+        if fastest_ms > 0:
+            return format_poster_source_latency_badge(it)
         route_cnt = len(it.routes)
         route_txt = f"{route_cnt}条线路"
         best_rank = -1
@@ -601,25 +935,20 @@ def format_resume_badge(episode_name: str, position_ms: int, duration_ms: int) -
     return f"已看 {pct}%", pct
 
 
-def merge_poster_card_item(existing: CinemaItem, incoming: CinemaItem) -> tuple[CinemaItem, bool]:
+def merge_poster_card_item(
+    existing: CinemaItem,
+    incoming: CinemaItem,
+    *,
+    prefer_clean_title: bool = False,
+) -> tuple[CinemaItem, bool]:
     """Merge newly streamed routes & metadata into an existing poster card item without resetting identity."""
-    seen_urls = {ep.url for r in existing.routes for ep in r.episodes if ep.url}
-    seen_route_keys = {(r.source_id, r.name) for r in existing.routes}
-    extra_routes = []
-    for rt in incoming.routes:
-        if not rt.episodes:
-            continue
-        has_new_url = any(ep.url and ep.url not in seen_urls for ep in rt.episodes)
-        is_new_source_route = (rt.source_id, rt.name) not in seen_route_keys and has_new_url
-        if has_new_url or is_new_source_route:
-            extra_routes.append(rt)
-            for ep in rt.episodes:
-                if ep.url:
-                    seen_urls.add(ep.url)
-            seen_route_keys.add((rt.source_id, rt.name))
-
-    all_routes = existing.routes + tuple(extra_routes)
+    all_routes, routes_changed = _combine_item_routes(existing.routes, incoming.routes)
     dl_links = tuple(dict.fromkeys((*existing.download_links, *incoming.download_links)))
+    new_title = (
+        _choose_cleaner_display_title(existing.title, incoming.title)
+        if prefer_clean_title
+        else existing.title
+    )
     new_poster = existing.poster_url or incoming.poster_url
     new_year = existing.year or incoming.year
     new_area = existing.area or incoming.area
@@ -629,23 +958,36 @@ def merge_poster_card_item(existing: CinemaItem, incoming: CinemaItem) -> tuple[
     new_director = existing.director or incoming.director
     new_summary = existing.summary if len(existing.summary) >= len(incoming.summary) else incoming.summary
     new_detail = existing.detail_url or incoming.detail_url
+    new_source_id = existing.source_id
+    new_source_name = existing.source_name
+    if all_routes and int(getattr(all_routes[0], "latency_ms", 0) or 0) > 0 and all_routes[0].source_id:
+        new_source_id = all_routes[0].source_id
+        new_source_name = all_routes[0].source_name or existing.source_name
 
     changed = bool(
-        extra_routes
+        routes_changed
+        or new_title != existing.title
         or len(dl_links) != len(existing.download_links)
         or new_poster != existing.poster_url
         or new_year != existing.year
         or new_area != existing.area
         or new_cat != existing.category
         or new_remarks != existing.remarks
+        or new_actor != existing.actor
+        or new_director != existing.director
         or new_summary != existing.summary
         or new_detail != existing.detail_url
+        or new_source_id != existing.source_id
+        or new_source_name != existing.source_name
     )
     if not changed:
         return existing, False
     return (
         replace(
             existing,
+            title=new_title,
+            source_id=new_source_id,
+            source_name=new_source_name,
             poster_url=new_poster,
             year=new_year,
             area=new_area,
@@ -794,12 +1136,14 @@ class _CinemaGridModel(QAbstractListModel):
         items: Sequence[CinemaItem],
         *,
         trim_skeletons: bool = False,
+        aggregate_by_identity: bool = False,
     ) -> tuple[int, int]:
         """In-place flicker-free multi-source card merge + incremental append.
 
-        Existing cards with matching ``key`` merge newly discovered routes in-place and emit targeted
-        ``dataChanged`` signals (zero ``beginResetModel``, zero card teardown); genuinely new cards fill
-        skeleton slots first and then append to the tail via ``beginInsertRows``.
+        Existing cards with matching ``key`` (or compatible normalized ``(title, year, media_type)``
+        when ``aggregate_by_identity`` is enabled) merge newly discovered routes in-place and emit
+        targeted ``dataChanged`` signals (zero ``beginResetModel``, zero card teardown); genuinely
+        new cards fill skeleton slots first and then append to the tail via ``beginInsertRows``.
         Returns ``(inserted_count, updated_count)``.
         """
         if not items:
@@ -810,26 +1154,69 @@ class _CinemaGridModel(QAbstractListModel):
         key_to_row: dict[str, int] = {
             cur.key: row for row, cur in enumerate(self._items) if cur.key != "__skeleton__"
         }
+        group_to_row: dict[tuple[str, str, str], int] = {}
+        title_to_rows: dict[str, list[tuple[tuple[str, str, str], int]]] = {}
+        if aggregate_by_identity:
+            for row, cur in enumerate(self._items):
+                if cur.key == "__skeleton__":
+                    continue
+                gk = cinema_search_group_key(cur)
+                if gk[0]:
+                    group_to_row.setdefault(gk, row)
+                    title_to_rows.setdefault(gk[0], []).append((gk, row))
+
+        def _find_agg_row(gk: tuple[str, str, str]) -> int | None:
+            exact = group_to_row.get(gk)
+            if exact is not None:
+                return exact
+            nt, ny, nm = gk
+            cands = [
+                row
+                for (ot, oy, om), row in title_to_rows.get(nt, ())
+                if (not ny or not oy or ny == oy) and (not nm or not om or nm == om)
+            ]
+            return cands[0] if len(cands) == 1 else None
+
         updated_rows: set[int] = set()
         fresh: list[CinemaItem] = []
         fresh_by_key: dict[str, int] = {}
+        fresh_by_group: dict[tuple[str, str, str], int] = {}
 
         for item in items:
             if item is None or item.key == "__skeleton__" or not item.key:
                 continue
             existing_row = key_to_row.get(item.key)
+            gkey = cinema_search_group_key(item) if aggregate_by_identity else ("", "", "")
+            if existing_row is None and aggregate_by_identity and gkey[0]:
+                existing_row = _find_agg_row(gkey)
             if existing_row is not None:
-                merged, changed = merge_poster_card_item(self._items[existing_row], item)
+                merged, changed = merge_poster_card_item(
+                    self._items[existing_row],
+                    item,
+                    prefer_clean_title=aggregate_by_identity,
+                )
                 if changed:
                     self._items[existing_row] = merged
                     updated_rows.add(existing_row)
+                    if aggregate_by_identity:
+                        new_gk = cinema_search_group_key(merged)
+                        if new_gk[0]:
+                            group_to_row[new_gk] = existing_row
                 continue
             fresh_idx = fresh_by_key.get(item.key)
+            if fresh_idx is None and aggregate_by_identity and gkey[0]:
+                fresh_idx = fresh_by_group.get(gkey)
             if fresh_idx is not None:
-                merged_fresh, _ = merge_poster_card_item(fresh[fresh_idx], item)
+                merged_fresh, _ = merge_poster_card_item(
+                    fresh[fresh_idx],
+                    item,
+                    prefer_clean_title=aggregate_by_identity,
+                )
                 fresh[fresh_idx] = merged_fresh
                 continue
             fresh_by_key[item.key] = len(fresh)
+            if aggregate_by_identity and gkey[0]:
+                fresh_by_group[gkey] = len(fresh)
             fresh.append(item)
 
         if updated_rows:
@@ -1000,8 +1387,8 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
                 got = str(self._rating_lookup(it) or "").strip()
                 if got:
                     return got
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                _log.debug("rating lookup failed for %s: %s", it.key, exc)
         return resolve_rating_badge(it.title, remarks=it.remarks)
 
     def _resolve_progress(self, it: CinemaItem) -> tuple[str, int]:
@@ -1009,7 +1396,8 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             return "", 0
         try:
             info = self._progress_lookup(it)
-        except Exception:
+        except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            _log.debug("progress lookup failed for %s: %s", it.key, exc)
             return "", 0
         if info is None:
             return "", 0
@@ -1199,7 +1587,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         max_left_bw = max(36, poster_rect.width() - right_reserve)
         badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
         if it.playable and it.routes and badge_tw + pill_pad_x * 2 > max_left_bw:
-            badge_txt = f"{len(it.routes)}条线路"
+            badge_txt = badge_txt.split(" · ", 1)[0] if "源 · " in badge_txt else f"{len(it.routes)}条线路"
             badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
         bw = max(36, min(max_left_bw, badge_tw + pill_pad_x * 2))
         br = QRect(poster_rect.left() + 7, poster_rect.top() + 7, bw, pill_h)
@@ -1567,31 +1955,34 @@ class _CinemaHeroBanner(QFrame):
     def shutdown(self) -> None:
         self._shut = True
         self._scaled_backdrop_cache.clear()
-        try:
-            self._auto_timer.stop()
-        except Exception:
-            pass
+        if _qt_valid(getattr(self, "_auto_timer", None)):
+            try:
+                self._auto_timer.stop()
+            except RuntimeError as exc:
+                _log.debug("hero banner timer stop failed on shutdown: %s", exc)
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if not self._shut and not self._auto_timer.isActive():
+        if not self._shut and _qt_valid(getattr(self, "_auto_timer", None)) and not self._auto_timer.isActive():
             self._auto_timer.start()
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        try:
-            self._auto_timer.stop()
-        except Exception:
-            pass
+        if _qt_valid(getattr(self, "_auto_timer", None)):
+            try:
+                self._auto_timer.stop()
+            except RuntimeError as exc:
+                _log.debug("hero banner timer stop failed on hide: %s", exc)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        try:
-            self._auto_timer.stop()
-        except Exception:
-            pass
+        if _qt_valid(getattr(self, "_auto_timer", None)):
+            try:
+                self._auto_timer.stop()
+            except RuntimeError as exc:
+                _log.debug("hero banner timer stop failed on close: %s", exc)
         super().closeEvent(event)
 
     def refresh_watchlist(self) -> None:
@@ -1805,7 +2196,8 @@ class _AutoHeightPosterListView(QListView):
         if callable(fn):
             try:
                 return int(fn())
-            except Exception:
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("skeleton_count query failed: %s", exc)
                 return 0
         cnt = 0
         for row in range(m.rowCount()):
@@ -1825,7 +2217,8 @@ class _AutoHeightPosterListView(QListView):
         if callable(_motion_enabled):
             try:
                 return bool(_motion_enabled(self))
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _log.debug("motion_enabled check failed: %s", exc)
                 return False
         return False
 
@@ -1833,8 +2226,8 @@ class _AutoHeightPosterListView(QListView):
         for sig, slot in self._shimmer_model_conns:
             try:
                 sig.disconnect(slot)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _log.debug("disconnect shimmer signal failed: %s", exc)
         self._shimmer_model_conns.clear()
 
     def setModel(self, model) -> None:  # noqa: N802
@@ -1848,8 +2241,8 @@ class _AutoHeightPosterListView(QListView):
                     try:
                         sig.connect(cb)
                         self._shimmer_model_conns.append((sig, cb))
-                    except Exception:
-                        pass
+                    except (RuntimeError, TypeError, AttributeError) as exc:
+                        _log.debug("connect shimmer signal %s failed: %s", sig_name, exc)
         self._sync_shimmer_state()
 
     def setItemDelegate(self, delegate) -> None:  # noqa: N802
@@ -2003,11 +2396,11 @@ class _AutoHeightPosterListView(QListView):
         was_active = self._shimmer_active
         self._shimmer_active = False
         clk = self._shimmer_clock
-        if clk is not None:
+        if clk is not None and _qt_valid(clk):
             try:
                 clk.set_active(False)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("shimmer clock deactivate failed: %s", exc)
         self._push_delegate_shimmer()
         if was_active:
             try:
@@ -2079,18 +2472,18 @@ class _AutoHeightPosterListView(QListView):
         self._stop_shimmer()
         clk = self._shimmer_clock
         self._shimmer_clock = None
-        if clk is not None:
+        if clk is not None and _qt_valid(clk):
             try:
                 clk.close()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("shimmer clock close failed: %s", exc)
         self._disconnect_shimmer_model()
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             try:
                 unbind()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("poster wall theme unbind failed: %s", exc)
 
     def apply_theme(self) -> None:
         if getattr(self, "_shut", False):
