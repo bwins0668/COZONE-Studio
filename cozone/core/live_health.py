@@ -448,7 +448,7 @@ class LiveHealthStore:
         except Exception:
             pass
 
-    def flush(self) -> None:
+    def flush(self) -> bool:
         """Persist any dirty in-memory state to disk atomically (zero os.fsync stall)."""
         with self._io_lock:
             with self._lock:
@@ -457,10 +457,30 @@ class LiveHealthStore:
                 if timer is not None:
                     timer.cancel()
                 if not self._dirty:
-                    return
+                    return True
                 payload = self._build_payload_locked()
                 self._dirty = False
-            self._write_payload_unlocked(payload)
+            ok = self._write_payload_unlocked(payload)
+            if not ok:
+                with self._lock:
+                    self._dirty = True
+            return ok
+
+    def save_atomic(self) -> bool:
+        """Force an immediate atomic JSON state save (temp file + os.replace) regardless of flush delay."""
+        with self._io_lock:
+            with self._lock:
+                timer = self._flush_timer
+                self._flush_timer = None
+                if timer is not None:
+                    timer.cancel()
+                payload = self._build_payload_locked()
+                self._dirty = False
+            ok = self._write_payload_unlocked(payload)
+            if not ok:
+                with self._lock:
+                    self._dirty = True
+            return ok
 
     def close(self) -> None:
         """Cancel pending background timer and synchronously flush dirty state."""
@@ -551,6 +571,50 @@ class LiveHealthStore:
             flush_now = self._schedule_flush_locked()
         if flush_now:
             self.flush()
+
+    def apply_probe_results(self, results, *, flush_immediately: bool = True) -> tuple[LiveHealth, ...]:
+        """Merge probe results against previous health state and persist atomically."""
+        items = tuple(results)
+        if not items:
+            return ()
+        applied: list[LiveHealth] = []
+        with self._lock:
+            for item in items:
+                if isinstance(item, LiveHealth):
+                    clean = _sanitize_record(item)
+                elif hasattr(item, "to_health") and callable(item.to_health):
+                    raw_key = getattr(item, "key", "")
+                    if not str(raw_key or "").strip():
+                        continue
+                    prev = self._records.get(_safe_key(raw_key))
+                    clean = _sanitize_record(item.to_health(prev))
+                else:
+                    raise TypeError("result must be LiveHealth or provide to_health(previous)")
+                if not clean.key:
+                    continue
+                self._records[clean.key] = clean
+                applied.append(clean)
+            if not applied:
+                return ()
+            if len(self._records) > MAX_HEALTH_RECORDS:
+                ordered = sorted(
+                    self._records.values(),
+                    key=lambda rec: (max(rec.checked_at, _number(rec.tested_at)), rec.key),
+                    reverse=True,
+                )
+                self._records = {rec.key: rec for rec in ordered[:MAX_HEALTH_RECORDS]}
+            if flush_immediately:
+                self._dirty = True
+                flush_now = True
+            else:
+                flush_now = self._schedule_flush_locked()
+        if flush_now:
+            self.save_atomic()
+        return tuple(applied)
+
+    def rank_key(self, key, *, now=None, default_order: int = 0) -> tuple[int, int, int, int, int]:
+        """Return failover/latency ranking tuple for *key* from current stored health."""
+        return self.get(key).failover_sort_key(now=now, default_order=default_order)
 
     def remove(self, key) -> None:
         safe = _safe_key(key)
