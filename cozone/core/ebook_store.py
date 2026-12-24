@@ -108,6 +108,26 @@ def _parse_json_str_list(raw: object) -> list[str]:
     return [str(x).strip() for x in val if x is not None and str(x).strip()]
 
 
+def _parse_json_int_list(raw: object) -> list[int]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        val = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(val, list):
+        return []
+    out: set[int] = set()
+    for item in val:
+        try:
+            iv = int(item)
+        except (TypeError, ValueError):
+            continue
+        if iv >= 0:
+            out.add(iv)
+    return sorted(out)
+
+
 def _detect_image_mime(data: bytes) -> str:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -147,7 +167,11 @@ SELECT
     COALESCE(rp.zoom_factor, 1.0) AS zoom_factor,
     COALESCE(rp.reading_seconds, 0) AS reading_seconds,
     COALESCE(rp.updated_at, 0.0) AS progress_updated_at,
-    COALESCE(cc.cached_cnt, 0) AS cached_chapter_count
+    COALESCE(cc.cached_cnt, 0) AS cached_chapter_count,
+    COALESCE(bcs.state, '') AS cache_state,
+    COALESCE(bcs.failed_json, '[]') AS cache_failed_json,
+    COALESCE(bcs.total_count, 0) AS cache_total_count,
+    COALESCE(bcs.last_error, '') AS cache_last_error
 FROM books b
 LEFT JOIN reading_progress rp ON rp.book_id = b.book_id
 LEFT JOIN (
@@ -156,6 +180,7 @@ LEFT JOIN (
     WHERE LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0
     GROUP BY book_id
 ) cc ON cc.book_id = b.book_id
+LEFT JOIN book_cache_state bcs ON bcs.book_id = b.book_id
 """
 
 
@@ -166,6 +191,7 @@ def _row_to_book_dict(row: sqlite3.Row) -> dict[str, Any]:
     cached_cnt = int(d.get("cached_chapter_count") or 0)
     provider_id = str(d.get("provider_id") or "")
     fmt = str(d.get("format") or "")
+    cache_total = int(d.get("cache_total_count") or 0)
     d["authors"] = authors
     d["author"] = "、".join(authors) or "佚名"
     d["tags"] = tags
@@ -173,7 +199,7 @@ def _row_to_book_dict(row: sqlite3.Row) -> dict[str, Any]:
     d["format_name"] = fmt
     d["is_favorite"] = bool(d.get("is_favorite"))
     d["file_size"] = int(d.get("file_size") or 0)
-    d["total_chapters"] = int(d.get("total_chapters") or 0)
+    d["total_chapters"] = max(int(d.get("total_chapters") or 0), cache_total)
     d["total_pages"] = int(d.get("total_pages") or 0)
     d["word_count"] = int(d.get("word_count") or 0)
     d["added_at"] = float(d.get("added_at") or 0.0)
@@ -188,6 +214,9 @@ def _row_to_book_dict(row: sqlite3.Row) -> dict[str, Any]:
     d["progress_updated_at"] = float(d.get("progress_updated_at") or 0.0)
     d["cached_chapter_count"] = cached_cnt
     d["cached_chapters"] = cached_cnt
+    d["cache_state"] = str(d.get("cache_state") or "")
+    d["cache_failed_indices"] = _parse_json_int_list(d.get("cache_failed_json"))
+    d["cache_last_error"] = str(d.get("cache_last_error") or "")
     return d
 
 
@@ -408,6 +437,20 @@ class EbookStore:
                     CREATE TABLE IF NOT EXISTS reader_prefs (
                         key              TEXT PRIMARY KEY,
                         value            TEXT NOT NULL
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS book_cache_state (
+                        book_id          TEXT PRIMARY KEY REFERENCES books(book_id) ON DELETE CASCADE,
+                        state            TEXT NOT NULL DEFAULT 'idle',
+                        cached_count     INTEGER NOT NULL DEFAULT 0,
+                        total_count      INTEGER NOT NULL DEFAULT 0,
+                        failed_json      TEXT NOT NULL DEFAULT '[]',
+                        last_error       TEXT NOT NULL DEFAULT '',
+                        updated_at       REAL NOT NULL DEFAULT 0.0
                     )
                     """,
                 )
@@ -931,6 +974,256 @@ class EbookStore:
 
     def save_single_chapter(self, book_id: str, chapter: ChapterNode) -> None:
         self.save_chapters(book_id, (chapter,))
+
+    def save_chapter_atomic(self, book_id: str, chapter: ChapterNode) -> bool:
+        """Atomically persist a single verified non-empty chapter inside a SQLite WAL transaction.
+
+        Returns True iff ``book_id`` exists and ``chapter`` holds non-empty body content.
+        Empty or whitespace-only chapters are rejected without mutating existing cached data.
+        """
+        bid = str(book_id or "").strip()
+        if not bid or chapter is None:
+            return False
+        now = time.time()
+        norm = self._normalize_chapter_row(chapter, 0, now)
+        text_body = str(norm[6] or "").strip()
+        html_body = str(norm[5] or "").strip()
+        if not text_body and not html_body:
+            return False
+        max_idx = int(norm[0]) + 1
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                if _query_one(conn, "SELECT 1 FROM books WHERE book_id = ?", (bid,)) is None:
+                    return False
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO book_chapters (
+                        book_id, chapter_index, chapter_id, title, level, href,
+                        content_html, content_text, word_count, char_offset, source_url, cached_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(book_id, chapter_index) DO UPDATE SET
+                        chapter_id = excluded.chapter_id,
+                        title = excluded.title,
+                        level = excluded.level,
+                        href = CASE WHEN excluded.href != ''
+                                    THEN excluded.href ELSE book_chapters.href END,
+                        content_html = CASE WHEN excluded.content_html != ''
+                                            THEN excluded.content_html ELSE book_chapters.content_html END,
+                        content_text = CASE WHEN excluded.content_text != ''
+                                            THEN excluded.content_text ELSE book_chapters.content_text END,
+                        word_count = CASE WHEN excluded.word_count > 0
+                                          THEN excluded.word_count ELSE book_chapters.word_count END,
+                        char_offset = excluded.char_offset,
+                        source_url = CASE WHEN excluded.source_url != ''
+                                          THEN excluded.source_url ELSE book_chapters.source_url END,
+                        cached_at = CASE WHEN excluded.cached_at > 0
+                                         THEN excluded.cached_at ELSE book_chapters.cached_at END
+                    """,
+                    (bid, *norm),
+                )
+                sum_row = _query_one(
+                    conn,
+                    "SELECT COALESCE(SUM(word_count), 0) AS total_w, COUNT(*) AS cnt "
+                    "FROM book_chapters WHERE book_id = ?",
+                    (bid,),
+                )
+                total_words = int(sum_row["total_w"] or 0) if sum_row else 0
+                row_cnt = int(sum_row["cnt"] or 0) if sum_row else 0
+                best_total = max(max_idx, row_cnt)
+                _exec(
+                    conn,
+                    "UPDATE books SET word_count = ?, "
+                    "total_chapters = CASE WHEN total_chapters < ? THEN ? ELSE total_chapters END "
+                    "WHERE book_id = ?",
+                    (total_words, best_total, best_total, bid),
+                )
+            return True
+
+        return self._run_locked(_op)
+
+    def save_book_cache_state(
+        self,
+        book_id: str,
+        *,
+        state: str,
+        cached_count: int | None = None,
+        total_count: int = 0,
+        failed_indices: Iterable[int] = (),
+        last_error: str = "",
+    ) -> dict[str, Any]:
+        """Persist incremental full-book offline cache progress for resume across restarts."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return {
+                "book_id": "",
+                "state": "idle",
+                "cached_count": 0,
+                "total_count": 0,
+                "failed_indices": [],
+                "last_error": "",
+                "updated_at": 0.0,
+            }
+        clean_state = str(state or "idle").strip().lower() or "idle"
+        failed_sorted = sorted({int(i) for i in (failed_indices or ()) if int(i) >= 0})
+        failed_json = json.dumps(failed_sorted, ensure_ascii=False)
+        err_text = str(last_error or "").strip()[:500]
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with conn:
+                book_row = _query_one(
+                    conn,
+                    "SELECT status, total_chapters FROM books WHERE book_id = ?",
+                    (bid,),
+                )
+                if book_row is None:
+                    return {
+                        "book_id": bid,
+                        "state": clean_state,
+                        "cached_count": max(0, int(cached_count or 0)),
+                        "total_count": max(0, int(total_count or 0)),
+                        "failed_indices": failed_sorted,
+                        "last_error": err_text,
+                        "updated_at": now,
+                    }
+                live_row = _query_one(
+                    conn,
+                    "SELECT COUNT(*) AS cnt FROM book_chapters "
+                    "WHERE book_id = ? AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                    (bid,),
+                )
+                live_cached = int(live_row["cnt"] or 0) if live_row is not None else 0
+                eff_cached = live_cached if cached_count is None else max(live_cached, max(0, int(cached_count)))
+                eff_total = max(int(book_row["total_chapters"] or 0), max(0, int(total_count or 0)), eff_cached)
+                if eff_total > int(book_row["total_chapters"] or 0):
+                    _exec(
+                        conn,
+                        "UPDATE books SET total_chapters = ? WHERE book_id = ?",
+                        (eff_total, bid),
+                    )
+                if (
+                    clean_state == "completed"
+                    and eff_total > 0
+                    and eff_cached >= eff_total
+                    and not failed_sorted
+                    and str(book_row["status"] or "").strip().lower() != "local"
+                ):
+                    _exec(conn, "UPDATE books SET status = 'offline' WHERE book_id = ?", (bid,))
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO book_cache_state (
+                        book_id, state, cached_count, total_count, failed_json, last_error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(book_id) DO UPDATE SET
+                        state = excluded.state,
+                        cached_count = excluded.cached_count,
+                        total_count = excluded.total_count,
+                        failed_json = excluded.failed_json,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (bid, clean_state, eff_cached, eff_total, failed_json, err_text, now),
+                )
+                return {
+                    "book_id": bid,
+                    "state": clean_state,
+                    "cached_count": eff_cached,
+                    "total_count": eff_total,
+                    "failed_indices": failed_sorted,
+                    "last_error": err_text,
+                    "updated_at": now,
+                }
+
+        return self._run_locked(_op)
+
+    def get_book_cache_state(self, book_id: str) -> dict[str, Any]:
+        """Return merged live SQLite chapter counts and persisted full-book cache state."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return {
+                "book_id": "",
+                "state": "idle",
+                "cached_count": 0,
+                "total_count": 0,
+                "failed_indices": [],
+                "last_error": "",
+                "updated_at": 0.0,
+            }
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            book_row = _query_one(
+                conn,
+                "SELECT status, source_type, file_path, total_chapters FROM books WHERE book_id = ?",
+                (bid,),
+            )
+            bcs_row = _query_one(conn, "SELECT * FROM book_cache_state WHERE book_id = ?", (bid,))
+            ch_rows = _query_all(
+                conn,
+                "SELECT chapter_index FROM book_chapters "
+                "WHERE book_id = ? AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                (bid,),
+            )
+            cached_set = {int(r["chapter_index"]) for r in ch_rows}
+            cached_cnt = len(cached_set)
+            book_total = int(book_row["total_chapters"] or 0) if book_row is not None else 0
+            bcs_total = int(bcs_row["total_count"] or 0) if bcs_row is not None else 0
+            total_cnt = max(book_total, bcs_total, cached_cnt)
+
+            saved_failed = _parse_json_int_list(bcs_row["failed_json"]) if bcs_row is not None else []
+            failed_list = [idx for idx in saved_failed if idx not in cached_set]
+            stored_state = str(bcs_row["state"] or "").strip().lower() if bcs_row is not None else ""
+            last_error = str(bcs_row["last_error"] or "") if bcs_row is not None else ""
+            updated_at = float(bcs_row["updated_at"] or 0.0) if bcs_row is not None else 0.0
+
+            status_low = str(book_row["status"] or "").strip().lower() if book_row is not None else ""
+            if total_cnt > 0 and cached_cnt >= total_cnt and not failed_list:
+                eff_state = "completed"
+            elif status_low == "local":
+                eff_state = "completed"
+            elif stored_state:
+                eff_state = stored_state
+            elif cached_cnt > 0 and total_cnt > cached_cnt:
+                eff_state = "paused"
+            else:
+                eff_state = "idle"
+
+            return {
+                "book_id": bid,
+                "state": eff_state,
+                "cached_count": cached_cnt,
+                "total_count": total_cnt,
+                "failed_indices": failed_list,
+                "last_error": last_error,
+                "updated_at": updated_at,
+            }
+
+        return self._run_locked(_op)
+
+    def get_cached_chapter_counts(self, book_id: str) -> tuple[int, int]:
+        """Return ``(cached_count, total_count)`` for ``book_id`` from SQLite."""
+        st = self.get_book_cache_state(book_id)
+        return (int(st["cached_count"]), int(st["total_count"]))
+
+    def is_book_fully_cached(self, book_id: str) -> bool:
+        """Return True iff ``book_id`` is completely available offline without network access."""
+        bid = str(book_id or "").strip()
+        if not bid:
+            return False
+        book = self.get_book(bid)
+        if book is None:
+            return False
+        fp = str(book.get("file_path") or "").strip()
+        if fp:
+            try:
+                if Path(fp).is_file():
+                    return True
+            except OSError:
+                pass
+        cached_cnt, total_cnt = self.get_cached_chapter_counts(bid)
+        return total_cnt > 0 and cached_cnt >= total_cnt
 
     def get_chapter(self, book_id: str, chapter_index: int) -> ChapterNode | None:
         bid = str(book_id or "").strip()
