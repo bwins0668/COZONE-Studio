@@ -1,8 +1,11 @@
 """Transfers Hub page: Active Queue (cards + inline recovery), Bulk Batches, Archive & Task Inspector."""
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import sys
+import time
 
 from PySide6.QtCore import (
     QItemSelection,
@@ -84,13 +87,24 @@ from .widgets import (
 )
 from .transfers_model import (
     _STATUS_ROLE_MAP as _STATUS_ROLE_MAP,
+    PartResumeOutcome as PartResumeOutcome,
+    PartResumeSnapshot as PartResumeSnapshot,
+    ParsedContentRange as ParsedContentRange,
+    RangeResumeVerdict as RangeResumeVerdict,
     SpeedSparkline as SpeedSparkline,
     StudioTaskDelegate as StudioTaskDelegate,
     StudioTransferModel as StudioTransferModel,
     _channel_badge_text as _channel_badge_text,
     _human_task_title as _human_task_title,
     _primary_action_info as _primary_action_info,
+    inspect_task_part_resume as inspect_task_part_resume,
+    is_expired_cdn_signature_task as is_expired_cdn_signature_task,
+    parse_content_range as parse_content_range,
+    resume_part_with_verified_range as resume_part_with_verified_range,
+    verify_content_range_for_append as verify_content_range_for_append,
 )
+
+_log = logging.getLogger("cozone.studio.transfers")
 
 
 try:
@@ -586,7 +600,7 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
 
         act_key, act_lbl = _primary_action_info(st, paused_map)
         cta = self._cta_rect(card)
-        is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover")
+        is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover", "rebind_url")
         is_framed_recovery = is_primary or act_key == "retry"
         cta_hov = zone == "cta"
         f_btn = QFont(option.font)
@@ -1858,8 +1872,9 @@ class TransfersPage(QWidget):
         for t in failed_tasks:
             msg = f"{getattr(t, 'message', '') or ''} {getattr(t, 'error_kind', '') or ''} {getattr(t, 'error_reason', '') or ''}".lower()
             is_dead_reason = any(k in msg for k in ("失效", "取消", "不存在", "expired", "404", "deleted", "分享已"))
-            is_expired_sig = is_expired_direct_link_task(t) and any(
-                k in msg for k in ("403", "410", "expired", "过期", "签名", "signature", "forbidden", "gone")
+            is_expired_sig = is_expired_cdn_signature_task(t) or (
+                is_expired_direct_link_task(t)
+                and any(k in msg for k in ("403", "410", "expired", "过期", "签名", "signature", "forbidden", "gone"))
             )
             if is_expired_sig and t.spec.platform not in _NETDISK_PLATS:
                 expired_direct_tasks.append(t)
@@ -1878,7 +1893,11 @@ class TransfersPage(QWidget):
                     auth_plats.append(lbl)
             parts.append(f"{len(auth_tasks)} 项需刷新登录/验证（{'、'.join(auth_plats[:3])}）")
         if expired_direct_tasks:
-            parts.append(f"{len(expired_direct_tasks)} 项直链签名过期可换链续传")
+            part_bytes_sum = sum(inspect_task_part_resume(t).part_bytes for t in expired_direct_tasks)
+            if part_bytes_sum > 0:
+                parts.append(f"{len(expired_direct_tasks)} 项直链签名过期可换链续传（已保留 {fmt_bytes(part_bytes_sum)} 分片）")
+            else:
+                parts.append(f"{len(expired_direct_tasks)} 项直链签名过期可换链续传")
         if dead_tasks:
             parts.append(f"{len(dead_tasks)} 项网盘分享可能已失效")
         plain_retry_tasks = [t for t in retry_tasks if t not in expired_direct_tasks]
@@ -2364,6 +2383,15 @@ class TransfersPage(QWidget):
         m.exec(self.list_view.viewport().mapToGlobal(pos))
         m.deleteLater()
 
+    def _mark_host_tasks_dirty(self) -> None:
+        if hasattr(self._host, "mark_tasks_dirty"):
+            try:
+                self._host.mark_tasks_dirty()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                _log.debug("标记宿主任务脏状态失败", exc_info=True)
+        elif hasattr(self._host, "_tasks_dirty"):
+            self._host._tasks_dirty = True
+
     def _move_queue_priority(self, st: TaskState, *, front: bool, notify: bool = True) -> None:
         if st is None:
             return
@@ -2371,13 +2399,7 @@ class TransfersPage(QWidget):
             self._host.sched.move_to_front([st.id])
         else:
             self._host.sched.move_to_back([st.id])
-        if hasattr(self._host, "mark_tasks_dirty"):
-            try:
-                self._host.mark_tasks_dirty()
-            except Exception:
-                pass
-        elif hasattr(self._host, "_tasks_dirty"):
-            self._host._tasks_dirty = True
+        self._mark_host_tasks_dirty()
         if notify:
             self._host.toast_requested.emit("已置顶优先下载" if front else "已移至队列末尾")
         self.refresh()
@@ -2396,13 +2418,7 @@ class TransfersPage(QWidget):
             return
         moved = (self._host.sched.move_to_front if front else self._host.sched.move_to_back)(ids) or []
         if moved:
-            if hasattr(self._host, "mark_tasks_dirty"):
-                try:
-                    self._host.mark_tasks_dirty()
-                except Exception:
-                    pass
-            elif hasattr(self._host, "_tasks_dirty"):
-                self._host._tasks_dirty = True
+            self._mark_host_tasks_dirty()
         label = "已置顶优先下载" if front else "已移至队列末尾"
         self._host.toast_requested.emit(f"{label}（{len(moved)} 项）" if len(moved) > 1 else label)
         self.refresh()
@@ -2433,8 +2449,8 @@ class TransfersPage(QWidget):
                     if self._host._bulk_dispatcher is not None:
                         try:
                             self._host._bulk_dispatcher.login_saved(st.spec.platform)
-                        except Exception:
-                            pass
+                        except (sqlite3.Error, OSError, RuntimeError, TypeError, ValueError, AttributeError):
+                            _log.debug("通知批量调度登录已保存失败: %s", st.spec.platform, exc_info=True)
                     n = self._host.retry_tasks([st.id])
                     if n:
                         self._host.toast_requested.emit("登录已刷新，已自动重新排队续传")
@@ -2530,6 +2546,22 @@ class TransfersPage(QWidget):
             hint_lbl.setTextFormat(Qt.PlainText)
             hint_lbl.setProperty("role", "err" if st.status == FAILED else "warn")
             dbox_lay.addWidget(hint_lbl)
+            part_snap = inspect_task_part_resume(st)
+            if part_snap.complete_file_exists:
+                part_lbl = QLabel("目标完整文件已存在，刷新续传不会静默覆盖", diag_box)
+                part_lbl.setObjectName("transfersPartStatusLbl")
+                part_lbl.setWordWrap(True)
+                part_lbl.setTextFormat(Qt.PlainText)
+                part_lbl.setProperty("role", "warn")
+                dbox_lay.addWidget(part_lbl)
+            elif part_snap.part_exists and part_snap.part_bytes > 0:
+                tot_note = f" / {fmt_bytes(part_snap.expected_total)}" if part_snap.expected_total else ""
+                part_lbl = QLabel(f"已保留 .part 断点分片：{fmt_bytes(part_snap.part_bytes)}{tot_note}", diag_box)
+                part_lbl.setObjectName("transfersPartStatusLbl")
+                part_lbl.setWordWrap(True)
+                part_lbl.setTextFormat(Qt.PlainText)
+                part_lbl.setProperty("role", "muted")
+                dbox_lay.addWidget(part_lbl)
             lay.addWidget(diag_box)
 
         # Inline netdisk access code quick-fix (flat section with hairline divider)
@@ -2596,7 +2628,7 @@ class TransfersPage(QWidget):
                 rebind_btn = QPushButton("刷新直链续传…", panel)
                 rebind_btn.setObjectName("transfersRebindUrlBtn")
                 rebind_btn.setToolTip("替换过期直链并保留分片续传")
-                if is_expired_direct_link_task(st):
+                if is_expired_direct_link_task(st) or is_expired_cdn_signature_task(st):
                     rebind_btn.setProperty("tier", "primary")
                 rebind_btn.clicked.connect(lambda _c=False, task=st: self._prompt_rebind_source_url(task))
                 lay.addWidget(rebind_btn)
@@ -2855,24 +2887,96 @@ class TransfersPage(QWidget):
         if callable(reindex_fn):
             try:
                 reindex_fn(st.id)
-            except Exception:
-                pass
-        if hasattr(self._host, "mark_tasks_dirty"):
-            try:
-                self._host.mark_tasks_dirty()
-            except Exception:
-                pass
-        elif hasattr(self._host, "_tasks_dirty"):
-            self._host._tasks_dirty = True
+            except (KeyError, RuntimeError, TypeError, ValueError):
+                _log.debug("更新提取码后重建任务索引失败: %s", st.id, exc_info=True)
+        self._mark_host_tasks_dirty()
         n = self._host.retry_tasks([st.id])
         self._host.toast_requested.emit(
             "已写入提取码并重新加入下载队列" if n else "已更新提取码（任务当前状态未重试，请手动点击重试）"
         )
         self.refresh()
 
-    def rebind_task_source_url(self, task_id: str, new_url: str, *, raise_on_error: bool = False) -> bool:
-        """Validate *new_url* and rebind *task_id* in-place while retaining its output path & ``.part`` resume file."""
+    def rebind_task_source_url(
+        self,
+        task_id: str,
+        new_url: str,
+        *,
+        raise_on_error: bool = False,
+        verify_range: bool = False,
+        fetcher=None,
+    ) -> bool:
+        """Validate *new_url* and rebind *task_id* in-place while retaining its output path & ``.part`` resume file.
+
+        Never silently overwrites an existing complete file at the task's target path, and when
+        ``verify_range=True`` (or *fetcher* is supplied) verifies HTTP ``Content-Range`` offset alignment
+        against the retained ``.part`` byte count before rebinding.
+        """
         sched = self._host.sched
+        cur_st = sched.tasks.get(task_id) if isinstance(getattr(sched, "tasks", None), dict) else None
+        if cur_st is not None:
+            snap = inspect_task_part_resume(cur_st)
+            if snap.complete_file_exists:
+                msg = "目标目录已存在同名完整文件，已保护原文件未覆盖"
+                self._host.toast_requested.emit(msg)
+                if raise_on_error:
+                    raise FileExistsError(msg)
+                return False
+            if (verify_range or fetcher is not None) and snap.part_exists and snap.part_bytes > 0:
+                from ...core.task_state import validate_rebind_source_url
+
+                try:
+                    clean_probe_url = validate_rebind_source_url(new_url)
+                except ValueError as exc:
+                    self._host.toast_requested.emit(f"刷新直链失败：{exc}")
+                    if raise_on_error:
+                        raise
+                    return False
+                probe_headers = {"Range": f"bytes={snap.part_bytes}-{snap.part_bytes}"}
+                own_sess = None
+                resp_obj = None
+                try:
+                    if fetcher is None:
+                        import requests
+
+                        own_sess = requests.Session()
+                        own_sess.trust_env = False
+                        resp_obj = own_sess.get(clean_probe_url, headers=probe_headers, stream=True, timeout=15)
+                    elif hasattr(fetcher, "get"):
+                        resp_obj = fetcher.get(clean_probe_url, headers=probe_headers, stream=True, timeout=15)
+                    else:
+                        resp_obj = fetcher(clean_probe_url, probe_headers)
+                    status_code = int(getattr(resp_obj, "status_code", 0) or 0)
+                    r_hdrs = getattr(resp_obj, "headers", None)
+                    cr_val = r_hdrs.get("Content-Range") if hasattr(r_hdrs, "get") else None
+                    verdict = verify_content_range_for_append(
+                        status_code,
+                        cr_val,
+                        snap.part_bytes,
+                        expected_total=snap.expected_total,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._host.toast_requested.emit(f"分片偏移预检失败：{exc}")
+                    if raise_on_error:
+                        raise
+                    return False
+                finally:
+                    close_fn = getattr(resp_obj, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except (OSError, RuntimeError):
+                            _log.debug("关闭 Range 预检响应失败", exc_info=True)
+                    if own_sess is not None:
+                        try:
+                            own_sess.close()
+                        except (OSError, RuntimeError):
+                            _log.debug("关闭 Range 预检会话失败", exc_info=True)
+                if not verdict.ok:
+                    self._host.toast_requested.emit(f"分片偏移校验失败：{verdict.reason}")
+                    if raise_on_error:
+                        raise ValueError(verdict.reason)
+                    return False
+
         rebind_fn = getattr(sched, "rebind_task_source_url", None)
         if not callable(rebind_fn):
             from ...core.task_state import rebind_task_source_url as _fallback_rebind
@@ -2888,17 +2992,11 @@ class TransfersPage(QWidget):
                 raise
             return False
 
-        if hasattr(self._host, "mark_tasks_dirty"):
-            try:
-                self._host.mark_tasks_dirty()
-            except Exception:
-                pass
-        elif hasattr(self._host, "_tasks_dirty"):
-            self._host._tasks_dirty = True
+        self._mark_host_tasks_dirty()
         try:
             self._host.tasks_updated.emit()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, AttributeError):
+            _log.debug("刷新直链后发送任务更新信号失败: %s", task_id, exc_info=True)
         self._host.toast_requested.emit("已更新直链源地址，保留已下载分片继续续传")
         self.refresh()
         if (
@@ -2910,6 +3008,77 @@ class TransfersPage(QWidget):
         ):
             self.open_inspector(st)
         return True
+
+    def verify_and_resume_expired_part(
+        self,
+        task_id: str,
+        new_url: str,
+        *,
+        fetcher=None,
+        headers: dict[str, str] | None = None,
+        allow_overwrite: bool = False,
+    ) -> PartResumeOutcome:
+        """Execute verified ``Content-Range`` ``.part`` resume for an expired-CDN task without overwriting complete files."""
+        from pathlib import Path as _Path
+
+        sched = self._host.sched
+        st = sched.tasks.get(task_id) if isinstance(getattr(sched, "tasks", None), dict) else None
+        if st is None:
+            raise KeyError(f"未找到任务: {task_id}")
+        if st.spec.platform == "bt" or str(st.spec.url or "").lstrip().lower().startswith("magnet:"):
+            raise ValueError("BT / 磁力任务不支持直链分片续传")
+        if st.status == DONE:
+            raise ValueError("已完成任务无需刷新直链续传")
+
+        snap = inspect_task_part_resume(st)
+        target_path = snap.target_path
+        if target_path is None:
+            out_dir = str(getattr(st.spec, "out_dir", "") or "").strip() or "."
+            fname = snap.filename or "download.bin"
+            target_path = _Path(out_dir) / "sites" / "media" / fname
+
+        outcome = resume_part_with_verified_range(
+            new_url,
+            target_path,
+            fetcher=fetcher,
+            headers=headers,
+            expected_total=snap.expected_total,
+            allow_overwrite=allow_overwrite,
+        )
+        if outcome.ok and outcome.status == "completed":
+            st.spec.url = new_url.strip()
+            st.folder = str(outcome.target_path.parent)
+            st.cur_name = outcome.target_path.name
+            st.cur_done = outcome.part_bytes_after
+            if outcome.total_bytes:
+                st.cur_total = outcome.total_bytes
+            st.bytes_done = max(int(st.bytes_done or 0), outcome.part_bytes_after)
+            st.status = DONE
+            st.ok = max(1, int(st.ok or 0))
+            st.fail = 0
+            st.ended = time.time()
+            st.message = "已验证 Content-Range 偏移并完成分片续传"
+            hist = getattr(st, "result_history", None)
+            if hist is not None and hasattr(hist, "append_event"):
+                st.result_history = hist.append_event(
+                    kind="file",
+                    status="ok",
+                    path=str(outcome.target_path.resolve()),
+                    message="verified-part-resume",
+                    attempt=f"resume-{int(st.ended)}",
+                    at=st.ended,
+                )
+            self._mark_host_tasks_dirty()
+            self._host.toast_requested.emit("已保留分片并完成续传")
+        elif outcome.status == "complete_file_exists":
+            self._host.toast_requested.emit(outcome.reason or "目标完整文件已存在，未覆盖")
+        else:
+            if outcome.part_bytes_after > int(st.cur_done or 0):
+                st.cur_done = outcome.part_bytes_after
+                st.bytes_done = max(int(st.bytes_done or 0), outcome.part_bytes_after)
+            self._host.toast_requested.emit(outcome.reason or "分片续传未完成，已保留 .part")
+        self.refresh()
+        return outcome
 
     def _prompt_rebind_source_url(self, st: TaskState | None) -> bool:
         if st is None:
@@ -3039,13 +3208,14 @@ class TransfersPage(QWidget):
                             task_id=task_id,
                             folder=str(zp.parent),
                         )
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, RuntimeError):
+                        _log.debug("写入解压密码库失败: %s", zp.name, exc_info=True)
                 trashed = 0
                 if trash_after:
                     try:
                         trashed = self._trash_archive_sources(zp)
-                    except Exception:
+                    except (OSError, ValueError, TypeError, RuntimeError):
+                        _log.debug("解压后移入回收站失败: %s", zp.name, exc_info=True)
                         trashed = 0
                 return {
                     "ok": True,
@@ -3089,8 +3259,8 @@ class TransfersPage(QWidget):
                 from ..qthreads import release
 
                 release(worker)
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("释放手动解压工作线程失败", exc_info=True)
         if self._shut:
             return
         if err or not isinstance(res, dict):
@@ -3312,8 +3482,8 @@ class TransfersPage(QWidget):
         if callable(unbind):
             try:
                 unbind()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                _log.debug("解除传输页主题监听失败", exc_info=True)
         self._arch_load_gen += 1
         aw = getattr(self, "_arch_worker", None)
         if aw is not None:
@@ -3323,8 +3493,8 @@ class TransfersPage(QWidget):
 
                 aw.cancel()
                 release(aw)
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("关闭归档加载工作线程失败", exc_info=True)
         for uw in list(getattr(self, "_unpack_workers", ())):
             self._unpack_workers.discard(uw)
             try:
@@ -3332,29 +3502,29 @@ class TransfersPage(QWidget):
 
                 uw.cancel()
                 release(uw)
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("关闭解压工作线程失败", exc_info=True)
         clk = getattr(self, "_shimmer_clock", None)
         if clk is not None:
             try:
                 clk.close()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError):
+                _log.debug("关闭进度动画帧时钟失败", exc_info=True)
             self._shimmer_clock = None
         for attr in ("_spark_timer", "_shimmer_timer", "_progress_refresh_timer"):
             tm = getattr(self, attr, None)
             if tm is not None:
                 try:
                     tm.stop()
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    _log.debug("停止传输页定时器失败: %s", attr, exc_info=True)
         for attr in ("_result_probe_ctrl", "_result_reveal_ctrl"):
             ctrl = getattr(self, attr, None)
             if ctrl is not None:
                 try:
                     ctrl.close()
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError):
+                    _log.debug("关闭结果控制器失败: %s", attr, exc_info=True)
                 setattr(self, attr, None)
 
     def _toggle_watch_speed_limit(self, checked: bool) -> None:
@@ -3368,8 +3538,8 @@ class TransfersPage(QWidget):
             s.speed_limit_kb = 2048
             try:
                 s.save()
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, RuntimeError):
+                _log.debug("保存看剧限速配置失败", exc_info=True)
             self._host.toast_requested.emit("已开启「看剧限速」：全局限速 2 MB/s")
         else:
             if self._saved_speed_limits is not None:
@@ -3382,15 +3552,15 @@ class TransfersPage(QWidget):
             s.speed_limit_kb = prev_task
             try:
                 s.save()
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, RuntimeError):
+                _log.debug("恢复原限速配置保存失败", exc_info=True)
             self._host.toast_requested.emit(
                 "已恢复原有下载限速设置" if (prev_global or prev_task) else "已恢复全速下载模式"
             )
         try:
             self._host.refresh_queued_specs()
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            _log.debug("刷新排队任务限速配置失败", exc_info=True)
 
     def _sync_shimmer_state(self, running_n: int | None = None) -> None:
         if running_n is None:
@@ -3714,16 +3884,17 @@ class TransfersPage(QWidget):
                                     task_id=tid,
                                     folder=str(arch.parent),
                                 )
-                            except Exception:
-                                pass
+                            except (OSError, ValueError, TypeError, RuntimeError):
+                                _log.debug("自动解压写入密码库失败: %s", arch.name, exc_info=True)
                         if trash_after:
                             try:
                                 trashed_n += self._trash_archive_sources(arch, allowed_paths=verified_vols)
-                            except Exception:
-                                pass
+                            except (OSError, ValueError, TypeError, RuntimeError):
+                                _log.debug("自动解压移入回收站失败: %s", arch.name, exc_info=True)
                     except SplitArchiveIncompleteError as exc:
                         incomplete_notes.append(f"{arch.name}: {', '.join(exc.missing_volumes)}")
-                    except Exception:
+                    except (OSError, ValueError, TypeError, RuntimeError):
+                        _log.debug("后台批量解压单个压缩包失败: %s", arch.name, exc_info=True)
                         continue
                 return extracted_n, trashed_n, incomplete_notes
 
@@ -3772,8 +3943,8 @@ class TransfersPage(QWidget):
                 from ..qthreads import release
 
                 release(worker)
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("释放后台批量解压线程失败", exc_info=True)
         if self._shut:
             return
         if err or not isinstance(res, tuple) or len(res) != 3:
@@ -4072,8 +4243,8 @@ class TransfersPage(QWidget):
 
                 prev_worker.cancel()
                 release(prev_worker)
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("取消前序归档加载线程失败", exc_info=True)
 
         reader = read_archive
 
