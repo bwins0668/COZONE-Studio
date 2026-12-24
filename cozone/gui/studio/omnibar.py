@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import (
@@ -111,8 +112,24 @@ _FAILED_PLAYBACK_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _STALE_PLAYING_SEG_RE = re.compile(
-    r"(?:^|\s*[·|]\s*)(?:♪\s*)?(?:正在播放|播放中)(?=$|\s*[·|]\s*)"
+    r"(?:^|\s*[·|]\s*)(?:♪\s*)?(?:正在播放|播放中|音乐播放)(?=$|\s*[·|]\s*)"
 )
+_RETIRED_MUSIC_PLAYER_PROGRESS_RE = re.compile(
+    r"^(?:(?:队列|歌单)\s*\d+/\d+(?:\s*·\s*\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}:\d{2}(?::\d{2})?|本地无损)$"
+)
+_MAX_RESUME_CHIPS = 4
+_ACTIVE_SURFACE_LABELS: dict[str, str] = {
+    "cinema": "影院",
+    "live": "直播",
+    "ebook": "电子书",
+    "music": "音乐下载",
+}
+_ACTIVE_SURFACE_ICONS: dict[str, str] = {
+    "cinema": "film",
+    "live": "tv",
+    "ebook": "book",
+    "music": "music",
+}
 
 
 def _has_raw_playback_error(text: str) -> bool:
@@ -129,7 +146,133 @@ def _sanitize_resume_copy(text: str) -> str:
     if _has_raw_playback_error(txt):
         return ""
     cleaned = _STALE_PLAYING_SEG_RE.sub("", txt).strip(" ·|-:：")
+    cleaned = cleaned.lstrip("♪").strip()
     return cleaned
+
+
+def _is_music_download_entry(entry: ResumeEntry) -> bool:
+    if not isinstance(entry, ResumeEntry) or entry.workspace != "music":
+        return False
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if str(payload.get("kind") or "").strip().lower() == "music_download_queue":
+        return True
+    if str(payload.get("target_page") or "").strip().lower() == "music_discover":
+        return True
+    return any(k in payload for k in ("active_downloads", "queued_downloads", "done_downloads", "active", "done"))
+
+
+def _is_retired_music_player_entry(entry: ResumeEntry) -> bool:
+    if not isinstance(entry, ResumeEntry) or entry.workspace != "music":
+        return False
+    if _is_music_download_entry(entry):
+        return False
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    target_page = str(payload.get("target_page") or "").strip().lower()
+    origin = str(payload.get("origin") or "").strip().lower()
+    return target_page in ("music_player", "music_library") or origin in (
+        "music_last_session.json",
+        "music_library.db",
+    )
+
+
+def _resume_surface_label(entry: ResumeEntry) -> str:
+    return _ACTIVE_SURFACE_LABELS.get(entry.workspace, entry.workspace_label)
+
+
+def _resume_surface_icon(entry: ResumeEntry) -> str:
+    if entry.workspace == "music" and _is_music_download_entry(entry):
+        return "download"
+    return _ACTIVE_SURFACE_ICONS.get(entry.workspace, entry.icon_name)
+
+
+def _resume_surface_tip_prefix(entry: ResumeEntry) -> str:
+    if entry.workspace == "cinema":
+        return "继续影院"
+    if entry.workspace == "live":
+        return "切换直播"
+    if entry.workspace == "ebook":
+        return "继续阅读"
+    if entry.workspace == "music":
+        return "打开音乐下载"
+    return f"继续{entry.workspace_label}"
+
+
+def _normalize_resume_display_fields(entry: ResumeEntry) -> tuple[str, str, str]:
+    """Return (title, subtitle, progress) with retired music-player copy cleanly normalized."""
+    clean_title = _sanitize_resume_copy(entry.title) or str(entry.title or "").strip()
+    clean_sub = _sanitize_resume_copy(entry.subtitle)
+    clean_prog = _sanitize_resume_copy(entry.progress_label)
+    if entry.workspace == "music":
+        if clean_sub in ("音乐播放", "本地曲库"):
+            clean_sub = ""
+        if _is_retired_music_player_entry(entry) or _RETIRED_MUSIC_PLAYER_PROGRESS_RE.match(clean_prog):
+            clean_prog = "前往下载"
+        elif not clean_prog:
+            clean_prog = "音乐下载队列"
+    return (clean_title, clean_sub, clean_prog)
+
+
+def _format_music_download_queue_entry(
+    *,
+    active: int = 0,
+    queued: int = 0,
+    done: int = 0,
+    failed: int = 0,
+    speed_bps: float = 0.0,
+    recent_title: str = "",
+    quality_label: str = "",
+    updated_at: float | None = None,
+) -> ResumeEntry | None:
+    """Build a normalized Music Downloader active/recent download queue ResumeEntry."""
+    act = max(0, int(active or 0))
+    que = max(0, int(queued or 0))
+    fin = max(0, int(done or 0))
+    err = max(0, int(failed or 0))
+    spd = max(0.0, float(speed_bps or 0.0))
+    raw_title = _sanitize_resume_copy(recent_title)
+    qual = _sanitize_resume_copy(quality_label)
+    if act == 0 and que == 0 and fin == 0 and err == 0 and not raw_title:
+        return None
+    title = raw_title or ("并发下载队列" if (act > 0 or que > 0) else "最近下载记录")
+    subtitle = f"{qual} · 聚合下载" if qual else "聚合下载"
+    if act > 0 and spd > 0.0:
+        prog = f"下载中 {act} · {fmt_bytes(spd)}/s"
+    elif act > 0 and que > 0:
+        prog = f"下载中 {act} · 排队 {que}"
+    elif act > 0:
+        prog = f"下载中 {act} 首"
+    elif que > 0:
+        prog = f"排队 {que} 首"
+    elif fin > 0 and err > 0:
+        prog = f"已下载 {fin} · 失败 {err}"
+    elif fin > 0:
+        prog = f"已下载 {fin} 首"
+    elif err > 0:
+        prog = f"失败 {err} 首"
+    else:
+        prog = "最近下载"
+    ts = float(updated_at) if updated_at is not None else time.time()
+    entry = ResumeEntry(
+        workspace="music",
+        item_id="music:download_queue",
+        title=title,
+        subtitle=subtitle,
+        progress_label=prog,
+        position_value=float(act + que) if (act + que) > 0 else float(fin),
+        updated_at=ts,
+        payload={
+            "kind": "music_download_queue",
+            "target_page": "music_discover",
+            "active": act,
+            "queued": que,
+            "done": fin,
+            "failed": err,
+            "speed_bps": round(spd, 2),
+            "quality_label": qual,
+            "recent_title": raw_title,
+        },
+    )
+    return None if is_private_portal_entry(entry) else entry
 
 
 def _is_invalid_resume_entry(entry: object) -> bool:
@@ -367,12 +510,12 @@ class IntentPopover(QFrame):
         self._resume_box.setStyleSheet("background: transparent; border: none;")
         res_lay = QVBoxLayout(self._resume_box)
         res_lay.setContentsMargins(0, 2, 0, 2)
-        res_lay.setSpacing(5)
+        res_lay.setSpacing(4)
         self._resume_hdr = QLabel("继续上次：", self._resume_box)
         self._resume_hdr.setProperty("role", "muted")
         res_lay.addWidget(self._resume_hdr)
         chip_btns: list[QPushButton] = []
-        for idx in range(3):
+        for idx in range(_MAX_RESUME_CHIPS):
             cbtn = QPushButton("", self._resume_box)
             cbtn.setObjectName("studioResumeChipBtn")
             cbtn.setProperty("tier", "secondary")
@@ -485,13 +628,12 @@ class IntentPopover(QFrame):
 
     @staticmethod
     def _format_resume_chip_label(entry: ResumeEntry, *, max_chars: int = 44) -> str:
-        clean_title = _sanitize_resume_copy(entry.title) or str(entry.title or "").strip()
-        clean_sub = _sanitize_resume_copy(entry.subtitle)
+        clean_title, clean_sub, prog = _normalize_resume_display_fields(entry)
+        surface_lbl = _resume_surface_label(entry)
         sub_part = f"（{clean_sub}）" if clean_sub and clean_sub not in clean_title else ""
-        head = f"{entry.workspace_label} · {clean_title}{sub_part}"
+        head = f"{surface_lbl} · {clean_title}{sub_part}"
         if len(head) > max_chars:
             head = f"{head[: max(12, max_chars - 1)]}…"
-        prog = _sanitize_resume_copy(entry.progress_label)
         if prog and " · " in prog and clean_sub:
             p_head, p_tail = prog.split(" · ", 1)
             stem = p_head.rstrip("…").strip()
@@ -511,22 +653,22 @@ class IntentPopover(QFrame):
             e
             for e in (entries or ())
             if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
-        ][:3]
+        ][:_MAX_RESUME_CHIPS]
         self._resume_entries = clean
         for idx, btn in enumerate(self._resume_chip_btns):
             if idx < len(clean):
                 entry = clean[idx]
-                safe_title = _sanitize_resume_copy(entry.title) or entry.title
-                safe_prog = _sanitize_resume_copy(entry.progress_label)
+                safe_title, _safe_sub, safe_prog = _normalize_resume_display_fields(entry)
+                tip_prefix = _resume_surface_tip_prefix(entry)
                 btn.setProperty("_resume_index", idx)
                 btn.setProperty("_resume_workspace", entry.workspace)
                 btn.setText(self._format_resume_chip_label(entry))
                 btn.setAccessibleName(
-                    f"继续{entry.workspace_label} {safe_title} {safe_prog}".strip()
+                    f"{tip_prefix} {safe_title} {safe_prog}".strip()
                 )
-                tip = f"继续{entry.workspace_label}：{safe_title}"
+                tip = f"{tip_prefix}：{safe_title}"
                 btn.setToolTip(tip if len(tip) <= 18 else f"{tip[:17]}…")
-                btn.setIcon(studio_theme.icon(entry.icon_name, "accent", 14))
+                btn.setIcon(studio_theme.icon(_resume_surface_icon(entry), "accent", 14))
                 btn.show()
             else:
                 btn.setProperty("_resume_index", -1)
@@ -568,8 +710,8 @@ class IntentPopover(QFrame):
         chip_font = QFont(ui_font)
         chip_font.setPointSizeF(chip_pt)
 
-        chip_th = _measure_text_height(chip_font, "继续上次影院电子书音乐Agqy0123")
-        chip_py = max(4, round(chip_th * 0.22))
+        chip_th = _measure_text_height(chip_font, "继续上次影院电子书音乐下载Agqy0123")
+        chip_py = max(3, round(chip_th * 0.16))
         chip_h = max(30, chip_th + 2 * chip_py + 6)
         rad = min(14, chip_h // 2)
         icon_px = max(14, round(chip_th * 0.85))
@@ -592,7 +734,7 @@ class IntentPopover(QFrame):
 
         host = self.parentWidget()
         max_pop_w = max(280, (host.width() - 32) if _qt_valid(host) else 620)
-        avail_text_w = max(160, max_pop_w - 36 - icon_px - 34)
+        avail_text_w = max(160, max_pop_w - 36 - icon_px - 44)
         fm = QFontMetrics(chip_font)
 
         max_chip_w = 0
@@ -606,8 +748,8 @@ class IntentPopover(QFrame):
                 raw_lbl = self._format_resume_chip_label(entry, max_chars=52)
                 elided = fm.elidedText(raw_lbl, Qt.ElideMiddle, avail_text_w)
                 btn.setText(elided)
-                btn.setIcon(studio_theme.icon(entry.icon_name, "accent", icon_px))
-                need_w = min(max_pop_w - 36, fm.horizontalAdvance(elided) + icon_px + 34)
+                btn.setIcon(studio_theme.icon(_resume_surface_icon(entry), "accent", icon_px))
+                need_w = min(max_pop_w - 36, fm.horizontalAdvance(elided) + icon_px + 44)
                 btn.setMinimumWidth(max(160, need_w))
                 max_chip_w = max(max_chip_w, need_w)
             else:
@@ -821,7 +963,7 @@ class IntentPopover(QFrame):
             self.avatar.set_platform("unknown", "续")
             self.title_lbl.setText("继续上次进度")
             self.kind_badge.set_badge(f"{len(self._resume_entries)} 项最近记录", "accent")
-            self.path_lbl.setText("点击项目直达对应工作区续播或续读")
+            self.path_lbl.setText("影院续看 · 直播频道 · 电子书续读 · 音乐下载")
         else:
             self.avatar.set_platform("unknown", "史")
             self.title_lbl.setText("最近搜索历史")
@@ -1177,10 +1319,15 @@ class IntentPopover(QFrame):
         if studio_theme.is_dark and self.width() > 36:
             p = QPainter(self)
             p.setRenderHint(QPainter.Antialiasing, True)
+            hi_base = QColor(studio_theme.token("text"))
+            hi_zero = QColor(hi_base)
+            hi_zero.setAlpha(0)
+            hi_mid = QColor(hi_base)
+            hi_mid.setAlpha(28)
             hi = QLinearGradient(14.0, 0.0, float(self.width()) - 14.0, 0.0)
-            hi.setColorAt(0.0, QColor(255, 255, 255, 0))
-            hi.setColorAt(0.5, QColor(244, 244, 246, 28))
-            hi.setColorAt(1.0, QColor(255, 255, 255, 0))
+            hi.setColorAt(0.0, hi_zero)
+            hi.setColorAt(0.5, hi_mid)
+            hi.setColorAt(1.0, hi_zero)
             p.setPen(QPen(hi, 1.0))
             p.drawLine(QPointF(14.0, 1.0), QPointF(float(self.width()) - 14.0, 1.0))
             p.end()
@@ -1537,6 +1684,8 @@ class OmniBar(QWidget):
         self._nav_rail_visible = True
         self._resume_hub: GlobalResumeHub | None = None
         self._resume_entries: list[ResumeEntry] = []
+        self._music_download_entry: ResumeEntry | None = None
+        # Legacy compatibility flag: Music Player retired in v1.2.5+; stays False.
         self._music_playing: bool = False
 
         lay = QHBoxLayout(self)
@@ -1871,6 +2020,9 @@ class OmniBar(QWidget):
 
         app = QApplication.instance()
         ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        self.resume_btn.setFont(ui_font)
+        self.bridge_btn.setFont(ui_font)
+        self.notify_btn.setFont(ui_font)
         scale_k = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
         base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else round(9.5 * scale_k, 2)
         input_pt = round(max(9.8 * scale_k, base_pt * 1.03), 1)
@@ -2156,10 +2308,35 @@ class OmniBar(QWidget):
     def resume_entries(self) -> tuple[ResumeEntry, ...]:
         return tuple(self._resume_entries)
 
+    def music_download_shortcut(self) -> ResumeEntry | None:
+        return self._music_download_entry
+
     def resume_chip_buttons(self) -> tuple[QPushButton, ...]:
         if self.popover is not None and _qt_valid(self.popover):
             return self.popover.resume_chip_buttons()
         return ()
+
+    def _merge_resume_entries(self, raw_entries: list[ResumeEntry], *, limit: int) -> list[ResumeEntry]:
+        cap = max(1, min(_MAX_RESUME_CHIPS, int(limit or 3)))
+        clean = [
+            e
+            for e in raw_entries
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
+        ]
+        dl_entry = self._music_download_entry
+        if dl_entry is not None and not is_private_portal_entry(dl_entry):
+            clean = [e for e in clean if e.workspace != "music"]
+            clean.append(dl_entry)
+            payload = dl_entry.payload if isinstance(dl_entry.payload, dict) else {}
+            dl_is_active = int(payload.get("active") or 0) > 0 or int(payload.get("queued") or 0) > 0
+            clean.sort(
+                key=lambda e: (
+                    0 if (dl_is_active and e is dl_entry) else 1,
+                    -float(e.updated_at or 0.0),
+                    e.item_id,
+                )
+            )
+        return clean[:cap]
 
     def _sync_resume_btn_copy(self) -> None:
         valid = [
@@ -2174,16 +2351,77 @@ class OmniBar(QWidget):
             self.resume_btn.setText("继续上次")
             self.resume_btn.setAccessibleName("继续上次进度")
             self.resume_btn.setToolTip("继续上次进度")
+            self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
             self.resume_btn.hide()
             return
         top = self._resume_entries[0]
-        clean_title = _sanitize_resume_copy(top.title) or "上次进度"
+        clean_title, _sub, _prog = _normalize_resume_display_fields(top)
+        clean_title = clean_title or "上次进度"
         short_t = clean_title if len(clean_title) <= 8 else f"{clean_title[:7]}…"
         self.resume_btn.setProperty("playing", False)
-        self.resume_btn.setText("继续上次" if self._compact else f"继续 · {short_t}")
-        self.resume_btn.setAccessibleName(f"继续上次 {top.workspace_label} {clean_title}")
+        if self._compact:
+            btn_txt = "继续上次"
+        elif _is_music_download_entry(top):
+            payload = top.payload if isinstance(top.payload, dict) else {}
+            act = int(payload.get("active") or 0)
+            que = int(payload.get("queued") or 0)
+            if act > 0:
+                btn_txt = f"音乐下载 · {act} 进行"
+            elif que > 0:
+                btn_txt = f"音乐下载 · {que} 排队"
+            else:
+                btn_txt = f"音乐下载 · {short_t}"
+        else:
+            btn_txt = f"继续 · {short_t}"
+        self.resume_btn.setText(btn_txt)
+        surface_lbl = _resume_surface_label(top)
+        self.resume_btn.setAccessibleName(f"继续上次 {surface_lbl} {clean_title}")
         self.resume_btn.setToolTip("继续上次进度")
+        self.resume_btn.setIcon(studio_theme.icon(_resume_surface_icon(top), "accent", 13))
         self.resume_btn.show()
+
+    def set_music_download_queue(
+        self,
+        *,
+        active: int = 0,
+        queued: int = 0,
+        done: int = 0,
+        failed: int = 0,
+        speed_bps: float = 0.0,
+        recent_title: str = "",
+        quality_label: str = "",
+        updated_at: float | None = None,
+    ) -> ResumeEntry | None:
+        """Bind or clear the active/recent Aggregate Music Downloader queue shortcut on OmniBar."""
+        if not _qt_valid(self):
+            return None
+        self._music_playing = False
+        entry = _format_music_download_queue_entry(
+            active=active,
+            queued=queued,
+            done=done,
+            failed=failed,
+            speed_bps=speed_bps,
+            recent_title=recent_title,
+            quality_label=quality_label,
+            updated_at=updated_at,
+        )
+        self._music_download_entry = entry
+        base = [e for e in self._resume_entries if e.item_id != "music:download_queue"]
+        if entry is not None:
+            cap = max(len(base) + 1, 3)
+            self._resume_entries = self._merge_resume_entries(base, limit=min(_MAX_RESUME_CHIPS, cap))
+        else:
+            self._resume_entries = base[:_MAX_RESUME_CHIPS]
+        self._sync_resume_btn_copy()
+        if self.popover is not None and _qt_valid(self.popover):
+            self.popover.set_resume_entries(self._resume_entries)
+        self._sync_metrics_layout()
+        return entry
+
+    def clear_music_download_queue(self) -> None:
+        """Clear the Music Downloader queue shortcut from OmniBar."""
+        self.set_music_download_queue()
 
     def sync_music_playback_state(
         self,
@@ -2193,10 +2431,11 @@ class OmniBar(QWidget):
         track_id: str = "",
         invalid: bool = False,
     ) -> None:
-        """Keep the top resume chip free of stale playing badges or invalid/failed music entries."""
+        """Legacy compatibility hook (Music Player retired in v1.2.5+): never activates playback pills."""
+        del playing
         if not _qt_valid(self):
             return
-        self._music_playing = bool(playing) and not bool(invalid)
+        self._music_playing = False
         clean_title = _sanitize_resume_copy(title)
         raw_title = " ".join(str(title or "").split()).strip()
         tid = str(track_id or "").strip()
@@ -2208,7 +2447,7 @@ class OmniBar(QWidget):
                 if isinstance(entry, ResumeEntry) and entry.workspace == "music" and entry.item_id:
                     removed_ids.append(entry.item_id)
                 continue
-            if invalid and entry.workspace == "music":
+            if invalid and entry.workspace == "music" and not _is_music_download_entry(entry):
                 e_title = _sanitize_resume_copy(entry.title)
                 matches_id = bool(tid and entry.item_id == tid)
                 matches_title = bool(
@@ -2231,7 +2470,6 @@ class OmniBar(QWidget):
 
         self._resume_entries = filtered
         self._sync_resume_btn_copy()
-        self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
         if self.popover is not None and _qt_valid(self.popover):
             self.popover.set_resume_entries(self._resume_entries)
         self._sync_metrics_layout()
@@ -2256,12 +2494,14 @@ class OmniBar(QWidget):
 
     def refresh_resume_suggestions(self, *, limit: int = 3, popup: bool = False) -> list[ResumeEntry]:
         hub = self._resume_hub or shared_global_resume_hub()
-        cap = max(1, min(3, int(limit or 3)))
-        entries = [
+        cap = max(1, min(_MAX_RESUME_CHIPS, int(limit or 3)))
+        fetch_n = max(cap, _MAX_RESUME_CHIPS) if self._music_download_entry is not None else cap
+        raw = [
             e
-            for e in hub.list_recent(limit=cap)
+            for e in hub.list_recent(limit=fetch_n)
             if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
         ]
+        entries = self._merge_resume_entries(raw, limit=cap)
         self._resume_entries = entries
         self._sync_resume_btn_copy()
         if self.popover is not None and _qt_valid(self.popover):
@@ -2477,7 +2717,8 @@ class OmniBar(QWidget):
                 }.get(self._active_workspace, "download")
                 self._brand_dot.setText("")
                 self._brand_dot.setPixmap(studio_theme.icon(fallback_key, "accent", 16).pixmap(16, 16))
-        self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
+        resume_icon = _resume_surface_icon(self._resume_entries[0]) if self._resume_entries else "play"
+        self.resume_btn.setIcon(studio_theme.icon(resume_icon, "accent", 13))
         self.bridge_btn.setIcon(studio_theme.icon("link", "accent", 13))
         self.mini_btn.setIcon(studio_theme.icon("pin", "muted", 14))
         self._set_help_icon(self.help_btn.isDown())

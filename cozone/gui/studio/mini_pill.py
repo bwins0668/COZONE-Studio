@@ -52,13 +52,16 @@ from .widgets import _BackdropScrim, _bind_theme_changed, attach_elevation
 
 
 _RAW_PLAYBACK_ERROR_RE = re.compile(
-    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|CnhifiAccountError|"
+    r"(?:PlaybackError|QingGatewayError|MusicProviderError|MediaTransportError|PlaylistError|"
     r"RuntimeError|ValueError|OSError|TimeoutError|ConnectionError)\s*:",
     re.IGNORECASE,
 )
 _FAILED_PLAYBACK_TEXT_RE = re.compile(
     r"(?:播放解析失败|播放异常|切歌解析失败|暂无可用音源|PlaybackError)",
     re.IGNORECASE,
+)
+_STALE_PLAYING_SEG_RE = re.compile(
+    r"(?:^|\s*[·|]\s*)(?:♪\s*)?(?:正在播放|播放中|音乐播放)(?=$|\s*[·|]\s*)"
 )
 
 
@@ -67,6 +70,25 @@ def _is_raw_playback_error(text: str) -> bool:
     if not txt:
         return False
     return bool(_RAW_PLAYBACK_ERROR_RE.search(txt) or _FAILED_PLAYBACK_TEXT_RE.search(txt))
+
+
+def _sanitize_pill_copy(text: str) -> str:
+    txt = " ".join(str(text or "").split()).strip()
+    if not txt or _is_raw_playback_error(txt):
+        return ""
+    cleaned = _STALE_PLAYING_SEG_RE.sub("", txt).strip(" ·|-:：")
+    return cleaned.lstrip("♪").strip()
+
+
+def _is_music_download_resume(entry: ResumeEntry) -> bool:
+    if not isinstance(entry, ResumeEntry) or entry.workspace != "music":
+        return False
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if str(payload.get("kind") or "").strip().lower() == "music_download_queue":
+        return True
+    if str(payload.get("target_page") or "").strip().lower() == "music_discover":
+        return True
+    return any(k in payload for k in ("active", "queued", "done", "active_downloads", "done_downloads"))
 
 
 def _is_invalid_resume_hint(entry: ResumeEntry) -> bool:
@@ -78,10 +100,12 @@ def _is_invalid_resume_hint(entry: ResumeEntry) -> bool:
         or str(payload.get("status") or "").strip().lower() in ("error", "failed", "invalid")
     ):
         return True
-    return any(
+    if any(
         _is_raw_playback_error(field)
         for field in (entry.title, entry.subtitle, entry.progress_label)
-    )
+    ):
+        return True
+    return not bool(_sanitize_pill_copy(entry.title))
 
 
 def _measure_text_height(font: QFont, sample: str = "中文下载Agqy0123456789") -> int:
@@ -194,6 +218,7 @@ class MiniFloatingPill(QFrame):
     toggle_pause_requested = Signal()
     text_dropped = Signal(str)
     files_dropped = Signal(object)
+    resume_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -208,10 +233,19 @@ class MiniFloatingPill(QFrame):
         self._drop_feedback_active: bool = False
         self._hover_peek: bool = False
         self._paused: bool = False
+        # Legacy music-player compatibility slots (retired in v1.2.5+; inactive by default)
         self._music_title: str = ""
         self._music_playing: bool = False
         self._hifi_badge_text: str = ""
         self._hifi_bit_perfect: bool = False
+        # Active / recent Aggregate Music Downloader queue shortcut state
+        self._music_dl_active: int = 0
+        self._music_dl_queued: int = 0
+        self._music_dl_done: int = 0
+        self._music_dl_failed: int = 0
+        self._music_dl_speed_bps: float = 0.0
+        self._music_dl_title: str = ""
+        self._music_dl_quality: str = ""
         self._status_ready: bool = False
         self._speed_bps: float = 0.0
         self._running: int = 0
@@ -731,12 +765,11 @@ class MiniFloatingPill(QFrame):
             self.hifi_badge.hide()
 
     def set_now_playing_hint(self, title: str = "", *, playing: bool | None = None, error: bool = False) -> None:
-        """Explicit music playback state; callers should pass playing=False on pause/stop/error.
+        """Legacy music-player compatibility shim (Music Player retired in v1.2.5+).
 
-        playing=None keeps legacy call sites working by inferring state from title
-        (empty title means stopped), but the state is stored explicitly: a paused or failed
-        track is never rendered as 正在播放, raw PlaybackError strings are never surfaced,
-        and stopping/failing always clears any stale HiFi badge.
+        Kept strictly backward-compatible for legacy callers/tests. Production v1.2.5+
+        surfaces use ``set_music_download_hint`` and ``set_resume_hint`` instead.
+        Stopping/failing always clears any stale HiFi badge.
         """
         if not _qt_valid(self):
             return
@@ -762,6 +795,14 @@ class MiniFloatingPill(QFrame):
         self._music_playing = False
         self._music_title = ""
         self._clear_hifi_badge_internal()
+        if clear_music_resume:
+            self._music_dl_active = 0
+            self._music_dl_queued = 0
+            self._music_dl_done = 0
+            self._music_dl_failed = 0
+            self._music_dl_speed_bps = 0.0
+            self._music_dl_title = ""
+            self._music_dl_quality = ""
         if self._resume_hint is not None:
             if (clear_music_resume and self._resume_hint.workspace == "music") or _is_invalid_resume_hint(
                 self._resume_hint
@@ -770,8 +811,77 @@ class MiniFloatingPill(QFrame):
         self._status_ready = True
         self._refresh_status()
 
+    def active_resume_hint(self) -> ResumeEntry | None:
+        return self._resume_hint
+
+    def music_download_state(self) -> dict[str, object]:
+        return {
+            "active": self._music_dl_active,
+            "queued": self._music_dl_queued,
+            "done": self._music_dl_done,
+            "failed": self._music_dl_failed,
+            "speed_bps": self._music_dl_speed_bps,
+            "recent_title": self._music_dl_title,
+            "quality_label": self._music_dl_quality,
+        }
+
+    def _has_active_music_downloads(self) -> bool:
+        return self._music_dl_active > 0 or self._music_dl_queued > 0
+
+    def _has_recent_music_downloads(self) -> bool:
+        return self._music_dl_done > 0 or self._music_dl_failed > 0 or bool(self._music_dl_title)
+
+    def set_music_download_hint(
+        self,
+        *,
+        active: int = 0,
+        queued: int = 0,
+        done: int = 0,
+        failed: int = 0,
+        speed_bps: float = 0.0,
+        recent_title: str = "",
+        quality_label: str = "",
+    ) -> bool:
+        """Bind active or recent Aggregate Music Downloader queue status (retires playback state)."""
+        if not _qt_valid(self):
+            return False
+        act = max(0, int(active or 0))
+        que = max(0, int(queued or 0))
+        fin = max(0, int(done or 0))
+        err = max(0, int(failed or 0))
+        spd = max(0.0, float(speed_bps or 0.0))
+        clean_title = _sanitize_pill_copy(recent_title)
+        clean_qual = _sanitize_pill_copy(quality_label)
+
+        # Always clear retired music-player playback state when Music Downloader state is pushed.
+        self._music_playing = False
+        self._music_title = ""
+        self._clear_hifi_badge_internal()
+
+        self._music_dl_active = act
+        self._music_dl_queued = que
+        self._music_dl_done = fin
+        self._music_dl_failed = err
+        self._music_dl_speed_bps = spd
+        self._music_dl_title = clean_title
+        self._music_dl_quality = clean_qual
+        self._status_ready = True
+        if self._running == 0 and self._speed_bps <= 0 and not self._paused:
+            if act > 0 or que > 0:
+                total = max(1, act + que + fin)
+                pct = min(99.0, max(12.0, (fin / total) * 100.0))
+                self.ring.set_state(pct, active=True, paused=False)
+            else:
+                self.ring.set_state(0.0, active=False, paused=False)
+        self._refresh_status()
+        return self._has_active_music_downloads() or self._has_recent_music_downloads()
+
+    def clear_music_download_hint(self) -> None:
+        """Clear active/recent Music Downloader status from the floating pill."""
+        self.set_music_download_hint()
+
     def set_resume_hint(self, entry: ResumeEntry | None) -> bool:
-        """Bind an optional public-workspace resume entry for idle pill hint (rejects private portals & errors)."""
+        """Bind an active-surface resume entry for idle pill hint (rejects private portals & errors)."""
         if (
             entry is None
             or not isinstance(entry, ResumeEntry)
@@ -787,8 +897,50 @@ class MiniFloatingPill(QFrame):
         self._refresh_status()
         return True
 
+    def _apply_resume_hint_display(self, rh: ResumeEntry) -> None:
+        clean_title = _sanitize_pill_copy(rh.title) or rh.title[:16]
+        clean_prog = _sanitize_pill_copy(rh.progress_label)
+        ws = rh.workspace
+        if ws == "cinema":
+            self.speed_lbl.setText("空闲")
+            if self._hover_peek and clean_prog:
+                short_prog = clean_prog.split("/", 1)[0].strip()[:10]
+                self.sub_lbl.setText(f"续看：{clean_title[:10]} · {short_prog}")
+            else:
+                self.sub_lbl.setText(f"续看：{clean_title[:14]}")
+            self._set_badge("影院", "accent")
+        elif ws == "live":
+            self.speed_lbl.setText("空闲")
+            self.sub_lbl.setText(f"频道：{clean_title[:14]}")
+            self._set_badge("直播", "accent")
+        elif ws == "ebook":
+            self.speed_lbl.setText("空闲")
+            if self._hover_peek and clean_prog:
+                short_prog = clean_prog.split("·")[-1].strip()[:10]
+                self.sub_lbl.setText(f"续读：{clean_title[:10]} · {short_prog}")
+            else:
+                self.sub_lbl.setText(f"续读：{clean_title[:14]}")
+            self._set_badge("电子书", "accent")
+        elif ws == "music":
+            payload = rh.payload if isinstance(rh.payload, dict) else {}
+            act = int(payload.get("active") or 0) if _is_music_download_resume(rh) else 0
+            que = int(payload.get("queued") or 0) if _is_music_download_resume(rh) else 0
+            spd = float(payload.get("speed_bps") or 0.0) if _is_music_download_resume(rh) else 0.0
+            if act > 0 or que > 0:
+                self.speed_lbl.setText(f"↓ {fmt_bytes(spd)}/s" if (act > 0 and spd > 0) else ("音乐下载中" if act > 0 else "音乐排队中"))
+                self.sub_lbl.setText(f"音乐 · {act} 进行 · {que} 排队" if (act > 0 and que > 0) else f"音乐 · {act or que} 首任务")
+                self._set_badge("音乐下载", "ok" if act > 0 else "accent")
+            else:
+                self.speed_lbl.setText("空闲")
+                self.sub_lbl.setText(f"音乐下载：{clean_title[:12]}")
+                self._set_badge("音乐下载", "accent")
+        else:
+            self.speed_lbl.setText("空闲")
+            self.sub_lbl.setText(f"上次：{clean_title[:16]}")
+            self._set_badge(rh.workspace_label, "accent")
+
     def _refresh_status(self, *, force: bool = False) -> None:
-        """Single explicit status state machine (download > music playing > public resume hint > idle)."""
+        """Single explicit status state machine (download > music download > legacy compat > resume hint > idle)."""
         if self._drag_hover and not force:
             return
         if not self._status_ready and not force:
@@ -810,6 +962,25 @@ class MiniFloatingPill(QFrame):
             self.speed_lbl.setText("解析 / 准备中…")
             self.sub_lbl.setText(f"{self._running} 活跃 · {self._queued} 排队")
             self._set_badge("准备中", "accent")
+        elif self._has_active_music_downloads():
+            act = self._music_dl_active
+            que = self._music_dl_queued
+            if act > 0 and self._music_dl_speed_bps > 0:
+                self.speed_lbl.setText(f"↓ {fmt_bytes(self._music_dl_speed_bps)}/s")
+            elif act > 0:
+                self.speed_lbl.setText("音乐下载中")
+            else:
+                self.speed_lbl.setText("音乐排队中")
+            if self._hover_peek and self._music_dl_title:
+                self.sub_lbl.setText(f"音乐下载 · {self._music_dl_title[:12]}")
+            elif act > 0 and que > 0:
+                self.sub_lbl.setText(f"音乐 · {act} 进行 · {que} 排队")
+            elif act > 0:
+                qual_s = f" · {self._music_dl_quality[:8]}" if self._music_dl_quality else ""
+                self.sub_lbl.setText(f"音乐 · {act} 首下载中{qual_s}")
+            else:
+                self.sub_lbl.setText(f"音乐 · {que} 首排队中")
+            self._set_badge("音乐下载", "ok" if act > 0 else "accent")
         elif self._music_playing and self._music_title:
             if self._hover_peek:
                 self.speed_lbl.setText("♪ 正在播放音乐")
@@ -819,10 +990,18 @@ class MiniFloatingPill(QFrame):
                 self.sub_lbl.setText("正在播放")
             self._set_badge("播放中", "accent")
         elif self._resume_hint is not None:
-            rh = self._resume_hint
+            self._apply_resume_hint_display(self._resume_hint)
+        elif self._has_recent_music_downloads():
             self.speed_lbl.setText("空闲")
-            self.sub_lbl.setText(f"上次：{rh.title[:16]}")
-            self._set_badge(rh.workspace_label, "accent")
+            if self._music_dl_title:
+                self.sub_lbl.setText(f"音乐下载：{self._music_dl_title[:12]}")
+            elif self._music_dl_done > 0 and self._music_dl_failed > 0:
+                self.sub_lbl.setText(f"音乐已下 {self._music_dl_done} · 失败 {self._music_dl_failed}")
+            elif self._music_dl_done > 0:
+                self.sub_lbl.setText(f"音乐已下载 {self._music_dl_done} 首")
+            else:
+                self.sub_lbl.setText(f"音乐失败 {self._music_dl_failed} 首")
+            self._set_badge("音乐下载", "accent")
         else:
             self.speed_lbl.setText("空闲")
             self.sub_lbl.setText("拖拽链接至此下载")
