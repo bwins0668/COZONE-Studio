@@ -40,12 +40,15 @@ from PySide6.QtWidgets import (
 
 from ...core import settings as _settings
 from ...core.ebook_ast import BookDocument, BookMetadata, ChapterNode, normalize_category_key
-from ...core.ebook_hub import EbookHubService
+from ...core.ebook_hub import EbookHubService, _fold_tc_to_sc, match_chapter_index
 from ...core.ebook_importer import SUPPORTED_EBOOK_EXTS, import_local_ebooks
+from ...core.ebook_legado_engine import (
+    is_invalid_chapter_content,
+    is_trial_or_truncated_text,
+)
 from ...core.ebook_store import EbookStore, shared_ebook_store
 from ...core.ebook_stream_reader import (
     download_whole_file_book,
-    normalize_chapter_title,
 )
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_discover_section import EbookDiscoverSection
@@ -118,7 +121,7 @@ _PUBLIC_PROVIDER_IDS: frozenset[str] = frozenset(
 
 
 def _norm_book_token(text: str) -> str:
-    cleaned = unicodedata.normalize("NFC", str(text or "").strip()).casefold()
+    cleaned = _fold_tc_to_sc(unicodedata.normalize("NFC", str(text or "").strip())).casefold()
     for ch in "《》〈〉「」『』【】[]()（） \t\r\n·•:：-—_":
         cleaned = cleaned.replace(ch, "")
     return cleaned
@@ -282,11 +285,13 @@ class _AlternativeSourceDialog(QDialog):
         current_source_name: str,
         alternatives: Sequence[dict[str, Any]],
         parent: QWidget | None = None,
+        *,
+        target_chapter_title: str = "",
     ) -> None:
         super().__init__(parent)
         self.setObjectName("ebookAltSourceDialog")
         self.setWindowTitle("切换书源")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
         self._alternatives: list[dict[str, Any]] = [dict(a) for a in alternatives if isinstance(a, dict)]
         self._chosen: dict[str, Any] | None = None
 
@@ -294,7 +299,9 @@ class _AlternativeSourceDialog(QDialog):
         sub_parts = [f"《{book_title or '当前书籍'}》"]
         if current_source_name:
             sub_parts.append(f"当前书源：{current_source_name}")
-        sub_parts.append(f"共找到 {len(self._alternatives)} 个备用书源")
+        if target_chapter_title:
+            sub_parts.append(f"定位：{target_chapter_title[:24]}")
+        sub_parts.append(f"找到 {len(self._alternatives)} 个备用书源")
         polish_studio_dialog(
             self,
             root,
@@ -305,22 +312,33 @@ class _AlternativeSourceDialog(QDialog):
         )
 
         self.list_widget = QListWidget(self)
+        self.list_widget.setObjectName("ebookAltSourceList")
         self.list_widget.setAccessibleName("备用书源列表")
-        self.list_widget.setMinimumHeight(210)
+        self.list_widget.setMinimumHeight(220)
+        self.list_widget.setSpacing(2)
         self.list_widget.itemDoubleClicked.connect(lambda _it: self._confirm_current())
 
         for idx, alt in enumerate(self._alternatives):
             src_name = str(alt.get("source_name") or alt.get("source_id") or f"备用源 {idx + 1}").strip()
             author = str(alt.get("author") or "").strip()
             latest = str(alt.get("latest_chapter") or "").strip()
+            matched_ch = str(alt.get("matched_chapter_title") or "").strip()
+            raw_lat = alt.get("latency_ms")
+            lat_tag = (
+                f" · {int(raw_lat)}ms"
+                if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0
+                else ""
+            )
             raw_url = str(alt.get("book_url") or alt.get("source_url") or "").strip()
             host = (urlsplit(raw_url).hostname or "").strip()
 
-            line1 = src_name + (f"  ({host})" if host else "")
+            line1 = f"{src_name}{lat_tag}" + (f"  ({host})" if host else "")
             meta_bits: list[str] = []
             if author:
                 meta_bits.append(f"作者：{author}")
-            if latest:
+            if matched_ch:
+                meta_bits.append(f"对齐：{matched_ch}")
+            elif latest:
                 meta_bits.append(f"最新：{latest}")
             label = f"{line1}\n{' · '.join(meta_bits)}" if meta_bits else line1
 
@@ -351,6 +369,42 @@ class _AlternativeSourceDialog(QDialog):
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.switch_btn)
         root.addLayout(btn_row)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if not is_qt_valid(self) or not is_qt_valid(self.list_widget):
+            return
+        tok = studio_theme.token
+        sel_hex = _sources_table_selection_hex()
+        self.list_widget.setStyleSheet(
+            f"""
+            QListWidget#ebookAltSourceList {{
+                background: {tok('card')};
+                color: {tok('text')};
+                border: 1px solid {tok('border')};
+                border-radius: 8px;
+                padding: 4px;
+                outline: none;
+            }}
+            QListWidget#ebookAltSourceList::item {{
+                color: {tok('text')};
+                background: {tok('card')};
+                border-radius: 6px;
+                padding: 8px 10px;
+            }}
+            QListWidget#ebookAltSourceList::item:hover {{
+                background: {tok('hover')};
+                color: {tok('text')};
+            }}
+            QListWidget#ebookAltSourceList::item:selected,
+            QListWidget#ebookAltSourceList::item:selected:active {{
+                background: {sel_hex};
+                color: {tok('text')};
+            }}
+            """
+        )
 
     def chosen_source(self) -> dict[str, Any] | None:
         return dict(self._chosen) if self._chosen is not None else None
@@ -830,6 +884,10 @@ class EbookHubPage(QWidget):
         self.reflow_view.export_requested.connect(self._on_reflow_export_requested)
         self.reflow_view.cache_full_requested.connect(self._on_reflow_cache_full_requested)
         self.reflow_view.switch_source_requested.connect(self._on_reflow_switch_source_requested)
+        if hasattr(self.reflow_view, "chapter_changed"):
+            self.reflow_view.chapter_changed.connect(self._on_reflow_chapter_changed)
+        if hasattr(self.reflow_view, "_chapter_watchdog_timer"):
+            self.reflow_view._chapter_watchdog_timer.timeout.connect(self._on_reflow_chapter_stalled)
         if hasattr(self.reflow_view, "retry_open_requested"):
             self.reflow_view.retry_open_requested.connect(self._on_reflow_retry_open_requested)
 
@@ -858,8 +916,43 @@ class EbookHubPage(QWidget):
         if toast is not None and hasattr(toast, "flash"):
             try:
                 toast.flash(text, duration_ms=duration_ms, level=level)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError) as exc:
+                _log.debug("Toast 提示显示跳过: %s", exc)
+
+    @staticmethod
+    def _safe_close_session(sess: Any, *, context: str = "") -> None:
+        if sess is None:
+            return
+        close_fn = getattr(sess, "close", None)
+        if not callable(close_fn):
+            return
+        try:
+            close_fn()
+        except (RuntimeError, OSError, ValueError, AttributeError) as exc:
+            _log.debug("关闭在线阅读会话跳过 (%s): %s", context or "cleanup", exc)
+
+    @staticmethod
+    def _safe_close_dialog(dlg: Any, *, hide_first: bool = False, label: str = "") -> None:
+        if dlg is None:
+            return
+        try:
+            if not is_qt_valid(dlg):
+                return
+            if hide_first:
+                dlg.hide()
+                dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            dlg.close()
+        except (RuntimeError, AttributeError) as exc:
+            _log.debug("关闭电子书弹窗跳过 (%s): %s", label or "dialog", exc)
+
+    def _sync_discover_sources(self) -> None:
+        refresh_fn = getattr(self.discover_sec, "refresh_sources", None)
+        if not callable(refresh_fn):
+            return
+        try:
+            refresh_fn()
+        except (RuntimeError, AttributeError, OSError, ValueError) as exc:
+            _log.debug("同步书城书源列表跳过: %s", exc)
 
     def _on_background_status_message(self, message: str) -> None:
         if self._shutting_down or not message:
@@ -1318,8 +1411,8 @@ class EbookHubPage(QWidget):
                             sess = self._open_session_compat(hub_ref, norm_item, store_ref, cancel=stop)
                             if sess is not None:
                                 return ("__fallback_stream__", sess, norm_item)
-                        except Exception:
-                            pass
+                        except (OSError, ValueError, RuntimeError, LookupError, TypeError, InterruptedError) as fb_exc:
+                            _log.debug("公版直链回退在线章节流失败 (%s): %s", title, fb_exc)
                     raise dl_exc
 
                 preloaded_doc: BookDocument | None = None
@@ -1397,11 +1490,8 @@ class EbookHubPage(QWidget):
             and result[0] == "__fallback_stream__"
         )
         if self._shutting_down or gen != self._open_gen:
-            if is_fallback_stream and result[1] is not None and hasattr(result[1], "close"):
-                try:
-                    result[1].close()
-                except Exception:
-                    pass
+            if is_fallback_stream:
+                self._safe_close_session(result[1], context="stale_direct_fallback")
             return
 
         if is_fallback_stream:
@@ -1476,11 +1566,7 @@ class EbookHubPage(QWidget):
         fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
 
         if self._shutting_down or gen != self._open_gen:
-            if sess is not None and hasattr(sess, "close"):
-                try:
-                    sess.close()
-                except Exception:
-                    pass
+            self._safe_close_session(sess, context="stale_online_open")
             return
 
         if error is not None or (sess is None and fallback_doc is None):
@@ -1633,12 +1719,7 @@ class EbookHubPage(QWidget):
         for dlg_attr in ("_last_export_dialog", "_last_source_dialog"):
             dlg = getattr(self, dlg_attr, None)
             if dlg is not None:
-                try:
-                    dlg.hide()
-                    dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-                    dlg.close()
-                except Exception:
-                    pass
+                self._safe_close_dialog(dlg, hide_first=True, label=dlg_attr)
                 setattr(self, dlg_attr, None)
 
         self._clear_sources_table_widgets()
@@ -1648,16 +1729,11 @@ class EbookHubPage(QWidget):
             if callable(fn):
                 try:
                     fn()
-                except Exception:
-                    pass
+                except (RuntimeError, OSError, ValueError, AttributeError) as exc:
+                    _log.debug("关闭电子书子模块跳过 (%s): %s", type(sub).__name__, exc)
 
         if self._active_session is not None:
-            close_fn = getattr(self._active_session, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            self._safe_close_session(self._active_session, context="shutdown")
             self._active_session = None
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -1863,10 +1939,7 @@ class EbookHubPage(QWidget):
         initial_mode: str = "full",
     ) -> EbookExportDialog:
         if self._last_export_dialog is not None:
-            try:
-                self._last_export_dialog.close()
-            except Exception:
-                pass
+            self._safe_close_dialog(self._last_export_dialog, label="export_dialog")
             self._last_export_dialog = None
 
         clean_fmt = str(initial_format or "epub").strip().lower().lstrip(".")
@@ -2004,6 +2077,68 @@ class EbookHubPage(QWidget):
         worker.start()
 
     # ------------------------------------------------------------------ Alternative Source Switching (换源)
+    match_chapter_index = staticmethod(match_chapter_index)
+
+    def _has_online_switch_context(self) -> bool:
+        sess = getattr(self.reflow_view, "_session", None) or self._active_session
+        if sess is not None:
+            return True
+        active_item = self._active_online_item or self._pending_open_item
+        return isinstance(active_item, dict) and bool(active_item.get("title") or active_item.get("book_url"))
+
+    def inspect_current_chapter_health(self, chapter_index: int | None = None) -> tuple[bool, str]:
+        """Inspect currently loaded chapter content for garbled, Cloudflare-shell, or empty bodies."""
+        if not self._has_online_switch_context():
+            return True, ""
+        idx = self.reflow_view.current_chapter_index if chapter_index is None else int(chapter_index)
+        loaded_map = getattr(self.reflow_view, "_loaded_chapters", None)
+        ch_node = loaded_map.get(idx) if isinstance(loaded_map, dict) else None
+        if ch_node is None:
+            doc = self.reflow_view.current_document()
+            chapters = getattr(doc, "chapters", None) if doc is not None else None
+            if isinstance(chapters, Sequence) and 0 <= idx < len(chapters):
+                ch_node = chapters[idx]
+        if ch_node is None:
+            return True, ""
+        body_text = str(getattr(ch_node, "content_text", "") or "")
+        body_html = str(getattr(ch_node, "content_html", "") or "")
+        invalid, reason = is_invalid_chapter_content(body_text, body_html)
+        if invalid:
+            return False, reason
+        if is_trial_or_truncated_text(body_text):
+            return False, "当前章节存在乱码或试读截断"
+        return True, ""
+
+    def prompt_source_switch(self, reason: str = "") -> None:
+        """Surface an actionable source-switch banner trigger in the reader when a chapter stalls or garbles."""
+        if self._shutting_down or not is_qt_valid(self.reflow_view):
+            return
+        msg_reason = str(reason or "当前书源返回异常正文").strip()
+        self.reflow_view._banner_level = "error"
+        if hasattr(self.reflow_view, "_apply_loading_banner_style"):
+            self.reflow_view._apply_loading_banner_style()
+        self.reflow_view.loading_lbl.setText(f"{msg_reason}，可点击「换源」切换备用书源")
+        if hasattr(self.reflow_view, "_set_banner_actions_visible"):
+            self.reflow_view._set_banner_actions_visible(retry=True, switch=True, retry_label="重试本章")
+        if hasattr(self.reflow_view, "btn_switch_source"):
+            self.reflow_view.btn_switch_source.setVisible(True)
+        self.reflow_view.loading_banner.show()
+
+    def _on_reflow_chapter_changed(self, chapter_idx: int) -> None:
+        if self._shutting_down or not self._has_online_switch_context():
+            return
+        healthy, reason = self.inspect_current_chapter_health(chapter_idx)
+        if not healthy:
+            self.prompt_source_switch(reason)
+
+    def _on_reflow_chapter_stalled(self) -> None:
+        if self._shutting_down or not self._has_online_switch_context():
+            return
+        if hasattr(self.reflow_view, "btn_switch_source"):
+            self.reflow_view.btn_switch_source.setVisible(True)
+        if hasattr(self.reflow_view, "btn_banner_switch"):
+            self.reflow_view.btn_banner_switch.setVisible(True)
+
     @staticmethod
     def _query_alternative_sources(
         hub: EbookHubService,
@@ -2011,30 +2146,63 @@ class EbookHubPage(QWidget):
         author: str,
         exclude_source_id: str,
         *,
+        current_chapter_title: str = "",
+        current_chapter_idx: int = 0,
         pre_attached: Sequence[dict[str, Any]] = (),
         cancel: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         clean_title = str(title or "").strip()
         clean_author = str(author or "").strip()
+        clean_ch_title = str(current_chapter_title or "").strip()
+        safe_ch_idx = max(0, int(current_chapter_idx or 0))
         excl_sid = str(exclude_source_id or "").strip()
 
-        # 1. Prefer hub.find_alternative_sources(title, author, exclude_source_id) when implemented/mocked
-        finder = getattr(hub, "find_alternative_sources", None)
-        if callable(finder):
-            sig = inspect.signature(finder)
+        # 1. Prefer hub.find_alternate_book_sources(title, author, current_chapter_title, current_chapter_idx, exclude_source_id)
+        alt_finder = getattr(hub, "find_alternate_book_sources", None)
+        if callable(alt_finder):
+            sig = inspect.signature(alt_finder)
             params = sig.parameters
             accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw: dict[str, Any] = {}
+            if "pre_attached" in params or accepts_kw:
+                kw["pre_attached"] = pre_attached
             if "cancel" in params or accepts_kw:
-                raw_res = finder(clean_title, clean_author, excl_sid, cancel=cancel)
-            else:
-                raw_res = finder(clean_title, clean_author, excl_sid)
+                kw["cancel"] = cancel
+            raw_res = alt_finder(
+                clean_title,
+                clean_author,
+                clean_ch_title,
+                safe_ch_idx,
+                excl_sid,
+                **kw,
+            )
             return [
                 dict(it)
                 for it in (raw_res or ())
                 if isinstance(it, dict) and str(it.get("source_id") or "") != excl_sid
             ]
 
-        # 2. Federated cross-source search via hub.search_all
+        # 2. Compatibility fallback for hub.find_alternative_sources(title, author, exclude_source_id)
+        finder = getattr(hub, "find_alternative_sources", None)
+        if callable(finder):
+            sig = inspect.signature(finder)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw2: dict[str, Any] = {}
+            if "current_chapter_title" in params or accepts_kw:
+                kw2["current_chapter_title"] = clean_ch_title
+            if "current_chapter_idx" in params or accepts_kw:
+                kw2["current_chapter_idx"] = safe_ch_idx
+            if "cancel" in params or accepts_kw:
+                kw2["cancel"] = cancel
+            raw_res = finder(clean_title, clean_author, excl_sid, **kw2)
+            return [
+                dict(it)
+                for it in (raw_res or ())
+                if isinstance(it, dict) and str(it.get("source_id") or "") != excl_sid
+            ]
+
+        # 3. Federated cross-source search via hub.search_all
         target_t = _norm_book_token(clean_title)
         target_a = _norm_author_token(clean_author)
         seen: set[tuple[str, str]] = set()
@@ -2063,7 +2231,8 @@ class EbookHubPage(QWidget):
                 _consider(pre)
 
         if clean_title and hasattr(hub, "search_all"):
-            res = hub.search_all(clean_title, cancel=cancel)
+            query_q = _fold_tc_to_sc(clean_title) or clean_title
+            res = hub.search_all(query_q, cancel=cancel)
             for item in (res.get("items") if isinstance(res, dict) else ()) or ():
                 if not isinstance(item, dict):
                     continue
@@ -2075,8 +2244,12 @@ class EbookHubPage(QWidget):
         return candidates
 
     def _on_reflow_switch_source_requested(self) -> None:
+        self.trigger_source_switch(auto_apply=False)
+
+    def trigger_source_switch(self, *, reason: str = "", auto_apply: bool = False) -> bool:
+        """Search active alternate sources for the active online book and open picker or apply top match."""
         if self._shutting_down:
-            return
+            return False
         sess = getattr(self.reflow_view, "_session", None) or self._active_session
         meta = getattr(sess, "metadata", None) if sess is not None else None
         active_item = self._active_online_item or self._pending_open_item or {}
@@ -2108,9 +2281,9 @@ class EbookHubPage(QWidget):
 
         if not title or title == "未打开书籍":
             self._flash_toast("请先打开在线书籍后再切换书源", level="warn")
-            return
+            return False
 
-        cur_ch_idx = self.reflow_view.current_chapter_index
+        cur_ch_idx = max(0, int(self.reflow_view.current_chapter_index or 0))
         ch_titles = getattr(self.reflow_view, "_chapter_titles", []) or []
         cur_ch_title = ch_titles[cur_ch_idx] if 0 <= cur_ch_idx < len(ch_titles) else ""
         pre_alts = list(active_item.get("alternative_hits") or ())
@@ -2121,7 +2294,11 @@ class EbookHubPage(QWidget):
 
         self._switch_src_gen += 1
         gen = self._switch_src_gen
-        self.reflow_view.loading_lbl.setText(f"正在检索《{title}》备用书源…")
+        prefix = f"{reason}，" if reason else ""
+        self.reflow_view._banner_level = "info"
+        if hasattr(self.reflow_view, "_apply_loading_banner_style"):
+            self.reflow_view._apply_loading_banner_style()
+        self.reflow_view.loading_lbl.setText(f"{prefix}正在检索《{title}》备用书源…")
         self.reflow_view.loading_banner.show()
 
         hub_ref = self.hub
@@ -2132,6 +2309,8 @@ class EbookHubPage(QWidget):
                 title,
                 author,
                 exclude_sid,
+                current_chapter_title=cur_ch_title,
+                current_chapter_idx=cur_ch_idx,
                 pre_attached=pre_alts,
                 cancel=stop,
             )
@@ -2148,10 +2327,12 @@ class EbookHubPage(QWidget):
                 cur_ch_title,
                 alts,
                 err,
+                auto_apply=auto_apply,
             ),
             Qt.QueuedConnection,
         )
         worker.start()
+        return True
 
     def _on_alternative_sources_found(
         self,
@@ -2163,6 +2344,8 @@ class EbookHubPage(QWidget):
         cur_ch_title: str,
         alternatives: Any,
         error: Any,
+        *,
+        auto_apply: bool = False,
     ) -> None:
         if self._switch_src_worker is worker:
             self._switch_src_worker = None
@@ -2181,14 +2364,25 @@ class EbookHubPage(QWidget):
             self._flash_toast("暂未检索到其他可用备用书源", level="warn")
             return
 
+        if auto_apply:
+            self.apply_alternative_source(
+                alts[0],
+                target_chapter=cur_ch_idx,
+                target_chapter_title=cur_ch_title,
+            )
+            return
+
         if self._last_source_dialog is not None:
-            try:
-                self._last_source_dialog.close()
-            except Exception:
-                pass
+            self._safe_close_dialog(self._last_source_dialog, label="source_dialog")
             self._last_source_dialog = None
 
-        dlg = _AlternativeSourceDialog(title, current_src_name, alts, parent=self)
+        dlg = _AlternativeSourceDialog(
+            title,
+            current_src_name,
+            alts,
+            parent=self,
+            target_chapter_title=cur_ch_title,
+        )
         dlg.setModal(True)
         dlg.source_chosen.connect(
             lambda chosen, idx=cur_ch_idx, ct=cur_ch_title: self.apply_alternative_source(
@@ -2256,36 +2450,7 @@ class EbookHubPage(QWidget):
 
     @staticmethod
     def _match_chapter_index_across_toc(toc: Sequence[Any], fallback_idx: int, target_title: str) -> int:
-        total = len(toc)
-        if total <= 0:
-            return 0
-        clamped = max(0, min(int(fallback_idx), total - 1))
-        want_token = str(normalize_chapter_title(target_title or "") or "").strip()
-        if not want_token:
-            return clamped
-
-        want_head, _, want_tail = (
-            want_token.partition(":") if want_token.startswith("#") else ("", "", want_token)
-        )
-        # Search near current chapter index first, then scan full TOC
-        window = range(max(0, clamped - 15), min(total, clamped + 16))
-        for idx in (*window, *range(total)):
-            cand_title = str(getattr(toc[idx], "title", "") or "")
-            cand_token = str(normalize_chapter_title(cand_title) or "").strip()
-            if not cand_token:
-                continue
-            if cand_token == want_token:
-                return idx
-            c_head, _, c_tail = (
-                cand_token.partition(":") if cand_token.startswith("#") else ("", "", cand_token)
-            )
-            if want_head and want_head == c_head and (
-                not want_tail or not c_tail or want_tail in c_tail or c_tail in want_tail
-            ):
-                return idx
-            if want_tail and c_tail and want_tail == c_tail:
-                return idx
-        return clamped
+        return match_chapter_index(toc, target_title, fallback_idx)
 
     def _on_alternative_source_applied(
         self,
@@ -2307,11 +2472,7 @@ class EbookHubPage(QWidget):
         resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
 
         if self._shutting_down or gen != self._open_gen:
-            if sess is not None and hasattr(sess, "close"):
-                try:
-                    sess.close()
-                except Exception:
-                    pass
+            self._safe_close_session(sess, context="stale_switch_source")
             return
 
         if error is not None or sess is None:
@@ -2690,6 +2851,8 @@ class EbookHubPage(QWidget):
         )
         self._sync_sources_item_colors()
         self.sources_table.viewport().update()
+        if self._last_source_dialog is not None and is_qt_valid(self._last_source_dialog):
+            self._last_source_dialog.apply_theme()
 
     def _sync_sources_item_colors(self) -> None:
         text_col = QColor(studio_theme.token("text"))
@@ -2737,11 +2900,7 @@ class EbookHubPage(QWidget):
             self._flash_toast(f"更新书源状态失败：{exc}", level="err")
             return
         self.refresh_sources()
-        if hasattr(self.discover_sec, "refresh_sources"):
-            try:
-                self.discover_sec.refresh_sources()
-            except Exception:
-                pass
+        self._sync_discover_sources()
 
     def _remove_custom_source(self, source_id: str, name: str) -> None:
         if not source_id or self._shutting_down:
@@ -2860,11 +3019,7 @@ class EbookHubPage(QWidget):
 
         self.sources_status_lbl.setText(msg)
         self.refresh_sources()
-        if hasattr(self.discover_sec, "refresh_sources"):
-            try:
-                self.discover_sec.refresh_sources()
-            except Exception:
-                pass
+        self._sync_discover_sources()
         self._flash_toast(
             f"已导入 {imported} 条书源" + (f"（过滤 {rejected} 条）" if rejected else ""),
             level=("ok" if imported > 0 else "warn"),

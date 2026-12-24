@@ -11,9 +11,10 @@ Combines:
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import replace
+from difflib import SequenceMatcher
 import hashlib
 import html
 import inspect
@@ -399,7 +400,7 @@ _TC_CHARS: str = (
     "鳴鴉鴻鵲鸚鷗鷲麥齋齒齡貞負財貢貧貨販貪貫責貯貴買貸費貼貽賄資賓賜賞賠賢賤質賬賭賺購賽贊贈贏贖豐臨麗舉"
     "習亂爭虧亞產畝侖倉傘兌興茲內凱鑿勻叢員嗚啞喚喪嘗嘯嘩園圍圓壯壺壽奪奮獎奧妝娛強彈彎彌彙彥徹徵徑慍斂斃"
     "斷曉暫曠曬朧疇疊療癡癢癥皚皺盤監睜瞞矚矯礦碼磚礎礙確離禿稱穀積穩穫窮窯窺竄竅竇竊競糧罰罷羈翹舊艦艙艱"
-    "豔處虛蝕趕趨躍跡踐踴蹤斬嶄暢難霧靜灝稅貿瑩綻祕蹟艷嚐敘晉呂"
+    "豔處虛蝕趕趨躍跡踐踴蹤斬嶄暢難霧靜灝稅貿瑩綻祕蹟艷嚐敘晉呂頂晝昇頒鹽"
 )
 _SC_CHARS: str = (
     "间圣从馆开养册对劲浊银两斗罗绝传说剑龙风云国门万无书录战异医双恋梦灵体师长东车马鸟鱼页见贝气电飞惊杀"
@@ -423,9 +424,283 @@ _SC_CHARS: str = (
     "鸣鸦鸿鹊鹦鸥鹫麦斋齿龄贞负财贡贫货贩贪贯责贮贵买贷费贴贻贿资宾赐赏赔贤贱质账赌赚购赛赞赠赢赎丰临丽举"
     "习乱争亏亚产亩仑仓伞兑兴兹内凯凿匀丛员呜哑唤丧尝啸哗园围圆壮壶寿夺奋奖奥妆娱强弹弯弥汇彦彻征径愠敛毙"
     "断晓暂旷晒胧畴叠疗痴痒症皑皱盘监睁瞒瞩矫矿码砖础碍确离秃称谷积稳获穷窑窥窜窍窦窃竞粮罚罢羁翘旧舰舱艰"
-    "艳处虚蚀赶趋跃迹践踊踪斩崭畅难雾静灏税贸莹绽秘迹艳尝叙晋吕"
+    "艳处虚蚀赶趋跃迹践踊踪斩崭畅难雾静灏税贸莹绽秘迹艳尝叙晋吕顶昼升颁盐"
 )
 _TC_TO_SC_TABLE = str.maketrans(_TC_CHARS, _SC_CHARS)
+
+
+_CH_CN_DIGITS: dict[str, int] = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "壹": 1,
+    "二": 2,
+    "两": 2,
+    "贰": 2,
+    "三": 3,
+    "参": 3,
+    "四": 4,
+    "肆": 4,
+    "五": 5,
+    "伍": 5,
+    "六": 6,
+    "陆": 6,
+    "七": 7,
+    "柒": 7,
+    "八": 8,
+    "捌": 8,
+    "九": 9,
+    "玖": 9,
+}
+_CH_CN_UNITS: dict[str, int] = {
+    "十": 10,
+    "拾": 10,
+    "百": 100,
+    "佰": 100,
+    "千": 1000,
+    "仟": 1000,
+    "万": 10000,
+}
+_CH_MARKER_RE = re.compile(
+    r"第\s*([零〇一壹二两贰三参四肆五伍六陆七柒八捌九玖十拾百佰千仟万0-9]+)\s*[章节回篇话集]\s*(.*)$"
+)
+_CH_EN_RE = re.compile(r"\b(?:chapter|ch\.?)\s*0*([0-9]{1,6})\b[\s:：\-—_.]*(.*)$", re.IGNORECASE)
+_CH_LEADING_NUM_RE = re.compile(r"^\s*0*([0-9]{1,6})(?:[\s.、:：\-—_）)\]]+)(.*)$")
+_CH_VOL_ONLY_RE = re.compile(
+    r"^\s*第\s*([零〇一壹二两贰三参四肆五伍六陆七柒八捌九玖十拾百佰千仟万0-9]+)\s*[卷部]\s*(.*)$"
+)
+_CH_TRAILING_NOISE_RE = re.compile(
+    r"[\(（\[【]\s*(?:[0-9]+\s*/\s*[0-9]+|[上中下终末]|求(?:月票|订阅|推荐|收藏|打赏)|"
+    r"加更|补更|修|已修|二合一|大章|万字|新书求支持)[^\)）\]】]{0,12}[\)）\]】]\s*$"
+)
+_CH_TITLE_PUNCT_RE = re.compile(
+    r"[\s\u3000·•:：,，.。!！?？;；\-—_~～()（）\[\]【】「」『』《》<>\"'‘’“”/\\|]+"
+)
+
+
+def _parse_chapter_cn_number(raw: str) -> int | None:
+    """Parse Arabic or Chinese chapter numerals (positional, formal, and digit-sequence)."""
+    token = _fold_tc_to_sc(unicodedata.normalize("NFKC", str(raw or "").strip()))
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    if len(token) >= 2 and all(ch in _CH_CN_DIGITS for ch in token):
+        return int("".join(str(_CH_CN_DIGITS[ch]) for ch in token))
+
+    total = 0
+    section = 0
+    current = 0
+    last_unit = 0
+    saw_zero = False
+    for ch in token:
+        if ch in _CH_CN_DIGITS:
+            digit = _CH_CN_DIGITS[ch]
+            if digit == 0:
+                saw_zero = True
+            current = digit
+        elif ch in _CH_CN_UNITS:
+            unit = _CH_CN_UNITS[ch]
+            if unit == 10000:
+                section = (section + current) * unit
+                total += section
+                section = 0
+                current = 0
+            else:
+                if current == 0:
+                    current = 1
+                section += current * unit
+                current = 0
+            last_unit = unit
+            saw_zero = False
+        else:
+            return None
+
+    if current > 0 and last_unit >= 100 and not saw_zero:
+        section += current * (last_unit // 10)
+        current = 0
+    return total + section + current
+
+
+def _toc_entry_title(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, Mapping):
+        return str(entry.get("title") or entry.get("chapterName") or entry.get("name") or "").strip()
+    return str(getattr(entry, "title", "") or "").strip()
+
+
+def _extract_chapter_heading_parts(title: str) -> tuple[int | None, str, str]:
+    """Return ``(chapter_number_or_None, normalized_core_title, full_normalized_title)``."""
+    raw = _fold_tc_to_sc(unicodedata.normalize("NFKC", str(title or "").strip()))
+    if not raw:
+        return None, "", ""
+
+    def _clean_core(text: str) -> str:
+        cur = str(text or "").strip()
+        for _ in range(2):
+            stripped = _CH_TRAILING_NOISE_RE.sub("", cur).strip()
+            if stripped == cur:
+                break
+            cur = stripped
+        return _CH_TITLE_PUNCT_RE.sub("", cur).casefold()
+
+    full_clean = _clean_core(raw)
+    m_ch = _CH_MARKER_RE.search(raw)
+    if m_ch:
+        num = _parse_chapter_cn_number(m_ch.group(1))
+        tail = m_ch.group(2).strip()
+        # Strip repeated leading number inside tail (e.g. "第12章 12 青山见闻")
+        m_dup = _CH_LEADING_NUM_RE.match(tail)
+        if m_dup and num is not None and int(m_dup.group(1)) == num and m_dup.group(2).strip():
+            tail = m_dup.group(2).strip()
+        return num, _clean_core(tail), full_clean
+
+    m_en = _CH_EN_RE.search(raw)
+    if m_en:
+        return int(m_en.group(1)), _clean_core(m_en.group(2)), full_clean
+
+    m_lead = _CH_LEADING_NUM_RE.match(raw)
+    if m_lead:
+        num = int(m_lead.group(1))
+        tail = m_lead.group(2).strip()
+        m_dup = _CH_LEADING_NUM_RE.match(tail)
+        if m_dup and int(m_dup.group(1)) == num and m_dup.group(2).strip():
+            tail = m_dup.group(2).strip()
+        return num, _clean_core(tail), full_clean
+
+    m_vol = _CH_VOL_ONLY_RE.match(raw)
+    if m_vol:
+        return _parse_chapter_cn_number(m_vol.group(1)), _clean_core(m_vol.group(2)), full_clean
+
+    if raw.isdigit():
+        return int(raw), "", full_clean
+
+    return None, full_clean, full_clean
+
+
+def _fuzzy_core_similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    ratio = SequenceMatcher(None, a, b).ratio()
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 2 and shorter in longer:
+        contain_score = 0.78 + 0.20 * (len(shorter) / max(1, len(longer)))
+        return max(ratio, contain_score)
+    return ratio
+
+
+def match_chapter_index(
+    toc: Sequence[Any],
+    current_chapter_title: str = "",
+    current_chapter_idx: int = 0,
+    *,
+    target_title: str | None = None,
+    fallback_idx: int | None = None,
+) -> int:
+    """Align current reading position onto an alternate TOC via chapter-number + fuzzy title matching.
+
+    Supports Traditional/Simplified folding, Chinese & Arabic chapter numerals, volume-prefixed
+    titles, and proximity tie-breaking around ``current_chapter_idx``.
+    """
+    total = len(toc or ())
+    if total <= 0:
+        return 0
+    raw_idx = fallback_idx if fallback_idx is not None else current_chapter_idx
+    clamped = max(0, min(int(raw_idx or 0), total - 1))
+    eff_title = str(target_title if target_title is not None else current_chapter_title or "").strip()
+    if not eff_title:
+        return clamped
+
+    want_num, want_core, want_full = _extract_chapter_heading_parts(eff_title)
+    if want_num is None and not want_core and not want_full:
+        return clamped
+
+    best_idx = clamped
+    best_score = -1.0
+
+    for idx, entry in enumerate(toc):
+        cand_raw = _toc_entry_title(entry)
+        if not cand_raw:
+            continue
+        cand_num, cand_core, cand_full = _extract_chapter_heading_parts(cand_raw)
+        dist = abs(idx - clamped)
+        dist_bonus = 1.0 / (1.0 + dist * 0.05)
+
+        sim = _fuzzy_core_similarity(want_core, cand_core) if (want_core and cand_core) else 0.0
+        full_sim = _fuzzy_core_similarity(want_full, cand_full) if (want_full and cand_full) else 0.0
+        num_exact = want_num is not None and cand_num is not None and want_num == cand_num
+
+        score = 0.0
+        if num_exact and want_core and cand_core and want_core == cand_core:
+            score = 1000.0 + dist_bonus
+        elif want_full and cand_full and want_full == cand_full:
+            score = 980.0 + dist_bonus
+        elif num_exact and want_core and cand_core and sim >= 0.55:
+            score = 850.0 + sim * 100.0 + dist_bonus
+        elif want_core and cand_core and len(want_core) >= 2 and want_core == cand_core:
+            # Exact core title wins over a shifted chapter number with an unrelated heading
+            num_delta = abs(want_num - cand_num) if (want_num is not None and cand_num is not None) else 0
+            offset_bonus = 25.0 if num_delta <= 5 else 0.0
+            score = 760.0 + offset_bonus + dist_bonus
+        elif num_exact and (not want_core or not cand_core):
+            score = 710.0 + dist_bonus
+        elif want_core and cand_core and min(len(want_core), len(cand_core)) >= 3 and sim >= 0.72:
+            score = 640.0 + sim * 100.0 + dist_bonus
+        elif num_exact:
+            score = 550.0 + sim * 80.0 + dist_bonus
+        elif want_core and cand_core and min(len(want_core), len(cand_core)) >= 2 and sim >= 0.50:
+            score = 400.0 + sim * 100.0 + dist_bonus
+        elif want_full and cand_full and min(len(want_full), len(cand_full)) >= 3 and full_sim >= 0.68:
+            score = 380.0 + full_sim * 100.0 + dist_bonus
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx if best_score >= 380.0 else clamped
+
+
+def _match_alternate_title_author(
+    cand_title: str,
+    cand_author: str,
+    target_t: str,
+    target_a: str,
+) -> tuple[bool, int]:
+    """Verify normalized Traditional/Simplified title & author match for source switching."""
+    cand_t = _norm_title_key(cand_title)
+    if not cand_t or not target_t:
+        return False, 0
+
+    if cand_t == target_t:
+        title_tier = 3
+    else:
+        shorter, longer = (cand_t, target_t) if len(cand_t) <= len(target_t) else (target_t, cand_t)
+        if len(shorter) >= 2 and shorter in longer and (len(longer) / len(shorter)) <= 2.4:
+            title_tier = 2
+        elif min(len(cand_t), len(target_t)) >= 3 and SequenceMatcher(None, target_t, cand_t).ratio() >= 0.85:
+            title_tier = 1
+        else:
+            return False, 0
+
+    cand_a = _norm_author_key(cand_author)
+    if target_a and cand_a:
+        if cand_a == target_a:
+            author_tier = 3
+        elif target_a in cand_a or cand_a in target_a:
+            author_tier = 2
+        elif min(len(target_a), len(cand_a)) >= 2 and SequenceMatcher(None, target_a, cand_a).ratio() >= 0.80:
+            author_tier = 1
+        else:
+            return False, 0
+    else:
+        if title_tier < 2:
+            return False, 0
+        author_tier = 1
+
+    return True, title_tier * 10 + author_tier
 
 
 def _fold_tc_to_sc(text: str) -> str:
@@ -4830,6 +5105,438 @@ class EbookHubService:
                 # Legado full-book streams can export offline to all 8 formats
                 matched.append(item)
         return matched
+
+    match_chapter_index = staticmethod(match_chapter_index)
+
+    def find_alternate_book_sources(
+        self,
+        title: str,
+        author: str = "",
+        current_chapter_title: str = "",
+        current_chapter_idx: int = 0,
+        exclude_source_id: str = "",
+        *,
+        pre_attached: Sequence[dict[str, Any]] = (),
+        include_public: bool | None = None,
+        resolve_toc: bool = False,
+        max_results: int = 16,
+        max_workers: int = DEFAULT_SEARCH_MAX_WORKERS,
+        fast_budget_s: float | None = None,
+        cancel: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Concurrently search active alternate sources across the 91-source pool for mid-chapter switching.
+
+        Matches normalized Traditional/Simplified title + author, excludes ``exclude_source_id``,
+        respects active/enabled flags and domain cooldowns without deleting any configured source,
+        and aligns the current chapter via ``match_chapter_index`` when TOC data is available or requested.
+        """
+        cancel_fn = _make_cancel_fn(cancel)
+        clean_title = " ".join(str(title or "").replace("\x00", "").split())
+        if not clean_title or _is_cancelled(cancel_fn):
+            return []
+
+        self._ensure_loaded()
+        clean_author = str(author or "").strip()
+        clean_ch_title = str(current_chapter_title or "").strip()
+        safe_ch_idx = max(0, int(current_chapter_idx or 0))
+        excl_sid = self._canonical_source_id(exclude_source_id)
+        target_t = _norm_title_key(clean_title)
+        target_a = _norm_author_key(clean_author)
+        if not target_t:
+            return []
+
+        folded_title = _fold_tc_to_sc(clean_title).strip()
+        primary_query = folded_title if (folded_title and folded_title != clean_title) else clean_title
+        secondary_query = clean_title if primary_query != clean_title else ""
+
+        eff_include_public = (
+            bool(include_public)
+            if include_public is not None
+            else bool(self._include_public and (self._provider_fetch is not None or self._fetch_fn is None))
+        )
+        effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=2.8)
+        deadline_mono = (_mono() + effective_budget) if effective_budget is not None else None
+        pool_workers = max(1, min(int(max_workers or DEFAULT_SEARCH_MAX_WORKERS), 24))
+        result_cap = max(1, int(max_results or 16))
+
+        spec_weight_by_id = {row[0]: int(row[6]) for row in _ALL_PUBLIC_PROVIDER_SPECS}
+        now_plan_mono = _mono()
+        legado_by_id: dict[str, dict] = {}
+        ranked_entries: list[tuple[tuple[int, float, int], str, Any, str, bool]] = []
+        sort_keys_by_sid: dict[str, tuple[int, float, int]] = {}
+
+        with self._lock:
+            for cfg in self._all_legado_configs_locked():
+                sid = cfg["source_id"]
+                legado_by_id[sid] = cfg
+                if excl_sid and sid == excl_sid:
+                    continue
+                if not self._is_enabled_locked(sid, bool(cfg.get("enabled", True))):
+                    continue
+                if not str(cfg.get("searchUrl") or "").strip():
+                    continue
+                skey = self._source_exec_sort_key_locked(
+                    sid,
+                    weight=int(c_w if (c_w := cfg.get("weight")) is not None else 50),
+                    preset_latency_ms=cfg.get("preset_latency_ms", cfg.get("latency_ms")),
+                )
+                sort_keys_by_sid[sid] = skey
+                dom = self._source_domain_locked(sid)
+                dom_cool = self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0
+                ranked_entries.append((skey, "legado", cfg, sid, dom_cool))
+
+            if eff_include_public:
+                for sid, *_ in _ALL_PUBLIC_PROVIDER_SPECS:
+                    if excl_sid and sid == excl_sid:
+                        continue
+                    if sid in self._public_providers and self._is_enabled_locked(sid, True):
+                        skey = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=spec_weight_by_id.get(sid, 75),
+                            preset_latency_ms=_OPEN_CATALOG_PRESET_LATENCY_MS.get(sid),
+                            default_ms=950.0,
+                        )
+                        sort_keys_by_sid[sid] = skey
+                        dom = self._source_domain_locked(sid)
+                        dom_cool = self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0
+                        ranked_entries.append((skey, "public", sid, sid, dom_cool))
+                for sid, (row, _) in self._opds_providers.items():
+                    if excl_sid and sid == excl_sid:
+                        continue
+                    if self._is_enabled_locked(sid, bool(row.get("enabled", True))):
+                        skey = self._source_exec_sort_key_locked(
+                            sid,
+                            weight=65,
+                            preset_latency_ms=None,
+                            default_ms=1100.0,
+                        )
+                        sort_keys_by_sid[sid] = skey
+                        dom = self._source_domain_locked(sid)
+                        dom_cool = self._domain_cooldown_remaining_locked(dom, now_plan_mono) > 0.0
+                        ranked_entries.append((skey, "public", sid, sid, dom_cool))
+
+        best_by_sid: dict[str, dict[str, Any]] = {}
+        best_lock = threading.Lock()
+
+        def _consider_candidate(entry: dict[str, Any]) -> None:
+            sid = self._canonical_source_id(str(entry.get("source_id") or entry.get("provider_id") or ""))
+            b_url = str(entry.get("book_url") or entry.get("source_url") or "").strip()
+            if not sid or (excl_sid and sid == excl_sid) or not b_url:
+                return
+            kind = str(entry.get("kind") or "legado").strip().lower()
+            if kind != "legado" and not eff_include_public:
+                return
+            ok, score = _match_alternate_title_author(
+                str(entry.get("title") or clean_title),
+                str(entry.get("author") or ""),
+                target_t,
+                target_a,
+            )
+            if not ok:
+                return
+            cand = dict(entry)
+            cand["source_id"] = sid
+            cand["book_url"] = b_url
+            cand["kind"] = kind or "legado"
+            cand["match_score"] = int(score)
+            cand["current_chapter_title"] = clean_ch_title
+            cand["current_chapter_idx"] = safe_ch_idx
+            metrics = self.get_source_runtime_metrics(sid)
+            ema_ms = metrics.get("ema_ms")
+            if isinstance(ema_ms, (int, float)):
+                cand["latency_ms"] = int(round(ema_ms))
+            elif sid in legado_by_id:
+                preset_lat = legado_by_id[sid].get("preset_latency_ms")
+                if isinstance(preset_lat, (int, float)):
+                    cand["latency_ms"] = int(round(preset_lat))
+            existing_toc = cand.get("toc") or cand.get("chapters")
+            if isinstance(existing_toc, Sequence) and not isinstance(existing_toc, (str, bytes, bytearray)) and existing_toc:
+                m_idx = match_chapter_index(existing_toc, clean_ch_title, safe_ch_idx)
+                cand["matched_chapter_idx"] = m_idx
+                cand["matched_chapter_title"] = _toc_entry_title(existing_toc[m_idx])
+                cand["total_chapters"] = len(existing_toc)
+            with best_lock:
+                prev = best_by_sid.get(sid)
+                if prev is None or int(cand["match_score"]) > int(prev.get("match_score", 0)):
+                    best_by_sid[sid] = cand
+
+        for pre in pre_attached or ():
+            if isinstance(pre, dict):
+                _consider_candidate(pre)
+
+        ranked_entries.sort(key=lambda entry: entry[0])
+        wave_a_tasks, wave_b_tasks, _skipped = self._partition_ranked_search_waves(
+            ranked_entries,
+            target_sid="",
+            wave_a_limit=WAVE_A_SOURCE_COUNT,
+            low_latency_ms=WAVE_A_LOW_LATENCY_MS,
+        )
+        all_tasks = [*wave_a_tasks, *wave_b_tasks]
+
+        if all_tasks and not _is_cancelled(cancel_fn):
+            wave_cancel_ev = threading.Event()
+            eff_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+            def _search_alt_task(kind: str, payload: Any, sid: str, wave_tag: str) -> None:
+                if eff_cancel():
+                    return
+                if deadline_mono is not None and _mono() >= deadline_mono:
+                    return
+                base_to = WAVE_A_TIMEOUT_S if wave_tag == "A" else WAVE_B_TIMEOUT_S
+                if deadline_mono is not None:
+                    src_to = min(base_to, max(0.25, deadline_mono - _mono()))
+                else:
+                    src_to = base_to
+                t_start = time.perf_counter()
+                if kind == "legado":
+                    cfg = payload
+                    try:
+                        engine = self._make_interactive_legado_engine(
+                            cfg,
+                            cancel_fn=eff_cancel,
+                            deadline_mono=deadline_mono,
+                            connect_timeout=min(FAST_CONNECT_TIMEOUT_S, src_to),
+                            read_timeout=src_to,
+                        )
+                        hits = _call_with_supported_kwargs(
+                            engine.search,
+                            primary_query,
+                            page=1,
+                            cancel=eff_cancel,
+                            timeout=src_to,
+                        )
+                        matched_any = False
+                        for h in hits or ():
+                            card = self._legado_hit_to_card(h, cfg)
+                            if card is None:
+                                continue
+                            ok_m, _ = _match_alternate_title_author(
+                                str(card.get("title") or ""),
+                                str(card.get("author") or ""),
+                                target_t,
+                                target_a,
+                            )
+                            if ok_m:
+                                matched_any = True
+                                _consider_candidate(card)
+                        if not matched_any and secondary_query and not eff_cancel():
+                            rem_s = (deadline_mono - _mono()) if deadline_mono is not None else src_to
+                            if rem_s > 0.15:
+                                hits2 = _call_with_supported_kwargs(
+                                    engine.search,
+                                    secondary_query,
+                                    page=1,
+                                    cancel=eff_cancel,
+                                    timeout=min(src_to, max(0.25, rem_s)),
+                                )
+                                for h in hits2 or ():
+                                    card = self._legado_hit_to_card(h, cfg)
+                                    if card is not None:
+                                        _consider_candidate(card)
+                        dt_ms = max(1.0, (time.perf_counter() - t_start) * 1000.0)
+                        err_code = int(getattr(engine, "last_status_code", 0) or 0)
+                        err_kind = str(getattr(engine, "last_error_kind", "") or "")
+                        if err_code >= 400 or err_kind == "antibot_challenge":
+                            self._record_source_timing(
+                                sid,
+                                dt_ms,
+                                ok=False,
+                                http_status=err_code,
+                                error_reason=err_kind,
+                            )
+                        else:
+                            self._record_source_timing(sid, dt_ms, ok=True)
+                    except InterruptedError:
+                        return
+                    except Exception as exc:
+                        if not _is_cancelled(cancel_fn):
+                            is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                            self._record_source_timing(
+                                sid,
+                                max(1.0, (time.perf_counter() - t_start) * 1000.0),
+                                ok=False,
+                                timed_out=is_to,
+                                error_reason=type(exc).__name__,
+                            )
+                        _log.debug("换源并发检索 %s 失败: %s", sid, exc)
+                else:
+                    try:
+                        cards = self._query_single_public_provider(
+                            sid,
+                            primary_query,
+                            page=1,
+                            limit=8,
+                            timeout=src_to,
+                            cancel_fn=eff_cancel,
+                        )
+                        for card in cards or ():
+                            _consider_candidate(card)
+                        self._record_source_timing(
+                            sid,
+                            max(1.0, (time.perf_counter() - t_start) * 1000.0),
+                            ok=True,
+                        )
+                    except Exception as exc:
+                        if not _is_cancelled(cancel_fn):
+                            is_to = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                            self._record_source_timing(
+                                sid,
+                                max(1.0, (time.perf_counter() - t_start) * 1000.0),
+                                ok=False,
+                                timed_out=is_to,
+                                error_reason=type(exc).__name__,
+                            )
+                        _log.debug("换源公版源检索 %s 失败: %s", sid, exc)
+
+            pool = ThreadPoolExecutor(
+                max_workers=max(1, min(pool_workers, len(all_tasks))),
+                thread_name_prefix="ebook-alt-switch",
+            )
+            try:
+                pending = {
+                    pool.submit(_search_alt_task, k, p, s, "A") for k, p, s in wave_a_tasks
+                }
+                if wave_b_tasks and pending and not _is_cancelled(cancel_fn):
+                    hs = WAVE_A_HEADSTART_S
+                    if deadline_mono is not None:
+                        hs = min(hs, max(0.01, (deadline_mono - _mono()) * 0.18))
+                    _done_a, pending = futures_wait(pending, timeout=hs, return_when=FIRST_COMPLETED)
+                if wave_b_tasks and not _is_cancelled(cancel_fn):
+                    if deadline_mono is None or _mono() < deadline_mono:
+                        pending.update(
+                            pool.submit(_search_alt_task, k, p, s, "B") for k, p, s in wave_b_tasks
+                        )
+                while pending:
+                    if _is_cancelled(cancel_fn):
+                        wave_cancel_ev.set()
+                        break
+                    if deadline_mono is not None:
+                        rem = deadline_mono - _mono()
+                        if rem <= 0.0:
+                            wave_cancel_ev.set()
+                            break
+                        wait_s = min(rem, 0.04)
+                    else:
+                        wait_s = 0.04 if cancel_fn is not None else None
+                    _done, pending = futures_wait(pending, timeout=wait_s, return_when=FIRST_COMPLETED)
+            finally:
+                wave_cancel_ev.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        with best_lock:
+            candidates = list(best_by_sid.values())
+
+        def _rank_key(cand: dict[str, Any]) -> tuple[int, int, int, float, int]:
+            sid = str(cand.get("source_id") or "")
+            is_legado = 0 if str(cand.get("kind") or "legado").lower() == "legado" else 1
+            m_score = int(cand.get("match_score") or 0)
+            skey = sort_keys_by_sid.get(sid, (1, 1800.0, -int(cand.get("weight", 50))))
+            return (is_legado, -m_score, skey[0], skey[1], -int(cand.get("weight", 50)))
+
+        candidates.sort(key=_rank_key)
+        ranked_out = candidates[:result_cap]
+
+        if resolve_toc and ranked_out and not _is_cancelled(cancel_fn):
+            toc_targets = [
+                c
+                for c in ranked_out
+                if str(c.get("kind") or "legado").lower() == "legado"
+                and not c.get("toc")
+                and c.get("source_id") in legado_by_id
+            ][:8]
+            if toc_targets:
+                toc_budget_s = 2.6 if self._is_live_mode() else 8.0
+                toc_deadline = _mono() + toc_budget_s
+                toc_cancel_ev = threading.Event()
+                toc_cancel_fn = lambda: toc_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                def _resolve_one_toc(cand: dict[str, Any]) -> None:
+                    sid = str(cand.get("source_id") or "")
+                    cfg = legado_by_id.get(sid)
+                    b_url = str(cand.get("book_url") or "").strip()
+                    if cfg is None or not b_url or toc_cancel_fn():
+                        return
+                    rem = toc_deadline - _mono()
+                    if rem <= 0.05:
+                        return
+                    eng = (
+                        self._make_interactive_legado_engine(
+                            cfg,
+                            cancel_fn=toc_cancel_fn,
+                            deadline_mono=toc_deadline,
+                            connect_timeout=min(1.2, max(0.3, rem)),
+                            read_timeout=min(2.4, max(0.4, rem)),
+                        )
+                        if self._is_live_mode()
+                        else self._make_legado_engine(cfg)
+                    )
+                    try:
+                        _, toc_list = _call_with_supported_kwargs(
+                            eng.fetch_book_info_and_toc,
+                            b_url,
+                            cancel=toc_cancel_fn,
+                            timeout=min(2.6 if self._is_live_mode() else 8.0, max(0.4, rem)),
+                        )
+                        if toc_list:
+                            toc_refs = list(toc_list)
+                            m_idx = match_chapter_index(toc_refs, clean_ch_title, safe_ch_idx)
+                            cand["toc"] = toc_refs
+                            cand["total_chapters"] = len(toc_refs)
+                            cand["matched_chapter_idx"] = m_idx
+                            cand["matched_chapter_title"] = _toc_entry_title(toc_refs[m_idx])
+                    except Exception as exc:
+                        _log.debug("换源预拉取目录跳过 (%s): %s", sid, exc)
+
+                toc_pool = ThreadPoolExecutor(
+                    max_workers=max(1, min(6, len(toc_targets))),
+                    thread_name_prefix="ebook-alt-toc",
+                )
+                try:
+                    t_pending = {toc_pool.submit(_resolve_one_toc, c) for c in toc_targets}
+                    while t_pending:
+                        if _is_cancelled(cancel_fn):
+                            toc_cancel_ev.set()
+                            break
+                        rem = toc_deadline - _mono()
+                        if rem <= 0.0:
+                            toc_cancel_ev.set()
+                            break
+                        _done_t, t_pending = futures_wait(
+                            t_pending,
+                            timeout=min(rem, 0.05),
+                            return_when=FIRST_COMPLETED,
+                        )
+                finally:
+                    toc_cancel_ev.set()
+                    toc_pool.shutdown(wait=False, cancel_futures=True)
+
+                ranked_out.sort(
+                    key=lambda c: (0 if c.get("toc") else 1, *_rank_key(c))
+                )
+
+        return ranked_out
+
+    def find_alternative_sources(
+        self,
+        title: str,
+        author: str = "",
+        exclude_source_id: str = "",
+        *,
+        current_chapter_title: str = "",
+        current_chapter_idx: int = 0,
+        cancel: Any = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """Compatibility alias forwarding to ``find_alternate_book_sources``."""
+        return self.find_alternate_book_sources(
+            title,
+            author,
+            current_chapter_title,
+            current_chapter_idx,
+            exclude_source_id,
+            cancel=cancel,
+            **kwargs,
+        )
 
     def open_online_session(
         self,

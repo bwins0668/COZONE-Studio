@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import inspect
+import logging
 import os
 import threading
 import time
@@ -64,6 +65,7 @@ _FORMAT_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
 
 _DEFAULT_COLLAPSED_SOURCE_PILLS = 12
 _PARTIAL_RENDER_THROTTLE_MS = 90
+_log = logging.getLogger("cozone.ebook_discover")
 
 
 def _norm_identity_part(text: str) -> str:
@@ -420,8 +422,8 @@ class EbookDiscoverSection(QWidget):
             cats = list(self.hub.list_categories())
             if cats:
                 return cats
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("读取分类目录回退默认分类: %s", exc)
         return list(STANDARD_CATEGORIES)
 
     def apply_theme(self) -> None:
@@ -720,8 +722,8 @@ class EbookDiscoverSection(QWidget):
             try:
                 shared_search_history_store().record("ebook", clean_q)
                 self.history_bar.refresh()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError) as exc:
+                _log.debug("记录电子书搜索历史跳过: %s", exc)
 
         self._mode = "search"
         self._active_query = clean_q
@@ -905,8 +907,8 @@ class EbookDiscoverSection(QWidget):
                     name = str(s.get("name") or s.get("source_name") or sid).strip()
                     self._source_names[sid] = name
                     return name
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("解析书源名称跳过 (%s): %s", sid, exc)
         return sid
 
     def _show_retry_banner(self, target: dict[str, Any], *, reason: str = "interrupted") -> None:
