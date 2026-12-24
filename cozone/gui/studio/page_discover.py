@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import logging
 import re
 import threading
 import uuid
 
 import shiboken6
+
+_log = logging.getLogger(__name__)
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
@@ -64,7 +67,7 @@ _TAB_ORDER: tuple[str, ...] = ("magnet", "netdisk", "music", "ebooks")
 _IDLE_GUIDANCE: dict[str, str] = {
     "magnet": "输入关键词搜磁力资源，或点击管理源配置资源库。",
     "netdisk": "输入关键词搜网盘分享，支持免登筛选与有效性校验。",
-    "music": "输入歌名或歌手搜无损与母带音源，或开启私人 HiFi 雷达。",
+    "music": "输入歌名或歌手搜无损与母带音源，或前往音乐下载器。",
     "ebooks": "输入书名、作者或 ISBN 搜公版书源，支持格式优先。",
 }
 
@@ -594,7 +597,7 @@ class DiscoverHubPage(QWidget):
         strip_lay.addWidget(self.state_secondary_btn)
         lay.addWidget(self.state_strip)
 
-        # Music-tab HiFi quality summary strip & Personal HiFi Radar quick-action chip
+        # Music-tab HiFi quality summary strip & Aggregate Music Downloader quick-action chip
         self.music_hifi_bar = QFrame(self)
         self.music_hifi_bar.setObjectName("discoverMusicHifiBar")
         mh_lay = QHBoxLayout(self.music_hifi_bar)
@@ -750,7 +753,7 @@ class DiscoverHubPage(QWidget):
         radar_font = QFont(ui_font)
         radar_font.setWeight(QFont.Weight.DemiBold)
         self.music_radar_btn.setFont(radar_font)
-        radar_th = _measure_font_height(radar_font, "私人 HiFi 雷达 Agqy")
+        radar_th = _measure_font_height(radar_font, "音乐下载器 Agqy")
         radar_py = max(3, round(radar_th * 0.22))
         radar_px = max(10, round(radar_th * 0.62))
         radar_h = max(28, radar_th + 2 * radar_py + 4)
@@ -809,8 +812,8 @@ class DiscoverHubPage(QWidget):
             mw = self._widgets.get("music")
             if mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table"):
                 self._decorate_music_table_badges(mw)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            _log.debug("discover: apply_theme skipped on deleted widget: %s", exc)
 
     def _refresh_header_icons(self, _name: str = "") -> None:
         try:
@@ -829,8 +832,8 @@ class DiscoverHubPage(QWidget):
                 self.music_radar_btn.setIcon(
                     studio_theme.icon("radio", "accent", 13, color_override=radar_fg)
                 )
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            _log.debug("discover: header icon refresh skipped on deleted widget: %s", exc)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -844,7 +847,77 @@ class DiscoverHubPage(QWidget):
             if mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table"):
                 self._decorate_music_table_badges(mw)
 
-    # ------------------------------------------------------------------ Music HiFi Quality Ranking
+    # ------------------------------------------------------------------ Music HiFi Quality Ranking & Downloader Routing
+    def route_music_item_to_downloader(self, item: CatalogItem | str | None = None) -> str:
+        """Route a music discovery item (or current keyword) to the Pure Aggregate Music Downloader."""
+        query = ""
+        if isinstance(item, CatalogItem):
+            title = str(item.title or "").strip()
+            creator = str(item.creators[0]).strip() if item.creators else ""
+            if creator and title and creator.casefold() not in title.casefold():
+                query = f"{creator} {title}".strip()
+            else:
+                query = title or creator
+        elif isinstance(item, str):
+            query = item.strip()
+        if not query:
+            query = (
+                self._tab_keywords.get("music")
+                or (self.fed_input.text().strip() if hasattr(self, "fed_input") else "")
+            ).strip()
+        if query:
+            self.music_search_requested.emit(query)
+        else:
+            self.open_music_radar_requested.emit()
+        return query
+
+    def _rebind_music_discovery_triggers(self, w: QWidget) -> None:
+        """Retire stale inline audio playback triggers in embedded MusicWorkspace and route to Pure Aggregate Music Downloader."""
+        if w is None or not shiboken6.isValid(w):
+            return
+        # Hide retired bottom audio playback bar while keeping w.player attribute intact for legacy API compatibility.
+        player_bar = getattr(w, "player", None)
+        if player_bar is not None and shiboken6.isValid(player_bar):
+            try:
+                if hasattr(player_bar, "hide"):
+                    player_bar.hide()
+            except RuntimeError as exc:
+                _log.debug("discover: embedded music player bar hide skipped: %s", exc)
+
+        # Redirect any stale w.play(key) trigger (including row double-click) to the Pure Aggregate Music Downloader.
+        if not getattr(w, "_discover_downloader_play_rebound", False):
+            def _route_play_to_downloader(key, wk=w):
+                items_map = getattr(wk, "_items", None)
+                target = items_map.get(key) if isinstance(items_map, dict) else None
+                self.route_music_item_to_downloader(target)
+
+            setattr(w, "play", _route_play_to_downloader)
+            setattr(w, "_discover_downloader_play_rebound", True)
+
+        table = getattr(w, "results_table", None)
+        items_map = getattr(w, "_items", None)
+        if table is None or not shiboken6.isValid(table) or table.columnCount() < 6:
+            return
+        hdr = table.horizontalHeaderItem(5)
+        if hdr is not None and hdr.text() == "播放":
+            hdr.setText("下载器")
+        if not isinstance(items_map, dict):
+            return
+        for row, item in enumerate(items_map.values()):
+            if row >= table.rowCount():
+                break
+            btn = table.cellWidget(row, 5)
+            if isinstance(btn, QPushButton) and shiboken6.isValid(btn):
+                btn.setText("去下载")
+                btn.setToolTip("前往音乐下载器")
+                if not btn.property("_discover_downloader_routed"):
+                    try:
+                        btn.clicked.disconnect()
+                    except (RuntimeError, TypeError) as exc:
+                        _log.debug("discover: old music play button disconnect skipped: %s", exc)
+                    btn.clicked.connect(lambda _c=False, it=item: self.route_music_item_to_downloader(it))
+                    btn.setProperty("_discover_downloader_routed", True)
+
     def _apply_music_hifi_enhancement(
         self,
         *,
@@ -1008,6 +1081,7 @@ class DiscoverHubPage(QWidget):
             for r in range(table.rowCount()):
                 table.setRowHeight(r, row_h)
             table.setColumnWidth(4, min(220, max_col_w))
+        self._rebind_music_discovery_triggers(w)
 
     def music_result_badges(self) -> list[tuple[str, str]]:
         """Return ``[(title, badge_label), ...]`` for currently displayed music rows with HiFi badges."""
@@ -1206,20 +1280,20 @@ class DiscoverHubPage(QWidget):
                 if callable(fn):
                     try:
                         fn()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.debug("discover: child %s.%s cancel failed: %s", key, meth, exc)
             w_ctrl = getattr(w, "controller", None)
             if w_ctrl is not None and callable(getattr(w_ctrl, "cancel", None)):
                 try:
                     w_ctrl.cancel()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("discover: widget controller cancel failed for %s: %s", key, exc)
         col_ctrl = self._collection_ctrls.get(key)
         if col_ctrl is not None and callable(getattr(col_ctrl, "cancel", None)):
             try:
                 col_ctrl.cancel()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("discover: collection controller cancel failed for %s: %s", key, exc)
 
     def cancel_tab_search(self, key: str, *, remember_interrupted: bool = False) -> bool:
         if key not in _TAB_ORDER:
@@ -1749,8 +1823,8 @@ class DiscoverHubPage(QWidget):
         if nd is not None and hasattr(nd, "_refresh_history_chips"):
             try:
                 nd._refresh_history_chips()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, OSError) as exc:
+                _log.debug("discover: netdisk history chip refresh failed: %s", exc)
 
     def _search_current_tab(self) -> None:
         kw = (self.fed_input.text() if hasattr(self, "fed_input") else "").strip()
@@ -2076,8 +2150,8 @@ class DiscoverHubPage(QWidget):
                     if callable(fn):
                         try:
                             fn()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _log.debug("discover: retiring subview %s.%s failed: %s", key, meth, exc)
                 if self._widgets.get(key) is w_old:
                     self._widgets.pop(key, None)
                 w_old.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
@@ -2588,6 +2662,8 @@ class DiscoverHubPage(QWidget):
         w.manage_sources_requested.connect(lambda k=kind: self._open_collection_sources(k))
         if kind == "music" and hasattr(w, "player") and hasattr(w.player, "track_state_changed"):
             w.player.track_state_changed.connect(self.music_state_changed)
+        if kind == "music":
+            self._rebind_music_discovery_triggers(w)
         if kind == "music" and hasattr(w, "netdisk_handoff_requested"):
             w.netdisk_handoff_requested.connect(
                 lambda it, opt, pick=False: self._on_collection_netdisk_handoff(it, opt, pick_files=bool(pick))
@@ -2793,8 +2869,8 @@ class DiscoverHubPage(QWidget):
         if hasattr(dlg, "shutdown"):
             try:
                 dlg.shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("discover: collection sources dialog shutdown failed: %s", exc)
         dlg.deleteLater()
         if zlib_requested:
             self._open_zlib_login()
@@ -2841,17 +2917,17 @@ class DiscoverHubPage(QWidget):
                 if not any(e.password == unzip_pwd for e in entries):
                     vault.remember(
                         unzip_pwd,
-                        label="CNHiFi 默认解压密码",
+                        label="无损音乐网盘默认解压密码",
                         platform=plat,
                     )
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                _log.warning("discover: failed to save unzip password to vault: %s", exc)
         hit = NetdiskHit(
             platform=plat,
-            title=getattr(item, "title", "") or getattr(option, "title", "") or "CNHiFi Hi-Res 原盘",
+            title=getattr(item, "title", "") or getattr(option, "title", "") or "无损 Hi-Res 原盘",
             url=getattr(option, "url", ""),
             password=pwd,
-            source_name="CNHiFi Hi-Res",
+            source_name="无损音乐网盘",
         )
         if pick_files:
             self._on_netdisk_pick_files(hit)
@@ -2860,7 +2936,7 @@ class DiscoverHubPage(QWidget):
         self._last_admission_receipt = receipt
         if receipt.added:
             extra = f"（已记住解压密码 {unzip_pwd}）" if unzip_pwd else ""
-            self._host.toast_requested.emit(f"已将 CNHiFi Hi-Res 网盘原盘加入队列{extra}")
+            self._host.toast_requested.emit(f"已将无损 Hi-Res 网盘原盘加入队列{extra}")
             self.submitted.emit()
         elif receipt.blocked:
             self._host.toast_requested.emit(bt_policy.BT_REMOVED_MESSAGE)
@@ -2877,20 +2953,20 @@ class DiscoverHubPage(QWidget):
         if hasattr(self, "loading_shimmer"):
             try:
                 self.loading_shimmer.hide()
-            except Exception:
-                pass
+            except RuntimeError as exc:
+                _log.debug("discover: loading_shimmer hide skipped on shutdown: %s", exc)
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             try:
                 unbind()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("discover: theme unbind failed on shutdown: %s", exc)
         clk = getattr(self, "_count_clock", None)
         if clk is not None:
             try:
                 clk.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("discover: frame clock close failed on shutdown: %s", exc)
             self._count_clock = None
         for w in self._widgets.values():
             for meth in ("shutdown", "close_workspace"):
@@ -2898,14 +2974,14 @@ class DiscoverHubPage(QWidget):
                 if callable(fn):
                     try:
                         fn()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.debug("discover: subview %s failed on shutdown: %s", meth, exc)
             wait_fn = getattr(w, "wait_for_shutdown", None)
             if callable(wait_fn):
                 try:
                     wait_fn(1500)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("discover: subview wait_for_shutdown failed: %s", exc)
         for ctrl in self._controllers:
             for meth in ("shutdown", "close"):
                 fn = getattr(ctrl, meth, None)
@@ -2915,5 +2991,5 @@ class DiscoverHubPage(QWidget):
                             fn(1500)
                         else:
                             fn()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.debug("discover: controller %s failed on shutdown: %s", meth, exc)

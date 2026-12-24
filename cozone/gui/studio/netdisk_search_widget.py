@@ -8,13 +8,14 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from PySide6.QtCore import QObject, SIGNAL, Qt, Signal
+from PySide6.QtCore import QModelIndex, QObject, SIGNAL, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -67,15 +68,25 @@ from ...core.netdisk_search_store import (
     format_write_error,
 )
 from ...core.netdisk_source_health import (
+    SHARE_LINK_STATUS_EXPIRED,
+    SHARE_LINK_STATUS_LABELS,
+    SHARE_LINK_STATUS_UNKNOWN,
+    SHARE_LINK_STATUS_VALID,
+    SHARE_LINK_STATUS_VALID_WITH_PWD,
     NetdiskHitGroup,
     NetdiskSourceCircuitBreaker,
     NetdiskSourceHealth,
+    ShareLinkPrecheckCache,
+    ShareLinkPrecheckResult,
     group_netdisk_hits,
+    probe_share_link_status,
+    probe_share_links_batch,
     select_fallback_mirror,
 )
 from ...core.resource_handoff import encode_thunder_uri, open_in_thunder
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
+from .discover_admission import ensure_wcag_foreground
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
 from .theme import studio_theme
 from .widgets import (
@@ -102,6 +113,54 @@ from .netdisk_sources_dialog import (
 )
 
 _RESULTS_EXPORT_SCHEMA = "cozone.netdisk-results.v1"
+_log = logging.getLogger(__name__)
+
+_PRECHECK_STATUS_ROLE_MAP: dict[str, str] = {
+    SHARE_LINK_STATUS_VALID: "ok",
+    SHARE_LINK_STATUS_VALID_WITH_PWD: "accent",
+    SHARE_LINK_STATUS_EXPIRED: "err",
+    SHARE_LINK_STATUS_UNKNOWN: "muted",
+}
+
+
+class _PrecheckHitTableModel(NetdiskHitTableModel):
+    """NetdiskHitTableModel subclass surfacing 4-state share-link precheck labels with WCAG AA colors."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._precheck_map: dict[str, ShareLinkPrecheckResult] = {}
+
+    def set_precheck_map(self, precheck_map: dict[str, ShareLinkPrecheckResult]) -> None:
+        self._precheck_map = dict(precheck_map or {})
+
+    def _hit_for_row(self, row: int) -> NetdiskHit | None:
+        if self._grouped:
+            if 0 <= row < len(self._groups):
+                return self._groups[row].best_hit
+            return None
+        if 0 <= row < len(self._hits):
+            return self._hits[row]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row, col = index.row(), index.column()
+        hit = self._hit_for_row(row)
+        if hit is not None:
+            if col == 0 and role == Qt.DisplayRole and not self._grouped and hit.platform == "115":
+                return "115网盘"
+            if col == 5:
+                pre = self._precheck_map.get(hit.key)
+                if pre is not None:
+                    if role == Qt.DisplayRole:
+                        return SHARE_LINK_STATUS_LABELS.get(pre.status, pre.label or "待验")
+                    if role == Qt.ToolTipRole:
+                        return pre.reason or SHARE_LINK_STATUS_LABELS.get(pre.status, "待验")
+                    if role == Qt.ForegroundRole:
+                        token_role = _PRECHECK_STATUS_ROLE_MAP.get(pre.status, "muted")
+                        return _ensure_wcag_fg(studio_theme.token(token_role))
+        return super().data(index, role)
 
 QUICK_PROVIDER_PILLS: tuple[tuple[str, str], ...] = (
     ("all", "全部"),
@@ -455,8 +514,10 @@ class NetdiskSearchWidget(QWidget):
     results_updated = Signal(int)             # count of visible hits after filter/render
     search_status = Signal(str)
     stream_progress = Signal(int, int, int)   # done_sources, total_sources, found_hits
+    precheck_finished = Signal(object)        # summary dict of share-link precheck counts
     _partial_hits_ready = Signal(int, object, object)
     _probe_item_ready = Signal(int, object)
+    _precheck_item_ready = Signal(int, str, object)
 
     def __init__(
         self,
@@ -474,6 +535,8 @@ class NetdiskSearchWidget(QWidget):
         self._health = NetdiskSourceHealth(self._store._dir)
         self._circuit_breaker = NetdiskSourceCircuitBreaker(health=self._health)
         self._probe_cache = ShareProbeCache(self._store._dir)
+        self._precheck_cache = ShareLinkPrecheckCache()
+        self._precheck_statuses: dict[str, ShareLinkPrecheckResult] = {}
         self._sources: tuple[NetdiskSource, ...] = self._store.load()
         self._proxy_provider = proxy_provider
         self._sites_proxy_provider = sites_proxy_provider
@@ -498,15 +561,18 @@ class NetdiskSearchWidget(QWidget):
         self._search_started_at: float = 0.0
         self._search_seq: int = 0
         self._probe_seq: int = 0
+        self._precheck_seq: int = 0
         self._active_total_sources: int = 0
         self._search_worker: FnWorker | None = None
         self._verify_worker: FnWorker | None = None
         self._auto_probe_worker: FnWorker | None = None
+        self._precheck_worker: FnWorker | None = None
         self._platform_counts: dict[str, int] = {}
         self._tiered_cap: LocalNetdiskCapability | None = None
         self._closed = False
         self._partial_hits_ready.connect(self._on_partial_hits, Qt.QueuedConnection)
         self._probe_item_ready.connect(self._on_probe_item, Qt.QueuedConnection)
+        self._precheck_item_ready.connect(self._on_precheck_item, Qt.QueuedConnection)
 
         lay = QVBoxLayout(self)
         if self._embedded_in_discover:
@@ -633,6 +699,17 @@ class NetdiskSearchWidget(QWidget):
         tools_lay = QHBoxLayout()
         tools_lay.setContentsMargins(0, 0, 0, 0)
         tools_lay.setSpacing(4)
+        self.hide_expired_btn = QPushButton("隐藏已失效", self)
+        self.hide_expired_btn.setObjectName("netdiskHideExpiredBtn")
+        self.hide_expired_btn.setAccessibleName("隐藏已失效")
+        self.hide_expired_btn.setProperty("pill", True)
+        self.hide_expired_btn.setFixedHeight(26)
+        self.hide_expired_btn.setCheckable(True)
+        self.hide_expired_btn.setChecked(self._validity_filter == "hide_expired")
+        self.hide_expired_btn.setCursor(Qt.PointingHandCursor)
+        self.hide_expired_btn.setToolTip("隐藏已失效网盘分享链接")
+        self.hide_expired_btn.toggled.connect(self._toggle_hide_expired)
+
         self.adv_filter_btn = QPushButton("高级筛选", self)
         self.adv_filter_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
         self.adv_filter_btn.setProperty("chrome", "tool")
@@ -646,6 +723,7 @@ class NetdiskSearchWidget(QWidget):
             tools_lay.addWidget(self.cancel_btn)
             tools_lay.addWidget(self.watch_kw_btn)
             tools_lay.addWidget(self.cross_btn)
+        tools_lay.addWidget(self.hide_expired_btn)
         tools_lay.addWidget(self.adv_filter_btn)
         plat_row.addLayout(tools_lay, 0)
         lay.addLayout(plat_row)
@@ -833,7 +911,7 @@ class NetdiskSearchWidget(QWidget):
         self.loading_skeleton = ShimmerSkeleton(self.results_stack, rows=6, card_height=44)
         self.results_stack.addWidget(self.loading_skeleton)
 
-        self.results_model = NetdiskHitTableModel(self.results_stack)
+        self.results_model = _PrecheckHitTableModel(self.results_stack)
         self.table = VirtualNetdiskTable(self.results_model, self.results_stack)
         self.table.setObjectName("netdiskFlatTable")
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -923,6 +1001,70 @@ class NetdiskSearchWidget(QWidget):
         self.export_btn.clicked.connect(self._export_hits_dialog)
         foot.addWidget(self.export_btn)
         lay.addLayout(foot)
+        self._sync_hide_expired_btn_style()
+
+    def theme_contrast_pairs(self) -> dict[str, tuple[str, str]]:
+        """Expose active foreground/background pairs for obsidian & alabaster WCAG AA verification."""
+        surf_bg = studio_theme.token("surface")
+        card2_bg = studio_theme.token("card2")
+        accent_bg = studio_theme.token("accent")
+        return {
+            "hide_expired_on": (
+                ensure_wcag_foreground(studio_theme.token("accent_fg"), accent_bg),
+                accent_bg,
+            ),
+            "hide_expired_off": (
+                ensure_wcag_foreground(studio_theme.token("text"), card2_bg),
+                card2_bg,
+            ),
+            "status_valid": (
+                _ensure_wcag_fg(studio_theme.token("ok")).name(),
+                surf_bg,
+            ),
+            "status_valid_with_pwd": (
+                _ensure_wcag_fg(studio_theme.token("accent")).name(),
+                surf_bg,
+            ),
+            "status_expired": (
+                _ensure_wcag_fg(studio_theme.token("err")).name(),
+                surf_bg,
+            ),
+            "status_unknown": (
+                _ensure_wcag_fg(studio_theme.token("muted")).name(),
+                surf_bg,
+            ),
+        }
+
+    def _sync_hide_expired_btn_style(self) -> None:
+        if not hasattr(self, "hide_expired_btn"):
+            return
+        pairs = self.theme_contrast_pairs()
+        on_fg, on_bg = pairs["hide_expired_on"]
+        off_fg, off_bg = pairs["hide_expired_off"]
+        border_col = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        hover_col = studio_theme.token("hover")
+        accent_col = studio_theme.token("accent")
+        self.hide_expired_btn.setStyleSheet(
+            f"QPushButton#netdiskHideExpiredBtn {{ "
+            f"background: {off_bg}; color: {off_fg}; border: 1px solid {border_col}; "
+            f"border-radius: 13px; padding: 0 10px; font-weight: 500; }} "
+            f"QPushButton#netdiskHideExpiredBtn:hover {{ background: {hover_col}; border-color: {border_strong}; }} "
+            f"QPushButton#netdiskHideExpiredBtn:checked {{ "
+            f"background: {on_bg}; color: {on_fg}; border: 1px solid {accent_col}; font-weight: 600; }}"
+        )
+
+    def _toggle_hide_expired(self, checked: bool) -> None:
+        target = "hide_expired" if checked else "all"
+        self._validity_filter = target
+        if hasattr(self, "validity_combo"):
+            idx = self.validity_combo.findData(target)
+            if idx >= 0 and self.validity_combo.currentIndex() != idx:
+                self.validity_combo.blockSignals(True)
+                self.validity_combo.setCurrentIndex(idx)
+                self.validity_combo.blockSignals(False)
+        self._refresh_adv_filter_badge()
+        self._render_table()
 
     def _toggle_adv_filters(self, checked: bool) -> None:
         self.adv_filter_drawer.set_expanded(bool(checked), animate=True)
@@ -1064,16 +1206,16 @@ class NetdiskSearchWidget(QWidget):
         self._store.remove_history(kw)
         try:
             shared_search_history_store().remove("discover", kw)
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            _log.debug("netdisk: failed to remove shared history %r: %s", kw, exc)
         self._refresh_history_chips()
 
     def _clear_search_history(self) -> None:
         self._store.clear_history()
         try:
             shared_search_history_store().clear("discover")
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            _log.debug("netdisk: failed to clear shared history: %s", exc)
         self._refresh_history_chips()
         self.status_message.emit("已清空网盘搜索历史")
 
@@ -1154,8 +1296,8 @@ class NetdiskSearchWidget(QWidget):
                 cap = self._capability_provider()
                 if isinstance(cap, LocalNetdiskCapability):
                     return cap
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk: capability_provider failed: %s", exc)
         if self._cached_capability is not None:
             return self._cached_capability
         return detect_local_capability(query_baidu_quota=False)
@@ -1206,8 +1348,8 @@ class NetdiskSearchWidget(QWidget):
                 p = self._sites_proxy_provider()
                 if p:
                     return str(p)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk: sites_proxy_provider failed: %s", exc)
         return None
 
     def open_sources_dialog(self) -> None:
@@ -1245,8 +1387,8 @@ class NetdiskSearchWidget(QWidget):
             if should_record_query(kw):
                 shared_search_history_store().record("discover", kw)
             self._refresh_history_chips()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            _log.debug("netdisk: failed to record search history for %r: %s", kw, exc)
 
         targets = ALL_SEARCH_PLATFORMS if self._selected_platform == "all" else (self._selected_platform,)
         proxy = self._active_proxy()
@@ -1339,24 +1481,35 @@ class NetdiskSearchWidget(QWidget):
             self.status_lbl.setText(f"已响应 {done_n}/{total_n} 源 · 找到 0 条")
             self.stream_progress.emit(done_n, total_n, 0)
 
+    def _cancel_share_precheck(self) -> None:
+        self._precheck_seq += 1
+        if self._precheck_worker is not None:
+            try:
+                self._precheck_worker.cancel()
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("netdisk: precheck_worker cancel skipped: %s", exc)
+            release(self._precheck_worker)
+            self._precheck_worker = None
+
     def _cancel_auto_probe(self) -> None:
         self._probe_seq += 1
         if self._auto_probe_worker is not None:
             try:
                 self._auto_probe_worker.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("netdisk: auto_probe_worker cancel skipped: %s", exc)
             release(self._auto_probe_worker)
             self._auto_probe_worker = None
 
     def cancel_search(self) -> None:
         self._search_seq += 1
         self._cancel_auto_probe()
+        self._cancel_share_precheck()
         if self._search_worker is not None:
             try:
                 self._search_worker.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("netdisk: search_worker cancel skipped: %s", exc)
             release(self._search_worker)
             self._search_worker = None
             self.search_status.emit('cancelled')
@@ -1416,7 +1569,7 @@ class NetdiskSearchWidget(QWidget):
         else:
             self.search_status.emit('partial' if err_cnt or skip_proxy or self._cooled_skipped or open_cb_cnt else 'ready')
         if self._fetcher is None and os.environ.get("OG_DISABLE_AUTO_PROBE") != "1":
-            self._start_auto_probe(self._all_hits[:12])
+            self.start_background_precheck(self._all_hits[:16])
 
     def _build_filter_options(self, *, include_platform: bool = True) -> NetdiskFilterOptions:
         sz = str(self._size_filter or "all")
@@ -1475,6 +1628,12 @@ class NetdiskSearchWidget(QWidget):
         self._size_filter = str(self.size_combo.currentData() or "all")
         self._date_filter = str(self.date_combo.currentData() or "all")
         self._validity_filter = str(self.validity_combo.currentData() or "all")
+        if hasattr(self, "hide_expired_btn"):
+            want_checked = self._validity_filter == "hide_expired"
+            if self.hide_expired_btn.isChecked() != want_checked:
+                self.hide_expired_btn.blockSignals(True)
+                self.hide_expired_btn.setChecked(want_checked)
+                self.hide_expired_btn.blockSignals(False)
         self._refresh_adv_filter_badge()
         self._render_table()
 
@@ -1490,6 +1649,10 @@ class NetdiskSearchWidget(QWidget):
         self._size_filter = "all"
         self._date_filter = "all"
         self._validity_filter = "hide_expired"
+        if hasattr(self, "hide_expired_btn"):
+            self.hide_expired_btn.blockSignals(True)
+            self.hide_expired_btn.setChecked(True)
+            self.hide_expired_btn.blockSignals(False)
         if self._selected_platform not in _QUICK_PROVIDER_KEYS:
             self._selected_platform = "all"
             for k, b in self._plat_buttons.items():
@@ -1499,10 +1662,12 @@ class NetdiskSearchWidget(QWidget):
         self._render_table()
 
     def _update_expired_bar(self) -> None:
+        dead_hits = [h for h in self._all_hits if h.validity == VALIDITY_EXPIRED or h.availability_tier == "L4"]
+        if hasattr(self, "hide_expired_btn"):
+            self.hide_expired_btn.setText(f"隐藏已失效 ({len(dead_hits)})" if dead_hits else "隐藏已失效")
         if not hasattr(self, "_expired_bar"):
             return
-        dead_hits = [h for h in self._all_hits if h.validity == VALIDITY_EXPIRED or h.availability_tier == "L4"]
-        probing = self._auto_probe_worker is not None
+        probing = self._auto_probe_worker is not None or self._precheck_worker is not None
         if not dead_hits and not probing:
             self._expired_bar.hide()
             return
@@ -1597,6 +1762,8 @@ class NetdiskSearchWidget(QWidget):
             return
 
         self.results_stack.setCurrentWidget(self.table)
+        if hasattr(self.results_model, "set_precheck_map"):
+            self.results_model.set_precheck_map(self._precheck_statuses)
         self.results_model.set_entries(self._visible_hits, self._visible_groups, grouped=self._grouped_view)
         self.results_updated.emit(len(rows))
 
@@ -1827,6 +1994,142 @@ class NetdiskSearchWidget(QWidget):
         menu.addAction("清空当前搜索结果", self._clear_all_rows)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
+    def precheck_status_for(self, hit_or_key: NetdiskHit | str) -> ShareLinkPrecheckResult | None:
+        """Return the latest share-link precheck verdict for a hit or hit key."""
+        key = hit_or_key.key if isinstance(hit_or_key, NetdiskHit) else str(hit_or_key or "")
+        return self._precheck_statuses.get(key)
+
+    def precheck_summary(self) -> dict[str, int]:
+        """Count precheck verdicts across currently loaded hits."""
+        counts = {
+            SHARE_LINK_STATUS_VALID: 0,
+            SHARE_LINK_STATUS_VALID_WITH_PWD: 0,
+            SHARE_LINK_STATUS_EXPIRED: 0,
+            SHARE_LINK_STATUS_UNKNOWN: 0,
+        }
+        for h in self._all_hits:
+            pre = self._precheck_statuses.get(h.key)
+            if pre is not None and pre.status in counts:
+                counts[pre.status] += 1
+        return counts
+
+    def _apply_precheck_result_to_hit(self, hit: NetdiskHit, res: ShareLinkPrecheckResult) -> NetdiskHit:
+        if res.status == SHARE_LINK_STATUS_EXPIRED:
+            return hit.with_validity(
+                VALIDITY_EXPIRED,
+                reason=res.reason or "分享已失效",
+                verified_at=res.checked_at,
+                tier="L4",
+            )
+        if res.status in (SHARE_LINK_STATUS_VALID, SHARE_LINK_STATUS_VALID_WITH_PWD):
+            return hit.with_validity(
+                VALIDITY_VALID,
+                reason=res.reason or SHARE_LINK_STATUS_LABELS[res.status],
+                verified_at=res.checked_at,
+            )
+        return hit.with_validity(
+            VALIDITY_UNKNOWN,
+            reason=res.reason or "待验",
+            verified_at=res.checked_at,
+        )
+
+    def apply_share_link_precheck(self, hit_key: str, result: ShareLinkPrecheckResult) -> bool:
+        """Record one share-link precheck verdict and refresh the filtered results table."""
+        if not hit_key or not isinstance(result, ShareLinkPrecheckResult):
+            return False
+        self._precheck_statuses[hit_key] = result
+        changed = False
+        updated: list[NetdiskHit] = []
+        for h in self._all_hits:
+            if h.key == hit_key:
+                updated.append(self._apply_precheck_result_to_hit(h, result))
+                changed = True
+            else:
+                updated.append(h)
+        if changed:
+            self._all_hits = updated
+            self._render_table()
+        return changed
+
+    def start_background_precheck(
+        self,
+        targets: Iterable[NetdiskHit] | None = None,
+        *,
+        max_items: int = 20,
+        fetcher=None,
+        use_cache: bool = True,
+        dns_resolver=None,
+        polite_interval_s: float | None = None,
+    ) -> bool:
+        """Run bounded, polite, LRU-cached background share-link prechecks via FnWorker."""
+        self._cancel_share_precheck()
+        pool_items = list(targets) if targets is not None else list(self._all_hits)
+        todo = [h for h in pool_items if h.url and h.platform != "bt"][: max(1, int(max_items))]
+        if not todo:
+            return False
+        self._precheck_seq += 1
+        seq = self._precheck_seq
+        proxy = self._active_proxy()
+        active_fetcher = fetcher if fetcher is not None else self._fetcher
+        cache = self._precheck_cache
+
+        def _work(stop):
+            return probe_share_links_batch(
+                todo,
+                max_items=len(todo),
+                max_workers=4,
+                proxy=proxy,
+                cache=cache,
+                use_cache=use_cache,
+                stop=stop,
+                fetcher=active_fetcher,
+                dns_resolver=dns_resolver,
+                polite_interval_s=polite_interval_s,
+                on_result=lambda k, r: (not self._closed) and self._precheck_item_ready.emit(seq, k, r),
+            )
+
+        w = FnWorker(_work)
+        self._precheck_worker = w
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w, s=seq: self._on_share_precheck_done(wk, s, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+        self._update_expired_bar()
+        return True
+
+    def _on_precheck_item(self, seq: int, hit_key: str, res) -> None:
+        if self._closed or seq != self._precheck_seq or not isinstance(res, ShareLinkPrecheckResult):
+            return
+        self.apply_share_link_precheck(hit_key, res)
+
+    def _on_share_precheck_done(self, worker: FnWorker, seq: int, res, err) -> None:
+        is_current = worker is self._precheck_worker
+        if is_current:
+            self._precheck_worker = None
+        release(worker)
+        if self._closed or not is_current or seq != self._precheck_seq:
+            return
+        if err:
+            _log.debug("netdisk: background share precheck failed: %s", err)
+            self._update_expired_bar()
+            return
+        if isinstance(res, dict) and res:
+            for k, verdict in res.items():
+                if isinstance(verdict, ShareLinkPrecheckResult):
+                    self._precheck_statuses[k] = verdict
+            self._all_hits = [
+                self._apply_precheck_result_to_hit(h, res[h.key]) if h.key in res else h
+                for h in self._all_hits
+            ]
+            self._health.record_probe_results(h for h in self._all_hits if h.key in res)
+            self._all_hits = self._prepare_ranked_hits(self._all_hits)
+        self._render_table()
+        self.precheck_finished.emit(self.precheck_summary())
+
     def _start_auto_probe(self, targets: list[NetdiskHit]) -> None:
         self._cancel_auto_probe()
         todo = [h for h in targets if h.platform != "bt" and h.validity == VALIDITY_UNKNOWN][:12]
@@ -1886,8 +2189,8 @@ class NetdiskSearchWidget(QWidget):
         if self._fetcher is None:
             try:
                 self._cached_capability = detect_local_capability(query_baidu_quota=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk: local capability refresh failed after auto-probe: %s", exc)
         if isinstance(res, dict) and res:
             self._all_hits = [res[h.key].apply_to_hit(h) if h.key in res else h for h in self._all_hits]
             self._health.record_probe_results(h for h in self._all_hits if h.key in res)
@@ -1945,6 +2248,8 @@ class NetdiskSearchWidget(QWidget):
         def _restore(keys: set[str]) -> None:
             if not keys:
                 return
+            for k in keys:
+                self._precheck_statuses.pop(k, None)
             self._all_hits = [
                 h.with_validity(VALIDITY_UNKNOWN, reason="用户手动保留", tier="L3") if h.key in keys else h
                 for h in self._all_hits
@@ -2015,8 +2320,8 @@ class NetdiskSearchWidget(QWidget):
         if self._fetcher is None:
             try:
                 self._cached_capability = detect_local_capability(query_baidu_quota=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk: local capability refresh failed after verify: %s", exc)
         self._all_hits = [res[h.key].apply_to_hit(h) if h.key in res else h for h in self._all_hits]
         self._health.record_probe_results([h for h in self._all_hits if h.key in res])
         self._all_hits = self._prepare_ranked_hits(self._all_hits)
@@ -2039,12 +2344,13 @@ class NetdiskSearchWidget(QWidget):
                 self.cross_btn.setIcon(studio_theme.icon("external", "muted", 13))
             if hasattr(self, "adv_filter_btn"):
                 self.adv_filter_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+            self._sync_hide_expired_btn_style()
             if hasattr(self, "_history_bar"):
                 self._refresh_history_chips()
             if self._all_hits:
                 self._render_table()
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            _log.debug("netdisk: apply_theme skipped on deleted widget: %s", exc)
 
     def _on_theme_changed(self, _name: str = "") -> None:
         self.apply_theme(_name)
@@ -2055,18 +2361,18 @@ class NetdiskSearchWidget(QWidget):
         if callable(unbind):
             try:
                 unbind()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk: theme unbind failed on shutdown: %s", exc)
         else:
             try:
                 studio_theme.theme_changed.disconnect(self._on_theme_changed)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("netdisk: theme_changed disconnect skipped: %s", exc)
         self.cancel_search()
         if self._verify_worker is not None:
             try:
                 self._verify_worker.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("netdisk: verify_worker cancel skipped on shutdown: %s", exc)
             release(self._verify_worker)
             self._verify_worker = None
