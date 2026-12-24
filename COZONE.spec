@@ -80,6 +80,8 @@ RETIRED_UI_MODULES = (
     "cozone.gui.subscription_update_dialog",
     "cozone.gui.subscriptions_dialog",
     "cozone.gui.workspace_shell",
+    "cozone.gui.capture_guide",
+    "cozone.gui.input_controller",
 )
 # Verified unreachable dead modules (zero runtime reachability from run_cozone.py / __main__ / app.py / studio/**;
 # kept in source repo for legacy unit tests, excluded from shipped PYZ).
@@ -88,6 +90,10 @@ DEAD_RUNTIME_MODULES = (
     "cozone.core.run_summary",
     "cozone.core.subscription_updates",
     "cozone.core.onboarding",
+    "cozone.core.podcast_rss",
+    "cozone.core.site_session_base",
+    "cozone.engines.secp256k1",
+    "cozone.db_module",
     "cozone.gui.media_capabilities_dialog",
     "cozone.gui.cookie_dialog",
     "cozone.gui.collection_table_model",
@@ -252,6 +258,8 @@ COMMON_DROP = (
     "/plugins/renderers/", "/plugins/renderplugins/", "/plugins/sceneparsers/", "/plugins/printsupport/",
     "/plugins/webview/", "/plugins/help/", "/plugins/networkinformation/",
     "/plugins/tls/", "/plugins/generic/",
+    "/plugins/geoservices/", "/plugins/scxmldatamodel/", "/plugins/vectorimageformats/",
+    "/plugins/platforminputcontexts/",
     "pyside6/qml", "pyside6/qtquick", "pyside6/qtqml", "pyside6/qt3d", "pyside6/qtcharts", "pyside6/qtgraphs",
     "pyside6/qtdatavisualization", "pyside6/qtpositioning", "pyside6/qtlocation",
     "pyside6/qtsensors", "pyside6/qtserial", "pyside6/qtscxml", "pyside6/qtstatemachine",

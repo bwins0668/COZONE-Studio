@@ -13,11 +13,16 @@ Provides:
   library records, cookies, favorites/watchlist, or settings).
 - ``compress_install_dir_lzx``: invokes Windows ``compact.exe /c /s /exe:LZX`` with
   ``CREATE_NO_WINDOW`` on Windows NTFS, and cleanly reports ``supported=False`` on macOS.
+- ``BundlePruningStats`` / ``measure_bundle_pruning_stats``: tracks the retired UI and
+  dead runtime modules pruned from ``COZONE.spec`` PYZ archives and reports source,
+  bytecode, compressed PYZ payload savings, and ``COZONE.spec`` sync status.
 """
 from __future__ import annotations
 
+import ast
 import ctypes
 from dataclasses import dataclass
+import marshal
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +32,7 @@ import sys
 import tempfile
 import time
 from typing import Callable
+import zlib
 
 from . import settings as _settings
 from .settings import app_dir
@@ -41,6 +47,70 @@ KNOWN_SQLITE_DATABASES: tuple[str, ...] = (
     "music_library.db",
     "comic_state.db",
     "ebook_library.db",
+)
+# Synchronized with COZONE.spec (v1.3.0 S01 bundle slimming & dead PYZ pruning).
+RETIRED_UI_MODULES: tuple[str, ...] = (
+    "cozone.gui.main_window",
+    "cozone.gui.mw_bulk",
+    "cozone.gui.mw_collections",
+    "cozone.gui.mw_dialogs",
+    "cozone.gui.mw_layout",
+    "cozone.gui.mw_media",
+    "cozone.gui.mw_safety",
+    "cozone.gui.mw_selfcheck",
+    "cozone.gui.mw_subscriptions",
+    "cozone.gui.mw_tasks",
+    "cozone.gui.mw_tray",
+    "cozone.gui.bulk_dialog",
+    "cozone.gui.facets",
+    "cozone.gui.input_details",
+    "cozone.gui.input_experience",
+    "cozone.gui.maintenance_dialog",
+    "cozone.gui.notice_bar",
+    "cozone.gui.notice_details",
+    "cozone.gui.queue_control_controller",
+    "cozone.gui.receipt_details",
+    "cozone.gui.status_strip",
+    "cozone.gui.subscription_update_controller",
+    "cozone.gui.subscription_update_dialog",
+    "cozone.gui.subscriptions_dialog",
+    "cozone.gui.workspace_shell",
+    "cozone.gui.capture_guide",
+    "cozone.gui.input_controller",
+)
+DEAD_RUNTIME_MODULES: tuple[str, ...] = (
+    "cozone.core.shuge_provider",
+    "cozone.core.run_summary",
+    "cozone.core.subscription_updates",
+    "cozone.core.onboarding",
+    "cozone.core.podcast_rss",
+    "cozone.core.site_session_base",
+    "cozone.engines.secp256k1",
+    "cozone.db_module",
+    "cozone.gui.media_capabilities_dialog",
+    "cozone.gui.cookie_dialog",
+    "cozone.gui.collection_table_model",
+    "cozone.gui.mw_input",
+)
+DEV_TOOL_EXCLUDES: tuple[str, ...] = (
+    "PyInstaller",
+    "pefile",
+    "packaging",
+    "altgraph",
+    "win32ctypes",
+    "ordlookup",
+    "yt_dlp.__pyinstaller",
+    "yt_dlp.__main__",
+    "gallery_dl.update",
+    "gallery_dl.__main__",
+)
+PRUNED_BUNDLE_MODULES: tuple[str, ...] = (*RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES)
+KEPT_QT_TRANSLATIONS: tuple[str, ...] = ("qtbase_zh_cn.qm",)
+_SPEC_PRUNING_KEYS: tuple[str, ...] = (
+    "RETIRED_UI_MODULES",
+    "DEAD_RUNTIME_MODULES",
+    "DEV_TOOL_EXCLUDES",
+    "KEEP_QM",
 )
 _NAMED_CACHE_ENTRIES = frozenset(
     {
@@ -97,6 +167,163 @@ class StorageReport:
     @property
     def install_saved_bytes(self) -> int:
         return max(0, self.install_logical_bytes - self.install_disk_bytes)
+
+
+@dataclass(frozen=True)
+class BundlePruningStats:
+    """Summary of retired UI and dead runtime modules pruned from frozen PYZ bundles."""
+
+    retired_ui_count: int
+    dead_runtime_count: int
+    dev_tool_exclude_count: int
+    total_pruned_modules: int
+    existing_module_count: int
+    missing_modules: tuple[str, ...]
+    source_bytes: int
+    bytecode_bytes: int
+    pyz_bytes: int
+    kept_qm_files: tuple[str, ...] = KEPT_QT_TRANSLATIONS
+    retired_ui_modules: tuple[str, ...] = ()
+    dead_runtime_modules: tuple[str, ...] = ()
+    spec_synced: bool | None = None
+
+    @property
+    def source_kb(self) -> float:
+        return round(self.source_bytes / 1024.0, 2)
+
+    @property
+    def bytecode_kb(self) -> float:
+        return round(self.bytecode_bytes / 1024.0, 2)
+
+    @property
+    def pyz_kb(self) -> float:
+        return round(self.pyz_bytes / 1024.0, 2)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "retired_ui_count": self.retired_ui_count,
+            "dead_runtime_count": self.dead_runtime_count,
+            "dev_tool_exclude_count": self.dev_tool_exclude_count,
+            "total_pruned_modules": self.total_pruned_modules,
+            "existing_module_count": self.existing_module_count,
+            "missing_modules": list(self.missing_modules),
+            "source_bytes": self.source_bytes,
+            "bytecode_bytes": self.bytecode_bytes,
+            "pyz_bytes": self.pyz_bytes,
+            "source_kb": self.source_kb,
+            "bytecode_kb": self.bytecode_kb,
+            "pyz_kb": self.pyz_kb,
+            "kept_qm_files": list(self.kept_qm_files),
+            "spec_synced": self.spec_synced,
+        }
+
+
+def _module_source_path(root: Path, dotted: str) -> Path | None:
+    parts = [p for p in dotted.split(".") if p]
+    if not parts:
+        return None
+    mod_file = root.joinpath(*parts).with_suffix(".py")
+    if mod_file.is_file():
+        return mod_file
+    pkg_init = root.joinpath(*parts, "__init__.py")
+    if pkg_init.is_file():
+        return pkg_init
+    return None
+
+
+def load_spec_pruning_lists(spec_path: Path | None = None) -> dict[str, tuple[str, ...]]:
+    """Parse bundle pruning tuple literals from ``COZONE.spec`` via AST without executing it."""
+    path = Path(spec_path) if spec_path is not None else (Path(__file__).resolve().parents[2] / "COZONE.spec")
+    if not path.is_file():
+        return {}
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (OSError, SyntaxError):
+        return {}
+    found: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        names = [t.id for t in node.targets if isinstance(t, ast.Name) and t.id in _SPEC_PRUNING_KEYS]
+        if not names:
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(value, tuple) and all(isinstance(item, str) for item in value):
+            for name in names:
+                found[name] = value
+    return found
+
+
+def measure_bundle_pruning_stats(
+    repo_root: Path | None = None,
+    *,
+    spec_path: Path | None = None,
+    optimize: int = 2,
+) -> BundlePruningStats:
+    """Measure source, optimized bytecode, and compressed PYZ payload savings for pruned modules."""
+    if repo_root is not None:
+        root = Path(repo_root)
+    elif getattr(sys, "frozen", False):
+        root = _resolve_install_dir()
+    else:
+        root = Path(__file__).resolve().parents[2]
+
+    candidate_spec = Path(spec_path) if spec_path is not None else (root / "COZONE.spec")
+    spec_synced: bool | None = None
+    if candidate_spec.is_file():
+        spec_lists = load_spec_pruning_lists(candidate_spec)
+        spec_synced = (
+            spec_lists.get("RETIRED_UI_MODULES") == RETIRED_UI_MODULES
+            and spec_lists.get("DEAD_RUNTIME_MODULES") == DEAD_RUNTIME_MODULES
+            and spec_lists.get("DEV_TOOL_EXCLUDES") == DEV_TOOL_EXCLUDES
+            and spec_lists.get("KEEP_QM") == KEPT_QT_TRANSLATIONS
+        )
+
+    pruned_unique = tuple(dict.fromkeys((*RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES)))
+    existing_count = 0
+    missing: list[str] = []
+    source_bytes = 0
+    bytecode_bytes = 0
+    pyz_bytes = 0
+    opt_level = max(0, min(2, int(optimize)))
+
+    for mod in pruned_unique:
+        src_path = _module_source_path(root, mod)
+        if src_path is None:
+            missing.append(mod)
+            continue
+        try:
+            raw_bytes = src_path.read_bytes()
+            text = raw_bytes.decode("utf-8-sig")
+            code = compile(text, mod.replace(".", "/") + ".py", "exec", optimize=opt_level)
+            pyc_blob = marshal.dumps(code)
+            pyz_blob = zlib.compress(pyc_blob, 6)
+        except (OSError, SyntaxError, ValueError, UnicodeDecodeError):
+            missing.append(mod)
+            continue
+        existing_count += 1
+        source_bytes += len(raw_bytes)
+        bytecode_bytes += len(pyc_blob)
+        pyz_bytes += len(pyz_blob)
+
+    return BundlePruningStats(
+        retired_ui_count=len(RETIRED_UI_MODULES),
+        dead_runtime_count=len(DEAD_RUNTIME_MODULES),
+        dev_tool_exclude_count=len(DEV_TOOL_EXCLUDES),
+        total_pruned_modules=len(pruned_unique),
+        existing_module_count=existing_count,
+        missing_modules=tuple(missing),
+        source_bytes=source_bytes,
+        bytecode_bytes=bytecode_bytes,
+        pyz_bytes=pyz_bytes,
+        kept_qm_files=KEPT_QT_TRANSLATIONS,
+        retired_ui_modules=RETIRED_UI_MODULES,
+        dead_runtime_modules=DEAD_RUNTIME_MODULES,
+        spec_synced=spec_synced,
+    )
 
 
 def _current_app_dir() -> Path:
