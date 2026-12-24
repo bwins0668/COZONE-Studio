@@ -5,10 +5,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import errno
 import inspect
+import logging
 import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -57,6 +59,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
 from ...core import settings as _settings
 from ...core.ebook_ast import ANNOTATION_COLORS
@@ -66,18 +69,26 @@ from .ebook_widgets import (
     _srgb_luminance,
     _wcag_contrast,
     contrast_ratio,
+    is_qt_valid,
 )
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
 from .widgets import EmptyState, PillSegment, StatusBadge, _bind_theme_changed
+
+_log = logging.getLogger("cozone.ebook_reflow_view")
+_STORE_ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError, AttributeError, LookupError)
+_SESSION_ERRORS = (OSError, RuntimeError, ValueError, TypeError, AttributeError, LookupError)
+_CHAPTER_ERRORS = (AttributeError, TypeError, ValueError, RuntimeError)
 
 try:
     from .ebook_page_curl import (
         DEFAULT_PAGE_TURN_STYLE,
         PAGE_TURN_STYLES,
         PageCurlOverlay,
+        derive_page_curl_shading,
         normalize_page_turn_style,
     )
 except ImportError:
+    derive_page_curl_shading = None  # type: ignore[assignment]
     PAGE_TURN_STYLES: tuple[tuple[str, str], ...] = (
         ("curl", "仿真翻页"),
         ("slide", "平滑滑动"),
@@ -621,7 +632,7 @@ def _make_annotation_item(**kwargs):
         from ...core.ebook_ast import AnnotationItem
 
         return AnnotationItem(**kwargs)
-    except Exception:
+    except (ImportError, TypeError, ValueError):
         return _FallbackAnnotation(**kwargs)
 
 
@@ -655,8 +666,8 @@ def _extract_paragraphs(chapter) -> list[str]:
             paras = [str(p).strip() for p in plain_fn() if str(p).strip()]
             if paras:
                 return _strip_duplicate_leading_title(paras, ch_title)
-        except Exception:
-            pass
+        except _CHAPTER_ERRORS as exc:
+            _log.debug("plain_paragraphs extraction fallback: %s", exc)
     raw_text = str(getattr(chapter, "content_text", "") or "")
     if not raw_text.strip():
         raw_html = str(getattr(chapter, "content_html", "") or "")
@@ -910,6 +921,7 @@ class DualSpreadCanvas(QWidget):
     """Two-page open-book spread stage with vertical center spine gradient, headers, footers, and text selection."""
 
     page_turn_requested = Signal(int)  # -1 backward, +1 forward
+    page_turn_instant_requested = Signal(int)  # auto-repeat rapid turn without animation jitter
     page_turn_at_requested = Signal(int, float)  # (direction, touch_y_ratio)
     drag_curl_started = Signal(int, float)  # (direction, touch_y_ratio)
     drag_curl_moved = Signal(float, float)  # (progress, touch_y_ratio)
@@ -943,6 +955,7 @@ class DualSpreadCanvas(QWidget):
         self._edge_curl_active: bool = False
         self._edge_curl_progress: float = 0.0
         self._edge_curl_touch_y: float = 0.78
+        self._wheel_accum: int = 0
 
         self._book_rect = QRectF()
         self._left_text_rect = QRectF()
@@ -1305,25 +1318,45 @@ class DualSpreadCanvas(QWidget):
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         delta = event.angleDelta().y() or event.angleDelta().x()
-        if delta < 0:
-            self.page_turn_requested.emit(1)
+        phase = event.phase()
+        if phase == Qt.ScrollEnd:
+            self._wheel_accum = 0
             event.accept()
             return
-        if delta > 0:
-            self.page_turn_requested.emit(-1)
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        if phase != Qt.NoScrollPhase:
+            if (self._wheel_accum > 0 > delta) or (self._wheel_accum < 0 < delta):
+                self._wheel_accum = 0
+            self._wheel_accum += delta
+            if abs(self._wheel_accum) < 120:
+                event.accept()
+                return
+            direction = 1 if self._wheel_accum < 0 else -1
+            self._wheel_accum = 0
+            self.page_turn_requested.emit(direction)
             event.accept()
             return
-        super().wheelEvent(event)
+        self._wheel_accum = 0
+        self.page_turn_requested.emit(1 if delta < 0 else -1)
+        event.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
         is_fwd_space = key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
         if key in (Qt.Key_Right, Qt.Key_PageDown) or is_fwd_space:
-            self.page_turn_requested.emit(1)
+            if event.isAutoRepeat():
+                self.page_turn_instant_requested.emit(1)
+            else:
+                self.page_turn_requested.emit(1)
             event.accept()
             return
         if key in (Qt.Key_Left, Qt.Key_PageUp) or (key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)):
-            self.page_turn_requested.emit(-1)
+            if event.isAutoRepeat():
+                self.page_turn_instant_requested.emit(-1)
+            else:
+                self.page_turn_requested.emit(-1)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1384,11 +1417,20 @@ class DualSpreadCanvas(QWidget):
         stage_bg = QColor(studio_theme.token("bg"))
         p.fillRect(self.rect(), stage_bg)
 
+        shading = (
+            derive_page_curl_shading(spec["bg"], spec["border"], is_dark_paper=is_dark)
+            if callable(derive_page_curl_shading)
+            else None
+        )
+        sh_col = shading.shadow_color if shading is not None else QColor(0, 0, 0)
+        hi_col = shading.highlight_color if shading is not None else QColor(spec["bg"]).lighter(106)
+
         br = self._book_rect
-        # Subtle layered book block edge / outer drop rim
+        # Subtle layered book block edge / outer drop rim synced to active theme
         shadow_r = br.adjusted(-2.0, 2.0, 2.0, 5.0)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 95 if shell_is_dark else 34))
+        rim_alpha = 92 if shell_is_dark else 32
+        p.setBrush(QColor(sh_col.red(), sh_col.green(), sh_col.blue(), rim_alpha))
         p.drawRoundedRect(shadow_r, 12.0, 12.0)
 
         # Stacked page-edge thickness cue
@@ -1406,26 +1448,19 @@ class DualSpreadCanvas(QWidget):
         p.save()
         p.setClipPath(clip_path)
 
-        # Vertical center book-spine crease & realistic 3D page curvature gradient
+        # Vertical center book-spine crease & realistic 3D page curvature gradient synced with PageCurlOverlay
         cx = br.center().x()
         spine_half = max(24.0, min(42.0, br.width() * 0.036))
         grad = QLinearGradient(cx - spine_half, br.top(), cx + spine_half, br.top())
-        if is_dark:
-            grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-            grad.setColorAt(0.34, QColor(0, 0, 0, 52))
-            grad.setColorAt(0.485, QColor(0, 0, 0, 148))
-            grad.setColorAt(0.50, QColor(255, 255, 255, 18))
-            grad.setColorAt(0.515, QColor(0, 0, 0, 136))
-            grad.setColorAt(0.66, QColor(0, 0, 0, 44))
-            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-        else:
-            grad.setColorAt(0.0, QColor(36, 30, 22, 0))
-            grad.setColorAt(0.35, QColor(36, 30, 22, 22))
-            grad.setColorAt(0.488, QColor(36, 30, 22, 76))
-            grad.setColorAt(0.50, QColor(255, 255, 255, 110))
-            grad.setColorAt(0.512, QColor(36, 30, 22, 68))
-            grad.setColorAt(0.65, QColor(36, 30, 22, 18))
-            grad.setColorAt(1.0, QColor(36, 30, 22, 0))
+        sa = float(shading.spine_shadow_alpha) if shading is not None else (136.0 if is_dark else 72.0)
+        ha = float(shading.spine_highlight_alpha) if shading is not None else (20.0 if is_dark else 76.0)
+        grad.setColorAt(0.0, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), 0))
+        grad.setColorAt(0.35, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), int(round(sa * 0.34))))
+        grad.setColorAt(0.488, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), int(round(sa))))
+        grad.setColorAt(0.50, QColor(hi_col.red(), hi_col.green(), hi_col.blue(), int(round(ha))))
+        grad.setColorAt(0.512, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), int(round(sa * 0.90))))
+        grad.setColorAt(0.65, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), int(round(sa * 0.29))))
+        grad.setColorAt(1.0, QColor(sh_col.red(), sh_col.green(), sh_col.blue(), 0))
         p.setPen(Qt.NoPen)
         p.setBrush(grad)
         p.drawRect(QRectF(cx - spine_half, br.top(), spine_half * 2.0, br.height()))
@@ -1511,6 +1546,7 @@ class _ReaderTextBrowser(QTextBrowser):
     """Read-only single-column QTextBrowser supporting both paginated 'single' mode and continuous 'scroll' mode."""
 
     page_turn_requested = Signal(int)
+    page_turn_instant_requested = Signal(int)
     user_scrolled = Signal(float)
 
     def __init__(self, parent: QWidget | None = None):
@@ -1520,6 +1556,7 @@ class _ReaderTextBrowser(QTextBrowser):
         self.setFrameShape(QFrame.NoFrame)
         self.setAccessibleName("单栏阅读正文")
         self._paginated_single: bool = False
+        self._wheel_accum: int = 0
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
     def set_paginated_single(self, enabled: bool) -> None:
@@ -1540,12 +1577,26 @@ class _ReaderTextBrowser(QTextBrowser):
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         if self._paginated_single:
             delta = event.angleDelta().y() or event.angleDelta().x()
-            if delta < 0:
-                self.page_turn_requested.emit(1)
+            phase = event.phase()
+            if phase == Qt.ScrollEnd:
+                self._wheel_accum = 0
                 event.accept()
                 return
-            if delta > 0:
-                self.page_turn_requested.emit(-1)
+            if delta != 0:
+                if phase != Qt.NoScrollPhase:
+                    if (self._wheel_accum > 0 > delta) or (self._wheel_accum < 0 < delta):
+                        self._wheel_accum = 0
+                    self._wheel_accum += delta
+                    if abs(self._wheel_accum) < 120:
+                        event.accept()
+                        return
+                    direction = 1 if self._wheel_accum < 0 else -1
+                    self._wheel_accum = 0
+                    self.page_turn_requested.emit(direction)
+                    event.accept()
+                    return
+                self._wheel_accum = 0
+                self.page_turn_requested.emit(1 if delta < 0 else -1)
                 event.accept()
                 return
         super().wheelEvent(event)
@@ -1556,13 +1607,19 @@ class _ReaderTextBrowser(QTextBrowser):
             if key in (Qt.Key_Right, Qt.Key_PageDown) or (
                 key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
             ):
-                self.page_turn_requested.emit(1)
+                if event.isAutoRepeat():
+                    self.page_turn_instant_requested.emit(1)
+                else:
+                    self.page_turn_requested.emit(1)
                 event.accept()
                 return
             if key in (Qt.Key_Left, Qt.Key_PageUp) or (
                 key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)
             ):
-                self.page_turn_requested.emit(-1)
+                if event.isAutoRepeat():
+                    self.page_turn_instant_requested.emit(-1)
+                else:
+                    self.page_turn_requested.emit(-1)
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -2034,6 +2091,7 @@ class EbookReflowView(QWidget):
         self.spread_canvas = DualSpreadCanvas(self.stage_stack)
         self.spread_canvas.page_turn_at_requested.connect(self._on_page_turn_at)
         self.spread_canvas.page_turn_requested.connect(self._on_spread_page_turn_delta)
+        self.spread_canvas.page_turn_instant_requested.connect(self._on_page_turn_instant)
         self.spread_canvas.drag_curl_started.connect(self._on_drag_curl_started)
         self.spread_canvas.drag_curl_moved.connect(self._on_drag_curl_moved)
         self.spread_canvas.drag_curl_finished.connect(self._on_drag_curl_finished)
@@ -2064,6 +2122,7 @@ class EbookReflowView(QWidget):
 
         self.single_browser = _ReaderTextBrowser(self.single_paper_card)
         self.single_browser.page_turn_requested.connect(self._on_page_turn_delta)
+        self.single_browser.page_turn_instant_requested.connect(self._on_page_turn_instant)
         self.single_browser.user_scrolled.connect(self._on_scroll_ratio_changed)
         self.single_browser.selectionChanged.connect(self._on_browser_selection_changed)
         sp_lay.addWidget(self.single_browser, 1)
@@ -2257,23 +2316,39 @@ class EbookReflowView(QWidget):
             act.setChecked(key == self._page_turn_style)
 
     def _sync_page_curl_overlay_geometry(self) -> None:
-        if hasattr(self, "page_curl_overlay") and hasattr(self, "stage_stack"):
-            self.page_curl_overlay.setGeometry(self.stage_stack.rect())
+        if not shiboken6.isValid(self):
+            return
+        ov = getattr(self, "page_curl_overlay", None)
+        st = getattr(self, "stage_stack", None)
+        if ov is not None and st is not None and shiboken6.isValid(ov) and shiboken6.isValid(st):
+            ov.setGeometry(st.rect())
+
+    def _interrupt_active_page_turn(self) -> bool:
+        """Cleanly settle any in-flight page curl or drag overlay to its final state without jitter."""
+        was_drag = self._drag_curl_active
+        self._drag_curl_active = False
+        self._drag_revert_state = None
+        ov = getattr(self, "page_curl_overlay", None)
+        if ov is None or not shiboken6.isValid(ov):
+            return was_drag
+        was_active = bool(getattr(ov, "is_active", False))
+        if was_active or was_drag:
+            ov.finish_immediately()
+            return True
+        return False
 
     def set_page_turn_style(self, style: str, *, persist: bool = True) -> None:
         norm = normalize_page_turn_style(style)
         changed = norm != self._page_turn_style
         self._page_turn_style = norm
-        if norm == "none" and hasattr(self, "page_curl_overlay"):
-            self._drag_curl_active = False
-            self._drag_revert_state = None
-            self.page_curl_overlay.finish_immediately()
+        if norm == "none":
+            self._interrupt_active_page_turn()
         self._sync_page_turn_menu_checks()
         if persist and self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("reader_turn_style", norm)
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("set_pref reader_turn_style skipped: %s", exc)
         if changed:
             self.page_turn_style_changed.emit(norm)
 
@@ -2330,10 +2405,7 @@ class EbookReflowView(QWidget):
 
     def show_book_opening_state(self, title: str, *, source_name: str = "") -> None:
         """Display immediate opening feedback on the reader stage while fetching book metadata or TOC."""
-        self._drag_curl_active = False
-        self._drag_revert_state = None
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         self._cancel_chapter_worker()
         self._opening_book_failed = False
 
@@ -2356,10 +2428,7 @@ class EbookReflowView(QWidget):
 
     def show_book_open_error(self, title: str, reason: str) -> None:
         """Display an actionable book-open failure state with retry, switch-source, and back controls."""
-        self._drag_curl_active = False
-        self._drag_revert_state = None
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         self._cancel_chapter_worker()
         self._opening_book_failed = True
 
@@ -2419,7 +2488,9 @@ class EbookReflowView(QWidget):
             )
 
     def _sync_drawer_width(self) -> None:
-        if not hasattr(self, "drawer_panel") or not hasattr(self, "drawer_tabs"):
+        if not is_qt_valid(self) or not hasattr(self, "drawer_panel") or not hasattr(self, "drawer_tabs"):
+            return
+        if not is_qt_valid(self.drawer_panel) or not is_qt_valid(self.drawer_tabs):
             return
         tab_btns = [b for b in self.drawer_tabs.findChildren(QPushButton)]
         tabs_need = 12
@@ -2438,6 +2509,8 @@ class EbookReflowView(QWidget):
 
     def apply_theme(self) -> None:
         """Sync reader shell chrome to active theme while preserving any locked user paper preset."""
+        if not is_qt_valid(self):
+            return
         theme_name = studio_theme.name
         pal = reflow_shell_palette(theme_name, studio_theme.accent_key)
         self._shell_palette = pal
@@ -2520,10 +2593,9 @@ class EbookReflowView(QWidget):
             f" QMenu::item:selected {{ background: {pal['sel_bg']}; color: {pal['sel_text']}; }}"
         )
         self.more_menu.setStyleSheet(menu_qss)
-        if hasattr(self, "page_turn_menu"):
+        if hasattr(self, "page_turn_menu") and is_qt_valid(self.page_turn_menu):
             self.page_turn_menu.setStyleSheet(menu_qss)
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
 
         # Keep HiDPI / scale-aware label widths unclipped
         scale = max(90, min(120, int(getattr(studio_theme, "scale_pct", 100) or 100)))
@@ -2614,6 +2686,8 @@ class EbookReflowView(QWidget):
         )
 
     def _update_elided_title(self) -> None:
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.toolbar_card) or not shiboken6.isValid(self.title_lbl):
+            return
         raw = self._book_title if self._has_open_book() else "未打开书籍"
         lay = self.toolbar_card.layout()
         if lay is not None:
@@ -2624,6 +2698,8 @@ class EbookReflowView(QWidget):
         self.title_lbl.setToolTip(raw[:18] if len(raw) > 18 else "")
 
     def _sync_toolbar_overflow(self) -> None:
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.toolbar_card):
+            return
         all_book_widgets = (
             self.status_badge,
             self.mode_segment,
@@ -2891,7 +2967,8 @@ class EbookReflowView(QWidget):
         if callable(reg_fn):
             try:
                 self._book_id = str(reg_fn() or "")
-            except Exception:
+            except _SESSION_ERRORS as exc:
+                _log.debug("session ensure_registered fallback: %s", exc)
                 self._book_id = str(getattr(session, "book_id", "") or "")
         else:
             self._book_id = str(getattr(session, "book_id", "") or "")
@@ -2952,7 +3029,9 @@ class EbookReflowView(QWidget):
             saved_turn_style = str(get_pref("reader_turn_style", "") or "").strip()
             if saved_turn_style:
                 self._page_turn_style = normalize_page_turn_style(saved_turn_style)
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("restore preferences skipped: %s", exc)
+        finally:
             self._syncing_ui = False
         self._sync_page_turn_menu_checks()
         for k, sw in self.theme_swatches.items():
@@ -2988,8 +3067,8 @@ class EbookReflowView(QWidget):
                             self._scroll_ratio = max(0.0, min(1.0, float(row.get("scroll_ratio", 0.0) or 0.0)))
                             self._anchor_char_offset = char_off
                         saved_mode = str(row.get("layout_mode", "") or "")
-                except Exception:
-                    pass
+                except _STORE_ERRORS as exc:
+                    _log.debug("get_progress skipped: %s", exc)
         total = max(1, len(self._chapter_titles))
         return max(0, min(ch, total - 1)), max(0, pg), max(0, char_off), saved_mode
 
@@ -3008,8 +3087,8 @@ class EbookReflowView(QWidget):
                     return
                 if hasattr(self._store, "cached_chapter_indices"):
                     cached_set |= set(self._store.cached_chapter_indices(self._book_id) or set())
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("offline badge store check skipped: %s", exc)
         cached_n = len([i for i in cached_set if 0 <= i < len(self._chapter_titles)])
         if cached_n >= len(self._chapter_titles) > 0:
             status_txt, role = "已离线", "ok"
@@ -3037,7 +3116,7 @@ class EbookReflowView(QWidget):
         if callable(plain_fn):
             try:
                 return any(str(p).strip() for p in (plain_fn() or ()))
-            except Exception:
+            except _CHAPTER_ERRORS:
                 return False
         return False
 
@@ -3105,8 +3184,8 @@ class EbookReflowView(QWidget):
                     hit = cls._coerce_chapter_node(getter(chapter_idx), chapter_idx, fallback_title)
                     if hit is not None:
                         return hit
-                except Exception:
-                    pass
+                except _SESSION_ERRORS as exc:
+                    _log.debug("probe cached chapter %d skipped: %s", chapter_idx, exc)
         for dict_attr in ("chapter_cache", "_chapter_cache", "cached_chapters", "_cached_chapters", "cache", "_cache"):
             mapping = getattr(session, dict_attr, None)
             if isinstance(mapping, Mapping) and chapter_idx in mapping:
@@ -3135,8 +3214,8 @@ class EbookReflowView(QWidget):
         chapter_switched = idx != self._current_chapter_idx
         self._current_chapter_idx = idx
         self._hide_selection_bar()
-        if hasattr(self, "page_curl_overlay") and not self._drag_curl_active:
-            self.page_curl_overlay.finish_immediately()
+        if not self._drag_curl_active:
+            self._interrupt_active_page_turn()
         self._sync_toc_selection()
         ch_title = self._chapter_title_at(idx)
 
@@ -3169,7 +3248,8 @@ class EbookReflowView(QWidget):
                         ch_title,
                         prefetch_ahead=0,
                     )
-                except Exception:
+                except _SESSION_ERRORS as exc:
+                    _log.debug("read prefetched session chapter %d failed: %s", idx, exc)
                     sess_cached = None
             if sess_cached is not None:
                 self._loaded_chapters[idx] = sess_cached
@@ -3190,27 +3270,28 @@ class EbookReflowView(QWidget):
 
         # 3. Check EbookStore local chapter cache before spawning network worker
         if self._store is not None and self._book_id and hasattr(self._store, "get_chapter"):
+            cached_ch = None
             try:
                 cached_ch = self._store.get_chapter(self._book_id, idx)
-                if self._chapter_has_body(cached_ch):
-                    self._loaded_chapters[idx] = cached_ch
-                    self._last_chapter_turn_cached = True
-                    self._set_banner_actions_visible(retry=False, switch=False)
-                    self.loading_banner.hide()
-                    self._render_active_chapter(
-                        cached_ch,
-                        start_at_end=start_at_end,
-                        target_page=target_page,
-                        char_offset=char_offset,
-                    )
-                    self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
-                    if chapter_switched:
-                        self.chapter_changed.emit(idx)
-                    if self._session is not None:
-                        self._schedule_upcoming_prefetch(idx)
-                    return
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("store get_chapter %d skipped: %s", idx, exc)
+            if self._chapter_has_body(cached_ch):
+                self._loaded_chapters[idx] = cached_ch
+                self._last_chapter_turn_cached = True
+                self._set_banner_actions_visible(retry=False, switch=False)
+                self.loading_banner.hide()
+                self._render_active_chapter(
+                    cached_ch,
+                    start_at_end=start_at_end,
+                    target_page=target_page,
+                    char_offset=char_offset,
+                )
+                self._last_chapter_turn_ms = (time.perf_counter() - t0) * 1000.0
+                if chapter_switched:
+                    self.chapter_changed.emit(idx)
+                if self._session is not None:
+                    self._schedule_upcoming_prefetch(idx)
+                return
 
         self._last_chapter_turn_cached = False
         if self._session is None:
@@ -3242,6 +3323,8 @@ class EbookReflowView(QWidget):
             self._chapter_worker = None
 
     def _on_chapter_fetch_timeout(self) -> None:
+        if not is_qt_valid(self):
+            return
         key = self._chapter_watchdog_key
         if key is None:
             return
@@ -3396,8 +3479,8 @@ class EbookReflowView(QWidget):
                             st_ch = store.get_chapter(book_id, u_idx)
                             if self._chapter_has_body(st_ch):
                                 warmed[u_idx] = st_ch
-                        except Exception:
-                            pass
+                        except _STORE_ERRORS as exc:
+                            _log.debug("prefetch store lookup %d skipped: %s", u_idx, exc)
                 return warmed, marked_indices
 
             for u_idx in upcoming:
@@ -3415,8 +3498,8 @@ class EbookReflowView(QWidget):
                         if self._chapter_has_body(st_ch):
                             warmed[u_idx] = st_ch
                             continue
-                    except Exception:
-                        pass
+                    except _STORE_ERRORS as exc:
+                        _log.debug("prefetch store lookup %d skipped: %s", u_idx, exc)
                 fetched = self._read_session_chapter(
                     session,
                     u_idx,
@@ -3432,6 +3515,8 @@ class EbookReflowView(QWidget):
             return warmed, marked_indices
 
         def _on_prefetch_done(payload, _error) -> None:
+            if not is_qt_valid(self):
+                return
             if book_gen != self._book_generation or pf_gen != self._prefetch_generation or self._session is not session:
                 return
             self._prefetch_worker = None
@@ -3509,6 +3594,8 @@ class EbookReflowView(QWidget):
             )
 
         def _on_fetched(result, error) -> None:
+            if not is_qt_valid(self):
+                return
             if book_gen != self._book_generation or gen != self._load_generation or self._session is not session:
                 return
             self._chapter_watchdog_timer.stop()
@@ -3555,7 +3642,8 @@ class EbookReflowView(QWidget):
         try:
             items = self._store.list_annotations(self._book_id) or []
             return [a for a in items if int(getattr(a, "chapter_index", -1)) == int(chapter_idx)]
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("list_annotations skipped: %s", exc)
             return []
 
     def _chapter_bookmarked_pages(self, chapter_idx: int) -> set[int]:
@@ -3563,15 +3651,17 @@ class EbookReflowView(QWidget):
             return set()
         pages: set[int] = set()
         try:
-            for row in self._store.list_bookmarks(self._book_id) or []:
-                if int(row.get("chapter_index", -1)) == int(chapter_idx):
-                    r_off = int(row.get("char_offset", 0) or 0)
-                    if r_off > 0 and chapter_idx == self._current_chapter_idx:
-                        pages.add(self.spread_canvas.page_for_offset(r_off))
-                    else:
-                        pages.add(int(row.get("page_index", 0) or 0))
-        except Exception:
-            pass
+            rows = self._store.list_bookmarks(self._book_id) or []
+        except _STORE_ERRORS as exc:
+            _log.debug("list_bookmarks for pages skipped: %s", exc)
+            return pages
+        for row in rows:
+            if int(row.get("chapter_index", -1)) == int(chapter_idx):
+                r_off = int(row.get("char_offset", 0) or 0)
+                if r_off > 0 and chapter_idx == self._current_chapter_idx and is_qt_valid(self.spread_canvas):
+                    pages.add(self.spread_canvas.page_for_offset(r_off))
+                else:
+                    pages.add(int(row.get("page_index", 0) or 0))
         return pages
 
     def _measure_single_browser_viewport(self) -> tuple[int, int]:
@@ -3971,7 +4061,9 @@ class EbookReflowView(QWidget):
 
                 def _deferred_sync(g=gen, bid=cur_book_id, cidx=cur_ch_idx) -> None:
                     if (
-                        g != self._render_generation
+                        not is_qt_valid(self)
+                        or not is_qt_valid(self.single_browser)
+                        or g != self._render_generation
                         or bid != self._book_id
                         or cidx != self._current_chapter_idx
                         or self._effective_mode != "scroll"
@@ -4078,6 +4170,12 @@ class EbookReflowView(QWidget):
         elif direction < 0:
             self.prev_page()
 
+    def _on_page_turn_instant(self, direction: int) -> None:
+        if direction > 0:
+            self.next_page(animate=False)
+        elif direction < 0:
+            self.prev_page(animate=False)
+
     def _on_page_turn_at(self, direction: int, touch_y_ratio: float) -> None:
         self._suppress_next_spread_delta = True
         if direction > 0:
@@ -4125,8 +4223,8 @@ class EbookReflowView(QWidget):
             try:
                 if self._chapter_has_body(self._store.get_chapter(self._book_id, idx)):
                     return True
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("chapter availability lookup %d skipped: %s", idx, exc)
         return False
 
     def _on_drag_curl_started(self, direction: int, touch_y_ratio: float) -> None:
@@ -4151,7 +4249,7 @@ class EbookReflowView(QWidget):
         else:
             return
 
-        self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         old_ch = self._current_chapter_idx
         old_pg = self.spread_canvas.left_page_index
         old_off = self._anchor_char_offset
@@ -4224,8 +4322,12 @@ class EbookReflowView(QWidget):
         old_pg: int,
         direction: int,
         touch_y_ratio: float,
+        duration_ms: int = 280,
     ) -> None:
-        if before_pm is None:
+        if before_pm is None or not is_qt_valid(self):
+            return
+        ov = getattr(self, "page_curl_overlay", None)
+        if not is_qt_valid(ov):
             return
         if self._current_chapter_idx == old_ch and self.current_page_index == old_pg:
             return
@@ -4238,10 +4340,10 @@ class EbookReflowView(QWidget):
                 return
         after_pm, _, _ = self._capture_stage_snapshot()
         self._sync_page_curl_overlay_geometry()
-        self.page_curl_overlay.raise_()
+        ov.raise_()
         active_paper = self._preview_paper_theme or self._paper_theme
         spec = _paper_spec(active_paper)
-        self.page_curl_overlay.start_turn(
+        ov.start_turn(
             before_pm,
             after_pm,
             book_rect,
@@ -4252,6 +4354,7 @@ class EbookReflowView(QWidget):
             paper_bg=spec["bg"],
             paper_border=spec["border"],
             is_dark_paper=_is_dark_paper(active_paper),
+            duration_ms=duration_ms,
         )
 
     def next_page(self, *, animate: bool = True, touch_y_ratio: float = 0.78) -> bool:
@@ -4259,6 +4362,7 @@ class EbookReflowView(QWidget):
         if not self._has_open_book():
             return False
 
+        was_interrupted = self._interrupt_active_page_turn()
         can_animate = bool(
             animate
             and self._effective_mode in ("dual", "single")
@@ -4272,7 +4376,6 @@ class EbookReflowView(QWidget):
         book_rect = QRectF()
         is_dual = self._effective_mode == "dual"
         if can_animate:
-            self.page_curl_overlay.finish_immediately()
             before_pm, book_rect, is_dual = self._capture_stage_snapshot()
 
         turned = False
@@ -4321,6 +4424,7 @@ class EbookReflowView(QWidget):
                 old_pg=old_pg,
                 direction=1,
                 touch_y_ratio=touch_y_ratio,
+                duration_ms=(150 if was_interrupted else 280),
             )
         return turned
 
@@ -4329,6 +4433,7 @@ class EbookReflowView(QWidget):
         if not self._has_open_book():
             return False
 
+        was_interrupted = self._interrupt_active_page_turn()
         can_animate = bool(
             animate
             and self._effective_mode in ("dual", "single")
@@ -4342,7 +4447,6 @@ class EbookReflowView(QWidget):
         book_rect = QRectF()
         is_dual = self._effective_mode == "dual"
         if can_animate:
-            self.page_curl_overlay.finish_immediately()
             before_pm, book_rect, is_dual = self._capture_stage_snapshot()
 
         turned = False
@@ -4398,6 +4502,7 @@ class EbookReflowView(QWidget):
                 old_pg=old_pg,
                 direction=-1,
                 touch_y_ratio=touch_y_ratio,
+                duration_ms=(150 if was_interrupted else 280),
             )
         return turned
 
@@ -4436,16 +4541,29 @@ class EbookReflowView(QWidget):
         if key in (Qt.Key_Right, Qt.Key_PageDown) or (
             key == Qt.Key_Space and not (mods & Qt.ShiftModifier)
         ):
-            self.next_page()
+            self.next_page(animate=not event.isAutoRepeat())
             event.accept()
             return
         if key in (Qt.Key_Left, Qt.Key_PageUp) or (
             key == Qt.Key_Space and (mods & Qt.ShiftModifier)
         ):
-            self.prev_page()
+            self.prev_page(animate=not event.isAutoRepeat())
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if self._has_open_book() and self._effective_mode in ("dual", "single"):
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta < 0:
+                self.next_page()
+                event.accept()
+                return
+            if delta > 0:
+                self.prev_page()
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     # ------------------------------------------------------------------ Modes, Responsive Fallback & Styling
     def _on_mode_segment_changed(self, mode: str) -> None:
@@ -4456,10 +4574,7 @@ class EbookReflowView(QWidget):
     def set_reading_mode(self, mode: str) -> None:
         if mode not in ("dual", "single", "scroll"):
             return
-        self._drag_curl_active = False
-        self._drag_revert_state = None
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._preferred_mode = mode
         self._sync_responsive_mode()
@@ -4495,11 +4610,8 @@ class EbookReflowView(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._drag_curl_active = False
-        self._drag_revert_state = None
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
-            self._sync_page_curl_overlay_geometry()
+        self._interrupt_active_page_turn()
+        self._sync_page_curl_overlay_geometry()
         self._sync_drawer_width()
         self._sync_toolbar_overflow()
         if not self._has_open_book():
@@ -4519,8 +4631,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("paper_theme", "")
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("clear paper_theme pref skipped: %s", exc)
         followed = _default_paper_for_studio_theme(studio_theme.name)
         self.set_paper_theme(followed, lock=False)
 
@@ -4531,8 +4643,7 @@ class EbookReflowView(QWidget):
             self.set_paper_theme("eye_green", lock=True)
 
     def _apply_live_paper_preview(self, target_key: str) -> None:
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         spec = _paper_spec(target_key)
         self._apply_paper_chrome(target_key)
         self.spread_canvas.set_preview_theme(target_key if target_key != self._paper_theme else None)
@@ -4570,8 +4681,7 @@ class EbookReflowView(QWidget):
         resolved = _normalize_paper_key(raw)
         if not resolved:
             return
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._preview_paper_theme = None
         self._paper_theme = resolved
@@ -4585,8 +4695,8 @@ class EbookReflowView(QWidget):
         if self._paper_locked and self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("paper_theme", resolved)
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("save paper_theme pref skipped: %s", exc)
         anns = self._chapter_annotations(self._current_chapter_idx)
         self.spread_canvas.update_style(
             theme_key=self._paper_theme,
@@ -4631,8 +4741,7 @@ class EbookReflowView(QWidget):
         if clamped == self._font_px:
             self._sync_font_control_bounds()
             return
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self._font_px = clamped
         self.font_size_lbl.setText(f"{self._font_px}px")
@@ -4640,8 +4749,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("reader_font_px", str(self._font_px))
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("save reader_font_px pref skipped: %s", exc)
         ch = self._loaded_chapters.get(self._current_chapter_idx)
         if ch is not None and self._has_open_book():
             self._render_active_chapter(ch, char_offset=anchor)
@@ -4662,8 +4771,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and hasattr(self._store, "set_pref"):
             try:
                 self._store.set_pref("reader_font_label", lbl)
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("save reader_font_label pref skipped: %s", exc)
         ch = self._loaded_chapters.get(self._current_chapter_idx)
         if ch is not None and self._has_open_book():
             self._render_active_chapter(ch, char_offset=anchor)
@@ -4771,8 +4880,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and self._book_id and hasattr(self._store, "add_annotation"):
             try:
                 self._store.add_annotation(item)
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("persist annotation skipped: %s", exc)
         anchor = self._current_char_offset()
         self._hide_selection_bar()
         self._refresh_annotations_list()
@@ -4821,15 +4930,15 @@ class EbookReflowView(QWidget):
                     if isinstance(row, dict):
                         for k in ("file_path", "source_path", "local_path"):
                             _add_raw(row.get(k))
-                except Exception:
-                    pass
+                except _STORE_ERRORS as exc:
+                    _log.debug("protected path get_book skipped: %s", exc)
             if hasattr(self._store, "list_books"):
                 try:
                     for row in self._store.list_books() or ():
                         if isinstance(row, dict):
                             _add_raw(row.get("file_path"))
-                except Exception:
-                    pass
+                except _STORE_ERRORS as exc:
+                    _log.debug("protected path list_books skipped: %s", exc)
 
         return candidates
 
@@ -4870,7 +4979,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and self._book_id and hasattr(self._store, "list_annotations"):
             try:
                 anns = list(self._store.list_annotations(self._book_id) or [])
-            except Exception:
+            except _STORE_ERRORS as exc:
+                _log.debug("export list_annotations skipped: %s", exc)
                 anns = []
         target: Path
         if out_path is not None:
@@ -4919,7 +5029,7 @@ class EbookReflowView(QWidget):
         except OSError as exc:
             self._report_export_error(self._format_export_os_error(exc))
             return None
-        except Exception as primary_exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, AttributeError, LookupError) as primary_exc:
             norm_fmt = str(fmt or "md").strip().lower().lstrip(".") or "md"
             if norm_fmt not in ("md", "markdown", "txt"):
                 self._report_export_error(f"笔记导出失败：{str(primary_exc)[:56]}")
@@ -4945,7 +5055,7 @@ class EbookReflowView(QWidget):
             except OSError as exc:
                 self._report_export_error(self._format_export_os_error(exc))
                 return None
-            except Exception as exc:
+            except (ValueError, TypeError, RuntimeError) as exc:
                 self._report_export_error(f"笔记导出失败：{str(exc)[:56]}")
                 return None
 
@@ -4967,7 +5077,8 @@ class EbookReflowView(QWidget):
             return ""
         try:
             rows = self._store.list_bookmarks(self._book_id) or []
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("find_matching_bookmark_id list_bookmarks skipped: %s", exc)
             return ""
         for row in rows:
             r_ch = int(row.get("chapter_index", -1))
@@ -5036,7 +5147,8 @@ class EbookReflowView(QWidget):
                     excerpt=excerpt or ch_title,
                 )
                 added = True
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("toggle_bookmark store update skipped: %s", exc)
             added = False
 
         self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(cur_ch))
@@ -5056,8 +5168,7 @@ class EbookReflowView(QWidget):
 
     # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
     def _on_drawer_toggled(self, visible: bool) -> None:
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         anchor = self._current_char_offset() if self._has_open_book() else 0
         self.drawer_panel.setVisible(bool(visible))
         self._sync_drawer_width()
@@ -5082,8 +5193,8 @@ class EbookReflowView(QWidget):
         if self._store is not None and self._book_id and hasattr(self._store, "cached_chapter_indices"):
             try:
                 cached_set |= set(self._store.cached_chapter_indices(self._book_id) or set())
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("toc cached_chapter_indices skipped: %s", exc)
         is_online = self._session is not None and self._doc is None
         for idx, title in enumerate(self._chapter_titles):
             prefix = f"{idx + 1}. " if not title.startswith("第") else ""
@@ -5110,7 +5221,8 @@ class EbookReflowView(QWidget):
             return
         try:
             rows = self._store.list_bookmarks(self._book_id) or []
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("refresh bookmarks list skipped: %s", exc)
             rows = []
         for row in rows:
             bm_id = str(row.get("bookmark_id") or row.get("id") or "")
@@ -5141,8 +5253,8 @@ class EbookReflowView(QWidget):
         if isinstance(data, tuple) and data[0] and hasattr(self._store, "delete_bookmark"):
             try:
                 self._store.delete_bookmark(str(data[0]))
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("delete_bookmark skipped: %s", exc)
             self._refresh_bookmarks_list()
             self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(self._current_chapter_idx))
             self._sync_bookmark_button_state()
@@ -5153,7 +5265,8 @@ class EbookReflowView(QWidget):
             return
         try:
             items = self._store.list_annotations(self._book_id) or []
-        except Exception:
+        except _STORE_ERRORS as exc:
+            _log.debug("refresh annotations list skipped: %s", exc)
             items = []
         for ann in items:
             ann_id = str(getattr(ann, "annotation_id", "") or "")
@@ -5184,8 +5297,8 @@ class EbookReflowView(QWidget):
             anchor = self._current_char_offset()
             try:
                 self._store.delete_annotation(str(data[0]))
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("delete_annotation skipped: %s", exc)
             self._refresh_annotations_list()
             ch = self._loaded_chapters.get(self._current_chapter_idx)
             if ch is not None:
@@ -5205,8 +5318,8 @@ class EbookReflowView(QWidget):
                     c_idx = int(getattr(ch, "index", 0) or 0)
                     if c_idx not in chapters_pool:
                         chapters_pool[c_idx] = ch
-            except Exception:
-                pass
+            except _STORE_ERRORS as exc:
+                _log.debug("search list_chapters skipped: %s", exc)
 
         kw_lower = kw.lower()
         hits = 0
@@ -5264,6 +5377,8 @@ class EbookReflowView(QWidget):
             return dl_fn(max_workers=6, cancel=stop)
 
         def _on_done(result, error) -> None:
+            if not is_qt_valid(self):
+                return
             self._cache_worker = None
             self.btn_cache_full.setEnabled(True)
             if error:
@@ -5432,7 +5547,10 @@ class EbookReflowView(QWidget):
 
     def flush_progress(self) -> None:
         """Immediately persist buffered reading progress and elapsed reading seconds to ``EbookStore``."""
-        self._save_timer.stop()
+        if not is_qt_valid(self):
+            return
+        if is_qt_valid(self._save_timer):
+            self._save_timer.stop()
         if self._store is None or not self._book_id or not self._has_open_book():
             return
         save_fn = getattr(self._store, "save_progress", None)
@@ -5462,8 +5580,8 @@ class EbookReflowView(QWidget):
                 zoom_factor=1.0,
                 add_reading_seconds=elapsed,
             )
-        except Exception:
-            pass
+        except _STORE_ERRORS as exc:
+            _log.debug("flush_progress skipped: %s", exc)
 
     def _on_back_clicked(self) -> None:
         self.flush_progress()
@@ -5471,13 +5589,12 @@ class EbookReflowView(QWidget):
 
     def close_book(self) -> None:
         """Flush reading progress, cancel async chapter/prefetch/cache workers, and close active stream session."""
+        if not is_qt_valid(self):
+            return
         self.flush_progress()
-        self._drag_curl_active = False
-        self._drag_revert_state = None
         self._suppress_next_spread_delta = False
         self._opening_book_failed = False
-        if hasattr(self, "page_curl_overlay"):
-            self.page_curl_overlay.finish_immediately()
+        self._interrupt_active_page_turn()
         self._book_generation += 1
         self._load_generation += 1
         self._render_generation += 1
@@ -5493,8 +5610,8 @@ class EbookReflowView(QWidget):
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except _SESSION_ERRORS as exc:
+                    _log.debug("session close skipped: %s", exc)
             self._session = None
         self._restoring_view += 1
         try:

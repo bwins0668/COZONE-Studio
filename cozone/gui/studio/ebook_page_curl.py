@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import os
 from typing import Callable
@@ -28,6 +29,11 @@ except ImportError:  # pragma: no cover - PySide6 ships shiboken6
     _shiboken6 = None
 
 from . import motion as _motion_mod
+from . import theme as _theme_mod
+from .qt_utils import wcag_rel_luminance as _wcag_rel_luminance
+from .theme import DARK_THEMES, resolved_tokens, studio_theme
+
+_log = logging.getLogger("cozone.ebook_page_curl")
 
 PAGE_TURN_STYLES: tuple[tuple[str, str], ...] = (
     ("curl", "仿真翻页"),
@@ -54,8 +60,188 @@ _STYLE_ALIASES: dict[str, str] = {
 }
 
 _TRUTHY_ENV: frozenset[str] = frozenset(("1", "true", "yes", "on"))
-_DEFAULT_PAPER_BG = QColor(245, 239, 226)
-_DEFAULT_PAPER_BORDER = QColor(223, 213, 195)
+
+
+def _active_theme_tokens(*, is_dark_override: bool | None = None) -> dict[str, str]:
+    """Resolve active theme tokens dynamically from ``studio_theme`` (and optional ``studio_theme.colors``)."""
+    active_name = str(getattr(studio_theme, "name", "obsidian") or "obsidian")
+    accent_key = str(getattr(studio_theme, "accent_key", "cobalt") or "cobalt")
+    target_name = active_name
+    if is_dark_override is not None:
+        want_dark = bool(is_dark_override)
+        if want_dark != (active_name in DARK_THEMES):
+            target_name = "obsidian" if want_dark else "alabaster"
+    toks = dict(resolved_tokens(target_name, accent_key))
+    if target_name == active_name:
+        ext_colors = getattr(studio_theme, "colors", None)
+        if isinstance(ext_colors, dict):
+            for k, v in ext_colors.items():
+                if isinstance(k, str) and isinstance(v, (str, QColor)):
+                    toks[k] = v.name() if isinstance(v, QColor) else v
+    return toks
+
+
+def _theme_qcolor(toks: dict[str, str], role: str, fallback_role: str = "card") -> QColor:
+    raw = toks.get(role) or toks.get(fallback_role) or studio_theme.token(fallback_role)
+    col = QColor(raw) if isinstance(raw, str) else QColor(raw)
+    if col.isValid():
+        return col
+    return studio_theme.color(fallback_role)
+
+
+def _clamp_u8(val: float) -> int:
+    return max(0, min(255, int(round(val))))
+
+
+def _mix_rgb(a: QColor, b: QColor, weight_b: float, *, alpha: int = 255) -> QColor:
+    w = max(0.0, min(1.0, float(weight_b)))
+    inv = 1.0 - w
+    return QColor(
+        _clamp_u8(a.red() * inv + b.red() * w),
+        _clamp_u8(a.green() * inv + b.green() * w),
+        _clamp_u8(a.blue() * inv + b.blue() * w),
+        _clamp_u8(alpha),
+    )
+
+
+def _scale_rgb(col: QColor, factor: float, *, alpha: int = 255) -> QColor:
+    f = max(0.0, float(factor))
+    return QColor(
+        _clamp_u8(col.red() * f),
+        _clamp_u8(col.green() * f),
+        _clamp_u8(col.blue() * f),
+        _clamp_u8(alpha),
+    )
+
+
+def _with_alpha(col: QColor, alpha: float) -> QColor:
+    return QColor(col.red(), col.green(), col.blue(), _clamp_u8(alpha))
+
+
+def _color_luminance(col: QColor) -> float:
+    return max(0.0, min(1.0, float(_wcag_rel_luminance(col, theme_mod=_theme_mod))))
+
+
+@dataclass(frozen=True)
+class PageCurlShading:
+    """Theme- and paper-derived 2.5D shading palette for seamless dark and Soft Sand curls."""
+
+    paper_bg: QColor
+    paper_border: QColor
+    is_dark_paper: bool
+    backside_color: QColor
+    shadow_color: QColor
+    highlight_color: QColor
+    outline_color: QColor
+    cast_shadow_alpha: int
+    drop_shadow_alpha: int
+    slide_shadow_alpha: int
+    spine_shadow_alpha: int
+    spine_highlight_alpha: int
+    cyl_highlight_alpha: int
+    cyl_crease_alpha: int
+    bleed_opacity: float
+
+
+def derive_page_curl_shading(
+    paper_bg: QColor | str | None = None,
+    paper_border: QColor | str | None = None,
+    *,
+    is_dark_paper: bool | None = None,
+) -> PageCurlShading:
+    """Derive page-curl backside tint, crease specular highlight, and shadow alphas dynamically."""
+    explicit_bg = _try_qcolor(paper_bg)
+    if explicit_bg is not None:
+        bg_col = explicit_bg
+        dark = bool(is_dark_paper) if is_dark_paper is not None else (_color_luminance(bg_col) < 0.25)
+    else:
+        dark = bool(is_dark_paper) if is_dark_paper is not None else bool(studio_theme.is_dark)
+        toks_for_bg = _active_theme_tokens(is_dark_override=dark)
+        bg_col = _theme_qcolor(toks_for_bg, "card", "bg")
+
+    toks = _active_theme_tokens(is_dark_override=dark)
+    theme_bg = _theme_qcolor(toks, "bg", "surface")
+    theme_text = _theme_qcolor(toks, "text", "fg" if "fg" in toks else "text")
+    theme_border = _theme_qcolor(toks, "border", "border_strong")
+
+    explicit_border = _try_qcolor(paper_border)
+    if explicit_border is not None:
+        border_col = explicit_border
+    else:
+        border_col = _mix_rgb(bg_col, theme_border, 0.72) if explicit_bg is not None else theme_border
+
+    bg_lum = _color_luminance(bg_col)
+    border_lum = _color_luminance(border_col)
+
+    if dark:
+        lift_anchor = (
+            _mix_rgb(border_col, theme_text, 0.14)
+            if abs(border_lum - bg_lum) >= 0.015
+            else _mix_rgb(bg_col, theme_text, 0.18)
+        )
+        backside = _mix_rgb(bg_col, lift_anchor, 0.30)
+        if backside == bg_col:
+            backside = _mix_rgb(bg_col, theme_text, 0.08)
+
+        shadow_col = _scale_rgb(_mix_rgb(theme_bg, bg_col, 0.25), 0.35)
+        highlight_col = _mix_rgb(bg_col, theme_text, 0.70)
+        outline_col = _with_alpha(_mix_rgb(border_col, theme_text, 0.08), 192)
+
+        lum_k = max(0.0, min(1.0, bg_lum / 0.25))
+        cast_alpha = _clamp_u8(188 - 14 * lum_k)
+        drop_alpha = _clamp_u8(74 - 8 * lum_k)
+        slide_alpha = _clamp_u8(114 - 10 * lum_k)
+        spine_shadow_alpha = _clamp_u8(134 - 12 * lum_k)
+        spine_hi_alpha = _clamp_u8(20 + 6 * lum_k)
+        cyl_hi_alpha = _clamp_u8(38 + 8 * lum_k)
+        cyl_crease_alpha = _clamp_u8(134 - 10 * lum_k)
+        bleed = 0.08
+    else:
+        shade_anchor = (
+            _mix_rgb(border_col, bg_col, 0.15)
+            if abs(bg_lum - border_lum) >= 0.03
+            else _scale_rgb(bg_col, 0.86)
+        )
+        backside = _mix_rgb(bg_col, shade_anchor, 0.32)
+
+        paper_deep = _scale_rgb(bg_col, 0.24)
+        shadow_col = _scale_rgb(_mix_rgb(_mix_rgb(theme_text, border_col, 0.12), paper_deep, 0.25), 0.62)
+
+        # Glare-free soft specular sheen derived from the active paper (strictly below pure white)
+        highlight_col = QColor(
+            min(250, max(bg_col.red(), bg_col.red() + 9)),
+            min(250, max(bg_col.green(), bg_col.green() + 9)),
+            min(250, max(bg_col.blue(), bg_col.blue() + 9)),
+            255,
+        )
+        outline_col = _with_alpha(_mix_rgb(border_col, shadow_col, 0.10), 208)
+
+        cast_alpha = _clamp_u8(104 + 32 * bg_lum)
+        drop_alpha = _clamp_u8(34 + 16 * bg_lum)
+        slide_alpha = _clamp_u8(50 + 18 * bg_lum)
+        spine_shadow_alpha = _clamp_u8(58 + 20 * bg_lum)
+        spine_hi_alpha = _clamp_u8(52 + 28 * bg_lum)
+        cyl_hi_alpha = _clamp_u8(88 + 38 * bg_lum)
+        cyl_crease_alpha = _clamp_u8(68 + 24 * bg_lum)
+        bleed = 0.11
+
+    return PageCurlShading(
+        paper_bg=QColor(bg_col.red(), bg_col.green(), bg_col.blue(), 255),
+        paper_border=QColor(border_col.red(), border_col.green(), border_col.blue(), 255),
+        is_dark_paper=dark,
+        backside_color=backside,
+        shadow_color=shadow_col,
+        highlight_color=highlight_col,
+        outline_color=outline_col,
+        cast_shadow_alpha=cast_alpha,
+        drop_shadow_alpha=drop_alpha,
+        slide_shadow_alpha=slide_alpha,
+        spine_shadow_alpha=spine_shadow_alpha,
+        spine_highlight_alpha=spine_hi_alpha,
+        cyl_highlight_alpha=cyl_hi_alpha,
+        cyl_crease_alpha=cyl_crease_alpha,
+        bleed_opacity=bleed,
+    )
 
 
 def normalize_page_turn_style(raw: str | None) -> str:
@@ -80,14 +266,19 @@ def _qt_valid(obj: object | None) -> bool:
     return True
 
 
-def _as_qcolor(val: QColor | str | None, fallback: QColor) -> QColor:
+def _try_qcolor(val: QColor | str | None) -> QColor | None:
     if isinstance(val, QColor):
-        return QColor(val) if val.isValid() else QColor(fallback)
+        return QColor(val) if val.isValid() else None
     if isinstance(val, str) and val.strip():
         col = QColor(val.strip())
         if col.isValid():
             return col
-    return QColor(fallback)
+    return None
+
+
+def _as_qcolor(val: QColor | str | None, fallback: QColor) -> QColor:
+    parsed = _try_qcolor(val)
+    return parsed if parsed is not None else QColor(fallback)
 
 
 def _clamp_touch_y(ratio: float) -> float:
@@ -108,22 +299,22 @@ def _is_reduced_motion(widget: QWidget | None = None) -> bool:
             try:
                 if bool(fn()):
                     return True
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _log.debug("motion reduced check %s skipped: %s", attr, exc)
     try:
         from ..motion_policy import _FORCE_PROPERTY, _reduce_motion_env
 
         if str(_reduce_motion_env() or "").strip().lower() in _TRUTHY_ENV:
             return True
         app = QGuiApplication.instance()
-        if app is not None:
+        if app is not None and _qt_valid(app):
             prop = app.property(_FORCE_PROPERTY)
             if isinstance(prop, str):
                 if prop.strip().lower() in _TRUTHY_ENV:
                     return True
             elif prop is True or (type(prop) is int and prop == 1):
                 return True
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError, TypeError):
         env_raw = os.environ.get("COZONE_REDUCE_MOTION", "")
         if env_raw.strip().lower() in _TRUTHY_ENV:
             return True
@@ -133,8 +324,8 @@ def _is_reduced_motion(widget: QWidget | None = None) -> bool:
             pol = getattr(clk, "policy", None) if clk is not None else None
             if pol is not None and bool(getattr(pol, "reduced", False)):
                 return True
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            _log.debug("window_frame_clock policy check skipped: %s", exc)
     return False
 
 
@@ -149,8 +340,8 @@ def _scaled_turn_duration(duration_ms: int) -> int:
     if callable(fn):
         try:
             return int(fn(dur))
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("scaled_duration fallback: %s", exc)
     return max(55, dur)
 
 
@@ -451,19 +642,7 @@ def _draw_pixmap_hidpi(painter: QPainter, target_rect: QRectF, pm: QPixmap) -> N
 
 
 def _paper_backside_color(paper_bg: QColor, *, is_dark_paper: bool) -> QColor:
-    if is_dark_paper:
-        return QColor(
-            max(0, min(255, int(round(paper_bg.red() + (255 - paper_bg.red()) * 0.075 + 4)))),
-            max(0, min(255, int(round(paper_bg.green() + (255 - paper_bg.green()) * 0.075 + 4)))),
-            max(0, min(255, int(round(paper_bg.blue() + (255 - paper_bg.blue()) * 0.085 + 5)))),
-            255,
-        )
-    return QColor(
-        max(0, min(255, int(round(paper_bg.red() * 0.96)))),
-        max(0, min(255, int(round(paper_bg.green() * 0.945)))),
-        max(0, min(255, int(round(paper_bg.blue() * 0.925)))),
-        255,
-    )
+    return derive_page_curl_shading(paper_bg, is_dark_paper=is_dark_paper).backside_color
 
 
 def _draw_center_spine_crease(
@@ -471,7 +650,7 @@ def _draw_center_spine_crease(
     book_rect: QRectF,
     book_clip: QPainterPath,
     *,
-    is_dark_paper: bool,
+    shading: PageCurlShading,
     opacity: float = 0.55,
 ) -> None:
     """Blend a subtle open-book center-spine crease across ``book_rect``."""
@@ -479,22 +658,18 @@ def _draw_center_spine_crease(
     spine_half = max(14.0, min(32.0, book_rect.width() * 0.032))
     grad = QLinearGradient(cx - spine_half, book_rect.top(), cx + spine_half, book_rect.top())
     scale = max(0.0, min(1.0, float(opacity)))
-    if is_dark_paper:
-        grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-        grad.setColorAt(0.36, QColor(0, 0, 0, int(round(48 * scale))))
-        grad.setColorAt(0.488, QColor(0, 0, 0, int(round(132 * scale))))
-        grad.setColorAt(0.50, QColor(255, 255, 255, int(round(20 * scale))))
-        grad.setColorAt(0.512, QColor(0, 0, 0, int(round(120 * scale))))
-        grad.setColorAt(0.64, QColor(0, 0, 0, int(round(42 * scale))))
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-    else:
-        grad.setColorAt(0.0, QColor(36, 30, 22, 0))
-        grad.setColorAt(0.36, QColor(36, 30, 22, int(round(24 * scale))))
-        grad.setColorAt(0.488, QColor(36, 30, 22, int(round(78 * scale))))
-        grad.setColorAt(0.50, QColor(255, 255, 255, int(round(92 * scale))))
-        grad.setColorAt(0.512, QColor(36, 30, 22, int(round(68 * scale))))
-        grad.setColorAt(0.64, QColor(36, 30, 22, int(round(20 * scale))))
-        grad.setColorAt(1.0, QColor(36, 30, 22, 0))
+    sh = shading.shadow_color
+    hi = shading.highlight_color
+    sa = float(shading.spine_shadow_alpha) * scale
+    ha = float(shading.spine_highlight_alpha) * scale
+
+    grad.setColorAt(0.0, _with_alpha(sh, 0))
+    grad.setColorAt(0.36, _with_alpha(sh, sa * 0.34))
+    grad.setColorAt(0.488, _with_alpha(sh, sa))
+    grad.setColorAt(0.50, _with_alpha(hi, ha))
+    grad.setColorAt(0.512, _with_alpha(sh, sa * 0.90))
+    grad.setColorAt(0.64, _with_alpha(sh, sa * 0.29))
+    grad.setColorAt(1.0, _with_alpha(sh, 0))
 
     painter.save()
     painter.setClipPath(book_clip)
@@ -516,8 +691,7 @@ def _render_slide_frame(
     progress: float,
     direction: int,
     is_dual_spread: bool,
-    paper_border: QColor,
-    is_dark_paper: bool,
+    shading: PageCurlShading,
 ) -> None:
     """Paint smooth horizontal card glide with leading-edge seam shadow inside ``book_rect``."""
     rect = QRectF(book_rect).normalized()
@@ -574,18 +748,17 @@ def _render_slide_frame(
         s_rect = QRectF(seam_x - shadow_w, rect.top(), shadow_w, h)
         s_grad = QLinearGradient(seam_x, rect.top(), seam_x - shadow_w, rect.top())
 
-    peak = int(round((118 if is_dark_paper else 68) * (0.25 + 0.75 * arch)))
-    mid = int(round((46 if is_dark_paper else 24) * arch))
-    base_rgb = (0, 0, 0) if is_dark_paper else (26, 22, 16)
-    s_grad.setColorAt(0.0, QColor(*base_rgb, peak))
-    s_grad.setColorAt(0.38, QColor(*base_rgb, mid))
-    s_grad.setColorAt(1.0, QColor(*base_rgb, 0))
+    sh = shading.shadow_color
+    peak = float(shading.slide_shadow_alpha) * (0.25 + 0.75 * arch)
+    mid = float(shading.slide_shadow_alpha) * 0.37 * arch
+    s_grad.setColorAt(0.0, _with_alpha(sh, peak))
+    s_grad.setColorAt(0.38, _with_alpha(sh, mid))
+    s_grad.setColorAt(1.0, _with_alpha(sh, 0))
     painter.setPen(Qt.NoPen)
     painter.fillRect(s_rect, s_grad)
 
     # Crisp 1px separator edge on sliding sheet.
-    edge_col = QColor(paper_border)
-    edge_col.setAlpha(int(round(190 * (0.3 + 0.7 * arch))))
+    edge_col = _with_alpha(shading.paper_border, 190 * (0.3 + 0.7 * arch))
     painter.setPen(QPen(edge_col, 1.0))
     painter.drawLine(QPointF(seam_x, rect.top()), QPointF(seam_x, rect.bottom()))
 
@@ -603,9 +776,9 @@ def render_page_curl_frame(
     direction: int = 1,
     touch_y_ratio: float = 0.78,
     is_dual_spread: bool = True,
-    paper_bg: QColor | str = "#f5efe2",
-    paper_border: QColor | str = "#dfd5c3",
-    is_dark_paper: bool = False,
+    paper_bg: QColor | str | None = None,
+    paper_border: QColor | str | None = None,
+    is_dark_paper: bool | None = None,
     style: str = DEFAULT_PAGE_TURN_STYLE,
 ) -> None:
     """Render one frame of physical 2.5D page-curl or smooth slide transition onto ``painter``."""
@@ -634,9 +807,11 @@ def render_page_curl_frame(
         painter.restore()
         return
 
-    bg_col = _as_qcolor(paper_bg, _DEFAULT_PAPER_BG)
-    border_col = _as_qcolor(paper_border, _DEFAULT_PAPER_BORDER)
-    dark = bool(is_dark_paper)
+    shading = derive_page_curl_shading(
+        paper_bg,
+        paper_border,
+        is_dark_paper=is_dark_paper,
+    )
 
     if norm_style == "slide":
         _render_slide_frame(
@@ -648,8 +823,7 @@ def render_page_curl_frame(
             progress=raw_p,
             direction=direction,
             is_dual_spread=is_dual_spread,
-            paper_border=border_col,
-            is_dark_paper=dark,
+            shading=shading,
         )
         painter.restore()
         return
@@ -673,6 +847,9 @@ def render_page_curl_frame(
     book_clip.setFillRule(Qt.OddEvenFill)
     book_clip.addRoundedRect(rect, radius, radius)
 
+    sh = shading.shadow_color
+    hi = shading.highlight_color
+
     # Background outside book_rect: clean target stage snapshot.
     _draw_pixmap_hidpi(painter, stage, after_pm)
 
@@ -695,23 +872,18 @@ def render_page_curl_frame(
         )
         cast_grad = QLinearGradient(fold_mid, s_end)
         strength = 0.35 + 0.65 * arch
-        if dark:
-            cast_grad.setColorAt(0.0, QColor(0, 0, 0, int(round(192 * strength))))
-            cast_grad.setColorAt(0.20, QColor(0, 0, 0, int(round(118 * strength))))
-            cast_grad.setColorAt(0.55, QColor(0, 0, 0, int(round(44 * arch))))
-            cast_grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-        else:
-            cast_grad.setColorAt(0.0, QColor(22, 18, 12, int(round(142 * strength))))
-            cast_grad.setColorAt(0.18, QColor(22, 18, 12, int(round(84 * strength))))
-            cast_grad.setColorAt(0.52, QColor(28, 22, 14, int(round(32 * arch))))
-            cast_grad.setColorAt(1.0, QColor(28, 22, 14, 0))
+        cast_peak = float(shading.cast_shadow_alpha)
+        cast_grad.setColorAt(0.0, _with_alpha(sh, cast_peak * strength))
+        cast_grad.setColorAt(0.19, _with_alpha(sh, cast_peak * 0.60 * strength))
+        cast_grad.setColorAt(0.54, _with_alpha(sh, cast_peak * 0.22 * arch))
+        cast_grad.setColorAt(1.0, _with_alpha(sh, 0))
         painter.setPen(Qt.NoPen)
         painter.fillRect(rect, cast_grad)
         painter.restore()
 
     # Subtle open-book center-spine crease blended on the open spread beneath the hovering curl.
     if geom.is_dual_spread:
-        _draw_center_spine_crease(painter, rect, book_clip, is_dark_paper=dark, opacity=0.45)
+        _draw_center_spine_crease(painter, rect, book_clip, shading=shading, opacity=0.45)
 
     # Layer 3: Soft multi-pass floating drop shadow under the curled flap's free edge.
     if not geom.back_flap_path.isEmpty() and not geom.uncurled_path.isEmpty():
@@ -720,21 +892,21 @@ def render_page_curl_frame(
         painter.setPen(Qt.NoPen)
         base_shift = 4.5 + 10.5 * arch
         base_drop_y = 2.0 + 4.5 * arch
-        sh_rgb = (0, 0, 0) if dark else (24, 18, 12)
+        drop_peak = float(shading.drop_shadow_alpha)
         passes = (
-            (1.35, (22 if dark else 14) * arch),
-            (0.85, (46 if dark else 28) * arch),
-            (0.45, (76 if dark else 48) * (0.35 + 0.65 * arch)),
+            (1.35, drop_peak * 0.29 * arch),
+            (0.85, drop_peak * 0.60 * arch),
+            (0.45, drop_peak * (0.35 + 0.65 * arch)),
         )
         for mult, alpha_f in passes:
-            alpha = max(0, min(255, int(round(alpha_f))))
+            alpha = _clamp_u8(alpha_f)
             if alpha <= 0:
                 continue
             dx = nx * base_shift * mult
             dy = ny * base_shift * mult + base_drop_y * mult
             painter.save()
             painter.translate(dx, dy)
-            painter.setBrush(QColor(*sh_rgb, alpha))
+            painter.setBrush(_with_alpha(sh, alpha))
             painter.drawPath(geom.back_flap_path)
             painter.restore()
         painter.restore()
@@ -744,16 +916,15 @@ def render_page_curl_frame(
         painter.save()
         painter.setClipPath(geom.back_flap_path)
 
-        # 4a. Shaded paper backside fill.
-        back_col = _paper_backside_color(bg_col, is_dark_paper=dark)
+        # 4a. Shaded paper backside fill derived dynamically from active paper.
         painter.setPen(Qt.NoPen)
-        painter.fillPath(geom.back_flap_path, back_col)
+        painter.fillPath(geom.back_flap_path, shading.backside_color)
 
         # 4b. Mirrored reverse-side ink bleed-through from the turning page.
         painter.save()
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.setTransform(geom.reflect_transform, combine=True)
-        painter.setOpacity(0.08 if dark else 0.11)
+        painter.setOpacity(shading.bleed_opacity)
         _draw_pixmap_hidpi(painter, stage, before_pm)
         painter.restore()
 
@@ -771,28 +942,20 @@ def render_page_curl_frame(
         cyl_end = QPointF(fold_mid.x() + nx * cyl_span, fold_mid.y() + ny * cyl_span)
         cyl_grad = QLinearGradient(fold_mid, cyl_end)
         shade_k = 0.42 + 0.58 * arch
-        if dark:
-            cyl_grad.setColorAt(0.0, QColor(0, 0, 0, int(round(138 * shade_k))))
-            cyl_grad.setColorAt(0.09, QColor(0, 0, 0, int(round(36 * shade_k))))
-            cyl_grad.setColorAt(0.24, QColor(255, 255, 255, int(round(42 * shade_k))))
-            cyl_grad.setColorAt(0.46, QColor(255, 255, 255, int(round(12 * arch))))
-            cyl_grad.setColorAt(0.76, QColor(0, 0, 0, int(round(22 * shade_k))))
-            cyl_grad.setColorAt(1.0, QColor(0, 0, 0, int(round(58 * shade_k))))
-        else:
-            cyl_grad.setColorAt(0.0, QColor(34, 26, 16, int(round(92 * shade_k))))
-            cyl_grad.setColorAt(0.08, QColor(34, 26, 16, int(round(22 * shade_k))))
-            cyl_grad.setColorAt(0.24, QColor(255, 252, 245, int(round(156 * shade_k))))
-            cyl_grad.setColorAt(0.48, QColor(255, 252, 245, int(round(34 * arch))))
-            cyl_grad.setColorAt(0.78, QColor(42, 34, 22, int(round(18 * shade_k))))
-            cyl_grad.setColorAt(1.0, QColor(42, 34, 22, int(round(44 * shade_k))))
+        crease_a = float(shading.cyl_crease_alpha)
+        hi_a = float(shading.cyl_highlight_alpha)
+        cyl_grad.setColorAt(0.0, _with_alpha(sh, crease_a * shade_k))
+        cyl_grad.setColorAt(0.085, _with_alpha(sh, crease_a * 0.25 * shade_k))
+        cyl_grad.setColorAt(0.24, _with_alpha(hi, hi_a * shade_k))
+        cyl_grad.setColorAt(0.47, _with_alpha(hi, hi_a * 0.24 * arch))
+        cyl_grad.setColorAt(0.77, _with_alpha(sh, crease_a * 0.18 * shade_k))
+        cyl_grad.setColorAt(1.0, _with_alpha(sh, crease_a * 0.44 * shade_k))
         painter.fillPath(geom.back_flap_path, cyl_grad)
         painter.restore()
 
         # 4d. Crisp 1.0px paper-border outline around the curled sheet.
-        outline = QColor(border_col)
-        outline.setAlpha(205 if dark else 220)
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(outline, 1.0))
+        painter.setPen(QPen(shading.outline_color, 1.0))
         painter.drawPath(geom.back_flap_path)
 
     painter.restore()
@@ -822,9 +985,10 @@ class PageCurlOverlay(QWidget):
         self._book_rect: QRectF = QRectF()
         self._before_pm: QPixmap | None = None
         self._after_pm: QPixmap | None = None
-        self._paper_bg: QColor = QColor(_DEFAULT_PAPER_BG)
-        self._paper_border: QColor = QColor(_DEFAULT_PAPER_BORDER)
-        self._is_dark_paper: bool = False
+        init_shading = derive_page_curl_shading()
+        self._paper_bg: QColor = QColor(init_shading.paper_bg)
+        self._paper_border: QColor = QColor(init_shading.paper_border)
+        self._is_dark_paper: bool = bool(init_shading.is_dark_paper)
         self._pending_on_revert: Callable[[], None] | None = None
         self._anim: QVariantAnimation | None = None
         self._anim_gen: int = 0
@@ -858,13 +1022,11 @@ class PageCurlOverlay(QWidget):
         self._anim = None
         if anim is not None and _qt_valid(anim):
             try:
+                anim.blockSignals(True)
                 anim.stop()
-            except Exception:
-                pass
-            try:
                 anim.deleteLater()
-            except Exception:
-                pass
+            except RuntimeError as exc:
+                _log.debug("page-curl animation teardown skipped: %s", exc)
 
     def _start_progress_anim(self, start: float, end: float, duration_ms: int) -> None:
         self._cancel_anim()
@@ -914,8 +1076,8 @@ class PageCurlOverlay(QWidget):
         if callable(pending_revert):
             try:
                 pending_revert()
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, AttributeError, LookupError, OSError) as exc:
+                _log.debug("page-curl revert callback error: %s", exc)
         if _qt_valid(self):
             self.hide()
             if was_active:
@@ -931,9 +1093,9 @@ class PageCurlOverlay(QWidget):
         style: str = DEFAULT_PAGE_TURN_STYLE,
         is_dual_spread: bool = True,
         touch_y_ratio: float = 0.78,
-        paper_bg: QColor | str = "#f5efe2",
-        paper_border: QColor | str = "#dfd5c3",
-        is_dark_paper: bool = False,
+        paper_bg: QColor | str | None = None,
+        paper_border: QColor | str | None = None,
+        is_dark_paper: bool | None = None,
         duration_ms: int = 280,
     ) -> bool:
         """Start an animated page turn from ``before_pm`` to ``after_pm``; returns ``False`` if bypassed."""
@@ -965,6 +1127,7 @@ class PageCurlOverlay(QWidget):
             self.hide()
             return False
 
+        shading = derive_page_curl_shading(paper_bg, paper_border, is_dark_paper=is_dark_paper)
         self._sync_parent_geometry()
         self._before_pm = before_pm
         self._after_pm = after_pm
@@ -972,9 +1135,9 @@ class PageCurlOverlay(QWidget):
         self._direction = 1 if int(direction) >= 0 else -1
         self._is_dual_spread = bool(is_dual_spread)
         self._touch_y_ratio = _clamp_touch_y(touch_y_ratio)
-        self._paper_bg = _as_qcolor(paper_bg, _DEFAULT_PAPER_BG)
-        self._paper_border = _as_qcolor(paper_border, _DEFAULT_PAPER_BORDER)
-        self._is_dark_paper = bool(is_dark_paper)
+        self._paper_bg = QColor(shading.paper_bg)
+        self._paper_border = QColor(shading.paper_border)
+        self._is_dark_paper = bool(shading.is_dark_paper)
         self._active = True
         self._dragging = False
         self._reverting = False
@@ -996,9 +1159,9 @@ class PageCurlOverlay(QWidget):
         direction: int = 1,
         is_dual_spread: bool = True,
         touch_y_ratio: float = 0.78,
-        paper_bg: QColor | str = "#f5efe2",
-        paper_border: QColor | str = "#dfd5c3",
-        is_dark_paper: bool = False,
+        paper_bg: QColor | str | None = None,
+        paper_border: QColor | str | None = None,
+        is_dark_paper: bool | None = None,
     ) -> None:
         """Enter interactive edge-drag page-curl mode."""
         if not _qt_valid(self):
@@ -1017,6 +1180,7 @@ class PageCurlOverlay(QWidget):
         ):
             return
 
+        shading = derive_page_curl_shading(paper_bg, paper_border, is_dark_paper=is_dark_paper)
         self._sync_parent_geometry()
         self._style_mode = "curl"
         self._before_pm = before_pm
@@ -1025,9 +1189,9 @@ class PageCurlOverlay(QWidget):
         self._direction = 1 if int(direction) >= 0 else -1
         self._is_dual_spread = bool(is_dual_spread)
         self._touch_y_ratio = _clamp_touch_y(touch_y_ratio)
-        self._paper_bg = _as_qcolor(paper_bg, _DEFAULT_PAPER_BG)
-        self._paper_border = _as_qcolor(paper_border, _DEFAULT_PAPER_BORDER)
-        self._is_dark_paper = bool(is_dark_paper)
+        self._paper_bg = QColor(shading.paper_bg)
+        self._paper_border = QColor(shading.paper_border)
+        self._is_dark_paper = bool(shading.is_dark_paper)
         self._active = True
         self._dragging = True
         self._reverting = False
@@ -1213,7 +1377,9 @@ __all__ = [
     "PAGE_TURN_STYLES",
     "PageCurlGeometry",
     "PageCurlOverlay",
+    "PageCurlShading",
     "compute_page_curl_geometry",
+    "derive_page_curl_shading",
     "normalize_page_turn_style",
     "render_page_curl_frame",
 ]
