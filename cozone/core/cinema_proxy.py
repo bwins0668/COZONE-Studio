@@ -98,7 +98,7 @@ _DRM_KEYFORMAT_RE = re.compile(
     r'KEYFORMAT="?(?:urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|com\.apple\.streamingkeydelivery|com\.microsoft\.playready)',
     re.I,
 )
-_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+_URI_ATTR_RE = re.compile(r'URI\s*=\s*"([^"]+)"', re.I)
 _TARGETDURATION_RE = re.compile(r"#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)")
 _MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
 _MAP_URI_RE = re.compile(r'#EXT-X-MAP:[^\n]*URI="([^"]+)"')
@@ -227,7 +227,7 @@ def _extract_radio_playlist_url(raw_bytes: bytes, base_url: str) -> str:
     """Extract the first HTTP(S) stream URL from a non-HLS .pls, .m3u, .xspf, or .asx radio playlist."""
     try:
         text = raw_bytes.decode("utf-8", errors="ignore")
-    except Exception:
+    except (AttributeError, TypeError, UnicodeError):
         return ""
     stripped = text.lstrip("\ufeff \t\r\n")
     if not stripped or stripped.startswith("#EXTM3U"):
@@ -852,6 +852,7 @@ class _RegisteredStream:
     pin_gen: int = 0
     start_sec: float = 0.0
     is_prewarm: bool = False
+    encrypted_segments: set[str] = field(default_factory=set)
 
     @property
     def timeshift_ram_bytes(self) -> int:
@@ -974,17 +975,86 @@ def _proxy_filename(
     return "stream.bin"
 
 
+_TS_SYNC_BYTE = 0x47
+_TS_PACKET_SIZE = 188
+_TS_PREFIX_SCAN_LIMIT = 4096
+_TS_MIN_PROBE_BYTES = _TS_PREFIX_SCAN_LIMIT + (_TS_PACKET_SIZE * 2) + 1
+_DISGUISED_IMAGE_PREFIXES: tuple[bytes, ...] = (
+    b"\x89PNG",
+    b"GIF8",
+    b"BM",
+    b"\xff\xd8\xff",
+)
+_FMP4_BOX_TYPES: frozenset[bytes] = frozenset({
+    b"ftyp",
+    b"moof",
+    b"styp",
+    b"moov",
+    b"sidx",
+    b"emsg",
+    b"prft",
+})
+
+
+def _is_untouched_media_header(data: bytes) -> bool:
+    """Return True if *data* starts with normal MPEG-TS, valid fMP4, ID3, or ADTS AAC."""
+    if not data:
+        return True
+    # Check disguised image headers BEFORE 0x47 because 'G' in b"GIF8" IS 0x47!
+    if data.startswith(_DISGUISED_IMAGE_PREFIXES):
+        if (
+            data[0] == _TS_SYNC_BYTE
+            and len(data) > (_TS_PACKET_SIZE * 2)
+            and data[_TS_PACKET_SIZE] == _TS_SYNC_BYTE
+            and data[_TS_PACKET_SIZE * 2] == _TS_SYNC_BYTE
+        ):
+            return True
+        return False
+    if data[0] == _TS_SYNC_BYTE:
+        return True
+    if len(data) >= 8 and data[4:8] in _FMP4_BOX_TYPES:
+        box_size = int.from_bytes(data[:4], "big")
+        if box_size in (0, 1) or box_size >= 8:
+            return True
+    if data.startswith(b"ID3"):
+        return True
+    if (
+        len(data) >= 3
+        and data[0] == 0xFF
+        and (data[1] & 0xF6) == 0xF0
+        and ((data[2] >> 2) & 0x0F) <= 12
+    ):
+        return True
+    return False
+
+
+def strip_disguised_ts_prefix(data: bytes) -> bytes:
+    """Strip fake image headers (PNG/GIF/BMP/JPEG) or non-0x47 padding prepended before MPEG-TS packets.
+
+    Scans the first 4096 bytes for the earliest offset ``off`` where
+    ``data[off] == 0x47``, ``data[off + 188] == 0x47``, and ``data[off + 376] == 0x47``.
+    Leaves normal MPEG-TS, fMP4 (``ftyp``/``moof``/``styp``), and ID3/ADTS AAC segments untouched.
+    """
+    if not data:
+        return data
+    raw = bytes(data) if not isinstance(data, bytes) else data
+    if _is_untouched_media_header(raw):
+        return raw
+    stride2 = _TS_PACKET_SIZE * 2
+    if len(raw) <= stride2 + 1:
+        return raw
+    limit = min(_TS_PREFIX_SCAN_LIMIT, len(raw) - stride2)
+    pos = raw.find(_TS_SYNC_BYTE, 1, limit)
+    while pos != -1:
+        if raw[pos + _TS_PACKET_SIZE] == _TS_SYNC_BYTE and raw[pos + stride2] == _TS_SYNC_BYTE:
+            return raw[pos:]
+        pos = raw.find(_TS_SYNC_BYTE, pos + 1, limit)
+    return raw
+
+
 def _strip_fake_image_ts_header(chunk: bytes) -> bytes:
-    """If a CDN prepends a fake PNG/GIF/BMP header before MPEG-TS sync bytes (0x47 at 188-byte stride), strip it."""
-    if not chunk or chunk[0] == 0x47 or len(chunk) < 400:
-        return chunk
-    if not (chunk.startswith(b"\x89PNG") or chunk.startswith(b"GIF8") or chunk.startswith(b"\xff\xd8\xff") or chunk.startswith(b"BM")):
-        return chunk
-    limit = min(512, len(chunk) - 376)
-    for off in range(1, limit):
-        if chunk[off] == 0x47 and chunk[off + 188] == 0x47 and chunk[off + 376] == 0x47:
-            return chunk[off:]
-    return chunk
+    """Backwards-compatible alias for :func:`strip_disguised_ts_prefix`."""
+    return strip_disguised_ts_prefix(chunk)
 
 
 _ATTR_PAIR_RE = re.compile(r'([A-Za-z0-9_-]+)=("([^"]*)"|([^,\s]+))')
@@ -1090,6 +1160,7 @@ def rewrite_m3u8_manifest(
     filter_discontinuity_ads: bool = False,
     stats_out: dict[str, int | float] | None = None,
     validate_public: bool = False,
+    encrypted_segs_out: set[str] | None = None,
 ) -> tuple[str, bool]:
     """Rewrite an HLS manifest so child playlists, keys, and segments flow through FFmpeg-safe local proxy URLs.
 
@@ -1104,6 +1175,9 @@ def rewrite_m3u8_manifest(
     if stats_out is not None:
         stats_out["ads_stripped_segments"] = 0
         stats_out["ads_stripped_seconds"] = 0.0
+        stats_out["aes_key_rotations"] = 0
+    if encrypted_segs_out is not None:
+        encrypted_segs_out.clear()
 
     validated_origins: set[tuple[str, str, int]] = set()
 
@@ -1225,7 +1299,7 @@ def rewrite_m3u8_manifest(
 
         if len(blocks) >= 2 and total_segs > 0:
             strip_indices: set[int] = set()
-            for blk_idx, (seg_urls, dur) in enumerate(zip(block_segs, block_durs)):
+            for blk_idx, (blk_lines, seg_urls, dur) in enumerate(zip(blocks, block_segs, block_durs)):
                 if not seg_urls:
                     continue
                 sigs = [_url_dir_signature(u) for u in seg_urls]
@@ -1234,7 +1308,21 @@ def rewrite_m3u8_manifest(
                 is_divergent_dir = has_strong_dominant_dir and all(sig != dominant_sig for sig in sigs)
                 cond_a = (is_foreign_host or is_divergent_dir) and dur <= 120.0
                 is_ad_path = all(bool(_AD_PATH_RE.search(urlsplit(u).path or "")) for u in seg_urls)
-                is_short_sandwiched = (0 < blk_idx < len(blocks) - 1) and (dur <= 45.0) and (max_block_dur >= 180.0)
+                has_dominant_aes_rotation = (
+                    not is_foreign_host
+                    and not is_divergent_dir
+                    and any(
+                        ln.strip().startswith("#EXT-X-KEY:")
+                        and _parse_hls_attrs(ln.strip()).get("METHOD", "").upper() == "AES-128"
+                        for ln in blk_lines
+                    )
+                )
+                is_short_sandwiched = (
+                    (0 < blk_idx < len(blocks) - 1)
+                    and (dur <= 45.0)
+                    and (max_block_dur >= 180.0)
+                    and not has_dominant_aes_rotation
+                )
                 cond_b = is_ad_path or is_short_sandwiched
                 if cond_a or cond_b:
                     strip_indices.add(blk_idx)
@@ -1250,10 +1338,12 @@ def rewrite_m3u8_manifest(
                     else (stripped_segs < total_segs)
                 )
                 if within_safety_guard:
-                    # RFC 8216 §5.2: if segments are removed under an AES-128 key with no explicit IV=,
-                    # emit explicit IV=0x{orig_seq:032x} for every post-ad segment whose ordinal shifted.
+                    # RFC 8216 §5.2: preserve AES-128 key rotation & METHOD=NONE transitions across
+                    # stripped discontinuity blocks, and emit explicit IV=0x{orig_seq:032x} for every
+                    # post-ad AES-128 segment whose ordinal shifted under an implicit-IV key.
                     base_seq = 0
                     active_key_line = ""
+                    emitted_key_line = ""
                     for hln in header_lines:
                         hst = hln.strip()
                         m_seq_h = _MEDIA_SEQ_RE.match(hst)
@@ -1264,10 +1354,30 @@ def rewrite_m3u8_manifest(
                                 base_seq = 0
                         elif hst.startswith("#EXT-X-KEY:"):
                             active_key_line = hst
+                            emitted_key_line = hst
 
                     kept_body: list[str] = []
                     orig_seg_ord = 0
                     new_seg_ord = 0
+                    seg_meta_prefixes = (
+                        "#EXTINF:",
+                        "#EXT-X-BYTERANGE:",
+                        "#EXT-X-PROGRAM-DATE-TIME:",
+                        "#EXT-X-BITRATE:",
+                        "#EXT-X-GAP",
+                    )
+
+                    def _emit_key_before_seg(key_line_to_emit: str) -> None:
+                        nonlocal emitted_key_line
+                        insert_at = len(kept_body)
+                        while insert_at > 0 and kept_body[insert_at - 1].strip().startswith(seg_meta_prefixes):
+                            insert_at -= 1
+                        if insert_at > 0 and kept_body[insert_at - 1].strip().startswith("#EXT-X-KEY:"):
+                            kept_body[insert_at - 1] = key_line_to_emit
+                        else:
+                            kept_body.insert(insert_at, key_line_to_emit)
+                        emitted_key_line = key_line_to_emit
+
                     for blk_idx, blk in enumerate(blocks):
                         if blk_idx in strip_indices:
                             for ln in blk:
@@ -1282,6 +1392,7 @@ def rewrite_m3u8_manifest(
                             st = ln.strip()
                             if st.startswith("#EXT-X-KEY:"):
                                 active_key_line = st
+                                emitted_key_line = st
                                 kept_body.append(ln)
                                 continue
                             if st and not st.startswith("#"):
@@ -1289,17 +1400,22 @@ def rewrite_m3u8_manifest(
                                 new_seq = base_seq + new_seg_ord
                                 orig_seg_ord += 1
                                 new_seg_ord += 1
-                                if orig_seq != new_seq and active_key_line:
+                                if active_key_line:
                                     key_attrs = _parse_hls_attrs(active_key_line)
-                                    if key_attrs.get("METHOD", "").upper() == "AES-128" and "IV" not in key_attrs:
-                                        iv_key_line = f"{active_key_line},IV=0x{orig_seq:032x}"
-                                        insert_at = len(kept_body)
-                                        if insert_at > 0 and kept_body[insert_at - 1].strip().startswith("#EXTINF:"):
-                                            insert_at -= 1
-                                        if insert_at > 0 and kept_body[insert_at - 1].strip() == active_key_line:
-                                            kept_body[insert_at - 1] = iv_key_line
-                                        else:
-                                            kept_body.insert(insert_at, iv_key_line)
+                                    method_up = key_attrs.get("METHOD", "").upper()
+                                    keyfmt = key_attrs.get("KEYFORMAT", "").strip().lower()
+                                    needs_explicit_iv = (
+                                        orig_seq != new_seq
+                                        and method_up == "AES-128"
+                                        and "IV" not in key_attrs
+                                        and keyfmt in ("", "identity")
+                                    )
+                                    if needs_explicit_iv:
+                                        desired_key = f"{active_key_line.rstrip(',')},IV=0x{orig_seq:032x}"
+                                        if emitted_key_line != desired_key:
+                                            _emit_key_before_seg(desired_key)
+                                    elif emitted_key_line != active_key_line:
+                                        _emit_key_before_seg(active_key_line)
                                 kept_body.append(ln)
                                 continue
                             kept_body.append(ln)
@@ -1313,6 +1429,8 @@ def rewrite_m3u8_manifest(
     is_master = "#EXT-X-STREAM-INF" in text
     out_lines: list[str] = []
     prev_was_stream_inf = False
+    cur_key_method = "NONE"
+    seen_key_sigs: list[tuple[str, str]] = []
     for ln in raw_lines:
         stripped = ln.strip()
         if not stripped:
@@ -1320,8 +1438,16 @@ def rewrite_m3u8_manifest(
             continue
         if stripped.startswith("#"):
             prev_was_stream_inf = stripped.startswith("#EXT-X-STREAM-INF")
-            if 'URI="' in stripped:
-                is_key_tag = stripped.startswith("#EXT-X-KEY")
+            is_key_tag = stripped.startswith("#EXT-X-KEY")
+            if is_key_tag:
+                k_attrs = _parse_hls_attrs(stripped)
+                cur_key_method = k_attrs.get("METHOD", "").upper() or "NONE"
+                k_uri_raw = k_attrs.get("URI", "").strip()
+                k_abs = urljoin(base_url, k_uri_raw) if k_uri_raw else ""
+                k_sig = (cur_key_method, k_abs)
+                if not seen_key_sigs or seen_key_sigs[-1] != k_sig:
+                    seen_key_sigs.append(k_sig)
+            if _URI_ATTR_RE.search(stripped):
                 is_media_pl = stripped.startswith("#EXT-X-MEDIA")
 
                 def _repl(m, _k=is_key_tag, _pl=is_media_pl):
@@ -1335,7 +1461,11 @@ def rewrite_m3u8_manifest(
         abs_seg = urljoin(base_url, stripped)
         is_pl = is_master or prev_was_stream_inf or _is_m3u8_url(abs_seg)
         prev_was_stream_inf = False
+        if encrypted_segs_out is not None and not is_pl and cur_key_method not in ("", "NONE"):
+            encrypted_segs_out.add(abs_seg)
         out_lines.append(_call_sign(abs_seg, is_key=False, is_playlist=is_pl))
+    if stats_out is not None:
+        stats_out["aes_key_rotations"] = max(0, len(seen_key_sigs) - 1)
     return "\n".join(out_lines) + "\n", False
 
 
@@ -1491,18 +1621,31 @@ class _TrackedProxyHTTPServer(ThreadingHTTPServer):
                 self._worker_threads.discard(cur)
 
     def close_listening_socket_now(self) -> None:
-        """Stop accepting immediately, signal serve_forever exit, and close listening socket."""
+        """Stop accepting immediately, wake select() (<1ms), signal serve_forever exit, and close listening socket."""
+        was_closing = self._closing.is_set()
         self._closing.set()
         try:
             self._BaseServer__shutdown_request = True
         except AttributeError:
             pass
+        if not was_closing:
+            try:
+                addr = getattr(self, "server_address", None)
+                if addr and len(addr) >= 2 and addr[1]:
+                    w = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    w.setblocking(False)
+                    try:
+                        w.connect_ex((addr[0], addr[1]))
+                    finally:
+                        w.close()
+            except OSError:
+                pass
         try:
             self.server_close()
         except OSError:
             pass
 
-    def serve_forever(self, poll_interval: float = 0.02) -> None:
+    def serve_forever(self, poll_interval: float = 0.01) -> None:
         try:
             super().serve_forever(poll_interval=poll_interval)
         except (OSError, ValueError):
@@ -1730,6 +1873,14 @@ class LocalCinemaProxy:
                 self._live_meta_keys.popitem(last=False)
 
     @staticmethod
+    def _cancel_future_quietly(fut: object) -> None:
+        try:
+            fut.cancel()
+        except (RuntimeError, AttributeError, TypeError):
+            if _log.isEnabledFor(logging.DEBUG):
+                _log.debug("cancel prefetch future skipped", exc_info=True)
+
+    @staticmethod
     def _abort_socket(sock: object | None) -> None:
         if sock is None:
             return
@@ -1742,27 +1893,24 @@ class LocalCinemaProxy:
                 socket.socket.shutdown(sock, socket.SHUT_RDWR)
             else:
                 sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError, TypeError):
+            if _log.isEnabledFor(logging.DEBUG):
+                _log.debug("abort socket shutdown skipped", exc_info=True)
         try:
             if not is_ssl:
                 sock.close()
-        except OSError:
-            pass
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError, TypeError):
+            if _log.isEnabledFor(logging.DEBUG):
+                _log.debug("abort socket close skipped", exc_info=True)
         try:
             if hasattr(sock, "fileno") and sock.fileno() != -1:
                 if is_ssl:
                     socket.socket._real_close(sock)
                 elif hasattr(sock, "_real_close"):
                     sock._real_close()
-        except OSError:
-            pass
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError, TypeError):
+            if _log.isEnabledFor(logging.DEBUG):
+                _log.debug("abort socket _real_close skipped", exc_info=True)
 
     @classmethod
     def _abort_unique_sockets(cls, socks: list[object]) -> None:
@@ -2001,10 +2149,7 @@ class LocalCinemaProxy:
             return
         with self._lock:
             if self._stopping:
-                try:
-                    fut.cancel()
-                except Exception:
-                    pass
+                self._cancel_future_quietly(fut)
                 return
             self._prefetch_futures_by_token.setdefault(token, set()).add(fut)
         add_cb = getattr(fut, "add_done_callback", None)
@@ -2019,8 +2164,9 @@ class LocalCinemaProxy:
 
             try:
                 add_cb(_cleanup)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError, TypeError):
+                if _log.isEnabledFor(logging.DEBUG):
+                    _log.debug("attach prefetch future cleanup callback failed", exc_info=True)
 
     def _pop_prefetch_resources_locked(
         self,
@@ -2080,10 +2226,7 @@ class LocalCinemaProxy:
         resps: list[object],
     ) -> None:
         for fut in futures:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         if socks:
             self._abort_unique_sockets(socks)
         for resp in resps:
@@ -2292,10 +2435,7 @@ class LocalCinemaProxy:
                     self._remux_sessions.discard(rmx)
                     remux_list.append(rmx)
         for fut in prefetch_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2346,10 +2486,7 @@ class LocalCinemaProxy:
                     self._remux_sessions.discard(rmx)
                     remux_list.append(rmx)
         for fut in prefetch_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2395,10 +2532,7 @@ class LocalCinemaProxy:
             self._remux_sessions.clear()
             self._active_remux_by_token.clear()
         for fut in prefetch_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2564,7 +2698,7 @@ class LocalCinemaProxy:
             self._server = srv
             th = threading.Thread(
                 target=srv.serve_forever,
-                kwargs={"poll_interval": 0.02},
+                kwargs={"poll_interval": 0.01},
                 name="og-cinema-proxy",
                 daemon=True,
             )
@@ -2691,10 +2825,7 @@ class LocalCinemaProxy:
         if srv is not None:
             srv.close_listening_socket_now()
         for fut in prefetch_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2764,15 +2895,20 @@ class LocalCinemaProxy:
             except (OSError, RuntimeError):
                 _log.debug("close listening socket failed during shutdown", exc_info=True)
 
-        # 2. Cancel queued prefetch futures and abort all active client/upstream sockets, responses & sessions
+        # 2. Cancel queued prefetch futures, abort active sockets/responses, and wake executor pools early
         for fut in prefetch_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
+
+        # 3. Signal all prefetch & burst pool workers to exit in parallel with session/remux cleanup
+        for p_obj in pools_to_close:
+            try:
+                p_obj.shutdown(wait=False, cancel_futures=True)
+            except (RuntimeError, OSError):
+                _log.debug("prefetch pool shutdown failed during shutdown", exc_info=True)
+
         for rmx in remux_list:
             try:
                 rmx.close()
@@ -2784,13 +2920,6 @@ class LocalCinemaProxy:
             except (OSError, requests.RequestException, RuntimeError):
                 _log.debug("close pooled http session failed during shutdown", exc_info=True)
 
-        # 3. Cancel pending futures and signal all prefetch & burst pool workers to exit
-        for p_obj in pools_to_close:
-            try:
-                p_obj.shutdown(wait=False, cancel_futures=True)
-            except (RuntimeError, OSError):
-                _log.debug("prefetch pool shutdown failed during shutdown", exc_info=True)
-
         # 4. Deterministically join all owned threads (server loop, HTTP workers, prefetch/burst pools, reapers)
         current = threading.current_thread()
         while True:
@@ -2800,33 +2929,46 @@ class LocalCinemaProxy:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 break
-            per_thread = min(0.08, max(0.005, remaining / max(1, len(alive))))
+            per_thread = min(0.015, max(0.002, remaining / max(1, len(alive))))
             for th in alive:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     break
                 th.join(timeout=min(per_thread, rem))
-            # Sweep any sockets/futures that raced right before stopping flag settled
+            # Sweep any sockets/futures/remuxes that raced right before stopping flag settled
             with self._lock:
                 extra_futs = [f for b in self._prefetch_futures_by_token.values() for f in b]
                 self._prefetch_futures_by_token.clear()
                 self._prefetch_socks_by_token.clear()
                 self._prefetch_resps_by_token.clear()
-                extra_socks = list(self._all_client_sockets) + list(self._inflight_upstream_sockets)
+                extra_socks: list[object] = (
+                    list(self._all_client_sockets)
+                    + list(self._inflight_upstream_sockets)
+                    + [s for b in self._active_client_sockets.values() for s in b]
+                    + [s for b in self._keepalive_client_sockets.values() for s in b]
+                )
                 self._all_client_sockets.clear()
+                self._active_client_sockets.clear()
+                self._keepalive_client_sockets.clear()
+                self._sock_last_token.clear()
                 self._inflight_upstream_sockets.clear()
                 self._inflight_upstream_by_token.clear()
                 extra_resps = [r for b in self._active_upstream_resps.values() for r in b]
                 self._active_upstream_resps.clear()
+                extra_remux = list(self._remux_sessions)
+                self._remux_sessions.clear()
+                self._active_remux_by_token.clear()
             for fut in extra_futs:
-                try:
-                    fut.cancel()
-                except Exception:
-                    pass
+                self._cancel_future_quietly(fut)
             if extra_socks:
                 self._abort_unique_sockets(extra_socks)
             for r in extra_resps:
                 self._abort_upstream_response(r)
+            for rmx in extra_remux:
+                try:
+                    rmx.close()
+                except (OSError, RuntimeError, ValueError):
+                    _log.debug("close raced remux session failed during shutdown", exc_info=True)
 
         with self._lock:
             self._prune_draining_locked()
@@ -2911,10 +3053,7 @@ class LocalCinemaProxy:
                 (evict_key,), bump_gen=False
             )
             for fut in ev_futs:
-                try:
-                    fut.cancel()
-                except Exception:
-                    pass
+                self._cancel_future_quietly(fut)
             evict_socks.extend(ev_psocks)
             evict_resps.extend(ev_presps)
             if evicted.root_token:
@@ -3332,10 +3471,7 @@ class LocalCinemaProxy:
                     self._inflight_upstream_sockets.discard(s)
                     inflight_socks.append(s)
         for fut in remux_futs:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+            self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -3624,6 +3760,7 @@ class LocalCinemaProxy:
                         return self._seg_proxy_url(r_obj.token, u, is_key=is_key, is_playlist=is_playlist)
 
                     ad_stats: dict[str, int | float] = {}
+                    enc_segs: set[str] = set()
                     raw_kind = _classify_hls_playlist(text)
                     do_ad_strip = bool(r_obj.ad_strip and r_obj.filter_ads and not r_obj.public_only and raw_kind == "vod")
                     rewritten, has_drm = rewrite_m3u8_manifest(
@@ -3633,9 +3770,16 @@ class LocalCinemaProxy:
                         filter_discontinuity_ads=do_ad_strip,
                         stats_out=ad_stats,
                         validate_public=r_obj.public_only,
+                        encrypted_segs_out=enc_segs,
                     )
                     if has_drm or r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                         return
+                    with self._lock:
+                        r_obj.encrypted_segments = set(enc_segs)
+                        if r_obj.root_token:
+                            root_reg = self._streams.get(r_obj.root_token)
+                            if root_reg is not None:
+                                root_reg.encrypted_segments.update(enc_segs)
                     m_map = _MAP_URI_RE.search(text)
                     if m_map:
                         map_u = urljoin(final_u, m_map.group(1).strip())
@@ -3813,9 +3957,13 @@ class LocalCinemaProxy:
                                     buf.extend(ch)
                                     if len(buf) > 8 * 1024 * 1024:
                                         return
-                            data = _strip_fake_image_ts_header(bytes(buf))
+                            raw_data = bytes(buf)
+                            if u in r_obj.encrypted_segments:
+                                data = raw_data
+                            else:
+                                data = strip_disguised_ts_prefix(raw_data)
                             seg_ctype = resp.headers.get("Content-Type") or "video/mp2t"
-                            if urlsplit(u).path.lower().endswith(".ts"):
+                            if len(data) < len(raw_data) or urlsplit(u).path.lower().endswith((".ts", ".m2ts")):
                                 seg_ctype = "video/mp2t"
                             if not r_obj.cancelled and r_obj.prefetch_gen == g:
                                 self._seg_cache.put(k, data, seg_ctype)
@@ -4220,7 +4368,7 @@ class LocalCinemaProxy:
         if not head_only:
             if is_m3u8_hint or is_key_req:
                 if is_key_req:
-                    hit = self._meta_cache.get(ckey, ttl=600.0)
+                    hit = None if reg.is_live else self._meta_cache.get(ckey, ttl=600.0)
                 elif reg.public_only or ckey in self._live_meta_keys:
                     # Live sliding-window manifests must ALWAYS revalidate upstream, never RAM.
                     hit = None
@@ -4484,6 +4632,7 @@ class LocalCinemaProxy:
                     return self._seg_proxy_url(reg.token, u, is_key=is_key, is_playlist=is_playlist)
 
                 ad_stats: dict[str, int | float] = {}
+                enc_segs: set[str] = set()
                 raw_kind = _classify_hls_playlist(text)
                 do_ad_strip = bool(reg.ad_strip and reg.filter_ads and not reg.public_only and raw_kind == "vod")
                 try:
@@ -4494,7 +4643,14 @@ class LocalCinemaProxy:
                         filter_discontinuity_ads=do_ad_strip,
                         stats_out=ad_stats,
                         validate_public=reg.public_only,
+                        encrypted_segs_out=enc_segs,
                     )
+                    with self._lock:
+                        reg.encrypted_segments = set(enc_segs)
+                        if reg.root_token:
+                            root_reg = self._streams.get(reg.root_token)
+                            if root_reg is not None:
+                                root_reg.encrypted_segments.update(enc_segs)
                     m_map = _MAP_URI_RE.search(text)
                     if m_map:
                         map_u = urljoin(base_u, m_map.group(1).strip())
@@ -4691,7 +4847,15 @@ class LocalCinemaProxy:
                         if len(key_buf) >= 4096:
                             break
                 key_bytes = bytes(key_buf[:4096])
-                self._meta_cache.put(ckey, key_bytes, "application/octet-stream")
+                cc_low = (resp.headers.get("Cache-Control") or "").lower()
+                key_no_cache = (
+                    reg.is_live
+                    or "no-store" in cc_low
+                    or "no-cache" in cc_low
+                    or "max-age=0" in cc_low
+                )
+                if len(key_bytes) == 16 and not key_no_cache:
+                    self._meta_cache.put(ckey, key_bytes, "application/octet-stream")
                 handler.send_response(200)
                 handler.send_header("Content-Type", "application/octet-stream")
                 handler.send_header("Content-Length", str(len(key_bytes)))
@@ -4799,13 +4963,27 @@ class LocalCinemaProxy:
                 handler.send_error(502, "Upstream returned HTML instead of media stream")
                 return
             stripped_delta = 0
-            if is_ts_chunk and first:
-                cleaned = _strip_fake_image_ts_header(first)
+            out_content_range = resp.headers.get("Content-Range")
+            is_range_from_start = resp.status_code == 200 or bool(
+                re.match(r"^\s*bytes\s+0-", str(out_content_range or ""), re.I)
+            )
+            if is_ts_chunk and first and is_range_from_start and target_url not in reg.encrypted_segments:
+                if not _is_untouched_media_header(first) and len(first) < _TS_MIN_PROBE_BYTES:
+                    probe_buf = bytearray(first)
+                    while len(probe_buf) < _TS_MIN_PROBE_BYTES:
+                        if reg.cancelled:
+                            handler.close_connection = True
+                            return
+                        nxt = next(it, b"")
+                        if not nxt:
+                            break
+                        probe_buf.extend(nxt)
+                    first = bytes(probe_buf)
+                cleaned = strip_disguised_ts_prefix(first)
                 stripped_delta = len(first) - len(cleaned)
                 first = cleaned
 
             status_to_send = resp.status_code
-            out_content_range = resp.headers.get("Content-Range")
             if stripped_delta > 0 and status_to_send == 206:
                 m_cr = re.match(
                     r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$",

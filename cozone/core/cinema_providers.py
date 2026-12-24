@@ -150,6 +150,56 @@ _HEALTH_LOADED = False
 _HEALTH_LAST_SAVE = 0.0
 _CIRCUIT_FAIL_THRESHOLD = 3
 _CIRCUIT_COOLDOWN_SEC = 600.0
+_MALFORMED_COOLDOWN_SEC = 180.0
+_HTML_ERROR_PREFIXES: tuple[str, ...] = (
+    "<!doctype",
+    "<html",
+    "<head",
+    "<body",
+    "<script",
+    "<title",
+    "<?xml",
+    "<br",
+    "<b>",
+)
+
+
+class MalformedUpstreamError(RuntimeError):
+    """Raised when an upstream VOD source returns malformed HTML/JSON/XML instead of valid MacCMS VOD data."""
+
+
+def validate_maccms_json_payload(raw_text: str, *, content_type: str = "") -> dict[str, Any]:
+    """Validate that *raw_text* is a genuine MacCMS v10 JSON VOD payload rather than an HTML/error page."""
+    stripped = str(raw_text or "").lstrip("\ufeff \t\r\n")
+    if not stripped:
+        raise MalformedUpstreamError("片源返回空响应")
+    head_low = stripped[:256].lower()
+    ctype_low = str(content_type or "").lower()
+    if head_low.startswith(_HTML_ERROR_PREFIXES) or (
+        stripped.startswith("<") and ("html" in ctype_low or "</" in stripped[:512])
+    ):
+        raise MalformedUpstreamError("片源返回 HTML 页面而非 MacCMS JSON")
+    try:
+        data = json.loads(stripped)
+    except ValueError as exc:
+        raise MalformedUpstreamError("片源未返回标准 JSON") from exc
+    if not isinstance(data, dict):
+        raise MalformedUpstreamError("片源 JSON 根节点非对象")
+    vod_list = data.get("list")
+    if not isinstance(vod_list, list):
+        raise MalformedUpstreamError("片源 JSON 缺少标准 MacCMS list 字段")
+    if vod_list:
+        has_vod_entry = any(
+            isinstance(row, dict) and ("vod_name" in row or "vod_id" in row)
+            for row in vod_list
+        )
+        if not has_vod_entry:
+            raise MalformedUpstreamError("片源 JSON 缺少有效 MacCMS VOD 字段")
+    else:
+        raw_code = data.get("code")
+        if isinstance(raw_code, int) and raw_code >= 400:
+            raise MalformedUpstreamError(f"片源返回异常状态码 {raw_code}")
+    return data
 
 
 _MACCMS_VOD_KINDS: tuple[str, ...] = ("maccms_json", "maccms_xml")
@@ -297,6 +347,7 @@ def _load_disk_source_health() -> None:
                     "ok_cnt": max(0.0, float(entry.get("ok_cnt") or 0.0)),
                     "fail_cnt": max(0.0, float(entry.get("fail_cnt") or 0.0)),
                     "consec_fail": 0.0,  # Always give sources a fresh chance after app restart
+                    "malformed_fail": max(0.0, float(entry.get("malformed_fail") or 0.0)),
                     "cooldown_until": 0.0,
                 }
         except Exception:
@@ -317,6 +368,7 @@ def _save_disk_source_health(*, force: bool = False) -> None:
                     "ewma_ms": round(st.get("ewma_ms", 600.0), 1),
                     "ok_cnt": int(st.get("ok_cnt", 0.0)),
                     "fail_cnt": int(st.get("fail_cnt", 0.0)),
+                    "malformed_fail": int(st.get("malformed_fail", 0.0)),
                     "updated_at": now_wall,
                 }
                 for sid, st in _SOURCE_HEALTH.items()
@@ -332,8 +384,18 @@ def _save_disk_source_health(*, force: bool = False) -> None:
         pass
 
 
-def record_source_health(source_id: str, *, ok: bool, latency_ms: int = 0) -> None:
-    """Update EWMA latency & circuit-breaker state for a cinema source node."""
+def record_source_health(
+    source_id: str,
+    *,
+    ok: bool,
+    latency_ms: int = 0,
+    malformed: bool = False,
+) -> None:
+    """Update EWMA latency & circuit-breaker state for a cinema source node.
+
+    When ``ok=False`` and ``malformed=True`` (upstream returned HTML/error/non-MacCMS JSON/XML),
+    immediately applies fast-failure demotion and cooldown so Wave-1 drops the broken source on the first hit.
+    """
     _load_disk_source_health()
     sid = str(source_id or "").strip()
     if not sid:
@@ -342,20 +404,36 @@ def record_source_health(source_id: str, *, ok: bool, latency_ms: int = 0) -> No
     with _HEALTH_LOCK:
         st = _SOURCE_HEALTH.setdefault(
             sid,
-            {"ewma_ms": 600.0, "ok_cnt": 0.0, "fail_cnt": 0.0, "consec_fail": 0.0, "cooldown_until": 0.0},
+            {
+                "ewma_ms": 600.0,
+                "ok_cnt": 0.0,
+                "fail_cnt": 0.0,
+                "consec_fail": 0.0,
+                "malformed_fail": 0.0,
+                "cooldown_until": 0.0,
+            },
         )
         if ok:
             ms = max(20.0, min(15_000.0, float(latency_ms or 500)))
-            st["ewma_ms"] = ms if st["ok_cnt"] == 0 else (st["ewma_ms"] * 0.65 + ms * 0.35)
+            was_demoted = st.get("malformed_fail", 0.0) > 0.0 or st.get("cooldown_until", 0.0) > now
+            st["ewma_ms"] = ms if (st["ok_cnt"] == 0 or was_demoted) else (st["ewma_ms"] * 0.65 + ms * 0.35)
             st["ok_cnt"] += 1.0
             st["consec_fail"] = 0.0
+            st["malformed_fail"] = 0.0
             st["cooldown_until"] = 0.0
         else:
             st["fail_cnt"] += 1.0
-            st["consec_fail"] += 1.0
-            st["ewma_ms"] = min(15_000.0, st["ewma_ms"] * 1.35 + 400.0)
-            if st["consec_fail"] >= _CIRCUIT_FAIL_THRESHOLD:
-                st["cooldown_until"] = now + _CIRCUIT_COOLDOWN_SEC
+            if malformed:
+                st["malformed_fail"] = st.get("malformed_fail", 0.0) + 1.0
+                st["consec_fail"] += 2.0
+                st["ewma_ms"] = min(15_000.0, max(st["ewma_ms"] * 1.8 + 1200.0, 2500.0))
+                cd = _CIRCUIT_COOLDOWN_SEC if st["consec_fail"] >= _CIRCUIT_FAIL_THRESHOLD else _MALFORMED_COOLDOWN_SEC
+                st["cooldown_until"] = max(st.get("cooldown_until", 0.0), now + cd)
+            else:
+                st["consec_fail"] += 1.0
+                st["ewma_ms"] = min(15_000.0, st["ewma_ms"] * 1.35 + 400.0)
+                if st["consec_fail"] >= _CIRCUIT_FAIL_THRESHOLD:
+                    st["cooldown_until"] = now + _CIRCUIT_COOLDOWN_SEC
     _router_record_health(sid, ok=ok, latency_ms=int(latency_ms or 0))
     _save_disk_source_health()
 
@@ -417,16 +495,17 @@ def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource
             return (1, score, orig_idx)
         ok_cnt = st.get("ok_cnt", 0.0)
         fail_cnt = st.get("fail_cnt", 0.0)
+        malformed_fail = st.get("malformed_fail", 0.0)
         if st.get("cooldown_until", 0.0) > now:
             bucket = 3
-        elif ok_cnt <= 0.0 and fail_cnt > 0.0:
-            # Fast failover: a node that failed without any proven success yields to healthy built-in peers
+        elif malformed_fail > 0.0 or (ok_cnt <= 0.0 and fail_cnt > 0.0):
+            # Fast failover: a node returning malformed payloads or failing without proven success yields to healthy peers
             bucket = 2
         else:
             bucket = 0
         total = ok_cnt + fail_cnt
         fail_ratio = (fail_cnt / total) if total > 0 else 0.0
-        score_ms = st.get("ewma_ms", 700.0) + fail_ratio * 2500.0
+        score_ms = st.get("ewma_ms", 700.0) + fail_ratio * 2500.0 + malformed_fail * 2000.0
         return (bucket, score_ms, orig_idx)
 
     return [s for _i, s in sorted(enumerate(src_list), key=_key)]
@@ -453,8 +532,9 @@ def partition_search_waves(
         st = snap.get(src.id)
         in_cooldown = bool(st and st.get("cooldown_until", 0.0) > now)
         unproven_fail = bool(st and st.get("ok_cnt", 0.0) <= 0.0 and st.get("fail_cnt", 0.0) > 0.0)
+        malformed_demoted = bool(st and st.get("malformed_fail", 0.0) > 0.0)
         eff_ms = effective_source_latency_ms(src.id, default_ms=950)
-        if len(wave1) < cap and not in_cooldown and not unproven_fail and eff_ms < fast_threshold_ms:
+        if len(wave1) < cap and not in_cooldown and not unproven_fail and not malformed_demoted and eff_ms < fast_threshold_ms:
             wave1.append(src)
         else:
             wave2.append(src)
@@ -1165,18 +1245,26 @@ class MacCmsSiteAdapter(CinemaSiteAdapter):
                         mark_search_unsupported(self.source.id)
                         return [], cats
                     raise RuntimeError(f"片源返回 HTTP {r.status_code}")
+                if r.status_code >= 400:
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
                 raw = _read_bounded(r)
-                txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+                ctype = r.headers.get("Content-Type", "")
+                txt = decode_html_bytes(raw, ctype, r.encoding)
             finally:
                 r.close()
             if kw_clean and any(hint in txt[:120] for hint in _SEARCH_DISABLED_HINTS):
                 mark_search_unsupported(self.source.id)
                 return [], cats
-            try:
-                data = json.loads(txt)
-            except ValueError as exc:
-                raise RuntimeError("片源未返回标准 JSON") from exc
+            data = validate_maccms_json_payload(txt, content_type=ctype)
             record_source_health(self.source.id, ok=True, latency_ms=int((time.monotonic() - t0) * 1000))
+        except MalformedUpstreamError:
+            record_source_health(
+                self.source.id,
+                ok=False,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                malformed=True,
+            )
+            raise
         except Exception:
             record_source_health(self.source.id, ok=False, latency_ms=int((time.monotonic() - t0) * 1000))
             raise
@@ -1199,12 +1287,26 @@ class MacCmsSiteAdapter(CinemaSiteAdapter):
             return item
         _check_stop(stop)
         sess, hdrs, _close = _make_session(self.source, proxy=proxy)
-        r = sess.get(_maccms_url(self.source.endpoint, {"ac": "detail", "ids": item.vod_id}), headers=hdrs, timeout=timeout, stream=True)
+        t0 = time.monotonic()
         try:
-            raw = _read_bounded(r)
-            data = json.loads(decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding))
-        finally:
-            r.close()
+            r = sess.get(_maccms_url(self.source.endpoint, {"ac": "detail", "ids": item.vod_id}), headers=hdrs, timeout=timeout, stream=True)
+            try:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
+                raw = _read_bounded(r)
+                ctype = r.headers.get("Content-Type", "")
+                txt = decode_html_bytes(raw, ctype, r.encoding)
+            finally:
+                r.close()
+            data = validate_maccms_json_payload(txt, content_type=ctype)
+        except MalformedUpstreamError:
+            record_source_health(
+                self.source.id,
+                ok=False,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                malformed=True,
+            )
+            raise
         rows = data.get("list") or ()
         if rows:
             parsed = _maccms_item_from_dict(rows[0], self.source)
@@ -1369,6 +1471,8 @@ class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
                         mark_search_unsupported(self.source.id)
                         return [], cats
                     raise RuntimeError(f"片源返回 HTTP {r.status_code}")
+                if r.status_code >= 400:
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
                 raw = _read_bounded(r)
                 txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
             finally:
@@ -1384,6 +1488,8 @@ class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
                 alt_params = {**params, "ac": "videolist"}
                 r_alt = sess.get(_maccms_url(self.source.endpoint, alt_params), headers=hdrs, timeout=timeout, stream=True)
                 try:
+                    if r_alt.status_code >= 400:
+                        raise RuntimeError(f"片源返回 HTTP {r_alt.status_code}")
                     raw_alt = _read_bounded(r_alt)
                     txt_alt = decode_html_bytes(raw_alt, r_alt.headers.get("Content-Type", ""), r_alt.encoding)
                 finally:
@@ -1394,6 +1500,14 @@ class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
                 if not cats and alt_cats:
                     cats = alt_cats
             record_source_health(self.source.id, ok=True, latency_ms=int((time.monotonic() - t0) * 1000))
+        except ValueError:
+            record_source_health(
+                self.source.id,
+                ok=False,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                malformed=True,
+            )
+            raise
         except Exception:
             record_source_health(self.source.id, ok=False, latency_ms=int((time.monotonic() - t0) * 1000))
             raise
@@ -1411,6 +1525,7 @@ class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
             return item
         _check_stop(stop)
         sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        t0 = time.monotonic()
         for ac_mode in ("detail", "videolist"):
             r = sess.get(
                 _maccms_url(self.source.endpoint, {"ac": ac_mode, "ids": item.vod_id}),
@@ -1419,11 +1534,22 @@ class MacCmsXmlSiteAdapter(CinemaSiteAdapter):
                 stream=True,
             )
             try:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
                 raw = _read_bounded(r)
                 txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
             finally:
                 r.close()
-            rows, _cats = parse_maccms_xml(txt, self.source)
+            try:
+                rows, _cats = parse_maccms_xml(txt, self.source)
+            except ValueError:
+                record_source_health(
+                    self.source.id,
+                    ok=False,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    malformed=True,
+                )
+                raise
             if rows and rows[0].playable:
                 return rows[0]
             if rows and ac_mode == "videolist":
