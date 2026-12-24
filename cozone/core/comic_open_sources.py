@@ -18,9 +18,11 @@ Security invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 import base64
 from dataclasses import dataclass
 import html
+import ipaddress
 import json
 import re
 import threading
@@ -63,6 +65,12 @@ MAX_PAGE_IMAGE_BYTES = min(32 << 20, MAX_IMAGE_BYTES)
 PAGE_SIZE = 24
 CHAPTER_PAGE_SIZE = 100
 MAX_REDIRECTS = 3
+PAGE_CDN_MAX_ATTEMPTS = 3
+PAGE_CDN_SLOW_TIMEOUT_S = 15.0
+PAGE_CDN_TOTAL_BUDGET_S = 45.0
+PAGE_CDN_RETRY_BACKOFF_S: tuple[float, ...] = (0.25, 0.60)
+PAGE_CDN_MAX_MIRRORS = 4
+SLOW_CDN_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _IA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
@@ -70,6 +78,8 @@ _PC_EP_RE = re.compile(r"^ep([0-9]{1,3})_([A-Za-z0-9_-]{1,120})$")
 _PC_HTML_EP_RE = re.compile(r"\b(ep[0-9]{1,3}_[A-Za-z0-9_-]{1,120})\b")
 _IMG_SRC_RE = re.compile(r"""<img\b[^>]*?\bsrc=["']([^"']+)["']""", re.IGNORECASE)
 _XML_UNSAFE_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)$")
+_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
 
 
@@ -105,8 +115,29 @@ def _decode_token(token: str) -> str:
         raise ComicError("编号无效", "missing") from exc
 
 
-def validate_public_comic_url(url: str, *, allow_http: bool = False) -> str:
-    """Validate syntax, scheme, and literal public-IP SSRF rules before any HTTP dispatch."""
+def _is_noncanonical_numeric_host(host: str) -> bool:
+    """Detect obfuscated IPv4 notations (decimal/hex/octal/shorthand) that bypass literal IP parsers."""
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4:
+        return False
+    if not all(_OBFUSCATED_IPV4_PART_RE.fullmatch(p) for p in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    # Canonical IPv4 has no leading zero (except '0') and no hex prefix.
+    for p in parts:
+        if p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")):
+            return True
+    return False
+
+
+def validate_public_comic_url(
+    url: str,
+    *,
+    allow_http: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Validate syntax, scheme, obfuscated IPv4, internal TLDs, and public-IP SSRF rules before HTTP dispatch."""
     text = str(url or "").strip()
     if not text:
         raise ComicError("地址为空，未连接", "unsafe")
@@ -116,11 +147,66 @@ def validate_public_comic_url(url: str, *, allow_http: bool = False) -> str:
         raise ComicError("地址协议不安全，未连接", "unsafe")
     if scheme == "http" and not allow_http:
         raise ComicError("该来源仅允许 HTTPS 公网连接", "unsafe")
+    raw_host = (parts.hostname or "").rstrip(".").lower()
+    if not raw_host:
+        raise ComicError("地址不是安全的公网地址，未连接", "unsafe")
     try:
-        checked = live_catalog.validate_public_http_url(text, resolve_dns=False)
+        literal_ip = ipaddress.ip_address(raw_host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is None:
+        if _is_noncanonical_numeric_host(raw_host):
+            raise ComicError("地址不是安全的公网地址，未连接", "unsafe")
+        if "." not in raw_host or raw_host == "localhost" or raw_host.endswith(_INTERNAL_SUFFIXES):
+            raise ComicError("地址不是安全的公网地址，未连接", "unsafe")
+    try:
+        checked = live_catalog.validate_public_http_url(text, resolve_dns=resolve_dns)
     except (live_catalog.PublicHTTPURLError, ValueError) as exc:
         raise ComicError("地址不是安全的公网地址，未连接", "unsafe") from exc
     return checked
+
+
+def resolve_safe_mirror_urls(
+    primary_url: str,
+    mirrors: Sequence[str] = (),
+    *,
+    allow_http: bool = False,
+    allowed_hosts: frozenset[str] | None = None,
+    resolve_dns: bool = False,
+    max_mirrors: int = PAGE_CDN_MAX_MIRRORS,
+) -> tuple[list[str], ComicError | None]:
+    """SSRF-validate primary URL and bounded mirror candidates without making any network requests.
+
+    Primary SSRF violations raise immediately; unsafe mirrors are excluded and reported in the
+    returned ``unsafe_mirror_error`` so callers never dial private/loopback/metadata mirrors.
+    """
+    checked_primary = validate_public_comic_url(primary_url, allow_http=allow_http, resolve_dns=resolve_dns)
+    if allowed_hosts is not None:
+        p_host = (urlsplit(checked_primary).hostname or "").lower()
+        if p_host not in allowed_hosts:
+            raise ComicError("图片域名不在安全白名单内", "unsafe")
+    cap = max(1, int(max_mirrors))
+    candidates: list[str] = [checked_primary]
+    unsafe_err: ComicError | None = None
+    for raw in mirrors:
+        if len(candidates) >= cap:
+            break
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            checked = validate_public_comic_url(text, allow_http=allow_http, resolve_dns=resolve_dns)
+            if allowed_hosts is not None:
+                m_host = (urlsplit(checked).hostname or "").lower()
+                if m_host not in allowed_hosts:
+                    raise ComicError("备用镜像域名不在安全白名单内", "unsafe")
+        except ComicError as exc:
+            if unsafe_err is None:
+                unsafe_err = exc
+            continue
+        if checked not in candidates:
+            candidates.append(checked)
+    return candidates, unsafe_err
 
 
 class PublicComicHttp:
@@ -182,7 +268,8 @@ class PublicComicHttp:
             headers["Referer"] = referer
         if body is not None:
             headers["Content-Type"] = "application/json"
-        deadline = time.monotonic() + max(1.0, float(timeout))
+        eff_timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + eff_timeout
         stop_if(cancel)
         try:
             resp = self._get_session().request(
@@ -190,7 +277,7 @@ class PublicComicHttp:
                 checked_url,
                 headers=headers,
                 data=body,
-                timeout=(8, 12),
+                timeout=(min(8.0, eff_timeout), min(12.0, eff_timeout)),
                 stream=True,
                 allow_redirects=False,
             )
@@ -318,10 +405,12 @@ class _OpenHttpMixin:
         referer: str = "",
         accept: str = "*/*",
         pace: bool = True,
+        max_attempts: int | None = None,
+        resolve_dns: bool = False,
     ) -> tuple[int, dict[str, str], bytes, str]:
-        cur_url = validate_public_comic_url(url, allow_http=self.allow_http)
+        cur_url = validate_public_comic_url(url, allow_http=self.allow_http, resolve_dns=resolve_dns)
+        attempts = max(1, int(max_attempts)) if max_attempts is not None else (1 + self.max_retries)
         for _hop in range(MAX_REDIRECTS + 1):
-            attempts = 1 + self.max_retries
             status = 0
             headers: dict[str, str] = {}
             body = b""
@@ -342,7 +431,8 @@ class _OpenHttpMixin:
                     )
                 except ComicError as exc:
                     if exc.kind == "network" and attempt + 1 < attempts:
-                        self._sleep_cancel(0.35 * (attempt + 1), cancel)
+                        backoff = PAGE_CDN_RETRY_BACKOFF_S[min(attempt, len(PAGE_CDN_RETRY_BACKOFF_S) - 1)]
+                        self._sleep_cancel(backoff, cancel)
                         continue
                     raise
                 if status == 429:
@@ -352,8 +442,9 @@ class _OpenHttpMixin:
                         continue
                     self._block(min(1800.0, max(10.0, 60.0 if wait is None else wait)))
                     self._check_block()
-                if status in TRANSIENT_STATUSES and attempt + 1 < attempts:
-                    self._sleep_cancel(0.4 * (attempt + 1), cancel)
+                if status in SLOW_CDN_RETRY_STATUSES and attempt + 1 < attempts:
+                    backoff = PAGE_CDN_RETRY_BACKOFF_S[min(attempt, len(PAGE_CDN_RETRY_BACKOFF_S) - 1)]
+                    self._sleep_cancel(backoff, cancel)
                     continue
                 break
             if status in _REDIRECT_STATUSES:
@@ -361,7 +452,7 @@ class _OpenHttpMixin:
                 if not loc:
                     raise ComicError(f"{self.title} 重定向地址缺失", "network")
                 next_url = urljoin(cur_url, loc)
-                cur_url = validate_public_comic_url(next_url, allow_http=self.allow_http)
+                cur_url = validate_public_comic_url(next_url, allow_http=self.allow_http, resolve_dns=resolve_dns)
                 continue
             return status, headers, body, cur_url
         raise ComicError(f"{self.title} 重定向次数过多，已停止连接", "unsafe")
@@ -385,7 +476,7 @@ class _OpenHttpMixin:
         except (ValueError, RecursionError) as exc:
             raise ComicError(f"{self.title} 返回了无法识别的数据", "network") from exc
 
-    def _fetch_checked_image(
+    def _fetch_single_checked_image(
         self,
         url: str,
         cancel: Cancel | None,
@@ -394,15 +485,20 @@ class _OpenHttpMixin:
         referer: str = "",
         pace: bool = False,
         missing_text: str = "找不到这一页",
+        timeout: float = PAGE_CDN_SLOW_TIMEOUT_S,
+        max_attempts: int | None = None,
+        resolve_dns: bool = False,
     ) -> bytes:
         status, headers, body, _final = self._request(
             url,
             max_bytes=max_bytes,
             cancel=cancel,
-            timeout=45.0,
+            timeout=timeout,
             referer=referer,
             accept="image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
             pace=pace,
+            max_attempts=max_attempts,
+            resolve_dns=resolve_dns,
         )
         if status == 404:
             raise ComicError(missing_text, "missing")
@@ -420,6 +516,106 @@ class _OpenHttpMixin:
             raise ComicError("远端返回了网页而非图片", "unsupported")
         check_image(body)
         return body
+
+    def _fetch_checked_image_with_fallback(
+        self,
+        urls: Sequence[str],
+        cancel: Cancel | None,
+        *,
+        max_bytes: int = MAX_PAGE_IMAGE_BYTES,
+        referer: str = "",
+        pace: bool = False,
+        missing_text: str = "找不到这一页",
+        per_attempt_timeout: float = PAGE_CDN_SLOW_TIMEOUT_S,
+        total_budget_s: float = PAGE_CDN_TOTAL_BUDGET_S,
+        max_attempts_per_url: int | None = None,
+        allowed_hosts: frozenset[str] | None = None,
+        resolve_dns: bool = False,
+    ) -> bytes:
+        """Fetch an image with bounded slow-CDN retries and SSRF-validated mirror fallback."""
+        if not urls:
+            raise ComicError(missing_text, "missing")
+        candidates, unsafe_mirror_err = resolve_safe_mirror_urls(
+            urls[0],
+            urls[1:],
+            allow_http=self.allow_http,
+            allowed_hosts=allowed_hosts,
+            resolve_dns=resolve_dns,
+            max_mirrors=PAGE_CDN_MAX_MIRRORS,
+        )
+        eff_attempts = min(
+            PAGE_CDN_MAX_ATTEMPTS,
+            max(1, int(max_attempts_per_url)) if max_attempts_per_url is not None else (1 + self.max_retries),
+        )
+        deadline = self._clock() + max(1.0, float(total_budget_s))
+        last_err: ComicError | None = None
+        for idx, cand_url in enumerate(candidates):
+            stop_if(cancel)
+            remaining = deadline - self._clock()
+            if remaining <= 0.0:
+                last_err = ComicError("网络响应超时，可重试", "network")
+                break
+            attempt_timeout = min(max(1.0, float(per_attempt_timeout)), max(1.0, remaining))
+            try:
+                return self._fetch_single_checked_image(
+                    cand_url,
+                    cancel,
+                    max_bytes=max_bytes,
+                    referer=referer,
+                    pace=pace,
+                    missing_text=missing_text,
+                    timeout=attempt_timeout,
+                    max_attempts=eff_attempts,
+                    resolve_dns=resolve_dns,
+                )
+            except ComicError as exc:
+                if exc.kind in ("cancelled", "too_large"):
+                    raise
+                if exc.kind == "unsafe":
+                    if idx == 0:
+                        raise
+                    if unsafe_mirror_err is None:
+                        unsafe_mirror_err = exc
+                    continue
+                last_err = exc
+                if idx + 1 < len(candidates):
+                    left = deadline - self._clock()
+                    if left <= 0.0:
+                        break
+                    self._sleep_cancel(min(0.15, left), cancel)
+        if unsafe_mirror_err is not None:
+            raise unsafe_mirror_err
+        raise last_err or ComicError("图片暂时取不到，可重试", "network")
+
+    def _fetch_checked_image(
+        self,
+        url: str,
+        cancel: Cancel | None,
+        *,
+        max_bytes: int = MAX_PAGE_IMAGE_BYTES,
+        referer: str = "",
+        pace: bool = False,
+        missing_text: str = "找不到这一页",
+        mirrors: Sequence[str] = (),
+        allowed_hosts: frozenset[str] | None = None,
+        per_attempt_timeout: float = PAGE_CDN_SLOW_TIMEOUT_S,
+        total_budget_s: float = PAGE_CDN_TOTAL_BUDGET_S,
+        max_attempts_per_url: int | None = None,
+        resolve_dns: bool = False,
+    ) -> bytes:
+        return self._fetch_checked_image_with_fallback(
+            (url, *mirrors),
+            cancel,
+            max_bytes=max_bytes,
+            referer=referer,
+            pace=pace,
+            missing_text=missing_text,
+            per_attempt_timeout=per_attempt_timeout,
+            total_budget_s=total_budget_s,
+            max_attempts_per_url=max_attempts_per_url,
+            allowed_hosts=allowed_hosts,
+            resolve_dns=resolve_dns,
+        )
 
 
 # =========================================================================== 1. MangaDex 中文专栏 (mangadex_zh)
@@ -499,6 +695,43 @@ class MangaDexZhSource(MangaDexSource):
     def chapters(self, comic_id: str, page: int, cancel: Cancel) -> ChapterPage:
         self.languages = tuple(self._browse_languages())
         return super().chapters(comic_id, page, cancel)
+
+    def read(self, page: PageRef, cancel: Cancel) -> bytes:
+        """Bounded slow-CDN retry with fresh at-home node and official uploads mirror fallback."""
+        server = self._server(page.chapter_id, cancel)
+        tried_urls: set[str] = set()
+        last_err: ComicError | None = None
+        for attempt in range(PAGE_CDN_MAX_ATTEMPTS):
+            stop_if(cancel)
+            if page.name not in server[2]:
+                raise ComicError("找不到这一页", "missing")
+            quality_path = server[4] if len(server) > 4 else "data"
+            base = validate_public_comic_url(server[0], allow_http=False).rstrip("/")
+            cand_url = f"{base}/{quality_path}/{server[1]}/{page.name}"
+            if cand_url in tried_urls and base != "https://uploads.mangadex.org":
+                cand_url = f"https://uploads.mangadex.org/{quality_path}/{server[1]}/{page.name}"
+            tried_urls.add(cand_url)
+            try:
+                return self._picture(cand_url, cancel)
+            except ComicError as exc:
+                if exc.kind in ("cancelled", "limited", "unsafe", "too_large", "unsupported"):
+                    raise
+                last_err = exc
+                if attempt + 1 >= PAGE_CDN_MAX_ATTEMPTS:
+                    break
+                backoff = PAGE_CDN_RETRY_BACKOFF_S[min(attempt, len(PAGE_CDN_RETRY_BACKOFF_S) - 1)]
+                self._sleep_cancel(backoff, cancel)
+                if attempt == 0:
+                    try:
+                        server = self._server(page.chapter_id, cancel, fresh=True)
+                    except ComicError as srv_err:
+                        if srv_err.kind in ("cancelled", "limited", "unsafe"):
+                            raise
+                        # Fall through to official uploads mirror on next attempt
+                        server = ("https://uploads.mangadex.org", server[1], server[2], server[3], quality_path)
+                else:
+                    server = ("https://uploads.mangadex.org", server[1], server[2], server[3], quality_path)
+        raise last_err or ComicError("这页暂时取不到，可重试", "network")
 
 
 # =========================================================================== 2 & 3. Internet Archive Manga & Comics
@@ -829,15 +1062,41 @@ class _ArchiveBaseSource(_OpenHttpMixin):
         urls = self._resolve_chapter_urls(chapter_id, cancel)
         return [PageRef(chapter_id, idx, f"p{idx + 1:04d}.jpg") for idx in range(len(urls))]
 
+    def _page_mirror_urls(self, chapter_id: str, primary_url: str, page_index: int) -> list[str]:
+        mirrors: list[str] = []
+        if "/full/1400,/0/default.jpg" in primary_url:
+            mirrors.append(primary_url.replace("/full/1400,/0/default.jpg", "/full/1000,/0/default.jpg"))
+        if "_w1400.jpg" in primary_url:
+            mirrors.append(primary_url.replace("_w1400.jpg", "_w1000.jpg"))
+        if "::vol::" in chapter_id:
+            raw_ident, stem = chapter_id.split("::vol::", 1)
+            ident = _archive_id(raw_ident)
+            if stem.strip() and ".." not in stem:
+                br_url = f"{self.DOWNLOAD_BASE}/{ident}/{quote(stem.strip(), safe='')}.zip/page/n{page_index}_w1200.jpg"
+                if br_url != primary_url:
+                    mirrors.append(br_url)
+        else:
+            try:
+                ident = _archive_id(chapter_id)
+                br_url = f"{self.DOWNLOAD_BASE}/{ident}/page/n{page_index}_w1200.jpg"
+                if br_url != primary_url:
+                    mirrors.append(br_url)
+            except ComicError:
+                pass
+        return mirrors
+
     def read(self, page: PageRef, cancel: Cancel) -> bytes:
         urls = self._resolve_chapter_urls(page.chapter_id, cancel)
         if not 0 <= page.index < len(urls):
             raise ComicError("找不到这一页", "missing")
+        primary = urls[page.index]
+        mirrors = self._page_mirror_urls(page.chapter_id, primary, page.index)
         return self._fetch_checked_image(
-            urls[page.index],
+            primary,
             cancel,
             referer="https://archive.org/",
             pace=False,
+            mirrors=mirrors,
         )
 
     def cover(self, url: str, cancel: Cancel) -> bytes:
@@ -948,6 +1207,7 @@ class PepperCarrotSource(_OpenHttpMixin):
     SITE = "https://www.peppercarrot.com"
     EPISODES_JSON = f"{SITE}/0_sources/episodes.json"
     SOURCES_BASE = f"{SITE}/0_sources"
+    ALLOWED_IMG_HOSTS = frozenset({"www.peppercarrot.com", "peppercarrot.com"})
 
     def __init__(self, proxy_getter: Callable[[], str | None] = lambda: None, **kwargs) -> None:
         super().__init__(proxy_getter, **kwargs)
@@ -1197,11 +1457,30 @@ class PepperCarrotSource(_OpenHttpMixin):
         urls = self._episode_page_urls(chapter_id, cancel)
         return [PageRef(chapter_id, idx, f"P{idx + 1:02d}.jpg") for idx in range(len(urls))]
 
+    def _page_mirror_urls(self, primary_url: str) -> list[str]:
+        mirrors: list[str] = []
+        if "/low-res/" in primary_url:
+            mirrors.append(primary_url.replace("/low-res/", "/hi-res/", 1))
+            parts = primary_url.rsplit("/low-res/", 1)
+            if len(parts) == 2 and "_" in parts[1]:
+                lang_prefix, rest = parts[1].split("_", 1)
+                if lang_prefix != "en":
+                    mirrors.append(f"{parts[0]}/low-res/en_{rest}")
+        return mirrors
+
     def read(self, page: PageRef, cancel: Cancel) -> bytes:
         urls = self._episode_page_urls(page.chapter_id, cancel)
         if not 0 <= page.index < len(urls):
             raise ComicError("找不到这一页", "missing")
-        return self._fetch_checked_image(urls[page.index], cancel, referer=f"{self.SITE}/", pace=False)
+        primary = urls[page.index]
+        return self._fetch_checked_image(
+            primary,
+            cancel,
+            referer=f"{self.SITE}/",
+            pace=False,
+            mirrors=self._page_mirror_urls(primary),
+            allowed_hosts=self.ALLOWED_IMG_HOSTS,
+        )
 
     def cover(self, url: str, cancel: Cancel) -> bytes:
         checked = validate_public_comic_url(url, allow_http=False)
@@ -1525,7 +1804,13 @@ class XkcdSource(_OpenHttpMixin):
             raise ComicError("找不到这一页", "missing")
         info = self._fetch_issue(nums[page.index], cancel)
         img_url = self._validated_img_url(info)
-        return self._fetch_checked_image(img_url, cancel, referer=f"{self.SITE}/", pace=False)
+        return self._fetch_checked_image(
+            img_url,
+            cancel,
+            referer=f"{self.SITE}/",
+            pace=False,
+            allowed_hosts=self.ALLOWED_IMG_HOSTS,
+        )
 
     def cover(self, url: str, cancel: Cancel) -> bytes:
         checked = validate_public_comic_url(url, allow_http=False)
@@ -1579,6 +1864,7 @@ class WikimediaComicsSource(_OpenHttpMixin):
         super().__init__(proxy_getter, **kwargs)
         self.category = "pd_comics"
         self._pages_cache: OrderedDict[str, list[str]] = OrderedDict()
+        self._page_mirrors_cache: OrderedDict[str, dict[str, list[str]]] = OrderedDict()
 
     @classmethod
     def page_url(cls, comic_id: str) -> str:
@@ -1617,7 +1903,12 @@ class WikimediaComicsSource(_OpenHttpMixin):
             return ""
         info = infos[0]
         mime = str(info.get("mime") or "").lower()
-        cand = str((info.get("thumburl") if thumb else "") or info.get("thumburl") or info.get("url") or "").strip()
+        cand = str(
+            (info.get("thumburl") or info.get("url"))
+            if thumb
+            else (info.get("url") or info.get("thumburl"))
+            or ""
+        ).strip()
         if not cand:
             return ""
         # Rasterized thumbs for PDF/DjVu/TIFF are PNG/JPEG even when source mime is application/pdf or image/vnd.djvu
@@ -1745,6 +2036,7 @@ class WikimediaComicsSource(_OpenHttpMixin):
             return cached
 
         urls: list[str] = []
+        mirrors_by_url: dict[str, list[str]] = {}
         if kind == "file":
             data = self._mw_api(
                 [
@@ -1763,6 +2055,9 @@ class WikimediaComicsSource(_OpenHttpMixin):
                         u = self._extract_image_url(row, thumb=True)
                         if u:
                             urls.append(u)
+                            full_u = self._extract_image_url(row, thumb=False)
+                            if full_u and full_u != u:
+                                mirrors_by_url[u] = [full_u]
         else:
             data = self._mw_api(
                 [
@@ -1787,6 +2082,9 @@ class WikimediaComicsSource(_OpenHttpMixin):
                     u = self._extract_image_url(row, thumb=True)
                     if u and u not in urls:
                         urls.append(u)
+                        full_u = self._extract_image_url(row, thumb=False)
+                        if full_u and full_u != u:
+                            mirrors_by_url[u] = [full_u]
 
         if not urls:
             raise ComicError("该公版图册内没有可直接显示的位图页面", "external")
@@ -1795,8 +2093,12 @@ class WikimediaComicsSource(_OpenHttpMixin):
         with self._lock:
             self._pages_cache[norm_id] = urls
             self._pages_cache.move_to_end(norm_id)
+            self._page_mirrors_cache[norm_id] = mirrors_by_url
+            self._page_mirrors_cache.move_to_end(norm_id)
             while len(self._pages_cache) > 24:
                 self._pages_cache.popitem(last=False)
+            while len(self._page_mirrors_cache) > 24:
+                self._page_mirrors_cache.popitem(last=False)
         return urls
 
     def pages(self, chapter_id: str, cancel: Cancel) -> list[PageRef]:
@@ -1804,10 +2106,22 @@ class WikimediaComicsSource(_OpenHttpMixin):
         return [PageRef(chapter_id, idx, f"p{idx + 1:04d}.jpg") for idx in range(len(urls))]
 
     def read(self, page: PageRef, cancel: Cancel) -> bytes:
+        kind, wtitle = self._split_id(page.chapter_id)
+        norm_id = f"{kind}:{wtitle}"
         urls = self._resolve_urls(page.chapter_id, cancel)
         if not 0 <= page.index < len(urls):
             raise ComicError("找不到这一页", "missing")
-        return self._fetch_checked_image(urls[page.index], cancel, referer=f"{self.SITE}/", pace=False)
+        primary = urls[page.index]
+        with self._lock:
+            mirrors = list(self._page_mirrors_cache.get(norm_id, {}).get(primary, ()))
+        return self._fetch_checked_image(
+            primary,
+            cancel,
+            referer=f"{self.SITE}/",
+            pace=False,
+            mirrors=mirrors,
+            allowed_hosts=self.ALLOWED_IMG_HOSTS,
+        )
 
     def cover(self, url: str, cancel: Cancel) -> bytes:
         checked = validate_public_comic_url(url, allow_http=False)
@@ -1854,6 +2168,7 @@ class _OpdsEntry:
     pse_template: str
     pse_count: int
     subfeed_url: str
+    pse_mirrors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1911,6 +2226,7 @@ class OpdsPseComicSource(_OpenHttpMixin):
         super().__init__(proxy_getter, **kwargs)
         self.category = "catalog"
         self._feed_url = ""
+        self._mirror_bases: tuple[str, ...] = ()
         self._entries_by_token: OrderedDict[str, _OpdsEntry] = OrderedDict()
         self._page_urls_by_key: dict[tuple[str, str, int], str] = {}
         self._search_template_cache: dict[str, str] = {}
@@ -1920,6 +2236,24 @@ class OpdsPseComicSource(_OpenHttpMixin):
     @property
     def feed_url(self) -> str:
         return self._feed_url
+
+    def set_mirror_bases(self, urls: Sequence[str]) -> tuple[str, ...]:
+        """Configure SSRF-validated fallback origin bases for OPDS-PSE page streaming."""
+        checked_list: list[str] = []
+        for raw in urls:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            checked = validate_public_comic_url(text, allow_http=True)
+            parts = urlsplit(checked)
+            origin = f"{parts.scheme}://{parts.netloc}"
+            if origin not in checked_list:
+                checked_list.append(origin)
+            if len(checked_list) >= PAGE_CDN_MAX_MIRRORS - 1:
+                break
+        with self._lock:
+            self._mirror_bases = tuple(checked_list)
+        return self._mirror_bases
 
     def set_feed_url(self, url: str) -> str:
         cleaned = str(url or "").strip()
@@ -2026,6 +2360,7 @@ class OpdsPseComicSource(_OpenHttpMixin):
             full_img_url = ""
             web_url = ""
             pse_template = ""
+            pse_mirrors: list[str] = []
             pse_count = 0
             subfeed_url = ""
 
@@ -2058,7 +2393,10 @@ class OpdsPseComicSource(_OpenHttpMixin):
                         probe_url = resolved.replace("{pageNumber}", "0").replace("{maxWidth}", "1600").replace("{maxHeight}", "2400")
                         probe_url = re.sub(r"\{\?[^{}]*\}", "", probe_url)
                         validate_public_comic_url(probe_url, allow_http=True)
-                        pse_template = resolved
+                        if not pse_template:
+                            pse_template = resolved
+                        elif resolved != pse_template and resolved not in pse_mirrors:
+                            pse_mirrors.append(resolved)
                         raw_cnt = (
                             node.attrib.get(f"{{{_PSE_NS}}}count")
                             or node.attrib.get("pse:count")
@@ -2066,9 +2404,11 @@ class OpdsPseComicSource(_OpenHttpMixin):
                             or "0"
                         )
                         try:
-                            pse_count = min(MAX_PAGES, max(0, int(str(raw_cnt).strip())))
+                            parsed_cnt = min(MAX_PAGES, max(0, int(str(raw_cnt).strip())))
+                            if parsed_cnt > pse_count:
+                                pse_count = parsed_cnt
                         except ValueError:
-                            pse_count = 0
+                            pass
                     elif rel == _OPDS_THUMB_REL or (ltype.startswith("image/") and "thumbnail" in rel):
                         cover_url = validate_public_comic_url(resolved, allow_http=True)
                     elif rel == _OPDS_IMAGE_REL or (ltype.startswith("image/") and not full_img_url):
@@ -2098,6 +2438,7 @@ class OpdsPseComicSource(_OpenHttpMixin):
                     pse_template=pse_template,
                     pse_count=pse_count,
                     subfeed_url=subfeed_url,
+                    pse_mirrors=tuple(pse_mirrors[: PAGE_CDN_MAX_MIRRORS - 1]),
                 )
             )
 
@@ -2374,7 +2715,17 @@ class OpdsPseComicSource(_OpenHttpMixin):
         if not entry.pse_template or not (0 <= page.index < min(MAX_PAGES, entry.pse_count)):
             raise ComicError("找不到这一页", "missing")
         page_url = expand_pse_template(entry.pse_template, page.index)
-        return self._fetch_checked_image(page_url, cancel, pace=False)
+        mirrors: list[str] = [expand_pse_template(tpl, page.index) for tpl in entry.pse_mirrors]
+        with self._lock:
+            mirror_bases = self._mirror_bases
+        if mirror_bases:
+            p_parts = urlsplit(page_url)
+            rel_path = p_parts.path + (f"?{p_parts.query}" if p_parts.query else "")
+            for base in mirror_bases:
+                cand = f"{base.rstrip('/')}{rel_path}"
+                if cand != page_url and cand not in mirrors:
+                    mirrors.append(cand)
+        return self._fetch_checked_image(page_url, cancel, pace=False, mirrors=mirrors)
 
     def cover(self, url: str, cancel: Cancel) -> bytes:
         checked = validate_public_comic_url(url, allow_http=True)

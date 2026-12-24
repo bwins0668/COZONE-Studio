@@ -54,6 +54,9 @@ _COVER = QSize(128, 182)
 _MAX_COVER_ICONS = 256
 _SHORT_CHAPTER_PRELOAD_DELAY_MS = 150
 _WEBTOON_MAX_GAP_SKIPS = 2
+_CHAPTER_MEMORY_MAX_ENTRIES = 64
+_PREFETCH_NEXT_CHAPTER_WARM_PAGES = 2
+_PREFETCH_NEXT_CHAPTER_MAX_BYTES = 8 << 20
 _LANGUAGE_CHOICES = (
     ("zh,zh-hk,en", "中文优先，含英文"),
     ("zh,zh-hk", "只看中文"),
@@ -296,6 +299,7 @@ class ComicSection(DbSectionPage):
         self._cover_items: dict[tuple[str, str], list[QListWidgetItem]] = {}
         self._cover_icons: dict[tuple[str, str, int], QIcon] = {}
         self._preloaded_chapter: tuple[str, str, list[PageRef]] | None = None
+        self._preloaded_pages_bytes: dict[tuple[str, str, int], bytes] = {}
         self._preloaded_offline = False
         self._preload_inflight: tuple[str, str] | None = None
         self._preload_worker: FnWorker | None = None
@@ -321,6 +325,7 @@ class ComicSection(DbSectionPage):
         self.reader.chapter_requested.connect(self._step_chapter)
         self.reader.progress.connect(self._save_progress)
         self.reader.page_changed.connect(self._on_reader_page_changed)
+        self.reader.bottom_prefetch_requested.connect(self._on_reader_bottom_prefetch)
         self.reader.spread_offset_changed.connect(self._on_spread_offset_changed)
         self.reader.fullscreen_requested.connect(self.window_fullscreen_requested)
         self.reader.cache_chapter_requested.connect(self._cache_current_chapter)
@@ -2633,12 +2638,55 @@ class ComicSection(DbSectionPage):
         w, self._preload_worker = self._preload_worker, None
         self._preload_inflight = None
         self._preloaded_chapter = None
+        self._preloaded_pages_bytes.clear()
         self._preloaded_offline = False
         self._preload_failed.clear()
         if w is not None:
             w.cancel()
             disconnect_all(w.done)
             release(w)
+        if not self._db_section_shut and hasattr(self, "reader"):
+            try:
+                self.reader.set_next_chapter_prefetch("idle")
+            except RuntimeError:
+                pass
+
+    def _chapter_mem_key(self, source: str, comic_id: str) -> str:
+        return f"chapter_pages:{source}:{comic_id}"
+
+    def _load_chapter_memory(self, source: str, comic_id: str) -> OrderedDict[str, int]:
+        raw = self.store.pref(self._chapter_mem_key(source, comic_id), "")
+        if not raw:
+            return OrderedDict()
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return OrderedDict()
+        out: OrderedDict[str, int] = OrderedDict()
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if isinstance(k, str) and k and isinstance(v, int) and v >= 0:
+                    out[k] = v
+        return out
+
+    def _remember_chapter_page(self, source: str, comic_id: str, chapter_id: str, page: int) -> None:
+        if not source or not comic_id or not chapter_id or self.store.problem:
+            return
+        mem = self._load_chapter_memory(source, comic_id)
+        mem[chapter_id] = max(0, int(page))
+        mem.move_to_end(chapter_id)
+        while len(mem) > _CHAPTER_MEMORY_MAX_ENTRIES:
+            mem.popitem(last=False)
+        self.store.set_pref(self._chapter_mem_key(source, comic_id), json.dumps(mem, ensure_ascii=False))
+
+    def saved_chapter_page(self, source: str, comic_id: str, chapter_id: str) -> int:
+        """Return remembered 0-based page index for ``chapter_id`` (0 if unread)."""
+        if not source or not comic_id or not chapter_id:
+            return 0
+        seen = self.store.progress(source, comic_id)
+        if seen is not None and seen.chapter == chapter_id:
+            return max(0, int(seen.page))
+        return max(0, int(self._load_chapter_memory(source, comic_id).get(chapter_id, 0)))
 
     def _adjacent_chapter(self, step: int) -> Chapter | None:
         if self._chapter is None:
@@ -2651,6 +2699,14 @@ class ComicSection(DbSectionPage):
         if not pages:
             return
         self._maybe_start_next_chapter_preload(self.reader.canvas.current, len(pages))
+
+    def _on_reader_bottom_prefetch(self, current: int, total: int) -> None:
+        if self._db_section_shut or self._item is None or self._chapter is None:
+            return
+        if self.stack.currentWidget() is not self.reader or self._worker is not None:
+            return
+        self._preload_defer_timer.stop()
+        self._maybe_start_next_chapter_preload(current, total, force=True)
 
     def _on_reader_page_changed(self, current: int, total: int) -> None:
         if self._db_section_shut or self._item is None or self._chapter is None:
@@ -2665,12 +2721,12 @@ class ComicSection(DbSectionPage):
         self._preload_defer_timer.stop()
         self._maybe_start_next_chapter_preload(current, total)
 
-    def _maybe_start_next_chapter_preload(self, current: int, total: int) -> None:
+    def _maybe_start_next_chapter_preload(self, current: int, total: int, *, force: bool = False) -> None:
         if self._db_section_shut or self._item is None or self._chapter is None:
             return
         if self.stack.currentWidget() is not self.reader or self._worker is not None:
             return
-        if total <= 0 or current < max(0, total - 3):
+        if total <= 0 or (not force and current < max(0, total - 3)):
             return
         next_ch = self._adjacent_chapter(1)
         if next_ch is None or next_ch.external_url:
@@ -2681,6 +2737,12 @@ class ComicSection(DbSectionPage):
         if self._preload_inflight == key or key in self._preload_failed:
             return
         if self._preloaded_chapter is not None and self._preloaded_chapter[:2] == key:
+            self.reader.set_next_chapter_prefetch(
+                "ready",
+                title=next_ch.title,
+                page_count=len(self._preloaded_chapter[2]),
+                warmed_pages=len(self._preloaded_pages_bytes),
+            )
             return
         self._clear_preload()
         offline_target = self._resolve_offline_chapter(source_key, book_id, next_ch.id)
@@ -2688,7 +2750,28 @@ class ComicSection(DbSectionPage):
         source = self.local if ready else self._source(source_key)
         target = offline_target if ready else next_ch.id
         self._preload_inflight = key
-        worker = FnWorker(lambda stop, src=source, tgt=target: src.pages(tgt, stop), abandon=True)
+        self.reader.set_next_chapter_prefetch("loading", title=next_ch.title)
+
+        def _preload_work(stop, src=source, tgt=target, src_k=source_key, ch_id=next_ch.id):
+            page_refs = list(src.pages(tgt, stop))
+            warm_bytes: dict[tuple[str, str, int], bytes] = {}
+            total_bytes = 0
+            for pref in page_refs[:_PREFETCH_NEXT_CHAPTER_WARM_PAGES]:
+                if stop():
+                    break
+                try:
+                    raw = src.read(pref, stop)
+                except Exception:  # noqa: BLE001
+                    break
+                if not raw:
+                    continue
+                if total_bytes + len(raw) > _PREFETCH_NEXT_CHAPTER_MAX_BYTES:
+                    break
+                warm_bytes[(src_k, ch_id, pref.index)] = bytes(raw)
+                total_bytes += len(raw)
+            return page_refs, warm_bytes
+
+        worker = FnWorker(_preload_work, abandon=True)
         self._preload_worker = worker
 
         def finished(
@@ -2697,6 +2780,7 @@ class ComicSection(DbSectionPage):
             wk=worker,
             expected_book=(source_key, book_id),
             expected_key=key,
+            expected_title=next_ch.title,
             is_ready=ready,
         ) -> None:
             if self._preload_worker is not wk:
@@ -2709,13 +2793,26 @@ class ComicSection(DbSectionPage):
                 return
             if error is not None or not result:
                 self._preload_failed.add(expected_key)
+                self.reader.set_next_chapter_prefetch("failed", title=expected_title)
+                return
+            page_refs, warm_bytes = result
+            if not page_refs:
+                self._preload_failed.add(expected_key)
+                self.reader.set_next_chapter_prefetch("failed", title=expected_title)
                 return
             if self._item is None or (self._item.source, self._item.id) != expected_book:
                 return
             if self.stack.currentWidget() is not self.reader:
                 return
-            self._preloaded_chapter = (expected_key[0], expected_key[1], list(result))
+            self._preloaded_chapter = (expected_key[0], expected_key[1], list(page_refs))
+            self._preloaded_pages_bytes = dict(warm_bytes)
             self._preloaded_offline = bool(is_ready)
+            self.reader.set_next_chapter_prefetch(
+                "ready",
+                title=expected_title,
+                page_count=len(page_refs),
+                warmed_pages=len(warm_bytes),
+            )
 
         QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
         worker.start()
@@ -2747,14 +2844,14 @@ class ComicSection(DbSectionPage):
             self._set_read_context(self._chapters, self._browse_chapter_page, self._browse_chapter_has_next)
         seen = self.store.progress(item.source, item.id)
         if start is None:
-            start = seen.page if seen is not None and seen.chapter == chapter.id else 0
+            start = self.saved_chapter_page(item.source, item.id, chapter.id)
         offline_target = self._resolve_offline_chapter(item.source, item.id, chapter.id)
         ready = offline_target is not None
         source = self.local if ready else self._source(item.source)
         target = offline_target if ready else chapter.id
         line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
 
-        def done(payload) -> None:
+        def done(payload, *, read_fn=None) -> None:
             actual_chapter, pages, skipped = payload
             self.reader.flush()                      # (the old chapter: turned while the new one was loading)
             self._chapter, self._reading_local = actual_chapter, ready or item.source == "local"
@@ -2785,7 +2882,7 @@ class ComicSection(DbSectionPage):
                 self.reader.open(
                     f"{actual_chapter.title} · {item.title}",
                     pages,
-                    source.read,
+                    read_fn or source.read,
                     start=start,
                     mode=seen.mode if seen else getattr(style, "reading", "single"),
                     rtl=seen.rtl if seen else getattr(style, "right_to_left", False),
@@ -2814,11 +2911,24 @@ class ComicSection(DbSectionPage):
             and self._preloaded_offline == ready
         ):
             pages = list(preloaded[2])
+            warm = dict(self._preloaded_pages_bytes)
             self._cancel()
             self._clear_preload()
             self._again = lambda: self._open_chapter(chapter, start, step=step)
             line.set("")
-            done((chapter, pages, 0))
+            prefetched_read = None
+            if warm:
+                base_read = source.read
+                ch_prefix = (item.source, chapter.id)
+
+                def _prefetched_read(page_ref: PageRef, stop, _w=warm, _b=base_read, _p=ch_prefix) -> bytes:
+                    hit = _w.pop((_p[0], _p[1], page_ref.index), None)
+                    if hit is not None:
+                        return hit
+                    return _b(page_ref, stop)
+
+                prefetched_read = _prefetched_read
+            done((chapter, pages, 0), read_fn=prefetched_read)
             return
 
         self._clear_preload()
@@ -2920,6 +3030,7 @@ class ComicSection(DbSectionPage):
     def _save_progress(self, page: int, pages: int, mode: str, rtl: bool) -> None:
         if self._item is not None and self._chapter is not None:
             self.store.save_progress(self._item.source, self._item.id, self._chapter.id, self._chapter.title, page, pages, mode, rtl)
+            self._remember_chapter_page(self._item.source, self._item.id, self._chapter.id, page)
 
     def _close_reader(self) -> None:
         self._cancel()

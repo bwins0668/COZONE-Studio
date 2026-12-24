@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 import time
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
     QComboBox,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from ...core.comic_models import ComicError, PageRef
 from ..qthreads import disconnect_all
+from .motion import motion_enabled
 from .section_kit import ElidedLabel, PictureQueue, StateLine
 from .theme import _SVG_PATHS, mono_font, studio_theme
 from .widgets import _bind_theme_changed
@@ -130,6 +133,56 @@ def _placeholder_text_color() -> QColor:
     return _ensure_wcag_contrast(studio_theme.color("muted"), studio_theme.color("card2"), 4.5)
 
 
+def compute_aligned_strip_rects(
+    heights: Sequence[float],
+    dpr: float = 1.0,
+    *,
+    widths: Sequence[float] | None = None,
+    viewport_width: float = 0.0,
+) -> list[QRectF]:
+    """Compute vertical strip rects whose top/bottom edges snap to exact integer device pixels.
+
+    Consecutive pages share identical integer physical-pixel boundaries under fractional HiDPI
+    (e.g. 125% / 150% / 175% DPR), eliminating 1px subpixel horizontal seams and overlap.
+    """
+    if not heights:
+        return []
+    eff_dpr = max(0.25, float(dpr or 1.0))
+    view_w = max(0.0, float(viewport_width or 0.0))
+    use_widths = widths is not None and len(widths) == len(heights)
+    default_w_px = max(1, int(round((view_w if view_w > 0.0 else STRIP_W) * eff_dpr)))
+    rects: list[QRectF] = []
+    cum_logical = 0.0
+    prev_y_px = 0
+    for idx, raw_h in enumerate(heights):
+        h = max(0.0, float(raw_h))
+        cum_logical += h
+        next_y_px = int(round(cum_logical * eff_dpr))
+        if h > 0.0 and next_y_px <= prev_y_px:
+            next_y_px = prev_y_px + 1
+        elif next_y_px < prev_y_px:
+            next_y_px = prev_y_px
+        if use_widths:
+            assert widths is not None
+            w_px = max(1, int(round(max(1.0, float(widths[idx])) * eff_dpr)))
+            x_px = int(round((view_w * eff_dpr - w_px) * 0.5)) if view_w > 0.0 else 0
+        else:
+            w_px = default_w_px
+            x_px = 0
+        top = prev_y_px / eff_dpr
+        bottom = next_y_px / eff_dpr
+        rect = QRectF(x_px / eff_dpr, top, w_px / eff_dpr, max(0.0, bottom - top))
+        rects.append(rect)
+        prev_y_px = next_y_px
+    return rects
+
+
+def strip_device_pixel_edges(rects: Sequence[QRectF], dpr: float = 1.0) -> list[tuple[int, int]]:
+    """Return integer device-pixel ``(top_px, bottom_px)`` pairs for strip rects at ``dpr``."""
+    eff_dpr = max(0.25, float(dpr or 1.0))
+    return [(int(round(r.top() * eff_dpr)), int(round(r.bottom() * eff_dpr))) for r in rects]
+
+
 @dataclass(slots=True)
 class _CachedPageTexture:
     pixmap: QPixmap
@@ -151,6 +204,9 @@ class _PageTextureCache:
         self._max_pages = max(2, int(max_pages))
         self._max_bytes = max(1 << 20, int(max_bytes))
         self._bytes = 0
+        self._eviction_count = 0
+        self._peak_pages = 0
+        self._peak_bytes = 0
 
     @property
     def max_pages(self) -> int:
@@ -163,6 +219,18 @@ class _PageTextureCache:
     @property
     def bytes_used(self) -> int:
         return self._bytes
+
+    @property
+    def eviction_count(self) -> int:
+        return self._eviction_count
+
+    @property
+    def peak_pages(self) -> int:
+        return self._peak_pages
+
+    @property
+    def peak_bytes(self) -> int:
+        return self._peak_bytes
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -202,7 +270,12 @@ class _PageTextureCache:
         self._entries[index] = _CachedPageTexture(pm, image, nbytes, decode_size)
         self._entries.move_to_end(index)
         self._bytes += nbytes
-        return self.evict(keep=keep | {index}, window=window)
+        evicted = self.evict(keep=keep | {index}, window=window)
+        if len(self._entries) > self._peak_pages:
+            self._peak_pages = len(self._entries)
+        if self._bytes > self._peak_bytes:
+            self._peak_bytes = self._bytes
+        return evicted
 
     def evict(self, *, keep: set[int], window: set[int] | None = None) -> list[int]:
         evicted: list[int] = []
@@ -221,11 +294,14 @@ class _PageTextureCache:
             ent = self._entries.pop(k)
             self._bytes -= ent.size_bytes
             evicted.append(k)
+        self._eviction_count += len(evicted)
         return evicted
 
     def clear(self) -> None:
+        dropped = len(self._entries)
         self._entries.clear()
         self._bytes = 0
+        self._eviction_count += dropped
 
 
 class ComicCanvas(QAbstractScrollArea):
@@ -233,6 +309,7 @@ class ComicCanvas(QAbstractScrollArea):
 
     page_changed = Signal(int)
     end_reached = Signal(int)                # +1 past the last page, -1 before the first
+    near_chapter_end = Signal(int, int)      # current (0-based), total
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -248,6 +325,8 @@ class ComicCanvas(QAbstractScrollArea):
         self._queue: PictureQueue | None = None
         self._textures = _PageTextureCache()
         self._chapter_gen = 0
+        self._chapters_opened = 0
+        self._near_end_emitted_gen = -1
         self._shut = False
         self._unbind_theme: Callable[[], None] | None = None
         self._decode_size = (0, 0)
@@ -285,6 +364,26 @@ class ComicCanvas(QAbstractScrollArea):
     def texture_cache_bytes(self) -> int:
         return self._textures.bytes_used
 
+    def texture_cache_stats(self) -> dict[str, int]:
+        return {
+            "pages": len(self._textures),
+            "bytes": self._textures.bytes_used,
+            "max_pages": self._textures.max_pages,
+            "max_bytes": self._textures.max_bytes,
+            "peak_pages": self._textures.peak_pages,
+            "peak_bytes": self._textures.peak_bytes,
+            "evictions": self._textures.eviction_count,
+            "chapters_opened": self._chapters_opened,
+        }
+
+    def _effective_dpr(self) -> float:
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        if dpr <= 1.0:
+            vp_dpr = float(self.viewport().devicePixelRatioF() or 1.0)
+            if vp_dpr > 1.0:
+                dpr = vp_dpr
+        return max(1.0, dpr)
+
     def cached_pixmap(self, index: int) -> QPixmap | None:
         ent = self._textures.peek(index)
         return ent.pixmap if ent is not None else None
@@ -308,6 +407,8 @@ class ComicCanvas(QAbstractScrollArea):
             _bind_theme_changed(self, "apply_theme")
         self.close_pages()
         self._chapter_gen += 1
+        self._chapters_opened += 1
+        self._near_end_emitted_gen = -1
         gen = self._chapter_gen
         self.pages = list(pages)
         self._sizes.clear()
@@ -391,7 +492,7 @@ class ComicCanvas(QAbstractScrollArea):
         share = 2 if self.mode == "double" and len(self._spread(i)) == 2 else 1
         room_w = max(40.0, (view.width() - (_GAP if share == 2 else 0)) / share)
         if self.fit == "original":
-            scale = 1.0 / max(1.0, self.devicePixelRatioF())
+            scale = 1.0 / self._effective_dpr()
         elif self.mode == "strip" or self.fit == "width":
             scale = min(room_w, STRIP_W if self.mode == "strip" else room_w) / w
         else:
@@ -405,12 +506,15 @@ class ComicCanvas(QAbstractScrollArea):
         rects: list[tuple[int, QRectF]] = []
         if self.pages:
             if self.mode == "strip":
-                y = 0.0
-                for i in range(len(self.pages)):
-                    w, h = self._page_size(i)
-                    w, h = round(w), max(1, round(h))             # (whole pixels: no seams between the pieces)
-                    rects.append((i, QRectF((view.width() - w) // 2, y, w, h)))
-                    y += h
+                dpr = self._effective_dpr()
+                page_sizes = [self._page_size(i) for i in range(len(self.pages))]
+                strip_rects = compute_aligned_strip_rects(
+                    [h for _w, h in page_sizes],
+                    dpr,
+                    widths=[w for w, _h in page_sizes],
+                    viewport_width=float(view.width()),
+                )
+                rects = list(enumerate(strip_rects))
             else:
                 spread = self._spread(self.current)
                 sizes = [self._page_size(i) for i in spread]
@@ -423,16 +527,22 @@ class ComicCanvas(QAbstractScrollArea):
         width = max((r.right() for _i, r in rects), default=0.0)
         left = min((r.left() for _i, r in rects), default=0.0)
         if left < 0:                       # wider than the view: the whole page must stay reachable
-            rects = [(i, r.translated(-left, 0)) for i, r in rects]
-            width -= left
+            if self.mode == "strip":
+                dpr = self._effective_dpr()
+                shift = -int(round(left * dpr)) / dpr
+                rects = [(i, r.translated(shift, 0.0)) for i, r in rects]
+                width += shift
+            else:
+                rects = [(i, r.translated(-left, 0)) for i, r in rects]
+                width -= left
         height = max((r.bottom() for _i, r in rects), default=0.0)
         self._rects = rects
         bar = self.verticalScrollBar()
-        bar.setRange(0, max(0, int(height - view.height())))
+        bar.setRange(0, max(0, int(math.ceil(height - view.height()))))
         bar.setPageStep(max(1, view.height()))
         bar.setSingleStep(60)
         side = self.horizontalScrollBar()
-        side.setRange(0, max(0, int(width - view.width())))
+        side.setRange(0, max(0, int(math.ceil(width - view.width()))))
         side.setPageStep(max(1, view.width()))
         self._busy = False
         self.viewport().update()
@@ -486,6 +596,14 @@ class ComicCanvas(QAbstractScrollArea):
             if drop is None:
                 break
             q._images.pop(drop, None)
+        raw_cap = max(self._textures.max_pages * 2, 16)
+        raw_cache = getattr(q, "_raw", None)
+        if isinstance(raw_cache, dict) and len(raw_cache) > raw_cap:
+            for k in list(raw_cache.keys()):
+                if len(raw_cache) <= raw_cap:
+                    break
+                if k not in protected:
+                    raw_cache.pop(k, None)
 
     def _request(self) -> None:
         if self._shut or self._queue is None or not self.pages:
@@ -570,7 +688,7 @@ class ComicCanvas(QAbstractScrollArea):
     def _target_size(self) -> tuple[int, int]:
         if self.fit == "original":
             return 0, 0
-        ratio = self.devicePixelRatioF()
+        ratio = self._effective_dpr()
         view = self.viewport().size()
         w = int(max(64, view.width()) * ratio * self.zoom)
         if self.mode == "strip":
@@ -638,6 +756,17 @@ class ComicCanvas(QAbstractScrollArea):
                 self._set_current(len(self.pages) - 1)
             else:
                 self._set_current(next((i for i, r in self._rects if r.top() <= line < r.bottom()), self.current))
+            n = len(self.pages)
+            if (
+                n > 0
+                and self._near_end_emitted_gen != self._chapter_gen
+                and bar.maximum() > 0
+                and bar.value() > 0
+            ):
+                vis = self._visible()
+                if (n - 1) in vis or self.current >= max(0, n - 3):
+                    self._near_end_emitted_gen = self._chapter_gen
+                    self.near_chapter_end.emit(self.current, n)
         self._request()
         self.viewport().update()
 
@@ -740,35 +869,69 @@ class ComicCanvas(QAbstractScrollArea):
     def scrollContentsBy(self, _dx, _dy) -> None:  # noqa: N802
         self.viewport().update()
 
-    def paintEvent(self, _e) -> None:  # noqa: N802
-        p = QPainter(self.viewport())
-        p.fillRect(self.viewport().rect(), studio_theme.color("bg"))
+    def _paint_canvas(self, p: QPainter, view_rect: QRect, dpr: float) -> None:
+        p.fillRect(view_rect, studio_theme.color("bg"))
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         dx, dy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
-        shown = self._visible()
+        shown, _near, retain_window = self._compute_window()
         shown_set = set(shown)
         placeholder_bg = studio_theme.color("card2")
         placeholder_fg = _placeholder_text_color()
+        eff_dpr = max(1.0, float(dpr or 1.0))
+        dx_px = int(round(dx * eff_dpr))
+        dy_px = int(round(dy * eff_dpr))
+        rect_map = dict(self._rects)
         for i in shown:
-            rect = next(r for n, r in self._rects if n == i).translated(-dx, -dy)
+            base_rect = rect_map.get(i)
+            if base_rect is None:
+                continue
+            rect = base_rect.translated(-dx, -dy)
             tex = self._textures.get(i)
+            if tex is None:
+                image = self._queue.image(i) if self._queue is not None else None
+                if image is not None:
+                    self._textures.put(i, image, self._decode_size, keep=shown_set, window=retain_window)
+                    self._evict_far_pages(shown, retain_window)
+                    tex = self._textures.get(i)
+            if self.mode == "strip":
+                left_px = int(round(base_rect.left() * eff_dpr)) - dx_px
+                right_px = int(round(base_rect.right() * eff_dpr)) - dx_px
+                top_px = int(round(base_rect.top() * eff_dpr)) - dy_px
+                bottom_px = int(round(base_rect.bottom() * eff_dpr)) - dy_px
+                dev_rect = QRect(left_px, top_px, max(1, right_px - left_px), max(1, bottom_px - top_px))
+                if tex is not None and not tex.pixmap.isNull():
+                    p.save()
+                    p.scale(1.0 / eff_dpr, 1.0 / eff_dpr)
+                    p.drawPixmap(dev_rect, tex.pixmap, tex.pixmap.rect())
+                    p.restore()
+                    continue
+                p.save()
+                p.scale(1.0 / eff_dpr, 1.0 / eff_dpr)
+                p.fillRect(dev_rect, placeholder_bg)
+                p.restore()
+                error = self._queue.error(i) if self._queue is not None else ""
+                p.setPen(placeholder_fg)
+                p.drawText(
+                    rect.intersected(QRectF(view_rect)),
+                    Qt.AlignCenter | Qt.TextWordWrap,
+                    f"第 {i + 1} 页\n{error}\n点击重试" if error else f"第 {i + 1} 页",
+                )
+                continue
             if tex is not None and not tex.pixmap.isNull():
                 p.drawPixmap(rect, tex.pixmap, QRectF(0.0, 0.0, float(tex.pixmap.width()), float(tex.pixmap.height())))
-                continue
-            image = self._queue.image(i) if self._queue is not None else None
-            if image is not None:
-                self._textures.put(i, image, self._decode_size, keep=shown_set)
-                tex = self._textures.get(i)
-                if tex is not None and not tex.pixmap.isNull():
-                    p.drawPixmap(rect, tex.pixmap, QRectF(0.0, 0.0, float(tex.pixmap.width()), float(tex.pixmap.height())))
-                else:
-                    p.drawImage(rect, image)
                 continue
             p.fillRect(rect, placeholder_bg)
             error = self._queue.error(i) if self._queue is not None else ""
             p.setPen(placeholder_fg)
-            p.drawText(rect.intersected(QRectF(self.viewport().rect())), Qt.AlignCenter | Qt.TextWordWrap,
-                       f"第 {i + 1} 页\n{error}\n点击重试" if error else f"第 {i + 1} 页")
+            p.drawText(
+                rect.intersected(QRectF(view_rect)),
+                Qt.AlignCenter | Qt.TextWordWrap,
+                f"第 {i + 1} 页\n{error}\n点击重试" if error else f"第 {i + 1} 页",
+            )
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self.viewport())
+        self._paint_canvas(p, self.viewport().rect(), self._effective_dpr())
         p.end()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
@@ -781,6 +944,7 @@ class ComicReader(QWidget):
     progress = Signal(int, int, str, bool)   # page, pages, mode, rtl
     fullscreen_requested = Signal(bool)
     page_changed = Signal(int, int)          # current (0-based), total
+    bottom_prefetch_requested = Signal(int, int)  # current (0-based), total
     spread_offset_changed = Signal(bool)     # double-page spread pairing toggle
     cache_chapter_requested = Signal()
 
@@ -790,7 +954,12 @@ class ComicReader(QWidget):
         self._chapter_gen = 0
         self._last_end = (0, 0.0)
         self._next_chapter_title = ""
+        self._next_chapter_prefetch_state = "idle"
+        self._next_chapter_page_count = 0
+        self._next_chapter_warmed_pages = 0
         self._chapter_prompt_dismissed = False
+        self._prompt_opacity_effect: QGraphicsOpacityEffect | None = None
+        self._prompt_anim: QPropertyAnimation | None = None
         self._syncing_scrubber = False
         self._cache_available = True
         self._cache_cached = False
@@ -864,15 +1033,23 @@ class ComicReader(QWidget):
         self.fit.setCurrentIndex(self.fit.findData(self.canvas.fit))
         self.canvas.page_changed.connect(self._page_changed)
         self.canvas.end_reached.connect(self._end)
+        self.canvas.near_chapter_end.connect(self.bottom_prefetch_requested.emit)
         root.addWidget(self.canvas, 1)
         self.chapter_prompt_bar = QFrame(self)
         self.chapter_prompt_bar.setObjectName("comicNextChapterPrompt")
         self.chapter_prompt_bar.setFrameShape(QFrame.NoFrame)
         self.chapter_prompt_bar.setAttribute(Qt.WA_StyledBackground, True)
-        self.chapter_prompt_bar.setFixedHeight(40)
+        self.chapter_prompt_bar.setFixedHeight(44)
         prompt_row = QHBoxLayout(self.chapter_prompt_bar)
-        prompt_row.setContentsMargins(14, 4, 10, 4)
+        prompt_row.setContentsMargins(14, 6, 10, 6)
         prompt_row.setSpacing(8)
+        self.chapter_prompt_badge = QLabel("", self.chapter_prompt_bar)
+        self.chapter_prompt_badge.setObjectName("comicNextChapterBadge")
+        self.chapter_prompt_badge.setTextFormat(Qt.PlainText)
+        self.chapter_prompt_badge.setAlignment(Qt.AlignCenter)
+        self.chapter_prompt_badge.setFixedHeight(22)
+        self.chapter_prompt_badge.setProperty("prefetchState", "idle")
+        prompt_row.addWidget(self.chapter_prompt_badge, 0, Qt.AlignVCenter)
         self.chapter_prompt_label = ElidedLabel(self.chapter_prompt_bar)
         self.chapter_prompt_label.setObjectName("comicNextChapterLabel")
         prompt_row.addWidget(self.chapter_prompt_label, 1)
@@ -1037,6 +1214,13 @@ class ComicReader(QWidget):
             f"#comicNextChapterPrompt {{ background: {accent_bg_c.name()}; border: none;"
             f" border-top: 1px solid {divider}; color: {accent_bg_fg}; }}"
             f"#comicNextChapterPrompt QLabel {{ color: {accent_bg_fg}; background: transparent; font-weight: 500; }}"
+            f"#comicNextChapterPrompt QLabel#comicNextChapterBadge {{"
+            f" background: {card2_c.name()}; color: {mode_pill_fg};"
+            f" border: 1px solid {border_strong}; border-radius: 10px; padding: 0px 8px; font-weight: 600; }}"
+            f"#comicNextChapterPrompt QLabel#comicNextChapterBadge[prefetchState='ready'] {{"
+            f" background: {ok_bg_c.name()}; color: {ok_fg}; border: 1px solid {border_strong}; }}"
+            f"#comicNextChapterPrompt QLabel#comicNextChapterBadge[prefetchState='loading'] {{"
+            f" background: {surface_c.name()}; color: {bar_text}; border: 1px solid {border_strong}; }}"
             f"#comicNextChapterPrompt QPushButton#comicNextChapterBtn {{"
             f" background: {accent_c.name()}; color: {checked_fg};"
             f" border: none; border-radius: 6px; padding: 0px 12px; font-weight: 600; }}"
@@ -1176,7 +1360,11 @@ class ComicReader(QWidget):
         self.notice.hide()
         self._last_end = (0, 0.0)
         self._next_chapter_title = str(next_chapter_title or "").strip()
+        self._next_chapter_prefetch_state = "idle"
+        self._next_chapter_page_count = 0
+        self._next_chapter_warmed_pages = 0
         self._chapter_prompt_dismissed = False
+        self._stop_prompt_anim()
         self.chapter_prompt_bar.hide()
         self.prev_chapter.setEnabled(has_prev)
         self.next_chapter.setEnabled(has_next)
@@ -1399,6 +1587,65 @@ class ComicReader(QWidget):
             self._save.stop()
             self._emit_progress()
 
+    @property
+    def next_chapter_prefetch_state(self) -> str:
+        return self._next_chapter_prefetch_state
+
+    def set_next_chapter_prefetch(
+        self,
+        state: str,
+        *,
+        title: str = "",
+        page_count: int = 0,
+        warmed_pages: int = 0,
+    ) -> None:
+        norm = state if state in ("idle", "loading", "ready", "failed") else "idle"
+        self._next_chapter_prefetch_state = norm
+        if title:
+            self._next_chapter_title = str(title).strip()
+        if page_count > 0 or norm == "idle":
+            self._next_chapter_page_count = max(0, int(page_count))
+        if warmed_pages > 0 or norm == "idle":
+            self._next_chapter_warmed_pages = max(0, int(warmed_pages))
+        if self.chapter_prompt_bar.isVisible() or self._is_at_chapter_end():
+            self._sync_chapter_prompt()
+
+    def _stop_prompt_anim(self) -> None:
+        anim = self._prompt_anim
+        self._prompt_anim = None
+        if anim is not None:
+            try:
+                if anim.state() == QAbstractAnimation.Running:
+                    anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+        if self._prompt_opacity_effect is not None:
+            try:
+                self._prompt_opacity_effect.setOpacity(1.0)
+            except RuntimeError:
+                pass
+
+    def _reveal_chapter_prompt(self) -> None:
+        was_visible = self.chapter_prompt_bar.isVisible()
+        self.chapter_prompt_bar.show()
+        if was_visible or not motion_enabled(self):
+            self._stop_prompt_anim()
+            return
+        self._stop_prompt_anim()
+        if self._prompt_opacity_effect is None:
+            eff = QGraphicsOpacityEffect(self.chapter_prompt_bar)
+            self.chapter_prompt_bar.setGraphicsEffect(eff)
+            self._prompt_opacity_effect = eff
+        self._prompt_opacity_effect.setOpacity(0.0)
+        anim = QPropertyAnimation(self._prompt_opacity_effect, b"opacity", self.chapter_prompt_bar)
+        anim.setDuration(140)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._prompt_anim = anim
+        anim.start()
+
     def _is_at_chapter_end(self, page_index: int | None = None) -> bool:
         n = len(self.canvas.pages)
         if n <= 0:
@@ -1407,6 +1654,10 @@ class ComicReader(QWidget):
         if self.canvas.mode == "double":
             spread = self.canvas._spread(idx)
             return bool(spread and spread[-1] >= n - 1)
+        if self.canvas.mode == "strip":
+            bar = self.canvas.verticalScrollBar()
+            if bar.maximum() > 0 and bar.value() >= bar.maximum() and (n - 1) in self.canvas._visible():
+                return True
         return idx >= n - 1
 
     def _sync_chapter_prompt(self, *, force_show: bool = False) -> None:
@@ -1414,6 +1665,7 @@ class ComicReader(QWidget):
         has_next = self.next_chapter.isEnabled()
         if n <= 0 or not self._is_at_chapter_end():
             self._chapter_prompt_dismissed = False
+            self._stop_prompt_anim()
             self.chapter_prompt_bar.hide()
             return
         if force_show:
@@ -1422,32 +1674,45 @@ class ComicReader(QWidget):
             force_show or (has_next and n > 1 and not self._full)
         )
         if not should_show:
+            self._stop_prompt_anim()
             self.chapter_prompt_bar.hide()
             return
+        p_state = self._next_chapter_prefetch_state if has_next else "end"
         if has_next:
+            badge_text = {"loading": "预加载中…", "ready": "已预加载"}.get(p_state, "下一话")
+            pages_hint = f"（{self._next_chapter_page_count} 页）" if self._next_chapter_page_count > 0 else ""
             if self._next_chapter_title:
-                msg = f"本章已读完 · 下一话：{self._next_chapter_title}"
+                msg = f"本章已读完 · 下一话：{self._next_chapter_title}{pages_hint}"
             else:
                 msg = "本章已读完 · 按 Enter 或点击继续下一话"
         else:
+            badge_text = "本章终"
             msg = "本章已读完 · 已是最后一话"
+        self.chapter_prompt_badge.setText(badge_text)
+        self.chapter_prompt_badge.setProperty("prefetchState", p_state)
+        st = self.chapter_prompt_badge.style()
+        if st is not None:
+            st.unpolish(self.chapter_prompt_badge)
+            st.polish(self.chapter_prompt_badge)
         self.chapter_prompt_label.set_full(msg)
         self.chapter_prompt_next_btn.setVisible(has_next)
         self.chapter_prompt_next_btn.setEnabled(has_next)
         if self._full:
             self._position_fullscreen_overlays()
             self.chapter_prompt_bar.raise_()
-        self.chapter_prompt_bar.show()
+        self._reveal_chapter_prompt()
 
     def _accept_next_chapter_prompt(self) -> None:
         if not self.next_chapter.isEnabled():
             return
         self._last_end = (0, 0.0)
+        self._stop_prompt_anim()
         self.chapter_prompt_bar.hide()
         self.chapter_requested.emit(1)
 
     def _dismiss_chapter_prompt(self) -> None:
         self._chapter_prompt_dismissed = True
+        self._stop_prompt_anim()
         self.chapter_prompt_bar.hide()
         self.canvas.setFocus()
 
@@ -1620,6 +1885,7 @@ class ComicReader(QWidget):
 
     def hideEvent(self, e) -> None:  # noqa: N802
         self._hide_jump_popup()
+        self._stop_prompt_anim()
         self.flush()
         self._save.stop()
         self.canvas._resized.stop()
@@ -1632,6 +1898,7 @@ class ComicReader(QWidget):
     def shut(self) -> None:
         self._chapter_gen += 1
         self._destroy_jump_popup()
+        self._stop_prompt_anim()
         self.chapter_prompt_bar.hide()
         self.flush()
         self._save.stop()
