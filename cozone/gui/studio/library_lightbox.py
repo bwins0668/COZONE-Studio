@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import os
 import re
 import threading
@@ -30,8 +31,11 @@ from ...core.library import author_label
 from ..library_presentation import _fmt_date, _label_platform, src_label, tag_list, type_badge
 from ..task_model import fmt_bytes
 from .motion import _CrossfadeVeil, animate_property, motion_enabled
-from .theme import mono_font, studio_theme
+from .qt_utils import safe_disconnect
+from .theme import ensure_wcag_contrast, mono_font, studio_theme
 from .widgets import FlowLayout, StudioCard, _bind_theme_changed
+
+_LOG = logging.getLogger(__name__)
 
 
 _IMAGE_EXTS: frozenset[str] = frozenset(
@@ -316,8 +320,16 @@ class _LightboxHudBar(QFrame):
     def apply_theme(self) -> None:
         if not _is_qt_valid(self):
             return
-        txt = studio_theme.token("text")
-        muted = studio_theme.token("muted")
+        card_col = QColor(studio_theme.token("card"))
+        fill = self.hud_fill_color()
+        a = fill.alphaF()
+        eff_bg = QColor(
+            int(round(fill.red() * a + card_col.red() * (1.0 - a))),
+            int(round(fill.green() * a + card_col.green() * (1.0 - a))),
+            int(round(fill.blue() * a + card_col.blue() * (1.0 - a))),
+        ).name()
+        txt = ensure_wcag_contrast(studio_theme.token("text"), eff_bg, min_ratio=4.5)
+        muted = ensure_wcag_contrast(studio_theme.token("muted"), eff_bg, min_ratio=4.5)
         hover = studio_theme.token("hover")
         pressed = studio_theme.token("pressed")
         accent = studio_theme.token("accent")
@@ -798,11 +810,13 @@ class LightboxOverlay(QWidget):
                 anims = getattr(sb, "_og_prop_anims", None)
                 if isinstance(anims, dict):
                     for anim in list(anims.values()):
+                        if not _is_qt_valid(anim):
+                            continue
                         try:
                             anim.stop()
                             anim.deleteLater()
-                        except Exception:
-                            pass
+                        except (RuntimeError, AttributeError) as exc:
+                            _LOG.debug("Lightbox animation stop skipped: %s", exc)
                     anims.clear()
             except RuntimeError:
                 pass
@@ -829,16 +843,16 @@ class LightboxOverlay(QWidget):
         if callable(unbind_fn):
             try:
                 unbind_fn()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Lightbox theme unbind skipped: %s", exc)
         with self._decode_lock:
             executor = self._decode_executor
             self._decode_executor = None
         if executor is not None:
             try:
                 executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
+            except (RuntimeError, OSError) as exc:
+                _LOG.debug("Lightbox decode executor shutdown skipped: %s", exc)
         mp = getattr(self, "_mp", None)
         if mp is not None and _is_qt_valid(mp):
             for sig_name, slot in (
@@ -849,10 +863,7 @@ class LightboxOverlay(QWidget):
             ):
                 sig = getattr(mp, sig_name, None)
                 if sig is not None:
-                    try:
-                        sig.disconnect(slot)
-                    except (RuntimeError, TypeError):
-                        pass
+                    safe_disconnect(sig, slot)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self.cancel_pending_work(stop_media=True)
@@ -881,12 +892,12 @@ class LightboxOverlay(QWidget):
         if hasattr(self, "_media_bar"):
             self._media_bar.hide()
         mp = getattr(self, "_mp", None)
-        if mp is not None:
+        if mp is not None and _is_qt_valid(mp):
             try:
                 mp.stop()
                 mp.setSource(QUrl())
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox media stop skipped: %s", exc)
 
     def _ensure_player(self):
         if self._mp is not None:
@@ -938,22 +949,22 @@ class LightboxOverlay(QWidget):
         self._mute_btn.setProperty("bridge", "active" if muted else "")
         self._mute_btn.style().unpolish(self._mute_btn)
         self._mute_btn.style().polish(self._mute_btn)
-        if self._audio_out is not None:
+        if self._audio_out is not None and _is_qt_valid(self._audio_out):
             try:
                 self._audio_out.setMuted(bool(muted))
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox mute update skipped: %s", exc)
 
     def _preview_media_seek(self, val: int) -> None:
         self._media_time_lbl.setText(f"{_fmt_media_ms(val)} / {_fmt_media_ms(self._media_dur_ms)}")
 
     def _commit_media_seek(self) -> None:
         self._media_slider_dragging = False
-        if self._mp is not None:
+        if self._mp is not None and _is_qt_valid(self._mp):
             try:
                 self._mp.setPosition(int(self._seek_slider.value()))
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox seek commit skipped: %s", exc)
 
     def _on_media_pos(self, pos: int) -> None:
         if not self._media_slider_dragging:
@@ -1007,21 +1018,21 @@ class LightboxOverlay(QWidget):
                 using_video = True
             except Exception:
                 using_video = False
-        if not using_video:
+        if not using_video and _is_qt_valid(mp):
             try:
                 mp.setVideoOutput(None)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox clear video output skipped: %s", exc)
             self._stage_stack.setCurrentWidget(self.preview_lbl)
             self.preview_lbl.setPixmap(QPixmap())
             tag = "视频（仅音频轨预览）" if is_video else "音频试听"
             self.preview_lbl.setText(f"[{tag}]\n\n{fname}\n\n按空格播放")
         mp.setSource(QUrl.fromLocalFile(path))
-        if hasattr(mp, "setPlaybackRate"):
+        if hasattr(mp, "setPlaybackRate") and _is_qt_valid(mp):
             try:
                 mp.setPlaybackRate(self._rates[self._rate_idx])
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox playback rate init skipped: %s", exc)
         self._media_bar.show()
         self._set_image_tools_visible(False)
         return True
@@ -1075,8 +1086,8 @@ class LightboxOverlay(QWidget):
                         if mm is not None:
                             qmp_cls, _ = mm
                             playing = mp.playbackState() == qmp_cls.PlaybackState.PlayingState
-                    except Exception:
-                        pass
+                    except (ImportError, RuntimeError, AttributeError, TypeError) as exc:
+                        _LOG.debug("Lightbox playback state query skipped: %s", exc)
                 self._play_btn.setIcon(studio_theme.icon("pause" if playing else "play", "accent_fg", 14))
             if hasattr(self, "fav_btn") and _is_qt_valid(self.fav_btn):
                 fav = bool((self._row or {}).get("favorite"))
@@ -1120,11 +1131,11 @@ class LightboxOverlay(QWidget):
         self._rate_idx = (self._rate_idx + 1) % len(self._rates)
         rate = self._rates[self._rate_idx]
         self._rate_btn.setText(f"{rate:g}x")
-        if self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+        if self._mp is not None and _is_qt_valid(self._mp) and hasattr(self._mp, "setPlaybackRate"):
             try:
                 self._mp.setPlaybackRate(rate)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox playback rate update skipped: %s", exc)
 
     def _reset_compare_btn(self, *, enabled: bool) -> None:
         if hasattr(self, "compare_btn") and _is_qt_valid(self.compare_btn):
@@ -1292,14 +1303,14 @@ class LightboxOverlay(QWidget):
 
     def _shuttle_media(self, delta_ms: int) -> None:
         mp = getattr(self, "_mp", None)
-        if mp is None or not self._media_bar.isVisible():
+        if mp is None or not _is_qt_valid(mp) or not self._media_bar.isVisible():
             return
         try:
             cur = int(mp.position() or 0)
             nxt = max(0, min(self._media_dur_ms or (cur + max(0, delta_ms)), cur + delta_ms))
             mp.setPosition(nxt)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            _LOG.debug("Lightbox media shuttle skipped: %s", exc)
 
     def capture_current_frame(self) -> str:
         """Save the currently visible video/image frame as a PNG snapshot next to the source file."""
