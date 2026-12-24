@@ -1,9 +1,13 @@
 """Capture Studio page: full-width 2-column Bento workbench uniting capture, pre-flight, live queue, and recent dock."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import inspect
+import ipaddress
 import os
 import re
+from typing import NamedTuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from PySide6.QtCore import QObject, QSettings, SIGNAL, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
@@ -188,6 +192,286 @@ def format_smart_paste_links(pairs: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
+_MAGNET_XT_RE = re.compile(
+    r"(?:^|[?&])xt=urn:(?:btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})|btmh:([0-9a-fA-F]{8,}))(?=$|[&#])",
+    re.I,
+)
+_BATCH_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.I)
+_PWD_QUERY_KEYS = frozenset({"pwd", "pass", "passcode", "password", "code"})
+_NON_CODE_PLATFORMS = frozenset({
+    "bilibili",
+    "youtube",
+    "douyin",
+    "tiktok",
+    "x",
+    "instagram",
+    "weibo",
+    "xiaohongshu",
+    "github",
+    "huggingface",
+    "bt",
+})
+_BATCH_TRAILING_PUNCT = "。，！？；：、.,;\"'<>“”‘’"
+_BATCH_CLOSER_MAP = {")": "(", "]": "[", "}": "{", "）": "（", "】": "【", "」": "「", "』": "『", "》": "《"}
+_HASH_CODE_FRAG_RE = re.compile(r"^(?:pwd=)?[A-Za-z0-9]{4}$")
+
+
+class ParsedBatchUrl(NamedTuple):
+    """Deduplicated HTTP/HTTPS/magnet URL paired with an optional adjacent extraction code."""
+
+    url: str
+    access_code: str = ""
+
+    @property
+    def resolved_url(self) -> str:
+        """Return URL with ``?pwd=<code>`` applied when an extraction code is paired."""
+        if self.access_code and self.url.lower().startswith(("http://", "https://")):
+            from ...core.input_analysis import apply_netdisk_code
+            from ...engines.netdisk import pwd_from_query
+
+            if not pwd_from_query(self.url):
+                return apply_netdisk_code(self.url, self.access_code)
+        return self.url
+
+    def to_paste_line(self) -> str:
+        """Format this entry as a clean single paste line."""
+        from ...engines.netdisk import pwd_from_query
+
+        if self.access_code and not pwd_from_query(self.url):
+            return f"{self.url} 提取码: {self.access_code}"
+        return self.url
+
+
+@dataclass(frozen=True)
+class BatchUrlPreview:
+    """Crisp pre-enqueue summary of parsed mixed-prose batch URLs."""
+
+    items: tuple[ParsedBatchUrl, ...]
+    raw_count: int
+    unique_count: int
+    duplicate_count: int
+    paired_code_count: int
+    http_count: int
+    magnet_count: int
+
+    @property
+    def badge_text(self) -> str:
+        if self.unique_count <= 0:
+            return ""
+        parts = [f"待入队 {self.unique_count} 条"]
+        if self.paired_code_count > 0:
+            parts.append(f"{self.paired_code_count} 码")
+        if self.duplicate_count > 0:
+            parts.append(f"去重 {self.duplicate_count}")
+        return " · ".join(parts)
+
+
+def _clean_batch_url(raw_url: str) -> str:
+    s = str(raw_url or "").strip()
+    while s:
+        ch = s[-1]
+        if ch in _BATCH_TRAILING_PUNCT:
+            s = s[:-1]
+            continue
+        opener = _BATCH_CLOSER_MAP.get(ch)
+        if opener is not None and s.count(ch) > s.count(opener):
+            s = s[:-1]
+            continue
+        break
+    return s
+
+
+def _is_valid_batch_url(url: str) -> bool:
+    s = str(url or "").strip()
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in s):
+        return False
+    low = s.lower()
+    if low.startswith("magnet:?"):
+        return bool(_MAGNET_XT_RE.search(s[7:]))
+    if not low.startswith(("http://", "https://")):
+        return False
+    try:
+        parsed = urlsplit(s)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    labels = ascii_host.split(".")
+    if len(ascii_host) > 253 or len(labels) < 2:
+        return False
+    if any(not _BATCH_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    if labels[-1].isdigit():
+        return False
+    return True
+
+
+def _batch_url_dedup_key(url: str) -> str:
+    s = str(url or "").strip()
+    low = s.lower()
+    if low.startswith("magnet:?"):
+        m = _MAGNET_XT_RE.search(s[7:])
+        if m:
+            if m.group(1):
+                return f"magnet:btih:{m.group(1).lower()}"
+            if m.group(2):
+                return f"magnet:btmh:{m.group(2).lower()}"
+        return low
+    try:
+        parsed = urlsplit(s)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        if ":" in host and not host.startswith("["):
+            host_fmt = f"[{host}]"
+        else:
+            host_fmt = host
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        path = parsed.path.rstrip("/")
+        q_pairs = sorted(
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in _PWD_QUERY_KEYS
+        )
+        frag = (parsed.fragment or "").strip()
+        if _HASH_CODE_FRAG_RE.fullmatch(frag):
+            frag = ""
+        return urlunsplit((scheme, netloc, path, urlencode(q_pairs), frag))
+    except ValueError:
+        return low
+
+
+def summarize_mixed_batch_urls(text: str) -> BatchUrlPreview:
+    """Extract valid HTTP/HTTPS/magnet URLs from mixed multi-line prose, pair adjacent codes, and deduplicate."""
+    raw = str(text or "")
+    if not raw.strip():
+        return BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
+
+    cleaned = _strip_share_copy_noise(raw)
+    if not cleaned.strip():
+        return BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
+
+    from ...core.share_extract import deobfuscate_share_text, extract_share_records
+    from ...engines.netdisk import pwd_from_query
+
+    norm = deobfuscate_share_text(cleaned)
+    raw_records = extract_share_records(cleaned)
+    if not raw_records:
+        return BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
+
+    valid_records = []
+    for rec in raw_records:
+        # Exclude bare unlabeled 40-char hex strings (e.g. git SHAs in prose); keep explicit magnet:? and HTTP(S) URLs.
+        if rec.restored_from == "infohash" and not str(rec.raw_url or "").lower().startswith("magnet:?"):
+            continue
+        url = _clean_batch_url(rec.url)
+        if not _is_valid_batch_url(url):
+            continue
+        valid_records.append((rec, url))
+
+    if not valid_records:
+        return BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
+
+    ranges: list[tuple[int, int]] = [
+        rec.text_range if rec.text_range is not None else (0, 0) for rec, _u in valid_records
+    ]
+    dedup_index: dict[str, int] = {}
+    out: list[ParsedBatchUrl] = []
+    consumed_gap_end: dict[int, int] = {}
+    raw_count = 0
+    duplicate_count = 0
+
+    for idx, (rec, url) in enumerate(valid_records):
+        raw_count += 1
+        s_i, e_i = ranges[idx]
+        has_next = idx + 1 < len(ranges) and ranges[idx + 1][0] >= e_i
+        next_s = ranges[idx + 1][0] if has_next else len(norm)
+        prev_e = ranges[idx - 1][1] if idx > 0 and ranges[idx - 1][1] <= s_i else 0
+
+        is_magnet = url.lower().startswith("magnet:?")
+        forbid_prose_code = is_magnet or (rec.platform in _NON_CODE_PLATFORMS)
+        pwd = "" if is_magnet else (pwd_from_query(url) or pwd_from_query(rec.raw_url))
+
+        if not pwd and not forbid_prose_code and e_i <= next_s:
+            tail = norm[e_i:next_s]
+            if has_next and "\n" in tail:
+                tail = tail.rsplit("\n", 1)[0]
+            tail_lines = tail.splitlines()
+            scoped_tail = "\n".join(tail_lines[:3]) if tail_lines else tail
+            tail_pwd = text_pwd(scoped_tail)
+            if tail_pwd:
+                pwd = tail_pwd
+                pwd_pos = scoped_tail.find(tail_pwd)
+                consumed_gap_end[idx] = e_i + (pwd_pos + len(tail_pwd) if pwd_pos >= 0 else len(scoped_tail))
+
+        if not pwd and not forbid_prose_code and prev_e <= s_i:
+            pre_start = max(prev_e, consumed_gap_end.get(idx - 1, prev_e))
+            pre = norm[pre_start:s_i]
+            pre_lines = pre.splitlines()
+            pre = "\n".join(pre_lines[-2:]) if pre_lines else pre
+            pre_pwd = text_pwd(pre)
+            if pre_pwd:
+                pwd = pre_pwd
+
+        if not pwd and not forbid_prose_code and len(valid_records) == 1 and rec.access_code:
+            pwd = str(rec.access_code).strip()
+
+        key = _batch_url_dedup_key(url)
+        if key in dedup_index:
+            duplicate_count += 1
+            prev_i = dedup_index[key]
+            prev_item = out[prev_i]
+            merged_url = prev_item.url
+            merged_pwd = prev_item.access_code
+            if pwd and not merged_pwd:
+                merged_pwd = pwd
+            if is_magnet and "dn=" not in merged_url.lower() and "dn=" in url.lower():
+                merged_url = url
+            elif not is_magnet and pwd_from_query(url) and not pwd_from_query(merged_url) and merged_pwd == pwd:
+                merged_url = url
+            out[prev_i] = ParsedBatchUrl(merged_url, merged_pwd)
+            continue
+
+        dedup_index[key] = len(out)
+        out.append(ParsedBatchUrl(url, pwd))
+
+    items_t = tuple(out)
+    paired_codes = sum(1 for item in items_t if item.access_code)
+    magnet_n = sum(1 for item in items_t if item.url.lower().startswith("magnet:?"))
+    http_n = len(items_t) - magnet_n
+    return BatchUrlPreview(
+        items=items_t,
+        raw_count=raw_count,
+        unique_count=len(items_t),
+        duplicate_count=duplicate_count,
+        paired_code_count=paired_codes,
+        http_count=http_n,
+        magnet_count=magnet_n,
+    )
+
+
+def parse_mixed_batch_urls(text: str) -> list[ParsedBatchUrl]:
+    """Extract valid HTTP/HTTPS/magnet URLs from pasted multi-line mixed prose with paired codes & dedup."""
+    return list(summarize_mixed_batch_urls(text).items)
+
+
 class _DropTextEdit(QPlainTextEdit):
     """Drag-and-drop & paste box forwarding local files and clipboard/dropped images (QR decode)."""
 
@@ -294,6 +578,7 @@ class CapturePage(QWidget):
         self._recent_row_slots: list[dict] = []
         self._recent_empty_lbl: QLabel | None = None
         self._last_recent_done_sig: tuple | None = None
+        self._last_batch_preview: BatchUrlPreview = BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
 
         outer = QScrollArea(self)
         outer.setWidgetResizable(True)
@@ -357,13 +642,18 @@ class CapturePage(QWidget):
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(10)
 
-        # Input caption row with live multi-link line counter badge
+        # Input caption row with live batch preview & multi-link line counter badges
         input_meta = QHBoxLayout()
         input_meta.setSpacing(8)
         input_hint = QLabel("粘贴链接或拖入文件", links_w)
         input_hint.setProperty("role", "muted")
+        self.batch_preview_badge = StatusBadge("", "accent", links_w)
+        self.batch_preview_badge.setObjectName("captureBatchPreviewBadge")
+        self.batch_preview_badge.setToolTip("批量链接预览计数")
+        self.batch_preview_badge.hide()
         self.line_count_badge = StatusBadge("0 行", "muted", links_w)
         input_meta.addWidget(input_hint, 1)
+        input_meta.addWidget(self.batch_preview_badge)
         input_meta.addWidget(self.line_count_badge)
         ll.addLayout(input_meta)
 
@@ -1055,6 +1345,8 @@ class CapturePage(QWidget):
             except RuntimeError:
                 pass
         for attr in (
+            "batch_preview_badge",
+            "line_count_badge",
             "smart_paste_bar",
             "smart_paste_badge",
             "smart_paste_apply_btn",
@@ -1655,14 +1947,29 @@ class CapturePage(QWidget):
         self._update_line_count_badge()
         self._preview_timer.start()
 
+    def batch_preview(self) -> BatchUrlPreview:
+        """Return the latest mixed-prose batch URL preview snapshot."""
+        return self._last_batch_preview
+
     def _update_line_count_badge(self, link_count: int | None = None) -> None:
         raw = self.link_edit.toPlainText()
         non_empty = [ln for ln in raw.splitlines() if ln.strip()]
         n_lines = len(non_empty)
+        preview = summarize_mixed_batch_urls(raw)
+        self._last_batch_preview = preview
+        if hasattr(self, "batch_preview_badge"):
+            if preview.unique_count > 0:
+                role = "ok" if preview.duplicate_count == 0 else "accent"
+                self.batch_preview_badge.set_badge(preview.badge_text, role)
+                self.batch_preview_badge.show()
+            else:
+                self.batch_preview_badge.setText("")
+                self.batch_preview_badge.hide()
+        eff_count = preview.unique_count if preview.unique_count > 0 else link_count
         if n_lines == 0:
             self.line_count_badge.set_badge("0 行", "muted")
-        elif link_count is not None and link_count > 0:
-            self.line_count_badge.set_badge(f"{n_lines} 行 · {link_count} 链接", "ok")
+        elif eff_count is not None and eff_count > 0:
+            self.line_count_badge.set_badge(f"{n_lines} 行 · {eff_count} 链接", "ok")
         else:
             self.line_count_badge.set_badge(f"{n_lines} 行", "accent")
 

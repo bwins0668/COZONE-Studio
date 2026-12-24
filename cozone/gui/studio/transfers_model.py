@@ -1,7 +1,13 @@
 """Transfers queue virtual model, card delegate & speed sparkline."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
+import logging
 import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
@@ -11,10 +17,763 @@ from ...core import platforms as PF
 from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING, TaskState
 from ...core.task_display import ACTION_STATUSES, label as status_label, platform_text
+from ...core.task_state import (
+    _derive_pinned_direct_filename,
+    _locate_existing_part_file,
+    is_expired_direct_link_task,
+    validate_rebind_source_url,
+)
 from ..task_model import fmt_bytes
 from .motion import AnimatedProgressTracker, motion_enabled
-from .theme import mono_font, platform_accent, studio_theme
+from .theme import ensure_wcag_contrast, mono_font, platform_accent, studio_theme
 from .widgets import paint_checkbox_indicator
+
+_log = logging.getLogger("cozone.studio.transfers_model")
+
+_EXPIRED_CDN_SIG_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|code)\s*[:=]?\s*(?:403|410)\b|\b(?:403|410)\s*(?:forbidden|gone|error|:|：|\b)|"
+    r"\b(?:signature\s+expired|expired\s+signature|url\s+expired|gone)\b|"
+    r"签名(?:已)?过期|直链(?:签名)?(?:已)?(?:过期|失效))",
+    re.I,
+)
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(?:(\d+)-(\d+)|(\*))/(\d+|\*)\s*$", re.I)
+
+
+def _wcag_fg(fg: str, bg: str) -> str:
+    return ensure_wcag_contrast(str(fg), (str(bg),), min_ratio=4.5)
+
+
+def _alpha_blend_hex(fg_hex: str, alpha_255: int, bg_hex: str) -> str:
+    f = QColor(str(fg_hex))
+    b = QColor(str(bg_hex))
+    a = max(0.0, min(1.0, float(alpha_255) / 255.0))
+    return QColor(
+        int(round(f.red() * a + b.red() * (1.0 - a))),
+        int(round(f.green() * a + b.green() * (1.0 - a))),
+        int(round(f.blue() * a + b.blue() * (1.0 - a))),
+    ).name()
+
+
+def is_expired_cdn_signature_task(st: TaskState | None) -> bool:
+    """True when *st* is a failed/paused direct HTTP(S) task hitting expired CDN signature (HTTP 403/410)."""
+    if st is None or getattr(st, "spec", None) is None:
+        return False
+    plat = str(getattr(st.spec, "platform", "") or "")
+    url = str(getattr(st.spec, "url", "") or "").strip()
+    if plat == "bt" or not url.lower().startswith(("http://", "https://")):
+        return False
+    if st.status not in (FAILED, PAUSED):
+        return False
+    media = getattr(getattr(st.spec, "options", None), "media", None)
+    has_takeover = isinstance(media, dict) and isinstance(media.get("browser_takeover"), dict)
+    if plat in ALL_NETDISK_SET and not has_takeover:
+        return False
+    recent_logs = " ".join(str(m) for _t, _l, m in list(getattr(st, "logs", ()) or ())[-8:])
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            getattr(st, "message", ""),
+            getattr(st, "error_kind", ""),
+            getattr(st, "error_reason", ""),
+            recent_logs,
+        )
+    )
+    if _EXPIRED_CDN_SIG_RE.search(blob):
+        return True
+    return bool(is_expired_direct_link_task(st) and any(k in blob.lower() for k in ("403", "410", "expired", "forbidden", "gone", "签名", "过期")))
+
+
+@dataclass(frozen=True)
+class ParsedContentRange:
+    """Strict parsed RFC 9110 ``Content-Range`` byte range."""
+
+    start: int | None
+    end: int | None
+    total: int | None
+    unsatisfied: bool = False
+
+    @property
+    def span_length(self) -> int | None:
+        if self.start is None or self.end is None:
+            return None
+        return self.end - self.start + 1
+
+
+def parse_content_range(header: str | None) -> ParsedContentRange | None:
+    """Parse ``Content-Range`` (``bytes start-end/total`` or ``bytes */total``); None if malformed."""
+    raw = str(header or "").strip()
+    if not raw:
+        return None
+    m = _CONTENT_RANGE_RE.match(raw)
+    if not m:
+        return None
+    start_s, end_s, star_s, total_s = m.groups()
+    total: int | None = None
+    if total_s != "*":
+        total = int(total_s)
+        if total <= 0:
+            return None
+    if star_s is not None:
+        if total is None:
+            return None
+        return ParsedContentRange(start=None, end=None, total=total, unsatisfied=True)
+    start = int(start_s)
+    end = int(end_s)
+    if start < 0 or end < start:
+        return None
+    if total is not None and end >= total:
+        return None
+    return ParsedContentRange(start=start, end=end, total=total, unsatisfied=False)
+
+
+@dataclass(frozen=True)
+class RangeResumeVerdict:
+    """Decision from validating an HTTP Range response before appending into an existing ``.part`` file."""
+
+    ok: bool
+    action: str  # "append", "write_fresh", "already_complete", "refresh_url", "restart_required", "reject", "abort"
+    verified_offset: int
+    range_end: int | None = None
+    total_bytes: int | None = None
+    reason: str = ""
+
+
+def verify_content_range_for_append(
+    status_code: int,
+    content_range: str | None,
+    expected_offset: int,
+    *,
+    expected_total: int | None = None,
+    content_length: int | None = None,
+) -> RangeResumeVerdict:
+    """Verify HTTP status + ``Content-Range`` byte-offset alignment before appending to ``.part``."""
+    try:
+        offset = int(expected_offset)
+    except (TypeError, ValueError):
+        return RangeResumeVerdict(False, "abort", 0, reason="无效的本地分片偏移量")
+    if offset < 0:
+        return RangeResumeVerdict(False, "abort", 0, reason="本地分片偏移量不能为负")
+
+    exp_tot: int | None = None
+    if expected_total is not None:
+        try:
+            v = int(expected_total)
+            exp_tot = v if v > 0 else None
+        except (TypeError, ValueError):
+            exp_tot = None
+
+    cl_val: int | None = None
+    if content_length is not None and str(content_length).strip() != "":
+        try:
+            cl_i = int(content_length)
+            if cl_i < 0:
+                return RangeResumeVerdict(False, "reject", offset, reason="响应 Content-Length 非法")
+            cl_val = cl_i
+        except (TypeError, ValueError):
+            return RangeResumeVerdict(False, "reject", offset, reason="响应 Content-Length 格式无效")
+
+    code = int(status_code)
+    if code in (403, 410):
+        return RangeResumeVerdict(
+            False,
+            "refresh_url",
+            offset,
+            total_bytes=exp_tot,
+            reason=f"HTTP {code} 直链签名已过期，请刷新直链（已保留 .part 分片）",
+        )
+
+    if code == 416:
+        parsed = parse_content_range(content_range)
+        if (
+            parsed is not None
+            and parsed.unsatisfied
+            and parsed.total is not None
+            and offset > 0
+            and parsed.total == offset
+            and (exp_tot is None or exp_tot == parsed.total)
+        ):
+            return RangeResumeVerdict(
+                True,
+                "already_complete",
+                offset,
+                range_end=offset - 1,
+                total_bytes=parsed.total,
+                reason="分片字节数已与服务端总大小一致",
+            )
+        return RangeResumeVerdict(
+            False,
+            "reject",
+            offset,
+            total_bytes=parsed.total if parsed is not None else exp_tot,
+            reason="HTTP 416 分片偏移超出服务端范围，保留 .part 未追加",
+        )
+
+    if code == 206:
+        parsed = parse_content_range(content_range)
+        if offset > 0:
+            if parsed is None or parsed.unsatisfied or parsed.start is None or parsed.end is None:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    offset,
+                    reason="HTTP 206 缺少有效的 Content-Range 响应头，拒绝盲目追加",
+                )
+            if parsed.start != offset:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    offset,
+                    range_end=parsed.end,
+                    total_bytes=parsed.total,
+                    reason=f"Content-Range 起始偏移不匹配（期望 {offset}，实际 {parsed.start}），保留 .part 未追加",
+                )
+            if exp_tot is not None and parsed.total is not None and parsed.total != exp_tot:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    offset,
+                    range_end=parsed.end,
+                    total_bytes=parsed.total,
+                    reason=f"服务端文件总大小变化（期望 {exp_tot}，实际 {parsed.total}），拒绝拼接不同文件",
+                )
+            span = parsed.span_length
+            if cl_val is not None and span is not None and cl_val != span:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    offset,
+                    range_end=parsed.end,
+                    total_bytes=parsed.total,
+                    reason=f"Content-Length ({cl_val}) 与 Content-Range 区间长度 ({span}) 不一致",
+                )
+            return RangeResumeVerdict(
+                True,
+                "append",
+                parsed.start,
+                range_end=parsed.end,
+                total_bytes=parsed.total if parsed.total is not None else exp_tot,
+                reason="Content-Range 偏移校验通过",
+            )
+
+        # offset == 0 with 206
+        if content_range is not None and str(content_range).strip():
+            if parsed is None or parsed.unsatisfied or parsed.start != 0:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    0,
+                    reason="HTTP 206 初始分片 Content-Range 起始偏移非 0",
+                )
+            if exp_tot is not None and parsed.total is not None and parsed.total != exp_tot:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    0,
+                    total_bytes=parsed.total,
+                    reason=f"服务端文件总大小变化（期望 {exp_tot}，实际 {parsed.total}）",
+                )
+            if cl_val is not None and parsed.span_length is not None and cl_val != parsed.span_length:
+                return RangeResumeVerdict(
+                    False,
+                    "reject",
+                    0,
+                    reason="Content-Length 与 Content-Range 区间长度不一致",
+                )
+            return RangeResumeVerdict(
+                True,
+                "write_fresh",
+                0,
+                range_end=parsed.end,
+                total_bytes=parsed.total if parsed.total is not None else cl_val,
+                reason="初始分片校验通过",
+            )
+        return RangeResumeVerdict(
+            True,
+            "write_fresh",
+            0,
+            total_bytes=cl_val if cl_val is not None else exp_tot,
+            reason="初始分片写入",
+        )
+
+    if code == 200:
+        if offset > 0:
+            return RangeResumeVerdict(
+                False,
+                "restart_required",
+                offset,
+                total_bytes=cl_val,
+                reason="服务端返回 HTTP 200（忽略 Range），禁止向已有 .part 追加全量内容",
+            )
+        if exp_tot is not None and cl_val is not None and cl_val != exp_tot:
+            return RangeResumeVerdict(
+                False,
+                "reject",
+                0,
+                total_bytes=cl_val,
+                reason=f"服务端文件总大小变化（期望 {exp_tot}，实际 {cl_val}）",
+            )
+        return RangeResumeVerdict(True, "write_fresh", 0, total_bytes=cl_val if cl_val is not None else exp_tot)
+
+    return RangeResumeVerdict(False, "reject", offset, reason=f"非预期的 HTTP 状态码：{code}")
+
+
+@dataclass(frozen=True)
+class PartResumeSnapshot:
+    """Read-only inspection of a task's ``.part`` partial file and target complete file on disk."""
+
+    filename: str
+    target_path: Path | None
+    part_path: Path | None
+    sidecar_path: Path | None
+    part_exists: bool
+    part_bytes: int
+    expected_total: int | None
+    complete_file_exists: bool
+    complete_file_bytes: int
+    is_expired_cdn: bool
+
+    @property
+    def can_resume_part(self) -> bool:
+        return bool(self.part_exists and self.part_bytes > 0 and not self.complete_file_exists)
+
+
+def _read_part_sidecar_total(sidecar: Path | None) -> int | None:
+    if sidecar is None:
+        return None
+    try:
+        if not sidecar.is_file():
+            return None
+        info = json.loads(sidecar.read_text("utf-8"))
+        if isinstance(info, dict) and info.get("total"):
+            tot = int(info["total"])
+            return tot if tot > 0 else None
+    except (OSError, ValueError, TypeError):
+        _log.debug("读取 .part.json 侧车元数据失败: %s", sidecar, exc_info=True)
+    return None
+
+
+def inspect_task_part_resume(st: TaskState | None) -> PartResumeSnapshot:
+    """Inspect existing ``.part`` bytes and complete target file for *st* without mutating disk."""
+    if st is None or getattr(st, "spec", None) is None:
+        return PartResumeSnapshot("", None, None, None, False, 0, None, False, 0, False)
+
+    url = str(getattr(st.spec, "url", "") or "")
+    pinned_fname = _derive_pinned_direct_filename(st, url, url)
+    part_path = _locate_existing_part_file(st, pinned_fname)
+    if part_path is not None and not pinned_fname and part_path.name.lower().endswith(".part") and len(part_path.name) > 5:
+        pinned_fname = part_path.name[:-5]
+
+    target_path: Path | None = None
+    if part_path is not None:
+        target_path = part_path.with_name(part_path.name[:-5]) if part_path.name.lower().endswith(".part") else None
+    elif pinned_fname:
+        folder = str(getattr(st, "folder", "") or "").strip()
+        out_dir = str(getattr(st.spec, "out_dir", "") or "").strip()
+        if folder:
+            fp = Path(folder)
+            target_path = fp if fp.is_file() else (fp / pinned_fname)
+        elif out_dir:
+            target_path = Path(os.path.normpath(out_dir)) / "sites" / "media" / pinned_fname
+        if target_path is not None:
+            part_path = target_path.with_name(target_path.name + ".part")
+
+    sidecar_path = part_path.with_name(part_path.name + ".json") if part_path is not None else None
+    part_exists = False
+    part_bytes = 0
+    if part_path is not None:
+        try:
+            if part_path.is_file() and not part_path.is_symlink():
+                part_exists = True
+                part_bytes = max(0, int(part_path.stat().st_size))
+        except OSError:
+            _log.debug("读取 .part 文件大小失败: %s", part_path, exc_info=True)
+
+    complete_exists = False
+    complete_bytes = 0
+    if target_path is not None:
+        try:
+            if target_path.exists() or target_path.is_symlink():
+                complete_exists = True
+                if target_path.is_file() and not target_path.is_symlink():
+                    complete_bytes = max(0, int(target_path.stat().st_size))
+        except OSError:
+            _log.debug("检查目标完整文件失败: %s", target_path, exc_info=True)
+
+    side_total = _read_part_sidecar_total(sidecar_path)
+    state_total = getattr(st, "cur_total", None)
+    try:
+        state_total_i = int(state_total) if state_total else None
+    except (TypeError, ValueError):
+        state_total_i = None
+    expected_total = side_total or (state_total_i if state_total_i and state_total_i > 0 else None)
+
+    return PartResumeSnapshot(
+        filename=pinned_fname,
+        target_path=target_path,
+        part_path=part_path,
+        sidecar_path=sidecar_path,
+        part_exists=part_exists,
+        part_bytes=part_bytes,
+        expected_total=expected_total,
+        complete_file_exists=complete_exists,
+        complete_file_bytes=complete_bytes,
+        is_expired_cdn=is_expired_cdn_signature_task(st),
+    )
+
+
+@dataclass(frozen=True)
+class PartResumeOutcome:
+    """Result of executing a verified ``.part``-preserving HTTP Range resume."""
+
+    ok: bool
+    status: str  # "completed", "partial", "complete_file_exists", "expired_signature", "range_mismatch", "restart_required", "invalid_url", "io_error"
+    target_path: Path
+    part_path: Path
+    http_status: int | None = None
+    part_bytes_before: int = 0
+    part_bytes_after: int = 0
+    appended_bytes: int = 0
+    total_bytes: int | None = None
+    reason: str = ""
+
+
+def _atomic_publish_no_overwrite(part_path: Path, target_path: Path) -> bool:
+    """Publish *part_path* to *target_path* without ever silently overwriting an existing complete file."""
+    if target_path.exists() or target_path.is_symlink():
+        return False
+    try:
+        os.link(part_path, target_path)
+    except FileExistsError:
+        return False
+    except OSError:
+        if target_path.exists() or target_path.is_symlink():
+            return False
+        try:
+            os.rename(part_path, target_path)
+            return True
+        except FileExistsError:
+            return False
+    else:
+        try:
+            os.unlink(part_path)
+        except OSError:
+            _log.debug("清理已发布的 .part 源文件失败: %s", part_path, exc_info=True)
+        return True
+
+
+def _header_ci(headers, name: str) -> str | None:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+    target = name.lower()
+    items = headers.items() if hasattr(headers, "items") else ()
+    for k, v in items:
+        if str(k).lower() == target:
+            return str(v)
+    return None
+
+
+def _write_part_sidecar_atomic(sidecar: Path, *, url: str, total: int | None) -> None:
+    payload = {
+        "total": int(total) if total and total > 0 else None,
+        "host": (urlsplit(url).netloc or "").lower(),
+        "etag": None,
+        "last_modified": None,
+    }
+    tmp = sidecar.with_name(sidecar.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, sidecar)
+    except OSError:
+        _log.debug("写入 .part.json 侧车失败: %s", sidecar, exc_info=True)
+
+
+def _iter_response_chunks(resp, chunk_size: int):
+    if hasattr(resp, "iter_content"):
+        for chunk in resp.iter_content(chunk_size=chunk_size):
+            if chunk:
+                yield bytes(chunk)
+        return
+    if hasattr(resp, "read"):
+        while True:
+            chunk = resp.read(chunk_size)
+            if not chunk:
+                break
+            yield bytes(chunk)
+        return
+    body = getattr(resp, "content", b"")
+    if body:
+        yield bytes(body)
+
+
+def resume_part_with_verified_range(
+    url: str,
+    target_path: Path | str,
+    *,
+    fetcher=None,
+    headers: dict[str, str] | None = None,
+    expected_total: int | None = None,
+    allow_overwrite: bool = False,
+    chunk_size: int = 65536,
+    timeout: float = 30.0,
+) -> PartResumeOutcome:
+    """Resume a ``.part`` download from a refreshed CDN URL with strict ``Content-Range`` verification.
+
+    Guarantees:
+    - Public HTTP(S) validation via ``validate_rebind_source_url`` (rejects SSRF / BT / private IPs).
+    - Existing complete files at *target_path* are NEVER silently overwritten (unless ``allow_overwrite=True``).
+    - Existing ``.part`` bytes are preserved intact on HTTP 403/410, ``Content-Range`` offset mismatch,
+      unexpected HTTP 200 full-body response, or file collision.
+    """
+    target = Path(target_path)
+    part = target.with_name(target.name + ".part")
+    sidecar = part.with_name(part.name + ".json")
+
+    have = 0
+    try:
+        if part.is_file() and not part.is_symlink():
+            have = max(0, int(part.stat().st_size))
+    except OSError as exc:
+        return PartResumeOutcome(False, "io_error", target, part, reason=f"无法读取 .part 文件：{exc}")
+
+    try:
+        clean_url = validate_rebind_source_url(url)
+    except ValueError as exc:
+        return PartResumeOutcome(
+            False,
+            "invalid_url",
+            target,
+            part,
+            part_bytes_before=have,
+            part_bytes_after=have,
+            reason=str(exc),
+        )
+
+    if not allow_overwrite and (target.exists() or target.is_symlink()):
+        return PartResumeOutcome(
+            False,
+            "complete_file_exists",
+            target,
+            part,
+            part_bytes_before=have,
+            part_bytes_after=have,
+            reason="目标完整文件已存在，已保护原文件未覆盖",
+        )
+
+    eff_expected_total = expected_total if (expected_total and expected_total > 0) else _read_part_sidecar_total(sidecar)
+    req_headers = dict(headers or {})
+    if have > 0:
+        req_headers["Range"] = f"bytes={have}-"
+
+    own_session = None
+    try:
+        if fetcher is None:
+            import requests
+
+            own_session = requests.Session()
+            own_session.trust_env = False
+            resp_obj = own_session.get(clean_url, headers=req_headers, stream=True, timeout=timeout)
+        elif hasattr(fetcher, "get"):
+            resp_obj = fetcher.get(clean_url, headers=req_headers, stream=True, timeout=timeout)
+        else:
+            resp_obj = fetcher(clean_url, req_headers)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if own_session is not None:
+            own_session.close()
+        return PartResumeOutcome(
+            False,
+            "io_error",
+            target,
+            part,
+            part_bytes_before=have,
+            part_bytes_after=have,
+            total_bytes=eff_expected_total,
+            reason=f"请求刷新直链失败：{exc}",
+        )
+
+    try:
+        status_code = int(getattr(resp_obj, "status_code", 0) or 0)
+        resp_headers = getattr(resp_obj, "headers", None)
+        cr_raw = _header_ci(resp_headers, "Content-Range")
+        cl_raw = _header_ci(resp_headers, "Content-Length")
+        cl_int: int | None = None
+        if cl_raw is not None and cl_raw.strip():
+            try:
+                cl_int = int(cl_raw.strip())
+            except ValueError:
+                cl_int = -1
+
+        verdict = verify_content_range_for_append(
+            status_code,
+            cr_raw,
+            have,
+            expected_total=eff_expected_total,
+            content_length=cl_int,
+        )
+
+        if not verdict.ok:
+            status_tag = {
+                "refresh_url": "expired_signature",
+                "restart_required": "restart_required",
+            }.get(verdict.action, "range_mismatch")
+            return PartResumeOutcome(
+                False,
+                status_tag,
+                target,
+                part,
+                http_status=status_code,
+                part_bytes_before=have,
+                part_bytes_after=have,
+                appended_bytes=0,
+                total_bytes=verdict.total_bytes,
+                reason=verdict.reason,
+            )
+
+        if verdict.action == "already_complete":
+            if allow_overwrite:
+                os.replace(part, target)
+            elif not _atomic_publish_no_overwrite(part, target):
+                return PartResumeOutcome(
+                    False,
+                    "complete_file_exists",
+                    target,
+                    part,
+                    http_status=status_code,
+                    part_bytes_before=have,
+                    part_bytes_after=have,
+                    total_bytes=verdict.total_bytes,
+                    reason="目标完整文件已存在，已保护原文件未覆盖",
+                )
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                _log.debug("清理 .part.json 侧车失败: %s", sidecar, exc_info=True)
+            return PartResumeOutcome(
+                True,
+                "completed",
+                target,
+                part,
+                http_status=status_code,
+                part_bytes_before=have,
+                part_bytes_after=have,
+                appended_bytes=0,
+                total_bytes=verdict.total_bytes,
+                reason="分片已完整，已原子发布目标文件",
+            )
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_mode = "ab" if verdict.action == "append" else "wb"
+        if write_mode == "ab":
+            cur_disk = part.stat().st_size if part.is_file() else 0
+            if cur_disk != have:
+                return PartResumeOutcome(
+                    False,
+                    "range_mismatch",
+                    target,
+                    part,
+                    http_status=status_code,
+                    part_bytes_before=have,
+                    part_bytes_after=cur_disk,
+                    reason=f"追加前 .part 偏移发生变化（期望 {have}，实际 {cur_disk}）",
+                )
+
+        appended = 0
+        with open(part, write_mode) as fh:
+            for chunk in _iter_response_chunks(resp_obj, chunk_size):
+                fh.write(chunk)
+                appended += len(chunk)
+            fh.flush()
+
+        after_size = part.stat().st_size if part.is_file() else 0
+        final_total = verdict.total_bytes
+        _write_part_sidecar_atomic(sidecar, url=clean_url, total=final_total)
+
+        expected_span = (
+            (verdict.range_end - verdict.verified_offset + 1)
+            if verdict.range_end is not None
+            else None
+        )
+        is_complete = False
+        if final_total is not None:
+            is_complete = after_size == final_total
+        elif expected_span is not None:
+            is_complete = appended == expected_span
+        elif verdict.action == "write_fresh" and appended > 0:
+            is_complete = True
+
+        if not is_complete:
+            return PartResumeOutcome(
+                False,
+                "partial",
+                target,
+                part,
+                http_status=status_code,
+                part_bytes_before=have,
+                part_bytes_after=after_size,
+                appended_bytes=appended,
+                total_bytes=final_total,
+                reason=f"续传未完整结束（已保留 {after_size} 字节分片）",
+            )
+
+        if allow_overwrite:
+            os.replace(part, target)
+        elif not _atomic_publish_no_overwrite(part, target):
+            return PartResumeOutcome(
+                False,
+                "complete_file_exists",
+                target,
+                part,
+                http_status=status_code,
+                part_bytes_before=have,
+                part_bytes_after=after_size,
+                appended_bytes=appended,
+                total_bytes=final_total,
+                reason="发布阶段检测到目标完整文件已存在，已保护原文件未覆盖",
+            )
+
+        try:
+            sidecar.unlink(missing_ok=True)
+        except OSError:
+            _log.debug("清理 .part.json 侧车失败: %s", sidecar, exc_info=True)
+        return PartResumeOutcome(
+            True,
+            "completed",
+            target,
+            part,
+            http_status=status_code,
+            part_bytes_before=have,
+            part_bytes_after=after_size,
+            appended_bytes=appended,
+            total_bytes=final_total,
+            reason="已验证 Content-Range 偏移并完成续传",
+        )
+    except OSError as exc:
+        cur_after = part.stat().st_size if part.is_file() else have
+        return PartResumeOutcome(
+            False,
+            "io_error",
+            target,
+            part,
+            part_bytes_before=have,
+            part_bytes_after=cur_after,
+            total_bytes=eff_expected_total,
+            reason=f"写入分片失败：{exc}",
+        )
+    finally:
+        close_fn = getattr(resp_obj, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except (OSError, RuntimeError):
+                _log.debug("关闭 HTTP 响应流失败", exc_info=True)
+        if own_session is not None:
+            try:
+                own_session.close()
+            except (OSError, RuntimeError):
+                _log.debug("关闭临时 HTTP 会话失败", exc_info=True)
 
 
 def _human_task_title(st: TaskState) -> str:
@@ -83,6 +842,8 @@ def _primary_action_info(st: TaskState, paused_platforms: dict | None = None) ->
     if st.status in (QUEUED, PAUSED) and paused_platforms and st.spec.platform in paused_platforms:
         return "resume_platform", "恢复平台"
     if st.status == FAILED:
+        if is_expired_cdn_signature_task(st):
+            return "rebind_url", "刷新续传"
         if st.spec.url.startswith(("http://", "https://")) and any(k in (st.message or "") for k in ("验证", "浏览器", "不支持")):
             return "sniff_takeover", "网页嗅探"
         return "retry", "重试"
@@ -109,6 +870,8 @@ def _channel_badge_text(st: TaskState) -> str:
         return "滚动下载"
     if plat == "pan123":
         return "分段下载"
+    if is_expired_cdn_signature_task(st) or int(getattr(st, "_rebind_part_bytes", 0) or 0) > 0:
+        return "分片续传"
     return ""
 
 
@@ -458,7 +1221,8 @@ class StudioTaskDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
 
-        bg = QColor(studio_theme.token("sel" if selected else ("hover" if hovered else "card")))
+        bg_hex = studio_theme.token("sel" if selected else ("hover" if hovered else "card"))
+        bg = QColor(bg_hex)
         border = QColor(studio_theme.token("accent" if selected else ("border_strong" if hovered else "border")))
         painter.setBrush(bg)
         painter.setPen(QPen(border, 1.3 if selected else 1.0))
@@ -500,7 +1264,8 @@ class StudioTaskDelegate(QStyledItemDelegate):
         f_av.setPointSizeF(9.0)
         f_av.setWeight(QFont.Weight.DemiBold)
         painter.setFont(f_av)
-        painter.setPen(QColor(p_hex))
+        av_blended_bg = _alpha_blend_hex(p_hex, 34, bg_hex)
+        painter.setPen(QColor(_wcag_fg(p_hex, av_blended_bg)))
         short = PF.short(plat) if PF.is_known(plat) else plat[:2].upper()
         painter.drawText(av, Qt.AlignCenter, short[:2])
 
@@ -558,8 +1323,10 @@ class StudioTaskDelegate(QStyledItemDelegate):
             role = "warn"
         if st.login_problem in (NEED_LOGIN, NEED_VERIFY):
             role = "err" if st.login_problem == NEED_LOGIN else "warn"
-        fg = QColor(studio_theme.token({"ok": "ok", "warn": "warn", "err": "err", "accent": "accent"}.get(role, "muted")))
-        bg_pill = QColor(studio_theme.token({"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg"}.get(role, "card2")))
+        bg_pill_hex = studio_theme.token({"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg"}.get(role, "card2"))
+        raw_fg_hex = studio_theme.token({"ok": "ok", "warn": "warn", "err": "err", "accent": "accent"}.get(role, "muted"))
+        fg = QColor(_wcag_fg(raw_fg_hex, bg_pill_hex))
+        bg_pill = QColor(bg_pill_hex)
         f_b = mono_font(8.3, bold=True) if (st.status == RUNNING and getattr(st, "speed", 0) > 0) else QFont(option.font)
         if not (st.status == RUNNING and getattr(st, "speed", 0) > 0):
             f_b.setPointSizeF(8.5)
@@ -571,7 +1338,7 @@ class StudioTaskDelegate(QStyledItemDelegate):
         f_title.setPointSizeF(10.0)
         f_title.setWeight(QFont.Weight.DemiBold)
         painter.setFont(f_title)
-        painter.setPen(QColor(studio_theme.token("text")))
+        painter.setPen(QColor(_wcag_fg(studio_theme.token("text"), bg_hex)))
         fm_title = QFontMetrics(f_title)
         title_max_w = max(60.0, avail_w - badge_w - 14.0)
         elided_title = fm_title.elidedText(str(title), Qt.ElideRight, int(title_max_w))
@@ -683,7 +1450,7 @@ class StudioTaskDelegate(QStyledItemDelegate):
 
         act_key, act_lbl = _primary_action_info(st, paused_map)
         cta = self._cta_rect(card)
-        is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover")
+        is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover", "rebind_url")
         is_framed_recovery = is_primary or act_key == "retry"
         cta_hov = zone == "cta"
         f_btn = QFont(option.font)
@@ -695,7 +1462,7 @@ class StudioTaskDelegate(QStyledItemDelegate):
             painter.setBrush(QColor(cta_bg))
             painter.setPen(QPen(QColor(studio_theme.token("accent")), 1.0))
             painter.drawRoundedRect(cta, 8.0, 8.0)
-            painter.setPen(QColor(studio_theme.token("accent_fg")))
+            painter.setPen(QColor(_wcag_fg(studio_theme.token("accent_fg"), cta_bg)))
             painter.drawText(cta, Qt.AlignCenter, act_lbl)
         elif is_framed_recovery:
             cta_bg = studio_theme.token("hover" if cta_hov else "card2")
@@ -703,18 +1470,22 @@ class StudioTaskDelegate(QStyledItemDelegate):
             painter.setBrush(QColor(cta_bg))
             painter.setPen(QPen(QColor(cta_edge), 1.0))
             painter.drawRoundedRect(cta, 8.0, 8.0)
-            painter.setPen(QColor(studio_theme.token("text")))
+            painter.setPen(QColor(_wcag_fg(studio_theme.token("text"), cta_bg)))
             painter.drawText(cta, Qt.AlignCenter, act_lbl)
         else:
             if cta_hov:
-                painter.setBrush(QColor(studio_theme.token("hover")))
+                sub_bg = studio_theme.token("hover")
+                painter.setBrush(QColor(sub_bg))
                 painter.setPen(Qt.NoPen)
                 painter.drawRoundedRect(cta, 8.0, 8.0)
             elif show_subtle:
-                painter.setBrush(QColor(studio_theme.token("card2")))
+                sub_bg = studio_theme.token("card2")
+                painter.setBrush(QColor(sub_bg))
                 painter.setPen(Qt.NoPen)
                 painter.drawRoundedRect(cta, 8.0, 8.0)
-            painter.setPen(QColor(studio_theme.token("accent" if cta_hov else ("text" if show_subtle else "muted"))))
+            else:
+                sub_bg = bg_hex
+            painter.setPen(QColor(_wcag_fg(studio_theme.token("accent" if cta_hov else ("text" if show_subtle else "muted")), sub_bg)))
             painter.drawText(cta, Qt.AlignCenter, act_lbl)
 
         if show_subtle:
