@@ -12,6 +12,7 @@ import uuid
 
 import shiboken6
 from PySide6.QtCore import QEvent, Qt, Signal, Slot
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from .studio.theme import studio_theme
+from .studio.widgets import _bind_theme_changed
 from ..core import aggregation_sources as sources
 from . import theme
 from .qthreads import FnWorker, disconnect_all, release
@@ -128,10 +130,33 @@ class _SourceCheck:
     protected_count: int = 0
     stage: str = "configuration"
     messages: tuple[str, ...] = ()
+    latency_ms: int | None = None
+    timed_out: bool = False
 
     @property
     def summary(self):
         return "\n".join(self.messages)
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+    if isinstance(error, TimeoutError):
+        return True
+    low = str(error or "").lower()
+    return "超时" in low or "timeout" in low or "timed out" in low
+
+
+def format_latency_badge(check: _SourceCheck | None) -> tuple[str, str]:
+    """Return ``(badge_text, tone)`` for a source probe result: 未实测 / XX ms / 超时."""
+    if check is None:
+        return "未实测", "muted"
+    if check.timed_out:
+        return "超时", "danger"
+    if check.latency_ms is not None and check.latency_ms >= 0:
+        ms = int(check.latency_ms)
+        if not check.search_ok:
+            return f"{ms} ms", "danger"
+        return f"{ms} ms", ("ok" if ms <= 1500 else "warn")
+    return "未实测", "muted"
 
 
 def _probe_source(entry, query, *, fetch=None, proxy=None, cancel=None, timeout=25):
@@ -163,22 +188,36 @@ def _probe_source(entry, query, *, fetch=None, proxy=None, cancel=None, timeout=
             raise ValueError("来源适配器身份与配置不匹配")
     except Exception as error:
         return _SourceCheck(provider_id, query, messages=(f"配置未通过：{str(error)[:400]}",))
+    probe_started = time.monotonic()
     try:
         page = provider.search(query, limit=3, cursor="", cancel=cancel, timeout=budget(), proxy=proxy)
         if page.provider_id != provider_id or not isinstance(page.items, tuple):
             raise ValueError("来源返回了不匹配的检索结果")
     except Exception as error:
-        return _SourceCheck(provider_id, query, stage="search", messages=(f"检索失败：{str(error)[:400]}",))
+        elapsed_ms = max(1, int(round((time.monotonic() - probe_started) * 1000.0)))
+        timed_out = _is_timeout_error(error)
+        return _SourceCheck(
+            provider_id,
+            query,
+            stage="search",
+            messages=(f"检索失败：{str(error)[:400]}",),
+            latency_ms=elapsed_ms,
+            timed_out=timed_out,
+        )
+    search_elapsed_ms = max(1, int(round((time.monotonic() - probe_started) * 1000.0)))
     warnings = tuple(f"来源提示：{str(value)[:240]}" for value in page.warnings[:4])
     if page.truncated:
         warnings += ("本次只检查有限结果，尚未遍历完整目录。",)
     if not page.items:
         if warnings:
             return _SourceCheck(provider_id, query, stage="limited",
-                                messages=("来源返回限制或数据问题，检索可用性尚未确认。", *warnings))
+                                messages=("来源返回限制或数据问题，检索可用性尚未确认。", *warnings),
+                                latency_ms=search_elapsed_ms)
         return _SourceCheck(provider_id, query, search_ok=True, stage="empty",
-                            messages=("检索方法已返回，此关键词没有结果。可更换关键词后再次检查。",))
+                            messages=("检索方法已返回，此关键词没有结果。可更换关键词后再次检查。",),
+                            latency_ms=search_elapsed_ms)
     details = downloads = authorization = protected = 0
+    detail_timed_out = False
     messages = [f"检索成功：返回 {len(page.items)} 项，正在检查前 {min(3, len(page.items))} 项详情。", *warnings]
     for item in page.items[:3]:
         try:
@@ -197,9 +236,12 @@ def _probe_source(entry, query, *, fetch=None, proxy=None, cancel=None, timeout=
             authorization += item_authorization
             protected += item_protected
         except Exception as error:
+            if _is_timeout_error(error):
+                detail_timed_out = True
             messages.append(f"详情解析失败：{str(error)[:240]}")
     if cancel is not None and cancel():
         raise ValueError("检查已取消")
+    total_elapsed_ms = max(1, int(round((time.monotonic() - probe_started) * 1000.0)))
     stage = "files" if downloads else "authorization" if authorization else "detail"
     if downloads:
         messages.append(f"已解析 {downloads} 个公开文件地址。实际文件与音质仍在下载时校验。")
@@ -210,7 +252,8 @@ def _probe_source(entry, query, *, fetch=None, proxy=None, cancel=None, timeout=
     else:
         messages.append("检索可用，但未解析到可保存的文件；请检查详情与文件字段设置。")
     return _SourceCheck(provider_id, query, True, len(page.items), details, downloads,
-                        authorization, protected, stage, tuple(messages))
+                        authorization, protected, stage, tuple(messages),
+                        latency_ms=total_elapsed_ms, timed_out=(detail_timed_out and details == 0))
 
 
 class _SourceForm(QDialog):
@@ -512,6 +555,7 @@ class AggregationSourcesDialog(QDialog):
         self._baseline = _fingerprint(self._initial, self.kind)
         self._populate_sources()
         self._update_controls()
+        self._unbind_theme = _bind_theme_changed(self, "_refresh_latency_badges")
         available = self.screen().availableGeometry() if self.screen() is not None else None
         width = min(1000, max(720, available.width() - 48)) if available else 1000
         height = min(740, max(520, available.height() - 64)) if available else 720
@@ -622,9 +666,9 @@ class AggregationSourcesDialog(QDialog):
         current_layout.setSpacing(6)
         self.source_count_label = _label("来源列表", current)
         current_layout.addWidget(self.source_count_label)
-        self.source_table = self._table(current)
+        self.source_table = self._table(current, columns=6)
         self.source_table.setObjectName("aggregationSourceTable")
-        self.source_table.setHorizontalHeaderLabels(("启用", "来源", "方式", "状态", "来源站点"))
+        self.source_table.setHorizontalHeaderLabels(("启用", "来源", "方式", "状态", "来源站点", "延迟"))
         self.source_table.itemChanged.connect(self._enabled_changed)
         self.source_table.itemSelectionChanged.connect(self._selection_changed)
         current_layout.addWidget(self.source_table, 1)
@@ -701,8 +745,8 @@ class AggregationSourcesDialog(QDialog):
         layout.addWidget(footer)
 
     @staticmethod
-    def _table(parent):
-        table = QTableWidget(0, 5, parent)
+    def _table(parent, columns: int = 5):
+        table = QTableWidget(0, columns, parent)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setWordWrap(False)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -711,7 +755,8 @@ class AggregationSourcesDialog(QDialog):
         table.verticalHeader().hide()
         table.verticalHeader().setDefaultSectionSize(max(30, table.fontMetrics().height() + 12))
         header = table.horizontalHeader()
-        for column in (0, 2, 3):
+        fixed_cols = (0, 2, 3, 5) if columns >= 6 else (0, 2, 3)
+        for column in fixed_cols:
             header.setSectionResizeMode(column, QHeaderView.Fixed)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(4, QHeaderView.Stretch)
@@ -755,13 +800,73 @@ class AggregationSourcesDialog(QDialog):
                                                entry.get("id") not in recommended,
                                                entry.get("status") != "ready"))
 
+    def _apply_latency_cell(self, item: QTableWidgetItem, key: tuple[str, str]) -> None:
+        checked = self._checks.get(key)
+        badge_text, tone = format_latency_badge(checked)
+        item.setText(badge_text)
+        item.setTextAlignment(Qt.AlignCenter)
+        item.setData(Qt.UserRole, key)
+        if tone == "ok":
+            item.setForeground(QBrush(QColor(studio_theme.token("ok"))))
+            item.setBackground(QBrush(QColor(studio_theme.token("ok_bg"))))
+            item.setToolTip("最近实测响应正常")
+        elif tone == "warn":
+            item.setForeground(QBrush(QColor(studio_theme.token("warn"))))
+            item.setBackground(QBrush(QColor(studio_theme.token("warn_bg"))))
+            item.setToolTip("最近实测响应偏慢")
+        elif tone == "danger":
+            item.setForeground(QBrush(QColor(studio_theme.token("err"))))
+            item.setBackground(QBrush(QColor(studio_theme.token("err_bg"))))
+            item.setToolTip("最近实测超时或失败")
+        else:
+            item.setForeground(QBrush(QColor(studio_theme.token("muted"))))
+            item.setBackground(QBrush())
+            item.setToolTip("点击检查可实测延迟")
+
+    def _refresh_latency_badges(self) -> None:
+        if self._closed or not shiboken6.isValid(self) or not hasattr(self, "source_table"):
+            return
+        if self.source_table.columnCount() < 6:
+            return
+        self._populating = True
+        try:
+            for row in range(self.source_table.rowCount()):
+                key = _row_key(self.source_table.item(row, 0))
+                if key is None:
+                    continue
+                item = self.source_table.item(row, 5)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.source_table.setItem(row, 5, item)
+                self._apply_latency_cell(item, key)
+            metrics = self.source_table.fontMetrics()
+            width = metrics.horizontalAdvance(self.source_table.horizontalHeaderItem(5).text())
+            width = max(
+                [width, metrics.horizontalAdvance("未实测"), metrics.horizontalAdvance("9999 ms")]
+                + [
+                    metrics.horizontalAdvance(self.source_table.item(r, 5).text())
+                    for r in range(self.source_table.rowCount())
+                    if self.source_table.item(r, 5) is not None
+                ]
+            )
+            self.source_table.setColumnWidth(5, width + 24)
+        finally:
+            self._populating = False
+
+    def latency_badge_for(self, source_id: str) -> str:
+        """Return the current latency probe badge text (`未实测` / `XX ms` / `超时`) for *source_id*."""
+        badge_text, _tone = format_latency_badge(self._checks.get((self.kind, str(source_id or ""))))
+        return badge_text
+
     def _populate(self, table, entries, *, editable=False):
         table.setRowCount(0)
+        has_latency = table.columnCount() >= 6
         for row, entry in enumerate(entries):
             table.insertRow(row)
+            entry_key = _key(entry)
             active = bool(entry.get("enabled")) and not entry.get("deleted") and entry.get("status") == "ready"
             toggle = QTableWidgetItem()
-            toggle.setData(Qt.UserRole, _key(entry))
+            toggle.setData(Qt.UserRole, entry_key)
             toggle.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             if editable and not entry.get("deleted") and entry.get("status") == "ready":
                 toggle.setFlags(toggle.flags() | Qt.ItemIsUserCheckable)
@@ -779,19 +884,27 @@ class AggregationSourcesDialog(QDialog):
                       _origin(actual_endpoint or entry.get("homepage") or entry.get("source_url")))
             for column, value in enumerate(values, 1):
                 item = QTableWidgetItem(value)
-                item.setData(Qt.UserRole, _key(entry))
+                item.setData(Qt.UserRole, entry_key)
                 description = str(entry.get("issue") or entry.get("description", ""))
                 provenance = _origin(entry.get("source_url"))
                 if provenance:
                     description += f"\n配置来自：{provenance}"
                 item.setToolTip(_tooltip(value + ("\n" + description if description else "")))
                 table.setItem(row, column, item)
+            if has_latency:
+                lat_item = QTableWidgetItem()
+                self._apply_latency_cell(lat_item, entry_key)
+                table.setItem(row, 5, lat_item)
         metrics = table.fontMetrics()
-        for column in (0, 2, 3):
+        fixed_cols = (0, 2, 3, 5) if has_latency else (0, 2, 3)
+        for column in fixed_cols:
             width = metrics.horizontalAdvance(table.horizontalHeaderItem(column).text())
+            if column == 5:
+                width = max(width, metrics.horizontalAdvance("未实测"), metrics.horizontalAdvance("9999 ms"))
             width = max([width] + [metrics.horizontalAdvance(table.item(row, column).text())
-                                   for row in range(table.rowCount())])
-            table.setColumnWidth(column, width + 32)
+                                   for row in range(table.rowCount())
+                                   if table.item(row, column) is not None])
+            table.setColumnWidth(column, width + (24 if column == 5 else 32))
         header = table.horizontalHeader()
         header_height = max(header.sizeHint().height(), header.height() if table.isVisible() else 0)
         table.setMinimumHeight(header_height + table.verticalHeader().defaultSectionSize()
@@ -869,7 +982,8 @@ class AggregationSourcesDialog(QDialog):
             entry = configurable[0]
             checked = self._checks.get(_key(entry))
             if checked is not None:
-                full = f"上次检查“{checked.query}”：\n{checked.summary}"
+                badge_text, _tone = format_latency_badge(checked)
+                full = f"上次检查“{checked.query}”（延迟：{badge_text}）：\n{checked.summary}"
                 self.selection_help_label.setText(full[:480] + ("…（悬停查看完整结果）" if len(full) > 480 else ""))
                 self.selection_help_label.setToolTip(_tooltip(full))
             elif is_metadata:
@@ -1076,12 +1190,15 @@ class AggregationSourcesDialog(QDialog):
                 continue
             self._checks[tuple(key)] = checked
             accepted.append(checked)
+        self._refresh_latency_badges()
         self._update_controls()
         if accepted:
             searchable = sum(result.search_ok for result in accepted)
             files = sum(result.downloadable_count > 0 for result in accepted)
+            timed_out = sum(result.timed_out for result in accepted)
+            timeout_note = f"，{timed_out} 个超时" if timed_out else ""
             self.status_label.setText(f"已检查 {len(accepted)} 个来源：{searchable} 个检索协议响应，"
-                                      f"{files} 个解析到公开文件。选择来源可查看检查详情。")
+                                      f"{files} 个解析到公开文件{timeout_note}。选择来源可查看检查详情。")
             for checked in accepted:
                 if self._closed or not shiboken6.isValid(self):
                     break
@@ -1260,9 +1377,21 @@ class AggregationSourcesDialog(QDialog):
             self.warning_text.setPlainText(warning[:8000])
             self.warning_text.setVisible(bool(warning))
             address = _origin(result.source_url)
-            self.preview_label.setText(f"导入预览 · {len(entries)} 项 · 尚未保存"
-                                       + (f" · {address}" if address else ""))
-            self.status_label.setText("请检查来源状态，再加入待保存列表；仅名称或音质声明不代表可以下载。")
+            if getattr(result, "format", "") == "qingmusic_metadata":
+                ready_n = sum(1 for row in entries if row.get("status") == "ready")
+                pending_n = len(entries) - ready_n
+                self.preview_label.setText(
+                    f"青听 music.json 预览 · {len(entries)} 条线路（已接通 {ready_n} / 需配置 {pending_n}）· 尚未保存"
+                    + (f" · {address}" if address else "")
+                )
+                self.status_label.setText(
+                    f"已解析青听 music.json：共 {len(entries)} 条线路（{ready_n} 条已接通，{pending_n} 条需配置接口）；"
+                    "请检查状态后再加入待保存列表。"
+                )
+            else:
+                self.preview_label.setText(f"导入预览 · {len(entries)} 项 · 尚未保存"
+                                           + (f" · {address}" if address else ""))
+                self.status_label.setText("请检查来源状态，再加入待保存列表；仅名称或音质声明不代表可以下载。")
             self.preview_ready.emit(result)
         except Exception as error:
             self._pending_preview = None
@@ -1305,19 +1434,36 @@ class AggregationSourcesDialog(QDialog):
                 or self._pending_preview is None):
             return
         try:
+            preview_obj = self._pending_preview
+            is_qing_preview = getattr(preview_obj, "format", "") == "qingmusic_metadata"
+            preview_total = len(getattr(preview_obj, "sources", ()) or ())
             previous_count = len(self._draft)
-            merged = sources.merge_sources(tuple(self._draft), self._pending_preview.sources)
+            merged = sources.merge_sources(tuple(self._draft), preview_obj.sources)
             self._draft = list(copy.deepcopy(merged))
             self._pending_preview = None
             self._populate_sources()
             self.tabs.setCurrentWidget(self._source_panel)
             if self._closed or not shiboken6.isValid(self):
                 return
+            added_count = len(self._draft) - previous_count
+            skipped_count = max(0, preview_total - added_count)
             self.preview_label.setText("导入预览 · 已加入待保存列表，尚未保存")
             self._mark_dirty()
-            if len(self._draft) == previous_count:
-                self.preview_label.setText("导入预览 · 没有新增来源")
-                self.status_label.setText("已保留现有来源的启停、删除状态和配置；未覆盖重复来源。")
+            if added_count == 0:
+                self.preview_label.setText(
+                    "青听 music.json · 没有新增线路" if is_qing_preview else "导入预览 · 没有新增来源"
+                )
+                self.status_label.setText(
+                    "青听 music.json 线路均已存在，已保留现有启停与配置；未覆盖重复来源。"
+                    if is_qing_preview
+                    else "已保留现有来源的启停、删除状态和配置；未覆盖重复来源。"
+                )
+            elif is_qing_preview:
+                skip_note = f"，跳过重复 {skipped_count} 条" if skipped_count > 0 else ""
+                self.preview_label.setText(f"青听 music.json · 已加入 {added_count} 条线路{skip_note}，尚未保存")
+                self.status_label.setText(
+                    f"已从青听 music.json 加入 {added_count} 条线路到待保存列表{skip_note}；点击“保存并应用”生效。"
+                )
         except Exception as error:
             self.status_label.setText(f"未加入列表，原配置未改变。\n{str(error)[:500]}")
             self._update_controls()
@@ -1356,6 +1502,13 @@ class AggregationSourcesDialog(QDialog):
             return
         self._generation += 1
         self._pending_preview = None
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:  # noqa: BLE001
+                pass
+            self._unbind_theme = None
         if self._config_dialog is not None and shiboken6.isValid(self._config_dialog):
             self._config_dialog.reject()
         self._life.close()
@@ -1394,4 +1547,4 @@ class AggregationSourcesDialog(QDialog):
 
 SourceDialog = AggregationSourcesDialog
 
-__all__ = ["AggregationSourcesDialog", "SourceDialog", "MAX_IMPORT_BYTES"]
+__all__ = ["AggregationSourcesDialog", "SourceDialog", "MAX_IMPORT_BYTES", "format_latency_badge"]
