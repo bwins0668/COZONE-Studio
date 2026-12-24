@@ -15,6 +15,7 @@ from collections.abc import Sequence
 import base64
 import errno
 import hashlib
+from html import unescape
 import http.client
 import ipaddress
 import json
@@ -130,6 +131,12 @@ _DEAD_COVER_URLS: OrderedDict[str, float] = OrderedDict()
 _DEAD_URL_TTL_S = 600.0
 _DEAD_URL_MAX = 256
 
+_LRC_RAM_LOCK = threading.Lock()
+_LRC_RAM: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_LRC_RAM_MAX = 128
+_MAX_LRC_CHARS = 256 * 1024
+_LRC_TIMESTAMP_RE = re.compile(r"\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]")
+
 _KUWO_SHORT_COVER_RE = re.compile(r"^\d{2,4}/([\w/.-]{4,200}\.(?:jpg|jpeg|png|webp))$", re.IGNORECASE)
 _KUWO_SIZE_SEG_RE = re.compile(r"(/star/albumcover/)(?:70|120|240|300)/", re.IGNORECASE)
 
@@ -232,8 +239,106 @@ def _url_cache_dir() -> Path:
     return _cover_cache_dir() / "url_map"
 
 
+def inspect_image_info(data: bytes) -> tuple[str, int, int]:
+    """Return ``(mime, width, height)`` for PNG, JPEG, WebP, or GIF bytes; ``('', 0, 0)`` if invalid.
+
+    Pure-Python header inspection; never raises.
+    """
+    try:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return "", 0, 0
+        raw = bytes(data)
+        n = len(raw)
+        if n < 12:
+            return "", 0, 0
+
+        if raw.startswith(b"\x89PNG\r\n\x1a\n") and n >= 24 and raw[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", raw[16:24])
+            return "image/png", int(w), int(h)
+
+        if raw.startswith(b"\xff\xd8"):
+            pos = 2
+            while pos + 9 < n:
+                if raw[pos] != 0xFF:
+                    pos += 1
+                    continue
+                while pos < n and raw[pos] == 0xFF:
+                    pos += 1
+                if pos >= n:
+                    break
+                marker = raw[pos]
+                pos += 1
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if pos + 2 > n:
+                    break
+                seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+                if seg_len < 2 or pos + seg_len > n:
+                    break
+                if marker in (
+                    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                ):
+                    if pos + 7 <= n:
+                        h, w = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+                        return "image/jpeg", int(w), int(h)
+                pos += seg_len
+            return "image/jpeg", 0, 0
+
+        if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            if n >= 30 and raw[12:16] == b"VP8X":
+                w = 1 + int.from_bytes(raw[24:27], "little")
+                h = 1 + int.from_bytes(raw[27:30], "little")
+                return "image/webp", w, h
+            if n >= 30 and raw[12:16] == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+                w = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+                h = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+                return "image/webp", w, h
+            if n >= 25 and raw[12:16] == b"VP8L" and raw[20] == 0x2F:
+                bits = struct.unpack("<I", raw[21:25])[0]
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+                return "image/webp", w, h
+            return "image/webp", 0, 0
+
+        if raw[:6] in (b"GIF87a", b"GIF89a"):
+            w, h = struct.unpack("<HH", raw[6:10])
+            return "image/gif", int(w), int(h)
+
+        return "", 0, 0
+    except Exception:
+        return "", 0, 0
+
+
+def normalize_lrc_lyrics(text: str | None) -> str:
+    """Normalize synced/plain ``.lrc`` lyrics text to clean LF-separated UTF-8 text.
+
+    Strips BOM, unescapes HTML entities returned by music APIs, normalizes line endings,
+    and enforces a safe 256 KiB character cap. Never raises.
+    """
+    try:
+        if not text:
+            return ""
+        raw = str(text)
+        if raw.startswith("\ufeff"):
+            raw = raw.lstrip("\ufeff")
+        if "&" in raw and ";" in raw:
+            raw = unescape(raw)
+        raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+        if len(raw) > _MAX_LRC_CHARS:
+            raw = raw[:_MAX_LRC_CHARS]
+        lines = [ln.rstrip() for ln in raw.split("\n")]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
 def clear_cover_cache() -> None:
-    """Clear in-memory cover bytes and resolved cover URL caches."""
+    """Clear in-memory cover bytes, resolved cover URL, and LRC caches."""
     with _COVER_RAM_LOCK:
         _COVER_RAM.clear()
     with _URL_RAM_LOCK:
@@ -242,6 +347,8 @@ def clear_cover_cache() -> None:
         _FAST_URL_RAM.clear()
     with _DEAD_URL_LOCK:
         _DEAD_COVER_URLS.clear()
+    with _LRC_RAM_LOCK:
+        _LRC_RAM.clear()
 
 
 def _is_dead_cover_url(url: str) -> bool:
@@ -2594,6 +2701,87 @@ def compose_quad_cover_mosaic(
     return generate_textfree_acoustic_artwork("quad-mosaic-fallback", size=side, dark=True)
 
 
+def fetch_track_lrc(
+    *,
+    source: str = "",
+    rid: str = "",
+    timeout: float = 3.0,
+    proxy: str | None = None,
+) -> str:
+    """Best-effort SSRF-safe public synced ``.lrc`` fetcher for NetEase / QQ tracks.
+
+    Validates all outbound requests through :func:`_fetch_json_pinned` (public-IP DNS
+    pinning). Returns normalized LRC text or ``""`` when unavailable/offline. Never raises.
+    """
+    try:
+        src = _normalize_source_code(source)
+        clean_rid = str(rid or "").strip()
+        if not src or not clean_rid:
+            return ""
+
+        key = (src, clean_rid)
+        now = time.monotonic()
+        with _LRC_RAM_LOCK:
+            hit = _LRC_RAM.get(key)
+            if hit is not None:
+                if hit[0] > now:
+                    _LRC_RAM.move_to_end(key)
+                    return hit[1]
+                _LRC_RAM.pop(key, None)
+
+        budget = max(0.3, min(float(timeout or 3.0), 8.0))
+        lrc_raw = ""
+
+        if src == "wy" and clean_rid.isdigit():
+            url = "https://music.163.com/api/song/lyric?" + urlencode(
+                {"id": clean_rid, "lv": "1", "kv": "1", "tv": "-1"}
+            )
+            data = _fetch_json_pinned(
+                url,
+                method="GET",
+                referer="https://music.163.com/",
+                timeout=budget,
+                proxy=proxy,
+            )
+            if isinstance(data, dict):
+                lrc_obj = data.get("lrc")
+                if isinstance(lrc_obj, dict):
+                    lrc_raw = str(lrc_obj.get("lyric") or "")
+
+        elif src == "qq" and _QQ_MID_RE.fullmatch(clean_rid):
+            url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?" + urlencode(
+                {"songmid": clean_rid, "format": "json", "nobase64": "1"}
+            )
+            data = _fetch_json_pinned(
+                url,
+                method="GET",
+                referer="https://y.qq.com/",
+                timeout=budget,
+                proxy=proxy,
+            )
+            if isinstance(data, dict):
+                cand = str(data.get("lyric") or "").strip()
+                if cand and not _LRC_TIMESTAMP_RE.search(cand):
+                    try:
+                        decoded = base64.b64decode(cand, validate=False).decode("utf-8", errors="ignore")
+                        if _LRC_TIMESTAMP_RE.search(decoded):
+                            cand = decoded
+                    except Exception:
+                        pass
+                lrc_raw = cand
+
+        normalized = normalize_lrc_lyrics(lrc_raw)
+        ttl = _URL_HIT_TTL_S if normalized else _URL_MISS_TTL_S
+        with _LRC_RAM_LOCK:
+            _LRC_RAM[key] = (time.monotonic() + ttl, normalized)
+            _LRC_RAM.move_to_end(key)
+            while len(_LRC_RAM) > _LRC_RAM_MAX:
+                _LRC_RAM.popitem(last=False)
+        return normalized
+    except Exception:
+        return ""
+
+
 __all__ = [
     "MAX_COVER_BYTES",
     "clear_cover_cache",
@@ -2601,9 +2789,12 @@ __all__ = [
     "extract_dominant_ambient_rgb",
     "fetch_cover_bytes",
     "fetch_track_cover_bytes",
+    "fetch_track_lrc",
     "generate_textfree_acoustic_artwork",
+    "inspect_image_info",
     "is_stale_duplicate_chart_cover",
     "is_valid_image_bytes",
+    "normalize_lrc_lyrics",
     "resolve_track_cover_fast",
     "resolve_track_cover_url",
     "upgrade_artwork_url_hd",
