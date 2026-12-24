@@ -3,14 +3,17 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from typing import Callable, Iterable
 
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRect, QRectF, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import (
@@ -32,7 +35,7 @@ from ...core.library import author_label, kind_of
 from ..library_presentation import _fmt_date, _label_platform, tag_list, thumb_source, type_badge
 from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
-from ..thumbs import ThumbLoader, cache_dir, find_ffmpeg, read_image_scaled
+from ..thumbs import ThumbLoader, cache_dir, find_ffmpeg, read_image_scaled, rename_cached
 from .motion import motion_enabled
 from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .theme import (
@@ -52,6 +55,8 @@ except ImportError:
     from .qt_utils import is_qt_valid as _is_qt_valid
 
 
+_LOG = logging.getLogger(__name__)
+
 _PAGE_SIZE = 160
 _TILE_W = 196
 _TILE_IMG_H = 148
@@ -62,11 +67,656 @@ _ROLE_FILE_EXISTS = Qt.UserRole + 2
 _FIRST_SCREEN_ROWS = 24
 _DEFERRED_REQ_BATCH = 12
 _EXISTS_PROBE_BATCH = 64
-_EXISTS_CACHE_MAX = 2048
+_EXISTS_CACHE_MAX = 8192
 _EXISTS_CACHE_TTL_SEC = 30.0
 _FRAME_PIX_BUDGET = 12
 _FRAME_BUDGET_MS = 4.0
 WINDOWS_CREATE_NO_WINDOW = 0x08000000
+
+_UNSET = object()
+
+_MASK_VIDEO = 1 << 0
+_MASK_AUDIO = 1 << 1
+_MASK_IMAGE = 1 << 2
+_MASK_EBOOK = 1 << 3
+_MASK_ARCHIVE = 1 << 4
+
+_MEDIA_KIND_BIT: dict[str, int] = {
+    "video": _MASK_VIDEO,
+    "audio": _MASK_AUDIO,
+    "image": _MASK_IMAGE,
+    "ebook": _MASK_EBOOK,
+    "archive": _MASK_ARCHIVE,
+}
+
+MEDIA_KIND_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("video", "视频"),
+    ("audio", "音频"),
+    ("image", "图片"),
+    ("ebook", "电子书"),
+    ("archive", "归档"),
+)
+
+SIZE_BUCKET_SMALL_MAX = 10 * 1024 * 1024        # 10 MiB
+SIZE_BUCKET_MEDIUM_MAX = 100 * 1024 * 1024      # 100 MiB
+SIZE_BUCKET_LARGE_MAX = 1024 * 1024 * 1024      # 1 GiB
+
+SIZE_BUCKET_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部大小"),
+    ("small", "< 10MB"),
+    ("medium", "10–100MB"),
+    ("large", "100MB–1GB"),
+    ("huge", ">= 1GB"),
+)
+
+EXISTENCE_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部状态"),
+    ("exists", "本地存在"),
+    ("missing", "文件缺失"),
+)
+
+_MODEL_VIDEO_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".flv", ".ts", ".avi", ".wmv", ".3gp"}
+)
+_MODEL_AUDIO_EXTS: frozenset[str] = frozenset(
+    {
+        ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus", ".weba",
+        ".aif", ".aiff", ".wma", ".amr", ".ac3", ".mka", ".alac", ".ape", ".dsf",
+    }
+)
+_MODEL_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp", ".avif", ".tif", ".tiff", ".jfif"}
+)
+_MODEL_EBOOK_EXTS: frozenset[str] = frozenset(
+    {
+        ".epub", ".pdf", ".mobi", ".azw", ".azw3", ".fb2", ".djvu", ".djv",
+        ".cbz", ".cbr", ".txt", ".md", ".markdown", ".rst", ".rtf", ".doc", ".docx",
+    }
+)
+_MODEL_ARCHIVE_EXTS: frozenset[str] = frozenset(
+    {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".tbz2", ".txz", ".zst", ".iso", ".cab"}
+)
+_VALID_MEDIA_KINDS: frozenset[str] = frozenset({"all", "video", "audio", "image", "ebook", "archive"})
+_VALID_SIZE_BUCKETS: frozenset[str] = frozenset({"all", "small", "medium", "large", "huge"})
+_VALID_EXISTENCE_STATES: frozenset[str] = frozenset({"all", "exists", "missing", "unknown"})
+
+
+def _normalize_filter_token(value: object, valid: frozenset[str], aliases: dict[str, str] | None = None) -> str:
+    if value is None:
+        return "all"
+    tok = str(value).strip().lower()
+    if not tok or tok == "all":
+        return "all"
+    if aliases and tok in aliases:
+        tok = aliases[tok]
+    return tok if tok in valid else "all"
+
+
+def _fast_ext(path_str: str) -> str:
+    dot = path_str.rfind(".")
+    if dot < 0:
+        return ""
+    sep = max(path_str.rfind("/"), path_str.rfind("\\"))
+    if dot <= sep:
+        return ""
+    return path_str[dot:].lower()
+
+
+def classify_row_media_mask(row: dict) -> int:
+    """Compute a fast media-kind bitmask (video/audio/image/ebook/archive) for one library row."""
+    mask = 0
+    kinds_raw = row.get("kinds")
+    if kinds_raw:
+        klow = str(kinds_raw).lower()
+        if "video" in klow:
+            mask |= _MASK_VIDEO
+        if "audio" in klow:
+            mask |= _MASK_AUDIO
+        if "image" in klow:
+            mask |= _MASK_IMAGE
+        if "ebook" in klow or "document" in klow:
+            mask |= _MASK_EBOOK
+        if "archive" in klow:
+            mask |= _MASK_ARCHIVE
+
+    if row.get("first_video"):
+        mask |= _MASK_VIDEO
+    if row.get("first_image"):
+        mask |= _MASK_IMAGE
+
+    first_file = row.get("first_file")
+    if first_file:
+        ext = _fast_ext(str(first_file))
+        if ext in _MODEL_ARCHIVE_EXTS:
+            mask |= _MASK_ARCHIVE
+        elif ext in _MODEL_EBOOK_EXTS:
+            mask |= _MASK_EBOOK
+        elif ext in _MODEL_VIDEO_EXTS:
+            mask |= _MASK_VIDEO
+        elif ext in _MODEL_AUDIO_EXTS:
+            mask |= _MASK_AUDIO
+        elif ext in _MODEL_IMAGE_EXTS:
+            mask |= _MASK_IMAGE
+    return mask
+
+
+def classify_size_bucket(size_bytes: int | float | None) -> str:
+    """Classify a byte count into one of ``small`` (<10MiB), ``medium`` (10-100MiB), ``large`` (100MiB-1GiB), ``huge`` (>=1GiB)."""
+    try:
+        val = max(0, int(size_bytes or 0))
+    except (TypeError, ValueError):
+        val = 0
+    if val < SIZE_BUCKET_SMALL_MAX:
+        return "small"
+    if val < SIZE_BUCKET_MEDIUM_MAX:
+        return "medium"
+    if val < SIZE_BUCKET_LARGE_MAX:
+        return "large"
+    return "huge"
+
+
+def _row_inline_exists(row: dict) -> bool | None:
+    if "file_exists" in row and row["file_exists"] is not None:
+        return bool(row["file_exists"])
+    if "local_exists" in row and row["local_exists"] is not None:
+        return bool(row["local_exists"])
+    return None
+
+
+def filter_library_rows(
+    rows: list[dict],
+    *,
+    media_kind: str | None = None,
+    size_bucket: str | None = None,
+    existence: str | None = None,
+    exists_lookup: Callable[[str], bool | None] | None = None,
+) -> list[dict]:
+    """Pure in-memory multi-dimension filter over library rows (zero filesystem I/O)."""
+    mk = _normalize_filter_token(media_kind, _VALID_MEDIA_KINDS, {"document": "ebook"})
+    sb = _normalize_filter_token(size_bucket, _VALID_SIZE_BUCKETS)
+    ex = _normalize_filter_token(existence, _VALID_EXISTENCE_STATES, {"local": "exists", "present": "exists"})
+    if mk == "all" and sb == "all" and ex == "all":
+        return list(rows)
+    req_bit = _MEDIA_KIND_BIT.get(mk, 0)
+    out: list[dict] = []
+    for row in rows:
+        if req_bit and not (classify_row_media_mask(row) & req_bit):
+            continue
+        if sb != "all" and classify_size_bucket(row.get("size")) != sb:
+            continue
+        if ex != "all":
+            state = _row_inline_exists(row)
+            if state is None and exists_lookup is not None:
+                ff = str(row.get("first_file") or "").strip()
+                if ff:
+                    state = exists_lookup(ff)
+            if ex == "exists" and state is not True:
+                continue
+            if ex == "missing" and state is not False:
+                continue
+            if ex == "unknown" and state is not None:
+                continue
+        out.append(row)
+    return out
+
+
+# ====================================================================== Missing-file Relink & Orphan Cleanup
+
+@dataclass(frozen=True)
+class RelinkMatch:
+    """One verified filename + exact-byte-size match ready for folder relink."""
+
+    item_id: int
+    file_id: int
+    old_path: str
+    new_path: str
+    filename: str
+    size: int
+    old_folder: str
+    new_folder: str
+
+
+@dataclass(frozen=True)
+class RelinkSkip:
+    """One missing file skipped during dry-run relink planning (not found, size mismatch, or ambiguous)."""
+
+    item_id: int
+    file_id: int
+    old_path: str
+    filename: str
+    size: int
+    reason: str
+    candidates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RelinkPlan:
+    """Dry-run relink plan produced by :func:`plan_missing_file_relinks` before mutating the index."""
+
+    new_root: str
+    total_missing: int
+    matched: tuple[RelinkMatch, ...]
+    unmatched: tuple[RelinkSkip, ...]
+    ambiguous: tuple[RelinkSkip, ...]
+    folder_moves: tuple[tuple[str, str], ...]
+    invalid_root: bool = False
+    dry_run: bool = True
+    summary: str = ""
+
+    def summary_text(self) -> str:
+        """Render a concise multi-line dry-run preview report for confirmation dialogs and logs."""
+        lines = [self.summary]
+        if self.matched:
+            lines.append("")
+            lines.append(f"可安全重链（{len(self.matched)} 项，文件名 + 精确字节大小一致）：")
+            for m in self.matched[:40]:
+                lines.append(f"  • {m.filename} ({fmt_bytes(m.size)}) -> {m.new_path}")
+            if len(self.matched) > 40:
+                lines.append(f"  … 其余 {len(self.matched) - 40} 项已省略")
+        if self.ambiguous:
+            lines.append("")
+            lines.append(f"冲突跳过（{len(self.ambiguous)} 项，存在多个同名同大小候选或目标冲突）：")
+            for s in self.ambiguous[:20]:
+                lines.append(f"  • {s.filename} ({fmt_bytes(max(0, s.size))}) [{s.reason}]")
+        if self.unmatched:
+            lines.append("")
+            lines.append(f"未匹配（{len(self.unmatched)} 项）：")
+            for s in self.unmatched[:20]:
+                why = "大小不一致" if s.reason == "size_mismatch" else ("元数据不完整" if s.reason == "invalid_metadata" else "未找到文件")
+                lines.append(f"  • {s.filename or s.old_path} ({why})")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return {
+            "new_root": self.new_root,
+            "total_missing": self.total_missing,
+            "matched": len(self.matched),
+            "unmatched": len(self.unmatched),
+            "ambiguous": len(self.ambiguous),
+            "folder_moves": list(self.folder_moves),
+            "invalid_root": self.invalid_root,
+            "dry_run": self.dry_run,
+            "summary": self.summary,
+        }
+
+
+def plan_missing_file_relinks(missing_items: Iterable[dict], new_root: str | os.PathLike) -> RelinkPlan:
+    """Plan batch missing-file relinks under ``new_root`` strictly by filename + exact byte size (read-only dry-run).
+
+    Never modifies SQLite or filesystem. Multiple identical ``(filename, size)`` candidates or target-path
+    collisions are classified as ``ambiguous`` and skipped so unrelated records are never merged.
+    """
+    items = [dict(x) for x in (missing_items or ()) if isinstance(x, dict)]
+    raw_root = str(new_root or "").strip()
+    norm_root = os.path.normpath(os.path.abspath(raw_root)) if raw_root else ""
+    if not norm_root or not os.path.isdir(norm_root):
+        skips = tuple(
+            RelinkSkip(
+                item_id=int(it.get("item_id") or it.get("id") or 0),
+                file_id=int(it.get("file_id") or (it.get("id") if "item_id" in it else 0) or 0),
+                old_path=str(it.get("path") or it.get("first_file") or it.get("file_path") or it.get("old_path") or ""),
+                filename=os.path.basename(
+                    str(it.get("path") or it.get("first_file") or it.get("file_path") or it.get("old_path") or "")
+                ) or str(it.get("filename") or it.get("name") or ""),
+                size=int(it.get("size") if it.get("size") is not None else -1),
+                reason="invalid_root",
+            )
+            for it in items
+        )
+        summary = f"目标根目录不存在或不可访问：{norm_root or '（空）'}"
+        return RelinkPlan(
+            new_root=norm_root,
+            total_missing=len(items),
+            matched=(),
+            unmatched=skips,
+            ambiguous=(),
+            folder_moves=(),
+            invalid_root=True,
+            dry_run=True,
+            summary=summary,
+        )
+
+    by_name_size: dict[tuple[str, int], list[str]] = {}
+    by_name_only: set[str] = set()
+    for dirpath, _dirnames, filenames in os.walk(norm_root, followlinks=False):
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            try:
+                if os.path.islink(full):
+                    continue
+                st = os.stat(full)
+            except OSError as exc:
+                _LOG.debug("Relink scan skipped unreadable entry %s: %s", full, exc)
+                continue
+            low = fname.casefold()
+            by_name_only.add(low)
+            by_name_size.setdefault((low, int(st.st_size)), []).append(os.path.normpath(full))
+
+    provisional: list[RelinkMatch] = []
+    unmatched: list[RelinkSkip] = []
+    ambiguous: list[RelinkSkip] = []
+
+    for it in items:
+        old_path = str(it.get("path") or it.get("first_file") or it.get("file_path") or it.get("old_path") or "").strip()
+        fname = os.path.basename(old_path) or str(it.get("filename") or it.get("name") or "").strip()
+        raw_sz = it.get("size") if it.get("size") is not None else it.get("bytes")
+        try:
+            expected_size = int(raw_sz) if raw_sz is not None else -1
+        except (TypeError, ValueError):
+            expected_size = -1
+        item_id = int(it.get("item_id") or it.get("id") or 0)
+        file_id = int(it.get("file_id") or (it.get("id") if "item_id" in it else 0) or 0)
+        old_folder = str(it.get("folder") or (os.path.dirname(old_path) if old_path else "")).strip()
+
+        if not fname or expected_size < 0:
+            unmatched.append(
+                RelinkSkip(
+                    item_id=item_id,
+                    file_id=file_id,
+                    old_path=old_path,
+                    filename=fname,
+                    size=expected_size,
+                    reason="invalid_metadata",
+                )
+            )
+            continue
+
+        key = (fname.casefold(), expected_size)
+        cands = by_name_size.get(key)
+        if not cands:
+            reason = "size_mismatch" if fname.casefold() in by_name_only else "not_found"
+            unmatched.append(
+                RelinkSkip(
+                    item_id=item_id,
+                    file_id=file_id,
+                    old_path=old_path,
+                    filename=fname,
+                    size=expected_size,
+                    reason=reason,
+                )
+            )
+            continue
+        if len(cands) > 1:
+            ambiguous.append(
+                RelinkSkip(
+                    item_id=item_id,
+                    file_id=file_id,
+                    old_path=old_path,
+                    filename=fname,
+                    size=expected_size,
+                    reason="multiple_candidates",
+                    candidates=tuple(sorted(cands)),
+                )
+            )
+            continue
+
+        new_path = cands[0]
+        provisional.append(
+            RelinkMatch(
+                item_id=item_id,
+                file_id=file_id,
+                old_path=old_path,
+                new_path=new_path,
+                filename=fname,
+                size=expected_size,
+                old_folder=old_folder,
+                new_folder=os.path.dirname(new_path),
+            )
+        )
+
+    # Guard against target collisions (two missing records mapping to the same file on disk)
+    target_counts: dict[str, int] = {}
+    for m in provisional:
+        tk = os.path.normcase(os.path.normpath(m.new_path))
+        target_counts[tk] = target_counts.get(tk, 0) + 1
+
+    matched: list[RelinkMatch] = []
+    for m in provisional:
+        tk = os.path.normcase(os.path.normpath(m.new_path))
+        if target_counts[tk] > 1:
+            ambiguous.append(
+                RelinkSkip(
+                    item_id=m.item_id,
+                    file_id=m.file_id,
+                    old_path=m.old_path,
+                    filename=m.filename,
+                    size=m.size,
+                    reason="target_collision",
+                    candidates=(m.new_path,),
+                )
+            )
+        else:
+            matched.append(m)
+
+    folder_targets: dict[str, set[str]] = {}
+    for m in matched:
+        if m.old_folder and m.new_folder:
+            folder_targets.setdefault(m.old_folder, set()).add(m.new_folder)
+    folder_moves = tuple(
+        sorted((old_f, next(iter(new_fs))) for old_f, new_fs in folder_targets.items() if len(new_fs) == 1 and old_f != next(iter(new_fs)))
+    )
+
+    summary = (
+        f"预检完成（未修改索引）：共 {len(items)} 个缺失文件，"
+        f"可安全重链 {len(matched)} 个，冲突跳过 {len(ambiguous)} 个，未匹配 {len(unmatched)} 个"
+    )
+    return RelinkPlan(
+        new_root=norm_root,
+        total_missing=len(items),
+        matched=tuple(matched),
+        unmatched=tuple(unmatched),
+        ambiguous=tuple(ambiguous),
+        folder_moves=folder_moves,
+        invalid_root=False,
+        dry_run=True,
+        summary=summary,
+    )
+
+
+def apply_missing_file_relinks(lib, plan: RelinkPlan, *, create_backup: bool = True) -> dict:
+    """Apply a verified :class:`RelinkPlan` transactionally to ``lib``, keeping favorites, tags and metadata intact."""
+    base_res = {
+        "relinked_files": 0,
+        "relinked_items": 0,
+        "skipped": len(plan.unmatched) + len(plan.ambiguous),
+        "conflicts": 0,
+        "backup": "",
+        "moved_pairs": [],
+    }
+    if lib is None or plan.invalid_root or not plan.matched:
+        return base_res
+
+    verified: list[tuple[RelinkMatch, float]] = []
+    for m in plan.matched:
+        try:
+            if not os.path.isfile(m.new_path) or os.path.islink(m.new_path):
+                base_res["skipped"] += 1
+                continue
+            st = os.stat(m.new_path)
+            if int(st.st_size) != int(m.size):
+                base_res["skipped"] += 1
+                continue
+            verified.append((m, float(st.st_mtime)))
+        except OSError as exc:
+            _LOG.debug("Relink pre-apply stat failed for %s: %s", m.new_path, exc)
+            base_res["skipped"] += 1
+
+    if not verified:
+        return base_res
+
+    backup_str = ""
+    if create_backup and getattr(lib, "path", ":memory:") != ":memory:":
+        try:
+            backup_str = str(lib.backup())
+        except (OSError, sqlite3.Error) as exc:
+            _LOG.warning("Relink aborted because SQLite backup failed: %s", exc)
+            base_res["error"] = f"索引备份失败：{exc}"
+            return base_res
+
+    moved_pairs: list[tuple[str, str]] = []
+    touched_items: set[int] = set()
+    conflicts = 0
+    relinked_files = 0
+    relinked_items = 0
+
+    with lib._wlock:
+        conn = lib._conn()
+        with conn:
+            for m, mtime in verified:
+                if not m.old_path or m.old_path == m.new_path:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM files WHERE path = ?",
+                    (m.new_path,),
+                ).fetchone()
+                if existing is not None:
+                    conflicts += 1
+                    continue
+                cur = conn.execute(
+                    "UPDATE files SET path = ?, mtime = ? WHERE path = ?",
+                    (m.new_path, mtime, m.old_path),
+                )
+                if cur.rowcount > 0:
+                    relinked_files += int(cur.rowcount)
+                    moved_pairs.append((m.old_path, m.new_path))
+                    if m.item_id > 0:
+                        touched_items.add(m.item_id)
+                    else:
+                        row_iid = conn.execute("SELECT item_id FROM files WHERE path = ?", (m.new_path,)).fetchone()
+                        if row_iid is not None:
+                            touched_items.add(int(row_iid[0]))
+
+            for iid in sorted(touched_items):
+                frows = conn.execute("SELECT path FROM files WHERE item_id = ?", (iid,)).fetchall()
+                parents = {os.path.dirname(str(r[0])) for r in frows if r[0]}
+                if len(parents) != 1:
+                    continue
+                new_folder = next(iter(parents))
+                irow = conn.execute(
+                    "SELECT platform, work_id, folder FROM items WHERE id = ?",
+                    (iid,),
+                ).fetchone()
+                if irow is None or str(irow[2]) == new_folder:
+                    continue
+                dup = conn.execute(
+                    "SELECT id FROM items WHERE platform = ? AND work_id = ? AND folder = ? AND id <> ?",
+                    (irow[0], irow[1], new_folder, iid),
+                ).fetchone()
+                if dup is not None:
+                    continue
+                ucur = conn.execute("UPDATE items SET folder = ? WHERE id = ?", (new_folder, iid))
+                if ucur.rowcount > 0:
+                    relinked_items += 1
+        if relinked_files or relinked_items:
+            lib.revision += 1
+
+    if moved_pairs:
+        try:
+            rename_cached(moved_pairs)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.warning("Thumbnail cache relink skipped: %s", exc)
+
+    base_res["relinked_files"] = relinked_files
+    base_res["relinked_items"] = relinked_items
+    base_res["conflicts"] = conflicts
+    base_res["backup"] = backup_str
+    base_res["moved_pairs"] = moved_pairs
+    return base_res
+
+
+@dataclass(frozen=True)
+class OrphanCleanupPlan:
+    """Read-only summary of missing-file and dangling-item orphan records in a Library index."""
+
+    missing_files: tuple[dict, ...]
+    orphan_item_ids: tuple[int, ...]
+    partial_item_ids: tuple[int, ...]
+    dangling_empty_item_ids: tuple[int, ...]
+    summary: str = ""
+
+
+def plan_orphan_record_cleanup(lib) -> OrphanCleanupPlan:
+    """Scan ``lib`` read-only for stale file rows whose files no longer exist and dangling empty item rows."""
+    if lib is None:
+        return OrphanCleanupPlan((), (), (), (), "作品库未连接")
+    all_ids = lib.item_ids()
+    files_map = lib.files_of_items(all_ids) if all_ids else {}
+    missing_files: list[dict] = []
+    orphan_items: list[int] = []
+    partial_items: list[int] = []
+    dangling_empty: list[int] = []
+
+    for iid in all_ids:
+        flist = files_map.get(iid) or []
+        if not flist:
+            dangling_empty.append(int(iid))
+            continue
+        item_missing: list[dict] = []
+        for frow in flist:
+            fpath = str(frow.get("path") or "")
+            if fpath and not os.path.isfile(fpath):
+                item_missing.append(dict(frow))
+        if item_missing:
+            missing_files.extend(item_missing)
+            if len(item_missing) >= len(flist):
+                orphan_items.append(int(iid))
+            else:
+                partial_items.append(int(iid))
+
+    total_orphan_items = len(orphan_items) + len(dangling_empty)
+    if not missing_files and not dangling_empty:
+        summary = "未发现失效记录，本地文件均正常"
+    else:
+        summary = (
+            f"检测到 {len(missing_files)} 个缺失文件索引，"
+            f"{total_orphan_items} 条孤立作品记录（另有 {len(partial_items)} 条部分缺失作品）"
+        )
+    return OrphanCleanupPlan(
+        missing_files=tuple(missing_files),
+        orphan_item_ids=tuple(orphan_items),
+        partial_item_ids=tuple(partial_items),
+        dangling_empty_item_ids=tuple(dangling_empty),
+        summary=summary,
+    )
+
+
+def apply_orphan_record_cleanup(lib, plan: OrphanCleanupPlan | None = None) -> dict[str, int]:
+    """Safely prune stale DB file/item records without ever touching or deleting real files on disk."""
+    zero = {"items": 0, "files": 0, "dangling_items": 0, "cleaned": 0}
+    if lib is None:
+        return zero
+    eff = plan if plan is not None else plan_orphan_record_cleanup(lib)
+    missing_paths = [str(f.get("path") or "") for f in eff.missing_files if f.get("path")]
+    removed_items = 0
+    removed_files = 0
+    if missing_paths:
+        res = lib.forget_files(missing_paths)
+        removed_items = int((res or {}).get("items", 0) or 0)
+        removed_files = int((res or {}).get("files", 0) or 0)
+    removed_dangling = 0
+    if eff.dangling_empty_item_ids:
+        with lib._wlock:
+            conn = lib._conn()
+            with conn:
+                for i in range(0, len(eff.dangling_empty_item_ids), 500):
+                    chunk = eff.dangling_empty_item_ids[i : i + 500]
+                    marks = ",".join("?" * len(chunk))
+                    removed_dangling += conn.execute(
+                        f"DELETE FROM items WHERE id IN ({marks}) AND NOT EXISTS "
+                        f"(SELECT 1 FROM files f WHERE f.item_id = items.id)",
+                        chunk,
+                    ).rowcount
+            if removed_dangling > 0:
+                lib.revision += 1
+    total_items = removed_items + max(0, removed_dangling)
+    cleaned = total_items if total_items > 0 else removed_files
+    return {
+        "items": total_items,
+        "files": removed_files,
+        "dangling_items": max(0, removed_dangling),
+        "cleaned": cleaned,
+    }
 
 
 def _subprocess_creationflags(platform: str | None = None, extra_flags: int = 0) -> int:
@@ -224,16 +874,23 @@ def _reveal_file_or_folder(path: str) -> bool:
 
 
 class StudioLibraryModel(QAbstractListModel):
-    """Virtual paged model over Library rows with async ThumbLoader integration."""
+    """Virtual paged model over Library rows with async ThumbLoader integration and <16ms in-memory multi-filter."""
 
     more_requested = Signal()
+    filter_changed = Signal(int, int)  # (matched_count, source_count)
 
     def __init__(self, loader: ThumbLoader, parent: QWidget | None = None):
         super().__init__(parent)
         self._loader = loader
         self._loader.ready.connect(self._on_thumb_ready)
+        self._all_rows: list[dict] = []
+        self._all_meta: list[tuple[int, str, str, bool | None]] = []
         self.rows: list[dict] = []
         self._id_to_row: dict[int, int] = {}
+        self._filter_media_kind: str = "all"
+        self._filter_size_bucket: str = "all"
+        self._filter_existence: str = "all"
+        self.last_filter_ms: float = 0.0
         self._pix: dict[str, QPixmap] = {}
         self._pix_loaded_at: dict[str, float] = {}
         self._pending: set[str] = set()
@@ -280,18 +937,20 @@ class StudioLibraryModel(QAbstractListModel):
         active = list(workers)
         workers.clear()
         for wk in active:
+            if not _is_qt_valid(wk):
+                continue
             try:
                 wk.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Worker cancel skipped: %s", exc)
             try:
                 disconnect_all(wk.done)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Worker signal disconnect skipped: %s", exc)
             try:
                 release(wk)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Worker release skipped: %s", exc)
 
     def _cancel_fallback_workers(self) -> None:
         self._cancel_worker_list(self._fallback_workers)
@@ -401,8 +1060,28 @@ class StudioLibraryModel(QAbstractListModel):
             self._exists_probe_timer.start()
         return queued
 
+    def probe_source_existence_async(self, *, limit: int = 2500) -> int:
+        """Queue uncached source rows for off-paint-path background existence verification."""
+        if not self._all_rows:
+            return 0
+        queued = 0
+        for row in self._all_rows[: max(1, int(limit))]:
+            if _row_inline_exists(row) is not None:
+                continue
+            p = str(row.get("first_file") or "").strip()
+            if not p or p in self._exists_pending or p in self._exists_queue:
+                continue
+            if self.cached_file_exists(p, schedule_probe=False) is None:
+                self._exists_queue[p] = None
+                queued += 1
+        if self._exists_queue and not self._exists_probe_timer.isActive():
+            self._exists_probe_timer.start()
+        return queued
+
     def _dispatch_exists_probe_batch(self) -> None:
-        if self._defer_all_requests or not self._exists_queue:
+        if not self._exists_queue:
+            return
+        if self._defer_all_requests and self._filter_existence == "all":
             return
         batch: list[str] = []
         while self._exists_queue and len(batch) < _EXISTS_PROBE_BATCH:
@@ -449,48 +1128,170 @@ class StudioLibraryModel(QAbstractListModel):
                 self.set_file_exists_cached(p, ok)
                 if prev_val is not bool(ok) and (not ok or prev_val is False):
                     changed_paths.add(p)
-        if changed_paths and self.rows:
-            dirty_rows = [
-                idx
-                for idx, row in enumerate(self.rows)
-                if str(row.get("first_file") or "").strip() in changed_paths
-            ]
-            if dirty_rows:
-                roles = [_ROLE_FILE_EXISTS]
-                run_start = run_end = dirty_rows[0]
-                for row_idx in dirty_rows[1:]:
-                    if row_idx <= run_end + 2:
-                        run_end = row_idx
-                    else:
-                        self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
-                        run_start = run_end = row_idx
-                self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
-        if self._exists_queue and not self._defer_all_requests and not self._exists_probe_timer.isActive():
+        if changed_paths:
+            if self._filter_existence != "all":
+                self._apply_in_memory_filter_view()
+            elif self.rows:
+                dirty_rows = [
+                    idx
+                    for idx, row in enumerate(self.rows)
+                    if str(row.get("first_file") or "").strip() in changed_paths
+                ]
+                if dirty_rows:
+                    roles = [_ROLE_FILE_EXISTS]
+                    run_start = run_end = dirty_rows[0]
+                    for row_idx in dirty_rows[1:]:
+                        if row_idx <= run_end + 2:
+                            run_end = row_idx
+                        else:
+                            self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+                            run_start = run_end = row_idx
+                    self.dataChanged.emit(self.index(run_start, 0), self.index(run_end, 0), roles)
+        if self._exists_queue and (not self._defer_all_requests or self._filter_existence != "all") and not self._exists_probe_timer.isActive():
             self._exists_probe_timer.start()
+
+    @staticmethod
+    def _build_row_meta(row: dict) -> tuple[int, str, str, bool | None]:
+        return (
+            classify_row_media_mask(row),
+            classify_size_bucket(row.get("size")),
+            str(row.get("first_file") or "").strip(),
+            _row_inline_exists(row),
+        )
+
+    @property
+    def all_rows(self) -> list[dict]:
+        return self._all_rows
+
+    def source_row_count(self) -> int:
+        return len(self._all_rows)
+
+    def active_filters(self) -> dict[str, str]:
+        return {
+            "media_kind": self._filter_media_kind,
+            "size_bucket": self._filter_size_bucket,
+            "existence": self._filter_existence,
+        }
+
+    def has_in_memory_filters(self) -> bool:
+        return (
+            self._filter_media_kind != "all"
+            or self._filter_size_bucket != "all"
+            or self._filter_existence != "all"
+        )
+
+    def _compute_filtered_rows(self) -> list[dict]:
+        t0 = time.perf_counter()
+        mk = self._filter_media_kind
+        sb = self._filter_size_bucket
+        ex = self._filter_existence
+        if mk == "all" and sb == "all" and ex == "all":
+            res = list(self._all_rows)
+            self.last_filter_ms = (time.perf_counter() - t0) * 1000.0
+            return res
+
+        req_bit = _MEDIA_KIND_BIT.get(mk, 0)
+        cache = self._exists_cache
+        ttl = self._exists_cache_ttl
+        now = time.monotonic() if ex != "all" else 0.0
+        want_exists = ex == "exists"
+        want_missing = ex == "missing"
+        want_unknown = ex == "unknown"
+
+        out: list[dict] = []
+        append = out.append
+        for row, (mask, row_sb, ff, inline_ex) in zip(self._all_rows, self._all_meta):
+            if req_bit and not (mask & req_bit):
+                continue
+            if sb != "all" and row_sb != sb:
+                continue
+            if ex != "all":
+                state = inline_ex
+                if state is None and ff:
+                    hit = cache.get(ff)
+                    if hit is not None and (now - hit[1]) <= ttl:
+                        state = hit[0]
+                if want_exists:
+                    if state is not True:
+                        continue
+                elif want_missing:
+                    if state is not False:
+                        continue
+                elif want_unknown:
+                    if state is not None:
+                        continue
+            append(row)
+        self.last_filter_ms = (time.perf_counter() - t0) * 1000.0
+        return out
+
+    def _apply_in_memory_filter_view(self) -> int:
+        filtered = self._compute_filtered_rows()
+        self.beginResetModel()
+        self.rows = filtered
+        self._rebuild_id_index()
+        self.endResetModel()
+        self.filter_changed.emit(len(self.rows), len(self._all_rows))
+        return len(self.rows)
+
+    def set_filters(
+        self,
+        *,
+        media_kind: object = _UNSET,
+        size_bucket: object = _UNSET,
+        existence: object = _UNSET,
+    ) -> int:
+        """Apply instant multi-dimension in-memory filters without touching SQLite or clearing loaded thumbs."""
+        if media_kind is not _UNSET:
+            self._filter_media_kind = _normalize_filter_token(
+                media_kind, _VALID_MEDIA_KINDS, {"document": "ebook"}
+            )
+        if size_bucket is not _UNSET:
+            self._filter_size_bucket = _normalize_filter_token(size_bucket, _VALID_SIZE_BUCKETS)
+        if existence is not _UNSET:
+            self._filter_existence = _normalize_filter_token(
+                existence, _VALID_EXISTENCE_STATES, {"local": "exists", "present": "exists"}
+            )
+        return self._apply_in_memory_filter_view()
+
+    def clear_filters(self) -> int:
+        """Reset all instant in-memory filter dimensions to 'all'."""
+        return self.set_filters(media_kind="all", size_bucket="all", existence="all")
 
     def _rebuild_id_index(self) -> None:
         self._id_to_row = {int(r.get("id") or 0): i for i, r in enumerate(self.rows)}
 
     def reset_rows(self, rows: list[dict], *, has_more: bool = False) -> None:
+        self._all_rows = list(rows or [])
+        self._all_meta = [self._build_row_meta(r) for r in self._all_rows]
+        filtered = self._compute_filtered_rows()
         self.beginResetModel()
-        self.rows = list(rows or [])
+        self.rows = filtered
         self._rebuild_id_index()
         self._has_more = bool(has_more)
         self._loader.cancel_all()
         self._pending.clear()
         self._reset_async_queues()
         self.endResetModel()
+        self.filter_changed.emit(len(self.rows), len(self._all_rows))
 
     def sync_rows(self, rows: list[dict], *, has_more: bool = False) -> bool:
         """Incrementally sync library rows without discarding loaded thumbs or scroll position when IDs match."""
         items = list(rows or [])
-        old_ids = [int(r.get("id") or 0) for r in self.rows]
+        if self.has_in_memory_filters():
+            self._all_rows = items
+            self._all_meta = [self._build_row_meta(r) for r in items]
+            self._has_more = bool(has_more)
+            self._apply_in_memory_filter_view()
+            return True
+        old_ids = [int(r.get("id") or 0) for r in self._all_rows]
         new_ids = [int(r.get("id") or 0) for r in items]
         if old_ids == new_ids:
             self._has_more = bool(has_more)
             changed_start: int | None = None
-            for i, (old_r, new_r) in enumerate(zip(self.rows, items)):
+            for i, (old_r, new_r) in enumerate(zip(self._all_rows, items)):
                 if old_r != new_r:
+                    self._all_rows[i] = new_r
+                    self._all_meta[i] = self._build_row_meta(new_r)
                     self.rows[i] = new_r
                     if changed_start is None:
                         changed_start = i
@@ -499,10 +1300,13 @@ class StudioLibraryModel(QAbstractListModel):
                     changed_start = None
             if changed_start is not None and items:
                 self.dataChanged.emit(self.index(changed_start, 0), self.index(len(items) - 1, 0))
+            self.filter_changed.emit(len(self.rows), len(self._all_rows))
             return False
         if old_ids and len(new_ids) > len(old_ids) and new_ids[: len(old_ids)] == old_ids:
             for i in range(len(old_ids)):
-                if self.rows[i] != items[i]:
+                if self._all_rows[i] != items[i]:
+                    self._all_rows[i] = items[i]
+                    self._all_meta[i] = self._build_row_meta(items[i])
                     self.rows[i] = items[i]
                     mi = self.index(i, 0)
                     self.dataChanged.emit(mi, mi)
@@ -516,12 +1320,45 @@ class StudioLibraryModel(QAbstractListModel):
         self._has_more = bool(has_more)
         if not items:
             return
-        start = len(self.rows)
-        self.beginInsertRows(QModelIndex(), start, start + len(items) - 1)
-        self.rows.extend(items)
-        for offset, row in enumerate(items):
-            self._id_to_row[int(row.get("id") or 0)] = start + offset
-        self.endInsertRows()
+        new_meta = [self._build_row_meta(r) for r in items]
+        self._all_rows.extend(items)
+        self._all_meta.extend(new_meta)
+        if self.has_in_memory_filters():
+            req_bit = _MEDIA_KIND_BIT.get(self._filter_media_kind, 0)
+            sb = self._filter_size_bucket
+            ex = self._filter_existence
+            cache = self._exists_cache
+            ttl = self._exists_cache_ttl
+            now = time.monotonic() if ex != "all" else 0.0
+            to_append: list[dict] = []
+            for row, (mask, row_sb, ff, inline_ex) in zip(items, new_meta):
+                if req_bit and not (mask & req_bit):
+                    continue
+                if sb != "all" and row_sb != sb:
+                    continue
+                if ex != "all":
+                    state = inline_ex
+                    if state is None and ff:
+                        hit = cache.get(ff)
+                        if hit is not None and (now - hit[1]) <= ttl:
+                            state = hit[0]
+                    if ex == "exists" and state is not True:
+                        continue
+                    if ex == "missing" and state is not False:
+                        continue
+                    if ex == "unknown" and state is not None:
+                        continue
+                to_append.append(row)
+        else:
+            to_append = items
+        if to_append:
+            start = len(self.rows)
+            self.beginInsertRows(QModelIndex(), start, start + len(to_append) - 1)
+            self.rows.extend(to_append)
+            for offset, row in enumerate(to_append):
+                self._id_to_row[int(row.get("id") or 0)] = start + offset
+            self.endInsertRows()
+        self.filter_changed.emit(len(self.rows), len(self._all_rows))
 
     def notify_ids(self, item_ids: set[int]) -> None:
         if not item_ids:

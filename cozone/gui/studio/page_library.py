@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,11 @@ import threading
 import time
 from typing import Callable
 import weakref
+
+try:
+    import shiboken6 as _shiboken6
+except ImportError:  # pragma: no cover - fallback if shiboken6 unavailable
+    _shiboken6 = None
 
 from PySide6.QtCore import (
     QItemSelection,
@@ -33,6 +39,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -72,10 +79,10 @@ from ..thumbs import ThumbLoader, rename_cached
 from ..viewer import ViewerDialog
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar
-from .theme import studio_theme
+from .theme import ensure_wcag_contrast, studio_theme
 try:
     from .media_focus import claim_media_focus, register_media_actions, release_media_focus
-except Exception:  # pragma: no cover
+except ImportError:  # pragma: no cover
     def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None, actions=None) -> None:
         return None
 
@@ -107,6 +114,13 @@ from .library_lightbox import (
     _LightboxImageStage as _LightboxImageStage,
 )
 from .library_model import (
+    EXISTENCE_FILTERS as EXISTENCE_FILTERS,
+    MEDIA_KIND_FILTERS as MEDIA_KIND_FILTERS,
+    SIZE_BUCKET_FILTERS as SIZE_BUCKET_FILTERS,
+    OrphanCleanupPlan as OrphanCleanupPlan,
+    RelinkMatch as RelinkMatch,
+    RelinkPlan as RelinkPlan,
+    RelinkSkip as RelinkSkip,
     _PAGE_SIZE as _PAGE_SIZE,
     _ROLE_FILE_EXISTS as _ROLE_FILE_EXISTS,
     _ROLE_ROW as _ROLE_ROW,
@@ -114,11 +128,38 @@ from .library_model import (
     _TILE_H as _TILE_H,
     _TILE_IMG_H as _TILE_IMG_H,
     _TILE_W as _TILE_W,
+    _UNSET as _UNSET,
     StudioLibraryDelegate as StudioLibraryDelegate,
     StudioLibraryModel as StudioLibraryModel,
     _paint_vector_star as _paint_vector_star,
     _reveal_file_or_folder as _reveal_file_or_folder,
+    apply_missing_file_relinks as apply_missing_file_relinks,
+    apply_orphan_record_cleanup as apply_orphan_record_cleanup,
+    classify_row_media_mask as classify_row_media_mask,
+    classify_size_bucket as classify_size_bucket,
+    filter_library_rows as filter_library_rows,
+    plan_missing_file_relinks as plan_missing_file_relinks,
+    plan_orphan_record_cleanup as plan_orphan_record_cleanup,
 )
+
+_LOG = logging.getLogger(__name__)
+
+
+def _qt_is_valid(obj: object) -> bool:
+    """Return True when ``obj`` is non-None and (if a Qt/Shiboken wrapper) backed by a live C++ object."""
+    if obj is None:
+        return False
+    if _shiboken6 is not None:
+        try:
+            return bool(_shiboken6.isValid(obj))
+        except TypeError:
+            return True
+    return True
+
+
+def _log_debug(msg: str, *args: object) -> None:
+    if _LOG is not None:
+        _LOG.debug(msg, *args)
 
 
 LIBRARY_PLAYBACK_FILENAME = "library_playback.json"
@@ -135,8 +176,8 @@ def _flush_all_playback_stores() -> None:
     for store in stores:
         try:
             store.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log_debug("Playback store atexit flush skipped: %s", exc)
 
 
 atexit.register(_flush_all_playback_stores)
@@ -212,7 +253,8 @@ class LibraryPlaybackStore:
             return {}
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            _log_debug("Playback store read skipped for %s: %s", p, exc)
             return {}
         if not isinstance(raw, dict):
             return {}
@@ -246,8 +288,8 @@ class LibraryPlaybackStore:
             if old is not None:
                 try:
                     old.cancel()
-                except Exception:
-                    pass
+                except RuntimeError as exc:
+                    _log_debug("Playback flush timer cancel skipped: %s", exc)
             timer = threading.Timer(self._flush_delay_sec, self.flush)
             timer.daemon = True
             self._flush_timer = timer
@@ -261,8 +303,8 @@ class LibraryPlaybackStore:
                 if timer is not None:
                     try:
                         timer.cancel()
-                    except Exception:
-                        pass
+                    except RuntimeError as exc:
+                        _log_debug("Playback flush timer cancel on flush skipped: %s", exc)
                 if not self._dirty or self._cache is None:
                     return
                 items_snapshot = {k: dict(v) for k, v in self._cache.items()}
@@ -297,8 +339,8 @@ class LibraryPlaybackStore:
     def __del__(self) -> None:
         try:
             self.flush()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log_debug("Playback store __del__ flush skipped: %s", exc)
 
     def _persist(self, items: dict[str, dict]) -> None:
         with self._lock:
@@ -573,6 +615,7 @@ class LibraryPage(QWidget):
         tools_menu.addAction("全部标为已看", self._mark_all_seen)
         tools_menu.addAction("重建作品库索引", self._rescan)
         tools_menu.addAction("清理失效记录", self.clean_missing_records)
+        tools_menu.addAction("重链缺失目录…", self.open_relink_missing_dialog)
         tools_menu.addSeparator()
         tools_menu.addAction("整理范围与标签…", lambda: self.open_organize("filtered"))
         tools_menu.addAction("导出所选 / 全部…", self._export_selected)
@@ -644,6 +687,88 @@ class LibraryPage(QWidget):
         self.src_chip.hide()
         filter_row.addWidget(self.src_chip)
         root.addLayout(filter_row)
+
+        # Instant Multi-Dimension In-Memory Filter Bar (<16ms on 2,000+ items)
+        self.instant_filter_bar = QFrame(gallery)
+        self.instant_filter_bar.setObjectName("libraryInstantFilterBar")
+        ifb_lay = QHBoxLayout(self.instant_filter_bar)
+        ifb_lay.setContentsMargins(10, 6, 10, 6)
+        ifb_lay.setSpacing(6)
+
+        self._media_kind_lbl = QLabel("类型", self.instant_filter_bar)
+        ifb_lay.addWidget(self._media_kind_lbl)
+
+        self._media_kind_group = QButtonGroup(self)
+        self._media_kind_group.setExclusive(True)
+        self.media_kind_buttons: dict[str, QPushButton] = {}
+        _kind_tips = {
+            "all": "显示全部媒体类型",
+            "video": "筛选视频作品",
+            "audio": "筛选音频作品",
+            "image": "筛选图片作品",
+            "ebook": "筛选电子书文档",
+            "archive": "筛选归档压缩包",
+        }
+        for key, label in MEDIA_KIND_FILTERS:
+            btn = QPushButton(label, self.instant_filter_bar)
+            btn.setObjectName(f"libraryKindPill_{key}")
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(_kind_tips.get(key, f"筛选{label}"))
+            btn.clicked.connect(lambda _checked=False, k=key: self._on_media_kind_pill_clicked(k))
+            self._media_kind_group.addButton(btn)
+            self.media_kind_buttons[key] = btn
+            ifb_lay.addWidget(btn)
+
+        self._ifb_sep = QFrame(self.instant_filter_bar)
+        self._ifb_sep.setObjectName("libraryInstantFilterDivider")
+        self._ifb_sep.setFixedSize(1, 18)
+        ifb_lay.addWidget(self._ifb_sep)
+
+        self.size_bucket_cb = QComboBox(self.instant_filter_bar)
+        self.size_bucket_cb.setObjectName("librarySizeBucketCombo")
+        self.size_bucket_cb.setToolTip("按文件大小筛选")
+        for key, label in SIZE_BUCKET_FILTERS:
+            self.size_bucket_cb.addItem(label, key)
+        self.size_bucket_cb.currentIndexChanged.connect(self._on_instant_filter_changed)
+        ifb_lay.addWidget(self.size_bucket_cb)
+
+        self.existence_cb = QComboBox(self.instant_filter_bar)
+        self.existence_cb.setObjectName("libraryExistenceCombo")
+        self.existence_cb.setToolTip("按本地状态筛选")
+        for key, label in EXISTENCE_FILTERS:
+            self.existence_cb.addItem(label, key)
+        self.existence_cb.currentIndexChanged.connect(self._on_instant_filter_changed)
+        ifb_lay.addWidget(self.existence_cb)
+
+        ifb_lay.addStretch(1)
+
+        self.instant_filter_summary_lbl = QLabel("", self.instant_filter_bar)
+        self.instant_filter_summary_lbl.setObjectName("libraryInstantFilterSummary")
+        ifb_lay.addWidget(self.instant_filter_summary_lbl)
+
+        self.instant_filter_reset_btn = QPushButton("重置筛选", self.instant_filter_bar)
+        self.instant_filter_reset_btn.setObjectName("libraryInstantFilterResetBtn")
+        self.instant_filter_reset_btn.setProperty("pill", True)
+        self.instant_filter_reset_btn.setCursor(Qt.PointingHandCursor)
+        self.instant_filter_reset_btn.setToolTip("清空快速筛选")
+        self.instant_filter_reset_btn.clicked.connect(self._reset_instant_filters)
+        self.instant_filter_reset_btn.hide()
+        ifb_lay.addWidget(self.instant_filter_reset_btn)
+
+        self.relink_missing_btn = QPushButton("重链目录", self.instant_filter_bar)
+        self.relink_missing_btn.setObjectName("libraryRelinkMissingBtn")
+        self.relink_missing_btn.setProperty("pill", True)
+        self.relink_missing_btn.setCursor(Qt.PointingHandCursor)
+        self.relink_missing_btn.setToolTip("重链缺失文件目录")
+        self.relink_missing_btn.clicked.connect(lambda: self.open_relink_missing_dialog())
+        ifb_lay.addWidget(self.relink_missing_btn)
+
+        root.addWidget(self.instant_filter_bar)
+        self.model.filter_changed.connect(self._on_model_filter_changed)
+        self._apply_instant_filter_bar_theme()
 
         self.search_history_bar = SearchHistoryBar(gallery, max_visible=8)
         self.search_history_bar.bind_callbacks(
@@ -817,17 +942,116 @@ class LibraryPage(QWidget):
         if hasattr(self, "search_history_bar"):
             self.search_history_bar.refresh()
 
-    def _on_theme_changed(self) -> None:
+    def _apply_instant_filter_bar_theme(self) -> None:
+        bar = getattr(self, "instant_filter_bar", None)
+        if not _qt_is_valid(bar):
+            return
+        card_bg = studio_theme.token("card")
+        border = studio_theme.token("border")
+        divider = studio_theme.token("divider")
+        text_col = ensure_wcag_contrast(studio_theme.token("text"), card_bg, min_ratio=4.5)
+        muted_col = ensure_wcag_contrast(studio_theme.token("muted"), card_bg, min_ratio=4.5)
+        bar.setStyleSheet(
+            f"#libraryInstantFilterBar {{ background: {card_bg}; border: 1px solid {border}; border-radius: 10px; }}"
+            f"#libraryInstantFilterBar QLabel {{ color: {muted_col}; background: transparent; }}"
+            f"#libraryInstantFilterBar QLabel#libraryInstantFilterSummary {{ color: {text_col}; background: transparent; }}"
+            f"#libraryInstantFilterDivider {{ background: {divider}; border: none; }}"
+        )
+
+    def _on_media_kind_pill_clicked(self, key: str) -> None:
         if self._shut:
             return
+        self._on_instant_filter_changed()
+
+    def _selected_media_kind_pill(self) -> str:
+        for key, btn in getattr(self, "media_kind_buttons", {}).items():
+            if _qt_is_valid(btn) and btn.isChecked():
+                return key
+        return "all"
+
+    def _on_instant_filter_changed(self, *_args) -> None:
+        if self._shut:
+            return
+        mk = self._selected_media_kind_pill()
+        sb = str(self.size_bucket_cb.currentData() or "all") if hasattr(self, "size_bucket_cb") else "all"
+        ex = str(self.existence_cb.currentData() or "all") if hasattr(self, "existence_cb") else "all"
+        self.model.set_filters(media_kind=mk, size_bucket=sb, existence=ex)
+        if ex != "all":
+            self.model.probe_source_existence_async()
+
+    def _on_model_filter_changed(self, matched: int, total_loaded: int) -> None:
+        if self._shut or not _qt_is_valid(self):
+            return
+        active = self.model.has_in_memory_filters()
+        if hasattr(self, "instant_filter_reset_btn") and _qt_is_valid(self.instant_filter_reset_btn):
+            self.instant_filter_reset_btn.setVisible(active)
+        if hasattr(self, "instant_filter_summary_lbl") and _qt_is_valid(self.instant_filter_summary_lbl):
+            if active:
+                ms = float(getattr(self.model, "last_filter_ms", 0.0) or 0.0)
+                self.instant_filter_summary_lbl.setText(f"筛选 {matched}/{total_loaded} 条 · {ms:.1f}ms")
+            elif total_loaded > 0:
+                self.instant_filter_summary_lbl.setText(f"已加载 {total_loaded} 条")
+            else:
+                self.instant_filter_summary_lbl.setText("")
+        if hasattr(self, "gallery_stack") and _qt_is_valid(self.gallery_stack) and not self._skeleton_loading:
+            if matched > 0:
+                self.gallery_stack.setCurrentWidget(self.view)
+            elif total_loaded > 0 or active:
+                self._apply_empty_state_mode("filtered_empty", all_items_count=max(total_loaded, self._total))
+                self.gallery_stack.setCurrentWidget(self.empty_state)
+        self._update_bulk_bar()
+
+    def set_instant_filters(
+        self,
+        *,
+        media_kind: object = _UNSET,
+        size_bucket: object = _UNSET,
+        existence: object = _UNSET,
+    ) -> int:
+        """Programmatically set instant filter controls and apply the <16ms in-memory filter."""
+        if media_kind is not _UNSET:
+            target_mk = "all" if media_kind in (None, "", "all") else str(media_kind).strip().lower()
+            btn = self.media_kind_buttons.get(target_mk) or self.media_kind_buttons.get("all")
+            if btn is not None and _qt_is_valid(btn):
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+        if size_bucket is not _UNSET and hasattr(self, "size_bucket_cb"):
+            target_sb = "all" if size_bucket in (None, "", "all") else str(size_bucket).strip().lower()
+            idx = self.size_bucket_cb.findData(target_sb)
+            self.size_bucket_cb.blockSignals(True)
+            self.size_bucket_cb.setCurrentIndex(max(0, idx))
+            self.size_bucket_cb.blockSignals(False)
+        if existence is not _UNSET and hasattr(self, "existence_cb"):
+            target_ex = "all" if existence in (None, "", "all") else str(existence).strip().lower()
+            idx = self.existence_cb.findData(target_ex)
+            self.existence_cb.blockSignals(True)
+            self.existence_cb.setCurrentIndex(max(0, idx))
+            self.existence_cb.blockSignals(False)
+        matched = self.model.set_filters(
+            media_kind=media_kind,
+            size_bucket=size_bucket,
+            existence=existence,
+        )
+        if self.model.active_filters().get("existence") != "all":
+            self.model.probe_source_existence_async()
+        return matched
+
+    def _reset_instant_filters(self) -> None:
+        self.set_instant_filters(media_kind="all", size_bucket="all", existence="all")
+
+    def _on_theme_changed(self) -> None:
+        if self._shut or not _qt_is_valid(self):
+            return
         try:
-            if getattr(self, "_search_action", None) is not None:
+            if _qt_is_valid(getattr(self, "_search_action", None)):
                 self._search_action.setIcon(studio_theme.icon("search", "subtle", 14))
-            if hasattr(self, "fav_btn"):
+            if hasattr(self, "fav_btn") and _qt_is_valid(self.fav_btn):
                 self.fav_btn.setIcon(studio_theme.icon("star", "warn", 13))
-            if hasattr(self, "lightbox") and hasattr(self.lightbox, "_refresh_stage_icons"):
+            self._apply_instant_filter_bar_theme()
+            if hasattr(self, "lightbox") and _qt_is_valid(self.lightbox) and hasattr(self.lightbox, "_refresh_stage_icons"):
                 self.lightbox._refresh_stage_icons()
-            if hasattr(self, "view"):
+            if hasattr(self, "view") and _qt_is_valid(self.view):
                 self.view.viewport().update()
         except RuntimeError:
             return
@@ -944,7 +1168,104 @@ class LibraryPage(QWidget):
             self.sort_cb.setCurrentIndex(idx)
         return True
 
-    def clean_missing_records(self) -> dict[str, int]:
+    def collect_missing_files(self) -> list[dict]:
+        """Collect all indexed file records whose paths no longer exist on disk (read-only)."""
+        if self._shut or self.lib is None:
+            return []
+        plan = plan_orphan_record_cleanup(self.lib)
+        return [dict(f) for f in plan.missing_files]
+
+    def relink_missing_files(
+        self,
+        new_root: str | os.PathLike,
+        *,
+        apply: bool = False,
+        missing_items: list[dict] | None = None,
+    ) -> tuple[RelinkPlan, dict | None]:
+        """Plan (dry-run) and optionally apply batch missing-file folder relinks by filename + exact byte size."""
+        items = list(missing_items) if missing_items is not None else self.collect_missing_files()
+        plan = plan_missing_file_relinks(items, new_root)
+        if not apply or self._shut or self.lib is None or plan.invalid_root or not plan.matched:
+            return plan, None
+        receipt = apply_missing_file_relinks(self.lib, plan)
+        self.model.invalidate_exists_cache()
+        self._populate_filter_combos()
+        self.refresh()
+        return plan, receipt
+
+    def open_relink_missing_dialog(self, new_root: str | None = None) -> RelinkPlan | None:
+        """Interactive dry-run preview & confirmation workflow for batch missing-file folder relinking."""
+        if self._shut or self.lib is None:
+            if not self._shut:
+                self.notify("重链失败：作品库未连接")
+            return None
+        if self._op is not None:
+            self.notify("当前有后台操作正在进行，请稍候再试")
+            return None
+        missing = self.collect_missing_files()
+        if not missing:
+            self.notify("未发现缺失文件，无需重链目录")
+            return None
+        target_root = str(new_root or "").strip()
+        if not target_root:
+            target_root = QFileDialog.getExistingDirectory(
+                self,
+                "选择文件迁移后的新根目录",
+                str(self._host.s.out_dir or ""),
+            )
+            if not target_root:
+                return None
+        plan = plan_missing_file_relinks(missing, target_root)
+        if plan.invalid_root:
+            self.notify(plan.summary)
+            return plan
+
+        dlg = QDialog(self)
+        dlg.setObjectName("libraryRelinkDialog")
+        dlg.setWindowTitle("批量重链缺失文件（预检摘要）")
+        dlg.resize(680, 440)
+        lay = QVBoxLayout(dlg)
+        polish_studio_dialog(
+            dlg,
+            lay,
+            "缺失文件重链预检",
+            "仅按文件名与精确字节大小唯一匹配，确认前不会改动数据库或磁盘文件",
+        )
+        preview = QPlainTextEdit(dlg)
+        preview.setObjectName("libraryRelinkSummaryView")
+        preview.setReadOnly(True)
+        preview.setPlainText(plan.summary_text())
+        lay.addWidget(preview, 1)
+
+        row = QHBoxLayout()
+        apply_btn = QPushButton(f"应用重链（{len(plan.matched)} 项）", dlg)
+        apply_btn.setEnabled(bool(plan.matched))
+        apply_btn.clicked.connect(dlg.accept)
+        cancel_btn = QPushButton("取消", dlg)
+        cancel_btn.clicked.connect(dlg.reject)
+        style_dialog_buttons(primary=(apply_btn,), pill=(cancel_btn,))
+        row.addStretch(1)
+        row.addWidget(apply_btn)
+        row.addWidget(cancel_btn)
+        lay.addLayout(row)
+
+        accepted = dlg.exec() == QDialog.Accepted
+        dlg.deleteLater()
+        if accepted and plan.matched:
+            receipt = apply_missing_file_relinks(self.lib, plan)
+            self.model.invalidate_exists_cache()
+            self._populate_filter_combos()
+            self.refresh()
+            if receipt.get("error"):
+                self.notify(str(receipt["error"]))
+            else:
+                self.notify(
+                    f"已完成重链：{receipt['relinked_files']} 个文件（{receipt['relinked_items']} 个目录更新），"
+                    f"跳过 {receipt['skipped']} 项"
+                )
+        return plan
+
+    def clean_missing_records(self, *, dry_run: bool = False) -> dict[str, int]:
         """Safely prune DB records whose local files no longer exist on disk without ever deleting real files."""
         zero = {"items": 0, "files": 0, "cleaned": 0}
         if self._shut or self.lib is None:
@@ -955,23 +1276,27 @@ class LibraryPage(QWidget):
             self._host.toast_requested.emit("当前有后台操作正在进行，请稍候再试")
             return zero
         try:
-            all_ids = self.lib.item_ids()
-            files_map = self.lib.files_of_items(all_ids) if all_ids else {}
-            missing_paths: list[str] = []
-            for flist in files_map.values():
-                for frow in flist:
-                    fpath = str(frow.get("path") or "")
-                    if fpath and not os.path.isfile(fpath):
-                        missing_paths.append(fpath)
-            if not missing_paths:
+            plan = plan_orphan_record_cleanup(self.lib)
+            if dry_run:
+                orphan_items = len(plan.orphan_item_ids) + len(plan.dangling_empty_item_ids)
+                missing_files = len(plan.missing_files)
+                return {
+                    "items": orphan_items,
+                    "files": missing_files,
+                    "dangling_items": len(plan.dangling_empty_item_ids),
+                    "cleaned": orphan_items if orphan_items > 0 else missing_files,
+                    "dry_run": 1,
+                }
+            if not plan.missing_files and not plan.dangling_empty_item_ids:
                 self.model.invalidate_exists_cache()
                 self._host.toast_requested.emit("未发现失效记录，本地文件均正常")
                 return zero
-            res = self.lib.forget_files(missing_paths)
-            removed_items = int((res or {}).get("items", 0) or 0)
-            removed_files = int((res or {}).get("files", 0) or 0)
-            cleaned = removed_items if removed_items > 0 else removed_files
-        except Exception as exc:  # noqa: BLE001
+            res = apply_orphan_record_cleanup(self.lib, plan)
+            removed_items = int(res.get("items", 0) or 0)
+            removed_files = int(res.get("files", 0) or 0)
+            cleaned = int(res.get("cleaned", 0) or 0)
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Clean missing records failed: %s", exc)
             self._host.toast_requested.emit(f"清理失效记录失败：{exc}")
             return zero
         self.model.invalidate_exists_cache()
@@ -996,6 +1321,7 @@ class LibraryPage(QWidget):
         self.new_btn.setChecked(False)
         self._src_filter = None
         self.src_chip.hide()
+        self._reset_instant_filters()
         self.refresh()
 
     def _clear_src_filter(self) -> None:
@@ -1014,8 +1340,8 @@ class LibraryPage(QWidget):
         try:
             for p, cnt in self.lib.platform_options():
                 self.plat_cb.addItem(f"{_label_platform(p)} ({cnt})", p)
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Failed to load platform filter options: %s", exc)
         pi = self.plat_cb.findData(cur_p)
         self.plat_cb.setCurrentIndex(max(0, pi))
         self.plat_cb.blockSignals(False)
@@ -1026,8 +1352,8 @@ class LibraryPage(QWidget):
         try:
             for tag_name, cnt in self.lib.all_tags(limit=200):
                 self.tag_cb.addItem(f"#{tag_name} ({cnt})", tag_name)
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Failed to load tag filter options: %s", exc)
         ti = self.tag_cb.findData(cur_t)
         self.tag_cb.setCurrentIndex(max(0, ti))
         self.tag_cb.blockSignals(False)
@@ -1059,6 +1385,7 @@ class LibraryPage(QWidget):
             or q["favorite"]
             or q["new"]
             or q["src"]
+            or self.model.has_in_memory_filters()
         )
 
     def _apply_empty_state_mode(self, mode: str, *, all_items_count: int = 0) -> None:
@@ -1147,16 +1474,16 @@ class LibraryPage(QWidget):
         if idx is not None:
             try:
                 idx.stop()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, AttributeError) as exc:
+                _LOG.debug("Indexer stop skipped during damage handling: %s", exc)
             self._host._indexer = None
         cur_lib = self.lib
         if cur_lib is not None:
             try:
                 close_fn = getattr(cur_lib, "close_all", None) or cur_lib.close
                 close_fn()
-            except Exception:
-                pass
+            except (sqlite3.Error, OSError, RuntimeError) as exc:
+                _LOG.debug("Library close skipped during damage handling: %s", exc)
         self._host.library = None
         self._host._lib_problem = reason or damaged_library(library_file()) or "数据库索引损坏"
 
@@ -1182,15 +1509,15 @@ class LibraryPage(QWidget):
         self._query_gen += 1
         q_wk = self._query_wk
         self._query_wk = None
-        if q_wk is not None:
+        if q_wk is not None and _qt_is_valid(q_wk):
             try:
                 q_wk.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Async query cancel skipped: %s", exc)
             try:
                 disconnect_all(q_wk.done)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Async query signal disconnect skipped: %s", exc)
             release(q_wk)
 
     def _on_debounced_filter(self) -> None:
@@ -1237,8 +1564,8 @@ class LibraryPage(QWidget):
             finally:
                 try:
                     lib.close()
-                except Exception:
-                    pass
+                except (sqlite3.Error, OSError, RuntimeError) as exc:
+                    _LOG.debug("Async query worker lib.close() skipped: %s", exc)
 
         q_wk = FnWorker(_work, abandon=True)
         self._query_wk = q_wk
@@ -1300,15 +1627,15 @@ class LibraryPage(QWidget):
             if not sel.isEmpty():
                 sm.select(sel, QItemSelectionModel.ClearAndSelect)
             sm.blockSignals(False)
-        if not rows:
+        if not self.model.rows:
             if all_items_count > 0 or self._has_active_filters():
                 self._apply_empty_state_mode("filtered_empty", all_items_count=all_items_count)
             else:
                 self._apply_empty_state_mode("healthy_empty", all_items_count=0)
-        if self._skeleton_loading or (self._op is not None and self._op_kind == "scan" and not rows):
+        if self._skeleton_loading or (self._op is not None and self._op_kind == "scan" and not self.model.rows):
             self.gallery_stack.setCurrentWidget(self.loading_skeleton)
         else:
-            self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
+            self.gallery_stack.setCurrentWidget(self.view if self.model.rows else self.empty_state)
         self.new_btn.setText(f"新内容 ({n_new})")
         self.seen_all_btn.setEnabled(n_new > 0)
         tot_bytes = int(stats.get("bytes") or stats.get("size") or 0)
@@ -1360,7 +1687,8 @@ class LibraryPage(QWidget):
                 self._update_bulk_bar()
                 return
             rows, total, stats, n_new = [], 0, {}, 0
-        except Exception:
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Library refresh query failed: %s", exc)
             rows, total, stats, n_new = [], 0, {}, 0
         self._apply_query_results(rows, total, stats, n_new, sel_ids=sel_ids)
 
@@ -1422,7 +1750,8 @@ class LibraryPage(QWidget):
         after = page_after(self.model.rows[-1], q["sort"])
         try:
             more = self.lib.search(**q, limit=_PAGE_SIZE, after=after)
-        except Exception:
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Library load_more query failed: %s", exc)
             return
         has_more = len(self.model.rows) + len(more) < self._total and len(more) == _PAGE_SIZE
         self.model.append_rows(more, has_more=has_more)
@@ -1555,11 +1884,11 @@ class LibraryPage(QWidget):
         self._cancel_async_query()
         self._fading_keys.clear()
         clk = getattr(self, "_thumb_fade_clock", None)
-        if clk is not None:
+        if clk is not None and _qt_is_valid(clk):
             try:
                 clk.set_active(False)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Thumb fade clock deactivate skipped: %s", exc)
         lb = getattr(self, "lightbox", None)
         if lb is not None:
             mp = getattr(lb, "_mp", None)
@@ -1692,11 +2021,11 @@ class LibraryPage(QWidget):
                 default_ok=False,
             ):
                 return False
-        if self._viewer is not None:
+        if self._viewer is not None and _qt_is_valid(self._viewer):
             try:
                 self._viewer.release_media(ids)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Viewer media release skipped: %s", exc)
         if self.stage_stack.currentIndex() == 1:
             self._close_lightbox()
         lib = self.lib
@@ -1716,7 +2045,8 @@ class LibraryPage(QWidget):
         self.mark_seen([r])
         try:
             files = self.lib.files_of(int(r["id"]))
-        except Exception:
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Failed to list files for item %s: %s", r.get("id"), exc)
             files = []
         self.lightbox.show_row(
             r,
@@ -1751,13 +2081,18 @@ class LibraryPage(QWidget):
         self._flush_lightbox_playback()
         resume_ms = 0
         mp = getattr(self.lightbox, "_mp", None)
-        if mp is not None and self._active_media_path and os.path.normcase(os.path.abspath(self._active_media_path)) == os.path.normcase(os.path.abspath(p)):
+        if (
+            mp is not None
+            and _qt_is_valid(mp)
+            and self._active_media_path
+            and os.path.normcase(os.path.abspath(self._active_media_path)) == os.path.normcase(os.path.abspath(p))
+        ):
             try:
                 cur_pos = int(mp.position() or 0)
                 if cur_pos >= _RESUME_MIN_MS:
                     resume_ms = cur_pos
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox position read skipped during cinema handoff: %s", exc)
         if resume_ms <= 0:
             resume_ms = self._playback_store.get_resume_ms(p)
         self.stop_lightbox_playback()
@@ -1792,12 +2127,12 @@ class LibraryPage(QWidget):
                 qmp_cls, _ = mm
                 if state == qmp_cls.PlaybackState.PlayingState:
                     return True
-        except Exception:
-            pass
+        except (ImportError, RuntimeError, AttributeError, TypeError) as exc:
+            _LOG.debug("PlaybackState comparison skipped: %s", exc)
         return str(state) in ("PlayingState", "PlaybackState.PlayingState")
 
     def _hook_lightbox_player(self, mp) -> None:
-        if mp is None or self._media_hooked_player is mp:
+        if mp is None or not _qt_is_valid(mp) or self._media_hooked_player is mp:
             return
         self._media_hooked_player = mp
         for sig_name, slot in (
@@ -1809,23 +2144,23 @@ class LibraryPage(QWidget):
             if sig is not None and hasattr(sig, "connect"):
                 try:
                     sig.connect(slot)
-                except Exception:
-                    pass
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox player signal hook %s skipped: %s", sig_name, exc)
 
     def _media_toggle_play(self) -> None:
         lb = getattr(self, "lightbox", None)
-        if lb is not None and hasattr(lb, "_toggle_media_play"):
+        if lb is not None and _qt_is_valid(lb) and hasattr(lb, "_toggle_media_play"):
             lb._toggle_media_play()
 
     def _media_play(self) -> None:
         lb = getattr(self, "lightbox", None)
-        mp = getattr(lb, "_mp", None) if lb is not None else None
-        if mp is not None and hasattr(mp, "play"):
+        mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
+        if mp is not None and _qt_is_valid(mp) and hasattr(mp, "play"):
             try:
                 mp.play()
                 return
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox media play skipped: %s", exc)
         self._media_toggle_play()
 
     def _media_next(self) -> None:
@@ -1881,12 +2216,12 @@ class LibraryPage(QWidget):
         self._pending_autoplay = False
         self._flush_lightbox_playback()
         lb = getattr(self, "lightbox", None)
-        mp = getattr(lb, "_mp", None) if lb is not None else None
-        if mp is not None and hasattr(mp, "pause"):
+        mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
+        if mp is not None and _qt_is_valid(mp) and hasattr(mp, "pause"):
             try:
                 mp.pause()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox media pause skipped: %s", exc)
         release_media_focus("library")
 
     def stop_lightbox_playback(self) -> None:
@@ -1895,29 +2230,29 @@ class LibraryPage(QWidget):
         self._pending_resume_ms = 0
         self._flush_lightbox_playback()
         lb = getattr(self, "lightbox", None)
-        if lb is not None:
+        if lb is not None and _qt_is_valid(lb):
             if hasattr(lb, "stop_media"):
                 try:
                     lb.stop_media()
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox stop_media skipped: %s", exc)
             else:
                 mp = getattr(lb, "_mp", None)
-                if mp is not None:
+                if mp is not None and _qt_is_valid(mp):
                     for fn_name in ("pause", "stop"):
                         fn = getattr(mp, fn_name, None)
                         if callable(fn):
                             try:
                                 fn()
                                 break
-                            except Exception:
-                                pass
+                            except (RuntimeError, AttributeError) as exc:
+                                _LOG.debug("Lightbox player %s skipped: %s", fn_name, exc)
         self._active_media_path = ""
         release_media_focus("library")
 
     def _attach_lightbox_playback(self, *, autoplay: bool = False) -> None:
         cur_path = ""
-        if hasattr(self.lightbox, "_current_file_path"):
+        if hasattr(self.lightbox, "_current_file_path") and _qt_is_valid(self.lightbox):
             cur_path = str(self.lightbox._current_file_path() or "")
         self._active_media_path = cur_path
         self._last_saved_pos_ms = 0
@@ -1925,8 +2260,8 @@ class LibraryPage(QWidget):
         self._pending_resume_ms = 0
         self._pending_autoplay = bool(autoplay)
 
-        mp = getattr(self.lightbox, "_mp", None)
-        if mp is not None:
+        mp = getattr(self.lightbox, "_mp", None) if _qt_is_valid(self.lightbox) else None
+        if mp is not None and _qt_is_valid(mp):
             self._hook_lightbox_player(mp)
 
         if not cur_path:
@@ -1935,22 +2270,23 @@ class LibraryPage(QWidget):
         if ext not in _VIDEO_EXTS:
             return
         resume_ms = self._playback_store.get_resume_ms(cur_path)
-        if resume_ms > 0 and mp is not None:
+        if resume_ms > 0 and mp is not None and _qt_is_valid(mp):
             self._pending_resume_ms = resume_ms
             try:
                 mp.setPosition(resume_ms)
-            except Exception:
-                pass
-            try:
-                self._host.toast_requested.emit(f"已从 {_fmt_media_ms(resume_ms)} 续播")
-            except Exception:
-                pass
-        if autoplay and mp is not None:
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox resume setPosition skipped: %s", exc)
+            if _qt_is_valid(self._host):
+                try:
+                    self._host.toast_requested.emit(f"已从 {_fmt_media_ms(resume_ms)} 续播")
+                except (RuntimeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox resume toast skipped: %s", exc)
+        if autoplay and mp is not None and _qt_is_valid(mp):
             self._claim_library_focus()
             try:
                 mp.play()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox autoplay start skipped: %s", exc)
 
     def _flush_lightbox_playback(self) -> None:
         cur_path = self._active_media_path
@@ -1958,13 +2294,16 @@ class LibraryPage(QWidget):
             return
         if os.path.splitext(cur_path)[1].lower() not in _VIDEO_EXTS:
             return
+        if not _qt_is_valid(getattr(self, "lightbox", None)):
+            return
         mp = getattr(self.lightbox, "_mp", None)
-        if mp is None:
+        if mp is None or not _qt_is_valid(mp):
             return
         try:
             pos = int(mp.position() or 0)
             dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or mp.duration() or 0)
-        except Exception:
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            _LOG.debug("Lightbox flush position read skipped: %s", exc)
             return
         if pos >= _RESUME_MIN_MS:
             self._playback_store.save_position(cur_path, pos, dur)
@@ -1987,23 +2326,25 @@ class LibraryPage(QWidget):
         self._last_saved_ts = now
 
     def _on_lightbox_media_status(self, status) -> None:
+        if not _qt_is_valid(getattr(self, "lightbox", None)):
+            return
         mp = getattr(self.lightbox, "_mp", None)
         status_name = str(getattr(status, "name", status) or "")
         if status_name in ("LoadedMedia", "BufferedMedia"):
-            if self._pending_resume_ms > 0 and mp is not None:
+            if self._pending_resume_ms > 0 and mp is not None and _qt_is_valid(mp):
                 target_ms = self._pending_resume_ms
                 self._pending_resume_ms = 0
                 try:
                     mp.setPosition(target_ms)
-                except Exception:
-                    pass
-            if self._pending_autoplay and mp is not None:
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOG.debug("Lightbox deferred resume seek skipped: %s", exc)
+            if self._pending_autoplay and mp is not None and _qt_is_valid(mp):
                 self._pending_autoplay = False
                 self._claim_library_focus()
                 try:
                     mp.play()
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox deferred autoplay skipped: %s", exc)
             return
         if status_name == "EndOfMedia":
             cur_path = self._active_media_path
@@ -2015,7 +2356,7 @@ class LibraryPage(QWidget):
     def play_next_episode(self, *, auto: bool = False) -> str | None:
         """Auto-detect and play the next video episode in the same post or folder."""
         lb = getattr(self, "lightbox", None)
-        if lb is None:
+        if lb is None or not _qt_is_valid(lb):
             return None
         files = list(getattr(lb, "_files", []) or [])
         cur_idx = int(getattr(lb, "_file_idx", 0) or 0)
@@ -2029,10 +2370,11 @@ class LibraryPage(QWidget):
                     self._in_auto_next_jump = False
                 self._attach_lightbox_playback(autoplay=True)
                 msg = f"自动连播下一集：{os.path.basename(cand)}" if auto else f"已切换下一集：{os.path.basename(cand)}"
-                try:
-                    self._host.toast_requested.emit(msg)
-                except Exception:
-                    pass
+                if _qt_is_valid(self._host):
+                    try:
+                        self._host.toast_requested.emit(msg)
+                    except (RuntimeError, AttributeError) as exc:
+                        _LOG.debug("Next-episode toast skipped: %s", exc)
                 return cand
 
         cur_path = self._active_media_path or (lb._current_file_path() if hasattr(lb, "_current_file_path") else "")
@@ -2046,24 +2388,26 @@ class LibraryPage(QWidget):
             if ff and os.path.normcase(os.path.abspath(ff)) == target_norm:
                 self.open_lightbox(r_idx, autoplay=True)
                 msg = f"自动连播下一集：{os.path.basename(nxt_path)}" if auto else f"已切换下一集：{os.path.basename(nxt_path)}"
-                try:
-                    self._host.toast_requested.emit(msg)
-                except Exception:
-                    pass
+                if _qt_is_valid(self._host):
+                    try:
+                        self._host.toast_requested.emit(msg)
+                    except (RuntimeError, AttributeError) as exc:
+                        _LOG.debug("Next-episode row toast skipped: %s", exc)
                 return nxt_path
 
         fname = os.path.basename(nxt_path)
         if hasattr(lb, "_load_inline_media") and lb._load_inline_media(nxt_path, is_video=True, fname=fname):
             lb._files = [{"path": nxt_path}]
             lb._file_idx = 0
-            if hasattr(lb, "file_info_lbl"):
+            if hasattr(lb, "file_info_lbl") and _qt_is_valid(lb.file_info_lbl):
                 lb.file_info_lbl.setText(f"连播下一集：{fname}")
             self._attach_lightbox_playback(autoplay=True)
             msg = f"自动连播下一集：{fname}" if auto else f"已切换下一集：{fname}"
-            try:
-                self._host.toast_requested.emit(msg)
-            except Exception:
-                pass
+            if _qt_is_valid(self._host):
+                try:
+                    self._host.toast_requested.emit(msg)
+                except (RuntimeError, AttributeError) as exc:
+                    _LOG.debug("Next-episode standalone toast skipped: %s", exc)
             return nxt_path
         return None
 
@@ -2256,8 +2600,8 @@ class LibraryPage(QWidget):
                             moved_pairs.append((os.path.join(old_sub, fn), os.path.join(dirpath, fn)))
                 if moved_pairs:
                     rename_cached(moved_pairs)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError) as exc:
+                _LOG.warning("Thumbnail cache rename after folder rename skipped: %s", exc)
             self.model.invalidate_exists_cache()
             self.refresh()
             self._host.toast_requested.emit(msg or "目录已重命名")
@@ -2428,8 +2772,8 @@ class LibraryPage(QWidget):
                 if lib is not None:
                     try:
                         lib.close()
-                    except Exception:
-                        pass
+                    except (sqlite3.Error, OSError, RuntimeError) as exc:
+                        _LOG.debug("Op worker lib.close() skipped: %s", exc)
 
         op_wk = OpWorker(_wrapped)
         self._op = op_wk
@@ -2529,63 +2873,67 @@ class LibraryPage(QWidget):
         if callable(unbind_fn):
             unbind_fn()
         lb = getattr(self, "lightbox", None)
-        if lb is not None and hasattr(lb, "shutdown"):
+        if lb is not None and _qt_is_valid(lb) and hasattr(lb, "shutdown"):
             try:
                 lb.shutdown()
-            except Exception:
-                pass
-        lb_unbind = getattr(lb, "_unbind_theme", None) if lb is not None else None
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox shutdown skipped: %s", exc)
+        lb_unbind = getattr(lb, "_unbind_theme", None) if (lb is not None and _qt_is_valid(lb)) else None
         if callable(lb_unbind):
             lb_unbind()
         self._fading_keys.clear()
         try:
             self.stop_lightbox_playback()
-        except Exception:
-            pass
+        except (RuntimeError, AttributeError) as exc:
+            _LOG.debug("Stop lightbox playback during shutdown skipped: %s", exc)
         try:
             self._playback_store.close()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("Playback store close during shutdown skipped: %s", exc)
         clk = getattr(self, "_thumb_fade_clock", None)
-        if clk is not None:
+        if clk is not None and _qt_is_valid(clk):
             try:
                 clk.close()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Thumb fade clock close skipped: %s", exc)
             self._thumb_fade_clock = None
-        self._search_timer.stop()
-        self._viewport_sync_timer.stop()
+        if _qt_is_valid(getattr(self, "_search_timer", None)):
+            self._search_timer.stop()
+        if _qt_is_valid(getattr(self, "_viewport_sync_timer", None)):
+            self._viewport_sync_timer.stop()
         self._cancel_async_query()
-        if hasattr(self, "loading_skeleton") and self.loading_skeleton is not None:
+        if hasattr(self, "loading_skeleton") and _qt_is_valid(self.loading_skeleton):
             self.loading_skeleton.hide()
-        self.model.shutdown()
-        if self._viewer is not None:
+        if _qt_is_valid(getattr(self, "model", None)):
+            self.model.shutdown()
+        if self._viewer is not None and _qt_is_valid(self._viewer):
             try:
                 self._viewer.close()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Viewer dialog close skipped: %s", exc)
             self._viewer = None
-        if self._organize_dlg is not None:
+        if self._organize_dlg is not None and _qt_is_valid(self._organize_dlg):
             try:
                 self._organize_dlg.close()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Organize dialog close skipped: %s", exc)
             self._organize_dlg = None
         restore_dlg = getattr(self, "_restore_dlg", None)
-        if restore_dlg is not None:
+        if restore_dlg is not None and _qt_is_valid(restore_dlg):
             try:
                 restore_dlg.close()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Restore dialog close skipped: %s", exc)
             self._restore_dlg = None
-        if self._op is not None:
+        if self._op is not None and _qt_is_valid(self._op):
             try:
                 self._op.cancel()
                 release(self._op)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("OpWorker shutdown skipped: %s", exc)
             self._op = None
-        try:
-            self._thumbs.shutdown(wait_ms=400)
-        except Exception:
-            pass
+        if _qt_is_valid(getattr(self, "_thumbs", None)):
+            try:
+                self._thumbs.shutdown(wait_ms=400)
+            except (RuntimeError, OSError, AttributeError) as exc:
+                _LOG.debug("ThumbLoader shutdown skipped: %s", exc)
