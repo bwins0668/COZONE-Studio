@@ -119,6 +119,60 @@ def _graceful_stop_proc(proc: subprocess.Popen | None, *, grace_timeout: float =
     return flushed
 
 
+def _recording_part_path(output_path: Path) -> Path:
+    """Return the crash-safe capture path for ``output_path`` (``.part`` for MP4 targets)."""
+    low = output_path.name.lower()
+    if low.endswith((".ts", ".m2ts", ".part")):
+        return output_path
+    return output_path.with_name(f"{output_path.name}.part")
+
+
+def inspect_mp4_boxes(path: str | Path) -> list[str]:
+    """Return complete top-level ISO BMFF box 4CC types in ``path``."""
+    p = Path(path)
+    boxes: list[str] = []
+    try:
+        if not p.is_file():
+            return boxes
+        size = p.stat().st_size
+        offset = 0
+        with p.open("rb") as fh:
+            while offset + 8 <= size:
+                fh.seek(offset)
+                hdr = fh.read(16)
+                if len(hdr) < 8:
+                    break
+                raw_size, box_type = struct.unpack(">I4s", hdr[:8])
+                if not all(32 <= b <= 126 for b in box_type):
+                    break
+                header_len = 8
+                box_size = raw_size
+                if raw_size == 1:
+                    if len(hdr) < 16:
+                        break
+                    box_size = struct.unpack(">Q", hdr[8:16])[0]
+                    header_len = 16
+                elif raw_size == 0:
+                    box_size = size - offset
+                if box_size < header_len or offset + box_size > size:
+                    break
+                boxes.append(box_type.decode("latin1"))
+                offset += box_size
+    except OSError:
+        return []
+    return boxes
+
+
+def is_faststart_mp4(path: str | Path) -> bool:
+    """Return True when ``path`` is a non-fragmented MP4 whose ``moov`` box precedes ``mdat``."""
+    boxes = inspect_mp4_boxes(path)
+    if not boxes or boxes[0] != "ftyp":
+        return False
+    if "moof" in boxes or "moov" not in boxes or "mdat" not in boxes:
+        return False
+    return boxes.index("moov") < boxes.index("mdat")
+
+
 def _validate_or_cleanup_recording_file(path: Path) -> int:
     """Verify container header & index boxes; trim incomplete tail or delete corrupt unindexed stubs."""
     try:
@@ -168,14 +222,20 @@ def _validate_or_cleanup_recording_file(path: Path) -> int:
                 hdr = fh.read(16)
                 if len(hdr) < 8:
                     break
-                box_size, box_type = struct.unpack(">I4s", hdr[:8])
+                raw_size, box_type = struct.unpack(">I4s", hdr[:8])
+                if not all(32 <= b <= 126 for b in box_type):
+                    break
                 header_len = 8
-                if box_size == 1:
+                box_size = raw_size
+                if raw_size == 1:
                     if len(hdr) < 16:
                         break
                     box_size = struct.unpack(">Q", hdr[8:16])[0]
                     header_len = 16
-                elif box_size == 0:
+                elif raw_size == 0:
+                    # A fragmented mdat with unpatched size==0 was interrupted mid-write
+                    if pending_moof_offset is not None and box_type == b"mdat":
+                        break
                     box_size = size - offset
                 if box_size < header_len or offset + box_size > size:
                     break
@@ -204,6 +264,119 @@ def _validate_or_cleanup_recording_file(path: Path) -> int:
     except OSError:
         return 0
     return size
+
+
+def _remux_mp4_faststart(
+    part_path: Path,
+    target_path: Path,
+    *,
+    ffmpeg_exe: str,
+    timeout_s: float = 30.0,
+) -> tuple[bool, int, int]:
+    """Zero-reencode remux fragmented MP4 into ``+faststart`` MP4 and atomically replace ``target_path``."""
+    flags = ffmpeg_creationflags()
+    if not ffmpeg_exe or not part_path.is_file():
+        return False, 0, flags
+    remux_tmp = target_path.with_name(f"{target_path.name}.faststart.tmp")
+    try:
+        remux_tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    cmd = [
+        ffmpeg_exe,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(part_path),
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(remux_tmp),
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(5.0, float(timeout_s)),
+            creationflags=flags,
+        )
+    except Exception:
+        try:
+            remux_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, 0, flags
+
+    if res.returncode != 0:
+        try:
+            remux_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, 0, flags
+
+    remux_size = _validate_or_cleanup_recording_file(remux_tmp)
+    if remux_size <= 0:
+        try:
+            remux_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, 0, flags
+
+    try:
+        os.replace(remux_tmp, target_path)
+    except OSError:
+        try:
+            remux_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, 0, flags
+
+    if part_path != target_path:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True, remux_size, flags
+
+
+def salvage_partial_mp4(
+    output_path: str | Path,
+    *,
+    part_path: str | Path | None = None,
+    remux_faststart: bool = False,
+    ffmpeg_exe: str | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[Path, int]:
+    """Recover a playable fragmented ``.part`` capture after crash/abrupt kill and atomically publish it."""
+    target = Path(output_path)
+    part = Path(part_path) if part_path is not None else _recording_part_path(target)
+    part_size = _validate_or_cleanup_recording_file(part)
+    if part_size <= 0:
+        return target, 0
+    if remux_faststart:
+        exe = ffmpeg_exe or resolve_ffmpeg_exe()
+        if exe:
+            ok, remux_size, _flags = _remux_mp4_faststart(part, target, ffmpeg_exe=exe, timeout_s=timeout_s)
+            if ok and remux_size > 0:
+                return target, remux_size
+    if part != target:
+        try:
+            os.replace(part, target)
+        except OSError:
+            return target, 0
+    return target, part_size
 
 
 def cleanup_all_ffmpeg_processes(grace_timeout: float = 1.8) -> None:
@@ -620,7 +793,7 @@ def _normalize_ffmpeg_input(url: str) -> str:
 
 
 class LiveMP4Recorder:
-    """Fragmented-MP4 stream recorder: always produces a playable MP4 even on immediate stop."""
+    """Crash-safe fragmented-MP4 recorder with ``.part`` staging, ``+faststart`` remux, and crash salvage."""
 
     def __init__(
         self,
@@ -641,16 +814,27 @@ class LiveMP4Recorder:
         self._ffmpeg_input = cleaned_url
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        low_name = self.output_path.name.lower()
+        self._is_ts = low_name.endswith((".ts", ".m2ts"))
+        self._caller_managed_part = low_name.endswith(".part")
+        self.part_path = _recording_part_path(self.output_path)
+        self._faststart_tmp_path = self.output_path.with_name(f"{self.output_path.name}.faststart.tmp")
         self._exe = exe
         self._headers = dict(headers) if headers else None
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
         self._stopped = False
+        self._finalized = False
+        self._final_dur: float = 0.0
         self._cancelled = False
         self._exited_before_stop = False
         self._flushed_cleanly = False
+        self._faststart_remuxed = False
+        self._salvaged_partial = False
+        self._finalization_mode = ""
         self._creationflags = 0
+        self._remux_creationflags = 0
         self._returncode: int | None = None
 
     @property
@@ -662,6 +846,26 @@ class LiveMP4Recorder:
     def creationflags_used(self) -> int:
         with self._lock:
             return self._creationflags
+
+    @property
+    def remux_creationflags_used(self) -> int:
+        with self._lock:
+            return self._remux_creationflags
+
+    @property
+    def faststart_remuxed(self) -> bool:
+        with self._lock:
+            return self._faststart_remuxed
+
+    @property
+    def salvaged_partial(self) -> bool:
+        with self._lock:
+            return self._salvaged_partial
+
+    @property
+    def finalization_mode(self) -> str:
+        with self._lock:
+            return self._finalization_mode
 
     @property
     def cancelled(self) -> bool:
@@ -702,16 +906,31 @@ class LiveMP4Recorder:
                 "1",
                 "-reconnect_streamed",
                 "1",
+                "-reconnect_delay_max",
+                "2",
                 "-rw_timeout",
                 "8000000",
                 *_safe_headers_arg(self._headers),
             ]
-        is_ts = self.output_path.name.lower().endswith((".ts", ".m2ts"))
+        if not self._is_ts and not self._caller_managed_part:
+            for stale in (self.part_path, self._faststart_tmp_path):
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
         mux_opts = (
             ["-mpegts_flags", "+resend_headers", "-f", "mpegts"]
-            if is_ts
-            else ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"]
+            if self._is_ts
+            else [
+                "-flush_packets",
+                "1",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+            ]
         )
+        capture_target = self.output_path if self._is_ts else self.part_path
         cmd = [
             self._exe,
             "-hide_banner",
@@ -732,7 +951,7 @@ class LiveMP4Recorder:
             "-b:a",
             "128k",
             *mux_opts,
-            str(self.output_path),
+            str(capture_target),
         ]
         flags = ffmpeg_creationflags()
         proc = subprocess.Popen(
@@ -746,10 +965,17 @@ class LiveMP4Recorder:
             self._proc = proc
             self._started_at = time.monotonic()
             self._stopped = False
+            self._finalized = False
+            self._final_dur = 0.0
             self._cancelled = False
             self._exited_before_stop = False
             self._flushed_cleanly = False
+            self._faststart_remuxed = False
+            self._salvaged_partial = False
+            self._finalization_mode = ""
             self._creationflags = flags
+            self._remux_creationflags = 0
+            self._returncode = None
         _track_proc(proc)
         _track_recorder(self)
         return self.output_path
@@ -768,22 +994,104 @@ class LiveMP4Recorder:
         with self._lock:
             proc = self._proc
             self._proc = None
+            if proc is None and self._finalized:
+                try:
+                    existing_sz = self.output_path.stat().st_size if self.output_path.is_file() else 0
+                except OSError:
+                    existing_sz = 0
+                return self.output_path, existing_sz, self._final_dur
             dur = max(0.0, time.monotonic() - self._started_at) if self._started_at else 0.0
+            self._final_dur = dur
             self._stopped = True
             if cancel:
                 self._cancelled = True
+            exited_early = self._exited_before_stop
+            flushed = self._flushed_cleanly
+            rc = self._returncode
+
         if proc is not None:
             was_running = proc.poll() is None
             if not was_running:
-                with self._lock:
-                    self._exited_before_stop = True
+                exited_early = True
             eff_grace = float(grace_timeout) if grace_timeout is not None else (0.6 if cancel else 2.5)
             flushed = _graceful_stop_proc(proc, grace_timeout=eff_grace)
+            rc = proc.returncode
             with self._lock:
+                self._exited_before_stop = exited_early
                 self._flushed_cleanly = flushed
-                self._returncode = proc.returncode
-        size = _validate_or_cleanup_recording_file(self.output_path)
-        return self.output_path, size, dur
+                self._returncode = rc
+
+        if self._is_ts:
+            size = _validate_or_cleanup_recording_file(self.output_path)
+            with self._lock:
+                self._finalization_mode = "cancelled" if cancel else ("direct_ts" if size > 0 else "empty")
+                self._finalized = True
+            return self.output_path, size, dur
+
+        if cancel:
+            try:
+                self._faststart_tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self.part_path != self.output_path:
+                try:
+                    self.part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                size = 0
+            else:
+                size = _validate_or_cleanup_recording_file(self.part_path)
+            with self._lock:
+                self._finalization_mode = "cancelled"
+                self._finalized = True
+            return self.output_path, size, dur
+
+        part_size = _validate_or_cleanup_recording_file(self.part_path)
+        if part_size <= 0:
+            try:
+                self._faststart_tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            # Remove any pre-existing corrupt/unindexed stub at target path without touching valid MP4s
+            if self.part_path != self.output_path and self.output_path.is_file():
+                _validate_or_cleanup_recording_file(self.output_path)
+            with self._lock:
+                self._finalization_mode = "empty"
+                self._finalized = True
+            return self.output_path, 0, dur
+
+        scheme = (urlsplit(self.url).scheme or "").lower()
+        upstream_dropped = exited_early and scheme in ("http", "https") and not self._caller_managed_part
+        abrupt_termination = (not flushed) or (rc is not None and rc != 0) or upstream_dropped
+
+        if not abrupt_termination:
+            ok, remux_size, remux_flags = _remux_mp4_faststart(
+                self.part_path,
+                self.output_path,
+                ffmpeg_exe=self._exe,
+            )
+            with self._lock:
+                self._remux_creationflags = remux_flags
+            if ok and remux_size > 0:
+                with self._lock:
+                    self._faststart_remuxed = True
+                    self._salvaged_partial = False
+                    self._finalization_mode = "faststart_remux"
+                    self._finalized = True
+                return self.output_path, remux_size, dur
+
+        # Abrupt kill, mid-stream upstream drop, or remux failure -> salvage playable fragmented .part atomically
+        salvaged_path, salvaged_size = salvage_partial_mp4(
+            self.output_path,
+            part_path=self.part_path,
+            remux_faststart=False,
+        )
+        with self._lock:
+            self._faststart_remuxed = False
+            self._salvaged_partial = salvaged_size > 0
+            self._finalization_mode = "salvaged_part" if salvaged_size > 0 else "empty"
+            self._finalized = True
+        return salvaged_path, salvaged_size, dur
 
     def verify_output(self) -> MediaProbeResult:
         return probe_mp4_media(self.output_path, ffmpeg_exe=self._exe)

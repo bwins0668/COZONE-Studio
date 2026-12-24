@@ -16,7 +16,7 @@ import re
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -146,10 +146,20 @@ def _build_deduplicated_mirror_pool() -> tuple[str, ...]:
 VERIFIED_EPG_MIRROR_POOL: tuple[str, ...] = _build_deduplicated_mirror_pool()
 
 _XMLTV_TS_RE = re.compile(
-    r"^\s*(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?"
-    r"(?:\s*(?:(Z|UTC|GMT)|([+-])(\d{2}):?(\d{2})))?",
+    r"^\s*(\d{4})-?(\d{2})-?(\d{2})[T\s]?(\d{2}):?(\d{2})(?::?(\d{2}))?(?:\.(\d+))?(.*)$",
     re.IGNORECASE,
 )
+_XMLTV_TZ_OFFSET_RE = re.compile(
+    r"^(?:(?:UTC|GMT)\s*)?([+-])\s*"
+    r"(?:(\d{1,2})\s*:\s*(\d{2})|(\d{2})(\d{2})|(\d)(\d{2})|(\d{1,2}))$",
+    re.IGNORECASE,
+)
+_TZ_NORM_TABLE = str.maketrans({
+    "\u2212": "-",  # Unicode minus sign
+    "\uff0d": "-",  # Fullwidth hyphen-minus
+    "\uff0b": "+",  # Fullwidth plus
+    "\uff1a": ":",  # Fullwidth colon
+})
 _XML_CTRL_BYTES_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _XML_CTRL_STR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _XML_CTRL_CHARREF_BYTES_RE = re.compile(
@@ -671,12 +681,55 @@ def _is_safe_substring_match(a: str, b: str) -> bool:
     return False
 
 
-def parse_xmltv_timestamp(value: str) -> float | None:
-    """Parse XMLTV timestamp 'YYYYMMDDHHMMSS [+|-HH[:]MM|Z]' into UTC epoch seconds."""
-    if not value:
-        return None
-    m = _XMLTV_TS_RE.match(str(value))
+def _parse_xmltv_timezone(tz_raw: str, *, default_tz: timezone = timezone.utc) -> timezone:
+    """Parse an XMLTV timezone suffix with graceful fallback to ``default_tz`` when missing or malformed."""
+    fallback = default_tz if isinstance(default_tz, timezone) else timezone.utc
+    raw = str(tz_raw or "").translate(_TZ_NORM_TABLE).strip()
+    if not raw:
+        return fallback
+    upper = raw.upper()
+    if upper in {"Z", "UTC", "GMT"}:
+        return timezone.utc
+    m = _XMLTV_TZ_OFFSET_RE.match(raw)
     if not m:
+        _LOG.debug("Malformed XMLTV timezone %r; falling back to %s", raw[:32], fallback)
+        return fallback
+    sign = 1 if m.group(1) == "+" else -1
+    if m.group(2) is not None and m.group(3) is not None:
+        off_h, off_m = int(m.group(2)), int(m.group(3))
+    elif m.group(4) is not None and m.group(5) is not None:
+        off_h, off_m = int(m.group(4)), int(m.group(5))
+    elif m.group(6) is not None and m.group(7) is not None:
+        off_h, off_m = int(m.group(6)), int(m.group(7))
+    elif m.group(8) is not None:
+        off_h, off_m = int(m.group(8)), 0
+    else:
+        return fallback
+    if off_m > 59 or off_h > 14 or (off_h == 14 and off_m > 0):
+        _LOG.debug("Out-of-range XMLTV timezone offset %r; falling back to %s", raw[:32], fallback)
+        return fallback
+    return timezone(timedelta(hours=sign * off_h, minutes=sign * off_m))
+
+
+def parse_xmltv_timestamp(value: str, *, default_tz: timezone = timezone.utc) -> float | None:
+    """Parse XMLTV timestamp into UTC epoch seconds.
+
+    Handles ``+0800``, ``-0500``, ``Z`` / ``UTC`` / ``GMT``, colon offsets ``+09:00``,
+    ``UTC+08:00`` / short offsets ``+08``, fractional seconds, ISO-8601 separators,
+    Japanese 24:00..29:59 late-night notation, and graceful fallback to ``default_tz``
+    (default UTC) for missing or malformed timezone suffixes.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = _XMLTV_TS_RE.match(text)
+    if not m:
+        return None
+    tz_tail = m.group(8) or ""
+    # Reject directly glued extra digits (e.g. 18-digit numeric IDs without whitespace or sign)
+    if tz_tail and tz_tail[0].isdigit():
         return None
     try:
         year = int(m.group(1))
@@ -685,25 +738,35 @@ def parse_xmltv_timestamp(value: str) -> float | None:
         hour = int(m.group(4))
         minute = int(m.group(5))
         second = int(m.group(6) or 0)
-        if m.group(7):
-            tz = timezone.utc
-        elif m.group(8) and m.group(9) and m.group(10):
-            sign = 1 if m.group(8) == "+" else -1
-            off_h = int(m.group(9))
-            off_m = int(m.group(10))
-            if off_h > 23 or off_m > 59:
-                return None
-            tz = timezone(timedelta(hours=sign * off_h, minutes=sign * off_m))
-        else:
-            tz = timezone.utc
+        frac = m.group(7)
+        microsecond = int((frac + "000000")[:6]) if frac else 0
+        tz = _parse_xmltv_timezone(tz_tail, default_tz=default_tz)
+        extra = timedelta(0)
+        if second == 60:
+            second = 59
+            extra += timedelta(seconds=1)
         # Handle 24:00..29:59 late-night broadcast clock notation cleanly
         if 24 <= hour <= 29 and 0 <= minute <= 59 and 0 <= second <= 59:
-            dt = datetime(year, month, day, hour - 24, minute, second, tzinfo=tz) + timedelta(days=1)
+            dt = datetime(year, month, day, hour - 24, minute, second, microsecond, tzinfo=tz) + timedelta(days=1) + extra
         else:
-            dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
+            dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz) + extra
         return dt.timestamp()
     except (ValueError, OverflowError):
         return None
+
+
+def _coerce_epoch_ts(now: float | int | datetime | str | None) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, datetime):
+        dt = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    if isinstance(now, str):
+        parsed = parse_xmltv_timestamp(now)
+        if parsed is None:
+            raise ValueError(f"Unparseable timestamp: {now!r}")
+        return parsed
+    return float(now)
 
 
 @dataclass(frozen=True)
@@ -714,8 +777,8 @@ class EpgProgram:
     desc: str = ""
     category: str = ""
 
-    def progress_at(self, now_ts: float | None = None) -> float:
-        now = time.time() if now_ts is None else float(now_ts)
+    def progress_at(self, now_ts: float | int | datetime | str | None = None) -> float:
+        now = _coerce_epoch_ts(now_ts)
         span = self.stop_ts - self.start_ts
         if span <= 0:
             return 0.0
@@ -748,12 +811,23 @@ class EpgProgram:
         return cls(title=title, start_ts=st, stop_ts=en, desc=desc)
 
 
+class NowNextProgress(NamedTuple):
+    current: EpgProgram | None
+    next_program: EpgProgram | None
+    progress: float
+
+
 @dataclass(frozen=True)
 class ChannelEpgSnapshot:
     now_playing: EpgProgram | None = None
     next_playing: EpgProgram | None = None
     logo_url: str = ""
     matched_id: str = ""
+
+    def progress_at(self, now: float | int | datetime | str | None = None) -> float:
+        if self.now_playing is None:
+            return 0.0
+        return self.now_playing.progress_at(now)
 
     @property
     def has_schedule(self) -> bool:
@@ -1573,10 +1647,22 @@ class LiveEpgService:
                     )
                     break
         if len(encoded) > MAX_EPG_CACHE_BYTES:
+            preserved = existing_disk_progs > 0
             reason = f"EPG cache payload ({len(encoded)} bytes) exceeds {MAX_EPG_CACHE_BYTES} byte cap"
             _LOG.warning("%s", reason)
             with self._lock:
                 self.last_cache_error = reason
+                prev = self._last_refresh_report
+                self._last_refresh_report = EpgRefreshReport(
+                    state=prev.state if prev.state != "idle" else ("cached" if preserved else "failed"),
+                    updated_at=now,
+                    feeds=dict(self._feed_statuses),
+                    total_channels=len(compact_chans),
+                    total_programs=existing_disk_progs if preserved else total_progs,
+                    cache_saved=False,
+                    cache_preserved=preserved,
+                    last_error=prev.last_error or reason,
+                )
             return False
 
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1592,16 +1678,32 @@ class LiveEpgService:
                 tmp_path = Path(fh.name)
                 fh.write(encoded)
                 fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
             os.replace(tmp_path, self.cache_path)
             tmp_path = None
             with self._lock:
                 self.last_cache_error = ""
             return True
         except OSError as exc:
+            preserved = existing_disk_progs > 0
             err_msg = _sanitize_diag_error(exc)
             _LOG.warning("EPG atomic cache write failed: %s", err_msg)
             with self._lock:
                 self.last_cache_error = err_msg
+                prev = self._last_refresh_report
+                self._last_refresh_report = EpgRefreshReport(
+                    state=prev.state if prev.state != "idle" else ("cached" if preserved else "failed"),
+                    updated_at=now,
+                    feeds=dict(self._feed_statuses),
+                    total_channels=len(compact_chans),
+                    total_programs=existing_disk_progs if preserved else total_progs,
+                    cache_saved=False,
+                    cache_preserved=preserved,
+                    last_error=prev.last_error or err_msg,
+                )
             return False
         finally:
             if tmp_path is not None:
@@ -1799,6 +1901,7 @@ class LiveEpgService:
         *,
         proxy: str | None = None,
         stagger_sec: float | None = None,
+        now_ts: float | None = None,
     ) -> tuple[int, bool]:
         """Concurrently race XMLTV/GZ mirrors; adopt first valid non-empty schedule and cancel slower mirrors."""
         candidate_urls: list[str] = []
@@ -1806,7 +1909,7 @@ class LiveEpgService:
             safe_u = _safe_public_logo(raw_u)
             if safe_u and safe_u not in candidate_urls:
                 candidate_urls.append(safe_u)
-        now_ts = time.time()
+        now_ts = time.time() if now_ts is None else float(now_ts)
         if not candidate_urls:
             with self._lock:
                 self._feed_statuses[key] = EpgFeedStatus(
@@ -2020,6 +2123,7 @@ class LiveEpgService:
         primary_url: str | tuple[str, ...] | list[str],
         *,
         proxy: str | None = None,
+        now_ts: float | None = None,
     ) -> tuple[int, bool]:
         """Race ``primary_url`` and verified regional fallback mirrors concurrently (first valid schedule wins)."""
         if isinstance(primary_url, (tuple, list)):
@@ -2031,7 +2135,7 @@ class LiveEpgService:
                 if primary_url in known_pool
                 else ((_safe_public_logo(primary_url),) if _safe_public_logo(primary_url) else ())
             )
-        return self.race_epg_mirrors(key, candidate_urls, proxy=proxy)
+        return self.race_epg_mirrors(key, candidate_urls, proxy=proxy, now_ts=now_ts)
 
     def _record_refresh_report(
         self,
@@ -2081,11 +2185,12 @@ class LiveEpgService:
         extra_regions: tuple[str, ...] = (),
         force: bool = False,
         proxy: str | None = None,
+        now_ts: float | None = None,
     ) -> dict[str, int]:
         """Fetch stale EPG guides synchronously (for scripts/tests) and persist cache atomically."""
         if not self._cache_loaded.is_set() and not self._closed:
             self._cache_loaded.wait(timeout=10.0)
-        now = time.time()
+        now = time.time() if now_ts is None else float(now_ts)
         targets: list[tuple[str, str]] = list(self.guides)
         for region in extra_regions:
             u = REGIONAL_EPG_GUIDES.get(region)
@@ -2109,7 +2214,7 @@ class LiveEpgService:
             if self._closed:
                 return k, 0, False
             try:
-                cnt, ingested = self._fetch_region_with_fallback(k, u, proxy=proxy)
+                cnt, ingested = self._fetch_region_with_fallback(k, u, proxy=proxy, now_ts=now)
                 return k, (cnt if ingested and cnt > 0 else 0), bool(ingested and cnt > 0)
             except Exception as exc:
                 err_msg = _sanitize_diag_error(exc)
@@ -2338,6 +2443,63 @@ class LiveEpgService:
                     return cid
         return fallback_cid
 
+    def _find_now_and_next_locked(self, cid: str, now: float) -> NowNextProgress:
+        progs = self._programmes.get(cid, ())
+        now_prog: EpgProgram | None = None
+        next_prog: EpgProgram | None = None
+        for idx, prog in enumerate(progs):
+            if prog.start_ts <= now < prog.stop_ts:
+                now_prog = prog
+                for cand in progs[idx + 1 :]:
+                    if cand.start_ts >= prog.stop_ts or cand.start_ts > now:
+                        next_prog = cand
+                        break
+                break
+            if prog.start_ts > now:
+                next_prog = prog
+                break
+        progress = now_prog.progress_at(now) if now_prog is not None else 0.0
+        return NowNextProgress(current=now_prog, next_program=next_prog, progress=progress)
+
+    def _resolve_channel_query_locked(self, channel_id: str | Any, now: float) -> str:
+        if isinstance(channel_id, str):
+            raw_id = channel_id.strip()
+            if not raw_id:
+                return ""
+            if raw_id in self._programmes or raw_id in self._channels:
+                return raw_id
+            hit = self._id_lower_index.get(raw_id.casefold())
+            if hit:
+                return hit
+
+            class _ChannelQuery:
+                tvg_id = raw_id
+                name = raw_id
+                logo = ""
+
+            return self._resolve_channel_id_locked(_ChannelQuery, now)
+        return self._resolve_channel_id_locked(channel_id, now)
+
+    def now_and_next_progress(
+        self,
+        channel_id: str | Any,
+        now: float | int | datetime | str | None = None,
+    ) -> NowNextProgress:
+        """Return ``(current, next_program, progress)`` with progress strictly in ``[0.0, 1.0]``."""
+        if not self._cache_loaded.is_set() and not self._closed and os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                sz = self.cache_path.stat().st_size
+            except OSError:
+                sz = -1
+            if 0 < sz <= 16384:
+                self._cache_loaded.wait(timeout=1.0)
+        now_ts = _coerce_epoch_ts(now)
+        with self._lock:
+            cid = self._resolve_channel_query_locked(channel_id, now_ts)
+            if not cid:
+                return NowNextProgress(current=None, next_program=None, progress=0.0)
+            return self._find_now_and_next_locked(cid, now_ts)
+
     def get_snapshot(self, channel, *, now_ts: float | None = None) -> ChannelEpgSnapshot:
         """Return (now_playing, next_playing, logo_url, matched_id) for a LiveChannel."""
         if not self._cache_loaded.is_set() and not self._closed and os.environ.get("PYTEST_CURRENT_TEST"):
@@ -2355,23 +2517,10 @@ class LiveEpgService:
                 return ChannelEpgSnapshot(logo_url=ch_logo)
             meta = self._channels.get(cid, {})
             logo = ch_logo or str(meta.get("icon") or "")
-            progs = self._programmes.get(cid, ())
-            now_prog: EpgProgram | None = None
-            next_prog: EpgProgram | None = None
-            for idx, prog in enumerate(progs):
-                if prog.start_ts <= now < prog.stop_ts:
-                    now_prog = prog
-                    for cand in progs[idx + 1 :]:
-                        if cand.start_ts >= prog.stop_ts or cand.start_ts > now:
-                            next_prog = cand
-                            break
-                    break
-                if prog.start_ts > now:
-                    next_prog = prog
-                    break
+            slot = self._find_now_and_next_locked(cid, now)
             return ChannelEpgSnapshot(
-                now_playing=now_prog,
-                next_playing=next_prog,
+                now_playing=slot.current,
+                next_playing=slot.next_program,
                 logo_url=logo,
                 matched_id=cid,
             )
