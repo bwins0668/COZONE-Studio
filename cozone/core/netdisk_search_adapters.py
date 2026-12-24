@@ -6,6 +6,7 @@ import html
 from html.parser import HTMLParser
 import ipaddress
 import json
+import logging
 import os
 import re
 import time
@@ -17,6 +18,8 @@ if TYPE_CHECKING:
     from .netdisk_source_health import NetdiskSourceCircuitBreaker
 
 import requests
+
+_log = logging.getLogger(__name__)
 
 from ..engines.netdisk import pwd_from_query, text_pwd
 from .netdisk_search_models import (
@@ -260,8 +263,8 @@ def extract_share_code(url: str, context: str = "") -> str:
                     cand = normalize_share_code(m_bare.group(1))
                     if cand:
                         return cand
-        except Exception:
-            pass
+        except ValueError as exc:
+            _log.debug("netdisk_adapters: malformed share url during code extraction: %s", exc)
         cand = normalize_share_code(pwd_from_query(raw_url) or "")
         if cand:
             return cand
@@ -517,8 +520,8 @@ def _unwrap_article_share_url(raw_u: str) -> str:
                         inner = unwrap_share_url(dec)
                         if _resolve_adapter_platform("", inner):
                             return inner
-                except Exception:
-                    pass
+                except (ValueError, TypeError) as exc:
+                    _log.debug("netdisk_adapters: redirect base64 decode skipped: %s", exc)
     return unwrapped
 
 
@@ -724,13 +727,13 @@ def _http_fetch(
                 text = decode_html_bytes(raw, resp.headers.get("Content-Type", ""), resp.encoding)
                 try:
                     resp.close()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError) as exc:
+                    _log.debug("netdisk_adapters: response close error: %s", exc)
                 return status, text, final_url
             try:
                 resp.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError) as exc:
+                _log.debug("netdisk_adapters: redirect response close error: %s", exc)
             if hop >= _MAX_REDIRECTS:
                 raise ValueError(f"重定向次数超过上限（{_MAX_REDIRECTS} 次），已中止")
             next_url = urljoin(final_url, str(location).strip())
@@ -1113,8 +1116,8 @@ def _search_pansou(
                 probe_obj = json.loads(txt)
                 if isinstance(probe_obj, dict) and probe_obj.get("code") == 400:
                     need_get_fallback = True
-            except Exception:
-                pass
+            except (ValueError, TypeError) as exc:
+                _log.debug("netdisk_adapters: pansou response not JSON during probe: %s", exc)
         if need_get_fallback:
             get_url = build_pansou_search_url(
                 ep, kw_val, target_platforms=target_platforms, channels=source.channels
@@ -1202,8 +1205,8 @@ def _search_pansou(
                 return _search_public_wp_backups(
                     source, kw_val, target_platforms, proxy=proxy, timeout=min(_LIVE_ADAPTER_TIMEOUT_S, rem)
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk_adapters: pansou public WP backup fallback failed: %s", exc)
     if last_exc is not None:
         raise last_exc
     return []
@@ -1552,8 +1555,12 @@ def _search_html_detail_web(
             )
             if ds == 200:
                 return idx, parse_detail_page_html(dtext, source, page_url=dfinal, target_platforms=target_platforms)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug(
+                "netdisk_adapters: detail page fetch failed (%s): %s",
+                urlsplit(durl).hostname or "",
+                exc,
+            )
         return idx, []
 
     hits = list(direct)
@@ -2257,8 +2264,8 @@ def search_netdisk_sources(
         if on_partial is not None and not _stopped(stop):
             try:
                 on_partial((), dict(states))
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk_adapters: on_partial callback failed (no runnable sources): %s", exc)
         return (), states
 
     # Wave-1 fast single-hop JSON/RSS sources dispatch ahead of Wave-2 multi-hop scrapers
@@ -2382,8 +2389,8 @@ def search_netdisk_sources(
                 if on_partial is not None and not _stopped(stop):
                     try:
                         on_partial(merge_netdisk_hits(collected), dict(states))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.debug("netdisk_adapters: on_partial callback failed: %s", exc)
         except TimeoutError:
             for fut, src in fut_to_src.items():
                 if src.id in states:
@@ -2398,8 +2405,8 @@ def search_netdisk_sources(
                             st["circuit_status"] = c_st
                         states[sid] = st
                         continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.debug("netdisk_adapters: late future result ignored for %s: %s", src.id, exc)
                 timeout_msg = "单源检索超时，已自动隔离跳过"
                 c_st = (
                     circuit_breaker.record_failure(src.id, error=timeout_msg, is_timeout=True)
@@ -2413,15 +2420,15 @@ def search_netdisk_sources(
             if on_partial is not None and not _stopped(stop):
                 try:
                     on_partial(merge_netdisk_hits(collected), dict(states))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("netdisk_adapters: on_partial callback failed after timeout: %s", exc)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         if lease is not None and callable(getattr(lease, "release", None)):
             try:
                 lease.release()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("netdisk_adapters: proxy lease release failed: %s", exc)
 
     return merge_netdisk_hits(collected), states
 
