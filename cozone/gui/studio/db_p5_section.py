@@ -14,10 +14,12 @@ from __future__ import annotations
 import inspect
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, SIGNAL, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRectF, SIGNAL, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -39,7 +41,7 @@ from ...core.search_history_store import EphemeralSearchHistory
 from ...core.vhub_models import VhubStreamCandidate, VhubStreamResult, VhubVideoItem
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_section import DbSectionPage
-from .motion import motion_enabled
+from .motion import bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine
 from .skeleton_views import clear_layout_safely
@@ -157,8 +159,163 @@ def _is_valid_local_media_file(path: Path | str | None) -> Path | None:
     return None
 
 
+_TRIAL_BADGE_RE = re.compile(
+    r"(?:试看|試看|试播|preview|trial|trailer|sample)",
+    re.IGNORECASE,
+)
+_FULL_BADGE_RE = re.compile(
+    r"^(?:免费|免費|已购|已購|\d+\s*币|\d+\s*幣|完整|正片)$",
+    re.IGNORECASE,
+)
+_TRIAL_TITLE_MARKER_RE = re.compile(
+    r"(?:[\[\(【（]\s*(?:仅|僅)?(?:试看|試看|preview|trial)\s*[\]\)】）]"
+    r"|(?:仅试看|僅試看|试看片段|試看片段|试看版|試看版|preview\s*only|trial\s*clip))",
+    re.IGNORECASE,
+)
+
+
 def _is_p5_trial_item(item: Any) -> bool:
-    return str(getattr(item, "badge", "") or "").strip() == "试看"
+    """Return True when ``item`` is a trial/preview-only clip that must be filtered out."""
+    if item is None:
+        return True
+    badge = str(getattr(item, "badge", "") or "").strip()
+    if badge and _TRIAL_BADGE_RE.search(badge):
+        return True
+    if (
+        bool(getattr(item, "is_trial", False))
+        or bool(getattr(item, "is_preview", False))
+        or bool(getattr(item, "trial_only", False))
+    ):
+        return True
+    is_full_badge = bool(badge and _FULL_BADGE_RE.match(badge))
+    preview_url = str(getattr(item, "preview_url", "") or "").strip()
+    direct_play_url = str(getattr(item, "direct_play_url", "") or "").strip()
+    if preview_url and not direct_play_url and not is_full_badge:
+        return True
+    if preview_url and direct_play_url and direct_play_url == preview_url and not is_full_badge:
+        return True
+    title = str(getattr(item, "title", "") or "").strip()
+    if title and not is_full_badge and _TRIAL_TITLE_MARKER_RE.search(title):
+        return True
+    return False
+
+
+is_p5_trial_item = _is_p5_trial_item
+
+
+def _normalize_item_dedup_keys(item: Any) -> tuple[str, str]:
+    """Return canonical ``(video_id, url)`` keys used for cross-page deduplication."""
+    vid = " ".join(str(getattr(item, "video_id", "") or "").split()).strip()
+    url = str(getattr(item, "url", "") or "").strip().rstrip("/")
+    return vid, url
+
+
+class DbP5BottomLoadingSkeleton(QWidget):
+    """Crisp compact bottom shimmer skeleton indicator shown during infinite-scroll append."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dbP5BottomLoadingSkeleton")
+        self.setAccessibleName("正在加载下一页")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedHeight(42)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._page: int = 2
+        self._phase: float = -0.35
+        self._clock = bind_frame_clock(self, self._on_frame_tick)
+        self.hide()
+
+    @property
+    def loading_page(self) -> int:
+        return self._page
+
+    def set_loading_page(self, page: int) -> None:
+        self._page = max(2, int(page or 2))
+        self.setAccessibleName(f"正在加载第 {self._page} 页")
+        self.update()
+
+    def is_animating(self) -> bool:
+        return bool(self._clock._active)
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self):
+            self._clock.set_active(False)
+            return
+        self._phase = -0.35 + ((now / 1.25) % 1.0) * 1.70
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._clock.set_active(bool(motion_enabled(self)))
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._clock.set_active(False)
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        self._clock.close()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w < 120 or h < 20:
+            return
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing, True)
+        card_c = studio_theme.color("card")
+        tile_c = studio_theme.color("card2")
+        border_c = studio_theme.color("border")
+        text_c = _ensure_wcag_contrast(studio_theme.color("text"), card_c, 4.5)
+        hi_c = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_c.setAlpha(28 if studio_theme.is_dark else 120)
+
+        outer = QRectF(0.5, 1.5, float(w) - 1.0, float(h) - 3.0)
+        p.setBrush(card_c)
+        p.setPen(QPen(border_c, 1.0))
+        p.drawRoundedRect(outer, 9.0, 9.0)
+
+        animate_shimmer = motion_enabled(self)
+        label_text = f"正在加载第 {self._page} 页…"
+        label_w = max(116.0, float(p.fontMetrics().horizontalAdvance(label_text)) + 16.0)
+        avail_tiles_w = max(0.0, outer.width() - label_w - 28.0)
+        tile_slot_w = 132.0
+        tile_count = max(1, min(4, int(avail_tiles_w // tile_slot_w))) if avail_tiles_w >= 96.0 else 0
+        x = outer.left() + 12.0
+        cy = outer.center().y()
+
+        for idx in range(tile_count):
+            thumb = QRectF(x, cy - 11.0, 38.0, 22.0)
+            bar1 = QRectF(thumb.right() + 8.0, cy - 8.0, 72.0 - (idx % 2) * 10.0, 6.5)
+            bar2 = QRectF(thumb.right() + 8.0, cy + 2.5, 48.0 + (idx % 2) * 8.0, 5.5)
+
+            p.setPen(QPen(border_c, 0.8))
+            p.setBrush(tile_c)
+            p.drawRoundedRect(thumb, 4.5, 4.5)
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(bar1, 3.0, 3.0)
+            p.drawRoundedRect(bar2, 3.0, 3.0)
+
+            if animate_shimmer:
+                cx = thumb.left() + self._phase * (bar1.right() - thumb.left())
+                span = 36.0
+                grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                trans = QColor(hi_c)
+                trans.setAlpha(0)
+                grad.setColorAt(0.0, trans)
+                grad.setColorAt(0.5, hi_c)
+                grad.setColorAt(1.0, trans)
+                p.setBrush(grad)
+                p.drawRoundedRect(thumb, 4.5, 4.5)
+                p.drawRoundedRect(bar1, 3.0, 3.0)
+                p.drawRoundedRect(bar2, 3.0, 3.0)
+
+            x += tile_slot_w
+
+        text_rect = QRectF(outer.right() - label_w - 10.0, outer.top(), label_w, outer.height())
+        p.setPen(text_c)
+        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignRight | Qt.TextSingleLine, label_text)
+        p.end()
 
 
 def _mask_ident(ident: str) -> str:
@@ -934,6 +1091,11 @@ class DbP5VodSection(DbSectionPage):
         self._append_seq: int = 0
         self._append_target_page: int = 0
         self._append_query_sig: tuple[str, str] | None = None
+        self._in_flight_append_page: int | None = None
+        self._loaded_pages: set[int] = set()
+        self._seen_item_ids: set[str] = set()
+        self._seen_item_urls: set[str] = set()
+        self._list_commit_guard: bool = False
         self._empty_append_streak: int = 0
         self._cached_card_keys: set[str] = set()
         self._account_worker: FnWorker | None = None
@@ -1273,6 +1435,10 @@ class DbP5VodSection(DbSectionPage):
         self.body_stack.setCurrentWidget(self.skeleton)
         root.addWidget(self.body_stack, 1)
 
+        # Crisp bottom loading skeleton shown only while infinite-scroll appends next page
+        self.bottom_loading_skeleton = DbP5BottomLoadingSkeleton(self)
+        root.addWidget(self.bottom_loading_skeleton)
+
         # Bottom Bar: state_line + pager + page_spin + page_jump_btn
         self.state_line = StateLine(self)
         self.state_line.setObjectName("dbP5StateLine")
@@ -1517,6 +1683,8 @@ class DbP5VodSection(DbSectionPage):
         QTimer.singleShot(0, self, self._resync_card_grid)
         self.card_view.viewport().update()
         self.skeleton.update()
+        if hasattr(self, "bottom_loading_skeleton"):
+            self.bottom_loading_skeleton.update()
         if self._account_dialog is not None:
             try:
                 self._account_dialog.apply_theme()
@@ -1793,7 +1961,7 @@ class DbP5VodSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 pass
 
-        for obj in (self.player_bridge, self.card_view, self.skeleton):
+        for obj in (self.player_bridge, self.card_view, self.skeleton, self.bottom_loading_skeleton):
             fn = getattr(obj, "shutdown", None)
             if callable(fn):
                 try:
@@ -2123,10 +2291,38 @@ class DbP5VodSection(DbSectionPage):
             self._empty_action()
 
     # ------------------------------------------------------------------ catalog loading
+    def _filter_and_dedup_items(self, raw_items: Any, *, reset: bool = False) -> list[Any]:
+        """Filter trial-only clips and deduplicate items strictly by ``video_id`` and ``url``."""
+        if reset:
+            self._seen_item_ids.clear()
+            self._seen_item_urls.clear()
+        else:
+            for existing in self.card_model.items():
+                evid, eurl = _normalize_item_dedup_keys(existing)
+                if evid:
+                    self._seen_item_ids.add(evid)
+                if eurl:
+                    self._seen_item_urls.add(eurl)
+
+        kept: list[Any] = []
+        for it in raw_items or ():
+            if _is_p5_trial_item(it):
+                continue
+            vid, url = _normalize_item_dedup_keys(it)
+            if (vid and vid in self._seen_item_ids) or (url and url in self._seen_item_urls):
+                continue
+            if vid:
+                self._seen_item_ids.add(vid)
+            if url:
+                self._seen_item_urls.add(url)
+            kept.append(it)
+        return kept
+
     def _cancel_append_load(self) -> None:
         self._append_seq += 1
         self._append_target_page = 0
         self._append_query_sig = None
+        self._in_flight_append_page = None
         wk = self._append_worker
         self._append_worker = None
         if wk is not None:
@@ -2151,6 +2347,9 @@ class DbP5VodSection(DbSectionPage):
         del force_refresh  # always fetches fresh catalog page
         self._interrupted_query = None
         self._empty_append_streak = 0
+        self._loaded_pages.clear()
+        self._seen_item_ids.clear()
+        self._seen_item_urls.clear()
         self._cancel_catalog_load()
         client = self._ensure_client()
 
@@ -2249,11 +2448,14 @@ class DbP5VodSection(DbSectionPage):
         self._sync_active_host_combo()
 
         raw_items = list(getattr(catalog_page, "items", ()) or ())
-        items = [it for it in raw_items if not _is_p5_trial_item(it)]
+        items = self._filter_and_dedup_items(raw_items, reset=True)
         if raw_items and int(total_count or 0) == len(raw_items):
             total_count = len(items)
         actual_page = max(1, int(getattr(catalog_page, "page", page) or page))
         self._page = actual_page
+        self._loaded_pages = {actual_page}
+        if page >= 1:
+            self._loaded_pages.add(int(page))
         self._total_pages = max(1, int(total_pages or 1))
         self._total_count = max(len(items), int(total_count or 0)) if items else 0
         self._has_next = bool(getattr(catalog_page, "has_next", self._page < self._total_pages))
@@ -2266,7 +2468,11 @@ class DbP5VodSection(DbSectionPage):
             self.pager.label.setText(f"第 {self._page} / {self._total_pages} 页")
 
         if not items:
-            self.card_model.set_items(())
+            self._list_commit_guard = True
+            try:
+                self.card_model.set_items(())
+            finally:
+                self._list_commit_guard = False
             self.refresh_cache_badges()
             if query or mode != "all":
                 self._empty_action = self._clear_filters
@@ -2292,10 +2498,14 @@ class DbP5VodSection(DbSectionPage):
             self._sync_back_to_top_visibility()
             return
 
-        self.card_model.set_items(items)
+        self._list_commit_guard = True
+        try:
+            self.card_model.set_items(items)
+            self.body_stack.setCurrentWidget(self.card_view)
+            self.card_view.scrollToTop()
+        finally:
+            self._list_commit_guard = False
         self.refresh_cache_badges()
-        self.body_stack.setCurrentWidget(self.card_view)
-        self.card_view.scrollToTop()
         mode_lbl = _MODE_LABELS.get(mode, "全部片库")
         self.state_line.set(
             f"{mode_lbl} · 第 {self._page}/{self._total_pages} 页 · 当前 {len(items)} 条（共 {self._total_count} 条）",
@@ -2310,22 +2520,32 @@ class DbP5VodSection(DbSectionPage):
         if self._db_section_shut:
             return
         pill = getattr(self, "scroll_status_pill", None)
+        bottom_skel = getattr(self, "bottom_loading_skeleton", None)
         if pill is None:
             return
         if self.body_stack.currentWidget() is not self.card_view or self.card_model.rowCount() <= 0:
             pill.setText("")
             pill.hide()
+            if bottom_skel is not None:
+                bottom_skel.hide()
             return
         if self._append_worker is not None:
             next_page = max(2, int(self._append_target_page or (max(1, int(self._page or 1)) + 1)))
             text = f"正在加载第 {next_page} 页…"
             state = "loading"
+            if bottom_skel is not None:
+                bottom_skel.set_loading_page(next_page)
+                bottom_skel.show()
         elif self._has_next:
             text = SCROLL_STATUS_MORE
             state = "more"
+            if bottom_skel is not None:
+                bottom_skel.hide()
         else:
             text = SCROLL_STATUS_ALL_LOADED
             state = "end"
+            if bottom_skel is not None:
+                bottom_skel.hide()
         pill.setText(text)
         if pill.property("scrollState") != state:
             pill.setProperty("scrollState", state)
@@ -2366,12 +2586,15 @@ class DbP5VodSection(DbSectionPage):
         self._sync_back_to_top_visibility()
         self._want_covers()
         self.card_view.setFocus()
+
     def _maybe_trigger_infinite_scroll(self, *, force_at_boundary: bool = False) -> bool:
         if (
             self._db_section_shut
+            or self._list_commit_guard
             or not self._has_next
             or self._catalog_worker is not None
             or self._append_worker is not None
+            or self._in_flight_append_page is not None
             or self.body_stack.currentWidget() is not self.card_view
             or self.card_model.rowCount() <= 0
         ):
@@ -2388,20 +2611,25 @@ class DbP5VodSection(DbSectionPage):
     def _start_append_next_page(self) -> bool:
         if (
             self._db_section_shut
+            or self._list_commit_guard
             or not self._has_next
             or self._catalog_worker is not None
             or self._append_worker is not None
+            or self._in_flight_append_page is not None
             or self.body_stack.currentWidget() is not self.card_view
             or self.card_model.rowCount() <= 0
         ):
             return False
-        client = self._ensure_client()
         next_page = max(1, int(self._page or 1)) + 1
+        if next_page in self._loaded_pages:
+            return False
+        client = self._ensure_client()
         mode = self._mode
         query = self._query
         self._append_seq += 1
         seq = self._append_seq
         self._append_target_page = next_page
+        self._in_flight_append_page = next_page
         self._append_query_sig = (mode, query)
 
         mode_lbl = _MODE_LABELS.get(mode, "全部片库")
@@ -2455,8 +2683,6 @@ class DbP5VodSection(DbSectionPage):
         res: Any,
         err: Any,
     ) -> None:
-        if self._append_worker is worker:
-            self._append_worker = None
         disconnect_all(worker.done)
         release(worker)
         if (
@@ -2465,73 +2691,74 @@ class DbP5VodSection(DbSectionPage):
             or (self._mode, self._query) != (mode, query)
             or self.body_stack.currentWidget() is not self.card_view
         ):
+            if self._append_worker is worker:
+                self._append_worker = None
+                self._in_flight_append_page = None
+                self._append_target_page = 0
+                self._append_query_sig = None
             return
-        self._append_target_page = 0
-        self._append_query_sig = None
 
         if err is not None or res is None:
+            if self._append_worker is worker:
+                self._append_worker = None
+            self._in_flight_append_page = None
+            self._append_target_page = 0
+            self._append_query_sig = None
             msg = redact_log_text(str(err or "加载下一页失败"))
             self._retry_action = self._start_append_next_page
             self.state_line.set(f"加载下一页失败：{msg}", retry=True)
             self._sync_scroll_status_pill()
             return
 
-        catalog_page, total_pages, total_count = res
-        raw_items = list(getattr(catalog_page, "items", ()) or ())
-        filtered = [it for it in raw_items if not _is_p5_trial_item(it)]
+        self._list_commit_guard = True
+        try:
+            catalog_page, total_pages, total_count = res
+            raw_items = list(getattr(catalog_page, "items", ()) or ())
+            added = self._filter_and_dedup_items(raw_items, reset=False)
 
-        existing = self.card_model.items()
-        seen_ids = {
-            str(getattr(it, "video_id", "") or "").strip()
-            for it in existing
-            if str(getattr(it, "video_id", "") or "").strip()
-        }
-        seen_urls = {
-            str(getattr(it, "url", "") or "").strip()
-            for it in existing
-            if str(getattr(it, "url", "") or "").strip()
-        }
-        added: list[Any] = []
-        for it in filtered:
-            vid = str(getattr(it, "video_id", "") or "").strip()
-            url = str(getattr(it, "url", "") or "").strip()
-            if (vid and vid in seen_ids) or (url and url in seen_urls):
-                continue
-            if vid:
-                seen_ids.add(vid)
-            if url:
-                seen_urls.add(url)
-            added.append(it)
+            actual_page = max(self._page + 1, int(getattr(catalog_page, "page", req_page) or req_page))
+            self._page = actual_page
+            self._loaded_pages.add(int(req_page))
+            self._loaded_pages.add(actual_page)
+            if added:
+                self._empty_append_streak = 0
+            else:
+                self._empty_append_streak += 1
 
-        sb = self.card_view.verticalScrollBar()
-        prev_scroll = int(sb.value())
+            raw_has_next = bool(getattr(catalog_page, "has_next", False))
+            if not raw_items or self._empty_append_streak >= _MAX_EMPTY_APPEND_STREAK:
+                self._has_next = False
+            else:
+                self._has_next = raw_has_next
+
+            sb = self.card_view.verticalScrollBar()
+            prev_scroll = int(sb.value())
+            if added:
+                self.card_model.append_items(added)
+                if int(sb.value()) != prev_scroll:
+                    sb.setValue(prev_scroll)
+
+            self._total_pages = max(self._total_pages, self._page + (1 if self._has_next else 0), int(total_pages or 1))
+            total_loaded = self.card_model.rowCount()
+            self._total_count = max(total_loaded, self._total_count, int(total_count or 0))
+
+            if self._append_worker is worker:
+                self._append_worker = None
+            self._in_flight_append_page = None
+            self._append_target_page = 0
+            self._append_query_sig = None
+
+            self.page_spin.blockSignals(True)
+            self.page_spin.setValue(self._page)
+            self.page_spin.blockSignals(False)
+            self.pager.set(self._page, self._has_next)
+            if self._total_pages > 1:
+                self.pager.label.setText(f"第 {self._page} / {self._total_pages} 页")
+        finally:
+            self._list_commit_guard = False
+
         if added:
-            self._empty_append_streak = 0
-            self.card_model.append_items(added)
-            if int(sb.value()) != prev_scroll:
-                sb.setValue(prev_scroll)
             self.refresh_cache_badges()
-        else:
-            self._empty_append_streak += 1
-
-        actual_page = max(self._page + 1, int(getattr(catalog_page, "page", req_page) or req_page))
-        self._page = actual_page
-        raw_has_next = bool(getattr(catalog_page, "has_next", False))
-        if not raw_items or self._empty_append_streak >= _MAX_EMPTY_APPEND_STREAK:
-            self._has_next = False
-        else:
-            self._has_next = raw_has_next
-
-        self._total_pages = max(self._total_pages, self._page + (1 if self._has_next else 0), int(total_pages or 1))
-        total_loaded = self.card_model.rowCount()
-        self._total_count = max(total_loaded, self._total_count, int(total_count or 0))
-
-        self.page_spin.blockSignals(True)
-        self.page_spin.setValue(self._page)
-        self.page_spin.blockSignals(False)
-        self.pager.set(self._page, self._has_next)
-        if self._total_pages > 1:
-            self.pager.label.setText(f"第 {self._page} / {self._total_pages} 页")
 
         mode_lbl = _MODE_LABELS.get(mode, "全部片库")
         if self._has_next:
@@ -3009,7 +3236,9 @@ class DbP5VodSection(DbSectionPage):
 
         def _append_items(seq_items: Any) -> None:
             for it in seq_items or ():
-                vid = str(getattr(it, "video_id", "") or "").strip()
+                if _is_p5_trial_item(it):
+                    continue
+                vid = " ".join(str(getattr(it, "video_id", "") or "").split()).strip()
                 if not vid or vid in seen_ids:
                     continue
                 seen_ids.add(vid)
@@ -3642,6 +3871,8 @@ __all__ = [
     "SCROLL_STATUS_ALL_LOADED",
     "SCROLL_STATUS_MORE",
     "DbP5AccountDialog",
+    "DbP5BottomLoadingSkeleton",
     "DbP5VodSection",
+    "is_p5_trial_item",
     "mount_p5vod_section",
 ]
