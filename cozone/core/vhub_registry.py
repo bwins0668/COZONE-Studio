@@ -8,7 +8,9 @@ exposes built-in, custom, and archived-legacy entries for the 「源管理」 dr
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 import hashlib
 import json
 import logging
@@ -18,6 +20,7 @@ import re
 import threading
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import urlsplit
 
 from .settings import app_dir
@@ -25,8 +28,11 @@ from .vhub_models import (
     DEFAULT_DESKTOP_UA,
     DEFAULT_HTTP_TIMEOUT,
     VhubSiteAdapter,
+    VhubVideoItem,
     _ensure_maccms_adapter_xml_compatible,
     detect_challenge_kind,
+    extract_av_code,
+    is_compliant_vhub_text,
     is_maccms_endpoint,
     validate_vhub_url,
     vhub_http_get,
@@ -1035,6 +1041,355 @@ def fetch_cover_bytes(
     return body
 
 
+# ---------------------------------------------------------------------- Cross-source quick line switcher
+
+_ALT_BRACKET_TAG_RE = re.compile(r"[\[\(【（][^\]\)】）]{1,24}[\]\)】）]")
+_ALT_NOISE_TOKENS_RE = re.compile(
+    r"(?:2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hd|hls|m3u8|mp4|"
+    r"中文字幕|双语字幕|高清版|高清|正片|无码破解|无码|破解|国语|原画|线路\d*)",
+    re.IGNORECASE,
+)
+_ALT_NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+@dataclass(frozen=True)
+class VhubAlternateSource:
+    """One healthy alternate mirror match discovered across active portal sources."""
+
+    site_key: str
+    site_title: str
+    item: VhubVideoItem
+    match_kind: str  # "code" | "title"
+    score: float
+    latency_ms: int | None = None
+    healthy: bool = True
+
+
+def _compact_code(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", "", str(code or "").upper())
+
+
+def normalize_vhub_match_code(text: str) -> str:
+    """Extract and normalize a canonical catalog code (e.g. ``ABC-123``) from text or URL."""
+    raw = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not raw:
+        return ""
+    return extract_av_code(raw)
+
+
+def normalize_vhub_match_title(text: str, *, strip_code: str = "") -> str:
+    """Normalize a video title for cross-source matching (strip quality/tag noise, punctuation, case)."""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not s:
+        return ""
+    s = _ALT_BRACKET_TAG_RE.sub(" ", s)
+    s = _ALT_NOISE_TOKENS_RE.sub(" ", s)
+    if strip_code:
+        code_norm = str(strip_code).strip()
+        if code_norm:
+            s = re.sub(re.escape(code_norm), " ", s, flags=re.IGNORECASE)
+            compact = _compact_code(code_norm)
+            if compact:
+                s = re.sub(re.escape(compact), " ", s, flags=re.IGNORECASE)
+    return _ALT_NON_ALNUM_RE.sub("", s).lower()
+
+
+def _clean_alternate_query(raw_title: str) -> str:
+    s = unicodedata.normalize("NFKC", str(raw_title or "")).strip()
+    if not s:
+        return ""
+    s = _ALT_BRACKET_TAG_RE.sub(" ", s)
+    s = _ALT_NOISE_TOKENS_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:36]
+
+
+def _char_bigram_jaccard(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    sa = {a[i : i + 2] for i in range(len(a) - 1)}
+    sb = {b[i : i + 2] for i in range(len(b) - 1)}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / float(len(sa | sb))
+
+
+def _score_vhub_alternate(
+    target_code: str,
+    target_title_norm: str,
+    target_stem_norm: str,
+    cand: VhubVideoItem,
+) -> tuple[str, float] | None:
+    if cand is None:
+        return None
+    cand_title = str(getattr(cand, "title", "") or "").strip()
+    cand_badge = str(getattr(cand, "badge", "") or "").strip()
+    if not cand_title or not is_compliant_vhub_text(cand_title) or not is_compliant_vhub_text(cand_badge):
+        return None
+
+    cand_code = (
+        normalize_vhub_match_code(str(getattr(cand, "code", "") or ""))
+        or normalize_vhub_match_code(cand_title)
+        or normalize_vhub_match_code(str(getattr(cand, "url", "") or ""))
+    )
+    if target_code and cand_code and _compact_code(target_code) == _compact_code(cand_code):
+        return ("code", 1.0)
+
+    cand_title_norm = normalize_vhub_match_title(cand_title)
+    cand_stem_norm = normalize_vhub_match_title(cand_title, strip_code=cand_code) if cand_code else cand_title_norm
+    if not cand_title_norm:
+        return None
+
+    best_score = 0.0
+    pairs: list[tuple[str, str]] = []
+    if target_title_norm:
+        pairs.append((target_title_norm, cand_title_norm))
+    if target_stem_norm and cand_stem_norm:
+        pairs.append((target_stem_norm, cand_stem_norm))
+
+    for lhs, rhs in pairs:
+        if not lhs or not rhs:
+            continue
+        if lhs == rhs and len(lhs) >= 3:
+            best_score = max(best_score, 0.96)
+            continue
+        short_len = min(len(lhs), len(rhs))
+        if short_len >= 4 and (lhs in rhs or rhs in lhs):
+            coverage = short_len / float(max(len(lhs), len(rhs)))
+            best_score = max(best_score, min(0.92, 0.78 + 0.14 * coverage))
+            continue
+        if short_len >= 4:
+            seq_ratio = SequenceMatcher(None, lhs, rhs).ratio()
+            bi_ratio = _char_bigram_jaccard(lhs, rhs)
+            best_score = max(best_score, seq_ratio, bi_ratio)
+
+    if best_score >= 0.62:
+        return ("title", round(best_score, 3))
+    return None
+
+
+def find_alternate_vhub_sources(
+    target: Any,
+    *,
+    exclude_site_key: str = "",
+    code: str = "",
+    sources: Sequence[VhubSourceEntry] | None = None,
+    lite_mode: bool = False,
+    max_sources: int = 12,
+    max_results: int = 8,
+    timeout_s: float = 3.0,
+    max_workers: int = 8,
+    stop: Callable[[], bool] | None = None,
+    cookies_fn: Callable[[str], dict[str, str] | None] | None = None,
+    prefer_healthy: bool = True,
+) -> list[VhubAlternateSource]:
+    """Find healthy alternate portal mirrors matching ``target`` by normalized code or title.
+
+    Queries active enabled portal sources concurrently (excluding stalled/cooldown
+    mirrors when ``prefer_healthy=True`` and excluding ``exclude_site_key``),
+    validates returned URLs against SSRF/compliance rules, and keeps all results
+    strictly in memory (zero disk writes).
+    """
+    raw_title = ""
+    raw_code = str(code or "").strip()
+    raw_url = ""
+    eff_exclude = str(exclude_site_key or "").strip()
+
+    if isinstance(target, str):
+        raw_title = target.strip()
+    elif isinstance(target, dict):
+        raw_title = str(target.get("title") or "").strip()
+        raw_code = raw_code or str(target.get("code") or "").strip()
+        raw_url = str(target.get("url") or "").strip()
+        eff_exclude = eff_exclude or str(target.get("site_key") or "").strip()
+    elif target is not None:
+        raw_title = str(getattr(target, "title", "") or "").strip()
+        raw_code = raw_code or str(getattr(target, "code", "") or "").strip()
+        raw_url = str(getattr(target, "url", "") or "").strip()
+        eff_exclude = eff_exclude or str(getattr(target, "site_key", "") or "").strip()
+
+    target_code = (
+        normalize_vhub_match_code(raw_code)
+        or normalize_vhub_match_code(raw_title)
+        or normalize_vhub_match_code(raw_url)
+    )
+    target_title_norm = normalize_vhub_match_title(raw_title)
+    target_stem_norm = normalize_vhub_match_title(raw_title, strip_code=target_code) if target_code else target_title_norm
+    query_kw = target_code or _clean_alternate_query(raw_title)
+    if not query_kw:
+        return []
+    if stop is not None and stop():
+        return []
+
+    pool = list(sources) if sources is not None else active_sources(lite_mode=lite_mode)
+    candidate_rows: list[tuple[tuple[int, int, int, int, int, int], VhubSourceEntry, VhubSiteAdapter, bool]] = []
+    seen_keys: set[str] = set()
+
+    for idx, entry in enumerate(pool):
+        key = str(getattr(entry, "key", "") or "").strip()
+        if not key or key == eff_exclude or key in seen_keys:
+            continue
+        if not getattr(entry, "enabled", True):
+            continue
+        kind = str(getattr(entry, "kind", "") or "").strip().lower()
+        if kind in ("archived", "archived_legacy", "legacy", "off"):
+            continue
+        adapter = get_adapter(key)
+        if adapter is None:
+            continue
+        req_we = _adapter_requires_webengine(adapter) or bool(getattr(entry, "requires_webengine", False))
+        if lite_mode and req_we:
+            continue
+        seen_keys.add(key)
+
+        mirrors = tuple(getattr(adapter, "mirrors", ()) or ())
+        best_m = (_HEALTH.best_mirror(key, mirrors) if mirrors else "") or str(getattr(entry, "entry_url", "") or "")
+        in_cooldown = bool(best_m and _HEALTH.is_in_cooldown(key, best_m))
+        fails = _HEALTH.failure_count(key, best_m) if best_m else 0
+        if prefer_healthy and in_cooldown:
+            continue
+
+        measured = _HEALTH.latency_ms(key)
+        if measured is None and getattr(entry, "latency_ms", None):
+            try:
+                measured = int(entry.latency_ms)
+            except (TypeError, ValueError):
+                measured = None
+        has_measured = 0 if (measured is not None and measured > 0) else 1
+        eff_lat = (
+            int(measured)
+            if (measured is not None and measured > 0)
+            else _MACCMS_BASELINE_LATENCY_MS.get(key, 2400 if req_we else 1400 + idx)
+        )
+        rank = (1 if in_cooldown else 0, 1 if req_we else 0, fails, has_measured, eff_lat, idx)
+        candidate_rows.append((rank, entry, adapter, not in_cooldown))
+
+    if not candidate_rows:
+        return []
+
+    candidate_rows.sort(key=lambda r: r[0])
+    limit_sources = max(1, int(max_sources or 12))
+    limit_results = max(1, int(max_results or 8))
+    selected = candidate_rows[:limit_sources]
+
+    budget_s = max(0.1, float(timeout_s or 3.0))
+    deadline = time.monotonic() + budget_s
+    cancel_ev = threading.Event()
+
+    def _stopped() -> bool:
+        return bool(cancel_ev.is_set() or (stop is not None and stop()) or time.monotonic() >= deadline)
+
+    def _probe_one(entry: VhubSourceEntry, adapter: VhubSiteAdapter, is_healthy: bool) -> VhubAlternateSource | None:
+        if _stopped():
+            return None
+        key = entry.key
+        title = str(getattr(entry, "title", "") or getattr(adapter, "title", "") or key).strip()
+        mirrors = tuple(getattr(adapter, "mirrors", ()) or ())
+        best_base = (_HEALTH.best_mirror(key, mirrors) if mirrors else "") or str(getattr(adapter, "active_base", "") or "")
+        prev_ok = _HEALTH.success_count(key)
+        prev_fails = _HEALTH.failure_count(key, best_base) if best_base else 0
+        allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+
+        cookies: dict[str, str] | None = None
+        if callable(cookies_fn):
+            try:
+                search_u = adapter.build_search_url(query_kw, page=1)
+                cookies = cookies_fn(search_u) or None
+            except Exception:  # noqa: BLE001
+                cookies = None
+
+        t0 = time.perf_counter()
+        try:
+            page_obj = adapter.fetch_catalog(category="", page=1, query=query_kw, cookies=cookies, stop=_stopped)
+            elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000.0)))
+            if _HEALTH.success_count(key) == prev_ok:
+                _HEALTH.record_success(key, best_base, elapsed_ms)
+        except Exception as exc:  # noqa: BLE001 - isolate failing alternate mirror
+            if not _stopped() and best_base and _HEALTH.failure_count(key, best_base) == prev_fails:
+                _HEALTH.record_failure(key, best_base, str(exc)[:120])
+            return None
+
+        items = tuple(getattr(page_obj, "items", ()) or ())
+        best_alt: VhubAlternateSource | None = None
+        best_key: tuple[int, float, int] = (-1, -1.0, -1)
+
+        for raw_item in items:
+            scored = _score_vhub_alternate(target_code, target_title_norm, target_stem_norm, raw_item)
+            if scored is None:
+                continue
+            match_kind, score = scored
+            cand_url = str(getattr(raw_item, "url", "") or "").strip()
+            direct_u = str(getattr(raw_item, "direct_play_url", "") or "").strip()
+            try:
+                if cand_url:
+                    validate_vhub_url(cand_url, allow_loopback_for_tests=allow_lb)
+                if direct_u:
+                    validate_vhub_url(direct_u, allow_loopback_for_tests=allow_lb)
+            except ValueError:
+                continue
+
+            bound_item = raw_item
+            if str(getattr(raw_item, "site_key", "") or "").strip() != key:
+                try:
+                    bound_item = replace(raw_item, site_key=key)
+                except Exception:  # noqa: BLE001
+                    bound_item = raw_item
+
+            cand_rank = (1 if match_kind == "code" else 0, score, 1 if direct_u else 0)
+            if cand_rank > best_key:
+                best_key = cand_rank
+                lat = _HEALTH.latency_ms(key) or elapsed_ms
+                best_alt = VhubAlternateSource(
+                    site_key=key,
+                    site_title=title,
+                    item=bound_item,
+                    match_kind=match_kind,
+                    score=score,
+                    latency_ms=int(lat) if lat is not None else None,
+                    healthy=bool(is_healthy),
+                )
+        return best_alt
+
+    workers = max(1, min(int(max_workers or 8), len(selected)))
+    found: list[VhubAlternateSource] = []
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vhub-alt")
+    try:
+        futs = [executor.submit(_probe_one, entry, adapter, healthy) for _r, entry, adapter, healthy in selected]
+        try:
+            for fut in as_completed(futs, timeout=budget_s):
+                if stop is not None and stop():
+                    break
+                try:
+                    alt = fut.result(timeout=0)
+                except Exception:  # noqa: BLE001
+                    alt = None
+                if alt is not None:
+                    found.append(alt)
+                if time.monotonic() >= deadline:
+                    break
+        except FuturesTimeoutError:
+            pass
+        finally:
+            cancel_ev.set()
+            for pending in futs:
+                if not pending.done():
+                    pending.cancel()
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    found.sort(
+        key=lambda a: (
+            0 if a.healthy else 1,
+            0 if a.match_kind == "code" else 1,
+            -float(a.score),
+            0 if str(getattr(a.item, "direct_play_url", "") or "").strip() else 1,
+            int(a.latency_ms) if (a.latency_ms is not None and a.latency_ms > 0) else 999999,
+            a.site_key,
+        )
+    )
+    return found[:limit_results]
+
+
 _ensure_defaults_registered()
 
 __all__ = [
@@ -1042,6 +1397,7 @@ __all__ = [
     "MAX_COVER_BYTES",
     "SOURCES_FILENAME",
     "SiteHealthTracker",
+    "VhubAlternateSource",
     "VhubSourceEntry",
     "active_sources",
     "add_custom_source",
@@ -1049,8 +1405,11 @@ __all__ = [
     "create_builtin_adapters",
     "fastest_maccms_source",
     "fetch_cover_bytes",
+    "find_alternate_vhub_sources",
     "get_adapter",
     "health_tracker",
+    "normalize_vhub_match_code",
+    "normalize_vhub_match_title",
     "probe_source_latency",
     "register_builtin_adapter",
     "reload_registry",

@@ -11,6 +11,7 @@ Key architectural invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import replace
 import logging
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import vhub_registry
+from ...core.vhub_registry import VhubAlternateSource, find_alternate_vhub_sources
 from ...core.search_history_store import EphemeralSearchHistory
 from ...core.vhub_models import (
     DEFAULT_DESKTOP_UA,
@@ -72,6 +74,7 @@ except ImportError:  # fallback before canonical section_kit safe_disconnect is 
     from .vhub_browser import _safe_disconnect
 from .vhub_widgets import (
     HOVER_PREVIEW_DELAY_MS,
+    VhubAltSourceStrip,
     VhubCardDelegate,
     VhubCardModel,
     VhubCardView,
@@ -131,6 +134,7 @@ class VhubSection(DbSectionPage):
     HOVER_PREVIEW_DELAY_MS = HOVER_PREVIEW_DELAY_MS
     _fed_site_result = Signal(str, str, str, object, int, int)  # req_id, site_key, site_title, items|None, done, total
     _cache_event_signal = Signal(str)
+    alternate_sources_ready = Signal(object, list)  # target item, list[VhubAlternateSource]
 
     def __init__(
         self,
@@ -196,6 +200,12 @@ class VhubSection(DbSectionPage):
         self._stream_req_id: str = ""
         self._resolving_item: VhubVideoItem | None = None
         self._resolving_started_at: float = 0.0
+        self._resolving_cross_site: bool = False
+        self._alt_target_item: VhubVideoItem | None = None
+        self._alt_sources: list[VhubAlternateSource] = []
+        self._alt_worker: FnWorker | None = None
+        self._alt_cancel_ev: threading.Event | None = None
+        self._alt_gen: int = 0
         self._hover_preresolve_row: int = -1
         self._hover_preresolve_worker: FnWorker | None = None
         self._retry_action: Callable[[], None] = self._load_catalog
@@ -434,12 +444,28 @@ class VhubSection(DbSectionPage):
         self.fast_direct_btn.clicked.connect(self._on_challenge_fast_direct_clicked)
         self.fast_direct_btn.hide()
 
+        self.alt_source_btn = QPushButton("快速换源", self.state)
+        self.alt_source_btn.setObjectName("vhubAltSourceBtn")
+        self.alt_source_btn.setProperty("pill", True)
+        self.alt_source_btn.setAutoDefault(False)
+        self.alt_source_btn.setCursor(Qt.PointingHandCursor)
+        self.alt_source_btn.setToolTip("查找健康备用源")
+        self.alt_source_btn.setAccessibleName("快速换源")
+        self.alt_source_btn.clicked.connect(self._on_alt_source_btn_clicked)
+        self.alt_source_btn.hide()
+
         state_lay = self.state.layout()
         if state_lay is not None:
             insert_idx = max(1, state_lay.count() - 1)
             state_lay.insertWidget(insert_idx, self.verify_btn)
             state_lay.insertWidget(insert_idx + 1, self.fast_direct_btn)
+            state_lay.insertWidget(insert_idx + 2, self.alt_source_btn)
         root.addWidget(self.state)
+
+        self.alt_source_strip = VhubAltSourceStrip(self)
+        self.alt_source_strip.alternate_selected.connect(self._on_alternate_selected)
+        self.alt_source_strip.dismissed.connect(self.clear_alternate_sources)
+        root.addWidget(self.alt_source_strip)
 
         # Row 4: Content switcher (VhubGridSkeleton / VhubCardView / EmptyState)
         self.body_stack = QStackedWidget(self)
@@ -598,6 +624,26 @@ class VhubSection(DbSectionPage):
             f" color: {text_c.name()};"
             " }"
         )
+        if hasattr(self, "alt_source_btn"):
+            self.alt_source_btn.setIcon(
+                studio_theme.icon("sync", "accent", 12, color_override=pill_fg_c.name())
+            )
+            self.alt_source_btn.setStyleSheet(
+                "QPushButton#vhubAltSourceBtn {"
+                f" background: {pill_bg_c.name()};"
+                f" color: {pill_fg_c.name()};"
+                f" border: 1px solid {border_tok};"
+                " border-radius: 12px;"
+                " padding: 2px 10px;"
+                " font-weight: 600;"
+                " }"
+                "QPushButton#vhubAltSourceBtn:hover {"
+                f" background: {hov_bg.name()};"
+                f" color: {text_c.name()};"
+                " }"
+            )
+        if hasattr(self, "alt_source_strip"):
+            self.alt_source_strip.apply_theme()
         sec_btn = getattr(self.empty_state, "secondary_btn", None)
         if sec_btn is not None:
             sec_btn.setIcon(studio_theme.icon("play", "accent", 12, color_override=pill_fg_c.name()))
@@ -617,6 +663,9 @@ class VhubSection(DbSectionPage):
             )
 
     # ------------------------------------------------------------------ properties
+    def apply_theme(self) -> None:
+        self._apply_icons()
+
     @property
     def preview_enabled(self) -> bool:
         return bool(self.preview_btn.isChecked())
@@ -840,6 +889,7 @@ class VhubSection(DbSectionPage):
         if was_loading:
             self._interrupted_catalog_query = self._current_query_sig()
         self.stop_hover_preview()
+        self.clear_alternate_sources()
         self._cancel_stale_covers(prune_caches=False)
         self._cancel_hover_preresolve()
         self._cancel_catalog_load()
@@ -871,6 +921,7 @@ class VhubSection(DbSectionPage):
             )
             self.body_stack.setCurrentWidget(self.empty_state)
             self.fast_direct_btn.hide()
+            self.alt_source_btn.hide()
             self.state.set("", retry=False)
             self.state.hide()
         elif was_loading and self._has_bound_cards_for_current_query() and self._displayed_cached_at is not None:
@@ -890,6 +941,9 @@ class VhubSection(DbSectionPage):
     def handle_escape(self) -> bool:
         if self._ctx_menu is not None and self._ctx_menu.isVisible():
             self._close_context_menu()
+            return True
+        if self.alt_source_strip.isVisible():
+            self.clear_alternate_sources()
             return True
         if self._stream_req_id or self.card_model.resolving_url():
             self._cancel_stream_resolve()
@@ -916,6 +970,7 @@ class VhubSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 pass
         self.stop_hover_preview()
+        self.clear_alternate_sources()
         self._cancel_stale_covers(prune_caches=True)
         self._cancel_hover_preresolve()
         self._cancel_catalog_load()
@@ -942,6 +997,7 @@ class VhubSection(DbSectionPage):
             _safe_disconnect(getattr(store, "cookieAdded", None), self._on_profile_cookie_added)
         for obj in (
             self._hover_preview,
+            self.alt_source_strip,
             self.catalog_loader,
             self._append_loader,
             self.stream_resolver,
@@ -1067,6 +1123,7 @@ class VhubSection(DbSectionPage):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._close_context_menu()
         self.stop_hover_preview()
+        self._cancel_alt_source_search()
         self._scroll_cover_timer.stop()
         self._cancel_hover_preresolve()
         self._close_gate_dialog()
@@ -1331,6 +1388,8 @@ class VhubSection(DbSectionPage):
         self.search_edit.blockSignals(False)
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
+        self.clear_alternate_sources()
 
         adapter = self._current_adapter()
         cats = list(adapter.categories()) if adapter is not None else []
@@ -1502,6 +1561,8 @@ class VhubSection(DbSectionPage):
         self._pending_challenge_keyword = ""
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
+        self.clear_alternate_sources()
         best_key = self._pick_fastest_maccms_key()
         if not best_key:
             self.open_source_drawer()
@@ -1531,6 +1592,8 @@ class VhubSection(DbSectionPage):
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
+        self.clear_alternate_sources()
 
         self._query = kw
         self.search_edit.blockSignals(True)
@@ -1745,6 +1808,8 @@ class VhubSection(DbSectionPage):
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
+        self.clear_alternate_sources()
         if self._fast_maccms_only and self.search_scope_btn.isChecked() and self._query:
             self._retry_action = lambda q=self._query, k=self._fast_maccms_top_k: self.search_across_fast_maccms(
                 q, top_k=k
@@ -2238,6 +2303,7 @@ class VhubSection(DbSectionPage):
         self._catalog_req_id = ""
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
 
         if not isinstance(page_obj, VhubCatalogPage):
             raw_page = VhubCatalogPage(
@@ -2662,6 +2728,7 @@ class VhubSection(DbSectionPage):
             self._displayed_cached_at = None
             self.verify_btn.hide()
             self.fast_direct_btn.hide()
+            self.alt_source_btn.hide()
             self._empty_action = self._reopen_gate_dialog
             self._empty_secondary_action = self._on_challenge_fast_direct_clicked if has_fast_alt else None
             site_title = "" if self._federated_active else self._site_title_for(self._current_key)
@@ -2731,6 +2798,7 @@ class VhubSection(DbSectionPage):
         self._clear_displayed_cards()
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
         self._empty_action = self._load_catalog
         offer_fast_alt = self._is_web_source_blocked_error(msg) and bool(self._pick_fastest_maccms_key())
         if offer_fast_alt:
@@ -2995,10 +3063,158 @@ class VhubSection(DbSectionPage):
                 pass
         self._resolving_item = None
         self._resolving_started_at = 0.0
+        self._resolving_cross_site = False
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if had_active and not silent:
             self.state.set("已取消流解析", retry=False)
+
+    # ------------------------------------------------------------------ cross-source quick line switcher
+    def _cancel_alt_source_search(self) -> None:
+        self._alt_gen += 1
+        ev = self._alt_cancel_ev
+        self._alt_cancel_ev = None
+        if ev is not None:
+            ev.set()
+        wk = self._alt_worker
+        self._alt_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
+    def clear_alternate_sources(self) -> None:
+        """Clear in-memory alternate mirror results and hide the quick line switcher strip."""
+        self._cancel_alt_source_search()
+        self._alt_sources.clear()
+        self._alt_target_item = None
+        if hasattr(self, "alt_source_strip"):
+            self.alt_source_strip.clear()
+
+    def apply_alternate_sources(
+        self,
+        item: VhubVideoItem | None,
+        alternates: Sequence[VhubAlternateSource],
+    ) -> None:
+        """Populate the cross-source quick line switcher strip strictly in memory."""
+        self._alt_target_item = item
+        self._alt_sources = list(alternates or ())
+        hint = ""
+        if item is not None:
+            hint = str(getattr(item, "code", "") or getattr(item, "title", "") or "").strip()
+        self.alt_source_strip.set_alternates(hint, self._alt_sources)
+        self.alternate_sources_ready.emit(item, list(self._alt_sources))
+
+    def find_alternate_sources_async(
+        self,
+        item: VhubVideoItem,
+        *,
+        auto_switch: bool = False,
+        max_sources: int = 12,
+        max_results: int = 8,
+    ) -> int:
+        """Concurrently discover healthy alternate portal mirrors matching ``item`` by code or title."""
+        if self._db_section_shut or item is None:
+            return self._alt_gen
+        self._cancel_alt_source_search()
+        gen = self._alt_gen
+        self._alt_target_item = item
+        cancel_ev = threading.Event()
+        self._alt_cancel_ev = cancel_ev
+        sources_snap = list(self._sources) if self._sources else None
+        lite = not webengine_available()
+        exclude_key = str(getattr(item, "site_key", "") or self._current_key or "").strip()
+        short_lbl = str(getattr(item, "code", "") or getattr(item, "title", "") or "")[:24]
+        self.state.show()
+        self.state.set(f"正在为「{short_lbl}」查找健康备用源…", retry=False)
+
+        def _work(stop: Callable[[], bool]) -> list[VhubAlternateSource]:
+            def _stopped() -> bool:
+                return bool(cancel_ev.is_set() or stop() or self._db_section_shut or gen != self._alt_gen)
+
+            if _stopped():
+                return []
+            return vhub_registry.find_alternate_vhub_sources(
+                item,
+                exclude_site_key=exclude_key,
+                sources=sources_snap,
+                lite_mode=lite,
+                max_sources=max_sources,
+                max_results=max_results,
+                cookies_fn=self._cookies_for,
+                stop=_stopped,
+                prefer_healthy=True,
+            )
+
+        worker = FnWorker(_work, abandon=True)
+        self._alt_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, wk=worker, it=item, auto=auto_switch: self._on_alt_sources_done(
+                g, wk, it, auto, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+        return gen
+
+    def _on_alt_sources_done(
+        self,
+        gen: int,
+        worker: FnWorker,
+        item: VhubVideoItem,
+        auto_switch: bool,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._alt_worker is worker:
+            self._alt_worker = None
+            self._alt_cancel_ev = None
+            disconnect_all(worker.done)
+            release(worker)
+        if gen != self._alt_gen or self._db_section_shut:
+            return
+        if error is not None:
+            self.state.show()
+            self.state.set("查找备用源失败，可重试或手动换源", retry=self._has_visible_cards())
+            return
+        alts = list(result or ())
+        self.apply_alternate_sources(item, alts)
+        if not alts:
+            self.state.show()
+            self.state.set("未找到其他健康备用源", retry=self._has_visible_cards())
+            return
+        self.state.show()
+        self.state.set(f"已找到 {len(alts)} 个健康备用源，点击下方线路立即切换", retry=False)
+        if auto_switch:
+            self.switch_to_alternate(alts[0])
+
+    def switch_to_alternate(self, alt: VhubAlternateSource) -> bool:
+        """Immediately switch playback to the selected healthy alternate mirror."""
+        if self._db_section_shut or alt is None or getattr(alt, "item", None) is None:
+            return False
+        self.stop_hover_preview()
+        alt_item = alt.item
+        stitle = str(getattr(alt, "site_title", "") or getattr(alt, "site_key", "") or "备用源").strip()
+        self.state.show()
+        self.state.set(f"已切换备用源：{stitle}", retry=False)
+        self._resolve_and_play(alt_item, bypass_cache=True, allow_cross_site=True)
+        return True
+
+    def _on_alternate_selected(self, alt: Any) -> None:
+        if isinstance(alt, VhubAlternateSource) or getattr(alt, "item", None) is not None:
+            self.switch_to_alternate(alt)
+
+    def _on_alt_source_btn_clicked(self) -> None:
+        target = self._alt_target_item or self._resolving_item
+        if target is None and self.card_model.rowCount() > 0:
+            target = self.card_model.item_at(0)
+        if target is not None:
+            self.find_alternate_sources_async(target, auto_switch=False)
+        else:
+            self.switch_to_fastest_maccms()
 
     def _resolve_and_play(
         self,
@@ -3006,13 +3222,15 @@ class VhubSection(DbSectionPage):
         *,
         bypass_cache: bool = False,
         bypass_local_cache: bool = False,
+        allow_cross_site: bool = False,
     ) -> None:
         self.stop_hover_preview()
         self._cancel_hover_preresolve()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
-        if not self._federated_active:
+        self.alt_source_btn.hide()
+        if not self._federated_active and not allow_cross_site:
             cur_key = str(self._current_key or "").strip()
             item_site = str(getattr(item, "site_key", "") or "").strip()
             if cur_key and item_site and item_site != cur_key:
@@ -3044,7 +3262,7 @@ class VhubSection(DbSectionPage):
 
         adapter = (
             self._current_adapter()
-            if (not self._federated_active and self._current_key)
+            if (not self._federated_active and not allow_cross_site and self._current_key)
             else self._adapter_for_item(item)
         )
         if (
@@ -3053,12 +3271,18 @@ class VhubSection(DbSectionPage):
             and not getattr(item, "direct_play_url", "")
             and not webengine_available()
         ):
+            self._alt_target_item = item
+            if self._has_visible_cards():
+                self.alt_source_btn.show()
             self.state.set("当前 Lite 构建无法解析该动态站点流，请切换直连源", retry=False)
             return
 
         self._resolving_item = item
         self._resolving_started_at = time.monotonic()
-        self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+        self._resolving_cross_site = bool(allow_cross_site)
+        self._retry_action = lambda it=item, cs=allow_cross_site: self._resolve_and_play(
+            it, bypass_cache=True, allow_cross_site=cs
+        )
         self.card_model.set_resolving_url(item.url)
         self.card_view.sync_animation_state()
         short_title = (item.title or item.code or item.video_id)[:30]
@@ -3083,12 +3307,15 @@ class VhubSection(DbSectionPage):
             return
         self._stream_req_id = ""
         item = self._resolving_item
+        was_cross_site = self._resolving_cross_site
         self._resolving_item = None
         self._resolving_started_at = 0.0
+        self._resolving_cross_site = False
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if (
             not self._federated_active
+            and not was_cross_site
             and self._current_key
             and item is not None
             and str(getattr(item, "site_key", "") or self._current_key).strip() != self._current_key
@@ -3132,16 +3359,21 @@ class VhubSection(DbSectionPage):
         else:
             raw_kw = (self._query or extract_av_code(self._pending_challenge_url)).strip()
         self._pending_challenge_keyword = raw_kw
+        self._alt_target_item = item
         has_fast_alt = bool(self._pick_fastest_maccms_key())
         cta_label = "高速直连源搜同款" if raw_kw else "切换最快直连源"
         if self._has_visible_cards():
             self.verify_btn.show()
             self._configure_fast_direct_cta(cta_label, in_state_line=has_fast_alt)
+            if item is not None:
+                self.alt_source_btn.show()
             self.state.show()
             self.state.set("播放前需完成站点验证，通过后自动继续", retry=True)
         else:
             self.verify_btn.hide()
             self.fast_direct_btn.hide()
+            self.alt_source_btn.hide()
+            self.alt_source_btn.hide()
             self.state.set("播放前需完成站点验证，通过后自动继续", retry=False)
             self.state.hide()
         site_title = self._site_title_for(getattr(item, "site_key", "")) if item is not None else ""
@@ -3154,11 +3386,15 @@ class VhubSection(DbSectionPage):
         item = self._resolving_item
         self._resolving_item = None
         self._resolving_started_at = 0.0
+        self._resolving_cross_site = False
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if item is not None:
+            self._alt_target_item = item
             self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
         msg = str(error_text or "媒体流解析失败")
+        if self._has_visible_cards() and item is not None:
+            self.alt_source_btn.show()
         if self._has_visible_cards() and self._is_web_source_blocked_error(msg, item=item) and self._pick_fastest_maccms_key():
             raw_kw = ""
             if item is not None:
@@ -3223,6 +3459,7 @@ class VhubSection(DbSectionPage):
                 pass
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
+        self.alt_source_btn.hide()
         retry = self._pending_challenge_retry
         self._pending_challenge_retry = None
         self._pending_challenge_url = ""
@@ -3241,6 +3478,7 @@ class VhubSection(DbSectionPage):
         else:
             self.verify_btn.hide()
             self.fast_direct_btn.hide()
+            self.alt_source_btn.hide()
 
     # ------------------------------------------------------------------ source management drawer
     def open_source_drawer(self) -> VhubSourceDrawer:
@@ -3667,6 +3905,9 @@ class VhubSection(DbSectionPage):
         act_local.setEnabled(has_local)
         if has_local and cached_path is not None:
             act_local.triggered.connect(lambda _c=False, it=item, p=cached_path: self._play_local_cached_item(it, p))
+
+        act_alt = menu.addAction("切换备用源")
+        act_alt.triggered.connect(lambda _c=False, it=item: self.find_alternate_sources_async(it))
 
         menu.addSeparator()
 
