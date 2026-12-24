@@ -16,6 +16,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -23,8 +24,9 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
+from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
 
 from ...core.db_diag import log_step
 from .theme import studio_theme
@@ -45,6 +47,9 @@ RESUME_DONE_RATIO = 0.95
 SKIP_MIN_SEC = 0
 SKIP_MAX_SEC = 180
 STEP_MS = 40
+SUPPORTED_DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
+_DEFAULT_WINDOW_MIN_SIZE = QSize(760, 480)
+_DEFAULT_WINDOW_SIZE = QSize(1180, 720)
 _SOURCE_ID = "db"
 _KEY_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,80}$")
 
@@ -404,6 +409,193 @@ def _fmt_tool_ms(ms: int) -> str:
     m, s = divmod(sec, 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+# --------------------------------------------------------------------------------- multi-monitor / multi-DPI bounds
+def _safe_screen_available_rect(screen: object) -> QRect | None:
+    if screen is None:
+        return None
+    fn = getattr(screen, "availableGeometry", None)
+    if not callable(fn):
+        return None
+    try:
+        geo = fn()
+    except Exception:
+        return None
+    if isinstance(geo, QRect) and geo.isValid() and geo.width() > 0 and geo.height() > 0:
+        return QRect(geo)
+    return None
+
+
+def _safe_screen_dpr(screen: object) -> float:
+    if screen is None:
+        return 1.0
+    fn = getattr(screen, "devicePixelRatio", None)
+    if callable(fn):
+        try:
+            val = float(fn())
+            if math.isfinite(val) and 0.5 <= val <= 8.0:
+                return val
+        except (TypeError, ValueError, RuntimeError):
+            pass
+    return 1.0
+
+
+def sanitize_window_geometry_payload(data: object) -> tuple[QRect | None, float | None, bool | None]:
+    """Parse persisted window geometry JSON into ``(rect, saved_dpr, on_top)`` safely."""
+    if not isinstance(data, dict):
+        return None, None, None
+    rect: QRect | None = None
+    try:
+        raw_w = data.get("width")
+        raw_h = data.get("height")
+        raw_x = data.get("x", 0)
+        raw_y = data.get("y", 0)
+        if raw_w is not None and raw_h is not None:
+            w_f = float(raw_w)
+            h_f = float(raw_h)
+            x_f = float(raw_x if raw_x is not None else 0)
+            y_f = float(raw_y if raw_y is not None else 0)
+            if all(math.isfinite(v) for v in (x_f, y_f, w_f, h_f)) and w_f > 0 and h_f > 0:
+                rect = QRect(
+                    max(-100_000, min(100_000, int(round(x_f)))),
+                    max(-100_000, min(100_000, int(round(y_f)))),
+                    max(1, min(32_768, int(round(w_f)))),
+                    max(1, min(32_768, int(round(h_f)))),
+                )
+    except (TypeError, ValueError, OverflowError):
+        rect = None
+
+    saved_dpr: float | None = None
+    if "dpr" in data and data.get("dpr") is not None:
+        try:
+            d_val = float(data.get("dpr"))
+            if math.isfinite(d_val) and 0.5 <= d_val <= 8.0:
+                saved_dpr = d_val
+        except (TypeError, ValueError, OverflowError):
+            saved_dpr = None
+
+    on_top: bool | None = bool(data["on_top"]) if "on_top" in data else None
+    return rect, saved_dpr, on_top
+
+
+def clamp_rect_to_available_screens(
+    rect: QRect,
+    *,
+    screens=None,
+    primary_screen=None,
+    min_size: QSize = _DEFAULT_WINDOW_MIN_SIZE,
+    default_size: QSize = _DEFAULT_WINDOW_SIZE,
+    saved_dpr: float | None = None,
+) -> QRect:
+    """Clamp a window geometry rectangle cleanly inside a visible screen's ``availableGeometry()``.
+
+    Handles secondary monitor unplug and ``100% / 125% / 150% / 200%`` DPI scaling changes so no
+    titlebar or corner can ever be restored off-screen.
+    """
+    live_screens = list(screens) if screens is not None else list(QGuiApplication.screens() or ())
+    prim = primary_screen if primary_screen is not None else QApplication.primaryScreen()
+
+    entries: list[tuple[QRect, float]] = []
+    for scr in live_screens:
+        g = _safe_screen_available_rect(scr)
+        if g is not None:
+            entries.append((g, _safe_screen_dpr(scr)))
+
+    prim_entry: tuple[QRect, float] | None = None
+    pg = _safe_screen_available_rect(prim)
+    if pg is not None:
+        prim_entry = (pg, _safe_screen_dpr(prim))
+
+    if not entries and prim_entry is not None:
+        entries.append(prim_entry)
+    if not entries:
+        return QRect(rect)
+
+    src = QRect(rect)
+    target_entry: tuple[QRect, float] | None = None
+    best_area = 0
+    if src.isValid() and src.width() > 0 and src.height() > 0:
+        for entry in entries:
+            inter = src.intersected(entry[0])
+            area = max(0, inter.width()) * max(0, inter.height())
+            if area > best_area:
+                best_area = area
+                target_entry = entry
+    if target_entry is None:
+        target_entry = prim_entry if prim_entry is not None else entries[0]
+
+    target_geo, target_dpr = target_entry
+    min_w = min(max(1, int(min_size.width())), target_geo.width())
+    min_h = min(max(1, int(min_size.height())), target_geo.height())
+    raw_w = int(src.width()) if (src.isValid() and src.width() > 0) else int(default_size.width())
+    raw_h = int(src.height()) if (src.isValid() and src.height() > 0) else int(default_size.height())
+
+    if (
+        saved_dpr is not None
+        and math.isfinite(saved_dpr)
+        and 0.5 <= saved_dpr <= 8.0
+        and target_dpr > 0.0
+        and abs(saved_dpr - target_dpr) >= 0.05
+    ):
+        # Preserve proportional screen occupancy when logical viewport shrinks on higher DPI scales
+        scale_ratio = saved_dpr / target_dpr
+        if scale_ratio < 1.0 and (raw_w > target_geo.width() or raw_h > target_geo.height()):
+            raw_w = int(round(raw_w * scale_ratio))
+            raw_h = int(round(raw_h * scale_ratio))
+
+    w = max(min_w, min(raw_w, target_geo.width()))
+    h = max(min_h, min(raw_h, target_geo.height()))
+    max_x = target_geo.left() + max(0, target_geo.width() - w)
+    max_y = target_geo.top() + max(0, target_geo.height() - h)
+
+    if best_area <= 0 and src.isValid() and not target_geo.contains(src.center()):
+        out = QRect(0, 0, w, h)
+        out.moveCenter(target_geo.center())
+        x = max(target_geo.left(), min(out.left(), max_x))
+        y = max(target_geo.top(), min(out.top(), max_y))
+    else:
+        raw_x = int(src.left()) if src.isValid() else target_geo.left()
+        raw_y = int(src.top()) if src.isValid() else target_geo.top()
+        x = max(target_geo.left(), min(raw_x, max_x))
+        y = max(target_geo.top(), min(raw_y, max_y))
+    return QRect(x, y, w, h)
+
+
+def clamp_widget_to_available_screens(
+    widget: QWidget,
+    *,
+    screens=None,
+    primary_screen=None,
+    rect: QRect | None = None,
+    min_size: QSize | None = None,
+    default_size: QSize = _DEFAULT_WINDOW_SIZE,
+    saved_dpr: float | None = None,
+    apply_geometry: bool = True,
+) -> QRect:
+    """Clamp a top-level widget's size & position safely inside available screens across DPI/monitor shifts."""
+    if not _qt_valid(widget):
+        return QRect()
+    base_min = min_size if min_size is not None else widget.minimumSize()
+    if not base_min.isValid() or base_min.width() <= 0 or base_min.height() <= 0:
+        base_min = QSize(max(1, widget.minimumWidth()), max(1, widget.minimumHeight()))
+    target_rect = QRect(rect) if rect is not None else QRect(widget.geometry())
+    clamped = clamp_rect_to_available_screens(
+        target_rect,
+        screens=screens,
+        primary_screen=primary_screen,
+        min_size=base_min,
+        default_size=default_size,
+        saved_dpr=saved_dpr,
+    )
+    if apply_geometry and not widget.isFullScreen() and not widget.isMinimized():
+        eff_min_w = min(max(1, base_min.width()), max(1, clamped.width()))
+        eff_min_h = min(max(1, base_min.height()), max(1, clamped.height()))
+        if widget.minimumWidth() != eff_min_w or widget.minimumHeight() != eff_min_h:
+            widget.setMinimumSize(eff_min_w, eff_min_h)
+        if clamped != widget.geometry():
+            widget.setGeometry(clamped)
+    return clamped
 
 
 # ---------------------------------------------------------------------------------------------------- A-B loop
@@ -1460,6 +1652,8 @@ class PlayerToolsPanel(QFrame):
         self.intro_spin.setSingleStep(5)
         self.intro_spin.setSuffix("s")
         self.intro_spin.setFixedHeight(26)
+        self.intro_spin.setMinimumWidth(56)
+        self.intro_spin.setMaximumWidth(68)
         self.intro_spin.setToolTip("跳过片头秒数（0-180s）")
         self.intro_spin.setAccessibleName("跳过片头秒数")
         self.intro_spin.valueChanged.connect(self._on_skip_spin_changed)
@@ -1476,6 +1670,8 @@ class PlayerToolsPanel(QFrame):
         self.outro_spin.setSingleStep(5)
         self.outro_spin.setSuffix("s")
         self.outro_spin.setFixedHeight(26)
+        self.outro_spin.setMinimumWidth(56)
+        self.outro_spin.setMaximumWidth(68)
         self.outro_spin.setToolTip("跳过片尾秒数（0-180s）")
         self.outro_spin.setAccessibleName("跳过片尾秒数")
         self.outro_spin.valueChanged.connect(self._on_skip_spin_changed)
@@ -1706,6 +1902,28 @@ class PlayerToolsPanel(QFrame):
         self.mirror_btn.setIcon(studio_theme.icon("flip_h", "text", 14))
         self.update()
 
+    def clamp_to_available_screen(
+        self,
+        *,
+        screens=None,
+        primary_screen=None,
+        rect: QRect | None = None,
+        saved_dpr: float | None = None,
+    ) -> QRect:
+        """Clamp a standalone PlayerToolsPanel cleanly inside available screens across monitor unplug/DPI changes."""
+        hint = self.minimumSizeHint()
+        floor = QSize(max(240, min(hint.width(), 520)), max(36, min(hint.height(), 120)))
+        return clamp_widget_to_available_screens(
+            self,
+            screens=screens,
+            primary_screen=primary_screen,
+            rect=rect,
+            min_size=floor,
+            default_size=QSize(max(floor.width(), self.sizeHint().width()), max(floor.height(), self.sizeHint().height())),
+            saved_dpr=saved_dpr,
+            apply_geometry=self.isWindow(),
+        )
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
         super().closeEvent(event)
@@ -1742,10 +1960,14 @@ __all__ = [
     "SKIP_MAX_SEC",
     "SKIP_MIN_SEC",
     "SKIP_TIMING_FILE",
+    "SUPPORTED_DPI_SCALES",
     "atomic_write_bytes",
     "atomic_write_text",
+    "clamp_rect_to_available_screens",
     "clamp_skip_seconds",
+    "clamp_widget_to_available_screens",
     "plan_nonconflicting_path",
     "player_tools_theme_tokens",
     "sanitize_storage_key",
+    "sanitize_window_geometry_payload",
 ]
