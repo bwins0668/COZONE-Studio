@@ -116,6 +116,7 @@ NEVER_NAMES = (
     "bulk_queue.sqlite3",
     "search_history.json",
     "music_last_session.json",
+    "music_download_history.json",
     "library_playback.json",
     "tasks_readonly_delta.json",
     "browser_bridge.json",
@@ -135,6 +136,7 @@ SUBSYSTEM_DBS: tuple[tuple[str, str], ...] = (
     ("resource", "resource_results.sqlite3"),
     ("bulk_queue", "bulk_queue.sqlite3"),
 )
+LEGACY_OPTIONAL_SUBSYSTEM_DBS: frozenset[str] = frozenset({"music_library.db"})
 _NEVER_BAD_RE = re.compile(r"\.bad-\d{8}-\d{6}(-\d+)?$")      # durable.set_aside's second name
 _NEVER_CORRUPT_RE = re.compile(r"\.corrupt(?:[.-]|$)")         # quarantine_corrupt_sqlite & ebook_store quarantine
 _AUTH_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'<>\\,;]+", re.I)
@@ -814,6 +816,13 @@ def make_scrubber(raw_settings: Optional[dict] = None, nicknames: Optional[Itera
                 dev_val = raw_dev.strip()
                 if len(dev_val) >= 6 and dev_val.lower() not in _HIFI_SCRUB_SKIP_WORDS:
                     pairs.append((dev_val, "<音频设备>"))
+    music_dl_prefs_raw = _load_json(base / "music_downloader_prefs.json", None)
+    if isinstance(music_dl_prefs_raw, dict):
+        raw_dl_dir = music_dl_prefs_raw.get("download_dir")
+        if isinstance(raw_dl_dir, str):
+            dl_dir = raw_dl_dir.strip()
+            if len(dl_dir) >= 4 and ("\\" in dl_dir or "/" in dl_dir):
+                pairs.append((dl_dir, OUT_DIR_TOKEN))
     v = os.environ.get("USERPROFILE", "")
     if len(v) >= 3:
         pairs.append((v, HOME_TOKEN))
@@ -1424,12 +1433,24 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         wal_bytes = _file_size_or_zero(wal_path) if wal_exists else 0
         shm_bytes = _file_size_or_zero(shm_path) if shm_exists else 0
         quarantined = [name for name in dir_names if _is_quarantine_name(name, filename)]
-        qc, journal_mode = _inspect_sqlite_readonly(db_path) if exists else ("missing", "")
+        is_legacy_optional = filename in LEGACY_OPTIONAL_SUBSYSTEM_DBS
+        if exists:
+            qc, journal_mode = _inspect_sqlite_readonly(db_path)
+            if is_legacy_optional:
+                status = "legacy_ok" if qc == "ok" else ("legacy_busy" if qc == "busy" else "legacy_error")
+            else:
+                status = "ok" if qc == "ok" else ("busy" if qc == "busy" else "degraded")
+        else:
+            qc, journal_mode = ("legacy_optional", "") if is_legacy_optional else ("missing", "")
+            status = "legacy_optional" if is_legacy_optional else "missing"
         databases[filename] = {
             "name": filename,
             "subsystem": subsystem,
             "exists": exists,
             "ok": (not exists) or (qc == "ok"),
+            "status": status,
+            "legacy_optional": is_legacy_optional,
+            "retired": is_legacy_optional,
             "quick_check": qc,
             "journal_mode": journal_mode,
             "db_bytes": db_bytes,
@@ -1483,6 +1504,16 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         "healthy_count": sum(1 for d in databases.values() if d["exists"] and d["quick_check"] == "ok"),
         "unhealthy_count": sum(
             1 for d in databases.values() if d["exists"] and d["quick_check"] not in ("ok", "busy")
+        ),
+        "legacy_optional_dbs": sorted(LEGACY_OPTIONAL_SUBSYSTEM_DBS),
+        "active_subsystem_count": sum(
+            1 for _sub, fname in SUBSYSTEM_DBS if fname not in LEGACY_OPTIONAL_SUBSYSTEM_DBS
+        ),
+        "legacy_optional_present_count": sum(
+            1 for d in databases.values() if d["legacy_optional"] and d["exists"]
+        ),
+        "legacy_optional_absent_count": sum(
+            1 for d in databases.values() if d["legacy_optional"] and not d["exists"]
         ),
         "quarantined_count": sum(len(d["quarantined_files"]) for d in databases.values()),
         "settings_recovered": settings_recovered,
@@ -1757,7 +1788,7 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
 __all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
            "collect_subsystem_health", "collect_source_health_summary", "collect_hifi_audio_summary",
            "checkpoint_subsystem_databases",
-           "SUBSYSTEM_DBS", "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
+           "SUBSYSTEM_DBS", "LEGACY_OPTIONAL_SUBSYSTEM_DBS", "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
            "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
            "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
            "LOG_CAP", "LOG_DAYS", "PROGRAM_LOG_CAP", "RECENT_TASKS", "CAPTURE_CAP", "NICK_TOKEN", "never_bundled",

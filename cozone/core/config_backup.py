@@ -43,6 +43,8 @@ EBOOK_LIBRARY_DB_FILENAME = "ebook_library.db"
 COMIC_STATE_DB_FILENAME = "comic_state.db"
 TASKS_SNAPSHOT_FILENAME = "tasks.json"
 TASKS_READONLY_DELTA_FILENAME = "tasks_readonly_delta.json"
+MUSIC_DOWNLOADER_PREFS_FILENAME = "music_downloader_prefs.json"
+CUSTOM_MUSIC_SOURCES_FILENAME = "custom_music_sources.json"
 _CINEMA_STATE_VIRTUAL = "cinema_state.json"
 _MUSIC_LIBRARY_STATE_VIRTUAL = "music_library_state.json"
 _EBOOK_LIBRARY_STATE_VIRTUAL = "ebook_library_state.json"
@@ -187,6 +189,8 @@ _APP_DIR_JSON_FILES: tuple[str, ...] = (
     "cinema_sources.json",
     "vhub_modules.json",
     "vhub_sources.json",
+    MUSIC_DOWNLOADER_PREFS_FILENAME,
+    CUSTOM_MUSIC_SOURCES_FILENAME,
     "music_playlist_favorites.json",
     "music_last_session.json",
     "automation_rules.json",
@@ -558,6 +562,15 @@ def validate_export_bundle(bundle: Any) -> None:
         for tk in taste_sec:
             if str(tk or "").strip().lower() in _TASTE_FORBIDDEN_PRIVATE_KEYS:
                 raise ValueError(f"导出配置包包含受禁止的隐私行为或路径字段: {tk}")
+    music_dl_sec = files.get(MUSIC_DOWNLOADER_PREFS_FILENAME)
+    if music_dl_sec is not None:
+        if not isinstance(music_dl_sec, dict):
+            raise ValueError(f"导出配置包 {MUSIC_DOWNLOADER_PREFS_FILENAME} 格式无效：必须是 JSON 对象")
+        if bool(bundle.get("redacted", True)):
+            for pk in _MUSIC_DOWNLOADER_PATH_KEYS:
+                raw_p = music_dl_sec.get(pk)
+                if isinstance(raw_p, str) and raw_p.strip() and _is_private_abs_path(raw_p):
+                    raise ValueError(f"导出配置包包含受禁止的私有绝对路径字段: {pk}")
     _assert_no_high_entropy_bearer_tokens(bundle, context="导出配置包")
 
 
@@ -981,6 +994,361 @@ def _redact_music_track_dict(raw: dict) -> dict:
             # Never keep local paths or ephemeral signed stream URLs in music track snapshots.
             continue
         out[ks] = copy.deepcopy(v)
+    return out
+
+
+_MUSIC_DOWNLOADER_PATH_KEYS: frozenset[str] = frozenset(
+    {"download_dir", "output_dir", "save_dir", "out_dir", "cache_dir"}
+)
+_MUSIC_DOWNLOADER_QUALITY_TIERS: frozenset[str] = frozenset(
+    {"standard", "exhigh", "lossless", "hires", "dsd_master"}
+)
+_MUSIC_DOWNLOADER_NAMING_PRESETS: frozenset[str] = frozenset(
+    {"artist_title", "title_artist", "album_numbered"}
+)
+_MUSIC_DOWNLOADER_CONCURRENCY_KEYS: frozenset[str] = frozenset(
+    {"concurrency", "max_concurrent", "max_workers", "concurrent_downloads"}
+)
+_MUSIC_DOWNLOADER_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "organize_by_artist",
+        "write_lrc",
+        "lrc_sidecar",
+        "save_lrc",
+        "embed_lyrics",
+        "download_lrc",
+        "embed_metadata",
+        "embed_cover",
+        "skip_existing",
+    }
+)
+
+
+def _is_private_abs_path(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if low.startswith("file:"):
+        return True
+    if _USER_PROFILE_PREFIX_RE.match(text) or _WINDOWS_DRIVE_PREFIX_RE.match(text):
+        return True
+    if text.startswith(("\\\\", "//", "/")):
+        return True
+    if PureWindowsPath(text).is_absolute() or PurePosixPath(text).is_absolute():
+        return True
+    return False
+
+
+def _sanitize_portable_subdir(raw: str, *, strip_machine_paths: bool = True) -> str:
+    text = str(raw or "").strip()
+    if not text or any(ord(ch) < 32 for ch in text) or _has_embedded_secret(text):
+        return ""
+    if text.lower().startswith("file:"):
+        return ""
+    if _is_private_abs_path(text):
+        return "" if strip_machine_paths else text
+    norm = text.replace("\\", "/").strip("/")
+    if not norm or ":" in norm:
+        return ""
+    parts = [p.strip() for p in norm.split("/") if p.strip()]
+    if not parts or any(p in (".", "..") for p in parts):
+        return ""
+    return "/".join(parts)[:180]
+
+
+def _sanitize_naming_template(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > 120 or any(ord(ch) < 32 for ch in text):
+        return None
+    if _has_embedded_secret(text):
+        return None
+    if text in _MUSIC_DOWNLOADER_NAMING_PRESETS:
+        return text
+    if _is_private_abs_path(text) or ":" in text:
+        return None
+    norm = text.replace("\\", "/")
+    if any(seg.strip() in (".", "..") for seg in norm.split("/")):
+        return None
+    return text
+
+
+def _sanitize_music_source_item(raw: dict, *, root: Path | None = None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks:
+            continue
+        if kl in ("header", "headers"):
+            if isinstance(v, dict):
+                cleaned_h = _sanitize_header_mapping(v)
+                if cleaned_h:
+                    out[ks] = cleaned_h
+            elif isinstance(v, str) and v.strip():
+                try:
+                    parsed_h = json.loads(v)
+                    if isinstance(parsed_h, dict):
+                        cleaned_h = _sanitize_header_mapping(parsed_h)
+                        if cleaned_h:
+                            out[ks] = json.dumps(cleaned_h, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                except (ValueError, RecursionError):
+                    pass
+            continue
+        if (
+            _is_sensitive_key_name(kl)
+            or kl in _EBOOK_SENSITIVE_SOURCE_KEYS
+            or kl in _EPHEMERAL_MEDIA_KEYS
+            or kl in _LOCAL_AUDIO_PATH_KEYS
+            or kl in _MUSIC_DOWNLOADER_PATH_KEYS
+        ):
+            continue
+        if isinstance(v, str):
+            sv = v.strip()
+            if not sv:
+                out[ks] = ""
+                continue
+            if _has_embedded_secret(sv):
+                if "://" in sv:
+                    safe_u = _strip_url_secrets(sv, preserve_braces=True)
+                    if safe_u and not _has_embedded_secret(safe_u):
+                        out[ks] = safe_u
+                continue
+            if sv.lower().startswith(("http://", "https://", "file://")) or ("url" in kl and "://" in sv):
+                out[ks] = _strip_url_secrets(sv, preserve_braces=True)
+            elif _USER_PROFILE_PREFIX_RE.match(sv) or _WINDOWS_DRIVE_PREFIX_RE.match(sv) or sv.startswith("\\\\"):
+                continue
+            else:
+                out[ks] = v
+        elif isinstance(v, dict):
+            if not v:
+                out[ks] = {}
+            else:
+                sub = _sanitize_music_source_item(v, root=root)
+                if sub is not None:
+                    out[ks] = sub
+        elif isinstance(v, list):
+            cleaned_list: list[Any] = []
+            for item in v:
+                if isinstance(item, dict):
+                    sub = _sanitize_music_source_item(item, root=root)
+                    if sub is not None:
+                        cleaned_list.append(sub)
+                elif isinstance(item, str):
+                    si = item.strip()
+                    if _has_embedded_secret(si):
+                        continue
+                    if si.lower().startswith(("http://", "https://", "file://")):
+                        su = _strip_url_secrets(si, preserve_braces=True)
+                        if su:
+                            cleaned_list.append(su)
+                    elif _USER_PROFILE_PREFIX_RE.match(si) or _WINDOWS_DRIVE_PREFIX_RE.match(si) or si.startswith("\\\\"):
+                        continue
+                    else:
+                        cleaned_list.append(item)
+                else:
+                    cleaned_list.append(copy.deepcopy(item))
+            out[ks] = cleaned_list
+        else:
+            out[ks] = copy.deepcopy(v)
+    return out if out else None
+
+
+def _redact_custom_music_sources(data: dict | list, *, root: Path | None = None) -> dict | list:
+    if isinstance(data, list):
+        out_list: list[dict[str, Any]] = []
+        for item in data:
+            if isinstance(item, dict):
+                cleaned = _sanitize_music_source_item(item, root=root)
+                if cleaned is not None:
+                    out_list.append(cleaned)
+        return out_list
+    if not isinstance(data, dict):
+        return {}
+    cleaned_map: dict[str, Any] = {}
+    for k, v in data.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if (
+            not ks
+            or _is_sensitive_key_name(kl)
+            or kl in _EBOOK_SENSITIVE_SOURCE_KEYS
+            or kl in _EPHEMERAL_MEDIA_KEYS
+            or kl in _LOCAL_AUDIO_PATH_KEYS
+            or kl in _MUSIC_DOWNLOADER_PATH_KEYS
+        ):
+            continue
+        if kl == "sources" and isinstance(v, list):
+            cleaned_map[ks] = [
+                sub
+                for item in v
+                if isinstance(item, dict) and (sub := _sanitize_music_source_item(item, root=root)) is not None
+            ]
+        elif isinstance(v, dict):
+            if not v:
+                cleaned_map[ks] = {}
+            else:
+                sub = _sanitize_music_source_item(v, root=root)
+                if sub is not None:
+                    cleaned_map[ks] = sub
+        elif isinstance(v, list):
+            cleaned_items: list[Any] = []
+            for item in v:
+                if isinstance(item, dict):
+                    sub = _sanitize_music_source_item(item, root=root)
+                    if sub is not None:
+                        cleaned_items.append(sub)
+                elif isinstance(item, str):
+                    si = item.strip()
+                    if not _has_embedded_secret(si) and not _is_private_abs_path(si):
+                        cleaned_items.append(
+                            _strip_url_secrets(si, preserve_braces=True)
+                            if si.lower().startswith(("http://", "https://", "file://"))
+                            else item
+                        )
+                else:
+                    cleaned_items.append(copy.deepcopy(item))
+            cleaned_map[ks] = cleaned_items
+        elif isinstance(v, str):
+            sv = v.strip()
+            if _has_embedded_secret(sv):
+                continue
+            if sv.lower().startswith(("http://", "https://", "file://")):
+                cleaned_map[ks] = _strip_url_secrets(sv, preserve_braces=True)
+            elif not _is_private_abs_path(sv):
+                cleaned_map[ks] = v
+        else:
+            cleaned_map[ks] = copy.deepcopy(v)
+    return cleaned_map
+
+
+def _redact_aggregation_sources(data: dict | list, *, root: Path | None = None) -> dict | list:
+    return _redact_custom_music_sources(data, root=root)
+
+
+def _redact_music_downloader_prefs(
+    data: dict,
+    *,
+    strip_machine_paths: bool = True,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if (
+            not ks
+            or _is_sensitive_key_name(kl)
+            or kl in _EBOOK_SENSITIVE_SOURCE_KEYS
+            or kl in _EPHEMERAL_MEDIA_KEYS
+        ):
+            continue
+        if kl in _MUSIC_DOWNLOADER_PATH_KEYS or kl in _LOCAL_AUDIO_PATH_KEYS:
+            if isinstance(v, str):
+                safe_dir = _sanitize_portable_subdir(v, strip_machine_paths=strip_machine_paths)
+                if safe_dir:
+                    out[ks] = safe_dir
+            continue
+        if kl in ("default_quality", "quality_tier", "quality"):
+            if isinstance(v, str):
+                qv = v.strip().lower()
+                if qv in _MUSIC_DOWNLOADER_QUALITY_TIERS:
+                    out[ks] = qv
+            continue
+        if kl in ("naming_template", "filename_template", "folder_template"):
+            tmpl = _sanitize_naming_template(v)
+            if tmpl:
+                out[ks] = tmpl
+            continue
+        if kl in _MUSIC_DOWNLOADER_CONCURRENCY_KEYS:
+            if not isinstance(v, bool):
+                try:
+                    out[ks] = max(1, min(16, int(v)))
+                except (TypeError, ValueError):
+                    pass
+            continue
+        if kl in _MUSIC_DOWNLOADER_BOOL_KEYS:
+            out[ks] = bool(v)
+            continue
+        if kl in ("custom_sources", "custom_music_sources", "music_sources", "sources"):
+            if isinstance(v, (list, dict)):
+                out[ks] = _redact_custom_music_sources(v, root=root)
+            continue
+        if kl in (
+            "enabled_sources",
+            "disabled_sources",
+            "preferred_sources",
+            "source_priority",
+            "source_enabled",
+            "platform_filter",
+        ):
+            if isinstance(v, str):
+                sv = v.strip()
+                if sv and not _has_embedded_secret(sv) and not _is_private_abs_path(sv):
+                    out[ks] = sv[:64]
+            elif isinstance(v, list):
+                out[ks] = [
+                    x.strip()[:64]
+                    for x in v
+                    if isinstance(x, str)
+                    and x.strip()
+                    and not _has_embedded_secret(x)
+                    and not _is_private_abs_path(x)
+                ]
+            elif isinstance(v, dict):
+                clean_pref_map: dict[str, Any] = {}
+                for sk, sv in v.items():
+                    sk_s = str(sk or "").strip()[:64]
+                    if not sk_s or _is_sensitive_key_name(sk_s):
+                        continue
+                    if isinstance(sv, str):
+                        if _has_embedded_secret(sv) or _is_private_abs_path(sv):
+                            continue
+                        clean_pref_map[sk_s] = sv.strip()[:120]
+                    elif isinstance(sv, (bool, int, float)) or sv is None:
+                        clean_pref_map[sk_s] = sv
+                out[ks] = clean_pref_map
+            continue
+        if isinstance(v, str):
+            sv = v.strip()
+            if _has_embedded_secret(sv):
+                continue
+            if sv.lower().startswith(("http://", "https://", "file://")):
+                su = _strip_url_secrets(sv, preserve_braces=True)
+                if su:
+                    out[ks] = su
+            elif strip_machine_paths and _is_private_abs_path(sv):
+                continue
+            else:
+                out[ks] = v
+        elif isinstance(v, dict):
+            sub = _sanitize_music_source_item(v, root=root)
+            if sub is not None:
+                out[ks] = sub
+        elif isinstance(v, list):
+            cleaned_list: list[Any] = []
+            for item in v:
+                if isinstance(item, dict):
+                    sub = _sanitize_music_source_item(item, root=root)
+                    if sub is not None:
+                        cleaned_list.append(sub)
+                elif isinstance(item, str):
+                    si = item.strip()
+                    if not _has_embedded_secret(si) and not (strip_machine_paths and _is_private_abs_path(si)):
+                        cleaned_list.append(
+                            _strip_url_secrets(si, preserve_braces=True)
+                            if si.lower().startswith(("http://", "https://", "file://"))
+                            else item
+                        )
+                elif isinstance(item, (bool, int, float)) or item is None:
+                    cleaned_list.append(item)
+            out[ks] = cleaned_list
+        elif isinstance(v, (bool, int, float)) or v is None:
+            out[ks] = v
     return out
 
 
@@ -3119,7 +3487,7 @@ def _export_tasks_snapshot(root: Path, *, include_sensitive: bool = False) -> tu
 
 
 def _count_section_items(fname: str, data: Any) -> int:
-    if fname == "settings.json" and isinstance(data, dict):
+    if fname in ("settings.json", MUSIC_DOWNLOADER_PREFS_FILENAME) and isinstance(data, dict):
         return len(data)
     if fname == _CINEMA_STATE_VIRTUAL and isinstance(data, dict):
         total = 0
@@ -3302,6 +3670,25 @@ def _validate_and_normalize_bundle(
             if isinstance(data, dict) and "watches" in data and not isinstance(data["watches"], list):
                 raise ValueError("keyword_watches.json watches 必须是数组")
             validated.append((fname, _redact_keyword_watches(data)))
+        elif fname == MUSIC_DOWNLOADER_PREFS_FILENAME:
+            if not isinstance(data, dict):
+                raise ValueError("music_downloader_prefs.json 格式无效：必须是 JSON 对象")
+            for src_k in ("custom_sources", "custom_music_sources", "music_sources", "sources"):
+                if src_k in data and data[src_k] is not None and not isinstance(data[src_k], (list, dict)):
+                    raise ValueError(f"music_downloader_prefs.json {src_k} 格式无效")
+            validated.append((fname, _redact_music_downloader_prefs(data, strip_machine_paths=False)))
+        elif fname == CUSTOM_MUSIC_SOURCES_FILENAME:
+            if not isinstance(data, (dict, list)):
+                raise ValueError("custom_music_sources.json 格式无效")
+            if isinstance(data, dict) and "sources" in data and data["sources"] is not None and not isinstance(data["sources"], list):
+                raise ValueError("custom_music_sources.json sources 必须是数组")
+            validated.append((fname, _redact_custom_music_sources(data)))
+        elif fname == "aggregation_sources.json":
+            if not isinstance(data, (dict, list)):
+                raise ValueError("aggregation_sources.json 格式无效")
+            if isinstance(data, dict) and "sources" in data and data["sources"] is not None and not isinstance(data["sources"], list):
+                raise ValueError("aggregation_sources.json sources 必须是数组")
+            validated.append((fname, _redact_aggregation_sources(data)))
         elif fname == "music_last_session.json":
             if not isinstance(data, dict):
                 raise ValueError("music_last_session.json 格式无效：必须是 JSON 对象")
@@ -3478,6 +3865,21 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
             if not isinstance(data, dict):
                 continue
             data = _redact_music_last_session(data)
+        elif fname == MUSIC_DOWNLOADER_PREFS_FILENAME:
+            if not isinstance(data, dict):
+                continue
+            if not include_sensitive:
+                data = _redact_music_downloader_prefs(data, strip_machine_paths=True, root=root)
+        elif fname == CUSTOM_MUSIC_SOURCES_FILENAME:
+            if not isinstance(data, (dict, list)):
+                continue
+            if not include_sensitive:
+                data = _redact_custom_music_sources(data, root=root)
+        elif fname == "aggregation_sources.json":
+            if not isinstance(data, (dict, list)):
+                continue
+            if not include_sensitive:
+                data = _redact_aggregation_sources(data, root=root)
         elif not include_sensitive:
             if fname == "settings.json" and isinstance(data, dict):
                 data = _redact_settings(data, strip_machine_paths=True)
@@ -3631,6 +4033,22 @@ def import_config_bundle(
                     for path_key in _MACHINE_BOUND_SETTING_KEYS:
                         existing_val = merged.get(path_key)
                         if isinstance(existing_val, str) and existing_val.strip():
+                            incoming.pop(path_key, None)
+                merged.update(incoming)
+                st_path = stage_dir / f"json_{idx}_{fname}"
+                _stage_json_payload(st_path, merged)
+                staged_items.append(_StagedTarget(kind="json", dst=root / fname, stage_path=st_path, section=fname))
+                restored[fname] = _count_section_items(fname, data)
+            elif fname == MUSIC_DOWNLOADER_PREFS_FILENAME and isinstance(data, dict):
+                cur = _read_json(root / fname)
+                merged = dict(cur) if isinstance(cur, dict) else {}
+                incoming = dict(data)
+                if not overwrite_local_paths:
+                    for path_key in _MUSIC_DOWNLOADER_PATH_KEYS:
+                        existing_val = merged.get(path_key)
+                        if isinstance(existing_val, str) and existing_val.strip():
+                            incoming.pop(path_key, None)
+                        elif isinstance(incoming.get(path_key), str) and _is_private_abs_path(incoming[path_key]):
                             incoming.pop(path_key, None)
                 merged.update(incoming)
                 st_path = stage_dir / f"json_{idx}_{fname}"
@@ -3924,12 +4342,14 @@ def latest_pre_restore_backup(app_root: Path | None = None) -> Path | None:
 __all__ = [
     "BACKUP_SCHEMA",
     "COMIC_STATE_DB_FILENAME",
+    "CUSTOM_MUSIC_SOURCES_FILENAME",
     "EBOOK_LIBRARY_DB_FILENAME",
     "HIFI_AUDIO_PREFS_FILENAME",
     "InsufficientDiskSpaceError",
     "MAX_ZIP_ENTRIES",
     "MAX_ZIP_UNCOMPRESSED_BYTES",
     "MIN_FREE_DISK_HEADROOM_BYTES",
+    "MUSIC_DOWNLOADER_PREFS_FILENAME",
     "MUSIC_LIBRARY_DB_FILENAME",
     "SUPPORTED_BACKUP_SCHEMAS",
     "SUPPORTED_CAPSULE_SCHEMAS",

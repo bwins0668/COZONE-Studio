@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -48,6 +49,7 @@ from .theme import (
     THEME_LABELS,
     UI_SCALES,
     format_shortcut_display,
+    resolve_studio_theme,
     studio_theme,
 )
 from .widgets import (
@@ -360,6 +362,14 @@ _SECTION_SEARCH_ALIASES: dict[str, str] = {
 }
 
 
+def _normalize_theme_choice(raw: str | None) -> str:
+    """Normalize any current or legacy theme preference into the 2-theme UI choice ('system' | 'dark' | 'light')."""
+    val = str(raw or "system").strip().lower()
+    if not val or val == "system":
+        return "system"
+    return "dark" if resolve_studio_theme(val) == "obsidian" else "light"
+
+
 class _HealthCell(QFrame):
     """Flat borderless card2 cell used inside the platform health status grid."""
 
@@ -659,6 +669,26 @@ class ControlCenterPage(QWidget):
         finally:
             self._suppress_external_theme_sync = prev_sup
 
+    def _refresh_scroll_layouts(self) -> None:
+        for key, sc in getattr(self, "_section_scrolls", {}).items():
+            page = self._section_pages.get(key)
+            if page is not None:
+                for lbl in page.findChildren(QLabel):
+                    lbl.updateGeometry()
+                for child_lay in page.findChildren(QLayout):
+                    child_lay.invalidate()
+                if page.layout() is not None:
+                    page.layout().invalidate()
+                    page.layout().activate()
+                page.updateGeometry()
+            inner = sc.widget()
+            if inner is not None:
+                if inner.layout() is not None:
+                    inner.layout().invalidate()
+                    inner.layout().activate()
+                inner.updateGeometry()
+                inner.adjustSize()
+
     def _on_external_theme_changed(self, _resolved: str) -> None:
         if self._shut:
             return
@@ -667,17 +697,11 @@ class ControlCenterPage(QWidget):
                 self._search_icon_action.setIcon(studio_theme.icon("search", "subtle", 14))
             except RuntimeError:
                 pass
+        self._refresh_scroll_layouts()
         if self._loading_settings or self._suppress_external_theme_sync:
             return
         raw = str(studio_theme.preference or studio_theme.name).strip().lower()
-        norm = {
-            "obsidian": "dark",
-            "midnight": "dark",
-            "alabaster": "light",
-            "paper": "light",
-            "warm_paper": "light",
-            "warm": "light",
-        }.get(raw, raw)
+        norm = _normalize_theme_choice(raw)
         self._loading_settings = True
         try:
             ti = self.theme_combo.findData(norm)
@@ -689,14 +713,7 @@ class ControlCenterPage(QWidget):
         host_s = getattr(self._host, "s", None)
         if host_s is not None:
             host_raw = str(getattr(host_s, "theme", "") or "").strip().lower()
-            host_norm = {
-                "obsidian": "dark",
-                "midnight": "dark",
-                "alabaster": "light",
-                "paper": "light",
-                "warm_paper": "light",
-                "warm": "light",
-            }.get(host_raw, host_raw)
+            host_norm = _normalize_theme_choice(host_raw)
             if host_norm == norm:
                 self._draft.theme = getattr(host_s, "theme", norm)
                 cur_t = str(self.theme_combo.currentData() or "system")
@@ -715,6 +732,7 @@ class ControlCenterPage(QWidget):
         idx = order.index(key)
         self.stack.setCurrentIndex(idx)
         self.sub_seg.set_current(key, emit=False)
+        self._refresh_scroll_layouts()
         if key == "health":
             self.refresh_health_and_updates()
 
@@ -1057,7 +1075,7 @@ class ControlCenterPage(QWidget):
         # Visual Theme Swatch & Accent Dot Picker Card
         c_vis = StudioCard(w, padding=(18, 16, 18, 16), spacing=12)
         c_vis.setObjectName("controlThemeCard")
-        c_vis.setProperty("search_keywords", "外观 主题 配色 强调色 深色 浅色 暗色 亮色 动效 theme")
+        c_vis.setProperty("search_keywords", "外观 主题 配色 强调色 深色 浅色 磨砂暖砂 暗色 亮色 动效 theme")
         cl_vis = c_vis.body_layout()
         cl_vis.addWidget(_make_card_title("外观主题", c_vis))
         sw_row = QHBoxLayout()
@@ -1785,7 +1803,7 @@ class ControlCenterPage(QWidget):
         lay.addWidget(c_pool)
         # Deferred until Health tab opens (refresh_health_and_updates calls refresh_source_pool_health).
 
-        # Unified 6-SQLite Subsystem Health Matrix Card
+        # Unified Subsystem Health Matrix Card (6 active + 1 legacy-optional)
         c_sub = StudioCard(w)
         cl_sub = c_sub.body_layout()
         sub_top = QHBoxLayout()
@@ -1907,6 +1925,7 @@ class ControlCenterPage(QWidget):
         lay.addWidget(c3)
         # Config Capsule Backup & Restore Card (v1.0)
         c4 = StudioCard(w)
+        c4.setProperty("search_keywords", "配置备份 迁移 胶囊 导出 恢复 回滚 音乐下载偏好 音源")
         cl4 = c4.body_layout()
         top4 = QHBoxLayout()
         top4.addWidget(_make_card_title("配置备份", c4))
@@ -1924,7 +1943,7 @@ class ControlCenterPage(QWidget):
         top4.addWidget(self.rollback_cfg_btn)
         cl4.addLayout(top4)
         cfg_sub = QLabel(
-            "导出或恢复设置、影院、直播、音乐收藏、网盘源、BT 源与订阅追更，不含明文 Cookie 与密钥。",
+            "导出或恢复设置、影院、直播、音乐下载偏好与音源、电子书、网盘源、BT 源与订阅，不含明文 Cookie 与密钥。",
             c4,
         )
         cfg_sub.setProperty("role", "muted")
@@ -2117,9 +2136,11 @@ class ControlCenterPage(QWidget):
         "live-custom-sources.json": "直播源",
         "vhub_modules.json": "视频模块",
         "vhub_sources.json": "自定义视频源",
-        "music_library_state.json": "音乐收藏与歌单",
-        "music_playlist_favorites.json": "收藏歌单",
-        "music_last_session.json": "音乐队列",
+        "music_downloader_prefs.json": "音乐下载偏好",
+        "custom_music_sources.json": "自定义音源",
+        "music_library_state.json": "旧版音乐数据",
+        "music_playlist_favorites.json": "旧版歌单记录",
+        "music_last_session.json": "旧版音乐会话",
         "keyword_watches.json": "关键词追更",
         "subscriptions.json": "订阅",
         "netdisk_sources.json": "网盘源",
@@ -2190,7 +2211,7 @@ class ControlCenterPage(QWidget):
             snap = latest_pre_restore_backup(app_dir())
             self.rollback_cfg_btn.setEnabled(snap is not None)
             self.rollback_cfg_btn.setToolTip(
-                f"恢复至上次导入前的自动备份（{snap.name}）" if snap is not None else "暂无可回滚的恢复前快照"
+                "回滚至上次导入前的自动备份" if snap is not None else "暂无可回滚的配置快照"
             )
         except Exception:
             self.rollback_cfg_btn.setEnabled(False)
@@ -2412,14 +2433,7 @@ class ControlCenterPage(QWidget):
         try:
             self.out_dir_edit.setText(str(s.out_dir or ""))
             raw_theme = str(s.theme or "system").strip().lower()
-            norm_theme = {
-                "obsidian": "dark",
-                "midnight": "dark",
-                "alabaster": "light",
-                "paper": "light",
-                "warm_paper": "light",
-                "warm": "light",
-            }.get(raw_theme, raw_theme)
+            norm_theme = _normalize_theme_choice(raw_theme)
             ti = self.theme_combo.findData(norm_theme)
             if ti >= 0:
                 self.theme_combo.setCurrentIndex(ti)
@@ -3515,7 +3529,7 @@ class ControlCenterPage(QWidget):
     _SUBSYSTEM_DB_LABELS: dict[str, str] = {
         "library.db": "作品库",
         "cinema_state.db": "影院",
-        "music_library.db": "音乐",
+        "music_library.db": "旧版音乐库",
         "comic_state.db": "漫画",
         "resource_results.sqlite3": "磁力源",
         "bulk_queue.sqlite3": "批量队列",
@@ -3539,7 +3553,7 @@ class ControlCenterPage(QWidget):
                 entry = dbs.get(fname) or {}
                 label = self._SUBSYSTEM_DB_LABELS.get(fname, fname)
                 if not entry.get("exists"):
-                    role, st_txt = "muted", "未创建"
+                    role, st_txt = ("muted", "旧版可选") if entry.get("legacy_optional") else ("muted", "未创建")
                 elif entry.get("quick_check") == "ok":
                     wal_b = int(entry.get("wal_bytes") or 0)
                     role = "ok"
