@@ -11,6 +11,7 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import re
+import time
 import weakref
 
 from PySide6.QtCore import QByteArray, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 from ...core.cinema_models import CinemaItem
 from ...core.db_diag import log_step
 from ...core.javdb_models import JavdbPageState, JavdbStreamCandidate
+from .cinema_player import _SEEK_STEP_MS as _CINEMA_SEEK_STEP_MS
 from .javdb_player_host import JavdbPlayerHost
 try:
     from . import media_focus as media_focus_mod
@@ -60,7 +62,11 @@ MIN_SIZE = QSize(720, 480)
 _DOCKED_MIN_SIZE = QSize(320, 240)
 PANEL_MIN_WIDTH = 960           # narrower windows fold the side panel away
 PANEL_WIDTH = 310
-_CONTROLS_IDLE_MS = 2500
+_CONTROLS_IDLE_MS = 3000
+_SEEK_STEP_MS = int(_CINEMA_SEEK_STEP_MS or 5_000)
+_BOOST_HOLD_MS = 320
+_BOOST_MIN_HOLD_S = 0.28
+_BOOST_OSD_DURATION_MS = 60_000
 _QUEUE_SYNC_CAP = 30
 _QUEUE_BATCH_SIZE = 24
 _GEOMETRY_KEY = "db_player/geometry"
@@ -100,15 +106,16 @@ def claim_portal_playback(owner: JavdbPlayerWindow) -> None:
             other.stop_and_close()
         except RuntimeError:
             _ACTIVE_PORTAL_PLAYERS.discard(other)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log_step("player", "claim_stop_other", False, type(exc).__name__)
 
 SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("空格", "播放 / 暂停"),
-    ("← / →", "后退 / 前进 10 秒（长按 → 临时 3 倍速）"),
+    ("← / →", "后退 / 前进 5 秒（长按 → 2.5x 快进）"),
     ("Shift + ← / →", "后退 / 前进 3 秒"),
     ("↑ / ↓", "音量"),
     (", / .", "上一步 / 下一步（暂停后步进）"),
+    ("X / C / Z", "减速 / 加速 / 重置 1x"),
     ("M", "静音"),
     ("F / 双击画面", "全屏"),
     ("Esc", "退出全屏"),
@@ -118,7 +125,7 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("I", "技术信息"),
     ("[ / ]", "字幕提前 / 延后 0.5 秒"),
     ("Ctrl + L", "AB 循环：设 A → 设 B → 清除"),
-    ("Ctrl + B", "添加书签"),
+    ("B / Ctrl + B", "添加书签"),
     ("Ctrl + E", "切换面板"),
     ("F1", "快捷键一览"),
 )
@@ -146,6 +153,47 @@ def _key(item: object) -> str:
     if raw_key and _SAFE_KEY_RE.match(raw_key):
         return raw_key
     return vod_id or raw_key
+
+
+def _norm_title_token(item: object | None) -> str:
+    if item is None:
+        return ""
+    raw = str(getattr(item, "title", "") or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"\s+", " ", raw).casefold()
+
+
+def _explicit_movie_code(item: object | None) -> str:
+    if item is None:
+        return ""
+    for text in (getattr(item, "remarks", ""), getattr(item, "title", "")):
+        words = str(text or "").split()
+        if words and _NUMBER_RE.match(words[0]):
+            return words[0].upper()
+    return ""
+
+
+def _is_same_title_cross_source(old_item: object | None, new_item: object | None) -> bool:
+    """Return True when *old_item* and *new_item* represent the same video across sources."""
+    if old_item is None or new_item is None:
+        return False
+    old_key = _key(old_item)
+    new_key = _key(new_item)
+    if old_key and old_key == new_key:
+        return True
+    old_code = _explicit_movie_code(old_item)
+    new_code = _explicit_movie_code(new_item)
+    if old_code and new_code:
+        return old_code == new_code
+    old_title = _norm_title_token(old_item)
+    new_title = _norm_title_token(new_item)
+    if len(old_title) >= 2 and old_title == new_title:
+        old_src = str(getattr(old_item, "source_id", "") or "").strip().casefold()
+        new_src = str(getattr(new_item, "source_id", "") or "").strip().casefold()
+        if old_src != new_src:
+            return True
+    return False
 
 
 def _fmt(ms: int) -> str:
@@ -425,6 +473,8 @@ class JavdbPlayerWindow(QWidget):
         self._cand_index = 0
         self._tried_cand_indices: set[int] = set()
         self._last_pos_ms = 0
+        self._pending_switch_seek_ms = 0
+        self._pending_switch_seek_attempts = 0
         self._is_preview = False
         self._headers_for: Callable[[str], dict] = lambda _url: {}
         self._queue: list[CinemaItem] = []
@@ -452,12 +502,23 @@ class JavdbPlayerWindow(QWidget):
         self._screen_hooked_handle: object | None = None
         self._screen_signals_bound = False
         self._controls_auto_hidden = False
+        self._showing_controls_chrome = False
+        self._right_key_down = False
+        self._right_press_ts = 0.0
+        self._temp_boost_active = False
+        self._pre_boost_rate = 1.0
+        self._active_boost_rate = 2.5
         self._controls_idle_timer = QTimer(self)
         self._controls_idle_timer.setSingleShot(True)
         self._controls_idle_timer.setInterval(_CONTROLS_IDLE_MS)
         self._controls_idle_timer.timeout.connect(self._on_controls_idle_timeout)
+        self._boost_hold_timer = QTimer(self)
+        self._boost_hold_timer.setSingleShot(True)
+        self._boost_hold_timer.setInterval(_BOOST_HOLD_MS)
+        self._boost_hold_timer.timeout.connect(self._begin_temp_boost)
 
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_Hover, True)
 
         self.bookmarks = BookmarkList(self)
         self.resume = ResumeMemory(self.bookmarks)
@@ -472,6 +533,7 @@ class JavdbPlayerWindow(QWidget):
 
         left = QWidget(self.splitter)
         left.setMouseTracking(True)
+        left.setAttribute(Qt.WA_Hover, True)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(8, 6, 8, 6)
         ll.setSpacing(4)
@@ -550,15 +612,23 @@ class JavdbPlayerWindow(QWidget):
 
         self.host = JavdbPlayerHost(proxy_getter, left, standalone=True)
         self.host.setMouseTracking(True)
+        self.host.setAttribute(Qt.WA_Hover, True)
         ll.addWidget(self.host, 1)
         self.tool_row = QWidget(left)
         self.tool_row.setObjectName("dbPlayerTools")
         self.tool_row.setMouseTracking(True)
+        self.tool_row.setAttribute(Qt.WA_Hover, True)
         ll.addWidget(self.tool_row)
         self.splitter.addWidget(left)
         self.player = self.host.player
+        self.player.setMouseTracking(True)
+        self.player.setAttribute(Qt.WA_Hover, True)
+        self.player._stage_stack.setAttribute(Qt.WA_Hover, True)
         self.player.installEventFilter(self)
         self.player._stage_stack.installEventFilter(self)
+        self.player._ctrl_bar.installEventFilter(self)
+        self.player._top_bar.installEventFilter(self)
+        self.tool_row.installEventFilter(self)
         self.host.installEventFilter(self)
 
         self.ab = AbLoop(self._set_position, self)
@@ -637,11 +707,13 @@ class JavdbPlayerWindow(QWidget):
         self._flow.setContentsMargins(0, 4, 0, 0)
         self.line_combo = QComboBox(self.tool_row)
         self.line_combo.setObjectName("dbPlayerLine")
+        self.line_combo.setToolTip("切换线路")
         self.line_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.line_combo.setMinimumContentsLength(6)
         self.line_combo.setMaximumWidth(112)
         self.quality_combo = QComboBox(self.tool_row)
         self.quality_combo.setObjectName("dbPlayerQuality")
+        self.quality_combo.setToolTip("切换画质")
         self.quality_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.quality_combo.setMinimumContentsLength(4)
         self.quality_combo.setMaximumWidth(80)
@@ -753,6 +825,7 @@ class JavdbPlayerWindow(QWidget):
             accessible="切换面板",
         )
         self.sleep_menu = QMenu(self)
+        self.sleep_menu.aboutToHide.connect(self._on_popup_menu_closed)
         for label, value in (("关闭定时", 0), ("15 分钟", 15), ("30 分钟", 30), ("60 分钟", 60), ("90 分钟", 90),
                              ("播完本片", "end")):
             self.sleep_menu.addAction(label).triggered.connect(lambda _c=False, v=value: self.sleep.set(v))
@@ -810,6 +883,39 @@ class JavdbPlayerWindow(QWidget):
         pl.fs_drawer_btn.setText("面板")
         pl.fs_drawer_btn.setToolTip("切换面板")
         pl.fs_drawer_btn.hide()
+        if hasattr(pl, "mute_btn"):
+            pl.mute_btn.setToolTip("静音 / 取消静音 (M)")
+        if hasattr(pl, "rate_btn"):
+            pl.rate_btn.setToolTip("倍速 (X/C/Z)")
+        fs_tmr = getattr(pl, "_fs_hide_timer", None)
+        if fs_tmr is not None:
+            fs_tmr.setInterval(_CONTROLS_IDLE_MS)
+            hide_slot = getattr(pl, "_hide_fullscreen_chrome", None)
+            if callable(hide_slot):
+                try:
+                    fs_tmr.timeout.disconnect(hide_slot)
+                except (RuntimeError, TypeError):
+                    pass
+            try:
+                fs_tmr.timeout.connect(self._on_controls_idle_timeout)
+            except (RuntimeError, TypeError):
+                pass
+        for child_name in (
+            "play_btn",
+            "next_ep_btn",
+            "seek_slider",
+            "rate_btn",
+            "mute_btn",
+            "vol_slider",
+            "settings_btn",
+            "pip_btn",
+            "fs_btn",
+            "top_back_btn",
+            "fs_drawer_btn",
+        ):
+            child = getattr(pl, child_name, None)
+            if isinstance(child, QWidget):
+                child.installEventFilter(self)
         pl.set_auto_next(True, announce=False)
 
     def _wire(self) -> None:
@@ -989,8 +1095,8 @@ class JavdbPlayerWindow(QWidget):
         if self.isWindow():
             try:
                 apply_windows_titlebar(self)
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError) as exc:
+                log_step("player", "titlebar_theme", False, type(exc).__name__)
         for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
             sec._sync()
         self._refresh_tool_icons()
@@ -1484,15 +1590,35 @@ class JavdbPlayerWindow(QWidget):
         claim_media_focus("portal", self._media_focus_pause_cb())
         self._register_portal_media_actions()
 
-    def _current_resume_pos_ms(self) -> int:
+    def current_position_ms(self) -> int:
+        """Return active playback timestamp in ms, preserving last valid position during error/failover."""
+        player_pos = 0
+        try:
+            player_pos = max(0, int(self.player.current_position_ms() or 0))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            player_pos = 0
+        if player_pos > 0:
+            return player_pos
         mp = getattr(self.player, "_mp", None)
         mp_pos = 0
         if mp is not None:
             try:
-                mp_pos = max(0, int(mp.position()))
-            except Exception:  # noqa: BLE001
+                mp_pos = max(0, int(mp.position() or 0))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
                 mp_pos = 0
-        return max(0, int(self._last_pos_ms), mp_pos)
+        if mp_pos > 0:
+            return mp_pos
+        last_valid = 0
+        last_valid_fn = getattr(self.player, "last_valid_position_ms", None)
+        if callable(last_valid_fn):
+            try:
+                last_valid = max(0, int(last_valid_fn() or 0))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                last_valid = 0
+        return max(0, int(self._last_pos_ms or 0), last_valid)
+
+    def _current_resume_pos_ms(self) -> int:
+        return self.current_position_ms()
 
     def play(
         self,
@@ -1510,6 +1636,14 @@ class JavdbPlayerWindow(QWidget):
             return False
         claim_portal_playback(self)
         self._claim_portal_media_focus()
+        prev_item = self._item
+        prev_was_preview = self._is_preview
+        prev_pos = self.current_position_ms() if (prev_item is not None and not prev_was_preview) else 0
+        cross_source_same = (
+            not bool(is_preview)
+            and not prev_was_preview
+            and _is_same_title_cross_source(prev_item, item)
+        )
         self._save_progress()
         if _key(item) != _key(self._item):
             self.ab.clear()
@@ -1527,28 +1661,149 @@ class JavdbPlayerWindow(QWidget):
         self._fill_combos()
         self._refresh_bookmarks()
         self._present()
-        if not resume_ms and not self._is_preview:
-            resume_ms = self.resume.get(_key(item))
-        self._last_pos_ms = max(0, int(resume_ms or 0))
-        started = self._start(resume_ms)
+        effective_resume = max(0, int(resume_ms or 0))
+        if not effective_resume and not self._is_preview:
+            if cross_source_same and prev_pos > 0:
+                effective_resume = prev_pos
+            else:
+                effective_resume = max(0, int(self.resume.get(_key(item)) or 0))
+        self._last_pos_ms = effective_resume
+        is_switch = bool(effective_resume > 0 and not self._is_preview and (cross_source_same or prev_item is not None))
+        started = self._start(effective_resume, is_stream_switch=is_switch)
         return started
 
-    def _start(self, resume_ms: int) -> bool:
+    def switch_source(
+        self,
+        item: CinemaItem,
+        candidates: Sequence[JavdbStreamCandidate],
+        *,
+        index: int = 0,
+        headers_for: Callable[[str], dict],
+        resume_ms: int | None = None,
+    ) -> bool:
+        """Switch to an alternate source while preserving the current playback timestamp."""
+        target_ms = self.current_position_ms() if resume_ms is None else max(0, int(resume_ms))
+        return self.play(
+            item,
+            candidates,
+            index=index,
+            is_preview=False,
+            headers_for=headers_for,
+            resume_ms=target_ms,
+        )
+
+    def _start(self, resume_ms: int, *, is_stream_switch: bool = False) -> bool:
         cand = self._candidates[self._cand_index]
+        target_ms = max(0, int(resume_ms or 0))
+        self._pending_switch_seek_ms = target_ms if (is_stream_switch and target_ms > 0 and not self._is_preview) else 0
+        self._pending_switch_seek_attempts = 0
         safe = replace(self._item, title=movie_number(self._item) or "播放", poster_url="", summary="", routes=())
         ok = self.host.play_candidate(
             safe,
             cand,
             headers=self._headers_for(cand.url),
             is_preview=self._is_preview,
-            resume_ms=max(0, int(resume_ms)),
+            resume_ms=target_ms,
         )
         self._hook_media_player()
         self.transform.sync()
+        if ok and self._pending_switch_seek_ms > 0:
+            self._arm_pending_switch_seek()
         if not self._shut and not self._closing:
             self._register_portal_media_actions()
-        log_step("player", "start", bool(ok), f"lines={len(self._candidates)} resume={int(resume_ms) > 0}")
+        log_step("player", "start", bool(ok), f"lines={len(self._candidates)} resume={target_ms > 0}")
         return bool(ok)
+
+    def _arm_pending_switch_seek(self) -> None:
+        target = int(self._pending_switch_seek_ms or 0)
+        if target <= 0 or self._shut or self._closing:
+            return
+        mp = getattr(self.player, "_mp", None)
+        cur_mp_pos = 0
+        if mp is not None:
+            try:
+                cur_mp_pos = max(0, int(mp.position() or 0))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                cur_mp_pos = 0
+        if cur_mp_pos >= max(1, target - 3000):
+            self._pending_switch_seek_ms = 0
+            self._pending_switch_seek_attempts = 0
+            self._last_pos_ms = cur_mp_pos
+            return
+        if hasattr(self.player, "_pending_seek_ms") and int(getattr(self.player, "_pending_seek_ms", 0) or 0) <= 0:
+            self.player._pending_seek_ms = target
+        if hasattr(self.player, "_auto_failover_seeking"):
+            self.player._auto_failover_seeking = True
+        if hasattr(self.player, "_last_valid_pos_ms"):
+            self.player._last_valid_pos_ms = max(
+                int(getattr(self.player, "_last_valid_pos_ms", 0) or 0),
+                target,
+            )
+        arm_fn = getattr(self.player, "_maybe_arm_pending_resume", None)
+        if callable(arm_fn):
+            try:
+                arm_fn(immediate_on_loaded=False)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+
+    def _apply_pending_switch_seek(self) -> None:
+        target = int(self._pending_switch_seek_ms or 0)
+        if target <= 0 or self._shut or self._closing:
+            return
+        mp = getattr(self.player, "_mp", None)
+        if mp is None:
+            return
+        dur = max(0, int(getattr(self.player, "_dur_ms", 0) or 0))
+        if dur <= 0 and hasattr(mp, "duration"):
+            try:
+                dur = max(0, int(mp.duration() or 0))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                dur = 0
+        if dur > 0 and target >= dur:
+            if dur <= 1000:
+                self._pending_switch_seek_ms = 0
+                return
+            target = max(0, dur - 1000)
+            self._pending_switch_seek_ms = target
+        arm_fn = getattr(self.player, "_maybe_arm_pending_resume", None)
+        if callable(arm_fn):
+            try:
+                arm_fn(immediate_on_loaded=True)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+        cur_pos = 0
+        try:
+            cur_pos = max(0, int(mp.position() or 0))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            cur_pos = 0
+        if cur_pos >= max(1, target - 3000):
+            self._pending_switch_seek_ms = 0
+            self._pending_switch_seek_attempts = 0
+            self._last_pos_ms = cur_pos
+            return
+        if self._pending_switch_seek_attempts >= 3:
+            self._pending_switch_seek_ms = 0
+            return
+        self._pending_switch_seek_attempts += 1
+        try:
+            mp.setPosition(target)
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            log_step("player", "switch_seek", False, type(exc).__name__)
+            return
+        try:
+            landed = max(0, int(mp.position() or 0))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            landed = 0
+        if landed >= max(1, target - 3000):
+            self._pending_switch_seek_ms = 0
+            self._pending_switch_seek_attempts = 0
+            self._last_pos_ms = landed
+            if hasattr(self.player, "_last_valid_pos_ms"):
+                self.player._last_valid_pos_ms = landed
+            if hasattr(self.player, "_pending_seek_ms"):
+                self.player._pending_seek_ms = 0
+            if hasattr(self.player, "_auto_failover_seeking"):
+                self.player._auto_failover_seeking = False
 
     def _fill_combos(self) -> None:
         self.line_combo.clear()
@@ -1576,8 +1831,7 @@ class JavdbPlayerWindow(QWidget):
     def _switch(self, index: int) -> None:
         if not 0 <= index < len(self._candidates) or index == self._cand_index:
             return
-        cur_pos = self.player.current_position_ms()
-        pos = cur_pos if cur_pos > 0 else self._current_resume_pos_ms()
+        pos = self.current_position_ms()
         self._last_pos_ms = pos
         self._cand_index = index
         self._tried_cand_indices = {index}
@@ -1585,10 +1839,12 @@ class JavdbPlayerWindow(QWidget):
         if callable(active_fn) and active_fn() not in ("portal", "pip"):
             self._claim_portal_media_focus()
         self._fill_combos()
-        self._start(pos)
+        self._start(pos, is_stream_switch=(pos > 0))
 
     def _set_position(self, ms: int) -> None:
         target = max(0, int(ms))
+        self._pending_switch_seek_ms = 0
+        self._pending_switch_seek_attempts = 0
         self._last_pos_ms = target
         mp = self.player._mp
         if mp is not None:
@@ -1604,6 +1860,8 @@ class JavdbPlayerWindow(QWidget):
         vw = getattr(self.player, "_video_widget", None)
         if vw is not None and vw is not self._filtered_video_widget:
             try:
+                vw.setMouseTracking(True)
+                vw.setAttribute(Qt.WA_Hover, True)
                 vw.installEventFilter(self)
                 self._filtered_video_widget = vw
             except RuntimeError:
@@ -1624,19 +1882,42 @@ class JavdbPlayerWindow(QWidget):
             return False
         try:
             from PySide6.QtMultimedia import QMediaPlayer
-        except Exception:  # noqa: BLE001
+        except ImportError:
             return False
         if not isinstance(mp, QMediaPlayer):
             return False
         try:
             return mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        except Exception:  # noqa: BLE001
+        except (AttributeError, RuntimeError):
             return False
 
-    def _pointer_over_controls(self) -> bool:
+    def _has_active_popup_or_menu(self) -> bool:
         if QApplication.activePopupWidget() is not None:
             return True
-        if self.sleep_menu.isVisible() or self.help_card.isVisible():
+        if QApplication.activeModalWidget() is not None:
+            return True
+        if getattr(self, "sleep_menu", None) is not None and self.sleep_menu.isVisible():
+            return True
+        if getattr(self, "help_card", None) is not None and self.help_card.isVisible():
+            return True
+        for combo in (getattr(self, "line_combo", None), getattr(self, "quality_combo", None)):
+            if combo is not None:
+                try:
+                    view = combo.view()
+                    if view is not None and view.isVisible():
+                        return True
+                except RuntimeError:
+                    continue
+        for menu in self.findChildren(QMenu):
+            try:
+                if menu.isVisible():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _pointer_over_controls(self) -> bool:
+        if self._has_active_popup_or_menu():
             return True
         if getattr(self.player, "_dragging", False):
             return True
@@ -1645,33 +1926,92 @@ class JavdbPlayerWindow(QWidget):
             for w in (self.tool_row, self._top_strip, self.player._ctrl_bar, self.panel):
                 if w is not None and w.isVisible() and w.rect().contains(w.mapFromGlobal(gpos)):
                     return True
-        except Exception:  # noqa: BLE001
-            pass
+        except RuntimeError:
+            return False
         return False
 
-    def _show_controls_chrome(self, *, restart_timer: bool = True) -> None:
+    def _stop_all_idle_timers(self) -> None:
         self._controls_idle_timer.stop()
-        self._controls_auto_hidden = False
-        if not self._fullscreen:
+        fs_tmr = getattr(self.player, "_fs_hide_timer", None)
+        if fs_tmr is not None:
+            try:
+                fs_tmr.stop()
+            except RuntimeError:
+                pass
+
+    def _show_controls_chrome(self, *, restart_timer: bool = True) -> None:
+        if self._shut or self._closing or self._showing_controls_chrome:
+            return
+        self._showing_controls_chrome = True
+        try:
+            self._stop_all_idle_timers()
+            self._controls_auto_hidden = False
+            if not self._fullscreen:
+                if self.tool_row.isHidden():
+                    self.tool_row.show()
+                self._sync_dock_ui()
+                return
             if self.tool_row.isHidden():
                 self.tool_row.show()
-            self._sync_dock_ui()
+            reveal_fn = getattr(self.player, "_reveal_fullscreen_chrome", None)
+            if callable(reveal_fn):
+                reveal_fn()
+            else:
+                if self.player._top_bar.isHidden():
+                    self.player._top_bar.show()
+                if self.player._ctrl_bar.isHidden():
+                    self.player._ctrl_bar.show()
+            fs_tmr = getattr(self.player, "_fs_hide_timer", None)
+            if fs_tmr is not None:
+                try:
+                    fs_tmr.stop()
+                    fs_tmr.setInterval(_CONTROLS_IDLE_MS)
+                except RuntimeError:
+                    pass
+            if restart_timer and self._is_media_playing():
+                self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
+        finally:
+            self._showing_controls_chrome = False
+
+    def wake_fullscreen_controls(self, *, restart_timer: bool = True) -> None:
+        """Reveal fullscreen tool_row and transport controls and restart the 3000ms idle timer."""
+        self._show_controls_chrome(restart_timer=restart_timer)
+
+    def _on_popup_menu_closed(self) -> None:
+        if self._shut or self._closing or not self._fullscreen:
+            return
+        if self._is_media_playing() and not self._controls_auto_hidden:
+            self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
 
     def _on_controls_idle_timeout(self) -> None:
+        self._stop_all_idle_timers()
         if self._shut or self._closing or not self._fullscreen or not self.isVisible():
-            self._controls_idle_timer.stop()
             self._controls_auto_hidden = False
             return
-        if not self._is_real_playing():
+        if not self._is_media_playing():
             self._show_controls_chrome(restart_timer=False)
             return
-        if self._pointer_over_controls():
-            self._controls_idle_timer.start(1500)
+        if self._has_active_popup_or_menu() or self._pointer_over_controls():
+            self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
             return
         self._controls_auto_hidden = True
         self.tool_row.hide()
         if self._top_strip.isVisible():
             self._top_strip.hide()
+        hide_fn = getattr(self.player, "_hide_fullscreen_chrome", None)
+        if callable(hide_fn):
+            hide_fn()
+        if not self.player._top_bar.isHidden():
+            self.player._top_bar.hide()
+        if not self.player._ctrl_bar.isHidden():
+            self.player._ctrl_bar.hide()
+        vw = getattr(self.player, "_video_widget", None)
+        if vw is not None:
+            try:
+                vw.setCursor(Qt.BlankCursor)
+            except RuntimeError:
+                pass
+        self._stop_all_idle_timers()
 
     def _on_playback_state_changed(self, _state: object) -> None:
         if self._shut or self._closing:
@@ -1680,10 +2020,20 @@ class JavdbPlayerWindow(QWidget):
             self._claim_portal_media_focus()
         if not self._fullscreen:
             self._show_controls_chrome(restart_timer=False)
+        elif not self._is_media_playing():
+            self._show_controls_chrome(restart_timer=False)
+        elif not self._controls_auto_hidden:
+            self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
 
     def event(self, ev) -> bool:  # noqa: N802
-        if ev is not None and ev.type() == QEvent.ShortcutOverride and self._handle_shortcut_override(ev):
-            return True
+        if ev is not None:
+            etype = ev.type()
+            if etype == QEvent.ShortcutOverride and self._handle_shortcut_override(ev):
+                return True
+            if etype in (QEvent.HoverMove, QEvent.HoverEnter) and self._fullscreen:
+                self._show_controls_chrome(restart_timer=True)
+            elif etype == QEvent.WindowDeactivate and (self._temp_boost_active or self._right_key_down):
+                self._end_temp_boost()
         return super().event(ev)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
@@ -1698,20 +2048,41 @@ class JavdbPlayerWindow(QWidget):
         elif etype == QEvent.KeyRelease:
             if self._handle_player_shortcut_release(event):
                 return True
-        if etype in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.Wheel, QEvent.Enter):
-            if not self._fullscreen and self._controls_auto_hidden:
+        elif etype == QEvent.FocusOut:
+            if self._temp_boost_active or self._right_key_down:
+                self._end_temp_boost()
+        if etype in (
+            QEvent.MouseMove,
+            QEvent.HoverMove,
+            QEvent.HoverEnter,
+            QEvent.MouseButtonPress,
+            QEvent.Wheel,
+            QEvent.Enter,
+        ):
+            if self._fullscreen:
+                self._show_controls_chrome(restart_timer=True)
+            elif self._controls_auto_hidden:
                 self._show_controls_chrome(restart_timer=False)
         return super().eventFilter(watched, event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if not self._fullscreen and self._controls_auto_hidden:
+        if self._fullscreen:
+            self._show_controls_chrome(restart_timer=True)
+        elif self._controls_auto_hidden:
             self._show_controls_chrome(restart_timer=False)
         super().mouseMoveEvent(event)
 
     def enterEvent(self, event) -> None:  # noqa: N802
-        if not self._fullscreen and self._controls_auto_hidden:
+        if self._fullscreen:
+            self._show_controls_chrome(restart_timer=True)
+        elif self._controls_auto_hidden:
             self._show_controls_chrome(restart_timer=False)
         super().enterEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if self._temp_boost_active or self._right_key_down:
+            self._end_temp_boost()
+        super().focusOutEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1722,13 +2093,25 @@ class JavdbPlayerWindow(QWidget):
 
     def _on_position(self, ms: int) -> None:
         pos = int(ms or 0)
-        if pos > 0:
+        if self._pending_switch_seek_ms > 0:
+            if pos >= max(1, self._pending_switch_seek_ms - 3000):
+                self._pending_switch_seek_ms = 0
+                self._pending_switch_seek_attempts = 0
+                self._last_pos_ms = pos
+            elif pos > 0:
+                self._apply_pending_switch_seek()
+        elif pos > 0:
             self._last_pos_ms = pos
         self.ab.on_position(ms)
 
     def _on_media_status(self, status: object) -> None:
-        if getattr(status, "name", "") == "EndOfMedia":
+        status_name = str(getattr(status, "name", status) or "")
+        if status_name == "EndOfMedia":
             self.sleep.notify_finished()
+        elif self._pending_switch_seek_ms > 0 and any(
+            tok in status_name for tok in ("LoadedMedia", "BufferedMedia", "BufferingMedia")
+        ):
+            self._apply_pending_switch_seek()
 
     def _on_progress(self, _item, _route, _idx, _name, _url, pos: int, dur: int) -> None:
         if int(pos or 0) > 0:
@@ -1753,13 +2136,13 @@ class JavdbPlayerWindow(QWidget):
                     next_idx = cand_idx
                     break
             if next_idx is not None:
-                resume_pos = self._current_resume_pos_ms()
+                resume_pos = self.current_position_ms()
                 self._last_pos_ms = resume_pos
                 self._cand_index = next_idx
                 self._tried_cand_indices.add(next_idx)
                 self.login_btn.hide()
                 self._fill_combos()
-                ok = self._start(resume_pos)
+                ok = self._start(resume_pos, is_stream_switch=(resume_pos > 0))
                 if ok and self._cand_index == next_idx and not self.host._last_error:
                     msg = "线路异常，已切备线"
                     self._flash(msg, level="warn")
@@ -1828,8 +2211,8 @@ class JavdbPlayerWindow(QWidget):
                         hdrs = self._headers_for(cand_url)
                         if isinstance(hdrs, dict) and hdrs:
                             ctx["headers"] = dict(hdrs)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        log_step("player", "cache_headers", False, type(exc).__name__)
         return ctx
 
     def set_cache_status_hint(self, text: str, *, level: str | None = None) -> None:
@@ -2261,8 +2644,14 @@ class JavdbPlayerWindow(QWidget):
         if entering == self._fullscreen:
             return
         self._fullscreen = entering
-        self._controls_idle_timer.stop()
-        self._controls_auto_hidden = False
+        self._stop_all_idle_timers()
+        fs_tmr = getattr(self.player, "_fs_hide_timer", None)
+        if fs_tmr is not None:
+            try:
+                fs_tmr.setInterval(_CONTROLS_IDLE_MS)
+            except RuntimeError:
+                pass
+        self._controls_auto_hidden = bool(entering)
         self.tool_row.setVisible(not entering)
         self.player.fs_drawer_btn.setVisible(entering)
         mx, my = (0, 0) if entering else (8, 6)
@@ -2288,7 +2677,7 @@ class JavdbPlayerWindow(QWidget):
         self._sync_dock_ui()
         self._sync_panel()
         if not entering:
-            self._show_controls_chrome(restart_timer=True)
+            self._show_controls_chrome(restart_timer=False)
 
     def _handle_portal_media_key(self, event) -> bool:
         key = event.key()
@@ -2345,6 +2734,106 @@ class JavdbPlayerWindow(QWidget):
         fw = QApplication.focusWidget()
         return isinstance(fw, (QLineEdit, QPlainTextEdit, QComboBox))
 
+    def _step_playback_rate(self, delta: int) -> None:
+        if self._shut or self._closing:
+            return
+        rates = getattr(self.player, "_RATES", (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0))
+        cur_idx = max(0, min(len(rates) - 1, int(getattr(self.player, "_rate_idx", 2))))
+        nxt_idx = max(0, min(len(rates) - 1, cur_idx + int(delta)))
+        if nxt_idx == cur_idx:
+            self.player.show_osd(f"倍速：{rates[cur_idx]:g}x")
+            return
+        step_fn = getattr(self.player, "_step_rate", None)
+        if callable(step_fn):
+            step_fn(int(delta))
+        else:
+            self.player._rate_idx = nxt_idx
+            apply_fn = getattr(self.player, "_apply_current_rate", None)
+            if callable(apply_fn):
+                apply_fn()
+
+    def _reset_playback_rate(self) -> None:
+        if self._shut or self._closing:
+            return
+        rates = getattr(self.player, "_RATES", (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0))
+        try:
+            idx_1x = list(rates).index(1.0)
+        except ValueError:
+            idx_1x = 2 if len(rates) > 2 else 0
+        self.player._rate_idx = idx_1x
+        apply_fn = getattr(self.player, "_apply_current_rate", None)
+        if callable(apply_fn):
+            apply_fn()
+        else:
+            if hasattr(self.player, "rate_btn"):
+                self.player.rate_btn.setText("1x")
+            mp = getattr(self.player, "_mp", None)
+            if mp is not None and hasattr(mp, "setPlaybackRate"):
+                mp.setPlaybackRate(1.0)
+            self.player.show_osd("倍速：1x")
+
+    def _keep_temp_boost_osd(self) -> None:
+        if self._shut or not self._temp_boost_active:
+            return
+        osd_text = f"{self._active_boost_rate:g}x 倍速快进中"
+        self.player.show_osd(osd_text, duration_ms=_BOOST_OSD_DURATION_MS)
+        osd = getattr(self.player, "_osd", None)
+        hide_tmr = getattr(osd, "_hide_timer", None)
+        if hide_tmr is not None:
+            try:
+                hide_tmr.stop()
+            except RuntimeError:
+                pass
+
+    def _begin_temp_boost(self) -> None:
+        if self._shut or self._closing or self._temp_boost_active:
+            return
+        mp = getattr(self.player, "_mp", None)
+        if mp is None or not self._is_media_playing():
+            return
+        rates = getattr(self.player, "_RATES", (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0))
+        cur_idx = max(0, min(len(rates) - 1, int(getattr(self.player, "_rate_idx", 2))))
+        pre_rate = float(rates[cur_idx])
+        boost_rate = 2.5 if pre_rate < 2.5 else 3.0
+        if hasattr(mp, "setPlaybackRate"):
+            try:
+                mp.setPlaybackRate(boost_rate)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "temp_boost", False, type(exc).__name__)
+                return
+        self._temp_boost_active = True
+        self._pre_boost_rate = pre_rate
+        self._active_boost_rate = boost_rate
+        self.player._temp_boost_active = True
+        self.player._pre_boost_rate = pre_rate
+        self._keep_temp_boost_osd()
+
+    def _end_temp_boost(self, *, announce: bool = True) -> None:
+        self._boost_hold_timer.stop()
+        player_boost_tmr = getattr(self.player, "_boost_hold_timer", None)
+        if player_boost_tmr is not None:
+            try:
+                player_boost_tmr.stop()
+            except RuntimeError:
+                pass
+        self._right_key_down = False
+        self._right_press_ts = 0.0
+        self.player._right_key_down = False
+        was_active = bool(self._temp_boost_active or getattr(self.player, "_temp_boost_active", False))
+        self._temp_boost_active = False
+        self.player._temp_boost_active = False
+        if not was_active:
+            return
+        mp = getattr(self.player, "_mp", None)
+        if mp is not None and hasattr(mp, "setPlaybackRate"):
+            try:
+                mp.setPlaybackRate(self._pre_boost_rate)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "temp_boost_restore", False, type(exc).__name__)
+                return
+        if announce and not self._shut and not self._closing:
+            self.player.show_osd(f"恢复 {self._pre_boost_rate:g}x")
+
     def _handle_shortcut_override(self, event) -> bool:
         if self._shut or self._closing or not self.isVisible():
             return False
@@ -2357,7 +2846,19 @@ class JavdbPlayerWindow(QWidget):
             return True
         if self.help_card.isVisible():
             return False
-        if mods == Qt.NoModifier and key in (Qt.Key_Space, Qt.Key_F, Qt.Key_Left, Qt.Key_Right):
+        if mods == Qt.NoModifier and key in (
+            Qt.Key_Space,
+            Qt.Key_F,
+            Qt.Key_Left,
+            Qt.Key_Right,
+            Qt.Key_Up,
+            Qt.Key_Down,
+            Qt.Key_M,
+            Qt.Key_B,
+            Qt.Key_X,
+            Qt.Key_C,
+            Qt.Key_Z,
+        ):
             event.accept()
             return True
         if mods == Qt.ShiftModifier and key in (Qt.Key_Left, Qt.Key_Right):
@@ -2396,31 +2897,75 @@ class JavdbPlayerWindow(QWidget):
                 self.player.toggle_fullscreen()
             event.accept()
             return True
+        if key == Qt.Key_M and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._media_toggle_mute()
+            event.accept()
+            return True
+        if key == Qt.Key_B and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.add_bookmark()
+            event.accept()
+            return True
+        if key == Qt.Key_X and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._step_playback_rate(-1)
+            event.accept()
+            return True
+        if key == Qt.Key_C and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._step_playback_rate(1)
+            event.accept()
+            return True
+        if key == Qt.Key_Z and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._reset_playback_rate()
+            event.accept()
+            return True
+        if key == Qt.Key_Up and mods == Qt.NoModifier:
+            self.player._step_volume(5)
+            event.accept()
+            return True
+        if key == Qt.Key_Down and mods == Qt.NoModifier:
+            self.player._step_volume(-5)
+            event.accept()
+            return True
         if key == Qt.Key_Left and mods == Qt.NoModifier:
             if not event.isAutoRepeat():
-                self.player.seek_relative(-10_000)
-                self._last_pos_ms = self.player.current_position_ms()
+                self.player.seek_relative(-_SEEK_STEP_MS)
+                self._last_pos_ms = self.current_position_ms()
             event.accept()
             return True
         if key == Qt.Key_Left and mods == Qt.ShiftModifier:
             if not event.isAutoRepeat():
                 self.player.seek_relative(-3_000)
-                self._last_pos_ms = self.player.current_position_ms()
+                self._last_pos_ms = self.current_position_ms()
             event.accept()
             return True
         if key == Qt.Key_Right and mods == Qt.ShiftModifier:
             if not event.isAutoRepeat():
                 self.player.seek_relative(3_000)
-                self._last_pos_ms = self.player.current_position_ms()
+                self._last_pos_ms = self.current_position_ms()
             event.accept()
             return True
         if key == Qt.Key_Right and mods == Qt.NoModifier:
-            handler = getattr(self.player, "_handle_player_key_press", None)
-            if callable(handler):
-                handler(event)
-            elif not event.isAutoRepeat():
-                self.player.seek_relative(10_000)
-                self._last_pos_ms = self.player.current_position_ms()
+            if event.isAutoRepeat():
+                if not self._temp_boost_active:
+                    if (
+                        self._right_key_down
+                        and self._right_press_ts > 0.0
+                        and (time.monotonic() - self._right_press_ts) >= _BOOST_MIN_HOLD_S
+                    ):
+                        self._boost_hold_timer.stop()
+                        self._begin_temp_boost()
+                else:
+                    self._keep_temp_boost_osd()
+                event.accept()
+                return True
+            self._right_key_down = True
+            self._right_press_ts = time.monotonic()
+            self.player._right_key_down = True
+            self._boost_hold_timer.start(_BOOST_HOLD_MS)
             event.accept()
             return True
         return False
@@ -2429,23 +2974,34 @@ class JavdbPlayerWindow(QWidget):
         if self._shut or self._closing:
             return False
         if event.key() == Qt.Key_Right and not event.isAutoRepeat():
-            if (
-                not getattr(self.player, "_live_mode", False)
-                and not getattr(self.player, "_temp_boost_active", False)
-                and getattr(self.player, "_right_key_down", False)
-            ):
-                hold_timer = getattr(self.player, "_boost_hold_timer", None)
-                if hold_timer is not None:
-                    hold_timer.stop()
-                self.player._right_key_down = False
-                self.player.seek_relative(10_000)
-                self._last_pos_ms = self.player.current_position_ms()
+            self._boost_hold_timer.stop()
+            player_boost_tmr = getattr(self.player, "_boost_hold_timer", None)
+            if player_boost_tmr is not None:
+                try:
+                    player_boost_tmr.stop()
+                except RuntimeError:
+                    pass
+            if self._temp_boost_active or getattr(self.player, "_temp_boost_active", False):
+                self._end_temp_boost()
+                self._last_pos_ms = self.current_position_ms()
                 event.accept()
                 return True
-            handler = getattr(self.player, "_handle_player_key_release", None)
-            if callable(handler) and handler(event):
-                self._last_pos_ms = self.player.current_position_ms()
+            if self._right_key_down or getattr(self.player, "_right_key_down", False):
+                self._right_key_down = False
+                self._right_press_ts = 0.0
+                self.player._right_key_down = False
+                self.player.seek_relative(_SEEK_STEP_MS)
+                self._last_pos_ms = self.current_position_ms()
+                event.accept()
                 return True
+        if (
+            event.key() == Qt.Key_Space
+            and event.modifiers() == Qt.NoModifier
+            and not self._shortcut_input_focused()
+            and not self.help_card.isVisible()
+        ):
+            event.accept()
+            return True
         return False
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
@@ -2511,16 +3067,11 @@ class JavdbPlayerWindow(QWidget):
             _ACTIVE_PORTAL_PLAYERS.discard(self)
             if not _has_other_active_portal_player(self):
                 release_media_focus("portal")
-            self._controls_idle_timer.stop()
+            self._stop_all_idle_timers()
             self._controls_auto_hidden = False
-            boost_tmr = getattr(self.player, "_boost_hold_timer", None)
-            if boost_tmr is not None:
-                try:
-                    boost_tmr.stop()
-                except RuntimeError:
-                    pass
-            if getattr(self.player, "_right_key_down", False):
-                self.player._right_key_down = False
+            self._end_temp_boost(announce=False)
+            self._pending_switch_seek_ms = 0
+            self._pending_switch_seek_attempts = 0
             self._clear_toasts()
             self._save_progress()
             was_fullscreen = self._fullscreen
@@ -2610,6 +3161,27 @@ class JavdbPlayerWindow(QWidget):
                             sig.disconnect(self._on_window_screen_changed)
                         except (AttributeError, RuntimeError, TypeError):
                             pass
+        fs_tmr = getattr(self.player, "_fs_hide_timer", None)
+        if fs_tmr is not None:
+            try:
+                fs_tmr.stop()
+                fs_tmr.timeout.disconnect(self._on_controls_idle_timeout)
+            except (RuntimeError, TypeError):
+                pass
+        self._controls_idle_timer.stop()
+        self._boost_hold_timer.stop()
+        if getattr(self, "sleep_menu", None) is not None:
+            try:
+                self.sleep_menu.aboutToHide.disconnect(self._on_popup_menu_closed)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                self.sleep_menu.hide()
+                self.sleep_menu.close()
+                self.sleep_menu.deleteLater()
+            except RuntimeError:
+                pass
+            self.sleep_menu = None
         self.transform.shutdown()
         self.host.shutdown()
         self.ab.shutdown()
