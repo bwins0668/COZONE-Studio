@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlparse
 import weakref
 
@@ -229,6 +230,9 @@ class MiniFloatingPill(QFrame):
         self.setAcceptDrops(True)
         self.setFixedSize(348, 56)
         self._drag_offset: QPoint | None = None
+        self._press_global_pos: QPoint | None = None
+        self._drag_moved: bool = False
+        self._suppress_next_release_click: bool = False
         self._drag_hover: bool = False
         self._drop_feedback_active: bool = False
         self._hover_peek: bool = False
@@ -311,6 +315,20 @@ class MiniFloatingPill(QFrame):
         btn_row.setSpacing(4)
         self._btn_row = btn_row
 
+        self.resume_btn = QPushButton("", self)
+        self.resume_btn.setObjectName("studioMiniPillResumeBtn")
+        self.resume_btn.setProperty("tier", "ghost")
+        self.resume_btn.setProperty("roundIcon", True)
+        self.resume_btn.setFocusPolicy(Qt.StrongFocus)
+        self.resume_btn.setFixedSize(28, 28)
+        self.resume_btn.setIconSize(QSize(13, 13))
+        self.resume_btn.setCursor(Qt.PointingHandCursor)
+        self.resume_btn.setToolTip("继续上次进度")
+        self.resume_btn.setAccessibleName("继续上次进度")
+        self.resume_btn.clicked.connect(self.trigger_resume)
+        self.resume_btn.hide()
+        btn_row.addWidget(self.resume_btn)
+
         self.pause_btn = QPushButton("", self)
         self.pause_btn.setProperty("tier", "ghost")
         self.pause_btn.setProperty("roundIcon", True)
@@ -348,6 +366,7 @@ class MiniFloatingPill(QFrame):
         btn_row.addWidget(self._close_btn)
         lay.addLayout(btn_row)
 
+        QWidget.setTabOrder(self.resume_btn, self.pause_btn)
         QWidget.setTabOrder(self.pause_btn, self.restore_btn)
         QWidget.setTabOrder(self.restore_btn, self._close_btn)
 
@@ -582,6 +601,8 @@ class MiniFloatingPill(QFrame):
         hov_c = hover_hex or studio_theme.token("hover")
         prs_c = pressed_hex or studio_theme.token("pressed")
         acc_c = accent_hex or studio_theme.token("accent")
+        resume_btn_vis = (self.current_resume_target() is not None) and not self._drag_hover
+        self.resume_btn.setVisible(resume_btn_vis)
         btn_qss = (
             f"QPushButton {{ background: transparent; color: {fg_c}; border: 1px solid transparent; "
             f"border-radius: {rad}px; padding: 0px; }}"
@@ -589,7 +610,7 @@ class MiniFloatingPill(QFrame):
             f"QPushButton:pressed {{ background: {prs_c}; }}"
             f"QPushButton:focus {{ border: 1.5px solid {acc_c}; }}"
         )
-        for btn in (self.pause_btn, self.restore_btn, self._close_btn):
+        for btn in (self.resume_btn, self.pause_btn, self.restore_btn, self._close_btn):
             btn.setFixedSize(btn_sz, btn_sz)
             btn.setIconSize(QSize(self._icon_sz, self._icon_sz))
             btn.setStyleSheet(btn_qss)
@@ -614,7 +635,9 @@ class MiniFloatingPill(QFrame):
         )
         text_w = max(top_w, bot_w)
         text_to_btn_gap = max(12, round(14.0 * dpi_k))
-        needed_w = left_pad + ring_sz + root_gap + text_w + text_to_btn_gap + (3 * btn_sz + 2 * btn_gap) + right_pad
+        btn_count = 4 if resume_btn_vis else 3
+        btns_total_w = btn_count * btn_sz + max(0, btn_count - 1) * btn_gap
+        needed_w = left_pad + ring_sz + root_gap + text_w + text_to_btn_gap + btns_total_w + right_pad
         avail = self._target_screen_geometry()
         max_cap_w = max(360, avail.width() - 16) if (avail is not None and not avail.isEmpty()) else 760
         pill_w = max(348, min(max_cap_w, needed_w))
@@ -652,6 +675,8 @@ class MiniFloatingPill(QFrame):
             self.restore_btn,
             self._close_btn,
         ]
+        if _qt_valid(self.resume_btn) and not self.resume_btn.isHidden():
+            all_widgets.append(self.resume_btn)
         if hifi_shown:
             all_widgets.append(self.hifi_badge)
         checks["children_contained"] = all(self.rect().contains(w.geometry()) for w in all_widgets)
@@ -674,14 +699,43 @@ class MiniFloatingPill(QFrame):
         text_col = _ensure_contrast(studio_theme.token("text"), card_hex)
         warn_col = _ensure_contrast(studio_theme.token("warn"), card_hex, fallback_hex=text_col)
         sz = self._icon_sz
+        target = self.current_resume_target()
+        if target is not None:
+            icon_key = {
+                "cinema": "film",
+                "live": "tv",
+                "ebook": "book",
+                "music": "download" if _is_music_download_resume(target) else "music",
+            }.get(target.workspace, "play")
+            accent_col = _ensure_contrast(studio_theme.token("accent"), card_hex, fallback_hex=text_col)
+            self.resume_btn.setIcon(studio_theme.icon(icon_key, "accent", sz, color_override=accent_col))
+            clean_t = _sanitize_pill_copy(target.title) or "上次进度"
+            prefix = {
+                "cinema": "继续影院",
+                "live": "切换直播",
+                "ebook": "继续阅读",
+                "music": "打开音乐下载",
+            }.get(target.workspace, "继续上次")
+            raw_tip = f"{prefix}：{clean_t}"
+            self.resume_btn.setToolTip(raw_tip if len(raw_tip) <= 18 else f"{raw_tip[:17]}…")
+            self.resume_btn.setAccessibleName(f"{prefix} {clean_t}")
+            self.sub_lbl.setCursor(Qt.PointingHandCursor)
+            self.state_badge.setCursor(Qt.PointingHandCursor)
+        else:
+            self.resume_btn.setIcon(studio_theme.icon("play", "accent", sz, color_override=text_col))
+            self.resume_btn.setToolTip("继续上次进度")
+            self.resume_btn.setAccessibleName("继续上次进度")
+            self.sub_lbl.setCursor(Qt.ArrowCursor)
+            self.state_badge.setCursor(Qt.ArrowCursor)
         self._close_btn.setIcon(studio_theme.icon("x", "muted", sz, color_override=muted_col))
         self.restore_btn.setIcon(studio_theme.icon("win_restore", "muted", sz, color_override=muted_col))
+        effective_paused = self._paused and (self._queued > 0 or self._running > 0)
         self.pause_btn.setIcon(
             studio_theme.icon(
-                "play" if self._paused else "pause",
-                "warn" if self._paused else "text",
+                "play" if effective_paused else "pause",
+                "warn" if effective_paused else "text",
                 sz,
-                color_override=warn_col if self._paused else text_col,
+                color_override=warn_col if effective_paused else text_col,
             )
         )
 
@@ -813,6 +867,88 @@ class MiniFloatingPill(QFrame):
 
     def active_resume_hint(self) -> ResumeEntry | None:
         return self._resume_hint
+
+    def _build_music_download_resume_entry(self) -> ResumeEntry | None:
+        if not (self._has_active_music_downloads() or self._has_recent_music_downloads()):
+            return None
+        act = self._music_dl_active
+        que = self._music_dl_queued
+        fin = self._music_dl_done
+        err = self._music_dl_failed
+        spd = self._music_dl_speed_bps
+        raw_title = _sanitize_pill_copy(self._music_dl_title)
+        qual = _sanitize_pill_copy(self._music_dl_quality)
+        title = raw_title or ("并发下载队列" if (act > 0 or que > 0) else "最近下载记录")
+        subtitle = f"{qual} · 聚合下载" if qual else "聚合下载"
+        if act > 0 and spd > 0.0:
+            prog = f"下载中 {act} · {fmt_bytes(spd)}/s"
+        elif act > 0 and que > 0:
+            prog = f"下载中 {act} · 排队 {que}"
+        elif act > 0:
+            prog = f"下载中 {act} 首"
+        elif que > 0:
+            prog = f"排队 {que} 首"
+        elif fin > 0 and err > 0:
+            prog = f"已下载 {fin} · 失败 {err}"
+        elif fin > 0:
+            prog = f"已下载 {fin} 首"
+        elif err > 0:
+            prog = f"失败 {err} 首"
+        else:
+            prog = "最近下载"
+        entry = ResumeEntry(
+            workspace="music",
+            item_id="music:download_queue",
+            title=title,
+            subtitle=subtitle,
+            progress_label=prog,
+            position_value=float(act + que) if (act + que) > 0 else float(fin),
+            updated_at=time.time(),
+            payload={
+                "kind": "music_download_queue",
+                "target_page": "music_discover",
+                "active": act,
+                "queued": que,
+                "done": fin,
+                "failed": err,
+                "speed_bps": round(spd, 2),
+                "quality_label": qual,
+                "recent_title": raw_title,
+            },
+        )
+        if is_private_portal_entry(entry) or _is_invalid_resume_hint(entry):
+            return None
+        return entry
+
+    def current_resume_target(self) -> ResumeEntry | None:
+        """Return the safe current resume target payload for click-to-resume, or None."""
+        main_busy = (
+            (self._paused and (self._queued > 0 or self._running > 0))
+            or self._speed_bps > 0
+            or self._running > 0
+        )
+        if self._has_active_music_downloads() and not main_busy:
+            dl_entry = self._build_music_download_resume_entry()
+            if dl_entry is not None:
+                return dl_entry
+        if (
+            self._resume_hint is not None
+            and isinstance(self._resume_hint, ResumeEntry)
+            and not is_private_portal_entry(self._resume_hint)
+            and not _is_invalid_resume_hint(self._resume_hint)
+        ):
+            return self._resume_hint
+        if self._has_recent_music_downloads() or self._has_active_music_downloads():
+            return self._build_music_download_resume_entry()
+        return None
+
+    def trigger_resume(self) -> bool:
+        """Emit resume_requested with the active safe resume target payload when present."""
+        target = self.current_resume_target()
+        if target is None or is_private_portal_entry(target) or _is_invalid_resume_hint(target):
+            return False
+        self.resume_requested.emit(target)
+        return True
 
     def music_download_state(self) -> dict[str, object]:
         return {
@@ -949,7 +1085,7 @@ class MiniFloatingPill(QFrame):
             if not (self._paused or self._speed_bps > 0 or self._running > 0):
                 return
             self._drop_feedback_active = False
-        if self._paused:
+        if self._paused and (self._queued > 0 or self._running > 0):
             self.speed_lbl.setText("队列已暂停")
             self.sub_lbl.setText(f"等待 {self._queued} · 点击继续下载")
             self._set_badge("已暂停", "warn")
@@ -1007,6 +1143,7 @@ class MiniFloatingPill(QFrame):
             self.sub_lbl.setText("拖拽链接至此下载")
             self._set_badge("待命", "muted")
         self._sync_metrics_layout()
+        self._sync_pill_icons()
 
     def update_metrics(self, *, speed_bps: float, running: int, queued: int, avg_pct: float, paused: bool) -> None:
         self._paused = bool(paused)
@@ -1016,7 +1153,8 @@ class MiniFloatingPill(QFrame):
         self._avg_pct = float(avg_pct or 0.0)
         self._status_ready = True
         smooth_pct = self._tracker.value_for("pill", self._avg_pct, animate=motion_enabled(self))
-        self.ring.set_state(smooth_pct, active=self._running > 0, paused=self._paused)
+        effective_paused = self._paused and (self._queued > 0 or self._running > 0)
+        self.ring.set_state(smooth_pct, active=self._running > 0, paused=effective_paused)
         self._sync_pill_icons()
         self._refresh_status()
 
@@ -1102,27 +1240,48 @@ class MiniFloatingPill(QFrame):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            self._press_global_pos = QPoint(gp)
+            self._drag_moved = False
+            self._suppress_next_release_click = False
+            self._drag_offset = gp - self.frameGeometry().topLeft()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
-            target = event.globalPosition().toPoint() - self._drag_offset
-            self.clamp_to_screen(target, margin=0)
+            gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            if not self._drag_moved and self._press_global_pos is not None:
+                threshold = max(4, int(QApplication.startDragDistance() or 4))
+                if (gp - self._press_global_pos).manhattanLength() >= threshold:
+                    self._drag_moved = True
+            if self._drag_moved:
+                target = gp - self._drag_offset
+                self.clamp_to_screen(target, margin=0)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        was_dragging = self._drag_offset is not None
+        was_left = event.button() == Qt.LeftButton
+        was_pressed = self._drag_offset is not None
+        was_moved = self._drag_moved
+        suppressed = self._suppress_next_release_click
         self._drag_offset = None
-        if was_dragging:
+        self._press_global_pos = None
+        self._drag_moved = False
+        self._suppress_next_release_click = False
+        if was_pressed and was_moved:
             self.snap_to_screen_edge()
+        elif was_left and was_pressed and not suppressed:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            if self.rect().contains(pos):
+                self.trigger_resume()
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self._suppress_next_release_click = True
         self.restore_requested.emit()
         event.accept()
 
@@ -1265,12 +1424,12 @@ _WORKSPACE_HELP_CONTEXT: dict[str, tuple[str, str, str]] = {
     "cinema": (
         "当前工作台：影院（Ctrl+Shift+1）",
         "子导航：Ctrl+1 热映片库 · Ctrl+2 在线播放（需先选片） · Ctrl+3 追剧与历史 · Ctrl+4 免登片源",
-        "首次操作示例：按 Ctrl+F 输入片名检索，点选影片卡片即可播放或加入追剧单。",
+        "首次操作示例：按 Ctrl+F 搜片点选播放；播放时支持 M 静音、B 书签、X/C/Z 倍速调节。",
     ),
     "live": (
         "当前工作台：直播（Ctrl+Shift+2）",
         "子导航：Ctrl+1 频道热播 · Ctrl+2 我的收藏 · Ctrl+3 源管理",
-        "首次操作示例：左侧选择公开频道或按 Ctrl+3 导入 M3U 播放列表即可观看与录制。",
+        "首次操作示例：左侧选择公开频道或按 Ctrl+3 导入 M3U 播放列表，播放时可按 M 静音。",
     ),
     "music": (
         "当前工作台：音乐（Ctrl+Shift+3）",
@@ -1285,7 +1444,7 @@ _WORKSPACE_HELP_CONTEXT: dict[str, tuple[str, str, str]] = {
     "ebook": (
         "当前工作台：电子书（Ctrl+Shift+5）",
         "子导航：Ctrl+1 聚合书城 · Ctrl+2 离线书架 · Ctrl+3 正在阅读 · Ctrl+4 书源与导出",
-        "首次操作示例：在离线书架导入 TXT/EPUB/PDF，或在聚合书城搜书缓存后离线阅读与多格式导出。",
+        "首次操作示例：在离线书架导入 TXT/EPUB/PDF，阅读时可按 B 添加或切换书签。",
     ),
 }
 
@@ -1305,8 +1464,8 @@ class QuickHelpOverlay(QFrame):
         attach_elevation(self, blur=32, y_offset=10, alpha=125)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 16, 22, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(22, 14, 22, 14)
+        root.setSpacing(8)
 
         head = QHBoxLayout()
         t = QLabel("快捷键与操作指引", self)
@@ -1356,14 +1515,15 @@ class QuickHelpOverlay(QFrame):
         grid = QGridLayout(body)
         grid.setContentsMargins(0, 2, 4, 2)
         grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(5)
         grid.setColumnStretch(1, 1)
         shortcuts = [
             ("Ctrl + Shift + 1 ~ 5", "切换五工作台（影院 / 直播 / 音乐 / 采集 / 电子书）"),
-            ("Ctrl + 1 ~ 6", "切换当前工作台子导航（与左侧导航栏点击一致）"),
-            ("Ctrl + 7", "打开控制中心（全局设置与健康诊断）"),
-            ("Ctrl + K", "命令面板（支持 >命令  @任务  #作品  !设置  ?平台）"),
-            ("Ctrl + F", "聚焦当前可见子页的搜索或筛选输入框"),
+            ("Ctrl + 1 ~ 7", "切换当前工作台子导航（Ctrl+7 打开控制中心）"),
+            ("Ctrl + K / Ctrl + F", "命令面板（>命令 @任务 #作品 !设置）/ 聚焦页内搜索"),
+            ("M", "静音 / 取消静音（影院与直播播放器）"),
+            ("B", "书签切换（影院时间点 / 电子书阅读书签）"),
+            ("X / C / Z", "倍速调节（X 减速 · C 加速 · Z 重置 1.0x）"),
             ("F1 / Esc", "显示或关闭本快捷键帮助 / 关闭浮层、抽屉与大图"),
             ("F / Delete", "在作品库收藏 / 移入回收站"),
             ("双击网盘行", "加入传输队列，单击提取码可复制"),
