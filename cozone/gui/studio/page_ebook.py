@@ -1534,7 +1534,7 @@ class EbookHubPage(QWidget):
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
-        if self._shutting_down or gen != self._open_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
             return
         self.reflow_view.loading_banner.hide()
         if error is not None or doc is None:
@@ -1794,7 +1794,7 @@ class EbookHubPage(QWidget):
             and len(result) == 3
             and result[0] == "__fallback_stream__"
         )
-        if self._shutting_down or gen != self._open_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
             if is_fallback_stream:
                 self._safe_close_session(result[1], context="stale_direct_fallback")
             return
@@ -1870,7 +1870,7 @@ class EbookHubPage(QWidget):
         sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
         fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
 
-        if self._shutting_down or gen != self._open_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
             self._safe_close_session(sess, context="stale_online_open")
             return
 
@@ -1939,7 +1939,7 @@ class EbookHubPage(QWidget):
         if self._import_worker is worker:
             self._import_worker = None
         self._retire_worker(worker, cancel=False)
-        if self._shutting_down:
+        if not is_qt_valid(self) or self._shutting_down:
             return
         if error is not None:
             self._flash_toast(f"导入本地电子书失败：{error}", level="err")
@@ -2223,7 +2223,7 @@ class EbookHubPage(QWidget):
         )
 
     def _on_reflow_internal_cache_finished(self, book_id: str, title: str, result: Any, error: Any) -> None:
-        if self._shutting_down:
+        if not is_qt_valid(self) or self._shutting_down:
             return
         if error is not None:
             self._flash_toast(f"离线缓存《{title}》未完成：{error}", level="err")
@@ -2244,7 +2244,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         self._caching_keys.discard(cache_key)
         self._release_bg_worker(worker)
-        if self._shutting_down:
+        if not is_qt_valid(self) or self._shutting_down:
             return
         if error is not None:
             self._flash_toast(f"离线缓存《{title}》失败：{error}", level="err")
@@ -2676,7 +2676,7 @@ class EbookHubPage(QWidget):
         if self._switch_src_worker is worker:
             self._switch_src_worker = None
         self._retire_worker(worker, cancel=False)
-        if self._shutting_down or gen != self._switch_src_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._switch_src_gen:
             return
         self.reflow_view.loading_banner.hide()
 
@@ -2797,7 +2797,7 @@ class EbookHubPage(QWidget):
         sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
         resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
 
-        if self._shutting_down or gen != self._open_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
             self._safe_close_session(sess, context="stale_switch_source")
             return
 
@@ -3293,7 +3293,7 @@ class EbookHubPage(QWidget):
         if self._probe_worker is worker:
             self._probe_worker = None
         self._retire_worker(worker, cancel=False)
-        if self._shutting_down or gen != self._probe_gen:
+        if not is_qt_valid(self) or self._shutting_down or gen != self._probe_gen:
             return
 
         self.btn_probe_sources.setEnabled(True)

@@ -961,6 +961,11 @@ class DualSpreadCanvas(QWidget):
         self._left_text_rect = QRectF()
         self._right_text_rect = QRectF()
         self._page_inner_size = QSizeF(320.0, 440.0)
+        self._defer_resize_to_parent: bool = False
+        self._resize_paginate_timer = QTimer(self)
+        self._resize_paginate_timer.setSingleShot(True)
+        self._resize_paginate_timer.setInterval(60)
+        self._resize_paginate_timer.timeout.connect(self._apply_deferred_resize_pagination)
 
     @property
     def total_pages(self) -> int:
@@ -1154,6 +1159,8 @@ class DualSpreadCanvas(QWidget):
         self._page_inner_size = QSizeF(inner_w, inner_h)
 
     def _rebuild_and_paginate(self) -> None:
+        if hasattr(self, "_resize_paginate_timer") and is_qt_valid(self._resize_paginate_timer):
+            self._resize_paginate_timer.stop()
         self._compute_geometry()
         spec = _paper_spec(self._theme_key)
         is_dark = _is_dark_paper(self._theme_key)
@@ -1175,19 +1182,29 @@ class DualSpreadCanvas(QWidget):
             last_idx = max(0, self._total_pages - 1)
             self._spread_left_page = last_idx - (last_idx % 2)
 
+    def _apply_deferred_resize_pagination(self) -> None:
+        if not is_qt_valid(self) or not self._paragraphs or self.isHidden():
+            return
+        self._doc.setPageSize(self._page_inner_size)
+        self._total_pages = max(1, int(self._doc.pageCount()))
+        if self._spread_left_page >= self._total_pages:
+            last_idx = max(0, self._total_pages - 1)
+            self._spread_left_page = last_idx - (last_idx % 2)
+        self.update()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if event is not None and event.size() == event.oldSize():
+            return
         old_size = QSizeF(self._page_inner_size)
         self._compute_geometry()
+        if not self._paragraphs or self.isHidden() or self._defer_resize_to_parent:
+            return
         if (
             abs(old_size.width() - self._page_inner_size.width()) >= 1.5
             or abs(old_size.height() - self._page_inner_size.height()) >= 1.5
         ):
-            self._doc.setPageSize(self._page_inner_size)
-            self._total_pages = max(1, int(self._doc.pageCount()))
-            if self._spread_left_page >= self._total_pages:
-                last_idx = max(0, self._total_pages - 1)
-                self._spread_left_page = last_idx - (last_idx % 2)
+            self._resize_paginate_timer.start(60)
 
     def _hit_test_doc_pos(self, pos: QPointF) -> int:
         ph = self._page_inner_size.height()
@@ -1703,6 +1720,15 @@ class EbookReflowView(QWidget):
         self._opening_book_failed: bool = False
         self._chapter_watchdog_key: tuple[int, int, int] | None = None
         self._default_chapter_watchdog_ms: int = CHAPTER_FETCH_WATCHDOG_MS
+        self._cached_book_annotations: list | None = None
+        self._cached_book_bookmarks: list[dict] | None = None
+        self._resize_reflow_ms: int = 60
+        self._resize_reflow_anchor: int | None = None
+
+        self._resize_reflow_timer = QTimer(self)
+        self._resize_reflow_timer.setSingleShot(True)
+        self._resize_reflow_timer.setInterval(self._resize_reflow_ms)
+        self._resize_reflow_timer.timeout.connect(self._on_resize_reflow_timeout)
 
         self._chapter_watchdog_timer = QTimer(self)
         self._chapter_watchdog_timer.setSingleShot(True)
@@ -2089,6 +2115,7 @@ class EbookReflowView(QWidget):
         self.stage_stack = QStackedWidget(self)
 
         self.spread_canvas = DualSpreadCanvas(self.stage_stack)
+        self.spread_canvas._defer_resize_to_parent = True
         self.spread_canvas.page_turn_at_requested.connect(self._on_page_turn_at)
         self.spread_canvas.page_turn_requested.connect(self._on_spread_page_turn_delta)
         self.spread_canvas.page_turn_instant_requested.connect(self._on_page_turn_instant)
@@ -3514,12 +3541,16 @@ class EbookReflowView(QWidget):
                     marked_indices.add(u_idx)
             return warmed, marked_indices
 
-        def _on_prefetch_done(payload, _error) -> None:
+        worker = FnWorker(_prefetch_job, parent=None, abandon=True)
+
+        def _on_prefetch_done(payload, _error, w: FnWorker = worker) -> None:
+            release(w)
             if not is_qt_valid(self):
                 return
+            if self._prefetch_worker is w:
+                self._prefetch_worker = None
             if book_gen != self._book_generation or pf_gen != self._prefetch_generation or self._session is not session:
                 return
-            self._prefetch_worker = None
             if not isinstance(payload, tuple) or len(payload) != 2:
                 return
             warmed_map, marked = payload
@@ -3538,7 +3569,6 @@ class EbookReflowView(QWidget):
                 self._refresh_offline_badge(is_online=True)
                 self._populate_toc_widget()
 
-        worker = FnWorker(_prefetch_job, parent=None, abandon=True)
         worker.done.connect(_on_prefetch_done, Qt.QueuedConnection)
         self._prefetch_worker = worker
         worker.start()
@@ -3593,14 +3623,18 @@ class EbookReflowView(QWidget):
                 cancel=_is_aborted,
             )
 
-        def _on_fetched(result, error) -> None:
+        worker = FnWorker(_fetch_job, parent=None, abandon=True)
+
+        def _on_fetched(result, error, w: FnWorker = worker) -> None:
+            release(w)
             if not is_qt_valid(self):
                 return
+            if self._chapter_worker is w:
+                self._chapter_worker = None
             if book_gen != self._book_generation or gen != self._load_generation or self._session is not session:
                 return
             self._chapter_watchdog_timer.stop()
             self._chapter_watchdog_key = None
-            self._chapter_worker = None
             if error or result is None:
                 err_msg = str(error or "网络请求未返回正文")
                 self._banner_level = "error"
@@ -3630,31 +3664,52 @@ class EbookReflowView(QWidget):
                 self.chapter_changed.emit(chapter_idx)
             self._schedule_upcoming_prefetch(chapter_idx)
 
-        worker = FnWorker(_fetch_job, parent=None, abandon=True)
         worker.done.connect(_on_fetched, Qt.QueuedConnection)
         self._chapter_worker = worker
         worker.start()
 
     # ------------------------------------------------------------------ Rendering & Pagination
-    def _chapter_annotations(self, chapter_idx: int) -> list:
+    def _invalidate_annotation_cache(self) -> None:
+        self._cached_book_annotations = None
+
+    def _invalidate_bookmark_cache(self) -> None:
+        self._cached_book_bookmarks = None
+
+    def _all_book_annotations(self, *, force_refresh: bool = False) -> list:
+        if not force_refresh and self._cached_book_annotations is not None:
+            return self._cached_book_annotations
         if self._store is None or not self._book_id or not hasattr(self._store, "list_annotations"):
+            self._cached_book_annotations = []
             return []
         try:
-            items = self._store.list_annotations(self._book_id) or []
-            return [a for a in items if int(getattr(a, "chapter_index", -1)) == int(chapter_idx)]
+            items = list(self._store.list_annotations(self._book_id) or [])
         except _STORE_ERRORS as exc:
             _log.debug("list_annotations skipped: %s", exc)
-            return []
+            items = []
+        self._cached_book_annotations = items
+        return items
 
-    def _chapter_bookmarked_pages(self, chapter_idx: int) -> set[int]:
+    def _all_book_bookmarks(self, *, force_refresh: bool = False) -> list[dict]:
+        if not force_refresh and self._cached_book_bookmarks is not None:
+            return self._cached_book_bookmarks
         if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
-            return set()
-        pages: set[int] = set()
+            self._cached_book_bookmarks = []
+            return []
         try:
-            rows = self._store.list_bookmarks(self._book_id) or []
+            rows = list(self._store.list_bookmarks(self._book_id) or [])
         except _STORE_ERRORS as exc:
             _log.debug("list_bookmarks for pages skipped: %s", exc)
-            return pages
+            rows = []
+        self._cached_book_bookmarks = rows
+        return rows
+
+    def _chapter_annotations(self, chapter_idx: int, *, use_cache: bool = True) -> list:
+        items = self._all_book_annotations(force_refresh=not use_cache)
+        return [a for a in items if int(getattr(a, "chapter_index", -1)) == int(chapter_idx)]
+
+    def _chapter_bookmarked_pages(self, chapter_idx: int, *, use_cache: bool = True) -> set[int]:
+        pages: set[int] = set()
+        rows = self._all_book_bookmarks(force_refresh=not use_cache)
         for row in rows:
             if int(row.get("chapter_index", -1)) == int(chapter_idx):
                 r_off = int(row.get("char_offset", 0) or 0)
@@ -3980,7 +4035,13 @@ class EbookReflowView(QWidget):
         start_at_end: bool = False,
         target_page: int = 0,
         char_offset: int = 0,
+        from_resize: bool = False,
     ) -> None:
+        if not from_resize:
+            if hasattr(self, "_resize_reflow_timer") and is_qt_valid(self._resize_reflow_timer):
+                self._resize_reflow_timer.stop()
+            self._resize_reflow_anchor = None
+
         self._restoring_view += 1
         try:
             self._render_generation += 1
@@ -3997,88 +4058,99 @@ class EbookReflowView(QWidget):
                 )
             )
             paragraphs = _extract_paragraphs(chapter)
-            anns = self._chapter_annotations(self._current_chapter_idx)
-
-            self.spread_canvas.set_chapter_content(
-                book_title=self._book_title,
-                chapter_title=ch_title,
-                paragraphs=paragraphs,
-                annotations=anns,
-                theme_key=self._paper_theme,
-                font_family=self._font_family,
-                font_px=self._font_px,
-                target_page=target_page,
-                start_at_end=start_at_end,
-            )
-            if char_offset > 0 and not start_at_end:
-                pg = self.spread_canvas.page_for_offset(char_offset)
-                self.spread_canvas.set_spread_page(pg)
-            self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(self._current_chapter_idx))
-
-            (
-                self._single_pages,
-                self._single_page_offsets,
-                self._single_page_continuations,
-                self._single_page_spans,
-            ) = self._paginate_single_paragraphs(ch_title, paragraphs)
-
-            full_plain_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
-
-            if start_at_end:
-                self._current_page_idx = max(0, len(self._single_pages) - 1)
-                self._scroll_ratio = 1.0
-                if self._effective_mode == "dual":
-                    self._anchor_char_offset = self.spread_canvas.offset_for_page(self.spread_canvas.left_page_index)
-                elif self._effective_mode == "single":
-                    self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
-                else:
-                    self._anchor_char_offset = max(0, full_plain_len - 1)
-            elif char_offset > 0:
-                self._anchor_char_offset = int(char_offset)
-                self._current_page_idx = self._single_page_for_offset(self._anchor_char_offset)
-                if self._effective_mode != "scroll" and full_plain_len > 0:
-                    self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
-            else:
-                self._current_page_idx = max(0, min(int(target_page), max(0, len(self._single_pages) - 1)))
-                if target_page > 0:
-                    if self._effective_mode == "dual":
-                        self._anchor_char_offset = self.spread_canvas.offset_for_page(
-                            self.spread_canvas.left_page_index
-                        )
-                    else:
-                        self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
-                    if full_plain_len > 0:
-                        self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
-                elif self._effective_mode != "scroll" or self._scroll_ratio <= 0.0:
-                    self._anchor_char_offset = 0
+            anns = self._chapter_annotations(self._current_chapter_idx, use_cache=from_resize)
 
             if self._effective_mode == "dual":
+                self.spread_canvas.set_chapter_content(
+                    book_title=self._book_title,
+                    chapter_title=ch_title,
+                    paragraphs=paragraphs,
+                    annotations=anns,
+                    theme_key=self._paper_theme,
+                    font_family=self._font_family,
+                    font_px=self._font_px,
+                    target_page=target_page,
+                    start_at_end=start_at_end,
+                )
+                if char_offset > 0 and not start_at_end:
+                    pg = self.spread_canvas.page_for_offset(char_offset)
+                    self.spread_canvas.set_spread_page(pg)
+                self.spread_canvas.set_bookmarked_pages(
+                    self._chapter_bookmarked_pages(self._current_chapter_idx, use_cache=from_resize)
+                )
                 self._current_page_idx = self.spread_canvas.left_page_index
+                full_plain_len = len(self.spread_canvas.text_document().toPlainText())
+                if start_at_end:
+                    self._scroll_ratio = 1.0
+                    self._anchor_char_offset = self.spread_canvas.offset_for_page(self.spread_canvas.left_page_index)
+                elif char_offset > 0:
+                    self._anchor_char_offset = int(char_offset)
+                    if full_plain_len > 0:
+                        self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
+                elif target_page > 0:
+                    self._anchor_char_offset = self.spread_canvas.offset_for_page(self.spread_canvas.left_page_index)
+                    if full_plain_len > 0:
+                        self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
+                else:
+                    self._anchor_char_offset = 0
+            else:
+                (
+                    self._single_pages,
+                    self._single_page_offsets,
+                    self._single_page_continuations,
+                    self._single_page_spans,
+                ) = self._paginate_single_paragraphs(ch_title, paragraphs)
 
-            self._render_single_or_scroll_browser(ch_title, paragraphs, anns)
+                full_plain_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
 
-            if self._effective_mode == "scroll" and (self._anchor_char_offset > 0 or self._scroll_ratio > 0.0):
+                if start_at_end:
+                    self._current_page_idx = max(0, len(self._single_pages) - 1)
+                    self._scroll_ratio = 1.0
+                    if self._effective_mode == "single":
+                        self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
+                    else:
+                        self._anchor_char_offset = max(0, full_plain_len - 1)
+                elif char_offset > 0:
+                    self._anchor_char_offset = int(char_offset)
+                    self._current_page_idx = self._single_page_for_offset(self._anchor_char_offset)
+                    if self._effective_mode != "scroll" and full_plain_len > 0:
+                        self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
+                else:
+                    self._current_page_idx = max(0, min(int(target_page), max(0, len(self._single_pages) - 1)))
+                    if target_page > 0:
+                        self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
+                        if full_plain_len > 0:
+                            self._scroll_ratio = max(
+                                0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len))
+                            )
+                    elif self._effective_mode != "scroll" or self._scroll_ratio <= 0.0:
+                        self._anchor_char_offset = 0
 
-                def _deferred_sync(g=gen, bid=cur_book_id, cidx=cur_ch_idx) -> None:
-                    if (
-                        not is_qt_valid(self)
-                        or not is_qt_valid(self.single_browser)
-                        or g != self._render_generation
-                        or bid != self._book_id
-                        or cidx != self._current_chapter_idx
-                        or self._effective_mode != "scroll"
-                        or not self._has_open_book()
-                    ):
-                        return
-                    self._apply_scroll_anchor_now()
+                self._render_single_or_scroll_browser(ch_title, paragraphs, anns)
 
-                QTimer.singleShot(0, _deferred_sync)
+                if self._effective_mode == "scroll" and (self._anchor_char_offset > 0 or self._scroll_ratio > 0.0):
+
+                    def _deferred_sync(g=gen, bid=cur_book_id, cidx=cur_ch_idx) -> None:
+                        if (
+                            not is_qt_valid(self)
+                            or not is_qt_valid(self.single_browser)
+                            or g != self._render_generation
+                            or bid != self._book_id
+                            or cidx != self._current_chapter_idx
+                            or self._effective_mode != "scroll"
+                            or not self._has_open_book()
+                        ):
+                            return
+                        self._apply_scroll_anchor_now()
+
+                    QTimer.singleShot(0, _deferred_sync)
         finally:
             self._restoring_view -= 1
 
-        self._sync_bookmark_button_state()
+        self._sync_bookmark_button_state(use_cache=from_resize)
         self._update_progress_ui()
-        self._schedule_progress_save()
+        if not from_resize:
+            self._schedule_progress_save()
 
     def _render_single_or_scroll_browser(self, ch_title: str, paragraphs: list[str], anns: list) -> None:
         self._restoring_view += 1
@@ -4619,19 +4691,35 @@ class EbookReflowView(QWidget):
         finally:
             self._restoring_view -= 1
 
+    def _on_resize_reflow_timeout(self) -> None:
+        if not is_qt_valid(self) or not self._has_open_book():
+            self._resize_reflow_anchor = None
+            return
+        anchor = (
+            self._resize_reflow_anchor
+            if self._resize_reflow_anchor is not None
+            else self._current_char_offset()
+        )
+        self._resize_reflow_anchor = None
+        self._sync_responsive_mode()
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, char_offset=anchor, from_resize=True)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if event is not None and event.size() == event.oldSize():
+            return
         self._interrupt_active_page_turn()
         self._sync_page_curl_overlay_geometry()
         self._sync_drawer_width()
         self._sync_toolbar_overflow()
         if not self._has_open_book():
             return
-        anchor = self._current_char_offset()
+        if self._resize_reflow_anchor is None:
+            self._resize_reflow_anchor = self._current_char_offset()
         self._sync_responsive_mode()
-        ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None:
-            self._render_active_chapter(ch, char_offset=anchor)
+        self._resize_reflow_timer.start(self._resize_reflow_ms)
 
     def set_paper_follow_theme(self, follow: bool = True) -> None:
         """Toggle whether the reading body paper tracks the active theme or stays locked."""
@@ -4709,22 +4797,26 @@ class EbookReflowView(QWidget):
             except _STORE_ERRORS as exc:
                 _log.debug("save paper_theme pref skipped: %s", exc)
         anns = self._chapter_annotations(self._current_chapter_idx)
-        self.spread_canvas.update_style(
-            theme_key=self._paper_theme,
-            font_family=self._font_family,
-            font_px=self._font_px,
-            annotations=anns,
-        )
-        if anchor > 0:
-            self.spread_canvas.set_spread_page(self.spread_canvas.page_for_offset(anchor))
-            self._anchor_char_offset = anchor
-        ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None and self._has_open_book():
-            self._render_single_or_scroll_browser(
-                str(getattr(ch, "title", "") or ""),
-                _extract_paragraphs(ch),
-                anns,
+        if self._effective_mode == "dual" or not self._has_open_book():
+            self.spread_canvas.update_style(
+                theme_key=self._paper_theme,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                annotations=anns,
             )
+            if anchor > 0 and self._has_open_book():
+                self.spread_canvas.set_spread_page(self.spread_canvas.page_for_offset(anchor))
+                self._anchor_char_offset = anchor
+        else:
+            self.spread_canvas._theme_key = self._paper_theme
+            self.spread_canvas._preview_theme_key = None
+            ch = self._loaded_chapters.get(self._current_chapter_idx)
+            if ch is not None:
+                self._render_single_or_scroll_browser(
+                    str(getattr(ch, "title", "") or ""),
+                    _extract_paragraphs(ch),
+                    anns,
+                )
 
     def _apply_paper_chrome(self, theme_key: str | None = None) -> None:
         spec = _paper_spec(theme_key or self._paper_theme)
@@ -4893,6 +4985,7 @@ class EbookReflowView(QWidget):
                 self._store.add_annotation(item)
             except _STORE_ERRORS as exc:
                 _log.debug("persist annotation skipped: %s", exc)
+        self._invalidate_annotation_cache()
         anchor = self._current_char_offset()
         self._hide_selection_bar()
         self._refresh_annotations_list()
@@ -5083,14 +5176,10 @@ class EbookReflowView(QWidget):
             return f"{ch_title}\n{body}"
         return ch_title or body
 
-    def _find_matching_bookmark_id(self, cur_ch: int, cur_pg: int, cur_off: int) -> str:
-        if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
-            return ""
-        try:
-            rows = self._store.list_bookmarks(self._book_id) or []
-        except _STORE_ERRORS as exc:
-            _log.debug("find_matching_bookmark_id list_bookmarks skipped: %s", exc)
-            return ""
+    def _find_matching_bookmark_id(
+        self, cur_ch: int, cur_pg: int, cur_off: int, *, use_cache: bool = True
+    ) -> str:
+        rows = self._all_book_bookmarks(force_refresh=not use_cache)
         for row in rows:
             r_ch = int(row.get("chapter_index", -1))
             if r_ch != cur_ch:
@@ -5162,19 +5251,21 @@ class EbookReflowView(QWidget):
             _log.debug("toggle_bookmark store update skipped: %s", exc)
             added = False
 
-        self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(cur_ch))
-        self._sync_bookmark_button_state()
+        self._invalidate_bookmark_cache()
+        if self._effective_mode == "dual":
+            self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(cur_ch, use_cache=False))
+        self._sync_bookmark_button_state(use_cache=True)
         self._refresh_bookmarks_list()
         return added
 
-    def _sync_bookmark_button_state(self) -> None:
+    def _sync_bookmark_button_state(self, *, use_cache: bool = True) -> None:
         if not self._has_open_book():
             self.btn_bookmark.setChecked(False)
             return
         cur_ch = self._current_chapter_idx
         cur_off = self._current_char_offset()
         cur_pg = self.current_page_index
-        active = bool(self._find_matching_bookmark_id(cur_ch, cur_pg, cur_off))
+        active = bool(self._find_matching_bookmark_id(cur_ch, cur_pg, cur_off, use_cache=use_cache))
         self.btn_bookmark.setChecked(active)
 
     # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
@@ -5229,12 +5320,9 @@ class EbookReflowView(QWidget):
     def _refresh_bookmarks_list(self) -> None:
         self.bookmark_list.clear()
         if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
+            self._cached_book_bookmarks = []
             return
-        try:
-            rows = self._store.list_bookmarks(self._book_id) or []
-        except _STORE_ERRORS as exc:
-            _log.debug("refresh bookmarks list skipped: %s", exc)
-            rows = []
+        rows = self._all_book_bookmarks(force_refresh=True)
         for row in rows:
             bm_id = str(row.get("bookmark_id") or row.get("id") or "")
             ch_idx = int(row.get("chapter_index", 0) or 0)
@@ -5266,19 +5354,20 @@ class EbookReflowView(QWidget):
                 self._store.delete_bookmark(str(data[0]))
             except _STORE_ERRORS as exc:
                 _log.debug("delete_bookmark skipped: %s", exc)
+            self._invalidate_bookmark_cache()
             self._refresh_bookmarks_list()
-            self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(self._current_chapter_idx))
-            self._sync_bookmark_button_state()
+            if self._effective_mode == "dual":
+                self.spread_canvas.set_bookmarked_pages(
+                    self._chapter_bookmarked_pages(self._current_chapter_idx, use_cache=True)
+                )
+            self._sync_bookmark_button_state(use_cache=True)
 
     def _refresh_annotations_list(self) -> None:
         self.annotation_list.clear()
         if self._store is None or not self._book_id or not hasattr(self._store, "list_annotations"):
+            self._cached_book_annotations = []
             return
-        try:
-            items = self._store.list_annotations(self._book_id) or []
-        except _STORE_ERRORS as exc:
-            _log.debug("refresh annotations list skipped: %s", exc)
-            items = []
+        items = self._all_book_annotations(force_refresh=True)
         for ann in items:
             ann_id = str(getattr(ann, "annotation_id", "") or "")
             ch_idx = int(getattr(ann, "chapter_index", 0) or 0)
@@ -5310,6 +5399,7 @@ class EbookReflowView(QWidget):
                 self._store.delete_annotation(str(data[0]))
             except _STORE_ERRORS as exc:
                 _log.debug("delete_annotation skipped: %s", exc)
+            self._invalidate_annotation_cache()
             self._refresh_annotations_list()
             ch = self._loaded_chapters.get(self._current_chapter_idx)
             if ch is not None:
@@ -5377,6 +5467,7 @@ class EbookReflowView(QWidget):
         if not callable(dl_fn):
             return
 
+        book_gen = self._book_generation
         self.btn_cache_full.setEnabled(False)
         self._banner_level = "info"
         self._apply_loading_banner_style()
@@ -5385,12 +5476,25 @@ class EbookReflowView(QWidget):
         self.loading_banner.show()
 
         def _job(stop):
-            return dl_fn(max_workers=6, cancel=stop)
+            def _is_aborted() -> bool:
+                return bool(
+                    (callable(stop) and stop())
+                    or book_gen != self._book_generation
+                    or self._session is not session
+                )
 
-        def _on_done(result, error) -> None:
+            return dl_fn(max_workers=6, cancel=_is_aborted)
+
+        worker = FnWorker(_job, parent=None, abandon=True)
+
+        def _on_done(result, error, w: FnWorker = worker) -> None:
+            release(w)
             if not is_qt_valid(self):
                 return
-            self._cache_worker = None
+            if self._cache_worker is w:
+                self._cache_worker = None
+            if book_gen != self._book_generation or self._session is not session:
+                return
             self.btn_cache_full.setEnabled(True)
             if error:
                 self._banner_level = "error"
@@ -5405,7 +5509,6 @@ class EbookReflowView(QWidget):
             self._refresh_offline_badge(is_online=True)
             self._populate_toc_widget()
 
-        worker = FnWorker(_job, parent=None, abandon=True)
         worker.done.connect(_on_done, Qt.QueuedConnection)
         self._cache_worker = worker
         worker.start()
@@ -5576,7 +5679,10 @@ class EbookReflowView(QWidget):
             s_ratio = self._scroll_ratio
         else:
             pg_idx = self.current_page_index
-            full_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
+            if self._effective_mode == "dual":
+                full_len = len(self.spread_canvas.text_document().toPlainText())
+            else:
+                full_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
             s_ratio = max(0.0, min(1.0, float(cur_off) / float(full_len))) if full_len > 0 else 0.0
         try:
             save_fn(
@@ -5609,6 +5715,14 @@ class EbookReflowView(QWidget):
         self._book_generation += 1
         self._load_generation += 1
         self._render_generation += 1
+        if hasattr(self, "_resize_reflow_timer") and is_qt_valid(self._resize_reflow_timer):
+            self._resize_reflow_timer.stop()
+        self._resize_reflow_anchor = None
+        if hasattr(self, "spread_canvas") and is_qt_valid(self.spread_canvas):
+            if is_qt_valid(self.spread_canvas._resize_paginate_timer):
+                self.spread_canvas._resize_paginate_timer.stop()
+        self._invalidate_annotation_cache()
+        self._invalidate_bookmark_cache()
         self._cancel_prefetch_worker()
         self._cancel_chapter_worker()
         if self._cache_worker is not None:
@@ -5616,6 +5730,8 @@ class EbookReflowView(QWidget):
             disconnect_all(self._cache_worker.done)
             release(self._cache_worker)
             self._cache_worker = None
+        if hasattr(self, "btn_cache_full") and is_qt_valid(self.btn_cache_full):
+            self.btn_cache_full.setEnabled(True)
         if self._session is not None:
             close_fn = getattr(self._session, "close", None)
             if callable(close_fn):

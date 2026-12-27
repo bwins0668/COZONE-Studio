@@ -526,19 +526,13 @@ SELECT
     COALESCE(rp.zoom_factor, 1.0) AS zoom_factor,
     COALESCE(rp.reading_seconds, 0) AS reading_seconds,
     COALESCE(rp.updated_at, 0.0) AS progress_updated_at,
-    COALESCE(cc.cached_cnt, 0) AS cached_chapter_count,
+    COALESCE((SELECT COUNT(*) FROM book_chapters bc WHERE bc.book_id = b.book_id AND bc.cached_at > 0), 0) AS cached_chapter_count,
     COALESCE(bcs.state, '') AS cache_state,
     COALESCE(bcs.failed_json, '[]') AS cache_failed_json,
     COALESCE(bcs.total_count, 0) AS cache_total_count,
     COALESCE(bcs.last_error, '') AS cache_last_error
 FROM books b
 LEFT JOIN reading_progress rp ON rp.book_id = b.book_id
-LEFT JOIN (
-    SELECT book_id, COUNT(*) AS cached_cnt
-    FROM book_chapters
-    WHERE LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0
-    GROUP BY book_id
-) cc ON cc.book_id = b.book_id
 LEFT JOIN book_cache_state bcs ON bcs.book_id = b.book_id
 """
 
@@ -840,6 +834,24 @@ class EbookStore:
                     "CREATE INDEX IF NOT EXISTS idx_cache_entries_lru "
                     "ON cache_entries(pinned, last_accessed_at ASC)",
                 )
+                has_cached_idx = (
+                    _query_one(
+                        c,
+                        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_book_chapters_cached'",
+                    )
+                    is not None
+                )
+                if not has_cached_idx:
+                    _exec(
+                        c,
+                        "UPDATE book_chapters SET cached_at = 1.0 "
+                        "WHERE cached_at <= 0 AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                    )
+                    _exec(
+                        c,
+                        "CREATE INDEX IF NOT EXISTS idx_book_chapters_cached "
+                        "ON book_chapters(book_id, chapter_index, cached_at) WHERE cached_at > 0",
+                    )
 
         _retry_locked_op(conn, _create_tables)
 
@@ -1301,17 +1313,23 @@ class EbookStore:
                         level = excluded.level,
                         href = CASE WHEN excluded.href != ''
                                     THEN excluded.href ELSE book_chapters.href END,
-                        content_html = CASE WHEN excluded.content_html != ''
+                        content_html = CASE WHEN LENGTH(TRIM(excluded.content_html)) > 0
                                             THEN excluded.content_html ELSE book_chapters.content_html END,
-                        content_text = CASE WHEN excluded.content_text != ''
+                        content_text = CASE WHEN LENGTH(TRIM(excluded.content_text)) > 0
                                             THEN excluded.content_text ELSE book_chapters.content_text END,
                         word_count = CASE WHEN excluded.word_count > 0
                                           THEN excluded.word_count ELSE book_chapters.word_count END,
                         char_offset = excluded.char_offset,
                         source_url = CASE WHEN excluded.source_url != ''
                                           THEN excluded.source_url ELSE book_chapters.source_url END,
-                        cached_at = CASE WHEN excluded.cached_at > 0
-                                         THEN excluded.cached_at ELSE book_chapters.cached_at END
+                        cached_at = CASE
+                                        WHEN excluded.cached_at > 0 THEN excluded.cached_at
+                                        WHEN LENGTH(TRIM(book_chapters.content_text)) > 0
+                                             OR LENGTH(TRIM(book_chapters.content_html)) > 0
+                                             THEN CASE WHEN book_chapters.cached_at > 0
+                                                       THEN book_chapters.cached_at ELSE 1.0 END
+                                        ELSE 0.0
+                                    END
                     """,
                     rows_params,
                 )
@@ -1371,17 +1389,23 @@ class EbookStore:
                         level = excluded.level,
                         href = CASE WHEN excluded.href != ''
                                     THEN excluded.href ELSE book_chapters.href END,
-                        content_html = CASE WHEN excluded.content_html != ''
+                        content_html = CASE WHEN LENGTH(TRIM(excluded.content_html)) > 0
                                             THEN excluded.content_html ELSE book_chapters.content_html END,
-                        content_text = CASE WHEN excluded.content_text != ''
+                        content_text = CASE WHEN LENGTH(TRIM(excluded.content_text)) > 0
                                             THEN excluded.content_text ELSE book_chapters.content_text END,
                         word_count = CASE WHEN excluded.word_count > 0
                                           THEN excluded.word_count ELSE book_chapters.word_count END,
                         char_offset = excluded.char_offset,
                         source_url = CASE WHEN excluded.source_url != ''
                                           THEN excluded.source_url ELSE book_chapters.source_url END,
-                        cached_at = CASE WHEN excluded.cached_at > 0
-                                         THEN excluded.cached_at ELSE book_chapters.cached_at END
+                        cached_at = CASE
+                                        WHEN excluded.cached_at > 0 THEN excluded.cached_at
+                                        WHEN LENGTH(TRIM(book_chapters.content_text)) > 0
+                                             OR LENGTH(TRIM(book_chapters.content_html)) > 0
+                                             THEN CASE WHEN book_chapters.cached_at > 0
+                                                       THEN book_chapters.cached_at ELSE 1.0 END
+                                        ELSE 0.0
+                                    END
                     """,
                     (bid, *norm),
                 )
@@ -1453,7 +1477,7 @@ class EbookStore:
                 live_row = _query_one(
                     conn,
                     "SELECT COUNT(*) AS cnt FROM book_chapters "
-                    "WHERE book_id = ? AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                    "WHERE book_id = ? AND cached_at > 0",
                     (bid,),
                 )
                 live_cached = int(live_row["cnt"] or 0) if live_row is not None else 0
@@ -1525,7 +1549,7 @@ class EbookStore:
             ch_rows = _query_all(
                 conn,
                 "SELECT chapter_index FROM book_chapters "
-                "WHERE book_id = ? AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                "WHERE book_id = ? AND cached_at > 0",
                 (bid,),
             )
             cached_set = {int(r["chapter_index"]) for r in ch_rows}
@@ -1651,7 +1675,7 @@ class EbookStore:
             lambda conn: _query_all(
                 conn,
                 "SELECT chapter_index FROM book_chapters "
-                "WHERE book_id = ? AND (LENGTH(TRIM(content_text)) > 0 OR LENGTH(TRIM(content_html)) > 0)",
+                "WHERE book_id = ? AND cached_at > 0",
                 (bid,),
             )
         )
@@ -3228,6 +3252,41 @@ class EbookStore:
 
     # ------------------------------------------------------------------ lifecycle
 
+    def detach_for_hot_replace(self) -> bool:
+        """Release MMAP and SQLite file handles so ``self.db_path`` can be atomically replaced.
+
+        Leaves ``self._closed`` unchanged (``False``) so the next store operation transparently
+        reconnects to the replaced database file via :meth:`_ensure_conn_locked`.
+        """
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+            if conn is None:
+                return False
+            _sqlite_base.unregister_store_conn(conn)
+            try:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            try:
+                _exec(conn, "PRAGMA busy_timeout=0")
+            except sqlite3.Error:
+                pass
+            try:
+                _exec(conn, "PRAGMA mmap_size=0")
+            except sqlite3.Error:
+                pass
+            try:
+                _exec(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            return True
+
     def close(self) -> None:
         """Flush SQLite WAL and close the persistent connection deterministically."""
         with self._lock:
@@ -3274,11 +3333,56 @@ def shared_ebook_store() -> EbookStore:
         return store
 
 
+def detach_live_ebook_stores_for_path(target_path: Path | str | None = None) -> int:
+    """Detach live and shared ``EbookStore`` connections matching ``target_path`` (or all if None).
+
+    Acquires each store lock, clears ``PRAGMA mmap_size=0``, unregisters and closes the SQLite
+    handle without setting ``_closed = True``, allowing Windows ``os.replace`` hot-restore and
+    transparent auto-reconnection on next access.
+    """
+    target_key: str | None = None
+    target_dir_db_key: str | None = None
+    if target_path is not None:
+        p = Path(target_path)
+        target_key = _norm_path_key(p)
+        if p.name.lower() != EBOOK_DB_FILENAME.lower():
+            target_dir_db_key = _norm_path_key(p / EBOOK_DB_FILENAME)
+
+    with _SHARED_STORES_LOCK:
+        shared = list(_SHARED_EBOOK_STORES.values())
+    with _STORES_LOCK:
+        live = list(_LIVE_EBOOK_STORES)
+
+    detached = 0
+    seen: set[int] = set()
+    for st in (*shared, *live):
+        ident = id(st)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if target_key is not None:
+            st_db_key = _norm_path_key(st.db_path)
+            st_dir_key = _norm_path_key(st._dir)
+            if (
+                st_db_key != target_key
+                and st_dir_key != target_key
+                and (target_dir_db_key is None or st_db_key != target_dir_db_key)
+            ):
+                continue
+        try:
+            if st.detach_for_hot_replace():
+                detached += 1
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _log.debug("detach_for_hot_replace skipped for %s: %s", st.db_path, exc)
+    return detached
+
+
 __all__ = [
     "DEFAULT_CACHE_MAX_BYTES",
     "EBOOK_DB_FILENAME",
     "EbookStore",
     "SQLITE_BUSY_TIMEOUT_MS",
+    "detach_live_ebook_stores_for_path",
     "import_web_ebook_capsule",
     "shared_ebook_store",
 ]
