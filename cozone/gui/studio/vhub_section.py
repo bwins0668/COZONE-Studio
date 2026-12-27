@@ -14,6 +14,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import replace
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -201,8 +202,10 @@ class VhubSection(DbSectionPage):
         self._resolving_item: VhubVideoItem | None = None
         self._resolving_started_at: float = 0.0
         self._resolving_cross_site: bool = False
+        self._resolving_resume_ms: int = 0
         self._alt_target_item: VhubVideoItem | None = None
         self._alt_sources: list[VhubAlternateSource] = []
+        self._alt_resume_position_ms: int = 0
         self._alt_worker: FnWorker | None = None
         self._alt_cancel_ev: threading.Event | None = None
         self._alt_gen: int = 0
@@ -462,8 +465,9 @@ class VhubSection(DbSectionPage):
             state_lay.insertWidget(insert_idx + 2, self.alt_source_btn)
         root.addWidget(self.state)
 
-        self.alt_source_strip = VhubAltSourceStrip(self)
-        self.alt_source_strip.alternate_selected.connect(self._on_alternate_selected)
+        self.alt_source_strip = VhubAltSourceStrip(self, position_provider=self.current_position_ms)
+        self.alt_source_strip.alternate_selected_at.connect(self._on_alternate_selected)
+        self.alt_source_strip.alternate_selected.connect(self._on_alternate_selected_compat)
         self.alt_source_strip.dismissed.connect(self.clear_alternate_sources)
         root.addWidget(self.alt_source_strip)
 
@@ -3064,10 +3068,114 @@ class VhubSection(DbSectionPage):
         self._resolving_item = None
         self._resolving_started_at = 0.0
         self._resolving_cross_site = False
+        self._resolving_resume_ms = 0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if had_active and not silent:
             self.state.set("已取消流解析", retry=False)
+
+    def current_position_ms(self) -> int:
+        """Return the standalone player's active playback timestamp in milliseconds (0 if idle)."""
+        bridge = getattr(self, "player_bridge", None)
+        if bridge is None:
+            return 0
+        pos_fn = getattr(bridge, "current_position_ms", None)
+        if callable(pos_fn):
+            try:
+                pos = max(0, int(pos_fn() or 0))
+                if pos > 0:
+                    return pos
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub bridge current_position_ms ignored: %s", redact_log_text(str(exc)))
+        win = getattr(bridge, "player_window", None) or getattr(bridge, "_window", None)
+        if win is not None and _is_valid_qobject(win):
+            player = getattr(win, "player", None)
+            if player is not None and _is_valid_qobject(player):
+                for attr in ("current_position_ms", "last_valid_position_ms"):
+                    fn = getattr(player, attr, None)
+                    if callable(fn):
+                        try:
+                            pos = max(0, int(fn() or 0))
+                            if pos > 0:
+                                return pos
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("vhub player %s ignored: %s", attr, redact_log_text(str(exc)))
+            win_pos_fn = getattr(win, "_current_resume_pos_ms", None)
+            if callable(win_pos_fn):
+                try:
+                    pos = max(0, int(win_pos_fn() or 0))
+                    if pos > 0:
+                        return pos
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub window resume position ignored: %s", redact_log_text(str(exc)))
+            last_pos = getattr(win, "_last_pos_ms", 0)
+            try:
+                pos = max(0, int(last_pos or 0))
+                if pos > 0:
+                    return pos
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    @staticmethod
+    def _apply_bridge_resume_fallback(bridge: Any, position_ms: int) -> None:
+        pos_ms = max(0, int(position_ms or 0))
+        if pos_ms <= 0 or bridge is None:
+            return
+        win = getattr(bridge, "player_window", None) or getattr(bridge, "_window", None)
+        if win is None or not _is_valid_qobject(win):
+            return
+        try:
+            if hasattr(win, "_last_pos_ms"):
+                win._last_pos_ms = pos_ms
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub resume window _last_pos_ms ignored: %s", redact_log_text(str(exc)))
+        player = getattr(win, "player", None)
+        if player is not None and _is_valid_qobject(player):
+            try:
+                if hasattr(player, "_pending_seek_ms"):
+                    player._pending_seek_ms = pos_ms
+                if hasattr(player, "_last_valid_pos_ms"):
+                    player._last_valid_pos_ms = pos_ms
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub resume player pending seek ignored: %s", redact_log_text(str(exc)))
+        set_pos_fn = getattr(win, "_set_position", None)
+        if callable(set_pos_fn):
+            try:
+                set_pos_fn(pos_ms)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub resume window _set_position ignored: %s", redact_log_text(str(exc)))
+
+    def _play_stream_on_bridge(
+        self,
+        item: VhubVideoItem,
+        stream: Any,
+        *,
+        queue: Sequence[Any] = (),
+        resume_position_ms: int = 0,
+    ) -> bool:
+        bridge = self.player_bridge
+        if bridge is None:
+            return False
+        pos_ms = max(0, int(resume_position_ms or 0))
+        play_fn = bridge.play_stream
+        try:
+            params = inspect.signature(play_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {"queue": queue}
+        forwarded_kw = False
+        if has_varkw or "resume_position_ms" in params:
+            kwargs["resume_position_ms"] = pos_ms
+            forwarded_kw = True
+        elif "resume_ms" in params:
+            kwargs["resume_ms"] = pos_ms
+            forwarded_kw = True
+        started = bool(play_fn(item, stream, **kwargs))
+        if started and pos_ms > 0 and not forwarded_kw:
+            self._apply_bridge_resume_fallback(bridge, pos_ms)
+        return started
 
     # ------------------------------------------------------------------ cross-source quick line switcher
     def _cancel_alt_source_search(self) -> None:
@@ -3088,6 +3196,7 @@ class VhubSection(DbSectionPage):
         self._cancel_alt_source_search()
         self._alt_sources.clear()
         self._alt_target_item = None
+        self._alt_resume_position_ms = 0
         if hasattr(self, "alt_source_strip"):
             self.alt_source_strip.clear()
 
@@ -3095,14 +3204,22 @@ class VhubSection(DbSectionPage):
         self,
         item: VhubVideoItem | None,
         alternates: Sequence[VhubAlternateSource],
+        *,
+        resume_position_ms: int | None = None,
     ) -> None:
         """Populate the cross-source quick line switcher strip strictly in memory."""
         self._alt_target_item = item
         self._alt_sources = list(alternates or ())
+        pos_ms = (
+            max(0, int(resume_position_ms))
+            if resume_position_ms is not None
+            else (self.current_position_ms() or self._alt_resume_position_ms)
+        )
+        self._alt_resume_position_ms = pos_ms
         hint = ""
         if item is not None:
             hint = str(getattr(item, "code", "") or getattr(item, "title", "") or "").strip()
-        self.alt_source_strip.set_alternates(hint, self._alt_sources)
+        self.alt_source_strip.set_alternates(hint, self._alt_sources, resume_position_ms=pos_ms)
         self.alternate_sources_ready.emit(item, list(self._alt_sources))
 
     def find_alternate_sources_async(
@@ -3112,13 +3229,20 @@ class VhubSection(DbSectionPage):
         auto_switch: bool = False,
         max_sources: int = 12,
         max_results: int = 8,
+        resume_position_ms: int | None = None,
     ) -> int:
         """Concurrently discover healthy alternate portal mirrors matching ``item`` by code or title."""
         if self._db_section_shut or item is None:
             return self._alt_gen
+        captured_pos = (
+            max(0, int(resume_position_ms))
+            if resume_position_ms is not None
+            else (self.current_position_ms() or self._alt_resume_position_ms)
+        )
         self._cancel_alt_source_search()
         gen = self._alt_gen
         self._alt_target_item = item
+        self._alt_resume_position_ms = captured_pos
         cancel_ev = threading.Event()
         self._alt_cancel_ev = cancel_ev
         sources_snap = list(self._sources) if self._sources else None
@@ -3152,8 +3276,8 @@ class VhubSection(DbSectionPage):
             worker,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, g=gen, wk=worker, it=item, auto=auto_switch: self._on_alt_sources_done(
-                g, wk, it, auto, res, err
+            lambda res, err, g=gen, wk=worker, it=item, auto=auto_switch, pos=captured_pos: self._on_alt_sources_done(
+                g, wk, it, auto, res, err, resume_position_ms=pos
             ),
             Qt.QueuedConnection,
         )
@@ -3168,6 +3292,8 @@ class VhubSection(DbSectionPage):
         auto_switch: bool,
         result: Any,
         error: Any,
+        *,
+        resume_position_ms: int = 0,
     ) -> None:
         if self._alt_worker is worker:
             self._alt_worker = None
@@ -3181,7 +3307,8 @@ class VhubSection(DbSectionPage):
             self.state.set("查找备用源失败，可重试或手动换源", retry=self._has_visible_cards())
             return
         alts = list(result or ())
-        self.apply_alternate_sources(item, alts)
+        eff_pos = self.current_position_ms() or max(0, int(resume_position_ms or self._alt_resume_position_ms or 0))
+        self.apply_alternate_sources(item, alts, resume_position_ms=eff_pos)
         if not alts:
             self.state.show()
             self.state.set("未找到其他健康备用源", retry=self._has_visible_cards())
@@ -3189,30 +3316,56 @@ class VhubSection(DbSectionPage):
         self.state.show()
         self.state.set(f"已找到 {len(alts)} 个健康备用源，点击下方线路立即切换", retry=False)
         if auto_switch:
-            self.switch_to_alternate(alts[0])
+            self.switch_to_alternate(alts[0], resume_position_ms=eff_pos)
 
-    def switch_to_alternate(self, alt: VhubAlternateSource) -> bool:
-        """Immediately switch playback to the selected healthy alternate mirror."""
+    def switch_to_alternate(
+        self,
+        alt: VhubAlternateSource,
+        *,
+        resume_position_ms: int | None = None,
+    ) -> bool:
+        """Immediately switch playback to the selected healthy alternate mirror, keeping timestamp."""
         if self._db_section_shut or alt is None or getattr(alt, "item", None) is None:
             return False
         self.stop_hover_preview()
+        pos_ms = (
+            max(0, int(resume_position_ms))
+            if resume_position_ms is not None
+            else (self.current_position_ms() or self._alt_resume_position_ms)
+        )
         alt_item = alt.item
         stitle = str(getattr(alt, "site_title", "") or getattr(alt, "site_key", "") or "备用源").strip()
         self.state.show()
         self.state.set(f"已切换备用源：{stitle}", retry=False)
-        self._resolve_and_play(alt_item, bypass_cache=True, allow_cross_site=True)
+        self._resolve_and_play(
+            alt_item,
+            bypass_cache=True,
+            allow_cross_site=True,
+            resume_position_ms=pos_ms,
+        )
         return True
 
-    def _on_alternate_selected(self, alt: Any) -> None:
+    def _on_alternate_selected(self, alt: Any, resume_position_ms: int | None = None) -> None:
         if isinstance(alt, VhubAlternateSource) or getattr(alt, "item", None) is not None:
-            self.switch_to_alternate(alt)
+            pos_ms = (
+                max(0, int(resume_position_ms))
+                if resume_position_ms is not None
+                else self.alt_source_strip.current_position_ms()
+            )
+            self.switch_to_alternate(alt, resume_position_ms=pos_ms)
+
+    def _on_alternate_selected_compat(self, alt: Any) -> None:
+        if getattr(self.alt_source_strip, "_emitting_from_pill", False):
+            return
+        self._on_alternate_selected(alt, self.alt_source_strip.current_position_ms())
 
     def _on_alt_source_btn_clicked(self) -> None:
+        pos_ms = self.current_position_ms() or self._alt_resume_position_ms
         target = self._alt_target_item or self._resolving_item
         if target is None and self.card_model.rowCount() > 0:
             target = self.card_model.item_at(0)
         if target is not None:
-            self.find_alternate_sources_async(target, auto_switch=False)
+            self.find_alternate_sources_async(target, auto_switch=False, resume_position_ms=pos_ms)
         else:
             self.switch_to_fastest_maccms()
 
@@ -3223,7 +3376,9 @@ class VhubSection(DbSectionPage):
         bypass_cache: bool = False,
         bypass_local_cache: bool = False,
         allow_cross_site: bool = False,
+        resume_position_ms: int = 0,
     ) -> None:
+        resume_ms = max(0, int(resume_position_ms or 0))
         self.stop_hover_preview()
         self._cancel_hover_preresolve()
         self._cancel_stream_resolve(silent=True)
@@ -3240,17 +3395,22 @@ class VhubSection(DbSectionPage):
             if cur_key and not item_site:
                 try:
                     item = replace(item, site_key=cur_key)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub item site_key fill skipped: %s", redact_log_text(str(exc)))
         if not bypass_local_cache:
             local_path = self._find_cached_path_for_item(item)
             if local_path is not None and local_path.is_file():
-                if self._play_local_cached_item(item, local_path):
+                if self._play_local_cached_item(item, local_path, resume_position_ms=resume_ms):
                     return
         if not bypass_cache:
             cached = self._get_cached_stream(item)
             if cached is not None:
-                started = self.player_bridge.play_stream(item, cached, queue=self.card_model.items())
+                started = self._play_stream_on_bridge(
+                    item,
+                    cached,
+                    queue=self.card_model.items(),
+                    resume_position_ms=resume_ms,
+                )
                 if started:
                     short_title = (item.title or item.code or item.video_id)[:36]
                     self.state.show()
@@ -3272,6 +3432,7 @@ class VhubSection(DbSectionPage):
             and not webengine_available()
         ):
             self._alt_target_item = item
+            self._alt_resume_position_ms = max(resume_ms, self.current_position_ms())
             if self._has_visible_cards():
                 self.alt_source_btn.show()
             self.state.set("当前 Lite 构建无法解析该动态站点流，请切换直连源", retry=False)
@@ -3280,8 +3441,9 @@ class VhubSection(DbSectionPage):
         self._resolving_item = item
         self._resolving_started_at = time.monotonic()
         self._resolving_cross_site = bool(allow_cross_site)
-        self._retry_action = lambda it=item, cs=allow_cross_site: self._resolve_and_play(
-            it, bypass_cache=True, allow_cross_site=cs
+        self._resolving_resume_ms = resume_ms
+        self._retry_action = lambda it=item, cs=allow_cross_site, pos=resume_ms: self._resolve_and_play(
+            it, bypass_cache=True, allow_cross_site=cs, resume_position_ms=pos
         )
         self.card_model.set_resolving_url(item.url)
         self.card_view.sync_animation_state()
@@ -3308,9 +3470,11 @@ class VhubSection(DbSectionPage):
         self._stream_req_id = ""
         item = self._resolving_item
         was_cross_site = self._resolving_cross_site
+        resume_ms = self._resolving_resume_ms
         self._resolving_item = None
         self._resolving_started_at = 0.0
         self._resolving_cross_site = False
+        self._resolving_resume_ms = 0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if (
@@ -3325,7 +3489,12 @@ class VhubSection(DbSectionPage):
             self.state.set("未解析到可播放的媒体流", retry=self._has_visible_cards())
             return
 
-        started = self.player_bridge.play_stream(item, stream, queue=self.card_model.items())
+        started = self._play_stream_on_bridge(
+            item,
+            stream,
+            queue=self.card_model.items(),
+            resume_position_ms=resume_ms,
+        )
         if started:
             self._put_cached_stream(item, stream)
             short_title = (item.title or item.code or item.video_id)[:36]
@@ -3338,8 +3507,13 @@ class VhubSection(DbSectionPage):
             return
         self._stream_req_id = ""
         item = self._resolving_item
+        was_cross_site = self._resolving_cross_site
+        saved_resume = max(self._resolving_resume_ms, self.current_position_ms())
         self._resolving_item = None
         self._resolving_started_at = 0.0
+        self._resolving_cross_site = False
+        self._resolving_resume_ms = 0
+        self._alt_resume_position_ms = saved_resume
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
 
@@ -3354,7 +3528,11 @@ class VhubSection(DbSectionPage):
                 or self._query.strip()
                 or str(getattr(item, "title", "") or "").strip()
             )
-            self._pending_challenge_retry = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+            self._pending_challenge_retry = (
+                lambda it=item, cs=was_cross_site, pos=saved_resume: self._resolve_and_play(
+                    it, bypass_cache=True, allow_cross_site=cs, resume_position_ms=pos
+                )
+            )
             self._retry_action = self._pending_challenge_retry
         else:
             raw_kw = (self._query or extract_av_code(self._pending_challenge_url)).strip()
@@ -3373,7 +3551,6 @@ class VhubSection(DbSectionPage):
             self.verify_btn.hide()
             self.fast_direct_btn.hide()
             self.alt_source_btn.hide()
-            self.alt_source_btn.hide()
             self.state.set("播放前需完成站点验证，通过后自动继续", retry=False)
             self.state.hide()
         site_title = self._site_title_for(getattr(item, "site_key", "")) if item is not None else ""
@@ -3384,14 +3561,20 @@ class VhubSection(DbSectionPage):
             return
         self._stream_req_id = ""
         item = self._resolving_item
+        was_cross_site = self._resolving_cross_site
+        saved_resume = max(self._resolving_resume_ms, self.current_position_ms())
         self._resolving_item = None
         self._resolving_started_at = 0.0
         self._resolving_cross_site = False
+        self._resolving_resume_ms = 0
+        self._alt_resume_position_ms = saved_resume
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if item is not None:
             self._alt_target_item = item
-            self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+            self._retry_action = lambda it=item, cs=was_cross_site, pos=saved_resume: self._resolve_and_play(
+                it, bypass_cache=True, allow_cross_site=cs, resume_position_ms=pos
+            )
         msg = str(error_text or "媒体流解析失败")
         if self._has_visible_cards() and item is not None:
             self.alt_source_btn.show()
@@ -3430,7 +3613,7 @@ class VhubSection(DbSectionPage):
         if not site_title:
             entry = self._current_entry()
             site_title = str(getattr(entry, "title", "") or self._current_key)
-        if self._gate_dialog is None:
+        if self._gate_dialog is None or not _is_valid_qobject(self._gate_dialog):
             dlg = VhubGateDialog(
                 "",
                 kind=kind,
@@ -3482,7 +3665,7 @@ class VhubSection(DbSectionPage):
 
     # ------------------------------------------------------------------ source management drawer
     def open_source_drawer(self) -> VhubSourceDrawer:
-        if self._source_drawer is None:
+        if self._source_drawer is None or not _is_valid_qobject(self._source_drawer):
             drawer = VhubSourceDrawer(self)
             drawer.sources_changed.connect(self._on_sources_changed)
             drawer.latency_updated.connect(self.source_bar.set_latency)
@@ -3772,20 +3955,35 @@ class VhubSection(DbSectionPage):
             self.state.set("未加入新的缓存任务", retry=False)
         self.refresh_cache_badges()
 
-    def _play_local_cached_item(self, item: VhubVideoItem, local_path: Path) -> bool:
+    def _play_local_cached_item(
+        self,
+        item: VhubVideoItem,
+        local_path: Path,
+        *,
+        resume_position_ms: int = 0,
+    ) -> bool:
         if self._db_section_shut or item is None or not local_path.is_file():
             return False
         play_local = getattr(self.player_bridge, "play_local_file", None)
         started = False
+        pos_ms = max(0, int(resume_position_ms or 0))
         if callable(play_local):
-            started = bool(
-                play_local(
-                    item,
-                    local_path,
-                    queue=self.card_model.items(),
-                    section_key=KEY,
-                )
-            )
+            try:
+                params = inspect.signature(play_local).parameters
+            except (TypeError, ValueError):
+                params = {}
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs: dict[str, Any] = {"queue": self.card_model.items(), "section_key": KEY}
+            forwarded_kw = False
+            if has_varkw or "resume_position_ms" in params:
+                kwargs["resume_position_ms"] = pos_ms
+                forwarded_kw = True
+            elif "resume_ms" in params:
+                kwargs["resume_ms"] = pos_ms
+                forwarded_kw = True
+            started = bool(play_local(item, local_path, **kwargs))
+            if started and pos_ms > 0 and not forwarded_kw:
+                self._apply_bridge_resume_fallback(self.player_bridge, pos_ms)
         if started:
             short_title = (
                 str(getattr(item, "title", "") or getattr(item, "code", "") or getattr(item, "video_id", ""))[:36]
