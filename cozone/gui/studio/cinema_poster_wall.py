@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 import re
@@ -15,6 +15,7 @@ from PySide6.QtCore import (
     QAbstractListModel,
     QModelIndex,
     QPersistentModelIndex,
+    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -26,6 +27,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QImage,
     QLinearGradient,
     QPainter,
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListView,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -440,6 +443,22 @@ def is_valid_cover_image_bytes(raw_bytes: bytes) -> bool:
     return False
 
 
+_PALETTE_MEMO: tuple[str, str, dict[str, QColor]] | None = None
+
+
+def _cached_poster_wall_palette(theme_name: str | None = None) -> dict[str, QColor]:
+    """O(1) memoized lookup for the active theme's poster-wall palette (zero WCAG loops in paint)."""
+    global _PALETTE_MEMO
+    th = str(theme_name or studio_theme.name or "obsidian")
+    acc = studio_theme.accent_key if th == studio_theme.name else "cobalt"
+    cached = _PALETTE_MEMO
+    if cached is not None and cached[0] == th and cached[1] == acc:
+        return cached[2]
+    pal = resolve_poster_wall_palette(th)
+    _PALETTE_MEMO = (th, acc, pal)
+    return pal
+
+
 def _paint_console_hover(
     painter: QPainter,
     rect: QRectF,
@@ -449,6 +468,7 @@ def _paint_console_hover(
     pressed: bool = False,
     focused: bool = False,
     radius: float = 12.0,
+    palette: dict[str, QColor] | None = None,
 ) -> None:
     """Delegate to motion.paint_console_hover when available, else render matching 1.5px specular rim + 6% sheen."""
     fn = _motion_paint_console_hover
@@ -477,7 +497,7 @@ def _paint_console_hover(
     path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
     # 6% alpha cursor-tracking radial spotlight sheen inside card
-    pal = resolve_poster_wall_palette()
+    pal = palette if palette is not None else _cached_poster_wall_palette()
     if t > 0.01:
         painter.save()
         painter.setClipPath(path)
@@ -1055,26 +1075,175 @@ class _PosterCache(BoundedImageDiskCache):
         return _scale_crop_qimage(img, tw, th)
 
 
+_REMARKS_RATING_RE = re.compile(
+    r"(?:豆瓣|★|⭐|☆|评分|評分|BGM)\s*([1-9](?:\.\d{1,2})?|10(?:\.0{1,2})?)(?![\d.])",
+    re.I,
+)
+_MAX_DELEGATE_META_CACHE = 4096
+_MAX_TEXT_METRICS_CACHE = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class _PosterPaintMeta:
+    """Pre-resolved O(1) display metadata read directly by ``_CinemaPosterDelegate.paint()``."""
+
+    rating: str = ""
+    rating_text: str = ""
+    is_high_rating: bool = False
+    badge_text: str = ""
+    badge_short: str = ""
+    bottom_tag: str = ""
+    subtitle: str = ""
+    placeholder_title: str = ""
+    title_key: str = ""
+    playable_has_routes: bool = False
+
+
+def _extract_remarks_rating_fast(remarks: str) -> str:
+    raw = str(remarks or "").strip()
+    if not raw:
+        return ""
+    m = _REMARKS_RATING_RE.search(raw)
+    if not m:
+        return ""
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return ""
+    if not (0.0 < val <= 10.0):
+        return ""
+    return f"{val:.1f}"
+
+
+def build_poster_paint_meta(
+    it: CinemaItem,
+    *,
+    rating: str | None = None,
+    rating_resolver: Callable[[CinemaItem], str] | None = None,
+) -> _PosterPaintMeta:
+    """Pre-resolve all badge, tag, subtitle, and rating display fields once at model ingestion time."""
+    if rating is not None:
+        rating_val = str(rating or "").strip()
+    else:
+        direct = str(getattr(it, "rating", "") or "").strip()
+        if direct:
+            rating_val = direct
+        elif callable(rating_resolver):
+            try:
+                rating_val = str(rating_resolver(it) or "").strip()
+            except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                _log.debug("model rating_resolver failed for %s: %s", it.key, exc)
+                rating_val = ""
+        else:
+            rating_val = _extract_remarks_rating_fast(it.remarks)
+
+    is_high = False
+    if rating_val:
+        try:
+            is_high = float(rating_val) >= 8.0
+        except ValueError:
+            is_high = False
+
+    badge_txt = format_poster_route_badge(it)
+    playable_routes = bool(it.playable and it.routes)
+    if playable_routes:
+        badge_short = badge_txt.split(" · ", 1)[0] if "源 · " in badge_txt else f"{len(it.routes)}条线路"
+    else:
+        badge_short = badge_txt
+
+    bottom_tag = format_poster_bottom_tag(it, badge_txt)
+    sub_bits = [b for b in (it.remarks, it.area) if b]
+    sub_txt = " · ".join(sub_bits) or it.source_name
+    title_key = make_item_key(it.title, "") if it.title else ""
+
+    return _PosterPaintMeta(
+        rating=rating_val,
+        rating_text=f"★ {rating_val}" if rating_val else "",
+        is_high_rating=is_high,
+        badge_text=badge_txt,
+        badge_short=badge_short,
+        bottom_tag=bottom_tag,
+        subtitle=sub_txt,
+        placeholder_title=it.title[:28],
+        title_key=title_key,
+        playable_has_routes=playable_routes,
+    )
+
+
 class _CinemaGridModel(QAbstractListModel):
     """Virtualized list model backing the Cinema poster wall (supports skeleton, streaming & append)."""
 
     ITEM_ROLE = Qt.UserRole + 1
+    META_ROLE = Qt.UserRole + 2
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        rating_resolver: Callable[[CinemaItem], str] | None = None,
+        rating_cache: dict[str, str] | None = None,
+    ):
         super().__init__(parent)
         self._items: list[CinemaItem] = []
+        self._meta: list[_PosterPaintMeta | None] = []
+        self._rating_resolver = rating_resolver
+        self._rating_cache: dict[str, str] = rating_cache if isinstance(rating_cache, dict) else {}
+
+    def _build_meta(self, it: CinemaItem) -> _PosterPaintMeta | None:
+        if it.key == "__skeleton__":
+            return None
+        cached_r: str | None = None
+        if self._rating_cache:
+            hit = self._rating_cache.get(it.key)
+            if hit:
+                cached_r = hit
+            elif it.title:
+                hit_t = self._rating_cache.get(it.title)
+                if hit_t:
+                    cached_r = hit_t
+        return build_poster_paint_meta(it, rating=cached_r, rating_resolver=self._rating_resolver)
+
+    def set_rating_cache(self, rating_cache: dict[str, str] | None) -> None:
+        """Bind or replace the O(1) pre-resolved rating dictionary for newly ingested items."""
+        self._rating_cache = rating_cache if isinstance(rating_cache, dict) else {}
+
+    def apply_resolved_ratings(self, ratings: dict[str, str]) -> list[QModelIndex]:
+        """Patch pre-resolved ratings into model metadata in-place without resetting the model."""
+        if not ratings or not self._items:
+            return []
+        self._rating_cache.update(ratings)
+        changed: list[QModelIndex] = []
+        for row, it in enumerate(self._items):
+            if it.key == "__skeleton__":
+                continue
+            new_r = ratings.get(it.key) or (ratings.get(it.title) if it.title else None)
+            if not new_r:
+                continue
+            r_clean = str(new_r).strip()
+            cur_meta = self._meta[row] if row < len(self._meta) else None
+            if cur_meta is not None and cur_meta.rating == r_clean:
+                continue
+            self._meta[row] = build_poster_paint_meta(it, rating=r_clean, rating_resolver=self._rating_resolver)
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [self.META_ROLE])
+            changed.append(idx)
+        return changed
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._items)
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):  # noqa: N802
-        if not index.isValid() or not (0 <= index.row() < len(self._items)):
+        if not index.isValid():
             return None
-        it = self._items[index.row()]
-        if role == Qt.DisplayRole:
-            return it.title
+        row = index.row()
+        if not (0 <= row < len(self._items)):
+            return None
         if role == self.ITEM_ROLE:
-            return it
+            return self._items[row]
+        if role == self.META_ROLE:
+            return self._meta[row] if row < len(self._meta) else None
+        if role == Qt.DisplayRole:
+            return self._items[row].title
         return None
 
     def all_items(self) -> list[CinemaItem]:
@@ -1082,7 +1251,9 @@ class _CinemaGridModel(QAbstractListModel):
 
     def set_items(self, items: list[CinemaItem]) -> None:
         self.beginResetModel()
-        self._items = list(items)
+        new_items = list(items)
+        self._items = new_items
+        self._meta = [self._build_meta(it) for it in new_items]
         self.endResetModel()
 
     def skeleton_count(self) -> int:
@@ -1100,7 +1271,10 @@ class _CinemaGridModel(QAbstractListModel):
             CinemaItem(key="__skeleton__", title="", source_id="__skeleton__", source_name="")
             for _ in range(n)
         ]
-        self.set_items(skels)
+        self.beginResetModel()
+        self._items = skels
+        self._meta = [None] * n
+        self.endResetModel()
 
     def append_item(self, item: CinemaItem) -> None:
         if item.key == "__skeleton__":
@@ -1128,6 +1302,7 @@ class _CinemaGridModel(QAbstractListModel):
         for r0, r1 in reversed(ranges):
             self.beginRemoveRows(QModelIndex(), r0, r1)
             del self._items[r0 : r1 + 1]
+            del self._meta[r0 : r1 + 1]
             self.endRemoveRows()
         return len(skel_rows)
 
@@ -1197,6 +1372,7 @@ class _CinemaGridModel(QAbstractListModel):
                 )
                 if changed:
                     self._items[existing_row] = merged
+                    self._meta[existing_row] = self._build_meta(merged)
                     updated_rows.add(existing_row)
                     if aggregate_by_identity:
                         new_gk = cinema_search_group_key(merged)
@@ -1239,7 +1415,9 @@ class _CinemaGridModel(QAbstractListModel):
                 if it_idx >= len(fresh):
                     break
                 if cur.key == "__skeleton__":
-                    self._items[row] = fresh[it_idx]
+                    new_it = fresh[it_idx]
+                    self._items[row] = new_it
+                    self._meta[row] = self._build_meta(new_it)
                     if first_replaced < 0:
                         first_replaced = row
                     last_replaced = row
@@ -1249,9 +1427,11 @@ class _CinemaGridModel(QAbstractListModel):
 
             tail = fresh[it_idx:]
             if tail:
+                tail_meta = [self._build_meta(it) for it in tail]
                 start = len(self._items)
                 self.beginInsertRows(QModelIndex(), start, start + len(tail) - 1)
                 self._items.extend(tail)
+                self._meta.extend(tail_meta)
                 self.endInsertRows()
 
         if trim_skeletons:
@@ -1309,7 +1489,7 @@ class _CinemaGridModel(QAbstractListModel):
 
 
 class _CinemaPosterDelegate(QStyledItemDelegate):
-    """60fps zero-scale custom painter for Cinema poster cards + Douban rating badges & Console Hover."""
+    """60fps zero-SQLite, zero-lock, zero-regex custom painter for Cinema poster cards."""
 
     def __init__(
         self,
@@ -1320,6 +1500,9 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         *,
         rating_lookup_fn=None,
         progress_lookup_fn=None,
+        rating_cache: dict[str, str] | None = None,
+        meta_cache: dict[str, dict[str, object]] | None = None,
+        progress_cache: dict[str, tuple[str, int]] | None = None,
     ):
         super().__init__(parent)
         self._cache = cache
@@ -1327,15 +1510,71 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         self._watchlist_keys = watchlist_keys_fn
         self._rating_lookup = rating_lookup_fn
         self._progress_lookup = progress_lookup_fn
+        self._progress_owner = getattr(progress_lookup_fn, "__self__", None)
+        self._rating_cache: dict[str, str] = rating_cache if isinstance(rating_cache, dict) else {}
+        self._meta_cache: dict[str, dict[str, object]] = meta_cache if isinstance(meta_cache, dict) else {}
+        self._progress_cache: dict[str, tuple[str, int]] | None = (
+            progress_cache if isinstance(progress_cache, dict) else None
+        )
+        self._rating_fmt_cache: dict[str, tuple[str, bool]] = {}
+        self._resume_fmt_cache: dict[tuple[str, int, int], tuple[str, int]] = {}
+        self._fallback_meta_cache: dict[str, _PosterPaintMeta] = {}
         self._hover_pos: QPointF | None = None
         self._forced_hover_row: int = -1
         self._shimmer_phase: float = -0.35
         self._shimmer_enabled: bool = False
-        self._palette_cache: tuple[str, str, dict[str, QColor]] | None = None
+        self._palette_cache: tuple[str, str, dict[str, QColor], dict[str, QPen]] | None = None
+        self._font_cache: tuple[
+            str, float, QFont, QFont, QFont, QFont, QFontMetrics, QFontMetrics, QFontMetrics, int, int
+        ] | None = None
+        self._text_w_cache: dict[tuple[str, float, int, str], int] = {}
+        self._elide_cache: dict[tuple[str, float, int, str, int, int], str] = {}
         _bind_theme_changed(self, "apply_theme")
+
+    def set_rating_cache(self, cache: dict[str, str] | None) -> None:
+        """Inject or replace an O(1) in-memory ``item_key/title -> rating`` dict read during ``paint()``."""
+        self._rating_cache = cache if isinstance(cache, dict) else {}
+
+    def set_meta_cache(self, cache: dict[str, dict[str, object]] | None) -> None:
+        """Inject or replace an O(1) in-memory ``item_key/title -> meta dict`` read during ``paint()``."""
+        self._meta_cache = cache if isinstance(cache, dict) else {}
+
+    def set_progress_cache(self, cache: dict[str, tuple[str, int]] | None) -> None:
+        """Inject or replace an O(1) in-memory ``item_key -> (label, pct)`` dict read during ``paint()``."""
+        self._progress_cache = cache if isinstance(cache, dict) else None
+
+    def put_rating(self, key: str, rating: str) -> None:
+        """Store a single pre-resolved rating into the O(1) delegate cache."""
+        k = str(key or "").strip()
+        if k:
+            self._rating_cache[k] = str(rating or "").strip()
+
+    def prefetch_ratings(self, items: Sequence[CinemaItem]) -> int:
+        """Optional off-paint batch pre-resolver that populates ``_rating_cache`` via ``rating_lookup_fn``."""
+        fn = self._rating_lookup
+        if not callable(fn) or not items:
+            return 0
+        populated = 0
+        for it in items:
+            if it is None or it.key == "__skeleton__" or not it.key:
+                continue
+            if it.key in self._rating_cache:
+                continue
+            try:
+                got = str(fn(it) or "").strip()
+            except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                _log.debug("prefetch rating failed for %s: %s", it.key, exc)
+                continue
+            if got:
+                self._rating_cache[it.key] = got
+                populated += 1
+        return populated
 
     def apply_theme(self) -> None:
         self._palette_cache = None
+        self._font_cache = None
+        self._text_w_cache.clear()
+        self._elide_cache.clear()
         parent = self.parent()
         if parent is not None and hasattr(parent, "viewport"):
             try:
@@ -1350,15 +1589,93 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             except RuntimeError:
                 pass
 
-    def _palette(self) -> dict[str, QColor]:
+    def _palette_and_pens(self) -> tuple[dict[str, QColor], dict[str, QPen]]:
         th = studio_theme.name
         acc = studio_theme.accent_key
         cached = self._palette_cache
         if cached is not None and cached[0] == th and cached[1] == acc:
-            return cached[2]
-        pal = resolve_poster_wall_palette(th)
-        self._palette_cache = (th, acc, pal)
-        return pal
+            return cached[2], cached[3]
+        pal = _cached_poster_wall_palette(th)
+        is_dark = th in DARK_THEMES
+        poster_rim_col = _with_alpha(
+            pal["console_rim"] if is_dark else pal["border_strong"],
+            30 if is_dark else 160,
+        )
+        pens = {
+            "badge_border": QPen(pal["badge_border"], 0.8),
+            "resume_border": QPen(pal["resume_border"], 0.8),
+            "tag_border": QPen(pal["tag_border"], 0.8),
+            "play_ring": QPen(pal["play_ring"], 1.5),
+            "poster_rim": QPen(poster_rim_col, 1.0),
+            "skel_edge": QPen(pal["border"], 1.0),
+        }
+        self._palette_cache = (th, acc, pal, pens)
+        return pal, pens
+
+    def _palette(self) -> dict[str, QColor]:
+        return self._palette_and_pens()[0]
+
+    def _fonts_and_metrics(
+        self, base_font: QFont
+    ) -> tuple[str, float, QFont, QFont, QFont, QFont, QFontMetrics, QFontMetrics, QFontMetrics, int, int]:
+        fam = base_font.family()
+        pts = float(base_font.pointSizeF())
+        cached = self._font_cache
+        if cached is not None and cached[0] == fam and cached[1] == pts:
+            return cached
+        f_ph = QFont(base_font)
+        f_ph.setPointSizeF(9.5)
+        f_ph.setBold(True)
+        f_small = QFont(base_font)
+        f_small.setPointSizeF(7.8)
+        f_small.setBold(True)
+        f_title = QFont(base_font)
+        f_title.setPointSizeF(9.5)
+        f_title.setWeight(QFont.Weight.DemiBold)
+        f_sub = QFont(base_font)
+        f_sub.setPointSizeF(8.2)
+        f_sub.setBold(False)
+        fm_small = QFontMetrics(f_small)
+        fm_title = QFontMetrics(f_title)
+        fm_sub = QFontMetrics(f_sub)
+        pill_h = max(20, fm_small.height() + 4)
+        res_h = max(18, fm_small.height() + 2)
+        bundle = (fam, pts, f_ph, f_small, f_title, f_sub, fm_small, fm_title, fm_sub, pill_h, res_h)
+        self._font_cache = bundle
+        self._text_w_cache.clear()
+        self._elide_cache.clear()
+        return bundle
+
+    def _measure_text_w(self, fam: str, pts: float, slot: int, fm: QFontMetrics, text: str) -> int:
+        key = (fam, pts, slot, text)
+        got = self._text_w_cache.get(key)
+        if got is not None:
+            return got
+        if len(self._text_w_cache) >= _MAX_TEXT_METRICS_CACHE:
+            self._text_w_cache.clear()
+        w = fm.horizontalAdvance(text)
+        self._text_w_cache[key] = w
+        return w
+
+    def _elide_cached(
+        self,
+        fam: str,
+        pts: float,
+        slot: int,
+        fm: QFontMetrics,
+        text: str,
+        mode: Qt.TextElideMode,
+        avail_w: int,
+    ) -> str:
+        key = (fam, pts, slot, text, int(mode.value) if hasattr(mode, "value") else int(mode), avail_w)
+        got = self._elide_cache.get(key)
+        if got is not None:
+            return got
+        if len(self._elide_cache) >= _MAX_TEXT_METRICS_CACHE:
+            self._elide_cache.clear()
+        elided = fm.elidedText(text, mode, avail_w)
+        self._elide_cache[key] = elided
+        return elided
 
     def set_hover_pos(self, pos: QPointF | None) -> None:
         self._hover_pos = pos
@@ -1378,20 +1695,86 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         self._shimmer_phase = float(phase)
         self._shimmer_enabled = bool(animate)
 
-    def _resolve_rating(self, it: CinemaItem) -> str:
-        direct = str(getattr(it, "rating", "") or "").strip()
+    def _resolve_rating(self, it: CinemaItem, meta: _PosterPaintMeta | None = None) -> str:
+        """Pure <1us O(1) in-memory rating lookup (ZERO SQLite, ZERO locks, ZERO regex)."""
+        rc = self._rating_cache
+        if rc:
+            hit = rc.get(it.key)
+            if hit:
+                return hit
+            if it.title:
+                hit_t = rc.get(it.title)
+                if hit_t:
+                    return hit_t
+        mc = self._meta_cache
+        if mc:
+            entry = mc.get(it.key)
+            if entry is None and it.title:
+                entry = mc.get(it.title)
+            if isinstance(entry, dict):
+                r = entry.get("rating")
+                if r:
+                    return str(r).strip()
+        if meta is not None and meta.rating:
+            return meta.rating
+        direct = getattr(it, "rating", "")
         if direct:
-            return direct
-        if callable(self._rating_lookup):
-            try:
-                got = str(self._rating_lookup(it) or "").strip()
-                if got:
-                    return got
-            except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
-                _log.debug("rating lookup failed for %s: %s", it.key, exc)
-        return resolve_rating_badge(it.title, remarks=it.remarks)
+            return str(direct).strip()
+        return ""
 
-    def _resolve_progress(self, it: CinemaItem) -> tuple[str, int]:
+    def _format_rating_cached(self, rating_val: str) -> tuple[str, bool]:
+        got = self._rating_fmt_cache.get(rating_val)
+        if got is not None:
+            return got
+        try:
+            is_high = float(rating_val) >= 8.0
+        except ValueError:
+            is_high = False
+        pair = (f"★ {rating_val}", is_high)
+        if len(self._rating_fmt_cache) >= 512:
+            self._rating_fmt_cache.clear()
+        self._rating_fmt_cache[rating_val] = pair
+        return pair
+
+    def _format_resume_cached(self, episode_name: str, position_ms: int, duration_ms: int) -> tuple[str, int]:
+        rk = (episode_name, position_ms, duration_ms)
+        got = self._resume_fmt_cache.get(rk)
+        if got is not None:
+            return got
+        res = format_resume_badge(episode_name, position_ms, duration_ms)
+        if len(self._resume_fmt_cache) >= 512:
+            self._resume_fmt_cache.clear()
+        self._resume_fmt_cache[rk] = res
+        return res
+
+    def _resolve_progress(self, it: CinemaItem, meta: _PosterPaintMeta | None = None) -> tuple[str, int]:
+        """Pure O(1) in-memory resume progress lookup (zero regex, zero SQLite, zero locks)."""
+        pc = self._progress_cache
+        if pc is not None:
+            hit = pc.get(it.key)
+            if hit is not None:
+                lbl = str(hit[0] or "").strip()
+                pct = max(0, min(100, int(hit[1] or 0)))
+                return (lbl, pct) if (lbl and pct > 0) else ("", 0)
+            return "", 0
+
+        owner = self._progress_owner
+        if owner is not None:
+            by_key = getattr(owner, "_history_by_key", None)
+            if isinstance(by_key, dict):
+                entry = by_key.get(it.key)
+                if entry is None and meta is not None and meta.title_key:
+                    by_title = getattr(owner, "_history_by_title_key", None)
+                    if isinstance(by_title, dict) and by_title:
+                        entry = by_title.get(meta.title_key)
+                if entry is None:
+                    return "", 0
+                return self._format_resume_cached(
+                    str(getattr(entry, "episode_name", "") or ""),
+                    int(getattr(entry, "position_ms", 0) or 0),
+                    int(getattr(entry, "duration_ms", 0) or 0),
+                )
+
         if not callable(self._progress_lookup):
             return "", 0
         try:
@@ -1406,16 +1789,49 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             pct = max(0, min(100, int(info[1] or 0)))
             return (lbl, pct) if (lbl and pct > 0) else ("", 0)
         if isinstance(info, dict):
-            return format_resume_badge(
+            return self._format_resume_cached(
                 str(info.get("episode_name") or ""),
                 int(info.get("position_ms") or 0),
                 int(info.get("duration_ms") or 0),
             )
-        return format_resume_badge(
+        return self._format_resume_cached(
             str(getattr(info, "episode_name", "") or ""),
             int(getattr(info, "position_ms", 0) or 0),
             int(getattr(info, "duration_ms", 0) or 0),
         )
+
+    def _fallback_meta(self, it: CinemaItem) -> _PosterPaintMeta:
+        """Pure O(1) fallback metadata builder for custom models lacking ``META_ROLE`` (zero regex/SQLite)."""
+        cached = self._fallback_meta_cache.get(it.key)
+        if cached is not None:
+            return cached
+        direct_r = str(getattr(it, "rating", "") or "").strip()
+        r_txt, is_high = self._format_rating_cached(direct_r) if direct_r else ("", False)
+        playable = bool(it.playable and it.routes)
+        if playable:
+            badge_txt = f"{len(it.routes)}条线路"
+            badge_short = badge_txt
+        else:
+            badge_txt = (it.category or it.remarks or "影视")[:10]
+            badge_short = badge_txt
+        bottom_tag = it.year if it.year and it.year != badge_txt else ""
+        sub_bits = [b for b in (it.remarks, it.area) if b]
+        meta = _PosterPaintMeta(
+            rating=direct_r,
+            rating_text=r_txt,
+            is_high_rating=is_high,
+            badge_text=badge_txt,
+            badge_short=badge_short,
+            bottom_tag=bottom_tag,
+            subtitle=" · ".join(sub_bits) or it.source_name,
+            placeholder_title=it.title[:28],
+            title_key="",
+            playable_has_routes=playable,
+        )
+        if len(self._fallback_meta_cache) >= _MAX_DELEGATE_META_CACHE:
+            self._fallback_meta_cache.clear()
+        self._fallback_meta_cache[it.key] = meta
+        return meta
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         return QSize(_CARD_W, _CARD_H)
@@ -1449,44 +1865,46 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         painter.drawLine(QPointF(x0, y), QPointF(x1, y))
 
     def _paint_skeleton(self, painter: QPainter, r: QRect) -> None:
+        pal, pens = self._palette_and_pens()
+        is_dark = studio_theme.is_dark
         poster_rect = QRectF(r.left(), r.top(), r.width(), _POSTER_H)
-        p_path = QPainterPath()
-        p_path.addRoundedRect(poster_rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
-        base_col = studio_theme.color("card2")
-        bar_col = studio_theme.color("surface" if studio_theme.is_dark else "card2")
-        chip_col = studio_theme.color("surface" if studio_theme.is_dark else "border")
-        edge_col = studio_theme.color("border")
-        painter.fillPath(p_path, base_col)
+        inner_poster = poster_rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        base_col = pal["card2"]
+        bar_col = pal["surface"] if is_dark else pal["card2"]
+        chip_col = pal["surface"] if is_dark else pal["border"]
 
-        badge_path = QPainterPath()
-        badge_path.addRoundedRect(QRectF(poster_rect.left() + 8.0, poster_rect.top() + 8.0, 52.0, 18.0), 5.0, 5.0)
-        painter.fillPath(badge_path, chip_col)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(base_col)
+        painter.drawRoundedRect(inner_poster, 10.0, 10.0)
 
-        bar1 = QPainterPath()
-        bar1.addRoundedRect(QRectF(r.left() + 2, poster_rect.bottom() + 9, r.width() * 0.74, 12), 4.0, 4.0)
-        painter.fillPath(bar1, bar_col)
-        bar2 = QPainterPath()
-        bar2.addRoundedRect(QRectF(r.left() + 2, poster_rect.bottom() + 27, r.width() * 0.48, 10), 4.0, 4.0)
-        painter.fillPath(bar2, bar_col)
+        painter.setBrush(chip_col)
+        painter.drawRoundedRect(QRectF(poster_rect.left() + 8.0, poster_rect.top() + 8.0, 52.0, 18.0), 5.0, 5.0)
+
+        bar1_r = QRectF(r.left() + 2, poster_rect.bottom() + 9, r.width() * 0.74, 12)
+        bar2_r = QRectF(r.left() + 2, poster_rect.bottom() + 27, r.width() * 0.48, 10)
+        painter.setBrush(bar_col)
+        painter.drawRoundedRect(bar1_r, 4.0, 4.0)
+        painter.drawRoundedRect(bar2_r, 4.0, 4.0)
 
         if self._shimmer_enabled:
             card_w = max(120.0, float(r.width()))
             cx = float(r.left()) + self._shimmer_phase * card_w
             span = max(56.0, card_w * 0.42)
-            hi = QColor(255, 255, 255, 36 if studio_theme.is_dark else 165)
+            hi = QColor(255, 255, 255, 36 if is_dark else 165)
             trans = QColor(hi)
             trans.setAlpha(0)
             sweep = QLinearGradient(cx - span, poster_rect.top(), cx + span, poster_rect.top() + 44.0)
             sweep.setColorAt(0.0, trans)
             sweep.setColorAt(0.5, hi)
             sweep.setColorAt(1.0, trans)
-            painter.fillPath(p_path, sweep)
-            painter.fillPath(bar1, sweep)
-            painter.fillPath(bar2, sweep)
+            painter.setBrush(sweep)
+            painter.drawRoundedRect(inner_poster, 10.0, 10.0)
+            painter.drawRoundedRect(bar1_r, 4.0, 4.0)
+            painter.drawRoundedRect(bar2_r, 4.0, 4.0)
 
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(edge_col, 1.0))
-        painter.drawPath(p_path)
+        painter.setPen(pens["skel_edge"])
+        painter.drawRoundedRect(inner_poster, 10.0, 10.0)
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         it: CinemaItem | None = index.data(_CinemaGridModel.ITEM_ROLE)
@@ -1503,6 +1921,10 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
+        meta = index.data(_CinemaGridModel.META_ROLE)
+        if not isinstance(meta, _PosterPaintMeta):
+            meta = self._fallback_meta(it)
+
         hovered = bool(option.state & QStyle.State_MouseOver) or (index.row() == self._forced_hover_row)
         selected = bool(option.state & QStyle.State_Selected)
         has_focus = bool(option.state & QStyle.State_HasFocus)
@@ -1516,8 +1938,12 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         painter.save()
         painter.setClipPath(p_path)
 
-        pal = self._palette()
-        dpr = float(painter.device().devicePixelRatioF()) if hasattr(painter.device(), "devicePixelRatioF") else 1.0
+        pal, pens = self._palette_and_pens()
+        fam, pts, f_ph, f_small, f_title, f_sub, fm_small, fm_title, fm_sub, pill_h, res_h = (
+            self._fonts_and_metrics(painter.font())
+        )
+        dev = painter.device()
+        dpr = float(dev.devicePixelRatioF()) if dev is not None and hasattr(dev, "devicePixelRatioF") else 1.0
         pix = self._cache.get(it.poster_url, dpr=dpr) if it.poster_url else None
         if pix is not None and not pix.isNull():
             painter.drawPixmap(poster_rf, pix, QRectF(pix.rect()))
@@ -1527,14 +1953,11 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             grad.setColorAt(1.0, pal["surface"])
             painter.fillRect(poster_rf, grad)
             painter.setPen(pal["placeholder_fg"])
-            f_ph = QFont(painter.font())
-            f_ph.setPointSizeF(9.5)
-            f_ph.setBold(True)
             painter.setFont(f_ph)
             painter.drawText(
                 poster_rf.adjusted(10.0, 12.0, -10.0, -12.0),
                 Qt.AlignCenter | Qt.TextWordWrap,
-                it.title[:28],
+                meta.placeholder_title,
             )
             if it.poster_url:
                 self._request_poster(it.poster_url)
@@ -1551,7 +1974,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             cx = float(poster_rect.center().x())
             cy = float(poster_rect.center().y())
             rad = 21.0
-            painter.setPen(QPen(pal["play_ring"], 1.5))
+            painter.setPen(pens["play_ring"])
             painter.setBrush(pal["play_fill"])
             painter.drawEllipse(QPointF(cx, cy), rad, rad)
             tri = QPolygonF([
@@ -1563,77 +1986,65 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             painter.setBrush(pal["play_glyph"])
             painter.drawPolygon(tri)
 
-        rating_val = self._resolve_rating(it)
-        in_watchlist = it.key in self._watchlist_keys()
-        badge_txt = format_poster_route_badge(it)
+        rating_val = self._resolve_rating(it, meta)
+        wl_keys = self._watchlist_keys()
+        in_watchlist = bool(wl_keys and (it.key in wl_keys))
+        badge_txt = meta.badge_text
 
         # High-contrast theme-aware corner badges (WCAG >= 4.5:1 in dark & light themes)
-        f_small = QFont(painter.font())
-        f_small.setPointSizeF(7.8)
-        f_small.setBold(True)
         painter.setFont(f_small)
-        fm_small = painter.fontMetrics()
         pill_pad_x = 7
-        pill_h = max(20, fm_small.height() + 4)
 
         rw = 0
         rating_txt = ""
+        is_high_score = False
         if rating_val:
-            rating_txt = f"★ {rating_val}"
-            rating_tw = max(fm_small.horizontalAdvance(rating_txt), fm_small.boundingRect(rating_txt).width())
+            if rating_val == meta.rating and meta.rating_text:
+                rating_txt = meta.rating_text
+                is_high_score = meta.is_high_rating
+            else:
+                rating_txt, is_high_score = self._format_rating_cached(rating_val)
+            rating_tw = self._measure_text_w(fam, pts, 0, fm_small, rating_txt)
             rw = max(46, rating_tw + pill_pad_x * 2)
 
         right_reserve = (rw + 18) if rating_val else (38 if in_watchlist else 14)
         max_left_bw = max(36, poster_rect.width() - right_reserve)
-        badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
-        if it.playable and it.routes and badge_tw + pill_pad_x * 2 > max_left_bw:
-            badge_txt = badge_txt.split(" · ", 1)[0] if "源 · " in badge_txt else f"{len(it.routes)}条线路"
-            badge_tw = max(fm_small.horizontalAdvance(badge_txt), fm_small.boundingRect(badge_txt).width())
+        badge_tw = self._measure_text_w(fam, pts, 0, fm_small, badge_txt)
+        if meta.playable_has_routes and badge_tw + pill_pad_x * 2 > max_left_bw and meta.badge_short != badge_txt:
+            badge_txt = meta.badge_short
+            badge_tw = self._measure_text_w(fam, pts, 0, fm_small, badge_txt)
         bw = max(36, min(max_left_bw, badge_tw + pill_pad_x * 2))
-        br = QRect(poster_rect.left() + 7, poster_rect.top() + 7, bw, pill_h)
-        br_f = QRectF(br)
-        bp = QPainterPath()
-        bp.addRoundedRect(br_f, 5.0, 5.0)
-        painter.fillPath(bp, pal["badge_bg"])
-        painter.setPen(QPen(pal["badge_border"], 0.8))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(bp)
+        br_f = QRectF(poster_rect.left() + 7, poster_rect.top() + 7, bw, pill_h)
+        painter.setBrush(pal["badge_bg"])
+        painter.setPen(pens["badge_border"])
+        painter.drawRoundedRect(br_f, 5.0, 5.0)
         painter.setPen(pal["badge_fg"])
         avail_badge_w = max(8, bw - pill_pad_x * 2)
         shown_badge = (
             badge_txt
             if badge_tw <= avail_badge_w
-            else fm_small.elidedText(badge_txt, Qt.ElideRight, avail_badge_w)
+            else self._elide_cached(fam, pts, 0, fm_small, badge_txt, Qt.ElideRight, avail_badge_w)
         )
         painter.drawText(br_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_badge)
 
         if rating_val:
-            rr = QRect(poster_rect.left() + poster_rect.width() - rw - 7, poster_rect.top() + 7, rw, pill_h)
-            rr_f = QRectF(rr)
-            rp = QPainterPath()
-            rp.addRoundedRect(rr_f, 5.0, 5.0)
-            try:
-                is_high_score = float(rating_val) >= 8.0
-            except ValueError:
-                is_high_score = False
-            painter.fillPath(rp, pal["rating_bg_high"] if is_high_score else pal["rating_bg"])
-            painter.setPen(QPen(pal["badge_border"], 0.8))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawPath(rp)
+            rr_f = QRectF(poster_rect.left() + poster_rect.width() - rw - 7, poster_rect.top() + 7, rw, pill_h)
+            painter.setBrush(pal["rating_bg_high"] if is_high_score else pal["rating_bg"])
+            painter.setPen(pens["badge_border"])
+            painter.drawRoundedRect(rr_f, 5.0, 5.0)
             painter.setPen(pal["rating_fg_high"] if is_high_score else pal["rating_fg"])
             painter.drawText(rr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, rating_txt)
 
         if in_watchlist:
             star_top = poster_rect.top() + (7 + pill_h + 5 if rating_val else 7)
-            sr = QRect(poster_rect.left() + poster_rect.width() - 27, star_top, 20, 20)
-            sr_f = QRectF(sr)
-            sp = QPainterPath()
-            sp.addRoundedRect(sr_f, 5.0, 5.0)
-            painter.fillPath(sp, pal["watchlist_bg"])
+            sr_f = QRectF(poster_rect.left() + poster_rect.width() - 27, star_top, 20, 20)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(pal["watchlist_bg"])
+            painter.drawRoundedRect(sr_f, 5.0, 5.0)
             painter.setPen(pal["watchlist_fg"])
             painter.drawText(sr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, "★")
 
-        resume_txt, resume_pct = self._resolve_progress(it)
+        resume_txt, resume_pct = self._resolve_progress(it, meta)
         if resume_txt and resume_pct > 0:
             bar_rf = QRectF(
                 poster_rect.left() + 6.0,
@@ -1641,73 +2052,61 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
                 max(20.0, poster_rect.width() - 12.0),
                 4.0,
             )
-            track_path = QPainterPath()
-            track_path.addRoundedRect(bar_rf, 2.0, 2.0)
-            painter.fillPath(track_path, pal["progress_track_bg"])
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(pal["progress_track_bg"])
+            painter.drawRoundedRect(bar_rf, 2.0, 2.0)
 
             fill_w = max(4.0, min(bar_rf.width(), bar_rf.width() * (resume_pct / 100.0)))
             fill_rf = QRectF(bar_rf.left(), bar_rf.top(), fill_w, bar_rf.height())
-            fill_path = QPainterPath()
-            fill_path.addRoundedRect(fill_rf, 2.0, 2.0)
-            painter.fillPath(fill_path, pal["progress_fill"])
+            painter.setBrush(pal["progress_fill"])
+            painter.drawRoundedRect(fill_rf, 2.0, 2.0)
 
-            res_tw = max(fm_small.horizontalAdvance(resume_txt), fm_small.boundingRect(resume_txt).width())
+            res_tw = self._measure_text_w(fam, pts, 0, fm_small, resume_txt)
             res_w = min(poster_rect.width() - 12, res_tw + pill_pad_x * 2)
-            res_h = max(18, fm_small.height() + 2)
             res_rf = QRectF(
                 poster_rect.left() + 6.0,
                 bar_rf.top() - res_h - 4.0,
                 res_w,
                 res_h,
             )
-            res_p = QPainterPath()
-            res_p.addRoundedRect(res_rf, 4.5, 4.5)
-            painter.fillPath(res_p, pal["resume_bg"])
-            painter.setPen(QPen(pal["resume_border"], 0.8))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawPath(res_p)
+            painter.setBrush(pal["resume_bg"])
+            painter.setPen(pens["resume_border"])
+            painter.drawRoundedRect(res_rf, 4.5, 4.5)
             painter.setPen(pal["resume_fg"])
             avail_res_w = max(8, int(res_w) - pill_pad_x * 2)
             shown_res = (
                 resume_txt
                 if res_tw <= avail_res_w
-                else fm_small.elidedText(resume_txt, Qt.ElideLeft, avail_res_w)
+                else self._elide_cached(fam, pts, 0, fm_small, resume_txt, Qt.ElideLeft, avail_res_w)
             )
             painter.drawText(res_rf, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_res)
-        else:
-            tag_txt = format_poster_bottom_tag(it, badge_txt)
-            if tag_txt:
-                tag_tw = max(fm_small.horizontalAdvance(tag_txt), fm_small.boundingRect(tag_txt).width())
-                tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
-                tag_h = max(18, fm_small.height() + 2)
-                tr_f = QRectF(
-                    poster_rect.right() - tag_w - 6,
-                    poster_rect.bottom() - tag_h - 6,
-                    tag_w,
-                    tag_h,
-                )
-                tp = QPainterPath()
-                tp.addRoundedRect(tr_f, 4.5, 4.5)
-                painter.fillPath(tp, pal["tag_bg"])
-                painter.setPen(QPen(pal["tag_border"], 0.8))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawPath(tp)
-                painter.setPen(pal["tag_fg"])
-                avail_tag_w = max(8, int(tag_w) - pill_pad_x * 2)
-                shown_tag = tag_txt if tag_tw <= avail_tag_w else fm_small.elidedText(tag_txt, Qt.ElideRight, avail_tag_w)
-                painter.drawText(tr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_tag)
+        elif meta.bottom_tag:
+            tag_txt = meta.bottom_tag
+            tag_tw = self._measure_text_w(fam, pts, 0, fm_small, tag_txt)
+            tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
+            tr_f = QRectF(
+                poster_rect.right() - tag_w - 6,
+                poster_rect.bottom() - res_h - 6,
+                tag_w,
+                res_h,
+            )
+            painter.setBrush(pal["tag_bg"])
+            painter.setPen(pens["tag_border"])
+            painter.drawRoundedRect(tr_f, 4.5, 4.5)
+            painter.setPen(pal["tag_fg"])
+            avail_tag_w = max(8, int(tag_w) - pill_pad_x * 2)
+            shown_tag = (
+                tag_txt
+                if tag_tw <= avail_tag_w
+                else self._elide_cached(fam, pts, 0, fm_small, tag_txt, Qt.ElideRight, avail_tag_w)
+            )
+            painter.drawText(tr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_tag)
         painter.restore()
 
         # Subtle 1px hairline seals rounded poster corners cleanly across 100%-200% DPI
-        poster_rim_path = QPainterPath()
-        poster_rim_path.addRoundedRect(poster_rf.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
-        poster_rim = _with_alpha(
-            pal["console_rim"] if studio_theme.is_dark else pal["border_strong"],
-            30 if studio_theme.is_dark else 160,
-        )
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(poster_rim, 1.0))
-        painter.drawPath(poster_rim_path)
+        painter.setPen(pens["poster_rim"])
+        painter.drawRoundedRect(poster_rf.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
 
         # Hover / focus highlight hugs the full-bleed poster artwork directly
         if hovered or selected or has_focus:
@@ -1724,29 +2123,22 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
                 pressed=False,
                 focused=(selected or has_focus),
                 radius=10.0,
+                palette=pal,
             )
 
         title_rect = QRectF(r.left() + 2, poster_rect.bottom() + 8, r.width() - 4, 20)
-        f_title = QFont(painter.font())
-        f_title.setPointSizeF(9.5)
-        f_title.setWeight(QFont.Weight.DemiBold)
         painter.setFont(f_title)
         painter.setPen(pal["title_fg"])
-        elided_title = painter.fontMetrics().elidedText(it.title, Qt.ElideRight, int(title_rect.width()))
+        title_w = int(title_rect.width())
+        elided_title = self._elide_cached(fam, pts, 1, fm_title, it.title, Qt.ElideRight, title_w)
         painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, elided_title)
 
-        if resume_txt and resume_pct > 0:
-            sub_txt = resume_txt
-        else:
-            sub_bits = [b for b in (it.remarks, it.area) if b]
-            sub_txt = " · ".join(sub_bits) or it.source_name
+        sub_txt = resume_txt if (resume_txt and resume_pct > 0) else meta.subtitle
         sub_rect = QRectF(r.left() + 2, title_rect.bottom() + 2, r.width() - 4, 18)
-        f_sub = QFont(painter.font())
-        f_sub.setPointSizeF(8.2)
-        f_sub.setBold(False)
         painter.setFont(f_sub)
         painter.setPen(pal["subtitle_fg"])
-        elided_sub = painter.fontMetrics().elidedText(sub_txt, Qt.ElideRight, int(sub_rect.width()))
+        sub_w = int(sub_rect.width())
+        elided_sub = self._elide_cached(fam, pts, 2, fm_sub, sub_txt, Qt.ElideRight, sub_w)
         painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, elided_sub)
         painter.restore()
 
@@ -2088,7 +2480,7 @@ class _CinemaHeroBanner(QFrame):
         p.setClipPath(clip)
 
         # Pure obsidian cinema canvas driven by Studio theme tokens
-        pal = resolve_poster_wall_palette()
+        pal = _cached_poster_wall_palette()
         hero_bg = pal["hero_bg"]
         p.fillRect(rf, hero_bg)
 
@@ -2159,16 +2551,26 @@ class _CinemaHeroBanner(QFrame):
         p.end()
 
 
-class _AutoHeightPosterListView(QListView):
-    """Poster grid QListView that auto-expands to full content height and bubbles wheel events to outer QScrollArea."""
+class CinemaPosterWall(QListView):
+    """Native virtualized ``QListView(IconMode)`` poster wall with uniform item sizes and O(1) viewport layout."""
 
     height_changed = Signal(int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setViewMode(QListView.IconMode)
+        self.setResizeMode(QListView.Adjust)
+        self.setMovement(QListView.Static)
+        self.setUniformItemSizes(True)
+        self.setGridSize(QSize(_CARD_W + 6, _CARD_H + 6))
+        self.setSpacing(4)
+        self.setMouseTracking(True)
+        self.setFrameShape(QFrame.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumHeight(240)
         self._last_height = 0
         self._last_hover_index = QPersistentModelIndex()
         self._shut = False
@@ -2290,11 +2692,30 @@ class _AutoHeightPosterListView(QListView):
                 vis = vis.intersected(vr)
         return vis
 
+    def _visible_candidate_range(self, total: int, vis_rect: QRect) -> range:
+        """Compute O(1) candidate row slice intersecting ``vis_rect`` using uniform grid geometry."""
+        if total <= 0:
+            return range(0)
+        gs = self.gridSize()
+        cell_w = gs.width() if (gs.isValid() and gs.width() > 0) else (_CARD_W + 6)
+        cell_h = gs.height() if (gs.isValid() and gs.height() > 0) else (_CARD_H + 6)
+        vp = self.viewport()
+        avail_w = max(cell_w, (vp.width() if vp is not None and vp.width() > 0 else self.width()) or cell_w)
+        cols = max(1, avail_w // cell_w)
+        scroll_y = self.verticalScrollBar().value() if self.verticalScrollBar() is not None else 0
+        top_y = max(0, scroll_y + vis_rect.top())
+        bot_y = max(top_y, scroll_y + vis_rect.bottom())
+        first_grid_row = max(0, (top_y // cell_h) - 1)
+        last_grid_row = (bot_y // cell_h) + 2
+        start_idx = max(0, first_grid_row * cols)
+        end_idx = min(total, (last_grid_row + 1) * cols)
+        return range(start_idx, end_idx)
+
     def visible_row_indices(
         self,
         rows: Sequence[int] | Sequence[QModelIndex] | None = None,
     ) -> list[int]:
-        """Return model row indices whose ``visualRect`` intersects the visible viewport."""
+        """Return model row indices whose ``visualRect`` intersects the visible viewport (O(1) when ``rows`` is None)."""
         m = self.model()
         if m is None:
             return []
@@ -2304,7 +2725,7 @@ class _AutoHeightPosterListView(QListView):
         total = m.rowCount()
         if total <= 0:
             return []
-        candidates = range(total) if rows is None else rows
+        candidates = self._visible_candidate_range(total, vis_rect) if rows is None else rows
         seen: set[int] = set()
         visible: list[int] = []
         for entry in candidates:
@@ -2343,7 +2764,7 @@ class _AutoHeightPosterListView(QListView):
         total = m.rowCount()
         if total <= 0:
             return []
-        candidates = range(total) if rows is None else rows
+        candidates = self._visible_candidate_range(total, vis_rect) if rows is None else rows
         seen: set[int] = set()
         repainted: list[int] = []
         dirty_rects: list[QRect] = []
@@ -2506,9 +2927,27 @@ class _AutoHeightPosterListView(QListView):
             if callable(unbind):
                 unbind()
 
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        # Never trap mouse wheel inside the grid; let the full-page QScrollArea scroll smoothly!
-        event.ignore()
+    def exec_context_menu(
+        self,
+        global_pos: QPoint,
+        actions: Sequence[tuple[str, Callable[[], object] | None]],
+    ) -> None:
+        """Display a transient context menu on ``self`` and deterministically dispose it via ``deleteLater()``."""
+        if not actions:
+            return
+        menu = QMenu(self)
+        try:
+            for label, callback in actions:
+                if label == "---":
+                    menu.addSeparator()
+                    continue
+                act = menu.addAction(str(label))
+                if callable(callback):
+                    act.triggered.connect(lambda _checked=False, cb=callback: cb())
+            menu.exec(global_pos)
+        finally:
+            menu.hide()
+            menu.deleteLater()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         super().mouseMoveEvent(event)
@@ -2545,25 +2984,31 @@ class _AutoHeightPosterListView(QListView):
                     vp.update(vis_rect)
 
     def sync_height(self) -> int:
+        """Report a bounded viewport height without ever locking full-content widget expansion.
+
+        Native ``QListView`` viewport virtualization scrolls 2,000+ posters internally via
+        ``verticalScrollBar()`` with O(1) uniform-grid layout cost.
+        """
         m = self.model()
         cnt = m.rowCount() if m is not None else 0
         gs = self.gridSize()
         cell_w = max(120, gs.width() if gs.isValid() and gs.width() > 0 else (_CARD_W + 6))
         cell_h = max(160, gs.height() if gs.isValid() and gs.height() > 0 else (_CARD_H + 6))
-        avail_w = max(cell_w, self.viewport().width() or self.width() or (cell_w * 5))
+        vp = self.viewport()
+        avail_w = max(cell_w, (vp.width() if vp is not None and vp.width() > 0 else self.width()) or (cell_w * 5))
         cols = max(1, avail_w // cell_w)
         rows = max(1, (cnt + cols - 1) // cols) if cnt > 0 else 1
-        needed = max(320, rows * cell_h + 16)
-        if needed != self._last_height:
-            self._last_height = needed
-            self.setFixedHeight(needed)
-            self.updateGeometry()
-            self.height_changed.emit(needed)
-        return needed
+        natural = max(320, rows * cell_h + 16)
+        vp_h = vp.height() if vp is not None else 0
+        cap_h = max(cell_h * 2 + 24, vp_h)
+        bounded = min(natural, cap_h)
+        if bounded != self._last_height:
+            self._last_height = bounded
+            self.height_changed.emit(bounded)
+        return bounded
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self.sync_height()
 
 
-CinemaPosterWall = _AutoHeightPosterListView
+_AutoHeightPosterListView = CinemaPosterWall
