@@ -24,6 +24,7 @@ CINEMA_DB_FILENAME = "cinema_state.db"
 SQLITE_BUSY_TIMEOUT_MS = _sqlite_base.DEFAULT_BUSY_TIMEOUT_MS
 _LOCK_RETRY_TIMEOUT_SEC = _sqlite_base.DEFAULT_LOCK_RETRY_TIMEOUT_SEC
 _MAX_META_CACHE_ENTRIES = 4096
+MAX_METADATA_CACHE_ROWS = 8192
 _HISTORY_CACHE_MIN_FETCH = 128
 _DEFAULT_WRITE_COALESCE_DELAY_SEC = 0.015
 
@@ -227,6 +228,7 @@ class CinemaStore:
             conn,
             busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS,
             retry_timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+            subsystem="cinema",
         )
 
         chk = _retry_locked_op(conn, lambda c: _query_one(c, "PRAGMA quick_check(1)"))
@@ -319,6 +321,10 @@ class CinemaStore:
                     )
                     """,
                 )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_metadata_cache_updated ON metadata_cache(updated_at DESC)",
+                )
 
         _retry_locked_op(conn, _create_tables)
 
@@ -354,6 +360,7 @@ class CinemaStore:
                     self._load_meta_ratings_snapshot_locked(conn)
                     self._conn = conn
                     self._closed = False
+                    _sqlite_base.register_store_conn(conn, "cinema", lock=self._lock)
                     return conn
                 except sqlite3.DatabaseError as exc:
                     _abort_corrupt_conn(conn, self.db_path)
@@ -378,6 +385,7 @@ class CinemaStore:
             self._ensure_conn_locked()
 
     def _reset_conn_locked(self) -> None:
+        _sqlite_base.unregister_store_conn(self._conn)
         self._conn = None
 
     def _run_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
@@ -1135,6 +1143,41 @@ class CinemaStore:
             return None
         return dict(record)
 
+    @staticmethod
+    def _prune_metadata_cache_conn(conn: sqlite3.Connection, max_rows: int | None = None) -> int:
+        cap = max(1, int(MAX_METADATA_CACHE_ROWS if max_rows is None else max_rows))
+        cnt_row = _query_one(conn, "SELECT COUNT(*) AS n FROM metadata_cache")
+        total = int(cnt_row[0] or 0) if cnt_row is not None else 0
+        if total <= cap:
+            return 0
+        cur = conn.execute(
+            """
+            DELETE FROM metadata_cache
+            WHERE title_key NOT IN (
+                SELECT title_key FROM metadata_cache
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (cap,),
+        )
+        try:
+            return max(0, int(cur.rowcount or 0))
+        finally:
+            cur.close()
+
+    def prune_metadata_cache(self, max_rows: int | None = None) -> int:
+        """Prune oldest SQLite ``metadata_cache`` rows to stay within bounded capacity (default 8192)."""
+        def _op(conn: sqlite3.Connection) -> int:
+            with conn:
+                return self._prune_metadata_cache_conn(conn, max_rows=max_rows)
+
+        removed = self._run_locked(_op)
+        if removed > 0:
+            with self._lock:
+                self._meta_gen += 1
+        return removed
+
     def save_cached_metadata(
         self,
         title_key: str,
@@ -1181,6 +1224,7 @@ class CinemaStore:
                     """,
                     (key, r_val, p_val, s_val, d_val, a_val, now),
                 )
+                self._prune_metadata_cache_conn(conn)
 
         self._run_locked(_op)
         with self._lock:

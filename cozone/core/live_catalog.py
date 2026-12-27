@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import asdict, dataclass
 import functools
 import hashlib
 import ipaddress
 import os
+import queue
 import re
 import socket
 import sys
@@ -19,6 +21,18 @@ from .aggregation_http import fetch_document
 from .live_health import LiveHealth, LiveHealthStatus
 
 _DEFAULT_FETCH_DOCUMENT = fetch_document
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_CACHE_MAX_ENTRIES = 2048
+_DNS_POSITIVE_TTL_SEC = 300.0
+_DNS_NEGATIVE_TTL_SEC = 30.0
+_DNS_RESOLVE_POOL_WORKERS = 6
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_TTL_CACHE: OrderedDict[
+    tuple[str, int],
+    tuple[float, tuple[tuple[int, int, int, tuple], ...] | None, str | None],
+] = OrderedDict()
+_DNS_POOL_LOCK = threading.Lock()
+_DNS_RESOLVE_POOL: _BoundedDaemonDnsPool | None = None
 MAX_CHANNELS = 5000
 MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) COZONE-Live/1.0"
@@ -72,27 +86,138 @@ def _public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> N
         raise PublicHTTPURLError("URL 不是公开地址")
 
 
+class _BoundedDaemonDnsPool:
+    """Shared bounded daemon-thread pool for DNS deadline resolution (never blocks process exit)."""
+
+    def __init__(self, max_workers: int, *, thread_name_prefix: str = "og-dns-budget") -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._prefix = str(thread_name_prefix)
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[tuple[Future, Callable[[], object]]] = queue.SimpleQueue()
+        self._threads: set[threading.Thread] = set()
+        self._pending_count: int = 0
+        self._busy_workers: int = 0
+        self._next_id: int = 0
+
+    def submit(self, fn: Callable[..., object], *args, **kwargs) -> Future:
+        fut: Future = Future()
+
+        def _call() -> object:
+            return fn(*args, **kwargs)
+
+        spawn_thread: threading.Thread | None = None
+        with self._lock:
+            self._pending_count += 1
+            self._queue.put((fut, _call))
+            if (
+                self._pending_count + self._busy_workers > len(self._threads)
+                and len(self._threads) < self._max_workers
+            ):
+                self._next_id += 1
+                spawn_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"{self._prefix}-{self._next_id}",
+                    daemon=True,
+                )
+                self._threads.add(spawn_thread)
+        if spawn_thread is not None:
+            spawn_thread.start()
+        return fut
+
+    def _worker_loop(self) -> None:
+        while True:
+            fut, fn = self._queue.get()
+            with self._lock:
+                self._pending_count = max(0, self._pending_count - 1)
+                self._busy_workers += 1
+            try:
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        res = fn()
+                    except BaseException as exc:  # noqa: BLE001 - forwarded via Future
+                        fut.set_exception(exc)
+                    else:
+                        fut.set_result(res)
+            finally:
+                with self._lock:
+                    self._busy_workers = max(0, self._busy_workers - 1)
+
+
+def _get_dns_resolve_pool() -> _BoundedDaemonDnsPool:
+    """Lazily initialize the shared bounded 6-thread daemon pool for DNS deadline resolution."""
+    global _DNS_RESOLVE_POOL
+    pool = _DNS_RESOLVE_POOL
+    if pool is not None:
+        return pool
+    with _DNS_POOL_LOCK:
+        if _DNS_RESOLVE_POOL is None:
+            _DNS_RESOLVE_POOL = _BoundedDaemonDnsPool(
+                max_workers=_DNS_RESOLVE_POOL_WORKERS,
+                thread_name_prefix="og-dns-budget",
+            )
+        return _DNS_RESOLVE_POOL
+
+
+def clear_dns_cache() -> None:
+    """Clear the bounded in-process DNS TTL cache."""
+    with _DNS_CACHE_LOCK:
+        _DNS_TTL_CACHE.clear()
+
+
+def _dns_cache_get(cache_key: tuple[str, int], now: float):
+    with _DNS_CACHE_LOCK:
+        entry = _DNS_TTL_CACHE.get(cache_key)
+        if entry is None:
+            return False, None, None
+        expires_at, rows, err_msg = entry
+        if now >= expires_at:
+            _DNS_TTL_CACHE.pop(cache_key, None)
+            return False, None, None
+        _DNS_TTL_CACHE.move_to_end(cache_key)
+        return True, rows, err_msg
+
+
+def _dns_cache_put(
+    cache_key: tuple[str, int],
+    *,
+    rows: tuple[tuple[int, int, int, tuple], ...] | None,
+    err_msg: str | None,
+    ttl_sec: float,
+    now: float,
+) -> None:
+    with _DNS_CACHE_LOCK:
+        _DNS_TTL_CACHE[cache_key] = (now + ttl_sec, rows, err_msg)
+        _DNS_TTL_CACHE.move_to_end(cache_key)
+        if len(_DNS_TTL_CACHE) > _DNS_CACHE_MAX_ENTRIES:
+            expired = [k for k, (exp, _r, _e) in _DNS_TTL_CACHE.items() if exp <= now]
+            for k in expired:
+                _DNS_TTL_CACHE.pop(k, None)
+            while len(_DNS_TTL_CACHE) > _DNS_CACHE_MAX_ENTRIES:
+                _DNS_TTL_CACHE.popitem(last=False)
+
+
 def _resolve_with_deadline(host: str, port: int, deadline: float):
-    """getaddrinfo with a hard wall-clock cap (probe fast-fail); daemon thread never blocks exit."""
+    """getaddrinfo with a hard wall-clock cap using a shared bounded 6-thread daemon pool."""
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         raise PublicHTTPURLError("URL 主机名解析超时")
-    box: dict = {}
-
-    def run():
-        try:
-            box["rows"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
-        except BaseException as exc:  # noqa: BLE001 - forwarded to the caller below
-            box["err"] = exc
-
-    worker = threading.Thread(target=run, name="og-dns-budget", daemon=True)
-    worker.start()
-    worker.join(max(0.05, remaining))
-    if worker.is_alive():
-        raise PublicHTTPURLError("URL 主机名解析超时")
-    if "err" in box:
+    pool = _get_dns_resolve_pool()
+    fut = pool.submit(
+        socket.getaddrinfo,
+        host,
+        port,
+        type=socket.SOCK_STREAM,
+        proto=socket.IPPROTO_TCP,
+    )
+    try:
+        return fut.result(timeout=max(0.05, remaining))
+    except (FutureTimeoutError, TimeoutError):
+        fut.cancel()
+        raise PublicHTTPURLError("URL 主机名解析超时") from None
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, AssertionError):
+            raise
         raise PublicHTTPURLError("URL 主机名解析失败") from None
-    return box.get("rows")
 
 
 def _default_egress_deadline() -> float | None:
@@ -137,36 +262,75 @@ def resolve_public_addresses(host: str, port: int, *, deadline: float | None = N
         return (row,)
     try:
         host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise PublicHTTPURLError("URL 主机名解析失败") from None
+
+    # Bypass DNS TTL cache completely whenever socket.getaddrinfo has been monkeypatched (tests).
+    use_cache = socket.getaddrinfo is _ORIG_GETADDRINFO
+    cache_key = (host.lower(), port)
+    if use_cache:
+        hit, cached_rows, cached_err = _dns_cache_get(cache_key, time.monotonic())
+        if hit:
+            if cached_rows is not None:
+                return cached_rows
+            raise PublicHTTPURLError(cached_err or "URL 主机名解析失败")
+
+    if deadline is not None and (deadline - time.monotonic()) <= 0.1:
+        raise PublicHTTPURLError("URL 主机名解析超时")
+
+    try:
         if deadline is not None:
             rows = _resolve_with_deadline(host, port, deadline)
         else:
             rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except PublicHTTPURLError as exc:
+        if use_cache:
+            _dns_cache_put(cache_key, rows=None, err_msg=str(exc), ttl_sec=_DNS_NEGATIVE_TTL_SEC, now=time.monotonic())
+        raise
     except (OSError, UnicodeError):
+        if use_cache:
+            _dns_cache_put(
+                cache_key,
+                rows=None,
+                err_msg="URL 主机名解析失败",
+                ttl_sec=_DNS_NEGATIVE_TTL_SEC,
+                now=time.monotonic(),
+            )
         raise PublicHTTPURLError("URL 主机名解析失败") from None
-    if not rows or len(rows) > 64:
-        raise PublicHTTPURLError("URL 主机名解析结果无效")
-    checked: list[tuple[int, int, int, tuple]] = []
-    for family, kind, proto, _canonname, address in rows:
-        if (
-            family not in (socket.AF_INET, socket.AF_INET6)
-            or kind != socket.SOCK_STREAM
-            or proto != socket.IPPROTO_TCP
-            or not isinstance(address, tuple)
-            or len(address) < 2
-            or address[1] != port
-        ):
+
+    try:
+        if not rows or len(rows) > 64:
             raise PublicHTTPURLError("URL 主机名解析结果无效")
-        if family == socket.AF_INET6 and (len(address) != 4 or address[2] or address[3]):
-            raise PublicHTTPURLError("不允许带作用域的 IPv6 地址")
-        try:
-            resolved = ipaddress.ip_address(address[0])
-        except ValueError:
-            raise PublicHTTPURLError("URL 主机名解析结果无效") from None
-        _public_address(resolved)
-        row = (family, kind, proto, address)
-        if row not in checked:
-            checked.append(row)
-    return tuple(checked)
+        checked: list[tuple[int, int, int, tuple]] = []
+        for family, kind, proto, _canonname, address in rows:
+            if (
+                family not in (socket.AF_INET, socket.AF_INET6)
+                or kind != socket.SOCK_STREAM
+                or proto != socket.IPPROTO_TCP
+                or not isinstance(address, tuple)
+                or len(address) < 2
+                or address[1] != port
+            ):
+                raise PublicHTTPURLError("URL 主机名解析结果无效")
+            if family == socket.AF_INET6 and (len(address) != 4 or address[2] or address[3]):
+                raise PublicHTTPURLError("不允许带作用域的 IPv6 地址")
+            try:
+                resolved = ipaddress.ip_address(address[0])
+            except ValueError:
+                raise PublicHTTPURLError("URL 主机名解析结果无效") from None
+            _public_address(resolved)
+            row = (family, kind, proto, address)
+            if row not in checked:
+                checked.append(row)
+        result = tuple(checked)
+    except PublicHTTPURLError as exc:
+        if use_cache:
+            _dns_cache_put(cache_key, rows=None, err_msg=str(exc), ttl_sec=_DNS_NEGATIVE_TTL_SEC, now=time.monotonic())
+        raise
+
+    if use_cache:
+        _dns_cache_put(cache_key, rows=result, err_msg=None, ttl_sec=_DNS_POSITIVE_TTL_SEC, now=time.monotonic())
+    return result
 
 
 def validate_public_http_url(
@@ -231,7 +395,7 @@ def validate_public_http_url(
     return text
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LiveChannel:
     key: str
     name: str

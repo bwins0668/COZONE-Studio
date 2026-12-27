@@ -167,6 +167,43 @@ def _kill_proc(proc: subprocess.Popen | None) -> None:
         _schedule_proc_reap(proc, timeout=1.5)
 
 
+def _terminate_proc(proc: subprocess.Popen | None, *, timeout: float = 1.5) -> None:
+    """Terminate an FFmpeg subprocess cleanly and explicitly close stdin/stdout/stderr pipes."""
+    if proc is None:
+        return
+    needs_reap = False
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            wait_budget = max(0.0, float(timeout))
+            if wait_budget > 0.0:
+                try:
+                    proc.wait(timeout=wait_budget)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                needs_reap = proc.poll() is None
+    except Exception:
+        pass
+    finally:
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        _untrack_proc(proc)
+    if needs_reap:
+        _schedule_proc_reap(proc, timeout=1.5)
+
+
 def _replace_atomic(src: Path, dst: Path) -> None:
     """Atomically replace ``dst`` with ``src``, retrying briefly only on transient Windows sharing locks."""
     for attempt in range(4):

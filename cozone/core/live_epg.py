@@ -1403,6 +1403,9 @@ class LiveLogoStore:
 class LiveEpgService:
     """Thread-safe EPG index with 6h+ async disk cache, bounded background refresh, and offline fallback."""
 
+    _CACHE_LOAD_DEFER_SEC: float = 0.25
+    _MAX_PROXIED_SESSIONS: int = 8
+
     def __init__(
         self,
         *,
@@ -1411,6 +1414,7 @@ class LiveEpgService:
         ttl_sec: float = DEFAULT_EPG_TTL_SEC,
         guides: tuple[tuple[str, str], ...] = DEFAULT_EPG_GUIDES,
         on_cache_loaded=None,
+        cache_load_defer_sec: float | None = None,
     ) -> None:
         self.cache_path = Path(cache_path) if cache_path is not None else default_epg_cache_path()
         self.ttl_sec = max(6 * 3600.0, float(ttl_sec))
@@ -1439,7 +1443,16 @@ class LiveEpgService:
         self._url_flight_lock = threading.Lock()
         self._url_inflight: dict[tuple[str, str], tuple[threading.Event, dict[str, object]]] = {}
         self._url_recent_bytes: dict[tuple[str, str], tuple[float, bytes]] = {}
+        self._session_lock = threading.Lock()
+        self._direct_session: Any = None
+        self._proxied_sessions: OrderedDict[str, Any] = OrderedDict()
         self._closed = False
+        self._shutdown_event = threading.Event()
+        self._cache_load_defer_sec = (
+            self._CACHE_LOAD_DEFER_SEC
+            if cache_load_defer_sec is None
+            else max(0.0, float(cache_load_defer_sec))
+        )
         self._cache_loaded = threading.Event()
         self._cache_loaded_any = False
         self._on_cache_loaded = on_cache_loaded
@@ -1457,7 +1470,12 @@ class LiveEpgService:
     def _load_cache_bg(self) -> None:
         loaded_any = False
         try:
-            loaded_any = self._load_cache()
+            defer_s = self._cache_load_defer_sec
+            if defer_s > 0.0 and not self._closed:
+                if self._shutdown_event.wait(timeout=defer_s) or self._closed:
+                    return
+            if not self._closed:
+                loaded_any = self._load_cache()
         except Exception:
             loaded_any = False
         finally:
@@ -1824,6 +1842,67 @@ class LiveEpgService:
         with self._lock:
             return self._merge_parsed_schedule_locked(chans, progs, feed_key=feed_key, now_ts=now_ts)
 
+    def _get_session(self, proxy: str | None = None):
+        """Return a pooled public HTTP session reused across EPG feed fetches (closed on shutdown/close)."""
+        from requests.adapters import HTTPAdapter
+        from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+
+        proxy_key = str(proxy or "").strip()
+        evicted: list[Any] = []
+        with self._session_lock:
+            if not proxy_key:
+                if self._direct_session is None:
+                    sess = _PublicSession()
+                    adapter = _PublicHTTPAdapter(pool_connections=4, pool_maxsize=8)
+                    sess.trust_env = False
+                    cookies = getattr(sess, "cookies", None)
+                    set_policy = getattr(cookies, "set_policy", None)
+                    if callable(set_policy):
+                        set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                    sess.mount("http://", adapter)
+                    sess.mount("https://", adapter)
+                    self._direct_session = sess
+                return self._direct_session
+            hit = self._proxied_sessions.get(proxy_key)
+            if hit is not None:
+                self._proxied_sessions.move_to_end(proxy_key)
+                return hit
+            sess = _PublicProxiedSession(proxy_key)
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            sess.trust_env = False
+            cookies = getattr(sess, "cookies", None)
+            set_policy = getattr(cookies, "set_policy", None)
+            if callable(set_policy):
+                set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._proxied_sessions[proxy_key] = sess
+            self._proxied_sessions.move_to_end(proxy_key)
+            while len(self._proxied_sessions) > self._MAX_PROXIED_SESSIONS:
+                _old_k, old_sess = self._proxied_sessions.popitem(last=False)
+                evicted.append(old_sess)
+        for old_sess in evicted:
+            try:
+                old_sess.close()
+            except Exception as exc:
+                _LOG.debug("EPG evicted session close failed: %s", _sanitize_diag_error(exc))
+        return sess
+
+    def _close_sessions(self) -> None:
+        with self._session_lock:
+            sessions: list[Any] = []
+            if self._direct_session is not None:
+                sessions.append(self._direct_session)
+                self._direct_session = None
+            if self._proxied_sessions:
+                sessions.extend(self._proxied_sessions.values())
+                self._proxied_sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception as exc:
+                _LOG.debug("EPG session close failed: %s", _sanitize_diag_error(exc))
+
     def _fetch_feed_bytes(
         self,
         url: str,
@@ -1833,8 +1912,7 @@ class LiveEpgService:
         cancel_event: threading.Event | None = None,
         cancel_fn=None,
     ) -> bytes:
-        from requests.adapters import HTTPAdapter
-        from .cinema_proxy import _EGRESS_DEADLINE, _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+        from .cinema_proxy import _EGRESS_DEADLINE
 
         def _is_aborted() -> bool:
             if self._closed:
@@ -1850,20 +1928,11 @@ class LiveEpgService:
         clean_url = live_catalog.validate_public_http_url(url, resolve_dns=False)
         deadline = time.monotonic() + max(2.0, float(timeout_budget))
         _EGRESS_DEADLINE.value = deadline
-        sess = None
         try:
-            if proxy:
-                sess = _PublicProxiedSession(proxy)
-                adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4)
-            else:
-                sess = _PublicSession()
-                adapter = _PublicHTTPAdapter(pool_connections=2, pool_maxsize=4)
-            sess.trust_env = False
-            sess.mount("http://", adapter)
-            sess.mount("https://", adapter)
+            sess = self._get_session(proxy)
             resp = sess.get(
                 clean_url,
-                headers={"User-Agent": "Mozilla/5.0 COZONE-Live/1.1", "Accept-Encoding": "identity"},
+                headers={"User-Agent": "Mozilla/5.0 COZONE-Live/1.1", "Accept-Encoding": "gzip"},
                 timeout=(2.5, 6.5),
                 stream=True,
                 allow_redirects=True,
@@ -1888,11 +1957,6 @@ class LiveEpgService:
                 resp.close()
         finally:
             _EGRESS_DEADLINE.value = None
-            if sess is not None:
-                try:
-                    sess.close()
-                except Exception as exc:
-                    _LOG.debug("EPG session close failed: %s", _sanitize_diag_error(exc))
 
     def _call_fetch_feed_bytes(
         self,
@@ -2832,9 +2896,15 @@ class LiveEpgService:
 
     def shutdown(self) -> None:
         self._closed = True
+        self._shutdown_event.set()
         self._on_cache_loaded = None
         self.logos.shutdown()
+        self._close_sessions()
         try:
             self._pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+
+    def close(self) -> None:
+        """Close pooled EPG HTTP sessions and shut down background workers."""
+        self.shutdown()

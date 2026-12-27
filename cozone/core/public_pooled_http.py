@@ -762,6 +762,11 @@ def _load_http_stack() -> dict[str, object]:
             try:
                 sock = socket.socket(family, kind, proto)
                 _set_socket_options(sock, socket_options)
+                if kind == socket.SOCK_STREAM:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 if attempt_timeout is not _DEFAULT_TIMEOUT and attempt_timeout is not None:
                     sock.settimeout(max(0.01, float(attempt_timeout)))
                 if source_address:

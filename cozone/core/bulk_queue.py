@@ -66,7 +66,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from . import durable, sites
+from . import db_pool_tuning, durable, sites
 from .models import LinkKind, Platform
 from .media_options import has_selection
 from .platforms import keys as _registry_keys
@@ -270,12 +270,15 @@ class BulkQueue:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA temp_store=MEMORY")
             # Keep per-connection memory fixed even when a database has millions of rows.
             conn.execute("PRAGMA cache_size=-4096")
+            conn.execute(f"PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}")
+            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(conn, "bulk_queue", lock=self._db_lock)
         except BaseException:
             with self._connection_lock:
                 self._connections.discard(conn)
-            conn.close()
+            db_pool_tuning.close_connection_safely(conn, checkpoint_truncate=False)
             raise
         return conn
 
@@ -313,7 +316,7 @@ class BulkQueue:
             if conn is not None:
                 with self._connection_lock:
                     self._connections.discard(conn)
-                conn.close()
+                self._close_sqlite_connection(conn, checkpoint=False)
 
     def _kept(self, tls):
         """The connection this thread keeps (``keep_connection``): one commit per outermost use; a database error
@@ -378,6 +381,7 @@ class BulkQueue:
 
     @classmethod
     def _close_sqlite_connection(cls, conn: sqlite3.Connection, *, checkpoint: bool = False) -> None:
+        db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(conn)
         try:
             if conn.in_transaction:
                 conn.rollback()
@@ -2078,10 +2082,17 @@ class BulkQueue:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA query_only=1")
                 conn.execute("PRAGMA cache_size=-65536")
+                conn.execute(f"PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}")
+                db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(
+                    conn,
+                    "bulk_queue",
+                    readonly=True,
+                    lock=self._read_lock,
+                )
             except BaseException:
                 with self._connection_lock:
                     self._connections.discard(conn)
-                conn.close()
+                db_pool_tuning.close_connection_safely(conn, checkpoint_truncate=False)
                 raise
             self._read_conn = conn
         return self._read_conn

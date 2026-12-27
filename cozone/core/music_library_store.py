@@ -473,6 +473,7 @@ class MusicLibraryStore:
             conn,
             busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS,
             retry_timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+            subsystem="music",
         )
 
         chk = _retry_locked_op(conn, lambda c: _query_one(c, "PRAGMA quick_check(1)"))
@@ -693,6 +694,7 @@ class MusicLibraryStore:
                     self._configure_and_create_schema(conn)
                     self._conn = conn
                     self._closed = False
+                    _sqlite_base.register_store_conn(conn, "music", lock=self._lock)
                     return conn
                 except sqlite3.DatabaseError as exc:
                     _abort_corrupt_conn(conn, self.db_path)
@@ -717,6 +719,7 @@ class MusicLibraryStore:
             self._ensure_conn_locked()
 
     def _reset_conn_locked(self) -> None:
+        _sqlite_base.unregister_store_conn(self._conn)
         self._conn = None
 
     def _run_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:

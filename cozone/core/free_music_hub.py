@@ -12,6 +12,7 @@ Shared backend contract for the COZONE v0.86.0 free-music streaming UI and QA su
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -82,7 +83,8 @@ MUSIC_HTTP_POOL_MAXSIZE: int = QING_HTTP_POOL_MAXSIZE
 _DEFAULT_BUILD_OPENER = urllib.request.build_opener
 _DEFAULT_FETCH_DOCUMENT = fetch_document
 _HUB_SESSION_LOCK = threading.Lock()
-_HUB_SHARED_SESSIONS: dict[str, requests.Session] = {}
+_MAX_HUB_SHARED_SESSIONS = 8
+_HUB_SHARED_SESSIONS: OrderedDict[str, requests.Session] = OrderedDict()
 
 
 def _load_pooled_fetch_document():
@@ -436,9 +438,12 @@ _ALBUM_VARIANT_CJK_TOKENS: tuple[str, ...] = (
     "dj串烧",
 )
 _ARTIST_COVER_CJK_TOKENS: tuple[str, ...] = ("翻唱", "伴奏", "铃声", "原唱")
-_ASCII_WORD_RE_CACHE: dict[str, re.Pattern[str]] = {}
+_ASCII_WORD_RE_CACHE_LOCK = threading.Lock()
+_MAX_ASCII_WORD_RE_CACHE = 512
+_ASCII_WORD_RE_CACHE: OrderedDict[str, re.Pattern[str]] = OrderedDict()
 
 _COVER_CACHE_TTL_S = 24 * 3600.0
+_MAX_COVER_CACHE_ENTRIES = 512
 _PER_TIER_TIMEOUT_S = 3.0
 
 
@@ -1467,10 +1472,22 @@ def _compute_base_title(title: str) -> str:
 
 def _contains_marker_token(haystack: str, marker: str) -> bool:
     if marker.isascii():
-        pat = _ASCII_WORD_RE_CACHE.get(marker)
+        with _ASCII_WORD_RE_CACHE_LOCK:
+            pat = _ASCII_WORD_RE_CACHE.get(marker)
+            if pat is not None:
+                _ASCII_WORD_RE_CACHE.move_to_end(marker)
         if pat is None:
             pat = re.compile(rf"(?<![a-z0-9]){re.escape(marker)}(?![a-z0-9])", re.IGNORECASE)
-            _ASCII_WORD_RE_CACHE[marker] = pat
+            with _ASCII_WORD_RE_CACHE_LOCK:
+                existing = _ASCII_WORD_RE_CACHE.get(marker)
+                if existing is not None:
+                    pat = existing
+                    _ASCII_WORD_RE_CACHE.move_to_end(marker)
+                else:
+                    _ASCII_WORD_RE_CACHE[marker] = pat
+                    _ASCII_WORD_RE_CACHE.move_to_end(marker)
+                    while len(_ASCII_WORD_RE_CACHE) > _MAX_ASCII_WORD_RE_CACHE:
+                        _ASCII_WORD_RE_CACHE.popitem(last=False)
         return bool(pat.search(haystack))
     return marker in haystack
 
@@ -2073,13 +2090,24 @@ def build_music_hub_session(*, proxy: str | None = None, user_agent: str = _UA) 
 
 
 def get_music_hub_session(proxy: str | None = None) -> requests.Session:
-    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96) keyed by proxy."""
+    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96, bounded max=8) keyed by proxy."""
     key = str(proxy or "").strip()
+    evicted: list[requests.Session] = []
     with _HUB_SESSION_LOCK:
         sess = _HUB_SHARED_SESSIONS.get(key)
-        if sess is None:
-            sess = _HUB_SHARED_SESSIONS[key] = build_music_hub_session(proxy=key or None)
-        return sess
+        if sess is not None:
+            _HUB_SHARED_SESSIONS.move_to_end(key)
+            return sess
+        sess = build_music_hub_session(proxy=key or None)
+        _HUB_SHARED_SESSIONS[key] = sess
+        _HUB_SHARED_SESSIONS.move_to_end(key)
+        while len(_HUB_SHARED_SESSIONS) > _MAX_HUB_SHARED_SESSIONS:
+            _old_key, old_sess = _HUB_SHARED_SESSIONS.popitem(last=False)
+            evicted.append(old_sess)
+    for old_sess in evicted:
+        with suppress(Exception):
+            old_sess.close()
+    return sess
 
 
 def close_music_hub_sessions() -> int:
@@ -2794,6 +2822,8 @@ class FreeMusicHub:
                     loaded[str(card_id)] = (exp, url)
             with self._cover_lock:
                 self._cover_cache.update(loaded)
+                while len(self._cover_cache) > _MAX_COVER_CACHE_ENTRIES:
+                    self._cover_cache.pop(next(iter(self._cover_cache)))
         except Exception:
             pass
 
@@ -2830,6 +2860,8 @@ class FreeMusicHub:
             return
         with self._cover_lock:
             self._cover_cache[card_id] = (time.time() + _COVER_CACHE_TTL_S, clean)
+            while len(self._cover_cache) > _MAX_COVER_CACHE_ENTRIES:
+                self._cover_cache.pop(next(iter(self._cover_cache)))
 
     def _hydrate_single_cover(self, card: FreePlaylistCard, providers: dict[str, object]) -> str:
         if card.cover_url:

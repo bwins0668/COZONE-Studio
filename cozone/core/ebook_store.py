@@ -623,6 +623,7 @@ class EbookStore:
             foreign_keys=True,
             temp_store_memory=True,
             retry_timeout_sec=_LOCK_RETRY_TIMEOUT_SEC,
+            subsystem="ebook",
         )
 
         chk_rows = _retry_locked_op(conn, lambda c: _query_all(c, "PRAGMA quick_check"))
@@ -872,6 +873,7 @@ class EbookStore:
                     self._configure_and_create_schema(conn)
                     self._conn = conn
                     self._closed = False
+                    _sqlite_base.register_store_conn(conn, "ebook", lock=self._lock)
                     return conn
                 except sqlite3.DatabaseError as exc:
                     _abort_corrupt_conn(conn, self.db_path)
@@ -896,6 +898,7 @@ class EbookStore:
             self._ensure_conn_locked()
 
     def _reset_conn_locked(self) -> None:
+        _sqlite_base.unregister_store_conn(self._conn)
         self._conn = None
 
     def _run_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
