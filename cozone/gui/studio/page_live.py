@@ -96,7 +96,7 @@ from .motion import LoadingPulseBar, ShimmerSkeleton, stop_animations_for
 from .qt_utils import clear_layout_safely, safe_disconnect
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
-from .widgets import EmptyState, StudioPageHeader
+from .widgets import EmptyState, StudioPageHeader, _bind_theme_changed
 
 _LOG = logging.getLogger(__name__)
 
@@ -971,7 +971,10 @@ class LiveHubPage(QWidget):
         self._stage_osd_gen = 0
         self._last_stage_osd_text = ""
         self._fs_epg_has_content = False
+        self._fs_epg_title_text = ""
+        self._fs_epg_progress_val = -1.0
         self._watched_window: QWidget | None = None
+        self._search_debounce_timer = self._new_single_shot_timer(75, self._on_search_debounce_timeout)
         self._seed_load_timer = QTimer(self)
         self._seed_load_timer.setSingleShot(True)
         self._seed_load_timer.setInterval(16)
@@ -1049,11 +1052,10 @@ class LiveHubPage(QWidget):
         self._recent_strip_buttons: list[QPushButton] = []
         self._syncing_nav_mode = False
         self._live_empty_mode = "no_channels"
-        self._epg_refresh_timer = QTimer(self)
-        self._epg_refresh_timer.setSingleShot(True)
-        self._epg_refresh_timer.setInterval(120)
-        self._epg_refresh_timer.timeout.connect(self._flush_epg_refresh)
-        self.health_store = health_store if health_store is not None else LiveHealthStore()
+        self._epg_refresh_timer = self._new_single_shot_timer(120, self._flush_epg_refresh)
+        self._health_store: LiveHealthStore | None = health_store
+        self._health_store_worker: FnWorker | None = None
+        self._health_store_preload_scheduled: bool = health_store is not None
         self.custom_source_store = (
             custom_source_store if custom_source_store is not None else LiveCustomSourceStore()
         )
@@ -1194,7 +1196,8 @@ class LiveHubPage(QWidget):
         self.search_edit.setAccessibleDescription("按频道名、地区、语言或分类搜索")
         self._search_icon = self.search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self._apply_filters)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.search_edit.textChanged.connect(self._sync_fs_search_text)
         self.search_edit.returnPressed.connect(self.search_all_catalogs)
         self.search_edit.editingFinished.connect(self._commit_live_search_history)
         search_row.addWidget(self.search_edit, 1)
@@ -1624,112 +1627,7 @@ class LiveHubPage(QWidget):
 
         player_layout.addWidget(self.stage_ctrl_bar, 0)
 
-        # TV numeric keypad top-level Qt.Tool OSD badge ("008") — floats above native D3D11 surfaces
-        self._keypad_osd = QLabel(self)
-        self._keypad_osd.setObjectName("studioLiveKeypadOsd")
-        self._keypad_osd.setWindowFlags(
-            Qt.Tool
-            | Qt.FramelessWindowHint
-            | Qt.WindowDoesNotAcceptFocus
-            | Qt.WindowTransparentForInput
-            | Qt.WindowStaysOnTopHint
-        )
-        self._keypad_osd.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self._keypad_osd.setFont(mono_font(22.0))
-        self._keypad_osd.setAlignment(Qt.AlignCenter)
-        self._keypad_osd.hide()
-
-        # Crisp top-level Qt.Tool stage OSD pill (e.g. "回看上一台：<台名>") — floats above native D3D11 surfaces
-        self._stage_osd = QLabel(self)
-        self._stage_osd.setObjectName("studioLiveStageOsd")
-        self._stage_osd.setWindowFlags(
-            Qt.Tool
-            | Qt.FramelessWindowHint
-            | Qt.WindowDoesNotAcceptFocus
-            | Qt.WindowTransparentForInput
-            | Qt.WindowStaysOnTopHint
-        )
-        self._stage_osd.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self._stage_osd.setAlignment(Qt.AlignCenter)
-        self._stage_osd.setTextFormat(Qt.PlainText)
-        self._stage_osd.hide()
-
-        # Fullscreen top-level Qt.Tool EPG mini-bar (current programme title + mini progress bar)
-        self._fs_epg_bar = QFrame(self)
-        self._fs_epg_bar.setObjectName("studioLiveFsEpgBar")
-        self._fs_epg_bar.setWindowFlags(
-            Qt.Tool
-            | Qt.FramelessWindowHint
-            | Qt.WindowDoesNotAcceptFocus
-            | Qt.WindowTransparentForInput
-            | Qt.WindowStaysOnTopHint
-        )
-        self._fs_epg_bar.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        fs_epg_lay = QVBoxLayout(self._fs_epg_bar)
-        fs_epg_lay.setContentsMargins(12, 6, 12, 6)
-        fs_epg_lay.setSpacing(4)
-        self._fs_epg_title_lbl = QLabel("", self._fs_epg_bar)
-        self._fs_epg_title_lbl.setObjectName("studioLiveFsEpgTitle")
-        self._fs_epg_title_lbl.setProperty("role", "strong")
-        self._fs_epg_title_lbl.setTextFormat(Qt.PlainText)
-        self._fs_epg_title_lbl.setAlignment(Qt.AlignCenter)
-        fs_epg_lay.addWidget(self._fs_epg_title_lbl)
-        self._fs_epg_progress_bar = _EpgProgressBar(self._fs_epg_bar)
-        self._fs_epg_progress_bar.setMinimumWidth(200)
-        fs_epg_lay.addWidget(self._fs_epg_progress_bar)
-        self._fs_epg_bar.hide()
-
-        # Fullscreen top-level Qt.Tool channel drawer — never occluded by D3D11 video surfaces
-        self._fs_drawer = QFrame(self)
-        self._fs_drawer.setObjectName("studioLiveFsDrawer")
-        self._fs_drawer.setWindowFlags(
-            Qt.Tool
-            | Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-        )
-        self._fs_drawer.setFocusPolicy(Qt.StrongFocus)
-        fsd_lay = QVBoxLayout(self._fs_drawer)
-        fsd_lay.setContentsMargins(12, 10, 12, 10)
-        fsd_lay.setSpacing(6)
-        fsd_hdr = QHBoxLayout()
-        fsd_title = QLabel("频道列表", self._fs_drawer)
-        fsd_title.setProperty("role", "strong")
-        self._fs_title = fsd_title
-        fsd_hdr.addWidget(fsd_title, 1)
-        self._fs_close_btn = self._button("", parent=self._fs_drawer)
-        self._fs_close_btn.setFixedSize(26, 24)
-        self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
-        self._fs_close_btn.setIconSize(QSize(13, 13))
-        self._fs_close_btn.setStyleSheet("padding: 0px;")
-        self._fs_close_btn.setAccessibleName("关闭频道列表")
-        self._fs_close_btn.setToolTip("关闭频道列表")
-        self._fs_close_btn.clicked.connect(self._fs_drawer.hide)
-        fsd_hdr.addWidget(self._fs_close_btn)
-        fsd_lay.addLayout(fsd_hdr)
-        self._fs_search_edit = QLineEdit(self._fs_drawer)
-        self._fs_search_edit.setAccessibleName("筛选频道")
-        self._fs_search_icon = self._fs_search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
-        self._fs_search_edit.textChanged.connect(self.search_edit.setText)
-        self.search_edit.textChanged.connect(self._sync_fs_search_text)
-        fsd_lay.addWidget(self._fs_search_edit)
-        self._fs_channel_list = VirtualChannelListView(
-            self._fs_drawer, shared_model=self.channel_list.channel_model
-        )
-        self._fs_channel_list.itemClicked.connect(self._play_fs_drawer_item)
-        self._fs_channel_list.itemDoubleClicked.connect(self._play_fs_drawer_item)
-        self._fs_channel_list.favorite_toggled.connect(self._toggle_row_favorite)
-        self._fs_channel_list.channel_hovered.connect(self._on_channel_hovered)
-        self._fs_channel_list.channel_focused.connect(self._on_channel_focused)
-        self._fs_channel_list.zap_requested.connect(self._on_zap_requested)
-        self._fs_channel_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self._fs_channel_list.customContextMenuRequested.connect(
-            lambda pos: self._open_channel_context_menu(self._fs_channel_list, pos)
-        )
-        fsd_lay.addWidget(self._fs_channel_list, 1)
-        self._fs_drawer.installEventFilter(self)
-        self._fs_search_edit.installEventFilter(self)
-        self._fs_channel_list.installEventFilter(self)
-        self._fs_drawer.hide()
+        # Top-level Qt.Tool OSD & fullscreen drawer overlays are built lazily on first use via _ensure_*().
 
         # Compact broadcast info & quick actions bar underneath the player
         self.stage_panel = QFrame(player_panel)
@@ -1900,10 +1798,275 @@ class LiveHubPage(QWidget):
         self.audio_only_check.blockSignals(False)
         self._sync_live_proxy_ui()
         self._update_left_strategy_summary()
-        studio_theme.theme_changed.connect(self._refresh_theme_icons)
+        _bind_theme_changed(self, "_refresh_theme_icons")
         self._refresh_theme_icons()
-        self._sync_dpi_control_heights()
         self._update_stage_panel()
+
+    _LAZY_KEYPAD_OSD_ATTRS = frozenset({"_keypad_osd"})
+    _LAZY_STAGE_OSD_ATTRS = frozenset({"_stage_osd"})
+    _LAZY_FS_EPG_ATTRS = frozenset({"_fs_epg_bar", "_fs_epg_title_lbl", "_fs_epg_progress_bar"})
+    _LAZY_FS_DRAWER_ATTRS = frozenset({
+        "_fs_drawer",
+        "_fs_title",
+        "_fs_close_btn",
+        "_fs_search_edit",
+        "_fs_search_icon",
+        "_fs_channel_list",
+    })
+
+    def __getattr__(self, name: str):
+        if name in self._LAZY_KEYPAD_OSD_ATTRS:
+            self._ensure_keypad_osd()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        elif name in self._LAZY_STAGE_OSD_ATTRS:
+            self._ensure_stage_osd()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        elif name in self._LAZY_FS_EPG_ATTRS:
+            self._ensure_fs_epg_bar()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        elif name in self._LAZY_FS_DRAWER_ATTRS:
+            self._ensure_fs_drawer()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def health_store(self) -> LiveHealthStore:
+        st = self._health_store
+        if st is None:
+            st = LiveHealthStore()
+            self._health_store = st
+        return st
+
+    @health_store.setter
+    def health_store(self, value: LiveHealthStore | None) -> None:
+        self._health_store = value
+
+    def _start_health_store_preload(self) -> None:
+        if self._closed or self._health_store is not None or self._health_store_worker is not None:
+            return
+        worker = FnWorker(lambda _stop: LiveHealthStore(), abandon=True)
+        self._health_store_worker = worker
+
+        def _done(result, err, current=worker) -> None:
+            if self._health_store_worker is current:
+                self._health_store_worker = None
+            release(current)
+            if self._closed or err is not None or result is None:
+                if result is not None and result is not self._health_store:
+                    try:
+                        result.close()
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        _LOG.debug("close discarded health store failed: %s", exc)
+                return
+            if self._health_store is None:
+                self._health_store = result
+                if self._channels:
+                    self._apply_filters(preserve_scroll=True)
+                    self._update_stage_panel()
+            elif result is not self._health_store:
+                try:
+                    result.close()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _LOG.debug("close duplicate health store failed: %s", exc)
+
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
+        worker.start()
+
+    def _ensure_keypad_osd(self) -> QLabel:
+        osd = self.__dict__.get("_keypad_osd")
+        if _qt_valid(osd):
+            return osd
+        osd = QLabel(self)
+        osd.setObjectName("studioLiveKeypadOsd")
+        osd.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        osd.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        osd.setFont(mono_font(22.0))
+        osd.setAlignment(Qt.AlignCenter)
+        osd.hide()
+        self.__dict__["_keypad_osd"] = osd
+        self._apply_overlay_theme_styles()
+        return osd
+
+    def _ensure_stage_osd(self) -> QLabel:
+        osd = self.__dict__.get("_stage_osd")
+        if _qt_valid(osd):
+            return osd
+        osd = QLabel(self)
+        osd.setObjectName("studioLiveStageOsd")
+        osd.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        osd.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        osd.setAlignment(Qt.AlignCenter)
+        osd.setTextFormat(Qt.PlainText)
+        osd.hide()
+        self.__dict__["_stage_osd"] = osd
+        self._apply_overlay_theme_styles()
+        return osd
+
+    def _ensure_fs_epg_bar(self) -> QFrame:
+        bar = self.__dict__.get("_fs_epg_bar")
+        if _qt_valid(bar):
+            return bar
+        bar = QFrame(self)
+        bar.setObjectName("studioLiveFsEpgBar")
+        bar.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        bar.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        fs_epg_lay = QVBoxLayout(bar)
+        fs_epg_lay.setContentsMargins(12, 6, 12, 6)
+        fs_epg_lay.setSpacing(4)
+        title_lbl = QLabel(self._fs_epg_title_text, bar)
+        title_lbl.setObjectName("studioLiveFsEpgTitle")
+        title_lbl.setProperty("role", "strong")
+        title_lbl.setTextFormat(Qt.PlainText)
+        title_lbl.setAlignment(Qt.AlignCenter)
+        fs_epg_lay.addWidget(title_lbl)
+        prog_bar = _EpgProgressBar(bar)
+        prog_bar.setMinimumWidth(200)
+        prog_bar.set_progress(self._fs_epg_progress_val)
+        fs_epg_lay.addWidget(prog_bar)
+        bar.hide()
+        self.__dict__["_fs_epg_bar"] = bar
+        self.__dict__["_fs_epg_title_lbl"] = title_lbl
+        self.__dict__["_fs_epg_progress_bar"] = prog_bar
+        self._apply_overlay_theme_styles()
+        return bar
+
+    def _ensure_fs_drawer(self) -> QFrame:
+        drawer = self.__dict__.get("_fs_drawer")
+        if _qt_valid(drawer):
+            return drawer
+        drawer = QFrame(self)
+        drawer.setObjectName("studioLiveFsDrawer")
+        drawer.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+        )
+        drawer.setFocusPolicy(Qt.StrongFocus)
+        fsd_lay = QVBoxLayout(drawer)
+        fsd_lay.setContentsMargins(12, 10, 12, 10)
+        fsd_lay.setSpacing(6)
+        fsd_hdr = QHBoxLayout()
+        fsd_title = QLabel("频道列表", drawer)
+        fsd_title.setProperty("role", "strong")
+        fsd_hdr.addWidget(fsd_title, 1)
+        close_btn = self._button("", parent=drawer)
+        close_btn.setFixedSize(26, 24)
+        close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
+        close_btn.setIconSize(QSize(13, 13))
+        close_btn.setStyleSheet("padding: 0px;")
+        close_btn.setAccessibleName("关闭频道列表")
+        close_btn.setToolTip("关闭频道列表")
+        close_btn.clicked.connect(drawer.hide)
+        fsd_hdr.addWidget(close_btn)
+        fsd_lay.addLayout(fsd_hdr)
+        self._fs_search_edit = QLineEdit(drawer)
+        self._fs_search_edit.setAccessibleName("筛选频道")
+        fs_search_icon = self._fs_search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
+        if hasattr(self, "search_edit") and _qt_valid(self.search_edit):
+            self._fs_search_edit.setText(self.search_edit.text())
+        self._fs_search_edit.textChanged.connect(self.search_edit.setText)
+        fsd_lay.addWidget(self._fs_search_edit)
+        fs_list = VirtualChannelListView(
+            drawer, shared_model=self.channel_list.channel_model
+        )
+        fs_list.itemClicked.connect(self._play_fs_drawer_item)
+        fs_list.itemDoubleClicked.connect(self._play_fs_drawer_item)
+        fs_list.favorite_toggled.connect(self._toggle_row_favorite)
+        fs_list.channel_hovered.connect(self._on_channel_hovered)
+        fs_list.channel_focused.connect(self._on_channel_focused)
+        fs_list.zap_requested.connect(self._on_zap_requested)
+        fs_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        fs_list.customContextMenuRequested.connect(
+            lambda pos, lv=fs_list: self._open_channel_context_menu(lv, pos)
+        )
+        fsd_lay.addWidget(fs_list, 1)
+        drawer.installEventFilter(self)
+        self._fs_search_edit.installEventFilter(self)
+        fs_list.installEventFilter(self)
+        drawer.hide()
+        self.__dict__["_fs_drawer"] = drawer
+        self.__dict__["_fs_title"] = fsd_title
+        self.__dict__["_fs_close_btn"] = close_btn
+        self.__dict__["_fs_search_icon"] = fs_search_icon
+        self.__dict__["_fs_channel_list"] = fs_list
+        self._apply_overlay_theme_styles()
+        return drawer
+
+    def _apply_overlay_theme_styles(self) -> None:
+        surface = studio_theme.token("surface")
+        surface3 = studio_theme.token("surface3")
+        text_col = studio_theme.token("text")
+        border_strong = studio_theme.token("border_strong")
+        keypad_osd = self.__dict__.get("_keypad_osd")
+        if _qt_valid(keypad_osd):
+            keypad_osd.setStyleSheet(
+                f"#studioLiveKeypadOsd {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"padding: 6px 16px; font-weight: 700; }}"
+            )
+        stage_osd = self.__dict__.get("_stage_osd")
+        if _qt_valid(stage_osd):
+            stage_osd.setStyleSheet(
+                f"#studioLiveStageOsd {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"padding: 6px 14px; font-weight: 600; }}"
+            )
+        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+        if _qt_valid(fs_epg_bar):
+            fs_epg_bar.setStyleSheet(
+                f"#studioLiveFsEpgBar {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 8px; }}"
+                f"#studioLiveFsEpgTitle {{ color: {text_col}; background: transparent; border: none; font-weight: 600; }}"
+            )
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        if _qt_valid(fs_drawer):
+            fs_drawer.setStyleSheet(
+                f"#studioLiveFsDrawer {{ background: {surface}; "
+                f"border-right: 1px solid {border_strong}; }}"
+            )
+        fs_title = self.__dict__.get("_fs_title")
+        if _qt_valid(fs_title):
+            fs_title.setStyleSheet(f"color: {text_col};")
+
+    def _new_single_shot_timer(self, interval_ms: int, slot) -> QTimer:
+        tmr = QTimer(self)
+        tmr.setSingleShot(True)
+        tmr.setInterval(int(interval_ms))
+        tmr.timeout.connect(slot)
+        return tmr
+
+    def _on_search_text_changed(self, _text: str = "") -> None:
+        if self._closed:
+            return
+        if _qt_valid(getattr(self, "_search_debounce_timer", None)):
+            self._search_debounce_timer.start()
+
+    def _on_search_debounce_timeout(self) -> None:
+        if self._closed:
+            return
+        self._apply_filters()
 
     def _load_prefs(self) -> dict:
         return load_live_prefs() if self._prefs_path is None else load_live_prefs(self._prefs_path)
@@ -2104,31 +2267,7 @@ class LiveHubPage(QWidget):
             self._policy_panel.setStyleSheet(
                 f"#studioLivePolicyPanel {{ background: {card2}; border: 1px solid {div}; border-radius: 8px; }}"
             )
-        if hasattr(self, "_keypad_osd"):
-            self._keypad_osd.setStyleSheet(
-                f"#studioLiveKeypadOsd {{ background: {surface3}; color: {text_col}; "
-                f"border: 1px solid {border_strong}; border-radius: 10px; "
-                f"padding: 6px 16px; font-weight: 700; }}"
-            )
-        if hasattr(self, "_stage_osd"):
-            self._stage_osd.setStyleSheet(
-                f"#studioLiveStageOsd {{ background: {surface3}; color: {text_col}; "
-                f"border: 1px solid {border_strong}; border-radius: 10px; "
-                f"padding: 6px 14px; font-weight: 600; }}"
-            )
-        if hasattr(self, "_fs_epg_bar"):
-            self._fs_epg_bar.setStyleSheet(
-                f"#studioLiveFsEpgBar {{ background: {surface3}; color: {text_col}; "
-                f"border: 1px solid {border_strong}; border-radius: 8px; }}"
-                f"#studioLiveFsEpgTitle {{ color: {text_col}; background: transparent; border: none; font-weight: 600; }}"
-            )
-        if hasattr(self, "_fs_drawer"):
-            self._fs_drawer.setStyleSheet(
-                f"#studioLiveFsDrawer {{ background: {surface}; "
-                f"border-right: 1px solid {border_strong}; }}"
-            )
-        if hasattr(self, "_fs_title"):
-            self._fs_title.setStyleSheet(f"color: {text_col};")
+        self._apply_overlay_theme_styles()
         if hasattr(self, "failover_banner"):
             is_err = self.failover_banner.property("state") == "err"
             banner_bg = studio_theme.token("err_bg" if is_err else "card2")
@@ -2208,7 +2347,9 @@ class LiveHubPage(QWidget):
         if self._closed or not _qt_valid(self):
             return
         self._search_icon.setIcon(_theme_icon("search"))
-        self._fs_search_icon.setIcon(_theme_icon("search"))
+        fs_search_icon = self.__dict__.get("_fs_search_icon")
+        if _qt_valid(fs_search_icon):
+            fs_search_icon.setIcon(_theme_icon("search"))
         self._paste_icon.setIcon(_theme_icon("paste"))
         idx = self._side_stack.currentIndex() if hasattr(self, "_side_stack") else 0
         if hasattr(self, "_epg_tab_btn"):
@@ -2227,8 +2368,9 @@ class LiveHubPage(QWidget):
         if hasattr(self, "famelack_sync_btn"):
             self.famelack_sync_btn.setIcon(_theme_icon("refresh", "text", 13, fallback="globe"))
             self.famelack_sync_btn.setIconSize(QSize(13, 13))
-        if hasattr(self, "_fs_close_btn"):
-            self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
+        fs_close_btn = self.__dict__.get("_fs_close_btn")
+        if _qt_valid(fs_close_btn):
+            fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
         if hasattr(self, "stage_ctrl_bar"):
             self._sync_stage_control_bar()
         feat_chip = self._region_chips.get("featured") if hasattr(self, "_region_chips") else None
@@ -2239,9 +2381,10 @@ class LiveHubPage(QWidget):
         self._apply_stage_theme_styles()
         if hasattr(self, "epg_progress_bar"):
             self.epg_progress_bar.update()
-        if hasattr(self, "_fs_epg_progress_bar") and _qt_valid(self._fs_epg_progress_bar):
-            self._fs_epg_progress_bar.update()
-        for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+        fs_epg_prog = self.__dict__.get("_fs_epg_progress_bar")
+        if _qt_valid(fs_epg_prog):
+            fs_epg_prog.update()
+        for lv in (getattr(self, "channel_list", None), self.__dict__.get("_fs_channel_list")):
             if _qt_valid(lv) and _qt_valid(lv.viewport()):
                 lv.viewport().update()
         self._sync_dpi_control_heights()
@@ -2804,8 +2947,9 @@ class LiveHubPage(QWidget):
         if self._closed or self._page_hidden or not self.isVisible() or self._is_window_minimized():
             if _qt_valid(self._epg_tick_timer):
                 self._epg_tick_timer.stop()
-            if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar):
-                self._fs_epg_bar.hide()
+            fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+            if _qt_valid(fs_epg_bar):
+                fs_epg_bar.hide()
             return
         if _qt_valid(self._epg_tick_timer) and not self._epg_tick_timer.isActive():
             self._epg_tick_timer.start()
@@ -2817,6 +2961,9 @@ class LiveHubPage(QWidget):
             return
         self._page_hidden = False
         self._bind_window_state_filter()
+        if self._health_store is None and not self._health_store_preload_scheduled:
+            self._health_store_preload_scheduled = True
+            QTimer.singleShot(0, self, self._start_health_store_preload)
         self._resume_epg_reminders_on_show()
         if self._has_active_recorders():
             if not self._rec_monitor_timer.isActive():
@@ -3319,11 +3466,13 @@ class LiveHubPage(QWidget):
             self.search_history_bar.refresh()
 
     def _sync_fs_search_text(self, text: str) -> None:
-        fs_edit = getattr(self, "_fs_search_edit", None)
+        fs_edit = self.__dict__.get("_fs_search_edit")
         if _qt_valid(fs_edit) and fs_edit.text() != text:
             fs_edit.setText(text)
 
     def search_all_catalogs(self) -> None:
+        if _qt_valid(getattr(self, "_search_debounce_timer", None)):
+            self._search_debounce_timer.stop()
         raw_kw = self.search_edit.text().strip()
         kw = raw_kw.casefold()
         if not kw:
@@ -3962,7 +4111,7 @@ class LiveHubPage(QWidget):
             return
         updated_keys = model.update_logo_for_url(logo_url, logo_bytes)
         if updated_keys:
-            for list_view in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+            for list_view in (getattr(self, "channel_list", None), self.__dict__.get("_fs_channel_list")):
                 delegate = getattr(list_view, "_delegate", None)
                 cache = getattr(delegate, "_logo_cache", None)
                 if isinstance(cache, dict):
@@ -4012,14 +4161,14 @@ class LiveHubPage(QWidget):
     def _is_browsing_channel_list(self) -> bool:
         if self.channel_list.is_user_browsing():
             return True
-        fs_list = getattr(self, "_fs_channel_list", None)
+        fs_list = self.__dict__.get("_fs_channel_list")
         return bool(fs_list is not None and fs_list.isVisible() and fs_list.is_user_browsing())
 
     def _is_scrollbar_dragging(self) -> bool:
         vbar = self.channel_list.verticalScrollBar()
         if vbar is not None and vbar.isSliderDown():
             return True
-        fs_list = getattr(self, "_fs_channel_list", None)
+        fs_list = self.__dict__.get("_fs_channel_list")
         fs_vbar = fs_list.verticalScrollBar() if fs_list is not None else None
         return bool(fs_vbar is not None and fs_vbar.isSliderDown())
 
@@ -4033,7 +4182,7 @@ class LiveHubPage(QWidget):
                 model_idx = self._channel_model.index(idx, 0)
                 self.channel_list.setCurrentRow(idx)
                 self.channel_list.scrollTo(model_idx, self.channel_list.ScrollHint.PositionAtCenter)
-                fs_list = getattr(self, "_fs_channel_list", None)
+                fs_list = self.__dict__.get("_fs_channel_list")
                 if fs_list is not None and fs_list.isVisible():
                     fs_list.setCurrentRow(idx)
                     fs_list.scrollTo(model_idx, fs_list.ScrollHint.PositionAtCenter)
@@ -4042,7 +4191,7 @@ class LiveHubPage(QWidget):
 
     def _resort_channels_to_top(self) -> None:
         self.channel_list.reset_browsing_anchor()
-        fs_list = getattr(self, "_fs_channel_list", None)
+        fs_list = self.__dict__.get("_fs_channel_list")
         if fs_list is not None:
             fs_list.reset_browsing_anchor()
         self._apply_filters(preserve_scroll=False, preserve_order=False)
@@ -4147,6 +4296,8 @@ class LiveHubPage(QWidget):
         preserve_order: bool = False,
         scroll_to_active: bool = False,
     ) -> None:
+        if _qt_valid(getattr(self, "_search_debounce_timer", None)):
+            self._search_debounce_timer.stop()
         keyword = self.search_edit.text().strip()
         country = self.country_combo.currentData() or ""
         category = self.category_combo.currentData() or ""
@@ -4159,8 +4310,12 @@ class LiveHubPage(QWidget):
         recent_active = self.is_recent_filter_active()
         recent_rank = {k: idx for idx, k in enumerate(self._recent_channel_ids)} if recent_active else {}
 
-        fav_set = self.health_store.favorites()
-        health_map = self.health_store.all()
+        if self._health_store is None and self._health_store_worker is not None:
+            fav_set: set[str] = set()
+            health_map: dict[str, LiveHealth] = {}
+        else:
+            fav_set = self.health_store.favorites()
+            health_map = self.health_store.all()
         now_ts = self._now()
 
         allowed_keys: set[str] | None = None
@@ -4392,7 +4547,7 @@ class LiveHubPage(QWidget):
             )
             else None
         )
-        fs_list = getattr(self, "_fs_channel_list", None)
+        fs_list = self.__dict__.get("_fs_channel_list")
         fs_scroll = fs_list.snapshot_scroll_state() if (fs_list is not None and preserve_scroll) else (0, "", 0, -1)
         self.channel_list.set_virtual_channels(
             self._visible_channels,
@@ -4441,8 +4596,9 @@ class LiveHubPage(QWidget):
 
     def _play_fs_drawer_item(self, item: QListWidgetItem) -> None:
         self._play_list_item(item)
-        if hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer):
-            self._fs_drawer.hide()
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        if _qt_valid(fs_drawer):
+            fs_drawer.hide()
 
     def _on_zap_requested(self, step: int) -> None:
         if self._closed or self._page_hidden or not self._visible_channels:
@@ -6163,26 +6319,29 @@ class LiveHubPage(QWidget):
             self.play_channel(target)
 
     def _place_stage_osd(self) -> None:
-        if not hasattr(self, "_stage_osd") or not _qt_valid(self._stage_osd):
+        osd = self.__dict__.get("_stage_osd")
+        if not _qt_valid(osd):
             return
-        self._stage_osd.adjustSize()
-        w = max(140, self._stage_osd.width())
-        h = max(34, self._stage_osd.height())
+        osd.adjustSize()
+        w = max(140, osd.width())
+        h = max(34, osd.height())
         local_x = max(12, (self.stage.width() - w) // 2)
         local_y = 54 if self._fullscreen else 18
-        if self._fullscreen and hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+        if self._fullscreen and _qt_valid(fs_epg_bar) and fs_epg_bar.isVisible():
             bar_bottom = self.stage.mapFromGlobal(
-                QPoint(self._fs_epg_bar.x(), self._fs_epg_bar.y() + self._fs_epg_bar.height())
+                QPoint(fs_epg_bar.x(), fs_epg_bar.y() + fs_epg_bar.height())
             ).y()
             local_y = max(local_y, bar_bottom + 8)
         gpos = self.stage.mapToGlobal(QPoint(local_x, local_y))
-        self._stage_osd.setGeometry(gpos.x(), gpos.y(), w, h)
+        osd.setGeometry(gpos.x(), gpos.y(), w, h)
 
     def _hide_stage_osd(self, gen: int | None = None) -> None:
         if gen is not None and gen != self._stage_osd_gen:
             return
-        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd):
-            self._stage_osd.hide()
+        osd = self.__dict__.get("_stage_osd")
+        if _qt_valid(osd):
+            osd.hide()
 
     def _show_stage_osd(self, text: str, *, duration_ms: int = 1800) -> None:
         clean = self._safe_text(text, limit=120)
@@ -6191,12 +6350,13 @@ class LiveHubPage(QWidget):
         self._last_stage_osd_text = clean
         self._stage_osd_gen += 1
         gen = self._stage_osd_gen
-        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd):
-            self._stage_osd.setText(clean)
+        osd = self._ensure_stage_osd()
+        if _qt_valid(osd):
+            osd.setText(clean)
             if not self._page_hidden and self.isVisible() and not self._is_window_minimized():
                 self._place_stage_osd()
-                self._stage_osd.show()
-                self._stage_osd.raise_()
+                osd.show()
+                osd.raise_()
                 if duration_ms > 0:
                     QTimer.singleShot(duration_ms, self, lambda g=gen: self._hide_stage_osd(g))
 
@@ -6228,21 +6388,23 @@ class LiveHubPage(QWidget):
         return False
 
     def _place_keypad_osd(self) -> None:
-        if not hasattr(self, "_keypad_osd") or not _qt_valid(self._keypad_osd):
+        osd = self.__dict__.get("_keypad_osd")
+        if not _qt_valid(osd):
             return
-        self._keypad_osd.adjustSize()
-        w = max(86, self._keypad_osd.width())
-        h = max(44, self._keypad_osd.height())
+        osd.adjustSize()
+        w = max(86, osd.width())
+        h = max(44, osd.height())
         local_x = max(12, self.stage.width() - w - 18)
         gpos = self.stage.mapToGlobal(QPoint(local_x, 16))
-        self._keypad_osd.setGeometry(gpos.x(), gpos.y(), w, h)
+        osd.setGeometry(gpos.x(), gpos.y(), w, h)
 
     def _commit_keypad_jump(self) -> None:
         buf = self._keypad_buffer
         self._keypad_buffer = ""
         self._keypad_timer.stop()
-        if hasattr(self, "_keypad_osd"):
-            self._keypad_osd.hide()
+        osd = self.__dict__.get("_keypad_osd")
+        if _qt_valid(osd):
+            osd.hide()
         if self._closed or self._page_hidden:
             return
         if buf.isdigit():
@@ -6258,7 +6420,8 @@ class LiveHubPage(QWidget):
             return False
         if QApplication.activePopupWidget() is not None:
             return False
-        if hasattr(self, "_fs_drawer") and self._fs_drawer.isVisible():
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        if _qt_valid(fs_drawer) and fs_drawer.isVisible():
             return False
         if self._is_text_input_focused():
             return False
@@ -6291,8 +6454,9 @@ class LiveHubPage(QWidget):
             mods = ev.modifiers()
             if not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
                 key = ev.key()
+                fs_drawer = self.__dict__.get("_fs_drawer")
                 if key == Qt.Key_Escape and (
-                    (hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible())
+                    (_qt_valid(fs_drawer) and fs_drawer.isVisible())
                     or bool(self._keypad_buffer)
                     or self._can_escape_stop_playback()
                 ):
@@ -6313,8 +6477,9 @@ class LiveHubPage(QWidget):
         key = event.key()
         mods = event.modifiers()
         if key == Qt.Key_Escape and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
-            if hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible():
-                self._fs_drawer.hide()
+            fs_drawer = self.__dict__.get("_fs_drawer")
+            if _qt_valid(fs_drawer) and fs_drawer.isVisible():
+                fs_drawer.hide()
                 event.accept()
                 return True
             if self._fullscreen:
@@ -6344,11 +6509,12 @@ class LiveHubPage(QWidget):
                 self._keypad_buffer = digit
             else:
                 self._keypad_buffer += digit
-            if hasattr(self, "_keypad_osd"):
-                self._keypad_osd.setText(self._keypad_buffer.zfill(3))
+            kp_osd = self._ensure_keypad_osd()
+            if _qt_valid(kp_osd):
+                kp_osd.setText(self._keypad_buffer.zfill(3))
                 self._place_keypad_osd()
-                self._keypad_osd.show()
-                self._keypad_osd.raise_()
+                kp_osd.show()
+                kp_osd.raise_()
             self._keypad_timer.start()
             event.accept()
             return True
@@ -6360,8 +6526,9 @@ class LiveHubPage(QWidget):
             if self._keypad_buffer:
                 self._keypad_buffer = ""
                 self._keypad_timer.stop()
-                if hasattr(self, "_keypad_osd"):
-                    self._keypad_osd.hide()
+                kp_osd = self.__dict__.get("_keypad_osd")
+                if _qt_valid(kp_osd):
+                    kp_osd.hide()
                 event.accept()
                 return True
             if self._can_escape_stop_playback():
@@ -6371,14 +6538,15 @@ class LiveHubPage(QWidget):
         if key == Qt.Key_Backspace:
             if self._keypad_buffer:
                 self._keypad_buffer = self._keypad_buffer[:-1]
-                if self._keypad_buffer and hasattr(self, "_keypad_osd"):
-                    self._keypad_osd.setText(self._keypad_buffer.zfill(3))
+                kp_osd = self.__dict__.get("_keypad_osd")
+                if self._keypad_buffer and _qt_valid(kp_osd):
+                    kp_osd.setText(self._keypad_buffer.zfill(3))
                     self._place_keypad_osd()
                     self._keypad_timer.start()
                 else:
                     self._keypad_timer.stop()
-                    if hasattr(self, "_keypad_osd"):
-                        self._keypad_osd.hide()
+                    if _qt_valid(kp_osd):
+                        kp_osd.hide()
                 event.accept()
                 return True
             if event.isAutoRepeat():
@@ -6418,9 +6586,12 @@ class LiveHubPage(QWidget):
                 self._sync_epg_tick_timer_visibility()
             return super().eventFilter(watched, event)
 
-        fs_drawer = getattr(self, "_fs_drawer", None)
-        fs_search = getattr(self, "_fs_search_edit", None)
-        fs_list = getattr(self, "_fs_channel_list", None)
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        fs_search = self.__dict__.get("_fs_search_edit")
+        fs_list = self.__dict__.get("_fs_channel_list")
+        keypad_osd = self.__dict__.get("_keypad_osd")
+        stage_osd = self.__dict__.get("_stage_osd")
+        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
         player = self._player
         player_vw = getattr(player, "_video_widget", None) if _qt_valid(player) else None
         player_top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
@@ -6462,11 +6633,11 @@ class LiveHubPage(QWidget):
             if etype in (QEvent.Resize, QEvent.Move):
                 if _qt_valid(fs_drawer) and fs_drawer.isVisible():
                     self._place_fs_drawer()
-                if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
+                if _qt_valid(keypad_osd) and keypad_osd.isVisible():
                     self._place_keypad_osd()
-                if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
+                if _qt_valid(stage_osd) and stage_osd.isVisible():
                     self._place_stage_osd()
-                if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+                if _qt_valid(fs_epg_bar) and fs_epg_bar.isVisible():
                     self._place_fs_epg_bar()
             elif etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
                 return True
@@ -7163,44 +7334,46 @@ class LiveHubPage(QWidget):
         self._scheduled_recorders.clear()
 
     def _place_fs_drawer(self) -> None:
-        if not hasattr(self, "_fs_drawer") or not _qt_valid(self._fs_drawer):
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        if not _qt_valid(fs_drawer):
             return
         w = min(330, max(240, self.stage.width() // 3))
         h = max(200, self.stage.height())
         gpos = self.stage.mapToGlobal(QPoint(0, 0))
-        self._fs_drawer.setGeometry(gpos.x(), gpos.y(), w, h)
+        fs_drawer.setGeometry(gpos.x(), gpos.y(), w, h)
+
+    def _reposition_visible_overlays(self) -> None:
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        if _qt_valid(fs_drawer) and fs_drawer.isVisible():
+            self._place_fs_drawer()
+        keypad_osd = self.__dict__.get("_keypad_osd")
+        if _qt_valid(keypad_osd) and keypad_osd.isVisible():
+            self._place_keypad_osd()
+        stage_osd = self.__dict__.get("_stage_osd")
+        if _qt_valid(stage_osd) and stage_osd.isVisible():
+            self._place_stage_osd()
+        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+        if _qt_valid(fs_epg_bar) and fs_epg_bar.isVisible():
+            self._place_fs_epg_bar()
 
     def moveEvent(self, event) -> None:  # noqa: N802
         super().moveEvent(event)
-        if hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible():
-            self._place_fs_drawer()
-        if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
-            self._place_keypad_osd()
-        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
-            self._place_stage_osd()
-        if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
-            self._place_fs_epg_bar()
+        self._reposition_visible_overlays()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible():
-            self._place_fs_drawer()
-        if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
-            self._place_keypad_osd()
-        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
-            self._place_stage_osd()
-        if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
-            self._place_fs_epg_bar()
+        self._reposition_visible_overlays()
 
     def show_channel_list(self) -> None:
         if self._fullscreen:
-            if self._fs_drawer.isVisible():
-                self._fs_drawer.hide()
+            drawer = self._ensure_fs_drawer()
+            if drawer.isVisible():
+                drawer.hide()
             else:
                 self._place_fs_drawer()
-                self._fs_drawer.show()
-                self._fs_drawer.raise_()
-                self._fs_drawer.activateWindow()
+                drawer.show()
+                drawer.raise_()
+                drawer.activateWindow()
                 self._fs_search_edit.setFocus()
             return
         self._switch_side_tab(0)
@@ -7580,7 +7753,12 @@ class LiveHubPage(QWidget):
 
         avail_mode = str(self.availability_combo.currentData() or "all") if hasattr(self, "availability_combo") else "all"
         search_idx = self._ready_search_index() if total > 0 else None
-        fav_set = self.health_store.favorites()
+        if total == 0:
+            fav_set: set[str] = self._health_store.favorites() if self._health_store is not None else set()
+        elif self._health_store is None and self._health_store_worker is not None:
+            fav_set = set()
+        else:
+            fav_set = self.health_store.favorites()
         if search_idx is not None:
             key_to_idxs = search_idx.key_to_indices
             fav_total = sum(len(key_to_idxs.get(k, ())) for k in fav_set) if fav_set else 0
@@ -7719,7 +7897,10 @@ class LiveHubPage(QWidget):
         total = len(channels)
         if total == 0:
             return 0, 0, 0
-        health_map = self.health_store.all()
+        if self._health_store is None and self._health_store_worker is not None:
+            health_map: dict[str, LiveHealth] = {}
+        else:
+            health_map = self.health_store.all()
         now_ts = self._now()
         search_idx = self._ready_search_index()
         if search_idx is None:
@@ -7874,7 +8055,7 @@ class LiveHubPage(QWidget):
         return f"剩余 {rem_min} 分钟"
 
     def _place_fs_epg_bar(self) -> None:
-        bar = getattr(self, "_fs_epg_bar", None)
+        bar = self.__dict__.get("_fs_epg_bar")
         if not _qt_valid(bar):
             return
         bar.adjustSize()
@@ -7892,9 +8073,6 @@ class LiveHubPage(QWidget):
         bar.setGeometry(gpos.x(), gpos.y(), w, h)
 
     def _sync_fs_epg_bar_visibility(self) -> None:
-        bar = getattr(self, "_fs_epg_bar", None)
-        if not _qt_valid(bar):
-            return
         if (
             self._closed
             or self._page_hidden
@@ -7903,13 +8081,24 @@ class LiveHubPage(QWidget):
             or not self._fullscreen
             or not self._fs_epg_has_content
         ):
-            bar.hide()
+            bar = self.__dict__.get("_fs_epg_bar")
+            if _qt_valid(bar):
+                bar.hide()
             return
         player = self._player
         top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
         if _qt_valid(top_bar) and not top_bar.isVisible():
-            bar.hide()
+            bar = self.__dict__.get("_fs_epg_bar")
+            if _qt_valid(bar):
+                bar.hide()
             return
+        bar = self._ensure_fs_epg_bar()
+        title_lbl = self.__dict__.get("_fs_epg_title_lbl")
+        prog_bar = self.__dict__.get("_fs_epg_progress_bar")
+        if _qt_valid(title_lbl):
+            title_lbl.setText(self._fs_epg_title_text)
+        if _qt_valid(prog_bar):
+            prog_bar.set_progress(self._fs_epg_progress_val)
         self._place_fs_epg_bar()
         bar.show()
         bar.raise_()
@@ -7921,21 +8110,35 @@ class LiveHubPage(QWidget):
         *,
         now_ts: float,
     ) -> None:
-        bar = getattr(self, "_fs_epg_bar", None)
-        if not _qt_valid(bar):
-            return
         now_prog = snap.now_playing if snap is not None else None
         if target is None or now_prog is None:
             self._fs_epg_has_content = False
-            self._fs_epg_title_lbl.setText("")
-            self._fs_epg_progress_bar.set_progress(-1.0)
-            bar.hide()
+            self._fs_epg_title_text = ""
+            self._fs_epg_progress_val = -1.0
+            bar = self.__dict__.get("_fs_epg_bar")
+            if _qt_valid(bar):
+                title_lbl = self.__dict__.get("_fs_epg_title_lbl")
+                prog_bar = self.__dict__.get("_fs_epg_progress_bar")
+                if _qt_valid(title_lbl):
+                    title_lbl.setText("")
+                if _qt_valid(prog_bar):
+                    prog_bar.set_progress(-1.0)
+                bar.hide()
             return
         rem_txt = self._format_epg_remaining(float(now_prog.stop_ts) - now_ts)
         title_txt = f"{now_prog.title} · {rem_txt}" if rem_txt else now_prog.title
-        self._fs_epg_title_lbl.setText(title_txt)
-        self._fs_epg_progress_bar.set_progress(now_prog.progress_at(now_ts))
+        prog_val = now_prog.progress_at(now_ts)
+        self._fs_epg_title_text = title_txt
+        self._fs_epg_progress_val = prog_val
         self._fs_epg_has_content = True
+        bar = self.__dict__.get("_fs_epg_bar")
+        if _qt_valid(bar):
+            title_lbl = self.__dict__.get("_fs_epg_title_lbl")
+            prog_bar = self.__dict__.get("_fs_epg_progress_bar")
+            if _qt_valid(title_lbl):
+                title_lbl.setText(title_txt)
+            if _qt_valid(prog_bar):
+                prog_bar.set_progress(prog_val)
         self._sync_fs_epg_bar_visibility()
 
     def _on_epg_tick(self) -> None:
@@ -7949,7 +8152,7 @@ class LiveHubPage(QWidget):
         model = getattr(self, "_channel_model", None)
         if model is not None and hasattr(model, "update_epg_rows") and self._visible_channels:
             model.update_epg_rows(self._get_epg_snapshot, now_ts)
-            for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+            for lv in (getattr(self, "channel_list", None), self.__dict__.get("_fs_channel_list")):
                 if _qt_valid(lv) and lv.isVisible() and _qt_valid(lv.viewport()):
                     lv.viewport().update()
 
@@ -8066,8 +8269,10 @@ class LiveHubPage(QWidget):
     def set_fullscreen_mode(self, active: bool) -> None:
         active = bool(active)
         self._fullscreen = active
-        if not active and hasattr(self, "_fs_drawer"):
-            self._fs_drawer.hide()
+        if not active:
+            fs_drawer = self.__dict__.get("_fs_drawer")
+            if _qt_valid(fs_drawer):
+                fs_drawer.hide()
         for widget in (
             self._header, self._directory, self.channel_list,
             self.source_region_combo, self.search_edit, self.country_combo, self.category_combo, self.availability_combo,
@@ -8233,6 +8438,7 @@ class LiveHubPage(QWidget):
     def search_keyword(self, keyword: str) -> None:
         self._switch_side_tab(0)
         self.search_edit.setText(keyword)
+        self._apply_filters()
         self.search_edit.setFocus()
 
     def _dismiss_transient_popups(self) -> None:
@@ -8243,7 +8449,7 @@ class LiveHubPage(QWidget):
             except RuntimeError as exc:
                 _LOG.debug("hide tooltip failed: %s", exc)
         for attr in ("_keypad_osd", "_stage_osd", "_fs_epg_bar", "_fs_drawer", "failover_banner"):
-            ov = getattr(self, attr, None)
+            ov = self.__dict__.get(attr)
             if _qt_valid(ov):
                 try:
                     ov.hide()
@@ -8293,7 +8499,11 @@ class LiveHubPage(QWidget):
         return bool(player is not None and getattr(player, "_recorder", None) is not None)
 
     def _stop_all_ui_timers(self) -> None:
-        for tmr in self._all_page_timers():
+        timers = list(self._all_page_timers())
+        sdt = getattr(self, "_search_debounce_timer", None)
+        if isinstance(sdt, QTimer) and sdt not in timers:
+            timers.append(sdt)
+        for tmr in timers:
             if not _qt_valid(tmr):
                 continue
             try:
@@ -8376,7 +8586,16 @@ class LiveHubPage(QWidget):
             self.loading_pulse_bar.shutdown()
         self._dismiss_transient_popups()
         stop_animations_for(self)
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
         safe_disconnect(studio_theme.theme_changed, self._refresh_theme_icons)
+        hs_wk = self._health_store_worker
+        self._health_store_worker = None
+        if hs_wk is not None:
+            hs_wk.cancel()
+            disconnect_all(hs_wk.done)
+            release(hs_wk)
         self._cancel_load()
         self._cancel_index_build()
         self._cancel_probe()

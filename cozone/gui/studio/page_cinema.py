@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QRectF, QSize, QTimer, QUrl, Qt, Signal
@@ -96,8 +97,6 @@ from ...core.cinema_subtitles import (
 from ...core.search_history_store import shared_search_history_store
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
-from .cinema_player import CinemaPlayerWidget, _fmt_ms
-from .cinema_player_window import CinemaPlayerWindow
 from .cinema_poster_wall import (
     _CARD_H,
     _CARD_W,
@@ -126,6 +125,21 @@ from .qt_utils import wcag_ensure_contrast
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import FlowLayout, StudioCard, _bind_theme_changed
+
+if TYPE_CHECKING:
+    from .cinema_player import CinemaPlayerWidget as _CinemaPlayerWidgetType
+    from .cinema_player_window import CinemaPlayerWindow as _CinemaPlayerWindowType
+
+# Sunk lazily into _ensure_watch_view(); kept as module globals so tests can monkeypatch them cleanly.
+CinemaPlayerWidget: type[_CinemaPlayerWidgetType] | None = None
+CinemaPlayerWindow: type[_CinemaPlayerWindowType] | None = None
+
+
+def _fmt_ms(ms: int) -> str:
+    sec = max(0, int(ms or 0) // 1000)
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 try:
     import shiboken6 as _shiboken6
@@ -298,6 +312,7 @@ class CinemaHubPage(QWidget):
     search_4k_requested = Signal(str)       # 1-click "搜本片 4K 原盘（网盘/磁力）"
     watchlist_badge_changed = Signal(int)
     section_changed = Signal(str)
+    watch_view_built = Signal()
     fullscreen_requested = Signal(bool)
     pip_requested = Signal()
     _poster_ready = Signal(str, object, bytes, float)  # (url, cropped_QImage, raw_bytes, dpr)
@@ -536,6 +551,7 @@ class CinemaHubPage(QWidget):
         if not self._watch_built:
             self._watch_built = True
             self._build_watch_view()
+            self.watch_view_built.emit()
         return self._page_watch
 
     def _ensure_watchlist_view(self) -> QWidget:
@@ -1007,8 +1023,14 @@ class CinemaHubPage(QWidget):
         self.sub_stack.addWidget(page)
 
     def _build_watch_view(self) -> None:
+        player_win_cls = globals().get("CinemaPlayerWindow")
+        if player_win_cls is None:
+            from .cinema_player_window import CinemaPlayerWindow as player_win_cls
+        if globals().get("CinemaPlayerWidget") is None:
+            from .cinema_player import CinemaPlayerWidget as _player_widget_cls
+            _ = _player_widget_cls
         parent_win = self.window() if self.parentWidget() is not None else None
-        self._player_win = CinemaPlayerWindow(
+        self._player_win = player_win_cls(
             self._host,
             parent_window=parent_win,
             base_dir=self._base_dir,
@@ -1422,7 +1444,8 @@ class CinemaHubPage(QWidget):
     def show_player_window(self, *, activate: bool | None = None) -> None:
         if getattr(self, "_shut", False):
             return
-        win = getattr(self, "_player_win", None)
+        self._ensure_watch_view()
+        win = self.__dict__.get("_player_win")
         if win is None:
             return
         want_activate = (not bool(os.environ.get("PYTEST_CURRENT_TEST"))) if activate is None else bool(activate)
@@ -1832,11 +1855,12 @@ class CinemaHubPage(QWidget):
         cur_ep = self._current_episode_obj()
         ep_key = self._episode_identity(self._cur_item, cur_ep, self._cur_ep_idx)
         resume_pending = False
-        if hasattr(self, "player") and self.player is not None:
-            player_ep = getattr(self.player, "_cur_episode", None)
+        player_obj = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if player_obj is not None:
+            player_ep = getattr(player_obj, "_cur_episode", None)
             if player_ep is not None and self._episode_identity(self._cur_item, player_ep, -1) != ep_key:
                 return
-            fn = getattr(self.player, "_resume_unfinished", None)
+            fn = getattr(player_obj, "_resume_unfinished", None)
             if callable(fn):
                 try:
                     resume_pending = bool(fn())
@@ -1865,9 +1889,10 @@ class CinemaHubPage(QWidget):
     def _set_drawer_open(self, open_flag: bool) -> None:
         want = bool(open_flag)
         self._fs_drawer_open = want
-        if hasattr(self, "_player_win") and self._player_win is not None:
-            self._player_win.set_drawer_open(want)
-        elif hasattr(self, "_watch_side"):
+        pwin = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
+        if pwin is not None:
+            pwin.set_drawer_open(want)
+        elif getattr(self, "_watch_built", False) and "_watch_side" in self.__dict__:
             self._watch_side.setVisible(want)
         if want:
             QTimer.singleShot(0, self, self._scroll_active_episode_into_view)
@@ -1877,21 +1902,24 @@ class CinemaHubPage(QWidget):
 
     def _set_widescreen_mode(self, wide: bool) -> None:
         self._widescreen_mode = bool(wide)
-        if not self.player.is_fullscreen and hasattr(self, "_watch_side"):
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if player is not None and not player.is_fullscreen and "_watch_side" in self.__dict__:
             self._set_drawer_open(not self._widescreen_mode)
 
     def set_fullscreen_mode(self, active: bool) -> None:
         fs = bool(active)
         self._fullscreen = fs
         self._set_drawer_open(False if fs else (not self._widescreen_mode))
-        if hasattr(self, "_player_win") and self._player_win is not None:
-            self._player_win.set_fullscreen(fs)
-        elif hasattr(self, "_watch_hdr"):
+        pwin = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
+        if pwin is not None:
+            pwin.set_fullscreen(fs)
+        elif getattr(self, "_watch_built", False) and "_watch_hdr" in self.__dict__:
             self._watch_hdr.setVisible(not fs)
-        if hasattr(self, "player"):
-            if self.player.is_fullscreen != fs:
-                self.player.set_fullscreen_state(fs)
-            top_back = getattr(self.player, "top_back_btn", None)
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if player is not None:
+            if player.is_fullscreen != fs:
+                player.set_fullscreen_state(fs)
+            top_back = getattr(player, "top_back_btn", None)
             if top_back is not None:
                 top_back.setVisible(fs)
 
@@ -5979,6 +6007,11 @@ class CinemaHubPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        hb = self.__dict__.get("hero_banner")
+        if hb is not None and _qt_valid(hb):
+            sync_fn = getattr(hb, "_sync_auto_timer", None)
+            if callable(sync_fn):
+                sync_fn()
         pwin = self.__dict__.get("_player_win") if getattr(self, "_watch_built", False) else None
         if (
             not getattr(self, "_shut", False)
@@ -5988,28 +6021,47 @@ class CinemaHubPage(QWidget):
         ):
             self.show_player_window(activate=not bool(os.environ.get("PYTEST_CURRENT_TEST")))
 
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.WindowStateChange:
+            hb = self.__dict__.get("hero_banner")
+            if hb is not None and _qt_valid(hb):
+                sync_fn = getattr(hb, "_sync_auto_timer", None)
+                if callable(sync_fn):
+                    sync_fn()
+
     def hideEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_prefs()
         self._stop_timers()
-        hb = getattr(self, "hero_banner", None)
-        hb_tmr = getattr(hb, "_auto_timer", None) if _qt_valid(hb) else None
-        if _qt_valid(hb_tmr):
-            try:
-                hb_tmr.stop()
-            except RuntimeError as exc:
-                _log.debug("stop hero banner timer on hide failed: %s", exc)
+        hb = self.__dict__.get("hero_banner")
+        if hb is not None and _qt_valid(hb):
+            pause_fn = getattr(hb, "pause_auto_advance", None)
+            if callable(pause_fn):
+                pause_fn()
+            else:
+                hb_tmr = getattr(hb, "_auto_timer", None)
+                if _qt_valid(hb_tmr):
+                    try:
+                        hb_tmr.stop()
+                    except RuntimeError as exc:
+                        _log.debug("stop hero banner timer on hide failed: %s", exc)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_prefs()
         self._stop_timers()
-        hb = getattr(self, "hero_banner", None)
-        hb_tmr = getattr(hb, "_auto_timer", None) if _qt_valid(hb) else None
-        if _qt_valid(hb_tmr):
-            try:
-                hb_tmr.stop()
-            except RuntimeError as exc:
-                _log.debug("stop hero banner timer on close failed: %s", exc)
+        hb = self.__dict__.get("hero_banner")
+        if hb is not None and _qt_valid(hb):
+            pause_fn = getattr(hb, "pause_auto_advance", None)
+            if callable(pause_fn):
+                pause_fn()
+            else:
+                hb_tmr = getattr(hb, "_auto_timer", None)
+                if _qt_valid(hb_tmr):
+                    try:
+                        hb_tmr.stop()
+                    except RuntimeError as exc:
+                        _log.debug("stop hero banner timer on close failed: %s", exc)
         super().closeEvent(event)
 
     def shutdown(self) -> None:

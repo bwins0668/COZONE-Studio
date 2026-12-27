@@ -1073,6 +1073,87 @@ class _LibraryStatsBadge(StatusBadge):
         p.end()
 
 
+class _CoalescingPlaybackPositionFlusher:
+    """Single background daemon thread that coalesces periodic playback position writes off the UI thread."""
+
+    def __init__(self, writer: Callable[[str, int, int], object]) -> None:
+        self._writer = writer
+        self._cond = threading.Condition()
+        self._pending: dict[str, tuple[int, int]] = {}
+        self._in_flight: bool = False
+        self._closed: bool = False
+        self._thread: threading.Thread | None = None
+
+    def enqueue(self, path: str, pos_ms: int, dur_ms: int) -> None:
+        clean = str(path or "").strip()
+        if not clean:
+            return
+        with self._cond:
+            if self._closed:
+                return
+            self._pending[clean] = (int(pos_ms), int(dur_ms))
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(
+                    target=self._run,
+                    name="cozone-lib-pos-flush",
+                    daemon=True,
+                )
+                self._thread = t
+                t.start()
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._closed:
+                    self._cond.wait(timeout=1.0)
+                if not self._pending and self._closed:
+                    self._cond.notify_all()
+                    return
+                batch = list(self._pending.items())
+                self._pending.clear()
+                self._in_flight = True
+            try:
+                for path, (pos_ms, dur_ms) in batch:
+                    try:
+                        self._writer(path, pos_ms, dur_ms)
+                    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                        _log_debug("Background playback position write skipped: %s", exc)
+            finally:
+                with self._cond:
+                    self._in_flight = False
+                    self._cond.notify_all()
+
+    def flush(self, timeout: float = 2.0) -> None:
+        """Deterministically drain all coalesced pending writes (falling back inline if worker stopped)."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            t = self._thread
+            if t is not None and t.is_alive():
+                self._cond.notify_all()
+                while (self._pending or self._in_flight) and time.monotonic() < deadline:
+                    rem = max(0.01, deadline - time.monotonic())
+                    self._cond.wait(timeout=rem)
+            leftover = list(self._pending.items())
+            self._pending.clear()
+        for path, (pos_ms, dur_ms) in leftover:
+            try:
+                self._writer(path, pos_ms, dur_ms)
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                _log_debug("Inline playback position flush skipped: %s", exc)
+
+    def close(self, timeout: float = 2.0) -> None:
+        self.flush(timeout=timeout)
+        with self._cond:
+            self._closed = True
+            t = self._thread
+            self._cond.notify_all()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.05, float(timeout)))
+        with self._cond:
+            self._thread = None
+
+
 class LibraryPage(QWidget):
     """Single-window Studio Library Gallery with filters, Toolbox, Recovery & Embedded Lightbox."""
 
@@ -1096,9 +1177,14 @@ class LibraryPage(QWidget):
         self._empty_mode: str = "healthy_empty"
         self._total = 0
         self._current_index = -1
+        self._initial_loaded: bool = False
+        self._combos_populated: bool = False
+        self._lightbox_built: bool = False
         self._playback_store = LibraryPlaybackStore()
+        self._pos_flusher = _CoalescingPlaybackPositionFlusher(self._playback_store.save_position)
         self._active_media_path: str = ""
         self._media_hooked_player = None
+        self._hooked_mp = None
         self._last_saved_pos_ms: int = 0
         self._last_saved_ts: float = 0.0
         self._pending_resume_ms: int = 0
@@ -1250,19 +1336,19 @@ class LibraryPage(QWidget):
 
         self.plat_cb = QComboBox(gallery)
         self.plat_cb.addItem("全部平台", None)
-        self.plat_cb.currentIndexChanged.connect(self.refresh)
+        self.plat_cb.currentIndexChanged.connect(self._on_debounced_filter)
         filter_row.addWidget(self.plat_cb)
 
         self.kind_cb = QComboBox(gallery)
         self.kind_cb.addItem("全部类型", None)
         for k in FILE_KINDS:
             self.kind_cb.addItem(KIND_LABELS[k], k)
-        self.kind_cb.currentIndexChanged.connect(self.refresh)
+        self.kind_cb.currentIndexChanged.connect(self._on_debounced_filter)
         filter_row.addWidget(self.kind_cb)
 
         self.tag_cb = QComboBox(gallery)
         self.tag_cb.addItem("全部标签", None)
-        self.tag_cb.currentIndexChanged.connect(self.refresh)
+        self.tag_cb.currentIndexChanged.connect(self._on_debounced_filter)
         filter_row.addWidget(self.tag_cb)
 
         self.sort_cb = QComboBox(gallery)
@@ -1272,7 +1358,7 @@ class LibraryPage(QWidget):
         self.sort_cb.addItem("按文件大小", "size")
         self.sort_cb.addItem("按发布时间", None)
         self.sort_cb.addItem("按作者名称", "author")
-        self.sort_cb.currentIndexChanged.connect(self.refresh)
+        self.sort_cb.currentIndexChanged.connect(self._on_debounced_filter)
         filter_row.addWidget(self.sort_cb)
 
         self.fav_btn = QPushButton("只看收藏", gallery)
@@ -1477,23 +1563,9 @@ class LibraryPage(QWidget):
 
         self.stage_stack.addWidget(gallery)
 
-        # Page 1: Embedded Lightbox Overlay
-        self.lightbox = LightboxOverlay(self.stage_stack)
-        self.lightbox.media_backend_created.connect(self._hook_lightbox_player)
-        self.lightbox.closed.connect(self._close_lightbox)
-        self.lightbox.prev_requested.connect(self._lightbox_prev)
-        self.lightbox.next_requested.connect(self._lightbox_next)
-        self.lightbox.about_to_change_file.connect(self._on_lightbox_about_to_change_file)
-        self.lightbox.file_changed.connect(self._on_lightbox_file_changed)
-        self.lightbox.open_in_cinema_requested.connect(self._handoff_to_cinema)
-        self.lightbox.enqueue_in_music_requested.connect(self._handoff_to_music)
-        self.lightbox.favorite_toggled.connect(lambda row: self.set_favorite([row], not bool(row.get("favorite"))))
-        self.lightbox.tag_added.connect(self._lightbox_add_tag)
-        self.lightbox.tag_removed.connect(self._lightbox_remove_tag)
-        self.lightbox.reveal_requested.connect(lambda row, f: self.open_folders([row], select=f))
-        self.lightbox.trash_requested.connect(lambda row: self.delete_selected([row]))
-        self.lightbox.popout_viewer_requested.connect(self.open_external_viewer)
-        self.stage_stack.addWidget(self.lightbox)
+        # Page 1: Embedded Lightbox Overlay (lazily constructed on first open_lightbox / direct access)
+        self._lightbox_placeholder = QWidget(self.stage_stack)
+        self.stage_stack.addWidget(self._lightbox_placeholder)
 
         sc_f = QShortcut(QKeySequence(Qt.Key_F), self.view, lambda: self._toggle_selected_favorite())
         sc_f.setContext(Qt.WidgetWithChildrenShortcut)
@@ -1507,8 +1579,55 @@ class LibraryPage(QWidget):
 
         host_obj.library_changed.connect(self._on_library_changed)
         _bind_theme_changed(self, "_on_theme_changed")
-        self._populate_filter_combos()
-        self.refresh()
+
+    def __getattr__(self, name: str):
+        if name == "lightbox":
+            return self._ensure_lightbox()
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _ensure_lightbox(self) -> LightboxOverlay:
+        lb = self.__dict__.get("lightbox")
+        if lb is not None and _qt_is_valid(lb):
+            return lb
+        cls = globals().get("LightboxOverlay")
+        if cls is None:
+            from .library_lightbox import LightboxOverlay as cls
+        lb = cls(self.stage_stack)
+        lb.media_backend_created.connect(self._hook_lightbox_player)
+        gen_sig = getattr(lb, "playback_generation_changed", None)
+        if gen_sig is not None and hasattr(gen_sig, "connect"):
+            try:
+                gen_sig.connect(self._on_lightbox_playback_generation_changed)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Lightbox playback_generation_changed hook skipped: %s", exc)
+        lb.closed.connect(self._close_lightbox)
+        lb.prev_requested.connect(self._lightbox_prev)
+        lb.next_requested.connect(self._lightbox_next)
+        lb.about_to_change_file.connect(self._on_lightbox_about_to_change_file)
+        lb.file_changed.connect(self._on_lightbox_file_changed)
+        lb.open_in_cinema_requested.connect(self._handoff_to_cinema)
+        lb.enqueue_in_music_requested.connect(self._handoff_to_music)
+        lb.favorite_toggled.connect(lambda row: self.set_favorite([row], not bool(row.get("favorite"))))
+        lb.tag_added.connect(self._lightbox_add_tag)
+        lb.tag_removed.connect(self._lightbox_remove_tag)
+        lb.reveal_requested.connect(lambda row, f: self.open_folders([row], select=f))
+        lb.trash_requested.connect(lambda row: self.delete_selected([row]))
+        lb.popout_viewer_requested.connect(self.open_external_viewer)
+        slot = self.__dict__.get("_lightbox_placeholder")
+        if slot is not None and _qt_is_valid(slot):
+            idx = self.stage_stack.indexOf(slot)
+            if idx >= 0:
+                self.stage_stack.insertWidget(idx, lb)
+                self.stage_stack.removeWidget(slot)
+                slot.deleteLater()
+                self._lightbox_placeholder = None
+            else:
+                self.stage_stack.addWidget(lb)
+        else:
+            self.stage_stack.addWidget(lb)
+        self.__dict__["lightbox"] = lb
+        self._lightbox_built = True
+        return lb
 
     def _select_search_history(self, query: str) -> None:
         self.search_edit.setText(query)
@@ -1698,8 +1817,9 @@ class LibraryPage(QWidget):
             if hasattr(self, "stats_badge") and _qt_is_valid(self.stats_badge):
                 self.stats_badge._apply()
             self._sync_stats_badge_layout()
-            if hasattr(self, "lightbox") and _qt_is_valid(self.lightbox) and hasattr(self.lightbox, "_refresh_stage_icons"):
-                self.lightbox._refresh_stage_icons()
+            lb = self.__dict__.get("lightbox")
+            if lb is not None and _qt_is_valid(lb) and hasattr(lb, "_refresh_stage_icons"):
+                lb._refresh_stage_icons()
             if hasattr(self, "view") and _qt_is_valid(self.view):
                 self.view.viewport().update()
         except RuntimeError:
@@ -1980,19 +2100,18 @@ class LibraryPage(QWidget):
         self.src_chip.hide()
         self.refresh()
 
-    def _populate_filter_combos(self) -> None:
-        if self.lib is None:
-            return
+    def _apply_filter_combo_options(
+        self,
+        platform_options: Sequence[tuple[str, int]],
+        tag_options: Sequence[tuple[str, int]],
+    ) -> None:
         cur_p = self.plat_cb.currentData()
         cur_t = self.tag_cb.currentData()
         self.plat_cb.blockSignals(True)
         self.plat_cb.clear()
         self.plat_cb.addItem("全部平台", None)
-        try:
-            for p, cnt in self.lib.platform_options():
-                self.plat_cb.addItem(f"{_label_platform(p)} ({cnt})", p)
-        except (sqlite3.Error, OSError, RuntimeError) as exc:
-            _LOG.warning("Failed to load platform filter options: %s", exc)
+        for p, cnt in platform_options:
+            self.plat_cb.addItem(f"{_label_platform(p)} ({cnt})", p)
         pi = self.plat_cb.findData(cur_p)
         self.plat_cb.setCurrentIndex(max(0, pi))
         self.plat_cb.blockSignals(False)
@@ -2000,14 +2119,27 @@ class LibraryPage(QWidget):
         self.tag_cb.blockSignals(True)
         self.tag_cb.clear()
         self.tag_cb.addItem("全部标签", None)
-        try:
-            for tag_name, cnt in self.lib.all_tags(limit=200):
-                self.tag_cb.addItem(f"#{tag_name} ({cnt})", tag_name)
-        except (sqlite3.Error, OSError, RuntimeError) as exc:
-            _LOG.warning("Failed to load tag filter options: %s", exc)
+        for tag_name, cnt in tag_options:
+            self.tag_cb.addItem(f"#{tag_name} ({cnt})", tag_name)
         ti = self.tag_cb.findData(cur_t)
         self.tag_cb.setCurrentIndex(max(0, ti))
         self.tag_cb.blockSignals(False)
+        self._combos_populated = True
+
+    def _populate_filter_combos(self) -> None:
+        if self.lib is None:
+            return
+        try:
+            plat_opts = list(self.lib.platform_options())
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Failed to load platform filter options: %s", exc)
+            plat_opts = []
+        try:
+            tag_opts = list(self.lib.all_tags(limit=200))
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _LOG.warning("Failed to load tag filter options: %s", exc)
+            tag_opts = []
+        self._apply_filter_combo_options(plat_opts, tag_opts)
 
     def _current_query(self) -> dict:
         text = self.search_edit.text().strip()
@@ -2176,7 +2308,7 @@ class LibraryPage(QWidget):
                 _LOG.debug("Async query signal disconnect skipped: %s", exc)
             release(q_wk)
 
-    def _on_debounced_filter(self) -> None:
+    def _on_debounced_filter(self, *_args) -> None:
         if self._shut:
             return
         if self._total >= 200 and self.lib is not None:
@@ -2184,8 +2316,9 @@ class LibraryPage(QWidget):
         else:
             self.refresh()
 
-    def refresh_async(self) -> int:
+    def refresh_async(self, *, populate_combos: bool = False) -> int:
         """Non-blocking async SQLite search/filter displaying grid shimmer skeleton when loading."""
+        self._initial_loaded = True
         if self._shut or self.lib is None:
             self.refresh()
             return self._query_gen
@@ -2194,12 +2327,19 @@ class LibraryPage(QWidget):
         gen = self._query_gen
         q = self._current_query()
         lib = self.lib
+        want_combos = bool(populate_combos or not self._combos_populated)
         self.restore_banner.hide()
         self.stats_badge.set_badge("筛选中", "accent")
         self.gallery_stack.setCurrentWidget(self.loading_skeleton)
 
         def _work(stop):
             try:
+                if stop():
+                    return None
+                plat_opts = list(lib.platform_options()) if want_combos else None
+                if stop():
+                    return None
+                tag_opts = list(lib.all_tags(limit=200)) if want_combos else None
                 if stop():
                     return None
                 rows = lib.search(**q, limit=_PAGE_SIZE)
@@ -2216,7 +2356,7 @@ class LibraryPage(QWidget):
                 )
                 stats = lib.stats()
                 n_new = lib.count_new()
-                return (rows, total, stats, n_new)
+                return (rows, total, stats, n_new, plat_opts, tag_opts)
             finally:
                 try:
                     lib.close()
@@ -2238,6 +2378,8 @@ class LibraryPage(QWidget):
         release(q_wk)
         if self._shut or gen != self._query_gen:
             return
+        plat_opts = None
+        tag_opts = None
         if err is not None:
             from ...core import userdata
 
@@ -2252,10 +2394,14 @@ class LibraryPage(QWidget):
                 self._update_bulk_bar()
                 return
             rows, total, stats, n_new = [], 0, {}, 0
+        elif isinstance(payload, tuple) and len(payload) == 6:
+            rows, total, stats, n_new, plat_opts, tag_opts = payload
         elif isinstance(payload, tuple) and len(payload) == 4:
             rows, total, stats, n_new = payload
         else:
             return
+        if plat_opts is not None and tag_opts is not None:
+            self._apply_filter_combo_options(plat_opts, tag_opts)
         self._skeleton_loading = False
         sel_ids = {int(r.get("id") or 0) for r in self._selected_rows()}
         self._apply_query_results(rows, total, stats, n_new, sel_ids=sel_ids)
@@ -2308,6 +2454,7 @@ class LibraryPage(QWidget):
     def refresh(self) -> None:
         if self._shut:
             return
+        self._initial_loaded = True
         self._cancel_async_query()
         self._skeleton_loading = False
         if self.lib is None:
@@ -2319,6 +2466,8 @@ class LibraryPage(QWidget):
             self.gallery_stack.setCurrentWidget(self.empty_state)
             self._update_bulk_bar()
             return
+        if not self._combos_populated:
+            self._populate_filter_combos()
         sel_ids = {int(r.get("id") or 0) for r in self._selected_rows()}
         self.restore_banner.hide()
         q = self._current_query()
@@ -2533,6 +2682,12 @@ class LibraryPage(QWidget):
         super().showEvent(event)
         if not self._shut:
             self._sync_stats_badge_layout()
+            if not self._initial_loaded:
+                self._initial_loaded = True
+                if self.lib is None:
+                    self.refresh()
+                else:
+                    self.refresh_async(populate_combos=True)
             self._viewport_sync_timer.start(0)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -2554,13 +2709,22 @@ class LibraryPage(QWidget):
                 clk.set_active(False)
             except (RuntimeError, AttributeError) as exc:
                 _LOG.debug("Thumb fade clock deactivate skipped: %s", exc)
-        lb = getattr(self, "lightbox", None)
-        if lb is not None:
+        lb = self.__dict__.get("lightbox")
+        if lb is not None and _qt_is_valid(lb):
             mp = getattr(lb, "_mp", None)
             has_media_bar = bool(hasattr(lb, "_media_bar") and lb._media_bar.isVisible())
             if mp is not None or has_media_bar or self._active_media_path:
                 self.stop_lightbox_playback()
         super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        try:
+            self._flush_lightbox_playback()
+            self._pos_flusher.flush()
+            self._playback_store.flush()
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _LOG.debug("Playback flush during closeEvent skipped: %s", exc)
+        super().closeEvent(event)
 
     def _toggle_selected_favorite(self) -> None:
         sel = self._selected_rows()
@@ -2601,8 +2765,9 @@ class LibraryPage(QWidget):
             if r:
                 r["favorite"] = 1 if on else 0
         self.model.notify_ids(set(ids))
-        if self.stage_stack.currentIndex() == 1:
-            self.lightbox.refresh_meta()
+        lb = self.__dict__.get("lightbox")
+        if self.stage_stack.currentIndex() == 1 and lb is not None and _qt_is_valid(lb):
+            lb.refresh_meta()
         self._host.toast_requested.emit("已收藏" if on else "已取消收藏")
         return n
 
@@ -2642,8 +2807,9 @@ class LibraryPage(QWidget):
             return False
         self.model.notify_ids(set(ids))
         self._populate_filter_combos()
-        if self.stage_stack.currentIndex() == 1:
-            self.lightbox.refresh_meta()
+        lb = self.__dict__.get("lightbox")
+        if self.stage_stack.currentIndex() == 1 and lb is not None and _qt_is_valid(lb):
+            lb.refresh_meta()
         return True
 
     def open_folders(self, rows: list[dict], select: str | None = None) -> int:
@@ -2713,7 +2879,8 @@ class LibraryPage(QWidget):
         except (sqlite3.Error, OSError, RuntimeError) as exc:
             _LOG.warning("Failed to list files for item %s: %s", r.get("id"), exc)
             files = []
-        self.lightbox.show_row(
+        lb = self._ensure_lightbox()
+        lb.show_row(
             r,
             files,
             has_prev=row_idx > 0,
@@ -2721,7 +2888,7 @@ class LibraryPage(QWidget):
         )
         self._attach_lightbox_playback(autoplay=autoplay)
         self.stage_stack.setCurrentIndex(1)
-        self.lightbox.setFocus()
+        lb.setFocus()
 
     def _close_lightbox(self) -> None:
         self.stop_lightbox_playback()
@@ -2745,7 +2912,8 @@ class LibraryPage(QWidget):
             return
         self._flush_lightbox_playback()
         resume_ms = 0
-        mp = getattr(self.lightbox, "_mp", None)
+        lb = self.__dict__.get("lightbox")
+        mp = getattr(lb, "_mp", None) if _qt_is_valid(lb) else None
         if (
             mp is not None
             and _qt_is_valid(mp)
@@ -2796,9 +2964,47 @@ class LibraryPage(QWidget):
             _LOG.debug("PlaybackState comparison skipped: %s", exc)
         return str(state) in ("PlayingState", "PlaybackState.PlayingState")
 
-    def _hook_lightbox_player(self, mp) -> None:
-        if mp is None or not _qt_is_valid(mp) or self._media_hooked_player is mp:
+    def _unhook_lightbox_player(self) -> None:
+        old_mp = self._hooked_mp or self._media_hooked_player
+        self._hooked_mp = None
+        self._media_hooked_player = None
+        if old_mp is None or not _qt_is_valid(old_mp):
             return
+        for sig_name, slot in (
+            ("positionChanged", self._on_lightbox_media_pos),
+            ("mediaStatusChanged", self._on_lightbox_media_status),
+            ("playbackStateChanged", self._on_lightbox_playback_state_changed),
+            ("playback_generation_changed", self._on_lightbox_playback_generation_changed),
+        ):
+            sig = getattr(old_mp, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox player signal unhook %s skipped: %s", sig_name, exc)
+
+    def _on_lightbox_playback_generation_changed(self, *args) -> None:
+        if self._shut or not _qt_is_valid(self):
+            return
+        new_mp = None
+        if args and args[0] is not None and not isinstance(args[0], (int, str, bool)):
+            new_mp = args[0]
+        if new_mp is None:
+            lb = self.__dict__.get("lightbox")
+            if lb is not None and _qt_is_valid(lb):
+                new_mp = getattr(lb, "media_player", None) or getattr(lb, "_mp", None)
+        if new_mp is None or not _qt_is_valid(new_mp):
+            self._unhook_lightbox_player()
+            return
+        self._hook_lightbox_player(new_mp)
+
+    def _hook_lightbox_player(self, mp) -> None:
+        if mp is None or not _qt_is_valid(mp):
+            return
+        if self._hooked_mp is mp and self._media_hooked_player is mp:
+            return
+        self._unhook_lightbox_player()
+        self._hooked_mp = mp
         self._media_hooked_player = mp
         for sig_name, slot in (
             ("positionChanged", self._on_lightbox_media_pos),
@@ -2811,14 +3017,20 @@ class LibraryPage(QWidget):
                     sig.connect(slot)
                 except (RuntimeError, TypeError, AttributeError) as exc:
                     _LOG.debug("Lightbox player signal hook %s skipped: %s", sig_name, exc)
+        gen_sig = getattr(mp, "playback_generation_changed", None)
+        if gen_sig is not None and hasattr(gen_sig, "connect"):
+            try:
+                gen_sig.connect(self._on_lightbox_playback_generation_changed)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Lightbox player playback_generation_changed hook skipped: %s", exc)
 
     def _media_toggle_play(self) -> None:
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is not None and _qt_is_valid(lb) and hasattr(lb, "_toggle_media_play"):
             lb._toggle_media_play()
 
     def _media_play(self) -> None:
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
         if mp is not None and _qt_is_valid(mp) and hasattr(mp, "play"):
             try:
@@ -2831,21 +3043,21 @@ class LibraryPage(QWidget):
     def _media_next(self) -> None:
         if self.play_next_episode(auto=False):
             return
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is not None and (lb._file_idx + 1 < len(lb._files)):
             lb._next_file()
         else:
             self._lightbox_next()
 
     def _media_previous(self) -> None:
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is not None and lb._file_idx > 0:
             lb._prev_file()
         else:
             self._lightbox_prev()
 
     def _media_toggle_mute(self) -> None:
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is not None and hasattr(lb, "_mute_btn"):
             lb._mute_btn.toggle()
 
@@ -2880,7 +3092,7 @@ class LibraryPage(QWidget):
         """Pause active Lightbox media playback when another surface claims media focus."""
         self._pending_autoplay = False
         self._flush_lightbox_playback()
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
         if mp is not None and _qt_is_valid(mp) and hasattr(mp, "pause"):
             try:
@@ -2894,7 +3106,7 @@ class LibraryPage(QWidget):
         self._pending_autoplay = False
         self._pending_resume_ms = 0
         self._flush_lightbox_playback()
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is not None and _qt_is_valid(lb):
             if hasattr(lb, "stop_media"):
                 try:
@@ -2916,16 +3128,17 @@ class LibraryPage(QWidget):
         release_media_focus("library")
 
     def _attach_lightbox_playback(self, *, autoplay: bool = False) -> None:
+        lb = self.__dict__.get("lightbox")
         cur_path = ""
-        if hasattr(self.lightbox, "_current_file_path") and _qt_is_valid(self.lightbox):
-            cur_path = str(self.lightbox._current_file_path() or "")
+        if lb is not None and _qt_is_valid(lb) and hasattr(lb, "_current_file_path"):
+            cur_path = str(lb._current_file_path() or "")
         self._active_media_path = cur_path
         self._last_saved_pos_ms = 0
         self._last_saved_ts = 0.0
         self._pending_resume_ms = 0
         self._pending_autoplay = bool(autoplay)
 
-        mp = getattr(self.lightbox, "_mp", None) if _qt_is_valid(self.lightbox) else None
+        mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
         if mp is not None and _qt_is_valid(mp):
             self._hook_lightbox_player(mp)
 
@@ -2954,19 +3167,21 @@ class LibraryPage(QWidget):
                 _LOG.debug("Lightbox autoplay start skipped: %s", exc)
 
     def _flush_lightbox_playback(self) -> None:
+        self._pos_flusher.flush()
         cur_path = self._active_media_path
         if not cur_path:
             return
         if os.path.splitext(cur_path)[1].lower() not in _VIDEO_EXTS:
             return
-        if not _qt_is_valid(getattr(self, "lightbox", None)):
+        lb = self.__dict__.get("lightbox")
+        if not _qt_is_valid(lb):
             return
-        mp = getattr(self.lightbox, "_mp", None)
+        mp = getattr(lb, "_mp", None)
         if mp is None or not _qt_is_valid(mp):
             return
         try:
             pos = int(mp.position() or 0)
-            dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or mp.duration() or 0)
+            dur = int(getattr(lb, "_media_dur_ms", 0) or mp.duration() or 0)
         except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
             _LOG.debug("Lightbox flush position read skipped: %s", exc)
             return
@@ -2985,15 +3200,17 @@ class LibraryPage(QWidget):
         now = time.monotonic()
         if (now - self._last_saved_ts) < 3.0 and abs(pos_ms - self._last_saved_pos_ms) < 5000:
             return
-        dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or 0)
-        self._playback_store.save_position(cur_path, pos_ms, dur)
+        lb = self.__dict__.get("lightbox")
+        dur = int(getattr(lb, "_media_dur_ms", 0) or 0) if _qt_is_valid(lb) else 0
+        self._pos_flusher.enqueue(cur_path, pos_ms, dur)
         self._last_saved_pos_ms = pos_ms
         self._last_saved_ts = now
 
     def _on_lightbox_media_status(self, status) -> None:
-        if not _qt_is_valid(getattr(self, "lightbox", None)):
+        lb = self.__dict__.get("lightbox")
+        if not _qt_is_valid(lb):
             return
-        mp = getattr(self.lightbox, "_mp", None)
+        mp = getattr(lb, "_mp", None)
         status_name = str(getattr(status, "name", status) or "")
         if status_name in ("LoadedMedia", "BufferedMedia"):
             if self._pending_resume_ms > 0 and mp is not None and _qt_is_valid(mp):
@@ -3014,13 +3231,14 @@ class LibraryPage(QWidget):
         if status_name == "EndOfMedia":
             cur_path = self._active_media_path
             if cur_path and os.path.splitext(cur_path)[1].lower() in _VIDEO_EXTS:
-                dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or 0)
+                self._pos_flusher.flush()
+                dur = int(getattr(lb, "_media_dur_ms", 0) or 0)
                 self._playback_store.save_position(cur_path, dur or _RESUME_MIN_MS, dur or _RESUME_MIN_MS)
                 self.play_next_episode(auto=True)
 
     def play_next_episode(self, *, auto: bool = False) -> str | None:
         """Auto-detect and play the next video episode in the same post or folder."""
-        lb = getattr(self, "lightbox", None)
+        lb = self.__dict__.get("lightbox")
         if lb is None or not _qt_is_valid(lb):
             return None
         files = list(getattr(lb, "_files", []) or [])
@@ -3091,7 +3309,9 @@ class LibraryPage(QWidget):
             self._host.toast_requested.emit(f"添加标签失败：{exc}")
             return
         self.model.notify_ids({rid})
-        self.lightbox.refresh_meta()
+        lb = self.__dict__.get("lightbox")
+        if lb is not None and _qt_is_valid(lb):
+            lb.refresh_meta()
         self._populate_filter_combos()
 
     def _lightbox_remove_tag(self, row: dict, tag: str) -> None:
@@ -3106,7 +3326,9 @@ class LibraryPage(QWidget):
             self._host.toast_requested.emit(f"移除标签失败：{exc}")
             return
         self.model.notify_ids({rid})
-        self.lightbox.refresh_meta()
+        lb = self.__dict__.get("lightbox")
+        if lb is not None and _qt_is_valid(lb):
+            lb.refresh_meta()
         self._populate_filter_combos()
 
     def open_external_viewer(self, row: dict | None) -> None:
@@ -3566,7 +3788,8 @@ class LibraryPage(QWidget):
         unbind_fn = getattr(self, "_unbind_theme", None)
         if callable(unbind_fn):
             unbind_fn()
-        lb = getattr(self, "lightbox", None)
+        self._unhook_lightbox_player()
+        lb = self.__dict__.get("lightbox")
         if lb is not None and _qt_is_valid(lb) and hasattr(lb, "shutdown"):
             try:
                 lb.shutdown()
@@ -3580,6 +3803,10 @@ class LibraryPage(QWidget):
             self.stop_lightbox_playback()
         except (RuntimeError, AttributeError) as exc:
             _LOG.debug("Stop lightbox playback during shutdown skipped: %s", exc)
+        try:
+            self._pos_flusher.close()
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("Playback position flusher close during shutdown skipped: %s", exc)
         try:
             self._playback_store.close()
         except (OSError, RuntimeError, ValueError) as exc:

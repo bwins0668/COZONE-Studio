@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 import secrets
+import socketserver
 import sys
 import threading
 from typing import Any, Callable
@@ -85,7 +86,14 @@ def load_or_create_bridge_token(base_dir: Path | None = None) -> str:
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer that suppresses traceback dumps to stderr (preventing secret exposure)."""
+    """ThreadingHTTPServer that suppresses traceback dumps to stderr and skips blocking reverse DNS."""
+
+    def server_bind(self) -> None:
+        # Bypass HTTPServer.server_bind()'s blocking Windows socket.getfqdn("127.0.0.1") lookup.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]

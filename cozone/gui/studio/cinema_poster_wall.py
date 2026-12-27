@@ -13,6 +13,7 @@ import unicodedata
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEvent,
     QModelIndex,
     QPersistentModelIndex,
     QPoint,
@@ -2242,6 +2243,7 @@ class _CinemaHeroBanner(QFrame):
         root.addLayout(right)
 
         self._shut = False
+        self._watched_window: QWidget | None = None
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(12_000)
         self._auto_timer.timeout.connect(self._auto_advance)
@@ -2340,13 +2342,107 @@ class _CinemaHeroBanner(QFrame):
         self._idx = (self._idx + int(delta)) % len(self._items)
         self._sync_ui()
 
+    def _is_host_minimized_or_hidden(self) -> bool:
+        try:
+            win = self.window()
+        except RuntimeError:
+            return True
+        if win is None or not _qt_valid(win):
+            return False
+        try:
+            if bool(win.windowState() & Qt.WindowMinimized) or win.isMinimized():
+                return True
+            if win.isHidden() or not win.isVisible():
+                return True
+        except RuntimeError:
+            return True
+        return False
+
+    def _bind_host_window_filter(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        try:
+            win = self.window()
+        except RuntimeError:
+            return
+        if win is None or win is self or not _qt_valid(win):
+            return
+        prev = self._watched_window
+        if prev is win:
+            return
+        if prev is not None and _qt_valid(prev):
+            try:
+                prev.removeEventFilter(self)
+            except RuntimeError as exc:
+                _log.debug("hero banner remove host filter failed: %s", exc)
+        self._watched_window = win
+        try:
+            win.installEventFilter(self)
+        except RuntimeError as exc:
+            _log.debug("hero banner install host filter failed: %s", exc)
+            self._watched_window = None
+
+    def pause_auto_advance(self) -> None:
+        tmr = getattr(self, "_auto_timer", None)
+        if _qt_valid(tmr):
+            try:
+                if tmr.isActive():
+                    tmr.stop()
+            except RuntimeError as exc:
+                _log.debug("hero banner timer pause failed: %s", exc)
+
+    def resume_auto_advance(self) -> None:
+        self._sync_auto_timer()
+
+    def _sync_auto_timer(self) -> None:
+        tmr = getattr(self, "_auto_timer", None)
+        if not _qt_valid(tmr):
+            return
+        should_run = (
+            not self._shut
+            and self.isVisible()
+            and not self._is_host_minimized_or_hidden()
+        )
+        try:
+            if should_run:
+                if not tmr.isActive():
+                    tmr.start()
+            elif tmr.isActive():
+                tmr.stop()
+        except RuntimeError as exc:
+            _log.debug("hero banner timer sync failed: %s", exc)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if event is not None and watched is self._watched_window:
+            et = event.type()
+            if et in (QEvent.WindowStateChange, QEvent.Hide, QEvent.Show, QEvent.Close):
+                self._sync_auto_timer()
+        return super().eventFilter(watched, event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.WindowStateChange:
+            self._sync_auto_timer()
+
     def _auto_advance(self) -> None:
-        if self.isVisible() and len(self._items) > 1 and not self.underMouse():
+        if (
+            self.isVisible()
+            and not self._is_host_minimized_or_hidden()
+            and len(self._items) > 1
+            and not self.underMouse()
+        ):
             self.step(1)
 
     def shutdown(self) -> None:
         self._shut = True
         self._scaled_backdrop_cache.clear()
+        prev = self._watched_window
+        self._watched_window = None
+        if prev is not None and _qt_valid(prev):
+            try:
+                prev.removeEventFilter(self)
+            except RuntimeError as exc:
+                _log.debug("hero banner remove host filter on shutdown failed: %s", exc)
         if _qt_valid(getattr(self, "_auto_timer", None)):
             try:
                 self._auto_timer.stop()
@@ -2358,23 +2454,15 @@ class _CinemaHeroBanner(QFrame):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if not self._shut and _qt_valid(getattr(self, "_auto_timer", None)) and not self._auto_timer.isActive():
-            self._auto_timer.start()
+        self._bind_host_window_filter()
+        self._sync_auto_timer()
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        if _qt_valid(getattr(self, "_auto_timer", None)):
-            try:
-                self._auto_timer.stop()
-            except RuntimeError as exc:
-                _log.debug("hero banner timer stop failed on hide: %s", exc)
+        self.pause_auto_advance()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if _qt_valid(getattr(self, "_auto_timer", None)):
-            try:
-                self._auto_timer.stop()
-            except RuntimeError as exc:
-                _log.debug("hero banner timer stop failed on close: %s", exc)
+        self.pause_auto_advance()
         super().closeEvent(event)
 
     def refresh_watchlist(self) -> None:
