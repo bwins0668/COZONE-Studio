@@ -125,6 +125,19 @@ except ImportError:
                 return False
 
 
+def _safe_delete_later(obj: object | None) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, QObject) and not _is_qt_valid(obj):
+        return
+    fn = getattr(obj, "deleteLater", None)
+    if callable(fn):
+        try:
+            fn()
+        except RuntimeError:
+            _log.debug("延迟释放传输页子控件时对象已销毁", exc_info=True)
+
+
 from .qt_utils import wcag_ensure_contrast as _qt_wcag_ensure_contrast
 from .theme import (
     ensure_wcag_contrast as _theme_ensure_wcag_contrast,
@@ -830,6 +843,7 @@ class TransfersPage(QWidget):
         self.policy_btn.setCursor(Qt.PointingHandCursor)
         self.policy_btn.setToolTip("设置下载限速和完成后的操作")
         policy_menu = QMenu(self.policy_btn)
+        self._policy_menu = policy_menu
         self._act_watch_limit = policy_menu.addAction("开启看剧限速（2 MB/s）")
         self._act_watch_limit.setCheckable(True)
         self._act_watch_limit.toggled.connect(self.watch_limit_btn.setChecked)
@@ -875,6 +889,7 @@ class TransfersPage(QWidget):
         self.pause_menu_btn.setCursor(Qt.PointingHandCursor)
         self.pause_menu_btn.setToolTip("暂停排队调度或全部暂停（含运行中）")
         pause_ctrl_menu = QMenu(self.pause_menu_btn)
+        self._pause_ctrl_menu = pause_ctrl_menu
         pause_ctrl_menu.addAction("暂停排队（不打断运行中）", self._pause_queue_only)
         pause_ctrl_menu.addAction("继续排队调度", self._resume_queue_only)
         pause_ctrl_menu.addSeparator()
@@ -2104,9 +2119,14 @@ class TransfersPage(QWidget):
         sched = self._host.sched
         paused_global = bool(sched.paused)
         paused_plats = dict(sched.paused_platforms() or {})
-        if not paused_global and not paused_plats:
+
+        def _clear_pause_banner() -> None:
             clear_sig = ("clear",)
             if self._paused_banner_sig == clear_sig:
+                if self.pause_banner.isVisible():
+                    self.pause_banner.hide()
+                if self._pause_lbl.text():
+                    self._pause_lbl.setText("")
                 return
             self._paused_banner_sig = clear_sig
             while self._resume_plat_row.count():
@@ -2116,31 +2136,60 @@ class TransfersPage(QWidget):
                     w.hide()
                     w.setParent(None)
                     w.deleteLater()
+            self._pause_lbl.setText("")
             self.pause_banner.hide()
+
+        if not paused_global and not paused_plats:
+            _clear_pause_banner()
             return
-        ts = list(sched.tasks.values()) if tasks is None else tasks
+        ts = list(sched.tasks.values()) if tasks is None else list(tasks)
         single_allow = set(getattr(sched, "_platform_single_allow", ()) or ())
         running_n = sum(1 for t in ts if t.status == RUNNING)
         queued_n = sum(
             1 for t in ts if t.status == QUEUED and (t.spec.platform not in paused_plats or t.id in single_allow)
         )
+        paused_tasks_n = sum(1 for t in ts if t.status == PAUSED)
+        if running_n == 0 and queued_n == 0 and paused_tasks_n == 0:
+            _clear_pause_banner()
+            return
+
         paused_mode = str(getattr(sched, "_global_pause_mode", "") or "")
-        global_aff = (
-            sched.global_resume_affected_count()
-            if hasattr(sched, "global_resume_affected_count")
-            else queued_n
-        )
+        sched_tasks = getattr(sched, "tasks", None)
+        use_sched_counts = tasks is None or (isinstance(sched_tasks, dict) and len(ts) == len(sched_tasks))
+        if use_sched_counts and hasattr(sched, "global_resume_affected_count"):
+            global_aff = int(sched.global_resume_affected_count() or 0)
+        elif paused_mode == "queue_only":
+            global_aff = queued_n
+        else:
+            global_aff = queued_n + sum(
+                1 for t in ts if t.status == PAUSED and t.spec.platform not in paused_plats
+            )
         plat_counts = {
-            p: (sched.platform_resume_affected_count(p) if hasattr(sched, "platform_resume_affected_count") else 0)
+            p: (
+                int(sched.platform_resume_affected_count(p) or 0)
+                if use_sched_counts and hasattr(sched, "platform_resume_affected_count")
+                else sum(
+                    1
+                    for t in ts
+                    if t.spec.platform == p
+                    and (t.status == PAUSED or (t.status == QUEUED and t.id not in single_allow))
+                )
+            )
             for p in paused_plats
         }
+        show_global_pause = paused_global and (running_n > 0 or queued_n > 0 or global_aff > 0)
+        active_paused_plats = {p: cnt for p, cnt in plat_counts.items() if cnt > 0}
+        if not show_global_pause and not active_paused_plats:
+            _clear_pause_banner()
+            return
+
         sig = (
-            paused_global,
+            show_global_pause,
             paused_mode,
             running_n,
             queued_n,
             global_aff,
-            tuple(sorted(plat_counts.items())),
+            tuple(sorted(active_paused_plats.items())),
         )
         if sig == self._paused_banner_sig:
             return
@@ -2154,7 +2203,7 @@ class TransfersPage(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         parts = []
-        if paused_global:
+        if show_global_pause:
             if paused_mode == "queue_only" or running_n > 0:
                 if running_n > 0:
                     parts.append(f"排队调度已暂停（{queued_n} 项排队等待，{running_n} 项运行中继续传输）")
@@ -2164,17 +2213,16 @@ class TransfersPage(QWidget):
             else:
                 parts.append(f"全部传输已暂停（待恢复 {global_aff} 项）")
                 self._resume_q_btn.setText(f"全部继续（{global_aff} 项）")
-        if paused_plats:
+        if active_paused_plats:
             names = [
-                f"{PF.label(p) if PF.is_known(p) else p}（{plat_counts.get(p, 0)} 项）"
-                for p in paused_plats
+                f"{PF.label(p) if PF.is_known(p) else p}（{cnt} 项）"
+                for p, cnt in active_paused_plats.items()
             ]
             parts.append("已暂停平台：" + "、".join(names))
         self._pause_lbl.setText(" · ".join(parts))
-        self._resume_q_btn.setVisible(paused_global)
-        for p in paused_plats:
+        self._resume_q_btn.setVisible(show_global_pause)
+        for p, pcnt in active_paused_plats.items():
             pname = PF.label(p) if PF.is_known(p) else p
-            pcnt = plat_counts.get(p, 0)
             b = QPushButton(f"恢复 {pname}（{pcnt} 项）", self.pause_banner)
             b.setProperty("tier", "primary")
             b.clicked.connect(lambda _c=False, pk=p: self._resume_platform_with_feedback(pk))
@@ -2338,6 +2386,7 @@ class TransfersPage(QWidget):
         sel = self._selected_tasks()
         n = len(sel)
         m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose, True)
         if n == 1:
             m.addAction("查看详情与日志", lambda: self.open_inspector(st))
             if st.spec.url.startswith(("http://", "https://")):
@@ -2380,8 +2429,10 @@ class TransfersPage(QWidget):
         m.addAction("取消选择", self._clear_selection)
         m.addSeparator()
         m.addAction(f"删除所选 ({n}) (Del)" if n > 1 else "从队列删除 (Del)", self._remove_selected)
-        m.exec(self.list_view.viewport().mapToGlobal(pos))
-        m.deleteLater()
+        try:
+            m.exec(self.list_view.viewport().mapToGlobal(pos))
+        finally:
+            _safe_delete_later(m)
 
     def _mark_host_tasks_dirty(self) -> None:
         if hasattr(self._host, "mark_tasks_dirty"):
@@ -2441,9 +2492,13 @@ class TransfersPage(QWidget):
         if key == "login":
             if st.spec.platform in LOGIN_PLATFORMS:
                 dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=False)
-                res = dlg.exec()
-                saved = res == QDialog.Accepted or getattr(dlg, "result", "") == "saved"
-                dlg.deleteLater()
+                if isinstance(dlg, QDialog):
+                    dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+                try:
+                    res = dlg.exec()
+                    saved = res == QDialog.Accepted or getattr(dlg, "result", "") == "saved"
+                finally:
+                    _safe_delete_later(dlg)
                 self._host.refresh_queued_specs()
                 if saved:
                     if self._host._bulk_dispatcher is not None:
@@ -2459,9 +2514,13 @@ class TransfersPage(QWidget):
         elif key == "verify":
             if st.spec.platform in LOGIN_PLATFORMS:
                 dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=True, target_url=st.spec.url)
-                res = dlg.exec()
-                ok = res == QDialog.Accepted or getattr(dlg, "result", "") in ("saved", "verified")
-                dlg.deleteLater()
+                if isinstance(dlg, QDialog):
+                    dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+                try:
+                    res = dlg.exec()
+                    ok = res == QDialog.Accepted or getattr(dlg, "result", "") in ("saved", "verified")
+                finally:
+                    _safe_delete_later(dlg)
                 self._host.refresh_queued_specs()
                 if ok:
                     n = self._host.retry_tasks([st.id])
@@ -2864,12 +2923,15 @@ class TransfersPage(QWidget):
             self,
             reveal_controller=self._result_reveal_ctrl,
         )
+        if isinstance(dlg, QDialog):
+            dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+            dlg.finished.connect(dlg.deleteLater)
         if dlg.show_task(st, expected_ref=owner_ref):
             dlg.show()
             dlg.raise_()
         else:
             dlg.close()
-            dlg.deleteLater()
+            _safe_delete_later(dlg)
 
     def _apply_netdisk_code(self, st: TaskState, code: str) -> None:
         if not code:
@@ -3526,6 +3588,27 @@ class TransfersPage(QWidget):
                 except (RuntimeError, TypeError, AttributeError):
                     _log.debug("关闭结果控制器失败: %s", attr, exc_info=True)
                 setattr(self, attr, None)
+        for btn_attr, menu_attr in (("policy_btn", "_policy_menu"), ("pause_menu_btn", "_pause_ctrl_menu")):
+            btn = getattr(self, btn_attr, None)
+            if _is_qt_valid(btn):
+                try:
+                    btn.setMenu(None)
+                except RuntimeError:
+                    _log.debug("解绑传输页按钮菜单失败: %s", btn_attr, exc_info=True)
+            menu = getattr(self, menu_attr, None)
+            if menu is not None:
+                setattr(self, menu_attr, None)
+                _safe_delete_later(menu)
+        if _is_qt_valid(self):
+            for popup_cls in (QDialog, QMenu):
+                for popup in self.findChildren(popup_cls):
+                    if not _is_qt_valid(popup):
+                        continue
+                    try:
+                        popup.close()
+                    except RuntimeError:
+                        _log.debug("关闭传输页残留弹窗失败", exc_info=True)
+                    _safe_delete_later(popup)
 
     def _toggle_watch_speed_limit(self, checked: bool) -> None:
         s = self._host.s

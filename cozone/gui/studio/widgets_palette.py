@@ -3,18 +3,21 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import inspect
+import logging
 import re
 import sys
 import weakref
 
-from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -24,8 +27,19 @@ from PySide6.QtWidgets import (
 from .motion import animate_property, animate_spring, motion_enabled, spring_curve
 from .theme import mono_font, studio_theme, wcag_contrast_ratio as _wcag_contrast
 
+_log = logging.getLogger("cozone.studio.palette")
+
 CommandCallback = Callable[[], object]
 CommandEntry = tuple[str, str, CommandCallback]
+
+UNIFIED_VIDEO_SHORTCUTS: tuple[tuple[str, str, str], ...] = (
+    ("M", "静音", "视频静音 / 取消静音"),
+    ("B", "书签", "添加进度书签"),
+    ("X", "减速", "播放倍速减慢"),
+    ("C", "加速", "播放倍速加快"),
+    ("Z", "重置倍速", "恢复 1.0x 默认倍速"),
+)
+UNIFIED_VIDEO_SHORTCUT_HINT = "M 静音 · B 书签 · X/C/Z 倍速"
 
 _FOOTER_TEMPLATE = "> 命令  @ 任务  # 作品  ! 设置  ? 平台   ·   ↑↓ 选择  Enter 执行  Ctrl+K 面板"
 _MAX_VISIBLE_ENTRIES = 64
@@ -51,6 +65,7 @@ _SHORTCUT_BADGE_RE = re.compile(
     r"^\s*(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|F(?:1[0-2]|[1-9])|Esc|Enter|Return)(?![A-Za-z])|[⌘⌥⇧])",
     re.IGNORECASE,
 )
+_SINGLE_KEY_BADGE_RE = re.compile(r"^\s*[A-Z](?:\s*/\s*[A-Z]){0,3}\s*$")
 _WORD_SEP_CHARS = frozenset(" ·/+-_()[]|:·，、")
 _WORKSPACE_EXACT_LABELS: frozenset[str] = frozenset({
     "影院",
@@ -92,11 +107,54 @@ _SUBVIEW_SHORTCUT_RE = re.compile(r"^\s*(?:Ctrl\+|⌘)[1-6]\s*$", re.IGNORECASE)
 
 
 def _pick_wcag_token(fg_role: str, bg_role: str, *, fallback_role: str = "text", min_ratio: float = 4.5) -> str:
-    fg_tok = studio_theme.token(fg_role)
-    bg_tok = studio_theme.token(bg_role)
-    if _wcag_contrast(QColor(fg_tok), QColor(bg_tok)) >= min_ratio:
-        return fg_tok
-    return studio_theme.token(fallback_role)
+    bg_col = QColor(studio_theme.token(bg_role))
+    for role in (fg_role, fallback_role, "text"):
+        tok = studio_theme.token(role)
+        if _wcag_contrast(QColor(tok), bg_col) >= min_ratio:
+            return tok
+    return studio_theme.token("text")
+
+
+def _safe_delete_later(obj: object | None) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, QObject):
+        try:
+            from shiboken6 import isValid
+
+            if not isValid(obj):
+                return
+        except (ImportError, TypeError):
+            _log.debug("shiboken6 有效性检查不可用，改用直接清理", exc_info=True)
+    fn = getattr(obj, "deleteLater", None)
+    if callable(fn):
+        try:
+            fn()
+        except RuntimeError:
+            _log.debug("命令面板子控件释放时对象已销毁", exc_info=True)
+
+
+def sync_video_shortcut_hint(label: str, hint: str) -> str:
+    """Normalize legacy video shortcut hints to unified v1.4.0 bindings (M=静音, B=书签, X/C/Z=倍速)."""
+    lbl = str(label or "").strip()
+    h = str(hint or "").strip()
+    if not h:
+        return h
+    low_lbl = lbl.lower()
+    low_h = h.lower()
+    if ("书签" in lbl or "bookmark" in low_lbl) and (
+        "(m)" in low_h or "ctrl+b" in low_h or "⌘b" in low_h or h.upper() == "M"
+    ):
+        return "B"
+    if ("静音" in lbl or "mute" in low_lbl) and (
+        "shift+m" in low_h or "⇧m" in low_h or "(m)" in low_h
+    ):
+        return "M"
+    if ("倍速" in lbl or "speed" in low_lbl or "rate" in low_lbl) and (
+        "c 切换" in h or "(c)" in low_h or "倍速（c" in low_h or "长按三倍速" in h
+    ):
+        return "X/C/Z"
+    return h
 
 
 def classify_command_entry(label: str, hint: str = "") -> tuple[str, str, str]:
@@ -238,6 +296,20 @@ KEYWORD_ALIASES: Mapping[str, tuple[str, ...]] = {
     "meiti": ("媒体",),
     "mt": ("媒体",),
     "ssls": ("搜索历史",),
+    # Unified v1.4.0 video playback shortcut aliases (M=静音, B=书签, X/C/Z=倍速)
+    "jy": ("静音",),
+    "jingyin": ("静音",),
+    "mute": ("静音",),
+    "sq": ("书签",),
+    "shuqian": ("书签",),
+    "bookmark": ("书签",),
+    "bs": ("倍速",),
+    "beisu": ("倍速",),
+    "speed": ("倍速", "减速", "加速"),
+    "rate": ("倍速",),
+    "jiansu": ("减速", "倍速"),
+    "jiasu": ("加速", "倍速"),
+    "xcz": ("倍速", "X/C/Z"),
 }
 
 # Short aliases whose meaning is explicitly disambiguated in KEYWORD_ALIASES (e.g. yy=影院 vs yyg=音乐).
@@ -263,6 +335,9 @@ _CJK_INITIAL_MAP: Mapping[str, str] = {
     "地": "d", "与": "y", "收": "s", "藏": "c", "剧": "j", "历": "l", "史": "s",
     "我": "w", "的": "d", "媒": "m", "体": "t", "画": "h", "小": "x", "窗": "c",
     "曲": "q", "母": "m", "带": "d", "一": "y", "上": "s", "静": "j",
+    "书": "s", "签": "q", "倍": "b", "速": "s", "减": "j", "加": "j",
+    "进": "j", "度": "d", "添": "t", "取": "q", "消": "x", "慢": "m",
+    "快": "k", "总": "z", "览": "l",
 }
 
 _URL_OR_SHARE_HINTS: tuple[str, ...] = (
@@ -338,7 +413,7 @@ def format_shortcut_hint(hint: str, *, platform: str | None = None) -> str:
 
 
 def _is_shortcut_badge(hint: str) -> bool:
-    return bool(hint and _SHORTCUT_BADGE_RE.search(hint))
+    return bool(hint and (_SHORTCUT_BADGE_RE.search(hint) or _SINGLE_KEY_BADGE_RE.match(hint)))
 
 
 def _cjk_initials(text: str) -> str:
@@ -498,8 +573,82 @@ def _has_static_attr(obj: object, name: str) -> bool:
         return False
     try:
         return inspect.getattr_static(obj, name) is not None
-    except Exception:
+    except (AttributeError, TypeError):
         return False
+
+
+def _resolve_active_video_player(win: object) -> object | None:
+    if win is None:
+        return None
+    inst_dict = getattr(win, "__dict__", {}) or {}
+    ws = str(inst_dict.get("_current_workspace", "") or "")
+    page_order = ("_page_live", "_page_cinema") if ws == "live" else ("_page_cinema", "_page_live")
+    for attr in page_order:
+        page = inst_dict.get(attr)
+        if page is None:
+            continue
+        player = getattr(page, "player", None)
+        if player is not None:
+            return player
+    direct_player = inst_dict.get("player")
+    if direct_player is not None:
+        return direct_player
+    if _has_static_attr(win, "player"):
+        return getattr(win, "player", None)
+    return None
+
+
+def _invoke_quick_help(win: object) -> None:
+    if win is None:
+        return
+    toggle_fn = getattr(win, "_toggle_quick_help", None)
+    if callable(toggle_fn):
+        toggle_fn()
+        return
+    qh = getattr(win, "quick_help", None)
+    popup_fn = getattr(qh, "popup", None) if qh is not None else None
+    if callable(popup_fn):
+        popup_fn()
+
+
+def _invoke_video_shortcut(win: object, action: str) -> None:
+    if action == "help":
+        _invoke_quick_help(win)
+        return
+    player = _resolve_active_video_player(win)
+    if player is not None:
+        if action == "mute":
+            fn = getattr(player, "toggle_mute", None)
+            if callable(fn):
+                fn()
+                return
+        elif action == "bookmark":
+            fn = getattr(player, "add_bookmark", None)
+            if callable(fn):
+                fn()
+                return
+        elif action == "speed_down":
+            fn = getattr(player, "_step_rate", None)
+            if callable(fn):
+                fn(-1)
+                return
+        elif action == "speed_up":
+            fn = getattr(player, "_step_rate", None)
+            if callable(fn):
+                fn(1)
+                return
+        elif action == "speed_reset":
+            reset_fn = getattr(player, "reset_rate", None)
+            if callable(reset_fn):
+                reset_fn()
+                return
+            rates = getattr(player, "_RATES", None)
+            apply_fn = getattr(player, "_apply_current_rate", None)
+            if isinstance(rates, (list, tuple)) and 1.0 in rates and callable(apply_fn):
+                player._rate_idx = list(rates).index(1.0)
+                apply_fn()
+                return
+    _invoke_quick_help(win)
 
 
 def _call_switch_workspace(win: object, ws_id: str, *, target_page: str | None = None) -> None:
@@ -695,6 +844,21 @@ def build_default_window_commands(win: object) -> list[tuple[str, str, Callable[
     )
     if has_restore:
         cmds.append(("配置备份 · 恢复备份包", "从备份包导入恢复设置", lambda w=win: _invoke_config_restore(w)))
+
+    # 6. Unified v1.4.0 video playback shortcuts (M=静音, B=书签, X/C/Z=倍速)
+    has_video_shortcuts = has_ws or any(
+        _has_static_attr(win, attr)
+        for attr in ("quick_help", "_toggle_quick_help", "page_cinema", "page_live", "player")
+    )
+    if has_video_shortcuts:
+        cmds.extend([
+            ("视频 · 静音 / 取消静音", "M", lambda w=win: _invoke_video_shortcut(w, "mute")),
+            ("视频 · 添加进度书签", "B", lambda w=win: _invoke_video_shortcut(w, "bookmark")),
+            ("视频 · 倍速减速", "X", lambda w=win: _invoke_video_shortcut(w, "speed_down")),
+            ("视频 · 倍速加速", "C", lambda w=win: _invoke_video_shortcut(w, "speed_up")),
+            ("视频 · 倍速重置 1.0x", "Z", lambda w=win: _invoke_video_shortcut(w, "speed_reset")),
+            ("视频 · 快捷键（M 静音 · B 书签 · X/C/Z 倍速）", "X/C/Z", lambda w=win: _invoke_video_shortcut(w, "help")),
+        ])
 
     return cmds
 
@@ -928,7 +1092,7 @@ class GlobalCommandPalette(QFrame):
         norm_label = str(label or "").strip()
         if not norm_label:
             raise ValueError("Command label must not be empty")
-        entry: CommandEntry = (norm_label, hint_text, cb)
+        entry: CommandEntry = (norm_label, sync_video_shortcut_hint(norm_label, hint_text), cb)
         for idx, (existing_lbl, _h, _fn) in enumerate(self._extra_commands):
             if existing_lbl == norm_label:
                 self._extra_commands[idx] = entry
@@ -965,23 +1129,24 @@ class GlobalCommandPalette(QFrame):
         seen_labels: set[str] = set()
         for label, hint, fn in self._commands_fn():
             lbl = str(label or "")
-            merged.append((lbl, str(hint or ""), fn))
+            merged.append((lbl, sync_video_shortcut_hint(lbl, str(hint or "")), fn))
             seen_labels.add(lbl)
         for label, hint, fn in self._extra_commands:
             lbl = str(label or "")
+            synced_hint = sync_video_shortcut_hint(lbl, str(hint or ""))
             if lbl in seen_labels:
                 for i, (elbl, _eh, _efn) in enumerate(merged):
                     if elbl == lbl:
-                        merged[i] = (lbl, str(hint or ""), fn)
+                        merged[i] = (lbl, synced_hint, fn)
                         break
             else:
-                merged.append((lbl, str(hint or ""), fn))
+                merged.append((lbl, synced_hint, fn))
                 seen_labels.add(lbl)
         win = self._resolve_host_window()
         if self._should_enrich_window(win):
             for label, hint, fn in build_default_window_commands(win):
                 if label not in seen_labels:
-                    merged.append((label, hint, fn))
+                    merged.append((label, sync_video_shortcut_hint(label, hint), fn))
                     seen_labels.add(label)
         return merged
 
@@ -1022,10 +1187,40 @@ class GlobalCommandPalette(QFrame):
         except RuntimeError:
             return
 
+    def _cleanup_child_popups(self) -> None:
+        for popup_cls in (QMenu, QDialog):
+            for child in self.findChildren(popup_cls):
+                try:
+                    child.close()
+                except RuntimeError:
+                    _log.debug("关闭命令面板子弹窗时对象已销毁", exc_info=True)
+                _safe_delete_later(child)
+
+    def exec_child_menu(self, menu: QMenu, global_pos) -> object:
+        """Execute a child QMenu and guarantee WA_DeleteOnClose + deleteLater cleanup."""
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
+        try:
+            return menu.exec(global_pos)
+        finally:
+            _safe_delete_later(menu)
+
+    def exec_child_dialog(self, dialog: QDialog) -> int:
+        """Execute a child QDialog and guarantee WA_DeleteOnClose + deleteLater cleanup."""
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        try:
+            return int(dialog.exec())
+        finally:
+            _safe_delete_later(dialog)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._cleanup_child_popups()
+        super().closeEvent(event)
+
     def dismiss(self, *, restore_focus: bool = True) -> None:
         self._popup_gen += 1
         gen = self._popup_gen
         self._pending_confirm = None
+        self._cleanup_child_popups()
         self._scrim.fade_out()
         if motion_enabled(self) and self.isVisible():
             cur = self.geometry()
@@ -1055,8 +1250,8 @@ class GlobalCommandPalette(QFrame):
                 try:
                     prev.stop()
                     prev.deleteLater()
-                except Exception:
-                    pass
+                except (RuntimeError, AttributeError):
+                    _log.debug("停止命令面板前序动画失败", exc_info=True)
         self._scrim.setGeometry(0, 0, p.width(), p.height())
         w = min(640, max(380, p.width() - 72))
         content_rows = max(1, len(self._entries))
@@ -1327,8 +1522,11 @@ class GlobalCommandPalette(QFrame):
         self._footer_lbl.setText(footer_text if footer_text is not None else self._build_footer_text())
         while self._list_lay.count():
             it = self._list_lay.takeAt(0)
-            if it.widget() is not None:
-                it.widget().deleteLater()
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._entries.clear()
         self._row_btns.clear()
         self._hint_labels.clear()
