@@ -30,8 +30,8 @@ from .cinema_models import (
     CinemaItem,
     PlayEpisode,
     PlayRoute,
+    fold_trad_to_simp,
     make_item_key,
-    merge_cinema_items,
     normalize_cinema_title,
 )
 from .settings import app_dir
@@ -347,8 +347,36 @@ _OFFLINE_VERTICAL_SEEDS: dict[str, tuple[CuratedEntry, ...]] = {
     ),
 }
 
-# Fast in-memory title -> rating index (seeded from offline seeds + updated from cache/live fetches)
+# Fast prebuilt O(1) title -> rating / metadata index (exact normalized + stripped-season base titles)
+_TRAILING_SEASON_UNIT = (
+    r"(?:"
+    r"[\s·\-:：]*第\s*[一二三四五六七八九十百零两\d]{1,3}\s*[季部期弹辑]"
+    r"|[\s·\-:：]*(?:最终季|完结季|完结篇|终章|特别篇|番外篇)"
+    r"|[\s·\-:：]*全\s*\d{1,3}\s*[集话話期]"
+    r"|[\s·\-:：]*season\s*\d{1,2}"
+    r"|[\s·\-:：]*part\s*\d{1,2}"
+    r"|(?:[\s·\-:：]+|(?<=[\u4e00-\u9fff]))s0?\d{1,2}"
+    r"|[\s·\-:：]+(?:II|III|IV|V|VI)"
+    r")"
+)
+_TRAILING_SEASON_RE = re.compile(rf"(?:{_TRAILING_SEASON_UNIT})+[\s·\-:：]*$", re.IGNORECASE)
+_CN_SEASON_UNITS = frozenset("季部期弹辑")
+_CN_SEASON_NUM_CHARS = frozenset("一二三四五六七八九十百零两0123456789 ")
+_SEASON_TAIL_CHARS = frozenset("季部期弹辑篇章集话話0123456789IVXivx")
+_FAST_NOISE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ语字减整高清光盘载云克里雷"
+)
+_NEEDS_HEAVY_NORM_RE = re.compile(
+    r"[^\w\u4e00-\u9fff]|HD|BD|1080p|2160p|4K|720p|TC|TS|国语|粤语|中字|双语|未删减|完整版|高清|蓝光|百度|夸克|阿里|迅雷|网盘|下载",
+    re.IGNORECASE,
+)
+_RATING_INDEX_LOCK = threading.RLock()
 _RATING_INDEX: dict[str, str] = {}
+_CURATED_META_INDEX: dict[str, CuratedEntry] = {}
+_EXACT_RATING_KEYS: set[str] = set()
+_RATING_LOOKUP_CACHE: dict[str, str] = {}
+_MAX_RATING_LOOKUP_CACHE = 4096
+_RATING_INDEX_VERSION: int = 0
 
 
 def _is_host_or_sub(host: str, domain: str) -> bool:
@@ -452,6 +480,99 @@ def normalize_curated_cover_url(url: str) -> str:
     return raw
 
 
+def strip_season_suffix(title: str) -> str:
+    """Strip trailing season/part markers (e.g. '三体 第一季' -> '三体', '绝命毒师 第五季' -> '绝命毒师')."""
+    s = title.strip() if isinstance(title, str) else str(title or "").strip()
+    n = len(s)
+    if n < 3 or s[-1] not in _SEASON_TAIL_CHARS:
+        return s
+    # O(1) zero-regex fast path for common Chinese "第X季/部/期/弹/辑" suffixes
+    if s[-1] in _CN_SEASON_UNITS:
+        pos = s.rfind("第", max(0, n - 7), n - 1)
+        if pos >= 2:
+            mid = s[pos + 1 : n - 1]
+            if mid and _CN_SEASON_NUM_CHARS.issuperset(mid):
+                cand = s[:pos].rstrip(" ·-_()（）[]【】:：")
+                if len(cand) >= 2:
+                    return cand
+    stripped = _TRAILING_SEASON_RE.sub("", s)
+    if stripped is s or stripped == s:
+        return s
+    cand = stripped.strip(" ·-_()（）[]【】:：")
+    return cand if len(cand) >= 2 else s
+
+
+def _fast_normalize_title(raw: str) -> str:
+    """Equivalent to normalize_cinema_title(raw), avoiding multi-regex overhead on clean titles."""
+    if not raw:
+        return ""
+    compact = raw.replace(" ", "") if " " in raw else raw
+    if compact.isalnum() and _FAST_NOISE_CHARS.isdisjoint(compact):
+        return fold_trad_to_simp(compact)
+    if _NEEDS_HEAVY_NORM_RE.search(compact) is None:
+        return fold_trad_to_simp(compact).lower()
+    return normalize_cinema_title(raw)
+
+
+def get_rating_index_version() -> int:
+    """Return monotonic version counter incremented whenever _RATING_INDEX changes."""
+    return _RATING_INDEX_VERSION
+
+
+def _index_entry_locked(entry: CuratedEntry) -> bool:
+    if not (entry.rating and entry.title):
+        return False
+    raw = entry.title.strip()
+    if not raw:
+        return False
+    rating = entry.rating
+    changed = False
+    norm = _fast_normalize_title(raw)
+    low = raw.lower()
+
+    for ek in (raw, low, norm):
+        if not ek:
+            continue
+        if _RATING_INDEX.get(ek) != rating or _CURATED_META_INDEX.get(ek) != entry:
+            changed = True
+        _RATING_INDEX[ek] = rating
+        _CURATED_META_INDEX[ek] = entry
+        _EXACT_RATING_KEYS.add(ek)
+
+    base_raw = strip_season_suffix(raw)
+    base_from_norm = strip_season_suffix(norm) if norm else ""
+    base_norm = _fast_normalize_title(base_raw) if (base_raw and base_raw != raw) else ""
+    for bk in (base_raw, base_raw.lower() if base_raw else "", base_norm, base_from_norm):
+        if len(bk) < 2 or bk in _EXACT_RATING_KEYS:
+            continue
+        if bk not in _RATING_INDEX:
+            _RATING_INDEX[bk] = rating
+            changed = True
+        if bk not in _CURATED_META_INDEX:
+            _CURATED_META_INDEX[bk] = entry
+            changed = True
+    return changed
+
+
+def _rebuild_seed_rating_index() -> None:
+    global _RATING_INDEX_VERSION, _RATING_LOOKUP_CACHE
+    with _RATING_INDEX_LOCK:
+        _RATING_INDEX.clear()
+        _CURATED_META_INDEX.clear()
+        _EXACT_RATING_KEYS.clear()
+        for entries in _OFFLINE_DOUBAN_SEEDS.values():
+            for e in entries:
+                _index_entry_locked(e)
+        for entries in _OFFLINE_BANGUMI_CALENDAR.values():
+            for e in entries:
+                _index_entry_locked(e)
+        for entries in _OFFLINE_VERTICAL_SEEDS.values():
+            for e in entries:
+                _index_entry_locked(e)
+        _RATING_INDEX_VERSION += 1
+        _RATING_LOOKUP_CACHE = {}
+
+
 def reset_curated_runtime_state() -> None:
     """Clear in-memory curated caches and endpoint cooldowns (primarily for deterministic testing)."""
     with _COOLDOWN_LOCK:
@@ -460,29 +581,23 @@ def reset_curated_runtime_state() -> None:
         _MEM_DISK_CACHE.clear()
     with _MACCMS_CAT_CACHE_LOCK:
         _MACCMS_CAT_CACHE.clear()
-    _RATING_INDEX.clear()
-    _ensure_seed_index()
+    _rebuild_seed_rating_index()
 
 
 def _index_entry(entry: CuratedEntry) -> None:
-    if entry.rating and entry.title:
-        norm = normalize_cinema_title(entry.title)
-        if norm:
-            _RATING_INDEX[norm] = entry.rating
+    global _RATING_INDEX_VERSION, _RATING_LOOKUP_CACHE
+    if not (entry.rating and entry.title):
+        return
+    with _RATING_INDEX_LOCK:
+        if _index_entry_locked(entry):
+            _RATING_INDEX_VERSION += 1
+            _RATING_LOOKUP_CACHE = {}
 
 
 def _ensure_seed_index() -> None:
     if _RATING_INDEX:
         return
-    for entries in _OFFLINE_DOUBAN_SEEDS.values():
-        for e in entries:
-            _index_entry(e)
-    for entries in _OFFLINE_BANGUMI_CALENDAR.values():
-        for e in entries:
-            _index_entry(e)
-    for entries in _OFFLINE_VERTICAL_SEEDS.values():
-        for e in entries:
-            _index_entry(e)
+    _rebuild_seed_rating_index()
 
 
 def extract_rating_from_text(text: str) -> str:
@@ -501,20 +616,107 @@ def extract_rating_from_text(text: str) -> str:
     return ""
 
 
-def lookup_curated_rating(title: str) -> str:
-    """Look up a Douban/Bangumi rating for `title` from the in-memory curated & seed index."""
-    _ensure_seed_index()
-    norm = normalize_cinema_title(title)
-    if not norm:
-        return ""
-    hit = _RATING_INDEX.get(norm)
-    if hit:
+def _lookup_in_prebuilt_map(title: str, mapping: dict[str, Any]) -> Any:
+    """O(1) dictionary lookup across raw, season-stripped, and normalized keys (zero O(N) scan)."""
+    raw = title.strip() if isinstance(title, str) else str(title or "").strip()
+    if not raw:
+        return None
+    hit = mapping.get(raw)
+    if hit is not None:
         return hit
-    # Also try stripping season suffix for series like "庆余年" vs "庆余年 第二季"
-    for k, v in _RATING_INDEX.items():
-        if len(k) >= 2 and (norm == k or (len(norm) >= 2 and norm.startswith(k) and len(norm) - len(k) <= 4)):
-            return v
-    return ""
+    stripped = strip_season_suffix(raw)
+    if stripped != raw:
+        hit = mapping.get(stripped)
+        if hit is not None:
+            return hit
+    compact = raw.replace(" ", "") if " " in raw else raw
+    if compact != raw:
+        hit = mapping.get(compact)
+        if hit is not None:
+            return hit
+    # Fast C-only path for clean CJK/numeric titles (zero regex on cold misses!)
+    if compact.isalnum() and _FAST_NOISE_CHARS.isdisjoint(compact):
+        if stripped != raw:
+            tf = fold_trad_to_simp(stripped)
+            if tf != stripped:
+                hit = mapping.get(tf)
+                if hit is not None:
+                    return hit
+        tc = fold_trad_to_simp(compact)
+        if tc != compact:
+            hit = mapping.get(tc)
+            if hit is not None:
+                return hit
+            if stripped == raw:
+                base = strip_season_suffix(tc)
+                if base != tc and len(base) >= 2:
+                    hit = mapping.get(base)
+                    if hit is not None:
+                        return hit
+        return None
+    norm = _fast_normalize_title(raw)
+    if norm and norm != raw and norm != compact:
+        hit = mapping.get(norm)
+        if hit is not None:
+            return hit
+    if norm:
+        base = strip_season_suffix(norm)
+        if base != norm and len(base) >= 2:
+            hit = mapping.get(base)
+            if hit is not None:
+                return hit
+    if stripped != raw:
+        norm_stripped = _fast_normalize_title(stripped)
+        if norm_stripped and norm_stripped != stripped:
+            hit = mapping.get(norm_stripped)
+            if hit is not None:
+                return hit
+    return None
+
+
+def lookup_curated_rating(title: str) -> str:
+    """O(1) lookup of a Douban/Bangumi rating from the prebuilt curated & seed index."""
+    if not title:
+        return ""
+    idx = _RATING_INDEX
+    if not idx:
+        _rebuild_seed_rating_index()
+        idx = _RATING_INDEX
+    if isinstance(title, str):
+        hit = idx.get(title)
+        if hit is not None:
+            return hit
+        cache = _RATING_LOOKUP_CACHE
+        cached = cache.get(title)
+        if cached is not None:
+            return cached
+        ver = _RATING_INDEX_VERSION
+        res = _lookup_in_prebuilt_map(title, idx) or ""
+        if _RATING_INDEX_VERSION == ver:
+            if len(cache) >= _MAX_RATING_LOOKUP_CACHE:
+                cache.clear()
+            cache[title] = res
+        return res
+    return _lookup_in_prebuilt_map(str(title), idx) or ""
+
+
+def lookup_curated_metadata(title: str) -> CuratedEntry | None:
+    """O(1) lookup of full curated entry metadata (exact or stripped-season title)."""
+    if not title:
+        return None
+    meta = _CURATED_META_INDEX
+    if not meta:
+        _rebuild_seed_rating_index()
+        meta = _CURATED_META_INDEX
+    if isinstance(title, str):
+        hit = meta.get(title)
+        if hit is not None:
+            return hit
+    return _lookup_in_prebuilt_map(title, meta)
+
+
+# Prebuild module-level O(1) rating & metadata index eagerly at import time
+_rebuild_seed_rating_index()
 
 
 def _cache_path(base_dir: Path | None = None) -> Path:

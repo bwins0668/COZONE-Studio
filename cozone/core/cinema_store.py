@@ -10,10 +10,11 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 import weakref
 
 from . import sqlite_base as _sqlite_base
+from .cinema_curated import _fast_normalize_title, strip_season_suffix
 from .cinema_models import CinemaItem, extract_year, make_item_key, normalize_cinema_title
 from .settings import app_dir
 
@@ -24,6 +25,28 @@ SQLITE_BUSY_TIMEOUT_MS = _sqlite_base.DEFAULT_BUSY_TIMEOUT_MS
 _LOCK_RETRY_TIMEOUT_SEC = _sqlite_base.DEFAULT_LOCK_RETRY_TIMEOUT_SEC
 _MAX_META_CACHE_ENTRIES = 4096
 _HISTORY_CACHE_MIN_FETCH = 128
+_DEFAULT_WRITE_COALESCE_DELAY_SEC = 0.015
+
+_UPSERT_WATCH_HISTORY_SQL = """
+INSERT INTO watch_history (
+    item_key, title, poster_url, source_id, vod_id, detail_url,
+    route_name, episode_index, episode_name, episode_url,
+    position_ms, duration_ms, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(item_key) DO UPDATE SET
+    title=excluded.title,
+    poster_url=CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_history.poster_url END,
+    source_id=excluded.source_id,
+    vod_id=excluded.vod_id,
+    detail_url=excluded.detail_url,
+    route_name=excluded.route_name,
+    episode_index=excluded.episode_index,
+    episode_name=excluded.episode_name,
+    episode_url=excluded.episode_url,
+    position_ms=excluded.position_ms,
+    duration_ms=excluded.duration_ms,
+    updated_at=excluded.updated_at
+"""
 
 _T = TypeVar("_T")
 
@@ -107,7 +130,13 @@ class WatchlistEntry:
 class CinemaStore:
     """Local login-free watch progress & binge-watch tracker backed by persistent thread-safe SQLite."""
 
-    def __init__(self, base_dir: Path | str | None = None, *, db_path: Path | str | None = None):
+    def __init__(
+        self,
+        base_dir: Path | str | None = None,
+        *,
+        db_path: Path | str | None = None,
+        write_coalesce_delay_sec: float = _DEFAULT_WRITE_COALESCE_DELAY_SEC,
+    ):
         if db_path is not None:
             resolved_db = Path(db_path)
             self._dir = resolved_db.parent
@@ -131,6 +160,7 @@ class CinemaStore:
         self.last_quarantined_path: Path | None = None
         self._meta_cache: OrderedDict[str, dict | None] = OrderedDict()
         self._meta_gen: int = 0
+        self._meta_ratings_snapshot: dict[str, tuple[str, float]] = {}
         self._history_cache: tuple[WatchHistoryEntry, ...] | None = None
         self._history_cache_limit: int = 0
         self._history_cache_complete: bool = False
@@ -139,6 +169,20 @@ class CinemaStore:
         self._watchlist_keys_cache: frozenset[str] | None = None
         self._updates_count_cache: int | None = None
         self._watchlist_gen: int = 0
+        # Coalesced single-thread background write queue for non-blocking watch-progress updates
+        self._write_cond = threading.Condition(threading.Lock())
+        self._pending_writes: OrderedDict[tuple[str, ...], tuple[int, tuple[Any, ...]]] = OrderedDict()
+        self._pending_by_item_key: dict[str, tuple[str, ...]] = {}
+        self._write_enqueued_seq: int = 0
+        self._write_flushed_seq: int = 0
+        self._writer_in_flight: bool = False
+        self._flush_requested: bool = False
+        self._writer_stop: bool = False
+        self._writer_thread: threading.Thread | None = None
+        self._write_coalesce_delay_sec: float = max(0.0, float(write_coalesce_delay_sec))
+        self._writer_coalesced_count: int = 0
+        self._writer_committed_batches: int = 0
+        self._writer_committed_rows: int = 0
         with _STORES_LOCK:
             _LIVE_CINEMA_STORES.add(self)
         self._ensure_schema()
@@ -160,6 +204,7 @@ class CinemaStore:
         self._invalidate_watchlist_cache_locked()
         self._meta_cache.clear()
         self._meta_gen += 1
+        self._meta_ratings_snapshot = {}
 
     def _invalidate_peer_caches(self, *, history: bool = False, watchlist: bool = False) -> None:
         with _STORES_LOCK:
@@ -306,6 +351,7 @@ class CinemaStore:
                         raise sqlite3.DatabaseError(bad_hdr)
                     conn = self._open_raw_connection()
                     self._configure_and_create_schema(conn)
+                    self._load_meta_ratings_snapshot_locked(conn)
                     self._conn = conn
                     self._closed = False
                     return conn
@@ -353,6 +399,225 @@ class CinemaStore:
         with self._lock:
             self._ensure_conn_locked()
 
+    @staticmethod
+    def _index_meta_rating_entry(
+        target: dict[str, tuple[str, float]],
+        exact_keys: set[str],
+        title_key: str,
+        rating: str,
+        updated_at: float,
+    ) -> None:
+        raw = str(title_key or "").strip()
+        r = str(rating or "").strip()
+        if not raw or not r:
+            return
+        val = (r, float(updated_at or 0.0))
+        cf = raw.casefold()
+        norm = _fast_normalize_title(raw)
+        for ek in (raw, cf, norm):
+            if ek:
+                target[ek] = val
+                exact_keys.add(ek)
+        base_raw = strip_season_suffix(raw)
+        base_norm = _fast_normalize_title(base_raw) if (base_raw and base_raw != raw) else ""
+        base_from_norm = strip_season_suffix(norm) if norm else ""
+        for bk in (base_raw, base_raw.casefold() if base_raw else "", base_norm, base_from_norm):
+            if len(bk) >= 2 and bk not in exact_keys:
+                target.setdefault(bk, val)
+
+    def _load_meta_ratings_snapshot_locked(self, conn: sqlite3.Connection) -> None:
+        rows = _retry_locked_op(
+            conn,
+            lambda c: _query_all(
+                c,
+                "SELECT title_key, rating, updated_at FROM metadata_cache WHERE rating != ''",
+            ),
+        )
+        snap: dict[str, tuple[str, float]] = {}
+        exact: set[str] = set()
+        for row in rows:
+            self._index_meta_rating_entry(
+                snap,
+                exact,
+                str(row["title_key"] or ""),
+                str(row["rating"] or ""),
+                float(row["updated_at"] or 0.0),
+            )
+        self._meta_ratings_snapshot = snap
+
+    @staticmethod
+    def _normalize_progress_payload(
+        item: CinemaItem | None = None,
+        *,
+        item_key: str = "",
+        title: str = "",
+        poster_url: str = "",
+        source_id: str = "",
+        vod_id: str = "",
+        detail_url: str = "",
+        route_name: str = "",
+        episode_index: int = 0,
+        episode_name: str = "",
+        episode_url: str = "",
+        position_ms: int = 0,
+        duration_ms: int = 0,
+    ) -> tuple[tuple[str, ...], str, tuple[Any, ...]]:
+        if item is not None:
+            k = str(item_key or item.key or "").strip()
+            t = str(title or item.title or "").strip()
+            poster = str(poster_url or item.poster_url or "")
+            src = str(source_id or item.source_id or "").strip()
+            vid = str(vod_id or item.vod_id or "").strip()
+            durl = str(detail_url or item.detail_url or "")
+        else:
+            src = str(source_id or "").strip()
+            vid = str(vod_id or "").strip()
+            t = str(title or "").strip()
+            k = str(item_key or "").strip()
+            poster = str(poster_url or "")
+            durl = str(detail_url or "")
+        if not k:
+            if t:
+                k = make_item_key(t, "", f"{src}:{vid}" if (src or vid) else "")
+            elif src or vid:
+                k = f"{src}:{vid}"
+        if not k:
+            raise ValueError("save_progress requires item, item_key, title, or (source_id, vod_id)")
+        if not t:
+            t = k
+        coalesce_key: tuple[str, ...] = ("sv", src, vid) if (src and vid) else ("key", k)
+        now = time.time()
+        params = (
+            k,
+            t,
+            poster,
+            src,
+            vid,
+            durl,
+            str(route_name or ""),
+            max(0, int(episode_index)),
+            str(episode_name or ""),
+            str(episode_url or ""),
+            max(0, int(position_ms)),
+            max(0, int(duration_ms)),
+            now,
+        )
+        return coalesce_key, k, params
+
+    def _commit_progress_batch(self, batch: list[tuple[Any, ...]]) -> None:
+        if not batch:
+            return
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                if len(batch) == 1:
+                    _exec(conn, _UPSERT_WATCH_HISTORY_SQL, batch[0])
+                else:
+                    cur = conn.executemany(_UPSERT_WATCH_HISTORY_SQL, batch)
+                    try:
+                        cur.fetchall()
+                    finally:
+                        cur.close()
+
+        try:
+            self._run_locked(_op)
+        finally:
+            with self._lock:
+                self._invalidate_history_cache_locked()
+        self._invalidate_peer_caches(history=True)
+
+    def _cancel_pending_writes(
+        self,
+        *,
+        item_key: str | None = None,
+        coalesce_key: tuple[str, ...] | None = None,
+        clear_all: bool = False,
+    ) -> None:
+        """Drop superseded queued async writes and wait for any active in-flight batch to finish."""
+        with self._write_cond:
+            if clear_all:
+                self._pending_writes.clear()
+                self._pending_by_item_key.clear()
+            else:
+                if coalesce_key is not None:
+                    old = self._pending_writes.pop(coalesce_key, None)
+                    if old is not None:
+                        old_ik = str(old[1][0])
+                        if self._pending_by_item_key.get(old_ik) == coalesce_key:
+                            self._pending_by_item_key.pop(old_ik, None)
+                if item_key:
+                    ck = self._pending_by_item_key.pop(item_key, None)
+                    if ck is not None:
+                        self._pending_writes.pop(ck, None)
+            if not self._pending_writes and not self._writer_in_flight:
+                if self._write_flushed_seq < self._write_enqueued_seq:
+                    self._write_flushed_seq = self._write_enqueued_seq
+                self._write_cond.notify_all()
+                return
+            # Wait briefly if the background writer is actively committing a batch so an older
+            # in-flight batch cannot overwrite this newer synchronous write/delete.
+            deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT_SEC
+            while self._writer_in_flight:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._write_cond.wait(timeout=rem)
+
+    def _writer_loop(self) -> None:
+        me = threading.current_thread()
+        try:
+            while True:
+                batch: list[tuple[Any, ...]] = []
+                batch_max_seq = 0
+                with self._write_cond:
+                    while not self._pending_writes and not self._writer_stop:
+                        self._write_cond.wait()
+                    if not self._pending_writes and self._writer_stop:
+                        if self._writer_thread is me:
+                            self._writer_thread = None
+                        return
+                    delay = self._write_coalesce_delay_sec
+                    if delay > 0.0 and not self._writer_stop and not self._flush_requested:
+                        deadline = time.monotonic() + delay
+                        while not self._writer_stop and not self._flush_requested:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            self._write_cond.wait(timeout=rem)
+                    if not self._pending_writes:
+                        if self._writer_stop:
+                            if self._writer_thread is me:
+                                self._writer_thread = None
+                            return
+                        continue
+                    for seq, params in self._pending_writes.values():
+                        batch.append(params)
+                        if seq > batch_max_seq:
+                            batch_max_seq = seq
+                    self._pending_writes.clear()
+                    self._pending_by_item_key.clear()
+                    self._writer_in_flight = True
+
+                try:
+                    self._commit_progress_batch(batch)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("后台写入观影进度失败（%d 条）：%s", len(batch), exc)
+                finally:
+                    with self._write_cond:
+                        self._writer_in_flight = False
+                        if batch_max_seq > self._write_flushed_seq:
+                            self._write_flushed_seq = batch_max_seq
+                        self._writer_committed_batches += 1
+                        self._writer_committed_rows += len(batch)
+                        if not self._pending_writes:
+                            self._flush_requested = False
+                        self._write_cond.notify_all()
+        finally:
+            with self._write_cond:
+                if self._writer_thread is me:
+                    self._writer_thread = None
+                self._write_cond.notify_all()
+
     def record_progress(
         self,
         item: CinemaItem,
@@ -364,56 +629,189 @@ class CinemaStore:
         position_ms: int,
         duration_ms: int,
     ) -> None:
-        now = time.time()
-        params = (
-            item.key,
-            item.title,
-            item.poster_url,
-            item.source_id,
-            item.vod_id,
-            item.detail_url,
-            route_name,
-            max(0, int(episode_index)),
-            episode_name,
-            episode_url,
-            max(0, int(position_ms)),
-            max(0, int(duration_ms)),
-            now,
+        coalesce_key, item_key, params = self._normalize_progress_payload(
+            item,
+            route_name=route_name,
+            episode_index=episode_index,
+            episode_name=episode_name,
+            episode_url=episode_url,
+            position_ms=position_ms,
+            duration_ms=duration_ms,
         )
+        if self._pending_writes or self._writer_in_flight:
+            self._cancel_pending_writes(item_key=item_key, coalesce_key=coalesce_key)
+        self._commit_progress_batch([params])
 
-        def _op(conn: sqlite3.Connection) -> None:
-            with conn:
-                _exec(
-                    conn,
-                    """
-                    INSERT INTO watch_history (
-                        item_key, title, poster_url, source_id, vod_id, detail_url,
-                        route_name, episode_index, episode_name, episode_url,
-                        position_ms, duration_ms, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(item_key) DO UPDATE SET
-                        title=excluded.title,
-                        poster_url=CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_history.poster_url END,
-                        source_id=excluded.source_id,
-                        vod_id=excluded.vod_id,
-                        detail_url=excluded.detail_url,
-                        route_name=excluded.route_name,
-                        episode_index=excluded.episode_index,
-                        episode_name=excluded.episode_name,
-                        episode_url=excluded.episode_url,
-                        position_ms=excluded.position_ms,
-                        duration_ms=excluded.duration_ms,
-                        updated_at=excluded.updated_at
-                    """,
-                    params,
+    def save_progress(
+        self,
+        item: CinemaItem | None = None,
+        *,
+        item_key: str = "",
+        title: str = "",
+        poster_url: str = "",
+        source_id: str = "",
+        vod_id: str = "",
+        detail_url: str = "",
+        route_name: str = "",
+        episode_index: int = 0,
+        episode_name: str = "",
+        episode_url: str = "",
+        position_ms: int = 0,
+        duration_ms: int = 0,
+    ) -> None:
+        """Immediate synchronous watch-progress persistence (accepts CinemaItem or direct fields)."""
+        coalesce_key, k, params = self._normalize_progress_payload(
+            item,
+            item_key=item_key,
+            title=title,
+            poster_url=poster_url,
+            source_id=source_id,
+            vod_id=vod_id,
+            detail_url=detail_url,
+            route_name=route_name,
+            episode_index=episode_index,
+            episode_name=episode_name,
+            episode_url=episode_url,
+            position_ms=position_ms,
+            duration_ms=duration_ms,
+        )
+        if self._pending_writes or self._writer_in_flight:
+            self._cancel_pending_writes(item_key=k, coalesce_key=coalesce_key)
+        self._commit_progress_batch([params])
+
+    def save_progress_async(
+        self,
+        item: CinemaItem | None = None,
+        *,
+        item_key: str = "",
+        title: str = "",
+        poster_url: str = "",
+        source_id: str = "",
+        vod_id: str = "",
+        detail_url: str = "",
+        route_name: str = "",
+        episode_index: int = 0,
+        episode_name: str = "",
+        episode_url: str = "",
+        position_ms: int = 0,
+        duration_ms: int = 0,
+    ) -> None:
+        """Enqueue a watch-progress update onto the coalesced single-thread background writer.
+
+        Never touches SQLite or blocks the calling Qt UI thread. Rapid updates sharing the same
+        ``(source_id, vod_id)`` (or ``item_key`` when source/vod IDs are empty) coalesce in O(1)
+        so only the latest progress snapshot is written to SQLite.
+        """
+        coalesce_key, k, params = self._normalize_progress_payload(
+            item,
+            item_key=item_key,
+            title=title,
+            poster_url=poster_url,
+            source_id=source_id,
+            vod_id=vod_id,
+            detail_url=detail_url,
+            route_name=route_name,
+            episode_index=episode_index,
+            episode_name=episode_name,
+            episode_url=episode_url,
+            position_ms=position_ms,
+            duration_ms=duration_ms,
+        )
+        with self._write_cond:
+            self._write_enqueued_seq += 1
+            seq = self._write_enqueued_seq
+
+            # Preserve non-empty poster across in-memory coalescing, matching SQLite ON CONFLICT semantics
+            prev_entry = self._pending_writes.get(coalesce_key)
+            if prev_entry is not None:
+                self._writer_coalesced_count += 1
+                prev_params = prev_entry[1]
+                if not params[2] and prev_params[2]:
+                    params = (*params[:2], prev_params[2], *params[3:])
+                old_ik = str(prev_params[0])
+                if old_ik != k and self._pending_by_item_key.get(old_ik) == coalesce_key:
+                    self._pending_by_item_key.pop(old_ik, None)
+
+            # If the same item_key was queued under another coalesce key (e.g. route switch), supersede it
+            prev_ck = self._pending_by_item_key.get(k)
+            if prev_ck is not None and prev_ck != coalesce_key:
+                superseded = self._pending_writes.pop(prev_ck, None)
+                if superseded is not None:
+                    self._writer_coalesced_count += 1
+                    if not params[2] and superseded[1][2]:
+                        params = (*params[:2], superseded[1][2], *params[3:])
+
+            self._pending_writes[coalesce_key] = (seq, params)
+            self._pending_writes.move_to_end(coalesce_key)
+            self._pending_by_item_key[k] = coalesce_key
+
+            self._writer_stop = False
+            if self._writer_thread is None or not self._writer_thread.is_alive():
+                t = threading.Thread(
+                    target=self._writer_loop,
+                    name="cozone-cinema-writer",
+                    daemon=True,
                 )
+                self._writer_thread = t
+                t.start()
+            self._write_cond.notify_all()
 
-        try:
-            self._run_locked(_op)
-        finally:
-            with self._lock:
-                self._invalidate_history_cache_locked()
-        self._invalidate_peer_caches(history=True)
+    record_progress_async = save_progress_async
+
+    def flush_pending_writes(self, timeout: float = 5.0) -> bool:
+        """Wait until all currently queued async watch-progress writes are persisted to SQLite."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        leftover: list[tuple[Any, ...]] = []
+        leftover_seq = 0
+        with self._write_cond:
+            target_seq = self._write_enqueued_seq
+            if self._write_flushed_seq >= target_seq and not self._pending_writes and not self._writer_in_flight:
+                return True
+            self._flush_requested = True
+            self._write_cond.notify_all()
+            while self._write_flushed_seq < target_seq and (bool(self._pending_writes) or self._writer_in_flight):
+                t = self._writer_thread
+                if t is None or not t.is_alive():
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._write_cond.wait(timeout=rem)
+            if self._write_flushed_seq >= target_seq:
+                return True
+            if self._pending_writes and (self._writer_thread is None or not self._writer_thread.is_alive()):
+                for seq, params in self._pending_writes.values():
+                    leftover.append(params)
+                    if seq > leftover_seq:
+                        leftover_seq = seq
+                self._pending_writes.clear()
+                self._pending_by_item_key.clear()
+                self._flush_requested = False
+            else:
+                return not self._pending_writes and not self._writer_in_flight
+
+        if leftover:
+            self._commit_progress_batch(leftover)
+            with self._write_cond:
+                if leftover_seq > self._write_flushed_seq:
+                    self._write_flushed_seq = leftover_seq
+                self._writer_committed_batches += 1
+                self._writer_committed_rows += len(leftover)
+                self._write_cond.notify_all()
+        return True
+
+    def pending_write_count(self) -> int:
+        with self._write_cond:
+            return len(self._pending_writes)
+
+    def async_write_stats(self) -> dict[str, int]:
+        with self._write_cond:
+            return {
+                "pending": len(self._pending_writes),
+                "coalesced": self._writer_coalesced_count,
+                "committed_batches": self._writer_committed_batches,
+                "committed_rows": self._writer_committed_rows,
+            }
 
     def get_progress(self, item_key: str) -> WatchHistoryEntry | None:
         row = self._run_locked(
@@ -515,6 +913,9 @@ class CinemaStore:
         return list(entries[:lim])
 
     def delete_history(self, item_key: str) -> None:
+        if self._pending_writes or self._writer_in_flight:
+            self._cancel_pending_writes(item_key=item_key)
+
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM watch_history WHERE item_key = ?", (item_key,))
@@ -527,6 +928,9 @@ class CinemaStore:
         self._invalidate_peer_caches(history=True)
 
     def clear_all_history(self) -> None:
+        if self._pending_writes or self._writer_in_flight:
+            self._cancel_pending_writes(clear_all=True)
+
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM watch_history")
@@ -783,6 +1187,92 @@ class CinemaStore:
             self._meta_gen += 1
             if not self._closed:
                 self._put_meta_mem_locked(key, record)
+                new_snap = dict(self._meta_ratings_snapshot)
+                if r_val:
+                    exact: set[str] = set()
+                    self._index_meta_rating_entry(new_snap, exact, key, r_val, now)
+                else:
+                    new_snap.pop(key, None)
+                    norm_k = _fast_normalize_title(key)
+                    if norm_k:
+                        new_snap.pop(norm_k, None)
+                self._meta_ratings_snapshot = new_snap
+
+    def snapshot_metadata_ratings(self, *, max_age_sec: float = 7 * 86400.0) -> dict[str, str]:
+        """Batch-read all non-expired SQLite metadata ratings once and refresh the lock-free snapshot."""
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                "SELECT title_key, rating, updated_at FROM metadata_cache WHERE rating != ''",
+            )
+        )
+        now = time.time()
+        snap: dict[str, tuple[str, float]] = {}
+        exact: set[str] = set()
+        out: dict[str, str] = {}
+        for row in rows:
+            tk = str(row["title_key"] or "").strip()
+            rv = str(row["rating"] or "").strip()
+            ts = float(row["updated_at"] or 0.0)
+            if not tk or not rv:
+                continue
+            if now - ts > max_age_sec:
+                continue
+            out[tk] = rv
+            self._index_meta_rating_entry(snap, exact, tk, rv, ts)
+        with self._lock:
+            if not self._closed:
+                self._meta_ratings_snapshot = snap
+        return out
+
+    def get_cached_rating_fast(
+        self,
+        title: str,
+        *,
+        year: str = "",
+        max_age_sec: float = 7 * 86400.0,
+    ) -> str:
+        """O(1) lock-free, zero-SQLite rating lookup from the in-memory metadata snapshot."""
+        snap = self._meta_ratings_snapshot
+        if not snap or not title:
+            return ""
+        raw = title.strip() if isinstance(title, str) else str(title or "").strip()
+        if not raw:
+            return ""
+        cf = raw.casefold()
+        hit: tuple[str, float] | None = None
+        yr = str(year).strip() if year else ""
+        if yr:
+            hit = snap.get(f"{raw}|{yr}") or snap.get(f"{cf}|{yr}")
+        if hit is None:
+            hit = snap.get(raw) or snap.get(cf)
+        if hit is None:
+            stripped = strip_season_suffix(raw)
+            if stripped and stripped != raw:
+                if yr:
+                    hit = snap.get(f"{stripped}|{yr}") or snap.get(f"{stripped.casefold()}|{yr}")
+                if hit is None:
+                    hit = snap.get(stripped) or snap.get(stripped.casefold())
+        if hit is None:
+            norm = _fast_normalize_title(raw)
+            if norm:
+                if yr:
+                    hit = snap.get(f"{norm}|{yr}")
+                if hit is None:
+                    hit = snap.get(norm)
+                if hit is None:
+                    base = strip_season_suffix(norm)
+                    if base and base != norm and len(base) >= 2:
+                        if yr:
+                            hit = snap.get(f"{base}|{yr}")
+                        if hit is None:
+                            hit = snap.get(base)
+        if hit is None:
+            return ""
+        rating, ts = hit
+        if ts and (time.time() - ts) > max_age_sec:
+            return ""
+        return rating
 
     def put_cached_metadata(
         self,
@@ -846,7 +1336,34 @@ class CinemaStore:
         )
 
     def close(self) -> None:
-        """Flush SQLite WAL and close the persistent connection deterministically."""
+        """Drain pending async writes, flush SQLite WAL, and close the persistent connection deterministically."""
+        # Step 1: Signal & join background writer OUTSIDE self._lock to avoid lock-order deadlock
+        writer: threading.Thread | None = None
+        with self._write_cond:
+            self._writer_stop = True
+            self._flush_requested = True
+            self._write_cond.notify_all()
+            writer = self._writer_thread
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=5.0)
+        leftover: list[tuple[Any, ...]] = []
+        with self._write_cond:
+            if self._writer_thread is writer and (writer is None or not writer.is_alive()):
+                self._writer_thread = None
+            if self._pending_writes:
+                for _seq, params in self._pending_writes.values():
+                    leftover.append(params)
+                self._pending_writes.clear()
+                self._pending_by_item_key.clear()
+                self._write_flushed_seq = self._write_enqueued_seq
+                self._flush_requested = False
+                self._write_cond.notify_all()
+        if leftover:
+            try:
+                self._commit_progress_batch(leftover)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("关闭影院数据库时刷新观影进度失败：%s", exc)
+        # Step 2: Deterministically unmap MMAP, truncate WAL, and close SQLite connection
         with self._lock:
             self._invalidate_all_caches_locked()
             conn = self._conn
