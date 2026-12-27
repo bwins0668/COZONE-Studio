@@ -75,17 +75,26 @@ FinishedLabel=COZONE 已安装完成。您可以从桌面或开始菜单打开�
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式「COZONE 最新版」"; GroupDescription: "快捷方式"
 
+[InstallDelete]
+; Clean product-owned upgrade residue (e.g. legacy opengl32sw.dll & stale Qt plugins) before
+; extracting fresh files. Never recursively clean {app} and never touch %APPDATA%\COZONE or
+; %LOCALAPPDATA%\COZONE.
+Type: filesandordirs; Name: "{app}\_internal"
+Type: files; Name: "{app}\docs\v*-external-test.md"
+Type: files; Name: "{app}\OmniGrab-native-sources-*.zip"
+
 [Files]
 ; Only product-owned files are replaced/uninstalled. Never recursively clean {app}
 ; and never touch %APPDATA%\COZONE or %LOCALAPPDATA%\COZONE.
 ; Already-compressed / high-entropy assets are stored with nocompression below so they do not pollute the 64 MB LZMA2 dictionary.
-Source: "{#CozoneBundle}\*"; Excludes: "\NOTICE,\_internal\cozone\resources\p5_cover_mask.bin,\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#CozoneBundle}\*"; Excludes: "\NOTICE,\docs\v*-external-test.md,\_internal\cozone\resources\p5_cover_mask.bin,\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#CozoneBundle}\_internal\cozone\resources\p5_cover_mask.bin"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "{#CozoneBundle}\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 #if CozoneSources != ""
-; This immutable, already-compressed GPL source companion is part of the single EXE.
-Source: "{#CozoneSources}"; DestDir: "{app}\licenses"; DestName: "OmniGrab-native-sources-v0.26.0.zip"; Flags: ignoreversion nocompression
+; Keep this GPL source companion strictly as the final [Files] entry so lzma2/ultra64 solid
+; compression deduplicates its ZIP_STORED Go vendor tree while keeping extracted SHA-256 identical.
+Source: "{#CozoneSources}"; DestDir: "{app}\licenses"; DestName: "OmniGrab-native-sources-v0.26.0.zip"; Flags: ignoreversion
 #endif
 
 [Icons]
