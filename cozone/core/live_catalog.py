@@ -18,11 +18,25 @@ from urllib.parse import urlsplit
 from .aggregation_http import fetch_document
 from .live_health import LiveHealth, LiveHealthStatus
 
+_DEFAULT_FETCH_DOCUMENT = fetch_document
 MAX_CHANNELS = 5000
 MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) COZONE-Live/1.0"
 _ATTRIBUTE = re.compile(r'([A-Za-z0-9_-]+)="([^"]*)"')
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+
+def _runtime_fetch_document(url: str, **kwargs):
+    """Dispatch catalog/M3U fetches via in-process pooled HTTP unless fetch_document was monkeypatched."""
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document(url, **kwargs)
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        fetch_pooled_document = None
+    if callable(fetch_pooled_document):
+        return fetch_pooled_document(url, **kwargs)
+    return _DEFAULT_FETCH_DOCUMENT(url, **kwargs)
 
 
 class LiveCatalogError(ValueError):
@@ -3635,8 +3649,13 @@ def load_m3u(url: str, *, provider: str, default_country: str = "国际", cancel
     if not target:
         raise LiveCatalogError("请输入有效的 HTTP(S) M3U 地址")
     try:
-        response = fetch_document(target, cancel=cancel, timeout=timeout, max_bytes=MAX_PLAYLIST_BYTES,
-                                  user_agent=_USER_AGENT)
+        response = _runtime_fetch_document(
+            target,
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=MAX_PLAYLIST_BYTES,
+            user_agent=_USER_AGENT,
+        )
     except Exception as error:
         if cancel and cancel():
             raise LiveCatalogError("已取消加载") from None
