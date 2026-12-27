@@ -1,18 +1,89 @@
 """Studio-themed modal confirmation, input prompt & alert dialogs (extracted from widgets.py in Studio 9.0 P6)."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from collections.abc import Callable
+from typing import Any, TypeVar
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
+
+from .qt_utils import is_qt_valid
+
+_T = TypeVar("_T")
+
+
+def exec_and_cleanup_menu(
+    menu: QMenu,
+    pos: QPoint | None = None,
+    action: QAction | None = None,
+) -> QAction | None:
+    """Execute a popup ``QMenu`` with ``WA_DeleteOnClose`` and deterministic ``deleteLater()`` cleanup."""
+    if not is_qt_valid(menu):
+        return None
+    try:
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
+    except RuntimeError:
+        return None
+    try:
+        if pos is None:
+            return menu.exec()
+        if action is None:
+            return menu.exec(pos)
+        return menu.exec(pos, action)
+    finally:
+        if is_qt_valid(menu):
+            try:
+                menu.hide()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
+
+
+def exec_and_cleanup_dialog(
+    dialog: QDialog,
+    *,
+    after_exec: Callable[[QDialog, int], _T] | None = None,
+) -> int | _T:
+    """Execute a modal ``QDialog`` with ``WA_DeleteOnClose`` and deterministic ``deleteLater()`` cleanup.
+
+    When ``after_exec`` is supplied, ``WA_DeleteOnClose`` is temporarily suspended across
+    ``QDialog.exec()`` because Qt's C++ ``QDialog::exec()`` synchronously deletes dialogs with
+    ``WA_DeleteOnClose`` before returning; ``finally`` always restores the flag and calls
+    ``deleteLater()`` so zero child dialogs leak.
+    """
+    if not is_qt_valid(dialog):
+        rejected = int(QDialog.Rejected)
+        return after_exec(dialog, rejected) if after_exec is not None else rejected
+    try:
+        dialog.setAttribute(Qt.WA_DeleteOnClose, after_exec is None)
+    except RuntimeError:
+        rejected = int(QDialog.Rejected)
+        return after_exec(dialog, rejected) if after_exec is not None else rejected
+    try:
+        res = int(dialog.exec())
+        if after_exec is not None:
+            return after_exec(dialog, res)
+        return res
+    finally:
+        if is_qt_valid(dialog):
+            try:
+                dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+                dialog.hide()
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
 
 
 def _attach_studio_modal_body(
@@ -30,6 +101,7 @@ def _attach_studio_modal_body(
     from .widgets import StatusBadge, polish_studio_dialog
 
     dialog.setObjectName("ogStudioModal")
+    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
     dialog.setWindowTitle(title)
     dialog.setMinimumWidth(min_width)
     dialog.setMaximumWidth(max_width)
@@ -182,6 +254,8 @@ class StudioPromptDialog(QDialog):
             self._reveal_btn.setText("隐藏" if checked else "显示")
 
     def value_text(self) -> str:
+        if not is_qt_valid(self.edit):
+            return ""
         return self.edit.text()
 
 
@@ -247,10 +321,7 @@ def studio_confirm(
         danger=danger,
         default_ok=default_ok,
     )
-    try:
-        return dlg.exec() == QDialog.Accepted
-    finally:
-        dlg.deleteLater()
+    return exec_and_cleanup_dialog(dlg) == QDialog.Accepted
 
 
 def studio_prompt(
@@ -277,11 +348,10 @@ def studio_prompt(
         password_mode=password_mode,
         subtitle=subtitle,
     )
-    try:
-        ok = dlg.exec() == QDialog.Accepted
-        return (dlg.value_text() if ok else "", ok)
-    finally:
-        dlg.deleteLater()
+    return exec_and_cleanup_dialog(
+        dlg,
+        after_exec=lambda d, r: (d.value_text(), True) if r == QDialog.Accepted else ("", False),
+    )
 
 
 def studio_alert(
@@ -302,7 +372,17 @@ def studio_alert(
         ok_text=ok_text,
         subtitle=subtitle,
     )
-    try:
-        dlg.exec()
-    finally:
-        dlg.deleteLater()
+    exec_and_cleanup_dialog(dlg)
+
+
+__all__ = [
+    "StudioAlertDialog",
+    "StudioConfirmDialog",
+    "StudioPromptDialog",
+    "_attach_studio_modal_body",
+    "exec_and_cleanup_dialog",
+    "exec_and_cleanup_menu",
+    "studio_alert",
+    "studio_confirm",
+    "studio_prompt",
+]

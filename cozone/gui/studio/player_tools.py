@@ -1542,6 +1542,35 @@ class IntroOutroMemory(QObject):
         self._timings.clear()
 
 
+# -------------------------------------------------------------------------------- unified v1.4.0 key hints
+UNIFIED_PLAYER_KEY_HINTS: tuple[tuple[str, str], ...] = (
+    ("M", "静音"),
+    ("B", "书签"),
+    ("X", "减速"),
+    ("C", "加速"),
+    ("Z", "重置1.0x"),
+)
+
+UNIFIED_PLAYER_TOOLTIPS: dict[str, str] = {
+    "mute": "静音切换 (M)",
+    "bookmark": "添加进度书签 (B)",
+    "speed_down": "减速播放 (X)",
+    "speed_up": "加速播放 (C)",
+    "speed_reset": "重置1.0x倍速 (Z)",
+    "speed": "X减速 C加速 Z重置1.0x",
+    "ab_loop": "A-B 区间循环状态",
+    "transform": "画面旋转与镜像状态",
+    "sleep": "定时休眠状态",
+    "skip": "片头片尾跳过状态",
+    "keys": "M静音 B书签 X/C调速 Z重置",
+}
+
+
+def format_unified_key_hint(action: str) -> str:
+    """Return a concise unified v1.4.0 shortcut tooltip (<= 20 non-whitespace chars) for ``action``."""
+    return UNIFIED_PLAYER_TOOLTIPS.get(str(action or "").strip().lower(), "")
+
+
 # ---------------------------------------------------------------------------------------- 4-theme tools panel
 def player_tools_theme_tokens() -> dict[str, str]:
     """Return dynamic 4-theme surface/ink/badge tokens for player tools (WCAG >= 4.5:1 across all 4 modes)."""
@@ -1568,6 +1597,7 @@ class PlayerToolsPanel(QFrame):
     """Compact 4-theme status and quick-control strip for A-B loop, bookmarks, skip intro/outro, transform & sleep."""
 
     skip_timings_changed = Signal(int, int)  # (intro_sec, outro_sec)
+    key_hint_selected = Signal(str)          # unified key token ("M" | "B" | "X" | "C" | "Z")
 
     def __init__(
         self,
@@ -1602,6 +1632,7 @@ class PlayerToolsPanel(QFrame):
         self.header_lbl = QLabel("播放工具", self)
         self.header_lbl.setObjectName("playerToolsHeader")
         self.header_lbl.setTextFormat(Qt.PlainText)
+        self.header_lbl.setToolTip("M静音 B书签 X/C调速 Z重置")
         lay.addWidget(self.header_lbl)
 
         self.ab_badge = QLabel("A-B 关闭", self)
@@ -1609,6 +1640,7 @@ class PlayerToolsPanel(QFrame):
         self.ab_badge.setTextFormat(Qt.PlainText)
         self.ab_badge.setFixedHeight(24)
         self.ab_badge.setAlignment(Qt.AlignCenter)
+        self.ab_badge.setToolTip("A-B 区间循环状态")
         lay.addWidget(self.ab_badge)
 
         self.bm_badge = QLabel("书签 0", self)
@@ -1616,6 +1648,7 @@ class PlayerToolsPanel(QFrame):
         self.bm_badge.setTextFormat(Qt.PlainText)
         self.bm_badge.setFixedHeight(24)
         self.bm_badge.setAlignment(Qt.AlignCenter)
+        self.bm_badge.setToolTip("添加进度书签 (B)")
         lay.addWidget(self.bm_badge)
 
         self.xform_badge = QLabel("画面 0°", self)
@@ -1623,6 +1656,7 @@ class PlayerToolsPanel(QFrame):
         self.xform_badge.setTextFormat(Qt.PlainText)
         self.xform_badge.setFixedHeight(24)
         self.xform_badge.setAlignment(Qt.AlignCenter)
+        self.xform_badge.setToolTip("画面旋转与镜像状态")
         lay.addWidget(self.xform_badge)
 
         self.sleep_badge = QLabel("休眠 关闭", self)
@@ -1630,6 +1664,7 @@ class PlayerToolsPanel(QFrame):
         self.sleep_badge.setTextFormat(Qt.PlainText)
         self.sleep_badge.setFixedHeight(24)
         self.sleep_badge.setAlignment(Qt.AlignCenter)
+        self.sleep_badge.setToolTip("定时休眠状态")
         lay.addWidget(self.sleep_badge)
 
         self.skip_badge = QLabel("跳头尾 关", self)
@@ -1637,6 +1672,7 @@ class PlayerToolsPanel(QFrame):
         self.skip_badge.setTextFormat(Qt.PlainText)
         self.skip_badge.setFixedHeight(24)
         self.skip_badge.setAlignment(Qt.AlignCenter)
+        self.skip_badge.setToolTip("片头片尾跳过状态")
         lay.addWidget(self.skip_badge)
 
         lay.addStretch(1)
@@ -1703,6 +1739,15 @@ class PlayerToolsPanel(QFrame):
         self.clear_ab_btn.setToolTip("清除 A-B 循环")
         self.clear_ab_btn.clicked.connect(self._on_clear_ab_clicked)
         lay.addWidget(self.clear_ab_btn)
+
+        self.keys_btn = QPushButton("热键", self)
+        self.keys_btn.setObjectName("playerToolsBtn")
+        self.keys_btn.setFixedHeight(26)
+        self.keys_btn.setCursor(Qt.PointingHandCursor)
+        self.keys_btn.setToolTip("M静音 B书签 X/C调速 Z重置")
+        self.keys_btn.setAccessibleName("播放快捷键提示")
+        self.keys_btn.clicked.connect(self._open_keys_menu)
+        lay.addWidget(self.keys_btn)
 
         self._bind_tools()
         self._theme_bound = True
@@ -1800,6 +1845,26 @@ class PlayerToolsPanel(QFrame):
     def _on_clear_ab_clicked(self) -> None:
         if not self._shut and self._ab_loop is not None and _qt_valid(self._ab_loop):
             self._ab_loop.clear()
+
+    @staticmethod
+    def unified_key_hints() -> tuple[tuple[str, str], ...]:
+        """Return unified v1.4.0 muscle-memory player shortcut bindings."""
+        return UNIFIED_PLAYER_KEY_HINTS
+
+    def _open_keys_menu(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QMenu
+
+        from .widgets_dialogs import exec_and_cleanup_menu
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
+        for key, desc in UNIFIED_PLAYER_KEY_HINTS:
+            act = menu.addAction(f"{key}  {desc}")
+            act.triggered.connect(lambda _c=False, k=key: self.key_hint_selected.emit(k))
+        exec_and_cleanup_menu(menu, self.keys_btn.mapToGlobal(QPoint(0, self.keys_btn.height())))
 
     def _on_tool_state_changed(self, *_args) -> None:
         self.refresh_state()
@@ -1961,11 +2026,14 @@ __all__ = [
     "SKIP_MIN_SEC",
     "SKIP_TIMING_FILE",
     "SUPPORTED_DPI_SCALES",
+    "UNIFIED_PLAYER_KEY_HINTS",
+    "UNIFIED_PLAYER_TOOLTIPS",
     "atomic_write_bytes",
     "atomic_write_text",
     "clamp_rect_to_available_screens",
     "clamp_skip_seconds",
     "clamp_widget_to_available_screens",
+    "format_unified_key_hint",
     "plan_nonconflicting_path",
     "player_tools_theme_tokens",
     "sanitize_storage_key",
