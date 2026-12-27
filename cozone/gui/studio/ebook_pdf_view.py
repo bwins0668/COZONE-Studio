@@ -9,7 +9,19 @@ from pathlib import Path
 import re
 import time
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QModelIndex, QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QIODevice,
+    QMetaMethod,
+    QModelIndex,
+    QPoint,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -70,6 +82,7 @@ from .ebook_widgets import (
     _srgb_luminance,
     _wcag_contrast,
     contrast_ratio,
+    is_qt_valid as _qt_valid,
 )
 from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
@@ -916,7 +929,25 @@ class EbookPdfView(QWidget):
         self._page_text_cache: dict[int, str] = {}
         self._search_matches: list[tuple[int, int]] = []  # (page_idx, match_idx_on_page)
         self._search_cursor: int = -1
+        self._search_gen: int = 0
+        self._search_pending_keyword: str = ""
+        self._search_active_keyword: str = ""
+        self._search_scan_page: int = 0
+        self._search_rects_by_page: dict[int, list[QRectF]] = {}
+        self._search_pending_jump_dir: int = 0
+        self._search_debounce_ms: int = 220
+        self._search_chunk_pages: int = 16
         self._jump_back_stack: list[int] = []
+
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(self._search_debounce_ms)
+        self._search_debounce_timer.timeout.connect(self._on_search_debounce_timeout)
+
+        self._search_scan_timer = QTimer(self)
+        self._search_scan_timer.setSingleShot(True)
+        self._search_scan_timer.setInterval(0)
+        self._search_scan_timer.timeout.connect(self._run_search_scan_slice)
 
         self._thumb_rendered: set[int] = set()
         self._thumb_queue: list[int] = []
@@ -2323,21 +2354,52 @@ class EbookPdfView(QWidget):
         self.reflow_browser.setExtraSelections(sels)
 
     # ------------------------------------------------------------------ In-Document Keyword Search
+    def _cancel_search_jobs(self) -> None:
+        self._search_gen += 1
+        if hasattr(self, "_search_debounce_timer") and _qt_valid(self._search_debounce_timer):
+            self._search_debounce_timer.stop()
+        if hasattr(self, "_search_scan_timer") and _qt_valid(self._search_scan_timer):
+            self._search_scan_timer.stop()
+        self._search_pending_jump_dir = 0
+
     def _on_search_text_changed(self, text: str) -> None:
         kw = text.strip()
+        self._cancel_search_jobs()
         if not kw:
+            self._search_pending_keyword = ""
+            self._search_active_keyword = ""
+            self._search_scan_page = 0
             self._search_matches.clear()
+            self._search_rects_by_page.clear()
             self._search_cursor = -1
             self.search_match_lbl.hide()
             self.canvas.set_search_highlights({})
+            if self._search_model is not None and HAS_QTPDF:
+                try:
+                    self._search_model.setSearchString("")
+                except Exception:
+                    pass
             self._highlight_keyword_in_reflow()
+            return
+        self._search_pending_keyword = kw
+        self._highlight_keyword_in_reflow()
+        self._search_debounce_timer.start(self._search_debounce_ms)
+
+    def _on_search_debounce_timeout(self) -> None:
+        if not _qt_valid(self):
+            return
+        kw = self._search_pending_keyword or self.search_edit.text().strip()
+        if not kw:
             return
         self._rebuild_search_matches(kw)
 
     def _rebuild_search_matches(self, keyword: str) -> None:
+        self._cancel_search_jobs()
         self._search_matches.clear()
+        self._search_rects_by_page.clear()
         self._search_cursor = -1
-        rects_by_page: dict[int, list[QRectF]] = {}
+        self._search_scan_page = 0
+        self._search_active_keyword = keyword
         if self._page_count <= 0 or not keyword:
             self.canvas.set_search_highlights({})
             return
@@ -2348,8 +2410,24 @@ class EbookPdfView(QWidget):
             except Exception:
                 pass
 
-        kw_low = keyword.lower()
-        for p_idx in range(self._page_count):
+        self._run_search_scan_slice(self._search_gen)
+
+    def _run_search_scan_slice(self, expected_gen: int | None = None) -> None:
+        if not _qt_valid(self):
+            return
+        gen = self._search_gen if expected_gen is None else expected_gen
+        if gen != self._search_gen or self._page_count <= 0 or not self._search_active_keyword:
+            if _qt_valid(self._search_scan_timer):
+                self._search_scan_timer.stop()
+            return
+
+        kw_low = self._search_active_keyword.lower()
+        start_p = self._search_scan_page
+        end_p = min(self._page_count, start_p + max(1, int(self._search_chunk_pages)))
+        prev_match_count = len(self._search_matches)
+        rects_added = False
+
+        for p_idx in range(start_p, end_p):
             page_rects: list[QRectF] = []
             if self._search_model is not None and HAS_QTPDF:
                 try:
@@ -2360,7 +2438,8 @@ class EbookPdfView(QWidget):
                 except Exception:
                     page_rects = []
             if page_rects:
-                rects_by_page[p_idx] = page_rects
+                self._search_rects_by_page[p_idx] = page_rects
+                rects_added = True
                 for m_i in range(len(page_rects)):
                     self._search_matches.append((p_idx, m_i))
             else:
@@ -2369,27 +2448,63 @@ class EbookPdfView(QWidget):
                 for m_i in range(cnt):
                     self._search_matches.append((p_idx, m_i))
 
-        self.canvas.set_search_highlights(rects_by_page)
-        self._highlight_keyword_in_reflow()
-        if self._search_matches:
-            self._search_cursor = 0
-            self.search_match_lbl.setText(f"1/{len(self._search_matches)}")
-            self.search_match_lbl.show()
-        else:
-            self.search_match_lbl.setText("0/0")
-            self.search_match_lbl.show()
+        self._search_scan_page = end_p
+        finished = self._search_scan_page >= self._page_count
+
+        if rects_added or finished:
+            self.canvas.set_search_highlights(dict(self._search_rects_by_page))
+
+        if finished:
+            self._highlight_keyword_in_reflow()
+            if self._search_matches:
+                if self._search_cursor < 0:
+                    self._search_cursor = 0
+                if self._search_pending_jump_dir != 0 and prev_match_count == 0:
+                    target_page, _m = self._search_matches[self._search_cursor]
+                    self._search_pending_jump_dir = 0
+                    self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
+                    self.search_match_lbl.show()
+                    self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
+                else:
+                    self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
+                    self.search_match_lbl.show()
+            else:
+                self.search_match_lbl.setText("0/0")
+                self.search_match_lbl.show()
+            self._search_pending_jump_dir = 0
+            return
+
+        if len(self._search_matches) > prev_match_count:
+            if self._search_pending_jump_dir != 0 and prev_match_count == 0:
+                self._search_cursor = 0
+                target_page, _m = self._search_matches[0]
+                self._search_pending_jump_dir = 0
+                self.search_match_lbl.setText(f"1/{len(self._search_matches)}…")
+                self.search_match_lbl.show()
+                self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
+            else:
+                cur_disp = (self._search_cursor + 1) if self._search_cursor >= 0 else 1
+                self.search_match_lbl.setText(f"{cur_disp}/{len(self._search_matches)}…")
+                self.search_match_lbl.show()
+
+        self._search_scan_timer.start(0)
 
     def find_next_match(self) -> bool:
         kw = self.search_edit.text().strip()
         if not kw:
             return False
-        if not self._search_matches:
+        if self._search_debounce_timer.isActive() or self._search_active_keyword != kw:
+            self._rebuild_search_matches(kw)
+        elif not self._search_matches and not self._search_scan_timer.isActive():
             self._rebuild_search_matches(kw)
         if not self._search_matches:
+            if self._search_scan_timer.isActive():
+                self._search_pending_jump_dir = 1
             return False
         self._search_cursor = (self._search_cursor + 1) % len(self._search_matches)
         target_page, _m = self._search_matches[self._search_cursor]
-        self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
+        suffix = "…" if self._search_scan_timer.isActive() else ""
+        self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}{suffix}")
         self.search_match_lbl.show()
         self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
         return True
@@ -2398,13 +2513,18 @@ class EbookPdfView(QWidget):
         kw = self.search_edit.text().strip()
         if not kw:
             return False
-        if not self._search_matches:
+        if self._search_debounce_timer.isActive() or self._search_active_keyword != kw:
+            self._rebuild_search_matches(kw)
+        elif not self._search_matches and not self._search_scan_timer.isActive():
             self._rebuild_search_matches(kw)
         if not self._search_matches:
+            if self._search_scan_timer.isActive():
+                self._search_pending_jump_dir = -1
             return False
         self._search_cursor = (self._search_cursor - 1) % len(self._search_matches)
         target_page, _m = self._search_matches[self._search_cursor]
-        self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}")
+        suffix = "…" if self._search_scan_timer.isActive() else ""
+        self.search_match_lbl.setText(f"{self._search_cursor + 1}/{len(self._search_matches)}{suffix}")
         self.search_match_lbl.show()
         self.go_to_page(target_page, record_jump_origin=(abs(target_page - self._current_page) >= 2))
         return True
@@ -2440,19 +2560,22 @@ class EbookPdfView(QWidget):
         return BookDocument(metadata=meta, chapters=chapters)
 
     def _on_top_export_clicked(self) -> None:
-        if self.receivers(self.export_requested) > 0:
+        if self.isSignalConnected(QMetaMethod.fromSignal(self.export_requested)):
             self.export_requested.emit("pdf")
             return
         menu = QMenu(self)
-        for fmt, label in (
-            ("txt", "导出为 TXT 纯文本"),
-            ("epub", "重排导出为 EPUB"),
-            ("md", "导出为 Markdown"),
-            ("pdf", "另存或重排导出 PDF"),
-        ):
-            act = menu.addAction(label)
-            act.triggered.connect(lambda _c=False, f=fmt: self._trigger_quick_export(f))
-        menu.exec(self.btn_export.mapToGlobal(QPoint(0, self.btn_export.height() + 4)))
+        try:
+            for fmt, label in (
+                ("txt", "导出为 TXT 纯文本"),
+                ("epub", "重排导出为 EPUB"),
+                ("md", "导出为 Markdown"),
+                ("pdf", "另存或重排导出 PDF"),
+            ):
+                act = menu.addAction(label)
+                act.triggered.connect(lambda _c=False, f=fmt: self._trigger_quick_export(f))
+            menu.exec(self.btn_export.mapToGlobal(QPoint(0, self.btn_export.height() + 4)))
+        finally:
+            menu.deleteLater()
 
     def _trigger_quick_export(self, fmt: str) -> None:
         if fmt == "txt":
@@ -2678,8 +2801,14 @@ class EbookPdfView(QWidget):
         def _job(_stop):
             return self._write_doc_export_sync(doc, target, fmt, protected_paths=protected)
 
-        def _on_done(res, err) -> None:
-            self._export_worker = None
+        worker = FnWorker(_job, parent=None)
+
+        def _on_done(res, err, w: FnWorker = worker) -> None:
+            release(w)
+            if not _qt_valid(self) or not _qt_valid(self.reflow_status_lbl):
+                return
+            if self._export_worker is w:
+                self._export_worker = None
             if err:
                 msg = self._format_export_error(err) if isinstance(err, BaseException) else str(err)
                 self._last_export_error = msg
@@ -2688,7 +2817,6 @@ class EbookPdfView(QWidget):
                 self._last_export_error = ""
                 self.reflow_status_lbl.setText(f"已导出：{Path(res).name}")
 
-        worker = FnWorker(_job, parent=None)
         worker.done.connect(_on_done, Qt.QueuedConnection)
         self._export_worker = worker
         worker.start()
@@ -2738,6 +2866,11 @@ class EbookPdfView(QWidget):
         self._render_gen += 1
         self._opening_large_pdf = False
         self._cancel_async_page_render()
+        self._cancel_search_jobs()
+        self._search_pending_keyword = ""
+        self._search_active_keyword = ""
+        self._search_scan_page = 0
+        self._search_rects_by_page.clear()
         self._neighbor_prefetch_timer.stop()
         self._neighbor_prefetch_queue.clear()
         self._thumb_timer.stop()
