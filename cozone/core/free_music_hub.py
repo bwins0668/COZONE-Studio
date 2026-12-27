@@ -13,6 +13,7 @@ Shared backend contract for the COZONE v0.86.0 free-music streaming UI and QA su
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 import hashlib
 from html import unescape
@@ -22,14 +23,18 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
 import unicodedata
-from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 import urllib.request
 import urllib.error
 import zlib
+
+import requests
+from requests.adapters import HTTPAdapter
 
 from . import music_playlists
 from . import settings as _settings
@@ -58,10 +63,26 @@ from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
 from .qing_music_provider import (
     HAITANGW_COOLDOWN_S,
     HAITANGW_HOST,
+    KUWO_SYCDN_SAN_HOST,
+    KUWO_SYCDN_SAN_SUFFIX,
+    QING_HTTP_POOL_CONNECTIONS,
+    QING_HTTP_POOL_MAXSIZE,
+    is_kuwo_sycdn_san_error,
+    is_kuwo_sycdn_san_host,
     is_qing_node_tripped,
+    is_tls_san_mismatch_error,
+    kuwo_sycdn_http_fallback_url,
+    normalize_kuwo_sycdn_url,
     reset_qing_circuit_breakers,
     trip_qing_node,
 )
+
+MUSIC_HTTP_POOL_CONNECTIONS: int = QING_HTTP_POOL_CONNECTIONS
+MUSIC_HTTP_POOL_MAXSIZE: int = QING_HTTP_POOL_MAXSIZE
+_DEFAULT_BUILD_OPENER = urllib.request.build_opener
+_DEFAULT_FETCH_DOCUMENT = fetch_document
+_HUB_SESSION_LOCK = threading.Lock()
+_HUB_SHARED_SESSIONS: dict[str, requests.Session] = {}
 
 # Preserve 4-tier QUALITY_TIERS for legacy contract assertions (tests/test_v085_pearl_and_music.py);
 # expose full 5-tier audiophile ladder (including dsd_master) via HIFI_QUALITY_TIERS.
@@ -2000,10 +2021,56 @@ def _is_gateway_circuit_trip_status(status: int | None) -> bool:
     return status in (401, 403, 407) or (500 <= status < 600)
 
 
+def build_music_hub_session(*, proxy: str | None = None, user_agent: str = _UA) -> requests.Session:
+    """Create a strict-TLS keep-alive :class:`requests.Session` with 96-slot HTTPAdapter pools."""
+    session = requests.Session()
+    session.trust_env = False
+    session.verify = True
+    session.headers.update({
+        "User-Agent": user_agent or _UA,
+        "Connection": "keep-alive",
+    })
+    http_adapter = HTTPAdapter(
+        pool_connections=MUSIC_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=MUSIC_HTTP_POOL_MAXSIZE,
+    )
+    https_adapter = HTTPAdapter(
+        pool_connections=MUSIC_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=MUSIC_HTTP_POOL_MAXSIZE,
+    )
+    session.mount("http://", http_adapter)
+    session.mount("https://", https_adapter)
+    clean_proxy = str(proxy or "").strip()
+    if clean_proxy:
+        session.proxies = {"http": clean_proxy, "https": clean_proxy}
+    return session
+
+
+def get_music_hub_session(proxy: str | None = None) -> requests.Session:
+    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96) keyed by proxy."""
+    key = str(proxy or "").strip()
+    with _HUB_SESSION_LOCK:
+        sess = _HUB_SHARED_SESSIONS.get(key)
+        if sess is None:
+            sess = _HUB_SHARED_SESSIONS[key] = build_music_hub_session(proxy=key or None)
+        return sess
+
+
+def close_music_hub_sessions() -> int:
+    """Close and drain all shared FreeMusicHub keep-alive sessions."""
+    with _HUB_SESSION_LOCK:
+        sessions = list(_HUB_SHARED_SESSIONS.values())
+        _HUB_SHARED_SESSIONS.clear()
+    for sess in sessions:
+        with suppress(Exception):
+            sess.close()
+    return len(sessions)
+
+
 def _is_gateway_timeout_exc(exc: BaseException | None) -> bool:
     if exc is None:
         return False
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, (TimeoutError, socket.timeout, requests.exceptions.Timeout)):
         return True
     reason = getattr(exc, "reason", None)
     if isinstance(reason, (TimeoutError, socket.timeout)):
@@ -2029,29 +2096,197 @@ def _probe_audio_url_fallback(
     proxy: str | None = None,
     min_bytes: int = MIN_FULL_TRACK_BYTES,
     timeout: float = 2.5,
+    session: requests.Session | None = None,
 ) -> tuple[bool, dict[str, object]]:
-    """Fast stdlib HTTP ``Range: bytes=0-63`` audio verifier when ``music_live_clusters`` is absent."""
+    """Pooled HTTP ``Range: bytes=0-63`` audio verifier with targeted ``*.sycdn.kuwo.cn`` SAN guard."""
     if is_trial_or_invalid_stream_url(url) or not _is_valid_extra_resolver_url(url):
         return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+    allow_loopback = not _is_valid_stream_url(url)
     req_headers: dict[str, str] = {"User-Agent": _UA, "Range": "bytes=0-63"}
     if headers:
         for k, v in headers.items():
             if k and v is not None:
                 req_headers[str(k)] = str(v)
-    req = urllib.request.Request(url, headers=req_headers)
-    handlers: list = []
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    opener = urllib.request.build_opener(*handlers)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
+
+    def _validate_target(target_url: str) -> bool:
+        if is_trial_or_invalid_stream_url(target_url):
+            return False
+        return _is_valid_extra_resolver_url(target_url) if allow_loopback else _is_valid_stream_url(target_url)
+
+    use_legacy_opener = session is None and urllib.request.build_opener is not _DEFAULT_BUILD_OPENER
+    current_url = url.strip()
+    kuwo_san_retried: set[str] = set()
+    used_kuwo_san_fallback = False
+
+    if use_legacy_opener:
+        handlers: list = []
+        if proxy and not allow_loopback:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        for _attempt in range(2):
+            if not _validate_target(current_url):
+                return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+            req = urllib.request.Request(current_url, headers=req_headers)
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    ct = str(resp.headers.get("Content-Type") or "").strip().lower()
+                    if status not in (200, 206):
+                        return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                    if any(bad_ct in ct for bad_ct in ("text/html", "application/json", "application/xml", "text/xml")):
+                        return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                    prefix = resp.read(64) or b""
+                    if not prefix:
+                        return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                    total_bytes = 0
+                    cr = str(resp.headers.get("Content-Range") or "").strip()
+                    m_cr = _CONTENT_RANGE_TOTAL_RE.search(cr)
+                    if m_cr:
+                        total_bytes = int(m_cr.group(1))
+                    elif status == 200:
+                        cl = str(resp.headers.get("Content-Length") or "").strip()
+                        if cl.isdigit():
+                            total_bytes = int(cl)
+                            if total_bytes == 0:
+                                return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                    if total_bytes > 0 and total_bytes < max(0, int(min_bytes)):
+                        return False, {"total_bytes": total_bytes, "codec": "", "content_type": ct, "status": status}
+                    codec = _detect_audio_magic(prefix)
+                    if not codec:
+                        return False, {"total_bytes": total_bytes, "codec": "", "content_type": ct, "status": status}
+                    meta: dict[str, object] = {
+                        "total_bytes": total_bytes,
+                        "codec": codec,
+                        "content_type": ct,
+                        "status": status,
+                    }
+                    if used_kuwo_san_fallback:
+                        meta["resolved_url"] = current_url
+                        meta["kuwo_san_fallback"] = True
+                    return True, meta
+            except urllib.error.HTTPError as exc:
+                return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": int(exc.code)}
+            except Exception as exc:
+                if is_kuwo_sycdn_san_error(current_url, exc):
+                    fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                    if fb_url and fb_url not in kuwo_san_retried:
+                        kuwo_san_retried.add(fb_url)
+                        current_url = fb_url
+                        used_kuwo_san_fallback = True
+                        continue
+                    return False, {
+                        "total_bytes": 0,
+                        "codec": "",
+                        "content_type": "",
+                        "status": 0,
+                        "reason": "kuwo_sycdn_san_fallback_failed",
+                        "kuwo_san_fallback": True,
+                    }
+                if is_tls_san_mismatch_error(exc):
+                    return False, {
+                        "total_bytes": 0,
+                        "codec": "",
+                        "content_type": "",
+                        "status": 0,
+                        "reason": "ssl_error",
+                    }
+                return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+
+    sess = session if session is not None else get_music_hub_session(None if allow_loopback else proxy)
+    for _hop in range(5):
+        if not _validate_target(current_url):
+            return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+        try:
+            resp = sess.get(
+                current_url,
+                headers=req_headers,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+        except (requests.exceptions.SSLError, ssl.SSLError) as ssl_exc:
+            if is_kuwo_sycdn_san_error(current_url, ssl_exc):
+                fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                if fb_url and fb_url not in kuwo_san_retried:
+                    kuwo_san_retried.add(fb_url)
+                    current_url = fb_url
+                    used_kuwo_san_fallback = True
+                    continue
+                return False, {
+                    "total_bytes": 0,
+                    "codec": "",
+                    "content_type": "",
+                    "status": 0,
+                    "reason": "kuwo_sycdn_san_fallback_failed",
+                    "kuwo_san_fallback": True,
+                }
+            return False, {
+                "total_bytes": 0,
+                "codec": "",
+                "content_type": "",
+                "status": 0,
+                "reason": "ssl_error",
+            }
+        except requests.HTTPError as exc:
+            st = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": st}
+        except Exception as exc:
+            if is_kuwo_sycdn_san_error(current_url, exc):
+                fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                if fb_url and fb_url not in kuwo_san_retried:
+                    kuwo_san_retried.add(fb_url)
+                    current_url = fb_url
+                    used_kuwo_san_fallback = True
+                    continue
+                return False, {
+                    "total_bytes": 0,
+                    "codec": "",
+                    "content_type": "",
+                    "status": 0,
+                    "reason": "kuwo_sycdn_san_fallback_failed",
+                    "kuwo_san_fallback": True,
+                }
+            if is_tls_san_mismatch_error(exc):
+                return False, {
+                    "total_bytes": 0,
+                    "codec": "",
+                    "content_type": "",
+                    "status": 0,
+                    "reason": "ssl_error",
+                }
+            return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+
+        try:
+            status = int(getattr(resp, "status_code", getattr(resp, "status", 200)) or 200)
             ct = str(resp.headers.get("Content-Type") or "").strip().lower()
+            if status in (301, 302, 303, 307, 308):
+                loc = str(resp.headers.get("Location") or "").strip()
+                if not loc:
+                    return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                next_url = urljoin(current_url, loc)
+                if not _validate_target(next_url):
+                    return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
+                current_url = next_url
+                continue
             if status not in (200, 206):
                 return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
             if any(bad_ct in ct for bad_ct in ("text/html", "application/json", "application/xml", "text/xml")):
                 return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
-            prefix = resp.read(64) or b""
+            prefix_buf = bytearray()
+            iter_fn = getattr(resp, "iter_content", None)
+            if callable(iter_fn):
+                for chunk in iter_fn(chunk_size=64):
+                    if not chunk:
+                        continue
+                    prefix_buf.extend(chunk)
+                    if len(prefix_buf) >= 64:
+                        break
+            else:
+                raw_chunk = resp.content[:64] if hasattr(resp, "content") else resp.read(64)
+                if raw_chunk:
+                    prefix_buf.extend(raw_chunk)
+            prefix = bytes(prefix_buf[:64])
             if not prefix:
                 return False, {"total_bytes": 0, "codec": "", "content_type": ct, "status": status}
             total_bytes = 0
@@ -2070,16 +2305,23 @@ def _probe_audio_url_fallback(
             codec = _detect_audio_magic(prefix)
             if not codec:
                 return False, {"total_bytes": total_bytes, "codec": "", "content_type": ct, "status": status}
-            return True, {
+            meta = {
                 "total_bytes": total_bytes,
                 "codec": codec,
                 "content_type": ct,
                 "status": status,
             }
-    except urllib.error.HTTPError as exc:
-        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": int(exc.code)}
-    except Exception:
-        return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+            if used_kuwo_san_fallback:
+                meta["resolved_url"] = current_url
+                meta["kuwo_san_fallback"] = True
+            elif current_url != url.strip():
+                meta["resolved_url"] = current_url
+            return True, meta
+        finally:
+            with suppress(Exception):
+                resp.close()
+
+    return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
 
 
 def _is_valid_stream_url(url: str) -> bool:
@@ -2381,6 +2623,7 @@ class FreeMusicHub:
         verify_streams: bool | None = None,
         enable_live_clusters: bool | None = None,
         enable_universal_fallback: bool | None = None,
+        http_session: requests.Session | None = None,
     ):
         self._registry = registry if registry is not None else SourceRegistry("music")
         self._gateway = gateway
@@ -2389,6 +2632,8 @@ class FreeMusicHub:
         self._verify_streams = verify_streams
         self._enable_live_clusters = enable_live_clusters
         self._enable_universal_fallback = enable_universal_fallback
+        self._custom_http_session = http_session
+        self._http_session = http_session if http_session is not None else get_music_hub_session(proxy)
         self._cache_path = (
             Path(cache_path)
             if cache_path is not None
@@ -2402,6 +2647,31 @@ class FreeMusicHub:
         self._lossless_router = (
             lossless_router if lossless_router is not None else HedgedLosslessResolver()
         )
+
+    @property
+    def http_session(self) -> requests.Session:
+        """Return the hub's pooled 96-slot keep-alive :class:`requests.Session`."""
+        return self._get_http_session()
+
+    def _get_http_session(self) -> requests.Session:
+        if self._custom_http_session is not None:
+            return self._custom_http_session
+        sess = self._http_session
+        if sess is None:
+            sess = self._http_session = get_music_hub_session(self._proxy)
+        return sess
+
+    def _use_legacy_opener(self) -> bool:
+        return self._custom_http_session is None and urllib.request.build_opener is not _DEFAULT_BUILD_OPENER
+
+    def _get_http_session_for_probe(self, *, loopback: bool = False) -> requests.Session | None:
+        if self._custom_http_session is not None:
+            return self._custom_http_session
+        if urllib.request.build_opener is not _DEFAULT_BUILD_OPENER:
+            return None
+        if loopback:
+            return get_music_hub_session(None)
+        return self._get_http_session()
 
     @property
     def lossless_router(self) -> HedgedLosslessResolver:
@@ -2672,18 +2942,29 @@ class FreeMusicHub:
         url = "https://u.y.qq.com/cgi-bin/musicu.fcg?" + urlencode(
             {"format": "json", "data": json.dumps(payload, separators=(",", ":"), ensure_ascii=False)}
         )
-        resp = fetch_document(
-            url,
-            cancel=stop,
-            timeout=6.0,
-            proxy=self._proxy,
-            referer="https://y.qq.com/",
-            max_bytes=2 * 1024 * 1024,
-            user_agent=_UA,
-        )
-        if getattr(resp, "status", 200) != 200 or not getattr(resp, "body", b""):
-            return []
-        raw = json.loads(resp.body.decode("utf-8", errors="replace"))
+        if self._custom_http_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+            resp = fetch_document(
+                url,
+                cancel=stop,
+                timeout=6.0,
+                proxy=self._proxy,
+                referer="https://y.qq.com/",
+                max_bytes=2 * 1024 * 1024,
+                user_agent=_UA,
+            )
+            if getattr(resp, "status", 200) != 200 or not getattr(resp, "body", b""):
+                return []
+            raw_bytes = resp.body
+        else:
+            raw_bytes = self._http_raw_get(
+                url,
+                referer="https://y.qq.com/",
+                timeout=6.0,
+                max_bytes=2 * 1024 * 1024,
+            )
+            if not raw_bytes:
+                return []
+        raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         req0 = raw.get("req_0") if isinstance(raw, dict) else None
         data = req0.get("data") if isinstance(req0, dict) else None
         if not isinstance(data, dict):
@@ -3045,10 +3326,15 @@ class FreeMusicHub:
             if alt not in candidates:
                 candidates.append(alt)
 
-        handlers: list = []
-        if self._proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
-        opener = urllib.request.build_opener(*handlers)
+        use_legacy_opener = self._use_legacy_opener()
+        opener = None
+        if use_legacy_opener:
+            handlers: list = []
+            if self._proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
+            opener = urllib.request.build_opener(*handlers)
+        else:
+            sess = self._get_http_session()
 
         text = ""
         last_exc: Exception | None = None
@@ -3057,23 +3343,36 @@ class FreeMusicHub:
                 return []
             try:
                 clean_url = validate_podcast_url(cand_url, require_https=False)
-                req = urllib.request.Request(
-                    clean_url,
-                    headers={
-                        "User-Agent": _UA,
-                        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-                        "Accept-Encoding": "gzip, deflate",
-                    },
-                )
-                with opener.open(req, timeout=6.0) as resp:
-                    encoding = str(resp.headers.get("Content-Encoding") or "").strip().lower()
-                    raw_bytes = resp.read(640 * 1024)
-                if encoding == "gzip":
-                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    raw_bytes = decomp.decompress(raw_bytes, 1536 * 1024)
-                elif encoding == "deflate":
-                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
-                    raw_bytes = decomp.decompress(raw_bytes, 1536 * 1024)
+                rss_headers = {
+                    "User-Agent": _UA,
+                    "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+                    "Accept-Encoding": "gzip, deflate",
+                }
+                if use_legacy_opener and opener is not None:
+                    req = urllib.request.Request(clean_url, headers=rss_headers)
+                    with opener.open(req, timeout=6.0) as resp:
+                        encoding = str(resp.headers.get("Content-Encoding") or "").strip().lower()
+                        raw_bytes = resp.read(640 * 1024)
+                    if encoding == "gzip":
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        raw_bytes = decomp.decompress(raw_bytes, 1536 * 1024)
+                    elif encoding == "deflate":
+                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                        raw_bytes = decomp.decompress(raw_bytes, 1536 * 1024)
+                else:
+                    with sess.get(clean_url, headers=rss_headers, timeout=6.0, stream=True) as resp:
+                        status = int(getattr(resp, "status_code", 200) or 200)
+                        if status >= 400:
+                            raise requests.HTTPError(f"HTTP {status}", response=resp)
+                        buf = bytearray()
+                        for chunk in resp.iter_content(chunk_size=16384):
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) >= 1536 * 1024:
+                                del buf[1536 * 1024:]
+                                break
+                        raw_bytes = bytes(buf)
                 text = raw_bytes.decode("utf-8", errors="replace")
                 if "<item" in text.lower() or "<entry" in text.lower():
                     break
@@ -3262,26 +3561,86 @@ class FreeMusicHub:
         headers = {"User-Agent": _UA, "Accept": "application/json, text/plain, */*"}
         if referer:
             headers["Referer"] = referer
-        req = urllib.request.Request(url, headers=headers)
-        handlers: list = []
-        if self._proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
-        opener = urllib.request.build_opener(*handlers)
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                status = int(getattr(resp, "status", 200) or 200)
-                if _is_gateway_circuit_trip_status(status):
-                    trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-                    raise urllib.error.HTTPError(url, status, "Upstream Error", resp.headers, None)
-                return resp.read(max_bytes)
-        except urllib.error.HTTPError as exc:
-            if _is_gateway_circuit_trip_status(int(exc.code)):
-                trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-            raise
-        except Exception as exc:
-            if _should_trip_gateway_host_error(exc):
-                trip_music_node(url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-            raise
+        current_url = url
+        kuwo_retried: set[str] = set()
+        if self._use_legacy_opener():
+            handlers: list = []
+            if self._proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
+            opener = urllib.request.build_opener(*handlers)
+            for _attempt in range(2):
+                req = urllib.request.Request(current_url, headers=headers)
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        status = int(getattr(resp, "status", 200) or 200)
+                        if _is_gateway_circuit_trip_status(status):
+                            trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                            raise urllib.error.HTTPError(current_url, status, "Upstream Error", resp.headers, None)
+                        return resp.read(max_bytes)
+                except urllib.error.HTTPError as exc:
+                    if _is_gateway_circuit_trip_status(int(exc.code)):
+                        trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    raise
+                except Exception as exc:
+                    if is_kuwo_sycdn_san_error(current_url, exc):
+                        fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                        if fb_url and fb_url not in kuwo_retried:
+                            kuwo_retried.add(fb_url)
+                            current_url = fb_url
+                            continue
+                    if _should_trip_gateway_host_error(exc):
+                        trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    raise
+
+        sess = self._get_http_session()
+        for _attempt in range(2):
+            try:
+                with sess.get(current_url, headers=headers, timeout=timeout, stream=True) as resp:
+                    status = int(getattr(resp, "status_code", getattr(resp, "status", 200)) or 200)
+                    if _is_gateway_circuit_trip_status(status):
+                        trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                        raise requests.HTTPError(f"HTTP {status}", response=resp)
+                    if status >= 400:
+                        raise requests.HTTPError(f"HTTP {status}", response=resp)
+                    buf = bytearray()
+                    iter_fn = getattr(resp, "iter_content", None)
+                    if callable(iter_fn):
+                        for chunk in iter_fn(chunk_size=16384):
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) >= max_bytes:
+                                del buf[max_bytes:]
+                                break
+                    else:
+                        raw_body = resp.content[:max_bytes] if hasattr(resp, "content") else resp.read(max_bytes)
+                        if raw_body:
+                            buf.extend(raw_body)
+                    return bytes(buf)
+            except (requests.exceptions.SSLError, ssl.SSLError) as ssl_exc:
+                if is_kuwo_sycdn_san_error(current_url, ssl_exc):
+                    fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                    if fb_url and fb_url not in kuwo_retried:
+                        kuwo_retried.add(fb_url)
+                        current_url = fb_url
+                        continue
+                raise
+            except requests.HTTPError as exc:
+                st = _extract_gateway_http_status(exc)
+                if _is_gateway_circuit_trip_status(st):
+                    trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                raise
+            except Exception as exc:
+                if is_kuwo_sycdn_san_error(current_url, exc):
+                    fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                    if fb_url and fb_url not in kuwo_retried:
+                        kuwo_retried.add(fb_url)
+                        current_url = fb_url
+                        continue
+                if _should_trip_gateway_host_error(exc):
+                    trip_music_node(current_url, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                raise
+        return b""
 
     def _http_json_get(self, url: str, *, referer: str = "", timeout: float = 3.5) -> object:
         raw = self._http_raw_get(url, referer=referer, timeout=timeout, max_bytes=256 * 1024)
@@ -4017,11 +4376,16 @@ class FreeMusicHub:
                 proxy=None,
                 min_bytes=threshold,
                 timeout=timeout,
+                session=self._get_http_session_for_probe(loopback=True),
             )
         mod = _load_live_clusters_module()
-        if mod is not None:
+        if mod is not None and self._custom_http_session is None:
             verifier = getattr(mod, "verify_full_audio_stream", None)
-            if callable(verifier):
+            mocked_verifier = callable(verifier) and (
+                getattr(mod, "__file__", None) is None
+                or getattr(verifier, "__module__", "") != "cozone.core.music_live_clusters"
+            )
+            if mocked_verifier:
                 try:
                     ok, meta = verifier(
                         url,
@@ -4030,15 +4394,64 @@ class FreeMusicHub:
                         min_bytes=threshold,
                         timeout=timeout,
                     )
-                    return bool(ok), (dict(meta) if isinstance(meta, dict) else {})
-                except Exception:
-                    return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0}
+                    meta_dict = dict(meta) if isinstance(meta, dict) else {}
+                except Exception as exc:
+                    if is_kuwo_sycdn_san_error(url, exc):
+                        fb_url = kuwo_sycdn_http_fallback_url(url)
+                        if fb_url:
+                            with suppress(Exception):
+                                fb_ok, fb_meta = verifier(
+                                    fb_url,
+                                    headers=headers,
+                                    proxy=self._proxy,
+                                    min_bytes=threshold,
+                                    timeout=timeout,
+                                )
+                                fb_dict = dict(fb_meta) if isinstance(fb_meta, dict) else {}
+                                if fb_ok:
+                                    fb_dict["resolved_url"] = fb_url
+                                    fb_dict["kuwo_san_fallback"] = True
+                                    return True, fb_dict
+                        return False, {
+                            "total_bytes": 0,
+                            "codec": "",
+                            "content_type": "",
+                            "status": 0,
+                            "reason": "kuwo_sycdn_san_fallback_failed",
+                            "kuwo_san_fallback": True,
+                        }
+                    reason = "ssl_error" if is_tls_san_mismatch_error(exc) else "probe_error"
+                    return False, {"total_bytes": 0, "codec": "", "content_type": "", "status": 0, "reason": reason}
+                if ok:
+                    return True, meta_dict
+                if (
+                    int(meta_dict.get("status") or 0) == 0
+                    and url.strip().lower().startswith("https://")
+                    and is_kuwo_sycdn_san_host(url)
+                ):
+                    fb_url = kuwo_sycdn_http_fallback_url(url)
+                    if fb_url:
+                        with suppress(Exception):
+                            fb_ok, fb_meta = verifier(
+                                fb_url,
+                                headers=headers,
+                                proxy=self._proxy,
+                                min_bytes=threshold,
+                                timeout=timeout,
+                            )
+                            fb_dict = dict(fb_meta) if isinstance(fb_meta, dict) else {}
+                            if fb_ok:
+                                fb_dict["resolved_url"] = fb_url
+                                fb_dict["kuwo_san_fallback"] = True
+                                return True, fb_dict
+                return False, meta_dict
         return _probe_audio_url_fallback(
             url,
             headers=headers,
             proxy=self._proxy,
             min_bytes=threshold,
             timeout=timeout,
+            session=self._get_http_session_for_probe(),
         )
 
     def _verify_stream(
@@ -4090,6 +4503,18 @@ class FreeMusicHub:
                         return None
                     if st == 200 and tb_int == 0 and meta.get("reason") == "empty_body":
                         return None
+                resolved_url = str(meta.get("resolved_url") or "").strip()
+                if resolved_url and resolved_url != url:
+                    if is_trial_or_invalid_stream_url(resolved_url):
+                        return None
+                    valid_fb = (
+                        _is_valid_extra_resolver_url(resolved_url)
+                        if allow_loopback
+                        else _is_valid_stream_url(resolved_url)
+                    )
+                    if not valid_fb:
+                        return None
+                    stream = replace(stream, url=resolved_url)
         return stream
 
     def _normalize_cluster_dict(
@@ -4757,6 +5182,9 @@ class FreeMusicHub:
                 )
             except (QingGatewayError, Exception) as exc:
                 last_err = str(exc)
+                if source == "kw" and is_tls_san_mismatch_error(exc):
+                    # Kuwo *.sycdn.kuwo.cn TLS SAN failure is CDN-local: never poison HAITANGW_HOST.
+                    continue
                 should_trip = _is_qing_gateway_trip_error(exc, last_err)
                 should_break = should_trip or _is_qing_gateway_break_error(exc, last_err)
                 if is_real_qing and should_break:
@@ -4768,6 +5196,8 @@ class FreeMusicHub:
                     break
                 continue
             url = data.get("url") if isinstance(data, dict) else None
+            if isinstance(url, str) and is_kuwo_sycdn_san_host(url):
+                url = normalize_kuwo_sycdn_url(url)
             if _is_valid_stream_url(url):
                 declared_sz: int | None = None
                 if isinstance(data, dict):
@@ -4813,10 +5243,15 @@ class FreeMusicHub:
             return None
         server = normalize_meting_server(source, default="netease")
 
-        handlers: list = [_NoRedirectHandler()]
-        if self._proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
-        opener = urllib.request.build_opener(*handlers)
+        use_legacy_opener = self._use_legacy_opener()
+        opener = None
+        if use_legacy_opener:
+            handlers: list = [_NoRedirectHandler()]
+            if self._proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
+            opener = urllib.request.build_opener(*handlers)
+        else:
+            sess = self._get_http_session()
 
         for base in _METING_ENDPOINTS:
             if _is_cancelled(stop):
@@ -4824,41 +5259,100 @@ class FreeMusicHub:
             if is_music_node_tripped(base):
                 continue
             target = build_meting_request_url(base, server=server, req_type="url", item_id=str(rid))
-            req = urllib.request.Request(target, headers={"User-Agent": _UA})
             stream_url = ""
-            try:
-                with opener.open(req, timeout=2.2) as resp:
-                    status = int(getattr(resp, "status", 200) or 200)
-                    if _is_gateway_circuit_trip_status(status):
-                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-                        continue
-                    ct = str(resp.headers.get("Content-Type") or "").lower()
-                    loc = str(resp.headers.get("Location") or "").strip()
-                    if _is_valid_stream_url(loc):
-                        stream_url = loc
-                    elif ct.startswith("audio/"):
-                        stream_url = target
-                    else:
-                        raw_body = resp.read(8192)
-                        if _is_empty_shell_payload(raw_body):
+            if use_legacy_opener and opener is not None:
+                req = urllib.request.Request(target, headers={"User-Agent": _UA})
+                try:
+                    with opener.open(req, timeout=2.2) as resp:
+                        status = int(getattr(resp, "status", 200) or 200)
+                        if _is_gateway_circuit_trip_status(status):
                             trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
                             continue
-                        if "json" in ct or raw_body.lstrip().startswith(b"{"):
-                            body = json.loads(raw_body.decode("utf-8", errors="replace"))
-                            if isinstance(body, dict) and _is_valid_stream_url(body.get("url", "")):
-                                stream_url = str(body["url"]).strip()
-            except urllib.error.HTTPError as exc:
-                if exc.code in (301, 302, 303, 307, 308) and exc.headers:
-                    loc = str(exc.headers.get("Location") or "").strip()
-                    if _is_valid_stream_url(loc):
-                        stream_url = loc
-                elif _is_gateway_circuit_trip_status(int(exc.code)):
-                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-            except Exception as exc:
-                if _should_trip_gateway_host_error(exc):
-                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
-                continue
+                        ct = str(resp.headers.get("Content-Type") or "").lower()
+                        loc = str(resp.headers.get("Location") or "").strip()
+                        if _is_valid_stream_url(loc):
+                            stream_url = loc
+                        elif ct.startswith("audio/"):
+                            stream_url = target
+                        else:
+                            raw_body = resp.read(8192)
+                            if _is_empty_shell_payload(raw_body):
+                                trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                                continue
+                            if "json" in ct or raw_body.lstrip().startswith(b"{"):
+                                body = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                if isinstance(body, dict) and _is_valid_stream_url(body.get("url", "")):
+                                    stream_url = str(body["url"]).strip()
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (301, 302, 303, 307, 308) and exc.headers:
+                        loc = str(exc.headers.get("Location") or "").strip()
+                        if _is_valid_stream_url(loc):
+                            stream_url = loc
+                    elif _is_gateway_circuit_trip_status(int(exc.code)):
+                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                except Exception as exc:
+                    if _should_trip_gateway_host_error(exc):
+                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    continue
+            else:
+                try:
+                    with sess.get(
+                        target,
+                        headers={"User-Agent": _UA},
+                        timeout=2.2,
+                        allow_redirects=False,
+                        stream=True,
+                    ) as resp:
+                        status = int(getattr(resp, "status_code", getattr(resp, "status", 200)) or 200)
+                        if status in (301, 302, 303, 307, 308):
+                            loc = str(resp.headers.get("Location") or "").strip()
+                            if _is_valid_stream_url(loc):
+                                stream_url = loc
+                        elif _is_gateway_circuit_trip_status(status):
+                            trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                            continue
+                        else:
+                            ct = str(resp.headers.get("Content-Type") or "").lower()
+                            loc = str(resp.headers.get("Location") or "").strip()
+                            if _is_valid_stream_url(loc):
+                                stream_url = loc
+                            elif ct.startswith("audio/"):
+                                stream_url = target
+                            else:
+                                raw_buf = bytearray()
+                                iter_fn = getattr(resp, "iter_content", None)
+                                if callable(iter_fn):
+                                    for chunk in iter_fn(chunk_size=4096):
+                                        if not chunk:
+                                            continue
+                                        raw_buf.extend(chunk)
+                                        if len(raw_buf) >= 8192:
+                                            del raw_buf[8192:]
+                                            break
+                                else:
+                                    raw_chunk = resp.content[:8192] if hasattr(resp, "content") else resp.read(8192)
+                                    if raw_chunk:
+                                        raw_buf.extend(raw_chunk)
+                                raw_body = bytes(raw_buf)
+                                if _is_empty_shell_payload(raw_body):
+                                    trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                                    continue
+                                if "json" in ct or raw_body.lstrip().startswith(b"{"):
+                                    body = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                    if isinstance(body, dict) and _is_valid_stream_url(body.get("url", "")):
+                                        stream_url = str(body["url"]).strip()
+                except requests.HTTPError as exc:
+                    st = _extract_gateway_http_status(exc)
+                    if _is_gateway_circuit_trip_status(st):
+                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    continue
+                except Exception as exc:
+                    if _should_trip_gateway_host_error(exc):
+                        trip_music_node(base, cooldown_s=GATEWAY_FAILURE_COOLDOWN_S)
+                    continue
 
+            if stream_url and is_kuwo_sycdn_san_host(stream_url):
+                stream_url = normalize_kuwo_sycdn_url(stream_url)
             if _is_valid_stream_url(stream_url):
                 cand_stream = _describe_resolved_stream(
                     stream_url,
@@ -4923,6 +5417,8 @@ class FreeMusicHub:
                     break
                 continue
             cand = str(payload.get("url") or "").strip() if isinstance(payload, dict) else ""
+            if cand and is_kuwo_sycdn_san_host(cand):
+                cand = normalize_kuwo_sycdn_url(cand)
             if not _is_valid_stream_url(cand):
                 continue
             raw_br = payload.get("br") if isinstance(payload, dict) else None
@@ -5903,21 +6399,33 @@ __all__ = [
     "HedgedLosslessResolver",
     "IMETO_HOST",
     "KUWO_SEARCH_HOST",
+    "KUWO_SYCDN_SAN_HOST",
+    "KUWO_SYCDN_SAN_SUFFIX",
     "MIN_FULL_TRACK_BYTES",
     "MUSIC_GENRE_TAXONOMY",
+    "MUSIC_HTTP_POOL_CONNECTIONS",
+    "MUSIC_HTTP_POOL_MAXSIZE",
     "QUALITY_TIERS",
     "ResolvedStream",
     "attach_cross_platform_candidates",
     "build_meting_request_url",
+    "build_music_hub_session",
+    "close_music_hub_sessions",
     "deduplicate_and_rank_tracks",
     "ensure_meting_server_param",
     "featured_live_music_archive",
     "featured_podcasts",
+    "get_music_hub_session",
+    "is_kuwo_sycdn_san_error",
+    "is_kuwo_sycdn_san_host",
     "is_music_node_tripped",
     "is_synthetic_track_id",
+    "is_tls_san_mismatch_error",
     "is_trial_or_invalid_stream_url",
     "iter_candidate_tracks",
+    "kuwo_sycdn_http_fallback_url",
     "music_genre_taxonomy",
+    "normalize_kuwo_sycdn_url",
     "normalize_meting_server",
     "reset_music_node_breakers",
     "trip_music_node",

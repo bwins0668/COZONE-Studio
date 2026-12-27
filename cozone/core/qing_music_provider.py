@@ -20,22 +20,27 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 import html
 import json
 import math
 from pathlib import PurePosixPath
 import re
+import ssl
 import threading
 import time
 import unicodedata
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
+
+import requests
+from requests.adapters import HTTPAdapter
 
 from .aggregation_http import fetch_document
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
 from .audio_quality import AudioQuality
 from .live_catalog import PublicHTTPURLError, validate_public_http_url
-from .media_transport import MediaCancelled, MediaTransportError, probe_media
+from .media_transport import MediaCancelled, MediaTransportError, MetadataResponse, probe_media
 from .music_providers import (MusicProviderError, _check_cancel, _integer, _json_pairs,
                               _query_limit, _reject_constant, _text, _validate_tree)
 from .qing_gateway import (QingGateway, QingGatewayError, reset_gateway_circuit_breaker,
@@ -47,6 +52,24 @@ MAX_DURATION_MS = 86400000
 MAX_GD_BYTES = 2 * 1024 ** 3
 PLAYLIST_BATCH_SIZE = 100
 PLAYLIST_MAX_TRACKS = 2000
+QING_HTTP_POOL_CONNECTIONS: int = 96
+QING_HTTP_POOL_MAXSIZE: int = 96
+KUWO_SYCDN_SAN_HOST: str = "sycdn.kuwo.cn"
+KUWO_SYCDN_SAN_SUFFIX: str = ".sycdn.kuwo.cn"
+_DEFAULT_FETCH_DOCUMENT = fetch_document
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_TLS_SAN_ERROR_TOKENS: tuple[str, ...] = (
+    "certificate_verify_failed",
+    "certificate verify failed",
+    "sslcertverificationerror",
+    "hostname mismatch",
+    "doesn't match",
+    "subject alternative name",
+    "ip address mismatch",
+    "sslerror",
+)
+_QING_SESSION_LOCK = threading.Lock()
+_QING_SHARED_SESSIONS: dict[str, requests.Session] = {}
 _MAX_TIER_PROBE_S = 4.5
 QING_FAST_TIMEOUT_S = 1.8
 _GATEWAY_RESOLVE_TIMEOUT_S = 3.2
@@ -548,19 +571,324 @@ def _artist_match(wanted, returned):
     return False
 
 
+def is_kuwo_sycdn_san_host(url_or_host: str | None) -> bool:
+    """Return True strictly for Kuwo ``*.sycdn.kuwo.cn`` (or apex ``sycdn.kuwo.cn``) hosts."""
+    if not isinstance(url_or_host, str):
+        return False
+    raw = url_or_host.strip()
+    if not raw or len(raw) > 8192 or any(ord(ch) < 33 or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        return False
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return False
+        if (
+            parsed.scheme not in ("http", "https")
+            or parsed.username is not None
+            or parsed.password is not None
+            or not parsed.hostname
+        ):
+            return False
+        host = parsed.hostname.lower().rstrip(".")
+    else:
+        if any(ch in raw for ch in ("/", "@", ":", "?", "#")):
+            return False
+        host = raw.lower().rstrip(".")
+    if not host or len(host) > 253:
+        return False
+    labels = host.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    return host == KUWO_SYCDN_SAN_HOST or host.endswith(KUWO_SYCDN_SAN_SUFFIX)
+
+
+def is_tls_san_mismatch_error(exc: BaseException | str | None) -> bool:
+    """Return True if *exc* (or its cause chain) is a TLS/SSL certificate or SAN verification failure."""
+    if exc is None:
+        return False
+    if isinstance(exc, str):
+        low = exc.lower()
+        return any(tok in low for tok in _TLS_SAN_ERROR_TOKENS)
+    cert_err_cls = getattr(ssl, "CertificateError", ())
+    queue: list[BaseException] = [exc]
+    seen: set[int] = set()
+    depth = 0
+    while queue and depth < 16:
+        curr = queue.pop(0)
+        depth += 1
+        ident = id(curr)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if isinstance(curr, (ssl.SSLError, requests.exceptions.SSLError)) or (
+            cert_err_cls and isinstance(curr, cert_err_cls)
+        ):
+            return True
+        low = str(curr).lower()
+        if any(tok in low for tok in _TLS_SAN_ERROR_TOKENS):
+            return True
+        for nxt in (
+            getattr(curr, "__cause__", None),
+            getattr(curr, "__context__", None),
+            getattr(curr, "reason", None),
+        ):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                queue.append(nxt)
+        for arg in getattr(curr, "args", ()):
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                queue.append(arg)
+    return False
+
+
+def is_kuwo_sycdn_san_error(url: str | None, exc: BaseException | str | None) -> bool:
+    """Return True ONLY when *url* targets ``*.sycdn.kuwo.cn`` and *exc* is a TLS/SAN failure."""
+    return bool(is_kuwo_sycdn_san_host(url) and is_tls_san_mismatch_error(exc))
+
+
+def kuwo_sycdn_http_fallback_url(url: str | None) -> str:
+    """Produce a safe public ``http://`` fallback URL strictly for ``*.sycdn.kuwo.cn`` SAN mismatches.
+
+    Returns ``""`` for every non-``*.sycdn.kuwo.cn`` host so strict HTTPS is never weakened elsewhere.
+    """
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw or len(raw) > 8192 or any(ord(ch) < 33 or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        return ""
+    if not is_kuwo_sycdn_san_host(raw):
+        return ""
+    try:
+        validate_public_http_url(raw, resolve_dns=False)
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except (PublicHTTPURLError, ValueError):
+        return ""
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or port not in (None, 80, 443)
+    ):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not is_kuwo_sycdn_san_host(host):
+        return ""
+    candidate = urlunsplit(("http", host, parsed.path, parsed.query, ""))
+    try:
+        validate_public_http_url(candidate, resolve_dns=False)
+    except (PublicHTTPURLError, ValueError):
+        return ""
+    return candidate
+
+
+def normalize_kuwo_sycdn_url(url: str | None, *, force_http_fallback: bool = False) -> str:
+    """Safely canonicalize a ``*.sycdn.kuwo.cn`` URL (or return non-Kuwo URLs untouched).
+
+    Strict HTTPS is preserved by default; ``force_http_fallback=True`` downgrades to ``http://``
+    ONLY for verified ``*.sycdn.kuwo.cn`` hosts and never touches other domains.
+    """
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw:
+        return ""
+    if not is_kuwo_sycdn_san_host(raw):
+        return raw
+    if force_http_fallback:
+        return kuwo_sycdn_http_fallback_url(raw)
+    try:
+        validate_public_http_url(raw, resolve_dns=False)
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except (PublicHTTPURLError, ValueError):
+        return ""
+    default_port = 443 if parsed.scheme == "https" else 80
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or port not in (None, default_port)
+    ):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, ""))
+
+
+def build_qing_http_session(*, proxy: str | None = None, user_agent: str = _UA) -> requests.Session:
+    """Build a strict-TLS keep-alive :class:`requests.Session` with 96-slot HTTPAdapter pools."""
+    session = requests.Session()
+    session.trust_env = False
+    session.verify = True
+    session.headers.update({
+        "User-Agent": user_agent or _UA,
+        "Connection": "keep-alive",
+    })
+    http_adapter = HTTPAdapter(
+        pool_connections=QING_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=QING_HTTP_POOL_MAXSIZE,
+    )
+    https_adapter = HTTPAdapter(
+        pool_connections=QING_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=QING_HTTP_POOL_MAXSIZE,
+    )
+    session.mount("http://", http_adapter)
+    session.mount("https://", https_adapter)
+    clean_proxy = str(proxy or "").strip()
+    if clean_proxy:
+        session.proxies = {"http": clean_proxy, "https": clean_proxy}
+    return session
+
+
+def get_qing_http_session(proxy: str | None = None) -> requests.Session:
+    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96) keyed by proxy."""
+    key = str(proxy or "").strip()
+    with _QING_SESSION_LOCK:
+        sess = _QING_SHARED_SESSIONS.get(key)
+        if sess is None:
+            sess = _QING_SHARED_SESSIONS[key] = build_qing_http_session(proxy=key or None)
+        return sess
+
+
+def close_qing_http_sessions() -> int:
+    """Close and drain all shared Qing provider keep-alive sessions."""
+    with _QING_SESSION_LOCK:
+        sessions = list(_QING_SHARED_SESSIONS.values())
+        _QING_SHARED_SESSIONS.clear()
+    for sess in sessions:
+        with suppress(Exception):
+            sess.close()
+    return len(sessions)
+
+
+def _fetch_via_pooled_session(
+    url: str,
+    *,
+    referer: str = "",
+    cancel=None,
+    timeout: float = 25.0,
+    max_bytes: int = MAX_BODY,
+    proxy: str | None = None,
+    user_agent: str = _UA,
+    session: requests.Session | None = None,
+) -> MetadataResponse:
+    """Fetch bounded public metadata over a pooled 96-slot keep-alive session with Kuwo SAN guard."""
+    _check_cancel(cancel)
+    try:
+        validate_public_http_url(url, resolve_dns=False)
+    except (PublicHTTPURLError, ValueError) as exc:
+        raise MediaTransportError("青听线路请求地址无效") from exc
+
+    sess = session if session is not None else get_qing_http_session(proxy)
+    req_headers: dict[str, str] = {
+        "User-Agent": user_agent or _UA,
+        "Accept": "application/json, text/plain, */*",
+    }
+    if referer:
+        req_headers["Referer"] = referer
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    current_url = url
+    orig_host = (urlsplit(url).hostname or "").lower()
+    kuwo_san_retried: set[str] = set()
+
+    for _hop in range(4):
+        _check_cancel(cancel)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("青听线路请求超时")
+        try:
+            resp = sess.get(
+                current_url,
+                headers=req_headers,
+                timeout=max(0.1, remaining),
+                allow_redirects=False,
+                stream=True,
+            )
+        except (requests.exceptions.SSLError, ssl.SSLError) as ssl_exc:
+            if is_kuwo_sycdn_san_error(current_url, ssl_exc):
+                fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                if fb_url and fb_url not in kuwo_san_retried:
+                    kuwo_san_retried.add(fb_url)
+                    current_url = fb_url
+                    continue
+            raise MediaTransportError("青听线路 TLS 证书校验失败") from ssl_exc
+        except requests.exceptions.Timeout as to_exc:
+            raise TimeoutError("青听线路请求超时") from to_exc
+        except requests.exceptions.RequestException as req_exc:
+            if is_kuwo_sycdn_san_error(current_url, req_exc):
+                fb_url = kuwo_sycdn_http_fallback_url(current_url)
+                if fb_url and fb_url not in kuwo_san_retried:
+                    kuwo_san_retried.add(fb_url)
+                    current_url = fb_url
+                    continue
+            raise MediaTransportError("青听线路网络请求失败") from req_exc
+
+        try:
+            status = int(getattr(resp, "status_code", 200) or 200)
+            if status in (301, 302, 303, 307, 308):
+                loc = str(resp.headers.get("Location") or "").strip()
+                if not loc:
+                    raise MediaTransportError("青听线路重定向缺少目标地址")
+                next_url = urljoin(current_url, loc)
+                try:
+                    validate_public_http_url(next_url, resolve_dns=False)
+                except (PublicHTTPURLError, ValueError) as exc:
+                    raise MediaTransportError("青听线路重定向目标无效") from exc
+                next_parts = urlsplit(next_url)
+                next_host = (next_parts.hostname or "").lower()
+                if next_host != orig_host:
+                    raise MediaTransportError("青听线路跨主机重定向已拦截")
+                if next_parts.scheme != "https" and not is_kuwo_sycdn_san_host(next_url):
+                    raise MediaTransportError("青听线路禁止 HTTPS 降级重定向")
+                current_url = next_url
+                continue
+
+            chunks = bytearray()
+            truncated = False
+            for chunk in resp.iter_content(chunk_size=16384):
+                _check_cancel(cancel)
+                if not chunk:
+                    continue
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    del chunks[max_bytes:]
+                    truncated = True
+                    break
+            final_url = str(getattr(resp, "url", "") or current_url)
+            content_type = str(resp.headers.get("Content-Type") or "")
+            return MetadataResponse(
+                url=final_url,
+                body=bytes(chunks),
+                content_type=content_type,
+                status=status,
+                body_truncated=truncated,
+            )
+        finally:
+            with suppress(Exception):
+                resp.close()
+
+    raise MediaTransportError("青听线路重定向次数过多")
+
+
 def _media_url(value):
     if (not isinstance(value, str) or not value or len(value) > 8192
             or any(ord(char) < 33 or 0xD800 <= ord(char) <= 0xDFFF for char in value)):
         return ""
     try:
         parsed = urlsplit(value)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.fragment
-                or parsed.port not in (None, 443)):
+        if (not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.fragment):
             return ""
+        if parsed.scheme == "https" and parsed.port in (None, 443):
+            return normalize_kuwo_sycdn_url(value) if is_kuwo_sycdn_san_host(value) else value
+        if parsed.scheme == "http" and parsed.port in (None, 80) and is_kuwo_sycdn_san_host(value):
+            return normalize_kuwo_sycdn_url(value)
+        return ""
     except ValueError:
         return ""
-    return value
 
 
 def _gateway_media_url(value):
@@ -577,7 +905,7 @@ def _gateway_media_url(value):
             return ""
     except ValueError:
         return ""
-    return value
+    return normalize_kuwo_sycdn_url(value) if is_kuwo_sycdn_san_host(value) else value
 
 
 def _suffix_format(value):
@@ -597,7 +925,7 @@ class QingLineProvider:
     """One imported QingTing line with bounded search and a resolver detail step."""
 
     def __init__(self, *, source_id, provider_id, name, homepage="", description="", fetch=None,
-                 gateway=None, probe=None, meting_fallback=None, expand_albums=None):
+                 gateway=None, probe=None, meting_fallback=None, expand_albums=None, session=None):
         line = _LINES.get(source_id)
         if line is None:
             raise MusicProviderError("该青听线路尚无公开检索实现")
@@ -605,17 +933,86 @@ class QingLineProvider:
             raise MusicProviderError("青听线路传输服务无效")
         if gateway is not True and gateway is not None and not callable(getattr(gateway, "resolve", None)):
             raise MusicProviderError("青听网关解析器无效")
-        self._fetch = fetch if fetch is not None else fetch_document
+        if session is not None and not callable(getattr(session, "get", None)):
+            raise MusicProviderError("青听线路会话无效")
+        self._custom_session = session
         self._fixture_transport = fetch is not None
+        self._fetch = fetch if fetch is not None else self._default_fetch
         self._expand_albums = None if expand_albums is None else bool(expand_albums)
         self._meting_fallback = (not self._fixture_transport) if meting_fallback is None else bool(meting_fallback)
         self._source_id = source_id
         self._line = line
         self._gateway = gateway
         self._gateways = {}
-        self._probe = probe if callable(probe) else probe_media
+        self._custom_probe = callable(probe)
+        self._probe = probe if self._custom_probe else probe_media
         self.info = ProviderInfo(provider_id, name, "music", homepage=homepage or line.homepage,
                                  description=description or line.description)
+
+    def http_session(self, proxy: str | None = None) -> requests.Session:
+        """Return the provider's pooled 96-slot keep-alive :class:`requests.Session`."""
+        if self._custom_session is not None:
+            return self._custom_session
+        return get_qing_http_session(proxy)
+
+    @property
+    def session(self) -> requests.Session:
+        return self.http_session()
+
+    def _default_fetch(
+        self,
+        url: str,
+        *,
+        referer: str = "",
+        cancel=None,
+        timeout: float = 25.0,
+        max_bytes: int = MAX_BODY,
+        proxy: str | None = None,
+        user_agent: str = _UA,
+    ):
+        if self._custom_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+            return fetch_document(
+                url,
+                referer=referer,
+                cancel=cancel,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                proxy=proxy,
+                user_agent=user_agent,
+            )
+        return _fetch_via_pooled_session(
+            url,
+            referer=referer,
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            user_agent=user_agent,
+            session=self.http_session(proxy),
+        )
+
+    def _probe_media_url(self, url: str, *, cancel, timeout: float):
+        """Probe a candidate media URL with targeted ``*.sycdn.kuwo.cn`` SAN recovery."""
+        try:
+            info = self._probe(url, cancel=cancel, timeout=timeout)
+            return info, url, False, False
+        except MediaCancelled:
+            raise
+        except Exception as exc:
+            if is_kuwo_sycdn_san_error(url, exc):
+                fb_url = kuwo_sycdn_http_fallback_url(url)
+                if fb_url:
+                    try:
+                        fb_info = self._probe(fb_url, cancel=cancel, timeout=timeout)
+                        return fb_info, fb_url, True, False
+                    except MediaCancelled:
+                        raise
+                    except Exception:
+                        return None, url, True, True
+                return None, url, True, True
+            if is_tls_san_mismatch_error(exc):
+                return None, url, False, True
+            return None, url, False, False
 
     def _should_expand_albums(self) -> bool:
         if self._expand_albums is not None:
@@ -676,7 +1073,12 @@ class QingLineProvider:
             final = urlsplit(getattr(response, "url", ""))
         except (TypeError, ValueError):
             raise MusicProviderError("青听线路返回了无效地址") from None
-        if (final.scheme != "https" or final.hostname != requested.hostname
+        kuwo_san_http_ok = (
+            final.scheme == "http"
+            and final.hostname == requested.hostname
+            and is_kuwo_sycdn_san_host(requested.hostname)
+        )
+        if ((final.scheme != "https" and not kuwo_san_http_ok) or final.hostname != requested.hostname
                 or resp_status != 200
                 or getattr(response, "body_truncated", False)):
             raise MusicProviderError("青听线路接口状态、跳转或完整性无效")
@@ -875,7 +1277,9 @@ class QingLineProvider:
             described = self._describe_gateway(media, level, meta=merged_meta, cancel=cancel, deadline=deadline)
             if described is None:
                 continue
-            codec, container, lossless, mime, bitrate, size, note = described
+            codec, container, lossless, mime, bitrate, size, note, effective_media, san_fallback = described
+            if not effective_media or effective_media in seen:
+                continue
             if lossless and not bitrate and size and item.duration:
                 try:
                     bitrate = max(1, int(size * 8 / item.duration))
@@ -887,6 +1291,7 @@ class QingLineProvider:
             if group in seen_formats:
                 continue
             seen.add(media)
+            seen.add(effective_media)
             seen_formats.add(group)
             label = _LEVEL_LABELS.get(level) or _clean(meta.get("quality"), 96) or level
             if "FLAC" in label and container != "flac":
@@ -894,13 +1299,19 @@ class QingLineProvider:
             quality = AudioQuality(codec=codec, container=container, sample_rate=sample_rate,
                                    bit_depth=bit_depth, bitrate=bitrate,
                                    lossless=lossless, verified=False, label=label)
+            evidence_list = [
+                "qing:gateway",
+                "source:level:" + level,
+                "source:reported_metadata_not_file_verified",
+            ]
+            if san_fallback:
+                evidence_list.append("kuwo:sycdn_san_fallback")
             options.append(DownloadOption(
-                self.info.id, item.item_id, "gw-%s-%s" % (level, media[-24:]),
-                title=item.title, url=media, format=container.upper(), mime=mime,
+                self.info.id, item.item_id, "gw-%s-%s" % (level, effective_media[-24:]),
+                title=item.title, url=effective_media, format=container.upper(), mime=mime,
                 size_bytes=size, quality=quality, availability="public",
                 source_url=item.source_url, is_original=True,
-                evidence=("qing:gateway", "source:level:" + level,
-                          "source:reported_metadata_not_file_verified"),
+                evidence=tuple(evidence_list),
                 note=note, recording_id="gw:%s:%s" % (source, item.item_id)))
         return tuple(options)
 
@@ -944,64 +1355,95 @@ class QingLineProvider:
 
     def _describe_gateway(self, url, level, *, meta=None, cancel, deadline):
         meta = meta or {}
-        path = urlsplit(url).path.lower()
-        query = urlsplit(url).query.lower()
+        parts = urlsplit(url)
+        path = parts.path.lower()
+        query = parts.query.lower()
         haystack = path + "?" + query
         size = _integer(meta.get("size_bytes"), minimum=1, maximum=MAX_GD_BYTES)
         known_format = meta.get("format") or ""
+        effective_url = url
+        san_fallback = False
+        needs_kuwo_san_probe = (
+            parts.scheme == "https"
+            and is_kuwo_sycdn_san_host(url)
+            and (self._custom_probe or not self._fixture_transport)
+        )
         if ".flac" in haystack or "format$flac" in query or "quflac" in haystack or known_format == "flac":
-            if size is None:
+            if size is None or needs_kuwo_san_probe:
                 remaining = self._remaining(deadline, cancel)
-                try:
-                    info = self._probe(url, cancel=cancel, timeout=min(3.0, remaining))
-                except MediaCancelled:
-                    raise
-                except Exception:
-                    info = None
+                info, effective_url, san_fallback, ssl_rejected = self._probe_media_url(
+                    url, cancel=cancel, timeout=min(3.0, remaining)
+                )
+                if ssl_rejected:
+                    return None
                 prefix = getattr(info, "prefix", b"") or b""
                 if info is not None and prefix[:4] != b"fLaC":
                     return None
-                size = getattr(info, "total_bytes", None) or None
-            return "flac", "flac", True, "audio/flac", None, size, \
-                "青听网关返回的FLAC；保存时按实际文件头与完整解码核验。"
+                probed_size = getattr(info, "total_bytes", None) or None
+                if probed_size is not None:
+                    size = probed_size
+            return ("flac", "flac", True, "audio/flac", None, size,
+                    "青听网关返回的FLAC；保存时按实际文件头与完整解码核验。",
+                    effective_url, san_fallback)
         if ".mp3" in haystack or "m500" in haystack or "m800" in haystack or known_format == "mp3":
+            if needs_kuwo_san_probe:
+                remaining = self._remaining(deadline, cancel)
+                info, effective_url, san_fallback, ssl_rejected = self._probe_media_url(
+                    url, cancel=cancel, timeout=min(3.0, remaining)
+                )
+                if ssl_rejected:
+                    return None
+                if info is not None:
+                    prefix = getattr(info, "prefix", b"") or b""
+                    if prefix and not (
+                        prefix[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa")
+                        or prefix[:3] == b"ID3"
+                    ):
+                        return None
+                    size = getattr(info, "total_bytes", None) or size
             bitrate = 128000 if ("m500" in haystack or level == "standard") else 320000
             if meta.get("bitrate"):
                 bitrate = int(meta["bitrate"]) * 1000
-            return "mp3", "mp3", False, "audio/mpeg", bitrate, size, \
-                "青听网关返回的MP3；保存时按实际字节核验。"
+            return ("mp3", "mp3", False, "audio/mpeg", bitrate, size,
+                    "青听网关返回的MP3；保存时按实际字节核验。",
+                    effective_url, san_fallback)
         if ".m4a" in haystack or ".aac" in haystack or "format$aac" in query or known_format in ("m4a", "aac"):
             remaining = self._remaining(deadline, cancel)
-            try:
-                info = self._probe(url, cancel=cancel, timeout=min(3.0, remaining))
-            except MediaCancelled:
-                raise
-            except Exception:
-                info = None
+            info, effective_url, san_fallback, ssl_rejected = self._probe_media_url(
+                url, cancel=cancel, timeout=min(3.0, remaining)
+            )
+            if ssl_rejected:
+                return None
             if info is not None:
                 size = getattr(info, "total_bytes", None) or size
-            return "aac", "m4a", False, "audio/mp4", None, size, \
-                "青听网关返回的AAC/M4A；保存时按实际字节核验。"
+            return ("aac", "m4a", False, "audio/mp4", None, size,
+                    "青听网关返回的AAC/M4A；保存时按实际字节核验。",
+                    effective_url, san_fallback)
         # Unknown suffix: one bounded probe decides the real container.
         remaining = self._remaining(deadline, cancel)
         try:
-            info = self._probe(url, cancel=cancel, timeout=min(_MAX_TIER_PROBE_S, remaining))
+            info, effective_url, san_fallback, ssl_rejected = self._probe_media_url(
+                url, cancel=cancel, timeout=min(_MAX_TIER_PROBE_S, remaining)
+            )
         except (MediaCancelled, ValueError):
             return None
-        except Exception:
+        if ssl_rejected or info is None:
             return None
         prefix = getattr(info, "prefix", b"") or b""
         size = getattr(info, "total_bytes", None) or None
         if prefix[:4] == b"fLaC":
-            return "flac", "flac", True, "audio/flac", None, size, \
-                "青听网关返回的FLAC（文件头已探测）；完整解码仍在保存时核验。"
-        if prefix[:4] == b"ftyp":
-            return "aac", "m4a", False, "audio/mp4", None, size, \
-                "青听网关返回的M4A；保存时按实际字节核验。"
+            return ("flac", "flac", True, "audio/flac", None, size,
+                    "青听网关返回的FLAC（文件头已探测）；完整解码仍在保存时核验。",
+                    effective_url, san_fallback)
+        if prefix[:4] == b"ftyp" or (len(prefix) >= 8 and prefix[4:8] == b"ftyp"):
+            return ("aac", "m4a", False, "audio/mp4", None, size,
+                    "青听网关返回的M4A；保存时按实际字节核验。",
+                    effective_url, san_fallback)
         if prefix[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2") or prefix[:3] == b"ID3":
             bitrate = 128000 if level == "standard" else 320000
-            return "mp3", "mp3", False, "audio/mpeg", bitrate, size, \
-                "青听网关返回的MP3（文件头已探测）；保存时按实际字节核验。"
+            return ("mp3", "mp3", False, "audio/mpeg", bitrate, size,
+                    "青听网关返回的MP3（文件头已探测）；保存时按实际字节核验。",
+                    effective_url, san_fallback)
         return None
 
     @staticmethod
@@ -1116,15 +1558,15 @@ class QingLineProvider:
                 if not media:
                     continue
                 cand_qs = parse_qs(urlsplit(media).query)
+                meting_san_fallback = False
                 if cand_qs.get("type") == ["url"] and (urlsplit(media).hostname or "").lower() == host:
                     # Meting song metadata returned its own redirector endpoint; probe once for real audio/CDN
-                    try:
-                        info = self._probe(media, cancel=cancel, timeout=min(2.2, self._remaining(deadline, cancel)))
-                    except MediaCancelled:
-                        raise
-                    except Exception:
+                    info, effective_probe_url, meting_san_fallback, ssl_rejected = self._probe_media_url(
+                        media, cancel=cancel, timeout=min(2.2, self._remaining(deadline, cancel))
+                    )
+                    if ssl_rejected or info is None:
                         continue
-                    final_media = _media_url(getattr(info, "url", "") or "")
+                    final_media = _media_url(getattr(info, "url", "") or effective_probe_url)
                     prefix = getattr(info, "prefix", b"") or b""
                     total_sz = getattr(info, "total_bytes", None)
                     if not final_media:
@@ -1138,6 +1580,17 @@ class QingLineProvider:
                     else:
                         described = _suffix_format(final_media)
                     media = final_media
+                elif urlsplit(media).scheme == "https" and is_kuwo_sycdn_san_host(media) and (
+                    self._custom_probe or not self._fixture_transport
+                ):
+                    info, effective_probe_url, meting_san_fallback, ssl_rejected = self._probe_media_url(
+                        media, cancel=cancel, timeout=min(2.2, self._remaining(deadline, cancel))
+                    )
+                    if ssl_rejected:
+                        continue
+                    media = effective_probe_url
+                    total_sz = getattr(info, "total_bytes", None) if info is not None else None
+                    described = _suffix_format(media)
                 else:
                     described = _suffix_format(media)
                     total_sz = None
@@ -1152,6 +1605,8 @@ class QingLineProvider:
                     "qing:line:" + self._source_id,
                     "source:reported_metadata_not_file_verified",
                 ]
+                if meting_san_fallback:
+                    evidence.append("kuwo:sycdn_san_fallback")
                 if matched:
                     evidence.append("source:netease_exact_title_artist_match")
                 return (
@@ -2753,18 +3208,64 @@ class QingMiguProvider:
         gateway=None,
         probe=None,
         expand_albums=None,
+        session=None,
     ):
         if fetch is not None and not callable(fetch):
             raise MusicProviderError("咪咕线路传输服务无效")
         if gateway is not True and gateway is not None and not callable(getattr(gateway, "resolve", None)):
             raise MusicProviderError("咪咕网关解析器无效")
-        self._fetch = fetch if fetch is not None else fetch_document
+        if session is not None and not callable(getattr(session, "get", None)):
+            raise MusicProviderError("咪咕线路会话无效")
+        self._custom_session = session
         self._fixture_transport = fetch is not None
+        self._fetch = fetch if fetch is not None else self._default_fetch
         self._expand_albums = None if expand_albums is None else bool(expand_albums)
         self._gateway = gateway
         self._gateways: dict[str, QingGateway] = {}
         self._probe = probe if callable(probe) else probe_media
         self.info = ProviderInfo(provider_id, name, "music", homepage=homepage, description=description)
+
+    def http_session(self, proxy: str | None = None) -> requests.Session:
+        """Return the provider's pooled 96-slot keep-alive :class:`requests.Session`."""
+        if self._custom_session is not None:
+            return self._custom_session
+        return get_qing_http_session(proxy)
+
+    @property
+    def session(self) -> requests.Session:
+        return self.http_session()
+
+    def _default_fetch(
+        self,
+        url: str,
+        *,
+        referer: str = "",
+        cancel=None,
+        timeout: float = 25.0,
+        max_bytes: int = MAX_BODY,
+        proxy: str | None = None,
+        user_agent: str = _UA,
+    ):
+        if self._custom_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+            return fetch_document(
+                url,
+                referer=referer,
+                cancel=cancel,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                proxy=proxy,
+                user_agent=user_agent,
+            )
+        return _fetch_via_pooled_session(
+            url,
+            referer=referer,
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            user_agent=user_agent,
+            session=self.http_session(proxy),
+        )
 
     def _should_expand_albums(self) -> bool:
         if self._expand_albums is not None:
@@ -3354,14 +3855,20 @@ def fetch_migu_album_tracks(
 __all__ = [
     "HAITANGW_COOLDOWN_S",
     "HAITANGW_HOST",
+    "KUWO_SYCDN_SAN_HOST",
+    "KUWO_SYCDN_SAN_SUFFIX",
     "LINE_IDS",
     "PLAYLIST_BATCH_SIZE",
     "PLAYLIST_MAX_TRACKS",
     "QING_FAST_TIMEOUT_S",
+    "QING_HTTP_POOL_CONNECTIONS",
+    "QING_HTTP_POOL_MAXSIZE",
     "QING_TIMEOUT_THRESHOLD",
     "QingLineProvider",
     "QingMiguProvider",
     "QingPlaylistResult",
+    "build_qing_http_session",
+    "close_qing_http_sessions",
     "extract_track_number",
     "fetch_kugou_album_tracks",
     "fetch_kuwo_album_tracks",
@@ -3369,9 +3876,15 @@ __all__ = [
     "fetch_netease_playlist",
     "fetch_qing_playlist",
     "fetch_qq_playlist",
+    "get_qing_http_session",
+    "is_kuwo_sycdn_san_error",
+    "is_kuwo_sycdn_san_host",
     "is_qing_node_tripped",
+    "is_tls_san_mismatch_error",
+    "kuwo_sycdn_http_fallback_url",
     "line_metadata",
     "migu_quality_hint",
+    "normalize_kuwo_sycdn_url",
     "normalize_migu_song",
     "record_qing_node_success",
     "record_qing_node_timeout",
