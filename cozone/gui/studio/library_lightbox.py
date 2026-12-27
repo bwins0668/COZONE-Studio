@@ -2472,13 +2472,15 @@ class LightboxOverlay(QWidget):
             vw = getattr(self, "_video_widget", None)
             if vw is not None and _is_qt_valid(vw):
                 try:
-                    pix = vw.grab()
-                    if not pix.isNull():
-                        cand = pix.toImage()
+                    sz = vw.size()
+                    if sz.width() > 0 and sz.height() > 0:
+                        cand = QImage(sz, QImage.Format_ARGB32_Premultiplied)
+                        cand.fill(Qt.black)
+                        vw.render(cand)
                         if not cand.isNull():
                             return cand
                 except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
-                    _LOG.debug("Lightbox video widget grab fallback skipped: %s", exc)
+                    _LOG.debug("Lightbox video widget render fallback skipped: %s", exc)
             return None
         if self.preview_lbl.has_image:
             pix = self.preview_lbl.source_pixmap()
@@ -2636,15 +2638,39 @@ class LightboxOverlay(QWidget):
 
     def _animate_preview_switch(self, direction: int, update_fn) -> None:
         can_anim = motion_enabled(self.preview_lbl) and self.preview_lbl.width() > 60 and self.preview_lbl.height() > 60
-        old_snap = self.preview_lbl.grab() if can_anim else None
+        old_pm: QPixmap | None = None
+        if can_anim:
+            old_pm = self.preview_lbl.source_pixmap()
+            if old_pm is None or old_pm.isNull():
+                cand = self.preview_lbl.pixmap()
+                old_pm = cand if (cand is not None and not cand.isNull()) else None
         update_fn()
-        if old_snap is not None and not old_snap.isNull():
-            veil = getattr(self, "_preview_veil", None)
-            if veil is None:
-                veil = _CrossfadeVeil(self.preview_lbl)
-                self._preview_veil = veil
-            new_snap = self.preview_lbl.grab()
-            veil.start_transition(old_snap, new_snap, direction=direction)
+        if not can_anim or not _is_qt_valid(self.preview_lbl):
+            return
+        veil = getattr(self, "_preview_veil", None)
+        if veil is None or not _is_qt_valid(veil):
+            veil = _CrossfadeVeil(self.preview_lbl)
+            self._preview_veil = veil
+        if old_pm is not None and not old_pm.isNull():
+            w = max(1, int(self.preview_lbl.width()))
+            h = max(1, int(self.preview_lbl.height()))
+            stage_pm = QPixmap(w, h)
+            stage_bg = QColor(studio_theme.token("surface0" if studio_theme.is_dark else "card2"))
+            stage_pm.fill(stage_bg)
+            p = QPainter(stage_pm)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            avail_w = max(1.0, float(w) - 16.0)
+            avail_h = max(1.0, float(h) - 16.0)
+            pw = max(1.0, float(old_pm.width()))
+            ph = max(1.0, float(old_pm.height()))
+            scale = min(avail_w / pw, avail_h / ph)
+            dw, dh = pw * scale, ph * scale
+            dst = QRectF((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+            p.drawPixmap(dst, old_pm, QRectF(old_pm.rect()))
+            p.end()
+            veil.start_transition(stage_pm, None, direction=direction)
+        else:
+            veil.start_surface_veil(direction=direction)
 
     def _open_current_file(self) -> None:
         p = self._current_file_path()

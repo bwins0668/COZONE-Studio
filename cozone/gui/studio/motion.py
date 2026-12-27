@@ -61,10 +61,9 @@ MOTION_SPRING = 140
 MOTION_SPRING_MAX_SETTLE_SEC = 0.132
 MOTION_SURFACE_VEIL = 110
 
-# Tight outgoing-only snapshot budget for FadeSlideStack: never grab the incoming page, and skip
-# outgoing.grab() for heavy item views (> 24 rows), native video/web surfaces, oversized pages, or
-# widgets that exceeded this budget — falling back to a lightweight ~110ms zero-grab surface veil.
-_GRAB_BUDGET_MS: float = 8.0
+# Zero-grab surface veil defaults for FadeSlideStack: never invoke synchronous framebuffer readback;
+# page transitions use a lightweight ~110ms opacity surface veil.
+_GRAB_BUDGET_MS: float = 0.0
 _MAX_SNAPSHOT_HEIGHT_PX: int = 1400
 _MAX_SNAPSHOT_ITEM_ROWS: int = 24
 _MAX_SNAPSHOT_CHILD_WIDGETS: int = 20
@@ -1740,6 +1739,7 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
             w.cancel()
         elif isinstance(w, WindowThemeVeil):
             w._pix = None
+            w._tint_color = None
             w._opacity = 0.0
 
         # 7. Any remaining direct running QAbstractAnimation children owned by w
@@ -1790,13 +1790,14 @@ class AnimatedProgressTracker:
 
 
 class WindowThemeVeil(QWidget):
-    """Smooth 210ms full-window crossfade veil eliminating harsh flashes when switching themes or accents."""
+    """Smooth zero-grab full-window tint veil eliminating harsh flashes when switching themes or accents."""
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self._pix: QPixmap | None = None
+        self._tint_color: QColor | None = None
         self._opacity: float = 0.0
         self.hide()
 
@@ -1816,19 +1817,17 @@ class WindowThemeVeil(QWidget):
         if self.isVisible():
             self.hide()
         self._pix = None
+        self._tint_color = None
         self._opacity = 0.0
         if not is_alive_qobject(host) or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
             switch_fn()
             return
-        try:
-            snap = host.grab()
-        except (RuntimeError, TypeError):
-            snap = QPixmap()
+        outgoing_tint = QColor(studio_theme.token("bg"))
         switch_fn()
-        if snap.isNull() or not is_alive_qobject(self) or not is_alive_qobject(host) or _is_reduced_motion():
+        if not is_alive_qobject(self) or not is_alive_qobject(host) or _is_reduced_motion():
             return
-        self._pix = snap
-        self._opacity = 1.0
+        self._tint_color = outgoing_tint
+        self._opacity = 0.42
         self.setGeometry(0, 0, host.width(), host.height())
         self.show()
         self.raise_()
@@ -1836,13 +1835,14 @@ class WindowThemeVeil(QWidget):
         def _tick(val) -> None:
             if not is_alive_qobject(self):
                 return
-            self._opacity = max(0.0, 1.0 - float(val))
+            self._opacity = max(0.0, 0.42 * (1.0 - float(val)))
             self.update()
 
         def _end() -> None:
             if not is_alive_qobject(self):
                 return
             self._pix = None
+            self._tint_color = None
             self._opacity = 0.0
             self.hide()
 
@@ -1860,15 +1860,17 @@ class WindowThemeVeil(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._stop_veil_anim()
         self._pix = None
+        self._tint_color = None
         self._opacity = 0.0
         super().hideEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        if self._pix is None or self._pix.isNull() or self._opacity <= 0.01:
+        if self._opacity <= 0.01:
             return
+        col = self._tint_color if (self._tint_color is not None and self._tint_color.isValid()) else QColor(studio_theme.token("bg"))
         p = QPainter(self)
         p.setOpacity(self._opacity)
-        p.drawPixmap(QPoint(0, 0), self._pix)
+        p.fillRect(self.rect(), col)
         p.end()
 
 
@@ -2066,20 +2068,8 @@ class FadeSlideStack(QStackedWidget):
         return False
 
     def _should_skip_outgoing_grab(self, widget: QWidget | None) -> bool:
-        if not is_alive_qobject(widget) or _GRAB_BUDGET_MS <= 0.0:
-            return True
-        if self.height() > _MAX_SNAPSHOT_HEIGHT_PX or widget.height() > _MAX_SNAPSHOT_HEIGHT_PX:
-            return True
-        if len(widget.findChildren(QWidget)) > _MAX_SNAPSHOT_CHILD_WIDGETS:
-            return True
-        if self._has_native_web_surface(widget) or self._has_native_video_surface(widget):
-            return True
-        if self._has_heavy_item_view(widget):
-            return True
-        prev_ms = self._slow_grab_ms.get(widget)
-        if prev_ms is not None and prev_ms > _GRAB_BUDGET_MS:
-            return True
-        return False
+        del widget
+        return True
 
     def setCurrentIndex(self, index: int) -> None:  # noqa: N802
         if not is_alive_qobject(self):
@@ -2101,24 +2091,8 @@ class FadeSlideStack(QStackedWidget):
             and not self._has_native_web_surface(new_w)
             and not self._has_native_video_surface(new_w, visible_only=True)
         )
-        old_snap: QPixmap | None = None
-        if can_anim and is_alive_qobject(old_w) and not self._should_skip_outgoing_grab(old_w):
-            t0 = time.perf_counter()
-            try:
-                cand = old_w.grab()
-            except (RuntimeError, TypeError):
-                cand = None
-            old_grab_ms = (time.perf_counter() - t0) * 1000.0
-            if old_grab_ms > _GRAB_BUDGET_MS:
-                try:
-                    self._slow_grab_ms[old_w] = old_grab_ms
-                except TypeError:
-                    pass
-            elif cand is not None and not cand.isNull():
-                self._slow_grab_ms.pop(old_w, None)
-                old_snap = cand
         super().setCurrentIndex(index)
-        # Never call incoming/new_w.grab() to avoid double full-tree software rasterization.
+        # Zero-grab page transition: never stall on synchronous widget framebuffer readback.
         self._last_had_new_pix = False
         if not is_alive_qobject(self) or not is_alive_qobject(self._veil):
             return
@@ -2126,12 +2100,8 @@ class FadeSlideStack(QStackedWidget):
             self._last_used_surface_veil = False
             return
         direction = 1 if index > old_idx else -1
-        if old_snap is not None and not old_snap.isNull():
-            self._last_used_surface_veil = False
-            self._veil.start_transition(old_snap, None, direction=direction)
-        else:
-            self._last_used_surface_veil = True
-            self._veil.start_surface_veil(direction=direction, duration=MOTION_SURFACE_VEIL)
+        self._last_used_surface_veil = True
+        self._veil.start_surface_veil(direction=direction, duration=MOTION_SURFACE_VEIL)
 
     def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
         if not is_alive_qobject(self):

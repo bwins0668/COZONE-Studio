@@ -966,10 +966,22 @@ class GlobalCommandPalette(QFrame):
         self._hint_labels: list[QLabel] = []
         self._group_headers: list[QLabel] = []
         self._tier_badges: list[QLabel] = []
+        self._row_pool: list[dict[str, object]] = []
+        self._header_pool: list[QLabel] = []
+        self._empty_lbl: QLabel | None = None
+        self._default_hint_font = QFont(self.font())
+        self._default_label_font = QFont(self.font())
+        self._strong_label_font = QFont(self.font())
+        self._strong_label_font.setWeight(QFont.DemiBold)
         self._selected_idx: int = 0
         self._pending_confirm: tuple[str, CommandCallback] | None = None
         self._prior_focus_ref: weakref.ReferenceType[QWidget] | None = None
         self._popup_gen: int = 0
+        self._search_edit_pending: bool = False
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(75)
+        self._search_debounce_timer.timeout.connect(self._flush_debounced_search)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 12)
@@ -981,7 +993,8 @@ class GlobalCommandPalette(QFrame):
         self._input.setPlaceholderText("")
         self._input.setAccessibleName("搜索命令")
         self._search_action = self._input.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
-        self._input.textChanged.connect(self._rebuild)
+        self._input.textEdited.connect(self._on_input_text_edited)
+        self._input.textChanged.connect(self._on_input_text_changed)
         self._input.installEventFilter(self)
         close_btn = QPushButton("Esc", self)
         close_btn.setProperty("tier", "ghost")
@@ -1017,6 +1030,7 @@ class GlobalCommandPalette(QFrame):
 
     def _on_theme_changed(self) -> None:
         try:
+            theme_sig = (studio_theme.name, studio_theme.accent_key)
             if getattr(self, "_search_action", None) is not None:
                 self._search_action.setIcon(studio_theme.icon("search", "muted", 14))
             for ht in list(self._hint_labels):
@@ -1024,12 +1038,40 @@ class GlobalCommandPalette(QFrame):
                     self._style_shortcut_pill(ht)
             for hdr in list(self._group_headers):
                 self._style_group_header(hdr)
+                hdr.setProperty("_hdr_theme_sig", theme_sig)
             for badge in list(self._tier_badges):
                 self._style_tier_badge(badge, str(badge.property("palette_tier") or "utility"))
+            for slot in self._row_pool:
+                slot["badge_theme_sig"] = None
+                slot["ht_theme_sig"] = None
             self._list_wrap.update()
             self.update()
         except RuntimeError:
             return
+
+    def _on_input_text_edited(self, _text: str) -> None:
+        self._search_edit_pending = True
+        self._search_debounce_timer.start()
+
+    def _on_input_text_changed(self, text: str) -> None:
+        if self._search_edit_pending:
+            self._search_edit_pending = False
+            return
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._rebuild(text)
+
+    def _flush_debounced_search(self) -> None:
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
+        self._rebuild(self._input.text())
+
+    def _refresh_results(self, query: str | None = None) -> None:
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
+        self._rebuild(self._input.text() if query is None else query)
 
     def _effective_platform(self) -> str:
         return sys.platform if self._platform is None else str(self._platform)
@@ -1152,6 +1194,9 @@ class GlobalCommandPalette(QFrame):
 
     def popup(self) -> None:
         self._popup_gen += 1
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
         fw = QApplication.focusWidget()
         if fw is not None and fw is not self and not self.isAncestorOf(fw) and fw.isVisible():
             self._prior_focus_ref = weakref.ref(fw)
@@ -1213,12 +1258,18 @@ class GlobalCommandPalette(QFrame):
             _safe_delete_later(dialog)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
         self._cleanup_child_popups()
         super().closeEvent(event)
 
     def dismiss(self, *, restore_focus: bool = True) -> None:
         self._popup_gen += 1
         gen = self._popup_gen
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
         self._pending_confirm = None
         self._cleanup_child_popups()
         self._scrim.fade_out()
@@ -1292,6 +1343,8 @@ class GlobalCommandPalette(QFrame):
         super().keyPressEvent(event)
 
     def _handle_nav_key(self, key: int) -> bool:
+        if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Return, Qt.Key_Enter) and self._search_debounce_timer.isActive():
+            self._flush_debounced_search()
         if key == Qt.Key_Down:
             self._move_selection(1)
             return True
@@ -1355,6 +1408,8 @@ class GlobalCommandPalette(QFrame):
             self._restore_prior_focus()
 
     def activate_selected(self) -> bool:
+        if self._search_debounce_timer.isActive():
+            self._flush_debounced_search()
         if not self._entries or not (0 <= self._selected_idx < len(self._entries)):
             return False
         lbl, _hint, fn = self._entries[self._selected_idx]
@@ -1513,6 +1568,62 @@ class GlobalCommandPalette(QFrame):
             f"color: {fg}; border-radius: 5px; padding: 1px 6px; }}"
         )
 
+    def _on_pooled_row_clicked(self, btn: QPushButton) -> None:
+        idx = btn.property("_cmd_idx")
+        if idx is None:
+            return
+        row_idx = int(idx)
+        if 0 <= row_idx < len(self._entries):
+            lbl, _hint, fn = self._entries[row_idx]
+            self._activate_entry(lbl, fn)
+
+    def _acquire_header_widget(self, idx: int) -> QLabel:
+        if idx < len(self._header_pool):
+            return self._header_pool[idx]
+        hdr = QLabel("", self._list_wrap)
+        hdr.setFocusPolicy(Qt.NoFocus)
+        self._header_pool.append(hdr)
+        return hdr
+
+    def _acquire_row_slot(self, idx: int) -> dict[str, object]:
+        if idx < len(self._row_pool):
+            return self._row_pool[idx]
+        btn = QPushButton(self._list_wrap)
+        btn.setProperty("tier", "ghost")
+        btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 8px; }")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setMinimumHeight(34)
+        lay = QHBoxLayout(btn)
+        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setSpacing(8)
+        badge = QLabel("", btn)
+        badge.hide()
+        lay.addWidget(badge)
+        lbl = QLabel("", btn)
+        lbl.setProperty("role", "body")
+        lay.addWidget(lbl)
+        lay.addStretch(1)
+        ht = QLabel("", btn)
+        ht.setProperty("role", "muted")
+        lay.addWidget(ht)
+        btn.clicked.connect(lambda _c=False, b=btn: self._on_pooled_row_clicked(b))
+        btn.installEventFilter(self)
+        slot: dict[str, object] = {
+            "btn": btn,
+            "lay": lay,
+            "badge": badge,
+            "lbl": lbl,
+            "ht": ht,
+            "left_pad": 10,
+            "badge_tier": "",
+            "badge_theme_sig": None,
+            "lbl_strong": False,
+            "ht_pill": False,
+            "ht_theme_sig": None,
+        }
+        self._row_pool.append(slot)
+        return slot
+
     def _render_entry_rows(
         self,
         matched: Sequence[tuple[str, str, Callable[[], None]]],
@@ -1520,87 +1631,117 @@ class GlobalCommandPalette(QFrame):
         footer_text: str | None = None,
     ) -> None:
         self._footer_lbl.setText(footer_text if footer_text is not None else self._build_footer_text())
-        while self._list_lay.count():
-            it = self._list_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        self._entries.clear()
-        self._row_btns.clear()
-        self._hint_labels.clear()
-        self._group_headers.clear()
-        self._tier_badges.clear()
+        theme_sig = (studio_theme.name, studio_theme.accent_key)
+        self._list_wrap.setUpdatesEnabled(False)
+        try:
+            while self._list_lay.count():
+                self._list_lay.takeAt(0)
+            self._entries.clear()
+            self._row_btns.clear()
+            self._hint_labels.clear()
+            self._group_headers.clear()
+            self._tier_badges.clear()
 
-        classified = [classify_command_entry(label, hint) for label, hint, _fn in matched]
-        show_groups = self._pending_confirm is None and any(
-            tier in ("workspace", "subview") for tier, _grp, _badge in classified
-        )
-        last_group = ""
+            classified = [classify_command_entry(label, hint) for label, hint, _fn in matched]
+            show_groups = self._pending_confirm is None and any(
+                tier in ("workspace", "subview") for tier, _grp, _badge in classified
+            )
+            last_group = ""
+            hdr_used = 0
 
-        for row_idx, ((label, hint, fn), (tier, group_label, badge_text)) in enumerate(zip(matched, classified)):
-            if show_groups and group_label and group_label != last_group:
-                hdr = QLabel(group_label, self._list_wrap)
-                hdr.setProperty("palette_group", tier)
-                hdr.setFocusPolicy(Qt.NoFocus)
-                self._style_group_header(hdr)
-                self._list_lay.addWidget(hdr)
-                self._group_headers.append(hdr)
-                last_group = group_label
+            for row_idx, ((label, hint, fn), (tier, group_label, badge_text)) in enumerate(zip(matched, classified)):
+                if show_groups and group_label and group_label != last_group:
+                    hdr = self._acquire_header_widget(hdr_used)
+                    hdr_used += 1
+                    hdr.setText(group_label)
+                    hdr.setProperty("palette_group", tier)
+                    if hdr.property("_hdr_theme_sig") != theme_sig:
+                        self._style_group_header(hdr)
+                        hdr.setProperty("_hdr_theme_sig", theme_sig)
+                    hdr.show()
+                    self._list_lay.addWidget(hdr)
+                    self._group_headers.append(hdr)
+                    last_group = group_label
 
-            self._entries.append((label, hint, fn))
-            btn = QPushButton(self._list_wrap)
-            btn.setProperty("tier", "ghost")
-            btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 8px; }")
-            btn.setCursor(Qt.PointingHandCursor)
-            lay = QHBoxLayout(btn)
-            left_pad = 18 if (show_groups and tier == "subview") else 10
-            lay.setContentsMargins(left_pad, 5, 10, 5)
-            lay.setSpacing(8)
+                self._entries.append((label, hint, fn))
+                slot = self._acquire_row_slot(row_idx)
+                btn = slot["btn"]
+                lay = slot["lay"]
+                badge = slot["badge"]
+                lbl = slot["lbl"]
+                ht = slot["ht"]
 
-            if show_groups and badge_text:
-                badge = QLabel(badge_text, btn)
-                badge.setProperty("palette_tier", tier)
-                self._style_tier_badge(badge, tier)
-                lay.addWidget(badge)
-                self._tier_badges.append(badge)
+                left_pad = 18 if (show_groups and tier == "subview") else 10
+                if slot["left_pad"] != left_pad:
+                    lay.setContentsMargins(left_pad, 5, 10, 5)
+                    slot["left_pad"] = left_pad
 
-            lbl = QLabel(label, btn)
-            if tier == "workspace":
-                lbl.setProperty("role", "strong")
-                lf = QFont(lbl.font())
-                lf.setWeight(QFont.DemiBold)
-                lbl.setFont(lf)
+                if show_groups and badge_text:
+                    badge.setText(badge_text)
+                    badge.setProperty("palette_tier", tier)
+                    if slot["badge_tier"] != tier or slot["badge_theme_sig"] != theme_sig:
+                        self._style_tier_badge(badge, tier)
+                        slot["badge_tier"] = tier
+                        slot["badge_theme_sig"] = theme_sig
+                    badge.show()
+                    self._tier_badges.append(badge)
+                else:
+                    badge.hide()
+
+                lbl.setText(label)
+                want_strong = tier == "workspace"
+                if slot["lbl_strong"] != want_strong:
+                    lbl.setProperty("role", "strong" if want_strong else "body")
+                    lbl.setFont(self._strong_label_font if want_strong else self._default_label_font)
+                    slot["lbl_strong"] = want_strong
+
+                ht.setText(hint)
+                want_pill = _is_shortcut_badge(hint)
+                if want_pill:
+                    if not slot["ht_pill"] or slot["ht_theme_sig"] != theme_sig:
+                        self._style_shortcut_pill(ht)
+                        slot["ht_pill"] = True
+                        slot["ht_theme_sig"] = theme_sig
+                else:
+                    if slot["ht_pill"]:
+                        ht.setObjectName("")
+                        ht.setStyleSheet("")
+                        ht.setFont(self._default_hint_font)
+                        ht.setProperty("role", "muted")
+                        slot["ht_pill"] = False
+                        slot["ht_theme_sig"] = None
+
+                btn.setProperty("_cmd_idx", row_idx)
+                btn.setProperty("_cmd_hint", hint)
+                btn.setProperty("_cmd_tier", tier)
+                btn.setProperty("_cmd_group", group_label)
+                btn.show()
+                self._list_lay.addWidget(btn)
+                self._row_btns.append(btn)
+                self._hint_labels.append(ht)
+
+            for unused_slot in self._row_pool[len(matched):]:
+                unused_slot["btn"].hide()
+            for unused_hdr in self._header_pool[hdr_used:]:
+                unused_hdr.hide()
+
+            self._selected_idx = 0
+            if not self._entries:
+                if self._empty_lbl is None:
+                    self._empty_lbl = QLabel("没有匹配的命令或检索项", self._list_wrap)
+                    self._empty_lbl.setProperty("role", "muted")
+                    self._empty_lbl.setContentsMargins(10, 10, 10, 10)
+                self._empty_lbl.show()
+                self._list_lay.addWidget(self._empty_lbl)
+                self._list_lay.addStretch(1)
+                self._list_wrap.set_highlight_target(QRectF(), animate=False)
             else:
-                lbl.setProperty("role", "body")
-            ht = QLabel(hint, btn)
-            ht.setProperty("role", "muted")
-            if _is_shortcut_badge(hint):
-                self._style_shortcut_pill(ht)
-            lay.addWidget(lbl)
-            lay.addStretch(1)
-            lay.addWidget(ht)
-            btn.setMinimumHeight(34)
-            btn.clicked.connect(lambda _c=False, lb=label, cb=fn: self._activate_entry(lb, cb))
-            btn.installEventFilter(self)
-            btn.setProperty("_cmd_idx", row_idx)
-            btn.setProperty("_cmd_hint", hint)
-            btn.setProperty("_cmd_tier", tier)
-            btn.setProperty("_cmd_group", group_label)
-            self._list_lay.addWidget(btn)
-            self._row_btns.append(btn)
-            self._hint_labels.append(ht)
-        self._list_lay.addStretch(1)
-        self._selected_idx = 0
-        if not self._entries:
-            empty = QLabel("没有匹配的命令或检索项", self._list_wrap)
-            empty.setProperty("role", "muted")
-            empty.setContentsMargins(10, 10, 10, 10)
-            self._list_lay.insertWidget(0, empty)
-            self._list_wrap.set_highlight_target(QRectF(), animate=False)
-        else:
-            QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
+                if self._empty_lbl is not None:
+                    self._empty_lbl.hide()
+                self._list_lay.addStretch(1)
+                QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
+        finally:
+            self._list_wrap.setUpdatesEnabled(True)
         self.place()
 
     def _rebuild(self, query: str) -> None:

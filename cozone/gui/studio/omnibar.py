@@ -84,6 +84,28 @@ def _scaled_mono_font(widget: QWidget, ratio: float = 0.90, *, bold: bool = Fals
         base_pt = 9.5 * max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
     return mono_font(round(max(7.8, base_pt * ratio), 2), bold=bold)
 
+
+def _set_qss_if_changed(widget: QWidget, qss: str) -> bool:
+    if widget.styleSheet() != qss:
+        widget.setStyleSheet(qss)
+        return True
+    return False
+
+
+def _ui_font_sig(widget: QWidget) -> tuple[str, float, int]:
+    app = QApplication.instance()
+    f = app.font() if isinstance(app, QApplication) else widget.font()
+    return (str(f.family()), round(float(f.pointSizeF()), 2), int(f.pixelSize()))
+
+
+def _theme_state_sig() -> tuple[str, str, str, int]:
+    return (
+        str(studio_theme.name),
+        str(studio_theme.accent_key),
+        str(studio_theme.density),
+        int(getattr(studio_theme, "scale_pct", 100) or 100),
+    )
+
 _MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
     "y.qq.com",
     "music.163.com",
@@ -368,6 +390,13 @@ class IntentPopover(QFrame):
         self._probe_fn = None
         self._resume_entries: list[ResumeEntry] = []
         self._resume_suppressed = False
+        self._theme_dirty = True
+        self._resume_chips_dirty = False
+        self._history_chips_dirty = False
+        self._applied_theme_sig: tuple | None = None
+        self._metrics_sig: tuple | None = None
+        self._resume_harden_sig: tuple | None = None
+        self._history_harden_sig: tuple | None = None
         self.auto_probe = True
 
         root = QVBoxLayout(self)
@@ -547,11 +576,18 @@ class IntentPopover(QFrame):
         )
         root.addWidget(self.history_bar)
         _bind_theme_changed(self, "apply_theme")
-        self.apply_theme()
+        self.apply_theme(force=True)
         self.hide()
 
-    def apply_theme(self) -> None:
+    def apply_theme(self, *, force: bool = False) -> None:
         if not _qt_valid(self):
+            return
+        if not force and not self.isVisible() and self._applied_theme_sig is not None:
+            self._theme_dirty = True
+            return
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), _ui_font_sig(self))
+        if not force and not self._theme_dirty and theme_sig == self._applied_theme_sig:
             return
         card_hex = studio_theme.token("card")
         input_hex = studio_theme.token("input")
@@ -563,8 +599,8 @@ class IntentPopover(QFrame):
         inp_fg = _ensure_contrast(studio_theme.token("text"), input_hex)
         inp_ph = _ensure_contrast(studio_theme.token("muted"), input_hex, fallback_hex=inp_fg)
 
-        self.title_lbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
-        self.path_lbl.setStyleSheet(f"color: {muted_fg}; background: transparent;")
+        _set_qss_if_changed(self.title_lbl, f"color: {text_fg}; background: transparent;")
+        _set_qss_if_changed(self.path_lbl, f"color: {muted_fg}; background: transparent;")
         self._apply_probe_label_contrast()
 
         pwd_pal = self.pwd_edit.palette()
@@ -582,21 +618,30 @@ class IntentPopover(QFrame):
             f"QPushButton:focus {{ border: 1.5px solid {accent_hex}; color: {text_fg}; }}"
         )
         for gb in (self._close_btn, self.login_hint_btn, self.discover_all_btn):
-            gb.setStyleSheet(ghost_qss)
+            _set_qss_if_changed(gb, ghost_qss)
 
         pwd_th = _measure_text_height(self.pwd_edit.font(), "缺码兜底提取码Agqy")
         pwd_pv = max(4, round(pwd_th * 0.22))
-        self.pwd_edit.setStyleSheet(
+        _set_qss_if_changed(
+            self.pwd_edit,
             f"QLineEdit {{ background: {input_hex}; color: {inp_fg}; border: 1px solid {border_strong}; "
             f"border-radius: 8px; padding: {pwd_pv}px 10px; }}"
-            f"QLineEdit:focus {{ border: 1.5px solid {accent_hex}; }}"
+            f"QLineEdit:focus {{ border: 1.5px solid {accent_hex}; }}",
         )
 
+        self._applied_theme_sig = theme_sig
+        self._theme_dirty = False
         self._sync_metrics_layout()
-        self._harden_resume_bar()
-        self._harden_history_bar()
         if self.isVisible():
+            self._harden_resume_bar()
+            self._harden_history_bar()
             self.place()
+        else:
+            self._resume_harden_sig = None
+            self._history_harden_sig = None
+            if self._resume_entries:
+                self._resume_chips_dirty = True
+            self._history_chips_dirty = True
         self.update()
 
     def _apply_probe_label_contrast(self) -> None:
@@ -605,10 +650,23 @@ class IntentPopover(QFrame):
         tok = "err" if role == "err_strong" else ("warn" if role == "warn_strong" else "muted")
         fg = _ensure_contrast(studio_theme.token(tok), card_hex, fallback_hex=studio_theme.token("text"))
         weight = " font-weight: 600;" if role in ("err_strong", "warn_strong") else ""
-        self.probe_lbl.setStyleSheet(f"color: {fg}; background: transparent;{weight}")
+        _set_qss_if_changed(self.probe_lbl, f"color: {fg}; background: transparent;{weight}")
 
     def _sync_metrics_layout(self) -> None:
         if not _qt_valid(self):
+            return
+        width_bucket = max(0, int(self.width()) // 64)
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_key = _theme_state_sig()
+        mode = (
+            tuple(b.text().strip() for b in self._action_btns if not b.isHidden()),
+            round(float(self.title_lbl.font().pointSizeF()), 2),
+            round(float(self.path_lbl.font().pointSizeF()), 2),
+            round(float(self.pwd_edit.font().pointSizeF()), 2),
+            _ui_font_sig(self),
+        )
+        sig = (width_bucket, dpr, theme_key, mode)
+        if sig == self._metrics_sig:
             return
         title_h = _measure_text_height(self.title_lbl.font(), "已识别链接中文Agqy")
         path_h = _measure_text_height(self.path_lbl.font(), "预计保存路径中文Agqy")
@@ -626,6 +684,7 @@ class IntentPopover(QFrame):
             sample = btn.text().strip() or "加入传输队列Agqy"
             bt_h = _measure_text_height(btn.font(), sample)
             btn.setMinimumHeight(max(30, bt_h + 2 * btn_py + 6))
+        self._metrics_sig = sig
 
     @staticmethod
     def _format_resume_chip_label(entry: ResumeEntry, *, max_chars: int = 44) -> str:
@@ -642,20 +701,8 @@ class IntentPopover(QFrame):
                 prog = p_tail
         return f"{head}  ·  {prog}" if prog else head
 
-    def resume_chip_buttons(self) -> tuple[QPushButton, ...]:
-        return tuple(
-            btn
-            for idx, btn in enumerate(self._resume_chip_btns)
-            if idx < len(self._resume_entries)
-        )
-
-    def set_resume_entries(self, entries) -> list[ResumeEntry]:
-        clean = [
-            e
-            for e in (entries or ())
-            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
-        ][:_MAX_RESUME_CHIPS]
-        self._resume_entries = clean
+    def _sync_resume_chip_widgets(self) -> None:
+        clean = self._resume_entries
         for idx, btn in enumerate(self._resume_chip_btns):
             if idx < len(clean):
                 entry = clean[idx]
@@ -679,9 +726,31 @@ class IntentPopover(QFrame):
                 btn.setToolTip("")
                 btn.hide()
         self._resume_box.setVisible(bool(clean) and not self._resume_suppressed)
+        self._resume_chips_dirty = False
+
+    def resume_chip_buttons(self) -> tuple[QPushButton, ...]:
+        if self._resume_chips_dirty:
+            self._sync_resume_chip_widgets()
+        return tuple(
+            btn
+            for idx, btn in enumerate(self._resume_chip_btns)
+            if idx < len(self._resume_entries)
+        )
+
+    def set_resume_entries(self, entries) -> list[ResumeEntry]:
+        clean = [
+            e
+            for e in (entries or ())
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
+        ][:_MAX_RESUME_CHIPS]
+        self._resume_entries = clean
+        if not self.isVisible():
+            self._resume_chips_dirty = True
+            self._resume_harden_sig = None
+            return list(clean)
+        self._sync_resume_chip_widgets()
         self._harden_resume_bar()
-        if self.isVisible():
-            self.place()
+        self.place()
         return list(clean)
 
     def _on_resume_chip_clicked(self, index: int) -> None:
@@ -691,8 +760,25 @@ class IntentPopover(QFrame):
                 self.dismiss()
                 self.resume_requested.emit(entry)
 
-    def _harden_resume_bar(self) -> None:
+    def _harden_resume_bar(self, *, force: bool = False) -> None:
         if not _qt_valid(self._resume_box):
+            return
+        if not force and not self.isVisible():
+            self._resume_chips_dirty = True
+            return
+        if self._resume_chips_dirty:
+            self._sync_resume_chip_widgets()
+        host = self.parentWidget()
+        max_pop_w = max(280, (host.width() - 32) if _qt_valid(host) else 620)
+        width_bucket = max_pop_w // 32
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_key = _theme_state_sig()
+        mode = (
+            tuple((e.workspace, e.item_id, e.title, e.subtitle, e.progress_label) for e in self._resume_entries),
+            _ui_font_sig(self),
+        )
+        sig = (width_bucket, dpr, theme_key, mode)
+        if not force and sig == self._resume_harden_sig:
             return
         card_hex = studio_theme.token("card")
         card2_hex = studio_theme.token("card2")
@@ -719,8 +805,9 @@ class IntentPopover(QFrame):
 
         self._resume_hdr.setFont(chip_font)
         self._resume_hdr.setMinimumHeight(chip_th + 2)
-        self._resume_hdr.setStyleSheet(
-            f"color: {hdr_fg}; background: {card_hex}; border: none; font-weight: 600;"
+        _set_qss_if_changed(
+            self._resume_hdr,
+            f"color: {hdr_fg}; background: {card_hex}; border: none; font-weight: 600;",
         )
 
         chip_qss = (
@@ -733,8 +820,6 @@ class IntentPopover(QFrame):
             f"border: 1.5px solid {accent_hex}; }}"
         )
 
-        host = self.parentWidget()
-        max_pop_w = max(280, (host.width() - 32) if _qt_valid(host) else 620)
         avail_text_w = max(160, max_pop_w - 36 - icon_px - 44)
         fm = QFontMetrics(chip_font)
 
@@ -743,7 +828,7 @@ class IntentPopover(QFrame):
             btn.setFont(chip_font)
             btn.setFixedHeight(chip_h)
             btn.setIconSize(QSize(icon_px, icon_px))
-            btn.setStyleSheet(chip_qss)
+            _set_qss_if_changed(btn, chip_qss)
             if idx < len(self._resume_entries):
                 entry = self._resume_entries[idx]
                 raw_lbl = self._format_resume_chip_label(entry, max_chars=52)
@@ -757,13 +842,24 @@ class IntentPopover(QFrame):
                 btn.setMinimumWidth(0)
 
         self._resume_bar_needed_w = max_chip_w
+        self._resume_harden_sig = sig
         if self._resume_box.layout() is not None:
             self._resume_box.layout().activate()
         self._resume_box.updateGeometry()
 
-    def _harden_history_bar(self) -> None:
+    def _harden_history_bar(self, *, force: bool = False) -> None:
         """Ensure embedded search history chips maintain WCAG >= 4.5:1 contrast & HiDPI zero-clip heights."""
         if not _qt_valid(self.history_bar):
+            return
+        if not force and not self.isVisible():
+            self._history_chips_dirty = True
+            return
+        width_bucket = max(0, int(self.width()) // 64)
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_key = _theme_state_sig()
+        queries_sig = tuple(self.history_bar.chip_queries())
+        sig = (width_bucket, dpr, theme_key, (queries_sig, _ui_font_sig(self)))
+        if not force and not self._history_chips_dirty and sig == self._history_harden_sig:
             return
         card_hex = studio_theme.token("card")
         card2_hex = studio_theme.token("card2")
@@ -819,13 +915,13 @@ class IntentPopover(QFrame):
             lbl.setMinimumHeight(chip_th + 2)
             lw = QFontMetrics(chip_font).horizontalAdvance(lbl.text()) + 6
             lbl.setMinimumWidth(lw)
-            lbl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+            _set_qss_if_changed(lbl, f"color: {card_muted}; background: transparent;")
             lbl_total_w += lw
 
         chip_widths: list[int] = []
         for chip in self.history_bar.findChildren(QFrame, "studioSearchHistoryChip"):
             chip.setFixedHeight(chip_h)
-            chip.setStyleSheet(frame_qss)
+            _set_qss_if_changed(chip, frame_qss)
             pb = chip.findChild(QPushButton, "studioSearchHistoryPickBtn")
             db = chip.findChild(QPushButton, "studioSearchHistoryDelBtn")
             pb_w = 0
@@ -838,7 +934,7 @@ class IntentPopover(QFrame):
                 pb.setFocusPolicy(Qt.StrongFocus)
                 if not pb.accessibleName().strip():
                     pb.setAccessibleName(f"搜索历史 {q}")
-                pb.setStyleSheet(pick_qss)
+                _set_qss_if_changed(pb, pick_qss)
             if db is not None:
                 q = str(db.property("_history_query") or "").strip()
                 db.setFont(chip_font)
@@ -846,7 +942,7 @@ class IntentPopover(QFrame):
                 db.setFocusPolicy(Qt.StrongFocus)
                 if not db.accessibleName().strip():
                     db.setAccessibleName(f"删除 {q}")
-                db.setStyleSheet(del_qss)
+                _set_qss_if_changed(db, del_qss)
             if pb_w > 0:
                 cw = pb_w + del_sz + 8
                 chip.setMinimumWidth(cw)
@@ -864,26 +960,41 @@ class IntentPopover(QFrame):
             clr_btn.setMinimumWidth(clr_w)
             clr_btn.setFocusPolicy(Qt.StrongFocus)
             clr_btn.setAccessibleName("清空最近搜源历史")
-            clr_btn.setStyleSheet(clear_qss)
+            _set_qss_if_changed(clr_btn, clear_qss)
 
         lay_sp = self.history_bar.layout().spacing() if self.history_bar.layout() is not None else 5
         item_cnt = (1 if lbl_total_w else 0) + len(chip_widths) + (1 if clr_w else 0)
         self._history_bar_needed_w = lbl_total_w + sum(chip_widths) + clr_w + max(0, item_cnt - 1) * max(4, lay_sp) + 8
+        self._history_harden_sig = sig
+        self._history_chips_dirty = False
         self.history_bar.setMinimumHeight(chip_h + 4)
         if self.history_bar.layout() is not None:
             self.history_bar.layout().activate()
         self.history_bar.updateGeometry()
+
+    def _ensure_synced_for_show(self) -> None:
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), _ui_font_sig(self))
+        if self._theme_dirty or theme_sig != self._applied_theme_sig:
+            self.apply_theme(force=True)
+        if self._resume_chips_dirty:
+            self._sync_resume_chip_widgets()
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         et = event.type()
         dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
         if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            if not self.isVisible():
+                self._theme_dirty = True
+                self._metrics_sig = None
+                self._resume_harden_sig = None
+                self._history_harden_sig = None
+                return
             self._sync_metrics_layout()
             self._harden_resume_bar()
             self._harden_history_bar()
-            if self.isVisible():
-                self.place()
+            self.place()
 
     def _record_omnibar_raw(self) -> str:
         kw = str(self._raw or "").strip()
@@ -943,14 +1054,15 @@ class IntentPopover(QFrame):
         self._override_anchor = anchor
         if entries is not None:
             self.set_resume_entries(entries)
+        self._ensure_synced_for_show()
         self._resume_suppressed = False
         has_resume = bool(self._resume_entries)
         self._resume_box.setVisible(has_resume)
-        self._harden_resume_bar()
+        self._harden_resume_bar(force=True)
 
         self.history_bar.set_suppressed(False)
         self.history_bar.refresh()
-        self._harden_history_bar()
+        self._harden_history_bar(force=True)
         has_hist = bool(self.history_bar.chip_queries())
         if not has_resume and not has_hist:
             return False
@@ -991,11 +1103,12 @@ class IntentPopover(QFrame):
 
     def show_recent_history(self) -> bool:
         self._override_anchor = None
+        self._ensure_synced_for_show()
         self._resume_suppressed = True
         self._resume_box.hide()
         self.history_bar.set_suppressed(False)
         self.history_bar.refresh()
-        self._harden_history_bar()
+        self._harden_history_bar(force=True)
         if not self.history_bar.chip_queries():
             return False
         self._raw = ""
@@ -1033,6 +1146,7 @@ class IntentPopover(QFrame):
 
     def show_analysis(self, raw: str, info: dict, host_obj) -> None:
         self._override_anchor = None
+        self._ensure_synced_for_show()
         self._resume_suppressed = True
         self._resume_box.hide()
         self._raw = raw.strip()
@@ -1076,9 +1190,11 @@ class IntentPopover(QFrame):
             self.scrape_web_btn.setVisible(bool(scrape_cand))
             music_target = _is_music_route_target(self._raw, cands)
             self.open_music_btn.setVisible(music_target)
-            self.submit_btn.setProperty("tier", "secondary" if music_target else "primary")
-            self.submit_btn.style().unpolish(self.submit_btn)
-            self.submit_btn.style().polish(self.submit_btn)
+            new_tier = "secondary" if music_target else "primary"
+            if self.submit_btn.property("tier") != new_tier:
+                self.submit_btn.setProperty("tier", new_tier)
+                self.submit_btn.style().unpolish(self.submit_btn)
+                self.submit_btn.style().polish(self.submit_btn)
             label = _friendly_platform_label(p0)
             short = PF.short(p0) if PF.is_known(p0) else ("音" if music_target else "网")
             self.avatar.set_platform(p0, short)
@@ -1141,8 +1257,9 @@ class IntentPopover(QFrame):
                     self._start_async_probe(self._raw, host_obj)
 
         self.history_bar.set_suppressed(count != 0)
-        self.history_bar.refresh()
-        self._harden_history_bar()
+        if count == 0:
+            self.history_bar.refresh()
+            self._harden_history_bar(force=True)
         self._sync_metrics_layout()
         was_visible = self.isVisible()
         self.place()
@@ -1222,14 +1339,16 @@ class IntentPopover(QFrame):
         if res.detail_line:
             self.probe_lbl.setText(res.detail_line)
             if res.dead_alert:
-                self.probe_lbl.setProperty("role", "err_strong")
+                new_role = "err_strong"
                 self.submit_btn.setText("分享已失效，仍可重试")
             elif res.quota_warning:
-                self.probe_lbl.setProperty("role", "warn_strong")
+                new_role = "warn_strong"
             else:
-                self.probe_lbl.setProperty("role", "muted")
-            self.probe_lbl.style().unpolish(self.probe_lbl)
-            self.probe_lbl.style().polish(self.probe_lbl)
+                new_role = "muted"
+            if self.probe_lbl.property("role") != new_role:
+                self.probe_lbl.setProperty("role", new_role)
+                self.probe_lbl.style().unpolish(self.probe_lbl)
+                self.probe_lbl.style().polish(self.probe_lbl)
             self._apply_probe_label_contrast()
             self.probe_lbl.show()
         self._sync_metrics_layout()
@@ -1470,12 +1589,22 @@ class WorkspaceSwitcherPopover(QFrame):
             self._item_labels[ws_id] = (t_lbl, d_lbl, sc_lbl)
             self._check_lbls[ws_id] = chk
 
+        self._applied_theme_sig: tuple | None = None
+        self._metrics_sig: tuple | None = None
+        self._theme_dirty = True
         _bind_theme_changed(self, "apply_theme")
-        self.apply_theme()
+        self.apply_theme(force=True)
         self.hide()
 
-    def apply_theme(self) -> None:
+    def apply_theme(self, *, force: bool = False) -> None:
         if not _qt_valid(self):
+            return
+        if not force and not self.isVisible() and self._applied_theme_sig is not None:
+            self._theme_dirty = True
+            return
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), self._active_ws, _ui_font_sig(self))
+        if not force and not self._theme_dirty and theme_sig == self._applied_theme_sig:
             return
         card_hex = studio_theme.token("card")
         sel_hex = studio_theme.token("sel")
@@ -1484,17 +1613,19 @@ class WorkspaceSwitcherPopover(QFrame):
         text_sel = _ensure_contrast(studio_theme.token("text"), sel_hex)
         muted_sel = _ensure_contrast(studio_theme.token("muted"), sel_hex, fallback_hex=text_sel)
 
-        self._hdr_lbl.setStyleSheet(f"color: {muted_card}; background: transparent; font-weight: 600;")
+        _set_qss_if_changed(self._hdr_lbl, f"color: {muted_card}; background: transparent; font-weight: 600;")
         sc_font = _scaled_mono_font(self, 0.84)
         for ws_id, (t_lbl, d_lbl, sc_lbl) in self._item_labels.items():
             active = ws_id == self._active_ws
             tfg = text_sel if active else text_fg
             mfg = muted_sel if active else muted_card
             sc_lbl.setFont(sc_font)
-            t_lbl.setStyleSheet(f"color: {tfg}; background: transparent;")
-            d_lbl.setStyleSheet(f"color: {mfg}; background: transparent;")
-            sc_lbl.setStyleSheet(f"color: {mfg}; background: transparent;")
+            _set_qss_if_changed(t_lbl, f"color: {tfg}; background: transparent;")
+            _set_qss_if_changed(d_lbl, f"color: {mfg}; background: transparent;")
+            _set_qss_if_changed(sc_lbl, f"color: {mfg}; background: transparent;")
 
+        self._applied_theme_sig = theme_sig
+        self._theme_dirty = False
         self._sync_metrics_layout()
         self._refresh_checks()
         if self.isVisible():
@@ -1503,6 +1634,23 @@ class WorkspaceSwitcherPopover(QFrame):
 
     def _sync_metrics_layout(self) -> None:
         if not _qt_valid(self):
+            return
+        for t_lbl, d_lbl, sc_lbl in self._item_labels.values():
+            t_lbl.ensurePolished()
+            d_lbl.ensurePolished()
+            sc_lbl.ensurePolished()
+        width_bucket = max(0, int(self.width()) // 64)
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        lbl_font_sig = tuple(
+            (
+                round(float(t_lbl.font().pointSizeF()), 2),
+                round(float(d_lbl.font().pointSizeF()), 2),
+                round(float(sc_lbl.font().pointSizeF()), 2),
+            )
+            for t_lbl, d_lbl, sc_lbl in self._item_labels.values()
+        )
+        sig = (width_bucket, dpr, _theme_state_sig(), (lbl_font_sig, _ui_font_sig(self)))
+        if sig == self._metrics_sig:
             return
         hdr_h = _measure_text_height(self._hdr_lbl.font(), "切换工作区Agqy")
         self._hdr_lbl.setMinimumHeight(hdr_h + 6)
@@ -1517,27 +1665,38 @@ class WorkspaceSwitcherPopover(QFrame):
             d_lbl.setMinimumHeight(d_h + 2)
             item_h = max(56, row1_h + d_h + 22)
             btn.setFixedHeight(item_h)
+        self._metrics_sig = sig
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         et = event.type()
         dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
         if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            if not self.isVisible():
+                self._theme_dirty = True
+                self._metrics_sig = None
+                return
             self._sync_metrics_layout()
-            if self.isVisible():
-                self.place()
+            self.place()
 
     def _choose(self, ws_id: str) -> None:
         self.dismiss()
         self.workspace_selected.emit(ws_id)
 
     def set_active_workspace(self, ws_id: str) -> None:
+        if ws_id == self._active_ws and not self._theme_dirty:
+            return
         self._active_ws = ws_id
         for k, btn in self._item_btns.items():
-            btn.setProperty("active", k == ws_id)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-        self.apply_theme()
+            want = k == ws_id
+            if bool(btn.property("active")) != want:
+                btn.setProperty("active", want)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+        if self.isVisible():
+            self.apply_theme(force=True)
+        else:
+            self._theme_dirty = True
 
     def _refresh_checks(self, *_args) -> None:
         pix = studio_theme.icon("check", "accent", 14).pixmap(14, 14)
@@ -1571,6 +1730,11 @@ class WorkspaceSwitcherPopover(QFrame):
         self.setGeometry(x, y, w, h)
 
     def popup(self) -> None:
+        self.ensurePolished()
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        want_sig = (dpr, _theme_state_sig(), self._active_ws, _ui_font_sig(self))
+        if self._theme_dirty or want_sig != self._applied_theme_sig:
+            self.apply_theme(force=True)
         self._sync_metrics_layout()
         self.place()
         self.show()
@@ -1966,11 +2130,21 @@ class OmniBar(QWidget):
             QWidget.setTabOrder(a, b)
 
         self.popover: IntentPopover | None = None
+        self._applied_theme_sig: tuple | None = None
+        self._metrics_sig: tuple | None = None
+        self._metrics_style_sig: tuple | None = None
+        self._brand_font_cached: QFont | None = None
+        self._pill_px_cached: int = 10
+        self._workspace_mode_applied: str | None = None
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
 
     def apply_theme(self) -> None:
         if not _qt_valid(self):
+            return
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), _ui_font_sig(self))
+        if theme_sig == self._applied_theme_sig:
             return
         surf_hex = studio_theme.token("surface")
         input_hex = studio_theme.token("input")
@@ -1987,8 +2161,7 @@ class OmniBar(QWidget):
         inp_ph = _ensure_contrast(studio_theme.token("muted"), input_hex, fallback_hex=inp_text)
         bridge_text = _ensure_contrast(studio_theme.token("text"), card2_hex)
 
-        self._brand_title.setStyleSheet(f"color: {surf_text}; background: transparent;")
-        self._ver_lbl.setStyleSheet(f"color: {surf_muted}; background: transparent;")
+        _set_qss_if_changed(self._ver_lbl, f"color: {surf_muted}; background: transparent;")
 
         inp_pal = self.input.palette()
         inp_pal.setColor(QPalette.Text, QColor(inp_text))
@@ -1996,6 +2169,7 @@ class OmniBar(QWidget):
         inp_pal.setColor(QPalette.Base, QColor(input_hex))
         self.input.setPalette(inp_pal)
 
+        self._applied_theme_sig = theme_sig
         self._sync_metrics_layout(
             surf_text=surf_text,
             surf_muted=surf_muted,
@@ -2031,6 +2205,36 @@ class OmniBar(QWidget):
     ) -> None:
         if not _qt_valid(self):
             return
+        width_bucket = max(0, int(self.width()) // 64)
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_key = _theme_state_sig()
+        font_sig = _ui_font_sig(self)
+        mode = (
+            self._active_workspace,
+            bool(self._nav_rail_visible),
+            bool(self._compact),
+            self._brand_title.text(),
+            self.cmd_btn.text().strip(),
+        )
+        full_sig = (width_bucket, dpr, theme_key, mode, font_sig)
+        if full_sig == self._metrics_sig:
+            return
+
+        style_sig = (dpr, theme_key, font_sig)
+        if style_sig == self._metrics_style_sig and self._brand_font_cached is not None:
+            ws_min_w = max(84, QFontMetrics(self._brand_font_cached).horizontalAdvance(self._brand_title.text() or "电子书") + 50)
+            if not self._nav_rail_visible:
+                ws_min_w = max(112, ws_min_w + 18)
+            if self.workspace_btn.minimumWidth() != ws_min_w:
+                self.workspace_btn.setMinimumWidth(ws_min_w)
+            cmd_fm = QFontMetrics(self.cmd_btn.font())
+            cmd_txt = self.cmd_btn.text().strip() or "Ctrl K"
+            cmd_w = max(cmd_fm.horizontalAdvance(cmd_txt), cmd_fm.boundingRect(cmd_txt).width()) + 2 * self._pill_px_cached + 6
+            if self.cmd_btn.minimumWidth() != cmd_w:
+                self.cmd_btn.setMinimumWidth(cmd_w)
+            self._metrics_sig = full_sig
+            return
+
         surf_hex = studio_theme.token("surface")
         s_txt = surf_text or _ensure_contrast(studio_theme.token("text"), surf_hex)
         s_mut = surf_muted or _ensure_contrast(studio_theme.token("muted"), surf_hex, fallback_hex=s_txt)
@@ -2064,8 +2268,9 @@ class OmniBar(QWidget):
         brand_font.setPointSizeF(brand_pt)
         brand_font.setWeight(QFont.Weight.Bold)
         self._brand_title.setFont(brand_font)
-        self._brand_title.setStyleSheet(
-            f"color: {s_txt}; background: transparent; font-size: {brand_pt}pt; font-weight: 700;"
+        _set_qss_if_changed(
+            self._brand_title,
+            f"color: {s_txt}; background: transparent; font-size: {brand_pt}pt; font-weight: 700;",
         )
 
         input_th = max(
@@ -2076,11 +2281,12 @@ class OmniBar(QWidget):
         input_h = max(34, input_th + 2 * input_pv + 6)
         input_rad = min(20, input_h // 2)
         self.input.setFixedHeight(input_h)
-        self.input.setStyleSheet(
+        _set_qss_if_changed(
+            self.input,
             f"QLineEdit#studioOmniInput {{ background: {i_bg}; color: {i_txt}; border: 1px solid {brd_s}; "
             f"border-radius: {input_rad}px; padding: {input_pv}px 14px; font-size: {input_pt}pt; }}"
             f"QLineEdit#studioOmniInput:hover {{ border-color: {brd_s}; }}"
-            f"QLineEdit#studioOmniInput:focus {{ background: {c_bg}; border: 1.5px solid {acc}; }}"
+            f"QLineEdit#studioOmniInput:focus {{ background: {c_bg}; border: 1.5px solid {acc}; }}",
         )
 
         title_th = max(
@@ -2139,7 +2345,7 @@ class OmniBar(QWidget):
         )
         for pb in (self.cmd_btn, self.speed_btn, self.notify_btn):
             pb.setFixedHeight(pill_h)
-            pb.setStyleSheet(pill_qss)
+            _set_qss_if_changed(pb, pill_qss)
         cmd_fm = QFontMetrics(self.cmd_btn.font())
         cmd_txt = self.cmd_btn.text().strip() or "Ctrl K"
         cmd_w = max(cmd_fm.horizontalAdvance(cmd_txt), cmd_fm.boundingRect(cmd_txt).width()) + 2 * pill_px + 6
@@ -2148,16 +2354,16 @@ class OmniBar(QWidget):
         res_icon_sz = max(13, min(18, round(pill_h * 0.44)))
         self.resume_btn.setFixedHeight(pill_h)
         self.resume_btn.setIconSize(QSize(res_icon_sz, res_icon_sz))
-        self.resume_btn.setStyleSheet(resume_primary_qss)
+        _set_qss_if_changed(self.resume_btn, resume_primary_qss)
 
         menu_w = max(24, min(34, round(pill_h * 0.78)))
         menu_icon_sz = max(12, min(16, round(pill_h * 0.38)))
         self.resume_menu_btn.setFixedSize(menu_w, pill_h)
         self.resume_menu_btn.setIconSize(QSize(menu_icon_sz, menu_icon_sz))
-        self.resume_menu_btn.setStyleSheet(resume_menu_qss)
+        _set_qss_if_changed(self.resume_menu_btn, resume_menu_qss)
 
         self.bridge_btn.setFixedHeight(pill_h)
-        self.bridge_btn.setStyleSheet(bridge_qss)
+        _set_qss_if_changed(self.bridge_btn, bridge_qss)
 
         icon_h = max(30, min(40, pill_h))
         rail_sz = max(32, icon_h)
@@ -2171,6 +2377,10 @@ class OmniBar(QWidget):
         bar_h = max(48, max(input_h, ws_h, pill_h, rail_sz) + 14)
         if self.height() != bar_h:
             self.setFixedHeight(bar_h)
+        self._brand_font_cached = brand_font
+        self._pill_px_cached = pill_px
+        self._metrics_style_sig = style_sig
+        self._metrics_sig = full_sig
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -2221,9 +2431,15 @@ class OmniBar(QWidget):
         return QPixmap()
 
     def set_workspace_mode(self, ws_id: str) -> None:
-        self._active_workspace = str(ws_id or "cinema")
+        new_ws = str(ws_id or "cinema")
+        if self._workspace_mode_applied == new_ws and self._active_workspace == new_ws:
+            if new_ws in ("cinema", "live", "music", "ebook") and self.popover is not None and self.popover.isVisible():
+                self.popover.dismiss()
+            return
+        self._active_workspace = new_ws
+        self._workspace_mode_applied = new_ws
         has_logo = hasattr(self, "_brand_logo_pix") and not self._brand_logo_pix.isNull()
-        self._brand_dot.setStyleSheet("background: transparent; border: none;")
+        _set_qss_if_changed(self._brand_dot, "background: transparent; border: none;")
         if self._active_workspace == "cinema":
             self._brand_dot.setText("")
             if has_logo:

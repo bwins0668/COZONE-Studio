@@ -4189,17 +4189,28 @@ class EbookReflowView(QWidget):
             return
         self._on_page_turn_delta(direction)
 
+    @staticmethod
+    def _render_widget_offscreen(widget: QWidget) -> QPixmap:
+        w = max(1, int(widget.width()))
+        h = max(1, int(widget.height()))
+        dpr = max(1.0, float(widget.devicePixelRatioF()))
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        widget.render(pm)
+        return pm
+
     def _capture_stage_snapshot(self) -> tuple[QPixmap, QRectF, bool]:
         if self._effective_mode == "dual":
             if self.spread_canvas._book_rect.isEmpty():
                 self.spread_canvas._compute_geometry()
-            pm = self.spread_canvas.grab()
+            pm = self._render_widget_offscreen(self.spread_canvas)
             tl = self.spread_canvas.mapTo(self.stage_stack, QPoint(0, 0))
             br = QRectF(self.spread_canvas._book_rect).translated(float(tl.x()), float(tl.y()))
             if br.width() < 40.0 or br.height() < 40.0:
                 br = QRectF(self.stage_stack.rect())
             return pm, br, True
-        pm = self.single_container.grab()
+        pm = self._render_widget_offscreen(self.single_container)
         card_tl = self.single_paper_card.mapTo(self.single_container, QPoint(0, 0))
         br = QRectF(
             float(card_tl.x()),

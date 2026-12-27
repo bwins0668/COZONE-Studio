@@ -753,7 +753,13 @@ class TransfersPage(QWidget):
             studio_theme.icon("search", "subtle", 14),
             QLineEdit.LeadingPosition,
         )
-        self.search_box.textChanged.connect(lambda t: self._apply_view_filter(lambda: self.model.set_search(t)))
+        self._search_edit_pending: bool = False
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(75)
+        self._search_debounce_timer.timeout.connect(self._flush_search_filter)
+        self.search_box.textEdited.connect(self._on_search_text_edited)
+        self.search_box.textChanged.connect(self._on_search_text_changed)
         head.addWidget(self.search_box)
 
         self.retry_all_btn = QPushButton("重试全部异常", self)
@@ -937,8 +943,6 @@ class TransfersPage(QWidget):
         self._spark_timer.setInterval(1200)
         self._spark_timer.timeout.connect(self._sample_speed)
         self._observe_batch_state(list(self._host.sched.tasks.values()))
-        if any(t.status in (RUNNING, QUEUED) for t in self._host.sched.tasks.values()):
-            self._spark_timer.start()
         self._shimmer_timer = QTimer(self)
         self._shimmer_timer.setInterval(50)
         self._shimmer_timer.timeout.connect(self._tick_shimmer)
@@ -1632,6 +1636,26 @@ class TransfersPage(QWidget):
         self._apply_view_filter(lambda: self.model.set_filter(key))
         self.refresh_counts()
 
+    def _on_search_text_edited(self, _text: str) -> None:
+        self._search_edit_pending = True
+        self._search_debounce_timer.start()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        if self._search_edit_pending:
+            self._search_edit_pending = False
+            return
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._apply_view_filter(lambda: self.model.set_search(text))
+
+    def _flush_search_filter(self) -> None:
+        if self._shut or not _is_qt_valid(self):
+            return
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._search_edit_pending = False
+        self._apply_view_filter(lambda: self.model.set_search(self.search_box.text()))
+
     def _apply_view_filter(self, apply) -> None:
         """Change the search/filter, keeping the selection and current task only where still visible."""
         sm = self.list_view.selectionModel()
@@ -1737,14 +1761,11 @@ class TransfersPage(QWidget):
         if self._shut:
             return
         cur_tasks = list(self._host.sched.tasks.values())
-        self._observe_batch_state(cur_tasks)
-        if (
-            self._prev_active_count > 0
-            or bool(self._batch_active_refs)
-            or any(t.status in (RUNNING, QUEUED) for t in cur_tasks)
-        ):
-            if not self._spark_timer.isActive():
-                self._spark_timer.start()
+        succeeded_batch = TransfersPage._evaluate_batch_transition(self, cur_tasks)
+        if succeeded_batch:
+            self._run_post_queue_action(succeeded_batch)
+        running_n = sum(1 for t in cur_tasks if t.status == RUNNING)
+        self._sync_spark_timer(running_n)
         if not self.isVisible():
             self._refresh_dirty = True
             if self._progress_refresh_timer.isActive():
@@ -1812,6 +1833,7 @@ class TransfersPage(QWidget):
             else sum(1 for t in tasks if t.status == RUNNING)
         )
         self._sync_shimmer_state(running_n)
+        self._sync_spark_timer(running_n)
 
     def _retry_task_ids(self, task_ids: list[str]) -> None:
         n = self._host.retry_tasks(task_ids)
@@ -3478,8 +3500,6 @@ class TransfersPage(QWidget):
             self._bulk_dirty = False
             self.refresh_bulk()
         self._sample_speed()
-        if hasattr(self, "_spark_timer") and not self._spark_timer.isActive():
-            self._spark_timer.start()
         self.list_view.viewport().update()
 
     def hideEvent(self, event) -> None:  # noqa: N802
@@ -3491,7 +3511,7 @@ class TransfersPage(QWidget):
         self._shimmer_last_ts = None
         if hasattr(self, "_shimmer_timer") and self._shimmer_timer.isActive():
             self._shimmer_timer.stop()
-        if hasattr(self, "_spark_timer") and self._spark_timer.isActive() and self._prev_active_count == 0:
+        if hasattr(self, "_spark_timer") and self._spark_timer.isActive():
             self._spark_timer.stop()
         super().hideEvent(event)
 
@@ -3573,7 +3593,7 @@ class TransfersPage(QWidget):
             except (RuntimeError, TypeError, AttributeError):
                 _log.debug("关闭进度动画帧时钟失败", exc_info=True)
             self._shimmer_clock = None
-        for attr in ("_spark_timer", "_shimmer_timer", "_progress_refresh_timer"):
+        for attr in ("_spark_timer", "_shimmer_timer", "_progress_refresh_timer", "_search_debounce_timer"):
             tm = getattr(self, attr, None)
             if tm is not None:
                 try:
@@ -3644,6 +3664,22 @@ class TransfersPage(QWidget):
             self._host.refresh_queued_specs()
         except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
             _log.debug("刷新排队任务限速配置失败", exc_info=True)
+
+    def _sync_spark_timer(self, running_n: int | None = None) -> None:
+        tmr = getattr(self, "_spark_timer", None)
+        if tmr is None:
+            return
+        if self._shut or not self.isVisible():
+            if tmr.isActive():
+                tmr.stop()
+            return
+        if running_n is None:
+            running_n = sum(1 for t in self._host.sched.tasks.values() if t.status == RUNNING)
+        if running_n > 0:
+            if not tmr.isActive():
+                tmr.start()
+        elif tmr.isActive():
+            tmr.stop()
 
     def _sync_shimmer_state(self, running_n: int | None = None) -> None:
         if running_n is None:
@@ -3840,15 +3876,13 @@ class TransfersPage(QWidget):
 
     def _sample_speed(self) -> None:
         tasks = list(self._host.sched.tasks.values())
-        active_n = sum(1 for t in tasks if t.status in (RUNNING, QUEUED))
         succeeded_batch = TransfersPage._evaluate_batch_transition(self, tasks)
         if succeeded_batch:
             self._run_post_queue_action(succeeded_batch)
 
         if not self.isVisible():
             self._sync_shimmer_state(0)
-            if active_n == 0 and hasattr(self, "_spark_timer") and self._spark_timer.isActive():
-                self._spark_timer.stop()
+            self._sync_spark_timer(0)
             return
 
         running_n = sum(1 for t in tasks if t.status == RUNNING)
@@ -3860,6 +3894,7 @@ class TransfersPage(QWidget):
         self.speed_lbl.setText(f"{fmt_bytes(total_bps)}/s" if total_bps > 0 else "空闲")
 
         self._sync_shimmer_state(running_n)
+        self._sync_spark_timer(running_n)
 
     def _run_post_queue_action(self, tasks: list[TaskState], *, sync: bool | None = None) -> None:
         from PySide6.QtWidgets import QApplication

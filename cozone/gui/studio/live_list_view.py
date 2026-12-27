@@ -981,10 +981,12 @@ class LiveChannelDelegate(QStyledItemDelegate):
     ROW_HEIGHT = 48
     STAR_WIDTH = 30
     MAX_LOGO_CACHE = 128
+    MAX_SCALED_LOGO_CACHE = 256
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._logo_cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self._scaled_logo_cache: OrderedDict[tuple[int, int, int, float], QPixmap] = OrderedDict()
         self._palette_sig: tuple[str, str] | None = None
         self._palette_cache: dict[str, QColor] = {}
         self._metrics_key: tuple[str, float, int] | None = None
@@ -1293,6 +1295,37 @@ class LiveChannelDelegate(QStyledItemDelegate):
             self._logo_cache.popitem(last=False)
         return None if stored.isNull() else stored
 
+    def _resolve_scaled_logo_pixmap(
+        self,
+        pm: QPixmap,
+        target_w: int,
+        target_h: int,
+        dpr: float = 1.0,
+    ) -> QPixmap:
+        w = max(12, int(target_w))
+        h = max(10, int(target_h))
+        dpr_r = round(max(1.0, float(dpr or 1.0)), 2)
+        cache_key = (int(pm.cacheKey()), w, h, dpr_r)
+        cached = self._scaled_logo_cache.get(cache_key)
+        if cached is not None:
+            self._scaled_logo_cache.move_to_end(cache_key)
+            return cached
+        px_w = max(12, int(round(w * dpr_r)))
+        px_h = max(10, int(round(h * dpr_r)))
+        scaled = pm.scaled(
+            px_w,
+            px_h,
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        )
+        if dpr_r > 1.0 and not scaled.isNull():
+            scaled.setDevicePixelRatio(dpr_r)
+        self._scaled_logo_cache[cache_key] = scaled
+        self._scaled_logo_cache.move_to_end(cache_key)
+        while len(self._scaled_logo_cache) > self.MAX_SCALED_LOGO_CACHE:
+            self._scaled_logo_cache.popitem(last=False)
+        return scaled
+
     @staticmethod
     def resolve_epg_progress(row: VirtualChannelRow, *, now_ts: float | None = None) -> float:
         """Compute elapsed EPG progress in [0.0, 1.0] from start/end timestamps or explicit ratio, else -1.0."""
@@ -1462,14 +1495,19 @@ class LiveChannelDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(tile_rect, 4, 4)
         pm = self._resolve_logo_pixmap(str(getattr(row.channel, "key", "") or ""), row.logo_bytes)
         if pm is not None:
-            scaled = pm.scaled(
+            dev = painter.device()
+            dpr = float(dev.devicePixelRatioF()) if (dev is not None and hasattr(dev, "devicePixelRatioF")) else 1.0
+            scaled = self._resolve_scaled_logo_pixmap(
+                pm,
                 max(12, metrics.tile_width - 2),
                 max(10, metrics.tile_height - 2),
-                Qt.KeepAspectRatio,
-                Qt.SmoothTransformation,
+                dpr,
             )
-            px = tile_rect.x() + (tile_rect.width() - scaled.width()) // 2
-            py = tile_rect.y() + (tile_rect.height() - scaled.height()) // 2
+            logical_sz = scaled.deviceIndependentSize()
+            sw = int(round(logical_sz.width())) if logical_sz.width() > 0 else scaled.width()
+            sh = int(round(logical_sz.height())) if logical_sz.height() > 0 else scaled.height()
+            px = tile_rect.x() + (tile_rect.width() - sw) // 2
+            py = tile_rect.y() + (tile_rect.height() - sh) // 2
             painter.drawPixmap(px, py, scaled)
         else:
             monogram = re.sub(r"\s+", "", str(getattr(row.channel, "name", "") or ""))[:2].upper() or "TV"
