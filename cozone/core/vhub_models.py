@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import weakref
 import xml.etree.ElementTree as _ET
@@ -74,6 +75,37 @@ _MACCMS_XML_INSTALLED = False
 
 #: Tight per-mirror (connect, read) timeout so dead mirrors fail over rapidly.
 DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (4.0, 7.0)
+
+#: Expanded urllib3 HTTP/HTTPS connection pool sizing to prevent TLS thrashing across concurrent sources.
+VHUB_HTTP_POOL_CONNECTIONS: int = 96
+VHUB_HTTP_POOL_MAXSIZE: int = 96
+
+#: RFC 3490 / UTS #46 Unicode domain label separators folded to ASCII '.' before compliance/SSRF checks.
+_IDNA_DOT_TRANSLATION = str.maketrans(
+    {
+        "\u3002": ".",  # IDEOGRAPHIC FULL STOP '。'
+        "\uff0e": ".",  # FULLWIDTH FULL STOP '．'
+        "\uff61": ".",  # HALFWIDTH IDEOGRAPHIC FULL STOP '｡'
+    }
+)
+_FORBIDDEN_HOST_CHARS_RE = re.compile(r"[/\\?#@\[\]:\s%]")
+_PRIVATE_HOST_EXACT: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+_PRIVATE_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".arpa",
+    ".home.arpa",
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
 
 _DIRECT_MEDIA_EXTS: tuple[str, ...] = (
     ".m3u8",
@@ -142,11 +174,261 @@ def _host_matches_suffix(host: str, suffix: str) -> bool:
     return host == suf or host.endswith("." + suf)
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host == "localhost" or host.endswith(".localhost"):
+def _fold_nfkc_host_dots(raw_host: str) -> str:
+    """Apply NFKC compatibility folding and map RFC 3490 Unicode dots to ASCII '.'."""
+    text = str(raw_host or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    folded = unicodedata.normalize("NFKC", text).translate(_IDNA_DOT_TRANSLATION)
+    return folded.strip().rstrip(".").lower()
+
+
+def _is_noncanonical_numeric_ipv4(host: str) -> bool:
+    """Detect obfuscated numeric IPv4 literals (integer, hex, octal, short dotted forms)."""
+    if ":" in host or not host:
+        return False
+    labels = host.split(".")
+    if len(labels) > 4:
+        return False
+    numeric_labels = 0
+    for label in labels:
+        if not label:
+            return True
+        low = label.lower()
+        if low.startswith("0x"):
+            try:
+                int(low, 16)
+                numeric_labels += 1
+                continue
+            except ValueError:
+                return False
+        if low.isdigit():
+            numeric_labels += 1
+            continue
+        return False
+    if numeric_labels != len(labels):
+        return False
+    if len(labels) != 4:
         return True
+    for label in labels:
+        if label.lower().startswith("0x"):
+            return True
+        if len(label) > 1 and label.startswith("0"):
+            return True
+    return False
+
+
+def normalize_vhub_host(raw_host: str) -> str:
+    """Normalize a hostname via NFKC + Unicode dot folding + IDNA ASCII punycode.
+
+    Consistently canonicalizes IPv4/IPv6 literals, ASCII domains, Unicode IDNs,
+    fullwidth ASCII, ideographic/fullwidth dots (``。``/``．``/``｡``), ligatures,
+    invisible formatters, and ``xn--`` punycode labels before compliance/SSRF checks.
+    Raises :class:`ValueError` on invalid or non-canonical numeric IPv4 hostnames.
+    """
+    raw = str(raw_host or "").strip()
+    if not raw or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("URL 主机名无效")
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw or "%" in raw:
+        raise ValueError("URL 主机名无效")
+
+    folded = _fold_nfkc_host_dots(raw)
+    if not folded or "%" in folded or any(ord(ch) <= 32 or ord(ch) == 127 for ch in folded):
+        raise ValueError("URL 主机名无效")
+
+    if ":" in folded:
+        try:
+            addr = ipaddress.ip_address(folded)
+        except ValueError as exc:
+            raise ValueError("URL 主机名无效") from exc
+        return str(addr)
+
+    if folded.startswith(".") or ".." in folded or _FORBIDDEN_HOST_CHARS_RE.search(folded):
+        raise ValueError("URL 主机名无效")
+
+    try:
+        ascii_host = folded.encode("idna").decode("ascii").strip().rstrip(".").lower()
+    except UnicodeError as exc:
+        raise ValueError("URL 主机名无效") from exc
+
+    if (
+        not ascii_host
+        or len(ascii_host) > 253
+        or ascii_host.startswith(".")
+        or ".." in ascii_host
+        or _FORBIDDEN_HOST_CHARS_RE.search(ascii_host)
+    ):
+        raise ValueError("URL 主机名无效")
+
+    try:
+        ip_obj = ipaddress.ip_address(ascii_host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        return str(ip_obj)
+
+    if _is_noncanonical_numeric_ipv4(ascii_host):
+        raise ValueError("URL 主机名不允许非标准数字 IP")
+
+    return ascii_host
+
+
+def expand_vhub_host_variants(raw_host: str) -> tuple[str, ...]:
+    """Expand a hostname into raw, NFKC-folded, dot-normalized, IDNA-decoded Unicode,
+    punycode-decoded, and IDNA ASCII punycode forms for compliance/blocklist matching.
+    """
+    raw = str(raw_host or "").strip()
+    if not raw:
+        return ()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    raw_low = raw.rstrip(".").lower()
+    if not raw_low:
+        return ()
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        cleaned = str(val or "").strip().rstrip(".").lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+        folded_dots = _fold_nfkc_host_dots(cleaned)
+        if folded_dots and folded_dots not in seen:
+            seen.add(folded_dots)
+            out.append(folded_dots)
+
+    _add(raw_low)
+
+    nfkc_folded = _fold_nfkc_host_dots(raw_low)
+    _add(nfkc_folded)
+
+    ascii_idna = ""
+    if nfkc_folded and ":" not in nfkc_folded:
+        try:
+            ascii_idna = nfkc_folded.encode("idna").decode("ascii").strip().rstrip(".").lower()
+            _add(ascii_idna)
+        except UnicodeError:
+            pass
+
+    for candidate in (raw_low, nfkc_folded, ascii_idna):
+        if not candidate or ":" in candidate:
+            continue
+        try:
+            decoded_full = candidate.encode("ascii").decode("idna").lower()
+            _add(decoded_full)
+        except UnicodeError:
+            pass
+
+    for source in (nfkc_folded, ascii_idna):
+        if not source or ":" in source or "xn--" not in source:
+            continue
+        decoded_labels: list[str] = []
+        any_decoded = False
+        for label in source.split("."):
+            if label.startswith("xn--"):
+                dec_lbl = ""
+                try:
+                    dec_lbl = label.encode("ascii").decode("idna").lower()
+                except UnicodeError:
+                    try:
+                        dec_lbl = label[4:].encode("ascii").decode("punycode").lower()
+                    except UnicodeError:
+                        dec_lbl = ""
+                if dec_lbl:
+                    decoded_labels.append(dec_lbl)
+                    any_decoded = True
+                    continue
+            decoded_labels.append(label)
+        if any_decoded:
+            joined = ".".join(decoded_labels)
+            _add(joined)
+            joined_nfkc = _fold_nfkc_host_dots(joined)
+            if joined_nfkc and ":" not in joined_nfkc:
+                try:
+                    _add(joined_nfkc.encode("idna").decode("ascii").lower())
+                except UnicodeError:
+                    pass
+
+    return tuple(out)
+
+
+_normalize_compliance_host_candidates = expand_vhub_host_variants
+
+
+def check_vhub_host_compliance(raw_host: str) -> str:
+    """Return a non-empty rejection reason if ``raw_host`` (raw or IDNA/NFKC/punycode form)
+    matches any forbidden host suffix, forbidden site token, or forbidden compliance keyword.
+    """
+    variants = expand_vhub_host_variants(raw_host)
+    if not variants:
+        return ""
+    display_host = variants[0]
+    for cand in variants:
+        for suffix in FORBIDDEN_HOST_SUFFIXES:
+            if _host_matches_suffix(cand, suffix):
+                return f"合规策略禁止访问该域名：{display_host}"
+        for token in FORBIDDEN_SITE_TOKENS:
+            if token and token in cand:
+                return f"合规策略禁止访问该站点：{display_host}"
+        if _FORBIDDEN_TEXT_RE.search(cand):
+            return f"合规策略禁止访问该站点：{display_host}"
+    return ""
+
+
+def _is_non_public_ip_literal(host: str) -> bool:
     try:
         addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 6:
+        if (
+            addr.is_site_local
+            or addr.sixtofour is not None
+            or addr.teredo is not None
+            or addr in _NAT64_WELL_KNOWN_NET
+        ):
+            return True
+    return bool(
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
+def _is_private_or_internal_host(host: str) -> bool:
+    clean = _fold_nfkc_host_dots(host)
+    if not clean:
+        return False
+    if clean in _PRIVATE_HOST_EXACT or clean.endswith(_PRIVATE_HOST_SUFFIXES):
+        return True
+    if _is_noncanonical_numeric_ipv4(clean):
+        return True
+    return _is_non_public_ip_literal(clean)
+
+
+def _is_loopback_host(host: str) -> bool:
+    try:
+        norm = normalize_vhub_host(host)
+    except ValueError:
+        norm = _fold_nfkc_host_dots(host)
+    if not norm:
+        return False
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(norm)
     except ValueError:
         return False
     if addr.version == 6 and addr.ipv4_mapped is not None:
@@ -160,15 +442,17 @@ def validate_vhub_url(
     allow_loopback_for_tests: bool = False,
     resolve_dns: bool = False,
 ) -> str:
-    """Validate a vhub URL against compliance rules and SSRF public-address checks.
+    """Validate a vhub URL against NFKC/IDNA compliance rules and SSRF public-address checks.
 
+    Normalizes Unicode/fullwidth/dot/punycode host variants via NFKC + IDNA ASCII before checks.
     Rejects:
       * non-HTTP(S) schemes, control characters, backslashes, or embedded credentials;
-      * forbidden domains (Instagram, ``.onion``) and forbidden site tokens
-        (``lclf``, ``cg51``, ``cgw``, ``hjsq``, ``qysq``, ``51cg``, ``haijiao``);
-      * private, reserved, link-local, multicast, and loopback addresses via
-        :func:`cozone.core.live_catalog.validate_public_http_url` (unless
-        ``allow_loopback_for_tests=True`` for loopback test servers only).
+      * forbidden domains (Instagram, ``.onion``), forbidden site tokens
+        (``lclf``, ``cg51``, ``cgw``, ``hjsq``, ``qysq``, ``51cg``, ``haijiao``),
+        and forbidden compliance keywords across raw, NFKC, and IDNA/punycode variants;
+      * private, reserved, link-local, multicast, non-canonical numeric IPv4, and
+        loopback addresses via :func:`cozone.core.live_catalog.validate_public_http_url`
+        (unless ``allow_loopback_for_tests=True`` for loopback test servers only).
     """
     text = str(url or "").strip()
     if not text or len(text) > 8192 or "\\" in text:
@@ -190,24 +474,36 @@ def validate_vhub_url(
     if port == 0:
         raise ValueError("URL 端口无效")
 
-    canonical_host = host.rstrip(".").lower()
-    if not canonical_host or "%" in canonical_host or len(canonical_host) > 253:
-        raise ValueError("URL 主机名无效")
+    # Run NFKC/IDNA/punycode compliance checks across all host variants before canonicalization
+    # so crafted non-roundtrip punycode / fullwidth homoglyphs always fail with compliance reason.
+    compliance_reason = check_vhub_host_compliance(host)
+    if compliance_reason:
+        raise ValueError(compliance_reason)
 
-    for suffix in FORBIDDEN_HOST_SUFFIXES:
-        if _host_matches_suffix(canonical_host, suffix):
-            raise ValueError(f"合规策略禁止访问该域名：{canonical_host}")
+    canonical_host = normalize_vhub_host(host)
+    canonical_reason = check_vhub_host_compliance(canonical_host)
+    if canonical_reason:
+        raise ValueError(canonical_reason)
 
-    for token in FORBIDDEN_SITE_TOKENS:
-        if token in canonical_host:
-            raise ValueError(f"合规策略禁止访问该站点：{canonical_host}")
+    netloc_host = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+    canonical_netloc = f"{netloc_host}:{port}" if port is not None else netloc_host
+    needs_rewrite = (host != canonical_host) or (parsed.netloc.lower() != canonical_netloc)
+    canonical_url = (
+        urlunsplit((scheme, canonical_netloc, parsed.path, parsed.query, parsed.fragment))
+        if needs_rewrite
+        else text
+    )
 
     if allow_loopback_for_tests and _is_loopback_host(canonical_host):
         _ensure_maccms_adapter_xml_compatible()
-        return text
+        return canonical_url
+
+    for cand in expand_vhub_host_variants(host) + (canonical_host,):
+        if _is_private_or_internal_host(cand):
+            raise ValueError("URL 不是公开地址")
 
     try:
-        validated = validate_public_http_url(text, resolve_dns=resolve_dns)
+        validated = validate_public_http_url(canonical_url, resolve_dns=resolve_dns)
     except PublicHTTPURLError as exc:
         raise ValueError(str(exc)) from exc
     _ensure_maccms_adapter_xml_compatible()
@@ -526,7 +822,7 @@ def _ensure_maccms_adapter_xml_compatible() -> bool:
 
 def is_compliant_vhub_text(text: str, *, is_category: bool = False) -> bool:
     """Return False if ``text`` contains forbidden compliance tokens or non-video category labels."""
-    raw = str(text or "").strip()
+    raw = unicodedata.normalize("NFKC", str(text or "")).strip()
     if not raw:
         return True
     if _FORBIDDEN_TEXT_RE.search(raw):
@@ -606,8 +902,42 @@ def get_vhub_proxy_url() -> str:
         return ""
 
 
+def ensure_vhub_session_pool(
+    sess: Any,
+    *,
+    pool_connections: int = VHUB_HTTP_POOL_CONNECTIONS,
+    pool_maxsize: int = VHUB_HTTP_POOL_MAXSIZE,
+) -> Any:
+    """Ensure a ``requests.Session`` mounts ``HTTPAdapter(pool_connections=96, pool_maxsize=96)``."""
+    if sess is None or not callable(getattr(sess, "mount", None)):
+        return sess
+    min_conn = max(1, int(pool_connections))
+    min_max = max(1, int(pool_maxsize))
+    from requests.adapters import HTTPAdapter
+
+    get_ad = getattr(sess, "get_adapter", None)
+    for prefix, sample_url in (("http://", "http://example.invalid"), ("https://", "https://example.invalid")):
+        cur = None
+        if callable(get_ad):
+            try:
+                cur = get_ad(sample_url)
+            except (KeyError, ValueError, RuntimeError):
+                cur = None
+        cur_conn = int(getattr(cur, "_pool_connections", 0) or 0)
+        cur_max = int(getattr(cur, "_pool_maxsize", 0) or 0)
+        if cur is None or cur_conn < min_conn or cur_max < min_max:
+            adapter = HTTPAdapter(pool_connections=min_conn, pool_maxsize=min_max)
+            sess.mount(prefix, adapter)
+            if cur is not None and callable(getattr(cur, "close", None)):
+                try:
+                    cur.close()
+                except OSError:
+                    pass
+    return sess
+
+
 def get_vhub_http_session() -> Any:
-    """Return a shared thread-local keep-alive ``requests.Session`` (pool size 24), with bounded lifecycle cleanup."""
+    """Return a shared thread-local keep-alive ``requests.Session`` (pool size 96), with bounded lifecycle cleanup."""
     sess = getattr(_HTTP_TLS, "session", None)
     if sess is not None and not getattr(sess, "_vhub_closed", False):
         return sess
@@ -616,9 +946,16 @@ def get_vhub_http_session() -> Any:
 
     sess = requests.Session()
     sess.trust_env = False
-    adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
-    sess.mount("http://", adapter)
-    sess.mount("https://", adapter)
+    http_adapter = HTTPAdapter(
+        pool_connections=VHUB_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=VHUB_HTTP_POOL_MAXSIZE,
+    )
+    https_adapter = HTTPAdapter(
+        pool_connections=VHUB_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=VHUB_HTTP_POOL_MAXSIZE,
+    )
+    sess.mount("http://", http_adapter)
+    sess.mount("https://", https_adapter)
     _HTTP_TLS.session = sess
 
     cur_thread = threading.current_thread()
@@ -686,7 +1023,11 @@ def vhub_http_get(
     import requests
 
     sess = get_vhub_http_session()
-    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    raw_host = urlsplit(url).hostname or ""
+    try:
+        host = normalize_vhub_host(raw_host) if raw_host else ""
+    except ValueError:
+        host = _fold_nfkc_host_dots(raw_host)
     proxy = "" if (host and _is_loopback_host(host)) else get_vhub_proxy_url()
     req_kwargs: dict[str, Any] = {
         "headers": headers,
@@ -1267,6 +1608,8 @@ __all__ = [
     "DEFAULT_HTTP_TIMEOUT",
     "FORBIDDEN_HOST_SUFFIXES",
     "FORBIDDEN_SITE_TOKENS",
+    "VHUB_HTTP_POOL_CONNECTIONS",
+    "VHUB_HTTP_POOL_MAXSIZE",
     "VhubCatalogPage",
     "VhubCategory",
     "VhubChallengeError",
@@ -1275,7 +1618,11 @@ __all__ = [
     "VhubStreamResult",
     "VhubSubtitleTrack",
     "VhubVideoItem",
+    "check_vhub_host_compliance",
+    "close_all_vhub_http_sessions",
     "detect_challenge_kind",
+    "ensure_vhub_session_pool",
+    "expand_vhub_host_variants",
     "extract_av_code",
     "filter_compliant_catalog_page",
     "get_vhub_http_session",
@@ -1286,6 +1633,7 @@ __all__ = [
     "is_maccms_endpoint",
     "is_maccms_xml_text",
     "normalize_relative_url",
+    "normalize_vhub_host",
     "parse_maccms_payload_dict",
     "parse_maccms_xml_payload",
     "validate_vhub_url",
