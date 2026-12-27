@@ -1945,13 +1945,49 @@ class StudioLibraryDelegate(QStyledItemDelegate):
         self._theme_cache_key: tuple[str, str] | None = None
         self._theme_palette: _LibraryThemePalette | None = None
         self._platform_brush_cache: dict[tuple[str, str, str], QBrush] = {}
+        self._font_metrics_cache: dict[tuple[str, str], dict[str, tuple[QFont, QFontMetrics]]] = {}
         _bind_theme_changed(self, "apply_theme")
 
     def invalidate_theme_cache(self) -> None:
-        """Clear cached theme palette and platform accent brushes."""
+        """Clear cached theme palette, platform accent brushes, and derived font/metrics cache."""
         self._theme_cache_key = None
         self._theme_palette = None
         self._platform_brush_cache.clear()
+        self._font_metrics_cache.clear()
+
+    def _font_bundle(
+        self,
+        base_font: QFont,
+        theme_name: str,
+    ) -> dict[str, tuple[QFont, QFontMetrics]]:
+        cache_key = (base_font.key(), theme_name)
+        bundle = self._font_metrics_cache.get(cache_key)
+        if bundle is not None:
+            return bundle
+        if len(self._font_metrics_cache) >= 16:
+            self._font_metrics_cache.clear()
+        base = QFont(base_font)
+        demi = QFont(base_font)
+        demi.setWeight(QFont.DemiBold)
+        bold = QFont(base_font)
+        bold.setBold(True)
+        new_badge = QFont(base_font)
+        new_badge.setBold(True)
+        new_badge.setPointSizeF(8.0)
+        mono_list = mono_font(8.3)
+        mono_grid = mono_font(8.2)
+        mono_pill = mono_font(7.6, bold=True)
+        bundle = {
+            "base": (base, QFontMetrics(base)),
+            "demi": (demi, QFontMetrics(demi)),
+            "bold": (bold, QFontMetrics(bold)),
+            "new_badge": (new_badge, QFontMetrics(new_badge)),
+            "mono_list": (mono_list, QFontMetrics(mono_list)),
+            "mono_grid": (mono_grid, QFontMetrics(mono_grid)),
+            "mono_pill": (mono_pill, QFontMetrics(mono_pill)),
+        }
+        self._font_metrics_cache[cache_key] = bundle
+        return bundle
 
     def apply_theme(self) -> None:
         """Invalidate theme cache on theme/accent switch and schedule a clean repaint."""
@@ -2072,7 +2108,14 @@ class StudioLibraryDelegate(QStyledItemDelegate):
         file_exists = index.data(_ROLE_FILE_EXISTS)
         plat = str(r.get("platform") or "")
         accent_brush = self._platform_brush(plat, pal)
-        fm = QFontMetrics(option.font)
+        fonts = self._font_bundle(option.font, pal.theme_name)
+        base_f, fm = fonts["base"]
+        tf, tf_fm = fonts["demi"]
+        bold_f, _bold_fm = fonts["bold"]
+        nf, _nf_fm = fonts["new_badge"]
+        mono_list_f, _mono_list_fm = fonts["mono_list"]
+        mono_grid_f, _mono_grid_fm = fonts["mono_grid"]
+        mb_f, mb_fm = fonts["mono_pill"]
         dpr = float(option.widget.devicePixelRatioF()) if option.widget is not None else 1.0
 
         if self._view_mode == "list":
@@ -2098,8 +2141,6 @@ class StudioLibraryDelegate(QStyledItemDelegate):
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(tx, card.top() + 13, 8, 8)
 
-            tf = QFont(option.font)
-            tf.setWeight(QFont.DemiBold)
             painter.setFont(tf)
             painter.setPen(pal.text)
             author = author_label(r) or r.get("work_id") or "未命名"
@@ -2108,10 +2149,10 @@ class StudioLibraryDelegate(QStyledItemDelegate):
             painter.drawText(
                 QRect(tx + 14, card.top() + 7, tw - 14, 20),
                 Qt.AlignVCenter | Qt.AlignLeft,
-                QFontMetrics(tf).elidedText(headline, Qt.ElideRight, tw - 14),
+                tf_fm.elidedText(headline, Qt.ElideRight, tw - 14),
             )
 
-            painter.setFont(mono_font(8.3))
+            painter.setFont(mono_list_f)
             painter.setPen(pal.muted)
             sub_txt = f"{_label_platform(plat)} · {r.get('n_files', 0)} 文件 · {fmt_bytes(int(r.get('size') or 0))}"
             if file_exists is False:
@@ -2174,9 +2215,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
                 painter.drawRoundedRect(QRectF(img_rect.adjusted(18, 28, -18, -36)), 8, 8)
             badge_txt = type_badge(r) or (_label_platform(plat)[:4] or "MEDIA")
             painter.setPen(pal.placeholder_fg)
-            f = QFont(option.font)
-            f.setBold(True)
-            painter.setFont(f)
+            painter.setFont(bold_f)
             painter.drawText(img_rect, Qt.AlignCenter, badge_txt)
         painter.restore()
 
@@ -2184,8 +2223,6 @@ class StudioLibraryDelegate(QStyledItemDelegate):
         m_badge = _format_media_badge(r)
         mb_w = 0
         if m_badge:
-            mb_f = mono_font(7.6, bold=True)
-            mb_fm = QFontMetrics(mb_f)
             max_mb_w = max(36, img_rect.width() - 16)
             mb_w = min(max_mb_w, max(32, mb_fm.horizontalAdvance(m_badge) + 12))
             mb_r = QRect(img_rect.right() - mb_w - 6, img_rect.bottom() - 24, mb_w, 18)
@@ -2199,9 +2236,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
         # Bottom-left missing-file indicator (pure cached state, zero sync os.path.exists during paint)
         if file_exists is False:
             miss_txt = "文件缺失"
-            miss_f = mono_font(7.6, bold=True)
-            miss_fm = QFontMetrics(miss_f)
-            miss_w = min(max(44, img_rect.width() - 16), max(48, miss_fm.horizontalAdvance(miss_txt) + 12))
+            miss_w = min(max(44, img_rect.width() - 16), max(48, mb_fm.horizontalAdvance(miss_txt) + 12))
             miss_x = img_rect.left() + (40 if hovered else 6)
             miss_r = QRect(miss_x, img_rect.bottom() - 24, miss_w, 18)
             if not m_badge or miss_r.right() + 4 < (img_rect.right() - mb_w - 6):
@@ -2209,7 +2244,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
                 painter.setBrush(pal.badge_brush)
                 painter.drawRoundedRect(QRectF(miss_r), 6, 6)
                 painter.setPen(pal.badge_fg)
-                painter.setFont(miss_f)
+                painter.setFont(mb_f)
                 painter.drawText(miss_r, Qt.AlignCenter, miss_txt)
 
         # Top-left vector star pill
@@ -2243,9 +2278,6 @@ class StudioLibraryDelegate(QStyledItemDelegate):
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(QRectF(nrect), 8, 8)
             painter.setPen(pal.new_fg)
-            nf = QFont(option.font)
-            nf.setBold(True)
-            nf.setPointSizeF(8.0)
             painter.setFont(nf)
             painter.drawText(nrect, Qt.AlignCenter, "新")
         if show_chk:
@@ -2264,14 +2296,12 @@ class StudioLibraryDelegate(QStyledItemDelegate):
         painter.drawEllipse(meta.left(), meta.top() + 4, 8, 8)
 
         painter.setPen(pal.text)
-        tf = QFont(option.font)
-        tf.setWeight(QFont.DemiBold)
         painter.setFont(tf)
         author = author_label(r) or r.get("work_id") or "未命名"
         title_r = QRect(meta.left() + 14, meta.top(), meta.width() - 14, 20)
         painter.drawText(title_r, Qt.AlignLeft | Qt.AlignVCenter, fm.elidedText(author, Qt.ElideRight, title_r.width()))
 
-        painter.setFont(mono_font(8.2))
+        painter.setFont(mono_grid_f)
         painter.setPen(pal.muted)
         sub_txt = f"{_label_platform(plat)} · {r.get('n_files', 0)} 文件 · {fmt_bytes(int(r.get('size') or 0))}"
         sub_r = QRect(meta.left(), meta.top() + 23, meta.width(), 18)
@@ -2279,7 +2309,7 @@ class StudioLibraryDelegate(QStyledItemDelegate):
 
         tags = tag_list(r)
         if tags:
-            painter.setFont(option.font)
+            painter.setFont(base_f)
             painter.setPen(pal.tag_fg)
             tag_line = " ".join(f"#{t}" for t in tags[:3])
             tr = QRect(meta.left(), meta.top() + 42, meta.width(), 16)

@@ -327,7 +327,9 @@ class CinemaHubPage(QWidget):
         self._base_dir = base_dir
         self._source_store = CinemaSourceStore(base_dir)
         self._store = CinemaStore(base_dir)
-        warm_rating_cache(self._store)
+        self._startup_store_warmed = False
+        self._watchlist_keys_loaded = False
+        self._needs_viewport_repaint_on_show = False
         self._sources: list[CinemaSource] = self._source_store.load()
         self._current_section = "cinema_discover"
         self._current_vertical = "curated"
@@ -457,8 +459,6 @@ class CinemaHubPage(QWidget):
         self._ep_filter_timer.timeout.connect(self._apply_ep_filter_debounced)
 
         self._sync_source_combo()
-        self._watchlist_keys_cache = {e.item_key for e in self._store.list_watchlist()}
-        self._refresh_continue_bar()
         _bind_theme_changed(self, "_on_theme_changed")
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self._watchlist_check_timer.start()
@@ -701,16 +701,42 @@ class CinemaHubPage(QWidget):
         except RuntimeError:
             pass
 
-    def _on_deferred_initial_load(self) -> None:
+    def _ensure_startup_store_warmed(self, *, refresh_continue: bool = True) -> None:
+        if self._shut:
+            return
+        if not self._startup_store_warmed:
+            self._startup_store_warmed = True
+            try:
+                warm_rating_cache(self._store)
+            except Exception as exc:
+                _log.debug("warm_rating_cache skipped: %s", exc)
+        if not self._watchlist_keys_loaded:
+            self._watchlist_keys_loaded = True
+            try:
+                self._watchlist_keys_cache = {e.item_key for e in self._store.list_watchlist()}
+            except Exception as exc:
+                _log.debug("list_watchlist startup load failed: %s", exc)
+        if refresh_continue:
+            self._refresh_continue_bar()
+
+    def _load_discover(self) -> None:
         if self._shut or self._current_section != "cinema_discover":
             return
-        if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_BT_LOOPBACK") == "1") and os.environ.get("OG_CINEMA_AUTO_LOAD") != "1":
-            return
+        self._ensure_startup_store_warmed(refresh_continue=True)
+        self._loaded_once = True
         if not self._raw_discover_items and not self._current_keyword:
             if self._current_vertical == "curated":
                 self._load_curated_vertical("curated")
             else:
                 self._reload_catalog()
+
+    def _on_deferred_initial_load(self) -> None:
+        if self._shut or self._current_section != "cinema_discover":
+            return
+        self._ensure_startup_store_warmed(refresh_continue=True)
+        if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_BT_LOOPBACK") == "1") and os.environ.get("OG_CINEMA_AUTO_LOAD") != "1":
+            return
+        self._load_discover()
 
     # ------------------------------------------------------------------ UI Builders
     def _build_discover_view(self) -> None:
@@ -1668,9 +1694,9 @@ class CinemaHubPage(QWidget):
             if (not in_pytest and self._cur_item is not None) or self.isVisible():
                 self.show_player_window(activate=not in_pytest)
         elif section == "cinema_discover":
-            self._refresh_continue_bar()
-            if not self._loaded_once:
-                self._loaded_once = True
+            if self._startup_store_warmed:
+                self._refresh_continue_bar()
+            if not self._loaded_once and not self._init_load_timer.isActive():
                 self._init_load_timer.start()
         elif section == "cinema_watchlist":
             self._refresh_watchlist_views()
@@ -1684,6 +1710,28 @@ class CinemaHubPage(QWidget):
         self.search_edit.setText(kw)
         if kw:
             self._on_search_submitted()
+
+    def _pause_on_media_focus_preempted(self) -> None:
+        """Pause cinema playback on external media-focus preemption without exiting fullscreen."""
+        if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False):
+            return
+        player = self.__dict__.get("player")
+        if player is None:
+            return
+        self._play_gen += 1
+        self._cancel_playback_workers()
+        self._disarm_player_timers()
+        try:
+            pause_fn = getattr(player, "pause_if_playing", None)
+            if callable(pause_fn):
+                pause_fn()
+            elif player.is_playing():
+                player.toggle_play()
+            rel_fn = getattr(player, "release_idle_memory", None)
+            if callable(rel_fn):
+                rel_fn()
+        except RuntimeError:
+            pass
 
     def pause_if_playing(self, *, force: bool = False) -> None:
         if getattr(self, "_shut", False) or not getattr(self, "_watch_built", False):
@@ -1796,7 +1844,7 @@ class CinemaHubPage(QWidget):
 
     def _claim_cinema_focus(self) -> None:
         if not getattr(self, "_shut", False):
-            claim_media_focus("cinema", self.pause_if_playing)
+            claim_media_focus("cinema", self._pause_on_media_focus_preempted)
             self._register_cinema_media_actions()
 
     def _on_cinema_playback_started(self) -> None:
@@ -1991,6 +2039,8 @@ class CinemaHubPage(QWidget):
         self._reload_catalog()
 
     def _lookup_item_rating(self, item: CinemaItem) -> str:
+        if not self._startup_store_warmed:
+            self._ensure_startup_store_warmed(refresh_continue=False)
         cache_key = (item.title, item.remarks)
         cached = self._rating_mem_cache.get(cache_key)
         if cached is not None:
@@ -2607,6 +2657,8 @@ class CinemaHubPage(QWidget):
         menu = QMenu(self)
         try:
             menu.addAction("播放").triggered.connect(lambda _c=False, item=it: self.open_item(item, auto_play=True))
+            if not self._watchlist_keys_loaded:
+                self._ensure_startup_store_warmed(refresh_continue=False)
             in_wl = it.key in self._watchlist_keys_cache
             menu.addAction("移出追剧单" if in_wl else "加入追剧单").triggered.connect(
                 lambda _c=False, item=it: self._toggle_item_watchlist(item)
@@ -5665,6 +5717,7 @@ class CinemaHubPage(QWidget):
 
     def _refresh_watchlist_views(self, *, refresh_continue_bar: bool = True) -> None:
         entries = self._store.list_watchlist()
+        self._watchlist_keys_loaded = True
         self._watchlist_keys_cache = {e.item_key for e in entries}
         if not getattr(self, "_watchlist_built", False):
             self._watchlist_view_dirty = True
@@ -5985,6 +6038,12 @@ class CinemaHubPage(QWidget):
                 pass
 
     def _stop_timers(self) -> None:
+        if (
+            self._pending_poster_urls
+            or self._pending_item_keys
+            or self._pending_grid_full_repaint
+        ):
+            self._needs_viewport_repaint_on_show = True
         self._pending_poster_urls.clear()
         self._pending_item_keys.clear()
         self._pending_grid_full_repaint = False
@@ -6007,6 +6066,20 @@ class CinemaHubPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if not getattr(self, "_shut", False):
+            if getattr(self, "_needs_viewport_repaint_on_show", False):
+                self._needs_viewport_repaint_on_show = False
+                gv = self.__dict__.get("grid_view") or getattr(self, "grid_list", None)
+                if gv is not None and _qt_valid(gv):
+                    vp = gv.viewport() if hasattr(gv, "viewport") else None
+                    if vp is not None and _qt_valid(vp):
+                        vp.update()
+            if (
+                not self._loaded_once
+                and self._current_section == "cinema_discover"
+                and not self._init_load_timer.isActive()
+            ):
+                self._on_deferred_initial_load()
         hb = self.__dict__.get("hero_banner")
         if hb is not None and _qt_valid(hb):
             sync_fn = getattr(hb, "_sync_auto_timer", None)

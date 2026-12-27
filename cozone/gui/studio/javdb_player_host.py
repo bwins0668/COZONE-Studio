@@ -786,6 +786,7 @@ class JavdbPlayerHost(QFrame):
         self._verified_emitted: bool = False
         self._hooked_mp: object | None = None
         self._hooked_sink: object | None = None
+        self._hooked_transform: object | None = None
 
         self._expanded: bool = False
         self._in_fullscreen: bool = False
@@ -1418,11 +1419,55 @@ class JavdbPlayerHost(QFrame):
         super().closeEvent(event)
 
     def _on_generation_changed(self, _generation: int) -> None:
+        if self._shut:
+            return
         if self.player._mp is not None:
             self._attach_media_player_hooks(self.player._mp)
 
+    def _detach_sink_hook(self) -> None:
+        sink = self._hooked_sink
+        self._hooked_sink = None
+        if sink is not None:
+            sig = getattr(sink, "videoFrameChanged", None)
+            if sig is not None:
+                try:
+                    sig.disconnect(self._on_video_frame_changed)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _detach_transform_hook(self) -> None:
+        ft = self._hooked_transform
+        self._hooked_transform = None
+        if ft is not None:
+            sig = getattr(ft, "transform_changed", None)
+            if sig is not None:
+                try:
+                    sig.disconnect(self._on_frame_transform_changed)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _sync_video_sink_hook(self) -> None:
+        sink = self.player.video_sink() if hasattr(self.player, "video_sink") else None
+        if sink is not self._hooked_sink:
+            self._detach_sink_hook()
+            if sink is not None and hasattr(sink, "videoFrameChanged"):
+                try:
+                    sink.videoFrameChanged.connect(self._on_video_frame_changed)
+                    self._hooked_sink = sink
+                except (RuntimeError, TypeError, AttributeError):
+                    self._hooked_sink = None
+
+    def _on_frame_transform_changed(self, _rotation: int = 0, _mirrored: bool = False) -> None:
+        if self._shut:
+            return
+        mp = getattr(self.player, "_mp", None)
+        if mp is not None:
+            self._attach_media_player_hooks(mp)
+        else:
+            self._sync_video_sink_hook()
+
     def _attach_media_player_hooks(self, mp: object | None) -> None:
-        if mp is None:
+        if self._shut or mp is None:
             return
         if self._standalone:
             vp = getattr(self.player, "_portal_viewport", None) or getattr(self.player, "_video_viewport", None)
@@ -1442,16 +1487,20 @@ class JavdbPlayerHost(QFrame):
                 if hasattr(mp, "hasVideoChanged"):
                     mp.hasVideoChanged.connect(self._on_mp_has_video_changed)
                 self._hooked_mp = mp
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError):
                 self._hooked_mp = None
 
-        sink = self.player.video_sink()
-        if sink is not None and sink is not self._hooked_sink and hasattr(sink, "videoFrameChanged"):
-            try:
-                sink.videoFrameChanged.connect(self._on_video_frame_changed)
-                self._hooked_sink = sink
-            except Exception:
-                self._hooked_sink = None
+        self._sync_video_sink_hook()
+
+        ft = getattr(self.player, "_frame_transform", None)
+        if ft is not self._hooked_transform:
+            self._detach_transform_hook()
+            if ft is not None and hasattr(ft, "transform_changed"):
+                try:
+                    ft.transform_changed.connect(self._on_frame_transform_changed)
+                    self._hooked_transform = ft
+                except (RuntimeError, TypeError, AttributeError):
+                    self._hooked_transform = None
 
     def _detach_media_player_hooks(self) -> None:
         mp = self._hooked_mp
@@ -1470,15 +1519,8 @@ class JavdbPlayerHost(QFrame):
                     except (RuntimeError, TypeError):
                         pass
 
-        sink = self._hooked_sink
-        self._hooked_sink = None
-        if sink is not None:
-            sig = getattr(sink, "videoFrameChanged", None)
-            if sig is not None:
-                try:
-                    sig.disconnect(self._on_video_frame_changed)
-                except (RuntimeError, TypeError):
-                    pass
+        self._detach_sink_hook()
+        self._detach_transform_hook()
 
     def _set_playing_status(self) -> None:
         if self._is_preview:

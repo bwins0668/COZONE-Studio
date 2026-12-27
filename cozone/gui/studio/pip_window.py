@@ -684,7 +684,15 @@ class MiniPiPWindow(QWidget):
             player = self._player
             mute_btn = getattr(player, "mute_btn", None) if _qt_valid(player) else None
             try:
-                muted = bool(mute_btn.isChecked()) if _qt_valid(mute_btn) else False
+                if _qt_valid(mute_btn):
+                    muted = bool(mute_btn.isChecked())
+                else:
+                    audio = (
+                        getattr(player, "_audio_out", None) or getattr(player, "_audio", None)
+                        if _qt_valid(player)
+                        else None
+                    )
+                    muted = bool(audio.isMuted()) if (_qt_valid(audio) and callable(getattr(audio, "isMuted", None))) else False
             except RuntimeError:
                 muted = False
         try:
@@ -716,7 +724,7 @@ class MiniPiPWindow(QWidget):
                     except RuntimeError:
                         target = None
                 if target is None:
-                    audio = getattr(player, "_audio", None)
+                    audio = getattr(player, "_audio_out", None) or getattr(player, "_audio", None)
                     if _qt_valid(audio) and callable(getattr(audio, "volume", None)):
                         try:
                             target = int(round(float(audio.volume()) * 100.0))
@@ -752,7 +760,7 @@ class MiniPiPWindow(QWidget):
                 elif callable(getattr(player, "set_volume", None)):
                     player.set_volume(vol)
                 else:
-                    audio = getattr(player, "_audio", None)
+                    audio = getattr(player, "_audio_out", None) or getattr(player, "_audio", None)
                     if _qt_valid(audio) and callable(getattr(audio, "setVolume", None)):
                         audio.setVolume(vol / 100.0)
         except RuntimeError:
@@ -974,9 +982,27 @@ class MiniPiPWindow(QWidget):
             self._title_sync_timer.start(0)
 
     def _on_mute(self) -> None:
-        if _qt_valid(self._player) and hasattr(self._player, "mute_btn") and _qt_valid(self._player.mute_btn):
-            self._player.mute_btn.toggle()
-            self._sync_mute_icon(bool(self._player.mute_btn.isChecked()))
+        player = self._player
+        if not _qt_valid(player):
+            return
+        mute_btn = getattr(player, "mute_btn", None)
+        if _qt_valid(mute_btn):
+            mute_btn.toggle()
+            self._sync_mute_icon(bool(mute_btn.isChecked()))
+            return
+        toggle_fn = getattr(player, "toggle_mute", None)
+        if callable(toggle_fn):
+            toggle_fn()
+            self._sync_mute_icon()
+            return
+        audio = getattr(player, "_audio_out", None) or getattr(player, "_audio", None)
+        if _qt_valid(audio) and callable(getattr(audio, "isMuted", None)) and callable(getattr(audio, "setMuted", None)):
+            try:
+                new_muted = not bool(audio.isMuted())
+                audio.setMuted(new_muted)
+                self._sync_mute_icon(new_muted)
+            except RuntimeError:
+                pass
 
     def _emit_restore(self) -> None:
         ws = self._owner_ws

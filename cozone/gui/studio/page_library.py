@@ -2964,6 +2964,23 @@ class LibraryPage(QWidget):
             _LOG.debug("PlaybackState comparison skipped: %s", exc)
         return str(state) in ("PlayingState", "PlaybackState.PlayingState")
 
+    @staticmethod
+    def _is_paused_state(state) -> bool:
+        name = str(getattr(state, "name", "") or "")
+        if name:
+            return name == "PausedState"
+        try:
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is not None:
+                qmp_cls, _ = mm
+                if state == qmp_cls.PlaybackState.PausedState:
+                    return True
+        except (ImportError, RuntimeError, AttributeError, TypeError) as exc:
+            _LOG.debug("PlaybackState comparison skipped: %s", exc)
+        return str(state) in ("PausedState", "PlaybackState.PausedState")
+
     def _unhook_lightbox_player(self) -> None:
         old_mp = self._hooked_mp or self._media_hooked_player
         self._hooked_mp = None
@@ -3061,11 +3078,22 @@ class LibraryPage(QWidget):
         if lb is not None and hasattr(lb, "_mute_btn"):
             lb._mute_btn.toggle()
 
+    def _media_pause(self) -> None:
+        self._pending_autoplay = False
+        self._flush_lightbox_playback()
+        lb = self.__dict__.get("lightbox")
+        mp = getattr(lb, "_mp", None) if (lb is not None and _qt_is_valid(lb)) else None
+        if mp is not None and _qt_is_valid(mp) and hasattr(mp, "pause"):
+            try:
+                mp.pause()
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox media pause skipped: %s", exc)
+
     def _library_media_actions(self) -> dict[str, Callable[[], object]]:
         return {
             "toggle_play": self._media_toggle_play,
             "play": self._media_play,
-            "pause": self.pause_lightbox_playback,
+            "pause": self._media_pause,
             "next": self._media_next,
             "previous": self._media_previous,
             "toggle_mute": self._media_toggle_mute,
@@ -3085,6 +3113,8 @@ class LibraryPage(QWidget):
     def _on_lightbox_playback_state_changed(self, state) -> None:
         if self._is_playing_state(state):
             self._claim_library_focus()
+        elif self._is_paused_state(state):
+            return
         else:
             release_media_focus("library")
 
