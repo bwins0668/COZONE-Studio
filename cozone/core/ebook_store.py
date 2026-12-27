@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -15,6 +17,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, TypeVar
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import weakref
 
 from . import settings as _settings
@@ -47,6 +50,133 @@ _SHARED_EBOOK_STORES: OrderedDict[str, EbookStore] = OrderedDict()
 
 _SQLITE_MAGIC = _sqlite_base.SQLITE_MAGIC
 _WS_RE = re.compile(r"\s+")
+_SAFE_PREF_TOKEN_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_WEB_SUPPORTED_CAPSULE_SCHEMAS: frozenset[int] = frozenset({1, 2, 3, 4})
+_WEB_FORBIDDEN_PROTO_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+_WEB_SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
+    "token",
+    "cookie",
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "session_key",
+    "api_key",
+    "apikey",
+    "private_key",
+    "authorization",
+    "bearer",
+    "ticket",
+)
+_WEB_SENSITIVE_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "pin",
+        "welfare_pin",
+        "x-cozone-pin",
+        "x_cozone_pin",
+        "headers",
+        "cookies",
+        "cookie",
+        "tokens",
+        "credentials",
+        "proxy_url",
+        "sites_proxy",
+        "sign",
+        "signature",
+        "sig",
+        "welfare",
+        "welfare_history",
+        "vhub",
+        "vhub_history",
+    }
+)
+_WEB_CREDENTIAL_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth",
+        "authorization",
+        "apikey",
+        "api_key",
+        "secret",
+        "password",
+        "passwd",
+        "cookie",
+        "session",
+        "ticket",
+        "credential",
+    }
+)
+_WEB_HIGHLIGHT_COLOR_MAP: dict[str, str] = {
+    "amber": "sand",
+    "yellow": "sand",
+    "gold": "sand",
+    "warm": "sand",
+    "sand": "sand",
+    "sage": "sage",
+    "green": "sage",
+    "mint": "sage",
+    "lavender": "lavender",
+    "slate": "lavender",
+    "purple": "lavender",
+    "violet": "lavender",
+    "blue": "lavender",
+    "clay": "clay",
+    "red": "clay",
+    "rose": "clay",
+    "coral": "clay",
+    "pink": "clay",
+}
+_WEB_PAPER_THEME_MAP: dict[str, str] = {
+    "obsidian": "obsidian",
+    "ink": "obsidian",
+    "ink-dark": "obsidian",
+    "ink_dark": "obsidian",
+    "dark": "obsidian",
+    "midnight": "midnight",
+    "slate": "midnight",
+    "paper": "paper",
+    "parchment": "paper",
+    "warm": "paper",
+    "warm_paper": "paper",
+    "alabaster": "alabaster",
+    "light": "alabaster",
+    "eye_green": "eye_green",
+    "eye-green": "eye_green",
+    "eyegreen": "eye_green",
+}
+_WEB_FONT_LABEL_MAP: dict[str, str] = {
+    "serif": "宋体",
+    "songti": "宋体",
+    "宋体": "宋体",
+    "kaiti": "楷体",
+    "楷体": "楷体",
+    "sans": "微软雅黑",
+    "system": "微软雅黑",
+    "mono": "微软雅黑",
+    "微软雅黑": "微软雅黑",
+}
+_WEB_READER_MODE_TO_TURN_STYLE: dict[str, str] = {
+    "curl": "curl",
+    "paged": "curl",
+    "page": "curl",
+    "slide": "slide",
+    "none": "none",
+}
+_WEB_LAYOUT_MODE_MAP: dict[str, str] = {
+    "dual": "dual",
+    "double": "dual",
+    "single": "single",
+    "scroll": "scroll",
+}
+_WEB_ALLOWED_PAGE_SPREADS: frozenset[str] = frozenset({"auto", "single", "double"})
+_WEB_ALLOWED_FONT_FAMILIES: frozenset[str] = frozenset({"sans", "serif", "mono", "kaiti", "songti", "system"})
+_WEB_ALLOWED_READER_MODES: frozenset[str] = frozenset({"curl", "slide", "paged", "page", "scroll", "none"})
 
 _norm_path_key = _sqlite_base.norm_db_path_key
 _db_init_lock = _sqlite_base.get_db_init_lock
@@ -74,8 +204,8 @@ def _close_all_ebook_stores() -> None:
         seen.add(ident)
         try:
             st.close()
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            _log.debug("atexit close ebook store skipped: %s", exc)
 
 
 atexit.register(_close_all_ebook_stores)
@@ -152,6 +282,235 @@ def _fallback_book_id(meta: BookMetadata) -> str:
         )
     )
     return hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+
+
+def _normalize_web_timestamp(raw: Any, *, default: float) -> float:
+    """Normalize COZONE-Web epoch timestamps (ms -> sec when >= 1e11) into float seconds."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            return default
+        return val / 1000.0 if val >= 1e11 else val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return default
+        try:
+            val = float(text)
+        except ValueError:
+            try:
+                val = float(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                return default
+        if not math.isfinite(val) or val <= 0.0:
+            return default
+        return val / 1000.0 if val >= 1e11 else val
+    return default
+
+
+def _assert_no_web_proto_pollution(root: Any) -> None:
+    """Reject prototype-pollution keys and excessive nesting in untrusted capsule dicts."""
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    seen: set[int] = set()
+    while stack:
+        node, depth = stack.pop()
+        if depth > 32:
+            raise ValueError("Web ebook capsule nesting depth exceeds safe limit")
+        if isinstance(node, Mapping):
+            nid = id(node)
+            if nid in seen:
+                raise ValueError("Web ebook capsule contains circular reference")
+            seen.add(nid)
+            for key, val in node.items():
+                ks = str(key)
+                if ks in _WEB_FORBIDDEN_PROTO_KEYS:
+                    raise ValueError(f"Prototype pollution key rejected: {ks}")
+                if isinstance(val, (Mapping, list, tuple)):
+                    stack.append((val, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            nid = id(node)
+            if nid in seen:
+                raise ValueError("Web ebook capsule contains circular reference")
+            seen.add(nid)
+            for item in node:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
+
+
+def _is_sensitive_web_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return True
+    if key in _WEB_FORBIDDEN_PROTO_KEYS or low in _WEB_SENSITIVE_EXACT_KEYS:
+        return True
+    if low.endswith("_pin") or low.startswith("welfare") or low.startswith("vhub"):
+        return True
+    return any(frag in low for frag in _WEB_SENSITIVE_KEY_FRAGMENTS)
+
+
+def _is_welfare_web_record(entry: Mapping[str, Any], fallback_id: str = "") -> bool:
+    if entry.get("is_welfare") is True or entry.get("welfare") is True:
+        return True
+    markers = (
+        entry.get("source"),
+        entry.get("source_id"),
+        entry.get("provider_id"),
+        entry.get("owner"),
+        entry.get("kind"),
+        entry.get("tab"),
+        entry.get("section"),
+        entry.get("book_id"),
+        entry.get("bookId"),
+        entry.get("id"),
+        fallback_id,
+    )
+    for marker in markers:
+        low = str(marker or "").strip().lower()
+        if not low:
+            continue
+        if (
+            low in ("welfare", "vhub")
+            or low.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+        ):
+            return True
+    return False
+
+
+def _clean_web_str(raw: Any, max_len: int = 512) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(float(raw)):
+            return ""
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return ""
+    if not text:
+        return ""
+    if len(text) > max_len:
+        return text[:max_len]
+    return text
+
+
+def _clean_web_nonneg_int(raw: Any, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return int(val)
+
+
+def _clean_web_float(raw: Any, default: float | None = None) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return val
+
+
+def _sanitize_web_url(raw: Any, *, unwrap_image_proxy: bool = False) -> str:
+    text = _clean_web_str(raw, max_len=2048)
+    if not text or _CONTROL_CHAR_RE.search(text):
+        return ""
+    cur = text
+    if unwrap_image_proxy:
+        for _ in range(3):
+            low = cur.lower()
+            is_rel_proxy = low.startswith("/api/proxy/image?")
+            is_abs_proxy = ("://") in low and "/api/proxy/image?" in low
+            if not (is_rel_proxy or is_abs_proxy):
+                break
+            try:
+                sp = urlsplit(cur)
+                if not sp.path.lower().endswith("/api/proxy/image"):
+                    break
+                inner = ""
+                for k, v in parse_qsl(sp.query, keep_blank_values=False):
+                    if k.lower() == "u" and v.strip():
+                        inner = unquote(v.strip())
+                        break
+                if not inner:
+                    return ""
+                cur = inner
+            except ValueError:
+                return ""
+    try:
+        parsed = urlsplit(cur)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    netloc = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    query_pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in _WEB_CREDENTIAL_QUERY_KEYS
+    ]
+    clean_query = urlencode(query_pairs, doseq=True)
+    return urlunsplit((scheme, netloc, parsed.path, clean_query, parsed.fragment))
+
+
+def _map_web_highlight_color(raw: Any) -> str:
+    key = _clean_web_str(raw, max_len=32).lower()
+    mapped = _WEB_HIGHLIGHT_COLOR_MAP.get(key, key)
+    return mapped if mapped in ANNOTATION_COLORS else "sand"
+
+
+def _parse_web_authors(raw: Mapping[str, Any]) -> list[str]:
+    raw_authors = raw.get("authors")
+    if isinstance(raw_authors, (list, tuple)):
+        return [
+            a
+            for a in (_clean_web_str(x, max_len=120) for x in raw_authors)
+            if a and a != "佚名"
+        ]
+    raw_json = raw.get("authors_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        parsed = _parse_json_str_list(raw_json)
+        if parsed:
+            return [a for a in parsed if a != "佚名"]
+    author_str = _clean_web_str(raw.get("author"), max_len=240)
+    if not author_str or author_str == "佚名":
+        return []
+    if "、" in author_str:
+        return [part.strip() for part in author_str.split("、") if part.strip() and part.strip() != "佚名"]
+    return [author_str]
+
+
+def _parse_web_tags(raw: Mapping[str, Any]) -> list[str]:
+    raw_tags = raw.get("tags")
+    if isinstance(raw_tags, (list, tuple)):
+        return [t for t in (_clean_web_str(x, max_len=64) for x in raw_tags) if t]
+    raw_json = raw.get("tags_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        return _parse_json_str_list(raw_json)
+    return []
+
+
+def _deterministic_web_entry_id(prefix: str, *parts: Any) -> str:
+    raw = "\x1f".join(str(p or "") for p in parts)
+    digest = hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+    return f"{prefix}_{digest}"
 
 
 _JOINED_BOOKS_SELECT = """
@@ -1815,6 +2174,952 @@ class EbookStore:
         )
         return str(row["value"]) if row is not None else default
 
+    # ------------------------------------------------------------------ COZONE-Web Schema v3 capsule importer
+
+    @staticmethod
+    def _prepare_web_prefs(raw_prefs: Any) -> dict[str, str]:
+        if not isinstance(raw_prefs, Mapping):
+            return {}
+        out: dict[str, str] = {}
+        handled_keys: set[str] = set()
+
+        # paperTheme / paper_theme -> paper_theme
+        for k in ("paperTheme", "paper_theme"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                raw_theme = _clean_web_str(raw_prefs[k], max_len=32).lower()
+                if raw_theme:
+                    mapped_theme = _WEB_PAPER_THEME_MAP.get(raw_theme)
+                    if mapped_theme:
+                        out["paper_theme"] = mapped_theme
+                    elif _SAFE_PREF_TOKEN_RE.match(raw_theme):
+                        out["paper_theme"] = raw_theme
+
+        # fontSize / font_size / reader_font_px -> reader_font_px + font_size
+        font_sz_val: int | None = None
+        for k in ("reader_font_px", "fontSize", "font_size"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                f_num = _clean_web_float(raw_prefs[k])
+                if f_num is not None:
+                    font_sz_val = max(12, min(36, int(round(f_num))))
+        if font_sz_val is not None:
+            out["reader_font_px"] = str(max(12, min(30, font_sz_val)))
+            out["font_size"] = str(font_sz_val)
+
+        # lineHeight / line_height -> line_height
+        for k in ("lineHeight", "line_height"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                lh = _clean_web_float(raw_prefs[k])
+                if lh is not None:
+                    clamped_lh = round(max(1.2, min(2.8, lh)), 2)
+                    out["line_height"] = f"{clamped_lh:.2f}".rstrip("0").rstrip(".")
+
+        # maxWidth / max_width -> max_width
+        for k in ("maxWidth", "max_width"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                mw = _clean_web_float(raw_prefs[k])
+                if mw is not None:
+                    out["max_width"] = str(max(480, min(1200, int(round(mw)))))
+
+        # fontFamily / font_family -> font_family + reader_font_label
+        for k in ("fontFamily", "font_family"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                ff = _clean_web_str(raw_prefs[k], max_len=32).lower()
+                if ff:
+                    if ff in _WEB_ALLOWED_FONT_FAMILIES or _SAFE_PREF_TOKEN_RE.match(ff):
+                        out["font_family"] = ff
+                    mapped_lbl = _WEB_FONT_LABEL_MAP.get(ff)
+                    if mapped_lbl:
+                        out["reader_font_label"] = mapped_lbl
+
+        if "reader_font_label" in raw_prefs and raw_prefs["reader_font_label"] is not None:
+            handled_keys.add("reader_font_label")
+            explicit_lbl = _clean_web_str(raw_prefs["reader_font_label"], max_len=32)
+            if explicit_lbl:
+                out["reader_font_label"] = explicit_lbl
+
+        # readerMode / reader_mode -> reader_mode + reader_turn_style
+        for k in ("readerMode", "reader_mode"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                rm = _clean_web_str(raw_prefs[k], max_len=32).lower()
+                if rm:
+                    if rm in _WEB_ALLOWED_READER_MODES or _SAFE_PREF_TOKEN_RE.match(rm):
+                        out["reader_mode"] = rm
+                    turn_style = _WEB_READER_MODE_TO_TURN_STYLE.get(rm)
+                    if turn_style:
+                        out["reader_turn_style"] = turn_style
+
+        if "reader_turn_style" in raw_prefs and raw_prefs["reader_turn_style"] is not None:
+            handled_keys.add("reader_turn_style")
+            ts_val = _clean_web_str(raw_prefs["reader_turn_style"], max_len=32).lower()
+            if ts_val in ("curl", "slide", "none"):
+                out["reader_turn_style"] = ts_val
+
+        # pageSpread / page_spread -> page_spread
+        for k in ("pageSpread", "page_spread"):
+            if k in raw_prefs and raw_prefs[k] is not None:
+                handled_keys.add(k)
+                ps = _clean_web_str(raw_prefs[k], max_len=32).lower()
+                if ps in _WEB_ALLOWED_PAGE_SPREADS:
+                    out["page_spread"] = ps
+
+        # Preserve any additional safe scalar reading preferences losslessly
+        for raw_k, raw_v in raw_prefs.items():
+            ks = str(raw_k or "").strip()
+            if not ks or ks in handled_keys or _is_sensitive_web_key(ks):
+                continue
+            if raw_v is None:
+                continue
+            if isinstance(raw_v, bool):
+                out[ks] = "true" if raw_v else "false"
+            elif isinstance(raw_v, (int, float)):
+                if math.isfinite(float(raw_v)):
+                    out[ks] = str(raw_v)
+            elif isinstance(raw_v, str):
+                cleaned_v = _clean_web_str(raw_v, max_len=256)
+                if cleaned_v and not _CONTROL_CHAR_RE.search(cleaned_v):
+                    out[ks] = cleaned_v
+
+        return out
+
+    def import_web_ebook_capsule(self, payload: dict[str, Any]) -> dict[str, int]:
+        """Transactionally import COZONE-Web Schema v3 ebook fields into ``ebook_library.db``.
+
+        Losslessly merges:
+        - ``ebook_bookshelf`` -> ``books`` (ms -> sec timestamp normalization, non-destructive upsert)
+        - ``ebook_progress`` -> ``reading_progress`` (dict-shaped ``{book_id: {...}}`` or list)
+        - ``ebook_bookmarks`` -> ``annotations`` (when ``note`` is non-empty, ``'amber' -> 'sand'``)
+          and ``bookmarks`` (when ``note`` is empty)
+        - ``ebook_prefs`` -> ``reader_prefs`` (mapped to both Desktop and canonical Web keys)
+        """
+        if not isinstance(payload, Mapping):
+            raise ValueError("Web ebook capsule payload must be a mapping")
+
+        _assert_no_web_proto_pollution(payload)
+
+        if "schema_version" in payload and payload["schema_version"] is not None:
+            ver = payload["schema_version"]
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver not in _WEB_SUPPORTED_CAPSULE_SCHEMAS:
+                raise ValueError(f"Unsupported capsule schema_version: {ver!r}")
+
+        now = time.time()
+
+        # 1. Normalize ebook_bookshelf items
+        shelf_records: list[dict[str, Any]] = []
+        raw_shelf = payload.get("ebook_bookshelf")
+        shelf_iter: list[tuple[str, Any]] = []
+        if isinstance(raw_shelf, list):
+            shelf_iter = [("", item) for item in raw_shelf]
+        elif isinstance(raw_shelf, Mapping):
+            shelf_iter = [(str(k), v) for k, v in raw_shelf.items() if not _is_sensitive_web_key(str(k))]
+
+        seen_shelf_ids: set[str] = set()
+        for fallback_key, raw_item in shelf_iter:
+            if not isinstance(raw_item, Mapping) or _is_welfare_web_record(raw_item, fallback_key):
+                continue
+            provider_id = _clean_web_str(
+                raw_item.get("provider_id") or raw_item.get("source_id") or raw_item.get("source"),
+                max_len=120,
+            )
+            remote_id = _clean_web_str(
+                raw_item.get("remote_id") or raw_item.get("item_id") or raw_item.get("itemId"),
+                max_len=160,
+            )
+            title = _clean_web_str(raw_item.get("title") or raw_item.get("name"), max_len=240)
+            explicit_bid = _clean_web_str(
+                raw_item.get("book_id") or raw_item.get("bookId") or raw_item.get("id") or fallback_key,
+                max_len=240,
+            )
+            if not explicit_bid:
+                if provider_id and remote_id:
+                    explicit_bid = f"{provider_id}:{remote_id}"
+                elif title:
+                    explicit_bid = f"book:{title}"
+                else:
+                    continue
+            if _CONTROL_CHAR_RE.search(explicit_bid) or _is_sensitive_web_key(explicit_bid):
+                continue
+            if explicit_bid in seen_shelf_ids:
+                continue
+            seen_shelf_ids.add(explicit_bid)
+
+            kind = _clean_web_str(raw_item.get("kind"), max_len=32).lower()
+            is_local = bool(raw_item.get("is_local")) or kind == "local"
+            src_type = _clean_web_str(raw_item.get("source_type"), max_len=32).lower()
+            if not src_type:
+                src_type = "local" if is_local else "online"
+
+            authors_list = _parse_web_authors(raw_item)
+            tags_list = _parse_web_tags(raw_item)
+
+            raw_fav_present = any(
+                k in raw_item and raw_item[k] is not None
+                for k in ("is_favorite", "isFavorite", "favorite")
+            )
+            fav_val: int | None = None
+            if raw_fav_present:
+                raw_fav = raw_item.get("is_favorite")
+                if raw_fav is None:
+                    raw_fav = raw_item.get("isFavorite")
+                if raw_fav is None:
+                    raw_fav = raw_item.get("favorite")
+                fav_val = 1 if bool(raw_fav) else 0
+
+            added_ts = _normalize_web_timestamp(
+                raw_item.get("added_at")
+                or raw_item.get("addedAt")
+                or raw_item.get("created_at")
+                or raw_item.get("createdAt")
+                or raw_item.get("updated_at")
+                or raw_item.get("updatedAt"),
+                default=now,
+            )
+            last_opened_ts = _normalize_web_timestamp(
+                raw_item.get("last_opened_at")
+                or raw_item.get("lastOpenedAt")
+                or raw_item.get("updated_at")
+                or raw_item.get("updatedAt")
+                or raw_item.get("added_at")
+                or raw_item.get("addedAt"),
+                default=0.0,
+            )
+            fmt = _clean_web_str(
+                raw_item.get("format") or raw_item.get("format_name") or raw_item.get("format_hint"),
+                max_len=32,
+            ).lower().lstrip(".")
+
+            shelf_records.append(
+                {
+                    "book_id": explicit_bid,
+                    "source_type": src_type,
+                    "provider_id": provider_id,
+                    "source_name": _clean_web_str(
+                        raw_item.get("source_name") or raw_item.get("sourceName"),
+                        max_len=120,
+                    ),
+                    "remote_id": remote_id,
+                    "title": title or explicit_bid,
+                    "subtitle": _clean_web_str(raw_item.get("subtitle"), max_len=240),
+                    "authors_json": json.dumps(authors_list, ensure_ascii=False),
+                    "isbn": _clean_web_str(raw_item.get("isbn"), max_len=64),
+                    "language": _clean_web_str(raw_item.get("language"), max_len=32) or "zh",
+                    "publisher": _clean_web_str(raw_item.get("publisher"), max_len=160),
+                    "pub_year": _clean_web_str(raw_item.get("pub_year") or raw_item.get("pubYear"), max_len=32),
+                    "category": _clean_web_str(raw_item.get("category"), max_len=80),
+                    "description": _clean_web_str(
+                        raw_item.get("description") or raw_item.get("intro"),
+                        max_len=2000,
+                    ),
+                    "format": fmt,
+                    "cover_url": _sanitize_web_url(
+                        raw_item.get("cover_url") or raw_item.get("cover") or raw_item.get("poster"),
+                        unwrap_image_proxy=True,
+                    ),
+                    "source_url": _sanitize_web_url(
+                        raw_item.get("source_url") or raw_item.get("book_url") or raw_item.get("url"),
+                        unwrap_image_proxy=False,
+                    ),
+                    "total_chapters": _clean_web_nonneg_int(
+                        raw_item.get("total_chapters")
+                        if raw_item.get("total_chapters") is not None
+                        else raw_item.get("totalChapters"),
+                        0,
+                    ),
+                    "total_pages": _clean_web_nonneg_int(
+                        raw_item.get("total_pages")
+                        if raw_item.get("total_pages") is not None
+                        else raw_item.get("totalPages"),
+                        0,
+                    ),
+                    "word_count": _clean_web_nonneg_int(
+                        raw_item.get("word_count")
+                        if raw_item.get("word_count") is not None
+                        else raw_item.get("wordCount"),
+                        0,
+                    ),
+                    "status": _clean_web_str(raw_item.get("status"), max_len=32).lower() or "ready",
+                    "fav_insert": 1 if fav_val else 0,
+                    "fav_param": fav_val,
+                    "tags_json": json.dumps(tags_list, ensure_ascii=False),
+                    "added_at": added_ts,
+                    "last_opened_at": last_opened_ts,
+                }
+            )
+
+        # 2. Normalize dict-shaped (or list-shaped) ebook_progress
+        progress_records: list[dict[str, Any]] = []
+        raw_progress = payload.get("ebook_progress")
+        prog_iter: list[tuple[str, Any]] = []
+        if isinstance(raw_progress, Mapping):
+            prog_iter = [(str(k), v) for k, v in raw_progress.items() if not _is_sensitive_web_key(str(k))]
+        elif isinstance(raw_progress, list):
+            prog_iter = [("", item) for item in raw_progress]
+
+        for fallback_key, raw_prog in prog_iter:
+            if not isinstance(raw_prog, Mapping) or _is_welfare_web_record(raw_prog, fallback_key):
+                continue
+            bid = _clean_web_str(
+                raw_prog.get("book_id") or raw_prog.get("bookId") or raw_prog.get("id") or fallback_key,
+                max_len=240,
+            )
+            if not bid or _CONTROL_CHAR_RE.search(bid) or _is_sensitive_web_key(bid):
+                continue
+
+            ch_idx = _clean_web_nonneg_int(
+                raw_prog.get("chapter_index")
+                if raw_prog.get("chapter_index") is not None
+                else raw_prog.get("chapterIndex"),
+                0,
+            )
+            pg_idx = _clean_web_nonneg_int(
+                raw_prog.get("page_index")
+                if raw_prog.get("page_index") is not None
+                else raw_prog.get("pageIndex"),
+                0,
+            )
+            tot_pg = _clean_web_nonneg_int(
+                raw_prog.get("total_pages")
+                if raw_prog.get("total_pages") is not None
+                else raw_prog.get("totalPages"),
+                0,
+            )
+            char_off = _clean_web_nonneg_int(
+                raw_prog.get("char_offset")
+                if raw_prog.get("char_offset") is not None
+                else raw_prog.get("charOffset"),
+                0,
+            )
+            tot_ch = _clean_web_nonneg_int(
+                raw_prog.get("total_chapters")
+                if raw_prog.get("total_chapters") is not None
+                else raw_prog.get("totalChapters"),
+                0,
+            )
+            scroll_raw = _clean_web_float(
+                raw_prog.get("scroll_ratio")
+                if raw_prog.get("scroll_ratio") is not None
+                else raw_prog.get("scrollRatio"),
+                0.0,
+            )
+            scroll_ratio = max(0.0, min(1.0, float(scroll_raw or 0.0)))
+
+            explicit_pct: float | None = None
+            for pct_key in ("percent", "progress_pct", "progressPct"):
+                if pct_key in raw_prog and raw_prog[pct_key] is not None:
+                    p_val = _clean_web_float(raw_prog[pct_key])
+                    if p_val is not None and p_val >= 0.0:
+                        explicit_pct = max(0.0, min(100.0, p_val))
+                        break
+
+            raw_mode = _clean_web_str(
+                raw_prog.get("layout_mode") or raw_prog.get("layoutMode"),
+                max_len=32,
+            ).lower()
+            layout_mode = _WEB_LAYOUT_MODE_MAP.get(raw_mode, "dual")
+
+            zoom_raw = _clean_web_float(
+                raw_prog.get("zoom_factor")
+                if raw_prog.get("zoom_factor") is not None
+                else raw_prog.get("zoomFactor"),
+                1.0,
+            )
+            zoom_factor = max(0.1, min(10.0, float(zoom_raw or 1.0)))
+            read_sec = _clean_web_nonneg_int(
+                raw_prog.get("reading_seconds")
+                if raw_prog.get("reading_seconds") is not None
+                else raw_prog.get("readingSeconds"),
+                0,
+            )
+            updated_ts = _normalize_web_timestamp(
+                raw_prog.get("updated_at") if raw_prog.get("updated_at") is not None else raw_prog.get("updatedAt"),
+                default=now,
+            )
+
+            progress_records.append(
+                {
+                    "book_id": bid,
+                    "title": _clean_web_str(raw_prog.get("title"), max_len=240),
+                    "authors_json": json.dumps(_parse_web_authors(raw_prog), ensure_ascii=False),
+                    "cover_url": _sanitize_web_url(
+                        raw_prog.get("cover_url") or raw_prog.get("cover") or raw_prog.get("poster"),
+                        unwrap_image_proxy=True,
+                    ),
+                    "provider_id": _clean_web_str(
+                        raw_prog.get("provider_id") or raw_prog.get("source_id") or raw_prog.get("source"),
+                        max_len=120,
+                    ),
+                    "source_url": _sanitize_web_url(
+                        raw_prog.get("source_url") or raw_prog.get("book_url") or raw_prog.get("url"),
+                        unwrap_image_proxy=False,
+                    ),
+                    "remote_id": _clean_web_str(
+                        raw_prog.get("remote_id") or raw_prog.get("item_id") or raw_prog.get("itemId"),
+                        max_len=160,
+                    ),
+                    "chapter_index": ch_idx,
+                    "page_index": pg_idx,
+                    "total_pages": tot_pg,
+                    "char_offset": char_off,
+                    "scroll_ratio": scroll_ratio,
+                    "explicit_pct": explicit_pct,
+                    "total_chapters": tot_ch,
+                    "layout_mode": layout_mode,
+                    "zoom_factor": zoom_factor,
+                    "reading_seconds": read_sec,
+                    "updated_at": updated_ts,
+                }
+            )
+
+        # 3. Normalize ebook_bookmarks -> bookmarks (empty note) vs annotations (non-empty note)
+        bookmark_records: list[dict[str, Any]] = []
+        annotation_records: list[dict[str, Any]] = []
+        raw_bms = payload.get("ebook_bookmarks")
+        bm_pairs: list[tuple[str, Any]] = []
+        if isinstance(raw_bms, Mapping):
+            for raw_bid, entries in raw_bms.items():
+                bid_key = str(raw_bid or "").strip()
+                if not bid_key or _is_sensitive_web_key(bid_key) or not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    bm_pairs.append((bid_key, entry))
+        elif isinstance(raw_bms, list):
+            for entry in raw_bms:
+                if isinstance(entry, Mapping):
+                    bid_key = _clean_web_str(
+                        entry.get("book_id") or entry.get("bookId"),
+                        max_len=240,
+                    )
+                    bm_pairs.append((bid_key, entry))
+
+        # Detect cross-book duplicate raw IDs inside the payload so entries from
+        # two different books never overwrite each other on the global PRIMARY KEY.
+        raw_id_books: dict[str, set[str]] = {}
+        for fallback_bid, raw_bm in bm_pairs:
+            if not isinstance(raw_bm, Mapping) or _is_welfare_web_record(raw_bm, fallback_bid):
+                continue
+            bid = _clean_web_str(
+                raw_bm.get("book_id") or raw_bm.get("bookId") or fallback_bid,
+                max_len=240,
+            )
+            raw_entry_id = _clean_web_str(
+                raw_bm.get("id") or raw_bm.get("annotation_id") or raw_bm.get("bookmark_id"),
+                max_len=160,
+            )
+            if bid and raw_entry_id:
+                raw_id_books.setdefault(raw_entry_id, set()).add(bid)
+
+        for fallback_bid, raw_bm in bm_pairs:
+            if not isinstance(raw_bm, Mapping) or _is_welfare_web_record(raw_bm, fallback_bid):
+                continue
+            bid = _clean_web_str(
+                raw_bm.get("book_id") or raw_bm.get("bookId") or fallback_bid,
+                max_len=240,
+            )
+            if not bid or _CONTROL_CHAR_RE.search(bid) or _is_sensitive_web_key(bid):
+                continue
+
+            ch_idx = _clean_web_nonneg_int(
+                raw_bm.get("chapter_index")
+                if raw_bm.get("chapter_index") is not None
+                else raw_bm.get("chapterIndex"),
+                0,
+            )
+            pg_idx = _clean_web_nonneg_int(
+                raw_bm.get("page_index")
+                if raw_bm.get("page_index") is not None
+                else raw_bm.get("pageIndex"),
+                0,
+            )
+            ch_title = _clean_web_str(
+                raw_bm.get("chapter_title") or raw_bm.get("chapterTitle") or raw_bm.get("title"),
+                max_len=240,
+            )
+            quote = _clean_web_str(
+                raw_bm.get("quote")
+                or raw_bm.get("quote_text")
+                or raw_bm.get("quoteText")
+                or raw_bm.get("excerpt")
+                or raw_bm.get("text"),
+                max_len=2000,
+            )
+            note = _clean_web_str(
+                raw_bm.get("note") or raw_bm.get("note_text") or raw_bm.get("noteText"),
+                max_len=2000,
+            )
+            char_off = _clean_web_nonneg_int(
+                raw_bm.get("char_offset")
+                if raw_bm.get("char_offset") is not None
+                else (
+                    raw_bm.get("charOffset")
+                    if raw_bm.get("charOffset") is not None
+                    else (
+                        raw_bm.get("start_offset")
+                        if raw_bm.get("start_offset") is not None
+                        else raw_bm.get("startOffset")
+                    )
+                ),
+                0,
+            )
+            created_ts = _normalize_web_timestamp(
+                raw_bm.get("created_at")
+                or raw_bm.get("createdAt")
+                or raw_bm.get("updated_at")
+                or raw_bm.get("updatedAt"),
+                default=now,
+            )
+            updated_ts = _normalize_web_timestamp(
+                raw_bm.get("updated_at")
+                or raw_bm.get("updatedAt")
+                or raw_bm.get("created_at")
+                or raw_bm.get("createdAt"),
+                default=created_ts,
+            )
+            raw_entry_id = _clean_web_str(
+                raw_bm.get("id") or raw_bm.get("annotation_id") or raw_bm.get("bookmark_id"),
+                max_len=160,
+            )
+            if raw_entry_id and len(raw_id_books.get(raw_entry_id, ())) > 1:
+                raw_entry_id = _deterministic_web_entry_id("an" if note else "bm", bid, raw_entry_id)
+
+            if note:
+                start_off = _clean_web_nonneg_int(
+                    raw_bm.get("start_offset")
+                    if raw_bm.get("start_offset") is not None
+                    else (
+                        raw_bm.get("startOffset")
+                        if raw_bm.get("startOffset") is not None
+                        else char_off
+                    ),
+                    char_off,
+                )
+                end_raw = raw_bm.get("end_offset") if raw_bm.get("end_offset") is not None else raw_bm.get("endOffset")
+                end_off = (
+                    max(start_off, _clean_web_nonneg_int(end_raw, start_off))
+                    if end_raw is not None
+                    else max(start_off, start_off + len(quote))
+                )
+                ann_id = raw_entry_id or _deterministic_web_entry_id(
+                    "an", bid, ch_idx, start_off, ch_title, quote, note
+                )
+                color_key = _map_web_highlight_color(
+                    raw_bm.get("color_key") or raw_bm.get("colorKey") or raw_bm.get("color") or "amber"
+                )
+                annotation_records.append(
+                    {
+                        "annotation_id": ann_id,
+                        "book_id": bid,
+                        "chapter_index": ch_idx,
+                        "chapter_title": ch_title,
+                        "page_index": pg_idx,
+                        "start_offset": start_off,
+                        "end_offset": end_off,
+                        "quote_text": quote,
+                        "note_text": note,
+                        "color_key": color_key,
+                        "created_at": created_ts,
+                        "updated_at": updated_ts,
+                    }
+                )
+            else:
+                bm_id = raw_entry_id or _deterministic_web_entry_id(
+                    "bm", bid, ch_idx, char_off, ch_title, quote
+                )
+                bookmark_records.append(
+                    {
+                        "bookmark_id": bm_id,
+                        "book_id": bid,
+                        "chapter_index": ch_idx,
+                        "page_index": pg_idx,
+                        "char_offset": char_off,
+                        "title": ch_title,
+                        "excerpt": quote,
+                        "created_at": created_ts,
+                    }
+                )
+
+        # 4. Normalize ebook_prefs -> reader_prefs
+        prefs_to_write = self._prepare_web_prefs(payload.get("ebook_prefs"))
+
+        # 5. Execute all writes atomically in a single SQLite WAL transaction
+        def _op(conn: sqlite3.Connection) -> dict[str, int]:
+            books_cnt = 0
+            prog_cnt = 0
+            bm_cnt = 0
+            ann_cnt = 0
+            prefs_cnt = 0
+
+            def _ensure_book_stub(
+                book_id: str,
+                *,
+                title: str = "",
+                authors_json: str = "[]",
+                cover_url: str = "",
+                provider_id: str = "",
+                source_url: str = "",
+                remote_id: str = "",
+                total_chapters: int = 0,
+                added_at: float = now,
+                last_opened_at: float = 0.0,
+            ) -> None:
+                row = _query_one(conn, "SELECT total_chapters FROM books WHERE book_id = ?", (book_id,))
+                if row is None:
+                    _exec(
+                        conn,
+                        """
+                        INSERT INTO books (
+                            book_id, source_type, provider_id, remote_id, title,
+                            authors_json, cover_url, source_url, total_chapters,
+                            status, added_at, last_opened_at
+                        ) VALUES (?, 'online', ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+                        """,
+                        (
+                            book_id,
+                            provider_id,
+                            remote_id,
+                            title or book_id,
+                            authors_json or "[]",
+                            cover_url,
+                            source_url,
+                            max(0, int(total_chapters or 0)),
+                            added_at,
+                            last_opened_at,
+                        ),
+                    )
+                elif total_chapters > int(row["total_chapters"] or 0):
+                    _exec(
+                        conn,
+                        "UPDATE books SET total_chapters = ? WHERE book_id = ?",
+                        (int(total_chapters), book_id),
+                    )
+
+            with conn:
+                for b in shelf_records:
+                    _exec(
+                        conn,
+                        """
+                        INSERT INTO books (
+                            book_id, source_type, provider_id, source_name, remote_id,
+                            title, subtitle, authors_json, isbn, language,
+                            publisher, pub_year, category, description, format,
+                            file_path, file_size, content_sha256, cover_path, cover_url,
+                            source_url, total_chapters, total_pages, word_count, status,
+                            is_favorite, tags_json, added_at, last_opened_at
+                        ) VALUES (
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            '', 0, '', '', ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?
+                        )
+                        ON CONFLICT(book_id) DO UPDATE SET
+                            source_type = CASE WHEN books.source_type IN ('local', 'offline')
+                                               THEN books.source_type ELSE excluded.source_type END,
+                            provider_id = CASE WHEN excluded.provider_id != ''
+                                               THEN excluded.provider_id ELSE books.provider_id END,
+                            source_name = CASE WHEN excluded.source_name != ''
+                                               THEN excluded.source_name ELSE books.source_name END,
+                            remote_id = CASE WHEN excluded.remote_id != ''
+                                             THEN excluded.remote_id ELSE books.remote_id END,
+                            title = CASE WHEN excluded.title != '' AND excluded.title != excluded.book_id
+                                         THEN excluded.title ELSE books.title END,
+                            subtitle = CASE WHEN excluded.subtitle != ''
+                                            THEN excluded.subtitle ELSE books.subtitle END,
+                            authors_json = CASE WHEN excluded.authors_json != '[]'
+                                                THEN excluded.authors_json ELSE books.authors_json END,
+                            isbn = CASE WHEN excluded.isbn != ''
+                                        THEN excluded.isbn ELSE books.isbn END,
+                            language = CASE WHEN excluded.language != ''
+                                            THEN excluded.language ELSE books.language END,
+                            publisher = CASE WHEN excluded.publisher != ''
+                                             THEN excluded.publisher ELSE books.publisher END,
+                            pub_year = CASE WHEN excluded.pub_year != ''
+                                            THEN excluded.pub_year ELSE books.pub_year END,
+                            category = CASE WHEN excluded.category != ''
+                                            THEN excluded.category ELSE books.category END,
+                            description = CASE WHEN excluded.description != ''
+                                               THEN excluded.description ELSE books.description END,
+                            format = CASE WHEN excluded.format != ''
+                                          THEN excluded.format ELSE books.format END,
+                            cover_url = CASE WHEN excluded.cover_url != ''
+                                             THEN excluded.cover_url ELSE books.cover_url END,
+                            source_url = CASE WHEN excluded.source_url != ''
+                                              THEN excluded.source_url ELSE books.source_url END,
+                            total_chapters = MAX(books.total_chapters, excluded.total_chapters),
+                            total_pages = MAX(books.total_pages, excluded.total_pages),
+                            word_count = MAX(books.word_count, excluded.word_count),
+                            status = CASE WHEN books.status IN ('offline', 'local')
+                                          THEN books.status ELSE excluded.status END,
+                            is_favorite = COALESCE(?, books.is_favorite),
+                            tags_json = CASE WHEN excluded.tags_json != '[]'
+                                             THEN excluded.tags_json ELSE books.tags_json END,
+                            added_at = CASE WHEN books.added_at > 0 AND excluded.added_at > 0
+                                            THEN MIN(books.added_at, excluded.added_at)
+                                            WHEN excluded.added_at > 0 THEN excluded.added_at
+                                            ELSE books.added_at END,
+                            last_opened_at = MAX(books.last_opened_at, excluded.last_opened_at)
+                        """,
+                        (
+                            b["book_id"],
+                            b["source_type"],
+                            b["provider_id"],
+                            b["source_name"],
+                            b["remote_id"],
+                            b["title"],
+                            b["subtitle"],
+                            b["authors_json"],
+                            b["isbn"],
+                            b["language"],
+                            b["publisher"],
+                            b["pub_year"],
+                            b["category"],
+                            b["description"],
+                            b["format"],
+                            b["cover_url"],
+                            b["source_url"],
+                            b["total_chapters"],
+                            b["total_pages"],
+                            b["word_count"],
+                            b["status"],
+                            b["fav_insert"],
+                            b["tags_json"],
+                            b["added_at"],
+                            b["last_opened_at"],
+                            b["fav_param"],
+                        ),
+                    )
+                    books_cnt += 1
+
+                for p in progress_records:
+                    bid = p["book_id"]
+                    _ensure_book_stub(
+                        bid,
+                        title=p["title"],
+                        authors_json=p["authors_json"],
+                        cover_url=p["cover_url"],
+                        provider_id=p["provider_id"],
+                        source_url=p["source_url"],
+                        remote_id=p["remote_id"],
+                        total_chapters=p["total_chapters"],
+                        added_at=p["updated_at"],
+                        last_opened_at=p["updated_at"],
+                    )
+                    book_row = _query_one(
+                        conn,
+                        "SELECT total_chapters FROM books WHERE book_id = ?",
+                        (bid,),
+                    )
+                    eff_total_ch = max(
+                        int(p["total_chapters"] or 0),
+                        int(book_row["total_chapters"] or 0) if book_row is not None else 0,
+                    )
+                    if p["explicit_pct"] is not None:
+                        pct = float(p["explicit_pct"])
+                    elif eff_total_ch > 0:
+                        pct = round(
+                            max(
+                                0.0,
+                                min(
+                                    100.0,
+                                    ((float(p["chapter_index"]) + float(p["scroll_ratio"])) / float(eff_total_ch))
+                                    * 100.0,
+                                ),
+                            ),
+                            2,
+                        )
+                    else:
+                        pct = round(max(0.0, min(100.0, float(p["scroll_ratio"]) * 100.0)), 2)
+
+                    existing_rp = _query_one(
+                        conn,
+                        "SELECT chapter_index, scroll_ratio, progress_pct, updated_at "
+                        "FROM reading_progress WHERE book_id = ?",
+                        (bid,),
+                    )
+                    should_apply = True
+                    if existing_rp is not None:
+                        ex_ts = float(existing_rp["updated_at"] or 0.0)
+                        inc_ts = float(p["updated_at"] or 0.0)
+                        if inc_ts < ex_ts:
+                            should_apply = False
+                        elif inc_ts == ex_ts:
+                            ex_tuple = (
+                                int(existing_rp["chapter_index"] or 0),
+                                float(existing_rp["scroll_ratio"] or 0.0),
+                                float(existing_rp["progress_pct"] or 0.0),
+                            )
+                            inc_tuple = (int(p["chapter_index"]), float(p["scroll_ratio"]), pct)
+                            if inc_tuple < ex_tuple:
+                                should_apply = False
+
+                    if should_apply:
+                        _exec(
+                            conn,
+                            """
+                            INSERT INTO reading_progress (
+                                book_id, chapter_index, page_index, total_pages, char_offset,
+                                scroll_ratio, progress_pct, layout_mode, zoom_factor,
+                                reading_seconds, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(book_id) DO UPDATE SET
+                                chapter_index = excluded.chapter_index,
+                                page_index = excluded.page_index,
+                                total_pages = CASE WHEN excluded.total_pages > 0
+                                                   THEN excluded.total_pages ELSE reading_progress.total_pages END,
+                                char_offset = excluded.char_offset,
+                                scroll_ratio = excluded.scroll_ratio,
+                                progress_pct = excluded.progress_pct,
+                                layout_mode = excluded.layout_mode,
+                                zoom_factor = excluded.zoom_factor,
+                                reading_seconds = MAX(reading_progress.reading_seconds, excluded.reading_seconds),
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                bid,
+                                p["chapter_index"],
+                                p["page_index"],
+                                p["total_pages"],
+                                p["char_offset"],
+                                p["scroll_ratio"],
+                                pct,
+                                p["layout_mode"],
+                                p["zoom_factor"],
+                                p["reading_seconds"],
+                                p["updated_at"],
+                            ),
+                        )
+                        _exec(
+                            conn,
+                            "UPDATE books SET last_opened_at = MAX(last_opened_at, ?) WHERE book_id = ?",
+                            (p["updated_at"], bid),
+                        )
+                        prog_cnt += 1
+
+                for bm in bookmark_records:
+                    _ensure_book_stub(bm["book_id"], added_at=bm["created_at"])
+                    eff_bm_id = bm["bookmark_id"]
+                    owner_row = _query_one(
+                        conn,
+                        "SELECT book_id FROM bookmarks WHERE bookmark_id = ?",
+                        (eff_bm_id,),
+                    )
+                    if owner_row is not None and str(owner_row["book_id"]) != bm["book_id"]:
+                        eff_bm_id = _deterministic_web_entry_id("bm", bm["book_id"], eff_bm_id)
+                    _exec(
+                        conn,
+                        """
+                        INSERT INTO bookmarks (
+                            bookmark_id, book_id, chapter_index, page_index, char_offset,
+                            title, excerpt, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bookmark_id) DO UPDATE SET
+                            book_id = excluded.book_id,
+                            chapter_index = excluded.chapter_index,
+                            page_index = excluded.page_index,
+                            char_offset = excluded.char_offset,
+                            title = excluded.title,
+                            excerpt = excluded.excerpt,
+                            created_at = excluded.created_at
+                        """,
+                        (
+                            eff_bm_id,
+                            bm["book_id"],
+                            bm["chapter_index"],
+                            bm["page_index"],
+                            bm["char_offset"],
+                            bm["title"],
+                            bm["excerpt"],
+                            bm["created_at"],
+                        ),
+                    )
+                    _exec(
+                        conn,
+                        "DELETE FROM annotations WHERE annotation_id = ? AND book_id = ?",
+                        (eff_bm_id, bm["book_id"]),
+                    )
+                    bm_cnt += 1
+
+                for ann in annotation_records:
+                    _ensure_book_stub(ann["book_id"], added_at=ann["created_at"])
+                    eff_ann_id = ann["annotation_id"]
+                    owner_row = _query_one(
+                        conn,
+                        "SELECT book_id FROM annotations WHERE annotation_id = ?",
+                        (eff_ann_id,),
+                    )
+                    if owner_row is not None and str(owner_row["book_id"]) != ann["book_id"]:
+                        eff_ann_id = _deterministic_web_entry_id("an", ann["book_id"], eff_ann_id)
+                    _exec(
+                        conn,
+                        """
+                        INSERT INTO annotations (
+                            annotation_id, book_id, chapter_index, chapter_title, page_index,
+                            start_offset, end_offset, quote_text, note_text, color_key,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(annotation_id) DO UPDATE SET
+                            book_id = excluded.book_id,
+                            chapter_index = excluded.chapter_index,
+                            chapter_title = CASE WHEN excluded.chapter_title != ''
+                                                 THEN excluded.chapter_title ELSE annotations.chapter_title END,
+                            page_index = excluded.page_index,
+                            start_offset = excluded.start_offset,
+                            end_offset = excluded.end_offset,
+                            quote_text = excluded.quote_text,
+                            note_text = excluded.note_text,
+                            color_key = excluded.color_key,
+                            created_at = CASE WHEN annotations.created_at > 0 AND excluded.created_at > 0
+                                              THEN MIN(annotations.created_at, excluded.created_at)
+                                              ELSE excluded.created_at END,
+                            updated_at = MAX(annotations.updated_at, excluded.updated_at)
+                        """,
+                        (
+                            eff_ann_id,
+                            ann["book_id"],
+                            ann["chapter_index"],
+                            ann["chapter_title"],
+                            ann["page_index"],
+                            ann["start_offset"],
+                            ann["end_offset"],
+                            ann["quote_text"],
+                            ann["note_text"],
+                            ann["color_key"],
+                            ann["created_at"],
+                            ann["updated_at"],
+                        ),
+                    )
+                    _exec(
+                        conn,
+                        "DELETE FROM bookmarks WHERE bookmark_id = ? AND book_id = ?",
+                        (eff_ann_id, ann["book_id"]),
+                    )
+                    ann_cnt += 1
+
+                for pk, pv in prefs_to_write.items():
+                    _exec(
+                        conn,
+                        "INSERT INTO reader_prefs (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (pk, pv),
+                    )
+                    prefs_cnt += 1
+
+            return {
+                "books": books_cnt,
+                "progress": prog_cnt,
+                "bookmarks": bm_cnt,
+                "annotations": ann_cnt,
+                "prefs": prefs_cnt,
+                "total": books_cnt + prog_cnt + bm_cnt + ann_cnt + prefs_cnt,
+            }
+
+        return self._run_locked(_op)
+
     # ------------------------------------------------------------------ BookDocument loader
 
     def _metadata_from_book_dict(self, book: dict[str, Any]) -> BookMetadata:
@@ -1933,8 +3238,18 @@ class EbookStore:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, RuntimeError, AttributeError):
+            return
+
+
+def import_web_ebook_capsule(
+    payload: dict[str, Any],
+    *,
+    store: EbookStore | None = None,
+) -> dict[str, int]:
+    """Module-level helper delegating to ``EbookStore.import_web_ebook_capsule``."""
+    target = store if store is not None else shared_ebook_store()
+    return target.import_web_ebook_capsule(payload)
 
 
 def shared_ebook_store() -> EbookStore:
@@ -1961,5 +3276,6 @@ __all__ = [
     "EBOOK_DB_FILENAME",
     "EbookStore",
     "SQLITE_BUSY_TIMEOUT_MS",
+    "import_web_ebook_capsule",
     "shared_ebook_store",
 ]
