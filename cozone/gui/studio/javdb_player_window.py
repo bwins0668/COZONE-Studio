@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import time
+import warnings
 import weakref
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
@@ -950,7 +951,7 @@ class JavdbPlayerWindow(QWidget):
         if hasattr(pl, "prewarm_next_requested"):
             pl.prewarm_next_requested.connect(self._on_player_prewarm_next_requested)
         pl.fullscreen_drawer_requested.connect(self._toggle_panel)
-        pl.playback_generation_changed.connect(lambda _g: QTimer.singleShot(0, self, self._hook_media_player))
+        pl.playback_generation_changed.connect(self._on_playback_generation_changed)
         host.fullscreen_toggled.connect(self._on_fullscreen)
         host.playback_error_classified.connect(self._on_playback_error)
         self.ab.changed.connect(self._sync_ab)
@@ -1902,6 +1903,31 @@ class JavdbPlayerWindow(QWidget):
         if mp is not None:
             mp.setPosition(target)
 
+    def _on_playback_generation_changed(self, _gen: int = 0) -> None:
+        if self._shut:
+            return
+        self._hook_media_player()
+        QTimer.singleShot(0, self, self._hook_media_player)
+
+    def _unhook_media_player(self) -> None:
+        old_mp = self._hooked_mp
+        self._hooked_mp = None
+        if old_mp is None:
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for sig_name, slot in (
+                ("positionChanged", self._on_position),
+                ("mediaStatusChanged", self._on_media_status),
+                ("playbackStateChanged", self._on_playback_state_changed),
+            ):
+                sig = getattr(old_mp, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+
     def _hook_media_player(self) -> None:
         if self._shut:
             return
@@ -1928,7 +1954,10 @@ class JavdbPlayerWindow(QWidget):
             except RuntimeError:
                 pass
         mp = self.player._mp
-        if mp is None or mp is self._hooked_mp:
+        if mp is self._hooked_mp:
+            return
+        self._unhook_media_player()
+        if mp is None:
             return
         self._hooked_mp = mp
         mp.positionChanged.connect(self._on_position)
@@ -3549,6 +3578,15 @@ class JavdbPlayerWindow(QWidget):
         if not _has_other_active_portal_player(self):
             release_media_focus("portal")
         self._shut = True
+        self._unhook_media_player()
+        gen_sig = getattr(self.player, "playback_generation_changed", None)
+        if gen_sig is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    gen_sig.disconnect(self._on_playback_generation_changed)
+                except (RuntimeError, TypeError):
+                    pass
         if self._theme_bound:
             self._theme_bound = False
             try:

@@ -168,6 +168,7 @@ class StudioSkeletonView(QWidget):
         self._t0: float = time.perf_counter()
         self._clock_binding: _ClockBinding | None = None
         self._policy_unbind: Callable[[], None] | None = None
+        self._policy_clock_ref: weakref.ReferenceType | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -241,9 +242,19 @@ class StudioSkeletonView(QWidget):
         return QSize(420, 520)
 
     def _bind_policy(self, clk) -> None:
-        if self._policy_unbind is not None or clk is None:
+        if clk is None:
             return
+        cur_clk = self._policy_clock_ref() if self._policy_clock_ref is not None else None
+        if self._policy_unbind is not None and cur_clk is clk:
+            return
+        pub = self._policy_unbind
+        self._policy_unbind = None
+        self._policy_clock_ref = None
+        if callable(pub):
+            pub()
         self._policy_unbind = _bind_clock_policy(self, clk, lambda w: (w._sync_motion_state(), w.update()))
+        if self._policy_unbind is not None:
+            self._policy_clock_ref = weakref.ref(clk)
 
     def _stop_motion(self) -> None:
         if self._clock_binding is not None:
@@ -251,24 +262,34 @@ class StudioSkeletonView(QWidget):
         if _qt_valid(self._timer) and self._timer.isActive():
             self._timer.stop()
 
+    def stop(self) -> None:
+        """Stop shimmer timer/clock immediately."""
+        self._stop_motion()
+
+    def _can_animate(self) -> bool:
+        return bool(
+            _qt_valid(self)
+            and self.isVisible()
+            and not self.isHidden()
+            and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+            and not _widget_window_minimized(self)
+            and not _widget_window_inactive(self)
+            and motion_enabled(self)
+        )
+
     def _sync_motion_state(self) -> None:
         if not _qt_valid(self):
             return
         clk = window_frame_clock(self)
         if clk is not None:
             self._bind_policy(clk)
-        if (
-            not self.isVisible()
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         if clk is not None:
             if _qt_valid(self._timer) and self._timer.isActive():
                 self._timer.stop()
-            if self._clock_binding is None:
+            if self._clock_binding is None or getattr(self._clock_binding, "_closed", False):
                 self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
             self._clock_binding.set_active(True)
         else:
@@ -279,26 +300,14 @@ class StudioSkeletonView(QWidget):
                 self._timer.start()
 
     def _on_timer_tick(self) -> None:
-        if (
-            not _qt_valid(self)
-            or not self.isVisible()
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         self._phase = ((time.perf_counter() - self._t0) / self._period_sec) % 1.0
         self.update()
 
     def _on_frame_tick(self, now: float) -> None:
-        if (
-            not _qt_valid(self)
-            or not self.isVisible()
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         self._phase = (now / self._period_sec) % 1.0
@@ -322,6 +331,7 @@ class StudioSkeletonView(QWidget):
                 pass
         pub = self._policy_unbind
         self._policy_unbind = None
+        self._policy_clock_ref = None
         if callable(pub):
             pub()
         unbind = self._unbind_theme
@@ -334,7 +344,7 @@ class StudioSkeletonView(QWidget):
             etype = ev.type()
             if etype == QEvent.Type.DeferredDelete:
                 self.shutdown()
-            elif etype == QEvent.Type.HideToParent:
+            elif etype in (QEvent.Type.Hide, QEvent.Type.HideToParent, QEvent.Type.ParentAboutToChange):
                 self._stop_motion()
             elif etype == QEvent.Type.ParentChange:
                 if self._win_guard is not None:
@@ -701,7 +711,7 @@ class StudioSkeletonView(QWidget):
         if not _qt_valid(self):
             return
         animate = motion_enabled(self)
-        if not animate:
+        if not animate or not self.isVisible():
             self._stop_motion()
         w = float(self.width())
         h = float(self.height())
@@ -762,6 +772,7 @@ class WaveProgressStrip(QWidget):
 
         self._clock_binding: _ClockBinding | None = None
         self._policy_unbind: Callable[[], None] | None = None
+        self._policy_clock_ref: weakref.ReferenceType | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -907,7 +918,7 @@ class WaveProgressStrip(QWidget):
         if not self.isVisible():
             self.show()
 
-        if motion_enabled(self):
+        if self.isVisible() and motion_enabled(self):
             start_r = self._display_ratio
 
             def _on_ratio(val) -> None:
@@ -961,6 +972,7 @@ class WaveProgressStrip(QWidget):
             self._collapsing = False
             self.setMinimumHeight(0)
             self.setMaximumHeight(0)
+            self.hide()
             return
         self._collapsing = True
         self.setMinimumHeight(0)
@@ -1009,9 +1021,19 @@ class WaveProgressStrip(QWidget):
         self.hide()
 
     def _bind_policy(self, clk) -> None:
-        if self._policy_unbind is not None or clk is None:
+        if clk is None:
             return
+        cur_clk = self._policy_clock_ref() if self._policy_clock_ref is not None else None
+        if self._policy_unbind is not None and cur_clk is clk:
+            return
+        pub = self._policy_unbind
+        self._policy_unbind = None
+        self._policy_clock_ref = None
+        if callable(pub):
+            pub()
         self._policy_unbind = _bind_clock_policy(self, clk, lambda w: (w._sync_motion_state(), w.update()))
+        if self._policy_unbind is not None:
+            self._policy_clock_ref = weakref.ref(clk)
 
     @staticmethod
     def _on_theme_changed(strip: WaveProgressStrip) -> None:
@@ -1028,26 +1050,37 @@ class WaveProgressStrip(QWidget):
         if _qt_valid(self._timer) and self._timer.isActive():
             self._timer.stop()
 
+    def stop(self) -> None:
+        """Stop shimmer timer/clock and pending strip animations immediately."""
+        stop_animations_for(self, recursive=False)
+        self._stop_motion()
+
+    def _can_animate(self) -> bool:
+        return bool(
+            _qt_valid(self)
+            and self.isVisible()
+            and not self.isHidden()
+            and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+            and not self._collapsing
+            and self._phase_state not in ("idle", "completed")
+            and not _widget_window_minimized(self)
+            and not _widget_window_inactive(self)
+            and motion_enabled(self)
+        )
+
     def _sync_motion_state(self) -> None:
         if not _qt_valid(self):
             return
         clk = window_frame_clock(self)
         if clk is not None:
             self._bind_policy(clk)
-        if (
-            not self.isVisible()
-            or self._collapsing
-            or self._phase_state in ("idle", "completed")
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         if clk is not None:
             if _qt_valid(self._timer) and self._timer.isActive():
                 self._timer.stop()
-            if self._clock_binding is None:
+            if self._clock_binding is None or getattr(self._clock_binding, "_closed", False):
                 self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
             self._clock_binding.set_active(True)
         else:
@@ -1058,28 +1091,14 @@ class WaveProgressStrip(QWidget):
                 self._timer.start()
 
     def _on_timer_tick(self) -> None:
-        if (
-            not _qt_valid(self)
-            or not self.isVisible()
-            or self._phase_state in ("idle", "completed")
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         self._shimmer_phase = ((time.perf_counter() - self._t0) / self._period_sec) % 1.0
         self.update()
 
     def _on_frame_tick(self, now: float) -> None:
-        if (
-            not _qt_valid(self)
-            or not self.isVisible()
-            or self._phase_state in ("idle", "completed")
-            or _widget_window_minimized(self)
-            or _widget_window_inactive(self)
-            or not motion_enabled(self)
-        ):
+        if not self._can_animate():
             self._stop_motion()
             return
         self._shimmer_phase = (now / self._period_sec) % 1.0
@@ -1104,6 +1123,7 @@ class WaveProgressStrip(QWidget):
                 pass
         pub = self._policy_unbind
         self._policy_unbind = None
+        self._policy_clock_ref = None
         if callable(pub):
             pub()
         unbind = self._unbind_theme
@@ -1116,7 +1136,7 @@ class WaveProgressStrip(QWidget):
             etype = ev.type()
             if etype == QEvent.Type.DeferredDelete:
                 self.shutdown()
-            elif etype == QEvent.Type.HideToParent:
+            elif etype in (QEvent.Type.Hide, QEvent.Type.HideToParent, QEvent.Type.ParentAboutToChange):
                 self._stop_motion()
             elif etype == QEvent.Type.ParentChange:
                 if self._win_guard is not None:
