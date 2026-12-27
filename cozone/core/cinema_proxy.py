@@ -19,12 +19,14 @@ import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import logging
 import math
 from pathlib import Path
 import re
 import secrets
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -55,6 +57,86 @@ from urllib3.util.ssl_ import create_urllib3_context
 from . import live_catalog
 
 _log = logging.getLogger("cozone.cinema_proxy")
+
+_ORIG_VALIDATE_PUBLIC_HTTP_URL = live_catalog.validate_public_http_url
+_HTTP_POOL_CONNECTIONS = 96
+_HTTP_POOL_MAXSIZE = 96
+_OBFUSCATED_IPV4_RE = re.compile(
+    r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}$"
+)
+
+
+def _parse_obfuscated_ipv4_literal(host: str) -> ipaddress.IPv4Address:
+    """Parse POSIX/inet_aton numeric IPv4 forms (hex, octal, decimal int, short dotted) without DNS."""
+    parts = host.split(".")
+    nums: list[int] = []
+    for part in parts:
+        if part.startswith(("0x", "0X")):
+            val = int(part, 16)
+        elif len(part) > 1 and part.startswith("0"):
+            if any(ch not in "01234567" for ch in part):
+                raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+            val = int(part, 8)
+        else:
+            val = int(part, 10)
+        if val < 0:
+            raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+        nums.append(val)
+    if len(nums) == 1:
+        if nums[0] > 0xFFFFFFFF:
+            raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+        packed = nums[0]
+    elif len(nums) == 2:
+        if nums[0] > 0xFF or nums[1] > 0xFFFFFF:
+            raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+        packed = (nums[0] << 24) | nums[1]
+    elif len(nums) == 3:
+        if nums[0] > 0xFF or nums[1] > 0xFF or nums[2] > 0xFFFF:
+            raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+        packed = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+    elif len(nums) == 4:
+        if any(n > 0xFF for n in nums):
+            raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+        packed = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+    else:
+        raise live_catalog.PublicHTTPURLError("URL 主机名无效")
+    return ipaddress.IPv4Address(packed)
+
+
+def _validate_public_url_syntactic(url: str) -> str:
+    """Validate HTTP(S) URL syntax and literal IP/hostname SSRF bans with zero DNS calls (<0.1ms).
+
+    Full public-IP DNS resolution & numeric-IP pinning run on the proxy worker thread before upstream connect.
+    """
+    try:
+        validated = live_catalog.validate_public_http_url(url, resolve_dns=False)
+    except TypeError:
+        validated = live_catalog.validate_public_http_url(url)
+    if live_catalog.validate_public_http_url is _ORIG_VALIDATE_PUBLIC_HTTP_URL:
+        canonical_host = (urlsplit(validated).hostname or "").rstrip(".").lower()
+        if _OBFUSCATED_IPV4_RE.fullmatch(canonical_host):
+            try:
+                ipaddress.ip_address(canonical_host)
+            except ValueError:
+                literal_v4 = _parse_obfuscated_ipv4_literal(canonical_host)
+                live_catalog._public_address(literal_v4)
+        else:
+            try:
+                ipaddress.ip_address(canonical_host)
+            except ValueError:
+                try:
+                    canonical_host.encode("idna")
+                except UnicodeError:
+                    raise live_catalog.PublicHTTPURLError("URL 主机名无效") from None
+    return validated
+
+
+def _is_encrypted_key_line(tag_line: str) -> bool:
+    """Return True when an #EXT-X-KEY tag enables encryption (METHOD neither empty nor NONE)."""
+    if not tag_line:
+        return False
+    method_up = _parse_hls_attrs(tag_line).get("METHOD", "").upper()
+    return method_up not in ("", "NONE")
 
 # Optional thread-local wall-clock deadline for the whole connect attempt chain (probe fast-fail).
 _EGRESS_DEADLINE = threading.local()
@@ -1338,12 +1420,15 @@ def rewrite_m3u8_manifest(
                     else (stripped_segs < total_segs)
                 )
                 if within_safety_guard:
-                    # RFC 8216 §5.2: preserve AES-128 key rotation & METHOD=NONE transitions across
-                    # stripped discontinuity blocks, and emit explicit IV=0x{orig_seq:032x} for every
-                    # post-ad AES-128 segment whose ordinal shifted under an implicit-IV key.
+                    # RFC 8216 §4.3.2.4 / §4.3.2.5 / §5.2: preserve active #EXT-X-KEY (including rotation,
+                    # METHOD=NONE transitions, and shifted implicit IVs) AND #EXT-X-MAP init segment state
+                    # across stripped discontinuity ad blocks onto the first surviving post-ad segment.
                     base_seq = 0
                     active_key_line = ""
                     emitted_key_line = ""
+                    active_map_line = ""
+                    active_map_key_line = ""
+                    emitted_map_line = ""
                     for hln in header_lines:
                         hst = hln.strip()
                         m_seq_h = _MEDIA_SEQ_RE.match(hst)
@@ -1355,10 +1440,16 @@ def rewrite_m3u8_manifest(
                         elif hst.startswith("#EXT-X-KEY:"):
                             active_key_line = hst
                             emitted_key_line = hst
+                        elif hst.startswith("#EXT-X-MAP:"):
+                            active_map_line = hst
+                            active_map_key_line = active_key_line
+                            emitted_map_line = hst
 
                     kept_body: list[str] = []
                     orig_seg_ord = 0
                     new_seg_ord = 0
+                    just_stripped_ad = False
+                    preamble_start = 0
                     seg_meta_prefixes = (
                         "#EXTINF:",
                         "#EXT-X-BYTERANGE:",
@@ -1367,32 +1458,53 @@ def rewrite_m3u8_manifest(
                         "#EXT-X-GAP",
                     )
 
-                    def _emit_key_before_seg(key_line_to_emit: str) -> None:
-                        nonlocal emitted_key_line
-                        insert_at = len(kept_body)
-                        while insert_at > 0 and kept_body[insert_at - 1].strip().startswith(seg_meta_prefixes):
-                            insert_at -= 1
-                        if insert_at > 0 and kept_body[insert_at - 1].strip().startswith("#EXT-X-KEY:"):
-                            kept_body[insert_at - 1] = key_line_to_emit
-                        else:
-                            kept_body.insert(insert_at, key_line_to_emit)
-                        emitted_key_line = key_line_to_emit
+                    def _is_ad_owned_tag_uri(tag_line: str, blk_foreign_hosts: set[str]) -> bool:
+                        uri_val = _parse_hls_attrs(tag_line).get("URI", "").strip()
+                        if not uri_val:
+                            return False
+                        abs_u = urljoin(base_url, uri_val)
+                        sp_u = urlsplit(abs_u)
+                        u_host = (sp_u.hostname or "").lower()
+                        if u_host and u_host in blk_foreign_hosts:
+                            return True
+                        return bool(_AD_PATH_RE.search(sp_u.path or ""))
 
                     for blk_idx, blk in enumerate(blocks):
                         if blk_idx in strip_indices:
+                            just_stripped_ad = True
+                            blk_foreign_hosts = {
+                                _url_dir_signature(u)[0]
+                                for u in block_segs[blk_idx]
+                                if _url_dir_signature(u)[0] and _url_dir_signature(u)[0] != dominant_host
+                            }
                             for ln in blk:
                                 st = ln.strip()
                                 if st.startswith("#EXT-X-KEY:"):
-                                    active_key_line = st
+                                    if not _is_ad_owned_tag_uri(st, blk_foreign_hosts):
+                                        active_key_line = st
+                                elif st.startswith("#EXT-X-MAP:"):
+                                    if not _is_ad_owned_tag_uri(st, blk_foreign_hosts):
+                                        active_map_line = st
+                                        active_map_key_line = active_key_line
                                 elif st and not st.startswith("#"):
                                     orig_seg_ord += 1
                             continue
                         start_offset = 1 if (not kept_body and blk and blk[0].strip() == "#EXT-X-DISCONTINUITY") else 0
                         for ln in blk[start_offset:]:
                             st = ln.strip()
+                            if st == "#EXT-X-DISCONTINUITY":
+                                kept_body.append(ln)
+                                preamble_start = len(kept_body)
+                                continue
                             if st.startswith("#EXT-X-KEY:"):
                                 active_key_line = st
                                 emitted_key_line = st
+                                kept_body.append(ln)
+                                continue
+                            if st.startswith("#EXT-X-MAP:"):
+                                active_map_line = st
+                                active_map_key_line = active_key_line
+                                emitted_map_line = st
                                 kept_body.append(ln)
                                 continue
                             if st and not st.startswith("#"):
@@ -1400,6 +1512,8 @@ def rewrite_m3u8_manifest(
                                 new_seq = base_seq + new_seg_ord
                                 orig_seg_ord += 1
                                 new_seg_ord += 1
+
+                                desired_key = ""
                                 if active_key_line:
                                     key_attrs = _parse_hls_attrs(active_key_line)
                                     method_up = key_attrs.get("METHOD", "").upper()
@@ -1410,13 +1524,76 @@ def rewrite_m3u8_manifest(
                                         and "IV" not in key_attrs
                                         and keyfmt in ("", "identity")
                                     )
-                                    if needs_explicit_iv:
-                                        desired_key = f"{active_key_line.rstrip(',')},IV=0x{orig_seq:032x}"
-                                        if emitted_key_line != desired_key:
-                                            _emit_key_before_seg(desired_key)
-                                    elif emitted_key_line != active_key_line:
-                                        _emit_key_before_seg(active_key_line)
+                                    desired_key = (
+                                        f"{active_key_line.rstrip(',')},IV=0x{orig_seq:032x}"
+                                        if needs_explicit_iv
+                                        else active_key_line
+                                    )
+
+                                existing_key_idx: int | None = None
+                                existing_map_idx: int | None = None
+                                first_meta_idx = len(kept_body)
+                                for pos in range(preamble_start, len(kept_body)):
+                                    pst = kept_body[pos].strip()
+                                    if pst.startswith("#EXT-X-KEY:"):
+                                        existing_key_idx = pos
+                                    elif pst.startswith("#EXT-X-MAP:"):
+                                        existing_map_idx = pos
+                                    elif first_meta_idx == len(kept_body) and pst.startswith(seg_meta_prefixes):
+                                        first_meta_idx = pos
+
+                                need_map = bool(active_map_line) and (
+                                    emitted_map_line != active_map_line
+                                    or (just_stripped_ad and existing_map_idx is None)
+                                )
+                                need_key = bool(desired_key) and (
+                                    emitted_key_line != desired_key
+                                    or (just_stripped_ad and existing_key_idx is None)
+                                )
+
+                                if need_key and existing_key_idx is not None:
+                                    kept_body[existing_key_idx] = desired_key
+                                    emitted_key_line = desired_key
+                                    need_key = False
+                                if need_map and existing_map_idx is not None:
+                                    kept_body[existing_map_idx] = active_map_line
+                                    emitted_map_line = active_map_line
+                                    need_map = False
+
+                                if need_map and need_key:
+                                    if _is_encrypted_key_line(active_map_key_line):
+                                        to_insert = [desired_key, active_map_line]
+                                    else:
+                                        to_insert = [active_map_line, desired_key]
+                                    kept_body[first_meta_idx:first_meta_idx] = to_insert
+                                    emitted_map_line = active_map_line
+                                    emitted_key_line = desired_key
+                                elif need_map:
+                                    map_insert_at = (
+                                        existing_key_idx
+                                        if (
+                                            existing_key_idx is not None
+                                            and not _is_encrypted_key_line(active_map_key_line)
+                                        )
+                                        else first_meta_idx
+                                    )
+                                    kept_body.insert(map_insert_at, active_map_line)
+                                    emitted_map_line = active_map_line
+                                elif need_key:
+                                    key_insert_at = (
+                                        existing_map_idx
+                                        if (
+                                            existing_map_idx is not None
+                                            and _is_encrypted_key_line(active_map_key_line)
+                                        )
+                                        else first_meta_idx
+                                    )
+                                    kept_body.insert(key_insert_at, desired_key)
+                                    emitted_key_line = desired_key
+
+                                just_stripped_ad = False
                                 kept_body.append(ln)
+                                preamble_start = len(kept_body)
                                 continue
                             kept_body.append(ln)
                     raw_lines = header_lines + kept_body
@@ -1595,6 +1772,13 @@ class _TrackedProxyHTTPServer(ThreadingHTTPServer):
         self._worker_lock = threading.Lock()
         self._worker_threads: set[threading.Thread] = set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def server_bind(self) -> None:
+        """Bind loopback socket directly without HTTPServer's blocking socket.getfqdn reverse DNS."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host or "127.0.0.1")
+        self.server_port = int(port)
 
     def process_request(self, request, client_address) -> None:
         if self._closing.is_set():
@@ -1836,13 +2020,25 @@ class LocalCinemaProxy:
                 pref = weakref.ref(self)
                 if public_only and trusted_proxy:
                     sess = _PublicProxiedSession(trusted_proxy)
-                    adapter = _TrackedHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                    adapter = _TrackedHTTPAdapter(
+                        proxy_ref=pref,
+                        pool_connections=_HTTP_POOL_CONNECTIONS,
+                        pool_maxsize=_HTTP_POOL_MAXSIZE,
+                    )
                 elif public_only:
                     sess = _PublicSession()
-                    adapter = _PublicHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                    adapter = _PublicHTTPAdapter(
+                        proxy_ref=pref,
+                        pool_connections=_HTTP_POOL_CONNECTIONS,
+                        pool_maxsize=_HTTP_POOL_MAXSIZE,
+                    )
                 else:
                     sess = _SafeProxySession()
-                    adapter = _TrackedHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                    adapter = _TrackedHTTPAdapter(
+                        proxy_ref=pref,
+                        pool_connections=_HTTP_POOL_CONNECTIONS,
+                        pool_maxsize=_HTTP_POOL_MAXSIZE,
+                    )
                 sess.trust_env = False
                 sess.mount("http://", adapter)
                 sess.mount("https://", adapter)
@@ -3142,7 +3338,7 @@ class LocalCinemaProxy:
         if public_only:
             if proxy:
                 raise ValueError("public_only streams do not support proxy URLs")
-            live_catalog.validate_public_http_url(url)
+            _validate_public_url_syntactic(url)
         trusted = _validate_trusted_proxy(trusted_proxy)
         if not self.running:
             self.start()
@@ -3492,7 +3688,7 @@ class LocalCinemaProxy:
     ) -> str:
         """Register a stream to be transparently remuxed via bundled FFmpeg MPEG-TS pipe."""
         if public_only:
-            live_catalog.validate_public_http_url(url)
+            _validate_public_url_syntactic(url)
         trusted = _validate_trusted_proxy(trusted_proxy)
         if not self.running:
             self.start()
@@ -3842,6 +4038,14 @@ class LocalCinemaProxy:
                             cur_gen = r_obj.prefetch_gen
                     else:
                         return
+            except live_catalog.PublicHTTPURLError:
+                _log.debug("prewarm stream rejected by public SSRF policy: %s", r_obj.url, exc_info=True)
+                with self._lock:
+                    self._sync_health_to_root_locked(
+                        r_obj,
+                        manifest_status=403,
+                        manifest_error="Public stream URL rejected",
+                    )
             except (OSError, ValueError, requests.RequestException) as exc:
                 _log.debug("prewarm stream failed: %s", r_obj.url, exc_info=True)
                 with self._lock:
@@ -4469,6 +4673,30 @@ class LocalCinemaProxy:
         else:
             up_timeout = (8.0, 20.0)
         is_manifest_req = is_m3u8_hint or target_url == reg.url
+        # Full DNS SSRF validation runs inside the proxy worker thread (never on the UI thread)
+        # right before opening any upstream request; socket creation re-validates & pins numeric IPs.
+        if reg.public_only:
+            try:
+                try:
+                    live_catalog.validate_public_http_url(target_url, resolve_dns=True)
+                except TypeError:
+                    live_catalog.validate_public_http_url(target_url)
+            except live_catalog.PublicHTTPURLError:
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                if is_manifest_req:
+                    with self._lock:
+                        self._sync_health_to_root_locked(
+                            reg,
+                            manifest_status=403,
+                            manifest_error="Public stream URL rejected",
+                        )
+                try:
+                    handler.send_error(403, "Public stream URL rejected")
+                except OSError:
+                    handler.close_connection = True
+                return
         # Retry once transparently on transient upstream disconnect/timeout or 5xx (never retry 404/410)
         for _attempt in range(2):
             if reg.cancelled:
