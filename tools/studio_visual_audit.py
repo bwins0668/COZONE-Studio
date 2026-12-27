@@ -254,9 +254,10 @@ def assert_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Qt / WCAG 2.1 Color Math & QSS Cascade Resolver
 # ---------------------------------------------------------------------------
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPalette  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QMouseEvent, QPalette  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractButton,
     QAbstractScrollArea,
     QApplication,
     QComboBox,
@@ -270,9 +271,12 @@ from PySide6.QtWidgets import (  # noqa: E402
     QScrollArea,
     QScrollBar,
     QSizeGrip,
+    QSlider,
     QSplitter,
     QStackedLayout,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QTableView,
     QTabWidget,
     QToolButton,
@@ -1482,6 +1486,427 @@ def check_omnibar_cmd_btn_compact_restore(
     }
 
 
+SLIDER_AUDIT_PAGES: tuple[str, ...] = (
+    "live",
+    "library",
+    "cinema",
+    "music",
+    "ebook_reader_reflow",
+    "ebook_reader_pdf",
+    "capture",
+    "transfers",
+    "control",
+)
+
+_LIVE_DUPLICATE_PLAY_STOP_TEXTS: frozenset[str] = frozenset(
+    {
+        "播放",
+        "停止",
+        "暂停",
+        "立即播放",
+        "停止播放",
+        "播放 / 暂停",
+        "播放/暂停",
+        "play",
+        "stop",
+    }
+)
+
+
+def _probe_single_horizontal_slider_click_jump(
+    slider: QSlider,
+    app: QApplication | None,
+    *,
+    page: str,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+    target_ratio: float = 0.70,
+    tolerance_ratio: float = 0.15,
+) -> dict[str, Any] | None:
+    """Synthesize a left-button click at ``target_ratio`` of groove width and verify jump accuracy."""
+    if slider.orientation() != Qt.Orientation.Horizontal:
+        return None
+    if not _is_effectively_visible(slider) or not slider.isEnabled():
+        return None
+    lo = int(slider.minimum())
+    hi = int(slider.maximum())
+    span = hi - lo
+    if span <= 0 or slider.width() < 12 or slider.height() < 4:
+        return None
+
+    qapp = app or QApplication.instance()
+    ratio = max(0.05, min(0.95, float(target_ratio)))
+    tol_ratio = max(0.01, float(tolerance_ratio))
+
+    opt = QStyleOptionSlider()
+    slider.initStyleOption(opt)
+    groove = slider.style().subControlRect(
+        QStyle.ComplexControl.CC_Slider,
+        opt,
+        QStyle.SubControl.SC_SliderGroove,
+        slider,
+    )
+    if groove.isValid() and groove.width() >= 6:
+        click_x = float(groove.x()) + float(max(1, groove.width() - 1)) * ratio
+        click_y = float(groove.center().y())
+    else:
+        click_x = float(max(1, slider.width() - 1)) * ratio
+        click_y = float(slider.height()) / 2.0
+
+    expected_ratio = (1.0 - ratio) if opt.upsideDown else ratio
+    expected_val = float(lo) + float(span) * expected_ratio
+    start_val = hi if expected_ratio < 0.5 else lo
+
+    prev_val = int(slider.value())
+    prev_blocked = bool(slider.signalsBlocked())
+    after_val = prev_val
+    try:
+        slider.blockSignals(True)
+        slider.setValue(start_val)
+        slider.blockSignals(prev_blocked)
+        if isinstance(qapp, QApplication):
+            _flush_events(qapp, 2)
+
+        local_pt = QPointF(click_x, click_y)
+        global_pt = QPointF(slider.mapToGlobal(QPoint(int(round(click_x)), int(round(click_y)))))
+        press_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            local_pt,
+            local_pt,
+            global_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release_ev = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            local_pt,
+            local_pt,
+            global_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QCoreApplication.sendEvent(slider, press_ev)
+        if isinstance(qapp, QApplication):
+            _flush_events(qapp, 2)
+        after_press_val = int(slider.value())
+        QCoreApplication.sendEvent(slider, release_ev)
+        if isinstance(qapp, QApplication):
+            _flush_events(qapp, 2)
+        after_val = int(slider.value())
+        if after_val == start_val and after_press_val != start_val:
+            after_val = after_press_val
+    finally:
+        try:
+            slider.setSliderDown(False)
+            slider.blockSignals(prev_blocked)
+            slider.setValue(prev_val)
+            QToolTip.hideText()
+            if isinstance(qapp, QApplication):
+                _flush_events(qapp, 2)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            _LOG.debug("Slider click-jump restore skipped for %s: %s", type(slider).__name__, exc)
+
+    delta_val = abs(float(after_val) - expected_val)
+    error_ratio = delta_val / float(span)
+    tolerance_val = max(1.0, float(span) * tol_ratio)
+    ok = bool(delta_val <= tolerance_val)
+    actual_ratio = (float(after_val) - float(lo)) / float(span)
+    return {
+        "kind": "slider_click_jump",
+        "ok": ok,
+        "page": page or "widget",
+        "theme": theme,
+        "theme_mode": theme_mode,
+        "size": size_label,
+        "dpi_scale": float(dpi_scale),
+        "widget_class": type(slider).__name__,
+        "objectName": _widget_object_label(slider),
+        "raw_objectName": slider.objectName().strip(),
+        "minimum": lo,
+        "maximum": hi,
+        "span": span,
+        "page_step": int(slider.pageStep()),
+        "start_value": start_val,
+        "after_value": after_val,
+        "expected_value": round(expected_val, 2),
+        "target_ratio": round(ratio, 3),
+        "actual_ratio": round(actual_ratio, 4),
+        "error_ratio": round(error_ratio, 4),
+        "tolerance_ratio": round(tol_ratio, 3),
+        "click_x": round(click_x, 2),
+        "slider_width": int(slider.width()),
+        "groove_width": int(groove.width()) if groove.isValid() else 0,
+    }
+
+
+def check_horizontal_sliders_click_to_jump(
+    window: QWidget,
+    app: QApplication | None = None,
+    *,
+    page: str = "",
+    theme: str = "obsidian",
+    theme_mode: str = "hot_switch",
+    size_label: str = "1260x830",
+    dpi_scale: float = 1.0,
+    target_ratio: float = 0.70,
+    tolerance_ratio: float = 0.15,
+    pages: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Walk visible horizontal QSlider widgets across Studio pages and verify 70% click-to-jump."""
+    qapp = app or QApplication.instance()
+    samples: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    seen_slider_keys: set[tuple[str, int]] = set()
+    pages_checked: list[str] = []
+
+    def _inspect_root(root_w: QWidget, pg_label: str) -> None:
+        if pg_label and pg_label not in pages_checked:
+            pages_checked.append(pg_label)
+        for w in _walk_visible_widgets(root_w):
+            if not isinstance(w, QSlider):
+                continue
+            dedup_id = (pg_label, id(w))
+            if dedup_id in seen_slider_keys:
+                continue
+            seen_slider_keys.add(dedup_id)
+            sample = _probe_single_horizontal_slider_click_jump(
+                w,
+                qapp if isinstance(qapp, QApplication) else None,
+                page=pg_label,
+                theme=theme,
+                theme_mode=theme_mode,
+                size_label=size_label,
+                dpi_scale=dpi_scale,
+                target_ratio=target_ratio,
+                tolerance_ratio=tolerance_ratio,
+            )
+            if sample is None:
+                continue
+            samples.append(sample)
+            if not sample["ok"]:
+                violations.append(sample)
+
+    can_navigate = callable(getattr(window, "switch_page", None))
+    if page:
+        _inspect_root(window, page)
+    elif can_navigate:
+        target_pages = tuple(pages) if pages is not None else SLIDER_AUDIT_PAGES
+        prev_page = getattr(window, "_current_page", None)
+        try:
+            for pg_key in target_pages:
+                if isinstance(qapp, QApplication):
+                    target_root = _navigate_to_page(window, qapp, pg_key)
+                else:
+                    window.switch_page(pg_key)
+                    target_root = window
+                _inspect_root(target_root, pg_key)
+        finally:
+            if isinstance(prev_page, str) and prev_page:
+                try:
+                    window.switch_page(prev_page)
+                    _quiesce_page_timers(window)
+                    if isinstance(qapp, QApplication):
+                        _flush_events(qapp, 3)
+                except (RuntimeError, AttributeError, ValueError) as exc:
+                    _LOG.debug("Slider click-jump page restore skipped: %s", exc)
+    else:
+        _inspect_root(window, page or _widget_object_label(window))
+
+    return {
+        "kind": "slider_click_jump",
+        "checked": len(samples) > 0,
+        "ok": len(violations) == 0,
+        "checked_sliders": len(samples),
+        "violation_count": len(violations),
+        "page": page or (",".join(pages_checked) if pages_checked else "widget"),
+        "pages_checked": pages_checked,
+        "theme": theme,
+        "theme_mode": theme_mode,
+        "size": size_label,
+        "dpi_scale": float(dpi_scale),
+        "target_ratio": float(target_ratio),
+        "tolerance_ratio": float(tolerance_ratio),
+        "samples": samples,
+        "violations": violations,
+    }
+
+
+def check_live_left_bottom_no_duplicate_play_stop(
+    window: QWidget,
+    app: QApplication | None = None,
+    *,
+    theme: str = "obsidian",
+    theme_mode: str = "hot_switch",
+    size_label: str = "1260x830",
+    dpi_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Verify LiveHubPage left channel-list bottom bar has no duplicate primary Play/Stop buttons."""
+    qapp = app or QApplication.instance()
+    can_navigate = callable(getattr(window, "switch_page", None))
+    prev_page: str | None = None
+    navigated = False
+
+    def _resolve_live_page(host: QWidget) -> QWidget | None:
+        pl = getattr(host, "page_live", None) or getattr(host, "_page_live", None)
+        if isinstance(pl, QWidget):
+            return pl
+        if (
+            hasattr(host, "_directory")
+            or hasattr(host, "channel_list")
+            or hasattr(host, "stage_ctrl_bar")
+            or (hasattr(host, "play_btn") and hasattr(host, "stop_btn"))
+        ):
+            return host
+        return None
+
+    live_page = _resolve_live_page(window)
+    try:
+        if (live_page is None or not _is_effectively_visible(live_page)) and can_navigate:
+            prev_page = getattr(window, "_current_page", None)
+            if isinstance(qapp, QApplication):
+                _navigate_to_page(window, qapp, "live")
+            else:
+                window.switch_page("live")
+            navigated = True
+            live_page = _resolve_live_page(window)
+
+        if not isinstance(live_page, QWidget) or not _is_effectively_visible(live_page):
+            return {
+                "kind": "live_left_bottom_duplicate_play_stop",
+                "checked": False,
+                "ok": True,
+                "page": "live",
+                "theme": theme,
+                "theme_mode": theme_mode,
+                "size": size_label,
+                "dpi_scale": float(dpi_scale),
+                "right_stage_ctrl_bar_visible": False,
+                "duplicate_buttons_count": 0,
+                "duplicate_buttons": [],
+                "violations": [],
+            }
+
+        stage_ctrl_bar = getattr(live_page, "stage_ctrl_bar", None)
+        stage_play_btn = getattr(live_page, "stage_play_btn", None)
+        right_stage_bar_visible = bool(
+            (isinstance(stage_ctrl_bar, QWidget) and _is_effectively_visible(stage_ctrl_bar))
+            or (isinstance(stage_play_btn, QWidget) and _is_effectively_visible(stage_play_btn))
+        )
+
+        side_stack = getattr(live_page, "_side_stack", None)
+        prev_side_idx: int | None = None
+        if isinstance(side_stack, QStackedWidget) and side_stack.count() > 0 and side_stack.currentIndex() != 0:
+            prev_side_idx = side_stack.currentIndex()
+            side_stack.setCurrentIndex(0)
+            if isinstance(qapp, QApplication):
+                _flush_events(qapp, 2)
+
+        try:
+            left_root: QWidget | None = None
+            for cand in (
+                getattr(live_page, "_directory", None),
+                getattr(live_page, "left_panel", None),
+                side_stack,
+                live_page,
+            ):
+                if isinstance(cand, QWidget) and _is_effectively_visible(cand):
+                    left_root = cand
+                    break
+            assert left_root is not None
+
+            legacy_play_btn = getattr(live_page, "play_btn", None)
+            legacy_stop_btn = getattr(live_page, "stop_btn", None)
+
+            duplicates: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for w in _walk_visible_widgets(left_root):
+                if not isinstance(w, QAbstractButton):
+                    continue
+                if id(w) in seen_ids:
+                    continue
+                if isinstance(stage_ctrl_bar, QWidget) and (w is stage_ctrl_bar or stage_ctrl_bar.isAncestorOf(w)):
+                    continue
+                if w is stage_play_btn:
+                    continue
+
+                raw_text = _widget_readable_text(w).strip()
+                cleaned_text = raw_text.lstrip("\u25b6\u25b8\u25a0\u23f9\u25ba\u25cf\u2022 ").strip()
+                norm_text = cleaned_text.lower()
+                attr_match = ""
+                if isinstance(legacy_play_btn, QWidget) and w is legacy_play_btn:
+                    attr_match = "play_btn"
+                elif isinstance(legacy_stop_btn, QWidget) and w is legacy_stop_btn:
+                    attr_match = "stop_btn"
+
+                text_match = (cleaned_text in _LIVE_DUPLICATE_PLAY_STOP_TEXTS) or (
+                    norm_text in _LIVE_DUPLICATE_PLAY_STOP_TEXTS
+                )
+                if not (attr_match or text_match):
+                    continue
+
+                seen_ids.add(id(w))
+                try:
+                    rel_y = int(w.mapTo(left_root, QPoint(0, 0)).y())
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("Live left-column mapTo skipped: %s", exc)
+                    rel_y = 0
+                duplicates.append(
+                    {
+                        "kind": "live_left_bottom_duplicate_play_stop",
+                        "page": "live",
+                        "theme": theme,
+                        "theme_mode": theme_mode,
+                        "size": size_label,
+                        "dpi_scale": float(dpi_scale),
+                        "widget_class": type(w).__name__,
+                        "objectName": _widget_object_label(w),
+                        "attr_name": attr_match,
+                        "text": raw_text[:60],
+                        "tier": str(w.property("tier") or ""),
+                        "y_in_left_column": rel_y,
+                        "left_column_height": int(left_root.height()),
+                        "in_bottom_half": bool(rel_y >= left_root.height() * 0.5),
+                        "right_stage_ctrl_bar_visible": right_stage_bar_visible,
+                    }
+                )
+        finally:
+            if prev_side_idx is not None and isinstance(side_stack, QStackedWidget):
+                try:
+                    side_stack.setCurrentIndex(prev_side_idx)
+                    if isinstance(qapp, QApplication):
+                        _flush_events(qapp, 2)
+                except (RuntimeError, ValueError) as exc:
+                    _LOG.debug("Live side stack restore skipped: %s", exc)
+    finally:
+        if navigated and isinstance(prev_page, str) and prev_page:
+            try:
+                window.switch_page(prev_page)
+                _quiesce_page_timers(window)
+                if isinstance(qapp, QApplication):
+                    _flush_events(qapp, 3)
+            except (RuntimeError, AttributeError, ValueError) as exc:
+                _LOG.debug("Live dedup page restore skipped: %s", exc)
+
+    return {
+        "kind": "live_left_bottom_duplicate_play_stop",
+        "checked": True,
+        "ok": len(duplicates) == 0,
+        "page": "live",
+        "theme": theme,
+        "theme_mode": theme_mode,
+        "size": size_label,
+        "dpi_scale": float(dpi_scale),
+        "right_stage_ctrl_bar_visible": right_stage_bar_visible,
+        "duplicate_buttons_count": len(duplicates),
+        "duplicate_buttons": duplicates,
+        "violations": list(duplicates),
+    }
+
+
 def tooltip_max_height_for_dpi(dpi_scale: float) -> int:
     """Compact single-line QToolTip height budget (<=48px @ 100% DPI, <=68px @ 150% DPI)."""
     scale = max(1.0, float(dpi_scale))
@@ -1817,6 +2242,18 @@ def evaluate_v140_regressions(report: Mapping[str, Any]) -> list[str]:
         failures.append(
             "omnibar_cmd_btn_restore_ok failed (OmniBar.cmd_btn stayed hidden after set_compact(True) -> set_compact(False))"
         )
+    return failures
+
+
+def evaluate_v150_regressions(report: Mapping[str, Any]) -> list[str]:
+    """Return human-readable failure reasons for v1.5.0 visual & interaction regression gates."""
+    failures: list[str] = []
+    slider_viol = int(report.get("slider_click_jump_violations") or 0)
+    if slider_viol > 0 or report.get("slider_click_jump_ok") is False:
+        failures.append(f"slider_click_jump_violations={slider_viol}")
+    live_dup_viol = int(report.get("live_left_bottom_dedup_violations") or 0)
+    if live_dup_viol > 0 or report.get("live_left_bottom_dedup_ok") is False:
+        failures.append(f"live_left_bottom_dedup_violations={live_dup_viol}")
     return failures
 
 
@@ -3019,6 +3456,31 @@ def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 it.get("objectName"),
                 it.get("right_clip_px"),
             )
+        elif kind == "slider_click_jump":
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("after_value"),
+            )
+        elif kind == "live_left_bottom_duplicate_play_stop":
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("attr_name"),
+                it.get("text"),
+            )
         else:
             key = (
                 kind,
@@ -3051,6 +3513,7 @@ def run_visual_audit(
     fail_on_rogue_popups: bool = False,
     fail_on_v115_regressions: bool = False,
     fail_on_v140_regressions: bool = False,
+    fail_on_v150_regressions: bool = False,
     fail_on_hex_leaks: bool = False,
     measure_workspace_switch: bool = True,
     app: QApplication | None = None,
@@ -3085,6 +3548,10 @@ def run_visual_audit(
     stats_badge_samples: list[dict[str, Any]] = []
     stats_badge_clip_items: list[dict[str, Any]] = []
     cmd_restore_samples: list[dict[str, Any]] = []
+    slider_jump_samples: list[dict[str, Any]] = []
+    slider_jump_violation_items: list[dict[str, Any]] = []
+    live_dedup_samples: list[dict[str, Any]] = []
+    live_dedup_violation_items: list[dict[str, Any]] = []
     rogue_items: list[dict[str, Any]] = []
     dedup_samples: list[dict[str, Any]] = []
     tooltip_samples: list[dict[str, Any]] = []
@@ -3159,6 +3626,29 @@ def run_visual_audit(
                         stats_badge_samples.append(b_res)
                         if b_res.get("checked") and not b_res.get("ok", True):
                             stats_badge_clip_items.append(b_res)
+                    sj_res = check_horizontal_sliders_click_to_jump(
+                        target,
+                        qapp,
+                        page=pg,
+                        theme=theme_name,
+                        theme_mode="cold_start",
+                        size_label=base_size,
+                        dpi_scale=1.0,
+                    )
+                    if sj_res.get("checked"):
+                        slider_jump_samples.extend(sj_res.get("samples", ()))
+                        slider_jump_violation_items.extend(sj_res.get("violations", ()))
+                    if pg == "live":
+                        ld_res = check_live_left_bottom_no_duplicate_play_stop(
+                            win,
+                            qapp,
+                            theme=theme_name,
+                            theme_mode="cold_start",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                        )
+                        live_dedup_samples.append(ld_res)
+                        live_dedup_violation_items.extend(ld_res.get("violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 dedup_res = check_omnibar_workspace_dedup(win)
@@ -3250,6 +3740,29 @@ def run_visual_audit(
                         stats_badge_samples.append(b_res)
                         if b_res.get("checked") and not b_res.get("ok", True):
                             stats_badge_clip_items.append(b_res)
+                    sj_res = check_horizontal_sliders_click_to_jump(
+                        target,
+                        qapp,
+                        page=pg,
+                        theme=theme_name,
+                        theme_mode="hot_switch",
+                        size_label=base_size,
+                        dpi_scale=1.0,
+                    )
+                    if sj_res.get("checked"):
+                        slider_jump_samples.extend(sj_res.get("samples", ()))
+                        slider_jump_violation_items.extend(sj_res.get("violations", ()))
+                    if pg == "live":
+                        ld_res = check_live_left_bottom_no_duplicate_play_stop(
+                            win,
+                            qapp,
+                            theme=theme_name,
+                            theme_mode="hot_switch",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                        )
+                        live_dedup_samples.append(ld_res)
+                        live_dedup_violation_items.extend(ld_res.get("violations", ()))
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                     if pg == "transfers":
@@ -3481,6 +3994,8 @@ def run_visual_audit(
     left_edge_dedup = _dedupe_violations(left_edge_clip_items)
     hex_leak_dedup = _dedupe_violations(hex_leak_items)
     stats_badge_clip_dedup = _dedupe_violations(stats_badge_clip_items)
+    slider_jump_dedup = _dedupe_violations(slider_jump_violation_items)
+    live_dedup_dedup = _dedupe_violations(live_dedup_violation_items)
     rogue_dedup = _dedupe_violations(rogue_items)
     all_violations = contrast_dedup + overlap_dedup + clip_dedup + hex_leak_dedup + rogue_dedup
 
@@ -3498,6 +4013,17 @@ def run_visual_audit(
     omnibar_cmd_btn_restore_ok = (
         all(bool(s.get("ok")) for s in checked_cmd_restore) if checked_cmd_restore else True
     )
+    slider_click_jump_ok = (
+        len(slider_jump_dedup) == 0 and all(bool(s.get("ok")) for s in slider_jump_samples)
+        if slider_jump_samples
+        else True
+    )
+    checked_live_dedup = [s for s in live_dedup_samples if s.get("checked")]
+    live_left_bottom_dedup_ok = (
+        len(live_dedup_dedup) == 0 and all(bool(s.get("ok")) for s in checked_live_dedup)
+        if checked_live_dedup
+        else True
+    )
 
     summary: dict[str, Any] = {
         "contrast_violations": len(contrast_dedup),
@@ -3508,6 +4034,10 @@ def run_visual_audit(
         "library_stats_badge_clip_violations": len(stats_badge_clip_dedup),
         "library_stats_badge_ok": library_stats_badge_ok,
         "omnibar_cmd_btn_restore_ok": omnibar_cmd_btn_restore_ok,
+        "slider_click_jump_violations": len(slider_jump_dedup),
+        "slider_click_jump_ok": slider_click_jump_ok,
+        "live_left_bottom_dedup_violations": len(live_dedup_dedup),
+        "live_left_bottom_dedup_ok": live_left_bottom_dedup_ok,
         "disabled_contrast_count": len(disabled_dedup),
         "rogue_popups": len(rogue_dedup),
         "rogue_top_level_popups": len(rogue_dedup),
@@ -3553,6 +4083,23 @@ def run_visual_audit(
             "checked_count": len(checked_cmd_restore),
             "samples": cmd_restore_samples,
         },
+        "slider_click_jump_violations": len(slider_jump_dedup),
+        "slider_click_jump_items": slider_jump_dedup,
+        "slider_click_jump_ok": slider_click_jump_ok,
+        "slider_click_jump_details": {
+            "ok": slider_click_jump_ok,
+            "checked_count": len(slider_jump_samples),
+            "pages_checked": sorted({str(s.get("page", "")) for s in slider_jump_samples if s.get("page")}),
+            "samples": slider_jump_samples,
+        },
+        "live_left_bottom_dedup_violations": len(live_dedup_dedup),
+        "live_left_bottom_dedup_items": live_dedup_dedup,
+        "live_left_bottom_dedup_ok": live_left_bottom_dedup_ok,
+        "live_left_bottom_dedup_details": {
+            "ok": live_left_bottom_dedup_ok,
+            "checked_count": len(checked_live_dedup),
+            "samples": live_dedup_samples,
+        },
         "omnibar_workspace_dedup": omnibar_dedup_ok,
         "omnibar_workspace_dedup_details": {
             "ok": omnibar_dedup_ok,
@@ -3578,6 +4125,7 @@ def run_visual_audit(
         "fail_on_rogue_popups": bool(fail_on_rogue_popups),
         "fail_on_v115_regressions": bool(fail_on_v115_regressions),
         "fail_on_v140_regressions": bool(fail_on_v140_regressions),
+        "fail_on_v150_regressions": bool(fail_on_v150_regressions),
         "fail_on_hex_leaks": bool(fail_on_hex_leaks),
     }
 
@@ -3639,6 +4187,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Return non-zero exit code if page_library.stats_badge clips horizontally or OmniBar.cmd_btn fails compact restore.",
     )
     ap.add_argument(
+        "--fail-on-v150-regressions",
+        action="store_true",
+        help="Return non-zero exit code if any visible horizontal QSlider lacks 70% click-to-jump or LiveHubPage renders duplicate left-bottom Play/Stop buttons.",
+    )
+    ap.add_argument(
         "--fail-on-hex-leaks",
         action="store_true",
         help="Return non-zero exit code if any cross-theme QSS/text hex leak is detected.",
@@ -3694,6 +4247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fail_on_rogue_popups=bool(args.fail_on_rogue_popups),
         fail_on_v115_regressions=bool(args.fail_on_v115_regressions),
         fail_on_v140_regressions=bool(args.fail_on_v140_regressions),
+        fail_on_v150_regressions=bool(args.fail_on_v150_regressions),
         fail_on_hex_leaks=bool(args.fail_on_hex_leaks),
     )
     rogue_cnt = int(report.get("summary", {}).get("rogue_popups", 0))
@@ -3701,6 +4255,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     hex_leak_cnt = int(report.get("hex_leak_violations", 0))
     stats_badge_clip_cnt = int(report.get("library_stats_badge_clip_violations", 0))
     cmd_restore_ok = report.get("omnibar_cmd_btn_restore_ok", True)
+    slider_jump_cnt = int(report.get("slider_click_jump_violations", 0))
+    live_dedup_cnt = int(report.get("live_left_bottom_dedup_violations", 0))
     dedup_ok = report.get("omnibar_workspace_dedup", True)
     tip_ok = report.get("tooltip_size_ok", True)
     ws_p95 = report.get("workspace_switch_p95_ms", 0.0)
@@ -3710,7 +4266,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
         f"clip={report['clip_violations']} left_edge_clip={left_edge_cnt} "
         f"hex_leaks={hex_leak_cnt} stats_badge_clip={stats_badge_clip_cnt} "
-        f"cmd_btn_restore={cmd_restore_ok} omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} "
+        f"cmd_btn_restore={cmd_restore_ok} slider_jump_viol={slider_jump_cnt} "
+        f"live_dedup_viol={live_dedup_cnt} omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} "
         f"ws_p95_ms={ws_p95} rogue_popups={rogue_cnt} "
         f"disabled_low_contrast={report['disabled_contrast_count']} "
         f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
@@ -3740,6 +4297,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if v140_failures:
             print(
                 "[D23 V1.4.0 REGRESSION GATE FAILED] " + "; ".join(v140_failures),
+                file=sys.stderr,
+            )
+            return 1
+    if args.fail_on_v150_regressions:
+        v150_failures = evaluate_v150_regressions(report)
+        if v150_failures:
+            print(
+                "[E23 V1.5.0 REGRESSION GATE FAILED] " + "; ".join(v150_failures),
                 file=sys.stderr,
             )
             return 1
