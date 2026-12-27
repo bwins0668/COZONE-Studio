@@ -114,12 +114,46 @@ DEV_TOOL_EXCLUDES = (
     "gallery_dl.update",
     "gallery_dl.__main__",
 )
+# v1.5.0: Live runtime modules explicitly protected from accidental pruning/exclusion
+# (in-process 64x64 SSRF-pinned pooled HTTP transport & zero-reparenting 5-mode video viewport).
+# Synchronized 1:1 with COZONE-macos.spec and cozone/core/app_slimmer.py.
+PROTECTED_LIVE_RUNTIME_MODULES = (
+    "cozone.core.public_pooled_http",
+    "cozone.gui.studio.video_viewport",
+)
+
+
+def _module_source_exists(root: Path, dotted: str) -> bool:
+    parts = [p for p in dotted.split(".") if p]
+    if not parts:
+        return False
+    return (
+        root.joinpath(*parts).with_suffix(".py").is_file()
+        or root.joinpath(*parts, "__init__.py").is_file()
+    )
+
+
 BT_MODULES = ("cozone.engines.bt_engine", "cozone.engines.bt_session")
 BT_EXCLUDES = ("libtorrent", *BT_MODULES) if LITE else ()
 BUNDLE_EXCLUDES = (*BT_EXCLUDES, *RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES, *DEV_TOOL_EXCLUDES)
+_protected_in_bundle_excludes = [
+    mod for mod in PROTECTED_LIVE_RUNTIME_MODULES
+    if any(mod == old or mod.startswith(old + ".") or old.startswith(mod + ".") for old in BUNDLE_EXCLUDES)
+]
+if _protected_in_bundle_excludes:
+    raise SystemExit(
+        f"COZONE.spec: protected live runtime module(s) cannot appear in BUNDLE_EXCLUDES: "
+        f"{_protected_in_bundle_excludes}"
+    )
 hidden = [name for name in (collect_submodules("gallery_dl") + collect_submodules("yt_dlp")
           + collect_submodules("cozone"))
           if not any(name == old or name.startswith(old + ".") for old in BUNDLE_EXCLUDES)]
+_present_protected_live = tuple(
+    mod for mod in PROTECTED_LIVE_RUNTIME_MODULES if _module_source_exists(HERE, mod)
+)
+for _mod in _present_protected_live:
+    if _mod not in hidden:
+        hidden.append(_mod)
 datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
     ("assets/cozone.png", "assets"),
     ("assets/cozone.ico", "assets"),
@@ -214,6 +248,15 @@ if LITE:
     excludes += ["PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineCore", "PySide6.QtWebChannel",
                  "PySide6.QtOpenGL", "PySide6.QtPrintSupport"]
 
+_protected_in_excludes = [
+    mod for mod in PROTECTED_LIVE_RUNTIME_MODULES
+    if any(mod == old or mod.startswith(old + ".") or old.startswith(mod + ".") for old in excludes)
+]
+if _protected_in_excludes:
+    raise SystemExit(
+        f"COZONE.spec: protected live runtime module(s) cannot appear in excludes: {_protected_in_excludes}"
+    )
+
 a = Analysis(
     ["run_cozone.py"],
     pathex=["."],
@@ -225,6 +268,15 @@ a = Analysis(
     # Resource browser establishes its isolated profile before its deferred Qt bootstrap.
     hookspath=[str(HERE / "pyi_hooks")],
 )
+
+_protected_missing = [
+    want for want in _present_protected_live
+    if not any(entry[0] == want or entry[0].startswith(want + ".") for entry in a.pure)
+]
+if _protected_missing:
+    raise SystemExit(
+        f"COZONE.spec: protected live runtime module(s) missing from bundle: {_protected_missing}"
+    )
 
 _bt_entries = [entry[0] for entry in [*a.pure, *a.binaries, *a.datas]
                if "libtorrent" in entry[0].lower() or any(entry[0] == old or entry[0].startswith(old + ".")
