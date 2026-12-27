@@ -466,8 +466,8 @@ class NetEasePublicSession:
 # Per-host HTTP Keep-Alive connection pool & SourceHealthRouter timing hooks
 # ---------------------------------------------------------------------------
 
-PUBLIC_POOL_CONNECTIONS: int = 24
-PUBLIC_POOL_MAXSIZE: int = 48
+PUBLIC_POOL_CONNECTIONS: int = 96
+PUBLIC_POOL_MAXSIZE: int = 96
 MAX_POOLED_HOST_SESSIONS: int = 128
 DEFAULT_PUBLIC_USER_AGENT: str = _BILI_AGENT
 

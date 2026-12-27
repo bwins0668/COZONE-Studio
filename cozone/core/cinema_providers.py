@@ -38,7 +38,10 @@ from .cinema_models import (
 )
 from .cinema_sources import (
     CINEMA_SOURCE_KINDS,
+    SHARED_CDN_GROUPS,
     default_cinema_sources,
+    is_dead_stream_url,
+    is_source_hygiene_demoted,
     validate_cinema_endpoint,
 )
 from .netdisk_search_adapters import decode_html_bytes
@@ -66,6 +69,8 @@ _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
+CINEMA_POOL_CONNECTIONS = 96
+CINEMA_POOL_MAXSIZE = 96
 _CINEMA_SEARCH_CONNECT_TIMEOUT_S = 1.2
 _CINEMA_SEARCH_READ_TIMEOUT_S = 2.2
 _CINEMA_SEARCH_WALL_BUDGET_S = 2.5
@@ -91,7 +96,6 @@ _BUILTIN_SEED_LATENCY_MS: dict[str, int] = {
     "vod_suoni_cdn": 311,
     "vod_guangsu": 340,
     "vod_dytt": 343,
-    "vod_maoyan": 420,
     "vod_ikun": 460,
     "vod_huohu_zy": 532,
     "vod_xinlang": 560,
@@ -108,7 +112,6 @@ _BUILTIN_SEED_LATENCY_MS: dict[str, int] = {
     "vod_ffzy": 860,
     "vod_lzi_xml": 1016,
     "vod_ikun_xml": 1016,
-    "vod_wujin": 1000,
     "vod_hongniu_cdn": 1218,
     "vod_wujin_com": 1219,
     "vod_wujin_cc": 1235,
@@ -121,6 +124,12 @@ _BUILTIN_SEED_LATENCY_MS: dict[str, int] = {
     "vod_bdzy": 1562,
     "vod_1080zyku": 1608,
     "vod_360zy": 1703,
+    # Cross-platform hygiene demoted sources (kept in table with demoted baseline until local probe recovers)
+    "vod_maoyan": 4500,
+    "vod_wujin": 4500,
+    "vod_shandian": 4500,
+    "vod_okzy": 4500,
+    "vod_ruyi": 4500,
 }
 _PAN_LINK_RE = re.compile(
     r"https?://(?:pan\.baidu\.com|pan\.quark\.cn|www\.alipan\.com|www\.aliyundrive\.com|"
@@ -462,13 +471,15 @@ def effective_source_latency_ms(source_id: str, *, default_ms: int = 950) -> int
         return default_ms
     st = get_source_health(sid)
     if st:
-        if st.get("ok_cnt", 0.0) > 0.0:
+        if st.get("ok_cnt", 0.0) > 0.0 and st.get("malformed_fail", 0.0) <= 0.0:
             return int(round(st["ewma_ms"]))
         if st.get("fail_cnt", 0.0) > 0.0:
             return int(round(max(1800.0, st.get("ewma_ms", 1800.0))))
     router_ms = _router_query_latency_ms(sid)
     if router_ms > 0:
         return router_ms
+    if is_source_hygiene_demoted(sid):
+        return 4500
     seed_ms = _BUILTIN_SEED_LATENCY_MS.get(sid, 0)
     if seed_ms > 0:
         return seed_ms
@@ -476,7 +487,7 @@ def effective_source_latency_ms(source_id: str, *, default_ms: int = 950) -> int
 
 
 def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource]:
-    """Sort resolver nodes: healthy & lowest EWMA latency first; failing/circuit-broken nodes demoted."""
+    """Sort resolver nodes: healthy & lowest EWMA latency first; failing/circuit-broken/hygiene-demoted nodes demoted."""
     _load_disk_source_health()
     now = time.monotonic()
     src_list = list(sources)
@@ -490,6 +501,8 @@ def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource
             router_ms = _router_query_latency_ms(s.id)
             if router_ms > 0:
                 return (0, float(router_ms), orig_idx)
+            if is_source_hygiene_demoted(s.id):
+                return (2, 4500.0 + orig_idx * 15.0, orig_idx)
             seed_ms = _BUILTIN_SEED_LATENCY_MS.get(s.id)
             score = float(seed_ms) if seed_ms is not None else (700.0 + orig_idx * 15.0)
             return (1, score, orig_idx)
@@ -527,17 +540,41 @@ def partition_search_waves(
         snap = {k: dict(v) for k, v in _SOURCE_HEALTH.items()}
 
     wave1: list[CinemaSource] = []
+    deferred_twins: list[CinemaSource] = []
     wave2: list[CinemaSource] = []
+    seen_cdn_groups: set[str] = set()
     for src in ranked:
         st = snap.get(src.id)
         in_cooldown = bool(st and st.get("cooldown_until", 0.0) > now)
         unproven_fail = bool(st and st.get("ok_cnt", 0.0) <= 0.0 and st.get("fail_cnt", 0.0) > 0.0)
         malformed_demoted = bool(st and st.get("malformed_fail", 0.0) > 0.0)
+        proven_healthy = bool(st and st.get("ok_cnt", 0.0) > 0.0 and not in_cooldown and not malformed_demoted)
+        hygiene_demoted = is_source_hygiene_demoted(src.id) and not proven_healthy
         eff_ms = effective_source_latency_ms(src.id, default_ms=950)
-        if len(wave1) < cap and not in_cooldown and not unproven_fail and not malformed_demoted and eff_ms < fast_threshold_ms:
-            wave1.append(src)
+        eligible = (
+            not in_cooldown
+            and not unproven_fail
+            and not malformed_demoted
+            and not hygiene_demoted
+            and eff_ms < fast_threshold_ms
+        )
+        if len(wave1) < cap and eligible:
+            cdn_grp = SHARED_CDN_GROUPS.get(src.id)
+            if cdn_grp and cdn_grp in seen_cdn_groups:
+                deferred_twins.append(src)
+            else:
+                if cdn_grp:
+                    seen_cdn_groups.add(cdn_grp)
+                wave1.append(src)
         else:
             wave2.append(src)
+
+    if len(wave1) < cap and deferred_twins:
+        need = cap - len(wave1)
+        wave1.extend(deferred_twins[:need])
+        wave2 = deferred_twins[need:] + wave2
+    elif deferred_twins:
+        wave2 = deferred_twins + wave2
 
     if not wave1:
         wave1 = ranked[:cap]
@@ -658,9 +695,16 @@ def _get_pooled_session(proxy: str | None = None) -> requests.Session:
         sess = requests.Session()
         sess.trust_env = False
         sess.headers["User-Agent"] = _DEFAULT_UA
-        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
+        http_adapter = HTTPAdapter(
+            pool_connections=CINEMA_POOL_CONNECTIONS,
+            pool_maxsize=CINEMA_POOL_MAXSIZE,
+        )
+        https_adapter = HTTPAdapter(
+            pool_connections=CINEMA_POOL_CONNECTIONS,
+            pool_maxsize=CINEMA_POOL_MAXSIZE,
+        )
+        sess.mount("http://", http_adapter)
+        sess.mount("https://", https_adapter)
         if proxy:
             sess.proxies = {"http": proxy, "https": proxy}
         _HTTP_POOLS[key] = sess
@@ -1165,7 +1209,11 @@ def _maccms_item_from_dict(row: dict, source: CinemaSource) -> CinemaItem | None
     )
     routes: list[PlayRoute] = []
     for rt in raw_routes:
-        safe_eps = tuple(ep for ep in rt.episodes if validate_cinema_endpoint(ep.url)[0])
+        safe_eps = tuple(
+            ep
+            for ep in rt.episodes
+            if validate_cinema_endpoint(ep.url)[0] and not is_dead_stream_url(ep.url)
+        )
         if safe_eps:
             routes.append(replace(rt, episodes=safe_eps) if len(safe_eps) != len(rt.episodes) else rt)
     lat = get_source_latency_ms(source.id)
@@ -2048,12 +2096,19 @@ def match_playable_routes(
     wave1_resolvers, wave2_resolvers = partition_search_waves(resolvers, wave1_size=_WAVE1_FAST_COUNT)
     active_resolvers = wave1_resolvers if fast_mode else resolvers
     full_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in resolvers))}"
-    fast_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in active_resolvers))}"
+    fast_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in active_resolvers))}|fast"
     cache_key = fast_cache_key if fast_mode else full_cache_key
     proxy_tag = str(proxy or "")
     full_inflight_key = f"{full_cache_key}|{proxy_tag}"
     inflight_key = f"{cache_key}|{proxy_tag}"
-    wave_budget = max(0.05, min(_timeout_scalar(timeout, 4.0), _CINEMA_SEARCH_WALL_BUDGET_S if fast_mode else 4.0))
+    wall_budget = max(0.05, min(_timeout_scalar(timeout, 4.0), _CINEMA_SEARCH_WALL_BUDGET_S if fast_mode else 4.0))
+    overall_deadline = time.monotonic() + wall_budget
+
+    def _remaining_budget(floor: float = 0.0) -> float:
+        return max(floor, overall_deadline - time.monotonic())
+
+    cache_lookup_keys = (full_cache_key, fast_cache_key) if fast_mode else (full_cache_key,)
+    inflight_lookup_keys = (inflight_key,) if fast_mode else (full_inflight_key,)
 
     while True:
         now = time.monotonic()
@@ -2061,12 +2116,12 @@ def match_playable_routes(
         wait_key = ""
         my_entry: tuple[threading.Event, list[tuple[PlayRoute, ...] | None]] | None = None
         with _RESOLVE_CACHE_LOCK:
-            for ck in (full_cache_key, fast_cache_key):
+            for ck in cache_lookup_keys:
                 cached = _RESOLVE_CACHE.get(ck)
                 if cached is not None and now - cached[0] < _RESOLVE_CACHE_TTL:
                     if cached[1] or ck == full_cache_key or fast_mode:
                         return cached[1]
-            for ik in (full_inflight_key, inflight_key):
+            for ik in inflight_lookup_keys:
                 existing = _RESOLVE_INFLIGHT.get(ik)
                 if existing is not None:
                     wait_entry = existing
@@ -2078,14 +2133,14 @@ def match_playable_routes(
         if wait_entry is None:
             break
         evt, box = wait_entry
-        wait_deadline = time.monotonic() + wave_budget
+        wait_deadline = min(overall_deadline, time.monotonic() + wall_budget)
         while not evt.is_set():
             if _ext_stopped():
                 return ()
             rem = wait_deadline - time.monotonic()
             if rem <= 0.0:
                 break
-            evt.wait(timeout=min(0.04, rem))
+            evt.wait(timeout=min(0.03, rem))
         if evt.is_set() and box[0] is not None:
             if box[0] or wait_key == full_inflight_key or fast_mode:
                 return box[0]
@@ -2111,6 +2166,8 @@ def match_playable_routes(
 
         def _ingest_routes(r_part: list[tuple[int, PlayRoute, str]]) -> None:
             for sc, rt, _sum in r_part:
+                if not rt.episodes or is_dead_stream_url(rt.episodes[0].url):
+                    continue
                 sig = _canonical_route_sig(rt)
                 if not sig:
                     continue
@@ -2145,6 +2202,8 @@ def match_playable_routes(
                     sc = title_match_score(title, it.title, target_year=year, cand_year=it.year)
                     if sc >= 60:
                         for rt in it.routes:
+                            if not rt.episodes or is_dead_stream_url(rt.episodes[0].url):
+                                continue
                             stamped = rt if rt.latency_ms > 0 else replace(rt, latency_ms=known_lat)
                             out_r.append((sc, stamped, it.summary))
                 if out_r or eff_stop():
@@ -2158,14 +2217,14 @@ def match_playable_routes(
             budget_s: float,
             max_workers: int,
         ) -> None:
-            if not wave_sources or _ext_stopped():
+            if not wave_sources or _ext_stopped() or budget_s <= 0.0:
                 return
             done_early = threading.Event()
 
             def _eff_stop() -> bool:
                 return done_early.is_set() or _ext_stopped()
 
-            hard_deadline = time.monotonic() + max(0.05, budget_s)
+            hard_deadline = min(overall_deadline, time.monotonic() + max(0.05, budget_s))
             eff_deadline = hard_deadline
             pool_n = max(1, min(len(wave_sources), max_workers))
             pool = ThreadPoolExecutor(max_workers=pool_n, thread_name_prefix="og-cinema-match")
@@ -2178,7 +2237,7 @@ def match_playable_routes(
                     rem = eff_deadline - time.monotonic()
                     if rem <= 0.0:
                         break
-                    done_now, pending = wait(pending, timeout=min(rem, 0.05), return_when=FIRST_COMPLETED)
+                    done_now, pending = wait(pending, timeout=min(rem, 0.025), return_when=FIRST_COMPLETED)
                     if not done_now:
                         continue
                     for fut in done_now:
@@ -2205,15 +2264,21 @@ def match_playable_routes(
                 pool.shutdown(wait=False, cancel_futures=True)
 
         pool_cap = min(len(active_resolvers), _WAVE1_FAST_COUNT if fast_mode else _CINEMA_SEARCH_MAX_WORKERS)
-        _run_wave(active_resolvers, _query_one, budget_s=wave_budget, max_workers=pool_cap)
+        wave1_budget = (
+            min(_remaining_budget(0.05), max(0.25, wall_budget * 0.72))
+            if (fast_mode and wave2_resolvers)
+            else _remaining_budget(0.05)
+        )
+        _run_wave(active_resolvers, _query_one, budget_s=wave1_budget, max_workers=pool_cap)
 
         # Automatic fast-mode failover: if Wave-1 top-6 resolvers yielded 0 routes, cascade immediately to Wave-2 slice
-        if fast_mode and not dedup_routes and wave2_resolvers and not _ext_stopped():
+        rem_for_backup = _remaining_budget()
+        if fast_mode and not dedup_routes and wave2_resolvers and not _ext_stopped() and rem_for_backup > 0.08:
             backup_slice = wave2_resolvers[:_WAVE1_FAST_COUNT]
             _run_wave(
                 backup_slice,
                 _query_one,
-                budget_s=wave_budget,
+                budget_s=rem_for_backup,
                 max_workers=min(len(backup_slice), _WAVE1_FAST_COUNT),
             )
 
@@ -2227,7 +2292,8 @@ def match_playable_routes(
                     sc = title_match_score(base_title, it.title)
                     if sc >= 60:
                         _ingest_routes([(sc, rt, it.summary) for rt in it.routes])
-                if not dedup_routes and base_title not in queries[:max_q]:
+                rem_for_fuzzy = _remaining_budget()
+                if not dedup_routes and base_title not in queries[:max_q] and rem_for_fuzzy > 0.08:
                     def _query_base(src: CinemaSource, eff_stop) -> list[tuple[int, PlayRoute, str]]:
                         _check_stop(eff_stop)
                         out_b: list[tuple[int, PlayRoute, str]] = []
@@ -2243,10 +2309,12 @@ def match_playable_routes(
                             sc = title_match_score(base_title, it.title)
                             if sc >= 60:
                                 for rt in it.routes:
+                                    if not rt.episodes or is_dead_stream_url(rt.episodes[0].url):
+                                        continue
                                     out_b.append((sc, rt, it.summary))
                         return out_b
 
-                    _run_wave(active_resolvers, _query_base, budget_s=wave_budget, max_workers=pool_cap)
+                    _run_wave(active_resolvers, _query_base, budget_s=rem_for_fuzzy, max_workers=pool_cap)
 
         ranked_final = sorted(dedup_routes.values(), key=lambda pair: pair[0], reverse=True)
         result = tuple(rt for _rk, rt in ranked_final)
