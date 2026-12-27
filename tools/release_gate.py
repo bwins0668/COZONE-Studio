@@ -38,6 +38,7 @@ WIN_MANIFEST_NAME = "SHA256SUMS-win64.txt"
 MACOS_MANIFEST_NAME = "SHA256SUMS-macos.txt"
 PACK_MANIFEST_NAME = "SHA256SUMS.txt"
 DELIVERY_RECEIPT_NAME = "交付回执.json"
+V140_MAX_SETUP_MB = 495.0
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _INIT_VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
@@ -654,6 +655,15 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         ):
             if prev_126 in text:
                 raise ReleaseGateError(f"外测说明仍残留旧版 1.2.6 检查要求: {prev_126}")
+    if _version_tuple(ver) >= (1, 4, 0):
+        for prev_130 in (
+            "确认当前显示的版本号为 `1.3.0`",
+            '输出 JSON 中版本为 `"1.3.0"`',
+            "版本号（`1.3.0`）",
+            "COZONE-Setup-win64-v1.3.0.exe",
+        ):
+            if prev_130 in text:
+                raise ReleaseGateError(f"外测说明仍残留旧版 1.3.0 检查要求: {prev_130}")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),
@@ -1486,6 +1496,7 @@ def write_release_manifest(
     strict_payload: bool | None = None,
     check_pyz_retired: bool = False,
     spec_path: Path | None = None,
+    max_setup_mb: float | None = None,
 ) -> dict[str, object]:
     """Generate ``release/SHA256SUMS-win64.txt`` for the built variants without deleting historical archives."""
     ver = validate_version_str(version)
@@ -1536,6 +1547,7 @@ def write_release_manifest(
             release_dir=release_dir,
             version=ver,
             variants=norm_variants,
+            max_setup_mb=max_setup_mb,
         )
         _write_json_report(
             root / "installer-build.json",
@@ -1561,6 +1573,9 @@ def write_release_manifest(
             "forbidden_state_hits": 0,
             "forbidden_disclosure_hits": 0,
         }
+        if max_setup_mb is not None:
+            result_obj["installer_size_mb"] = round(setup.stat().st_size / (1024.0 * 1024.0), 2)
+            result_obj["max_setup_mb"] = round(float(max_setup_mb), 2)
         if pyz_check is not None:
             result_obj["pyz_retired_check"] = pyz_check
         return result_obj
@@ -2338,6 +2353,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_man.add_argument("--strict-payload", action="store_true", default=False)
     p_man.add_argument("--check-pyz-retired", action="store_true", default=False)
     p_man.add_argument("--spec", type=Path, default=None)
+    p_man.add_argument(
+        "--max-setup-mb",
+        type=float,
+        default=None,
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
+    )
 
     p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-*.txt via app_updater")
     p_vman.add_argument("--root", required=True, type=Path)
@@ -2349,7 +2370,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 510 for v1.1.5)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
     )
 
     p_del = sub.add_parser("verify-delivery", help="Verify delivered desktop package, manifest, and shortcut")
@@ -2367,7 +2388,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 510 for v1.1.5)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
     )
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 
@@ -2413,6 +2434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strict_payload=True if args.strict_payload else None,
                 check_pyz_retired=bool(args.check_pyz_retired),
                 spec_path=args.spec,
+                max_setup_mb=args.max_setup_mb,
             )
         elif args.cmd == "verify-manifest":
             variants = args.variants or ["full"]
