@@ -28,6 +28,9 @@ from PySide6.QtWidgets import (
     QLayout,
     QPushButton,
     QScrollArea,
+    QSlider,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -2647,6 +2650,313 @@ class MiniNowPlayingCard(QFrame):
             if child not in (self.btn_play, self.btn_next):
                 self.jump_requested.emit()
         super().mouseReleaseEvent(event)
+
+
+def _normalize_wheel_step(step: int | None) -> int | None:
+    if step is None:
+        return None
+    val = int(step)
+    return val if val > 0 else None
+
+
+def _effective_slider_wheel_step(slider: QSlider, wheel_step: int | None) -> int:
+    if wheel_step is not None and wheel_step > 0:
+        return int(wheel_step)
+    return max(1, int(slider.singleStep()))
+
+
+def _slider_value_for_pos(slider: QSlider, pos: QPoint | QPointF) -> int:
+    """Map a local widget point onto the exact proportional QSlider value using groove/handle geometry."""
+    lo, hi = int(slider.minimum()), int(slider.maximum())
+    if hi <= lo:
+        return lo
+    opt = QStyleOptionSlider()
+    slider.initStyleOption(opt)
+    style = slider.style()
+    groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, slider)
+    handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, slider)
+    if slider.orientation() == Qt.Horizontal:
+        if groove.width() > max(2, handle.width()):
+            span_min = float(groove.x()) + handle.width() / 2.0
+            span_len = max(1, groove.width() - handle.width())
+        else:
+            span_min = 0.0
+            span_len = max(1, slider.width() - 1)
+        rel = max(0, min(span_len, int(round(float(pos.x()) - span_min))))
+    else:
+        if groove.height() > max(2, handle.height()):
+            span_min = float(groove.y()) + handle.height() / 2.0
+            span_len = max(1, groove.height() - handle.height())
+        else:
+            span_min = 0.0
+            span_len = max(1, slider.height() - 1)
+        rel = max(0, min(span_len, int(round(float(pos.y()) - span_min))))
+    return int(QStyle.sliderValueFromPosition(lo, hi, rel, span_len, bool(opt.upsideDown)))
+
+
+def _event_local_pos(event) -> QPointF:
+    if hasattr(event, "position"):
+        return QPointF(event.position())
+    return QPointF(event.pos())
+
+
+def _apply_click_jump_wheel(slider: QSlider, event, wheel_step: int | None) -> bool:
+    if not slider.isEnabled() or slider.maximum() <= slider.minimum():
+        event.ignore()
+        return False
+    ad = event.angleDelta()
+    delta = ad.y() if ad.y() != 0 else ad.x()
+    if delta == 0:
+        pd = event.pixelDelta()
+        delta = pd.y() if pd.y() != 0 else pd.x()
+    if delta == 0:
+        event.ignore()
+        return False
+    notches = int(delta / 120) if abs(delta) >= 120 else (1 if delta > 0 else -1)
+    if slider.invertedControls():
+        notches = -notches
+    if hasattr(event, "inverted") and event.inverted():
+        notches = -notches
+    step = _effective_slider_wheel_step(slider, wheel_step)
+    lo, hi = int(slider.minimum()), int(slider.maximum())
+    target = max(lo, min(hi, int(slider.value()) + notches * step))
+    if target != slider.sliderPosition():
+        slider.setSliderPosition(target)
+    if target != slider.value():
+        slider.setValue(target)
+    event.accept()
+    return True
+
+
+class _ClickJumpSliderFilter(QObject):
+    """Idempotent event filter adding click-to-jump, live drag & wheel fine-step to any QSlider."""
+
+    def __init__(self, slider: QSlider, *, wheel_step: int | None = None) -> None:
+        super().__init__(slider)
+        self._slider_ref = weakref.ref(slider)
+        self._wheel_step: int | None = _normalize_wheel_step(wheel_step)
+        self._press_dragging: bool = False
+
+    @property
+    def wheel_step(self) -> int | None:
+        return self._wheel_step
+
+    def set_wheel_step(self, step: int | None) -> None:
+        self._wheel_step = _normalize_wheel_step(step)
+
+    def _cancel_drag(self, slider: QSlider) -> None:
+        if not self._press_dragging:
+            return
+        self._press_dragging = False
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        slider = self._slider_ref()
+        if slider is None or obj is not slider or not _is_qt_valid(slider) or event is None:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress:
+            if (
+                slider.isEnabled()
+                and event.button() == Qt.LeftButton
+                and slider.maximum() > slider.minimum()
+            ):
+                if slider.focusPolicy() & Qt.ClickFocus:
+                    slider.setFocus(Qt.MouseFocusReason)
+                val = _slider_value_for_pos(slider, _event_local_pos(event))
+                prev_pos = slider.sliderPosition()
+                self._press_dragging = True
+                slider.setSliderDown(True)
+                slider.setSliderPosition(val)
+                if val == prev_pos:
+                    slider.sliderMoved.emit(val)
+                event.accept()
+                return True
+            return False
+        if etype == QEvent.Type.MouseMove:
+            if self._press_dragging:
+                if not slider.isEnabled() or slider.maximum() <= slider.minimum():
+                    self._cancel_drag(slider)
+                    return False
+                val = _slider_value_for_pos(slider, _event_local_pos(event))
+                if val != slider.sliderPosition():
+                    slider.setSliderPosition(val)
+                event.accept()
+                return True
+            return False
+        if etype == QEvent.Type.MouseButtonRelease:
+            if self._press_dragging and event.button() == Qt.LeftButton:
+                self._press_dragging = False
+                if slider.isEnabled() and slider.maximum() > slider.minimum():
+                    val = _slider_value_for_pos(slider, _event_local_pos(event))
+                    if val != slider.sliderPosition():
+                        slider.setSliderPosition(val)
+                slider.setSliderDown(False)
+                event.accept()
+                return True
+            return False
+        if etype == QEvent.Type.Wheel:
+            if not slider.isEnabled():
+                return False
+            return _apply_click_jump_wheel(slider, event, self._wheel_step)
+        if etype == QEvent.Type.Hide:
+            self._cancel_drag(slider)
+            return False
+        if etype == QEvent.Type.EnabledChange and not slider.isEnabled():
+            self._cancel_drag(slider)
+            return False
+        return False
+
+
+class ClickJumpSlider(QSlider):
+    """Canonical zero-hex QSlider with direct click-to-jump, live dragging, wheel fine-step & full keyboard nav."""
+
+    def __init__(
+        self,
+        orientation: Qt.Orientation | QWidget | None = Qt.Horizontal,
+        parent: QWidget | None = None,
+        *,
+        wheel_step: int | None = None,
+    ) -> None:
+        if isinstance(orientation, QWidget):
+            parent = orientation
+            orientation = Qt.Horizontal
+        elif orientation is None:
+            orientation = Qt.Horizontal
+        super().__init__(orientation, parent)
+        self._wheel_step: int | None = _normalize_wheel_step(wheel_step)
+        self._press_dragging: bool = False
+        self.setProperty("_og_click_jump", True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    @property
+    def wheel_step(self) -> int | None:
+        return self._wheel_step
+
+    def set_wheel_step(self, step: int | None) -> None:
+        self._wheel_step = _normalize_wheel_step(step)
+
+    def effective_wheel_step(self) -> int:
+        return _effective_slider_wheel_step(self, self._wheel_step)
+
+    def value_for_position(self, pos: QPoint | QPointF) -> int:
+        return _slider_value_for_pos(self, pos)
+
+    def value_for_x(self, x: float) -> int:
+        return _slider_value_for_pos(self, QPointF(float(x), float(self.height()) / 2.0))
+
+    def _cancel_drag(self) -> None:
+        if not self._press_dragging:
+            return
+        self._press_dragging = False
+        if self.isSliderDown():
+            self.setSliderDown(False)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.isEnabled()
+            and event.button() == Qt.LeftButton
+            and self.maximum() > self.minimum()
+        ):
+            if self.focusPolicy() & Qt.ClickFocus:
+                self.setFocus(Qt.MouseFocusReason)
+            val = _slider_value_for_pos(self, _event_local_pos(event))
+            prev_pos = self.sliderPosition()
+            self._press_dragging = True
+            self.setSliderDown(True)
+            self.setSliderPosition(val)
+            if val == prev_pos:
+                self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_dragging:
+            if not self.isEnabled() or self.maximum() <= self.minimum():
+                self._cancel_drag()
+                super().mouseMoveEvent(event)
+                return
+            val = _slider_value_for_pos(self, _event_local_pos(event))
+            if val != self.sliderPosition():
+                self.setSliderPosition(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._press_dragging and event.button() == Qt.LeftButton:
+            self._press_dragging = False
+            if self.isEnabled() and self.maximum() > self.minimum():
+                val = _slider_value_for_pos(self, _event_local_pos(event))
+                if val != self.sliderPosition():
+                    self.setSliderPosition(val)
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        _apply_click_jump_wheel(self, event, self._wheel_step)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._cancel_drag()
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._cancel_drag()
+        super().changeEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.hasFocus() or not self.isEnabled():
+            return
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        if handle.isEmpty():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        ring = QColor(studio_theme.token("accent"))
+        ring.setAlpha(150 if studio_theme.is_dark else 165)
+        p.setPen(QPen(ring, 1.5))
+        p.setBrush(Qt.NoBrush)
+        bounds = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        r = QRectF(handle).adjusted(-2.0, -2.0, 2.0, 2.0).intersected(bounds)
+        if r.width() >= 4.0 and r.height() >= 4.0:
+            rad = min(r.width(), r.height()) / 2.0
+            p.drawRoundedRect(r, rad, rad)
+        p.end()
+
+
+def install_click_jump_behavior(
+    slider: QSlider,
+    *,
+    wheel_step: int | None = None,
+) -> QSlider:
+    """Install direct click-to-jump, smooth drag & wheel fine-step onto any QSlider (idempotent)."""
+    if not isinstance(slider, QSlider):
+        raise TypeError(f"Expected QSlider instance, got {type(slider).__name__}")
+    if isinstance(slider, ClickJumpSlider):
+        if wheel_step is not None:
+            slider.set_wheel_step(wheel_step)
+        slider.setProperty("_og_click_jump", True)
+        return slider
+    existing = getattr(slider, "_og_click_jump_filter", None)
+    if isinstance(existing, _ClickJumpSliderFilter) and _is_qt_valid(existing):
+        if wheel_step is not None:
+            existing.set_wheel_step(wheel_step)
+        slider.setProperty("_og_click_jump", True)
+        return slider
+    flt = _ClickJumpSliderFilter(slider, wheel_step=wheel_step)
+    slider.installEventFilter(flt)
+    slider._og_click_jump_filter = flt
+    slider.setProperty("_og_click_jump", True)
+    slider.setCursor(Qt.PointingHandCursor)
+    return slider
 
 
 # Re-export Studio modal dialogs extracted to widgets_dialogs.py (Studio 9.0 P6)
