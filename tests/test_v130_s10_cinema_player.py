@@ -707,7 +707,8 @@ def test_software_decode_retry_guard_exotic_codecs_and_bounded_fallback(
         player._on_error(QMediaPlayer.Error.FormatError, "d3d11va hardware decoder failed for AV1 10-bit")
         assert player.is_software_decode_active() is True
         assert player.software_decode_state()["retry_count"] == 1
-        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == ""
+        # v1.6.0 F05: QT_FFMPEG_DECODING_HW_DEVICE_TYPES is restored immediately in try/finally after SW rebuild
+        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == "d3d11va"
         assert len(sw_events) == 1 and sw_events[0][1] == 142_500
         assert player._cur_route == item.routes[0]  # Same route retried in SW decode first!
         assert player.state_badge.text() == "软解兼容"

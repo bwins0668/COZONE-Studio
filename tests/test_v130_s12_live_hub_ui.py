@@ -302,6 +302,7 @@ def test_s12_37702_global_channel_search_under_16ms_and_accurate(qapp: QApplicat
                 page._search_index._last_kw = ""
             t0 = time.perf_counter()
             page.search_edit.setText(query)
+            page._apply_filters()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert elapsed_ms < 16.0, f"LiveHubPage UI filter for {query!r} took {elapsed_ms:.2f}ms (>=16ms)"
             if query == "xyz_no_match_999":
@@ -311,6 +312,7 @@ def test_s12_37702_global_channel_search_under_16ms_and_accurate(qapp: QApplicat
 
         # Verify pinyin query actually surfaced 北京卫视 in the visible model
         page.search_edit.setText("bjws")
+        page._apply_filters()
         names = [page._visible_channels[i].name for i in range(page.channel_list.count())]
         assert any("北京卫视" in n for n in names), f"Expected 北京卫视 for 'bjws', got {names}"
     finally:

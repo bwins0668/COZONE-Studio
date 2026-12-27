@@ -345,22 +345,22 @@ def test_seamless_failover_respects_host_takeover_and_restores_sw_decode_env(
         mp2.pos = 60_000
         standalone._on_pos(60_000)
 
-        # First HW decode fault switches to software decode (env cleared to "")
+        # First HW decode fault switches to software decode; v1.6.0 F05 restores env immediately in try/finally
         standalone._on_error(QMediaPlayer.Error.FormatError, "d3d11va hardware decoder failed for av1")
         assert standalone.is_software_decode_active() is True
-        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == ""
+        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == "d3d11va"
 
-        # Second fault fails over to backup route -> _restore_software_decode_env() called BEFORE next stream!
+        # Second fault fails over to backup route -> env stays cleanly restored BEFORE next stream!
         observed_env_at_play.clear()
         standalone._on_error(QMediaPlayer.Error.FormatError, "d3d11va hardware decoder failed for av1")
         assert standalone._cur_route == item.routes[1]
         assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == "d3d11va"
         assert observed_env_at_play == ["d3d11va"]
 
-        # Trigger HW fallback again on Ep2, then switch to Ep3 -> env restored before Ep3 starts!
+        # Trigger HW fallback again on Ep2, then switch to Ep3 -> env stays cleanly restored!
         assert standalone.play_episode(item, item.routes[0], item.routes[0].episodes[1]) is True
         standalone._on_error(QMediaPlayer.Error.FormatError, "dxva2 hwdevice init failed")
-        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == ""
+        assert os.environ.get("QT_FFMPEG_DECODING_HW_DEVICE_TYPES") == "d3d11va"
 
         observed_env_at_play.clear()
         assert standalone.play_episode(item, item.routes[0], item.routes[0].episodes[2]) is True

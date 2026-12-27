@@ -287,6 +287,7 @@ def test_top_idle_still_sorts_verified_first_and_explicit_jump_scrolls_to_target
 
         # Explicit search filter resets scroll back to top 0
         page.search_edit.setText("Channel 005")
+        page._apply_filters()
         _flush(qapp)
         assert vbar.value() == 0
         assert page.channel_list.count() == 1

@@ -103,9 +103,11 @@ def test_live_catalogue_filters_and_selection(qapp):
         assert page.channel_list.count() == 3
         assert page.country_combo.findData("日本") >= 0
         page.search_edit.setText("bbc")
+        page._apply_filters()
         assert page.channel_list.count() == 1
         assert page.selected_channel().key == "bbc"
         page.search_edit.clear()
+        page._apply_filters()
         page.country_combo.setCurrentIndex(page.country_combo.findData("日本"))
         assert page.channel_list.count() == 2
         page.category_combo.setCurrentIndex(page.category_combo.findData("音乐"))

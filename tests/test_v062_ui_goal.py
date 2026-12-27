@@ -262,6 +262,7 @@ def test_v062_control_center_and_library_upgrades(app, tmp_path, monkeypatch):
         # Library view mode toggle (grid <-> list), thumbnail slider & empty state
         win.switch_page("library")
         lib_p = win.page_library
+        lib_p.refresh()
         assert lib_p.gallery_stack.currentWidget() is lib_p.empty_state
         lib_p.tile_slider.setValue(240)
         assert lib_p.delegate._tile_w == 240

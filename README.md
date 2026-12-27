@@ -1,6 +1,6 @@
-# COZONE v1.5.0（Windows x64）
+# COZONE v1.6.0（Windows x64）
 
-当前版本：**v1.5.0**。
+当前版本：**v1.6.0**。
 
 COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简无损音乐下载、公开网络内容采集与电子书阅读管理应用（仅面向 Windows x64 构建与发行，永不构建 macOS 产物）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -23,11 +23,11 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.5.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，清理 39 个退役/死模块与冗余 Qt 插件并启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0` 与 LZMA2 Ultra64 联合固实压缩将安装包收紧至 `<495 MB`，配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.6.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0`、LZMA2 Ultra64 联合固实压缩（含 GPL 源码伴侣固实去重）、21 项非运行时标准库/POSIX 裁剪与 `[InstallDelete]` 升级残留清理，将安装包收紧至 `<365 MB`（`~332 MB`），配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.5.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v150-external-test.md](docs/v150-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.6.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v160-external-test.md](docs/v160-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
   - `Ctrl+1..6`（macOS `⌘1..6`）：切换当前活动工作台内子导航；`Ctrl+7`（`⌘7`）进入控制中心
@@ -47,6 +47,20 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 ---
 
 ## 历史版本记录
+
+### v1.6.0
+
+- **零功能膨胀深度瘦身与全链路性能精修**：本版本严格遵循「零新增功能膨胀」原则，不新增冗余按钮、菜单或特性，专注修复跨端胶囊互通缺陷、大幅压缩安装与安装目录体积、加速冷启动与工作台首切、消除 UI 卡顿/帧读回及优化底层代理、DNS、内存与 SQLite 资源占用。
+- **安装包深度瘦身至 `~332 MB`（`<365 MB`）与 `[InstallDelete]` 升级残留清理**：
+  - 移除 Inno Setup 末尾 GPL 源码伴侣归档的 `nocompression` 标志并严格保持为 `[Files]` 末项，利用 LZMA2 Ultra64 64 MB 固实字典对 `ZIP_STORED` Go vendor 目录去重（安装包较 v1.5.0 `489.53 MB` 直降约 `157 MB`，解压后 `.zip` SHA-256 逐位一致）；在 `[InstallDelete]` 覆盖安装前自动清理旧版 `{app}\_internal`（清除遗留 `opengl32sw.dll` 与过时 Qt 插件等 `~22.9 MB` 残留）与历史外测文档（绝不触碰 `%APPDATA%\COZONE` 或 `%LOCALAPPDATA%\COZONE`）；同步在 `COZONE.spec` 剔除 21 项经 AST 验证零运行时导入的标准库与 POSIX 专用模块。
+- **COZONE-Web 真实双信封胶囊互通、空列表容错与快照/相对 URL 脱敏**：
+  - 修复真实 `COZONE-Web` 同时携带顶层区段与 `"files"` 字段的双信封 Schema v3 胶囊导入识别、毫秒时间戳归一化、电子书笔记/摘录与 `progress_pct` 保留及 `last_queue: null` 兼容；全链路容忍子列表 `None -> []`；在导入与导出双向过滤直播快照中的隔离键并清除相对 URL 与 `javascript:`/`data:`/`vbscript:`/`file:` 伪协议敏感参数。
+- **冷启动与首切大幅提速（直播 `<80ms` / 作品库 `<45ms` / 电子书 `<80ms`）**：
+  - 消除 `StudioWindow` 启动阶段经 `CinemaHubPage.__getattr__` 误触发的播放器预构建与 `browser_bridge` 阻塞式反向 DNS 查询，合并重复顶栏刷新；将直播 4 组全屏 `Qt.Tool` 浮层、作品库灯箱与初始 SQLite 查询、电子书非首屏子视图全部惰性化，补齐 75ms 搜索防抖、最小化暂停影院轮播与作品库播放进度后台合并落盘。
+- **零 `QWidget.grab()` 渲染流畅度、播放器软解闭环与低延迟底层引擎**：
+  - 缓存系统字体族表与 `QFont` 原型、彻底移除 `motion` / 灯箱 / 电子书翻页中的同步 `QWidget.grab()` 帧缓冲读回、补齐 `OmniBar` / `MiniPill` / 音乐页 QSS 脏签名守卫、直播 Logo 256-LRU、命令面板行控件池及空闲/隐藏自动停表 `_spark_timer`。
+  - 修复影院播放器软解回退 `try/finally` 立即还原 `QT_FFMPEG_DECODING_HW_DEVICE_TYPES` 环境变量及重建 `QMediaPlayer` 后 `playback_generation_changed` 信号解绑重挂、补齐独立播窗 `C` 与 `[/]` 快捷键对齐、骨架屏隐藏停表与画廊零硬编码主题重染。
+  - 本地媒体代理与公共连接池启用 `TCP_NODELAY`、32 线程有界守护请求池、小 `206` 响应排空复用 TLS Keep-Alive 及批量流量统计；核心 DNS 解析新增 2048 项 TTL 缓存与测试桩自动旁路；全球 37,702 直播目录摘要统计零对象实例化并启用 `LiveChannel(slots=True)`；统一 7 库 SQLite 内存协调（辅库 8 MiB `mmap_size` 与安全 `wal_checkpoint(TRUNCATE)`）、元数据与品味表有界裁剪、FFmpeg 管道显式关闭、EPG 250ms 延迟与 gzip 连接池复用及音乐会话/冷却缓存封顶。
 
 ### v1.5.0
 

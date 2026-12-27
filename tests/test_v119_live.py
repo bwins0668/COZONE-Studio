@@ -72,6 +72,7 @@ def test_live_search_uses_same_fields_before_and_after_global_search(page, query
     ch = replace(_channel("one", "第一台"), provider="ZebraBroadcaster", notes="UniquePlaylistNote")
     page.set_channels([ch, _channel("two", "第二台")])
     page.search_edit.setText(query)
+    page._apply_filters()
     assert page._visible_channels == [ch]
     page.search_all_catalogs()
     assert page._visible_channels == [ch]
@@ -84,9 +85,11 @@ def test_live_fullscreen_filter_follows_main_search_and_clear(page):
     ch = _channel("one", "CCTV-1 综合")
     page.set_channels([ch, _channel("two", "CCTV-2 财经")])
     page.search_edit.setText("cctv1")
+    page._apply_filters()
     assert page._fs_search_edit.text() == "cctv1"
     assert page._visible_channels == [ch]
     page._fs_search_edit.setText("财经")
+    page._apply_filters()
     assert page.search_edit.text() == "财经"
     assert page.channel_list.count() == 1
     page.show_all_channels()
@@ -102,12 +105,14 @@ def test_live_search_and_numbered_navigation_only_use_visible_channels(page):
         page.health_store.update(LiveHealth(ch.key, LiveHealthStatus.VERIFIED, now, now + 300))
     page.set_channels([first, second])
     page.search_edit.setText("体育")
+    page._apply_filters()
     page.play_first_available()
     assert page._player.urls == [second.url]
     page.play_next_channel()
     page.play_previous_channel()
     assert page._player.urls == [second.url]
     page.search_edit.setText("没有这一个台")
+    page._apply_filters()
     assert not page.jump_to_channel_number(1)
     page.play_next_channel()
     page.play_previous_channel()

@@ -329,6 +329,7 @@ def test_library_page_instant_filter_bar_ui_and_zero_sql_roundtrip(
     host = _FakeHost(lib, dl)
     page = LibraryPage(host)
     try:
+        page.refresh()
         assert page.model.rowCount() == 6
         assert [k for k, _lbl in MEDIA_KIND_FILTERS] == ["all", "video", "audio", "image", "ebook", "archive"]
         assert set(page.media_kind_buttons.keys()) == {"all", "video", "audio", "image", "ebook", "archive"}

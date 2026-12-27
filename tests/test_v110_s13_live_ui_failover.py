@@ -161,6 +161,10 @@ class _MockFailoverPlayer(QWidget):
         self.stop_playback()
 
 
+class _LiveChannelWithLines(LiveChannel):
+    """Subclass preserving __dict__ for testing legacy dynamic `.lines` attributes on slotted LiveChannel."""
+
+
 def _make_channel(
     key: str = "cctv1",
     *,
@@ -171,7 +175,8 @@ def _make_channel(
     backup_urls: tuple[str, ...] = (),
     lines: tuple | list = (),
 ) -> LiveChannel:
-    ch = LiveChannel(
+    cls = _LiveChannelWithLines if lines else LiveChannel
+    ch = cls(
         key=key,
         name=name,
         provider="精选公开源",
@@ -180,9 +185,8 @@ def _make_channel(
         category=category,
         url=url,
         source_type="hls",
+        backup_urls=tuple(backup_urls),
     )
-    if backup_urls:
-        object.__setattr__(ch, "backup_urls", tuple(backup_urls))
     if lines:
         object.__setattr__(ch, "lines", tuple(lines))
     return ch

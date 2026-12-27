@@ -512,6 +512,7 @@ def test_stats_badge_unclipped_across_widths_scales_and_themes(
         assert isinstance(page.stats_badge, StatusBadge)
         assert isinstance(page.stats_badge, _LibraryStatsBadge)
         assert page.stats_badge.sizePolicy().horizontalPolicy() == QSizePolicy.Preferred
+        page.refresh()
         assert page.stats_badge.text() == "0 条作品 · 0 文件 · 0 B"
 
         page.show()

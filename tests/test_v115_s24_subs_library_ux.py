@@ -361,6 +361,7 @@ def test_clean_missing_records_prunes_only_stale_db_rows_never_deletes_real_file
     host = _FakeLibraryHost(lib, dl_dir)
     page = LibraryPage(host)
     try:
+        page.refresh()
         assert page.model.rowCount() == 5
         assert hasattr(page, "clean_missing_btn")
         assert page.clean_missing_btn.text() == "清理失效记录"

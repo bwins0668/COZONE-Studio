@@ -488,13 +488,14 @@ class MiniFloatingPill(QFrame):
         rad = badge_h // 2
         badge_txt_w = max(badge_fm.horizontalAdvance(lbl_txt), badge_fm.boundingRect(lbl_txt).width())
         badge_w = max(40, badge_txt_w + 2 * badge_px + 8)
-        self.state_badge.setFixedSize(badge_w, badge_h)
         _set_qss_if_changed(
             self.state_badge,
             f"QLabel#studioMiniPillBadge {{ color: {fg_hex}; background: {bg_hex}; "
             f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
             f"padding: {badge_py}px {badge_px}px; }}",
         )
+        self.state_badge.setFont(badge_font)
+        self.state_badge.setFixedSize(badge_w, badge_h)
         self._badge_style_sig = sig
         self._badge_size_cached = (badge_w, badge_h)
         return (badge_w, badge_h)
@@ -586,13 +587,14 @@ class MiniFloatingPill(QFrame):
         rad = hifi_h // 2
         hifi_txt_w = max(hifi_fm.horizontalAdvance(lbl_txt), hifi_fm.boundingRect(lbl_txt).width())
         hifi_w = max(52, hifi_txt_w + 2 * hifi_px + 8)
-        self.hifi_badge.setFixedSize(hifi_w, hifi_h)
         _set_qss_if_changed(
             self.hifi_badge,
             f"QLabel#studioMiniPillHifiBadge {{ color: {fg_hex}; background: {bg_hex}; "
             f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
             f"padding: {hifi_py}px {hifi_px}px; }}",
         )
+        self.hifi_badge.setFont(hifi_font)
+        self.hifi_badge.setFixedSize(hifi_w, hifi_h)
         self.hifi_badge.show()
         self._hifi_style_sig = sig
         self._hifi_size_cached = (hifi_w, hifi_h)

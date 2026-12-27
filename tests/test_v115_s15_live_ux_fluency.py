@@ -473,6 +473,7 @@ def test_s15_recent_filter_pill_tracks_filters_and_persists_channel_ids(
 
         # Sub-filtering inside "最近常看" narrows results and handles zero-match cleanly
         page.search_edit.setText("不存在频道XYZ")
+        page._apply_filters()
         _flush(qapp)
         assert page.channel_list.count() == 0
         assert "最近常看" in page.channel_empty_state.title_lbl.text()

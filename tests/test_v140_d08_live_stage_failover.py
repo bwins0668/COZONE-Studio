@@ -907,6 +907,7 @@ def test_d08_37702_search_index_builds_asynchronously_with_progressive_fallback(
 
         # Instant progressive fallback search works immediately even while index is warming!
         page.search_edit.setText("CCTV")
+        page._apply_filters()
         assert page.channel_list.count() >= 1
         assert any("CCTV" in c.name.upper() for c in page._visible_channels)
 
@@ -923,6 +924,7 @@ def test_d08_37702_search_index_builds_asynchronously_with_progressive_fallback(
         page._search_index._last_kw = ""
         t_q = time.perf_counter()
         page.search_edit.setText("bjws")
+        page._apply_filters()
         q_ms = (time.perf_counter() - t_q) * 1000.0
         assert q_ms < 16.0, f"Warmed 37k search took {q_ms:.2f}ms"
         assert any("北京卫视" in c.name for c in page._visible_channels)
