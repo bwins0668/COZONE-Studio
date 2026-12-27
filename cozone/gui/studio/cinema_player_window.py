@@ -1665,7 +1665,7 @@ class CinemaPlayerWindow(QWidget):
             event.accept()
             return True
         if key == Qt.Key_C:
-            self.player._cycle_rate()
+            self.player._step_rate(1)
             event.accept()
             return True
         if key == Qt.Key_Z:
@@ -1692,11 +1692,11 @@ class CinemaPlayerWindow(QWidget):
             event.accept()
             return True
         if key == Qt.Key_BracketLeft:
-            self.player.adjust_subtitle_offset(-500)
+            self.player.adjust_subtitle_offset(-100)
             event.accept()
             return True
         if key == Qt.Key_BracketRight:
-            self.player.adjust_subtitle_offset(500)
+            self.player.adjust_subtitle_offset(100)
             event.accept()
             return True
         if key == Qt.Key_Backslash:

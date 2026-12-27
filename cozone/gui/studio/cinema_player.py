@@ -1323,6 +1323,7 @@ class CinemaPlayerWidget(QFrame):
         self._applied_audio_offset_ms: int = 0
         self._audio_sync_remux_active: bool = False
         self._dur_ms = 0
+        self._last_time_lbl_secs: tuple[int, int] | None = None
         self._dragging = False
         self._drag_origin_val: int = -1
         self._last_drag_preview_ts: float = 0.0
@@ -2665,7 +2666,7 @@ class CinemaPlayerWidget(QFrame):
         self.seek_slider.blockSignals(True)
         self.seek_slider.setValue(clamped)
         self.seek_slider.blockSignals(False)
-        self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
+        self._set_time_label_ms(clamped)
         try:
             self._mp.setPosition(clamped)
         except Exception as exc:
@@ -2731,7 +2732,7 @@ class CinemaPlayerWidget(QFrame):
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(pos)
             self.seek_slider.blockSignals(False)
-            self.time_lbl.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self._dur_ms)}")
+            self._set_time_label_ms(pos)
             self._refresh_icons()
             self.show_osd(f"逐帧{'前进' if direction >= 0 else '后退'} · {_fmt_ms(pos)}", duration_ms=900)
         return pos
@@ -3221,6 +3222,7 @@ class CinemaPlayerWidget(QFrame):
     def _toggle_tech_hud(self) -> None:
         self._show_tech_hud = not self._show_tech_hud
         if self._show_tech_hud:
+            self._last_hud_refresh = time.monotonic()
             self._refresh_media_info()
             self.show_osd("已显示播放统计信息 (再按 I 隐藏)")
         else:
@@ -4551,7 +4553,7 @@ class CinemaPlayerWidget(QFrame):
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(saved_pos)
             self.seek_slider.blockSignals(False)
-            self.time_lbl.setText(f"{_fmt_ms(saved_pos)} / {_fmt_ms(self._dur_ms)}")
+            self._set_time_label_ms(saved_pos)
 
         try:
             self._mp.stop()
@@ -5362,7 +5364,11 @@ class CinemaPlayerWidget(QFrame):
         """Recreate real QMediaPlayer under CPU software decoding without reparenting QVideoWidget."""
         cur_mp = self._mp
         if cur_mp is None or not _qt_valid(cur_mp):
-            return self._ensure_player()
+            mp = self._ensure_player()
+            if mp is not None and mp is not cur_mp:
+                self._playback_generation += 1
+                self.playback_generation_changed.emit(self._playback_generation)
+            return mp
         from ..audio_routing import follow_default_audio_output, unfollow_default_audio_output
         from ..music_player import multimedia
 
@@ -5422,6 +5428,8 @@ class CinemaPlayerWidget(QFrame):
                 self._apply_aspect_mode()
             if self._frame_transform.active:
                 self._frame_transform.sync()
+            self._playback_generation += 1
+            self.playback_generation_changed.emit(self._playback_generation)
             return mp
         except Exception as exc:
             _diag_log("E_SW_DECODE_REBUILD", exc)
@@ -5451,10 +5459,18 @@ class CinemaPlayerWidget(QFrame):
         self._last_diag_code = "E_HW_DECODE_FALLBACK"
         _diag_log("E_HW_DECODE_FALLBACK", f"reason={self._sw_decode_reason} resume_ms={resume_ms}")
 
+        prev_mp = self._mp
+        prev_gen = self._playback_generation
         self._enable_software_decode_env()
-        mp = self._rebuild_media_player_for_sw_decode()
+        try:
+            mp = self._rebuild_media_player_for_sw_decode()
+        finally:
+            self._restore_software_decode_env()
         if mp is None or not _qt_valid(mp):
             return False
+        if mp is not prev_mp and self._playback_generation == prev_gen:
+            self._playback_generation += 1
+            self.playback_generation_changed.emit(self._playback_generation)
 
         saved = 0 if self._live_mode else max(0, int(resume_ms or 0))
         if not self._live_mode:
@@ -7326,6 +7342,7 @@ class CinemaPlayerWidget(QFrame):
         self.media_info_lbl.hide()
         self.seek_slider.setRange(0, 0)
         self.seek_slider.set_buffer_progress(0.0)
+        self._last_time_lbl_secs = None
         self.time_lbl.setText("LIVE" if self._live_mode else "缓冲中…")
         self.state_badge.setText("缓冲中…")
         self._sync_route_pill()
@@ -7511,6 +7528,7 @@ class CinemaPlayerWidget(QFrame):
         clean_sub = str(subtitle or "").strip()
         self.now_lbl.setText(clean_title or "正在加载影片…")
         self.state_badge.setText("加载中…")
+        self._last_time_lbl_secs = None
         self.time_lbl.setText("LIVE" if self._live_mode else "缓冲中…")
         self._loading_badge_lbl.setText("正在匹配线路")
         self._loading_title_lbl.setText(clean_title or "正在加载影片…")
@@ -7617,6 +7635,7 @@ class CinemaPlayerWidget(QFrame):
         self._cur_route = None
         self.seek_slider.setRange(0, 0)
         self.seek_slider.set_buffer_progress(0.0)
+        self._last_time_lbl_secs = None
         self.time_lbl.setText("00:00 / 00:00")
         self.state_badge.setText("已停止")
         self.media_info_lbl.hide()
@@ -7739,7 +7758,7 @@ class CinemaPlayerWidget(QFrame):
             self._apply_drag_preview(target)
 
     def _preview_seek(self, val: int) -> None:
-        self.time_lbl.setText(f"{_fmt_ms(val)} / {_fmt_ms(self._dur_ms)}")
+        self._set_time_label_ms(val)
         if not self._dragging or not self._can_live_drag_preview(val):
             return
         clamped = max(0, min(self._dur_ms, int(val)))
@@ -7863,7 +7882,7 @@ class CinemaPlayerWidget(QFrame):
             self.seek_slider.setValue(landed)
             self.seek_slider.blockSignals(False)
             if self._dur_ms > 0:
-                self.time_lbl.setText(f"{_fmt_ms(landed)} / {_fmt_ms(self._dur_ms)}")
+                self._set_time_label_ms(landed)
             if kind == "intro":
                 self.show_osd(f"已跳过片头 {_fmt_ms(landed)}")
 
@@ -7979,7 +7998,7 @@ class CinemaPlayerWidget(QFrame):
         self.seek_slider.blockSignals(True)
         self.seek_slider.setValue(clamped)
         self.seek_slider.blockSignals(False)
-        self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
+        self._set_time_label_ms(clamped)
         seek_ok = True
         if self._mp is not None and _qt_valid(self._mp):
             try:
@@ -8002,6 +8021,17 @@ class CinemaPlayerWidget(QFrame):
         if self._shut or not _qt_valid(self):
             return
         self.seek_slider.set_buffer_progress(float(progress or 0.0))
+
+    def _set_time_label_ms(self, pos_ms: int, dur_ms: int | None = None) -> None:
+        dur = self._dur_ms if dur_ms is None else int(dur_ms)
+        key = (max(0, int(pos_ms)) // 1000, max(0, int(dur)) // 1000)
+        if key == self._last_time_lbl_secs:
+            return
+        self._last_time_lbl_secs = key
+        self.time_lbl.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(dur)}")
+
+    def _should_poll_media_info_on_tick(self) -> bool:
+        return bool(self._show_tech_hud or not self._video_res_hint)
 
     def _refresh_media_info(self) -> None:
         if self._shut or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp) or (self._live_mode and not self._accept_live_callbacks):
@@ -8196,9 +8226,13 @@ class CinemaPlayerWidget(QFrame):
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(pos_i)
             self.seek_slider.blockSignals(False)
-            self.time_lbl.setText(f"{_fmt_ms(pos_i)} / {_fmt_ms(self._dur_ms)}")
+            self._set_time_label_ms(pos_i)
         # Throttled live HUD refresh every 2s so prefetch hit % & throughput stay accurate
-        if now - self._last_hud_refresh >= 2.0 and (self._live_mode or self._dur_ms > 0):
+        if (
+            self._should_poll_media_info_on_tick()
+            and now - self._last_hud_refresh >= 2.0
+            and (self._live_mode or self._dur_ms > 0)
+        ):
             self._last_hud_refresh = now
             self._refresh_media_info()
         # Skip outro automation (checked before prefetch so hitting outro directly advances cleanly)
@@ -8533,7 +8567,8 @@ class CinemaPlayerWidget(QFrame):
                 return
         elif self._dur_ms <= 0:
             return
-        self._refresh_media_info()
+        if self._should_poll_media_info_on_tick():
+            self._refresh_media_info()
         if self._stall_since <= 0.0:
             self._stall_since = now
             return
@@ -8753,6 +8788,7 @@ class CinemaPlayerWidget(QFrame):
             self._stall_timer.stop()
             self._failover_pending = True
             self._last_valid_pos_ms = saved_pos
+        self._last_time_lbl_secs = None
         self.time_lbl.setText("00:00 / 00:00")
         self.state_badge.setText("失败" if self._live_mode else "切线中…")
         msg = str(err_str or "线路连接失败或编码不受支持")

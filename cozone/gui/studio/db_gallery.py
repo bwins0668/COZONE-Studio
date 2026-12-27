@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 import weakref
 from collections.abc import Callable
 
@@ -58,6 +59,7 @@ class DbGalleryOverlay(QWidget):
         self._open = False
         self._shut = False
         self._prev_focus: weakref.ref | None = None
+        self._theme_unbind: Callable[[], None] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 12)
@@ -94,10 +96,46 @@ class DbGalleryOverlay(QWidget):
         self.retry_btn.hide()
         root.addWidget(self.retry_btn, 0, Qt.AlignHCenter)
 
-        studio_theme.theme_changed.connect(self._apply_theme)
+        self._bind_theme_signal()
         self._apply_theme()
         parent.installEventFilter(self)
         self.hide()
+
+    def _bind_theme_signal(self) -> None:
+        if self._shut or self._theme_unbind is not None or not shiboken6.isValid(self):
+            return
+        self_ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    studio_theme.theme_changed.disconnect(_on_theme)
+                except (RuntimeError, TypeError):
+                    pass
+
+        def _on_theme(*_args) -> None:
+            view = self_ref()
+            if view is None or view._shut or not shiboken6.isValid(view):
+                _unbind()
+                return
+            view._apply_theme()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (RuntimeError, TypeError):
+            pass
+        self._theme_unbind = _unbind
+
+    def _unbind_theme_signal(self) -> None:
+        unbind, self._theme_unbind = self._theme_unbind, None
+        if callable(unbind):
+            unbind()
 
     def _button(self, icon: str, name: str, slot: Callable[[], object]) -> QPushButton:
         btn = QPushButton(self)
@@ -144,6 +182,8 @@ class DbGalleryOverlay(QWidget):
         self._failed.clear()
         self._requested.clear()
         self._open = True
+        self._bind_theme_signal()
+        self._apply_theme()
         self.setGeometry(self._host.rect())
         self.show()
         self.raise_()
@@ -198,10 +238,7 @@ class DbGalleryOverlay(QWidget):
         was_open, self._open = self._open, False
         self._drop()
         self._prev_focus = None
-        try:
-            studio_theme.theme_changed.disconnect(self._apply_theme)
-        except (RuntimeError, TypeError):
-            pass
+        self._unbind_theme_signal()
         if shiboken6.isValid(self._host):
             self._host.removeEventFilter(self)
         self.hide()
@@ -271,17 +308,32 @@ class DbGalleryOverlay(QWidget):
                 self._ask(self._urls[i])
 
     def _apply_theme(self, *_args) -> None:
-        # the ground is always near black (an image stage), so the controls stay light in every theme
+        if self._shut or not shiboken6.isValid(self):
+            return
+        # Image stage ground is dark in every theme (bg in dark, text in light),
+        # so foreground/accent/chrome are resolved purely from active theme tokens.
+        fg_role = "text" if studio_theme.is_dark else "accent_fg"
+        fg_tok = studio_theme.token(fg_role)
+        fg_col = studio_theme.color(fg_role)
+        accent_tok = studio_theme.token("accent" if studio_theme.is_dark else "surface")
+        btn_bg_col = studio_theme.color("card2" if studio_theme.is_dark else "text")
+        btn_bg_alpha = 204 if studio_theme.is_dark else 212
+        border_alpha = 64 if studio_theme.is_dark else 76
+        disabled_alpha = 24 if studio_theme.is_dark else 30
         for btn in (self.prev_btn, self.next_btn, self.close_btn):
-            btn.setIcon(studio_theme.icon(str(btn.property("galleryIcon")), size=16, color_override="#f5f5f7"))
-        accent = studio_theme.token("accent") if studio_theme.is_dark else "#ffffff"
+            if shiboken6.isValid(btn):
+                btn.setIcon(studio_theme.icon(str(btn.property("galleryIcon")), role=fg_role, size=16))
         self.setStyleSheet(
-            "QLabel { color: #f5f5f7; background: transparent; border: none; font-size: 13px; }"
-            "QPushButton { color: #f5f5f7; background: rgba(24,24,28,200); padding: 0px;"
-            " border: 1px solid rgba(255,255,255,60); border-radius: 8px; }"
+            f"QLabel {{ color: {fg_tok}; background: transparent; border: none; font-size: 13px; }}"
+            f"QPushButton {{ color: {fg_tok};"
+            f" background: rgba({btn_bg_col.red()},{btn_bg_col.green()},{btn_bg_col.blue()},{btn_bg_alpha});"
+            f" padding: 0px;"
+            f" border: 1px solid rgba({fg_col.red()},{fg_col.green()},{fg_col.blue()},{border_alpha});"
+            " border-radius: 8px; }"
             "QPushButton#dbGalleryRetry { padding: 7px 18px; }"
-            f"QPushButton:hover, QPushButton:focus {{ border-color: {accent}; }}"
-            "QPushButton:disabled { border-color: rgba(255,255,255,24); background: transparent; }"
+            f"QPushButton:hover, QPushButton:focus {{ border-color: {accent_tok}; }}"
+            f"QPushButton:disabled {{ border-color: rgba({fg_col.red()},{fg_col.green()},{fg_col.blue()},{disabled_alpha});"
+            " background: transparent; }"
         )
         self.update()
 
@@ -297,12 +349,21 @@ class DbGalleryOverlay(QWidget):
         return True
 
     def event(self, e) -> bool:
+        etype = e.type()
+        if etype == QEvent.DeferredDelete:
+            self._unbind_theme_signal()
         # window-level QShortcuts (Esc, arrows) must not fire behind the open gallery
-        if e.type() == QEvent.ShortcutOverride and self._open:
+        if etype == QEvent.ShortcutOverride and self._open:
             if e.key() == Qt.Key_Escape or e.key() in _STEP_KEYS:
                 e.accept()
                 return True
         return super().event(e)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._unbind_theme_signal()
+        if self._open:
+            self.close_gallery()
+        super().closeEvent(event)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         etype = event.type()
