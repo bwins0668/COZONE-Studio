@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Iterable, Mapping, Sequence
 import json
 import logging
 import math
@@ -12,6 +13,8 @@ import sqlite3
 import threading
 import time
 from typing import TYPE_CHECKING, Callable
+import urllib.parse
+import urllib.request
 import weakref
 
 try:
@@ -25,6 +28,7 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
     QPoint,
+    QPointF,
     QRectF,
     QSize,
     QTimer,
@@ -62,16 +66,19 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
 
-from ...core import trash
+from ...core import settings as _settings, trash
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core.settings import app_dir
 from ...core.library import (
     FILE_KINDS,
     KIND_LABELS,
+    VIDEO_EXTS,
     library_file,
     normalize_tags,
     page_after,
@@ -113,6 +120,10 @@ from .widgets import (
     studio_prompt,
     style_dialog_buttons,
 )
+try:
+    from .widgets import ClickJumpSlider as _BaseClickJumpSlider
+except ImportError:
+    _BaseClickJumpSlider = None
 
 from .library_lightbox import (
     _AUDIO_EXTS as _AUDIO_EXTS,
@@ -170,12 +181,137 @@ def _log_debug(msg: str, *args: object) -> None:
         _LOG.debug(msg, *args)
 
 
+_ORIG_APP_DIR = app_dir
+
+
+def _resolve_app_dir() -> Path:
+    if app_dir is not _ORIG_APP_DIR:
+        return Path(app_dir())
+    return Path(_settings.app_dir())
+
+
+class _FallbackClickJumpSlider(QSlider):
+    """Click-to-jump + wheel fine-step slider (standalone Wave-1 fallback, Wave-2 ClickJumpSlider compatible)."""
+
+    def __init__(
+        self,
+        orientation: Qt.Orientation = Qt.Horizontal,
+        parent: QWidget | None = None,
+        *,
+        wheel_step: int | None = None,
+    ) -> None:
+        super().__init__(orientation, parent)
+        self._press_dragging = False
+        self._wheel_step = int(wheel_step) if wheel_step is not None else None
+        self.setCursor(Qt.PointingHandCursor)
+
+    def value_for_pos(self, pos: QPointF | QPoint) -> int:
+        lo, hi = self.minimum(), self.maximum()
+        if hi <= lo:
+            return lo
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        if self.orientation() == Qt.Horizontal:
+            x = float(pos.x())
+            if groove.isValid() and groove.width() > max(4, handle.width()):
+                span_min = groove.x() + handle.width() // 2
+                span_len = max(1, groove.width() - handle.width())
+            else:
+                span_min = 0
+                span_len = max(1, self.width() - 1)
+            coord = max(0, min(span_len, int(round(x)) - span_min))
+            upside_down = bool(opt.upsideDown)
+        else:
+            y = float(pos.y())
+            if groove.isValid() and groove.height() > max(4, handle.height()):
+                span_min = groove.y() + handle.height() // 2
+                span_len = max(1, groove.height() - handle.height())
+            else:
+                span_min = 0
+                span_len = max(1, self.height() - 1)
+            coord = max(0, min(span_len, int(round(y)) - span_min))
+            upside_down = not bool(opt.upsideDown)
+        return int(QStyle.sliderValueFromPosition(lo, hi, coord, span_len, upside_down))
+
+    @staticmethod
+    def _event_pos(event) -> QPointF:
+        return event.position() if hasattr(event, "position") else QPointF(event.pos())
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.LeftButton and self.maximum() > self.minimum():
+            val = self.value_for_pos(self._event_pos(event))
+            self._press_dragging = True
+            self.setSliderDown(True)
+            if val != self.value():
+                self.setValue(val)
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_dragging and event is not None and self.maximum() > self.minimum():
+            val = self.value_for_pos(self._event_pos(event))
+            if val != self.value():
+                self.setValue(val)
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._press_dragging and event is not None and event.button() == Qt.LeftButton:
+            self._press_dragging = False
+            if self.maximum() > self.minimum():
+                val = self.value_for_pos(self._event_pos(event))
+                if val != self.value():
+                    self.setValue(val)
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if event is None or self.maximum() <= self.minimum():
+            super().wheelEvent(event)
+            return
+        ad = event.angleDelta()
+        delta = ad.y() if ad.y() != 0 else ad.x()
+        if delta == 0:
+            pd = event.pixelDelta()
+            delta = pd.y() if pd.y() != 0 else pd.x()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        step = max(1, int(self._wheel_step if self._wheel_step is not None else self.singleStep()))
+        notches = delta / 120.0
+        steps = (1 if delta > 0 else -1) if abs(notches) < 1.0 else int(round(notches))
+        if self.invertedControls():
+            steps = -steps
+        target = max(self.minimum(), min(self.maximum(), self.value() + steps * step))
+        if target != self.value():
+            self.setValue(target)
+        event.accept()
+
+
+_LibraryClickJumpSlider = _BaseClickJumpSlider if _BaseClickJumpSlider is not None else _FallbackClickJumpSlider
+
+
 LIBRARY_PLAYBACK_FILENAME = "library_playback.json"
 _MAX_PLAYBACK_RECORDS = 500
 _RESUME_MIN_MS = 2000
 _PLAYBACK_FLUSH_DELAY_SEC = 1.5
 _PLAYBACK_STORES: weakref.WeakSet[LibraryPlaybackStore] = weakref.WeakSet()
 _PLAYBACK_STORES_LOCK = threading.Lock()
+_SIBLING_VIDEO_EXTS: frozenset[str] = frozenset(_VIDEO_EXTS) | frozenset(VIDEO_EXTS) | frozenset(
+    {".mpeg", ".mpg", ".m2ts"}
+)
+_REMOTE_SCHEME_RE = re.compile(
+    r"^(?:https?|rtmps?|rtsp|mms|udp|rtp|ftp|ftps|data|blob|magnet|about|javascript|ws|wss):",
+    re.IGNORECASE,
+)
 
 
 def _flush_all_playback_stores() -> None:
@@ -191,9 +327,203 @@ def _flush_all_playback_stores() -> None:
 atexit.register(_flush_all_playback_stores)
 
 
+def _resolve_local_file_url_or_path(file_url_or_path: object) -> str | None:
+    """Resolve a ``file:`` URI, QUrl, PathLike, or local filesystem path to an absolute local path.
+
+    Returns ``None`` for empty inputs or non-local URL schemes (http/https/rtmp/etc.).
+    """
+    if file_url_or_path is None:
+        return None
+    if hasattr(file_url_or_path, "isLocalFile") and hasattr(file_url_or_path, "toLocalFile"):
+        try:
+            if not file_url_or_path.isLocalFile():
+                return None
+            local = str(file_url_or_path.toLocalFile() or "").strip()
+            return os.path.abspath(local) if local else None
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            _log_debug("QUrl local-file conversion skipped: %s", exc)
+            return None
+    if isinstance(file_url_or_path, os.PathLike):
+        raw = os.fspath(file_url_or_path)
+    elif isinstance(file_url_or_path, str):
+        raw = file_url_or_path
+    else:
+        return None
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.lower().startswith("file:"):
+        parsed = urllib.parse.urlsplit(s)
+        if parsed.scheme.lower() != "file":
+            return None
+        netloc = parsed.netloc
+        path_part = parsed.path or ""
+        if not netloc and path_part in ("", "/"):
+            return None
+        if netloc and netloc.lower() != "localhost":
+            if len(netloc) == 2 and netloc[1] == ":" and netloc[0].isalpha():
+                local = urllib.request.url2pathname(f"/{netloc}{path_part}")
+            else:
+                local = urllib.request.url2pathname(f"//{netloc}{path_part}")
+        else:
+            local = urllib.request.url2pathname(path_part)
+        local = str(local or "").strip()
+        if not local:
+            return None
+        return os.path.abspath(local)
+    if _REMOTE_SCHEME_RE.match(s) or "://" in s:
+        return None
+    return os.path.abspath(s)
+
+
 def _natural_episode_key(name: str) -> list[tuple[int, object]]:
     parts = re.split(r"(\d+)", str(name or "").casefold())
     return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def _extract_item_path_str(obj: object) -> str | None:
+    if isinstance(obj, Mapping):
+        for key in ("path", "first_video", "first_file"):
+            cand = _resolve_local_file_url_or_path(obj.get(key))
+            if cand:
+                return cand
+        return None
+    return _resolve_local_file_url_or_path(obj)
+
+
+def _episode_sort_key(path: Path) -> tuple[list[tuple[int, object]], str, str]:
+    return (
+        _natural_episode_key(path.stem),
+        path.name.casefold(),
+        str(path).casefold(),
+    )
+
+
+def _format_episode_labels(paths: Sequence[Path]) -> list[tuple[str, Path]]:
+    stem_counts: dict[str, int] = {}
+    for p in paths:
+        stem = (p.stem or p.name).casefold()
+        stem_counts[stem] = stem_counts.get(stem, 0) + 1
+    result: list[tuple[str, Path]] = []
+    for p in paths:
+        stem = p.stem or p.name
+        label = p.name if stem_counts.get(stem.casefold(), 0) > 1 else stem
+        result.append((label, p))
+    return result
+
+
+def collect_sibling_video_episodes(
+    video_path_or_item: str | os.PathLike[str] | Mapping[str, object] | None,
+    *,
+    sibling_paths: Iterable[str | os.PathLike[str] | Mapping[str, object]] | None = None,
+) -> tuple[list[tuple[str, Path]], int]:
+    """Discover all sibling video files in the same work/directory sorted naturally.
+
+    Accepts a video file path, ``file:`` URI, directory path, or library item mapping, plus optional
+    explicit ``sibling_paths`` (paths or file dicts). Returns ``([(episode_label, Path), ...], active_index)``.
+    """
+    is_mapping = isinstance(video_path_or_item, Mapping)
+    target_path: Path | None = None
+    fallback_folder: Path | None = None
+    item_files: list[object] = []
+
+    if is_mapping:
+        resolved_target = _extract_item_path_str(video_path_or_item)
+        if resolved_target:
+            target_path = Path(resolved_target)
+        raw_folder = _resolve_local_file_url_or_path(video_path_or_item.get("folder"))
+        if raw_folder:
+            fallback_folder = Path(raw_folder)
+        raw_files = video_path_or_item.get("files")
+        if isinstance(raw_files, Iterable) and not isinstance(raw_files, (str, bytes, Mapping)):
+            item_files = list(raw_files)
+    else:
+        resolved_target = _resolve_local_file_url_or_path(video_path_or_item)
+        if resolved_target:
+            target_path = Path(resolved_target)
+
+    raw_candidates: list[Path] = []
+    if sibling_paths is not None:
+        explicit_paths: list[Path] = []
+        for entry in sibling_paths:
+            p_str = _extract_item_path_str(entry)
+            if not p_str:
+                continue
+            cand = Path(p_str)
+            if cand.suffix.lower() not in _SIBLING_VIDEO_EXTS or cand.is_dir():
+                continue
+            explicit_paths.append(cand)
+        if (
+            target_path is not None
+            and not target_path.is_dir()
+            and target_path.suffix.lower() in _SIBLING_VIDEO_EXTS
+        ):
+            explicit_paths.append(target_path)
+        has_real_files = any(p.is_file() for p in explicit_paths)
+        raw_candidates = [p for p in explicit_paths if p.is_file()] if has_real_files else explicit_paths
+    else:
+        for entry in item_files:
+            p_str = _extract_item_path_str(entry)
+            if not p_str:
+                continue
+            cand = Path(p_str)
+            if cand.suffix.lower() in _SIBLING_VIDEO_EXTS and cand.is_file():
+                raw_candidates.append(cand)
+
+        scan_dir: Path | None = None
+        if target_path is not None:
+            scan_dir = target_path if target_path.is_dir() else target_path.parent
+        elif fallback_folder is not None:
+            scan_dir = fallback_folder
+
+        if scan_dir is not None and scan_dir.is_dir():
+            try:
+                with os.scandir(scan_dir) as it:
+                    for dirent in it:
+                        if os.path.splitext(dirent.name)[1].lower() not in _SIBLING_VIDEO_EXTS:
+                            continue
+                        try:
+                            if dirent.is_file():
+                                raw_candidates.append(Path(os.path.abspath(dirent.path)))
+                        except OSError as exc:
+                            _log_debug("Sibling episode stat skipped for %s: %s", dirent.path, exc)
+            except OSError as exc:
+                _log_debug("Sibling episode scan skipped for %s: %s", scan_dir, exc)
+
+        if (
+            target_path is not None
+            and target_path.is_file()
+            and target_path.suffix.lower() in _SIBLING_VIDEO_EXTS
+        ):
+            raw_candidates.append(target_path)
+
+    dedup: dict[str, Path] = {}
+    for cand in raw_candidates:
+        norm = os.path.normcase(os.path.abspath(str(cand)))
+        if norm not in dedup:
+            dedup[norm] = Path(os.path.abspath(str(cand)))
+
+    sorted_paths = sorted(dedup.values(), key=_episode_sort_key)
+    if not sorted_paths:
+        return [], -1
+
+    episodes = _format_episode_labels(sorted_paths)
+    active_index = -1
+    if target_path is not None:
+        if target_path.is_dir():
+            active_index = 0
+        else:
+            target_norm = os.path.normcase(os.path.abspath(str(target_path)))
+            for idx, (_lbl, ep_path) in enumerate(episodes):
+                if os.path.normcase(os.path.abspath(str(ep_path))) == target_norm:
+                    active_index = idx
+                    break
+            if active_index < 0 and is_mapping and target_path.suffix.lower() not in _SIBLING_VIDEO_EXTS:
+                active_index = 0
+    elif fallback_folder is not None:
+        active_index = 0
+
+    return episodes, active_index
 
 
 def find_next_episode_in_folder(file_path: str) -> str | None:
@@ -201,30 +531,10 @@ def find_next_episode_in_folder(file_path: str) -> str | None:
     raw = str(file_path or "").strip()
     if not raw:
         return None
-    abs_path = os.path.abspath(raw)
-    folder = os.path.dirname(abs_path)
-    if not folder or not os.path.isdir(folder):
+    episodes, active_idx = collect_sibling_video_episodes(raw)
+    if len(episodes) < 2 or active_idx < 0 or active_idx + 1 >= len(episodes):
         return None
-    try:
-        entries = os.listdir(folder)
-    except OSError:
-        return None
-    videos: list[str] = []
-    for name in entries:
-        ext = os.path.splitext(name)[1].lower()
-        if ext not in _VIDEO_EXTS:
-            continue
-        full = os.path.join(folder, name)
-        if os.path.isfile(full):
-            videos.append(full)
-    if len(videos) < 2:
-        return None
-    videos.sort(key=lambda p: _natural_episode_key(os.path.basename(p)))
-    cur_norm = os.path.normcase(abs_path)
-    for idx, cand in enumerate(videos):
-        if os.path.normcase(os.path.abspath(cand)) == cur_norm:
-            return videos[idx + 1] if idx + 1 < len(videos) else None
-    return None
+    return str(episodes[active_idx + 1][1])
 
 
 class LibraryPlaybackStore:
@@ -239,6 +549,7 @@ class LibraryPlaybackStore:
         self._dirty: bool = False
         self._closed: bool = False
         self._flush_timer: threading.Timer | None = None
+        self._listeners: list[Callable[[dict], object]] = []
         if flush_delay_sec is None:
             self._flush_delay_sec = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else _PLAYBACK_FLUSH_DELAY_SEC
         else:
@@ -248,12 +559,34 @@ class LibraryPlaybackStore:
 
     @property
     def path(self) -> Path:
-        root = self._base_dir if self._base_dir is not None else app_dir()
+        root = self._base_dir if self._base_dir is not None else _resolve_app_dir()
         return root / LIBRARY_PLAYBACK_FILENAME
 
     @staticmethod
-    def normalize_key(file_path: str) -> str:
+    def normalize_key(file_path: str | os.PathLike[str] | object) -> str:
+        resolved = _resolve_local_file_url_or_path(file_path)
+        if resolved is not None:
+            return os.path.normcase(resolved)
         return os.path.normcase(os.path.abspath(str(file_path or "")))
+
+    def add_listener(self, callback: Callable[[dict], object]) -> None:
+        if not callable(callback):
+            return
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[dict], object]) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb is not callback]
+
+    @staticmethod
+    def _notify_listeners(listeners: Sequence[Callable[[dict], object]], rec: dict) -> None:
+        for cb in listeners:
+            try:
+                cb(dict(rec))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _log_debug("Playback store listener skipped: %s", exc)
 
     @staticmethod
     def _read_disk_file(p: Path) -> dict[str, dict]:
@@ -361,14 +694,20 @@ class LibraryPlaybackStore:
         raw = str(file_path or "").strip()
         if not raw:
             return None
+        if raw.lower().startswith("file:"):
+            resolved = _resolve_local_file_url_or_path(raw)
+            if not resolved:
+                return None
+            raw = resolved
         pos = max(0, int(position_ms or 0))
         dur = max(0, int(duration_ms or 0))
         completed = bool(dur > 0 and pos >= max(dur - 3000, int(dur * 0.95)))
         if completed:
             pos = 0
-        key = self.normalize_key(raw)
+        abs_raw = os.path.abspath(raw)
+        key = self.normalize_key(abs_raw)
         rec = {
-            "path": os.path.abspath(raw),
+            "path": abs_raw,
             "position_ms": pos,
             "duration_ms": dur,
             "completed": completed,
@@ -385,16 +724,81 @@ class LibraryPlaybackStore:
                 )[:_MAX_PLAYBACK_RECORDS]
                 self._cache = {k: v for k, v in ordered}
             self._dirty = True
+            listeners = list(self._listeners)
         self._schedule_flush()
+        self._notify_listeners(listeners, rec)
         return dict(rec)
 
-    def get_resume_ms(self, file_path: str) -> int:
-        raw = str(file_path or "").strip()
-        if not raw:
+    def _sync_external_record(self, key: str, rec: dict) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            cache = self._ensure_loaded_locked()
+            cache[str(key)] = dict(rec)
+            if len(cache) > _MAX_PLAYBACK_RECORDS:
+                ordered = sorted(
+                    cache.items(),
+                    key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                    reverse=True,
+                )[:_MAX_PLAYBACK_RECORDS]
+                self._cache = {k: v for k, v in ordered}
+            listeners = list(self._listeners)
+        self._notify_listeners(listeners, rec)
+
+    def _propagate_to_sibling_stores(self, key: str, rec: dict) -> int:
+        my_path_norm = os.path.normcase(os.path.abspath(str(self.path)))
+        with _PLAYBACK_STORES_LOCK:
+            others = [st for st in _PLAYBACK_STORES if st is not self]
+        notified = 0
+        for st in others:
+            try:
+                if st._closed:
+                    continue
+                if os.path.normcase(os.path.abspath(str(st.path))) != my_path_norm:
+                    continue
+                st._sync_external_record(key, rec)
+                notified += 1
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                _log_debug("Sibling playback store sync skipped: %s", exc)
+        return notified
+
+    def record_local_file_progress(
+        self,
+        file_url_or_path: str | os.PathLike[str] | object,
+        position_ms: int,
+        duration_ms: int = 0,
+        *,
+        flush_now: bool = False,
+    ) -> dict | None:
+        """Record playback progress for a local ``file:`` URI or path and sync sibling live stores."""
+        local_path = _resolve_local_file_url_or_path(file_url_or_path)
+        if not local_path:
+            return None
+        rec = self.save_position(local_path, position_ms, duration_ms)
+        if rec is None:
+            return None
+        if flush_now:
+            self.flush()
+        key = self.normalize_key(local_path)
+        self._propagate_to_sibling_stores(key, rec)
+        return rec
+
+    def get_record(self, file_url_or_path: str | os.PathLike[str] | object) -> dict | None:
+        local_path = _resolve_local_file_url_or_path(file_url_or_path)
+        if not local_path:
+            return None
+        with self._lock:
+            cache = self._ensure_loaded_locked()
+            rec = cache.get(self.normalize_key(local_path))
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def get_resume_ms(self, file_path: str | os.PathLike[str] | object) -> int:
+        local_path = _resolve_local_file_url_or_path(file_path)
+        if not local_path:
             return 0
         with self._lock:
             cache = self._ensure_loaded_locked()
-            rec = cache.get(self.normalize_key(raw))
+            rec = cache.get(self.normalize_key(local_path))
         if not isinstance(rec, dict) or rec.get("completed"):
             return 0
         pos = int(rec.get("position_ms") or 0)
@@ -405,11 +809,11 @@ class LibraryPlaybackStore:
             return 0
         return pos
 
-    def clear_position(self, file_path: str) -> None:
-        raw = str(file_path or "").strip()
-        if not raw:
+    def clear_position(self, file_path: str | os.PathLike[str] | object) -> None:
+        local_path = _resolve_local_file_url_or_path(file_path)
+        if not local_path:
             return
-        key = self.normalize_key(raw)
+        key = self.normalize_key(local_path)
         changed = False
         with self._lock:
             cache = self._ensure_loaded_locked()
@@ -419,6 +823,52 @@ class LibraryPlaybackStore:
                 changed = True
         if changed:
             self._schedule_flush()
+
+
+def record_library_file_progress(
+    file_url_or_path: str | os.PathLike[str] | object,
+    position_ms: int,
+    duration_ms: int = 0,
+    *,
+    base_dir: Path | str | None = None,
+    flush_now: bool = False,
+) -> dict | None:
+    """Sync Cinema ``file:`` local video progress back into ``library_playback.json`` and live stores."""
+    local_path = _resolve_local_file_url_or_path(file_url_or_path)
+    if not local_path:
+        return None
+    target_root = Path(base_dir) if base_dir is not None else _resolve_app_dir()
+    target_norm = os.path.normcase(os.path.abspath(str(target_root / LIBRARY_PLAYBACK_FILENAME)))
+    with _PLAYBACK_STORES_LOCK:
+        live_stores = list(_PLAYBACK_STORES)
+    matching: list[LibraryPlaybackStore] = []
+    for st in live_stores:
+        try:
+            if st._closed:
+                continue
+            if os.path.normcase(os.path.abspath(str(st.path))) == target_norm:
+                matching.append(st)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            _log_debug("Live playback store path inspection skipped: %s", exc)
+    if matching:
+        return matching[0].record_local_file_progress(
+            local_path,
+            position_ms,
+            duration_ms,
+            flush_now=flush_now,
+        )
+    ephemeral = LibraryPlaybackStore(base_dir=target_root, flush_delay_sec=0.0)
+    try:
+        return ephemeral.record_local_file_progress(
+            local_path,
+            position_ms,
+            duration_ms,
+            flush_now=True,
+        )
+    finally:
+        ephemeral.close()
+        with _PLAYBACK_STORES_LOCK:
+            _PLAYBACK_STORES.discard(ephemeral)
 
 
 class LibraryGridSkeleton(ShimmerSkeleton):
@@ -715,8 +1165,11 @@ class LibraryPage(QWidget):
                         self._header_trow_lay = _tr_item.layout()
                         self._header_trow_lay.setAlignment(self.stats_badge, Qt.AlignVCenter)
         self.stats_badge._on_geometry_changed = self._sync_stats_badge_layout
-        self.tile_slider = QSlider(Qt.Horizontal, gallery)
+        self.tile_slider = _LibraryClickJumpSlider(Qt.Horizontal, gallery)
+        self.tile_slider.setObjectName("libraryTileZoomSlider")
         self.tile_slider.setRange(150, 260)
+        self.tile_slider.setSingleStep(5)
+        self.tile_slider.setPageStep(10)
         self.tile_slider.setValue(_TILE_W)
         self.tile_slider.setFixedWidth(72)
         self.tile_slider.setToolTip("调整缩略图大小")
