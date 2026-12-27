@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ from . import live_catalog
 WIN_CREATE_NO_WINDOW = 0x08000000
 _TS_PACKET_BYTES = 188
 _MIN_RECORDING_BYTES = 1024
+_MAX_AUDIO_OFFSET_MS = 30_000
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
@@ -741,6 +743,112 @@ def _safe_filename(name: str, fallback: str = "live") -> str:
     return cleaned[:64] or fallback
 
 
+def build_itsoffset_remux_args(
+    src_url: str,
+    *,
+    audio_offset_ms: int = 0,
+    start_sec: float = 0.0,
+    headers: dict[str, str] | None = None,
+    http_proxy: str | None = None,
+) -> list[str]:
+    """Build zero-transcode FFmpeg MPEG-TS remux arguments with optional ``-itsoffset`` audio sync delay.
+
+    When ``audio_offset_ms != 0``, constructs a dual-input stream-copy pipeline::
+
+        -i <src> -itsoffset <sec> -i <src> -map 0:v? -map 1:a? -c copy
+
+    Positive ``audio_offset_ms`` delays audio relative to video; negative values advance audio
+    relative to video (FFmpeg shifts timestamps cleanly without re-encoding video or audio).
+    """
+    src = _normalize_ffmpeg_input(src_url)
+    if not src or any(ch in src for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid remux input URL")
+    try:
+        raw_off = float(audio_offset_ms or 0)
+        offset_ms = int(round(raw_off)) if math.isfinite(raw_off) else 0
+    except (TypeError, ValueError, OverflowError):
+        offset_ms = 0
+    offset_ms = max(-_MAX_AUDIO_OFFSET_MS, min(_MAX_AUDIO_OFFSET_MS, offset_ms))
+
+    try:
+        raw_ss = float(start_sec or 0.0)
+        ss = max(0.0, raw_ss) if math.isfinite(raw_ss) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        ss = 0.0
+
+    scheme = (urlsplit(src).scheme or "").lower()
+    http_opts: list[str] = []
+    if scheme in ("http", "https"):
+        proxy_args: list[str] = []
+        proxy_text = str(http_proxy or "").strip()
+        if (
+            proxy_text
+            and proxy_text.startswith(("http://", "https://"))
+            and not any(c in proxy_text for c in "\r\n")
+        ):
+            proxy_args = ["-http_proxy", proxy_text]
+        http_opts = [
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "3",
+            "-rw_timeout",
+            "8000000",
+            *proxy_args,
+            *_safe_headers_arg(headers),
+        ]
+
+    seek_args = ["-ss", f"{ss:.3f}"] if ss > 0.0 else []
+    base_args = [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+    ]
+    if offset_ms != 0:
+        offset_sec_str = f"{offset_ms / 1000.0:.3f}"
+        return [
+            *base_args,
+            *http_opts,
+            *seek_args,
+            "-i",
+            src,
+            *http_opts,
+            *seek_args,
+            "-itsoffset",
+            offset_sec_str,
+            "-i",
+            src,
+            "-map",
+            "0:v?",
+            "-map",
+            "1:a?",
+            "-c",
+            "copy",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ]
+    return [
+        *base_args,
+        *http_opts,
+        *seek_args,
+        "-i",
+        src,
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-f",
+        "mpegts",
+        "pipe:1",
+    ]
+
+
 class LiveFFmpegRemuxSession:
     """Zero-disk FFmpeg MPEG-TS remux pipe for streams QMediaPlayer cannot demux natively."""
 
@@ -753,6 +861,7 @@ class LiveFFmpegRemuxSession:
         ffmpeg_exe: str | None = None,
         http_proxy: str | None = None,
         start_sec: float = 0.0,
+        audio_offset_ms: int = 0,
     ) -> None:
         if public_only:
             live_catalog.validate_public_http_url(url)
@@ -764,50 +873,73 @@ class LiveFFmpegRemuxSession:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
 
-        proxy_args: list[str] = []
-        proxy_text = str(http_proxy or "").strip()
-        if proxy_text and proxy_text.startswith(("http://", "https://")) and not any(c in proxy_text for c in "\r\n"):
-            proxy_args = ["-http_proxy", proxy_text]
-        seek_args: list[str] = []
         try:
-            ss = max(0.0, float(start_sec or 0.0))
-        except (TypeError, ValueError):
+            raw_off = float(audio_offset_ms or 0)
+            offset_ms = int(round(raw_off)) if math.isfinite(raw_off) else 0
+        except (TypeError, ValueError, OverflowError):
+            offset_ms = 0
+        offset_ms = max(-_MAX_AUDIO_OFFSET_MS, min(_MAX_AUDIO_OFFSET_MS, offset_ms))
+        self._audio_offset_ms = offset_ms
+
+        try:
+            raw_ss = float(start_sec or 0.0)
+            ss = max(0.0, raw_ss) if math.isfinite(raw_ss) else 0.0
+        except (TypeError, ValueError, OverflowError):
             ss = 0.0
-        if ss > 2.0:
-            seek_args = ["-ss", f"{ss:.3f}"]
-        cmd = [
-            exe,
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "3",
-            "-rw_timeout",
-            "8000000",
-            *proxy_args,
-            *_safe_headers_arg(headers),
-            *seek_args,
-            "-i",
-            self._url,
-            "-map",
-            "0:v:0?",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-f",
-            "mpegts",
-            "pipe:1",
-        ]
+
+        if offset_ms != 0:
+            remux_args = build_itsoffset_remux_args(
+                self._url,
+                audio_offset_ms=offset_ms,
+                start_sec=ss,
+                headers=headers,
+                http_proxy=http_proxy,
+            )
+            cmd = [exe, *remux_args]
+        else:
+            proxy_args: list[str] = []
+            proxy_text = str(http_proxy or "").strip()
+            if (
+                proxy_text
+                and proxy_text.startswith(("http://", "https://"))
+                and not any(c in proxy_text for c in "\r\n")
+            ):
+                proxy_args = ["-http_proxy", proxy_text]
+            seek_args = ["-ss", f"{ss:.3f}"] if ss > 2.0 else []
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "3",
+                "-rw_timeout",
+                "8000000",
+                *proxy_args,
+                *_safe_headers_arg(headers),
+                *seek_args,
+                "-i",
+                self._url,
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ]
+        self._cmd = tuple(cmd)
         flags = ffmpeg_creationflags()
         self._creationflags = flags
         proc = subprocess.Popen(
@@ -819,6 +951,18 @@ class LiveFFmpegRemuxSession:
         )
         self._proc = proc
         _track_proc(proc)
+
+    @property
+    def audio_offset_ms(self) -> int:
+        return self._audio_offset_ms
+
+    @property
+    def creationflags_used(self) -> int:
+        return self._creationflags
+
+    @property
+    def cmd(self) -> tuple[str, ...]:
+        return self._cmd
 
     def iter_chunks(self, chunk_size: int = 32768) -> Iterator[bytes]:
         proc = self._proc
