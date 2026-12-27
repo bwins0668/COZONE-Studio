@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import atexit
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
 import os
@@ -25,6 +28,13 @@ _MIN_RECORDING_BYTES = 1024
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 _ACTIVE_RECORDERS: set["LiveMP4Recorder"] = set()
+
+_REAPER_LOCK = threading.Lock()
+_REAPER_DONE_COND = threading.Condition(_REAPER_LOCK)
+_REAPER_MAX_THREADS = 8
+_ACTIVE_REAPER_THREADS = 0
+_PENDING_REAPS: set[subprocess.Popen] = set()
+_REAPER_OVERFLOW: deque[tuple[subprocess.Popen, float]] = deque()
 
 
 def ffmpeg_creationflags() -> int:
@@ -68,24 +78,103 @@ def _close_proc_handles(proc: subprocess.Popen | None) -> None:
                 pass
 
 
+def _reap_proc_worker(first_proc: subprocess.Popen, first_timeout: float) -> None:
+    global _ACTIVE_REAPER_THREADS
+    current: tuple[subprocess.Popen, float] | None = (first_proc, first_timeout)
+    while current is not None:
+        proc, timeout = current
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=timeout)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            _close_proc_handles(proc)
+            _untrack_proc(proc)
+            with _REAPER_LOCK:
+                _PENDING_REAPS.discard(proc)
+                if _REAPER_OVERFLOW:
+                    current = _REAPER_OVERFLOW.popleft()
+                else:
+                    _ACTIVE_REAPER_THREADS = max(0, _ACTIVE_REAPER_THREADS - 1)
+                    current = None
+                _REAPER_DONE_COND.notify_all()
+
+
+def _schedule_proc_reap(proc: subprocess.Popen, *, timeout: float = 1.5) -> None:
+    global _ACTIVE_REAPER_THREADS
+    eff_timeout = max(0.05, float(timeout))
+    spawn = False
+    with _REAPER_LOCK:
+        if proc in _PENDING_REAPS:
+            return
+        _PENDING_REAPS.add(proc)
+        if _ACTIVE_REAPER_THREADS < _REAPER_MAX_THREADS:
+            _ACTIVE_REAPER_THREADS += 1
+            spawn = True
+        else:
+            _REAPER_OVERFLOW.append((proc, eff_timeout))
+    if spawn:
+        worker = threading.Thread(
+            target=_reap_proc_worker,
+            args=(proc, eff_timeout),
+            name="og-ffmpeg-reaper",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception:
+            with _REAPER_LOCK:
+                _PENDING_REAPS.discard(proc)
+                _ACTIVE_REAPER_THREADS = max(0, _ACTIVE_REAPER_THREADS - 1)
+                _REAPER_DONE_COND.notify_all()
+
+
+def wait_pending_reapers(timeout: float = 2.0) -> bool:
+    """Wait up to ``timeout`` seconds for asynchronous FFmpeg process reapers to drain."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _REAPER_LOCK:
+        while _PENDING_REAPS or _ACTIVE_REAPER_THREADS > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            _REAPER_DONE_COND.wait(timeout=remaining)
+        return True
+
+
 def _kill_proc(proc: subprocess.Popen | None) -> None:
     if proc is None:
         return
+    needs_reap = False
     try:
         if proc.poll() is None:
             try:
                 proc.kill()
             except Exception:
                 pass
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                pass
+            needs_reap = proc.poll() is None
     except Exception:
         pass
     finally:
         _close_proc_handles(proc)
         _untrack_proc(proc)
+    if needs_reap:
+        _schedule_proc_reap(proc, timeout=1.5)
+
+
+def _replace_atomic(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying briefly only on transient Windows sharing locks."""
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= 3:
+                raise
+            time.sleep(0.025 * (attempt + 1))
 
 
 def _graceful_stop_proc(proc: subprocess.Popen | None, *, grace_timeout: float = 2.5) -> bool:
@@ -335,7 +424,7 @@ def _remux_mp4_faststart(
         return False, 0, flags
 
     try:
-        os.replace(remux_tmp, target_path)
+        _replace_atomic(remux_tmp, target_path)
     except OSError:
         try:
             remux_tmp.unlink(missing_ok=True)
@@ -373,7 +462,7 @@ def salvage_partial_mp4(
                 return target, remux_size
     if part != target:
         try:
-            os.replace(part, target)
+            _replace_atomic(part, target)
         except OSError:
             return target, 0
     return target, part_size
@@ -822,8 +911,10 @@ class LiveMP4Recorder:
         self._exe = exe
         self._headers = dict(headers) if headers else None
         self._lock = threading.Lock()
+        self._finalize_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
+        self._stopping = False
         self._stopped = False
         self._finalized = False
         self._final_dur: float = 0.0
@@ -836,6 +927,8 @@ class LiveMP4Recorder:
         self._creationflags = 0
         self._remux_creationflags = 0
         self._returncode: int | None = None
+        self._stop_future: Future[tuple[Path, int, float]] | None = None
+        self._last_probe: MediaProbeResult | None = None
 
     @property
     def flushed_cleanly(self) -> bool:
@@ -889,7 +982,17 @@ class LiveMP4Recorder:
     @property
     def active(self) -> bool:
         with self._lock:
-            return self._proc is not None and self._proc.poll() is None
+            return self._proc is not None and self._proc.poll() is None and not self._stopping
+
+    @property
+    def stop_in_progress(self) -> bool:
+        with self._lock:
+            return self._stop_future is not None and not self._stop_future.done()
+
+    @property
+    def last_probe(self) -> MediaProbeResult | None:
+        with self._lock:
+            return self._last_probe
 
     @property
     def elapsed_seconds(self) -> float:
@@ -964,6 +1067,7 @@ class LiveMP4Recorder:
         with self._lock:
             self._proc = proc
             self._started_at = time.monotonic()
+            self._stopping = False
             self._stopped = False
             self._finalized = False
             self._final_dur = 0.0
@@ -976,6 +1080,8 @@ class LiveMP4Recorder:
             self._creationflags = flags
             self._remux_creationflags = 0
             self._returncode = None
+            self._stop_future = None
+            self._last_probe = None
         _track_proc(proc)
         _track_recorder(self)
         return self.output_path
@@ -990,7 +1096,15 @@ class LiveMP4Recorder:
         return self.stop()
 
     def stop(self, *, cancel: bool = False, grace_timeout: float | None = None) -> tuple[Path, int, float]:
-        _untrack_recorder(self)
+        with self._finalize_lock:
+            try:
+                return self._stop_locked(cancel=cancel, grace_timeout=grace_timeout)
+            finally:
+                with self._lock:
+                    self._stopping = False
+                _untrack_recorder(self)
+
+    def _stop_locked(self, *, cancel: bool = False, grace_timeout: float | None = None) -> tuple[Path, int, float]:
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -1002,6 +1116,7 @@ class LiveMP4Recorder:
                 return self.output_path, existing_sz, self._final_dur
             dur = max(0.0, time.monotonic() - self._started_at) if self._started_at else 0.0
             self._final_dur = dur
+            self._stopping = True
             self._stopped = True
             if cancel:
                 self._cancelled = True
@@ -1093,8 +1208,99 @@ class LiveMP4Recorder:
             self._finalized = True
         return salvaged_path, salvaged_size, dur
 
+    def stop_recording_async(
+        self,
+        on_done: Callable[[tuple[Path, int, float]], object] | None = None,
+        *,
+        cancel: bool = False,
+        grace_timeout: float | None = None,
+        verify_integrity: bool = False,
+    ) -> Future[tuple[Path, int, float]]:
+        """Stop recording, run ``+faststart`` remux & file integrity checks off the caller thread.
+
+        Returns a :class:`concurrent.futures.Future` immediately without blocking the caller/UI thread.
+        When provided, ``on_done(result)`` is invoked once finalization completes with ``(path, size, duration)``.
+        """
+        def _attach_callback(target_fut: Future[tuple[Path, int, float]]) -> None:
+            if not callable(on_done):
+                return
+
+            def _dispatch(done_fut: Future[tuple[Path, int, float]]) -> None:
+                if done_fut.cancelled():
+                    return
+                if done_fut.exception() is not None:
+                    return
+                try:
+                    on_done(done_fut.result())
+                except Exception:
+                    pass
+
+            target_fut.add_done_callback(_dispatch)
+
+        with self._lock:
+            existing = self._stop_future
+            if existing is not None:
+                fut = existing
+                spawn = False
+            elif self._proc is None and self._finalized:
+                try:
+                    existing_sz = self.output_path.stat().st_size if self.output_path.is_file() else 0
+                except OSError:
+                    existing_sz = 0
+                fut = Future()
+                fut.set_result((self.output_path, existing_sz, self._final_dur))
+                self._stop_future = fut
+                spawn = False
+            else:
+                fut = Future()
+                self._stop_future = fut
+                self._stopping = True
+                spawn = True
+
+        _attach_callback(fut)
+        if not spawn:
+            return fut
+
+        def _worker() -> None:
+            try:
+                result = self.stop(cancel=cancel, grace_timeout=grace_timeout)
+                if verify_integrity and not cancel and result[1] > 0 and not self._is_ts:
+                    probe = self.verify_output()
+                    with self._lock:
+                        self._last_probe = probe
+            except BaseException as exc:  # noqa: BLE001 - forwarded to Future
+                fut.set_exception(exc)
+            else:
+                fut.set_result(result)
+
+        worker = threading.Thread(target=_worker, name="og-rec-stop", daemon=True)
+        worker.start()
+        return fut
+
+    stop_async = stop_recording_async
+
     def verify_output(self) -> MediaProbeResult:
         return probe_mp4_media(self.output_path, ffmpeg_exe=self._exe)
+
+
+def stop_recording_async(
+    recorder: LiveMP4Recorder,
+    on_done: Callable[[tuple[Path, int, float]], object] | None = None,
+    *,
+    cancel: bool = False,
+    grace_timeout: float | None = None,
+    verify_integrity: bool = False,
+) -> Future[tuple[Path, int, float]]:
+    """Module-level bridge wrapper delegating to ``recorder.stop_recording_async(...)``."""
+    return recorder.stop_recording_async(
+        on_done=on_done,
+        cancel=cancel,
+        grace_timeout=grace_timeout,
+        verify_integrity=verify_integrity,
+    )
+
+
+stop_async = stop_recording_async
 
 
 def make_live_recording_path(base_out_dir: str | Path, title: str) -> Path:

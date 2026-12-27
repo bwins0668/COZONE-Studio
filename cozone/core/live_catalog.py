@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import bisect
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+import functools
 import hashlib
 import ipaddress
 import os
@@ -4095,3 +4098,559 @@ def best_mirror_for_channel(
         now=now,
     )
     return ranked[0] if ranked else channel
+
+
+# ---------------------------------------------------------------------------
+# Asynchronous Background Search Index Builder (37,702-Channel Global Catalog)
+# ---------------------------------------------------------------------------
+
+_INDEX_COMPACT_RE = re.compile(r"[\s\-_·.]+")
+_INDEX_TOKEN_SPLIT_RE = re.compile(r"[\s\-_·./:|()\[\],;+&]+")
+_INDEX_GB2312_PINYIN_BOUNDS: tuple[bytes, ...] = (
+    b"\xb0\xa1", b"\xb0\xc5", b"\xb2\xc1", b"\xb4\xee", b"\xb6\xea", b"\xb7\xa2",
+    b"\xb8\xc1", b"\xb9\xfe", b"\xbb\xf7", b"\xbf\xa6", b"\xc0\xac", b"\xc2\xe8",
+    b"\xc4\xc3", b"\xc5\xb6", b"\xc5\xbe", b"\xc6\xda", b"\xc8\xbb", b"\xc8\xf6",
+    b"\xcb\xfa", b"\xcd\xda", b"\xce\xf4", b"\xd1\xb9", b"\xd4\xd1",
+)
+_INDEX_GB2312_PINYIN_LETTERS = "abcdefghjklmnopqrstwxyz"
+_INDEX_EXTRA_HANZI_INITIALS: dict[str, str] = {
+    "亞": "y", "児": "e", "兒": "e", "國": "g", "圳": "z", "売": "m", "尋": "x", "島": "d",
+    "嵊": "s", "幫": "b", "廣": "g", "愛": "a", "戲": "x", "揚": "y", "斐": "f", "東": "d",
+    "梵": "f", "業": "y", "樂": "l", "漁": "y", "濟": "j", "灣": "w", "熱": "r", "環": "h",
+    "祉": "z", "粵": "y", "經": "j", "綜": "z", "網": "w", "線": "x", "翡": "f", "聖": "s",
+    "聞": "w", "聯": "l", "聲": "s", "臺": "t", "蓮": "l", "蕭": "x", "藝": "y", "蘭": "l",
+    "視": "s", "親": "q", "訊": "x", "語": "y", "読": "d", "調": "d", "講": "j", "資": "z",
+    "購": "g", "蹤": "z", "輕": "q", "農": "n", "遊": "y", "鄉": "x", "鏡": "j", "門": "m",
+    "陸": "l", "電": "d", "領": "l", "頻": "p", "飛": "f", "飢": "j", "餓": "e", "餘": "y",
+    "鬆": "s", "鳳": "f", "衛": "w", "體": "t", "劇": "j", "場": "c", "紀": "j", "錄": "l",
+    "財": "c", "動": "d", "際": "j", "華": "h", "凰": "h", "關": "g", "實": "s", "頭": "t",
+    "閩": "m", "滬": "h", "廈": "x", "蘇": "s", "浙": "z", "贛": "g", "魯": "l", "晉": "j",
+    "陝": "s", "隴": "l", "遼": "l", "寧": "n", "雲": "y", "貴": "g", "瓊": "q", "歐": "o",
+    "韓": "h", "鐵": "t", "學": "x", "歷": "l", "氣": "q", "運": "y", "節": "j", "專": "z",
+    "題": "t", "訪": "f", "談": "t", "評": "p", "論": "l", "報": "b", "導": "d", "總": "z",
+    "區": "q", "雙": "s", "無": "w", "標": "b", "畫": "h", "質": "z", "時": "s", "龍": "l",
+    "歡": "h", "園": "y", "館": "g", "務": "w", "銀": "y", "寶": "b", "麗": "l", "誕": "d",
+    "懷": "h", "舊": "j", "說": "s", "藍": "l", "搖": "y", "滾": "g", "獨": "d", "靈": "l",
+    "檔": "d", "議": "y", "會": "h", "觀": "g", "測": "c", "車": "c", "碼": "m", "灘": "t",
+    "機": "j", "寵": "c", "點": "d", "開": "k", "漢": "h", "號": "h", "間": "j", "萬": "w",
+    "來": "l", "發": "f", "現": "x", "絡": "l", "優": "y", "選": "x", "連": "l", "通": "t",
+    "達": "d",
+}
+
+
+@functools.lru_cache(maxsize=8192)
+def _index_hanzi_pinyin_initial(ch: str) -> str:
+    if not ch or not ("\u4e00" <= ch <= "\u9fff"):
+        return ""
+    extra = _INDEX_EXTRA_HANZI_INITIALS.get(ch)
+    if extra:
+        return extra
+    try:
+        encoded = ch.encode("gb2312")
+    except UnicodeEncodeError:
+        return ""
+    if len(encoded) == 2 and b"\xb0\xa1" <= encoded <= b"\xd7\xf9":
+        idx = bisect.bisect_right(_INDEX_GB2312_PINYIN_BOUNDS, encoded) - 1
+        if 0 <= idx < len(_INDEX_GB2312_PINYIN_LETTERS):
+            return _INDEX_GB2312_PINYIN_LETTERS[idx]
+    return ""
+
+
+def _extract_catalog_search_initials(text: str) -> tuple[str, str]:
+    raw = str(text or "")
+    if not raw:
+        return "", ""
+    acr: list[str] = []
+    hz: list[str] = []
+    for tok in _INDEX_TOKEN_SPLIT_RE.split(raw):
+        if not tok:
+            continue
+        i = 0
+        n = len(tok)
+        while i < n:
+            c = tok[i]
+            if "\u4e00" <= c <= "\u9fff":
+                ini = _index_hanzi_pinyin_initial(c)
+                if ini:
+                    acr.append(ini)
+                    hz.append(ini)
+                i += 1
+            elif c.isalnum():
+                acr.append(c.lower())
+                prev_lower = c.islower()
+                prev_alpha = c.isalpha()
+                i += 1
+                while i < n and tok[i].isalnum() and not ("\u4e00" <= tok[i] <= "\u9fff"):
+                    cur = tok[i]
+                    if (
+                        (prev_lower and cur.isupper())
+                        or (prev_alpha and cur.isdigit())
+                        or (not prev_alpha and cur.isalpha())
+                    ):
+                        acr.append(cur.lower())
+                    prev_lower = cur.islower()
+                    prev_alpha = cur.isalpha()
+                    i += 1
+            else:
+                i += 1
+    return "".join(acr), "".join(hz)
+
+
+class LiveCatalogSearchIndex:
+    """Immutable, thread-safe pre-indexed snapshot supporting <16ms queries over 37,702+ channels."""
+
+    def __init__(
+        self,
+        channels: Sequence[LiveChannel],
+        *,
+        build_ms: float = 0.0,
+        built_at: float | None = None,
+    ) -> None:
+        t0 = time.monotonic()
+        items = tuple(channels)
+        self.channels: tuple[LiveChannel, ...] = items
+        self.built_at: float = time.time() if built_at is None else float(built_at)
+
+        blobs: list[str] = []
+        by_country: dict[str, list[int]] = {}
+        by_category: dict[str, list[int]] = {}
+        key_to_indices: dict[str, list[int]] = {}
+        norm_cats: list[str] = []
+
+        for idx, ch in enumerate(items):
+            key = str(getattr(ch, "key", "") or "")
+            name = str(getattr(ch, "name", "") or "")
+            country = str(getattr(ch, "country", "") or "")
+            language = str(getattr(ch, "language", "") or "")
+            category = str(getattr(ch, "category", "") or "")
+            group = str(getattr(ch, "group", "") or "")
+            provider = str(getattr(ch, "provider", "") or "")
+            notes = str(getattr(ch, "notes", "") or "")
+            is_fl = key.startswith("fl-")
+
+            norm_cat = category if is_fl else normalize_live_category(category, name)
+            norm_cats.append(norm_cat)
+            if key:
+                key_to_indices.setdefault(key, []).append(idx)
+            if country:
+                by_country.setdefault(country, []).append(idx)
+
+            if is_fl:
+                seen_cats: set[str] = set()
+                if category:
+                    seen_cats.add(category)
+                if group:
+                    for part in group.split(";"):
+                        p = part.strip()
+                        if p:
+                            seen_cats.add(p)
+                for cat_tok in seen_cats:
+                    by_category.setdefault(cat_tok, []).append(idx)
+            elif norm_cat:
+                by_category.setdefault(norm_cat, []).append(idx)
+
+            folded = f"{name} {country} {language} {category} {norm_cat} {group} {provider} {notes}".casefold()
+            compact = _INDEX_COMPACT_RE.sub("", folded)
+            name_acr, name_hz = _extract_catalog_search_initials(name)
+            _, meta_hz = _extract_catalog_search_initials(f"{country} {category} {norm_cat}")
+            blobs.append(f"{folded}\x00{compact}\x00{name_acr}\x00{name_hz}\x00{meta_hz}")
+
+        self._blobs: tuple[str, ...] = tuple(blobs)
+        self._norm_cats: tuple[str, ...] = tuple(norm_cats)
+        self._by_country: dict[str, tuple[int, ...]] = {k: tuple(v) for k, v in by_country.items()}
+        self._by_category: dict[str, tuple[int, ...]] = {k: tuple(v) for k, v in by_category.items()}
+        self._key_to_indices: dict[str, tuple[int, ...]] = {k: tuple(v) for k, v in key_to_indices.items()}
+        self._all_indices: tuple[int, ...] = tuple(range(len(items)))
+
+        bigrams: dict[str, tuple[int, ...]] | None = None
+        if len(items) >= 256:
+            bg_lists: dict[str, list[int]] = {}
+            for idx, blob in enumerate(blobs):
+                seen_bg: set[str] = set()
+                for part in blob.split("\x00")[1:]:
+                    plen = len(part)
+                    if plen >= 2:
+                        for pos in range(plen - 1):
+                            bg = part[pos : pos + 2]
+                            if bg not in seen_bg:
+                                seen_bg.add(bg)
+                                lst = bg_lists.get(bg)
+                                if lst is None:
+                                    bg_lists[bg] = [idx]
+                                else:
+                                    lst.append(idx)
+            bigrams = {bg: tuple(idxs) for bg, idxs in bg_lists.items()}
+        self._bigrams: dict[str, tuple[int, ...]] | None = bigrams
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.build_ms: float = float(build_ms) if build_ms > 0.0 else elapsed_ms
+
+    def __len__(self) -> int:
+        return len(self.channels)
+
+    @property
+    def total_channels(self) -> int:
+        return len(self.channels)
+
+    @property
+    def countries(self) -> tuple[str, ...]:
+        return tuple(self._by_country.keys())
+
+    @property
+    def categories(self) -> tuple[str, ...]:
+        return tuple(self._by_category.keys())
+
+    @property
+    def by_country(self) -> dict[str, tuple[int, ...]]:
+        return self._by_country
+
+    @property
+    def by_category(self) -> dict[str, tuple[int, ...]]:
+        return self._by_category
+
+    @property
+    def key_to_indices(self) -> dict[str, tuple[int, ...]]:
+        return self._key_to_indices
+
+    def query_indices(
+        self,
+        keyword: str = "",
+        *,
+        country: str = "",
+        category: str = "",
+        allowed_keys: set[str] | frozenset[str] | None = None,
+    ) -> list[int]:
+        """Thread-safe stateless index query returning matching channel indices in catalog order."""
+        n = len(self.channels)
+        if n == 0:
+            return []
+
+        qf = str(keyword or "").strip().casefold()
+        qc = _INDEX_COMPACT_RE.sub("", qf) if qf else ""
+        tokens = tuple(t for t in qf.split() if t) if (" " in qf) else ()
+
+        candidates: Sequence[int] | None = None
+        if allowed_keys is not None:
+            if not allowed_keys:
+                return []
+            idxs: list[int] = []
+            kmap = self._key_to_indices
+            for k in allowed_keys:
+                hit = kmap.get(k)
+                if hit:
+                    idxs.extend(hit)
+            if not idxs:
+                return []
+            idxs.sort()
+            candidates = idxs
+
+        if country:
+            c_idxs = self._by_country.get(country)
+            if not c_idxs:
+                return []
+            if candidates is None:
+                candidates = c_idxs
+            else:
+                c_set = set(c_idxs)
+                candidates = [i for i in candidates if i in c_set]
+                if not candidates:
+                    return []
+
+        if category:
+            cat_idxs = self._by_category.get(category)
+            if not cat_idxs:
+                return []
+            if candidates is None:
+                candidates = cat_idxs
+            else:
+                cat_set = set(cat_idxs)
+                candidates = [i for i in candidates if i in cat_set]
+                if not candidates:
+                    return []
+
+        if not qf:
+            return list(self._all_indices) if candidates is None else list(candidates)
+
+        blobs = self._blobs
+        if self._bigrams is not None:
+            bg_probe = ""
+            if not tokens:
+                bg_probe = qc
+            else:
+                long_toks = [ct for ct in (_INDEX_COMPACT_RE.sub("", t) for t in tokens) if len(ct) >= 2]
+                if long_toks:
+                    bg_probe = max(long_toks, key=len)
+            if len(bg_probe) >= 2:
+                bmap = self._bigrams
+                rarest: tuple[int, ...] | None = None
+                rarest_len = n + 1
+                for pos in range(len(bg_probe) - 1):
+                    lst = bmap.get(bg_probe[pos : pos + 2])
+                    if lst is None:
+                        return []
+                    llen = len(lst)
+                    if llen < rarest_len:
+                        rarest = lst
+                        rarest_len = llen
+                if rarest is not None:
+                    if candidates is None:
+                        candidates = rarest
+                    elif rarest_len < len(candidates):
+                        cand_set = set(candidates)
+                        candidates = [i for i in rarest if i in cand_set]
+                    else:
+                        rare_set = set(rarest)
+                        candidates = [i for i in candidates if i in rare_set]
+                    if not candidates:
+                        return []
+
+        if candidates is None:
+            if not tokens and (not qc or qc == qf):
+                return [i for i, b in enumerate(blobs) if qf in b]
+            if not tokens:
+                return [i for i, b in enumerate(blobs) if qf in b or qc in b]
+            return [
+                i
+                for i, b in enumerate(blobs)
+                if qf in b or (qc and qc in b) or all(t in b for t in tokens)
+            ]
+
+        if not tokens and (not qc or qc == qf):
+            return [i for i in candidates if qf in blobs[i]]
+        if not tokens:
+            return [i for i in candidates if qf in blobs[i] or qc in blobs[i]]
+        return [
+            i
+            for i in candidates
+            if qf in blobs[i] or (qc and qc in blobs[i]) or all(t in blobs[i] for t in tokens)
+        ]
+
+    def search(
+        self,
+        keyword: str = "",
+        *,
+        country: str = "",
+        category: str = "",
+        allowed_keys: set[str] | frozenset[str] | None = None,
+        limit: int | None = None,
+    ) -> tuple[LiveChannel, ...]:
+        """Return matching ``LiveChannel`` entries in catalog order (optionally bounded by ``limit``)."""
+        indices = self.query_indices(
+            keyword,
+            country=country,
+            category=category,
+            allowed_keys=allowed_keys,
+        )
+        if limit is not None:
+            cap = max(0, int(limit))
+            indices = indices[:cap]
+        chs = self.channels
+        return tuple(chs[i] for i in indices)
+
+
+_DEFAULT_INDEX_MODES: tuple[str, ...] = ("tv", "radio", "webcams")
+_SEARCH_INDEX_LOCK = threading.Lock()
+_SEARCH_INDEX_FUTURES: dict[tuple, Future[LiveCatalogSearchIndex]] = {}
+_SEARCH_INDEX_SNAPSHOTS: dict[tuple, LiveCatalogSearchIndex] = {}
+
+
+def _normalize_index_modes(modes: Sequence[str] | None) -> tuple[str, ...]:
+    if not modes:
+        return _DEFAULT_INDEX_MODES
+    cleaned = tuple(str(m or "").strip().lower() for m in modes if str(m or "").strip())
+    return cleaned or _DEFAULT_INDEX_MODES
+
+
+def _load_default_index_channels(
+    modes: tuple[str, ...] = _DEFAULT_INDEX_MODES,
+    *,
+    include_builtin: bool = False,
+) -> tuple[LiveChannel, ...]:
+    from .famelack_catalog import get_famelack_channels
+
+    collected: list[LiveChannel] = []
+    for mode in modes:
+        collected.extend(get_famelack_channels(mode, "all"))
+    if include_builtin:
+        seen_urls = {ch.url for ch in collected}
+        for ch in all_builtin_live_channels(include_official_web=False):
+            if ch.url not in seen_urls:
+                seen_urls.add(ch.url)
+                collected.append(ch)
+    return tuple(collected)
+
+
+def _search_index_cache_key(
+    channels: Sequence[LiveChannel] | None,
+    modes: tuple[str, ...],
+    include_builtin: bool,
+) -> tuple:
+    if channels is None:
+        return ("bundled", modes, bool(include_builtin))
+    items = tuple(channels)
+    n = len(items)
+    if n == 0:
+        return ("channels", 0)
+    mid = items[n // 2]
+    return (
+        "channels",
+        n,
+        getattr(items[0], "key", ""),
+        getattr(mid, "key", ""),
+        getattr(items[-1], "key", ""),
+        getattr(items[0], "url", ""),
+        getattr(items[-1], "url", ""),
+    )
+
+
+def get_cached_search_index(
+    *,
+    modes: Sequence[str] = _DEFAULT_INDEX_MODES,
+    include_builtin: bool = False,
+) -> LiveCatalogSearchIndex | None:
+    """Return the cached search index snapshot if already built, or None without blocking."""
+    norm_modes = _normalize_index_modes(modes)
+    key = ("bundled", norm_modes, bool(include_builtin))
+    with _SEARCH_INDEX_LOCK:
+        return _SEARCH_INDEX_SNAPSHOTS.get(key)
+
+
+def clear_search_index_cache() -> None:
+    """Clear cached background search index futures and snapshots."""
+    with _SEARCH_INDEX_LOCK:
+        _SEARCH_INDEX_FUTURES.clear()
+        _SEARCH_INDEX_SNAPSHOTS.clear()
+
+
+def build_search_index_async(
+    channels: Sequence[LiveChannel] | None = None,
+    *,
+    modes: Sequence[str] = _DEFAULT_INDEX_MODES,
+    include_builtin: bool = False,
+    force_rebuild: bool = False,
+    use_cache: bool = True,
+    on_done: Callable[[LiveCatalogSearchIndex], object] | None = None,
+) -> Future[LiveCatalogSearchIndex]:
+    """Build the 37,702-channel catalog search index asynchronously on a background daemon thread.
+
+    Returns a :class:`concurrent.futures.Future` immediately without blocking the caller/UI thread,
+    deduplicating concurrent builds and publishing an immutable cached snapshot once complete.
+    """
+    norm_modes = _normalize_index_modes(modes)
+    explicit_channels = tuple(channels) if channels is not None else None
+    cache_key = _search_index_cache_key(explicit_channels, norm_modes, include_builtin) if use_cache else None
+
+    def _attach_callback(target_fut: Future[LiveCatalogSearchIndex]) -> None:
+        if not callable(on_done):
+            return
+
+        def _dispatch(done_fut: Future[LiveCatalogSearchIndex]) -> None:
+            if done_fut.cancelled():
+                return
+            if done_fut.exception() is not None:
+                return
+            try:
+                on_done(done_fut.result())
+            except Exception:
+                pass
+
+        target_fut.add_done_callback(_dispatch)
+
+    fut: Future[LiveCatalogSearchIndex]
+    spawn = True
+    with _SEARCH_INDEX_LOCK:
+        if use_cache and not force_rebuild and cache_key is not None:
+            existing_fut = _SEARCH_INDEX_FUTURES.get(cache_key)
+            if existing_fut is not None and not existing_fut.cancelled():
+                if not existing_fut.done() or existing_fut.exception() is None:
+                    fut = existing_fut
+                    spawn = False
+            if spawn:
+                cached_snap = _SEARCH_INDEX_SNAPSHOTS.get(cache_key)
+                if cached_snap is not None:
+                    ready_fut: Future[LiveCatalogSearchIndex] = Future()
+                    ready_fut.set_result(cached_snap)
+                    _SEARCH_INDEX_FUTURES[cache_key] = ready_fut
+                    fut = ready_fut
+                    spawn = False
+
+        if spawn:
+            fut = Future()
+            if use_cache and cache_key is not None:
+                _SEARCH_INDEX_FUTURES[cache_key] = fut
+
+    _attach_callback(fut)
+    if not spawn:
+        return fut
+
+    def _builder() -> None:
+        t0 = time.monotonic()
+        try:
+            target_channels = (
+                explicit_channels
+                if explicit_channels is not None
+                else _load_default_index_channels(norm_modes, include_builtin=include_builtin)
+            )
+            snapshot = LiveCatalogSearchIndex(
+                target_channels,
+                build_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        except BaseException as exc:  # noqa: BLE001 - forwarded to Future
+            if use_cache and cache_key is not None:
+                with _SEARCH_INDEX_LOCK:
+                    if _SEARCH_INDEX_FUTURES.get(cache_key) is fut:
+                        _SEARCH_INDEX_FUTURES.pop(cache_key, None)
+            fut.set_exception(exc)
+            return
+        if use_cache and cache_key is not None:
+            with _SEARCH_INDEX_LOCK:
+                if _SEARCH_INDEX_FUTURES.get(cache_key) is fut:
+                    _SEARCH_INDEX_SNAPSHOTS[cache_key] = snapshot
+        fut.set_result(snapshot)
+
+    worker = threading.Thread(target=_builder, name="og-catalog-index", daemon=True)
+    worker.start()
+    return fut
+
+
+def build_search_index(
+    channels: Sequence[LiveChannel] | None = None,
+    *,
+    modes: Sequence[str] = _DEFAULT_INDEX_MODES,
+    include_builtin: bool = False,
+    force_rebuild: bool = False,
+    use_cache: bool = True,
+) -> LiveCatalogSearchIndex:
+    """Build or return the cached :class:`LiveCatalogSearchIndex` synchronously."""
+    norm_modes = _normalize_index_modes(modes)
+    explicit_channels = tuple(channels) if channels is not None else None
+    cache_key = _search_index_cache_key(explicit_channels, norm_modes, include_builtin) if use_cache else None
+
+    if use_cache and not force_rebuild and cache_key is not None:
+        with _SEARCH_INDEX_LOCK:
+            cached = _SEARCH_INDEX_SNAPSHOTS.get(cache_key)
+            if cached is not None:
+                return cached
+            inflight = _SEARCH_INDEX_FUTURES.get(cache_key)
+        if inflight is not None and not inflight.cancelled():
+            try:
+                return inflight.result()
+            except Exception:
+                pass
+
+    t0 = time.monotonic()
+    target_channels = (
+        explicit_channels
+        if explicit_channels is not None
+        else _load_default_index_channels(norm_modes, include_builtin=include_builtin)
+    )
+    snapshot = LiveCatalogSearchIndex(
+        target_channels,
+        build_ms=(time.monotonic() - t0) * 1000.0,
+    )
+    if use_cache and cache_key is not None:
+        ready_fut: Future[LiveCatalogSearchIndex] = Future()
+        ready_fut.set_result(snapshot)
+        with _SEARCH_INDEX_LOCK:
+            _SEARCH_INDEX_SNAPSHOTS[cache_key] = snapshot
+            _SEARCH_INDEX_FUTURES[cache_key] = ready_fut
+    return snapshot

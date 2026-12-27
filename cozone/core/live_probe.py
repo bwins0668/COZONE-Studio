@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import inspect
 import re
+import socket
+import ssl
 import threading
 import time
 from types import SimpleNamespace
@@ -89,14 +91,89 @@ class LiveProbeResult:
         )
 
 
+def _abort_probe_socket(sock: object | None) -> None:
+    """Immediately interrupt a blocked connect/handshake/read via SHUT_RDWR + close + _real_close."""
+    if sock is None:
+        return
+    inner = getattr(sock, "socket", None)
+    if inner is not None and inner is not sock and hasattr(inner, "close"):
+        _abort_probe_socket(inner)
+    is_ssl = isinstance(sock, ssl.SSLSocket)
+    try:
+        if is_ssl:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        else:
+            shutdown = getattr(sock, "shutdown", None)
+            if callable(shutdown):
+                shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    except Exception:
+        pass
+    try:
+        if not is_ssl:
+            close = getattr(sock, "close", None)
+            if callable(close):
+                close()
+    except OSError:
+        pass
+    except Exception:
+        pass
+    try:
+        if hasattr(sock, "fileno") and sock.fileno() != -1:
+            if is_ssl:
+                socket.socket._real_close(sock)
+            elif hasattr(sock, "_real_close"):
+                sock._real_close()
+    except OSError:
+        pass
+    except Exception:
+        pass
+
+
 class ProbeCancelToken:
-    """Thread-safe cancellation token accepted by probe_channel, probe_channels, and probe_active_category."""
+    """Thread-safe cancellation token with active socket shutdown for probe_channel/probe_channels/probe_active_category."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._sockets: dict[int, object] = {}
+
+    def register_socket(self, sock: object | None) -> bool:
+        """Register an in-flight probe socket; if already cancelled, immediately abort it and return False."""
+        if sock is None:
+            return not self._event.is_set()
+        abort_now = False
+        with self._lock:
+            if self._event.is_set():
+                abort_now = True
+            else:
+                self._sockets[id(sock)] = sock
+        if abort_now:
+            _abort_probe_socket(sock)
+            return False
+        return True
+
+    def unregister_socket(self, sock: object | None) -> None:
+        """Unregister a finished/released probe socket without closing it."""
+        if sock is None:
+            return
+        with self._lock:
+            self._sockets.pop(id(sock), None)
+
+    @property
+    def active_socket_count(self) -> int:
+        with self._lock:
+            return len(self._sockets)
 
     def cancel(self) -> None:
-        self._event.set()
+        """Cancel probes and immediately shutdown(SHUT_RDWR) + close() all registered in-flight sockets."""
+        with self._lock:
+            self._event.set()
+            sockets = list(self._sockets.values())
+            self._sockets.clear()
+        for sock in sockets:
+            _abort_probe_socket(sock)
 
     def is_set(self) -> bool:
         return self._event.is_set()
@@ -109,6 +186,60 @@ class ProbeCancelToken:
 
     def __call__(self) -> bool:
         return self._event.is_set()
+
+
+class _ProbeCancelUpstreamBridge:
+    """Adapt ProbeCancelToken / generic cancel predicates to cinema_proxy._UPSTREAM_CTX socket tracking."""
+
+    def __init__(self, cancel) -> None:
+        self._cancel = cancel
+        self._has_socket_reg = callable(getattr(cancel, "register_socket", None)) and callable(
+            getattr(cancel, "unregister_socket", None)
+        )
+        self._lock = threading.Lock()
+        self._local_socks: dict[int, object] = {}
+
+    def _is_token_or_proxy_cancelled(self, token: str = "") -> bool:
+        del token
+        return _cancelled(self._cancel)
+
+    def _register_inflight_upstream_socket(self, sock: object | None, token: str = "") -> bool:
+        del token
+        if _cancelled(self._cancel):
+            if sock is not None:
+                _abort_probe_socket(sock)
+            return False
+        if sock is None:
+            return True
+        if self._has_socket_reg:
+            if not self._cancel.register_socket(sock):
+                return False
+            with self._lock:
+                self._local_socks[id(sock)] = sock
+        return True
+
+    def _unregister_inflight_upstream_socket(self, sock: object | None, token: str = "") -> None:
+        del token
+        if sock is None or not self._has_socket_reg:
+            return
+        with self._lock:
+            self._local_socks.pop(id(sock), None)
+        try:
+            self._cancel.unregister_socket(sock)
+        except Exception:
+            pass
+
+    def cleanup(self) -> None:
+        if not self._has_socket_reg:
+            return
+        with self._lock:
+            remaining = list(self._local_socks.values())
+            self._local_socks.clear()
+        for sock in remaining:
+            try:
+                self._cancel.unregister_socket(sock)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -200,13 +331,16 @@ def _probe_session(proxy: str | None = None):
             _PROBE_SESSIONS.move_to_end(cache_key)
             return cached
 
-    from requests.adapters import HTTPAdapter
-
-    from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+    from .cinema_proxy import (
+        _PublicHTTPAdapter,
+        _PublicProxiedSession,
+        _PublicSession,
+        _TrackedHTTPAdapter,
+    )
 
     if cache_key:
         created = _PublicProxiedSession(cache_key)
-        adapter = HTTPAdapter(
+        adapter = _TrackedHTTPAdapter(
             pool_connections=PROBE_POOL_CONNECTIONS,
             pool_maxsize=PROBE_POOL_MAXSIZE,
             pool_block=True,
@@ -243,6 +377,30 @@ def _probe_session(proxy: str | None = None):
     return sess
 
 
+def _extract_response_socket(resp: object) -> object | None:
+    """Return the active socket backing a streaming requests/urllib3 response (even under Connection: close)."""
+    raw = getattr(resp, "raw", None)
+    if raw is None:
+        return None
+    fp = getattr(raw, "_fp", None)
+    if fp is not None:
+        inner_fp = getattr(fp, "fp", None)
+        if inner_fp is not None:
+            raw_io = getattr(inner_fp, "raw", None)
+            sock = getattr(raw_io, "_sock", None)
+            if sock is not None:
+                return sock
+            sock = getattr(inner_fp, "_sock", None)
+            if sock is not None:
+                return sock
+    conn = getattr(raw, "_connection", None)
+    if conn is not None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            return sock
+    return None
+
+
 def _fast_public_probe_fetch(
     url, *, referer="", user_agent="", cancel=None, timeout=3.0, max_bytes=65536, proxy=None, deadline=None,
 ):
@@ -258,23 +416,37 @@ def _fast_public_probe_fetch(
         deadline = time.monotonic() + max(2.5, float(timeout) + 1.5)
     conn_to = max(0.8, min(1.8, float(timeout) * 0.6))
     read_to = max(1.2, min(2.5, float(timeout)))
-    from .cinema_proxy import _EGRESS_DEADLINE
+    from .cinema_proxy import _EGRESS_DEADLINE, _UPSTREAM_CTX
 
+    prev_deadline = getattr(_EGRESS_DEADLINE, "value", None)
+    prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+    prev_token = getattr(_UPSTREAM_CTX, "token", "")
+    cancel_bridge = _ProbeCancelUpstreamBridge(cancel) if cancel is not None else None
     _EGRESS_DEADLINE.value = deadline
+    if cancel_bridge is not None:
+        _UPSTREAM_CTX.proxy = cancel_bridge
+        _UPSTREAM_CTX.token = ""
     current = url
     resp = None
     try:
         for _hop in range(5):
+            if _cancelled(cancel):
+                raise _ProbeCancelled
             remaining = deadline - time.monotonic()
             if remaining < 0.4:
                 if resp is not None:
                     resp.close()
                 raise TimeoutError("探活预算耗尽")
-            resp = sess.get(
-                current, headers=hdrs,
-                timeout=(min(conn_to, remaining), min(read_to, remaining)),
-                stream=True, allow_redirects=False,
-            )
+            try:
+                resp = sess.get(
+                    current, headers=hdrs,
+                    timeout=(min(conn_to, remaining), min(read_to, remaining)),
+                    stream=True, allow_redirects=False,
+                )
+            except Exception:
+                if _cancelled(cancel):
+                    raise _ProbeCancelled from None
+                raise
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location") or ""
                 resp.close()
@@ -288,6 +460,14 @@ def _fast_public_probe_fetch(
             break
         if resp is None:
             raise TimeoutError("重定向次数过多")
+        resp_sock = _extract_response_socket(resp)
+        if cancel_bridge is not None and resp_sock is not None:
+            if not cancel_bridge._register_inflight_upstream_socket(resp_sock):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise _ProbeCancelled
         try:
             ctype = str(resp.headers.get("Content-Type") or "")
             final_url = str(resp.url or current)
@@ -295,19 +475,26 @@ def _fast_public_probe_fetch(
             limit = min(max_bytes, _FAST_MEDIA_PREFIX_BYTES if is_binary else _PLAYLIST_BYTES)
             buf = bytearray()
             truncated = False
-            for chunk in resp.iter_content(chunk_size=4096):
+            try:
+                for chunk in resp.iter_content(chunk_size=4096):
+                    if _cancelled(cancel):
+                        raise _ProbeCancelled
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("探活预算耗尽")
+                    if not chunk:
+                        continue
+                    need = limit - len(buf)
+                    if len(chunk) >= need:
+                        buf.extend(chunk[:need])
+                        truncated = is_binary or len(chunk) > need
+                        break
+                    buf.extend(chunk)
+            except _ProbeCancelled:
+                raise
+            except Exception:
                 if _cancelled(cancel):
-                    raise _ProbeCancelled
-                if time.monotonic() > deadline:
-                    raise TimeoutError("探活预算耗尽")
-                if not chunk:
-                    continue
-                need = limit - len(buf)
-                if len(chunk) >= need:
-                    buf.extend(chunk[:need])
-                    truncated = is_binary or len(chunk) > need
-                    break
-                buf.extend(chunk)
+                    raise _ProbeCancelled from None
+                raise
             return SimpleNamespace(
                 status=int(resp.status_code),
                 url=final_url,
@@ -320,8 +507,14 @@ def _fast_public_probe_fetch(
                 resp.close()
             except Exception:
                 pass
+            if cancel_bridge is not None and resp_sock is not None:
+                cancel_bridge._unregister_inflight_upstream_socket(resp_sock)
     finally:
-        _EGRESS_DEADLINE.value = None
+        if cancel_bridge is not None:
+            cancel_bridge.cleanup()
+        _UPSTREAM_CTX.proxy = prev_proxy
+        _UPSTREAM_CTX.token = prev_token
+        _EGRESS_DEADLINE.value = prev_deadline
 
 
 def _request(url, channel, *, timeout, cancel, max_bytes, proxy=None, deadline=None):
@@ -903,9 +1096,10 @@ def probe_channel(
     except _ProbeCancelled:
         status, message = LiveHealthStatus.FAILED, "已取消检测"
     except Exception as error:
-        status, message = classify_live_failure(error=error)
         if _cancelled(cancel):
-            message = "已取消检测"
+            status, message = LiveHealthStatus.FAILED, "已取消检测"
+        else:
+            status, message = classify_live_failure(error=error)
     return LiveProbeResult(
         key=key,
         status=status,
