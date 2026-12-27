@@ -21,6 +21,11 @@ from .media_focus import claim_media_focus, release_media_focus
 from .theme import studio_theme
 from .widgets import _bind_theme_changed
 
+try:
+    from .widgets import ClickJumpSlider, install_click_jump_behavior
+except ImportError:  # Wave-1 standalone fallback before widgets.ClickJumpSlider merges
+    from .player_tools import ClickJumpSlider, install_click_jump_behavior
+
 _log = logging.getLogger("cozone.pip_window")
 _DEFAULT_MIN_W = 300
 _DEFAULT_MIN_H = 170
@@ -84,6 +89,8 @@ class MiniPiPWindow(QWidget):
         self._sink = None
         self._mp_connected = None
         self._mute_btn_connected = None
+        self._vol_slider_connected = None
+        self._syncing_vol = False
         self._gen_player_connected = None
         self._transform_ref: weakref.ReferenceType | None = None
         self._transform_fallback = None
@@ -214,6 +221,20 @@ class MiniPiPWindow(QWidget):
         self.mute_btn.clicked.connect(self._on_mute)
         bot_lay.addWidget(self.mute_btn)
 
+        self.vol_slider = ClickJumpSlider(Qt.Horizontal, self._bot_hud)
+        self.vol_slider.setObjectName("pipVolSlider")
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(80)
+        self.vol_slider.setSingleStep(5)
+        self.vol_slider.setPageStep(10)
+        self.vol_slider.setFixedWidth(74)
+        self.vol_slider.setFixedHeight(20)
+        self.vol_slider.setFocusPolicy(Qt.NoFocus)
+        self.vol_slider.setToolTip("音量调节")
+        self.vol_slider.setAccessibleName("小窗音量")
+        self.vol_slider.valueChanged.connect(self._on_vol_slider_changed)
+        bot_lay.addWidget(self.vol_slider)
+
         bot_lay.addStretch(1)
         root.addWidget(self._bot_hud)
 
@@ -236,6 +257,8 @@ class MiniPiPWindow(QWidget):
             "hover_bg": t("hover"),
             "pressed_bg": t("pressed"),
             "checked_bg": t("accent_bg"),
+            "accent": t("accent"),
+            "track": t("track"),
         }
 
     def apply_theme(self) -> None:
@@ -276,6 +299,19 @@ class MiniPiPWindow(QWidget):
             btn.setIcon(studio_theme.icon(icon_name, "text", 15))
         self.play_btn.setStyleSheet(btn_qss)
         self.mute_btn.setStyleSheet(btn_qss)
+        self.vol_slider.setStyleSheet(
+            f"QSlider#pipVolSlider {{ background: transparent; }}"
+            f"QSlider#pipVolSlider::groove:horizontal {{"
+            f"  height: 4px; background: {toks['track']}; border-radius: 2px;"
+            f"}}"
+            f"QSlider#pipVolSlider::sub-page:horizontal {{"
+            f"  height: 4px; background: {toks['accent']}; border-radius: 2px;"
+            f"}}"
+            f"QSlider#pipVolSlider::handle:horizontal {{"
+            f"  width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;"
+            f"  background: {toks['title_fg']}; border: 1px solid {toks['accent']};"
+            f"}}"
+        )
         self._sync_play_icon(self._is_player_playing())
         self._sync_mute_icon()
         self.update()
@@ -449,6 +485,7 @@ class MiniPiPWindow(QWidget):
         self._place_default_corner()
         self._sync_play_icon(self._is_player_playing())
         self._sync_mute_icon()
+        self._sync_vol_from_player()
         if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
             self.show()
             self.raise_()
@@ -550,6 +587,24 @@ class MiniPiPWindow(QWidget):
             except Exception as exc:  # noqa: BLE001
                 _log.warning("[E_PIP_BIND_MUTE] failed to connect mute_btn.toggled: %s", exc)
                 self._mute_btn_connected = None
+        vol_slider = getattr(player, "vol_slider", None)
+        if (
+            vol_slider is not None
+            and _qt_valid(vol_slider)
+            and vol_slider is not self._vol_slider_connected
+            and hasattr(vol_slider, "valueChanged")
+        ):
+            if self._vol_slider_connected is not None and _qt_valid(self._vol_slider_connected):
+                try:
+                    self._vol_slider_connected.valueChanged.disconnect(self._sync_vol_from_player)
+                except (RuntimeError, TypeError) as exc:
+                    _log.debug("[E_PIP_DISCONNECT_VOL] %s", exc)
+            try:
+                vol_slider.valueChanged.connect(self._sync_vol_from_player)
+                self._vol_slider_connected = vol_slider
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("[E_PIP_BIND_VOL] failed to connect vol_slider.valueChanged: %s", exc)
+                self._vol_slider_connected = None
         gen_sig = getattr(player, "playback_generation_changed", None)
         if gen_sig is not None and player is not self._gen_player_connected:
             try:
@@ -604,6 +659,7 @@ class MiniPiPWindow(QWidget):
         self._sync_title_from_player()
         self._sync_play_icon(self._is_player_playing())
         self._sync_mute_icon()
+        self._sync_vol_from_player()
 
     def _sync_title_from_player(self) -> None:
         player = self._player
@@ -637,6 +693,74 @@ class MiniPiPWindow(QWidget):
                 btn.setIcon(studio_theme.icon("volume_mute" if muted else "volume", "text", 15))
         except RuntimeError:
             pass
+
+    def _sync_vol_from_player(self, value: int | None = None) -> None:
+        if self._shut or self._syncing_vol or not _qt_valid(self):
+            return
+        slider = getattr(self, "vol_slider", None)
+        if not _qt_valid(slider):
+            return
+        target: int | None = None
+        if value is not None:
+            try:
+                target = int(value)
+            except (TypeError, ValueError):
+                target = None
+        if target is None:
+            player = self._player
+            if _qt_valid(player):
+                p_vol = getattr(player, "vol_slider", None)
+                if _qt_valid(p_vol) and hasattr(p_vol, "value"):
+                    try:
+                        target = int(p_vol.value())
+                    except RuntimeError:
+                        target = None
+                if target is None:
+                    audio = getattr(player, "_audio", None)
+                    if _qt_valid(audio) and callable(getattr(audio, "volume", None)):
+                        try:
+                            target = int(round(float(audio.volume()) * 100.0))
+                        except (RuntimeError, TypeError, ValueError):
+                            target = None
+        if target is None:
+            return
+        clamped = max(slider.minimum(), min(slider.maximum(), target))
+        self._syncing_vol = True
+        try:
+            if slider.value() != clamped:
+                slider.setValue(clamped)
+        except RuntimeError:
+            pass
+        finally:
+            self._syncing_vol = False
+
+    def _on_vol_slider_changed(self, value: int) -> None:
+        if self._shut or self._syncing_vol or not _qt_valid(self):
+            return
+        vol = max(0, min(100, int(value)))
+        player = self._player
+        self._syncing_vol = True
+        try:
+            if _qt_valid(player):
+                p_vol = getattr(player, "vol_slider", None)
+                if _qt_valid(p_vol) and hasattr(p_vol, "setValue"):
+                    lo = p_vol.minimum() if hasattr(p_vol, "minimum") else 0
+                    hi = p_vol.maximum() if hasattr(p_vol, "maximum") else 100
+                    clamped = max(lo, min(hi, vol))
+                    if not hasattr(p_vol, "value") or p_vol.value() != clamped:
+                        p_vol.setValue(clamped)
+                elif callable(getattr(player, "set_volume", None)):
+                    player.set_volume(vol)
+                else:
+                    audio = getattr(player, "_audio", None)
+                    if _qt_valid(audio) and callable(getattr(audio, "setVolume", None)):
+                        audio.setVolume(vol / 100.0)
+        except RuntimeError:
+            pass
+        finally:
+            self._syncing_vol = False
+        if not (_qt_valid(player) and _qt_valid(getattr(player, "mute_btn", None))):
+            self._sync_mute_icon(vol == 0)
 
     def set_frame_cap(self, fps: int) -> None:
         """Upper bound of mirrored frames per second (default about 30)."""
@@ -725,6 +849,11 @@ class MiniPiPWindow(QWidget):
                 self._mute_btn_connected.toggled.disconnect(self._sync_mute_icon)
             except (RuntimeError, TypeError) as exc:
                 _log.debug("[E_PIP_DISCONNECT_MUTE] %s", exc)
+        if self._vol_slider_connected is not None and _qt_valid(self._vol_slider_connected):
+            try:
+                self._vol_slider_connected.valueChanged.disconnect(self._sync_vol_from_player)
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("[E_PIP_DISCONNECT_VOL] %s", exc)
         if self._gen_player_connected is not None and _qt_valid(self._gen_player_connected):
             try:
                 self._gen_player_connected.playback_generation_changed.disconnect(self._on_player_generation_changed)
@@ -733,6 +862,7 @@ class MiniPiPWindow(QWidget):
         self._sink = None
         self._mp_connected = None
         self._mute_btn_connected = None
+        self._vol_slider_connected = None
         self._gen_player_connected = None
         self._player = None
         self._owner_ws = ""
@@ -1014,4 +1144,4 @@ class MiniPiPWindow(QWidget):
 
 PipWindow = MiniPiPWindow
 
-__all__ = ["MiniPiPWindow", "PipWindow"]
+__all__ = ["ClickJumpSlider", "MiniPiPWindow", "PipWindow", "install_click_jump_behavior"]
