@@ -2928,6 +2928,8 @@ class _VhubHoverPreviewOverlay(QObject):
     """
 
     DELAY_MS = HOVER_PREVIEW_DELAY_MS
+    _WARM_PREVIEW_CACHE_MAX = 48
+    _WARM_PREVIEW_CACHE_TTL_S = 600.0
 
     def __init__(
         self,
@@ -2959,7 +2961,9 @@ class _VhubHoverPreviewOverlay(QObject):
         self._active_row: int = -1
         self._active_url: str = ""
         self._active_proxied_url: str = ""
+        self._active_item: Any = None
         self._last_teardown_ms: float = 0.0
+        self._warm_preview_cache: OrderedDict[tuple[str, str], tuple[float, str, dict[str, str]]] = OrderedDict()
 
         self._proxy: Any = None
         self._player: Any = None
@@ -3124,6 +3128,53 @@ class _VhubHoverPreviewOverlay(QObject):
     def is_pending(self) -> bool:
         return bool(self._timer.isActive())
 
+    @property
+    def warm_preview_count(self) -> int:
+        return len(self._warm_preview_cache)
+
+    @staticmethod
+    def _preview_cache_key(item: Any) -> tuple[str, str] | None:
+        if item is None:
+            return None
+        site_key = str(getattr(item, "site_key", "") or getattr(item, "source_id", "") or "").strip()
+        raw_id = (
+            str(getattr(item, "url", "") or getattr(item, "detail_url", "") or "").strip()
+            or str(getattr(item, "video_id", "") or "").strip()
+        )
+        if not raw_id:
+            return None
+        return (site_key, raw_id.rstrip("/"))
+
+    def _remember_warm_preview(self, item: Any, url: str, headers: dict[str, str]) -> None:
+        if self._shut or not url:
+            return
+        key = self._preview_cache_key(item)
+        if key is None:
+            return
+        self._warm_preview_cache[key] = (time.monotonic(), str(url), dict(headers or {}))
+        self._warm_preview_cache.move_to_end(key)
+        while len(self._warm_preview_cache) > self._WARM_PREVIEW_CACHE_MAX:
+            self._warm_preview_cache.popitem(last=False)
+
+    def get_warm_preview(self, item: Any) -> tuple[str, dict[str, str]] | None:
+        """Return in-memory warm hover-preview ``(url, headers)`` for ``item``, or ``None``."""
+        key = self._preview_cache_key(item)
+        if key is None:
+            return None
+        entry = self._warm_preview_cache.get(key)
+        if entry is None:
+            return None
+        ts, url, headers = entry
+        if (time.monotonic() - ts) > self._WARM_PREVIEW_CACHE_TTL_S:
+            self._warm_preview_cache.pop(key, None)
+            return None
+        self._warm_preview_cache.move_to_end(key)
+        return (url, dict(headers))
+
+    def clear_warm_preview_cache(self) -> None:
+        """Clear in-memory warm hover-preview metadata."""
+        self._warm_preview_cache.clear()
+
     def on_hover_changed(self, row: int) -> None:
         """Handle pointer hover entering ``row`` (or ``-1`` on leave)."""
         if self._active and row == self._active_row and row >= 0:
@@ -3196,11 +3247,13 @@ class _VhubHoverPreviewOverlay(QObject):
             return
 
         self._claim_single_active_slot()
+        self._remember_warm_preview(item, safe_url, headers)
         self._active = True
         self._decoder_active = True
         self._active_row = row
         self._active_url = safe_url
         self._active_proxied_url = proxied_url
+        self._active_item = item
         self._repaint_row(row)
 
         if not _is_offscreen_qpa():
@@ -3397,8 +3450,13 @@ class _VhubHoverPreviewOverlay(QObject):
             else:
                 self._video_widget = None
 
-    def stop(self) -> None:
-        """Deterministic <100ms stop/hide of timer, decoder source, video surface, proxy stream, and slot."""
+    def stop(self, *, preserve_cache: bool = False) -> None:
+        """Deterministic <100ms stop/hide of timer, decoder source, video surface, proxy stream, and slot.
+
+        In-memory warm preview metadata stays intact across ``stop()`` (only cleared on ``shutdown()``).
+        When ``preserve_cache=True`` (card click handover), proxy cache trimming is skipped so warm
+        entries remain immediately available without a redundant re-fetch.
+        """
         t0 = time.perf_counter()
         self._preview_gen += 1
         self._timer.stop()
@@ -3412,6 +3470,7 @@ class _VhubHoverPreviewOverlay(QObject):
         self._active_row = -1
         self._active_url = ""
         self._active_proxied_url = ""
+        self._active_item = None
         self._release_single_active_slot()
 
         if self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
@@ -3421,7 +3480,7 @@ class _VhubHoverPreviewOverlay(QObject):
                 logger.debug("vhub hover proxy cancel_stream ignored: %s", redact_log_text(str(exc)))
         if self._player is not None or self._video_widget is not None:
             self._park_native_player()
-        if self._proxy is not None:
+        if not preserve_cache and self._proxy is not None:
             try:
                 self._proxy.trim_caches()
             except Exception as exc:  # noqa: BLE001
@@ -3473,6 +3532,7 @@ class _VhubHoverPreviewOverlay(QObject):
             return
         self._shut = True
         self.stop()
+        self.clear_warm_preview_cache()
         _safe_disconnect(getattr(self._timer, "timeout", None), self._on_timer_timeout)
         sb = self._watched_scroll
         self._watched_scroll = None
