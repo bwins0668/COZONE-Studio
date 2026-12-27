@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import logging
 from pathlib import Path
+import sqlite3
+import threading
 import weakref
 
-from PySide6.QtCore import SIGNAL, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -42,12 +45,327 @@ from .player_tools import (
 from .theme import studio_theme
 from .widgets import StudioCard, ToastBanner, _bind_theme_changed, apply_studio_chrome
 
+_log = logging.getLogger("cozone.cinema_player_window")
+
 MIN_SIZE = QSize(760, 480)
 DEFAULT_SIZE = QSize(1180, 720)
 DRAWER_WIDTH = 352
 WINDOW_STATE_FILE = "cinema_player_window.json"
 _GEOMETRY_KEY = "cinema_player/geometry"
 _ONTOP_KEY = "cinema_player/on_top"
+_PROGRESS_SNAPSHOT_SIGNAL = "progress_snapshot(PyObject,QString,int,QString,QString,int,int)"
+_PREFS_CHANGED_SIGNAL = "prefs_changed(QVariantMap)"
+_FORWARDED_PLAYER_KEYS: frozenset[Qt.Key] = frozenset(
+    {
+        Qt.Key_M,
+        Qt.Key_B,
+        Qt.Key_X,
+        Qt.Key_C,
+        Qt.Key_Z,
+        Qt.Key_Comma,
+        Qt.Key_Period,
+        Qt.Key_BracketLeft,
+        Qt.Key_BracketRight,
+    }
+)
+_NON_REPEAT_FORWARDED_KEYS: frozenset[Qt.Key] = frozenset(
+    {
+        Qt.Key_M,
+        Qt.Key_B,
+        Qt.Key_X,
+        Qt.Key_C,
+        Qt.Key_Z,
+    }
+)
+_WINDOW_SHORTCUT_OVERRIDE_KEYS: frozenset[Qt.Key] = (
+    frozenset({Qt.Key_Space, Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_F})
+    | _FORWARDED_PLAYER_KEYS
+)
+
+
+class _AsyncProgressWriter:
+    """Coalesced single-thread background SQLite writer for standalone watch-progress persistence.
+
+    Periodic 5s watch-progress snapshots are enqueued in O(1) without touching SQLite on the
+    Qt UI thread. Multiple updates for the same ``item_key`` coalesce into a single write of
+    the latest state, and unchanged snapshots are deduplicated in memory.
+    """
+
+    def __init__(self, store_getter: Callable[[], object]) -> None:
+        self._store_getter = store_getter
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._thread: threading.Thread | None = None
+        self._pending_progress: dict[str, dict[str, object]] = {}
+        self._pending_prefs: dict[str, dict[str, object]] = {}
+        self._last_written_progress: dict[str, tuple[str, int, str, int, int]] = {}
+        self._last_written_prefs: dict[str, tuple[int, int, float, str, int, bool]] = {}
+        self._busy = False
+        self._stopped = False
+        self._writes_completed = 0
+        self._write_thread_ids: set[int] = set()
+
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending_progress) + len(self._pending_prefs)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def writes_completed(self) -> int:
+        with self._lock:
+            return self._writes_completed
+
+    @property
+    def write_thread_ids(self) -> frozenset[int]:
+        with self._lock:
+            return frozenset(self._write_thread_ids)
+
+    def _ensure_thread_locked(self) -> None:
+        if self._stopped:
+            return
+        if self._thread is None or not self._thread.is_alive():
+            th = threading.Thread(
+                target=self._worker_loop,
+                name="cozone-cinema-progress-writer",
+                daemon=True,
+            )
+            self._thread = th
+            th.start()
+
+    def mark_external_progress(
+        self,
+        item_key: str,
+        *,
+        route_name: str,
+        episode_index: int,
+        episode_name: str,
+        position_ms: int,
+        duration_ms: int,
+    ) -> None:
+        """Record a snapshot already persisted by an external owner (e.g. CinemaHubPage)."""
+        key = str(item_key or "").strip()
+        if not key:
+            return
+        sig = (
+            str(route_name or ""),
+            max(0, int(episode_index or 0)),
+            str(episode_name or ""),
+            max(0, int(position_ms or 0)),
+            max(0, int(duration_ms or 0)),
+        )
+        with self._lock:
+            self._pending_progress.pop(key, None)
+            self._last_written_progress[key] = sig
+
+    def enqueue_progress(
+        self,
+        item: object,
+        *,
+        route_name: str,
+        episode_index: int,
+        episode_name: str,
+        episode_url: str,
+        position_ms: int,
+        duration_ms: int,
+    ) -> bool:
+        """Coalesce and schedule a non-blocking background watch-progress write."""
+        key = str(getattr(item, "key", "") or "").strip()
+        pos_i = max(0, int(position_ms or 0))
+        dur_i = max(0, int(duration_ms or 0))
+        ep_i = max(0, int(episode_index or 0))
+        route_s = str(route_name or "")
+        ep_s = str(episode_name or "")
+        url_s = str(episode_url or "")
+        if not key or pos_i <= 0:
+            return False
+        sig = (route_s, ep_i, ep_s, pos_i, dur_i)
+        with self._lock:
+            if self._stopped:
+                return False
+            pending = self._pending_progress.get(key)
+            if pending is not None and pending.get("sig") == sig:
+                return False
+            if pending is None and self._last_written_progress.get(key) == sig:
+                return False
+            self._pending_progress[key] = {
+                "item": item,
+                "route_name": route_s,
+                "episode_index": ep_i,
+                "episode_name": ep_s,
+                "episode_url": url_s,
+                "position_ms": pos_i,
+                "duration_ms": dur_i,
+                "sig": sig,
+            }
+            self._ensure_thread_locked()
+            self._cond.notify_all()
+            return True
+
+    def enqueue_prefs(
+        self,
+        item_key: str,
+        *,
+        skip_intro_sec: int,
+        skip_outro_sec: int,
+        playback_rate: float,
+        aspect_mode: str,
+        volume: int,
+        muted: bool,
+    ) -> bool:
+        """Coalesce and schedule a non-blocking background series-prefs write."""
+        key = str(item_key or "").strip()
+        if not key:
+            return False
+        sig = (
+            int(skip_intro_sec),
+            int(skip_outro_sec),
+            round(float(playback_rate), 3),
+            str(aspect_mode or "fit"),
+            int(volume),
+            bool(muted),
+        )
+        with self._lock:
+            if self._stopped:
+                return False
+            pending = self._pending_prefs.get(key)
+            if pending is not None and pending.get("sig") == sig:
+                return False
+            if pending is None and self._last_written_prefs.get(key) == sig:
+                return False
+            self._pending_prefs[key] = {
+                "item_key": key,
+                "skip_intro_sec": sig[0],
+                "skip_outro_sec": sig[1],
+                "playback_rate": sig[2],
+                "aspect_mode": sig[3],
+                "volume": sig[4],
+                "muted": sig[5],
+                "sig": sig,
+            }
+            self._ensure_thread_locked()
+            self._cond.notify_all()
+            return True
+
+    def _commit_batch(
+        self,
+        progress_batch: dict[str, dict[str, object]],
+        prefs_batch: dict[str, dict[str, object]],
+    ) -> None:
+        if not progress_batch and not prefs_batch:
+            return
+        try:
+            store = self._store_getter()
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            _log.debug("[E_PROGRESS_WRITER_STORE] %s", exc)
+            return
+        if store is None:
+            return
+        tid = threading.get_ident()
+        for key, rec in progress_batch.items():
+            try:
+                existing = store.get_progress(key)
+                if (
+                    existing is None
+                    or existing.position_ms != rec["position_ms"]
+                    or existing.episode_index != rec["episode_index"]
+                    or existing.episode_name != rec["episode_name"]
+                    or existing.route_name != rec["route_name"]
+                ):
+                    store.record_progress(
+                        rec["item"],
+                        route_name=rec["route_name"],
+                        episode_index=rec["episode_index"],
+                        episode_name=rec["episode_name"],
+                        episode_url=rec["episode_url"],
+                        position_ms=rec["position_ms"],
+                        duration_ms=rec["duration_ms"],
+                    )
+                with self._lock:
+                    self._last_written_progress[key] = rec["sig"]  # type: ignore[assignment]
+                    self._writes_completed += 1
+                    self._write_thread_ids.add(tid)
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("[E_PROGRESS_WRITER_PROG] %s: %s", key, exc)
+
+        for key, pref in prefs_batch.items():
+            try:
+                store.save_series_prefs(
+                    key,
+                    skip_intro_sec=pref["skip_intro_sec"],
+                    skip_outro_sec=pref["skip_outro_sec"],
+                    playback_rate=pref["playback_rate"],
+                    aspect_mode=pref["aspect_mode"],
+                    volume=pref["volume"],
+                    muted=pref["muted"],
+                )
+                with self._lock:
+                    self._last_written_prefs[key] = pref["sig"]  # type: ignore[assignment]
+                    self._writes_completed += 1
+                    self._write_thread_ids.add(tid)
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("[E_PROGRESS_WRITER_PREFS] %s: %s", key, exc)
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._lock:
+                while not self._pending_progress and not self._pending_prefs and not self._stopped:
+                    self._cond.wait(timeout=0.5)
+                if not self._pending_progress and not self._pending_prefs and self._stopped:
+                    return
+                prog_batch = self._pending_progress
+                pref_batch = self._pending_prefs
+                self._pending_progress = {}
+                self._pending_prefs = {}
+                self._busy = True
+            try:
+                self._commit_batch(prog_batch, pref_batch)
+            finally:
+                with self._lock:
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def flush_sync(self, timeout: float = 3.0) -> bool:
+        """Wait until all queued progress & prefs writes are committed on the writer thread."""
+        with self._lock:
+            has_work = bool(self._pending_progress or self._pending_prefs or self._busy)
+            if not has_work:
+                return True
+            if self._stopped:
+                prog_batch = self._pending_progress
+                pref_batch = self._pending_prefs
+                self._pending_progress = {}
+                self._pending_prefs = {}
+            else:
+                self._ensure_thread_locked()
+                self._cond.notify_all()
+                import time as _time
+
+                deadline = _time.monotonic() + max(0.1, float(timeout))
+                while self._pending_progress or self._pending_prefs or self._busy:
+                    rem = deadline - _time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    self._cond.wait(timeout=rem)
+                return True
+        self._commit_batch(prog_batch, pref_batch)
+        return True
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        """Drain pending writes and cleanly join the single background writer thread."""
+        self.flush_sync(timeout=timeout)
+        with self._lock:
+            self._stopped = True
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=max(0.1, float(timeout)))
+        with self._lock:
+            self._thread = None
 
 try:
     from .motion import _qt_valid as _qt_valid
@@ -143,6 +461,10 @@ class CinemaPlayerWindow(QWidget):
         self._was_maximized = False
         self._drawer_open = False
         self._progress_store = None
+        self._progress_writer = _AsyncProgressWriter(self._ensure_progress_store)
+        self._progress_signal_bound = False
+        self._prefs_signal_bound = False
+        self._top_bar_filter_installed = False
         self._syncing_skip_spins = False
         self._screen_signals_bound = False
         self._tracked_screen = None
@@ -150,18 +472,19 @@ class CinemaPlayerWindow(QWidget):
         attach_window_frame_clock(self, getattr(host_obj, "s", None))
 
         self._watch_lay = QHBoxLayout(self)
-        self._watch_lay.setContentsMargins(10, 8, 10, 8)
+        self._watch_lay.setContentsMargins(10, 6, 10, 8)
         self._watch_lay.setSpacing(10)
 
         self._left_lay = QVBoxLayout()
         self._left_lay.setContentsMargins(0, 0, 0, 0)
-        self._left_lay.setSpacing(6)
+        self._left_lay.setSpacing(4)
 
         self._watch_hdr = QWidget(self)
         self._watch_hdr.setObjectName("cinemaWatchHdr")
         self._watch_hdr.setAttribute(Qt.WA_StyledBackground, True)
+        self._watch_hdr.setFixedHeight(32)
         hdr_lay = QHBoxLayout(self._watch_hdr)
-        hdr_lay.setContentsMargins(2, 0, 2, 2)
+        hdr_lay.setContentsMargins(2, 0, 2, 0)
         hdr_lay.setSpacing(8)
 
         self.back_btn = QPushButton("‹ 返回海报墙", self._watch_hdr)
@@ -182,6 +505,7 @@ class CinemaPlayerWindow(QWidget):
 
         self.drawer_toggle_btn = QPushButton("选集 / 线路", self._watch_hdr)
         self.drawer_toggle_btn.setObjectName("cinemaDrawerToggleBtn")
+        self.drawer_toggle_btn.setProperty("tier", "primary")
         self.drawer_toggle_btn.setProperty("pill", True)
         self.drawer_toggle_btn.setCheckable(True)
         self.drawer_toggle_btn.setFixedHeight(28)
@@ -192,22 +516,24 @@ class CinemaPlayerWindow(QWidget):
         self.drawer_toggle_btn.clicked.connect(self._request_drawer_toggle)
         hdr_lay.addWidget(self.drawer_toggle_btn)
 
-        self.search_4k_btn = QPushButton("搜 4K 原盘", self._watch_hdr)
-        self.search_4k_btn.setProperty("tier", "primary")
-        self.search_4k_btn.setProperty("pill", True)
-        self.search_4k_btn.setFixedHeight(28)
-        self.search_4k_btn.setFocusPolicy(Qt.NoFocus)
-        self.search_4k_btn.setCursor(Qt.PointingHandCursor)
-        self.search_4k_btn.setToolTip("搜索 4K 原盘（网盘或磁力）")
-        hdr_lay.addWidget(self.search_4k_btn)
-
         self.watchlist_btn = QPushButton("加入追剧单", self._watch_hdr)
+        self.watchlist_btn.setObjectName("cinemaWatchlistBtn")
         self.watchlist_btn.setProperty("pill", True)
         self.watchlist_btn.setFixedHeight(28)
         self.watchlist_btn.setFocusPolicy(Qt.NoFocus)
         self.watchlist_btn.setCursor(Qt.PointingHandCursor)
         self.watchlist_btn.setToolTip("加入或移出追剧单")
         hdr_lay.addWidget(self.watchlist_btn)
+
+        self.search_4k_btn = QPushButton("搜 4K 原盘", self._watch_hdr)
+        self.search_4k_btn.setObjectName("cinemaSearch4kBtn")
+        self.search_4k_btn.setProperty("tier", "ghost")
+        self.search_4k_btn.setProperty("pill", True)
+        self.search_4k_btn.setFixedHeight(28)
+        self.search_4k_btn.setFocusPolicy(Qt.NoFocus)
+        self.search_4k_btn.setCursor(Qt.PointingHandCursor)
+        self.search_4k_btn.setToolTip("搜索 4K 原盘（网盘或磁力）")
+        hdr_lay.addWidget(self.search_4k_btn)
 
         self.pin_btn = QPushButton("", self._watch_hdr)
         self.pin_btn.setObjectName("cinemaWindowPinBtn")
@@ -231,8 +557,11 @@ class CinemaPlayerWindow(QWidget):
         if self._base_dir is not None:
             self.player.set_prefs_dir(self._base_dir)
         self.player.set_hidden_actions({"widescreen"})
-        if hasattr(self.player, "top_back_btn"):
-            self.player.top_back_btn.setVisible(False)
+        top_bar = getattr(self.player, "_top_bar", None)
+        if top_bar is not None and _qt_valid(top_bar):
+            top_bar.installEventFilter(self)
+            self._top_bar_filter_installed = True
+        self._sync_single_header_chrome()
         self._left_lay.addWidget(self.player, 1)
         self._watch_lay.addLayout(self._left_lay, 1)
 
@@ -302,6 +631,9 @@ class CinemaPlayerWindow(QWidget):
         self._watch_side.body_layout().addLayout(skip_row)
 
         self.player.prefs_changed.connect(self._sync_skip_spins_from_player)
+        self._prefs_signal_bound = True
+        self.player.progress_snapshot.connect(self._on_player_progress_snapshot)
+        self._progress_signal_bound = True
         self.player.playback_generation_changed.connect(self._sync_skip_spins_from_player)
         self.player.fullscreen_toggled.connect(self._on_player_fullscreen_toggled)
 
@@ -446,8 +778,71 @@ class CinemaPlayerWindow(QWidget):
         if store is not None:
             try:
                 store.close()
-            except Exception:
-                pass
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                _log.debug("[E_PROGRESS_STORE_CLOSE] %s", exc)
+
+    def _has_external_progress_owner(self) -> bool:
+        """Return True when an owner (e.g. CinemaHubPage) already persists ``progress_snapshot``."""
+        if not hasattr(self, "player") or not _qt_valid(self.player):
+            return False
+        try:
+            count = int(self.player.receivers(SIGNAL(_PROGRESS_SNAPSHOT_SIGNAL)))
+        except (RuntimeError, TypeError, ValueError):
+            count = 0
+        own = 1 if self._progress_signal_bound else 0
+        return count > own
+
+    def _has_external_prefs_owner(self) -> bool:
+        """Return True when an owner (e.g. CinemaHubPage) already persists ``prefs_changed``."""
+        if not hasattr(self, "player") or not _qt_valid(self.player):
+            return False
+        try:
+            count = int(self.player.receivers(SIGNAL(_PREFS_CHANGED_SIGNAL)))
+        except (RuntimeError, TypeError, ValueError):
+            count = 0
+        own = 1 if self._prefs_signal_bound else 0
+        return count > own
+
+    def _on_player_progress_snapshot(
+        self,
+        item: object,
+        route_name: str,
+        ep_index: int,
+        ep_name: str,
+        ep_url: str,
+        pos_ms: int,
+        dur_ms: int,
+    ) -> None:
+        """Offload periodic 5s standalone watch-progress writes to the coalesced background writer.
+
+        When owned by CinemaHubPage (which already receives ``progress_snapshot`` and persists to
+        its own ``CinemaStore``), duplicate SQLite writes on ``_progress_store`` are skipped.
+        """
+        if self._shut or not _qt_valid(self) or item is None:
+            return
+        pos_i = max(0, int(pos_ms or 0))
+        dur_i = max(0, int(dur_ms or 0))
+        if pos_i <= 0:
+            return
+        if self._has_external_progress_owner():
+            self._progress_writer.mark_external_progress(
+                str(getattr(item, "key", "") or ""),
+                route_name=route_name,
+                episode_index=ep_index,
+                episode_name=ep_name,
+                position_ms=pos_i,
+                duration_ms=dur_i,
+            )
+            return
+        self._progress_writer.enqueue_progress(
+            item,
+            route_name=route_name,
+            episode_index=ep_index,
+            episode_name=ep_name,
+            episode_url=ep_url,
+            position_ms=pos_i,
+            duration_ms=dur_i,
+        )
 
     def _sync_skip_spins_from_player(self, *_args) -> None:
         if self._shut or self._syncing_skip_spins or not _qt_valid(self) or not _qt_valid(self.player):
@@ -473,7 +868,12 @@ class CinemaPlayerWindow(QWidget):
         )
 
     def flush_playback_progress(self) -> int:
-        """Synchronously flush last valid watch progress & per-series skip prefs to disk before close/shutdown."""
+        """Flush last valid watch progress & per-series skip prefs cleanly before close/shutdown.
+
+        Deduplicates SQLite writes when an external owner (CinemaHubPage) already handles
+        ``progress_snapshot``; otherwise drains the coalesced single-thread writer synchronously
+        before returning so no playback position is lost on exit.
+        """
         if not hasattr(self, "player") or not _qt_valid(self.player):
             return 0
         player = self.player
@@ -489,30 +889,24 @@ class CinemaPlayerWindow(QWidget):
         if dur_ms <= 0 and hasattr(player, "_sync_mp_duration_if_needed"):
             try:
                 dur_ms = max(0, int(player._sync_mp_duration_if_needed() or 0))
-            except Exception:
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("[E_PROGRESS_DUR_SYNC] %s", exc)
                 dur_ms = 0
         if pos_ms <= 0 and dur_ms <= 0:
             return 0
-        try:
-            store = self._ensure_progress_store()
-            if pos_ms > 0:
-                existing = store.get_progress(item.key)
-                if (
-                    existing is None
-                    or existing.position_ms != pos_ms
-                    or existing.episode_index != ep.index
-                    or existing.episode_name != ep.name
-                    or existing.route_name != route.name
-                ):
-                    store.record_progress(
-                        item,
-                        route_name=route.name,
-                        episode_index=ep.index,
-                        episode_name=ep.name,
-                        episode_url=str(getattr(player, "_cur_raw_url", "") or ep.url),
-                        position_ms=pos_ms,
-                        duration_ms=dur_ms,
-                    )
+        has_ext_progress = self._has_external_progress_owner()
+        has_ext_prefs = self._has_external_prefs_owner()
+        if not has_ext_progress and pos_ms > 0:
+            self._progress_writer.enqueue_progress(
+                item,
+                route_name=route.name,
+                episode_index=ep.index,
+                episode_name=ep.name,
+                episode_url=str(getattr(player, "_cur_raw_url", "") or ep.url),
+                position_ms=pos_ms,
+                duration_ms=dur_ms,
+            )
+        if not has_ext_prefs:
             intro_s = clamp_skip_seconds(getattr(player, "_skip_intro_sec", 0))
             outro_s = clamp_skip_seconds(getattr(player, "_skip_outro_sec", 0))
             if intro_s > 0 or outro_s > 0:
@@ -520,7 +914,7 @@ class CinemaPlayerWindow(QWidget):
                 aspect = str(player._ASPECTS[getattr(player, "_aspect_idx", 0)][0])
                 vol = int(player.vol_slider.value()) if _qt_valid(player.vol_slider) else 85
                 muted = bool(player.mute_btn.isChecked()) if _qt_valid(player.mute_btn) else False
-                store.save_series_prefs(
+                self._progress_writer.enqueue_prefs(
                     item.key,
                     skip_intro_sec=intro_s,
                     skip_outro_sec=outro_s,
@@ -529,8 +923,8 @@ class CinemaPlayerWindow(QWidget):
                     volume=vol,
                     muted=muted,
                 )
-        except Exception:
-            pass
+        if not has_ext_progress or not has_ext_prefs:
+            self._progress_writer.flush_sync()
         return pos_ms
 
     def _target_screen(self, preferred_rect: QRect | None = None):
@@ -563,8 +957,8 @@ class CinemaPlayerWindow(QWidget):
                     loaded_geo = True
                 if parsed_ontop is not None:
                     loaded_ontop = parsed_ontop
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            _log.debug("[E_WIN_STATE_LOAD_JSON] %s", exc)
         try:
             st = self._ui_settings()
             if not loaded_geo:
@@ -592,8 +986,8 @@ class CinemaPlayerWindow(QWidget):
                     "on_top": bool(self.on_top),
                     "dpr": dpr,
                 }
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            _log.debug("[E_WIN_STATE_LOAD_INI] %s", exc)
 
     def _save_window_state(self) -> None:
         if self._shut or not _qt_valid(self):
@@ -635,8 +1029,8 @@ class CinemaPlayerWindow(QWidget):
             st.setValue(_ONTOP_KEY, "1" if self.on_top else "0")
             st.sync()
             self._last_saved_state = dict(payload)
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            _log.debug("[E_WIN_STATE_SAVE] %s", exc)
 
     def _place(self) -> None:
         if self._placed:
@@ -723,11 +1117,84 @@ class CinemaPlayerWindow(QWidget):
         self._refresh_header_icons()
         self._save_window_state()
 
+    def _sync_single_header_chrome(self, *, fullscreen: bool | None = None) -> None:
+        """Keep a single sleek top header in windowed mode without duplicating player._top_bar."""
+        if self._shut or not _qt_valid(self):
+            return
+        player_fs = bool(hasattr(self, "player") and _qt_valid(self.player) and self.player.is_fullscreen)
+        fs = bool(self._fullscreen or player_fs) if fullscreen is None else bool(fullscreen)
+        if _qt_valid(self._watch_hdr):
+            self._watch_hdr.setVisible(not fs)
+        if hasattr(self, "player") and _qt_valid(self.player):
+            top_bar = getattr(self.player, "_top_bar", None)
+            top_back = getattr(self.player, "top_back_btn", None)
+            root_lay = getattr(self.player, "_root_lay", None)
+            if not fs:
+                if top_bar is not None and _qt_valid(top_bar):
+                    top_bar.setVisible(False)
+                if top_back is not None and _qt_valid(top_back):
+                    top_back.setVisible(False)
+                if root_lay is not None and _qt_valid(root_lay):
+                    root_lay.setContentsMargins(0, 0, 0, 0)
+
+    def _sync_floating_overlays(self) -> None:
+        """Immediately sync floating subtitle, OSD, and scrub-popup positions with the video stage."""
+        if self._shut or not _qt_valid(self) or not hasattr(self, "player") or not _qt_valid(self.player):
+            return
+        player = self.player
+        anchor = getattr(player, "_stage_stack", None)
+        if anchor is None or not _qt_valid(anchor):
+            anchor = player
+        if not _qt_valid(anchor):
+            return
+        aw = max(1, int(anchor.width()))
+        ah = max(1, int(anchor.height()))
+
+        sub = getattr(player, "_subtitle_overlay", None)
+        if sub is not None and _qt_valid(sub):
+            sub_active = (not sub.isHidden()) or (
+                bool(sub.text().strip()) and getattr(player, "_sub_track", None) is not None
+            )
+            if sub_active:
+                try:
+                    max_w = max(240, int(aw * 0.86))
+                    if sub.maximumWidth() != max_w:
+                        sub.setMaximumWidth(max_w)
+                    bottom_center = anchor.mapToGlobal(QPoint(aw // 2, max(16, ah - 28)))
+                    sub.move(bottom_center.x() - sub.width() // 2, bottom_center.y() - sub.height())
+                    if not sub.isHidden():
+                        sub.raise_()
+                except RuntimeError:
+                    pass
+
+        osd = getattr(player, "_osd", None)
+        if osd is not None and _qt_valid(osd):
+            hide_tmr = getattr(osd, "_hide_timer", None)
+            osd_active = (not osd.isHidden()) or (
+                bool(osd.text().strip()) and _qt_valid(hide_tmr) and hide_tmr.isActive()
+            )
+            if osd_active:
+                try:
+                    top_center = anchor.mapToGlobal(QPoint(aw // 2, 26))
+                    osd.move(top_center.x() - osd.width() // 2, top_center.y())
+                    if not osd.isHidden():
+                        osd.raise_()
+                except RuntimeError:
+                    pass
+
+        popup = getattr(player, "_scrub_bubble_popup", None)
+        bubble = getattr(player, "_scrub_bubble", None)
+        if popup is not None and _qt_valid(popup) and not popup.isHidden() and _qt_valid(bubble):
+            try:
+                popup.move(player.mapToGlobal(bubble.pos()))
+            except RuntimeError:
+                pass
+
     def _request_drawer_toggle(self) -> None:
         has_owner = False
         try:
             has_owner = self.receivers(SIGNAL("drawer_toggle_requested()")) > 0
-        except Exception:
+        except (RuntimeError, TypeError):
             has_owner = False
         self.drawer_toggle_requested.emit()
         if not has_owner:
@@ -737,7 +1204,7 @@ class CinemaPlayerWindow(QWidget):
         has_owner = False
         try:
             has_owner = self.receivers(SIGNAL("drawer_close_requested()")) > 0
-        except Exception:
+        except (RuntimeError, TypeError):
             has_owner = False
         self.drawer_close_requested.emit()
         if not has_owner or not self._watch_side.isHidden():
@@ -762,13 +1229,13 @@ class CinemaPlayerWindow(QWidget):
 
     def set_fullscreen(self, active: bool) -> None:
         fs = bool(active)
-        self._watch_hdr.setVisible(not fs)
         if fs:
             self._watch_lay.setContentsMargins(0, 0, 0, 0)
             self._watch_lay.setSpacing(0)
         else:
-            self._watch_lay.setContentsMargins(10, 8, 10, 8)
+            self._watch_lay.setContentsMargins(10, 6, 10, 8)
             self._watch_lay.setSpacing(10)
+        self._sync_single_header_chrome(fullscreen=fs)
         if fs == self._fullscreen:
             return
         if fs and not self.isMinimized() and not self.isMaximized() and not self.isFullScreen():
@@ -784,6 +1251,7 @@ class CinemaPlayerWindow(QWidget):
                     self.showMaximized() if self._was_maximized else self.showNormal()
                 elif self.windowState() & Qt.WindowFullScreen:
                     self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
+        self._sync_single_header_chrome(fullscreen=fs)
         self.fullscreen_changed.emit(fs)
 
     def flash_toast(self, text: str, *, duration_ms: int = 2800, level: str = "info") -> None:
@@ -811,7 +1279,7 @@ class CinemaPlayerWindow(QWidget):
             return
         try:
             self.drawer_toggle_btn.setIcon(
-                studio_theme.icon("sidebar", "accent" if self.drawer_toggle_btn.isChecked() else "text", 14)
+                studio_theme.icon("sidebar", "accent" if self.drawer_toggle_btn.isChecked() else "accent_fg", 14)
             )
             self.pin_btn.setIcon(
                 studio_theme.icon("pin", "accent" if self.pin_btn.isChecked() else "muted", 14)
@@ -841,8 +1309,36 @@ class CinemaPlayerWindow(QWidget):
                 f'QWidget#cinemaPlayerWindow QPushButton[chrome="tool"]:checked {{'
                 f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
                 f"}}"
+                f"QPushButton#cinemaDrawerToggleBtn {{"
+                f"  background: {t('accent')}; color: {t('accent_fg')}; border: 1px solid {t('accent')};"
+                f"  border-radius: 14px; padding: 0 12px; font-weight: 600;"
+                f"}}"
+                f"QPushButton#cinemaDrawerToggleBtn:hover {{"
+                f"  background: {t('accent_hover')}; color: {t('accent_fg')}; border-color: {t('accent_hover')};"
+                f"}}"
+                f"QPushButton#cinemaDrawerToggleBtn:pressed {{"
+                f"  background: {t('accent_pressed')}; color: {t('accent_fg')}; border-color: {t('accent_pressed')};"
+                f"}}"
                 f"QPushButton#cinemaDrawerToggleBtn:checked {{"
-                f"  background: {t('accent_bg')}; color: {t('accent')}; border-color: {t('accent')}; font-weight: 600;"
+                f"  background: {t('accent_bg')}; color: {t('accent')}; border: 1px solid {t('accent')};"
+                f"  border-radius: 14px; padding: 0 12px; font-weight: 600;"
+                f"}}"
+                f"QPushButton#cinemaWatchlistBtn {{"
+                f"  background: transparent; color: {t('muted')}; border: 1px solid {t('qss_border')};"
+                f"  border-radius: 14px; padding: 0 11px; font-weight: 500;"
+                f"}}"
+                f"QPushButton#cinemaWatchlistBtn:hover {{"
+                f"  background: {t('hover')}; color: {t('text')}; border-color: {t('qss_border_strong')};"
+                f"}}"
+                f"QPushButton#cinemaSearch4kBtn {{"
+                f"  background: transparent; color: {t('muted')}; border: 1px solid transparent;"
+                f"  border-radius: 14px; padding: 0 10px; font-weight: 500;"
+                f"}}"
+                f"QPushButton#cinemaSearch4kBtn:hover {{"
+                f"  background: {t('hover')}; color: {t('text')}; border-color: transparent;"
+                f"}}"
+                f"QPushButton#cinemaSearch4kBtn:pressed {{"
+                f"  background: {t('pressed')}; color: {t('text')};"
                 f"}}"
                 f"QFrame#cinemaSideDrawer {{"
                 f"  background: {t('surface')}; border: 1px solid {t('qss_border')}; border-radius: 12px;"
@@ -871,6 +1367,69 @@ class CinemaPlayerWindow(QWidget):
                 app.removeEventFilter(self)
             except RuntimeError:
                 pass
+
+    def _forward_player_key(self, event, *, target_obj: object = None) -> bool:
+        """Forward player hotkeys (M/B/X/C/Z/,/./[/]) cleanly to embedded CinemaPlayerWidget."""
+        key = event.key()
+        if bool(self.player._handle_player_key_press(event, target_obj=target_obj)):
+            return True
+        if key in _NON_REPEAT_FORWARDED_KEYS and event.isAutoRepeat():
+            event.accept()
+            return True
+        live = bool(self.player.is_live_mode())
+        if key == Qt.Key_M:
+            if hasattr(self.player, "_on_m_hotkey"):
+                self.player._on_m_hotkey()
+            elif hasattr(self.player, "mute_btn") and _qt_valid(self.player.mute_btn):
+                self.player.mute_btn.toggle()
+            event.accept()
+            return True
+        if live:
+            return False
+        if key == Qt.Key_B:
+            self.player.add_bookmark()
+            event.accept()
+            return True
+        if key == Qt.Key_X:
+            self.player._step_rate(-1)
+            event.accept()
+            return True
+        if key == Qt.Key_C:
+            self.player._cycle_rate()
+            event.accept()
+            return True
+        if key == Qt.Key_Z:
+            reset_fn = getattr(self.player, "_reset_rate", None)
+            if callable(reset_fn):
+                reset_fn()
+            else:
+                rates = getattr(self.player, "_RATES", (0.5, 0.75, 1.0, 1.25, 1.5, 2.0))
+                try:
+                    idx_one = list(rates).index(1.0)
+                except ValueError:
+                    idx_one = 2
+                if getattr(self.player, "_rate_idx", idx_one) != idx_one:
+                    self.player._rate_idx = idx_one
+                self.player._apply_current_rate()
+            event.accept()
+            return True
+        if key == Qt.Key_Comma:
+            self.player.step_frame(-1)
+            event.accept()
+            return True
+        if key == Qt.Key_Period:
+            self.player.step_frame(1)
+            event.accept()
+            return True
+        if key == Qt.Key_BracketLeft:
+            self.player.adjust_subtitle_offset(-500)
+            event.accept()
+            return True
+        if key == Qt.Key_BracketRight:
+            self.player.adjust_subtitle_offset(500)
+            event.accept()
+            return True
+        return False
 
     def _handle_window_key_press(self, event, *, target_obj: object = None) -> bool:
         if self._shut or not _qt_valid(self) or not _qt_valid(self.player):
@@ -924,17 +1483,30 @@ class CinemaPlayerWindow(QWidget):
                     self.player.toggle_fullscreen()
                 event.accept()
                 return True
-            if key == Qt.Key_C:
-                if not event.isAutoRepeat():
-                    self.player._cycle_rate()
-                event.accept()
-                return True
+            if key in _FORWARDED_PLAYER_KEYS:
+                return self._forward_player_key(event, target_obj=target_obj)
         return False
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
-        if self._shut or not _qt_valid(self) or not self.isVisible():
+        if self._shut or not _qt_valid(self):
             return False
         etype = ev.type()
+        if (
+            etype == QEvent.Show
+            and hasattr(self, "player")
+            and _qt_valid(self.player)
+            and obj is getattr(self.player, "_top_bar", None)
+        ):
+            if not self._fullscreen and not self.player.is_fullscreen:
+                obj.hide()
+                root_lay = getattr(self.player, "_root_lay", None)
+                if root_lay is not None and _qt_valid(root_lay):
+                    root_lay.setContentsMargins(0, 0, 0, 0)
+                QTimer.singleShot(0, self, self._sync_single_header_chrome)
+                return True
+            return False
+        if not self.isVisible():
+            return False
         if etype not in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
             return False
         if not isinstance(obj, QWidget) or obj.window() is not self:
@@ -955,7 +1527,7 @@ class CinemaPlayerWindow(QWidget):
                     return True
             elif (
                 mods == Qt.NoModifier
-                and key in (Qt.Key_Space, Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_F, Qt.Key_C)
+                and key in _WINDOW_SHORTCUT_OVERRIDE_KEYS
                 and not _is_text_entry_widget(obj)
                 and not _is_text_entry_widget(QApplication.focusWidget())
             ):
@@ -979,6 +1551,7 @@ class CinemaPlayerWindow(QWidget):
             return
         self._placed = True
         self._rebind_tracked_screen()
+        self._sync_single_header_chrome()
         if not self._fullscreen and not self.isFullScreen() and not self.isMinimized():
             cur = self.geometry()
             live_screens = list(QGuiApplication.screens() or ())
@@ -990,6 +1563,7 @@ class CinemaPlayerWindow(QWidget):
             if not visible_on_any:
                 self.clamp_to_available_screen()
         self._install_key_filter()
+        self._sync_floating_overlays()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         if not self._toggling_on_top:
@@ -1003,9 +1577,10 @@ class CinemaPlayerWindow(QWidget):
 
     def moveEvent(self, event) -> None:  # noqa: N802
         super().moveEvent(event)
+        if self._shut or not _qt_valid(self):
+            return
         if (
             self._init_done
-            and not self._shut
             and not self._fullscreen
             and not self.isFullScreen()
             and not self.isMaximized()
@@ -1013,12 +1588,15 @@ class CinemaPlayerWindow(QWidget):
         ):
             self._normal_geometry = QRect(self.geometry())
             self._user_geometry_dirty = True
+        self._rebind_tracked_screen()
+        self._sync_floating_overlays()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if self._shut or not _qt_valid(self):
+            return
         if (
             self._init_done
-            and not self._shut
             and not self._fullscreen
             and not self.isFullScreen()
             and not self.isMaximized()
@@ -1028,6 +1606,7 @@ class CinemaPlayerWindow(QWidget):
             self._user_geometry_dirty = True
         if hasattr(self, "toast") and _qt_valid(self.toast):
             self.toast.place()
+        self._sync_floating_overlays()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if self._handle_window_key_press(event, target_obj=self):
@@ -1089,7 +1668,7 @@ class CinemaPlayerWindow(QWidget):
             has_close_owner = False
             try:
                 has_close_owner = self.receivers(SIGNAL("closed_by_user()")) > 0
-            except Exception:
+            except (RuntimeError, TypeError):
                 has_close_owner = False
             self.closed_by_user.emit()
             if not has_close_owner and _qt_valid(self.player):
@@ -1109,6 +1688,14 @@ class CinemaPlayerWindow(QWidget):
         self._save_window_state()
         self.clear_toasts()
         if hasattr(self, "player") and _qt_valid(self.player):
+            if self._top_bar_filter_installed:
+                self._top_bar_filter_installed = False
+                top_bar = getattr(self.player, "_top_bar", None)
+                if top_bar is not None and _qt_valid(top_bar):
+                    try:
+                        top_bar.removeEventFilter(self)
+                    except RuntimeError:
+                        pass
             try:
                 self.player.cancel_next_episode_prefetch(reset_emitted=True)
             except RuntimeError:
@@ -1119,11 +1706,12 @@ class CinemaPlayerWindow(QWidget):
         if callable(unbind):
             try:
                 unbind()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("[E_WIN_UNBIND_THEME] %s", exc)
         if hasattr(self, "player") and _qt_valid(self.player):
             for sig_name, slot in (
                 ("prefs_changed", self._sync_skip_spins_from_player),
+                ("progress_snapshot", self._on_player_progress_snapshot),
                 ("playback_generation_changed", self._sync_skip_spins_from_player),
                 ("fullscreen_toggled", self._on_player_fullscreen_toggled),
             ):
@@ -1133,6 +1721,8 @@ class CinemaPlayerWindow(QWidget):
                         sig.disconnect(slot)
                     except (RuntimeError, TypeError):
                         pass
+            self._progress_signal_bound = False
+            self._prefs_signal_bound = False
             try:
                 self.player.shutdown()
             except RuntimeError:
@@ -1141,15 +1731,16 @@ class CinemaPlayerWindow(QWidget):
         if clk is not None and _qt_valid(clk):
             try:
                 clk.close()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("[E_WIN_FRAME_CLOCK_CLOSE] %s", exc)
         pol = getattr(self, "_og_motion_policy", None)
         if pol is not None:
             self._og_motion_policy = None
             try:
                 pol.close()
-            except Exception:
-                pass
+            except (RuntimeError, TypeError) as exc:
+                _log.debug("[E_WIN_MOTION_CLOSE] %s", exc)
+        self._progress_writer.shutdown()
         self._close_progress_store()
         try:
             self.hide()
