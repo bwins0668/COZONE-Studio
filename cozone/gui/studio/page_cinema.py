@@ -10,6 +10,7 @@ Key v2.0 upgrades:
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -23,7 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QRectF, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -83,6 +84,7 @@ from ...core.cinema_sources import (
 )
 from ...core.cinema_store import CinemaStore, WatchHistoryEntry, WatchlistEntry
 from ...core.cinema_subtitles import (
+    SUPPORTED_SUBTITLE_EXTS,
     download_online_subtitle,
     scan_local_subtitles,
     search_online_subtitles,
@@ -202,12 +204,49 @@ _CINEMA_MEDIA_KEY_ACTIONS: dict[int, str] = {
 }
 
 _EP_CHUNK_SIZE = 30
+_EP_FILTER_DEBOUNCE_MS = 80
+_SCANDIR_CACHE_TTL_S = 5.0
+_SUBTITLE_SUBDIRS: tuple[str, ...] = ("Subs", "subs", "Subtitles", "subtitles")
+_SUBTITLE_HINT_RE = re.compile(r"[\W_]+")
 _CACHE_TIMEOUT_SECONDS = 600.0
 _SERIES_EP_RE = re.compile(
     r"(?:第\s*(\d{1,4})\s*[集话話期]|(?:^|[\s_\-.])(?:s\d{1,2})?e(?:p)?\s*(\d{1,4})(?:\b|$)|^\s*0*(\d{1,4})\s*$)",
     re.I,
 )
 _TRAILER_EP_MARKERS: tuple[str, ...] = ("预告", "先导", "花絮", "彩蛋", "特辑", "PV", "pv", "CM")
+
+
+def _call_match_playable_routes(
+    sources: Sequence[CinemaSource],
+    title: str,
+    *,
+    year: str = "",
+    proxy: str | None = None,
+    timeout: float = 2.2,
+    fast_mode: bool = False,
+    stop=None,
+) -> tuple[PlayRoute, ...]:
+    """Invoke ``match_playable_routes`` safely across Wave-1/Wave-2/mock signatures via inspect."""
+    fn = match_playable_routes
+    kwargs: dict[str, object] = {
+        "year": year,
+        "proxy": proxy,
+        "timeout": timeout,
+        "stop": stop,
+    }
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if fast_mode and (has_var_kw or "fast_mode" in params):
+            kwargs["fast_mode"] = True
+        if not has_var_kw:
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        if fast_mode:
+            kwargs["fast_mode"] = True
+    res = fn(sources, title, **kwargs)
+    return tuple(res) if res else ()
 
 
 def _poster_request_headers(url: str) -> dict[str, str]:
@@ -301,6 +340,7 @@ class CinemaHubPage(QWidget):
         self._ep_reversed = False
         self._ep_chunk_idx = 0
         self._ep_filter_text = ""
+        self._pending_ep_filter_text = ""
         self._widescreen_mode = True
         self._fullscreen = False
         self._fs_drawer_open = False
@@ -310,6 +350,7 @@ class CinemaHubPage(QWidget):
         self._cache_proxy_urls: set[str] = set()
         self._cache_cancel_events: set[threading.Event] = set()
         self._failed_routes_by_ep: dict[tuple[str, str], set[int]] = {}
+        self._manual_switched_routes_by_ep: dict[tuple[str, str], set[int]] = {}
         self._cross_matched_by_ep: set[tuple[str, str]] = set()
         self._last_ep_pos_ms: int = 0
         self._last_ep_pos_key: tuple[str, str] = ("", "")
@@ -318,6 +359,8 @@ class CinemaHubPage(QWidget):
         self._watchlist_keys_cache: set[str] = set()
         self._history_by_key: dict[str, WatchHistoryEntry] = {}
         self._history_by_title_key: dict[str, WatchHistoryEntry] = {}
+        self._rating_mem_cache: dict[tuple[str, str], str] = {}
+        self._scandir_cache: dict[str, tuple[float, int, dict[str, tuple[Path, int, bool]]]] = {}
         self._subtitle_session = None
         self._auto_sub_worker: FnWorker | None = None
         self._poster_cache = _PosterCache(disk_dir=base_dir / "cinema_posters")
@@ -388,6 +431,11 @@ class CinemaHubPage(QWidget):
         self._prefs_save_timer.setInterval(400)
         self._prefs_save_timer.timeout.connect(self._flush_pending_prefs)
 
+        self._ep_filter_timer = QTimer(self)
+        self._ep_filter_timer.setSingleShot(True)
+        self._ep_filter_timer.setInterval(_EP_FILTER_DEBOUNCE_MS)
+        self._ep_filter_timer.timeout.connect(self._apply_ep_filter_debounced)
+
         self._sync_source_combo()
         self._watchlist_keys_cache = {e.item_key for e in self._store.list_watchlist()}
         self._refresh_continue_bar()
@@ -403,6 +451,7 @@ class CinemaHubPage(QWidget):
         "_watch_side",
         "_fs_drawer",
         "watch_title_lbl",
+        "route_pill_btn",
         "drawer_toggle_btn",
         "search_4k_btn",
         "watchlist_btn",
@@ -971,6 +1020,24 @@ class CinemaHubPage(QWidget):
         self.drawer_toggle_btn = self._player_win.drawer_toggle_btn
         self.search_4k_btn = self._player_win.search_4k_btn
         self.watchlist_btn = self._player_win.watchlist_btn
+        self.route_pill_btn = QPushButton("换源", self._watch_hdr)
+        self.route_pill_btn.setObjectName("cinemaRoutePillBtn")
+        self.route_pill_btn.setProperty("pill", True)
+        self.route_pill_btn.setFixedHeight(28)
+        self.route_pill_btn.setFocusPolicy(Qt.NoFocus)
+        self.route_pill_btn.setCursor(Qt.PointingHandCursor)
+        self.route_pill_btn.setToolTip("点击切换备用线路，右键选全部线路")
+        self.route_pill_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.route_pill_btn.customContextMenuRequested.connect(self._open_route_pill_menu)
+        self.route_pill_btn.clicked.connect(lambda _c=False: self.switch_to_next_healthy_route(search_more=True))
+        hdr_lay = self._watch_hdr.layout()
+        if hdr_lay is not None:
+            ins_idx = hdr_lay.indexOf(self.drawer_toggle_btn)
+            if ins_idx >= 0 and hasattr(hdr_lay, "insertWidget"):
+                hdr_lay.insertWidget(ins_idx, self.route_pill_btn)
+            else:
+                hdr_lay.addWidget(self.route_pill_btn)
+        self._player_win.route_pill_btn = self.route_pill_btn  # type: ignore[attr-defined]
         self.search_4k_btn.clicked.connect(self._emit_search_4k_current)
         self.watchlist_btn.clicked.connect(self._toggle_current_watchlist)
 
@@ -1037,8 +1104,8 @@ class CinemaHubPage(QWidget):
         self.cross_match_btn.setProperty("pill", True)
         self.cross_match_btn.setFixedHeight(28)
         self.cross_match_btn.setCursor(Qt.PointingHandCursor)
-        self.cross_match_btn.setToolTip("搜索备用线路，保持播放")
-        self.cross_match_btn.clicked.connect(lambda: self._cross_match_current(silent=False))
+        self.cross_match_btn.setToolTip("切换到下一条可用线路并搜索备用")
+        self.cross_match_btn.clicked.connect(lambda _c=False: self.switch_to_next_healthy_route(search_more=True))
         action_row.addWidget(self.cross_match_btn, 1)
 
         self.local_cache_btn = QPushButton("缓存本集", side)
@@ -1145,6 +1212,7 @@ class CinemaHubPage(QWidget):
         self.ep_filter_edit.addAction(studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition)
         self.ep_filter_edit.setFixedHeight(28)
         self.ep_filter_edit.textChanged.connect(self._on_ep_filter_changed)
+        self.ep_filter_edit.returnPressed.connect(self._flush_ep_filter_now)
         self.ep_filter_edit.hide()
         sl.addWidget(self.ep_filter_edit)
 
@@ -1889,7 +1957,15 @@ class CinemaHubPage(QWidget):
         self._reload_catalog()
 
     def _lookup_item_rating(self, item: CinemaItem) -> str:
-        return resolve_rating_badge(item.title, remarks=item.remarks, store=self._store)
+        cache_key = (item.title, item.remarks)
+        cached = self._rating_mem_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        rating = resolve_rating_badge(item.title, remarks=item.remarks, store=self._store) or ""
+        if len(self._rating_mem_cache) >= 2048:
+            self._rating_mem_cache.clear()
+        self._rating_mem_cache[cache_key] = rating
+        return rating
 
     def _rebuild_history_cache(self, entries: Sequence[WatchHistoryEntry] | None = None) -> None:
         rows = list(entries) if entries is not None else self._store.list_history(limit=80)
@@ -2943,6 +3019,123 @@ class CinemaHubPage(QWidget):
             return
         self.open_item(it, auto_play=True)
 
+    def _sync_route_pill(self) -> None:
+        if not getattr(self, "_watch_built", False):
+            return
+        btn = self.__dict__.get("route_pill_btn")
+        if not _qt_valid(btn):
+            return
+        item = self._cur_item
+        if item is None or not item.routes:
+            btn.setText("换源")
+            btn.setEnabled(item is not None)
+            return
+        total = len(item.routes)
+        if total == 1:
+            btn.setText("换源 (1)")
+        else:
+            cur_num = min(total, max(1, int(self._cur_route_idx) + 1))
+            btn.setText(f"换源 {cur_num}/{total}")
+        btn.setEnabled(True)
+
+    def _open_route_pill_menu(self, pos: QPoint) -> None:
+        item = self._cur_item
+        if item is None or getattr(self, "_shut", False):
+            return
+        menu = QMenu(self)
+        try:
+            for idx, rt in enumerate(item.routes):
+                act = menu.addAction(self._format_route_label(rt))
+                act.setCheckable(True)
+                act.setChecked(idx == self._cur_route_idx)
+                act.triggered.connect(lambda _c=False, r_i=idx: self._on_route_changed(r_i))
+            if item.routes:
+                menu.addSeparator()
+            menu.addAction("搜索更多备用线路").triggered.connect(
+                lambda _c=False: self._cross_match_current(silent=False)
+            )
+            menu.exec(self.route_pill_btn.mapToGlobal(pos))
+        finally:
+            menu.hide()
+            menu.deleteLater()
+
+    def _show_player_loading_stage(self, title: str, detail: str) -> None:
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if not _qt_valid(player):
+            return
+        loading_fn = getattr(player, "show_loading_stage", None)
+        if callable(loading_fn):
+            try:
+                sig = inspect.signature(loading_fn)
+                params = list(sig.parameters.values())
+                has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                pos_params = [
+                    p
+                    for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                if has_var_pos or len(pos_params) >= 2:
+                    loading_fn(title, detail)
+                elif len(pos_params) == 1:
+                    loading_fn(f"正在加载《{title}》\n{detail}" if detail else f"正在加载《{title}》")
+                else:
+                    loading_fn()
+                return
+            except (TypeError, ValueError, RuntimeError) as exc:
+                _log.debug("show_loading_stage invocation failed, using fallback: %s", exc)
+        try:
+            now_lbl = getattr(player, "now_lbl", None)
+            if _qt_valid(now_lbl):
+                now_lbl.setText(f"{title} · 正在匹配线路…")
+            badge = getattr(player, "state_badge", None)
+            if _qt_valid(badge):
+                badge.setText("匹配线路中…")
+            time_lbl = getattr(player, "time_lbl", None)
+            if _qt_valid(time_lbl):
+                time_lbl.setText("加载中…")
+            placeholder = getattr(player, "_placeholder", None)
+            if _qt_valid(placeholder):
+                placeholder.setText(f"正在加载《{title}》\n\n{detail}")
+            stage_stack = getattr(player, "_stage_stack", None)
+            if _qt_valid(stage_stack) and _qt_valid(placeholder):
+                stage_stack.setCurrentWidget(placeholder)
+        except RuntimeError as exc:
+            _log.debug("loading stage fallback failed: %s", exc)
+
+    def _pause_and_clear_stage_for_loading(self, item: CinemaItem) -> None:
+        """Immediately halt & clear previous playback and show loading stage for unbound cards."""
+        self._disarm_player_timers()
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if _qt_valid(player):
+            try:
+                stop_fn = getattr(player, "stop_playback", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn(keep_fullscreen=True)
+                    except TypeError:
+                        stop_fn()
+                else:
+                    pause_fn = getattr(player, "pause_if_playing", None)
+                    if callable(pause_fn):
+                        pause_fn()
+                    elif callable(getattr(player, "is_playing", None)) and player.is_playing():
+                        player.toggle_play()
+                    mp = getattr(player, "_mp", None)
+                    if mp is not None:
+                        if hasattr(mp, "stop"):
+                            mp.stop()
+                        if hasattr(mp, "setSource"):
+                            mp.setSource(QUrl())
+            except (RuntimeError, AttributeError, TypeError) as exc:
+                _log.debug("clear previous video stage failed: %s", exc)
+        self.route_combo.blockSignals(True)
+        self.route_combo.clear()
+        self.route_combo.blockSignals(False)
+        self._clear_episodes()
+        self.ep_hint_lbl.setText("正在匹配线路…")
+        self._sync_route_pill()
+        self._show_player_loading_stage(item.title, "正在匹配可用播放线路…")
+
     def open_item(
         self,
         item: CinemaItem,
@@ -2960,11 +3153,15 @@ class CinemaHubPage(QWidget):
         self._ep_reversed = False
         self._ep_chunk_idx = 0
         self._ep_filter_text = ""
+        self._pending_ep_filter_text = ""
+        if _qt_valid(self._ep_filter_timer):
+            self._ep_filter_timer.stop()
         self.ep_sort_btn.setText("正序")
         self.ep_filter_edit.blockSignals(True)
         self.ep_filter_edit.clear()
         self.ep_filter_edit.blockSignals(False)
         self._failed_routes_by_ep.clear()
+        self._manual_switched_routes_by_ep.clear()
         self._cross_matched_by_ep.clear()
         self._last_ep_pos_ms = 0
         self._last_ep_pos_key = ("", "")
@@ -2998,6 +3195,9 @@ class CinemaHubPage(QWidget):
                 self._hydrate_full_routes_async(item)
             return
 
+        # Immediately pause/clear previous video and show loading stage while resolving unbound card routes
+        self._pause_and_clear_stage_for_loading(item)
+
         src = next((s for s in self._sources if s.id == item.source_id), None)
         self.meta_lbl.setText(f"正在加载《{item.title}》详情与免登录播放线路…")
         proxy = self._proxy_addr()
@@ -3005,12 +3205,34 @@ class CinemaHubPage(QWidget):
         pgen = self._play_gen
 
         def _work(stop):
-            detailed = fetch_cinema_detail(src, item, proxy=proxy, timeout=10.0, stop=stop) if src is not None else item
+            detailed = fetch_cinema_detail(src, item, proxy=proxy, timeout=6.0, stop=stop) if src is not None else item
+            used_fast = False
             if not detailed.playable:
-                matched = match_playable_routes(all_srcs, detailed.title, year=detailed.year, proxy=proxy, timeout=8.0, stop=stop)
+                matched = _call_match_playable_routes(
+                    all_srcs,
+                    detailed.title,
+                    year=detailed.year,
+                    proxy=proxy,
+                    timeout=2.2,
+                    fast_mode=True,
+                    stop=stop,
+                )
                 if matched:
                     detailed = replace(detailed, routes=matched)
-            return detailed
+                    used_fast = True
+                elif not self._is_worker_stopped(stop):
+                    matched_full = _call_match_playable_routes(
+                        all_srcs,
+                        detailed.title,
+                        year=detailed.year,
+                        proxy=proxy,
+                        timeout=6.0,
+                        fast_mode=False,
+                        stop=stop,
+                    )
+                    if matched_full:
+                        detailed = replace(detailed, routes=matched_full)
+            return (detailed, used_fast)
 
         w = FnWorker(_work, abandon=True)
         self._active_workers.append(w)
@@ -3027,13 +3249,30 @@ class CinemaHubPage(QWidget):
             if err or res is None:
                 self.meta_lbl.setText(f"详情加载失败：{err}")
                 return
-            self._cur_item = res
-            self._render_watch_meta(res)
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], CinemaItem):
+                detailed_item, used_fast = res
+            else:
+                detailed_item, used_fast = res, False
+            self._cur_item = detailed_item
+            self._render_watch_meta(detailed_item)
             eff_resume = resume_entry
             if eff_resume is None:
-                eff_resume = self._lookup_history_for_item(res) or self._lookup_history_for_item(item)
+                eff_resume = self._lookup_history_for_item(detailed_item) or self._lookup_history_for_item(item)
                 self._active_resume_entry = eff_resume
-            self._populate_routes(res, auto_play=auto_play, resume_entry=eff_resume)
+            self._populate_routes(
+                detailed_item,
+                auto_play=auto_play,
+                resume_entry=eff_resume,
+                skip_cross_match=bool(used_fast),
+            )
+            if (
+                used_fast
+                and auto_play
+                and detailed_item.playable
+                and detailed_item.source_id != "direct"
+                and self._can_auto_play_watch(self._play_gen, detailed_item.key)
+            ):
+                self._cross_match_current(silent=True)
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
@@ -3046,7 +3285,9 @@ class CinemaHubPage(QWidget):
         proxy = self._proxy_addr()
         srcs = list(self._sources)
         w = FnWorker(
-            lambda stop: match_playable_routes(srcs, item.title, year=item.year, proxy=proxy, timeout=7.0, stop=stop),
+            lambda stop: _call_match_playable_routes(
+                srcs, item.title, year=item.year, proxy=proxy, timeout=7.0, fast_mode=False, stop=stop
+            ),
             abandon=True,
         )
         self._active_workers.append(w)
@@ -3093,6 +3334,7 @@ class CinemaHubPage(QWidget):
         self.route_combo.blockSignals(False)
         self._ep_chunk_idx = self._ep_chunk_for(full, ep_idx)
         self._render_episode_buttons(full, active_idx=ep_idx)
+        self._sync_route_pill()
         self.player.adopt_route_metadata(self._cur_item, full, full.episodes[ep_idx])
         return True
 
@@ -3183,13 +3425,118 @@ class CinemaHubPage(QWidget):
             out_dir = str(getattr(self._host.s, "out_dir", "") or "")
         return make_cinema_cache_path(out_dir, item.title, ep.name)
 
+    def _scan_dir_cached(
+        self,
+        directory: Path,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, tuple[Path, int, bool]]:
+        """Cache ``os.scandir`` snapshots keyed by directory path + mtime_ns + TTL."""
+        dir_key = os.path.normcase(os.path.abspath(str(directory)))
+        try:
+            dir_mtime_ns = os.stat(directory).st_mtime_ns
+        except OSError:
+            self._scandir_cache.pop(dir_key, None)
+            return {}
+        now = time.monotonic()
+        if not force_refresh:
+            hit = self._scandir_cache.get(dir_key)
+            if hit is not None and hit[1] == dir_mtime_ns and (now - hit[0]) < _SCANDIR_CACHE_TTL_S:
+                return hit[2]
+        entries: dict[str, tuple[Path, int, bool]] = {}
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    try:
+                        is_f = entry.is_file()
+                        sz = entry.stat().st_size if is_f else 0
+                    except OSError:
+                        continue
+                    entries[entry.name.lower()] = (Path(entry.path), sz, is_f)
+        except OSError:
+            entries = {}
+        if len(self._scandir_cache) >= 64:
+            self._scandir_cache.clear()
+        self._scandir_cache[dir_key] = (now, dir_mtime_ns, entries)
+        return entries
+
+    def _invalidate_scandir_cache(self, directory: Path | None = None) -> None:
+        if directory is None:
+            self._scandir_cache.clear()
+            return
+        dir_key = os.path.normcase(os.path.abspath(str(directory)))
+        self._scandir_cache.pop(dir_key, None)
+
+    def _scan_local_subtitles_cached(self, media_or_dir: str | Path, *, title_hint: str = "") -> list[Path]:
+        """Scan local sidecar subtitle files using cached ``os.scandir`` directory snapshots."""
+        target = Path(media_or_dir)
+        target_parent = target.parent
+        parent_entries = self._scan_dir_cached(target_parent) if target_parent != target else {}
+        target_hit = parent_entries.get(target.name.lower())
+        if target_hit is not None and target_hit[2]:
+            base_dir = target_parent
+            stem = target.stem.lower()
+        elif target_hit is not None and not target_hit[2]:
+            base_dir = target
+            stem = str(title_hint or "").strip().lower()
+        elif target.is_dir():
+            base_dir = target
+            stem = str(title_hint or "").strip().lower()
+        elif target.is_file():
+            base_dir = target_parent
+            stem = target.stem.lower()
+        else:
+            return []
+
+        hint_norm = _SUBTITLE_HINT_RE.sub("", str(title_hint or stem).lower())
+        base_entries = self._scan_dir_cached(base_dir)
+        search_folders: list[tuple[Path, dict[str, tuple[Path, int, bool]]]] = [(base_dir, base_entries)]
+        for sub_name in _SUBTITLE_SUBDIRS:
+            sub_hit = base_entries.get(sub_name.lower())
+            if sub_hit is not None and not sub_hit[2]:
+                sub_dir = sub_hit[0]
+                search_folders.append((sub_dir, self._scan_dir_cached(sub_dir)))
+
+        candidates: list[tuple[tuple[int, int, str], Path]] = []
+        seen_paths: set[str] = set()
+        for _folder, folder_entries in search_folders:
+            for low_name, (entry_path, _sz, is_f) in folder_entries.items():
+                if not is_f or entry_path.suffix.lower() not in SUPPORTED_SUBTITLE_EXTS:
+                    continue
+                norm_p = os.path.normcase(os.path.abspath(str(entry_path)))
+                if norm_p in seen_paths:
+                    continue
+                seen_paths.add(norm_p)
+                low_stem = entry_path.stem.lower()
+                compact_stem = _SUBTITLE_HINT_RE.sub("", low_stem)
+                if stem and (low_stem == stem or low_stem.startswith(stem + ".")):
+                    match_rank = 0
+                elif hint_norm and len(hint_norm) >= 2 and hint_norm in compact_stem:
+                    match_rank = 1
+                elif not stem and not hint_norm:
+                    match_rank = 2
+                else:
+                    continue
+
+                if any(tag in low_stem for tag in ("zh", "chs", "chi", "zho", "cn", "sc", "简", "中")):
+                    lang_rank = 0
+                elif any(tag in low_stem for tag in ("cht", "tc", "tw", "hk", "繁")):
+                    lang_rank = 1
+                elif any(tag in low_stem for tag in ("en", "eng")):
+                    lang_rank = 2
+                else:
+                    lang_rank = 3
+                candidates.append(((match_rank, lang_rank, low_name), entry_path))
+
+        candidates.sort(key=lambda row: row[0])
+        return [p for _rk, p in candidates]
+
     def _has_local_cache(self, item: CinemaItem, ep: PlayEpisode) -> Path | None:
         fp = self._local_cache_path(item, ep)
-        try:
-            if fp.is_file() and fp.stat().st_size > 256 * 1024:
-                return fp
-        except OSError:
-            pass
+        entries = self._scan_dir_cached(fp.parent)
+        hit = entries.get(fp.name.lower())
+        if hit is not None and hit[2] and hit[1] > 256 * 1024:
+            return fp
         return None
 
     def delete_episode_cache(
@@ -3215,6 +3562,7 @@ class CinemaHubPage(QWidget):
                         removed = True
             except OSError:
                 pass
+        self._invalidate_scandir_cache(out_path.parent)
         if (
             self._cur_item is not None
             and self._cur_item.key == target_item.key
@@ -3415,6 +3763,7 @@ class CinemaHubPage(QWidget):
                             pass
                         return (out_path, 0, dur, f"corrupt:{getattr(probe, 'error', 'invalid')}", rc)
                 os.replace(part_path, out_path)
+                self._invalidate_scandir_cache(out_path.parent)
                 return (out_path, size, dur, "", rc)
             except BaseException:
                 if rec is not None:
@@ -3434,10 +3783,11 @@ class CinemaHubPage(QWidget):
         w = FnWorker(_work, abandon=True)
         self._active_workers.append(w)
 
-        def _done(res, err, wk=w, key=item.key):
+        def _done(res, err, wk=w, key=item.key, cache_dir=out_path.parent):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
+            self._invalidate_scandir_cache(cache_dir)
             if getattr(self, "_shut", False):
                 return
             self.cancel_cache_btn.hide()
@@ -3548,6 +3898,11 @@ class CinemaHubPage(QWidget):
                     director=res.director,
                     actor=res.actor,
                 )
+                if res.rating:
+                    stale_keys = [k for k in self._rating_mem_cache if k[0] == item.title]
+                    for sk in stale_keys:
+                        self._rating_mem_cache.pop(sk, None)
+                    self._schedule_grid_repaint(item_key=item.key)
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                 _log.debug("save_cached_metadata failed for %s: %s", title_key, exc)
             _apply_meta(
@@ -3578,6 +3933,21 @@ class CinemaHubPage(QWidget):
                 _log.debug("find_progress failed for %s: %s", item.key, exc)
         return self._store.get_progress(item.key)
 
+    @staticmethod
+    def _pick_lowest_ewma_route_index(routes: Sequence[PlayRoute]) -> int:
+        best_idx = 0
+        best_key: tuple[int, int, int] | None = None
+        for idx, rt in enumerate(routes):
+            if not rt.episodes:
+                continue
+            ewma = get_source_latency_ms(rt.source_id) if rt.source_id else 0
+            lat = ewma if ewma > 0 else int(getattr(rt, "latency_ms", 0) or 0)
+            key = (0, lat, idx) if lat > 0 else (1, 0, idx)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+        return best_idx
+
     def _populate_routes(
         self,
         item: CinemaItem,
@@ -3595,6 +3965,7 @@ class CinemaHubPage(QWidget):
         if not item.playable:
             self._clear_episodes()
             self.ep_hint_lbl.setText("暂无可播线路")
+            self._sync_route_pill()
             self.player.show_friendly_error(
                 f"暂未匹配到《{item.title}》的免登直连线路",
                 "内置片源均不可用，可全源换词检索或搜索 4K 网盘原盘",
@@ -3604,16 +3975,17 @@ class CinemaHubPage(QWidget):
             return
 
         self._failed_routes_by_ep.clear()
+        self._manual_switched_routes_by_ep.clear()
         self._cross_matched_by_ep.clear()
         hist = resume_entry or self._lookup_history_for_item(item)
         if hist is not None and self._active_resume_entry is None:
             self._active_resume_entry = hist
-        r_idx = 0
+        r_idx = self._pick_lowest_ewma_route_index(item.routes)
         e_idx = 0
         resume_ms = 0
         if hist is not None:
             for idx, rt in enumerate(item.routes):
-                if rt.name == hist.route_name:
+                if rt.name == hist.route_name and rt.episodes:
                     r_idx = idx
                     break
             eps = item.routes[r_idx].episodes
@@ -3645,9 +4017,12 @@ class CinemaHubPage(QWidget):
         self.route_combo.setCurrentIndex(r_idx)
         self.route_combo.blockSignals(False)
         self._render_episode_buttons(item.routes[r_idx], active_idx=e_idx)
+        self._sync_route_pill()
         pgen = self._play_gen
         if auto_play and item.routes[r_idx].episodes and self._can_auto_play_watch(pgen, item.key):
-            self._start_episode(r_idx, e_idx, resume_ms=resume_ms, preflight=True)
+            # Optimistically start lowest-EWMA route immediately without blocking preflight probes;
+            # player error callbacks handle automatic failover to remaining healthy routes.
+            self._start_episode(r_idx, e_idx, resume_ms=resume_ms, preflight=False)
             # Silently populate additional backup 1080P routes in background when <3 routes exist
             if not skip_cross_match and len(item.routes) < 3 and item.source_id != "direct":
                 self._cross_match_current(silent=True)
@@ -3667,6 +4042,8 @@ class CinemaHubPage(QWidget):
 
     def _clear_episodes(self) -> None:
         self._active_ep_btn = None
+        if _qt_valid(getattr(self, "_ep_filter_timer", None)):
+            self._ep_filter_timer.stop()
         self._clear_layout_widgets(self._ep_flow)
         self._clear_layout_widgets(self._ep_chunk_flow)
         if hasattr(self, "_ep_holder"):
@@ -3708,9 +4085,26 @@ class CinemaHubPage(QWidget):
             self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
 
     def _on_ep_filter_changed(self, text: str) -> None:
-        self._ep_filter_text = text.strip().lower()
+        self._pending_ep_filter_text = text.strip().lower()
+        if _qt_valid(self._ep_filter_timer):
+            self._ep_filter_timer.start(_EP_FILTER_DEBOUNCE_MS)
+        else:
+            self._apply_ep_filter_debounced()
+
+    def _apply_ep_filter_debounced(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        self._ep_filter_text = self._pending_ep_filter_text
         if self._cur_item and 0 <= self._cur_route_idx < len(self._cur_item.routes):
-            self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+            route = self._cur_item.routes[self._cur_route_idx]
+            if len(route.episodes) > 20:
+                self._render_episode_buttons(route, active_idx=self._cur_ep_idx)
+
+    def _flush_ep_filter_now(self) -> None:
+        if _qt_valid(self._ep_filter_timer):
+            self._ep_filter_timer.stop()
+        self._pending_ep_filter_text = self.ep_filter_edit.text().strip().lower()
+        self._apply_ep_filter_debounced()
 
     def _select_ep_chunk(self, chunk_idx: int) -> None:
         self._ep_chunk_idx = max(0, int(chunk_idx))
@@ -3833,21 +4227,18 @@ class CinemaHubPage(QWidget):
             self._flash_toast("选择影片后可匹配字幕")
             return False
 
-        # 1. Local sidecar subtitle scan (cached episode MP4 folder + cinema_subtitles cache folder)
+        # 1. Local sidecar subtitle scan via cached os.scandir snapshots (cached MP4 folder + cinema_subtitles)
         local_candidates: list[Path] = []
         if ep is not None:
             cached_fp = self._has_local_cache(item, ep)
             if cached_fp is not None:
-                local_candidates.extend(scan_local_subtitles(cached_fp, title_hint=item.title))
+                local_candidates.extend(self._scan_local_subtitles_cached(cached_fp, title_hint=item.title))
             elif str(ep.url or "").startswith("file:"):
-                from PySide6.QtCore import QUrl
-
                 lf = QUrl(ep.url).toLocalFile()
                 if lf:
-                    local_candidates.extend(scan_local_subtitles(lf, title_hint=item.title))
+                    local_candidates.extend(self._scan_local_subtitles_cached(lf, title_hint=item.title))
         sub_cache_dir = self._base_dir / "cinema_subtitles"
-        if sub_cache_dir.is_dir():
-            local_candidates.extend(scan_local_subtitles(sub_cache_dir, title_hint=item.title))
+        local_candidates.extend(self._scan_local_subtitles_cached(sub_cache_dir, title_hint=item.title))
 
         if local_candidates:
             if self.player.load_subtitle_file(str(local_candidates[0])):
@@ -3933,8 +4324,14 @@ class CinemaHubPage(QWidget):
         sub_wk.start()
         return True
 
-    def _after_episode_started(self, item: CinemaItem, ep: PlayEpisode) -> None:
-        if hasattr(self, "sub_offset_lbl"):
+    def _after_episode_started(
+        self,
+        item: CinemaItem,
+        ep: PlayEpisode,
+        *,
+        preserve_sub_offset: bool = False,
+    ) -> None:
+        if hasattr(self, "sub_offset_lbl") and not preserve_sub_offset:
             self.sub_offset_lbl.setText("0.0s")
         disp_title = f"{item.title} · {ep.name}" if ep.name else item.title
         self._sync_active_pip_title(disp_title)
@@ -3994,6 +4391,140 @@ class CinemaHubPage(QWidget):
     def _prev_episode_index_on_route(route: PlayRoute, cur_idx: int) -> int | None:
         return adjacent_episode_index(route.episodes, cur_idx, -1)
 
+    def _capture_player_switch_state(self) -> dict[str, object]:
+        """Snapshot playback rate, paused state, and external subtitle state before switching routes."""
+        state: dict[str, object] = {
+            "rate_idx": None,
+            "rate_val": None,
+            "was_paused": False,
+            "sub_track": None,
+            "ext_sub_path": "",
+            "sub_offset_ms": 0,
+            "ext_sub_tracks": [],
+            "ext_sub_cache": {},
+            "active_ext_sub_idx": -1,
+            "ext_sub_fetcher": None,
+            "ext_sub_proxy": None,
+        }
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if not _qt_valid(player):
+            return state
+        rates = getattr(player, "_RATES", None)
+        rate_idx = getattr(player, "_rate_idx", None)
+        if isinstance(rate_idx, int) and rates and 0 <= rate_idx < len(rates):
+            state["rate_idx"] = rate_idx
+            state["rate_val"] = float(rates[rate_idx])
+        mp = getattr(player, "_mp", None)
+        if mp is not None:
+            pr_fn = getattr(mp, "playbackRate", None)
+            if callable(pr_fn):
+                try:
+                    mp_rate = float(pr_fn())
+                    if mp_rate > 0:
+                        state["rate_val"] = mp_rate
+                except (RuntimeError, ValueError, TypeError) as exc:
+                    _log.debug("read playbackRate failed: %s", exc)
+            is_playing_now = False
+            try:
+                is_playing_now = bool(player.is_playing())
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("read is_playing failed: %s", exc)
+            if not is_playing_now:
+                pb_state = None
+                pb_fn = getattr(mp, "playbackState", None)
+                if callable(pb_fn):
+                    try:
+                        pb_state = pb_fn()
+                    except RuntimeError as exc:
+                        _log.debug("read playbackState failed: %s", exc)
+                pb_name = getattr(pb_state, "name", "")
+                if pb_name == "PausedState":
+                    state["was_paused"] = True
+                elif bool(getattr(player, "_user_paused_or_stopped", False)) and pb_name != "StoppedState":
+                    state["was_paused"] = True
+                elif bool(getattr(mp, "paused", False)):
+                    state["was_paused"] = True
+        state["sub_track"] = getattr(player, "_sub_track", None)
+        state["ext_sub_path"] = str(getattr(player, "_ext_sub_path", "") or "")
+        state["sub_offset_ms"] = int(getattr(player, "_sub_offset_ms", 0) or 0)
+        state["ext_sub_tracks"] = list(getattr(player, "_ext_sub_tracks", ()) or ())
+        state["ext_sub_cache"] = dict(getattr(player, "_ext_sub_cache", {}) or {})
+        state["active_ext_sub_idx"] = int(getattr(player, "_active_ext_sub_idx", -1))
+        state["ext_sub_fetcher"] = getattr(player, "_ext_sub_fetcher", None)
+        state["ext_sub_proxy"] = getattr(player, "_ext_sub_proxy", None)
+        return state
+
+    def _restore_player_switch_state(self, state: dict[str, object]) -> None:
+        """Restore playback rate, external subtitle track/offset, and paused state after route switch."""
+        player = self.__dict__.get("player") if getattr(self, "_watch_built", False) else None
+        if not _qt_valid(player):
+            return
+        rate_idx = state.get("rate_idx")
+        rate_val = state.get("rate_val")
+        rates = getattr(player, "_RATES", None)
+        if rate_val is not None and rates:
+            best_idx = min(range(len(rates)), key=lambda i: abs(float(rates[i]) - float(rate_val)))
+            if (
+                isinstance(rate_idx, int)
+                and 0 <= rate_idx < len(rates)
+                and abs(float(rates[rate_idx]) - float(rate_val)) < 1e-6
+            ):
+                best_idx = rate_idx
+            player._rate_idx = best_idx
+            rate_btn = getattr(player, "rate_btn", None)
+            if _qt_valid(rate_btn):
+                rate_btn.setText(f"{float(rate_val):g}x")
+        mp = getattr(player, "_mp", None)
+        if rate_val is not None and mp is not None and hasattr(mp, "setPlaybackRate"):
+            try:
+                mp.setPlaybackRate(float(rate_val))
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _log.debug("restore playbackRate failed: %s", exc)
+
+        ext_tracks = list(state.get("ext_sub_tracks") or ())
+        sub_track = state.get("sub_track")
+        ext_sub_path = str(state.get("ext_sub_path") or "")
+        sub_offset_ms = int(state.get("sub_offset_ms") or 0)
+        if ext_tracks:
+            player._ext_sub_tracks = list(ext_tracks)
+            player._ext_sub_cache = dict(state.get("ext_sub_cache") or {})
+            player._ext_sub_fetcher = state.get("ext_sub_fetcher")
+            player._ext_sub_proxy = state.get("ext_sub_proxy")
+        if ext_sub_path:
+            player._ext_sub_path = ext_sub_path
+        if sub_track is not None:
+            player._active_ext_sub_idx = int(state.get("active_ext_sub_idx", -1))
+            player._sub_track = sub_track
+            player._sub_offset_ms = sub_offset_ms
+            if hasattr(sub_track, "offset_ms"):
+                sub_track.offset_ms = sub_offset_ms
+            upd_fn = getattr(player, "_update_subtitle_overlay", None)
+            if callable(upd_fn):
+                try:
+                    upd_fn(player.current_position_ms())
+                except (RuntimeError, AttributeError, TypeError) as exc:
+                    _log.debug("restore subtitle overlay failed: %s", exc)
+            if hasattr(self, "sub_offset_lbl") and _qt_valid(self.sub_offset_lbl):
+                self.sub_offset_lbl.setText(f"{sub_offset_ms / 1000.0:+.1f}s" if sub_offset_ms else "0.0s")
+
+        if state.get("was_paused"):
+            pause_fn = getattr(player, "pause_if_playing", None)
+            if callable(pause_fn):
+                try:
+                    pause_fn()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("restore pause_if_playing failed: %s", exc)
+            if mp is not None and hasattr(mp, "pause"):
+                try:
+                    if player.is_playing():
+                        mp.pause()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("restore mp.pause failed: %s", exc)
+            player._user_paused_or_stopped = True
+            badge = getattr(player, "state_badge", None)
+            if _qt_valid(badge):
+                badge.setText("已暂停")
+
     def _start_episode(
         self,
         route_idx: int,
@@ -4002,6 +4533,7 @@ class CinemaHubPage(QWidget):
         resume_ms: int = 0,
         preflight: bool = False,
         _from_failover: bool = False,
+        preserve_state: bool = False,
     ) -> None:
         item = self._cur_item
         if (
@@ -4014,13 +4546,15 @@ class CinemaHubPage(QWidget):
         route = item.routes[route_idx]
         if not (0 <= ep_idx < len(route.episodes)):
             return
+        self._cancel_playback_workers()
+        saved_state = self._capture_player_switch_state() if preserve_state else None
         ep = route.episodes[ep_idx]
         ep_id = self._episode_identity(item, ep, ep_idx)
         if not _from_failover:
             self._failed_routes_by_ep.pop(ep_id, None)
+            self._manual_switched_routes_by_ep.pop(ep_id, None)
             self._cross_matched_by_ep.discard(ep_id)
         self._play_gen += 1
-        pgen = self._play_gen
         self._cur_route_idx = route_idx
         self._cur_ep_idx = ep_idx
         self._last_ep_pos_key = ep_id
@@ -4031,61 +4565,39 @@ class CinemaHubPage(QWidget):
         self.route_combo.setCurrentIndex(route_idx)
         self.route_combo.blockSignals(False)
         self._render_episode_buttons(route, active_idx=ep_idx)
+        self._sync_route_pill()
         cached_fp = self._has_local_cache(item, ep)
         if cached_fp is not None:
             local_ep = replace(ep, url=cached_fp.as_uri())
             self._claim_cinema_focus()
             self.player.play_episode(item, route, local_ep, resume_ms=resume_ms, raw_url=ep.url)
+            if saved_state is not None:
+                self._restore_player_switch_state(saved_state)
             self._register_cinema_media_actions()
             self._hook_player_media_state()
-            self._after_episode_started(item, ep)
+            self._after_episode_started(
+                item,
+                ep,
+                preserve_sub_offset=bool(saved_state and saved_state.get("sub_track") is not None),
+            )
             self.player.show_osd("正在播放本地缓存")
             return
         src = next((s for s in self._sources if s.id == route.source_id), None)
         hdrs = dict(src.headers) if src is not None and src.headers else None
 
-        if not preflight or len(item.routes) <= 1:
-            self._claim_cinema_focus()
-            self.player.play_episode(item, route, ep, resume_ms=resume_ms, headers=hdrs)
-            self._register_cinema_media_actions()
-            self._hook_player_media_state()
-            self._after_episode_started(item, ep)
-            return
-
-        # Pre-flight 3-hop probe guarded by monotonic _play_gen so fast episode switching never races!
-        proxy = self._proxy_addr()
-        w = FnWorker(lambda _stop: verify_stream_url(ep.url, headers=hdrs, proxy=proxy, timeout=3.5), abandon=True)
-        self._active_workers.append(w)
-        self._playback_workers.append(w)
-
-        def _done(ok, _err, wk=w, r_i=route_idx, e_i=ep_idx, rms=resume_ms, key=item.key, g=pgen):
-            if wk in self._playback_workers:
-                self._playback_workers.remove(wk)
-            if wk in self._active_workers:
-                self._active_workers.remove(wk)
-            release(wk)
-            if not self._can_auto_play_watch(g, key):
-                return
-            if not (0 <= r_i < len(self._cur_item.routes)) or not (0 <= e_i < len(self._cur_item.routes[r_i].episodes)):
-                return
-            if ok:
-                target_ep = self._cur_item.routes[r_i].episodes[e_i]
-                self._claim_cinema_focus()
-                self.player.play_episode(
-                    self._cur_item,
-                    self._cur_item.routes[r_i],
-                    target_ep,
-                    resume_ms=rms,
-                    headers=hdrs,
-                )
-                self._register_cinema_media_actions()
-                self._hook_player_media_state()
-                self._after_episode_started(self._cur_item, target_ep)
-            else:
-                self._on_player_failover("预检未通过", keep_ms=rms, silent=True)
-
-        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
-        w.start()
+        # Optimistic immediate playback (preflight param kept for signature compatibility only).
+        _ = preflight
+        self._claim_cinema_focus()
+        self.player.play_episode(item, route, ep, resume_ms=resume_ms, headers=hdrs)
+        if saved_state is not None:
+            self._restore_player_switch_state(saved_state)
+        self._register_cinema_media_actions()
+        self._hook_player_media_state()
+        self._after_episode_started(
+            item,
+            ep,
+            preserve_sub_offset=bool(saved_state and saved_state.get("sub_track") is not None),
+        )
 
     def _current_episode_obj(self) -> PlayEpisode | None:
         if self._cur_item is None or not (0 <= self._cur_route_idx < len(self._cur_item.routes)):
@@ -4235,6 +4747,69 @@ class CinemaHubPage(QWidget):
             self.player.show_osd(f"切线：{item.routes[next_idx].name}")
         self._start_episode(next_idx, target_ep, resume_ms=pos, preflight=False, _from_failover=True)
 
+    def switch_to_next_healthy_route(self, *, search_more: bool = True) -> bool:
+        """Immediately switch to the next healthy backup route while preserving playback state."""
+        item = self._cur_item
+        if item is None or getattr(self, "_shut", False) or not self._can_auto_play_watch(self._play_gen, item.key):
+            return False
+        cur_ep = self._current_episode_obj()
+        cur_id = self._episode_identity(item, cur_ep, self._cur_ep_idx)
+        pos_ms = self._effective_failover_resume_ms()
+        if len(item.routes) > 1:
+            failed_set = set(self._failed_routes_by_ep.get(cur_id, set()))
+            visited = self._manual_switched_routes_by_ep.setdefault(cur_id, set())
+            visited.add(self._cur_route_idx)
+            cur_route_eps = (
+                len(item.routes[self._cur_route_idx].episodes)
+                if 0 <= self._cur_route_idx < len(item.routes)
+                else 0
+            )
+            ranked = rank_backup_routes(
+                item.routes,
+                cur_ep,
+                exclude=failed_set | visited,
+                fallback_idx=self._cur_ep_idx,
+                single_feature=cur_route_eps <= 1,
+            )
+            if not ranked:
+                visited.clear()
+                visited.add(self._cur_route_idx)
+                ranked = rank_backup_routes(
+                    item.routes,
+                    cur_ep,
+                    exclude=failed_set | {self._cur_route_idx},
+                    fallback_idx=self._cur_ep_idx,
+                    single_feature=cur_route_eps <= 1,
+                )
+            if ranked:
+                next_idx, target_ep = ranked[0]
+                visited.add(next_idx)
+                self._start_episode(
+                    next_idx,
+                    target_ep,
+                    resume_ms=pos_ms,
+                    preflight=False,
+                    _from_failover=True,
+                    preserve_state=True,
+                )
+                rt_name = item.routes[next_idx].name
+                self._flash_toast(f"已切换至线路：{rt_name}（保持进度）")
+                self.player.show_osd(f"换源：{rt_name}")
+                if search_more and item.source_id != "direct":
+                    self._cross_match_current(silent=True)
+                return True
+        if item.source_id != "direct":
+            self._cross_match_current(
+                silent=False,
+                auto_play_new=True,
+                resume_ms=pos_ms,
+                fallback_ep=cur_ep,
+                preserve_state=True,
+            )
+        else:
+            self._flash_toast("当前直链暂无其他备用线路")
+        return False
+
     def _on_route_changed(self, new_idx: int) -> None:
         item = self._cur_item
         if item is None or not (0 <= new_idx < len(item.routes)) or new_idx == self._cur_route_idx:
@@ -4243,7 +4818,14 @@ class CinemaHubPage(QWidget):
         keep_ms = self._effective_failover_resume_ms()
         target_ep = match_episode_index(item.routes[new_idx].episodes, cur_ep, fallback_idx=self._cur_ep_idx)
         self._failed_route_indices.discard(new_idx)
-        self._start_episode(new_idx, target_ep, resume_ms=keep_ms, preflight=False, _from_failover=True)
+        self._start_episode(
+            new_idx,
+            target_ep,
+            resume_ms=keep_ms,
+            preflight=False,
+            _from_failover=True,
+            preserve_state=True,
+        )
         self._flash_toast(f"已切换线路：{item.routes[new_idx].name}（保持进度）")
         self.player.show_osd(f"线路：{item.routes[new_idx].name}")
 
@@ -4355,6 +4937,7 @@ class CinemaHubPage(QWidget):
             self.route_combo.addItem(self._format_route_label(rt))
         self.route_combo.setCurrentIndex(self._cur_route_idx)
         self.route_combo.blockSignals(False)
+        self._sync_route_pill()
         if (
             not self.player.is_playing()
             and len(self._cur_item.routes) == len(extra)
@@ -4372,6 +4955,7 @@ class CinemaHubPage(QWidget):
         auto_play_new: bool = False,
         resume_ms: int = 0,
         fallback_ep: PlayEpisode | None = None,
+        preserve_state: bool = False,
     ) -> None:
         item = self._cur_item
         pgen = self._play_gen
@@ -4379,11 +4963,15 @@ class CinemaHubPage(QWidget):
             return
         if not silent and not auto_play_new:
             self._flash_toast(f"正在为《{item.title}》搜索更多高清备用线路…")
+        elif not silent and auto_play_new:
+            self._flash_toast(f"正在为《{item.title}》搜索可用备用线路…")
         proxy = self._proxy_addr()
         srcs = list(self._sources)
 
         w = FnWorker(
-            lambda stop: match_playable_routes(srcs, item.title, year=item.year, proxy=proxy, timeout=8.0, stop=stop),
+            lambda stop: _call_match_playable_routes(
+                srcs, item.title, year=item.year, proxy=proxy, timeout=8.0, fast_mode=False, stop=stop
+            ),
             abandon=True,
         )
         self._active_workers.append(w)
@@ -4398,6 +4986,7 @@ class CinemaHubPage(QWidget):
             do_play=auto_play_new,
             pos_ms=resume_ms,
             fb_ep=fallback_ep,
+            keep_state=preserve_state,
             g=pgen,
         ):
             if wk in self._playback_workers:
@@ -4409,11 +4998,14 @@ class CinemaHubPage(QWidget):
                 return
             if err or not res:
                 if do_play:
-                    self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
-                    self.player.show_friendly_error(
-                        "当前影片线路暂时拥堵或已失效",
-                        "未找到备用线路，可换源重搜或用外置播放器",
-                    )
+                    if keep_state and len(self._cur_item.routes) >= 1:
+                        self._flash_toast("暂未发现更多可用备用线路")
+                    else:
+                        self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
+                        self.player.show_friendly_error(
+                            "当前影片线路暂时拥堵或已失效",
+                            "未找到备用线路，可换源重搜或用外置播放器",
+                        )
                 elif not is_silent:
                     self._flash_toast("暂未发现更多额外线路")
                 return
@@ -4435,7 +5027,16 @@ class CinemaHubPage(QWidget):
                     )
                     self._flash_toast(f"已自动跨源切换至备用线路：{self._cur_item.routes[old_len].name}")
                     self.player.show_osd(f"跨源切线：{self._cur_item.routes[old_len].name}")
-                    self._start_episode(old_len, target_ep, resume_ms=pos_ms, preflight=False, _from_failover=True)
+                    self._start_episode(
+                        old_len,
+                        target_ep,
+                        resume_ms=pos_ms,
+                        preflight=False,
+                        _from_failover=True,
+                        preserve_state=keep_state,
+                    )
+                elif keep_state and len(self._cur_item.routes) >= 1:
+                    self._flash_toast("当前已包含全部可用线路")
                 else:
                     self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
                     self.player.show_friendly_error(
@@ -5231,7 +5832,9 @@ class CinemaHubPage(QWidget):
                     if callable(route_fetcher):
                         routes = route_fetcher(e)
                     else:
-                        routes = match_playable_routes(all_srcs, e.title, year=e.year, proxy=proxy, timeout=6.0, stop=stop)
+                        routes = _call_match_playable_routes(
+                            all_srcs, e.title, year=e.year, proxy=proxy, timeout=6.0, fast_mode=False, stop=stop
+                        )
                     if not routes:
                         continue
                     new_cnt = max((len(r.episodes) for r in routes), default=0)
@@ -5279,7 +5882,9 @@ class CinemaHubPage(QWidget):
                 if self._is_worker_stopped(stop) or getattr(self, "_shut", False):
                     break
                 try:
-                    routes = match_playable_routes(all_srcs, e.title, year=e.year, proxy=proxy, timeout=8.0, stop=stop)
+                    routes = _call_match_playable_routes(
+                        all_srcs, e.title, year=e.year, proxy=proxy, timeout=8.0, fast_mode=False, stop=stop
+                    )
                     if not routes:
                         continue
                     new_cnt = max((len(r.episodes) for r in routes), default=0)
@@ -5342,6 +5947,7 @@ class CinemaHubPage(QWidget):
             "_grid_repaint_timer",
             "_stream_flush_timer",
             "_prefs_save_timer",
+            "_ep_filter_timer",
         ):
             tmr = getattr(self, timer_attr, None)
             if _qt_valid(tmr):
@@ -5393,6 +5999,9 @@ class CinemaHubPage(QWidget):
         self._continue_card_by_key.clear()
         self._continue_thumb_labels.clear()
         self._watchlist_thumb_labels.clear()
+        self._rating_mem_cache.clear()
+        self._scandir_cache.clear()
+        self._manual_switched_routes_by_ep.clear()
         release_media_focus("cinema")
         self._unhook_player_media_state()
         self._req_gen += 1
