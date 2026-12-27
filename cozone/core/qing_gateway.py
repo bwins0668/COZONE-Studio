@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
                             Request, build_opener)
 
+import requests
+from requests.adapters import HTTPAdapter
+
 APP_ID = "qingmusic-desktop"
 SIGN_SECRET = "qm-gw-7c1f4e9a2b8d5360e1a7c4f9b2d8036c"
 APP_VERSION = "1.0.3"
@@ -44,6 +47,9 @@ SOFT_BREAKER_COOLDOWN_S = 45.0
 EWMA_ALPHA = 0.3
 DEFAULT_UNMEASURED_EWMA_MS = 180.0
 PRIMARY_PREFERENCE_BONUS_MS = 40.0
+GATEWAY_POOL_CONNECTIONS = 96
+GATEWAY_POOL_MAXSIZE = 96
+KUWO_SYCDN_SUFFIX = "sycdn.kuwo.cn"
 # 直链缓存只保 60 秒：CDN 地址过期很快，播放失败重解析时还要能绕过它。
 CACHE_TTL_S = 60
 SOURCES = ("wy", "qq", "kw", "kg", "mg", "bili")
@@ -70,6 +76,26 @@ _TRIP_TEXT_TOKENS = (
 )
 _TRIP_ASCII_TOKENS = ("timed out", "timeout")
 _TRIP_STATUS_RE = re.compile(r"(?<!\d)(?:403|500|502|503|504)(?!\d)")
+_SAN_MISMATCH_TOKENS = (
+    "hostname",
+    "doesn't match",
+    "does not match",
+    "not valid for",
+    "ip address mismatch",
+    "subjectaltname",
+    "certificate_verify_failed",
+    "certificate verify failed",
+    "wrong_host",
+    "san mismatch",
+)
+_SAN_MISMATCH_EXCLUDE_TOKENS = (
+    "certificate has expired",
+    "certificate revoked",
+    "not yet valid",
+    "self-signed certificate",
+    "self signed certificate",
+)
+_OPENSSL_SAN_VERIFY_CODES = frozenset((62, 64))
 _SIZE_TEXT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)\b", re.IGNORECASE)
 _SR_VALUE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(khz|hz)?\s*$", re.IGNORECASE)
 _SR_DESC_KHZ_RE = re.compile(r"\b(44\.1|48|88\.2|96|176\.4|192|352\.8|384)\s*khz\b", re.IGNORECASE)
@@ -112,6 +138,144 @@ def _normalize_base_key(base: str | None) -> str:
     if "://" in raw:
         raw = (urlsplit(raw).hostname or raw).lower()
     return raw.rstrip(".")
+
+
+def is_kuwo_sycdn_host(host_or_url: str | None) -> bool:
+    """Return True strictly for ``sycdn.kuwo.cn`` or multi-level ``*.sycdn.kuwo.cn`` hosts.
+
+    Kuwo's wildcard TLS certificate covers single-label ``*.kuwo.cn`` only (RFC 6125),
+    so multi-level ``*.sycdn.kuwo.cn`` hosts deterministically trigger TLS SAN mismatch.
+    Single-label ``*.kuwo.cn`` (e.g. ``car-lv.kuwo.cn``) and lookalike domains return False.
+    """
+    raw = str(host_or_url or "").strip()
+    if not raw:
+        return False
+    if "://" in raw:
+        try:
+            host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            return False
+    else:
+        head = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in head:
+            head = head.rsplit("@", 1)[-1]
+        if ":" in head and not head.startswith("["):
+            head = head.split(":", 1)[0]
+        host = head.strip().lower().rstrip(".")
+    if not host:
+        return False
+    return host == KUWO_SYCDN_SUFFIX or host.endswith("." + KUWO_SYCDN_SUFFIX)
+
+
+def is_tls_san_mismatch_error(exc: BaseException | str | None) -> bool:
+    """Return True if *exc* (or its causal chain) indicates a TLS SAN / hostname mismatch."""
+    if exc is None:
+        return False
+    if isinstance(exc, str):
+        low = exc.lower()
+        if any(ex in low for ex in _SAN_MISMATCH_EXCLUDE_TOKENS):
+            return False
+        return any(tok in low for tok in _SAN_MISMATCH_TOKENS)
+    queue: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while queue and len(seen) < 16:
+        cur = queue.pop(0)
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        low = str(cur).lower()
+        excluded = any(ex in low for ex in _SAN_MISMATCH_EXCLUDE_TOKENS)
+        verify_code = getattr(cur, "verify_code", None)
+        if verify_code in _OPENSSL_SAN_VERIFY_CODES:
+            return True
+        if isinstance(cur, ssl.CertificateError):
+            if not excluded:
+                return True
+        elif isinstance(cur, ssl.SSLCertVerificationError):
+            if not excluded and (verify_code is None or verify_code in (1, 62, 64) or any(tok in low for tok in _SAN_MISMATCH_TOKENS)):
+                return True
+        elif isinstance(cur, (ssl.SSLError, requests.exceptions.SSLError)):
+            if not excluded and any(tok in low for tok in _SAN_MISMATCH_TOKENS):
+                return True
+        for nxt in (
+            getattr(cur, "__cause__", None),
+            getattr(cur, "__context__", None),
+            getattr(cur, "reason", None),
+        ):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                queue.append(nxt)
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                queue.append(arg)
+    return False
+
+
+def is_kuwo_sycdn_san_error(url: str | None, exc: BaseException | str | None) -> bool:
+    """Return True strictly when *url* targets ``*.sycdn.kuwo.cn`` and *exc* is a TLS SAN mismatch."""
+    return is_kuwo_sycdn_host(url) and is_tls_san_mismatch_error(exc)
+
+
+def kuwo_sycdn_http_fallback_url(url: str | None) -> str:
+    """Return a safe plain-HTTP fallback URL strictly for ``https://*.sycdn.kuwo.cn`` default-port URLs.
+
+    Returns ``""`` for all non-``*.sycdn.kuwo.cn`` hosts, non-HTTPS URLs, custom ports,
+    or URLs carrying credentials — never downgrades verified TLS hosts.
+    """
+    raw = str(url or "").strip()
+    if not raw or not raw.lower().startswith("https://"):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None or port not in (None, 443):
+        return ""
+    if not is_kuwo_sycdn_host(parsed.hostname):
+        return ""
+    rest = raw[8:]
+    if port == 443 and parsed.netloc.lower().endswith(":443"):
+        rest = parsed.netloc[:-4] + raw[8 + len(parsed.netloc):]
+    return "http://" + rest
+
+
+def guard_kuwo_sycdn_url(url: str | None) -> tuple[str, bool]:
+    """Return ``(safe_url, san_fallback_applied)`` guarding ``https://*.sycdn.kuwo.cn`` SAN mismatches."""
+    raw = str(url or "").strip()
+    fallback = kuwo_sycdn_http_fallback_url(raw)
+    if fallback:
+        return fallback, True
+    return raw, False
+
+
+def build_gateway_session(
+    proxy: str | None = None,
+    *,
+    pool_connections: int = GATEWAY_POOL_CONNECTIONS,
+    pool_maxsize: int = GATEWAY_POOL_MAXSIZE,
+) -> requests.Session:
+    """Build a TLS-verified ``requests.Session`` with a 96-slot ``HTTPAdapter`` pool."""
+    sess = requests.Session()
+    clean_proxy = str(proxy or "").strip() or None
+    if clean_proxy:
+        sess.trust_env = False
+        sess.proxies = {"http": clean_proxy, "https": clean_proxy}
+    else:
+        sess.trust_env = True
+    try:
+        import certifi
+        sess.verify = certifi.where()
+    except Exception:
+        sess.verify = True
+    adapter = HTTPAdapter(
+        pool_connections=max(1, int(pool_connections)),
+        pool_maxsize=max(1, int(pool_maxsize)),
+    )
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
 
 
 def is_gateway_tripped(base: str | None = None) -> bool:
@@ -375,6 +539,19 @@ def normalize_gateway_metadata(data: dict, requested_level: str) -> dict:
     normalized["encode_type"] = encode_type
     normalized["size_bytes"] = size_bytes
     normalized["resolved_level"] = resolved_level
+    raw_url = normalized.get("url")
+    if isinstance(raw_url, str) and raw_url.strip():
+        is_sycdn = is_kuwo_sycdn_host(raw_url)
+        normalized["tls_san_mismatch_host"] = is_sycdn
+        if is_sycdn:
+            safe_url, downgraded = guard_kuwo_sycdn_url(raw_url)
+            normalized["san_fallback_applied"] = downgraded
+            normalized["san_fallback_url"] = safe_url
+            if downgraded:
+                normalized["original_https_url"] = raw_url
+                normalized["url"] = safe_url
+    else:
+        normalized["tls_san_mismatch_host"] = False
     return normalized
 
 
@@ -531,7 +708,17 @@ class QingGateway:
         }
         self._base_cooldown_until: dict[str, float] = {}
         self._all_bases_cooldown_until: float = 0.0
+        self._session = self._build_session(self.proxy)
         self._opener = opener or self._build_opener(self.proxy)
+
+    def close(self) -> None:
+        """Close the pooled HTTP session cleanly."""
+        sess = getattr(self, "_session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def _node_for(self, base: str) -> _GatewayNodeState | None:
         key = _normalize_base_key(base)
@@ -793,6 +980,14 @@ class QingGateway:
                     node.last_error = ""
 
     @staticmethod
+    def _build_session(proxy):
+        return build_gateway_session(
+            proxy,
+            pool_connections=GATEWAY_POOL_CONNECTIONS,
+            pool_maxsize=GATEWAY_POOL_MAXSIZE,
+        )
+
+    @staticmethod
     def _build_opener(proxy):
         handlers = [HTTPSHandler(context=QingGateway._ssl_context()), _NoRedirect()]
         if proxy:
@@ -841,6 +1036,8 @@ class QingGateway:
         signed_path = urlsplit(url).path or "/"
         headers = signed_headers("POST", signed_path, body, ticket)
         headers["X-Qing-Device-Id"] = self.device_id
+        if not self._custom_opener:
+            return self._post_via_session(url, body, headers, req_timeout, cancel=cancel, deadline=deadline)
         request = Request(url, data=body, headers=headers, method="POST")
         try:
             response = self._opener.open(request, timeout=req_timeout)
@@ -873,6 +1070,56 @@ class QingGateway:
         if value is None:
             raise QingGatewayError("青听音乐网关返回的数据无法解析")
         return getattr(response, "status", 200), value
+
+    def _post_via_session(self, url, body, headers, req_timeout, *, cancel, deadline):
+        """Execute POST over the pooled 96-slot TLS-verified requests.Session."""
+        resp = None
+        try:
+            resp = self._session.post(
+                url,
+                data=body,
+                headers=headers,
+                timeout=(min(req_timeout, FAST_TIMEOUT_S), req_timeout),
+                allow_redirects=False,
+                stream=True,
+            )
+            status = int(getattr(resp, "status_code", 200))
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=16 * 1024):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > MAX_BODY:
+                    if status >= 400 or 300 <= status < 400:
+                        del buf[MAX_BODY:]
+                        break
+                    raise QingGatewayError("青听音乐网关响应超过大小上限")
+            raw = bytes(buf)
+        except QingGatewayError:
+            raise
+        except (TimeoutError, requests.exceptions.Timeout):
+            raise QingGatewayError("网关请求超时") from None
+        except (requests.exceptions.SSLError, ssl.SSLError) as error:
+            raise QingGatewayError("无法连接青听音乐网关（%s）" % type(error).__name__) from None
+        except (requests.exceptions.RequestException, OSError) as error:
+            err_lower = str(error).lower()
+            if "timed out" in err_lower or "timeout" in err_lower:
+                raise QingGatewayError("网关请求超时") from None
+            raise QingGatewayError("无法连接青听音乐网关（%s）" % type(error).__name__) from None
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        if status >= 300:
+            value = _json(raw)
+            return status, (value if isinstance(value, dict) else {})
+        self._remaining(deadline, cancel)
+        value = _json(raw)
+        if value is None:
+            raise QingGatewayError("青听音乐网关返回的数据无法解析")
+        return status, value
 
     def _refresh_ticket(self, *, cancel, deadline):
         if self.is_circuit_open():
@@ -1079,7 +1326,10 @@ __all__ = [
     "DEFAULT_UNMEASURED_EWMA_MS",
     "EWMA_ALPHA",
     "FAST_TIMEOUT_S",
+    "GATEWAY_POOL_CONNECTIONS",
+    "GATEWAY_POOL_MAXSIZE",
     "GatewayNodeHealth",
+    "KUWO_SYCDN_SUFFIX",
     "LEVELS",
     "MASTER_LEVELS",
     "PRIMARY_BASE",
@@ -1089,7 +1339,13 @@ __all__ = [
     "SOFT_BREAKER_COOLDOWN_S",
     "SOURCES",
     "SUPPORTED_LEVELS",
+    "build_gateway_session",
+    "guard_kuwo_sycdn_url",
     "is_gateway_tripped",
+    "is_kuwo_sycdn_host",
+    "is_kuwo_sycdn_san_error",
+    "is_tls_san_mismatch_error",
+    "kuwo_sycdn_http_fallback_url",
     "normalize_gateway_metadata",
     "reset_gateway_circuit_breaker",
     "shared_gateway",

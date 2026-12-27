@@ -24,6 +24,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import ssl
 import struct
 import tempfile
 import threading
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit
 import uuid
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .free_music_hub import (
     FreeMusicHub,
@@ -41,9 +43,20 @@ from .free_music_hub import (
     ResolvedStream,
     _is_playlist_input,
 )
+from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from . import music_artwork
+from . import music_lyrics
+from .qing_gateway import (
+    is_kuwo_sycdn_host,
+    is_kuwo_sycdn_san_error,
+    is_tls_san_mismatch_error,
+    kuwo_sycdn_http_fallback_url,
+)
 
 _log = logging.getLogger("cozone.music_downloader")
+
+DOWNLOAD_POOL_CONNECTIONS: int = 96
+DOWNLOAD_POOL_MAXSIZE: int = 96
 
 # Pure single-source aggregate downloader.
 MUSIC_DOWNLOAD_SOURCES: tuple[tuple[str, str], ...] = (
@@ -1251,6 +1264,58 @@ class _AudioIntegrityError(RuntimeError):
         self.report = report
 
 
+class _KuwoSanMismatchError(RuntimeError):
+    """Raised when ``https://*.sycdn.kuwo.cn`` fails TLS SAN certificate verification."""
+
+    def __init__(self, url: str, fallback_url: str, original_error: BaseException) -> None:
+        super().__init__(
+            f"酷我 CDN 证书 SAN 不匹配（{urlsplit(url).hostname or 'sycdn.kuwo.cn'}）：{original_error}"
+        )
+        self.url = url
+        self.fallback_url = fallback_url
+        self.original_error = original_error
+
+
+def create_download_session(
+    proxy: str | None = None,
+    *,
+    pool_connections: int = DOWNLOAD_POOL_CONNECTIONS,
+    pool_maxsize: int = DOWNLOAD_POOL_MAXSIZE,
+) -> requests.Session:
+    """Create a TLS-verified ``requests.Session`` with a 96-slot ``HTTPAdapter`` pool.
+
+    Never disables SSL verification; mounts ``HTTPAdapter(pool_connections=96, pool_maxsize=96)``
+    on both ``https://`` and ``http://`` so concurrent music downloads share high-throughput pools.
+    """
+    sess = requests.Session()
+    sess.trust_env = False
+    clean_proxy = str(proxy or "").strip() or None
+    if clean_proxy:
+        sess.proxies = {"http": clean_proxy, "https": clean_proxy}
+    adapter = HTTPAdapter(
+        pool_connections=max(1, int(pool_connections)),
+        pool_maxsize=max(1, int(pool_maxsize)),
+    )
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
+
+
+def resolve_kuwo_san_fallback_url(url: str | None) -> str:
+    """Validate and return a safe HTTP fallback URL strictly for ``https://*.sycdn.kuwo.cn``.
+
+    Verifies the rewritten URL against :func:`validate_public_http_url` (``resolve_dns=False``)
+    and returns ``""`` for any non-``*.sycdn.kuwo.cn`` host, custom port, or invalid URL.
+    """
+    fallback = kuwo_sycdn_http_fallback_url(url)
+    if not fallback:
+        return ""
+    try:
+        return validate_public_http_url(fallback, resolve_dns=False)
+    except PublicHTTPURLError:
+        return ""
+
+
 def _stream_url_to_file(
     url: str,
     dest_path: Path,
@@ -1265,17 +1330,14 @@ def _stream_url_to_file(
     max_retries: int = 3,
     validator: Callable[[Path, int, str, bytes, int], None] | None = None,
     resolve_final_path: Callable[[str, bytes], Path] | None = None,
+    allow_kuwo_san_http_fallback: bool = True,
 ) -> tuple[int, str, bytes]:
-    """Stream *url* atomically to *dest_path* with HTTP Range resume, pre-commit validation & ENOSPC cleanup."""
+    """Stream *url* atomically to *dest_path* with HTTP Range resume, Kuwo SAN guard & ENOSPC cleanup."""
     _check_stopped(stop)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
     own_sess = http_session is None
-    sess = http_session if http_session is not None else requests.Session()
-    if own_sess:
-        sess.trust_env = False
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
+    sess = http_session if http_session is not None else create_download_session(proxy=proxy)
 
     base_headers = {
         "User-Agent": (
@@ -1287,6 +1349,8 @@ def _stream_url_to_file(
     if headers:
         base_headers.update({str(k): str(v) for k, v in headers.items() if k and v is not None})
 
+    active_url = url
+    san_fallback_used = False
     written = 0
     total = 0
     content_type = ""
@@ -1300,7 +1364,8 @@ def _stream_url_to_file(
     win_bytes = 0
 
     try:
-        for attempt in range(attempts):
+        attempt = 0
+        while attempt < attempts:
             _check_stopped(stop)
             req_headers = dict(base_headers)
             resume_offset = written if (written > 0 and part_path.exists()) else 0
@@ -1308,7 +1373,7 @@ def _stream_url_to_file(
                 req_headers["Range"] = f"bytes={resume_offset}-"
 
             try:
-                with sess.get(url, headers=req_headers, stream=True, timeout=timeout, allow_redirects=True) as resp:
+                with sess.get(active_url, headers=req_headers, stream=True, timeout=timeout, allow_redirects=True) as resp:
                     status = int(resp.status_code)
                     if status == 416 and total > 0 and written >= total:
                         break
@@ -1368,25 +1433,51 @@ def _stream_url_to_file(
                 # If server declared Content-Length and we stopped short, retry with Range
                 if total > 0 and written < total:
                     if attempt + 1 < attempts:
-                        time.sleep(0.45 * (attempt + 1))
+                        attempt += 1
+                        time.sleep(0.45 * attempt)
                         continue
                     raise RuntimeError(f"下载未完整（{written}/{total} 字节），疑似 CDN 截断")
                 last_exc = None
                 break
             except InterruptedError:
                 raise
+            except (requests.exceptions.SSLError, ssl.SSLError) as exc:
+                err_url = str(getattr(getattr(exc, "request", None), "url", None) or active_url)
+                if is_kuwo_sycdn_san_error(err_url, exc):
+                    fallback_http = resolve_kuwo_san_fallback_url(err_url)
+                    if allow_kuwo_san_http_fallback and fallback_http and not san_fallback_used:
+                        _log.warning(
+                            "Kuwo *.sycdn.kuwo.cn TLS SAN mismatch on %s; switching to safe HTTP fallback "
+                            "(TLS verification remains enabled)",
+                            urlsplit(err_url).hostname or "sycdn.kuwo.cn",
+                        )
+                        active_url = fallback_http
+                        san_fallback_used = True
+                        written = 0
+                        total = 0
+                        magic_head = b""
+                        try:
+                            if part_path.exists():
+                                part_path.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    raise _KuwoSanMismatchError(err_url, fallback_http, exc) from exc
+                raise RuntimeError(f"TLS 证书校验失败：{exc}") from exc
             except OSError as exc:
                 if exc.errno == errno.ENOSPC:
                     raise
                 last_exc = exc
-                if attempt + 1 >= attempts:
+                attempt += 1
+                if attempt >= attempts:
                     break
-                time.sleep(min(1.5, 0.5 * (attempt + 1)))
+                time.sleep(min(1.5, 0.5 * attempt))
             except requests.RequestException as exc:
                 last_exc = exc
-                if attempt + 1 >= attempts:
+                attempt += 1
+                if attempt >= attempts:
                     break
-                time.sleep(min(1.5, 0.5 * (attempt + 1)))
+                time.sleep(min(1.5, 0.5 * attempt))
 
         if last_exc is not None:
             raise RuntimeError(f"下载连接中断：{last_exc}") from last_exc
@@ -2271,21 +2362,73 @@ def search_music(
 # ---------------------------------------------------------------------------
 # Download API (Resilient Multi-Tier + Cross-Source Fallback + Tagging)
 # ---------------------------------------------------------------------------
-def _best_effort_fetch_lyrics(track: FreeMusicTrack, *, proxy: str | None = None, stop=None) -> str:
+def fetch_lyrics_lrc(
+    track: FreeMusicTrack,
+    *,
+    timeout: float = 2.5,
+    proxy: str | None = None,
+    stop=None,
+) -> str:
+    """Fetch normalized synced ``.lrc`` lyrics via ``music_lyrics`` with ``music_artwork`` fallback.
+
+    Pure metadata/lyrics fetcher (zero audio playback engine):
+    1. Uses inline ``track.lyrics_lrc`` / ``track.lyrics`` when already attached.
+    2. Skips vocal lyric lookups for pure-instrumental / acoustic reference tracks.
+    3. Queries :func:`cozone.core.music_lyrics.fetch_lyrics_for_track` (LRCLIB + NetEase/QQ
+       bilingual ``tlyric``/``trans`` + Meting + similarity guard + per-host circuit breakers).
+    4. Falls back to :func:`cozone.core.music_artwork.fetch_track_lrc` if needed.
+    Never raises; returns ``""`` when unavailable or stopped.
+    """
     if _is_stopped(stop):
         return ""
     inline = str(getattr(track, "lyrics_lrc", "") or getattr(track, "lyrics", "") or "").strip()
     if inline:
         return music_artwork.normalize_lrc_lyrics(inline)
+
+    title = str(getattr(track, "title", "") or "").strip()
+    artist = str(getattr(track, "artist", "") or "").strip()
+    album = str(getattr(track, "album", "") or "").strip()
+    source = str(getattr(track, "source", "") or "").strip()
+    rid = str(getattr(track, "rid", "") or "").strip()
+    duration_s = float(getattr(track, "duration_s", 0) or 0)
+
+    if music_lyrics.is_instrumental_track(title, artist, album):
+        return ""
+
+    try:
+        lines = music_lyrics.fetch_lyrics_for_track(
+            title=title,
+            artist=artist,
+            source=source,
+            rid=rid,
+            duration_s=duration_s,
+            album=album,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if lines:
+            formatted = music_lyrics.format_lrc_lines(lines)
+            normalized = music_artwork.normalize_lrc_lyrics(formatted)
+            if normalized:
+                return normalized
+    except Exception:  # noqa: BLE001
+        pass
+
+    if _is_stopped(stop):
+        return ""
     try:
         return music_artwork.fetch_track_lrc(
-            source=str(getattr(track, "source", "") or ""),
-            rid=str(getattr(track, "rid", "") or ""),
-            timeout=2.5,
+            source=source,
+            rid=rid,
+            timeout=timeout,
             proxy=proxy,
         )
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _best_effort_fetch_lyrics(track: FreeMusicTrack, *, proxy: str | None = None, stop=None) -> str:
+    return fetch_lyrics_lrc(track, timeout=2.5, proxy=proxy, stop=stop)
 
 
 def _is_truncated_vip_preview(track: FreeMusicTrack, actual_quality: str, written_bytes: int) -> bool:
@@ -2379,6 +2522,7 @@ def download_aggregated_track(
         active_hub = hub if hub is not None else FreeMusicHub(proxy=proxy)
         tier_attempts: list[str] = [req_q, *_FALLBACK_LADDER.get(req_q, ())]
         tried_urls: set[str] = set()
+        kuwo_san_http_fallbacks: list[tuple[FreeMusicTrack, ResolvedStream, str]] = []
         last_err = ""
         saved_path: Path | None = None
         saved_stream: ResolvedStream | None = None
@@ -2519,9 +2663,15 @@ def download_aggregated_track(
                         http_session=http_session,
                         validator=_validate_before_commit,
                         resolve_final_path=_resolve_commit_path,
+                        allow_kuwo_san_http_fallback=False,
                     )
                 except InterruptedError:
                     raise
+                except _KuwoSanMismatchError as exc:
+                    last_err = str(exc) or "酷我 CDN 证书 SAN 不匹配，正在切换验证线路"
+                    if exc.fallback_url and exc.fallback_url not in tried_urls:
+                        kuwo_san_http_fallbacks.append((cand_track, stream, exc.fallback_url))
+                    continue
                 except _AudioIntegrityError as exc:
                     last_err = str(exc) or "检测到 VIP 试听片段，正在切换完整音源"
                     continue
@@ -2572,6 +2722,128 @@ def download_aggregated_track(
                     except Exception:  # noqa: BLE001
                         pass
 
+        # Last-resort safe HTTP fallback strictly for *.sycdn.kuwo.cn SAN mismatches
+        # after all verified HTTPS tiers & cross-platform mirrors were exhausted (TLS verify stays ON).
+        if saved_path is None and not disk_full and kuwo_san_http_fallbacks and not _is_stopped(stop):
+            for fb_track, fb_stream, fb_url in kuwo_san_http_fallbacks:
+                _check_stopped(stop)
+                if fb_url in tried_urls:
+                    continue
+                tried_urls.add(fb_url)
+                fb_badge = sanitize_filename(
+                    fb_stream.badge_text or quality_short_badge(fb_stream.actual_quality),
+                    fallback="",
+                    max_len=24,
+                )
+                fb_init_ext = _infer_audio_extension(fb_stream.codec, fb_url)
+                fb_dest = render_music_output_path(
+                    base_dest_dir,
+                    track,
+                    fb_init_ext,
+                    naming_template=eff_template,
+                    track_number=eff_track_no,
+                    quality_badge=fb_badge,
+                    organize_by_artist=organize_by_artist,
+                    avoid_conflict=not skip_existing,
+                )
+                fb_actual_q = normalize_quality(fb_stream.actual_quality)
+                fb_reports: list[AudioIntegrityReport] = []
+                fb_committed: list[Path] = []
+
+                def _fb_validate(
+                    part_path: Path,
+                    _written: int,
+                    ctype: str,
+                    mhead: bytes,
+                    declared_total: int,
+                    _fb_stream: ResolvedStream = fb_stream,
+                    _fb_track: FreeMusicTrack = fb_track,
+                    _fb_url: str = fb_url,
+                    _fb_actual_q: str = fb_actual_q,
+                    _fb_reports: list[AudioIntegrityReport] = fb_reports,
+                ) -> None:
+                    real_ext = _infer_audio_extension(_fb_stream.codec, _fb_url, ctype, magic_head=mhead)
+                    report = verify_downloaded_audio_integrity(
+                        part_path,
+                        expected_duration_s=track.duration_s or _fb_track.duration_s,
+                        actual_quality=_fb_actual_q,
+                        expected_ext=real_ext,
+                        content_type=ctype,
+                        declared_content_length=declared_total,
+                    )
+                    if not report.ok:
+                        raise _AudioIntegrityError(report)
+                    _fb_reports.append(report)
+
+                def _fb_resolve_path(
+                    ctype: str,
+                    mhead: bytes,
+                    _fb_stream: ResolvedStream = fb_stream,
+                    _fb_url: str = fb_url,
+                    _fb_dest: Path = fb_dest,
+                    _fb_badge: str = fb_badge,
+                    _fb_committed: list[Path] = fb_committed,
+                ) -> Path:
+                    real_ext = _infer_audio_extension(_fb_stream.codec, _fb_url, ctype, magic_head=mhead)
+                    if real_ext and real_ext != _fb_dest.suffix.lstrip(".").lower():
+                        final_p = render_music_output_path(
+                            base_dest_dir,
+                            track,
+                            real_ext,
+                            naming_template=eff_template,
+                            track_number=eff_track_no,
+                            quality_badge=_fb_badge,
+                            organize_by_artist=organize_by_artist,
+                            avoid_conflict=not skip_existing,
+                        )
+                    else:
+                        final_p = _fb_dest
+                    _fb_committed.append(final_p)
+                    return final_p
+
+                _stage("检测到酷我 CDN 证书 SAN 不匹配，正在切换安全 HTTP 备用线路…")
+                try:
+                    written, _ct, _mh = _stream_url_to_file(
+                        fb_url,
+                        fb_dest,
+                        headers=dict(fb_stream.headers or {}),
+                        proxy=proxy,
+                        stop=stop,
+                        on_progress=on_progress,
+                        http_session=http_session,
+                        validator=_fb_validate,
+                        resolve_final_path=_fb_resolve_path,
+                        allow_kuwo_san_http_fallback=False,
+                    )
+                except InterruptedError:
+                    raise
+                except _AudioIntegrityError as exc:
+                    last_err = str(exc) or "检测到 VIP 试听片段"
+                    continue
+                except OSError as exc:
+                    if _is_enospc_error(exc):
+                        disk_full = True
+                        last_err = "磁盘空间不足（ENOSPC），已清理临时文件"
+                        break
+                    last_err = str(exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    if _is_enospc_error(exc):
+                        disk_full = True
+                        last_err = "磁盘空间不足（ENOSPC），已清理临时文件"
+                        break
+                    last_err = str(exc)
+                    continue
+
+                saved_path = fb_committed[-1] if fb_committed else fb_dest
+                saved_stream = fb_stream
+                saved_track = fb_track
+                saved_bytes = written
+                saved_ext = saved_path.suffix.lstrip(".").lower()
+                if fb_reports:
+                    saved_duration_s = fb_reports[-1].duration_s
+                break
+
         if saved_path is None or saved_stream is None:
             return MusicDownloadResult(
                 ok=False,
@@ -2589,6 +2861,8 @@ def download_aggregated_track(
         )
         if not eff_lyrics and fetch_lyrics and (embed_lyrics or lrc_sidecar) and not _is_stopped(stop):
             eff_lyrics = _best_effort_fetch_lyrics(saved_track, proxy=proxy, stop=stop)
+            if not eff_lyrics and saved_track.track_id != track.track_id and not _is_stopped(stop):
+                eff_lyrics = _best_effort_fetch_lyrics(track, proxy=proxy, stop=stop)
 
         tagged = False
         lyrics_embedded = False
@@ -2725,11 +2999,21 @@ class AggregateDownloadQueue:
         self._on_summary_update = on_summary_update
         self._lock = threading.RLock()
         self._records: dict[str, _QueueRecord] = {}
+        self._sessions: dict[str, requests.Session] = {}
         self._closed = False
         self._pool = ThreadPoolExecutor(
             max_workers=self._max_workers,
             thread_name_prefix="cozone-music-dl",
         )
+
+    def _get_http_session(self, proxy: str | None) -> requests.Session:
+        key = str(proxy or "").strip()
+        with self._lock:
+            sess = self._sessions.get(key)
+            if sess is None:
+                sess = create_download_session(proxy=key or None)
+                self._sessions[key] = sess
+            return sess
 
     @property
     def max_workers(self) -> int:
@@ -2931,6 +3215,7 @@ class AggregateDownloadQueue:
             on_progress=_on_progress,
             on_stage=_on_stage,
             hub=hub,
+            http_session=self._get_http_session(proxy),
             skip_existing=rec.skip_existing,
             organize_by_artist=rec.organize_by_artist,
             embed_metadata=rec.embed_metadata,
@@ -3073,11 +3358,18 @@ class AggregateDownloadQueue:
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
         self.cancel_all()
         try:
             self._pool.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
             pass
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 __all__ = [
@@ -3087,6 +3379,8 @@ __all__ = [
     "DEFAULT_CONCURRENT_DOWNLOADS",
     "DEFAULT_DOWNLOAD_QUALITY",
     "DEFAULT_NAMING_TEMPLATE",
+    "DOWNLOAD_POOL_CONNECTIONS",
+    "DOWNLOAD_POOL_MAXSIZE",
     "DownloadTaskSnapshot",
     "FULL_TRACK_MIN_EXPECTED_DURATION_S",
     "MAX_CONCURRENT_DOWNLOADS",
@@ -3097,14 +3391,19 @@ __all__ = [
     "MusicSearchResult",
     "QueueSummary",
     "VIP_PREVIEW_MAX_DURATION_S",
+    "create_download_session",
     "default_music_download_dir",
     "download_aggregated_track",
     "embed_audio_metadata",
     "embed_lyrics_and_tags",
+    "fetch_lyrics_lrc",
     "format_bytes",
     "format_duration",
     "format_speed",
+    "is_kuwo_sycdn_host",
+    "is_kuwo_sycdn_san_error",
     "is_playlist_or_album_query",
+    "is_tls_san_mismatch_error",
     "normalize_naming_template",
     "normalize_quality",
     "normalize_source",
@@ -3113,6 +3412,7 @@ __all__ = [
     "quality_short_badge",
     "read_embedded_tags",
     "render_music_output_path",
+    "resolve_kuwo_san_fallback_url",
     "sanitize_filename",
     "search_music",
     "verify_downloaded_audio_integrity",
