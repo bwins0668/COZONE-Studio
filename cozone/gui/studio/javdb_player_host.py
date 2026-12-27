@@ -1,13 +1,15 @@
-"""Isolated CinemaPlayerWidget host for JavDB playback with evidence tracking and zero disk leakage."""
+"""Isolated CinemaPlayerWidget host for portal playback with evidence tracking and zero disk leakage."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
+import logging
 from pathlib import Path
 from typing import Callable
 import weakref
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPalette, QTransform
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute
+from ...core.db_diag import log_step
 from ...core.javdb_models import (
     JavdbPageState,
     JavdbStreamCandidate,
@@ -31,6 +34,8 @@ from .cinema_player import CinemaPlayerWidget
 from .theme import studio_theme
 from .widgets import StatusBadge
 
+_log = logging.getLogger("cozone.javdb_player_host")
+
 _IDLE_COMPACT_TEXT = "尚未播放"
 _IDLE_THEATER_TITLE = "尚未播放"
 _COLLAPSED_MAX_HEIGHT = 44
@@ -40,6 +45,148 @@ _UI_PREF_VOLUME = f"{_UI_PREF_GROUP}/volume"
 _UI_PREF_MUTED = f"{_UI_PREF_GROUP}/muted"
 _UI_PREF_ASPECT = f"{_UI_PREF_GROUP}/aspect_mode"
 _UI_PREF_RATE = f"{_UI_PREF_GROUP}/playback_rate"
+
+PORTAL_ASPECT_MODES: tuple[tuple[str, str], ...] = (
+    ("fit", "适应"),
+    ("fill", "铺满裁切"),
+    ("16:9", "16:9"),
+    ("4:3", "4:3"),
+    ("21:9", "21:9"),
+)
+_FIXED_ASPECT_RATIOS: dict[str, float] = {
+    "16:9": 16.0 / 9.0,
+    "4:3": 4.0 / 3.0,
+    "21:9": 21.0 / 9.0,
+}
+
+
+def compute_portal_viewport_rect(
+    container_w: int,
+    container_h: int,
+    mode: str,
+    source_aspect: float = 16.0 / 9.0,
+) -> QRect:
+    """Compute exact child QVideoWidget geometry inside a zero-reparent viewport for all 5 modes."""
+    try:
+        from .video_viewport import compute_viewport_child_rect
+
+        return compute_viewport_child_rect(container_w, container_h, mode, source_aspect=source_aspect)
+    except ImportError:
+        pass
+    w = max(1, int(container_w))
+    h = max(1, int(container_h))
+    norm = str(mode or "fit").strip()
+    if norm in _FIXED_ASPECT_RATIOS:
+        target = _FIXED_ASPECT_RATIOS[norm]
+        container_ar = w / float(h)
+        if container_ar > target:
+            box_h = h
+            box_w = max(1, min(w, int(round(h * target))))
+        else:
+            box_w = w
+            box_h = max(1, min(h, int(round(w / target))))
+        return QRect((w - box_w) // 2, (h - box_h) // 2, box_w, box_h)
+    return QRect(0, 0, w, h)
+
+
+def apply_frame_transform_to_image(
+    image: QImage,
+    *,
+    rotate_deg: int = 0,
+    mirror_h: bool = False,
+    mirror_v: bool = False,
+) -> QImage:
+    """Apply FrameTransform clockwise rotation and horizontal/vertical mirror onto a native QImage."""
+    if image is None or image.isNull():
+        return image
+    try:
+        from .video_viewport import apply_frame_transform_to_image as _vp_apply
+
+        return _vp_apply(image, rotate_deg=rotate_deg, mirror_h=mirror_h, mirror_v=mirror_v)
+    except ImportError:
+        pass
+    deg = int(rotate_deg or 0) % 360
+    if deg == 0 and not mirror_h and not mirror_v:
+        return image.copy()
+    xf = QTransform()
+    if deg:
+        xf = xf * QTransform().rotate(float(deg))
+    if mirror_h or mirror_v:
+        xf = xf * QTransform().scale(-1.0 if mirror_h else 1.0, -1.0 if mirror_v else 1.0)
+    return image.transformed(xf, Qt.SmoothTransformation)
+
+
+class _PortalVideoViewport(QWidget):
+    """Permanent black viewport container hosting QVideoWidget with zero reparenting across 5 aspect modes."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("portalVideoViewport")
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QPalette.Window, Qt.black)
+        self.setPalette(pal)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self._child: QWidget | None = None
+        self._aspect_mode: str = "fit"
+        self._source_aspect: float = 16.0 / 9.0
+
+    @property
+    def aspect_mode(self) -> str:
+        return self._aspect_mode
+
+    def video_widget(self) -> QWidget | None:
+        return self._child
+
+    def set_video_widget(self, widget: QWidget | None) -> None:
+        """Bind an already-parented child QVideoWidget without ever reparenting it."""
+        self._child = widget
+        if widget is not None:
+            widget.setMinimumSize(0, 0)
+            self._layout_child()
+
+    def set_aspect_mode(self, mode: str) -> str:
+        valid = {m for m, _lbl in PORTAL_ASPECT_MODES}
+        norm = str(mode or "fit").strip()
+        if norm not in valid:
+            norm = "fit"
+        self._aspect_mode = norm
+        self._layout_child()
+        return norm
+
+    def set_source_aspect(self, aspect: float) -> None:
+        try:
+            val = float(aspect)
+        except (TypeError, ValueError):
+            return
+        if 0.2 <= val <= 5.0:
+            self._source_aspect = val
+            self._layout_child()
+
+    def _layout_child(self) -> None:
+        child = self._child
+        if child is None:
+            return
+        w = max(1, self.width())
+        h = max(1, self.height())
+        rect = compute_portal_viewport_rect(w, h, self._aspect_mode, source_aspect=self._source_aspect)
+        try:
+            child.setMinimumSize(0, 0)
+            child.setGeometry(rect)
+            if hasattr(child, "setAspectRatioMode"):
+                if self._aspect_mode == "fill":
+                    child.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+                elif self._aspect_mode in _FIXED_ASPECT_RATIOS:
+                    child.setAspectRatioMode(Qt.IgnoreAspectRatio)
+                else:
+                    child.setAspectRatioMode(Qt.KeepAspectRatio)
+        except RuntimeError as exc:
+            log_step("player", "viewport_layout", False, type(exc).__name__)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._layout_child()
 
 
 def _ui_state_path() -> Path:
@@ -131,6 +278,8 @@ class _IsolatedHostAdapter:
 class _IsolatedCinemaPlayer(CinemaPlayerWidget):
     """Isolated CinemaPlayerWidget persisting only benign numeric/enum UI prefs in ui_state.ini."""
 
+    _ASPECTS: tuple[tuple[str, str], ...] = PORTAL_ASPECT_MODES
+
     def __init__(
         self,
         host_obj: _IsolatedHostAdapter,
@@ -143,9 +292,18 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
         self._standalone = bool(standalone)
         self._loading_ui_prefs = True
         self._last_saved_ui_prefs: tuple[int, bool, str, float] | None = None
+        self._has_queue_next: bool = False
+        self._privacy_screenshot_handler: Callable[[], bool] | None = None
+        self._audio_offset_ms: int = 0
+        self._portal_viewport: QWidget | None = None
         super().__init__(host_obj, parent, live_mode=False)
         self._prefs_dir = None
         self._auto_next = False
+        self._setup_portal_viewport()
+        self._audio_offset_timer = QTimer(self)
+        self._audio_offset_timer.setSingleShot(True)
+        self._audio_offset_timer.setInterval(350)
+        self._audio_offset_timer.timeout.connect(self._apply_audio_offset_debounced)
         self._ui_prefs_sync_timer = QTimer(self)
         self._ui_prefs_sync_timer.setSingleShot(True)
         self._ui_prefs_sync_timer.setInterval(400)
@@ -155,6 +313,237 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
         finally:
             self._loading_ui_prefs = False
         self._last_saved_ui_prefs = self._current_ui_prefs()
+
+    def _setup_portal_viewport(self) -> None:
+        """Install permanent black viewport container when base CinemaPlayerWidget lacks 5-mode viewport."""
+        if len(CinemaPlayerWidget._ASPECTS) >= 5 or getattr(self, "_video_viewport", None) is not None:
+            return
+        viewport_cls = _PortalVideoViewport
+        try:
+            from .video_viewport import VideoViewportContainer
+
+            if callable(getattr(VideoViewportContainer, "set_video_widget", None)):
+                viewport_cls = VideoViewportContainer
+        except ImportError:
+            pass
+        vp = viewport_cls(self._stage_stack)
+        vp.setMinimumHeight(200 if self._standalone else 340)
+        vp.setMouseTracking(True)
+        vp.setAttribute(Qt.WA_Hover, True)
+        vp.installEventFilter(self)
+        self._stage_stack.addWidget(vp)
+        self._portal_viewport = vp
+        orig_set_cur = self._stage_stack.setCurrentWidget
+
+        def _redirect_current(widget: QWidget) -> None:
+            if (
+                widget is self._video_widget
+                and self._portal_viewport is not None
+                and self._stage_stack.indexOf(widget) < 0
+            ):
+                orig_set_cur(self._portal_viewport)
+                return
+            orig_set_cur(widget)
+
+        self._stage_stack.setCurrentWidget = _redirect_current  # type: ignore[method-assign]
+
+    def set_queue_next_available(self, available: bool) -> None:
+        """Keep next_ep_btn visibility synchronized with queue state in windowed and fullscreen modes."""
+        self._has_queue_next = bool(available)
+        self.next_ep_btn.setVisible(self._has_queue_next and not self._live_mode and not self._hides("episodes"))
+
+    def _apply_hidden_actions(self) -> None:
+        super()._apply_hidden_actions()
+        self.widescreen_btn.hide()
+        self.next_ep_btn.setVisible(self._has_queue_next and not self._live_mode and not self._hides("episodes"))
+
+    def aspect_mode(self) -> str:
+        return self._ASPECTS[self._aspect_idx][0]
+
+    def aspect_label(self) -> str:
+        return self._ASPECTS[self._aspect_idx][1]
+
+    def set_aspect_mode(self, mode: str, *, announce: bool = True) -> str:
+        want = str(mode or "fit").strip()
+        target_idx = 0
+        for idx, (m, _lbl) in enumerate(self._ASPECTS):
+            if m == want:
+                target_idx = idx
+                break
+        if announce:
+            self._set_aspect_idx(target_idx)
+        else:
+            self._aspect_idx = target_idx
+            self._apply_aspect_mode()
+            self._emit_prefs()
+        return self.aspect_mode()
+
+    def cycle_aspect_mode(self) -> str:
+        self._cycle_aspect()
+        return self.aspect_mode()
+
+    def _apply_aspect_mode(self) -> None:
+        if len(CinemaPlayerWidget._ASPECTS) >= 5 and self._portal_viewport is None:
+            super()._apply_aspect_mode()
+            return
+        mode, _label = self._ASPECTS[self._aspect_idx]
+        if self._portal_viewport is not None and hasattr(self._portal_viewport, "set_aspect_mode"):
+            self._portal_viewport.set_aspect_mode(mode)
+            return
+        if self._video_widget is None:
+            return
+        try:
+            if mode == "fill":
+                self._video_widget.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+            elif mode in _FIXED_ASPECT_RATIOS:
+                self._video_widget.setAspectRatioMode(Qt.IgnoreAspectRatio)
+            else:
+                self._video_widget.setAspectRatioMode(Qt.KeepAspectRatio)
+        except (AttributeError, RuntimeError) as exc:
+            log_step("player", "aspect_apply", False, type(exc).__name__)
+
+    def reset_subtitle_offset(self) -> int:
+        if hasattr(CinemaPlayerWidget, "reset_subtitle_offset"):
+            return int(super().reset_subtitle_offset())
+        self._sub_offset_ms = 0
+        if self._sub_track is not None:
+            self._sub_track.offset_ms = 0
+            self._update_subtitle_overlay(self.current_position_ms())
+        self.show_osd("字幕偏移：+0.0s")
+        return 0
+
+    def audio_offset_ms(self) -> int:
+        if hasattr(CinemaPlayerWidget, "audio_offset_ms"):
+            return int(super().audio_offset_ms())
+        return int(self._audio_offset_ms)
+
+    def adjust_audio_offset(self, delta_ms: int) -> int:
+        if hasattr(CinemaPlayerWidget, "adjust_audio_offset"):
+            return int(super().adjust_audio_offset(delta_ms))
+        self._audio_offset_ms = max(-10_000, min(10_000, int(self._audio_offset_ms) + int(delta_ms)))
+        self.show_osd(f"音频偏移：{self._audio_offset_ms / 1000.0:+.1f}s")
+        if not self._shut:
+            self._audio_offset_timer.start(350)
+        return self._audio_offset_ms
+
+    def reset_audio_offset(self) -> int:
+        if hasattr(CinemaPlayerWidget, "reset_audio_offset"):
+            return int(super().reset_audio_offset())
+        was_nonzero = int(self._audio_offset_ms) != 0
+        self._audio_offset_ms = 0
+        self.show_osd("音频偏移：+0.0s")
+        if was_nonzero and not self._shut:
+            self._audio_offset_timer.start(350)
+        return 0
+
+    def _apply_audio_offset_debounced(self) -> None:
+        if self._shut or self._mp is None:
+            return
+        raw_url = str(getattr(self, "_cur_raw_url", "") or "").strip()
+        if not raw_url:
+            return
+        reg_remux = getattr(self._proxy, "register_remux_stream", None)
+        if not callable(reg_remux):
+            return
+        try:
+            params = inspect.signature(reg_remux).parameters
+        except (TypeError, ValueError):
+            return
+        if "audio_offset_ms" not in params:
+            return
+        pos_ms = self.current_position_ms()
+        try:
+            proxy_url = reg_remux(
+                raw_url,
+                headers=self._cur_headers,
+                audio_offset_ms=int(self._audio_offset_ms),
+                start_sec=max(0.0, pos_ms / 1000.0),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            log_step("player", "audio_offset_remux", False, type(exc).__name__)
+            return
+        if proxy_url and hasattr(self._mp, "setSource"):
+            from PySide6.QtCore import QUrl
+
+            try:
+                self._cur_proxy_url = str(proxy_url)
+                self._mp.setSource(QUrl(self._cur_proxy_url))
+                self._mp.play()
+            except (AttributeError, RuntimeError) as exc:
+                log_step("player", "audio_offset_play", False, type(exc).__name__)
+
+    def grab_native_frame_image(self, *, rotate_deg: int = 0, mirror_h: bool = False) -> QImage | None:
+        """Capture clean native video frame via videoSink().videoFrame().toImage() with FrameTransform."""
+        img: QImage | None = None
+        mp = getattr(self, "_mp", None)
+        if mp is not None and hasattr(mp, "videoSink"):
+            try:
+                sink = mp.videoSink()
+                if sink is not None and hasattr(sink, "videoFrame"):
+                    vf = sink.videoFrame()
+                    if vf is not None and (not hasattr(vf, "isValid") or vf.isValid()):
+                        cand = vf.toImage()
+                        if isinstance(cand, QImage) and not cand.isNull():
+                            img = cand
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "native_frame_sink", False, type(exc).__name__)
+        if img is None and self._video_widget is not None and hasattr(self._video_widget, "videoSink"):
+            try:
+                vw_sink = self._video_widget.videoSink()
+                if vw_sink is not None and hasattr(vw_sink, "videoFrame"):
+                    vf = vw_sink.videoFrame()
+                    if vf is not None and (not hasattr(vf, "isValid") or vf.isValid()):
+                        cand = vf.toImage()
+                        if isinstance(cand, QImage) and not cand.isNull():
+                            img = cand
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "native_frame_vw_sink", False, type(exc).__name__)
+        if img is None and self._video_widget is not None:
+            try:
+                pix = self._video_widget.grab()
+                if not pix.isNull():
+                    cand = pix.toImage()
+                    if not cand.isNull():
+                        img = cand
+            except (AttributeError, RuntimeError) as exc:
+                log_step("player", "native_frame_grab", False, type(exc).__name__)
+        if img is None or img.isNull():
+            return None
+        return apply_frame_transform_to_image(img, rotate_deg=rotate_deg, mirror_h=mirror_h)
+
+    def capture_screenshot(self) -> str:
+        """Privacy screenshot: native frame + FrameTransform to clipboard ONLY, zero dialog & zero disk file."""
+        if self._shut:
+            return ""
+        if callable(self._privacy_screenshot_handler):
+            self._privacy_screenshot_handler()
+            return ""
+        rot = int(getattr(self._frame_transform, "rotation", 0) or 0)
+        mir = bool(getattr(self._frame_transform, "mirrored", False))
+        img = self.grab_native_frame_image(rotate_deg=rot, mirror_h=mir)
+        if img is None or img.isNull():
+            self.show_osd("截图失败：画面尚未就绪")
+            return ""
+        cb = QGuiApplication.clipboard()
+        if cb is None:
+            self.show_osd("剪贴板不可用")
+            return ""
+        cb.setImage(img)
+        self.show_osd("已复制截图到剪贴板", duration_ms=1600)
+        return ""
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if self._portal_viewport is not None and obj is self._portal_viewport:
+            etype = ev.type()
+            if etype in (
+                QEvent.MouseMove,
+                QEvent.Wheel,
+                QEvent.MouseButtonPress,
+                QEvent.MouseButtonRelease,
+                QEvent.MouseButtonDblClick,
+            ):
+                return super().eventFilter(self._stage_stack, ev)
+        return super().eventFilter(obj, ev)
 
     def _load_toggle_prefs(self) -> None:
         return None
@@ -217,8 +606,8 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
                 except (TypeError, ValueError):
                     pass
             self._refresh_icons()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            log_step("player", "ui_prefs_load", False, type(exc).__name__)
 
     def _save_ui_prefs(self) -> None:
         if self._loading_ui_prefs:
@@ -241,8 +630,8 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
             st.setValue(_UI_PREF_RATE, f"{float(rate):g}")
             st.sync()
             self._last_saved_ui_prefs = (int(vol), bool(muted), str(aspect), float(rate))
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            log_step("player", "ui_prefs_save", False, type(exc).__name__)
 
     def _emit_prefs(self) -> None:
         super()._emit_prefs()
@@ -263,23 +652,86 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
         self.flush_ui_prefs(only_if_pending=True)
         super().closeEvent(event)
 
+    def stop_playback(self) -> None:
+        if hasattr(self, "_audio_offset_timer"):
+            self._audio_offset_timer.stop()
+        self._audio_offset_ms = 0
+        super().stop_playback()
+
     def shutdown(self) -> None:
+        if hasattr(self, "_audio_offset_timer"):
+            self._audio_offset_timer.stop()
+        self._audio_offset_ms = 0
         self.flush_ui_prefs()
         super().shutdown()
 
     def _ensure_player(self):
-        mp = super()._ensure_player()
+        if self._mp is None and self._portal_viewport is not None:
+            from ..audio_routing import follow_default_audio_output
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is None:
+                return None
+            QMediaPlayer, QAudioOutput = mm
+            try:
+                mp = QMediaPlayer(self)
+                ao = QAudioOutput(self)
+                ao.setVolume(self.vol_slider.value() / 100.0)
+                mp.setAudioOutput(ao)
+                follow_default_audio_output(ao, player=mp)
+                mp.positionChanged.connect(self._on_pos)
+                mp.durationChanged.connect(self._on_dur)
+                mp.playbackStateChanged.connect(self._on_state)
+                mp.mediaStatusChanged.connect(self._on_media_status)
+                mp.errorOccurred.connect(self._on_error)
+                if hasattr(mp, "seekableChanged"):
+                    mp.seekableChanged.connect(self._on_seekable_changed)
+                if hasattr(mp, "bufferProgressChanged"):
+                    mp.bufferProgressChanged.connect(self._on_buffer_progress)
+                if hasattr(mp, "metaDataChanged"):
+                    mp.metaDataChanged.connect(self._refresh_media_info)
+                if hasattr(mp, "tracksChanged"):
+                    mp.tracksChanged.connect(self._on_tracks_changed)
+                self._mp = mp
+                self._audio_out = ao
+                try:
+                    from PySide6.QtMultimediaWidgets import QVideoWidget
+
+                    vw = QVideoWidget(self._portal_viewport)
+                    vw.setMinimumSize(0, 0)
+                    vw.setMouseTracking(True)
+                    vw.setFocusPolicy(Qt.ClickFocus)
+                    vw.setAspectRatioMode(Qt.KeepAspectRatio)
+                    vw.installEventFilter(self)
+                    self._video_widget = vw
+                    self._portal_viewport.set_video_widget(vw)
+                    mp.setVideoOutput(vw)
+                    self._apply_aspect_mode()
+                    if hasattr(self, "_scrub_bubble"):
+                        self._scrub_bubble.raise_()
+                except (ImportError, OSError, RuntimeError) as exc:
+                    log_step("player", "video_widget_init", False, type(exc).__name__)
+                    self._video_widget = None
+            except (ImportError, OSError, RuntimeError) as exc:
+                _log.warning("Failed to initialize isolated QMediaPlayer: %s", exc)
+                self._mp = None
+                self._audio_out = None
+                return None
+        else:
+            mp = super()._ensure_player()
+        mp = self._mp
         if self._audio_out is not None:
             try:
                 self._audio_out.setVolume(max(0.0, min(1.0, self.vol_slider.value() / 100.0)))
                 self._audio_out.setMuted(bool(self.mute_btn.isChecked()))
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "audio_init", False, type(exc).__name__)
         if mp is not None and hasattr(mp, "setPlaybackRate"):
             try:
                 mp.setPlaybackRate(self._RATES[self._rate_idx])
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "rate_init", False, type(exc).__name__)
         self._apply_aspect_mode()
         if mp is not None and callable(self._on_media_player_ready):
             self._on_media_player_ready(mp)
@@ -288,12 +740,14 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
     def set_fullscreen_state(self, active: bool) -> None:
         super().set_fullscreen_state(active)
         self.widescreen_btn.hide()
-        self.next_ep_btn.hide()
+        self.next_ep_btn.setVisible(self._has_queue_next and not self._live_mode and not self._hides("episodes"))
         if not self._is_fullscreen:
             self.fs_drawer_btn.hide()
-            self._top_bar.hide()
+            if not getattr(self, "_show_tech_hud", False):
+                self._top_bar.hide()
             margin = 0 if self._standalone else 6
             self._root_lay.setContentsMargins(margin, margin, margin, margin)
+        self._apply_aspect_mode()
 
 
 class JavdbPlayerHost(QFrame):
@@ -535,8 +989,8 @@ class JavdbPlayerHost(QFrame):
             if getattr(self.player, "is_fullscreen", False):
                 try:
                     self.player.exit_fullscreen()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    log_step("player", "collapse_exit_fs", False, type(exc).__name__)
             self._theater_container.hide()
             self._compact_bar.show()
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -578,8 +1032,9 @@ class JavdbPlayerHost(QFrame):
 
     def _apply_player_frame_style(self) -> None:
         if self._in_fullscreen:
+            fs_bg = studio_theme.token("bg")
             self._player_frame.setStyleSheet(
-                "QFrame#javdbPlayerFrame { background: #000000; border: none; border-radius: 0px; }"
+                f"QFrame#javdbPlayerFrame {{ background: {fs_bg}; border: none; border-radius: 0px; }}"
                 "QFrame#javdbPlayerFrame > QFrame#studioSurfaceCard { background: transparent; border: none; }"
             )
             return
@@ -609,7 +1064,7 @@ class JavdbPlayerHost(QFrame):
         muted = studio_theme.token("muted")
         err = studio_theme.token("err")
         err_bg = studio_theme.token("err_bg")
-        stop_hover_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+        stop_hover_fg = studio_theme.token("accent_fg")
 
         self._compact_icon_lbl.setPixmap(studio_theme.icon("film", "muted", 15).pixmap(QSize(15, 15)))
         self._theater_icon_lbl.setPixmap(studio_theme.icon("film", "muted", 14).pixmap(QSize(14, 14)))
@@ -781,7 +1236,7 @@ class JavdbPlayerHost(QFrame):
             effective_route = PlayRoute(
                 name="官方预告片（非正片）" if effective_preview else "官方在线正片",
                 source_id="javdb_preview" if effective_preview else "javdb_full",
-                source_name="JavDB 预告" if effective_preview else "JavDB",
+                source_name="在线预告" if effective_preview else "在线正片",
                 episodes=(play_ep,),
                 is_direct_stream=True,
                 quality=quality,
@@ -869,26 +1324,53 @@ class JavdbPlayerHost(QFrame):
         self._last_error = last_error
         return True
 
+    def prewarm_next_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        episode_name: str = "",
+    ) -> str:
+        """Background-prewarm the next queued stream URL inside the isolated local proxy."""
+        clean_url = str(url or "").strip()
+        if not clean_url or self._shut:
+            return ""
+        prewarm_fn = getattr(self.player, "prewarm_next_episode", None)
+        if callable(prewarm_fn):
+            try:
+                return str(
+                    prewarm_fn(
+                        clean_url,
+                        headers=dict(headers) if headers else None,
+                        background=True,
+                        episode_name=str(episode_name or ""),
+                    )
+                    or ""
+                )
+            except (AttributeError, OSError, RuntimeError, TypeError) as exc:
+                log_step("player", "prewarm_next", False, type(exc).__name__)
+        return ""
+
     def flush_ui_prefs(self, *, only_if_pending: bool = False) -> None:
         """Flush any debounced UI preference writes to ui_state.ini synchronously."""
         flush_fn = getattr(self.player, "flush_ui_prefs", None)
         if callable(flush_fn):
             try:
                 flush_fn(only_if_pending=only_if_pending)
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError) as exc:
+                log_step("player", "flush_ui_prefs", False, type(exc).__name__)
 
     def stop_playback(self) -> None:
         """Stop active playback and local HLS proxy cleanly without mutating global app state."""
         self.flush_ui_prefs(only_if_pending=True)
         try:
             self.player.stop_playback()
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            log_step("player", "stop_player", False, type(exc).__name__)
         try:
             self.player._proxy.stop()
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError) as exc:
+            log_step("player", "stop_proxy", False, type(exc).__name__)
         self._started = False
         self._current_title = ""
         self._is_preview = False
@@ -921,12 +1403,12 @@ class JavdbPlayerHost(QFrame):
         self._detach_media_player_hooks()
         try:
             self.player.shutdown()
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            log_step("player", "shutdown_player", False, type(exc).__name__)
         try:
             self.player._proxy.stop()
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError) as exc:
+            log_step("player", "shutdown_proxy", False, type(exc).__name__)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
@@ -939,8 +1421,12 @@ class JavdbPlayerHost(QFrame):
     def _attach_media_player_hooks(self, mp: object | None) -> None:
         if mp is None:
             return
-        if self._standalone and self.player._video_widget is not None:
-            self.player._video_widget.setMinimumHeight(200)
+        if self._standalone:
+            vp = getattr(self.player, "_portal_viewport", None) or getattr(self.player, "_video_viewport", None)
+            if vp is not None:
+                vp.setMinimumHeight(200)
+            elif self.player._video_widget is not None:
+                self.player._video_widget.setMinimumHeight(200)
         if mp is not self._hooked_mp:
             self._detach_media_player_hooks()
             try:
@@ -1043,8 +1529,8 @@ class JavdbPlayerHost(QFrame):
             try:
                 if hasattr(self.player._mp, "hasVideo") and self.player._mp.hasVideo():
                     self._first_frame_observed = True
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError) as exc:
+                log_step("player", "has_video_pos", False, type(exc).__name__)
         self._maybe_emit_verified()
 
     def _on_mp_duration_changed(self, dur_ms: int) -> None:
@@ -1060,8 +1546,8 @@ class JavdbPlayerHost(QFrame):
                 try:
                     if hasattr(self.player._mp, "hasVideo") and self.player._mp.hasVideo():
                         self._first_frame_observed = True
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as exc:
+                    log_step("player", "has_video_state", False, type(exc).__name__)
             self._maybe_emit_verified()
         elif self._started and not self._last_error:
             state_name = str(getattr(state, "name", state) or "").lower()

@@ -14,8 +14,8 @@ import re
 import time
 import weakref
 
-from PySide6.QtCore import QByteArray, QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -39,7 +39,7 @@ from ...core.cinema_models import CinemaItem
 from ...core.db_diag import log_step
 from ...core.javdb_models import JavdbPageState, JavdbStreamCandidate
 from .cinema_player import _SEEK_STEP_MS as _CINEMA_SEEK_STEP_MS
-from .javdb_player_host import JavdbPlayerHost
+from .javdb_player_host import JavdbPlayerHost, apply_frame_transform_to_image
 try:
     from . import media_focus as media_focus_mod
     from .media_focus import claim_media_focus, release_media_focus
@@ -69,6 +69,8 @@ _BOOST_MIN_HOLD_S = 0.28
 _BOOST_OSD_DURATION_MS = 60_000
 _QUEUE_SYNC_CAP = 30
 _QUEUE_BATCH_SIZE = 24
+_QUEUE_PREWARM_RATIO = 0.85
+_QUEUE_PREWARM_TAIL_MS = 60_000
 _GEOMETRY_KEY = "db_player/geometry"
 _GEOMETRY_RECT_KEY = "db_player/geometry_rect"
 _ONTOP_KEY = "db_player/on_top"
@@ -121,9 +123,11 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Esc", "退出全屏"),
     ("Alt + P", "置顶小窗"),
     ("N / P", "队列下一部 / 上一部"),
-    ("S", "截图"),
+    ("S", "隐私截图（仅复制剪贴板）"),
+    ("A", "切换画面比例（5 模式）"),
     ("I", "技术信息"),
-    ("[ / ]", "字幕提前 / 延后 0.5 秒"),
+    ("[ / ] / \\", "字幕 ±0.1s / Shift ±0.5s / 重置"),
+    ("Ctrl + [ / ] / \\", "音频偏移 ±0.1s / 重置"),
     ("Ctrl + L", "AB 循环：设 A → 设 B → 清除"),
     ("B / Ctrl + B", "添加书签"),
     ("Ctrl + E", "切换面板"),
@@ -451,6 +455,7 @@ class JavdbPlayerWindow(QWidget):
     """The one standalone player window.  Owned by the workspace controller (call :meth:`shutdown`)."""
 
     resolve_requested = Signal(object)     # queue entry that needs its stream addresses
+    next_item_prewarm_requested = Signal(object)  # next queued entry for 85% background prewarm
     closed = Signal()
     send_magnet_requested = Signal(str)
     status_message = Signal(str)
@@ -481,6 +486,7 @@ class JavdbPlayerWindow(QWidget):
         self._queue_pos = -1
         self._queue_signature: tuple[tuple[tuple[str, str, str], ...], int] | None = None
         self._queue_render_gen = 0
+        self._prewarmed_next_pair: tuple[str, str] | None = None
         self._placed = False
         self._closing = False
         self._shut = False
@@ -490,6 +496,7 @@ class JavdbPlayerWindow(QWidget):
         self._wide = True
         self._hooked_mp: object | None = None
         self._filtered_video_widget: object | None = None
+        self._filtered_viewport: object | None = None
         self._advanced_gen = -1
         self._shot_confirmed = False
         self._pip: MiniPiPWindow | None = None
@@ -535,6 +542,7 @@ class JavdbPlayerWindow(QWidget):
         left = QWidget(self.splitter)
         left.setMouseTracking(True)
         left.setAttribute(Qt.WA_Hover, True)
+        self._left_pane = left
         ll = QVBoxLayout(left)
         ll.setContentsMargins(8, 6, 8, 6)
         ll.setSpacing(4)
@@ -617,6 +625,8 @@ class JavdbPlayerWindow(QWidget):
         ll.addWidget(self.host, 1)
         self.tool_row = QWidget(left)
         self.tool_row.setObjectName("dbPlayerTools")
+        self.tool_row.setAttribute(Qt.WA_StyledBackground, True)
+        self.tool_row.setProperty("floatingOverlay", False)
         self.tool_row.setMouseTracking(True)
         self.tool_row.setAttribute(Qt.WA_Hover, True)
         ll.addWidget(self.tool_row)
@@ -625,6 +635,7 @@ class JavdbPlayerWindow(QWidget):
         self.player.setMouseTracking(True)
         self.player.setAttribute(Qt.WA_Hover, True)
         self.player._stage_stack.setAttribute(Qt.WA_Hover, True)
+        self._left_pane.installEventFilter(self)
         self.player.installEventFilter(self)
         self.player._stage_stack.installEventFilter(self)
         self.player._ctrl_bar.installEventFilter(self)
@@ -695,6 +706,13 @@ class JavdbPlayerWindow(QWidget):
             btn.toggled.connect(lambda _c=False: self._refresh_tool_icons())
         self._flow.addWidget(btn)
         return btn
+
+    @staticmethod
+    def _repolish_widget(widget: QWidget) -> None:
+        st = widget.style()
+        if st is not None:
+            st.unpolish(widget)
+            st.polish(widget)
 
     @staticmethod
     def _repolish_btn(btn: QPushButton) -> None:
@@ -881,6 +899,7 @@ class JavdbPlayerWindow(QWidget):
             pl.toggle_mute = pl.mute_btn.toggle
         pl.screenshot_name_for = lambda: (movie_number(self._item) if self._item is not None else "")
         pl.screenshot_confirm = self._confirm_screenshot
+        pl._privacy_screenshot_handler = self.capture_privacy_screenshot
         pl.fs_drawer_btn.setText("面板")
         pl.fs_drawer_btn.setToolTip("切换面板")
         pl.fs_drawer_btn.hide()
@@ -928,6 +947,8 @@ class JavdbPlayerWindow(QWidget):
         pl.status_message.connect(self._on_status)
         pl.back_to_discover_requested.connect(self.close)
         pl.progress_snapshot.connect(self._on_progress)
+        if hasattr(pl, "prewarm_next_requested"):
+            pl.prewarm_next_requested.connect(self._on_player_prewarm_next_requested)
         pl.fullscreen_drawer_requested.connect(self._toggle_panel)
         pl.playback_generation_changed.connect(lambda _g: QTimer.singleShot(0, self, self._hook_media_player))
         host.fullscreen_toggled.connect(self._on_fullscreen)
@@ -1002,10 +1023,33 @@ class JavdbPlayerWindow(QWidget):
         muted_surface = ensure_wcag_fg(t("muted"), surface, min_ratio=4.5)
         text_menu = ensure_wcag_fg(t("text"), menu_bg, min_ratio=4.5)
 
+        overlay_base = studio_theme.color("bg" if studio_theme.is_dark else "card")
+        overlay_alpha = 228 if studio_theme.is_dark else 242
+        overlay_bd_col = studio_theme.color("border_strong")
+        overlay_bg_rgba = f"rgba({overlay_base.red()}, {overlay_base.green()}, {overlay_base.blue()}, {overlay_alpha})"
+        overlay_bd_rgba = f"rgba({overlay_bd_col.red()}, {overlay_bd_col.green()}, {overlay_bd_col.blue()}, 140)"
+        alpha_f = overlay_alpha / 255.0
+        worst_overlay_hex = QColor(
+            int(round(overlay_base.red() * alpha_f)),
+            int(round(overlay_base.green() * alpha_f)),
+            int(round(overlay_base.blue() * alpha_f)),
+        ).name()
+        overlay_btn_fg = ensure_wcag_fg(
+            t("muted" if studio_theme.is_dark else "text"),
+            worst_overlay_hex,
+            min_ratio=4.5,
+        )
+
         self.setStyleSheet(
             f"QWidget#dbPlayerWindow {{ background: {bg}; color: {text_bg}; }}"
             f"QWidget#dbPlayerTopStrip {{ background: transparent; }}"
             f"QWidget#dbPlayerTools {{ border-top: 1px solid {divider}; background: transparent; }}"
+            f'QWidget#dbPlayerTools[floatingOverlay="true"] {{'
+            f"  border-top: 1px solid {overlay_bd_rgba}; background: {overlay_bg_rgba};"
+            f"}}"
+            f'QWidget#dbPlayerTools[floatingOverlay="true"] QPushButton[chrome="tool"] {{'
+            f"  color: {overlay_btn_fg};"
+            f"}}"
             f"QLabel#dbPlayerCacheHint {{ color: {muted_bg}; background: transparent; padding: 0 6px; font-weight: 500; }}"
             f'QWidget#dbPlayerWindow QPushButton[chrome="tool"] {{'
             f"  background: transparent; color: {muted_bg}; border: none; border-radius: 6px;"
@@ -1101,6 +1145,8 @@ class JavdbPlayerWindow(QWidget):
         for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
             sec._sync()
         self._refresh_tool_icons()
+        if self._fullscreen:
+            self._position_fullscreen_tool_row()
 
     # ---------------------------------------------------------------- window state
     @staticmethod
@@ -1648,6 +1694,7 @@ class JavdbPlayerWindow(QWidget):
         self._save_progress()
         if _key(item) != _key(self._item):
             self.ab.clear()
+            self._prewarmed_next_pair = None
             self.set_context(item)
         self._item = item
         self._candidates = cands
@@ -1821,6 +1868,7 @@ class JavdbPlayerWindow(QWidget):
         current = self._candidates[self._cand_index].quality if self._candidates else ""
         self.quality_combo.setCurrentIndex(self.quality_combo.findData(current))
         self.quality_combo.setVisible(self.quality_combo.count() > 1)
+        self._sync_tool_row_geometry()
 
     def _on_line(self, row: int) -> None:
         self._switch(int(row))
@@ -1868,6 +1916,15 @@ class JavdbPlayerWindow(QWidget):
                 vw.setAttribute(Qt.WA_Hover, True)
                 vw.installEventFilter(self)
                 self._filtered_video_widget = vw
+            except RuntimeError:
+                pass
+        vp = getattr(self.player, "_portal_viewport", None) or getattr(self.player, "_video_viewport", None)
+        if vp is not None and vp is not self._filtered_viewport:
+            try:
+                vp.setMouseTracking(True)
+                vp.setAttribute(Qt.WA_Hover, True)
+                vp.installEventFilter(self)
+                self._filtered_viewport = vp
             except RuntimeError:
                 pass
         mp = self.player._mp
@@ -1955,8 +2012,6 @@ class JavdbPlayerWindow(QWidget):
                     self.tool_row.show()
                 self._sync_dock_ui()
                 return
-            if self.tool_row.isHidden():
-                self.tool_row.show()
             reveal_fn = getattr(self.player, "_reveal_fullscreen_chrome", None)
             if callable(reveal_fn):
                 reveal_fn()
@@ -1965,6 +2020,11 @@ class JavdbPlayerWindow(QWidget):
                     self.player._top_bar.show()
                 if self.player._ctrl_bar.isHidden():
                     self.player._ctrl_bar.show()
+            self._sync_queue_next_btn()
+            self._position_fullscreen_tool_row()
+            if self.tool_row.isHidden():
+                self.tool_row.show()
+            self.tool_row.raise_()
             fs_tmr = getattr(self.player, "_fs_hide_timer", None)
             if fs_tmr is not None:
                 try:
@@ -2056,6 +2116,9 @@ class JavdbPlayerWindow(QWidget):
         elif etype == QEvent.KeyRelease:
             if self._handle_player_shortcut_release(event):
                 return True
+        elif etype == QEvent.Resize and watched in (self._left_pane, self.host):
+            if self._fullscreen:
+                self._position_fullscreen_tool_row()
         elif etype == QEvent.FocusOut:
             if self._temp_boost_active or self._right_key_down:
                 self._end_temp_boost()
@@ -2111,6 +2174,8 @@ class JavdbPlayerWindow(QWidget):
         elif pos > 0:
             self._last_pos_ms = pos
         self.ab.on_position(ms)
+        if pos > 0 and self._pending_switch_seek_ms <= 0:
+            self._maybe_emit_next_item_prewarm(pos, self._current_duration_ms())
 
     def _on_media_status(self, status: object) -> None:
         status_name = str(getattr(status, "name", status) or "")
@@ -2126,6 +2191,8 @@ class JavdbPlayerWindow(QWidget):
             self._last_pos_ms = int(pos)
         if self._item is not None and not self._is_preview:
             self.resume.put(_key(self._item), pos, dur)
+            if int(pos or 0) > 0 and self._pending_switch_seek_ms <= 0:
+                self._maybe_emit_next_item_prewarm(int(pos), int(dur or 0))
 
     def _save_progress(self) -> None:
         if self._item is not None and not self._is_preview and self.player._mp is not None:
@@ -2278,6 +2345,70 @@ class JavdbPlayerWindow(QWidget):
     def has_queue_next(self) -> bool:
         return 0 <= self._queue_pos + 1 < len(self._queue)
 
+    def next_queue_item(self) -> CinemaItem | None:
+        """Return the next queued item when queue mode has a successor, else None."""
+        if not self.has_queue_next():
+            return None
+        return self._queue[self._queue_pos + 1]
+
+    def _current_duration_ms(self) -> int:
+        dur = max(0, int(getattr(self.player, "_dur_ms", 0) or 0))
+        if dur > 0:
+            return dur
+        mp = getattr(self.player, "_mp", None)
+        if mp is not None and hasattr(mp, "duration"):
+            try:
+                dur = max(0, int(mp.duration() or 0))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                dur = 0
+        if dur > 0:
+            return dur
+        return max(0, int(getattr(self.host, "_duration_ms", 0) or 0))
+
+    def _maybe_emit_next_item_prewarm(self, pos_ms: int, dur_ms: int = 0) -> bool:
+        """Emit ``next_item_prewarm_requested`` once per item at >=85% or <=60s remaining."""
+        if self._shut or self._closing or self._is_preview:
+            return False
+        if self._item is None or self.sleep.mode == "end":
+            return False
+        next_item = self.next_queue_item()
+        if next_item is None:
+            return False
+        pos = max(0, int(pos_ms or 0))
+        dur = max(0, int(dur_ms or 0)) or self._current_duration_ms()
+        if dur <= 0 or pos <= 0:
+            return False
+        if not (pos >= int(dur * _QUEUE_PREWARM_RATIO) or (dur - pos) <= _QUEUE_PREWARM_TAIL_MS):
+            return False
+        pair = (_key(self._item), _key(next_item))
+        if pair == self._prewarmed_next_pair:
+            return False
+        self._prewarmed_next_pair = pair
+        self.next_item_prewarm_requested.emit(next_item)
+        return True
+
+    def _on_player_prewarm_next_requested(self) -> None:
+        self._maybe_emit_next_item_prewarm(self.current_position_ms(), self._current_duration_ms())
+
+    def prewarm_next_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        episode_name: str = "",
+    ) -> str:
+        """Forward a resolved next-queue stream URL to the isolated proxy prewarm pool."""
+        return self.host.prewarm_next_stream(url, headers=headers, episode_name=episode_name)
+
+    def _sync_queue_next_btn(self) -> None:
+        has_next = self.has_queue_next()
+        self.player.next_ep_btn.setToolTip("队列下一部 (N)")
+        sync_fn = getattr(self.player, "set_queue_next_available", None)
+        if callable(sync_fn):
+            sync_fn(has_next)
+        else:
+            self.player.next_ep_btn.setVisible(has_next)
+
     def _step_queue(self, delta: int) -> bool:
         target = self._queue_pos + delta
         if not 0 <= target < len(self._queue):
@@ -2361,8 +2492,7 @@ class JavdbPlayerWindow(QWidget):
             tuple((_key(it), movie_number(it) or "未知编号", str(getattr(it, "title", "") or "")) for it in self._queue),
             int(self._queue_pos),
         )
-        self.player.next_ep_btn.setToolTip("队列下一部 (N)")
-        self.player.next_ep_btn.setVisible(self.has_queue_next())
+        self._sync_queue_next_btn()
         if sig == self._queue_signature:
             return
         self._queue_signature = sig
@@ -2513,7 +2643,7 @@ class JavdbPlayerWindow(QWidget):
         a, b = self.ab.points
         self.ab_btn.setText("AB" if a is None else (f"A {_fmt(a)}" if b is None else f"{_fmt(a)}–{_fmt(b)}"))
         self.ab_btn.setChecked(self.ab.state != "none")
-        self.tool_row.updateGeometry()
+        self._sync_tool_row_geometry()
 
     def _step(self, direction: int) -> None:
         pos = self.stepper.step(direction)
@@ -2536,7 +2666,7 @@ class JavdbPlayerWindow(QWidget):
         self._repolish_btn(self.rotate_btn)
         self.mirror_btn.setChecked(mirrored)
         self._refresh_tool_icons()
-        self.tool_row.updateGeometry()
+        self._sync_tool_row_geometry()
         self.host._attach_media_player_hooks(self.player._mp)
         if self._pip is not None and self._pip.is_active:
             self._pip.attach("javdb", self.player, _safe_window_title(self._item, "小窗"))
@@ -2553,7 +2683,7 @@ class JavdbPlayerWindow(QWidget):
         self.sleep_btn.setProperty("active", mode != "off")
         self._repolish_btn(self.sleep_btn)
         self._refresh_tool_icons()
-        self.tool_row.updateGeometry()
+        self._sync_tool_row_geometry()
 
     def _on_sleep_fired(self) -> None:
         # leave the signal of the timer / media player first
@@ -2584,6 +2714,120 @@ class JavdbPlayerWindow(QWidget):
         ans = QMessageBox.question(self, "保存截图", f"截图将保存到：\n{Path(path).parent}\n\n继续？本次打开期间不再询问。")
         self._shot_confirmed = ans == QMessageBox.StandardButton.Yes
         return self._shot_confirmed
+
+    def _active_frame_transform(self) -> tuple[int, bool]:
+        rot = int(getattr(self.transform, "rotation", 0) or 0)
+        mir = bool(getattr(self.transform, "mirrored", False))
+        p_xf = getattr(self.player, "_frame_transform", None)
+        if p_xf is not None and not rot and not mir:
+            rot = int(getattr(p_xf, "rotation", 0) or 0)
+            mir = bool(getattr(p_xf, "mirrored", False))
+        return rot, mir
+
+    def _grab_clean_native_frame(self) -> QImage | None:
+        mp = getattr(self.player, "_mp", None)
+        if mp is not None and hasattr(mp, "videoSink"):
+            try:
+                sink = mp.videoSink()
+                if sink is not None and hasattr(sink, "videoFrame"):
+                    vf = sink.videoFrame()
+                    if vf is not None and (not hasattr(vf, "isValid") or vf.isValid()):
+                        cand = vf.toImage()
+                        if isinstance(cand, QImage) and not cand.isNull():
+                            return cand
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "privacy_shot_mp_sink", False, type(exc).__name__)
+        xf_sink = getattr(self.transform, "_sink", None)
+        if xf_sink is not None and hasattr(xf_sink, "videoFrame"):
+            try:
+                vf = xf_sink.videoFrame()
+                if vf is not None and (not hasattr(vf, "isValid") or vf.isValid()):
+                    cand = vf.toImage()
+                    if isinstance(cand, QImage) and not cand.isNull():
+                        return cand
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                log_step("player", "privacy_shot_xf_sink", False, type(exc).__name__)
+        grab_fn = getattr(self.player, "grab_native_frame_image", None)
+        if callable(grab_fn):
+            return grab_fn(rotate_deg=0, mirror_h=False)
+        return None
+
+    def capture_privacy_screenshot(self) -> bool:
+        """Capture native frame with FrameTransform applied to clipboard ONLY (zero dialog, zero disk file)."""
+        if self._shut or self._closing:
+            return False
+        raw_img = self._grab_clean_native_frame()
+        if raw_img is None or raw_img.isNull():
+            msg = "截图失败：画面尚未就绪"
+            if self.player.isVisible():
+                self.player.show_osd(msg, duration_ms=1600)
+            else:
+                self.toast.flash(msg, 1600, level="info")
+            return False
+        rot, mir = self._active_frame_transform()
+        final_img = apply_frame_transform_to_image(raw_img, rotate_deg=rot, mirror_h=mir)
+        if final_img is None or final_img.isNull():
+            return False
+        cb = QGuiApplication.clipboard()
+        if cb is None:
+            return False
+        cb.setImage(final_img)
+        msg = "已复制截图到剪贴板"
+        if self.player.isVisible():
+            self.player.show_osd(msg, duration_ms=1600)
+        else:
+            self.toast.flash(msg, 1600, level="ok")
+        return True
+
+    def cycle_aspect_mode(self) -> str:
+        """Cycle through the 5 aspect modes (适应 / 铺满裁切 / 16:9 / 4:3 / 21:9) without reparenting."""
+        if self._shut or self._closing:
+            return "fit"
+        cycle_fn = getattr(self.player, "cycle_aspect_mode", None)
+        if callable(cycle_fn):
+            return str(cycle_fn() or "fit")
+        self.player._cycle_aspect()
+        return str(self.player._ASPECTS[self.player._aspect_idx][0])
+
+    def toggle_tech_hud(self) -> bool:
+        """Toggle technical playback info overlay (I key)."""
+        if self._shut or self._closing:
+            return False
+        self.player._toggle_tech_hud()
+        shown = bool(getattr(self.player, "_show_tech_hud", False))
+        if not self._fullscreen:
+            self.player._top_bar.setVisible(shown)
+        return shown
+
+    def adjust_subtitle_sync(self, delta_ms: int) -> int:
+        if self._shut or self._closing:
+            return 0
+        return int(self.player.adjust_subtitle_offset(int(delta_ms)))
+
+    def reset_subtitle_sync(self) -> int:
+        if self._shut or self._closing:
+            return 0
+        reset_fn = getattr(self.player, "reset_subtitle_offset", None)
+        if callable(reset_fn):
+            return int(reset_fn())
+        cur = int(getattr(self.player, "_sub_offset_ms", 0) or 0)
+        return int(self.player.adjust_subtitle_offset(-cur))
+
+    def adjust_audio_sync(self, delta_ms: int) -> int:
+        if self._shut or self._closing:
+            return 0
+        adj_fn = getattr(self.player, "adjust_audio_offset", None)
+        if callable(adj_fn):
+            return int(adj_fn(int(delta_ms)))
+        return 0
+
+    def reset_audio_sync(self) -> int:
+        if self._shut or self._closing:
+            return 0
+        reset_fn = getattr(self.player, "reset_audio_offset", None)
+        if callable(reset_fn):
+            return int(reset_fn())
+        return 0
 
     # ---------------------------------------------------------------- mini window
     def toggle_pip(self) -> None:
@@ -2635,6 +2879,63 @@ class JavdbPlayerWindow(QWidget):
             # the panel never pushes the player below its minimum: on narrow windows it takes what is left
             w = min(PANEL_WIDTH, max(self.panel.minimumWidth(), self.width() - 640))
             self.splitter.setSizes([max(1, self.width() - w), w])
+        if self._fullscreen:
+            self._position_fullscreen_tool_row()
+
+    def _sync_tool_row_geometry(self) -> None:
+        if self._shut:
+            return
+        if self._fullscreen:
+            self._position_fullscreen_tool_row()
+        else:
+            self.tool_row.updateGeometry()
+
+    def _detach_tool_row_for_fullscreen(self) -> None:
+        if self._left_lay.indexOf(self.tool_row) >= 0:
+            self._left_lay.removeWidget(self.tool_row)
+        self.tool_row.setProperty("floatingOverlay", True)
+        self._repolish_widget(self.tool_row)
+        self._flow.setContentsMargins(12, 4, 12, 4)
+        self._left_lay.setContentsMargins(0, 0, 0, 0)
+        self._left_lay.setSpacing(0)
+        self._left_lay.activate()
+        self._position_fullscreen_tool_row()
+
+    def _attach_tool_row_to_layout(self) -> None:
+        self.tool_row.setProperty("floatingOverlay", False)
+        self._repolish_widget(self.tool_row)
+        self._flow.setContentsMargins(0, 4, 0, 0)
+        self._left_lay.setContentsMargins(8, 6, 8, 6)
+        self._left_lay.setSpacing(4)
+        if self._left_lay.indexOf(self.tool_row) < 0:
+            self._left_lay.addWidget(self.tool_row)
+        self._left_lay.activate()
+
+    def _position_fullscreen_tool_row(self) -> None:
+        """Stack detached translucent tool_row directly above player._ctrl_bar with 0px stage jump."""
+        if self._shut or not self._fullscreen:
+            return
+        if self._left_lay.indexOf(self.tool_row) >= 0:
+            return
+        pos_fn = getattr(self.player, "_position_fullscreen_overlays", None)
+        if callable(pos_fn):
+            pos_fn()
+        host_rect = self.host.geometry()
+        if not host_rect.isValid() or host_rect.width() <= 0 or host_rect.height() <= 0:
+            host_rect = self._left_pane.rect()
+        w = max(1, host_rect.width())
+        flow_h = self._flow.heightForWidth(w) if self._flow.hasHeightForWidth() else self.tool_row.sizeHint().height()
+        tool_h = max(36, int(flow_h or 36))
+        ctrl_bar = self.player._ctrl_bar
+        ctrl_h = ctrl_bar.height()
+        if ctrl_h <= 0:
+            ctrl_h = max(62, ctrl_bar.sizeHint().height())
+        ctrl_top_y = ctrl_bar.mapTo(self._left_pane, QPoint(0, 0)).y()
+        if ctrl_top_y <= host_rect.top() or ctrl_top_y > host_rect.bottom() + 1:
+            ctrl_top_y = host_rect.top() + max(0, host_rect.height() - ctrl_h)
+        y = max(host_rect.top(), ctrl_top_y - tool_h)
+        self.tool_row.setGeometry(host_rect.left(), y, w, min(tool_h, max(1, host_rect.height())))
+        self.tool_row.raise_()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -2642,6 +2943,8 @@ class JavdbPlayerWindow(QWidget):
         if hasattr(self, "panel") and wide != self._wide:
             self._wide = wide
             self._sync_panel()
+        if getattr(self, "_fullscreen", False):
+            self._position_fullscreen_tool_row()
         if hasattr(self, "toast"):
             self.toast.place()
         if hasattr(self, "help_card") and self.help_card.isVisible():
@@ -2660,10 +2963,13 @@ class JavdbPlayerWindow(QWidget):
             except RuntimeError:
                 pass
         self._controls_auto_hidden = bool(entering)
-        self.tool_row.setVisible(not entering)
         self.player.fs_drawer_btn.setVisible(entering)
-        mx, my = (0, 0) if entering else (8, 6)
-        self._left_lay.setContentsMargins(mx, my, mx, my)
+        if entering:
+            self._detach_tool_row_for_fullscreen()
+            self.tool_row.hide()
+        else:
+            self._attach_tool_row_to_layout()
+            self.tool_row.show()
         if self.is_docked_in_portal:
             portal = self._docked_portal_ref()
             if portal is not None and hasattr(portal, "_set_docked_fullscreen"):
@@ -2681,10 +2987,12 @@ class JavdbPlayerWindow(QWidget):
                 self.showNormal()
                 if self._pre_fullscreen_geometry is not None and self._pre_fullscreen_geometry.isValid():
                     self._clamp_to_available_screen(self._pre_fullscreen_geometry)
-        self.player.next_ep_btn.setVisible(self.has_queue_next())
+        self._sync_queue_next_btn()
         self._sync_dock_ui()
         self._sync_panel()
-        if not entering:
+        if entering:
+            self._position_fullscreen_tool_row()
+        else:
             self._show_controls_chrome(restart_timer=False)
 
     def _handle_portal_media_key(self, event) -> bool:
@@ -2866,10 +3174,34 @@ class JavdbPlayerWindow(QWidget):
             Qt.Key_X,
             Qt.Key_C,
             Qt.Key_Z,
+            Qt.Key_S,
+            Qt.Key_A,
+            Qt.Key_I,
+            Qt.Key_N,
+            Qt.Key_P,
+            Qt.Key_BracketLeft,
+            Qt.Key_BracketRight,
+            Qt.Key_Backslash,
+            Qt.Key_BraceLeft,
+            Qt.Key_BraceRight,
         ):
             event.accept()
             return True
-        if mods == Qt.ShiftModifier and key in (Qt.Key_Left, Qt.Key_Right):
+        if mods == Qt.ShiftModifier and key in (
+            Qt.Key_Left,
+            Qt.Key_Right,
+            Qt.Key_BracketLeft,
+            Qt.Key_BracketRight,
+            Qt.Key_BraceLeft,
+            Qt.Key_BraceRight,
+        ):
+            event.accept()
+            return True
+        if mods == Qt.ControlModifier and key in (
+            Qt.Key_BracketLeft,
+            Qt.Key_BracketRight,
+            Qt.Key_Backslash,
+        ):
             event.accept()
             return True
         return False
@@ -2928,6 +3260,69 @@ class JavdbPlayerWindow(QWidget):
         if key == Qt.Key_Z and mods == Qt.NoModifier:
             if not event.isAutoRepeat():
                 self._reset_playback_rate()
+            event.accept()
+            return True
+        if key == Qt.Key_S and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.capture_privacy_screenshot()
+            event.accept()
+            return True
+        if key == Qt.Key_A and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.cycle_aspect_mode()
+            event.accept()
+            return True
+        if key == Qt.Key_I and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.toggle_tech_hud()
+            event.accept()
+            return True
+        if key == Qt.Key_N and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._step_queue(1)
+            event.accept()
+            return True
+        if key == Qt.Key_P and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._step_queue(-1)
+            event.accept()
+            return True
+        if key == Qt.Key_BracketLeft and mods == Qt.NoModifier:
+            self.adjust_subtitle_sync(-100)
+            event.accept()
+            return True
+        if key == Qt.Key_BracketRight and mods == Qt.NoModifier:
+            self.adjust_subtitle_sync(100)
+            event.accept()
+            return True
+        if (key == Qt.Key_BracketLeft and mods == Qt.ShiftModifier) or (
+            key == Qt.Key_BraceLeft and mods in (Qt.NoModifier, Qt.ShiftModifier)
+        ):
+            self.adjust_subtitle_sync(-500)
+            event.accept()
+            return True
+        if (key == Qt.Key_BracketRight and mods == Qt.ShiftModifier) or (
+            key == Qt.Key_BraceRight and mods in (Qt.NoModifier, Qt.ShiftModifier)
+        ):
+            self.adjust_subtitle_sync(500)
+            event.accept()
+            return True
+        if key == Qt.Key_Backslash and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self.reset_subtitle_sync()
+            event.accept()
+            return True
+        if key == Qt.Key_BracketLeft and mods == Qt.ControlModifier:
+            self.adjust_audio_sync(-100)
+            event.accept()
+            return True
+        if key == Qt.Key_BracketRight and mods == Qt.ControlModifier:
+            self.adjust_audio_sync(100)
+            event.accept()
+            return True
+        if key == Qt.Key_Backslash and mods == Qt.ControlModifier:
+            if not event.isAutoRepeat():
+                self.reset_audio_sync()
             event.accept()
             return True
         if key == Qt.Key_Up and mods == Qt.NoModifier:
@@ -3117,6 +3512,7 @@ class JavdbPlayerWindow(QWidget):
             self._queue.clear()
             self._queue_pos = -1
             self._queue_render_gen += 1
+            self._prewarmed_next_pair = None
             self._shot_confirmed = False
             self.player._cur_item = self.player._cur_route = self.player._cur_episode = None
             self.player._cur_headers = None
@@ -3127,6 +3523,7 @@ class JavdbPlayerWindow(QWidget):
                 self._cache_hint_lbl.setText("")
                 self._cache_hint_lbl.hide()
             self._sync_cache_button_state(is_local=False)
+            self._attach_tool_row_to_layout()
             self.tool_row.show()
             self.setWindowTitle("播放窗口")
             self.hide()
