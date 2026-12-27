@@ -202,6 +202,13 @@ _DROPPED_EBOOK_EXTS: frozenset[str] = frozenset({
 _LAZY_PAGE_KEYS: frozenset[str] = frozenset(
     {"capture", "transfers", "discover", "sniff", "subscriptions", "library", "control"}
 )
+_OMNIBAR_DIRECT_RESUME_SIGNALS: tuple[str, ...] = (
+    "direct_resume_requested",
+    "resume_direct_requested",
+    "resume_latest_requested",
+    "quick_resume_requested",
+    "split_resume_requested",
+)
 _RAIL_BTN_H_COLLAPSED: int = 42
 _RAIL_BTN_H_EXPANDED: int = 36
 
@@ -440,6 +447,12 @@ class StudioWindow(QMainWindow):
         self._workspace_popover: WorkspaceSwitcherPopover | None = None
         self._mini_pill: MiniFloatingPill | None = None
         self._pip_window: MiniPiPWindow | None = None
+        self._auto_pip_active: bool = False
+        self._auto_pip_workspace: str = ""
+        self._pip_user_closed_ws: str = ""
+        self._pip_user_closed_gen: int | None = None
+        self._omnibar_direct_resume_wired: set[tuple[int, str]] = set()
+        self._transfers_pause_sync_bound: bool = False
         self._unsub_media_focus = None
         self._bridge_bound_port: int = 0
         self._bridge_token: str = ""
@@ -456,6 +469,7 @@ class StudioWindow(QMainWindow):
         self._ws_rail_buttons: dict[str, NavRailButton] = {}
         self._ws_rail_labels: dict[str, str] = {}
         self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
         self._tray_hinted = False
         self._latest_app_release = None
         self._app_update_badge_active = False
@@ -824,6 +838,11 @@ class StudioWindow(QMainWindow):
             self.stack.addWidget(pg)
             self._pages["transfers"] = pg
             self._page_transfers = pg
+            if not self._transfers_pause_sync_bound:
+                self._transfers_pause_sync_bound = True
+                self.host.status_changed.connect(self._sync_empty_queue_pause_state)
+                self.host.tasks_updated.connect(self._sync_empty_queue_pause_state)
+            self._sync_empty_queue_pause_state()
         return self._page_transfers
 
     @page_transfers.setter
@@ -886,7 +905,11 @@ class StudioWindow(QMainWindow):
             pill.toggle_pause_requested.connect(self.host.toggle_paused)
             pill.text_dropped.connect(lambda txt: self._submit_from_omnibar(txt, ""))
             pill.files_dropped.connect(lambda paths: self.page_capture.handle_dropped_files(paths))
+            resume_sig = getattr(pill, "resume_requested", None)
+            if resume_sig is not None and callable(getattr(resume_sig, "connect", None)):
+                resume_sig.connect(self._on_global_resume_requested)
             self._mini_pill = pill
+            self._sync_mini_pill_resume_hint()
         return self._mini_pill
 
     @mini_pill.setter
@@ -1169,10 +1192,7 @@ class StudioWindow(QMainWindow):
         self.omnibar.win_minimize_clicked.connect(self.showMinimized)
         self.omnibar.win_maximize_clicked.connect(self._toggle_maximize)
         self.omnibar.win_close_clicked.connect(self.close)
-        if hasattr(self.omnibar, "resume_requested"):
-            self.omnibar.resume_requested.connect(self._on_global_resume_requested)
-            self.omnibar.refresh_resume_suggestions()
-            QTimer.singleShot(0, self.omnibar, self.omnibar.refresh_resume_suggestions)
+        self._wire_omnibar_resume_signals()
 
         # IntentPopover actions
         self.popover.submit_requested.connect(self._submit_from_omnibar)
@@ -1206,6 +1226,42 @@ class StudioWindow(QMainWindow):
         self.host.update_action_requested.connect(
             lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control._open_updater())
         )
+
+    def _wire_omnibar_resume_signals(self) -> None:
+        bar = getattr(self, "omnibar", None)
+        if bar is None or not _qt_valid(bar):
+            return
+        bar_id = id(bar)
+        resume_sig = getattr(bar, "resume_requested", None)
+        if resume_sig is not None and callable(getattr(resume_sig, "connect", None)):
+            key = (bar_id, "resume_requested")
+            if key not in self._omnibar_direct_resume_wired:
+                resume_sig.connect(self._on_global_resume_requested)
+                self._omnibar_direct_resume_wired.add(key)
+        for sig_name in _OMNIBAR_DIRECT_RESUME_SIGNALS:
+            sig = getattr(bar, sig_name, None)
+            if sig is not None and callable(getattr(sig, "connect", None)):
+                key = (bar_id, sig_name)
+                if key not in self._omnibar_direct_resume_wired:
+                    sig.connect(self._on_omnibar_direct_resume)
+                    self._omnibar_direct_resume_wired.add(key)
+        refresh_fn = getattr(bar, "refresh_resume_suggestions", None)
+        if callable(refresh_fn):
+            refresh_fn()
+            QTimer.singleShot(0, bar, refresh_fn)
+
+    def _on_omnibar_direct_resume(self, entry_obj: object = None) -> None:
+        if self._shut:
+            return
+        target = entry_obj
+        if target is None:
+            bar = getattr(self, "omnibar", None)
+            entries_fn = getattr(bar, "resume_entries", None) if _qt_valid(bar) else None
+            entries = entries_fn() if callable(entries_fn) else ()
+            if entries:
+                target = entries[0]
+        if target is not None:
+            self._on_global_resume_requested(target)
 
     def _active_db_portal_widget(self) -> QWidget | None:
         portal = getattr(self, "_db_portal", None)
@@ -1593,7 +1649,9 @@ class StudioWindow(QMainWindow):
             pwin._studio_win_bound = True
         except Exception:
             pass
-        pwin.installEventFilter(self)
+        inst_fn = getattr(pwin, "installEventFilter", None)
+        if callable(inst_fn):
+            inst_fn(self)
         if hasattr(pwin, "closed_by_user"):
             pwin.closed_by_user.connect(lambda: self._sync_cinema_watch_live_indicator(False))
         if hasattr(pwin, "back_requested"):
@@ -1702,6 +1760,152 @@ class StudioWindow(QMainWindow):
             and self._pip_window.owner_workspace == ws_id
         )
 
+    def _player_for_workspace(self, ws_id: str):
+        if ws_id == "live" and self.page_live is not None and _qt_valid(self.page_live):
+            return getattr(self.page_live, "_player", None) or getattr(self.page_live, "player", None)
+        if ws_id == "cinema" and self.page_cinema is not None and _qt_valid(self.page_cinema):
+            if not getattr(self.page_cinema, "_watch_built", True):
+                return None
+            return (
+                self.page_cinema.__dict__.get("player")
+                if "player" in getattr(self.page_cinema, "__dict__", {})
+                else getattr(self.page_cinema, "player", None)
+            )
+        return None
+
+    def _player_playback_generation(self, ws_id: str, player: object | None) -> int | None:
+        if ws_id == "live" and self.page_live is not None and _qt_valid(self.page_live):
+            gen = getattr(self.page_live, "_player_generation", None)
+            if isinstance(gen, int) and gen >= 0:
+                return gen
+        if player is not None and _qt_valid(player):
+            for attr in ("_generation", "_playback_gen", "playback_generation"):
+                val = getattr(player, attr, None)
+                if isinstance(val, int) and val >= 0:
+                    return val
+        return None
+
+    @staticmethod
+    def _is_player_actively_playing(player: object | None) -> bool:
+        if player is None or not _qt_valid(player):
+            return False
+        try:
+            is_playing_fn = getattr(player, "is_playing", None)
+            if callable(is_playing_fn):
+                return bool(is_playing_fn())
+            playing_attr = getattr(player, "playing", None)
+            if isinstance(playing_attr, bool):
+                return playing_attr
+        except RuntimeError:
+            return False
+        return False
+
+    def _active_in_window_video_for_pip(self) -> tuple[str, object, str] | None:
+        if self._db_portal_active:
+            return None
+        ws = self._current_workspace
+        if ws == "live" and self.page_live is not None and _qt_valid(self.page_live):
+            pg = self.page_live
+            player = self._player_for_workspace("live")
+            if not self._is_player_actively_playing(player):
+                return None
+            cur_ch = getattr(pg, "_current_channel", None)
+            is_radio_fn = getattr(pg, "_is_radio_channel", None)
+            if callable(is_radio_fn) and cur_ch is not None:
+                try:
+                    if is_radio_fn(cur_ch):
+                        return None
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
+            sink = player.video_sink() if hasattr(player, "video_sink") else None
+            if sink is None:
+                return None
+            now_lbl = getattr(player, "now_lbl", None)
+            title = (
+                now_lbl.text().strip()
+                if (_qt_valid(now_lbl) and hasattr(now_lbl, "text"))
+                else ""
+            )
+            if not title and cur_ch is not None:
+                title = str(getattr(cur_ch, "name", "") or "").strip()
+            return ("live", player, title or "直播")
+        if ws == "cinema" and self.page_cinema is not None and _qt_valid(self.page_cinema):
+            if self._has_standalone_cinema_window():
+                return None
+            player = self._player_for_workspace("cinema")
+            if not self._is_player_actively_playing(player):
+                return None
+            sink = player.video_sink() if hasattr(player, "video_sink") else None
+            if sink is None:
+                return None
+            now_lbl = getattr(player, "now_lbl", None)
+            title = (
+                now_lbl.text().strip()
+                if (_qt_valid(now_lbl) and hasattr(now_lbl, "text"))
+                else ""
+            )
+            return ("cinema", player, title or "影院")
+        return None
+
+    def _maybe_enter_auto_pip_on_minimize(self) -> bool:
+        if self._shut or getattr(self, "_closing", False):
+            return False
+        if self._pip_window is not None and self._pip_window.is_active:
+            return False
+        candidate = self._active_in_window_video_for_pip()
+        if candidate is None:
+            return False
+        ws_id, player, title = candidate
+        cur_gen = self._player_playback_generation(ws_id, player)
+        if self._pip_user_closed_ws == ws_id:
+            if self._pip_user_closed_gen is None or cur_gen is None or cur_gen == self._pip_user_closed_gen:
+                return False
+            self._pip_user_closed_ws = ""
+            self._pip_user_closed_gen = None
+        if self._live_fullscreen:
+            self._set_live_fullscreen(False)
+        if self._cinema_fullscreen:
+            self._set_cinema_fullscreen(False)
+        if self.page_live is not None:
+            self.page_live._pip_keep_alive = (ws_id == "live")
+        if self.page_cinema is not None:
+            self.page_cinema._pip_keep_alive = (ws_id == "cinema")
+        self.pip_window.attach(ws_id, player, title or "小窗")
+        self._auto_pip_active = True
+        self._auto_pip_workspace = ws_id
+        return True
+
+    def _exit_auto_pip_on_restore(self) -> bool:
+        if not self._auto_pip_active:
+            return False
+        ws = self._auto_pip_workspace or (
+            self._pip_window.owner_workspace
+            if (self._pip_window is not None and _qt_valid(self._pip_window))
+            else self._current_workspace
+        )
+        self._auto_pip_active = False
+        self._auto_pip_workspace = ""
+        self._close_pip()
+        if ws == "cinema" and self.page_cinema is not None and _qt_valid(self.page_cinema):
+            if self._current_workspace != "cinema":
+                self.switch_workspace("cinema", target_page="cinema_watch")
+            player = self._player_for_workspace("cinema")
+            if self._is_player_actively_playing(player):
+                try:
+                    claim_media_focus("cinema", self.page_cinema.pause_if_playing)
+                except RuntimeError:
+                    pass
+        elif ws == "live" and self.page_live is not None and _qt_valid(self.page_live):
+            if self._current_workspace != "live":
+                self.switch_workspace("live", target_page="live_home")
+            player = self._player_for_workspace("live")
+            if self._is_player_actively_playing(player):
+                try:
+                    claim_media_focus("live", self.page_live.pause_if_playing)
+                except RuntimeError:
+                    pass
+        return True
+
     def _toggle_pip(self, ws_id: str) -> None:
         if self._pip_window is not None and self._pip_window.is_active and self._pip_window.owner_workspace == ws_id:
             self._close_pip()
@@ -1730,11 +1934,18 @@ class StudioWindow(QMainWindow):
             self.page_live._pip_keep_alive = (ws_id == "live")
         if self.page_cinema is not None:
             self.page_cinema._pip_keep_alive = (ws_id == "cinema")
+        self._auto_pip_active = False
+        self._auto_pip_workspace = ""
+        self._pip_user_closed_ws = ""
+        self._pip_user_closed_gen = None
         self.pip_window.attach(ws_id, player, title or "小窗")
         self._flash_toast("小窗已打开，切换页面后仍会播放")
 
     def _on_pip_closed_by_user(self, ws_id: str) -> None:
         # the button reads 「关闭小窗并停止播放」: the window is gone, its player must not go on unseen
+        player = self._player_for_workspace(ws_id)
+        self._pip_user_closed_ws = str(ws_id or "")
+        self._pip_user_closed_gen = self._player_playback_generation(ws_id, player)
         self._close_pip()
         if ws_id == "live":
             self._stop_live_playback()
@@ -1775,6 +1986,8 @@ class StudioWindow(QMainWindow):
         self._show_from_tray()
 
     def _close_pip(self) -> None:
+        self._auto_pip_active = False
+        self._auto_pip_workspace = ""
         if self._pip_window is not None:
             try:
                 self._pip_window.detach()
@@ -1977,10 +2190,13 @@ class StudioWindow(QMainWindow):
             self.omnibar.set_nav_rail_visible(True)
             if self.page_cinema is not None:
                 self.page_cinema.set_fullscreen_mode(False)
-            if self._pre_fs_maximized:
-                self.showMaximized()
-            else:
-                self.showNormal()
+            if self.isVisible() and not self.isMinimized() and not getattr(self, "_in_hide_event", False):
+                if self._pre_fs_maximized:
+                    self.showMaximized()
+                else:
+                    self.showNormal()
+            elif self.windowState() & Qt.WindowFullScreen:
+                self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
 
     def _set_db_window_fullscreen(self, active: bool) -> None:
         # FS 全屏三态（B1 T7 duck-call 契约名，板块发全屏请求时门户会调本方法）。
@@ -2323,6 +2539,9 @@ class StudioWindow(QMainWindow):
             self._set_ebook_fullscreen(False)
         if norm != "grab":
             self._stop_library_lightbox()
+        if self._pip_user_closed_ws and norm != self._pip_user_closed_ws:
+            self._pip_user_closed_ws = ""
+            self._pip_user_closed_gen = None
         self._current_workspace = norm
         if norm == "cinema":
             self._ensure_cinema_page()
@@ -2469,6 +2688,7 @@ class StudioWindow(QMainWindow):
         elif key == "transfers":
             if not just_created:
                 self._schedule_page_refresh("transfers")
+            self._sync_empty_queue_pause_state()
         elif key == "subscriptions":
             if not just_created:
                 self._schedule_page_refresh("subscriptions")
@@ -2499,6 +2719,7 @@ class StudioWindow(QMainWindow):
         try:
             if key == "transfers" and self._page_transfers is not None:
                 self._page_transfers.refresh()
+                self._sync_empty_queue_pause_state()
             elif key == "subscriptions" and self._page_subscriptions is not None:
                 self._page_subscriptions.refresh()
             elif key == "library" and self._page_library is not None:
@@ -3164,17 +3385,20 @@ class StudioWindow(QMainWindow):
                     self._close_db_portal()
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
+                self._maybe_enter_auto_pip_on_minimize()
                 if self._live_fullscreen or self._current_workspace == "live":
                     self._stop_live_playback()
                 self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
-            elif (
-                not self.isMinimized()
-                and self._live_restore_pending
-                and not self._live_fullscreen
-                and self.isVisible()
-            ):
-                self._restore_live_window_mode()
+            elif not self.isMinimized():
+                if self._auto_pip_active:
+                    self._exit_auto_pip_on_restore()
+                if (
+                    self._live_restore_pending
+                    and not self._live_fullscreen
+                    and self.isVisible()
+                ):
+                    self._restore_live_window_mode()
 
     def _close_db_portal_if_still_hidden(self) -> None:
         self._pending_hide_portal_close = False
@@ -3214,6 +3438,8 @@ class StudioWindow(QMainWindow):
         super().showEvent(event)
         if self._shut or getattr(self, "_closing", False):
             return
+        if not self.isMinimized() and self._auto_pip_active:
+            self._exit_auto_pip_on_restore()
         if self._live_restore_pending and not self._live_fullscreen and not self.isMinimized():
             self._restore_live_window_mode()
         self._apply_win32_frameless_style()
@@ -3459,37 +3685,39 @@ class StudioWindow(QMainWindow):
         from .web_scrape_dialog import WebScrapePickerDialog
 
         dlg = WebScrapePickerDialog(target, proxy=self.host.s.proxy_for("sites"), parent=self)
-        if dlg.exec() == QDialog.Accepted:
-            picks = dlg.selected_shares()
-            if picks:
-                blocks = []
-                for it in picks:
-                    u = apply_netdisk_code(it.url, it.access_code) if it.access_code else it.url
-                    lines = [u]
-                    if it.unpack_password:
-                        lines.append(f"解压密码：{it.unpack_password}")
-                    blocks.append("\n".join(lines))
-                joined = "\n\n".join(blocks)
-                s = self.host.s
-                added, dup, errs = self.host.admit_text(
-                    joined,
-                    images=bool(getattr(s, "images", True)),
-                    videos=bool(getattr(s, "videos", True)),
-                    audios=bool(getattr(s, "audios", True)),
-                    documents=bool(getattr(s, "documents", True)),
-                    captions=bool(getattr(s, "captions", False)),
-                    stop_on_existing=max(1, int(getattr(s, "stop_on_existing", 10) or 10)) if getattr(s, "incremental", True) else 0,
-                    max_items=int(getattr(s, "default_max_items", 0) or 0),
-                )
-                if added > 0:
-                    self.omnibar.input.clear()
-                    self.switch_page("transfers")
-                    self._flash_toast(f"已从网页批量添加 {added} 个有效分享" + (f"（跳过 {dup} 个重复）" if dup else ""))
-                elif dup > 0:
-                    self._flash_toast(f"选中的 {dup} 个分享均已在活跃队列中")
-                elif errs:
-                    self._flash_toast(errs[0])
-        dlg.deleteLater()
+        try:
+            if dlg.exec() == QDialog.Accepted:
+                picks = dlg.selected_shares()
+                if picks:
+                    blocks = []
+                    for it in picks:
+                        u = apply_netdisk_code(it.url, it.access_code) if it.access_code else it.url
+                        lines = [u]
+                        if it.unpack_password:
+                            lines.append(f"解压密码：{it.unpack_password}")
+                        blocks.append("\n".join(lines))
+                    joined = "\n\n".join(blocks)
+                    s = self.host.s
+                    added, dup, errs = self.host.admit_text(
+                        joined,
+                        images=bool(getattr(s, "images", True)),
+                        videos=bool(getattr(s, "videos", True)),
+                        audios=bool(getattr(s, "audios", True)),
+                        documents=bool(getattr(s, "documents", True)),
+                        captions=bool(getattr(s, "captions", False)),
+                        stop_on_existing=max(1, int(getattr(s, "stop_on_existing", 10) or 10)) if getattr(s, "incremental", True) else 0,
+                        max_items=int(getattr(s, "default_max_items", 0) or 0),
+                    )
+                    if added > 0:
+                        self.omnibar.input.clear()
+                        self.switch_page("transfers")
+                        self._flash_toast(f"已从网页批量添加 {added} 个有效分享" + (f"（跳过 {dup} 个重复）" if dup else ""))
+                    elif dup > 0:
+                        self._flash_toast(f"选中的 {dup} 个分享均已在活跃队列中")
+                    elif errs:
+                        self._flash_toast(errs[0])
+        finally:
+            dlg.deleteLater()
 
     def _route_sniff_url(self, url: str) -> None:
         self.page_capture.link_edit.setPlainText(url)
@@ -3625,8 +3853,10 @@ class StudioWindow(QMainWindow):
         if cls is None:
             from .accounts_overlay import AccountsDialog as cls
         dlg = cls(self.host, self, focus_platform=focus_platform or "")
-        dlg.exec()
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self.host.refresh_queued_specs()
         self._on_settings_saved()
 
@@ -4152,11 +4382,28 @@ class StudioWindow(QMainWindow):
         return out[:48]
 
     # ------------------------------------------------------------------ Mini Floating Pill & Theme handling
+    def _sync_mini_pill_resume_hint(self) -> None:
+        pill = self._mini_pill
+        if pill is None or not _qt_valid(pill) or not hasattr(pill, "set_resume_hint"):
+            return
+        if hasattr(pill, "active_resume_hint") and pill.active_resume_hint() is not None:
+            return
+        bar = getattr(self, "omnibar", None)
+        if bar is None or not _qt_valid(bar) or not hasattr(bar, "resume_entries"):
+            return
+        entries = bar.resume_entries()
+        if entries:
+            try:
+                pill.set_resume_hint(entries[0])
+            except RuntimeError:
+                pass
+
     def toggle_mini_pill(self) -> None:
         if self._mini_pill is not None and self._mini_pill.isVisible():
             self._mini_pill.hide()
             return
         pill = self.mini_pill
+        self._sync_mini_pill_resume_hint()
         self._update_mini_pill_metrics()
         self._refresh_mini_player()
         pill.show()
@@ -4165,6 +4412,43 @@ class StudioWindow(QMainWindow):
     def _restore_from_mini_pill(self) -> None:
         self._show_from_tray()
         self.switch_page("transfers")
+
+    def _effective_queue_paused(self, tasks: list | None = None) -> bool:
+        if not bool(self.sched.paused):
+            return False
+        ts = list(self.sched.tasks.values()) if tasks is None else tasks
+        running_n = sum(1 for t in ts if t.status == RUNNING)
+        queued_n = sum(1 for t in ts if t.status == QUEUED)
+        return running_n > 0 or queued_n > 0
+
+    def _sync_empty_queue_pause_state(self, tasks: list | None = None) -> None:
+        if self._shut:
+            return
+        ts = list(self.sched.tasks.values()) if tasks is None else tasks
+        running_n = sum(1 for t in ts if t.status == RUNNING)
+        queued_n = sum(1 for t in ts if t.status == QUEUED)
+        if running_n > 0 or queued_n > 0:
+            return
+        if bool(self.sched.paused):
+            bar = getattr(self, "omnibar", None)
+            speed_btn = getattr(bar, "speed_btn", None) if _qt_valid(bar) else None
+            if _qt_valid(speed_btn):
+                speed_btn.setText("空闲")
+                speed_btn.hide()
+            tr = self._page_transfers
+            if tr is not None and _qt_valid(tr):
+                paused_plats = (
+                    dict(self.sched.paused_platforms() or {})
+                    if hasattr(self.sched, "paused_platforms")
+                    else {}
+                )
+                has_paused_tasks = any(getattr(t, "status", "") == "paused" for t in ts)
+                if not paused_plats and not has_paused_tasks:
+                    banner = getattr(tr, "pause_banner", None)
+                    if _qt_valid(banner) and not banner.isHidden():
+                        banner.hide()
+                        if hasattr(tr, "_paused_banner_sig"):
+                            tr._paused_banner_sig = ("clear",)
 
     def _update_mini_pill_metrics(self) -> None:
         if self._mini_pill is None:
@@ -4182,12 +4466,13 @@ class StudioWindow(QMainWindow):
             else:
                 pcts.append(float(getattr(t, "pct", 0.0) or 0.0))
         avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
+        effective_paused = bool(self.sched.paused) and (len(running) > 0 or queued > 0)
         self._mini_pill.update_metrics(
             speed_bps=speed,
             running=len(running),
             queued=queued,
             avg_pct=avg_pct,
-            paused=bool(self.sched.paused),
+            paused=effective_paused,
         )
         pm = self.page_music
         if pm is not None and hasattr(pm, "_queue") and hasattr(pm._queue, "summary"):
@@ -4327,6 +4612,7 @@ class StudioWindow(QMainWindow):
         if "library" in self._nav_buttons:
             self._nav_buttons["library"].set_badge(n_new, "accent")
 
+        self._sync_empty_queue_pause_state(tasks)
         self._update_mini_pill_metrics()
         self._refresh_disk_bar()
         self._sync_net_recovery_timer()
@@ -4520,6 +4806,14 @@ class StudioWindow(QMainWindow):
         tray.setIcon(icon)
         tray.setToolTip("COZONE")
 
+        old_menu = getattr(self, "_tray_menu", None)
+        if old_menu is not None:
+            self._tray_menu = None
+            if _qt_valid(old_menu):
+                try:
+                    old_menu.deleteLater()
+                except RuntimeError:
+                    pass
         menu = QMenu(self)
         menu.addAction("显示 COZONE", self._show_from_tray)
         menu.addAction("影院", lambda: (self._show_from_tray(), self.switch_workspace("cinema", target_page="cinema_discover")))
@@ -4541,6 +4835,7 @@ class StudioWindow(QMainWindow):
         )
         tray.show()
         self._tray = tray
+        self._tray_menu = menu
 
     def show_initial(self) -> None:
         if self._start_in_tray and self._tray is not None and self._tray.isVisible():
@@ -4771,11 +5066,13 @@ class StudioWindow(QMainWindow):
             def _status_snap() -> dict:
                 tasks = list(self.host.sched.tasks.values())
                 bps = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if t.status == RUNNING)
+                running_n = sum(1 for t in tasks if t.status == RUNNING)
+                queued_n = sum(1 for t in tasks if t.status == QUEUED)
                 return {
-                    "running": sum(1 for t in tasks if t.status == RUNNING),
-                    "queued": sum(1 for t in tasks if t.status == QUEUED),
+                    "running": running_n,
+                    "queued": queued_n,
                     "done": sum(1 for t in tasks if t.status == DONE),
-                    "paused": bool(self.host.sched.paused),
+                    "paused": bool(self.host.sched.paused) and (running_n > 0 or queued_n > 0),
                     "speed_text": f"{fmt_bytes(bps)}/s" if bps > 0 else "空闲",
                 }
 
@@ -4986,6 +5283,261 @@ class StudioWindow(QMainWindow):
         w.start()
         return 0
 
+    @staticmethod
+    def _lookup_builtin_live_channel(keys: tuple[str, ...]):
+        if not keys:
+            return None
+        try:
+            from ...core import live_catalog as _lc
+        except (ImportError, AttributeError, TypeError):
+            return None
+        key_set = set(keys)
+        groups = [
+            getattr(_lc, "FEATURED_LIVE_CHANNELS", ()),
+            getattr(_lc, "MAINLAND_VERIFIED_CHANNELS", ()),
+            getattr(_lc, "RADIO_COMPANION_CHANNELS", ()),
+        ]
+        regional = getattr(_lc, "REGIONAL_VERIFIED_CHANNELS", {})
+        if isinstance(regional, dict):
+            groups.extend(regional.values())
+        elif isinstance(regional, (tuple, list)):
+            groups.append(regional)
+        by_key = {}
+        for group in groups:
+            for ch in group:
+                ck = str(getattr(ch, "key", "") or "").strip()
+                if ck in key_set and ck not in by_key:
+                    by_key[ck] = ch
+        for k in keys:
+            if k in by_key:
+                return by_key[k]
+        return None
+
+    @staticmethod
+    def _build_live_channel_from_payload(
+        ch_dict: dict,
+        payload: dict,
+        data: dict,
+        keys: tuple[str, ...],
+        stream_url: str,
+    ):
+        from ...core.live_catalog import LiveChannel
+
+        def _pick(*vals: object, default: str = "") -> str:
+            for v in vals:
+                s = str(v or "").strip()
+                if s:
+                    return s
+            return default
+
+        key = _pick(
+            ch_dict.get("active_line_key"),
+            ch_dict.get("key"),
+            ch_dict.get("channel_key"),
+            ch_dict.get("channel_id"),
+            ch_dict.get("id"),
+            *keys,
+            default=stream_url,
+        )
+        name = _pick(
+            ch_dict.get("name"),
+            ch_dict.get("channel_name"),
+            payload.get("channel_name"),
+            payload.get("name"),
+            data.get("title"),
+            default=key,
+        )
+        raw_src_type = _pick(
+            ch_dict.get("source_type"),
+            payload.get("source_type"),
+        ).lower()
+        if raw_src_type not in {"hls", "stream", "youtube_live"}:
+            url_low = stream_url.lower()
+            if "youtube.com/" in url_low or "youtu.be/" in url_low:
+                raw_src_type = "youtube_live"
+            elif ".m3u8" in url_low:
+                raw_src_type = "hls"
+            else:
+                raw_src_type = "stream"
+        raw_backups = (
+            ch_dict.get("backup_urls")
+            if ch_dict.get("backup_urls") is not None
+            else payload.get("backup_urls")
+        )
+        if isinstance(raw_backups, (list, tuple)):
+            backup_urls = tuple(str(u).strip() for u in raw_backups if str(u or "").strip())
+        else:
+            backup_urls = ()
+        merged = {
+            "key": key,
+            "name": name,
+            "provider": _pick(
+                ch_dict.get("provider"),
+                payload.get("provider"),
+                ch_dict.get("source_id"),
+                payload.get("source_id"),
+                ch_dict.get("source_key"),
+                payload.get("source_key"),
+                default="直播",
+            ),
+            "country": _pick(ch_dict.get("country"), payload.get("country")),
+            "language": _pick(ch_dict.get("language"), payload.get("language")),
+            "category": _pick(
+                ch_dict.get("category"),
+                payload.get("category"),
+                ch_dict.get("group"),
+                payload.get("group"),
+            ),
+            "url": stream_url,
+            "source_type": raw_src_type,
+            "logo": _pick(ch_dict.get("logo"), payload.get("logo")),
+            "group": _pick(ch_dict.get("group"), payload.get("group")),
+            "availability": _pick(ch_dict.get("availability"), payload.get("availability"), default="unknown"),
+            "auth_required": bool(ch_dict.get("auth_required", payload.get("auth_required", False))),
+            "premium": bool(ch_dict.get("premium", payload.get("premium", False))),
+            "notes": _pick(ch_dict.get("notes"), payload.get("notes")),
+            "referrer": _pick(ch_dict.get("referrer"), payload.get("referrer")),
+            "user_agent": _pick(ch_dict.get("user_agent"), payload.get("user_agent")),
+            "tvg_id": _pick(ch_dict.get("tvg_id"), payload.get("tvg_id")),
+            "backup_urls": backup_urls,
+        }
+        return LiveChannel.from_dict(merged)
+
+    def _resume_live_channel_from_payload(self, pg, data: dict, payload: dict) -> bool:
+        if pg is None or not _qt_valid(pg):
+            return False
+        play_fn = getattr(pg, "play_channel", None)
+        scroll_fn = getattr(pg, "scroll_to_current_channel", None)
+
+        for obj_key in ("last_watched_channel", "channel"):
+            raw_obj = payload.get(obj_key)
+            if (
+                raw_obj is not None
+                and not isinstance(raw_obj, dict)
+                and hasattr(raw_obj, "url")
+                and hasattr(raw_obj, "key")
+                and callable(play_fn)
+            ):
+                play_fn(raw_obj)
+                if callable(scroll_fn):
+                    scroll_fn()
+                return True
+
+        nested = payload.get("last_watched_channel")
+        if not isinstance(nested, dict):
+            nested = payload.get("channel")
+        ch_dict = dict(nested) if isinstance(nested, dict) else {}
+
+        raw_keys = (
+            ch_dict.get("active_line_key"),
+            ch_dict.get("key"),
+            ch_dict.get("channel_key"),
+            ch_dict.get("channel_id"),
+            ch_dict.get("id"),
+            payload.get("active_line_key"),
+            payload.get("channel_key"),
+            payload.get("key"),
+            payload.get("channel_id"),
+            payload.get("id"),
+            data.get("item_id"),
+        )
+        seen_k: set[str] = set()
+        keys_list: list[str] = []
+        for rk in raw_keys:
+            ks = str(rk or "").strip()
+            if ks and ks not in seen_k:
+                seen_k.add(ks)
+                keys_list.append(ks)
+        keys = tuple(keys_list)
+
+        stream_url = ""
+        for cand_u in (
+            ch_dict.get("url"),
+            ch_dict.get("stream_url"),
+            payload.get("url"),
+            payload.get("stream_url"),
+        ):
+            us = str(cand_u or "").strip()
+            if us.lower().startswith(("http://", "https://")):
+                stream_url = us
+                break
+
+        loaded_channels = tuple(getattr(pg, "_channels", ()) or ())
+        if loaded_channels and callable(play_fn):
+            by_key = {str(getattr(ch, "key", "") or ""): ch for ch in loaded_channels}
+            for k in keys:
+                hit = by_key.get(k)
+                if hit is not None:
+                    hit_url = str(getattr(hit, "url", "") or "").strip()
+                    if not stream_url or not hit_url or hit_url == stream_url:
+                        play_fn(hit)
+                        if callable(scroll_fn):
+                            scroll_fn()
+                        return True
+            if stream_url:
+                for ch in loaded_channels:
+                    if str(getattr(ch, "url", "") or "").strip() == stream_url:
+                        play_fn(ch)
+                        if callable(scroll_fn):
+                            scroll_fn()
+                        return True
+
+        if stream_url and callable(play_fn):
+            try:
+                built = self._build_live_channel_from_payload(ch_dict, payload, data, keys, stream_url)
+            except (TypeError, ValueError, KeyError):
+                built = None
+            if built is not None:
+                play_fn(built)
+                if callable(scroll_fn):
+                    scroll_fn()
+                return True
+
+        resolve_recent = getattr(pg, "_resolve_recent_channel", None)
+        if callable(resolve_recent) and callable(play_fn):
+            for k in keys:
+                hit = resolve_recent(k)
+                if hit is not None:
+                    play_fn(hit)
+                    if callable(scroll_fn):
+                        scroll_fn()
+                    return True
+
+        last_fn = getattr(pg, "last_watched_channel", None)
+        restore_fn = getattr(pg, "restore_last_watched_channel", None)
+        if callable(last_fn):
+            lw = last_fn()
+            if lw is not None:
+                lw_keys = {str(getattr(lw, "key", "") or "")}
+                snap_fn = getattr(pg, "last_watched_channel_snapshot", None)
+                snap = snap_fn() if callable(snap_fn) else None
+                if isinstance(snap, dict):
+                    lw_keys.add(str(snap.get("key") or ""))
+                    lw_keys.add(str(snap.get("active_line_key") or ""))
+                lw_keys.discard("")
+                if not keys or any(k in lw_keys for k in keys):
+                    if callable(restore_fn) and restore_fn(auto_play=True) is not None:
+                        return True
+                    if callable(play_fn):
+                        play_fn(lw)
+                        return True
+
+        if keys and callable(play_fn):
+            builtin_ch = self._lookup_builtin_live_channel(keys)
+            if builtin_ch is not None:
+                play_fn(builtin_ch)
+                if callable(scroll_fn):
+                    scroll_fn()
+                return True
+
+        play_by_key = getattr(pg, "_play_channel_by_key", None)
+        if keys and callable(play_by_key):
+            play_by_key(keys[0])
+            return True
+        if callable(restore_fn):
+            return restore_fn(auto_play=True) is not None
+        return False
+
     def _on_global_resume_requested(self, entry_obj: object) -> None:
         data = (
             entry_obj.to_dict()
@@ -4994,6 +5546,15 @@ class StudioWindow(QMainWindow):
         )
         ws = str(data.get("workspace") or "").strip().lower()
         payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+        if self.isMinimized() or (
+            self._mini_pill is not None
+            and _qt_valid(self._mini_pill)
+            and self._mini_pill.isVisible()
+            and not self.isVisible()
+        ):
+            self._show_from_tray()
+        self._pip_user_closed_ws = ""
+        self._pip_user_closed_gen = None
         if ws == "cinema":
             from ...core.cinema_store import WatchHistoryEntry
 
@@ -5025,6 +5586,8 @@ class StudioWindow(QMainWindow):
             self.switch_workspace("music", target_page="music_discover")
         elif ws == "live":
             self.switch_workspace("live", target_page="live_home")
+            pg = self._ensure_live_page()
+            self._resume_live_channel_from_payload(pg, data, payload)
 
     def _drain_before_update_handoff(self) -> None:
         from PySide6.QtCore import QMetaObject, QThread
@@ -5068,6 +5631,7 @@ class StudioWindow(QMainWindow):
             if _qt_valid(upd_dlg):
                 try:
                     upd_dlg.close()
+                    upd_dlg.deleteLater()
                 except Exception:
                     pass
         mkf = getattr(self, "_media_key_filter", None)
@@ -5262,7 +5826,16 @@ class StudioWindow(QMainWindow):
             pass
         if self._tray is not None:
             try:
+                self._tray.setContextMenu(None)
                 self._tray.hide()
             except Exception:
                 pass
             self._tray = None
+        tray_menu = getattr(self, "_tray_menu", None)
+        if tray_menu is not None:
+            self._tray_menu = None
+            if _qt_valid(tray_menu):
+                try:
+                    tray_menu.deleteLater()
+                except RuntimeError:
+                    pass
