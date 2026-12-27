@@ -792,56 +792,109 @@ def resolve_studio_theme(pref: str | None) -> str:
     return "obsidian"
 
 
+_AVAILABLE_FONT_FAMILIES: frozenset[str] | None = None
+_FONT_PRIMARY_CACHE: dict[tuple[str, tuple[str, ...]], str] = {}
+_FONT_PROTO_CACHE: dict[tuple[str, tuple[str, ...], float, int, bool, bool], QFont] = {}
+_MAX_FONT_PROTO_CACHE = 256
+
+
+def invalidate_font_cache() -> None:
+    """Clear cached system font-table enumeration and QFont prototypes."""
+    global _AVAILABLE_FONT_FAMILIES
+    _AVAILABLE_FONT_FAMILIES = None
+    _FONT_PRIMARY_CACHE.clear()
+    _FONT_PROTO_CACHE.clear()
+
+
+def _cached_available_font_families() -> frozenset[str]:
+    global _AVAILABLE_FONT_FAMILIES
+    if QGuiApplication.instance() is None:
+        return frozenset()
+    cached = _AVAILABLE_FONT_FAMILIES
+    if cached is not None:
+        return cached
+    try:
+        resolved = frozenset(QFontDatabase.families())
+    except Exception:
+        return frozenset()
+    _AVAILABLE_FONT_FAMILIES = resolved
+    return resolved
+
+
+def _resolve_primary_font_family(fams: tuple[str, ...], fallback: str) -> str:
+    if QGuiApplication.instance() is None:
+        return fallback
+    key = (fallback, fams)
+    cached = _FONT_PRIMARY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    available = _cached_available_font_families()
+    chosen = fallback
+    for fam in fams:
+        if fam in available:
+            chosen = fam
+            break
+    _FONT_PRIMARY_CACHE[key] = chosen
+    return chosen
+
+
+def _copy_cached_font(
+    family: str,
+    fams: tuple[str, ...],
+    point_size: float,
+    *,
+    weight: int | None = None,
+    italic: bool = False,
+    monospace: bool = False,
+) -> QFont:
+    w_key = int(weight) if weight is not None else -1
+    key = (family, fams, float(point_size), w_key, bool(italic), bool(monospace))
+    proto = _FONT_PROTO_CACHE.get(key)
+    if proto is None:
+        proto = QFont(family)
+        proto.setFamilies(list(fams))
+        if monospace:
+            proto.setStyleHint(QFont.Monospace)
+        proto.setPointSizeF(float(point_size))
+        if weight is not None:
+            proto.setWeight(QFont.Weight(weight))
+        if italic:
+            proto.setItalic(True)
+        if len(_FONT_PROTO_CACHE) >= _MAX_FONT_PROTO_CACHE:
+            _FONT_PROTO_CACHE.clear()
+        _FONT_PROTO_CACHE[key] = proto
+    return QFont(proto)
+
+
 def studio_font(scale_pct: int = 100) -> QFont:
     """Select the crispest modern system font available on desktop with user scale."""
-    try:
-        available = set(QFontDatabase.families()) if QGuiApplication.instance() is not None else set()
-    except Exception:
-        available = set()
     fams = (
         font_families_for_platform("darwin")
         if (sys.platform == "darwin" and FONT_FAMILIES[:1] != (".AppleSystemUIFont",))
         else FONT_FAMILIES
     )
-    chosen = ".AppleSystemUIFont" if sys.platform == "darwin" else "Microsoft YaHei UI"
-    for fam in fams:
-        if fam in available:
-            chosen = fam
-            break
-    font = QFont(chosen)
-    font.setFamilies(list(fams))
-    base_pt = 9.5 * max(85, min(130, int(scale_pct or 100))) / 100.0
-    font.setPointSizeF(round(base_pt, 2))
-    return font
+    fallback = ".AppleSystemUIFont" if sys.platform == "darwin" else "Microsoft YaHei UI"
+    chosen = _resolve_primary_font_family(fams, fallback)
+    base_pt = round(9.5 * max(85, min(130, int(scale_pct or 100))) / 100.0, 2)
+    return _copy_cached_font(chosen, fams, base_pt, weight=None, italic=False, monospace=False)
 
 
 def mono_font(point_size: float | None = None, *, bold: bool = False) -> QFont:
     """Return crisp monospace font for tabular speeds, sizes, codes, and SHA-256 hashes."""
-    try:
-        available = set(QFontDatabase.families()) if QGuiApplication.instance() is not None else set()
-    except Exception:
-        available = set()
     fams = (
         mono_font_families_for_platform("darwin")
         if (sys.platform == "darwin" and MONO_FONT_FAMILIES[:1] != ("SF Mono",))
         else MONO_FONT_FAMILIES
     )
-    chosen = "SF Mono" if sys.platform == "darwin" else "Consolas"
-    for fam in fams:
-        if fam in available:
-            chosen = fam
-            break
-    font = QFont(chosen)
-    font.setFamilies(list(fams))
-    font.setStyleHint(QFont.Monospace)
+    fallback = "SF Mono" if sys.platform == "darwin" else "Consolas"
+    chosen = _resolve_primary_font_family(fams, fallback)
     if point_size is not None:
-        font.setPointSizeF(float(point_size))
+        pt = float(point_size)
     else:
         scale = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100)))
-        font.setPointSizeF(round(9.0 * scale / 100.0, 2))
-    if bold:
-        font.setWeight(QFont.Weight.DemiBold)
-    return font
+        pt = round(9.0 * scale / 100.0, 2)
+    weight = int(QFont.Weight.DemiBold) if bold else None
+    return _copy_cached_font(chosen, fams, pt, weight=weight, italic=False, monospace=True)
 
 
 def _hex_to_colorref(hex_color: str) -> int:

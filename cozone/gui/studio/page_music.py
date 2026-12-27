@@ -524,6 +524,8 @@ class _AggregateTrackRow(QFrame):
         self.dl_btn.setCursor(Qt.PointingHandCursor)
         self.dl_btn.clicked.connect(self._on_action_clicked)
         lay.addWidget(self.dl_btn, 0, Qt.AlignVCenter)
+        self._applied_state_tone: str | None = None
+        self._applied_btn_tone: str | None = None
 
     def _on_quality_activated(self, _index: int) -> None:
         self._user_overrode_quality = True
@@ -567,64 +569,89 @@ class _AggregateTrackRow(QFrame):
             self._saved_path = str(snap.result.saved_paths[0])
 
         if snap.state == "queued":
-            self.state_lbl.setProperty("tone", "muted")
+            state_tone = "muted"
+            btn_tone = "cancel"
             self.state_lbl.setText("排队中…")
-            self.row_progress.setRange(0, 0)
-            self.row_progress.show()
-            self.dl_btn.setText("取消")
-            self.dl_btn.setProperty("tone", "cancel")
-            self.quality_combo.setEnabled(False)
-        elif snap.state in ("resolving", "tagging"):
-            self.state_lbl.setProperty("tone", "accent")
-            self.state_lbl.setText(snap.stage_text or "解析中…")
-            self.row_progress.setRange(0, 0)
-            self.row_progress.show()
-            self.dl_btn.setText("取消")
-            self.dl_btn.setProperty("tone", "cancel")
-            self.quality_combo.setEnabled(False)
-        elif snap.state == "downloading":
-            self.state_lbl.setProperty("tone", "accent")
-            self.state_lbl.setText(snap.stage_text or "下载中…")
-            if snap.total_bytes > 0:
-                self.row_progress.setRange(0, 100)
-                self.row_progress.setValue(snap.progress_pct)
-            else:
+            if self.row_progress.maximum() != 0:
                 self.row_progress.setRange(0, 0)
             self.row_progress.show()
-            self.dl_btn.setText("取消")
-            self.dl_btn.setProperty("tone", "cancel")
-            self.quality_combo.setEnabled(False)
+            if self.dl_btn.text() != "取消":
+                self.dl_btn.setText("取消")
+            if self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(False)
+        elif snap.state in ("resolving", "tagging"):
+            state_tone = "accent"
+            btn_tone = "cancel"
+            self.state_lbl.setText(snap.stage_text or "解析中…")
+            if self.row_progress.maximum() != 0:
+                self.row_progress.setRange(0, 0)
+            self.row_progress.show()
+            if self.dl_btn.text() != "取消":
+                self.dl_btn.setText("取消")
+            if self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(False)
+        elif snap.state == "downloading":
+            state_tone = "accent"
+            btn_tone = "cancel"
+            self.state_lbl.setText(snap.stage_text or "下载中…")
+            if snap.total_bytes > 0:
+                if self.row_progress.maximum() != 100:
+                    self.row_progress.setRange(0, 100)
+                if self.row_progress.value() != snap.progress_pct:
+                    self.row_progress.setValue(snap.progress_pct)
+            else:
+                if self.row_progress.maximum() != 0:
+                    self.row_progress.setRange(0, 0)
+            self.row_progress.show()
+            if self.dl_btn.text() != "取消":
+                self.dl_btn.setText("取消")
+            if self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(False)
         elif snap.state in ("done", "skipped"):
             is_down = bool(snap.result is not None and snap.result.downgraded)
-            self.state_lbl.setProperty("tone", "warn" if is_down else "ok")
+            state_tone = "warn" if is_down else "ok"
+            btn_tone = "done"
             self.state_lbl.setText(snap.stage_text or "已完成")
             self.state_lbl.setToolTip(self._saved_path or snap.stage_text)
-            self.row_progress.setRange(0, 100)
+            if self.row_progress.maximum() != 100:
+                self.row_progress.setRange(0, 100)
             self.row_progress.setValue(100)
             self.row_progress.hide()
-            self.dl_btn.setText("定位文件")
-            self.dl_btn.setProperty("tone", "done")
-            self.quality_combo.setEnabled(True)
+            if self.dl_btn.text() != "定位文件":
+                self.dl_btn.setText("定位文件")
+            if not self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(True)
         elif snap.state == "failed":
-            self.state_lbl.setProperty("tone", "danger")
+            state_tone = "danger"
+            btn_tone = "retry"
             err_txt = snap.stage_text or "下载失败"
             self.state_lbl.setText(err_txt[:24] + ("…" if len(err_txt) > 24 else ""))
             self.state_lbl.setToolTip(err_txt)
             self.row_progress.hide()
-            self.dl_btn.setText("重试")
-            self.dl_btn.setProperty("tone", "retry")
-            self.quality_combo.setEnabled(True)
+            if self.dl_btn.text() != "重试":
+                self.dl_btn.setText("重试")
+            if not self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(True)
         else:  # cancelled
-            self.state_lbl.setProperty("tone", "muted")
+            state_tone = "muted"
+            btn_tone = "idle"
             self.state_lbl.setText("已取消")
             self.row_progress.hide()
-            self.dl_btn.setText("重试")
-            self.dl_btn.setProperty("tone", "idle")
-            self.quality_combo.setEnabled(True)
+            if self.dl_btn.text() != "重试":
+                self.dl_btn.setText("重试")
+            if not self.quality_combo.isEnabled():
+                self.quality_combo.setEnabled(True)
 
-        for w in (self.state_lbl, self.dl_btn):
-            w.style().unpolish(w)
-            w.style().polish(w)
+        if state_tone != self._applied_state_tone:
+            self.state_lbl.setProperty("tone", state_tone)
+            self.state_lbl.style().unpolish(self.state_lbl)
+            self.state_lbl.style().polish(self.state_lbl)
+            self._applied_state_tone = state_tone
+        if btn_tone != self._applied_btn_tone:
+            self.dl_btn.setProperty("tone", btn_tone)
+            self.dl_btn.style().unpolish(self.dl_btn)
+            self.dl_btn.style().polish(self.dl_btn)
+            self._applied_btn_tone = btn_tone
 
 
 class _HistoryRecordRow(QFrame):
@@ -765,6 +792,7 @@ class MusicHubPage(QWidget):
         self._sig_task_update.connect(self._on_task_update, Qt.QueuedConnection)
         self._sig_summary_update.connect(self._on_summary_update, Qt.QueuedConnection)
 
+        self._applied_theme_sig: tuple | None = None
         self._unbind_theme = _bind_theme_changed(self, "_apply_theme")
         self._apply_theme()
         self._refresh_empty_chips()
@@ -1483,6 +1511,22 @@ class MusicHubPage(QWidget):
         self.recent_group.show()
 
     def _apply_theme(self) -> None:
+        if self._closed or not shiboken6.isValid(self):
+            return
+        theme_sig = (
+            0,
+            round(float(self.devicePixelRatioF() or 1.0), 2),
+            (
+                studio_theme.name,
+                studio_theme.accent_key,
+                studio_theme.density,
+                int(getattr(studio_theme, "scale_pct", 100) or 100),
+            ),
+            self._source,
+        )
+        if theme_sig == self._applied_theme_sig:
+            return
+        self._applied_theme_sig = theme_sig
         t = studio_theme.token
         bg = t("bg")
         surface = t("card")
@@ -1504,7 +1548,7 @@ class MusicHubPage(QWidget):
         danger = t("err")
         err_bg = t("err_bg")
 
-        self.setStyleSheet(
+        qss = (
             f"""
             QWidget#musicDownloaderPage {{
                 background: {bg};
@@ -1745,6 +1789,8 @@ class MusicHubPage(QWidget):
             }}
             """
         )
+        if self.styleSheet() != qss:
+            self.setStyleSheet(qss)
 
     # ------------------------------------------------------------------ Actions & Search
     def _on_global_quality_changed(self, _index: int) -> None:

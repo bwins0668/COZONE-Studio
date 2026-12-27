@@ -2009,6 +2009,17 @@ class EbookPdfView(QWidget):
             return vp_rect
         return clipped
 
+    @staticmethod
+    def _render_viewport_offscreen(vp: QWidget) -> QPixmap:
+        w = max(1, int(vp.width()))
+        h = max(1, int(vp.height()))
+        dpr = max(1.0, float(vp.devicePixelRatioF()))
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        vp.render(pm)
+        return pm
+
     def _step_page_with_curl(self, target_page: int, *, direction: int) -> None:
         if self._page_count <= 0:
             self.go_to_page(target_page)
@@ -2030,11 +2041,11 @@ class EbookPdfView(QWidget):
             return
 
         self.page_curl_overlay.finish_immediately()
-        before_pm = vp.grab()
+        before_pm = self._render_viewport_offscreen(vp)
         self.go_to_page(clamped)
         if self._loading_active:
             return
-        after_pm = vp.grab()
+        after_pm = self._render_viewport_offscreen(vp)
         book_rect = self._visible_pdf_book_rect()
         self.page_curl_overlay.setGeometry(vp.rect())
         self.page_curl_overlay.raise_()

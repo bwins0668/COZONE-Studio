@@ -73,6 +73,28 @@ def _is_raw_playback_error(text: str) -> bool:
     return bool(_RAW_PLAYBACK_ERROR_RE.search(txt) or _FAILED_PLAYBACK_TEXT_RE.search(txt))
 
 
+def _set_qss_if_changed(widget: QWidget, qss: str) -> bool:
+    if widget.styleSheet() != qss:
+        widget.setStyleSheet(qss)
+        return True
+    return False
+
+
+def _ui_font_sig(widget: QWidget) -> tuple[str, float, int]:
+    app = QApplication.instance()
+    f = app.font() if isinstance(app, QApplication) else widget.font()
+    return (str(f.family()), round(float(f.pointSizeF()), 2), int(f.pixelSize()))
+
+
+def _theme_state_sig() -> tuple[str, str, str, int]:
+    return (
+        str(studio_theme.name),
+        str(studio_theme.accent_key),
+        str(studio_theme.density),
+        int(getattr(studio_theme, "scale_pct", 100) or 100),
+    )
+
+
 def _sanitize_pill_copy(text: str) -> str:
     txt = " ".join(str(text or "").split()).strip()
     if not txt or _is_raw_playback_error(txt):
@@ -259,6 +281,14 @@ class MiniFloatingPill(QFrame):
         self._badge_tone: str = "muted"
         self._resume_hint: ResumeEntry | None = None
         self._tracker = AnimatedProgressTracker(0.26)
+        self._applied_theme_sig: tuple | None = None
+        self._metrics_sig: tuple | None = None
+        self._badge_style_sig: tuple | None = None
+        self._badge_size_cached: tuple[int, int] = (40, 20)
+        self._hifi_style_sig: tuple | None = None
+        self._hifi_size_cached: tuple[int, int] = (0, 0)
+        self._btn_style_sig: tuple | None = None
+        self._icons_sig: tuple | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 7, 10, 7)
@@ -376,6 +406,10 @@ class MiniFloatingPill(QFrame):
     def apply_theme(self) -> None:
         if not _qt_valid(self):
             return
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), bool(self._drag_hover), _ui_font_sig(self))
+        if theme_sig == self._applied_theme_sig:
+            return
         card_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
         text_fg = _ensure_contrast(studio_theme.token("text"), card_hex)
         muted_fg = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=text_fg)
@@ -388,8 +422,9 @@ class MiniFloatingPill(QFrame):
         pal.setColor(QPalette.WindowText, QColor(text_fg))
         self.setPalette(pal)
 
-        self.speed_lbl.setStyleSheet(f"color: {text_fg}; background: transparent; border: none;")
-        self.sub_lbl.setStyleSheet(f"color: {muted_fg}; background: transparent; border: none;")
+        _set_qss_if_changed(self.speed_lbl, f"color: {text_fg}; background: transparent; border: none;")
+        _set_qss_if_changed(self.sub_lbl, f"color: {muted_fg}; background: transparent; border: none;")
+        self._applied_theme_sig = theme_sig
         self._sync_metrics_layout(
             text_fg=text_fg,
             hover_hex=hover_hex,
@@ -406,11 +441,18 @@ class MiniFloatingPill(QFrame):
             return
         clean = str(text or "待命").strip() or "待命"
         self._badge_tone = tone if tone in ("muted", "ok", "warn", "err", "accent") else "muted"
-        self.state_badge.setText(clean)
+        if self.state_badge.text() != clean:
+            self.state_badge.setText(clean)
 
     def _apply_badge_style(self, ui_font: QFont | None = None) -> tuple[int, int]:
         if not _qt_valid(self) or not _qt_valid(self.state_badge):
             return (0, 0)
+        lbl_txt = self.state_badge.text().strip() or "待命"
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        f_sig = (str(ui_font.family()), round(float(ui_font.pointSizeF()), 2), int(ui_font.pixelSize())) if ui_font is not None else _ui_font_sig(self)
+        sig = (dpr, _theme_state_sig(), lbl_txt, self._badge_tone, bool(self._drag_hover), f_sig)
+        if sig == self._badge_style_sig:
+            return self._badge_size_cached
         tone_map = {
             "ok": ("ok_bg", "ok", "border_strong"),
             "warn": ("warn_bg", "warn", "border_strong"),
@@ -438,7 +480,6 @@ class MiniFloatingPill(QFrame):
         badge_font.setWeight(QFont.Weight.DemiBold)
         self.state_badge.setFont(badge_font)
 
-        lbl_txt = self.state_badge.text().strip() or "待命"
         badge_fm = QFontMetrics(badge_font)
         badge_th = _measure_text_height(badge_font, f"{lbl_txt}准备中100%Agqy")
         badge_py = max(1, round(badge_th * 0.14))
@@ -448,11 +489,14 @@ class MiniFloatingPill(QFrame):
         badge_txt_w = max(badge_fm.horizontalAdvance(lbl_txt), badge_fm.boundingRect(lbl_txt).width())
         badge_w = max(40, badge_txt_w + 2 * badge_px + 8)
         self.state_badge.setFixedSize(badge_w, badge_h)
-        self.state_badge.setStyleSheet(
+        _set_qss_if_changed(
+            self.state_badge,
             f"QLabel#studioMiniPillBadge {{ color: {fg_hex}; background: {bg_hex}; "
             f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
-            f"padding: {badge_py}px {badge_px}px; }}"
+            f"padding: {badge_py}px {badge_px}px; }}",
         )
+        self._badge_style_sig = sig
+        self._badge_size_cached = (badge_w, badge_h)
         return (badge_w, badge_h)
 
     @property
@@ -496,9 +540,17 @@ class MiniFloatingPill(QFrame):
             return (0, 0)
         if not self._hifi_badge_active():
             self.hifi_badge.hide()
+            self._hifi_style_sig = None
+            self._hifi_size_cached = (0, 0)
             return (0, 0)
 
         lbl_txt = self._hifi_badge_text
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        f_sig = (str(ui_font.family()), round(float(ui_font.pointSizeF()), 2), int(ui_font.pixelSize())) if ui_font is not None else _ui_font_sig(self)
+        sig = (dpr, _theme_state_sig(), lbl_txt, bool(self._hifi_bit_perfect), f_sig)
+        if sig == self._hifi_style_sig:
+            self.hifi_badge.show()
+            return self._hifi_size_cached
         upper = lbl_txt.upper()
         if self._hifi_bit_perfect:
             bg_tok, fg_tok, brd_tok = ("ok_bg", "ok", "ok")
@@ -535,12 +587,15 @@ class MiniFloatingPill(QFrame):
         hifi_txt_w = max(hifi_fm.horizontalAdvance(lbl_txt), hifi_fm.boundingRect(lbl_txt).width())
         hifi_w = max(52, hifi_txt_w + 2 * hifi_px + 8)
         self.hifi_badge.setFixedSize(hifi_w, hifi_h)
-        self.hifi_badge.setStyleSheet(
+        _set_qss_if_changed(
+            self.hifi_badge,
             f"QLabel#studioMiniPillHifiBadge {{ color: {fg_hex}; background: {bg_hex}; "
             f"border: 1px solid {brd_hex}; border-radius: {rad}px; "
-            f"padding: {hifi_py}px {hifi_px}px; }}"
+            f"padding: {hifi_py}px {hifi_px}px; }}",
         )
         self.hifi_badge.show()
+        self._hifi_style_sig = sig
+        self._hifi_size_cached = (hifi_w, hifi_h)
         return (hifi_w, hifi_h)
 
     def _sync_metrics_layout(
@@ -553,6 +608,29 @@ class MiniFloatingPill(QFrame):
     ) -> None:
         if not _qt_valid(self):
             return
+        cur_speed = self.speed_lbl.text().strip() or "↓ 99.9 MB/s"
+        cur_sub = self.sub_lbl.text().strip() or "2 进行 · 9 排队 · 99%"
+        resume_btn_vis = (self.current_resume_target() is not None) and not self._drag_hover
+        avail = self._target_screen_geometry()
+        width_bucket = (avail.width() // 64) if (avail is not None and not avail.isEmpty()) else 12
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_key = _theme_state_sig()
+        font_sig = _ui_font_sig(self)
+        mode = (
+            cur_speed,
+            cur_sub,
+            self.state_badge.text().strip(),
+            self._badge_tone,
+            self._hifi_badge_text,
+            bool(self._hifi_bit_perfect),
+            bool(self._drag_hover),
+            bool(resume_btn_vis),
+            font_sig,
+        )
+        sig = (width_bucket, dpr, theme_key, mode)
+        if sig == self._metrics_sig:
+            return
+
         app = QApplication.instance()
         ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
         speed_font = _scaled_mono_font(self, 0.97, bold=True)
@@ -565,8 +643,6 @@ class MiniFloatingPill(QFrame):
         base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
         dpi_k = max(1.0, min(2.2, base_pt / 9.5))
 
-        cur_speed = self.speed_lbl.text().strip() or "↓ 99.9 MB/s"
-        cur_sub = self.sub_lbl.text().strip() or "2 进行 · 9 排队 · 99%"
         speed_h = _measure_text_height(speed_font, f"{cur_speed} ↓ 999.9 MB/s 空闲解析准备中Agqy")
         sub_h = _measure_text_height(ui_font, f"{cur_sub} 拖拽链接至此下载 99% Agqy")
         self.speed_lbl.setMinimumHeight(speed_h + 2)
@@ -596,24 +672,26 @@ class MiniFloatingPill(QFrame):
         btn_sz = max(28, min(44, round(pill_h * 0.50)))
         self._icon_sz = max(13, round(btn_sz * 0.46))
         rad = btn_sz // 2
-        surface_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
-        fg_c = text_fg or _ensure_contrast(studio_theme.token("text"), surface_hex)
-        hov_c = hover_hex or studio_theme.token("hover")
-        prs_c = pressed_hex or studio_theme.token("pressed")
-        acc_c = accent_hex or studio_theme.token("accent")
-        resume_btn_vis = (self.current_resume_target() is not None) and not self._drag_hover
         self.resume_btn.setVisible(resume_btn_vis)
-        btn_qss = (
-            f"QPushButton {{ background: transparent; color: {fg_c}; border: 1px solid transparent; "
-            f"border-radius: {rad}px; padding: 0px; }}"
-            f"QPushButton:hover {{ background: {hov_c}; }}"
-            f"QPushButton:pressed {{ background: {prs_c}; }}"
-            f"QPushButton:focus {{ border: 1.5px solid {acc_c}; }}"
-        )
-        for btn in (self.resume_btn, self.pause_btn, self.restore_btn, self._close_btn):
-            btn.setFixedSize(btn_sz, btn_sz)
-            btn.setIconSize(QSize(self._icon_sz, self._icon_sz))
-            btn.setStyleSheet(btn_qss)
+        btn_style_sig = (dpr, theme_key, bool(self._drag_hover), btn_sz, self._icon_sz)
+        if btn_style_sig != self._btn_style_sig:
+            surface_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
+            fg_c = text_fg or _ensure_contrast(studio_theme.token("text"), surface_hex)
+            hov_c = hover_hex or studio_theme.token("hover")
+            prs_c = pressed_hex or studio_theme.token("pressed")
+            acc_c = accent_hex or studio_theme.token("accent")
+            btn_qss = (
+                f"QPushButton {{ background: transparent; color: {fg_c}; border: 1px solid transparent; "
+                f"border-radius: {rad}px; padding: 0px; }}"
+                f"QPushButton:hover {{ background: {hov_c}; }}"
+                f"QPushButton:pressed {{ background: {prs_c}; }}"
+                f"QPushButton:focus {{ border: 1.5px solid {acc_c}; }}"
+            )
+            for btn in (self.resume_btn, self.pause_btn, self.restore_btn, self._close_btn):
+                btn.setFixedSize(btn_sz, btn_sz)
+                btn.setIconSize(QSize(self._icon_sz, self._icon_sz))
+                _set_qss_if_changed(btn, btn_qss)
+            self._btn_style_sig = btn_style_sig
 
         speed_fm = QFontMetrics(speed_font)
         sub_fm = QFontMetrics(ui_font)
@@ -638,13 +716,13 @@ class MiniFloatingPill(QFrame):
         btn_count = 4 if resume_btn_vis else 3
         btns_total_w = btn_count * btn_sz + max(0, btn_count - 1) * btn_gap
         needed_w = left_pad + ring_sz + root_gap + text_w + text_to_btn_gap + btns_total_w + right_pad
-        avail = self._target_screen_geometry()
         max_cap_w = max(360, avail.width() - 16) if (avail is not None and not avail.isEmpty()) else 760
         pill_w = max(348, min(max_cap_w, needed_w))
         if self.width() != pill_w or self.height() != pill_h:
             self.setFixedSize(pill_w, pill_h)
             if self.isVisible():
                 self.clamp_to_screen(margin=8)
+        self._metrics_sig = sig
 
     def verify_layout_fit(self) -> dict[str, bool]:
         """Verify zero vertical/horizontal text clipping, non-overlap & child containment at current DPI."""
@@ -694,12 +772,28 @@ class MiniFloatingPill(QFrame):
     def _sync_pill_icons(self, _name: str = "") -> None:
         if not _qt_valid(self):
             return
+        sz = self._icon_sz
+        target = self.current_resume_target()
+        effective_paused = self._paused and (self._queued > 0 or self._running > 0)
+        target_sig = (
+            (target.workspace, target.title, _is_music_download_resume(target))
+            if target is not None
+            else None
+        )
+        icons_sig = (
+            studio_theme.name,
+            studio_theme.accent_key,
+            bool(self._drag_hover),
+            int(sz),
+            target_sig,
+            bool(effective_paused),
+        )
+        if icons_sig == self._icons_sig:
+            return
         card_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
         muted_col = _ensure_contrast(studio_theme.token("muted"), card_hex)
         text_col = _ensure_contrast(studio_theme.token("text"), card_hex)
         warn_col = _ensure_contrast(studio_theme.token("warn"), card_hex, fallback_hex=text_col)
-        sz = self._icon_sz
-        target = self.current_resume_target()
         if target is not None:
             icon_key = {
                 "cinema": "film",
@@ -729,7 +823,6 @@ class MiniFloatingPill(QFrame):
             self.state_badge.setCursor(Qt.ArrowCursor)
         self._close_btn.setIcon(studio_theme.icon("x", "muted", sz, color_override=muted_col))
         self.restore_btn.setIcon(studio_theme.icon("win_restore", "muted", sz, color_override=muted_col))
-        effective_paused = self._paused and (self._queued > 0 or self._running > 0)
         self.pause_btn.setIcon(
             studio_theme.icon(
                 "play" if effective_paused else "pause",
@@ -738,6 +831,7 @@ class MiniFloatingPill(QFrame):
                 color_override=warn_col if effective_paused else text_col,
             )
         )
+        self._icons_sig = icons_sig
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -1551,6 +1645,8 @@ class QuickHelpOverlay(QFrame):
         self._foot_lbl = foot
         root.addWidget(foot)
 
+        self._applied_theme_sig: tuple | None = None
+        self._metrics_sig: tuple | None = None
         _bind_theme_changed(self, "apply_theme")
         self.refresh_context()
         self.apply_theme()
@@ -1558,6 +1654,10 @@ class QuickHelpOverlay(QFrame):
 
     def apply_theme(self) -> None:
         if not _qt_valid(self):
+            return
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        theme_sig = (dpr, _theme_state_sig(), _ui_font_sig(self))
+        if theme_sig == self._applied_theme_sig:
             return
         card_hex = studio_theme.token("card")
         card2_hex = studio_theme.token("card2")
@@ -1570,31 +1670,34 @@ class QuickHelpOverlay(QFrame):
         ctx_text = _ensure_contrast(studio_theme.token("text"), card2_hex)
         ctx_muted = _ensure_contrast(studio_theme.token("muted"), card2_hex, fallback_hex=ctx_text)
 
-        self._ctx_box.setStyleSheet(
-            f"QFrame#studioHelpContextBox {{ background: {card2_hex}; border: 1px solid {border_hex}; border-radius: 10px; }}"
+        _set_qss_if_changed(
+            self._ctx_box,
+            f"QFrame#studioHelpContextBox {{ background: {card2_hex}; border: 1px solid {border_hex}; border-radius: 10px; }}",
         )
-        self._title_lbl.setStyleSheet(f"color: {card_text}; background: transparent;")
-        self._ws_title_lbl.setStyleSheet(f"color: {ctx_text}; background: transparent;")
-        self._ws_sub_lbl.setStyleSheet(f"color: {ctx_muted}; background: transparent;")
-        self._ws_tip_lbl.setStyleSheet(f"color: {ctx_muted}; background: transparent;")
-        self._foot_lbl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+        _set_qss_if_changed(self._title_lbl, f"color: {card_text}; background: transparent;")
+        _set_qss_if_changed(self._ws_title_lbl, f"color: {ctx_text}; background: transparent;")
+        _set_qss_if_changed(self._ws_sub_lbl, f"color: {ctx_muted}; background: transparent;")
+        _set_qss_if_changed(self._ws_tip_lbl, f"color: {ctx_muted}; background: transparent;")
+        _set_qss_if_changed(self._foot_lbl, f"color: {card_muted}; background: transparent;")
 
         btn_py = max(4, studio_theme.metric("btn_py"))
         btn_px = max(10, studio_theme.metric("btn_px"))
-        self._close_btn.setStyleSheet(
+        _set_qss_if_changed(
+            self._close_btn,
             f"QPushButton {{ background: transparent; color: {card_muted}; border: 1px solid transparent; "
             f"border-radius: 8px; padding: {btn_py}px {btn_px}px; font-weight: 500; }}"
             f"QPushButton:hover {{ background: {hover_hex}; color: {card_text}; }}"
-            f"QPushButton:focus {{ border: 1.5px solid {accent_hex}; color: {card_text}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {accent_hex}; color: {card_text}; }}",
         )
 
         key_font = _scaled_mono_font(self, 0.95, bold=True)
         for kl in self._key_lbls:
             kl.setFont(key_font)
-            kl.setStyleSheet(f"color: {card_text}; background: transparent;")
+            _set_qss_if_changed(kl, f"color: {card_text}; background: transparent;")
         for dl in self._desc_lbls:
-            dl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+            _set_qss_if_changed(dl, f"color: {card_muted}; background: transparent;")
 
+        self._applied_theme_sig = theme_sig
         self._sync_metrics_layout()
         if self.isVisible():
             self.place()
@@ -1602,6 +1705,17 @@ class QuickHelpOverlay(QFrame):
 
     def _sync_metrics_layout(self) -> None:
         if not _qt_valid(self):
+            return
+        self._title_lbl.ensurePolished()
+        width_bucket = max(0, int(self.width()) // 64)
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        sig = (
+            width_bucket,
+            dpr,
+            _theme_state_sig(),
+            (round(float(self._title_lbl.font().pointSizeF()), 2), _ui_font_sig(self)),
+        )
+        if sig == self._metrics_sig:
             return
         btn_py = max(4, studio_theme.metric("btn_py"))
         close_h = _measure_text_height(self._close_btn.font(), self._close_btn.text())
@@ -1611,6 +1725,7 @@ class QuickHelpOverlay(QFrame):
         for kl in self._key_lbls:
             kh = _measure_text_height(kl.font(), kl.text())
             kl.setMinimumHeight(kh + 2)
+        self._metrics_sig = sig
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
