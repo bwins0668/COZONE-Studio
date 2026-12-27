@@ -140,6 +140,10 @@ TOKENS: dict[str, dict[str, str]] = {
         "top_highlight": "rgba(255, 255, 255, 0.08)",
         "rim_light": "rgba(255, 255, 255, 0.13)",
         "console_rim": "#e4e4e7",
+        "seek_track": "#222228",
+        "seek_buffer": "#767684",
+        "player_overlay_bg": "rgba(10, 10, 14, 0.84)",
+        "player_overlay_border": "rgba(255, 255, 255, 0.14)",
     },
     "alabaster": {
         "bg": "#e4e1db",
@@ -185,6 +189,10 @@ TOKENS: dict[str, dict[str, str]] = {
         "top_highlight": "rgba(241, 238, 233, 0.85)",
         "rim_light": "rgba(53, 50, 46, 0.10)",
         "console_rim": "#5c5750",
+        "seek_track": "#d2cdc3",
+        "seek_buffer": "#6e685f",
+        "player_overlay_bg": "rgba(241, 238, 233, 0.90)",
+        "player_overlay_border": "rgba(53, 50, 46, 0.18)",
     },
 }
 
@@ -1819,6 +1827,10 @@ class StudioTheme(QObject):
     def motion_feel(self) -> str:
         return self._motion_feel
 
+    @property
+    def colors(self) -> dict[str, str]:
+        return resolved_tokens(self._resolved, self._accent)
+
     def token(self, role: str) -> str:
         return resolved_tokens(self._resolved, self._accent)[role]
 
@@ -1826,7 +1838,14 @@ class StudioTheme(QObject):
         return DENSITY_METRICS.get(self._density, DENSITY_METRICS["comfortable"])[key]
 
     def color(self, role: str) -> QColor:
-        return QColor(self.token(role))
+        raw = self.token(role)
+        col = QColor(raw)
+        if col.isValid():
+            return col
+        rgba = _parse_str_rgba(raw)
+        if rgba is not None:
+            return QColor(*rgba)
+        return col
 
     def icon(
         self,
