@@ -360,6 +360,7 @@ class IntentPopover(QFrame):
         attach_elevation(self, blur=28, y_offset=8, alpha=110)
         self._anchor = anchor
         self._override_anchor: QWidget | None = None
+        self._extra_anchors: tuple[QWidget, ...] = ()
         self._raw = ""
         self._watching = False
         self._probe_gen = 0
@@ -1234,6 +1235,9 @@ class IntentPopover(QFrame):
         self._sync_metrics_layout()
         self.place()
 
+    def set_extra_anchors(self, *widgets: QWidget) -> None:
+        self._extra_anchors = tuple(w for w in widgets if w is not None)
+
     def _effective_anchor(self) -> QWidget | None:
         if self._override_anchor is not None and _qt_valid(self._override_anchor) and self._override_anchor.isVisible():
             return self._override_anchor
@@ -1337,7 +1341,11 @@ class IntentPopover(QFrame):
             eff_anchor = self._effective_anchor()
             in_anchor = eff_anchor is not None and (obj is eff_anchor or eff_anchor.isAncestorOf(obj))
             in_base = _qt_valid(self._anchor) and (obj is self._anchor or self._anchor.isAncestorOf(obj))
-            if not (obj is self or self.isAncestorOf(obj) or in_anchor or in_base):
+            in_extra = any(
+                _qt_valid(ea) and (obj is ea or ea.isAncestorOf(obj))
+                for ea in self._extra_anchors
+            )
+            if not (obj is self or self.isAncestorOf(obj) or in_anchor or in_base or in_extra):
                 self.dismiss()
         elif ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape and self.isVisible():
             self.dismiss()
@@ -1776,6 +1784,7 @@ class OmniBar(QWidget):
 
         cmd_label = format_shortcut_display("Ctrl+K") if sys.platform == "darwin" else "Ctrl K"
         self.cmd_btn = QPushButton(cmd_label, self)
+        self.cmd_btn.setObjectName("studioOmniCmdBtn")
         self.cmd_btn.setProperty("pill", True)
         self.cmd_btn.setFocusPolicy(Qt.StrongFocus)
         self.cmd_btn.setAccessibleName("打开命令面板")
@@ -1784,13 +1793,18 @@ class OmniBar(QWidget):
         self.cmd_btn.setCursor(Qt.PointingHandCursor)
         self.cmd_btn.setToolTip(format_shortcut_display("命令面板（Ctrl+K）"))
         self.cmd_btn.clicked.connect(self.command_palette_clicked)
-        self.cmd_btn.hide()
         lay.addWidget(self.cmd_btn, 0, Qt.AlignVCenter)
         lay.addStretch(1)
+
+        resume_split_lay = QHBoxLayout()
+        resume_split_lay.setContentsMargins(0, 0, 0, 0)
+        resume_split_lay.setSpacing(0)
+        self._resume_split_lay = resume_split_lay
 
         self.resume_btn = QPushButton("继续上次", self)
         self.resume_btn.setObjectName("studioOmniResumeBtn")
         self.resume_btn.setProperty("pill", True)
+        self.resume_btn.setProperty("splitPart", "primary")
         self.resume_btn.setFocusPolicy(Qt.StrongFocus)
         self.resume_btn.setAccessibleName("继续上次进度")
         self.resume_btn.setFixedHeight(30)
@@ -1798,7 +1812,21 @@ class OmniBar(QWidget):
         self.resume_btn.setToolTip("继续上次进度")
         self.resume_btn.clicked.connect(self._on_resume_btn_clicked)
         self.resume_btn.hide()
-        lay.addWidget(self.resume_btn, 0, Qt.AlignVCenter)
+        resume_split_lay.addWidget(self.resume_btn, 0, Qt.AlignVCenter)
+
+        self.resume_menu_btn = QPushButton("", self)
+        self.resume_menu_btn.setObjectName("studioOmniResumeMenuBtn")
+        self.resume_menu_btn.setProperty("pill", True)
+        self.resume_menu_btn.setProperty("splitPart", "menu")
+        self.resume_menu_btn.setFocusPolicy(Qt.StrongFocus)
+        self.resume_menu_btn.setAccessibleName("展开最近进度列表")
+        self.resume_menu_btn.setFixedSize(24, 30)
+        self.resume_menu_btn.setCursor(Qt.PointingHandCursor)
+        self.resume_menu_btn.setToolTip("查看全部最近记录")
+        self.resume_menu_btn.clicked.connect(self._on_resume_menu_btn_clicked)
+        self.resume_menu_btn.hide()
+        resume_split_lay.addWidget(self.resume_menu_btn, 0, Qt.AlignVCenter)
+        lay.addLayout(resume_split_lay)
 
         self.bridge_btn = QPushButton("伴侣", self)
         self.bridge_btn.setProperty("pill", True)
@@ -1923,6 +1951,7 @@ class OmniBar(QWidget):
             self.input,
             self.cmd_btn,
             self.resume_btn,
+            self.resume_menu_btn,
             self.bridge_btn,
             self.speed_btn,
             self.notify_btn,
@@ -2076,11 +2105,31 @@ class OmniBar(QWidget):
         pill_px = max(10, studio_theme.metric("pill_px"))
         pill_h = max(30, pill_th + 2 * pill_py + 6)
         pill_rad = min(18, pill_h // 2)
+        hov_txt = _ensure_contrast(studio_theme.token("text"), hov)
+        res_fg = _ensure_contrast(studio_theme.token("text"), c2_bg)
         pill_qss = (
             f"QPushButton {{ background: transparent; color: {s_mut}; border: 1px solid {brd}; "
             f"border-radius: {pill_rad}px; padding: {pill_py}px {pill_px}px; font-weight: 500; }}"
-            f"QPushButton:hover {{ background: {hov}; color: {s_txt}; border-color: {brd_s}; }}"
-            f"QPushButton:focus {{ border: 1.5px solid {acc}; color: {s_txt}; }}"
+            f"QPushButton:hover {{ background: {hov}; color: {hov_txt}; border-color: {brd_s}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {acc}; color: {hov_txt}; }}"
+        )
+        resume_primary_qss = (
+            f"QPushButton#studioOmniResumeBtn {{ background: {c2_bg}; color: {res_fg}; "
+            f"border: 1px solid {brd_s}; border-right: none; "
+            f"border-top-left-radius: {pill_rad}px; border-bottom-left-radius: {pill_rad}px; "
+            f"border-top-right-radius: 0px; border-bottom-right-radius: 0px; "
+            f"padding: {pill_py}px {max(7, pill_px - 2)}px {pill_py}px {pill_px}px; font-weight: 500; }}"
+            f"QPushButton#studioOmniResumeBtn:hover {{ background: {hov}; color: {hov_txt}; border-color: {acc}; }}"
+            f"QPushButton#studioOmniResumeBtn:focus {{ background: {c2_bg}; color: {res_fg}; border: 1.5px solid {acc}; }}"
+        )
+        resume_menu_qss = (
+            f"QPushButton#studioOmniResumeMenuBtn {{ background: {c2_bg}; color: {res_fg}; "
+            f"border: 1px solid {brd_s}; "
+            f"border-top-left-radius: 0px; border-bottom-left-radius: 0px; "
+            f"border-top-right-radius: {pill_rad}px; border-bottom-right-radius: {pill_rad}px; "
+            f"padding: {pill_py}px 4px; font-weight: 500; }}"
+            f"QPushButton#studioOmniResumeMenuBtn:hover {{ background: {hov}; color: {hov_txt}; border-color: {acc}; }}"
+            f"QPushButton#studioOmniResumeMenuBtn:focus {{ background: {c2_bg}; color: {res_fg}; border: 1.5px solid {acc}; }}"
         )
         bridge_qss = (
             f"QPushButton {{ background: {c2_bg}; color: {b_txt}; border: 1px solid {brd_s}; "
@@ -2088,9 +2137,25 @@ class OmniBar(QWidget):
             f"QPushButton:hover {{ border-color: {acc}; color: {s_txt}; }}"
             f"QPushButton:focus {{ border: 1.5px solid {acc}; }}"
         )
-        for pb in (self.cmd_btn, self.resume_btn, self.speed_btn, self.notify_btn):
+        for pb in (self.cmd_btn, self.speed_btn, self.notify_btn):
             pb.setFixedHeight(pill_h)
             pb.setStyleSheet(pill_qss)
+        cmd_fm = QFontMetrics(self.cmd_btn.font())
+        cmd_txt = self.cmd_btn.text().strip() or "Ctrl K"
+        cmd_w = max(cmd_fm.horizontalAdvance(cmd_txt), cmd_fm.boundingRect(cmd_txt).width()) + 2 * pill_px + 6
+        self.cmd_btn.setMinimumWidth(cmd_w)
+
+        res_icon_sz = max(13, min(18, round(pill_h * 0.44)))
+        self.resume_btn.setFixedHeight(pill_h)
+        self.resume_btn.setIconSize(QSize(res_icon_sz, res_icon_sz))
+        self.resume_btn.setStyleSheet(resume_primary_qss)
+
+        menu_w = max(24, min(34, round(pill_h * 0.78)))
+        menu_icon_sz = max(12, min(16, round(pill_h * 0.38)))
+        self.resume_menu_btn.setFixedSize(menu_w, pill_h)
+        self.resume_menu_btn.setIconSize(QSize(menu_icon_sz, menu_icon_sz))
+        self.resume_menu_btn.setStyleSheet(resume_menu_qss)
+
         self.bridge_btn.setFixedHeight(pill_h)
         self.bridge_btn.setStyleSheet(bridge_qss)
 
@@ -2298,7 +2363,7 @@ class OmniBar(QWidget):
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
-        self.cmd_btn.hide()
+        self.cmd_btn.setVisible(not self._compact)
         self._sync_resume_btn_copy()
         self.refresh_status()
 
@@ -2353,6 +2418,7 @@ class OmniBar(QWidget):
             self.resume_btn.setToolTip("继续上次进度")
             self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
             self.resume_btn.hide()
+            self.resume_menu_btn.hide()
             return
         top = self._resume_entries[0]
         clean_title, _sub, _prog = _normalize_resume_display_fields(top)
@@ -2375,10 +2441,17 @@ class OmniBar(QWidget):
             btn_txt = f"继续 · {short_t}"
         self.resume_btn.setText(btn_txt)
         surface_lbl = _resume_surface_label(top)
+        tip_prefix = _resume_surface_tip_prefix(top)
+        raw_tip = f"{tip_prefix}：{clean_title}"
         self.resume_btn.setAccessibleName(f"继续上次 {surface_lbl} {clean_title}")
-        self.resume_btn.setToolTip("继续上次进度")
-        self.resume_btn.setIcon(studio_theme.icon(_resume_surface_icon(top), "accent", 13))
+        self.resume_btn.setToolTip(raw_tip if len(raw_tip) <= 18 else f"{raw_tip[:17]}…")
+        c2_bg = studio_theme.token("card2")
+        accent_col = _ensure_contrast(studio_theme.token("accent"), c2_bg, fallback_hex=studio_theme.token("text"))
+        chev_col = _ensure_contrast(studio_theme.token("text"), c2_bg)
+        self.resume_btn.setIcon(studio_theme.icon(_resume_surface_icon(top), "accent", 13, color_override=accent_col))
+        self.resume_menu_btn.setIcon(studio_theme.icon("chevron_down", "muted", 12, color_override=chev_col))
         self.resume_btn.show()
+        self.resume_menu_btn.show()
 
     def set_music_download_queue(
         self,
@@ -2486,8 +2559,22 @@ class OmniBar(QWidget):
         if self.popover is not None and _qt_valid(self.popover):
             if self.popover.isVisible() and not self.popover._resume_box.isHidden():
                 self.popover.dismiss()
+        entries = [
+            e
+            for e in self._resume_entries
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e) and not _is_invalid_resume_entry(e)
+        ]
+        if not entries:
+            entries = self.refresh_resume_suggestions(limit=_MAX_RESUME_CHIPS, popup=False)
+        if entries:
+            self._emit_resume_entry(entries[0])
+
+    def _on_resume_menu_btn_clicked(self) -> None:
+        if self.popover is not None and _qt_valid(self.popover):
+            if self.popover.isVisible() and not self.popover._resume_box.isHidden():
+                self.popover.dismiss()
                 return
-            if self.show_resume_suggestions():
+            if self.show_resume_suggestions(limit=_MAX_RESUME_CHIPS, anchor=self.resume_btn):
                 return
         if self._resume_entries:
             self._emit_resume_entry(self._resume_entries[0])
@@ -2512,11 +2599,16 @@ class OmniBar(QWidget):
         self._sync_metrics_layout()
         return list(entries)
 
-    def show_resume_suggestions(self) -> bool:
-        entries = self.refresh_resume_suggestions(limit=3, popup=False)
+    def show_resume_suggestions(
+        self,
+        *,
+        limit: int = _MAX_RESUME_CHIPS,
+        anchor: QWidget | None = None,
+    ) -> bool:
+        entries = self.refresh_resume_suggestions(limit=limit, popup=False)
         if self.popover is not None and _qt_valid(self.popover):
-            anchor = self.input if self.input.isVisible() else self.resume_btn
-            return self.popover.show_resume_suggestions(entries, anchor=anchor)
+            eff_anchor = anchor if anchor is not None else (self.input if self.input.isVisible() else self.resume_btn)
+            return self.popover.show_resume_suggestions(entries, anchor=eff_anchor)
         if entries:
             self._emit_resume_entry(entries[0])
             return True
@@ -2538,6 +2630,7 @@ class OmniBar(QWidget):
 
     def attach_popover(self, host_widget: QWidget) -> IntentPopover:
         self.popover = IntentPopover(host_widget, self.input)
+        self.popover.set_extra_anchors(self.resume_btn, self.resume_menu_btn)
         self.popover.resume_requested.connect(self._emit_resume_entry)
         if self._resume_entries:
             self.popover.set_resume_entries(self._resume_entries)
@@ -2653,7 +2746,8 @@ class OmniBar(QWidget):
         speed = sched.total_speed()
         running = sum(1 for t in sched.tasks.values() if t.status == "running")
         queued = sum(1 for t in sched.tasks.values() if t.status == "queued")
-        if paused:
+        has_queue_work = running > 0 or queued > 0
+        if paused and has_queue_work:
             self.speed_btn.setText("已暂停" if self._compact else "队列已暂停，可继续")
             self.speed_btn.setIcon(studio_theme.icon("play", "warn", 14))
             self.speed_btn.show()
@@ -2670,7 +2764,7 @@ class OmniBar(QWidget):
             self.speed_btn.setIcon(studio_theme.icon("pause", "accent", 14))
             self.speed_btn.show()
         else:
-            self.speed_btn.setText("空闲" if self._compact else "空闲")
+            self.speed_btn.setText("空闲")
             self.speed_btn.setIcon(studio_theme.icon("pause", "muted", 14))
             self.speed_btn.hide()
 
@@ -2718,7 +2812,11 @@ class OmniBar(QWidget):
                 self._brand_dot.setText("")
                 self._brand_dot.setPixmap(studio_theme.icon(fallback_key, "accent", 16).pixmap(16, 16))
         resume_icon = _resume_surface_icon(self._resume_entries[0]) if self._resume_entries else "play"
-        self.resume_btn.setIcon(studio_theme.icon(resume_icon, "accent", 13))
+        c2_bg = studio_theme.token("card2")
+        res_accent = _ensure_contrast(studio_theme.token("accent"), c2_bg, fallback_hex=studio_theme.token("text"))
+        res_chev = _ensure_contrast(studio_theme.token("text"), c2_bg)
+        self.resume_btn.setIcon(studio_theme.icon(resume_icon, "accent", 13, color_override=res_accent))
+        self.resume_menu_btn.setIcon(studio_theme.icon("chevron_down", "muted", 12, color_override=res_chev))
         self.bridge_btn.setIcon(studio_theme.icon("link", "accent", 13))
         self.mini_btn.setIcon(studio_theme.icon("pin", "muted", 14))
         self._set_help_icon(self.help_btn.isDown())
