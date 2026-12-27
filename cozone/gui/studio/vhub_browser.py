@@ -59,9 +59,9 @@ logger = logging.getLogger(__name__)
 PROFILE_NAME = "vhub"
 _VARIANT_MARKER = "cozone_variant.txt"
 _MAX_URL_LENGTH = 8192
-_URL_IN_LOG_RE = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+_URL_IN_LOG_RE = re.compile(r"""(?:https?|socks5h?)://[^\s<>"']+""", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
-    r"""(?i)\b(token|sig|signature|auth|authorization|bearer|key|secret|password|passwd|pwd|cookie|session|sid|cf_clearance|__cf_bm|access_token|auth_key)\b(\s*[=:]\s*(?:Bearer\s+)?)([^\s&;,"'()\[\]{}]+)"""
+    r"""(?i)\b(token|sig|signature|auth|authorization|bearer|key|secret|password|passwd|pwd|cookie|session|sid|cf_clearance|__cf_bm|access_token|auth_key|api_key|apikey|jwt|hmac|ticket|hdnts)\b(\s*[=:]\s*(?:Bearer\s+)?)([^\s&;,"'()\[\]{}]+)"""
 )
 
 
@@ -73,6 +73,19 @@ def redact_sensitive_url(url: str) -> str:
     low = raw.lower()
     if low.startswith(("http://", "https://")):
         return _core_redact_url(raw)
+    if low.startswith(("socks5://", "socks5h://")):
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").strip()
+            if not host:
+                return "[redacted]"
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = parsed.port
+            authority = f"{host}:{port}" if port is not None else host
+            return f"{parsed.scheme.lower()}://{authority}/[redacted]"
+        except ValueError:
+            return "[redacted]"
     if low.startswith("file:") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
         return "[local-path]"
     return "[redacted]"
@@ -449,7 +462,10 @@ def webengine_available() -> bool:
 
 
 _LOOPBACK_HOST_NAMES = frozenset({"", "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
-_APP_PROXY_FACTORY_LOCK = threading.Lock()
+_SCOPED_PROXY_LOCK = threading.Lock()
+_SCOPED_PROXY_FACTORY: "_LoopbackBypassProxyFactory | None" = None
+# Scoped-only legacy aliases; never installed on Qt's global network stack.
+_APP_PROXY_FACTORY_LOCK = _SCOPED_PROXY_LOCK
 _APP_PROXY_FACTORY: "_LoopbackBypassProxyFactory | None" = None
 _GATE_PAGES_LOCK = threading.Lock()
 _LIVE_GATE_PAGES: dict[int, tuple[Any, Any, Any]] = {}
@@ -467,7 +483,7 @@ def _is_loopback_or_unspecified_host(host: str) -> bool:
 
 
 class _LoopbackBypassProxyFactory(QNetworkProxyFactory):
-    """Application proxy factory that never routes loopback/localhost media through an external proxy."""
+    """Scoped proxy factory that never routes loopback/localhost media through an external proxy."""
 
     def __init__(self, proxy: QNetworkProxy) -> None:
         super().__init__()
@@ -477,6 +493,10 @@ class _LoopbackBypassProxyFactory(QNetworkProxyFactory):
     def set_proxy(self, proxy: QNetworkProxy) -> None:
         with self._lock:
             self._proxy = QNetworkProxy(proxy)
+
+    def proxy_copy(self) -> QNetworkProxy:
+        with self._lock:
+            return QNetworkProxy(self._proxy)
 
     def queryProxy(self, query: QNetworkProxyQuery | None = None) -> list[QNetworkProxy]:  # noqa: N802
         host = ""
@@ -493,57 +513,130 @@ class _LoopbackBypassProxyFactory(QNetworkProxyFactory):
             return [QNetworkProxy(self._proxy)]
 
 
-def _reset_vhub_network_proxy() -> None:
-    """Clear any VHub-installed application proxy factory and restore system configuration.
-
-    CRITICAL: Keep the Python wrapper alive until Qt's ``setApplicationProxyFactory(None)``
-    destroys the C++ factory and invalidates its shiboken6 wrapper; dropping the Python
-    reference first triggers a C++ double-free (0xc0000374) in PySide6.
-    """
-    global _APP_PROXY_FACTORY
-    with _APP_PROXY_FACTORY_LOCK:
-        old_factory = _APP_PROXY_FACTORY
-        QNetworkProxyFactory.setApplicationProxyFactory(None)
-        QNetworkProxyFactory.setUseSystemConfiguration(True)
-        _APP_PROXY_FACTORY = None
-        del old_factory
-
-
-def _apply_vhub_network_proxy(proxy_url: str | None = None) -> bool:
-    """Apply configured vhub proxy via a loopback-bypass QNetworkProxyFactory (returns True if applied)."""
-    global _APP_PROXY_FACTORY
+def build_vhub_network_proxy(proxy_url: str | None = None) -> QNetworkProxy | None:
+    """Parse a configured vhub proxy URL into a scoped ``QNetworkProxy`` (None if empty/invalid)."""
     raw = str(proxy_url if proxy_url is not None else get_vhub_proxy_url() or "").strip()
     if not raw:
-        _reset_vhub_network_proxy()
-        return False
+        return None
     try:
         parsed = urlsplit(raw)
         scheme = (parsed.scheme or "").lower()
         host = (parsed.hostname or "").strip()
         port = parsed.port
     except ValueError:
-        return False
+        return None
     if not host or port is None or not (1 <= port <= 65535):
-        return False
-
+        return None
     if scheme in ("http", "https"):
         ptype = QNetworkProxy.ProxyType.HttpProxy
     elif scheme in ("socks5", "socks5h"):
         ptype = QNetworkProxy.ProxyType.Socks5Proxy
     else:
-        return False
+        return None
     qproxy = QNetworkProxy(ptype, host, int(port))
     if parsed.username:
         qproxy.setUser(str(parsed.username))
     if parsed.password:
         qproxy.setPassword(str(parsed.password))
-    with _APP_PROXY_FACTORY_LOCK:
-        if _APP_PROXY_FACTORY is None or not _is_valid_qobject(_APP_PROXY_FACTORY):
-            factory = _LoopbackBypassProxyFactory(qproxy)
-            QNetworkProxyFactory.setApplicationProxyFactory(factory)
-            _APP_PROXY_FACTORY = factory
+    return qproxy
+
+
+def make_vhub_proxy_factory(proxy_url: str | None = None) -> _LoopbackBypassProxyFactory | None:
+    """Construct a fresh scoped loopback-bypass proxy factory without mutating process-wide Qt state."""
+    qproxy = build_vhub_network_proxy(proxy_url)
+    if qproxy is None:
+        return None
+    return _LoopbackBypassProxyFactory(qproxy)
+
+
+def _attach_scoped_proxy(target: Any, qproxy: QNetworkProxy | None) -> bool:
+    """Attach or clear a scoped proxy factory on ``target`` (QNetworkAccessManager or profile) only."""
+    if target is None:
+        return False
+    old_factory = getattr(target, "_vhub_proxy_factory", None)
+    new_factory = _LoopbackBypassProxyFactory(qproxy) if qproxy is not None else None
+    set_pf = getattr(target, "setProxyFactory", None)
+    if callable(set_pf):
+        set_pf(new_factory)
+    try:
+        target._vhub_proxy_factory = new_factory
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+    del old_factory
+    return new_factory is not None
+
+
+def apply_scoped_vhub_proxy(target: Any, proxy_url: str | None = None) -> bool:
+    """Configure scoped proxy routing on a single ``QNetworkAccessManager`` or ``QWebEngineProfile``.
+
+    Never modifies process-wide Qt proxy factories or global proxy configuration.
+    """
+    if target is None:
+        return False
+    raw = str(proxy_url if proxy_url is not None else get_vhub_proxy_url() or "").strip()
+    if not raw:
+        _attach_scoped_proxy(target, None)
+        return False
+    qproxy = build_vhub_network_proxy(raw)
+    if qproxy is None:
+        return False
+    return _attach_scoped_proxy(target, qproxy)
+
+
+def resolve_vhub_proxy_for_url(
+    url: str,
+    *,
+    profile: Any = None,
+    proxy_url: str | None = None,
+) -> QNetworkProxy:
+    """Resolve the scoped vhub proxy for ``url`` (always NoProxy for loopback/localhost)."""
+    query = QNetworkProxyQuery(QUrl(str(url or "").strip()))
+    factory: _LoopbackBypassProxyFactory | None = None
+    if proxy_url is not None:
+        factory = make_vhub_proxy_factory(proxy_url)
+    else:
+        prof_factory = getattr(profile, "_vhub_proxy_factory", None) if profile is not None else None
+        if isinstance(prof_factory, _LoopbackBypassProxyFactory) and _is_valid_qobject(prof_factory):
+            factory = prof_factory
         else:
-            _APP_PROXY_FACTORY.set_proxy(qproxy)
+            with _SCOPED_PROXY_LOCK:
+                if _SCOPED_PROXY_FACTORY is not None and _is_valid_qobject(_SCOPED_PROXY_FACTORY):
+                    factory = _SCOPED_PROXY_FACTORY
+    if factory is None:
+        return QNetworkProxy(QNetworkProxy.NoProxy)
+    resolved = factory.queryProxy(query)
+    return resolved[0] if resolved else QNetworkProxy(QNetworkProxy.NoProxy)
+
+
+def _reset_vhub_network_proxy(*, target: Any = None) -> None:
+    """Clear vhub's scoped proxy state (and optional target) without mutating global Qt proxy state."""
+    global _SCOPED_PROXY_FACTORY, _APP_PROXY_FACTORY
+    with _SCOPED_PROXY_LOCK:
+        _SCOPED_PROXY_FACTORY = None
+        _APP_PROXY_FACTORY = None
+    if target is not None:
+        _attach_scoped_proxy(target, None)
+
+
+def _apply_vhub_network_proxy(proxy_url: str | None = None, *, target: Any = None) -> bool:
+    """Update vhub's scoped loopback-bypass proxy state without mutating global Qt network factories."""
+    global _SCOPED_PROXY_FACTORY, _APP_PROXY_FACTORY
+    raw = str(proxy_url if proxy_url is not None else get_vhub_proxy_url() or "").strip()
+    if not raw:
+        _reset_vhub_network_proxy(target=target)
+        return False
+    qproxy = build_vhub_network_proxy(raw)
+    if qproxy is None:
+        return False
+    with _SCOPED_PROXY_LOCK:
+        if _SCOPED_PROXY_FACTORY is None or not _is_valid_qobject(_SCOPED_PROXY_FACTORY):
+            factory = _LoopbackBypassProxyFactory(qproxy)
+            _SCOPED_PROXY_FACTORY = factory
+        else:
+            _SCOPED_PROXY_FACTORY.set_proxy(qproxy)
+        _APP_PROXY_FACTORY = _SCOPED_PROXY_FACTORY
+    if target is not None:
+        _attach_scoped_proxy(target, qproxy)
     return True
 
 
@@ -551,19 +644,11 @@ def make_vhub_profile(parent: QObject | None = None) -> "QWebEngineProfile | Non
     """Return the shared persistent vhub profile (None on Lite builds).
 
     Cookies (Cloudflare clearance, age-gate confirmations) persist under
-    ``<app_dir>/vhub_web`` with an honest desktop User-Agent.
+    ``<app_dir>/vhub_web`` with an honest desktop User-Agent. Proxy handling is
+    strictly scoped/profile-local and never mutates process-wide Qt proxy state.
     """
     if not webengine_available():
         return None
-    if (
-        not os.environ.get("PYTEST_CURRENT_TEST")
-        and not os.environ.get("VHUB_SMOKE_APP_DIR")
-        and "--proxy-server=" not in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-    ):
-        try:
-            _apply_vhub_network_proxy()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("vhub profile proxy setup skipped: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
     from PySide6.QtWebEngineCore import QWebEngineProfile
 
     profile = QWebEngineProfile(PROFILE_NAME, parent)
@@ -573,6 +658,18 @@ def make_vhub_profile(parent: QObject | None = None) -> "QWebEngineProfile | Non
         storage.mkdir(parents=True, exist_ok=True)
         profile.setPersistentStoragePath(str(storage))
         profile.setCachePath(str(storage / "cache"))
+        if (
+            not os.environ.get("PYTEST_CURRENT_TEST")
+            and not os.environ.get("VHUB_SMOKE_APP_DIR")
+            and "--proxy-server=" not in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        ):
+            try:
+                _apply_vhub_network_proxy(target=profile)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "vhub profile scoped proxy setup skipped: %s",
+                    redact_log_text(f"{type(exc).__name__}: {exc}"),
+                )
     except BaseException:
         try:
             profile.deleteLater()
@@ -1545,6 +1642,8 @@ __all__ = [
     "VhubCookieJar",
     "VhubGateDialog",
     "_LoopbackBypassProxyFactory",
+    "apply_scoped_vhub_proxy",
+    "build_vhub_network_proxy",
     "cleanup_vhub_webengine_pages",
     "install_m3u8_sniffer",
     "install_vhub_request_guard",
@@ -1554,8 +1653,10 @@ __all__ = [
     "is_forbidden_vhub_url",
     "is_observable_media_url",
     "make_vhub_profile",
+    "make_vhub_proxy_factory",
     "redact_log_text",
     "redact_sensitive_url",
+    "resolve_vhub_proxy_for_url",
     "should_block_vhub_request",
     "webengine_available",
 ]

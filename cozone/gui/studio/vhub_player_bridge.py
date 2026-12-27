@@ -59,6 +59,23 @@ def _clean_line(text: Any) -> str:
     return " ".join(str(text or "").split()).strip()
 
 
+def _normalize_resume_position_ms(
+    resume_position_ms: int | None = 0,
+    resume_ms: int | None = 0,
+) -> int:
+    """Normalize optional playback resume timestamp in milliseconds (clamped >= 0)."""
+    for raw in (resume_position_ms, resume_ms):
+        if raw is None:
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            return val
+    return 0
+
+
 def _ci_header(headers: dict[str, str], name: str) -> str:
     want = name.lower()
     for key, value in headers.items():
@@ -209,6 +226,7 @@ class VhubPlayerBridge(QObject):
         self._attached_gates: list[Any] = []
         self._subtitle_fetcher: Callable[..., Any] = download_online_subtitle
         self._play_gen = 0
+        self._last_resume_position_ms = 0
         self._shut = False
         self._applied_theme_name = ""
         self._unbind_theme: Callable[[], None] | None = None
@@ -234,8 +252,49 @@ class VhubPlayerBridge(QObject):
         return self._play_gen
 
     @property
+    def last_resume_position_ms(self) -> int:
+        return self._last_resume_position_ms
+
+    @property
     def applied_theme_name(self) -> str:
         return self._applied_theme_name
+
+    def current_position_ms(self) -> int:
+        """Return the active player's current playback position in milliseconds (0 if idle)."""
+        win = self._window
+        if self._shut or win is None:
+            return 0
+        best = 0
+        player = getattr(win, "player", None)
+        for owner, attr in (
+            (win, "current_position_ms"),
+            (player, "current_position_ms"),
+            (win, "_current_resume_pos_ms"),
+        ):
+            if owner is None:
+                continue
+            fn = getattr(owner, attr, None)
+            if callable(fn):
+                try:
+                    val = int(fn() or 0)
+                except (TypeError, ValueError, RuntimeError):
+                    val = 0
+                if val > best:
+                    best = val
+        if best <= 0 and player is not None:
+            mp = getattr(player, "_mp", None)
+            pos_fn = getattr(mp, "position", None)
+            if callable(pos_fn):
+                try:
+                    best = max(best, int(pos_fn() or 0))
+                except (TypeError, ValueError, RuntimeError):
+                    pass
+        if best <= 0:
+            try:
+                best = max(best, int(getattr(win, "_last_pos_ms", 0) or 0))
+            except (TypeError, ValueError, RuntimeError):
+                pass
+        return max(0, best)
 
     # ------------------------------------------------------------------ theme
     def apply_theme(self) -> None:
@@ -337,10 +396,17 @@ class VhubPlayerBridge(QObject):
         *,
         queue: Sequence["VhubVideoItem"] = (),
         timeout_ms: int = 15_000,
+        resume_position_ms: int = 0,
+        resume_ms: int = 0,
+        preserve_position: bool = False,
     ) -> int:
         """Resolve a stream off-thread bound to a strict playback generation token."""
         if self._shut or item is None or not callable(resolve_fn):
             return self._play_gen
+        explicit_resume = _normalize_resume_position_ms(resume_position_ms, resume_ms)
+        captured_resume = explicit_resume if explicit_resume > 0 else (
+            self.current_position_ms() if preserve_position else 0
+        )
         cancel_ev = threading.Event()
         gen = self.begin_resolve_generation(item, cancel_cb=cancel_ev.set)
         q_snapshot = tuple(queue or ())
@@ -359,8 +425,17 @@ class VhubPlayerBridge(QObject):
             worker,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda stream, err, wk=worker, it=item, q=q_snapshot, g=gen: self._on_resolve_finished(
-                wk, it, stream, err, q, g
+            lambda stream, err, wk=worker, it=item, q=q_snapshot, g=gen, rpos=captured_resume, keep=bool(
+                preserve_position and explicit_resume <= 0
+            ): self._on_resolve_finished(
+                wk,
+                it,
+                stream,
+                err,
+                q,
+                g,
+                resume_position_ms=rpos,
+                preserve_live_position=keep,
             ),
             Qt.QueuedConnection,
         )
@@ -383,6 +458,9 @@ class VhubPlayerBridge(QObject):
         err: Any,
         queue: Sequence[Any],
         play_gen: int,
+        *,
+        resume_position_ms: int = 0,
+        preserve_live_position: bool = False,
     ) -> None:
         if worker is self._resolve_worker:
             self._resolve_worker = None
@@ -407,7 +485,19 @@ class VhubPlayerBridge(QObject):
                 redact_log_text(str(err or "empty")),
             )
             return
-        self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
+        eff_resume = _normalize_resume_position_ms(resume_position_ms)
+        if preserve_live_position:
+            eff_resume = max(eff_resume, self.current_position_ms())
+        if eff_resume > 0:
+            self.play_stream(
+                item,
+                stream,
+                queue=queue,
+                expected_gen=play_gen,
+                resume_position_ms=eff_resume,
+            )
+        else:
+            self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
 
     def _cancel_resolve_worker(self) -> None:
         worker = self._resolve_worker
@@ -425,9 +515,98 @@ class VhubPlayerBridge(QObject):
         stream: "VhubStreamResult",
         *,
         queue: Sequence["VhubVideoItem"] = (),
+        resume_position_ms: int = 0,
+        resume_ms: int = 0,
+        preserve_position: bool = False,
     ) -> bool:
         """Start playback strictly if ``play_gen`` matches the current generation."""
+        eff_resume = _normalize_resume_position_ms(resume_position_ms, resume_ms)
+        if eff_resume <= 0 and preserve_position:
+            eff_resume = self.current_position_ms()
+        if eff_resume > 0:
+            return self.play_stream(
+                item,
+                stream,
+                queue=queue,
+                expected_gen=play_gen,
+                resume_position_ms=eff_resume,
+            )
         return self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
+
+    def switch_source_stream(
+        self,
+        item: "VhubVideoItem",
+        stream: "VhubStreamResult",
+        *,
+        queue: Sequence["VhubVideoItem"] = (),
+        expected_gen: int | None = None,
+        resume_position_ms: int | None = None,
+    ) -> bool:
+        """Switch playback to an alternate source, carrying over the active position by default."""
+        if resume_position_ms is None:
+            eff_resume = self.current_position_ms()
+        else:
+            eff_resume = _normalize_resume_position_ms(resume_position_ms)
+        return self.play_stream(
+            item,
+            stream,
+            queue=queue,
+            expected_gen=expected_gen,
+            resume_position_ms=eff_resume,
+        )
+
+    def switch_source_async(
+        self,
+        item: "VhubVideoItem",
+        resolve_fn: Callable[[Callable[[], bool]], Any],
+        *,
+        queue: Sequence["VhubVideoItem"] = (),
+        timeout_ms: int = 15_000,
+        resume_position_ms: int | None = None,
+    ) -> int:
+        """Resolve an alternate source asynchronously and seek to the prior playback timestamp."""
+        if resume_position_ms is None:
+            return self.resolve_and_play_async(
+                item,
+                resolve_fn,
+                queue=queue,
+                timeout_ms=timeout_ms,
+                preserve_position=True,
+            )
+        return self.resolve_and_play_async(
+            item,
+            resolve_fn,
+            queue=queue,
+            timeout_ms=timeout_ms,
+            resume_position_ms=_normalize_resume_position_ms(resume_position_ms),
+        )
+
+    @staticmethod
+    def _invoke_window_play(
+        window: Any,
+        cinema_item: CinemaItem,
+        candidates: Sequence[JavdbStreamCandidate],
+        *,
+        headers_for: Callable[[str], dict[str, str]],
+        resume_position_ms: int = 0,
+    ) -> bool:
+        play_fn = window.play
+        eff_resume = max(0, int(resume_position_ms or 0))
+        kwargs: dict[str, Any] = {
+            "index": 0,
+            "is_preview": False,
+            "headers_for": headers_for,
+        }
+        try:
+            params = inspect.signature(play_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "resume_ms" in params or (has_varkw and "resume_position_ms" not in params):
+            kwargs["resume_ms"] = eff_resume
+        elif "resume_position_ms" in params:
+            kwargs["resume_position_ms"] = eff_resume
+        return bool(play_fn(cinema_item, candidates, **kwargs))
 
     def request_fast_maccms_fallback(self, item: Any = None, *, keyword: str = "") -> str:
         """Cancel blocked web stream resolution and emit ``fast_maccms_fallback_requested`` with code/title."""
@@ -454,6 +633,9 @@ class VhubPlayerBridge(QObject):
         *,
         queue: Sequence["VhubVideoItem"] = (),
         expected_gen: int | None = None,
+        resume_position_ms: int = 0,
+        resume_ms: int = 0,
+        preserve_position: bool = False,
     ) -> bool:
         """Start native playback for ``item`` using resolved ``stream`` and optional ``queue``."""
         if self._shut or item is None or stream is None:
@@ -472,6 +654,10 @@ class VhubPlayerBridge(QObject):
         if not candidates:
             return False
 
+        eff_resume = _normalize_resume_position_ms(resume_position_ms, resume_ms)
+        if eff_resume <= 0 and preserve_position:
+            eff_resume = self.current_position_ms()
+
         play_gen = self.cancel_pending(bump_generation=True)
 
         window = self._ensure_window()
@@ -489,14 +675,12 @@ class VhubPlayerBridge(QObject):
         def _headers_for(_url: str, _hdrs: dict[str, str] = headers) -> dict[str, str]:
             return dict(_hdrs)
 
-        started = bool(
-            window.play(
-                cinema_item,
-                candidates,
-                index=0,
-                is_preview=False,
-                headers_for=_headers_for,
-            )
+        started = self._invoke_window_play(
+            window,
+            cinema_item,
+            candidates,
+            headers_for=_headers_for,
+            resume_position_ms=eff_resume,
         )
         if not started:
             logger.debug(
@@ -506,6 +690,13 @@ class VhubPlayerBridge(QObject):
             return False
 
         self._current_item = item
+        self._last_resume_position_ms = eff_resume
+        logger.debug(
+            "vhub player bridge started stream gen=%s resume_ms=%s url=%s",
+            play_gen,
+            eff_resume,
+            redact_sensitive_url(candidates[0].url),
+        )
         self._populate_stream_cache_context(window, item, stream, candidates[0].url, headers, cinema_item)
         self._wire_subtitles(window, stream, play_gen)
         self.playback_started.emit(item)
@@ -612,6 +803,9 @@ class VhubPlayerBridge(QObject):
         *,
         queue: Sequence[Any] = (),
         section_key: str = "",
+        resume_position_ms: int = 0,
+        resume_ms: int = 0,
+        preserve_position: bool = False,
     ) -> bool:
         """Open a locally cached video file directly via ``file://`` with zero network traffic."""
         if self._shut or item is None:
@@ -623,7 +817,11 @@ class VhubPlayerBridge(QObject):
         if not file_url:
             return False
 
-        self.cancel_pending(bump_generation=True)
+        eff_resume = _normalize_resume_position_ms(resume_position_ms, resume_ms)
+        if eff_resume <= 0 and preserve_position:
+            eff_resume = self.current_position_ms()
+
+        play_gen = self.cancel_pending(bump_generation=True)
         window = self._ensure_window()
         cinema_item = self._to_cinema_item(item)
         if queue:
@@ -644,19 +842,28 @@ class VhubPlayerBridge(QObject):
             quality="本地",
             referer="",
         )
-        started = bool(
-            window.play(
-                cinema_item,
-                (cand,),
-                index=0,
-                is_preview=False,
-                headers_for=lambda _u: {},
-            )
+        started = self._invoke_window_play(
+            window,
+            cinema_item,
+            (cand,),
+            headers_for=lambda _u: {},
+            resume_position_ms=eff_resume,
         )
         if not started:
+            logger.debug(
+                "vhub player bridge failed to start local media url=%s",
+                redact_sensitive_url(file_url),
+            )
             return False
 
         self._current_item = item
+        self._last_resume_position_ms = eff_resume
+        logger.debug(
+            "vhub player bridge started local media gen=%s resume_ms=%s url=%s",
+            play_gen,
+            eff_resume,
+            redact_sensitive_url(file_url),
+        )
         site_key = str(getattr(item, "site_key", "") or "").strip()
         eff_section = str(section_key or self._section_key or ("p5vod" if site_key == "p5vod" else "vhub")).strip()
         eff_source = site_key or eff_section
@@ -683,6 +890,7 @@ class VhubPlayerBridge(QObject):
         """Stop active playback and hide the player window without permanently shutting down the bridge."""
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._last_resume_position_ms = 0
         self._cache_ctx = None
         win = self._window
         if win is None:
@@ -704,6 +912,7 @@ class VhubPlayerBridge(QObject):
         """Stop active playback without destroying the standalone player window."""
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._last_resume_position_ms = 0
         self._cache_ctx = None
         win = self._window
         if win is None:
@@ -719,17 +928,34 @@ class VhubPlayerBridge(QObject):
         except Exception as exc:  # noqa: BLE001
             logger.debug("vhub player bridge stop ignored error: %s", redact_log_text(str(exc)))
 
+    def _stop_owned_timers(self) -> None:
+        if _is_valid_qobject(self._resolve_timer):
+            try:
+                self._resolve_timer.stop()
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            for timer in self.findChildren(QTimer):
+                if _is_valid_qobject(timer) and timer.isActive():
+                    try:
+                        timer.stop()
+                    except (RuntimeError, TypeError):
+                        pass
+        except (RuntimeError, TypeError):
+            pass
+
     def shutdown(self) -> None:
-        """Idempotently shut down and close the player window, releasing all references."""
-        if self._shut and self._window is None and self._sub_worker is None and self._resolve_worker is None:
-            return
+        """Idempotently shut down timers, workers, and player window, releasing all references."""
         self._shut = True
+        self._stop_owned_timers()
         unbind = getattr(self, "_unbind_theme", None)
         self._unbind_theme = None
         if callable(unbind):
             unbind()
         self.cancel_pending(bump_generation=True)
-        _safe_disconnect(getattr(self._resolve_timer, "timeout", None), self._on_resolve_timeout)
+        self._stop_owned_timers()
+        if _is_valid_qobject(self._resolve_timer):
+            _safe_disconnect(getattr(self._resolve_timer, "timeout", None), self._on_resolve_timeout)
         gates = list(self._attached_gates)
         self._attached_gates.clear()
         for gate in gates:
@@ -738,7 +964,10 @@ class VhubPlayerBridge(QObject):
         win = self._window
         self._window = None
         self._current_item = None
+        self._last_resume_position_ms = 0
         self._cache_ctx = None
+        self._cover_fetcher_factory = None
+        self._custom_proxy_getter = None
         self._item_by_vod_id.clear()
         self._vod_id_by_identity.clear()
         self._host = None
@@ -1159,6 +1388,7 @@ class VhubPlayerBridge(QObject):
     def _on_player_closed(self) -> None:
         self.cancel_pending(bump_generation=True)
         self._current_item = None
+        self._last_resume_position_ms = 0
         self._cache_ctx = None
         if not self._shut:
             self.player_closed.emit()
