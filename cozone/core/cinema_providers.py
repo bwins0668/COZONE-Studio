@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 import requests
 from requests.adapters import HTTPAdapter
 
+from . import durable as _durable
 from .cinema_models import (
     CinemaCategory,
     CinemaItem,
@@ -383,12 +384,13 @@ def _save_disk_source_health(*, force: bool = False) -> None:
                 for sid, st in _SOURCE_HEALTH.items()
             }
         fp = _health_file_path()
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = fp.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
-        import os as _os
-
-        _os.replace(tmp, fp)
+        _durable.atomic_write_text(
+            fp,
+            json.dumps(dump, ensure_ascii=False),
+            encoding="utf-8",
+            retries=_durable.BACKGROUND_RETRIES,
+            max_wait=_durable.BACKGROUND_MAX_WAIT,
+        )
     except Exception:
         pass
 
@@ -790,11 +792,13 @@ def _save_disk_resolve_cache() -> None:
                         for r in routes
                     ],
                 }
-        tmp = fp.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
-        import os as _os
-
-        _os.replace(tmp, fp)
+        _durable.atomic_write_text(
+            fp,
+            json.dumps(dump, ensure_ascii=False),
+            encoding="utf-8",
+            retries=_durable.BACKGROUND_RETRIES,
+            max_wait=_durable.BACKGROUND_MAX_WAIT,
+        )
     except Exception:
         pass
 

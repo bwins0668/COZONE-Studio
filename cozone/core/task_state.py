@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import unquote, urlsplit
 
+from . import durable as _durable
 from . import platforms as _registry
 from .errors import ErrorKind, classify_message
 from .events import RATE_WAIT_MAX, TRANSFER_STATES
@@ -1003,15 +1004,28 @@ def _refresh_part_sidecar_for_rebind(part_path: Path, clean_url: str) -> None:
     try:
         if not side.is_file():
             return
-        info = json.loads(side.read_text("utf-8"))
+        raw = ""
+        for attempt in range(4):
+            try:
+                raw = side.read_text("utf-8")
+                break
+            except OSError as exc:
+                if attempt >= 3 or not _durable.is_busy(exc):
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        info = json.loads(raw)
         if not isinstance(info, dict):
             return
         info["host"] = (urlsplit(clean_url).netloc or "").lower()
         info["etag"] = None
         info["last_modified"] = None
-        tmp = side.with_name(side.name + ".tmp")
-        tmp.write_text(json.dumps(info, ensure_ascii=False), "utf-8")
-        os.replace(tmp, side)
+        _durable.atomic_write_text(
+            side,
+            json.dumps(info, ensure_ascii=False),
+            encoding="utf-8",
+            retries=_durable.BACKGROUND_RETRIES,
+            max_wait=_durable.BACKGROUND_MAX_WAIT,
+        )
     except (OSError, ValueError):
         pass
 

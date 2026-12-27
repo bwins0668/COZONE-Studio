@@ -17,6 +17,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterable
@@ -24,9 +25,13 @@ from urllib.parse import parse_qsl, quote as _url_quote, urlencode, urlsplit, ur
 import zipfile
 
 from .. import __version__
+from . import db_pool_tuning as _db_pool_tuning
 from . import durable as _durable
 from . import settings as _settings
-from .cinema_store import CINEMA_DB_FILENAME, CinemaStore
+from .cinema_models import extract_year as _extract_cinema_year
+from .cinema_models import make_item_key as _make_cinema_item_key
+from .cinema_models import normalize_cinema_title as _normalize_cinema_title
+from .cinema_store import CINEMA_DB_FILENAME, CinemaStore, detach_live_cinema_stores_for_path
 from .live_health import (
     LiveHealthStore,
     default_health_path as _default_live_health_path,
@@ -129,6 +134,13 @@ _MUSIC_TASTE_SUMMARY_VIRTUAL = "music_taste_summary.json"
 _CUSTOM_EBOOK_SOURCES_FILENAME = "custom_ebook_sources.json"
 _EBOOK_SOURCE_STATE_FILENAME = "ebook_source_state.json"
 _USER_PLAYLISTS_PREF_KEY = "user_playlists_v1"
+_USER_PLAYLISTS_MIGRATED_PREF_KEY = "user_playlists_table_migrated_v1"
+_LEGACY_PLAYLISTS_PREF_KEYS: frozenset[str] = frozenset(
+    {_USER_PLAYLISTS_PREF_KEY, "user_playlists", "playlists"}
+)
+_PLAYLISTS_MIGRATION_MARKER_KEYS: frozenset[str] = frozenset(
+    {_USER_PLAYLISTS_MIGRATED_PREF_KEY, "playlists_migrated", "user_playlists_migrated"}
+)
 _SQLITE_BUSY_TIMEOUT_MS = 5000
 _SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
 
@@ -2016,12 +2028,26 @@ def _is_safe_regular_file(path: Path) -> bool:
 
 
 def _read_json(path: Path) -> dict | list | None:
-    if not _is_safe_regular_file(path):
+    if _is_reparse_or_link(path) or _has_reparse_ancestor(path):
+        return None
+    if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(parsed, (dict, list)):
+            return parsed
     except Exception:
-        return None
+        pass
+    # Primary JSON is corrupt/truncated: fall back read-only to sibling .bak snapshot.
+    bak = _durable.bak_path(path)
+    if _is_safe_regular_file(bak):
+        try:
+            parsed_bak = json.loads(bak.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed_bak, (dict, list)):
+                return parsed_bak
+        except Exception:
+            pass
+    return None
 
 
 class InsufficientDiskSpaceError(OSError):
@@ -2404,6 +2430,78 @@ def _run_staged_import(
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _detach_live_stores_for_db_path(target_path: Path) -> int:
+    """Detach live CinemaStore / MusicLibraryStore / EbookStore handles on ``target_path`` before hot replace."""
+    target_key = os.path.normcase(os.path.abspath(os.fspath(target_path)))
+    detached = 0
+    try:
+        detached += int(detach_live_cinema_stores_for_path(target_path) or 0)
+    except Exception:
+        pass
+
+    music_mod = sys.modules.get("cozone.core.music_library_store")
+    if music_mod is not None:
+        detach_music = getattr(music_mod, "detach_live_music_stores_for_path", None)
+        if callable(detach_music):
+            try:
+                detached += int(detach_music(target_path) or 0)
+            except Exception:
+                pass
+
+    ebook_mod = sys.modules.get("cozone.core.ebook_store")
+    if ebook_mod is not None:
+        detach_ebook = getattr(ebook_mod, "detach_live_ebook_stores_for_path", None)
+        if callable(detach_ebook):
+            try:
+                detached += int(detach_ebook(target_path) or 0)
+            except Exception:
+                pass
+        else:
+            # Inline fallback connecting seamlessly before/alongside G03's detach helper
+            candidates: list[Any] = []
+            shared_lock = getattr(ebook_mod, "_SHARED_STORES_LOCK", None)
+            shared_map = getattr(ebook_mod, "_SHARED_EBOOK_STORES", None)
+            if shared_lock is not None and shared_map is not None:
+                try:
+                    with shared_lock:
+                        candidates.extend(shared_map.values())
+                except Exception:
+                    pass
+            live_lock = getattr(ebook_mod, "_STORES_LOCK", None)
+            live_set = getattr(ebook_mod, "_LIVE_EBOOK_STORES", None)
+            if live_lock is not None and live_set is not None:
+                try:
+                    with live_lock:
+                        candidates.extend(list(live_set))
+                except Exception:
+                    pass
+            seen_ids: set[int] = set()
+            for st in candidates:
+                sid = id(st)
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                st_path = getattr(st, "db_path", None)
+                if st_path is None:
+                    continue
+                if os.path.normcase(os.path.abspath(os.fspath(st_path))) != target_key:
+                    continue
+                st_lock = getattr(st, "_lock", None)
+                if st_lock is None:
+                    continue
+                try:
+                    with st_lock:
+                        conn = getattr(st, "_conn", None)
+                        st._conn = None
+                        st._closed = False
+                        if conn is not None:
+                            _db_pool_tuning.close_connection_safely(conn, checkpoint_truncate=True)
+                            detached += 1
+                except Exception:
+                    pass
+    return detached
+
+
 def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path) -> None:
     """Atomically commit staged JSON and SQLite DB files with full rollback (including WAL/SHM sidecars).
 
@@ -2420,6 +2518,7 @@ def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path
             _reject_reparse_path(dst.parent, context="恢复目标目录")
 
             if item.kind == "db":
+                _detach_live_stores_for_db_path(dst)
                 rec = _RollbackRecord(kind="db", dst=dst)
                 for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
                     cur_p = Path(f"{dst}{suf}")
@@ -2460,6 +2559,7 @@ def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path
         failed: list[str] = []
         for rec in reversed(committed):
             if rec.kind == "db":
+                _detach_live_stores_for_db_path(rec.dst)
                 ok = True
                 for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
                     cur_p = Path(f"{rec.dst}{suf}")
@@ -2739,6 +2839,30 @@ def _normalize_cinema_state(
     }
 
 
+def _cinema_work_base_and_year(row: dict[str, Any]) -> tuple[str, str]:
+    title = str(row.get("title") or "").strip()
+    ikey = str(row.get("item_key") or "").strip()
+    yr = _extract_cinema_year(title)
+    if not yr and "|" in ikey:
+        yr = _extract_cinema_year(ikey.split("|", 1)[1])
+    base = ""
+    if title:
+        t_key = _make_cinema_item_key(title, "")
+        base = t_key.split("|", 1)[0].strip().lower() or _normalize_cinema_title(title)
+    if not base and ikey:
+        base = ikey.split("|", 1)[0].strip().lower()
+    return base, yr
+
+
+def _cinema_years_within_one(y1: str, y2: str) -> bool:
+    if not y1 or not y2:
+        return True
+    try:
+        return abs(int(y1) - int(y2)) <= 1
+    except ValueError:
+        return True
+
+
 def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _StagedTarget | None]:
     if not isinstance(data, dict):
         return 0, None
@@ -2756,7 +2880,110 @@ def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _
         def _op(conn: sqlite3.Connection) -> int:
             count = 0
             with conn:
+                # 1. watch_history: work-level cross-source merge by item_key, (source_id, vod_id), or (title, +-1 yr)
+                hist_cols = _CINEMA_TABLES["watch_history"]
+                hist_rows = normalized.get("watch_history")
+                if isinstance(hist_rows, list) and hist_rows:
+                    existing_cur = conn.execute(f"SELECT {', '.join(hist_cols)} FROM watch_history")
+                    try:
+                        existing_rows = existing_cur.fetchall()
+                    finally:
+                        existing_cur.close()
+                    merged_by_key: dict[str, dict[str, Any]] = {}
+                    for er in existing_rows:
+                        er_dict = {c: er[c] for c in hist_cols}
+                        ek = str(er_dict.get("item_key") or "").strip()
+                        if ek:
+                            merged_by_key[ek] = er_dict
+
+                    def _find_work_match(inc: dict[str, Any]) -> str | None:
+                        inc_key = str(inc.get("item_key") or "").strip()
+                        if inc_key and inc_key in merged_by_key:
+                            return inc_key
+                        inc_src = str(inc.get("source_id") or "").strip()
+                        inc_vid = str(inc.get("vod_id") or "").strip()
+                        if inc_src and inc_vid:
+                            best_k: str | None = None
+                            best_ts = -1.0
+                            for ek, ed in merged_by_key.items():
+                                if (
+                                    str(ed.get("source_id") or "").strip() == inc_src
+                                    and str(ed.get("vod_id") or "").strip() == inc_vid
+                                ):
+                                    ts = float(ed.get("updated_at") or 0.0)
+                                    if best_k is None or ts > best_ts:
+                                        best_k = ek
+                                        best_ts = ts
+                            if best_k is not None:
+                                return best_k
+                        inc_base, inc_yr = _cinema_work_base_and_year(inc)
+                        if inc_base:
+                            best_k = None
+                            best_ts = -1.0
+                            for ek, ed in merged_by_key.items():
+                                e_base, e_yr = _cinema_work_base_and_year(ed)
+                                if e_base and e_base == inc_base and _cinema_years_within_one(inc_yr, e_yr):
+                                    ts = float(ed.get("updated_at") or 0.0)
+                                    if best_k is None or ts > best_ts:
+                                        best_k = ek
+                                        best_ts = ts
+                            if best_k is not None:
+                                return best_k
+                        return None
+
+                    dirty_keys: set[str] = set()
+                    for row in hist_rows:
+                        if not isinstance(row, dict) or not row.get("item_key"):
+                            continue
+                        match_key = _find_work_match(row)
+                        if match_key is None:
+                            new_key = str(row["item_key"]).strip()
+                            merged_by_key[new_key] = {c: row.get(c) for c in hist_cols}
+                            dirty_keys.add(new_key)
+                            count += 1
+                            continue
+                        existing = merged_by_key[match_key]
+                        inc_ts = float(row.get("updated_at") or 0.0)
+                        ext_ts = float(existing.get("updated_at") or 0.0)
+                        if inc_ts >= ext_ts:
+                            updated_rec = dict(existing)
+                            for tf in ("title", "source_id", "vod_id", "route_name", "episode_name", "episode_url"):
+                                val = str(row.get(tf) or "").strip()
+                                if val:
+                                    updated_rec[tf] = val
+                            for pf in ("poster_url", "detail_url"):
+                                val = str(row.get(pf) or "").strip()
+                                if val:
+                                    updated_rec[pf] = val
+                            updated_rec["episode_index"] = int(row.get("episode_index") or 0)
+                            updated_rec["position_ms"] = int(row.get("position_ms") or 0)
+                            updated_rec["duration_ms"] = int(row.get("duration_ms") or 0)
+                            updated_rec["updated_at"] = inc_ts
+                            merged_by_key[match_key] = updated_rec
+                            dirty_keys.add(match_key)
+                        else:
+                            backfilled = False
+                            for pf in ("poster_url", "detail_url"):
+                                if not str(existing.get(pf) or "").strip():
+                                    val = str(row.get(pf) or "").strip()
+                                    if val:
+                                        existing[pf] = val
+                                        backfilled = True
+                            if backfilled:
+                                dirty_keys.add(match_key)
+                        count += 1
+
+                    placeholders = ", ".join("?" for _ in hist_cols)
+                    sql = f"INSERT OR REPLACE INTO watch_history ({', '.join(hist_cols)}) VALUES ({placeholders})"
+                    for dk in dirty_keys:
+                        rec_d = merged_by_key[dk]
+                        cur = conn.execute(sql, [rec_d.get(c) for c in hist_cols])
+                        cur.close()
+
+                # 2. watchlist & series_prefs
                 for table, cols in _CINEMA_TABLES.items():
+                    if table == "watch_history":
+                        continue
                     rows = normalized.get(table)
                     if not isinstance(rows, list) or not rows:
                         continue
@@ -3199,26 +3426,40 @@ def _export_music_db_snapshots(
                     pref_rows = _sql_exec_close(conn, "SELECT key, value FROM music_prefs ORDER BY key ASC")
                 except sqlite3.Error:
                     pref_rows = []
+                raw_pref_map: dict[str, str] = {}
                 for r in pref_rows:
                     pk = str(r["key"] or "").strip()
                     pv = str(r["value"] or "")
                     if not pk or _is_sensitive_key_name(pk):
                         continue
-                    if pk in (_USER_PLAYLISTS_PREF_KEY, "user_playlists", "playlists"):
-                        try:
-                            pl_list = json.loads(pv)
-                            if isinstance(pl_list, list):
-                                for pl in pl_list:
-                                    sp = _sanitize_playlist_dict(pl) if isinstance(pl, dict) else None
-                                    if sp is not None:
-                                        pid = str(sp.get("id") or sp.get("playlist_id") or "").strip()
-                                        if pid and pid in seen_pl_ids:
-                                            continue
-                                        playlists.append(sp)
-                                        if pid:
-                                            seen_pl_ids.add(pid)
-                        except Exception:
-                            pass
+                    raw_pref_map[pk] = pv
+
+                has_playlists_migration_marker = any(
+                    mk in raw_pref_map for mk in _PLAYLISTS_MIGRATION_MARKER_KEYS
+                )
+                allow_legacy_playlist_pref_fallback = (
+                    not playlists and not has_playlists_migration_marker
+                )
+
+                for pk, pv in raw_pref_map.items():
+                    if pk in _PLAYLISTS_MIGRATION_MARKER_KEYS:
+                        continue
+                    if pk in _LEGACY_PLAYLISTS_PREF_KEYS:
+                        if allow_legacy_playlist_pref_fallback:
+                            try:
+                                pl_list = json.loads(pv)
+                                if isinstance(pl_list, list):
+                                    for pl in pl_list:
+                                        sp = _sanitize_playlist_dict(pl) if isinstance(pl, dict) else None
+                                        if sp is not None:
+                                            pid = str(sp.get("id") or sp.get("playlist_id") or "").strip()
+                                            if pid and pid in seen_pl_ids:
+                                                continue
+                                            playlists.append(sp)
+                                            if pid:
+                                                seen_pl_ids.add(pid)
+                            except Exception:
+                                pass
                         continue
                     prefs[pk] = pv
 
@@ -3385,7 +3626,12 @@ def _stage_music_library_state(
                     if isinstance(prefs_map, dict):
                         for pk, pv in prefs_map.items():
                             ks = str(pk or "").strip()
-                            if not ks or _is_sensitive_key_name(ks):
+                            if (
+                                not ks
+                                or _is_sensitive_key_name(ks)
+                                or ks in _LEGACY_PLAYLISTS_PREF_KEYS
+                                or ks in _PLAYLISTS_MIGRATION_MARKER_KEYS
+                            ):
                                 continue
                             cur = conn.execute(
                                 "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
@@ -3393,12 +3639,18 @@ def _stage_music_library_state(
                             )
                             cur.close()
                             op_prefs += 1
-                    if custom_playlists:
-                        cur = conn.execute(
-                            "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
-                            (_USER_PLAYLISTS_PREF_KEY, json.dumps(custom_playlists, ensure_ascii=False), now),
+                    if custom_playlists or isinstance(pl_rows, list):
+                        cur_purge = conn.execute(
+                            "DELETE FROM music_prefs WHERE key IN (?, ?, ?)",
+                            (_USER_PLAYLISTS_PREF_KEY, "user_playlists", "playlists"),
                         )
-                        cur.close()
+                        cur_purge.close()
+                        cur_mark = conn.execute(
+                            "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, '1', ?)",
+                            (_USER_PLAYLISTS_MIGRATED_PREF_KEY, now),
+                        )
+                        cur_mark.close()
+                    if custom_playlists:
                         for pl in custom_playlists:
                             pid = str(pl.get("id") or pl.get("playlist_id") or "").strip()
                             pname = str(pl.get("name") or pl.get("title") or pid).strip()[:120]
@@ -3614,6 +3866,23 @@ def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) 
                                 for uk in ("cover_url", "source_url"):
                                     if isinstance(rec.get(uk), str) and rec[uk]:
                                         rec[uk] = _strip_url_secrets(rec[uk])
+                            src_url = str(rec.get("source_url") or "").strip()
+                            rec["book_url"] = src_url
+                            src_type = str(rec.get("source_type") or "").strip().lower()
+                            provider_id = str(rec.get("provider_id") or "").strip()
+                            if src_type != "local":
+                                rec["source_id"] = provider_id
+                        elif table == "reading_progress":
+                            try:
+                                sr = float(rec.get("scroll_ratio") or 0.0)
+                            except (TypeError, ValueError):
+                                sr = 0.0
+                            try:
+                                pct = float(rec.get("progress_pct") or 0.0)
+                            except (TypeError, ValueError):
+                                pct = 0.0
+                            if math.isfinite(sr) and math.isfinite(pct) and sr <= 0.0 < pct:
+                                rec["scroll_ratio"] = round(min(1.0, pct / 100.0), 4)
                         items.append(rec)
                     tables_data[table] = items
 

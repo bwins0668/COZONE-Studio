@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,8 @@ import threading
 import time
 from typing import Any
 from urllib.parse import quote as _url_quote
+
+_log = logging.getLogger("cozone.db_pool_tuning")
 
 DEFAULT_MMAP_BYTES = 67_108_864  # 64 MiB (primary library.db)
 SECONDARY_MMAP_BYTES = 8 * 1024 * 1024  # 8 MiB (secondary subsystem DBs)
@@ -670,7 +673,7 @@ class SqliteMemoryCoordinator:
         self,
         *,
         truncate_wal: bool = True,
-        lock_timeout_s: float = 1.0,
+        lock_timeout_s: float = 2.0,
     ) -> dict[str, Any]:
         """Drain WAL, unmap MMAP views, close all registered SQLite connections, and clear references."""
         with self._guard:
@@ -681,6 +684,7 @@ class SqliteMemoryCoordinator:
 
         closed_count = 0
         checkpointed_count = 0
+        skipped_busy = 0
         degraded_count = 0
         error_count = 0
         subsystems: set[str] = set()
@@ -696,6 +700,16 @@ class SqliteMemoryCoordinator:
                 continue
             subsystems.add(sub)
             acquired = _acquire_optional_lock(lock, lock_timeout_s)
+            if lock is not None and not acquired:
+                skipped_busy += 1
+                _log.debug(
+                    "close_all_registered skipped locked SQLite connection (subsystem=%s, timeout=%.2fs)",
+                    sub,
+                    float(lock_timeout_s),
+                )
+                del conn
+                del lock
+                continue
             try:
                 try:
                     if getattr(conn, "in_transaction", False):
@@ -740,6 +754,7 @@ class SqliteMemoryCoordinator:
             "closed": closed_count,
             "closed_count": closed_count,
             "checkpointed_count": checkpointed_count,
+            "skipped_busy": skipped_busy,
             "degraded_count": degraded_count,
             "error_count": error_count,
             "subsystems": sorted(subsystems),

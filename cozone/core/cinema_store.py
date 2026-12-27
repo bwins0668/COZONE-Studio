@@ -76,6 +76,23 @@ def _close_all_cinema_stores() -> None:
             pass
 
 
+def detach_live_cinema_stores_for_path(target_path: Path | str | None = None) -> int:
+    """Detach live CinemaStore connections matching ``target_path`` (or all) for safe hot DB replacement."""
+    target_key = _sqlite_base.norm_db_path_key(target_path) if target_path is not None else None
+    with _STORES_LOCK:
+        stores = list(_LIVE_CINEMA_STORES)
+    detached = 0
+    for st in stores:
+        if target_key is not None and st._db_key != target_key:
+            continue
+        try:
+            if st.detach_for_hot_replace():
+                detached += 1
+        except Exception:
+            pass
+    return detached
+
+
 atexit.register(_close_all_cinema_stores)
 
 
@@ -165,11 +182,16 @@ class CinemaStore:
         self._history_cache: tuple[WatchHistoryEntry, ...] | None = None
         self._history_cache_limit: int = 0
         self._history_cache_complete: bool = False
+        self._history_by_key: dict[str, WatchHistoryEntry] = {}
+        self._history_by_src_vod: dict[tuple[str, str], WatchHistoryEntry] = {}
+        self._history_by_base: dict[str, list[tuple[str, WatchHistoryEntry]]] = {}
         self._history_gen: int = 0
         self._watchlist_cache: tuple[WatchlistEntry, ...] | None = None
         self._watchlist_keys_cache: frozenset[str] | None = None
         self._updates_count_cache: int | None = None
         self._watchlist_gen: int = 0
+        self._series_prefs_cache: dict[str, dict[str, object]] = {}
+        self._series_prefs_gen: int = 0
         # Coalesced single-thread background write queue for non-blocking watch-progress updates
         self._write_cond = threading.Condition(threading.Lock())
         self._pending_writes: OrderedDict[tuple[str, ...], tuple[int, tuple[Any, ...]]] = OrderedDict()
@@ -192,6 +214,9 @@ class CinemaStore:
         self._history_cache = None
         self._history_cache_limit = 0
         self._history_cache_complete = False
+        self._history_by_key = {}
+        self._history_by_src_vod = {}
+        self._history_by_base = {}
         self._history_gen += 1
 
     def _invalidate_watchlist_cache_locked(self) -> None:
@@ -200,14 +225,25 @@ class CinemaStore:
         self._updates_count_cache = None
         self._watchlist_gen += 1
 
+    def _invalidate_series_prefs_cache_locked(self) -> None:
+        self._series_prefs_cache.clear()
+        self._series_prefs_gen += 1
+
     def _invalidate_all_caches_locked(self) -> None:
         self._invalidate_history_cache_locked()
         self._invalidate_watchlist_cache_locked()
+        self._invalidate_series_prefs_cache_locked()
         self._meta_cache.clear()
         self._meta_gen += 1
         self._meta_ratings_snapshot = {}
 
-    def _invalidate_peer_caches(self, *, history: bool = False, watchlist: bool = False) -> None:
+    def _invalidate_peer_caches(
+        self,
+        *,
+        history: bool = False,
+        watchlist: bool = False,
+        series_prefs: bool = False,
+    ) -> None:
         with _STORES_LOCK:
             peers = [st for st in _LIVE_CINEMA_STORES if st is not self and st._db_key == self._db_key]
         for peer in peers:
@@ -216,6 +252,8 @@ class CinemaStore:
                     peer._invalidate_history_cache_locked()
                 if watchlist:
                     peer._invalidate_watchlist_cache_locked()
+                if series_prefs:
+                    peer._invalidate_series_prefs_cache_locked()
 
     def _open_raw_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
@@ -260,6 +298,14 @@ class CinemaStore:
                 )
                 _exec(
                     c,
+                    "CREATE INDEX IF NOT EXISTS idx_watch_history_updated_at ON watch_history(updated_at DESC)",
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_watch_history_src_vod ON watch_history(source_id, vod_id, updated_at DESC)",
+                )
+                _exec(
+                    c,
                     """
                     CREATE TABLE IF NOT EXISTS watchlist (
                         item_key TEXT PRIMARY KEY,
@@ -277,6 +323,10 @@ class CinemaStore:
                         checked_at REAL DEFAULT 0
                     )
                     """,
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_watchlist_order ON watchlist(has_update DESC, added_at DESC)",
                 )
                 _exec(
                     c,
@@ -358,6 +408,7 @@ class CinemaStore:
                     conn = self._open_raw_connection()
                     self._configure_and_create_schema(conn)
                     self._load_meta_ratings_snapshot_locked(conn)
+                    self._load_history_cache_locked(conn)
                     self._conn = conn
                     self._closed = False
                     _sqlite_base.register_store_conn(conn, "cinema", lock=self._lock)
@@ -453,6 +504,86 @@ class CinemaStore:
             )
         self._meta_ratings_snapshot = snap
 
+    def _set_history_cache_locked(
+        self,
+        entries: tuple[WatchHistoryEntry, ...],
+        *,
+        complete: bool,
+        limit: int,
+    ) -> None:
+        by_key: dict[str, WatchHistoryEntry] = {}
+        by_src_vod: dict[tuple[str, str], WatchHistoryEntry] = {}
+        by_base: dict[str, list[tuple[str, WatchHistoryEntry]]] = {}
+        for entry in entries:
+            ek = str(entry.item_key or "").strip()
+            if ek:
+                by_key[ek] = entry
+            src_s = str(entry.source_id or "").strip()
+            vid_s = str(entry.vod_id or "").strip()
+            if src_s and vid_s and (src_s, vid_s) not in by_src_vod:
+                by_src_vod[(src_s, vid_s)] = entry
+            e_parts = ek.split("|", 1) if ek else [""]
+            e_base = e_parts[0].strip().lower() if e_parts else ""
+            e_year = (extract_year(e_parts[1]) if len(e_parts) == 2 else "") or extract_year(entry.title)
+            bases: list[str] = []
+            if e_base:
+                bases.append(e_base)
+            if entry.title:
+                t_key = make_item_key(entry.title, "")
+                t_base = t_key.split("|", 1)[0].strip().lower() or normalize_cinema_title(entry.title)
+                if t_base and t_base not in bases:
+                    bases.append(t_base)
+            for b in bases:
+                by_base.setdefault(b, []).append((e_year, entry))
+        self._history_cache = entries
+        self._history_cache_limit = limit
+        self._history_cache_complete = complete
+        self._history_by_key = by_key
+        self._history_by_src_vod = by_src_vod
+        self._history_by_base = by_base
+
+    def _load_history_cache_locked(self, conn: sqlite3.Connection) -> tuple[WatchHistoryEntry, ...]:
+        rows = _retry_locked_op(
+            conn,
+            lambda c: _query_all(
+                c,
+                "SELECT * FROM watch_history ORDER BY updated_at DESC",
+            ),
+        )
+        entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
+        self._set_history_cache_locked(entries, complete=True, limit=len(entries))
+        return entries
+
+    def _apply_progress_batch_to_cache_locked(self, batch: list[tuple[Any, ...]]) -> None:
+        if self._history_cache is None or not self._history_cache_complete:
+            self._invalidate_history_cache_locked()
+            return
+        merged = dict(self._history_by_key)
+        for params in batch:
+            k = str(params[0])
+            prev = merged.get(k)
+            poster = str(params[2] or "")
+            if not poster and prev is not None:
+                poster = prev.poster_url
+            merged[k] = WatchHistoryEntry(
+                item_key=k,
+                title=str(params[1]),
+                poster_url=poster,
+                source_id=str(params[3]),
+                vod_id=str(params[4]),
+                detail_url=str(params[5]),
+                route_name=str(params[6]),
+                episode_index=int(params[7]),
+                episode_name=str(params[8]),
+                episode_url=str(params[9]),
+                position_ms=int(params[10]),
+                duration_ms=int(params[11]),
+                updated_at=float(params[12]),
+            )
+        ordered = tuple(sorted(merged.values(), key=lambda e: e.updated_at, reverse=True))
+        self._history_gen += 1
+        self._set_history_cache_locked(ordered, complete=True, limit=len(ordered))
+
     @staticmethod
     def _normalize_progress_payload(
         item: CinemaItem | None = None,
@@ -527,11 +658,16 @@ class CinemaStore:
                     finally:
                         cur.close()
 
+        committed = False
         try:
             self._run_locked(_op)
+            committed = True
         finally:
             with self._lock:
-                self._invalidate_history_cache_locked()
+                if committed and not self._closed:
+                    self._apply_progress_batch_to_cache_locked(batch)
+                else:
+                    self._invalidate_history_cache_locked()
         self._invalidate_peer_caches(history=True)
 
     def _cancel_pending_writes(
@@ -821,13 +957,34 @@ class CinemaStore:
                 "committed_rows": self._writer_committed_rows,
             }
 
+    def _get_history_indexes(
+        self,
+    ) -> tuple[
+        dict[str, WatchHistoryEntry],
+        dict[tuple[str, str], WatchHistoryEntry],
+        dict[str, list[tuple[str, WatchHistoryEntry]]],
+    ]:
+        with self._lock:
+            if self._conn is not None and self._history_cache is not None and self._history_cache_complete:
+                return self._history_by_key, self._history_by_src_vod, self._history_by_base
+
+        def _op(conn: sqlite3.Connection) -> tuple[
+            dict[str, WatchHistoryEntry],
+            dict[tuple[str, str], WatchHistoryEntry],
+            dict[str, list[tuple[str, WatchHistoryEntry]]],
+        ]:
+            if self._history_cache is None or not self._history_cache_complete:
+                self._load_history_cache_locked(conn)
+            return self._history_by_key, self._history_by_src_vod, self._history_by_base
+
+        return self._run_locked(_op)
+
     def get_progress(self, item_key: str) -> WatchHistoryEntry | None:
-        row = self._run_locked(
-            lambda conn: _query_one(conn, "SELECT * FROM watch_history WHERE item_key = ?", (item_key,))
-        )
-        if row is None:
+        key = str(item_key or "").strip()
+        if not key:
             return None
-        return WatchHistoryEntry(**dict(row))
+        by_key, _by_sv, _by_base = self._get_history_indexes()
+        return by_key.get(key)
 
     def find_progress(
         self,
@@ -840,27 +997,23 @@ class CinemaStore:
     ) -> WatchHistoryEntry | None:
         """Look up watch history by exact key, then (source_id, vod_id), then normalized title/year.
 
+        Served directly from the in-memory ``_history_cache`` with zero SQLite table scans.
         Curated Douban items often carry no year (``key='片名'``) while MacCMS search results
         carry a year (``key='片名|2026'``); matching the normalized base title bridges both.
         """
+        by_key, by_src_vod, by_base = self._get_history_indexes()
         key = str(item_key or "").strip()
         if key:
-            exact = self.get_progress(key)
+            exact = by_key.get(key)
             if exact is not None:
                 return exact
 
         src_s = str(source_id or "").strip()
         vid_s = str(vod_id or "").strip()
         if src_s and vid_s:
-            row = self._run_locked(
-                lambda conn: _query_one(
-                    conn,
-                    "SELECT * FROM watch_history WHERE source_id = ? AND vod_id = ? ORDER BY updated_at DESC LIMIT 1",
-                    (src_s, vid_s),
-                )
-            )
-            if row is not None:
-                return WatchHistoryEntry(**dict(row))
+            sv_hit = by_src_vod.get((src_s, vid_s))
+            if sv_hit is not None:
+                return sv_hit
 
         want_base = ""
         want_year = extract_year(year) or extract_year(title)
@@ -875,19 +1028,16 @@ class CinemaStore:
         if not want_base:
             return None
 
-        rows = self._run_locked(
-            lambda conn: _query_all(
-                conn,
-                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT 200",
-            )
-        )
-        for r in rows:
-            entry = WatchHistoryEntry(**dict(r))
-            e_parts = str(entry.item_key or "").split("|", 1)
-            e_base = e_parts[0].strip().lower() if e_parts else ""
-            if not e_base or e_base != want_base:
-                continue
-            e_year = (extract_year(e_parts[1]) if len(e_parts) == 2 else "") or extract_year(entry.title)
+        candidates = by_base.get(want_base)
+        if not candidates and title:
+            t_key = make_item_key(title, "")
+            t_base = t_key.split("|", 1)[0].strip().lower() or normalize_cinema_title(title)
+            if t_base and t_base != want_base:
+                candidates = by_base.get(t_base)
+        if not candidates:
+            return None
+
+        for e_year, entry in candidates:
             if want_year and e_year:
                 try:
                     if abs(int(want_year) - int(e_year)) > 1:
@@ -901,24 +1051,19 @@ class CinemaStore:
         lim = max(1, int(limit))
         with self._lock:
             cached = self._history_cache
-            if cached is not None and (self._history_cache_complete or lim <= self._history_cache_limit):
+            if self._conn is not None and cached is not None and (
+                self._history_cache_complete or lim <= self._history_cache_limit
+            ):
                 return list(cached[:lim])
-            gen = self._history_gen
-        fetch_lim = max(lim, _HISTORY_CACHE_MIN_FETCH)
-        rows = self._run_locked(
-            lambda conn: _query_all(
-                conn,
-                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
-                (fetch_lim,),
-            )
-        )
-        entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
-        with self._lock:
-            if self._history_gen == gen and not self._closed:
-                self._history_cache = entries
-                self._history_cache_limit = fetch_lim
-                self._history_cache_complete = len(entries) < fetch_lim
-        return list(entries[:lim])
+
+        def _op(conn: sqlite3.Connection) -> list[WatchHistoryEntry]:
+            if self._history_cache is None or not self._history_cache_complete:
+                entries = self._load_history_cache_locked(conn)
+            else:
+                entries = self._history_cache
+            return list(entries[:lim])
+
+        return self._run_locked(_op)
 
     def delete_history(self, item_key: str) -> None:
         if self._pending_writes or self._writer_in_flight:
@@ -952,6 +1097,10 @@ class CinemaStore:
 
     def get_series_prefs(self, item_key: str = "_global_") -> dict[str, object]:
         key = str(item_key or "_global_").strip() or "_global_"
+        with self._lock:
+            if self._conn is not None and key in self._series_prefs_cache:
+                return dict(self._series_prefs_cache[key])
+            gen = self._series_prefs_gen
 
         def _op(conn: sqlite3.Connection) -> tuple[sqlite3.Row | None, sqlite3.Row | None]:
             row = _query_one(conn, "SELECT * FROM series_prefs WHERE item_key = ?", (key,))
@@ -961,7 +1110,7 @@ class CinemaStore:
         row, glob = self._run_locked(_op)
         base = row if row is not None else glob
         if base is None:
-            return {
+            result: dict[str, object] = {
                 "skip_intro_sec": 0,
                 "skip_outro_sec": 0,
                 "playback_rate": 1.0,
@@ -969,15 +1118,20 @@ class CinemaStore:
                 "volume": 85,
                 "muted": False,
             }
-        vol_src = glob if glob is not None else base
-        return {
-            "skip_intro_sec": max(0, int(base["skip_intro_sec"] or 0)),
-            "skip_outro_sec": max(0, int(base["skip_outro_sec"] or 0)),
-            "playback_rate": float(base["playback_rate"] or 1.0),
-            "aspect_mode": str(base["aspect_mode"] or "fit"),
-            "volume": max(0, min(100, int(vol_src["volume"] if vol_src["volume"] is not None else 85))),
-            "muted": bool(vol_src["muted"] or 0),
-        }
+        else:
+            vol_src = glob if glob is not None else base
+            result = {
+                "skip_intro_sec": max(0, int(base["skip_intro_sec"] or 0)),
+                "skip_outro_sec": max(0, int(base["skip_outro_sec"] or 0)),
+                "playback_rate": float(base["playback_rate"] or 1.0),
+                "aspect_mode": str(base["aspect_mode"] or "fit"),
+                "volume": max(0, min(100, int(vol_src["volume"] if vol_src["volume"] is not None else 85))),
+                "muted": bool(vol_src["muted"] or 0),
+            }
+        with self._lock:
+            if self._series_prefs_gen == gen and not self._closed:
+                self._series_prefs_cache[key] = dict(result)
+        return result
 
     def save_series_prefs(
         self,
@@ -1050,7 +1204,12 @@ class CinemaStore:
                     "muted": is_muted,
                 }
 
-        return self._run_locked(_op)
+        try:
+            return self._run_locked(_op)
+        finally:
+            with self._lock:
+                self._invalidate_series_prefs_cache_locked()
+            self._invalidate_peer_caches(series_prefs=True)
 
     def record_search(self, keyword: str) -> None:
         from .search_history_store import should_record_query
@@ -1378,6 +1537,37 @@ class CinemaStore:
             director=director,
             actor=actor,
         )
+
+    def detach_for_hot_replace(self) -> bool:
+        """Unmap MMAP, close the active SQLite handle, and clear caches without marking the store closed.
+
+        The next read/write transparently reconnects and re-hydrates caches via ``_ensure_conn_locked()``.
+        """
+        writer: threading.Thread | None = None
+        with self._write_cond:
+            self._writer_stop = True
+            self._flush_requested = True
+            self._write_cond.notify_all()
+            writer = self._writer_thread
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=5.0)
+        with self._write_cond:
+            if self._writer_thread is writer and (writer is None or not writer.is_alive()):
+                self._writer_thread = None
+            self._pending_writes.clear()
+            self._pending_by_item_key.clear()
+            self._write_flushed_seq = self._write_enqueued_seq
+            self._flush_requested = False
+            self._writer_stop = False
+            self._write_cond.notify_all()
+        with self._lock:
+            self._invalidate_all_caches_locked()
+            conn = self._conn
+            self._conn = None
+            if conn is None:
+                return False
+            _close_healthy_conn(conn)
+            return True
 
     def close(self) -> None:
         """Drain pending async writes, flush SQLite WAL, and close the persistent connection deterministically."""
