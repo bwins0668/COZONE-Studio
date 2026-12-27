@@ -28,7 +28,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout,
     QButtonGroup,
@@ -37,8 +37,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListView,
+    QMenu,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -62,10 +62,11 @@ from .cinema_poster_wall import (
     _CARD_W,
     _POSTER_DRAW_H,
     _POSTER_DRAW_W,
-    _AutoHeightPosterListView,
+    CinemaPosterWall,
     _CinemaGridModel,
     _CinemaPosterDelegate,
     _PosterCache,
+    _PosterPaintMeta,
     _scale_crop_qimage,
 )
 from .db_detail_sections import ensure_wcag_fg
@@ -141,6 +142,21 @@ def _extract_local_rating(text: str) -> str:
     return ""
 
 
+def _extract_javdb_item_rating(it: CinemaItem) -> str:
+    """Resolve score badge strictly from local item fields once at model ingestion time."""
+    direct = str(getattr(it, "rating", "") or "").strip()
+    if direct:
+        m = _PURE_RATING_RE.match(direct)
+        if m:
+            score = _format_score(m.group(1))
+            if score:
+                return score
+        parsed = _extract_local_rating(direct)
+        if parsed:
+            return parsed
+    return _extract_local_rating(getattr(it, "remarks", ""))
+
+
 class _JavdbPosterDelegate(_CinemaPosterDelegate):
     """Privacy-isolated poster delegate that resolves ratings strictly from local item fields."""
 
@@ -153,10 +169,26 @@ class _JavdbPosterDelegate(_CinemaPosterDelegate):
     ) -> None:
         super().__init__(cache, request_poster_fn, watchlist_keys_fn, parent, rating_lookup_fn=None)
         self.current_id = ""  # the title open in the detail panel
+        self._item_id_cache: dict[str, str] = {}
+
+    def _cached_item_id(self, it: CinemaItem | None) -> str:
+        if it is None or it.key == "__skeleton__":
+            return ""
+        vid = it.vod_id
+        if vid:
+            return vid.strip()
+        cached = self._item_id_cache.get(it.key)
+        if cached is not None:
+            return cached
+        resolved = _item_id(it)
+        if len(self._item_id_cache) >= 4096:
+            self._item_id_cache.clear()
+        self._item_id_cache[it.key] = resolved
+        return resolved
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         super().paint(painter, option, index)
-        if not self.current_id or _item_id(index.data(_CinemaGridModel.ITEM_ROLE)) != self.current_id:
+        if not self.current_id or self._cached_item_id(index.data(_CinemaGridModel.ITEM_ROLE)) != self.current_id:
             return
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -165,26 +197,23 @@ class _JavdbPosterDelegate(_CinemaPosterDelegate):
         painter.drawRoundedRect(QRectF(option.rect.adjusted(4, 4, -4, -4)), 14.0, 14.0)
         painter.restore()
 
-    def _resolve_rating(self, it: CinemaItem) -> str:
-        direct = str(getattr(it, "rating", "") or "").strip()
-        if direct:
-            m = _PURE_RATING_RE.match(direct)
-            if m:
-                score = _format_score(m.group(1))
-                if score:
-                    return score
-            parsed = _extract_local_rating(direct)
-            if parsed:
-                return parsed
-        return _extract_local_rating(getattr(it, "remarks", ""))
+    def _resolve_rating(self, it: CinemaItem, meta: _PosterPaintMeta | None = None) -> str:
+        if meta is not None:
+            return super()._resolve_rating(it, meta)
+        cached = super()._resolve_rating(it, None)
+        if cached:
+            return cached
+        return _extract_javdb_item_rating(it)
 
 
-class _FillPosterListView(_AutoHeightPosterListView):
-    """Spread the spare width over the columns instead of leaving it as one gap on the right."""
+class _FillPosterListView(CinemaPosterWall):
+    """Spread the spare width over the columns with native QListView viewport virtualization."""
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         base = _CARD_W + 6
-        avail = event.size().width() - 2
+        vp = self.viewport()
+        vp_w = vp.width() if vp is not None and vp.width() > 0 else event.size().width()
+        avail = max(base, vp_w - 2)
         cell = max(base, avail // max(1, avail // base))
         if self.gridSize().width() != cell:
             self.setGridSize(QSize(cell, _CARD_H + 6))
@@ -602,19 +631,8 @@ class JavdbCinemaStage(QWidget):
         self._refresh_bar = _InlineRefreshBar(self._grid_page)
         grid_page_lay.addWidget(self._refresh_bar)
 
-        self._scroll = QScrollArea(self._grid_page)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-
-        scroll_content = QWidget(self._scroll)
-        scroll_lay = QVBoxLayout(scroll_content)
-        scroll_lay.setContentsMargins(0, 0, 6, 8)
-        scroll_lay.setSpacing(6)
-
-        self.grid_model = _CinemaGridModel(self)
-        self.grid_view = _FillPosterListView(scroll_content)
+        self.grid_model = _CinemaGridModel(self, rating_resolver=_extract_javdb_item_rating)
+        self.grid_view = _FillPosterListView(self._grid_page)
         self.grid_view.setObjectName("javdbPosterGrid")
         self.grid_view.setModel(self.grid_model)
         self.grid_view.setViewMode(QListView.IconMode)
@@ -625,6 +643,10 @@ class JavdbCinemaStage(QWidget):
         self.grid_view.setSpacing(4)
         self.grid_view.setMouseTracking(True)
         self.grid_view.setFrameShape(QFrame.NoFrame)
+        self.grid_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.grid_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.grid_view.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.grid_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.grid_view.setStyleSheet("QListView { background: transparent; border: none; }")
 
         self.grid_delegate = _JavdbPosterDelegate(
@@ -635,17 +657,13 @@ class JavdbCinemaStage(QWidget):
         )
         self.grid_view.setItemDelegate(self.grid_delegate)
         self.grid_view.clicked.connect(self._on_grid_clicked)
+        self.grid_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.grid_view.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_view.installEventFilter(self)
+        self.grid_view.viewport().installEventFilter(self)
         self.grid_view.selectionModel().currentChanged.connect(self._on_grid_current_changed)
-        self.grid_model.modelReset.connect(self.grid_view.sync_height)
-        self.grid_model.rowsInserted.connect(self.grid_view.sync_height)
-
-        scroll_lay.addWidget(self.grid_view)
-        scroll_lay.addStretch(1)
-        self._scroll.setWidget(scroll_content)
-        self._scroll.viewport().installEventFilter(self)
-        self._scroll.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
-        grid_page_lay.addWidget(self._scroll, 1)
+        self.grid_view.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
+        grid_page_lay.addWidget(self.grid_view, 1)
 
         # Sleek centered bottom capsule pagination bar
         pager_row = QHBoxLayout()
@@ -943,7 +961,6 @@ class JavdbCinemaStage(QWidget):
             self._status_lbl.setText(banner_msg)
             self.stage_body_stack.setCurrentIndex(0)
             self._sync_pager_ui()
-            self.grid_view.sync_height()
             return True
 
         items = list(result.items or ())
@@ -977,9 +994,8 @@ class JavdbCinemaStage(QWidget):
             self.stage_body_stack.setCurrentIndex(0)
 
         self._sync_pager_ui()
-        self.grid_view.sync_height()
         if not preserve_scroll:
-            self._scroll.verticalScrollBar().setValue(0)
+            self.grid_view.verticalScrollBar().setValue(0)
         return True
 
     def apply_detail_result(self, detail: JavdbDetailResult) -> None:
@@ -1044,9 +1060,25 @@ class JavdbCinemaStage(QWidget):
         # The top row re-stacks and the grid re-flows, so the wide layout's minimum does not apply.
         return QSize(_MIN_STAGE_W, 180)
 
+    @property
+    def _scroll(self) -> QListView:
+        """Read-only compatibility alias exposing the native virtualized ``QListView``."""
+        return self.grid_view
+
     def resizeEvent(self, event) -> None:  # noqa: N802
+        if (
+            not self._anchor_pending
+            and self._anchor is None
+            and event.oldSize().width() > 0
+            and event.oldSize().width() != event.size().width()
+            and self.grid_model.rowCount()
+        ):
+            self._capture_anchor()
         super().resizeEvent(event)
         self._sync_top_row()
+        if self._anchor is not None and not self._anchor_pending:
+            self._anchor_pending = True
+            QTimer.singleShot(0, self, self._restore_anchor)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1088,18 +1120,22 @@ class JavdbCinemaStage(QWidget):
 
     def _row_rect_in_content(self, row: int):
         rect = self.grid_view.visualRect(self.grid_model.index(row, 0))
-        return rect.translated(self.grid_view.mapTo(self._scroll.widget(), QPoint(0, 0)))
+        return rect.translated(0, self.grid_view.verticalScrollBar().value())
 
     def _scroll_to_row(self, row: int) -> None:
-        rect = self._row_rect_in_content(row)
-        if not rect.isValid():
+        idx = self.grid_model.index(row, 0)
+        if not idx.isValid():
             return
-        sb = self._scroll.verticalScrollBar()
-        height = self._scroll.viewport().height()
-        if rect.top() < sb.value() or rect.height() > height:
-            sb.setValue(max(0, rect.top() - 6))
-        elif rect.bottom() > sb.value() + height:
-            sb.setValue(rect.bottom() - height + 6)
+        rect = self.grid_view.visualRect(idx)
+        if not rect.isValid():
+            self.grid_view.scrollTo(idx, QListView.EnsureVisible)
+            return
+        sb = self.grid_view.verticalScrollBar()
+        height = self.grid_view.viewport().height()
+        if rect.top() < 0 or rect.height() > height:
+            sb.setValue(max(0, sb.value() + rect.top() - 6))
+        elif rect.bottom() > height:
+            sb.setValue(sb.value() + rect.bottom() - height + 6)
 
     def _on_grid_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         if current.isValid() and self.grid_view.hasFocus():
@@ -1111,14 +1147,15 @@ class JavdbCinemaStage(QWidget):
             self._anchor = None  # the user scrolled: the next width change picks a new anchor
 
     def _capture_anchor(self) -> None:
-        top = self._scroll.verticalScrollBar().value()
-        bottom = top + self._scroll.viewport().height()
+        vp_h = self.grid_view.viewport().height()
+        if vp_h <= 0:
+            return
         rows = range(self.grid_model.rowCount())
         cur = self._row_of(self._current_id)
         for row in ([cur] if cur >= 0 else []) + list(rows):
-            rect = self._row_rect_in_content(row)
-            if rect.isValid() and rect.bottom() > top and rect.top() < bottom:
-                self._anchor = (row, rect.top() - top)
+            rect = self.grid_view.visualRect(self.grid_model.index(row, 0))
+            if rect.isValid() and rect.bottom() > 0 and rect.top() < vp_h:
+                self._anchor = (row, rect.top())
                 return
 
     def _restore_anchor(self, tries: int = 4) -> None:
@@ -1126,13 +1163,13 @@ class JavdbCinemaStage(QWidget):
             self._anchor_pending = False
             return
         row, offset = self._anchor
-        self.grid_view.sync_height()
-        self._scroll.widget().layout().activate()
-        rect = self._row_rect_in_content(row)
-        height = self._scroll.viewport().height()
-        offset = max(min(offset, height - rect.height()), min(0, -6))
-        target = max(0, rect.top() - offset)
-        sb = self._scroll.verticalScrollBar()
+        self.grid_view.doItemsLayout()
+        rect = self.grid_view.visualRect(self.grid_model.index(row, 0))
+        height = self.grid_view.viewport().height()
+        sb = self.grid_view.verticalScrollBar()
+        content_top = rect.top() + sb.value()
+        clamped_offset = max(min(offset, height - rect.height()), min(0, -6))
+        target = max(0, min(sb.maximum(), content_top - clamped_offset))
         sb.setValue(target)
         if sb.value() != target and tries > 0:
             QTimer.singleShot(0, self, lambda: self._restore_anchor(tries - 1))
@@ -1141,7 +1178,7 @@ class JavdbCinemaStage(QWidget):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         etype = event.type()
-        if obj is self._scroll.viewport() and etype == QEvent.Resize:
+        if obj is self.grid_view.viewport() and etype == QEvent.Resize:
             # a width change picks the anchor; a height change that follows it (the search row
             # re-stacks) only re-applies it
             if not self._anchor_pending:
@@ -1198,7 +1235,7 @@ class JavdbCinemaStage(QWidget):
         self._poster_cache.clear_memory()
         self._search_history.clear()
         self._refresh_search_history_bar()
-        self.grid_view.sync_height()
+        self.grid_view.verticalScrollBar().setValue(0)
 
     def shutdown(self) -> None:
         """Idempotently cancel all poster workers and wipe the RAM-only poster cache."""
@@ -1207,6 +1244,7 @@ class JavdbCinemaStage(QWidget):
         self._cancel_poster_workers()
         self._refresh_bar.shutdown()
         self.loading_skeleton.shutdown()
+        self.grid_view.shutdown()
         if self._theme_connected:
             self._theme_connected = False
             unbind = self._theme_unbind
@@ -1389,14 +1427,44 @@ class JavdbCinemaStage(QWidget):
         if self._has_next_page:
             self.page_requested.emit(self._current_page + 1)
 
-    def _on_grid_clicked(self, index: QModelIndex) -> None:
-        item = self.grid_model.item_at(index.row())
-        if item is None or getattr(item, "key", "") == "__skeleton__":
-            return
+    def _emit_item_selected(self, item: CinemaItem) -> None:
         self._selected_item = item
         self._detail_has_full = False
         self._detail_has_preview = False
         self.item_selected.emit(item)
+
+    @staticmethod
+    def _copy_title(title: str) -> None:
+        clean = str(title or "").strip()
+        if not clean:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(clean)
+
+    def _on_grid_context_menu(self, pos: QPoint) -> None:
+        idx = self.grid_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        item = self.grid_model.item_at(idx.row())
+        if item is None or getattr(item, "key", "") == "__skeleton__":
+            return
+        menu = QMenu(self)
+        try:
+            menu.addAction("查看详情").triggered.connect(lambda _c=False, it=item: self._emit_item_selected(it))
+            menu.addAction("复制片名").triggered.connect(lambda _c=False, title=item.title: self._copy_title(title))
+            vp = self.grid_view.viewport()
+            global_pos = vp.mapToGlobal(pos) if vp is not None else self.grid_view.mapToGlobal(pos)
+            menu.exec(global_pos)
+        finally:
+            menu.hide()
+            menu.deleteLater()
+
+    def _on_grid_clicked(self, index: QModelIndex) -> None:
+        item = self.grid_model.item_at(index.row())
+        if item is None or getattr(item, "key", "") == "__skeleton__":
+            return
+        self._emit_item_selected(item)
 
 
 def _coerce_state(state: JavdbPageState | str) -> JavdbPageState:
