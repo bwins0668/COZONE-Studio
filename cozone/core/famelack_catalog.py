@@ -28,10 +28,25 @@ from .live_catalog import (
     validate_public_http_url,
 )
 
+_DEFAULT_FETCH_DOCUMENT = fetch_document
+
 FAMELACK_DATA_ROOT = "https://data.famelack.com"
 FAMELACK_WEB_ROOT = "https://famelack.com"
 MAX_FAMELACK_BYTES = 12 * 1024 * 1024
 _USER_AGENT = "COZONE-Live/1.2 (+https://github.com/iptv-org/iptv)"
+
+
+def _runtime_fetch_document(url: str, **kwargs):
+    """Dispatch catalog fetches via in-process pooled HTTP unless fetch_document was monkeypatched."""
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document(url, **kwargs)
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        fetch_pooled_document = None
+    if callable(fetch_pooled_document):
+        return fetch_pooled_document(url, **kwargs)
+    return _DEFAULT_FETCH_DOCUMENT(url, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -644,7 +659,7 @@ def fetch_famelack_category_online(
     url = f"{FAMELACK_DATA_ROOT}/{norm_mode}/categories/{norm_slug}.json"
     validate_public_http_url(url, resolve_dns=False)
     try:
-        response = fetch_document(
+        response = _runtime_fetch_document(
             url,
             cancel=cancel,
             timeout=timeout,
