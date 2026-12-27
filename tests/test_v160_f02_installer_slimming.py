@@ -1,4 +1,4 @@
-"""Offline regression suite for v1.6.0 F02 Windows installer slimming & stdlib/POSIX pruning.
+"""Offline regression suite for v1.7.0 F02 Windows installer slimming & stdlib/POSIX pruning.
 
 Verifies:
 1. ``tools/COZONE.iss`` preserves single UTF-8 BOM + pure LF, defines ``[InstallDelete]``
@@ -265,7 +265,7 @@ def test_cozone_iss_iscc_syntax_check_passes(tmp_path: Path) -> None:
         cmd = [
             str(iscc),
             "/O-",
-            "/DCozoneVersion=1.6.0",
+            "/DCozoneVersion=1.7.0",
             f"/DCozoneOutput={out_dir}",
             f"/DCozoneBundle={dummy_dist}",
             f"/DCozoneLanguage={isl}",
