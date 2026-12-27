@@ -4,10 +4,12 @@ from __future__ import annotations
 import bisect
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import functools
 import logging
 import re
+import threading
 import time
 
 import shiboken6
@@ -36,6 +38,19 @@ ROLE_ACTIVE = Qt.UserRole + 7
 
 _SEARCH_COMPACT_RE = re.compile(r"[\s\-_·.]+")
 _SEARCH_TOKEN_SPLIT_RE = re.compile(r"[\s\-_·./:|()\[\],;+&]+")
+_SEARCH_INDEX_EXECUTOR: ThreadPoolExecutor | None = None
+_SEARCH_INDEX_EXEC_LOCK = threading.Lock()
+
+
+def _search_index_executor() -> ThreadPoolExecutor:
+    global _SEARCH_INDEX_EXECUTOR
+    with _SEARCH_INDEX_EXEC_LOCK:
+        if _SEARCH_INDEX_EXECUTOR is None:
+            _SEARCH_INDEX_EXECUTOR = ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="cozone-live-idx",
+            )
+        return _SEARCH_INDEX_EXECUTOR
 _GB2312_PINYIN_BOUNDS: tuple[bytes, ...] = (
     b"\xb0\xa1", b"\xb0\xc5", b"\xb2\xc1", b"\xb4\xee", b"\xb6\xea", b"\xb7\xa2",
     b"\xb8\xc1", b"\xb9\xfe", b"\xbb\xf7", b"\xbf\xa6", b"\xc0\xac", b"\xc2\xe8",
@@ -147,10 +162,12 @@ class ChannelSearchIndex:
         normalize_category_fn: Callable[[str, str], str] | None = None,
         is_famelack_mode: bool = False,
         channel_group_fn: Callable[[object], tuple[str, str]] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         items = tuple(channels)
         self.channels: tuple[object, ...] = items
         self.is_famelack_mode: bool = bool(is_famelack_mode)
+        self.cancelled: bool = False
         blobs: list[str] = []
         keys: list[str] = []
         by_country: dict[str, list[int]] = {}
@@ -161,6 +178,9 @@ class ChannelSearchIndex:
         non_fl_group_counts: dict[tuple[str, str], int] = {}
 
         for idx, ch in enumerate(items):
+            if cancel_check is not None and (idx & 0x3FF) == 0 and cancel_check():
+                self.cancelled = True
+                break
             key = str(getattr(ch, "key", "") or "")
             name = str(getattr(ch, "name", "") or "")
             country = str(getattr(ch, "country", "") or "")
@@ -229,9 +249,13 @@ class ChannelSearchIndex:
         self._channel_group_fn = channel_group_fn
         self._station_groups: dict[tuple[str, str], tuple[int, ...]] | None = None
         self._bigrams: dict[str, list[int]] | None = None
-        if len(items) >= 256:
+        if not self.cancelled and len(items) >= 256:
             bigrams: dict[str, list[int]] = {}
             for idx, blob in enumerate(blobs):
+                if cancel_check is not None and (idx & 0x3FF) == 0 and cancel_check():
+                    self.cancelled = True
+                    bigrams = {}
+                    break
                 seen_bg: set[str] = set()
                 for part in blob.split("\x00")[1:]:
                     plen = len(part)
@@ -245,10 +269,41 @@ class ChannelSearchIndex:
                                     bigrams[bg] = [idx]
                                 else:
                                     lst.append(idx)
-            self._bigrams = bigrams
+            self._bigrams = bigrams if not self.cancelled else None
         self._last_scope: tuple[str, str, int] | None = None
         self._last_kw: str = ""
         self._last_result: list[int] | None = None
+
+    @classmethod
+    def build_async(
+        cls,
+        channels: Sequence[object],
+        *,
+        normalize_category_fn: Callable[[str, str], str] | None = None,
+        is_famelack_mode: bool = False,
+        channel_group_fn: Callable[[object], tuple[str, str]] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        on_done: Callable[["ChannelSearchIndex"], None] | None = None,
+    ) -> Future:
+        """Build a ChannelSearchIndex off the UI thread and return its Future."""
+        snapshot = tuple(channels)
+
+        def _build() -> ChannelSearchIndex:
+            built = cls(
+                snapshot,
+                normalize_category_fn=normalize_category_fn,
+                is_famelack_mode=is_famelack_mode,
+                channel_group_fn=channel_group_fn,
+                cancel_check=cancel_check,
+            )
+            if callable(on_done) and not built.cancelled:
+                try:
+                    on_done(built)
+                except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                    _LOG.debug("ChannelSearchIndex.build_async on_done failed: %s", exc)
+            return built
+
+        return _search_index_executor().submit(_build)
 
     def station_group_indices(
         self,
@@ -1282,6 +1337,7 @@ class VirtualChannelListView(QListView):
     favorite_toggled = Signal(object)  # LiveChannel
     channel_hovered = Signal(object)   # LiveChannel
     channel_focused = Signal(object)   # LiveChannel
+    zap_requested = Signal(int)        # -1 = previous channel, +1 = next channel
 
     def __init__(self, parent: QWidget | None = None, *, shared_model: LiveChannelListModel | None = None) -> None:
         super().__init__(parent)
@@ -1381,6 +1437,14 @@ class VirtualChannelListView(QListView):
         super().scrollTo(index, hint)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
+        if event is not None and (event.modifiers() & Qt.ControlModifier):
+            dy = event.angleDelta().y()
+            if dy == 0 and hasattr(event, "pixelDelta"):
+                dy = event.pixelDelta().y()
+            if dy != 0:
+                self.zap_requested.emit(-1 if dy > 0 else 1)
+                event.accept()
+                return
         self._last_user_scroll_ts = time.monotonic()
         super().wheelEvent(event)
 
