@@ -4,9 +4,10 @@ from __future__ import annotations
 import logging
 import os
 import time
+import weakref
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -43,6 +44,22 @@ def _rgba_css(color: QColor, alpha: int) -> str:
     return f"rgba({color.red()},{color.green()},{color.blue()},{max(0, min(255, int(alpha)))})"
 
 
+def _resolve_transform_source(player: object) -> tuple[object | None, object | None]:
+    """Return ``(owner_obj, transform_changed_signal)`` for a player or its ``FrameTransform``."""
+    if not _qt_valid(player):
+        return None, None
+    for attr in ("_frame_transform", "transform"):
+        ft = getattr(player, attr, None)
+        if ft is not None and _qt_valid(ft):
+            sig = getattr(ft, "transform_changed", None)
+            if sig is not None and hasattr(sig, "connect"):
+                return ft, sig
+    sig = getattr(player, "transform_changed", None)
+    if sig is not None and hasattr(sig, "connect"):
+        return player, sig
+    return None, None
+
+
 class MiniPiPWindow(QWidget):
     """Frameless 16:9 always-on-top floating PiP mirror driven by QVideoSink frames.
 
@@ -68,6 +85,12 @@ class MiniPiPWindow(QWidget):
         self._mp_connected = None
         self._mute_btn_connected = None
         self._gen_player_connected = None
+        self._transform_ref: weakref.ReferenceType | None = None
+        self._transform_fallback = None
+        self._transform_rotation: int = 0
+        self._transform_mirrored: bool = False
+        self._cached_display_key: tuple[int, int, bool] | None = None
+        self._cached_display_img: QImage | None = None
         self._active = False
         self._pinned = True
         self._toggling_pin = False
@@ -408,6 +431,10 @@ class MiniPiPWindow(QWidget):
         self._player = player
         self._active = True
         self._frame_img = None
+        self._cached_display_key = None
+        self._cached_display_img = None
+        self._transform_rotation = 0
+        self._transform_mirrored = False
         fallback_title = "小窗"
         if _qt_valid(player):
             now_lbl = getattr(player, "now_lbl", None)
@@ -418,6 +445,7 @@ class MiniPiPWindow(QWidget):
                     fallback_title = "小窗"
         self.title_lbl.setText(title or fallback_title)
         self._bind_player_signals(player)
+        self._pull_current_sink_frame()
         self._place_default_corner()
         self._sync_play_icon(self._is_player_playing())
         self._sync_mute_icon()
@@ -425,6 +453,60 @@ class MiniPiPWindow(QWidget):
             self.show()
             self.raise_()
         self.update()
+
+    def _get_transform_owner(self):
+        if self._transform_ref is not None:
+            owner = self._transform_ref()
+            if owner is not None and _qt_valid(owner):
+                return owner
+            return None
+        owner = self._transform_fallback
+        if owner is not None and _qt_valid(owner):
+            return owner
+        return None
+
+    def _store_transform_owner(self, owner: object | None) -> None:
+        self._transform_ref = None
+        self._transform_fallback = None
+        if owner is None:
+            return
+        try:
+            self._transform_ref = weakref.ref(owner)
+        except TypeError:
+            self._transform_fallback = owner
+
+    def _unbind_transform_signal(self) -> None:
+        owner = self._get_transform_owner()
+        self._transform_ref = None
+        self._transform_fallback = None
+        if owner is not None and _qt_valid(owner):
+            sig = getattr(owner, "transform_changed", None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect(self._on_player_transform_changed)
+                except (RuntimeError, TypeError) as exc:
+                    _log.debug("[E_PIP_DISCONNECT_TRANSFORM] %s", exc)
+
+    def _pull_current_sink_frame(self) -> bool:
+        """Pull an immediate frame from the currently bound sink so transform/rebind never shows stale pixels."""
+        sink = self._sink
+        if self._shut or not self._active or sink is None or not _qt_valid(sink):
+            return False
+        getter = getattr(sink, "videoFrame", None)
+        if not callable(getter):
+            return False
+        try:
+            frame = getter()
+            if frame is not None and hasattr(frame, "isValid") and frame.isValid():
+                img = frame.toImage()
+                if not img.isNull():
+                    self._frame_img = img
+                    self._cached_display_key = None
+                    self._cached_display_img = None
+                    return True
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("[E_PIP_PULL_FRAME] %s", exc)
+        return False
 
     def _bind_player_signals(self, player) -> None:
         if self._shut or player is None or not _qt_valid(player):
@@ -476,6 +558,38 @@ class MiniPiPWindow(QWidget):
             except Exception as exc:  # noqa: BLE001
                 _log.warning("[E_PIP_BIND_GEN] failed to connect playback_generation_changed: %s", exc)
                 self._gen_player_connected = None
+        ft_owner, ft_sig = _resolve_transform_source(player)
+        cur_ft = self._get_transform_owner()
+        if ft_owner is not None and ft_sig is not None:
+            if ft_owner is not cur_ft:
+                self._unbind_transform_signal()
+                try:
+                    ft_sig.connect(self._on_player_transform_changed)
+                    self._store_transform_owner(ft_owner)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[E_PIP_BIND_TRANSFORM] failed to connect transform_changed: %s", exc)
+                    self._store_transform_owner(None)
+            try:
+                self._transform_rotation = int(getattr(ft_owner, "rotation", 0) or 0) % 360
+                self._transform_mirrored = bool(getattr(ft_owner, "mirrored", False))
+            except (TypeError, ValueError, RuntimeError):
+                pass
+
+    def _on_player_transform_changed(self, rotation: int = 0, mirrored: bool = False) -> None:
+        """Immediately rebind to the active QVideoSink & refresh orientation on rotate/mirror."""
+        if self._shut or not self._active or not _qt_valid(self) or not _qt_valid(self._player):
+            return
+        self._transform_rotation = int(rotation or 0) % 360
+        self._transform_mirrored = bool(mirrored)
+        self._cached_display_key = None
+        self._cached_display_img = None
+        self._last_frame_ts = 0.0
+        self._bind_player_signals(self._player)
+        if self._frame_img is None or self._frame_img.isNull():
+            self._pull_current_sink_frame()
+        if self._sink is None and self.isVisible() and _qt_valid(self._resync_timer):
+            self._resync_timer.start(0)
+        self.update()
 
     def _on_player_generation_changed(self, _gen: int = 0) -> None:
         if self._shut or not self._active or not _qt_valid(self) or not _qt_valid(self._player):
@@ -595,6 +709,7 @@ class MiniPiPWindow(QWidget):
     def detach(self) -> None:
         release_media_focus("pip")
         self._stop_internal_timers()
+        self._unbind_transform_signal()
         if self._sink is not None and _qt_valid(self._sink):
             try:
                 self._sink.videoFrameChanged.disconnect(self._on_video_frame)
@@ -623,6 +738,10 @@ class MiniPiPWindow(QWidget):
         self._owner_ws = ""
         self._active = False
         self._frame_img = None
+        self._cached_display_key = None
+        self._cached_display_img = None
+        self._transform_rotation = 0
+        self._transform_mirrored = False
         if _qt_valid(self):
             self._sync_play_icon(False)
             self._sync_mute_icon(False)
@@ -651,6 +770,8 @@ class MiniPiPWindow(QWidget):
                 img = frame.toImage()
                 if not img.isNull():
                     self._frame_img = img
+                    self._cached_display_key = None
+                    self._cached_display_img = None
                     self.update()
         except Exception as exc:  # noqa: BLE001
             if now - self._last_frame_err_ts >= 5.0:
@@ -739,16 +860,39 @@ class MiniPiPWindow(QWidget):
         if ws:
             self.closed_by_user.emit(ws)
 
+    def _display_frame_image(self) -> QImage | None:
+        """Return the current mirrored/rotated QImage matching the host player's FrameTransform."""
+        img = self._frame_img
+        if img is None or img.isNull():
+            return None
+        rot = int(self._transform_rotation or 0) % 360
+        mir = bool(self._transform_mirrored)
+        if rot == 0 and not mir:
+            return img
+        key = (id(img), rot, mir)
+        if self._cached_display_key == key and self._cached_display_img is not None:
+            return self._cached_display_img
+        xf = QTransform()
+        if rot:
+            xf.rotate(float(rot))
+        if mir:
+            xf.scale(-1.0, 1.0)
+        transformed = img.transformed(xf, Qt.SmoothTransformation)
+        self._cached_display_key = key
+        self._cached_display_img = transformed
+        return transformed
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         toks = self.theme_tokens()
         p = QPainter(self)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.fillRect(self.rect(), QColor(toks["canvas_bg"]))
-        if self._frame_img is not None and not self._frame_img.isNull():
-            target = self._frame_img.size().scaled(self.size(), Qt.KeepAspectRatio)
+        display_img = self._display_frame_image()
+        if display_img is not None and not display_img.isNull():
+            target = display_img.size().scaled(self.size(), Qt.KeepAspectRatio)
             x = (self.width() - target.width()) // 2
             y = (self.height() - target.height()) // 2
-            p.drawImage(QRect(x, y, target.width(), target.height()), self._frame_img)
+            p.drawImage(QRect(x, y, target.width(), target.height()), display_img)
         else:
             p.setPen(QColor(toks["placeholder_fg"]))
             p.drawText(self.rect(), Qt.AlignCenter, self.title_lbl.text() or "小窗播放中")
