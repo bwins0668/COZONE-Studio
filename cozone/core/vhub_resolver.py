@@ -44,6 +44,8 @@ from .vhub_models import (
     DEFAULT_HTTP_TIMEOUT,
     FORBIDDEN_HOST_SUFFIXES,
     FORBIDDEN_SITE_TOKENS,
+    VHUB_HTTP_POOL_CONNECTIONS,
+    VHUB_HTTP_POOL_MAXSIZE,
     VhubCatalogPage,
     VhubChallengeError,
     VhubSiteAdapter,
@@ -52,13 +54,18 @@ from .vhub_models import (
     VhubSubtitleTrack,
     VhubVideoItem,
     _ensure_maccms_adapter_xml_compatible,
+    check_vhub_host_compliance,
     detect_challenge_kind,
+    ensure_vhub_session_pool,
+    expand_vhub_host_variants,
     extract_av_code,
     filter_compliant_catalog_page,
+    get_vhub_http_session,
     is_direct_media_url,
     is_hls_url,
     is_maccms_xml_text,
     normalize_relative_url,
+    normalize_vhub_host,
     parse_maccms_payload_dict,
     parse_maccms_xml_payload,
     validate_vhub_url,
@@ -69,6 +76,21 @@ logger = logging.getLogger(__name__)
 
 _VARIANT_MARKER = "cozone_variant.txt"
 _BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+RESOLVER_HTTP_POOL_CONNECTIONS: int = VHUB_HTTP_POOL_CONNECTIONS
+RESOLVER_HTTP_POOL_MAXSIZE: int = VHUB_HTTP_POOL_MAXSIZE
+
+
+def get_vhub_resolver_session() -> Any:
+    """Return the thread-local pooled ``requests.Session`` for stream and segment probes.
+
+    Ensures ``HTTPAdapter(pool_connections=96, pool_maxsize=96)`` is mounted on both
+    ``http://`` and ``https://`` to prevent TLS connection pool churn.
+    """
+    return ensure_vhub_session_pool(
+        get_vhub_http_session(),
+        pool_connections=RESOLVER_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=RESOLVER_HTTP_POOL_MAXSIZE,
+    )
 
 #: Shared blocklist of ad, gambling, tracker, and popup domains.
 AD_AND_POPUP_DOMAIN_BLOCKLIST: tuple[str, ...] = (
@@ -263,37 +285,34 @@ def is_blocked_ad_url(url: str) -> bool:
     if not raw:
         return False
     try:
-        host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+        raw_host = urlsplit(raw).hostname or ""
     except ValueError:
         return False
-    if not host:
+    variants = expand_vhub_host_variants(raw_host)
+    if not variants:
         return False
-    for domain in AD_AND_POPUP_DOMAIN_BLOCKLIST:
-        dom = domain.lower().lstrip(".")
-        if host == dom or host.endswith("." + dom):
+    for host in variants:
+        for domain in AD_AND_POPUP_DOMAIN_BLOCKLIST:
+            dom = domain.lower().lstrip(".")
+            if host == dom or host.endswith("." + dom):
+                return True
+        if any(tok in host for tok in _AD_HOST_TOKENS):
             return True
-    return any(tok in host for tok in _AD_HOST_TOKENS)
+    return False
 
 
 def _is_forbidden_compliance_url(url: str) -> bool:
-    """Fast host-level compliance check for WebEngine request interception."""
+    """Fast host-level NFKC/IDNA compliance check for WebEngine request interception."""
     raw = str(url or "").strip()
     if not raw:
         return False
     try:
-        host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+        raw_host = urlsplit(raw).hostname or ""
     except ValueError:
         return True
-    if not host:
+    if not raw_host:
         return False
-    for suf in FORBIDDEN_HOST_SUFFIXES:
-        s = suf.lower()
-        if s.startswith("."):
-            if host == s[1:] or host.endswith(s):
-                return True
-        elif host == s or host.endswith("." + s):
-            return True
-    return any(tok in host for tok in FORBIDDEN_SITE_TOKENS)
+    return bool(check_vhub_host_compliance(raw_host))
 
 
 # ---------------------------------------------------------------------- Dean Edwards unpacker
@@ -933,9 +952,15 @@ def _origin_of(url: str) -> str:
 
 def _host_of(url: str) -> str:
     try:
-        return (urlsplit(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+        raw_host = urlsplit(str(url or "").strip()).hostname or ""
     except ValueError:
         return ""
+    if not raw_host:
+        return ""
+    try:
+        return normalize_vhub_host(raw_host)
+    except ValueError:
+        return raw_host.strip().lower().rstrip(".")
 
 
 def _copy_safe_base_headers(
@@ -1974,7 +1999,11 @@ class VhubStreamResolver(QObject):
         except ValueError:
             return {}
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        raw_host = parsed.hostname or ""
+        try:
+            host = normalize_vhub_host(raw_host) if raw_host else ""
+        except ValueError:
+            host = raw_host.strip().lower().rstrip(".")
         if scheme not in ("http", "https") or not host:
             return {}
         req_path = parsed.path or "/"
@@ -2004,11 +2033,8 @@ class VhubStreamResolver(QObject):
             return out
         matched: dict[str, str] = {}
         if self._active_cookies and self._active_item is not None and self._active_item.url:
-            try:
-                m_host = (urlsplit(media_url).hostname or "").strip().lower().rstrip(".")
-                i_host = (urlsplit(self._active_item.url).hostname or "").strip().lower().rstrip(".")
-            except ValueError:
-                m_host, i_host = "", ""
+            m_host = _host_of(media_url)
+            i_host = _host_of(self._active_item.url)
             if m_host and m_host == i_host:
                 matched.update(self._active_cookies)
         matched.update(self._matching_tier2_cookies(media_url))
@@ -2659,12 +2685,18 @@ _ensure_maccms_adapter_xml_compatible()
 
 __all__ = [
     "AD_AND_POPUP_DOMAIN_BLOCKLIST",
+    "RESOLVER_HTTP_POOL_CONNECTIONS",
+    "RESOLVER_HTTP_POOL_MAXSIZE",
+    "VHUB_HTTP_POOL_CONNECTIONS",
+    "VHUB_HTTP_POOL_MAXSIZE",
     "VhubCatalogLoader",
     "VhubStreamResolver",
     "build_adaptive_header_fallbacks",
     "detect_disguised_ts_playlist",
     "extract_static_streams",
     "find_ts_sync_offset",
+    "get_vhub_http_session",
+    "get_vhub_resolver_session",
     "is_blocked_ad_url",
     "is_disguised_ts_segment",
     "is_maccms_xml_text",

@@ -27,11 +27,15 @@ from .settings import app_dir
 from .vhub_models import (
     DEFAULT_DESKTOP_UA,
     DEFAULT_HTTP_TIMEOUT,
+    VHUB_HTTP_POOL_CONNECTIONS,
+    VHUB_HTTP_POOL_MAXSIZE,
     VhubSiteAdapter,
     VhubVideoItem,
     _ensure_maccms_adapter_xml_compatible,
     detect_challenge_kind,
+    ensure_vhub_session_pool,
     extract_av_code,
+    get_vhub_http_session,
     is_compliant_vhub_text,
     is_maccms_endpoint,
     validate_vhub_url,
@@ -52,6 +56,21 @@ SOURCES_FILENAME = "vhub_sources.json"
 SOURCES_SCHEMA = 1
 MAX_COVER_BYTES = 4 * 1024 * 1024
 COVER_TIMEOUT_S: tuple[float, float] = DEFAULT_HTTP_TIMEOUT
+REGISTRY_HTTP_POOL_CONNECTIONS: int = VHUB_HTTP_POOL_CONNECTIONS
+REGISTRY_HTTP_POOL_MAXSIZE: int = VHUB_HTTP_POOL_MAXSIZE
+
+
+def get_vhub_registry_session() -> Any:
+    """Return the thread-local pooled ``requests.Session`` for registry probes and covers.
+
+    Ensures ``HTTPAdapter(pool_connections=96, pool_maxsize=96)`` is mounted on both
+    ``http://`` and ``https://`` to avoid TLS pool thrashing across concurrent sources.
+    """
+    return ensure_vhub_session_pool(
+        get_vhub_http_session(),
+        pool_connections=REGISTRY_HTTP_POOL_CONNECTIONS,
+        pool_maxsize=REGISTRY_HTTP_POOL_MAXSIZE,
+    )
 
 _KEY_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _MACCMS_URL_HINT_RE = re.compile(
@@ -1395,8 +1414,12 @@ _ensure_defaults_registered()
 __all__ = [
     "COVER_TIMEOUT_S",
     "MAX_COVER_BYTES",
+    "REGISTRY_HTTP_POOL_CONNECTIONS",
+    "REGISTRY_HTTP_POOL_MAXSIZE",
     "SOURCES_FILENAME",
     "SiteHealthTracker",
+    "VHUB_HTTP_POOL_CONNECTIONS",
+    "VHUB_HTTP_POOL_MAXSIZE",
     "VhubAlternateSource",
     "VhubSourceEntry",
     "active_sources",
@@ -1407,6 +1430,8 @@ __all__ = [
     "fetch_cover_bytes",
     "find_alternate_vhub_sources",
     "get_adapter",
+    "get_vhub_http_session",
+    "get_vhub_registry_session",
     "health_tracker",
     "normalize_vhub_match_code",
     "normalize_vhub_match_title",
