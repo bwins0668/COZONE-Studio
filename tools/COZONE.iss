@@ -25,6 +25,7 @@
     #define CozoneSources ""
   #endif
 #endif
+#define CozoneVerSlug StringChange(CozoneVersion, ".", "")
 
 [Setup]
 AppId=COZONE.Desktop.Win64
@@ -88,6 +89,7 @@ Type: files; Name: "{app}\OmniGrab-native-sources-*.zip"
 ; and never touch %APPDATA%\COZONE or %LOCALAPPDATA%\COZONE.
 ; Already-compressed / high-entropy assets are stored with nocompression below so they do not pollute the 64 MB LZMA2 dictionary.
 Source: "{#CozoneBundle}\*"; Excludes: "\NOTICE,\docs\v*-external-test.md,\_internal\cozone\resources\p5_cover_mask.bin,\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#CozoneBundle}\docs\v{#CozoneVerSlug}-external-test.md"; DestDir: "{app}\docs"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#CozoneBundle}\_internal\cozone\resources\p5_cover_mask.bin"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "{#CozoneBundle}\_internal\cozone\resources\famelack_catalog.json.xz"; DestDir: "{app}\_internal\cozone\resources"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion

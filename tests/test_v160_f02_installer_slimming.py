@@ -215,6 +215,16 @@ def test_cozone_iss_bom_lf_installdelete_excludes_and_solid_sources() -> None:
     assert r"\_internal\cozone\resources\p5_cover_mask.bin" in excludes_tokens
     assert r"\_internal\cozone\resources\famelack_catalog.json.xz" in excludes_tokens
 
+    # Current-version external-test doc is explicitly installed so README links & verify-delivery match
+    current_doc_entry = next(
+        (e for e in file_entries if e.get("source") == r"{#CozoneBundle}\docs\v{#CozoneVerSlug}-external-test.md"),
+        None,
+    )
+    assert current_doc_entry is not None, "Missing current-version external-test doc [Files] entry"
+    assert current_doc_entry.get("destdir") == r"{app}\docs"
+    cur_doc_flags = {flag.lower() for flag in current_doc_entry.get("flags", "").split() if flag}
+    assert {"ignoreversion", "skipifsourcedoesntexist"} <= cur_doc_flags
+
     # Verify final [Files] entry is OmniGrab-native-sources-v0.26.0.zip WITHOUT nocompression
     last_entry = file_entries[-1]
     assert last_entry.get("source") == "{#CozoneSources}"
