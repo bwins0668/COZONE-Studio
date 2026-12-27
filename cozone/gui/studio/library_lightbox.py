@@ -10,9 +10,10 @@ import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QImage, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -299,6 +303,131 @@ class _LightboxImageStage(QLabel):
         p.end()
 
 
+class _LightboxSeekSlider(QSlider):
+    """Click-to-jump horizontal seek slider with smooth drag & hover timestamp tracking."""
+
+    jump_requested = Signal(int)
+    jump_committed = Signal(int)
+    hover_changed = Signal(int, float)
+    hover_left = Signal()
+
+    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None):
+        super().__init__(orientation, parent)
+        self._press_dragging = False
+        self._hover_value_ms: int | None = None
+        self._hover_text: str = ""
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    @property
+    def hover_timestamp_text(self) -> str:
+        return self._hover_text
+
+    def value_for_x(self, x: float) -> int:
+        lo, hi = self.minimum(), self.maximum()
+        if hi <= lo:
+            return lo
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        if groove.width() > max(4, handle.width()):
+            span_min = groove.x() + handle.width() // 2
+            span_len = max(1, groove.width() - handle.width())
+        else:
+            span_min = 0
+            span_len = max(1, self.width() - 1)
+        pos = max(0, min(span_len, int(round(x)) - span_min))
+        return int(QStyle.sliderValueFromPosition(lo, hi, pos, span_len, opt.upsideDown))
+
+    def _emit_hover_preview(self, x: float) -> int:
+        val = self.value_for_x(x)
+        txt = _fmt_media_ms(val)
+        self._hover_value_ms = val
+        self._hover_text = txt
+        self.hover_changed.emit(val, float(x))
+        clamped_x = max(0, min(max(1, self.width()), int(round(x))))
+        gpos = self.mapToGlobal(QPoint(clamped_x, -28))
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            if avail.isValid():
+                gpos = QPoint(
+                    max(avail.left() + 4, min(avail.right() - 4, gpos.x())),
+                    max(avail.top() + 4, min(avail.bottom() - 4, gpos.y())),
+                )
+        QToolTip.showText(gpos, txt, self)
+        return val
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self._emit_hover_preview(x)
+            self._press_dragging = True
+            self.setValue(val)
+            self.sliderPressed.emit()
+            self.sliderMoved.emit(val)
+            self.jump_requested.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        x = event.position().x() if hasattr(event, "position") else float(event.x())
+        if self.maximum() > self.minimum():
+            val = self._emit_hover_preview(x)
+            if self._press_dragging:
+                self.setValue(val)
+                self.sliderMoved.emit(val)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_dragging:
+            self._press_dragging = False
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self.value_for_x(x)
+            self.setValue(val)
+            self.sliderReleased.emit()
+            self.jump_committed.emit(val)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_value_ms = None
+        self._hover_text = ""
+        QToolTip.hideText()
+        self.hover_left.emit()
+        super().leaveEvent(event)
+
+
+class _SeekHoverPill(QLabel):
+    """Floating theme-adaptive timestamp preview pill anchored above the Lightbox seekbar."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__("", parent)
+        self.setObjectName("lightboxSeekHoverPill")
+        self.setAlignment(Qt.AlignCenter)
+        self.setFont(mono_font(10))
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hide()
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if not _is_qt_valid(self):
+            return
+        bg = studio_theme.token("menu" if studio_theme.is_dark else "card2")
+        border = studio_theme.token("border_strong" if studio_theme.is_dark else "border")
+        fg = ensure_wcag_contrast(studio_theme.token("text"), bg, min_ratio=4.5)
+        self.setStyleSheet(
+            f"QLabel#lightboxSeekHoverPill {{ background: {bg}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 6px; padding: 2px 7px; }}"
+        )
+        self.update()
+
+
 class _LightboxHudBar(QFrame):
     """4-theme adaptive HUD bar for Lightbox media transport and image inspection tools."""
 
@@ -371,6 +500,8 @@ class LightboxOverlay(QWidget):
     file_changed = Signal(str)
     open_in_cinema_requested = Signal(str)
     enqueue_in_music_requested = Signal(object)
+    media_backend_created = Signal(object)
+    volume_changed = Signal(float)
     _image_decoded = Signal(int, str, object)
 
     def __init__(self, parent: QWidget | None = None):
@@ -446,9 +577,12 @@ class LightboxOverlay(QWidget):
         body.setSpacing(16)
 
         stage_wrap = StudioCard(self, padding=(12, 12, 12, 12), spacing=8)
+        self._stage_wrap = stage_wrap
         sl = stage_wrap.body_layout()
         self._stage_stack = QStackedWidget(stage_wrap)
+        self._stage_stack.installEventFilter(self)
         self.preview_lbl = _LightboxImageStage(stage_wrap)
+        self.preview_lbl.installEventFilter(self)
         self.preview_lbl.zoom_changed.connect(self._on_zoom_changed)
         self._stage_stack.addWidget(self.preview_lbl)
         self.doc_preview = QPlainTextEdit(stage_wrap)
@@ -460,12 +594,15 @@ class LightboxOverlay(QWidget):
         self._mp = None
         self._audio_out = None
         self._video_widget = None
+        self._media_backend_ready: bool = False
+        self._media_volume: float = 1.0
         self._media_dur_ms: int = 0
         self._media_slider_dragging: bool = False
         self._rates = (1.0, 1.25, 1.5, 2.0)
         self._rate_idx = 0
 
         self._media_bar = _LightboxHudBar(stage_wrap)
+        self._media_bar.installEventFilter(self)
         mb_lay = QHBoxLayout(self._media_bar)
         mb_lay.setContentsMargins(10, 6, 10, 6)
         mb_lay.setSpacing(6)
@@ -479,13 +616,18 @@ class LightboxOverlay(QWidget):
         self._play_btn.setToolTip("播放或暂停（空格）")
         self._play_btn.setCursor(Qt.PointingHandCursor)
         self._play_btn.clicked.connect(self._toggle_media_play)
-        self._seek_slider = QSlider(Qt.Horizontal, self._media_bar)
+        self._seek_slider = _LightboxSeekSlider(Qt.Horizontal, self._media_bar)
         self._seek_slider.setObjectName("lightboxMediaSeek")
         self._seek_slider.setFocusPolicy(Qt.NoFocus)
         self._seek_slider.setRange(0, 0)
+        self._seek_slider.setToolTip("点击或拖拽跳转进度")
         self._seek_slider.sliderPressed.connect(lambda: setattr(self, "_media_slider_dragging", True))
+        self._seek_slider.jump_requested.connect(self._on_seek_jump_requested)
         self._seek_slider.sliderReleased.connect(self._commit_media_seek)
         self._seek_slider.sliderMoved.connect(self._preview_media_seek)
+        self._seek_slider.hover_changed.connect(self._on_seek_hover_changed)
+        self._seek_slider.hover_left.connect(self._hide_seek_hover_pill)
+        self._seek_hover_pill = _SeekHoverPill(stage_wrap)
         self._media_time_lbl = QLabel("00:00 / 00:00", self._media_bar)
         self._media_time_lbl.setProperty("role", "muted")
         self._media_time_lbl.setFont(mono_font(11))
@@ -509,11 +651,17 @@ class LightboxOverlay(QWidget):
         self._mute_btn.setToolTip("静音或取消静音")
         self._mute_btn.setCursor(Qt.PointingHandCursor)
         self._mute_btn.toggled.connect(self._toggle_media_mute)
+        self._media_vol_lbl = QLabel("100%", self._media_bar)
+        self._media_vol_lbl.setObjectName("lightboxMediaVolLbl")
+        self._media_vol_lbl.setProperty("role", "muted")
+        self._media_vol_lbl.setFont(mono_font(11))
+        self._media_vol_lbl.setToolTip("滚轮调节音量")
         mb_lay.addWidget(self._play_btn)
         mb_lay.addWidget(self._seek_slider, 1)
         mb_lay.addWidget(self._media_time_lbl)
         mb_lay.addWidget(self._rate_btn)
         mb_lay.addWidget(self._mute_btn)
+        mb_lay.addWidget(self._media_vol_lbl)
         self._media_bar.hide()
         sl.addWidget(self._media_bar)
 
@@ -824,6 +972,7 @@ class LightboxOverlay(QWidget):
     def cancel_pending_work(self, *, stop_media: bool = False) -> None:
         """Deterministically cancel background decodes, pending timers, and transition animations."""
         self.cancel_pending_decode()
+        self._hide_seek_hover_pill()
         timer = getattr(self, "_filmstrip_scroll_timer", None)
         if timer is not None and _is_qt_valid(timer):
             try:
@@ -881,6 +1030,7 @@ class LightboxOverlay(QWidget):
         """Stop any inline audio/video playback and release source handle cleanly."""
         self._media_dur_ms = 0
         self._media_slider_dragging = False
+        self._hide_seek_hover_pill()
         if hasattr(self, "_seek_slider"):
             self._seek_slider.setRange(0, 0)
         if hasattr(self, "_media_time_lbl"):
@@ -899,35 +1049,162 @@ class LightboxOverlay(QWidget):
             except (RuntimeError, AttributeError) as exc:
                 _LOG.debug("Lightbox media stop skipped: %s", exc)
 
+    def _ensure_media_backend(self, *, need_video: bool = True) -> tuple[object | None, object | None, object | None]:
+        """Lazily import QtMultimedia / QtMultimediaWidgets and construct QMediaPlayer, QAudioOutput & QVideoWidget.
+
+        Only invoked when an audio or video item is opened in the lightbox (never during LibraryPage/LightboxOverlay
+        construction or image/document preview).
+        """
+        created_mp = False
+        if self._mp is None or not _is_qt_valid(self._mp):
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is None:
+                return (None, None, None)
+            QMediaPlayer, QAudioOutput = mm
+            try:
+                mp = QMediaPlayer(self)
+                ao = QAudioOutput(self)
+                mp.setAudioOutput(ao)
+                mp.positionChanged.connect(self._on_media_pos)
+                mp.durationChanged.connect(self._on_media_dur)
+                mp.playbackStateChanged.connect(self._on_media_state)
+                mp.errorOccurred.connect(self._on_media_error)
+                ao.setVolume(float(self._media_volume))
+                if self._mute_btn.isChecked() or self._media_volume <= 0.001:
+                    ao.setMuted(True)
+                self._mp = mp
+                self._audio_out = ao
+                created_mp = True
+                from ..audio_routing import follow_default_audio_output
+
+                follow_default_audio_output(ao, player=mp)
+            except (ImportError, RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox media backend init skipped: %s", exc)
+                self._mp = None
+                self._audio_out = None
+                self._media_backend_ready = False
+                return (None, None, None)
+
+        if need_video and self._mp is not None and (self._video_widget is None or not _is_qt_valid(self._video_widget)):
+            try:
+                from PySide6.QtMultimediaWidgets import QVideoWidget
+
+                vw = QVideoWidget(self._stage_stack)
+                vw.setMinimumHeight(320)
+                vw.installEventFilter(self)
+                self._stage_stack.addWidget(vw)
+                self._video_widget = vw
+            except (ImportError, RuntimeError, AttributeError) as exc:
+                _LOG.debug("Lightbox video widget init skipped: %s", exc)
+                self._video_widget = None
+
+        self._media_backend_ready = bool(self._mp is not None)
+        if created_mp and self._mp is not None:
+            self.media_backend_created.emit(self._mp)
+        return (self._mp, self._audio_out, self._video_widget)
+
     def _ensure_player(self):
-        if self._mp is not None:
-            return self._mp
-        from ..music_player import multimedia
+        mp, _ao, _vw = self._ensure_media_backend(need_video=False)
+        return mp
 
-        mm = multimedia()
-        if mm is None:
-            return None
-        QMediaPlayer, QAudioOutput = mm
-        try:
-            mp = QMediaPlayer(self)
-            ao = QAudioOutput(self)
-            mp.setAudioOutput(ao)
-            mp.positionChanged.connect(self._on_media_pos)
-            mp.durationChanged.connect(self._on_media_dur)
-            mp.playbackStateChanged.connect(self._on_media_state)
-            mp.errorOccurred.connect(self._on_media_error)
-            self._mp = mp
-            self._audio_out = ao
-            if self._mute_btn.isChecked():
-                ao.setMuted(True)
-            from ..audio_routing import follow_default_audio_output
+    def _is_media_stage_active(self) -> bool:
+        if hasattr(self, "_media_bar") and _is_qt_valid(self._media_bar) and not self._media_bar.isHidden():
+            return True
+        vw = getattr(self, "_video_widget", None)
+        return bool(vw is not None and _is_qt_valid(vw) and self._stage_stack.currentWidget() is vw)
 
-            follow_default_audio_output(ao, player=mp)
-            return mp
-        except Exception:
-            self._mp = None
-            self._audio_out = None
-            return None
+    def media_volume(self) -> float:
+        ao = getattr(self, "_audio_out", None)
+        if ao is not None and _is_qt_valid(ao) and hasattr(ao, "volume"):
+            try:
+                return max(0.0, min(1.0, float(ao.volume())))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox audio volume query skipped: %s", exc)
+        return float(self._media_volume)
+
+    def _sync_volume_indicator(self) -> None:
+        if hasattr(self, "_media_vol_lbl") and _is_qt_valid(self._media_vol_lbl):
+            muted = bool(hasattr(self, "_mute_btn") and _is_qt_valid(self._mute_btn) and self._mute_btn.isChecked())
+            pct = 0 if muted else int(round(self._media_volume * 100.0))
+            self._media_vol_lbl.setText(f"{pct}%")
+
+    def set_media_volume(self, volume: float) -> float:
+        clamped = round(max(0.0, min(1.0, float(volume))), 2)
+        self._media_volume = clamped
+        ao = getattr(self, "_audio_out", None)
+        if ao is not None and _is_qt_valid(ao) and hasattr(ao, "setVolume"):
+            try:
+                ao.setVolume(clamped)
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox volume update skipped: %s", exc)
+        if hasattr(self, "_mute_btn") and _is_qt_valid(self._mute_btn):
+            want_muted = clamped <= 0.001
+            if self._mute_btn.isChecked() != want_muted:
+                self._mute_btn.setChecked(want_muted)
+        self._sync_volume_indicator()
+        self.volume_changed.emit(clamped)
+        return clamped
+
+    def adjust_media_volume(self, wheel_steps: float) -> float:
+        step = float(wheel_steps) * 0.05
+        return self.set_media_volume(self._media_volume + step)
+
+    def _on_seek_hover_changed(self, val_ms: int, local_x: float) -> None:
+        pill = getattr(self, "_seek_hover_pill", None)
+        stage_wrap = getattr(self, "_stage_wrap", None)
+        if pill is None or stage_wrap is None or not _is_qt_valid(pill) or not _is_qt_valid(stage_wrap):
+            return
+        if self._seek_slider.maximum() <= self._seek_slider.minimum():
+            pill.hide()
+            return
+        pill.setText(_fmt_media_ms(val_ms))
+        pill.adjustSize()
+        slider_pt = self._seek_slider.mapTo(stage_wrap, QPoint(int(round(local_x)), 0))
+        bar_top = self._media_bar.mapTo(stage_wrap, QPoint(0, 0)).y()
+        px = max(8, min(max(8, stage_wrap.width() - pill.width() - 8), slider_pt.x() - pill.width() // 2))
+        py = max(4, bar_top - pill.height() - 6)
+        pill.move(px, py)
+        pill.raise_()
+        pill.show()
+
+    def _hide_seek_hover_pill(self) -> None:
+        pill = getattr(self, "_seek_hover_pill", None)
+        if pill is not None and _is_qt_valid(pill):
+            pill.hide()
+
+    def _on_seek_jump_requested(self, val: int) -> None:
+        self._preview_media_seek(val)
+        if self._mp is not None and _is_qt_valid(self._mp):
+            try:
+                self._mp.setPosition(int(val))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOG.debug("Lightbox immediate seek jump skipped: %s", exc)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.Wheel and self._is_media_stage_active():
+            if watched is self.preview_lbl and self.preview_lbl.has_image:
+                return False
+            dy = event.angleDelta().y()
+            if dy == 0:
+                dy = event.pixelDelta().y()
+            if dy != 0:
+                self.adjust_media_volume(dy / 120.0)
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._is_media_stage_active() and not self.preview_lbl.has_image:
+            dy = event.angleDelta().y()
+            if dy == 0:
+                dy = event.pixelDelta().y()
+            if dy != 0:
+                self.adjust_media_volume(dy / 120.0)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def _toggle_media_play(self) -> None:
         mp = self._mp
@@ -954,6 +1231,7 @@ class LightboxOverlay(QWidget):
                 self._audio_out.setMuted(bool(muted))
             except (RuntimeError, AttributeError) as exc:
                 _LOG.debug("Lightbox mute update skipped: %s", exc)
+        self._sync_volume_indicator()
 
     def _preview_media_seek(self, val: int) -> None:
         self._media_time_lbl.setText(f"{_fmt_media_ms(val)} / {_fmt_media_ms(self._media_dur_ms)}")
@@ -1000,23 +1278,33 @@ class LightboxOverlay(QWidget):
         )
 
     def _load_inline_media(self, path: str, *, is_video: bool, fname: str) -> bool:
-        mp = self._ensure_player()
+        if "_ensure_player" in self.__dict__:
+            mp = self._ensure_player()
+            vw = self._video_widget
+            if mp is not None and is_video and (vw is None or not _is_qt_valid(vw)):
+                try:
+                    from PySide6.QtMultimediaWidgets import QVideoWidget
+
+                    vw = QVideoWidget(self._stage_stack)
+                    vw.setMinimumHeight(320)
+                    vw.installEventFilter(self)
+                    self._stage_stack.addWidget(vw)
+                    self._video_widget = vw
+                except (ImportError, RuntimeError, AttributeError) as exc:
+                    _LOG.debug("Lightbox monkeypatched player video widget init skipped: %s", exc)
+                    vw = None
+        else:
+            mp, _ao, vw = self._ensure_media_backend(need_video=is_video)
         if mp is None:
             return False
         using_video = False
-        if is_video:
+        if is_video and vw is not None and _is_qt_valid(vw):
             try:
-                from PySide6.QtMultimediaWidgets import QVideoWidget
-
-                if self._video_widget is None:
-                    vw = QVideoWidget(self._stage_stack)
-                    vw.setMinimumHeight(320)
-                    self._stage_stack.addWidget(vw)
-                    self._video_widget = vw
-                mp.setVideoOutput(self._video_widget)
-                self._stage_stack.setCurrentWidget(self._video_widget)
+                mp.setVideoOutput(vw)
+                self._stage_stack.setCurrentWidget(vw)
                 using_video = True
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOG.debug("Lightbox video output bind skipped: %s", exc)
                 using_video = False
         if not using_video and _is_qt_valid(mp):
             try:
@@ -1026,13 +1314,14 @@ class LightboxOverlay(QWidget):
             self._stage_stack.setCurrentWidget(self.preview_lbl)
             self.preview_lbl.setPixmap(QPixmap())
             tag = "视频（仅音频轨预览）" if is_video else "音频试听"
-            self.preview_lbl.setText(f"[{tag}]\n\n{fname}\n\n按空格播放")
+            self.preview_lbl.setText(f"[{tag}]\n\n{fname}\n\n按空格播放 · 滚轮调音量")
         mp.setSource(QUrl.fromLocalFile(path))
         if hasattr(mp, "setPlaybackRate") and _is_qt_valid(mp):
             try:
                 mp.setPlaybackRate(self._rates[self._rate_idx])
             except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
                 _LOG.debug("Lightbox playback rate init skipped: %s", exc)
+        self._sync_volume_indicator()
         self._media_bar.show()
         self._set_image_tools_visible(False)
         return True
@@ -1052,6 +1341,8 @@ class LightboxOverlay(QWidget):
                 self.preview_lbl.apply_theme()
             if hasattr(self, "_media_bar") and _is_qt_valid(self._media_bar):
                 self._media_bar.apply_theme()
+            if hasattr(self, "_seek_hover_pill") and _is_qt_valid(self._seek_hover_pill):
+                self._seek_hover_pill.apply_theme()
             if hasattr(self, "_img_tools_bar") and _is_qt_valid(self._img_tools_bar):
                 self._img_tools_bar.apply_theme()
             if hasattr(self, "doc_preview") and _is_qt_valid(self.doc_preview):

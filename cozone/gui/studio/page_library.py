@@ -4,13 +4,14 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 import weakref
 
 try:
@@ -19,23 +20,29 @@ except ImportError:  # pragma: no cover - fallback if shiboken6 unavailable
     _shiboken6 = None
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelection,
     QItemSelectionModel,
     QModelIndex,
     QPoint,
     QRectF,
+    QSize,
     QTimer,
     Qt,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QFont,
+    QFontMetrics,
+    QFontMetricsF,
     QKeySequence,
     QLinearGradient,
     QPainter,
     QPen,
     QRegion,
     QShortcut,
+    QTextLayout,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -59,7 +66,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core import relocate, trash, userdata
+from ...core import trash
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core.settings import app_dir
 from ...core.library import (
@@ -69,17 +76,18 @@ from ...core.library import (
     normalize_tags,
     page_after,
 )
-from ..library_export import OpWorker, export_posts
-from ..library_organize import LibraryOrganizeDialog
 from ..library_presentation import _label_platform, src_label, tag_list
-from ..library_restore import damaged_library, open_library_restore
 from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
 from ..thumbs import ThumbLoader, rename_cached
-from ..viewer import ViewerDialog
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .theme import ensure_wcag_contrast, studio_theme
+
+if TYPE_CHECKING:
+    from ..library_export import OpWorker
+    from ..library_organize import LibraryOrganizeDialog
+    from ..viewer import ViewerDialog
 try:
     from .media_focus import claim_media_focus, register_media_actions, release_media_focus
 except ImportError:  # pragma: no cover
@@ -484,6 +492,134 @@ class LibraryGridSkeleton(ShimmerSkeleton):
         p.end()
 
 
+_STATS_BADGE_WATCH_EVENTS: frozenset[QEvent.Type] = frozenset(
+    ev
+    for ev in (
+        QEvent.Type.FontChange,
+        QEvent.Type.ApplicationFontChange,
+        QEvent.Type.StyleChange,
+        QEvent.Type.PaletteChange,
+        getattr(QEvent.Type, "ScreenChangeInternal", None),
+        getattr(QEvent.Type, "DevicePixelRatioChange", None),
+    )
+    if ev is not None
+)
+
+
+class _LibraryStatsBadge(StatusBadge):
+    """Dynamic DPI/font/theme-aware stats pill that never clips right-side text."""
+
+    def __init__(self, text: str = "", role: str = "accent", parent: QWidget | None = None):
+        self._on_geometry_changed: Callable[[], None] | None = None
+        self._size_cache_key: tuple[str, str, float] | None = None
+        self._size_cache_val: QSize = QSize(28, 24)
+        super().__init__(text, role, parent)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setAlignment(Qt.AlignCenter)
+        self._sync_font_metrics()
+        self._sync_geometry()
+
+    def _sync_font_metrics(self) -> None:
+        scale_pct = int(getattr(studio_theme, "scale_pct", 100) or 100)
+        pt = max(8.5, round(9.0 * (scale_pct / 100.0), 1))
+        f = self.font()
+        if abs(f.pointSizeF() - pt) > 0.05 or f.weight() != QFont.DemiBold:
+            f.setPointSizeF(pt)
+            f.setWeight(QFont.DemiBold)
+            self.setFont(f)
+
+    def _measure_size(self) -> QSize:
+        txt = self.text() or ""
+        f = self.font()
+        try:
+            dpr = round(float(self.devicePixelRatioF() or 1.0), 2)
+        except (RuntimeError, AttributeError):
+            dpr = 1.0
+        cache_key = (txt, f.key(), dpr)
+        if cache_key == getattr(self, "_size_cache_key", None):
+            return QSize(self._size_cache_val)
+        fm = QFontMetrics(f)
+        fmf = QFontMetricsF(f)
+        adv_f = float(fmf.horizontalAdvance(txt))
+        bound_f = float(fmf.boundingRect(txt).width())
+        single_w = float(fm.size(Qt.TextSingleLine, txt).width())
+        nat_w = 0.0
+        if txt:
+            tl = QTextLayout(txt, f)
+            tl.beginLayout()
+            line = tl.createLine()
+            if line.isValid():
+                nat_w = float(line.naturalTextWidth())
+            tl.endLayout()
+        text_w = math.ceil(max(adv_f, bound_f, single_w, nat_w))
+        pad_x = 24 + (4 if dpr > 1.01 else 2)
+        h = max(24, math.ceil(max(float(fmf.height()), float(fm.height()))) + 8)
+        sz = QSize(max(28, text_w + pad_x), h)
+        self._size_cache_key = cache_key
+        self._size_cache_val = sz
+        return QSize(sz)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self._measure_size()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self._measure_size()
+
+    def _sync_geometry(self) -> None:
+        if not _qt_is_valid(self):
+            return
+        sh = self._measure_size()
+        self.setMinimumWidth(sh.width())
+        self.setMinimumHeight(sh.height())
+        self.setMaximumHeight(sh.height())
+        self.updateGeometry()
+        self.adjustSize()
+        cb = getattr(self, "_on_geometry_changed", None)
+        if callable(cb):
+            cb()
+        self.update()
+
+    def set_badge(self, text: str, role: str | None = None) -> None:
+        if role is not None:
+            self._role = role
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        self._sync_geometry()
+
+    def _apply(self, *_args) -> None:
+        if not _qt_is_valid(self):
+            return
+        self._size_cache_key = None
+        self._sync_font_metrics()
+        self._sync_geometry()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() in _STATS_BADGE_WATCH_EVENTS:
+            self._size_cache_key = None
+            self._sync_geometry()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        fg_map = {"ok": "ok", "warn": "warn", "err": "err", "accent": "accent", "muted": "muted"}
+        bg_map = {"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg", "muted": "card2"}
+        bg_hex = studio_theme.token(bg_map.get(self._role, "accent_bg"))
+        fg_hex = ensure_wcag_contrast(studio_theme.token(fg_map.get(self._role, "accent")), bg_hex, min_ratio=4.5)
+        fg = QColor(fg_hex)
+        bg = QColor(bg_hex)
+        border = QColor(fg.red(), fg.green(), fg.blue(), 46 if studio_theme.is_dark else 34)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(border, 0.9))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
+        p.setPen(fg)
+        p.setFont(self.font())
+        p.drawText(self.rect(), Qt.AlignCenter | Qt.TextSingleLine, self.text())
+        p.end()
+
+
 class LibraryPage(QWidget):
     """Single-window Studio Library Gallery with filters, Toolbox, Recovery & Embedded Lightbox."""
 
@@ -554,7 +690,7 @@ class LibraryPage(QWidget):
         root.addWidget(self.restore_banner)
 
         # Unified Studio 3.5 Page Header
-        self.stats_badge = StatusBadge("加载中", "muted", gallery)
+        self.stats_badge = _LibraryStatsBadge("加载中", "muted", gallery)
         self.view_mode_seg = PillSegment([("grid", "网格"), ("list", "列表")], gallery)
         self.view_mode_seg.changed.connect(self._set_view_mode)
 
@@ -564,6 +700,21 @@ class LibraryPage(QWidget):
             segment=self.view_mode_seg,
             parent=gallery,
         )
+        self._header_left_lay: QVBoxLayout | None = None
+        self._header_trow_lay: QHBoxLayout | None = None
+        self._stats_badge_wrap_row: QHBoxLayout | None = None
+        self._stats_badge_wrapped: bool = False
+        _hdr_outer = self.page_header.layout()
+        if _hdr_outer is not None and _hdr_outer.count() > 0:
+            _left_item = _hdr_outer.itemAt(0)
+            if _left_item is not None and isinstance(_left_item.layout(), QVBoxLayout):
+                self._header_left_lay = _left_item.layout()
+                if self._header_left_lay.count() > 0:
+                    _tr_item = self._header_left_lay.itemAt(0)
+                    if _tr_item is not None and isinstance(_tr_item.layout(), QHBoxLayout):
+                        self._header_trow_lay = _tr_item.layout()
+                        self._header_trow_lay.setAlignment(self.stats_badge, Qt.AlignVCenter)
+        self.stats_badge._on_geometry_changed = self._sync_stats_badge_layout
         self.tile_slider = QSlider(Qt.Horizontal, gallery)
         self.tile_slider.setRange(150, 260)
         self.tile_slider.setValue(_TILE_W)
@@ -872,15 +1023,7 @@ class LibraryPage(QWidget):
 
         # Page 1: Embedded Lightbox Overlay
         self.lightbox = LightboxOverlay(self.stage_stack)
-        _orig_ensure_player = getattr(self.lightbox, "_ensure_player", None)
-        if callable(_orig_ensure_player):
-            def _wrapped_ensure_player():
-                mp_obj = _orig_ensure_player()
-                if mp_obj is not None:
-                    self._hook_lightbox_player(mp_obj)
-                return mp_obj
-
-            self.lightbox._ensure_player = _wrapped_ensure_player
+        self.lightbox.media_backend_created.connect(self._hook_lightbox_player)
         self.lightbox.closed.connect(self._close_lightbox)
         self.lightbox.prev_requested.connect(self._lightbox_prev)
         self.lightbox.next_requested.connect(self._lightbox_next)
@@ -1040,6 +1183,53 @@ class LibraryPage(QWidget):
     def _reset_instant_filters(self) -> None:
         self.set_instant_filters(media_kind="all", size_bucket="all", existence="all")
 
+    def _sync_stats_badge_layout(self) -> None:
+        """Keep stats_badge completely unclipped across DPI scales and narrow widths (e.g. 940x620)."""
+        if self._shut or not _qt_is_valid(self) or not _qt_is_valid(getattr(self, "stats_badge", None)):
+            return
+        left_lay = getattr(self, "_header_left_lay", None)
+        trow_lay = getattr(self, "_header_trow_lay", None)
+        hdr = getattr(self, "page_header", None)
+        if left_lay is None or trow_lay is None or hdr is None or not _qt_is_valid(hdr):
+            return
+        avail_w = hdr.width()
+        if avail_w <= 0:
+            avail_w = max(0, self.width() - 48)
+        if avail_w <= 0:
+            return
+        title_w = hdr.title_lbl.sizeHint().width() if hasattr(hdr, "title_lbl") else 66
+        badge_w = self.stats_badge.sizeHint().width()
+        seg_w = self.view_mode_seg.sizeHint().width() if hasattr(self, "view_mode_seg") else 110
+        actions_w = hdr._actions_lay.sizeHint().width() if hasattr(hdr, "_actions_lay") else 300
+        row1_needed = title_w + badge_w + seg_w + actions_w + 56
+        want_wrap = row1_needed > avail_w if not self._stats_badge_wrapped else row1_needed > (avail_w - 16)
+        if want_wrap and not self._stats_badge_wrapped:
+            trow_lay.removeWidget(self.stats_badge)
+            wrap_row = QHBoxLayout()
+            wrap_row.setContentsMargins(0, 0, 0, 0)
+            wrap_row.setSpacing(0)
+            wrap_row.addWidget(self.stats_badge, 0, Qt.AlignLeft | Qt.AlignVCenter)
+            wrap_row.addStretch(1)
+            left_lay.addLayout(wrap_row)
+            self._stats_badge_wrap_row = wrap_row
+            self._stats_badge_wrapped = True
+            if hdr.layout() is not None:
+                hdr.layout().invalidate()
+                hdr.layout().activate()
+        elif not want_wrap and self._stats_badge_wrapped:
+            wrap_row = self._stats_badge_wrap_row
+            if wrap_row is not None:
+                wrap_row.removeWidget(self.stats_badge)
+                left_lay.removeItem(wrap_row)
+                while wrap_row.count():
+                    wrap_row.takeAt(0)
+                self._stats_badge_wrap_row = None
+            trow_lay.insertWidget(1, self.stats_badge, 0, Qt.AlignVCenter)
+            self._stats_badge_wrapped = False
+            if hdr.layout() is not None:
+                hdr.layout().invalidate()
+                hdr.layout().activate()
+
     def _on_theme_changed(self) -> None:
         if self._shut or not _qt_is_valid(self):
             return
@@ -1049,6 +1239,9 @@ class LibraryPage(QWidget):
             if hasattr(self, "fav_btn") and _qt_is_valid(self.fav_btn):
                 self.fav_btn.setIcon(studio_theme.icon("star", "warn", 13))
             self._apply_instant_filter_bar_theme()
+            if hasattr(self, "stats_badge") and _qt_is_valid(self.stats_badge):
+                self.stats_badge._apply()
+            self._sync_stats_badge_layout()
             if hasattr(self, "lightbox") and _qt_is_valid(self.lightbox) and hasattr(self.lightbox, "_refresh_stage_icons"):
                 self.lightbox._refresh_stage_icons()
             if hasattr(self, "view") and _qt_is_valid(self.view):
@@ -1221,36 +1414,38 @@ class LibraryPage(QWidget):
             return plan
 
         dlg = QDialog(self)
-        dlg.setObjectName("libraryRelinkDialog")
-        dlg.setWindowTitle("批量重链缺失文件（预检摘要）")
-        dlg.resize(680, 440)
-        lay = QVBoxLayout(dlg)
-        polish_studio_dialog(
-            dlg,
-            lay,
-            "缺失文件重链预检",
-            "仅按文件名与精确字节大小唯一匹配，确认前不会改动数据库或磁盘文件",
-        )
-        preview = QPlainTextEdit(dlg)
-        preview.setObjectName("libraryRelinkSummaryView")
-        preview.setReadOnly(True)
-        preview.setPlainText(plan.summary_text())
-        lay.addWidget(preview, 1)
+        try:
+            dlg.setObjectName("libraryRelinkDialog")
+            dlg.setWindowTitle("批量重链缺失文件（预检摘要）")
+            dlg.resize(680, 440)
+            lay = QVBoxLayout(dlg)
+            polish_studio_dialog(
+                dlg,
+                lay,
+                "缺失文件重链预检",
+                "仅按文件名与精确字节大小唯一匹配，确认前不会改动数据库或磁盘文件",
+            )
+            preview = QPlainTextEdit(dlg)
+            preview.setObjectName("libraryRelinkSummaryView")
+            preview.setReadOnly(True)
+            preview.setPlainText(plan.summary_text())
+            lay.addWidget(preview, 1)
 
-        row = QHBoxLayout()
-        apply_btn = QPushButton(f"应用重链（{len(plan.matched)} 项）", dlg)
-        apply_btn.setEnabled(bool(plan.matched))
-        apply_btn.clicked.connect(dlg.accept)
-        cancel_btn = QPushButton("取消", dlg)
-        cancel_btn.clicked.connect(dlg.reject)
-        style_dialog_buttons(primary=(apply_btn,), pill=(cancel_btn,))
-        row.addStretch(1)
-        row.addWidget(apply_btn)
-        row.addWidget(cancel_btn)
-        lay.addLayout(row)
+            row = QHBoxLayout()
+            apply_btn = QPushButton(f"应用重链（{len(plan.matched)} 项）", dlg)
+            apply_btn.setEnabled(bool(plan.matched))
+            apply_btn.clicked.connect(dlg.accept)
+            cancel_btn = QPushButton("取消", dlg)
+            cancel_btn.clicked.connect(dlg.reject)
+            style_dialog_buttons(primary=(apply_btn,), pill=(cancel_btn,))
+            row.addStretch(1)
+            row.addWidget(apply_btn)
+            row.addWidget(cancel_btn)
+            lay.addLayout(row)
 
-        accepted = dlg.exec() == QDialog.Accepted
-        dlg.deleteLater()
+            accepted = dlg.exec() == QDialog.Accepted
+        finally:
+            dlg.deleteLater()
         if accepted and plan.matched:
             receipt = apply_missing_file_relinks(self.lib, plan)
             self.model.invalidate_exists_cache()
@@ -1485,7 +1680,12 @@ class LibraryPage(QWidget):
             except (sqlite3.Error, OSError, RuntimeError) as exc:
                 _LOG.debug("Library close skipped during damage handling: %s", exc)
         self._host.library = None
-        self._host._lib_problem = reason or damaged_library(library_file()) or "数据库索引损坏"
+        if reason:
+            self._host._lib_problem = reason
+        else:
+            from ..library_restore import damaged_library
+
+            self._host._lib_problem = damaged_library(library_file()) or "数据库索引损坏"
 
     @property
     def is_loading(self) -> bool:
@@ -1583,6 +1783,8 @@ class LibraryPage(QWidget):
         if self._shut or gen != self._query_gen:
             return
         if err is not None:
+            from ...core import userdata
+
             msg = str(err)
             if userdata.damage_error(msg) or "malformed" in msg.lower() or "not a database" in msg.lower():
                 self._mark_runtime_library_damaged(msg)
@@ -1640,7 +1842,9 @@ class LibraryPage(QWidget):
         self.seen_all_btn.setEnabled(n_new > 0)
         tot_bytes = int(stats.get("bytes") or stats.get("size") or 0)
         tot_files = int(stats.get("files") or 0)
-        self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {fmt_bytes(tot_bytes)}", "accent")
+        size_txt = fmt_bytes(tot_bytes) if tot_bytes > 0 else "0 B"
+        self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {size_txt}", "accent")
+        self._sync_stats_badge_layout()
         self._update_bulk_bar()
         if self.isVisible():
             self._schedule_viewport_sync()
@@ -1676,6 +1880,8 @@ class LibraryPage(QWidget):
             stats = self.lib.stats()
             n_new = self.lib.count_new()
         except sqlite3.DatabaseError as exc:
+            from ...core import userdata
+
             msg = str(exc)
             if userdata.damage_error(msg) or "malformed" in msg.lower() or "not a database" in msg.lower():
                 self._mark_runtime_library_damaged(msg)
@@ -1870,12 +2076,15 @@ class LibraryPage(QWidget):
         self.model.set_defer_thumb_requests(True)
         super().showEvent(event)
         if not self._shut:
+            self._sync_stats_badge_layout()
             self._viewport_sync_timer.start(0)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self.isVisible() and not self._shut:
-            self._schedule_viewport_sync()
+        if not self._shut:
+            self._sync_stats_badge_layout()
+            if self.isVisible():
+                self._schedule_viewport_sync()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         if self._viewport_sync_timer.isActive():
@@ -2447,14 +2656,23 @@ class LibraryPage(QWidget):
     def open_external_viewer(self, row: dict | None) -> None:
         if self.lib is None or not self.model.rows:
             return
+        from ..viewer import ViewerDialog
+
         idx = self.model.index_of_id(int(row["id"])) if row else max(0, self._current_index)
         if idx < 0:
             idx = 0
-        if self._viewer is not None:
+        if self._viewer is not None and _qt_is_valid(self._viewer):
             self._viewer.close()
         v = ViewerDialog(self, self.model.rows, index=idx, query=self._current_query(), total=self._total, parent=self)
         self._viewer = v
-        v.finished.connect(lambda _res: setattr(self, "_viewer", None))
+
+        def _on_viewer_finished(_res: int, dlg=v) -> None:
+            if self._viewer is dlg:
+                self._viewer = None
+            if _qt_is_valid(dlg):
+                dlg.deleteLater()
+
+        v.finished.connect(_on_viewer_finished)
         v.show()
 
     # ------------------------------------------------------------------ Context menu & Toolbox operations
@@ -2469,27 +2687,30 @@ class LibraryPage(QWidget):
             return
         first = sel[0]
         m = QMenu(self)
-        m.addAction("在 Lightbox 舞台查看", lambda: self.open_lightbox(self.model.index_of_id(int(first["id"]))))
-        first_path = str(first.get("first_video") or first.get("first_file") or "")
-        first_ext = os.path.splitext(first_path)[1].lower() if first_path else ""
-        if first_path and os.path.isfile(first_path) and first_ext in _VIDEO_EXTS:
-            m.addAction("在影院播放器中打开", lambda p=first_path: self._handoff_to_cinema(p))
-        else:
-            audio_path = str(first.get("first_file") or "")
-            if audio_path and os.path.isfile(audio_path) and os.path.splitext(audio_path)[1].lower() in _AUDIO_EXTS:
-                m.addAction("加入音乐播放队列", lambda p=audio_path: self._handoff_to_music([p]))
-        m.addAction("弹出多媒浏览器 (ViewerDialog)", lambda: self.open_external_viewer(first))
-        m.addAction("定位到文件夹", lambda: self.open_folders(sel))
-        m.addSeparator()
-        all_fav = all(r.get("favorite") for r in sel)
-        m.addAction("取消收藏" if all_fav else "加入收藏", lambda: self.set_favorite(sel, not all_fav))
-        m.addAction("编辑标签…", lambda: self.edit_tags(sel))
-        m.addAction("整理所选范围…", lambda: self.open_organize("selected", rows=sel))
-        if len(sel) == 1:
-            m.addAction("重命名作者目录…", lambda: self._rename_folder_row(first))
-        m.addSeparator()
-        m.addAction("移入回收站…", lambda: self.delete_selected(sel))
-        m.exec(self.view.viewport().mapToGlobal(pos))
+        try:
+            m.addAction("在 Lightbox 舞台查看", lambda: self.open_lightbox(self.model.index_of_id(int(first["id"]))))
+            first_path = str(first.get("first_video") or first.get("first_file") or "")
+            first_ext = os.path.splitext(first_path)[1].lower() if first_path else ""
+            if first_path and os.path.isfile(first_path) and first_ext in _VIDEO_EXTS:
+                m.addAction("在影院播放器中打开", lambda p=first_path: self._handoff_to_cinema(p))
+            else:
+                audio_path = str(first.get("first_file") or "")
+                if audio_path and os.path.isfile(audio_path) and os.path.splitext(audio_path)[1].lower() in _AUDIO_EXTS:
+                    m.addAction("加入音乐播放队列", lambda p=audio_path: self._handoff_to_music([p]))
+            m.addAction("弹出多媒浏览器 (ViewerDialog)", lambda: self.open_external_viewer(first))
+            m.addAction("定位到文件夹", lambda: self.open_folders(sel))
+            m.addSeparator()
+            all_fav = all(r.get("favorite") for r in sel)
+            m.addAction("取消收藏" if all_fav else "加入收藏", lambda: self.set_favorite(sel, not all_fav))
+            m.addAction("编辑标签…", lambda: self.edit_tags(sel))
+            m.addAction("整理所选范围…", lambda: self.open_organize("selected", rows=sel))
+            if len(sel) == 1:
+                m.addAction("重命名作者目录…", lambda: self._rename_folder_row(first))
+            m.addSeparator()
+            m.addAction("移入回收站…", lambda: self.delete_selected(sel))
+            m.exec(self.view.viewport().mapToGlobal(pos))
+        finally:
+            m.deleteLater()
 
     def _toggle_toolbox(self, checked: bool) -> None:
         self.toolbox_card.hide()
@@ -2514,6 +2735,8 @@ class LibraryPage(QWidget):
     def open_organize(self, mode: str = "filtered", *, rows: list[dict] | None = None) -> LibraryOrganizeDialog | None:
         if self.lib is None:
             return None
+        from ..library_organize import LibraryOrganizeDialog
+
         captured = list(rows or []) if mode == "selected" else None
         if mode == "selected" and not captured:
             captured = self._selected_rows()
@@ -2536,6 +2759,8 @@ class LibraryPage(QWidget):
     def _export_selected(self) -> None:
         if self.lib is None or self._op is not None:
             return
+        from ..library_export import export_posts
+
         rows = self._selected_rows() or self.model.rows
         if not rows:
             self._host.toast_requested.emit("没有可导出的作品")
@@ -2579,6 +2804,8 @@ class LibraryPage(QWidget):
             why = "新名称与原目录名相同"
             self._host.toast_requested.emit(f"重命名未变更：{why}")
             return False, why
+        from ...core import relocate
+
         new_dir = os.path.join(os.path.dirname(old), stripped)
         sched = getattr(self._host, "sched", None)
         running_cb = (lambda: relocate.running_tasks(sched)) if sched is not None else None
@@ -2642,80 +2869,86 @@ class LibraryPage(QWidget):
             self._host.toast_requested.emit("当前作品库未发现重复文件组")
             return
         dlg = _DuplicatesDialog(groups, str(self._host.s.out_dir or ""), self)
-        def _trash_dups(ids):
-            if not ids or self._op is not None or not trash.available():
-                return
-            pairs = [(x, k) for x, k in dlg.extra_pairs() if x in set(ids)]
-            lib = self.lib
-            u = lib.items_usage(ids)
-            if not studio_confirm(
-                self,
-                "移走重复作品",
-                f"把 {u['posts']} 份多余副本（{u['files']} 个文件，共 {fmt_bytes(u['bytes'])}）移到回收站？\n\n"
-                "保留的一份会自动继承被移走副本的收藏 / 标签 / 新 状态。",
-                ok_text="移入回收站",
-                cancel_text="取消",
-                danger=True,
-                default_ok=False,
-            ):
-                return
-            dlg.accept()
-            def _work(stop, report):
-                if pairs:
-                    lib.hand_over(pairs)
-                return trash.trash_posts(lib, ids, stop, report)
-            self._start_op(_work, f"正在清理 {len(ids)} 份重复副本…", kind="trash")
+        try:
+            def _trash_dups(ids):
+                if not ids or self._op is not None or not trash.available():
+                    return
+                pairs = [(x, k) for x, k in dlg.extra_pairs() if x in set(ids)]
+                lib = self.lib
+                u = lib.items_usage(ids)
+                if not studio_confirm(
+                    self,
+                    "移走重复作品",
+                    f"把 {u['posts']} 份多余副本（{u['files']} 个文件，共 {fmt_bytes(u['bytes'])}）移到回收站？\n\n"
+                    "保留的一份会自动继承被移走副本的收藏 / 标签 / 新 状态。",
+                    ok_text="移入回收站",
+                    cancel_text="取消",
+                    danger=True,
+                    default_ok=False,
+                ):
+                    return
+                dlg.accept()
+                def _work(stop, report):
+                    if pairs:
+                        lib.hand_over(pairs)
+                    return trash.trash_posts(lib, ids, stop, report)
+                self._start_op(_work, f"正在清理 {len(ids)} 份重复副本…", kind="trash")
 
-        dlg.trash_requested.connect(_trash_dups)
-        dlg.exec()
-        dlg.deleteLater()
+            dlg.trash_requested.connect(_trash_dups)
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _show_deleted_records(self) -> None:
         if self.lib is None:
             return
         recs = trash.deleted_records(self.lib.folders())
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"已删除记录（更新时自动跳过：{len(recs)} 条）")
-        dlg.resize(680, 440)
-        lay = QVBoxLayout(dlg)
-        polish_studio_dialog(
-            dlg,
-            lay,
-            f"已删除记录（{len(recs)} 条）",
-            "曾移入回收站的作品会在订阅增量更新时自动跳过；清除后将允许重新下载",
-        )
-        txt = QPlainTextEdit(dlg)
-        txt.setReadOnly(True)
-        txt.setPlainText("\n".join(f"{r.get('folder', '')}  |  {r.get('name', '')}" for r in recs[:500]) or "暂无记录")
-        lay.addWidget(txt, 1)
-        row = QHBoxLayout()
-        allow_btn = QPushButton("全部允许重新下载", dlg)
-        allow_btn.setEnabled(bool(recs))
+        try:
+            dlg.setWindowTitle(f"已删除记录（更新时自动跳过：{len(recs)} 条）")
+            dlg.resize(680, 440)
+            lay = QVBoxLayout(dlg)
+            polish_studio_dialog(
+                dlg,
+                lay,
+                f"已删除记录（{len(recs)} 条）",
+                "曾移入回收站的作品会在订阅增量更新时自动跳过；清除后将允许重新下载",
+            )
+            txt = QPlainTextEdit(dlg)
+            txt.setReadOnly(True)
+            txt.setPlainText("\n".join(f"{r.get('folder', '')}  |  {r.get('name', '')}" for r in recs[:500]) or "暂无记录")
+            lay.addWidget(txt, 1)
+            row = QHBoxLayout()
+            allow_btn = QPushButton("全部允许重新下载", dlg)
+            allow_btn.setEnabled(bool(recs))
 
-        def _allow_all():
-            by_folder: dict[str, list[str]] = {}
-            for r in recs:
-                by_folder.setdefault(str(r.get("folder") or ""), []).append(str(r.get("name") or ""))
-            for folder, names in by_folder.items():
-                if folder:
-                    trash.forget_deleted(folder, names=names)
-            self._host.toast_requested.emit("已清除已删除屏蔽记录")
-            dlg.accept()
+            def _allow_all():
+                by_folder: dict[str, list[str]] = {}
+                for r in recs:
+                    by_folder.setdefault(str(r.get("folder") or ""), []).append(str(r.get("name") or ""))
+                for folder, names in by_folder.items():
+                    if folder:
+                        trash.forget_deleted(folder, names=names)
+                self._host.toast_requested.emit("已清除已删除屏蔽记录")
+                dlg.accept()
 
-        allow_btn.clicked.connect(_allow_all)
-        close_btn = QPushButton("关闭", dlg)
-        close_btn.clicked.connect(dlg.reject)
-        style_dialog_buttons(primary=(allow_btn,), pill=(close_btn,))
-        row.addStretch(1)
-        row.addWidget(allow_btn)
-        row.addWidget(close_btn)
-        lay.addLayout(row)
-        dlg.exec()
-        dlg.deleteLater()
+            allow_btn.clicked.connect(_allow_all)
+            close_btn = QPushButton("关闭", dlg)
+            close_btn.clicked.connect(dlg.reject)
+            style_dialog_buttons(primary=(allow_btn,), pill=(close_btn,))
+            row.addStretch(1)
+            row.addWidget(allow_btn)
+            row.addWidget(close_btn)
+            lay.addLayout(row)
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _export_userdata(self) -> None:
         if self.lib is None:
             return
+        from ...core import userdata
+
         dest, _ = QFileDialog.getSaveFileName(self, "导出收藏与标签快照", "cozone-userdata.json", "JSON (*.json)")
         if not dest:
             return
@@ -2728,6 +2961,8 @@ class LibraryPage(QWidget):
     def _import_userdata(self) -> None:
         if self.lib is None:
             return
+        from ...core import userdata
+
         src, _ = QFileDialog.getOpenFileName(self, "导入收藏与标签快照", "", "JSON (*.json)")
         if not src:
             return
@@ -2752,6 +2987,8 @@ class LibraryPage(QWidget):
         self._start_op(_work, "正在扫描下载目录重建索引…", kind="scan")
 
     def _open_restore(self):
+        from ..library_restore import open_library_restore
+
         win = self.window()
         target = win if (win is not None and hasattr(win, "_adopt_library")) else self
         return open_library_restore(target)
@@ -2760,6 +2997,7 @@ class LibraryPage(QWidget):
     def _start_op(self, fn: Callable, title: str, *, kind: str = "") -> bool:
         if self._op is not None or self._shut:
             return False
+        from ..library_export import OpWorker
         lib = self.lib
         self._op_kind = str(kind or "")
         if self._op_kind == "scan" and self.model.rowCount() == 0:
