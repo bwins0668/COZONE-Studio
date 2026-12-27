@@ -4,14 +4,17 @@ from __future__ import annotations
 import ctypes
 import importlib
 import os
+import re
 import shutil
 import sys
 import time
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -199,6 +202,24 @@ _DROPPED_EBOOK_EXTS: frozenset[str] = frozenset({
     ".azw3",
     ".fb2",
 })
+_LOCAL_CINEMA_VIDEO_EXTS: frozenset[str] = frozenset({
+    ".mp4",
+    ".mov",
+    ".m4v",
+    ".webm",
+    ".mkv",
+    ".flv",
+    ".ts",
+    ".avi",
+    ".wmv",
+    ".3gp",
+    ".ogv",
+    ".mpeg",
+    ".mpg",
+})
+_NATURAL_SORT_RE = re.compile(r"(\d+)")
+_LOCAL_PROGRESS_RESUME_MIN_MS: int = 2000
+_MAX_LOCAL_SIBLING_EPISODES: int = 500
 _LAZY_PAGE_KEYS: frozenset[str] = frozenset(
     {"capture", "transfers", "discover", "sniff", "subscriptions", "library", "control"}
 )
@@ -252,6 +273,161 @@ def _qevent_cpp_ptr(event: QEvent) -> int:
         except Exception:
             pass
     return id(event)
+
+
+def _natural_episode_sort_key(path: Path) -> tuple[tuple[tuple[int, object], ...], str, str]:
+    """Natural sort key for sibling video filenames (``1, 2, ..., 10``, ``E01..E12``)."""
+    stem = path.stem or path.name
+    parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.casefold())
+        for tok in _NATURAL_SORT_RE.split(stem)
+        if tok
+    )
+    return (parts, path.suffix.casefold(), path.name.casefold())
+
+
+def _local_file_to_url(path: Path) -> str:
+    """Convert a resolved local file path to a ``file:///`` URL via ``QUrl.fromLocalFile``."""
+    return QUrl.fromLocalFile(str(path.resolve())).toString(
+        QUrl.ComponentFormattingOption.FullyEncoded
+    )
+
+
+def _file_url_to_local_path(raw: str) -> str:
+    """Decode a ``file:`` URL back to a normalized local filesystem path (or ``""`` for non-file URLs)."""
+    text = str(raw or "").strip()
+    if not text or not text.lower().startswith("file:"):
+        return ""
+    q = QUrl(text)
+    if q.isLocalFile():
+        host = str(q.host() or "").strip()
+        if host.lower() == "localhost":
+            parsed = urlsplit(text)
+            local = url2pathname(unquote(parsed.path or ""))
+        else:
+            local = q.toLocalFile()
+        if local:
+            return os.path.normpath(local)
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() == "file":
+        local = url2pathname(unquote(parsed.path or ""))
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            local = f"//{parsed.netloc}{local}"
+        if local:
+            return os.path.normpath(local)
+    return ""
+
+
+def _label_sibling_video_paths(videos: list[Path], target: Path) -> list[tuple[str, Path]]:
+    """Build concise, collision-free episode labels for naturally sorted sibling videos."""
+    if len(videos) <= 1:
+        return [(target.name, videos[0])] if videos else []
+    stems = [p.stem or p.name for p in videos]
+    from ...core.cinema_models import extract_episode_number
+
+    extracted = [extract_episode_number(s) for s in stems]
+    non_none = [n for n in extracted if n is not None]
+    has_num_collision = len(non_none) != len(set(non_none))
+    is_monotonic = all(non_none[i] < non_none[i + 1] for i in range(len(non_none) - 1))
+    has_stem_collision = len({s.casefold() for s in stems}) != len(stems)
+    if not has_num_collision and not has_stem_collision and is_monotonic:
+        return [(stems[i], videos[i]) for i in range(len(videos))]
+    width = max(2, len(str(len(videos))))
+    out: list[tuple[str, Path]] = []
+    for idx, p in enumerate(videos):
+        base = p.name if has_stem_collision else stems[idx]
+        out.append((f"第{idx + 1:0{width}d}集 {base}", p))
+    return out
+
+
+def _scan_sibling_local_videos(fp: Path) -> tuple[list[tuple[str, Path]], int]:
+    """Scan ``fp.parent`` for all sibling video files, sort naturally, and locate ``fp``."""
+    target = fp.resolve()
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    by_norm: dict[str, Path] = {}
+    folder = target.parent
+    if folder.is_dir():
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext not in _LOCAL_CINEMA_VIDEO_EXTS:
+                        continue
+                    if entry.name.lower().endswith(".og-audio" + ext):
+                        continue
+                    try:
+                        cand = Path(entry.path).resolve()
+                    except OSError:
+                        continue
+                    norm = os.path.normcase(os.path.abspath(str(cand)))
+                    by_norm.setdefault(norm, cand)
+        except OSError:
+            pass
+    by_norm.setdefault(target_norm, target)
+    videos = sorted(by_norm.values(), key=_natural_episode_sort_key)
+    active_idx = 0
+    for idx, cand in enumerate(videos):
+        if os.path.normcase(os.path.abspath(str(cand))) == target_norm:
+            active_idx = idx
+            break
+    if len(videos) > _MAX_LOCAL_SIBLING_EPISODES:
+        half = _MAX_LOCAL_SIBLING_EPISODES // 2
+        start = max(0, min(active_idx - half, len(videos) - _MAX_LOCAL_SIBLING_EPISODES))
+        videos = videos[start : start + _MAX_LOCAL_SIBLING_EPISODES]
+        active_idx -= start
+    return _label_sibling_video_paths(videos, target), active_idx
+
+
+def _collect_local_video_episodes(fp: Path) -> tuple[list[tuple[str, Path]], int]:
+    """Collect naturally sorted sibling video episodes, delegating to ``page_library`` when available."""
+    target = fp.resolve()
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    collect_fn = None
+    try:
+        from . import page_library as _pl_mod
+
+        collect_fn = getattr(_pl_mod, "collect_sibling_video_episodes", None)
+    except (ImportError, AttributeError):
+        collect_fn = None
+
+    if callable(collect_fn):
+        try:
+            raw_eps, raw_idx = collect_fn(target)
+            cleaned: list[tuple[str, Path]] = []
+            seen_norms: set[str] = set()
+            for pair in raw_eps or ():
+                if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+                    continue
+                lbl = str(pair[0] or "").strip()
+                cand_p = Path(pair[1]).resolve()
+                if not cand_p.is_file():
+                    continue
+                norm = os.path.normcase(os.path.abspath(str(cand_p)))
+                if norm in seen_norms:
+                    continue
+                seen_norms.add(norm)
+                cleaned.append((lbl or cand_p.stem or cand_p.name, cand_p))
+            if cleaned:
+                found_idx = -1
+                for idx, (_lbl, cand_p) in enumerate(cleaned):
+                    if os.path.normcase(os.path.abspath(str(cand_p))) == target_norm:
+                        found_idx = idx
+                        break
+                if found_idx < 0 and isinstance(raw_idx, int) and 0 <= raw_idx < len(cleaned):
+                    if os.path.normcase(os.path.abspath(str(cleaned[raw_idx][1]))) == target_norm:
+                        found_idx = raw_idx
+                if found_idx >= 0:
+                    if len(cleaned) == 1:
+                        cleaned[0] = (target.name, cleaned[0][1])
+                    return cleaned, found_idx
+        except (OSError, TypeError, ValueError, RuntimeError):
+            pass
+    return _scan_sibling_local_videos(target)
 
 
 class GlobalMediaKeyFilter(QObject):
@@ -453,6 +629,8 @@ class StudioWindow(QMainWindow):
         self._pip_user_closed_gen: int | None = None
         self._omnibar_direct_resume_wired: set[tuple[int, str]] = set()
         self._transfers_pause_sync_bound: bool = False
+        self._local_playback_store = None
+        self._cinema_progress_bound_ids: set[int] = set()
         self._unsub_media_focus = None
         self._bridge_bound_port: int = 0
         self._bridge_token: str = ""
@@ -1013,6 +1191,12 @@ class StudioWindow(QMainWindow):
     @property
     def page_library(self) -> LibraryPage:
         if self._page_library is None:
+            if self._local_playback_store is not None:
+                try:
+                    self._local_playback_store.close()
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+                self._local_playback_store = None
             cls = globals().get("LibraryPage")
             if cls is None:
                 from .page_library import LibraryPage as cls
@@ -1639,9 +1823,276 @@ class StudioWindow(QMainWindow):
     def _toggle_workspace_popover(self) -> None:
         self.workspace_popover.toggle()
 
+    def _on_cinema_player_window_closed(self) -> None:
+        self._flush_local_playback_store()
+        self._sync_cinema_watch_live_indicator(False)
+
+    def _on_cinema_player_window_back(self) -> None:
+        self._flush_local_playback_store()
+        self._sync_cinema_watch_live_indicator()
+
+    def _bind_cinema_local_progress_sync(self, pg, *, force: bool = False) -> None:
+        if pg is None or self._shut or not _qt_valid(pg):
+            return
+        watch_built = bool(getattr(pg, "_watch_built", True))
+        pg_dict = getattr(pg, "__dict__", {})
+        candidates: list[object] = []
+
+        if "player" in pg_dict:
+            p_direct = pg_dict.get("player")
+            if p_direct is not None:
+                candidates.append(p_direct)
+        elif watch_built or force:
+            p_direct = getattr(pg, "player", None)
+            if p_direct is not None:
+                candidates.append(p_direct)
+
+        if "_player_win" in pg_dict:
+            pwin = pg_dict.get("_player_win")
+        elif watch_built or force:
+            pwin = getattr(pg, "_player_win", None)
+        else:
+            pwin = None
+
+        if pwin is not None and _qt_valid(pwin):
+            candidates.append(pwin)
+            pwin_player = getattr(pwin, "player", None)
+            if pwin_player is not None:
+                candidates.append(pwin_player)
+
+        for target in candidates:
+            if target is None or not _qt_valid(target):
+                continue
+            oid = id(target)
+            if oid in self._cinema_progress_bound_ids:
+                continue
+            sig = getattr(target, "progress_snapshot", None)
+            if sig is None or not callable(getattr(sig, "connect", None)):
+                continue
+            try:
+                sig.connect(self._on_cinema_progress_snapshot_for_library)
+            except (RuntimeError, TypeError, AttributeError):
+                continue
+            self._cinema_progress_bound_ids.add(oid)
+            dest = getattr(target, "destroyed", None)
+            if dest is not None and callable(getattr(dest, "connect", None)):
+                try:
+                    dest.connect(lambda _o=None, key=oid: self._cinema_progress_bound_ids.discard(key))
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _get_or_create_local_playback_store(self):
+        lib = self._page_library
+        if lib is not None and _qt_valid(lib):
+            live_store = getattr(lib, "_playback_store", None)
+            if live_store is not None:
+                return live_store
+        if self._local_playback_store is None:
+            from .page_library import LibraryPlaybackStore
+
+            self._local_playback_store = LibraryPlaybackStore()
+        return self._local_playback_store
+
+    def _flush_local_playback_store(self) -> None:
+        lib = self._page_library
+        if lib is not None and _qt_valid(lib):
+            live_store = getattr(lib, "_playback_store", None)
+            flush_fn = getattr(live_store, "flush", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+        if self._local_playback_store is not None:
+            flush_fn = getattr(self._local_playback_store, "flush", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+
+    def _get_local_resume_ms(self, file_path: str) -> int:
+        raw = str(file_path or "").strip()
+        if not raw:
+            return 0
+        try:
+            store = self._get_or_create_local_playback_store()
+            get_fn = getattr(store, "get_resume_ms", None)
+            if callable(get_fn):
+                return max(0, int(get_fn(raw) or 0))
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+        return 0
+
+    def _notify_library_playback_updated(self, lib, local_path: str, pos_ms: int, dur_ms: int) -> None:
+        if lib is None or not _qt_valid(lib):
+            return
+        for hook_name in ("on_external_playback_progress", "notify_playback_progress", "refresh_playback_badges"):
+            hook = getattr(lib, hook_name, None)
+            if callable(hook):
+                try:
+                    hook(local_path, pos_ms, dur_ms)
+                except TypeError:
+                    try:
+                        hook(local_path)
+                    except (TypeError, RuntimeError):
+                        pass
+                except RuntimeError:
+                    pass
+                break
+
+        model = getattr(lib, "model", None)
+        rows = getattr(model, "rows", None) if model is not None else None
+        if isinstance(rows, list) and rows:
+            target_norm = os.path.normcase(os.path.abspath(local_path))
+            target_dir = os.path.normcase(os.path.dirname(os.path.abspath(local_path)))
+            matched_ids: set[int] = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rid = int(row.get("id") or 0)
+                if rid <= 0:
+                    continue
+                for col in ("first_video", "first_file"):
+                    cand = str(row.get(col) or "").strip()
+                    if not cand:
+                        continue
+                    cand_abs = os.path.abspath(cand)
+                    if (
+                        os.path.normcase(cand_abs) == target_norm
+                        or os.path.normcase(os.path.dirname(cand_abs)) == target_dir
+                    ):
+                        matched_ids.add(rid)
+                        break
+            if matched_ids:
+                notify_fn = getattr(model, "notify_ids", None)
+                if callable(notify_fn):
+                    try:
+                        notify_fn(matched_ids)
+                    except RuntimeError:
+                        pass
+                view = getattr(lib, "view", None)
+                if view is not None and _qt_valid(view):
+                    vp_fn = getattr(view, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    if vp is not None and _qt_valid(vp):
+                        try:
+                            vp.update()
+                        except RuntimeError:
+                            pass
+
+    def _record_local_file_playback_progress(
+        self,
+        file_url_or_path: str,
+        pos_ms: int,
+        dur_ms: int = 0,
+    ) -> bool:
+        if self._shut:
+            return False
+        raw = str(file_url_or_path or "").strip()
+        if not raw:
+            return False
+        local_path = _file_url_to_local_path(raw) if raw.lower().startswith("file:") else os.path.normpath(raw)
+        if not local_path:
+            return False
+        pos = max(0, int(pos_ms or 0))
+        dur = max(0, int(dur_ms or 0))
+        completed = bool(dur > 0 and pos >= max(dur - 3000, int(dur * 0.95)))
+        if pos < _LOCAL_PROGRESS_RESUME_MIN_MS and not completed:
+            return False
+
+        wrote = False
+        lib = self._page_library
+        live_store = getattr(lib, "_playback_store", None) if (lib is not None and _qt_valid(lib)) else None
+
+        try:
+            from . import page_library as _pl_mod
+        except ImportError:
+            _pl_mod = None
+
+        live_is_custom = False
+        if live_store is not None:
+            if hasattr(live_store, "_base_dir"):
+                live_is_custom = getattr(live_store, "_base_dir", None) is not None
+            else:
+                default_store_path = (app_dir() / "library_playback.json").resolve()
+                try:
+                    live_p = Path(getattr(live_store, "path", default_store_path)).resolve()
+                    live_is_custom = live_p != default_store_path
+                except (OSError, TypeError, ValueError):
+                    live_is_custom = False
+
+        if live_store is not None and live_is_custom:
+            rec_fn = getattr(live_store, "record_local_file_progress", None)
+            if callable(rec_fn):
+                rec_fn(local_path, pos, dur)
+                wrote = True
+            elif callable(getattr(live_store, "save_position", None)):
+                live_store.save_position(local_path, pos, dur)
+                wrote = True
+        else:
+            mod_record_fn = getattr(_pl_mod, "record_library_file_progress", None) if _pl_mod is not None else None
+            if callable(mod_record_fn):
+                mod_record_fn(local_path, pos, dur)
+                wrote = True
+                for st in (live_store, self._local_playback_store):
+                    if st is None:
+                        continue
+                    try:
+                        expected_resume = 0 if completed else pos
+                        if st.get_resume_ms(local_path) != expected_resume:
+                            save_fn = getattr(st, "save_position", None)
+                            if callable(save_fn):
+                                save_fn(local_path, pos, dur)
+                    except (OSError, RuntimeError, ValueError, TypeError):
+                        pass
+            else:
+                store = self._get_or_create_local_playback_store()
+                rec_fn = getattr(store, "record_local_file_progress", None)
+                if callable(rec_fn):
+                    rec_fn(local_path, pos, dur)
+                    wrote = True
+                elif callable(getattr(store, "save_position", None)):
+                    store.save_position(local_path, pos, dur)
+                    wrote = True
+
+        if wrote and lib is not None and _qt_valid(lib):
+            self._notify_library_playback_updated(lib, local_path, pos, dur)
+        return wrote
+
+    def _on_cinema_progress_snapshot_for_library(
+        self,
+        item: object,
+        route_name: str = "",
+        ep_index: int = 0,
+        ep_name: str = "",
+        ep_url: str = "",
+        pos_ms: int = 0,
+        dur_ms: int = 0,
+    ) -> bool:
+        if self._shut:
+            return False
+        target_url = str(ep_url or "").strip()
+        if not target_url and item is not None:
+            routes = getattr(item, "routes", ()) or ()
+            for rt in routes:
+                if route_name and str(getattr(rt, "name", "") or "") != route_name:
+                    continue
+                eps = getattr(rt, "episodes", ()) or ()
+                idx_i = int(ep_index or 0)
+                if 0 <= idx_i < len(eps):
+                    cand_u = str(getattr(eps[idx_i], "url", "") or "").strip()
+                    if cand_u:
+                        target_url = cand_u
+                        break
+        if not target_url.lower().startswith("file:"):
+            return False
+        return self._record_local_file_playback_progress(target_url, int(pos_ms or 0), int(dur_ms or 0))
+
     def _bind_cinema_player_window(self, pg) -> None:
         if pg is None:
             return
+        self._bind_cinema_local_progress_sync(pg)
         pwin = getattr(pg, "_player_win", None)
         if pwin is None or not _qt_valid(pwin) or getattr(pwin, "_studio_win_bound", False):
             return
@@ -1653,9 +2104,10 @@ class StudioWindow(QMainWindow):
         if callable(inst_fn):
             inst_fn(self)
         if hasattr(pwin, "closed_by_user"):
-            pwin.closed_by_user.connect(lambda: self._sync_cinema_watch_live_indicator(False))
+            pwin.closed_by_user.connect(self._on_cinema_player_window_closed)
         if hasattr(pwin, "back_requested"):
-            pwin.back_requested.connect(lambda: self._sync_cinema_watch_live_indicator())
+            pwin.back_requested.connect(self._on_cinema_player_window_back)
+        self._bind_cinema_local_progress_sync(pg)
 
     def _ensure_cinema_page(self) -> CinemaHubPage:
         if self.page_cinema is None:
@@ -2388,10 +2840,12 @@ class StudioWindow(QMainWindow):
             pg.import_edit.setText(target)
 
     def open_local_video_in_cinema(self, file_path: str, resume_ms: int = 0) -> bool:
-        """Hand off a local library video cleanly to CinemaHubPage / CinemaPlayerWidget."""
+        """Hand off a local library video and its naturally sorted sibling episodes cleanly to Cinema."""
         raw = str(file_path or "").strip()
         if not raw:
             return False
+        if raw.lower().startswith("file:"):
+            raw = _file_url_to_local_path(raw) or raw
         fp = Path(raw).resolve()
         if not fp.is_file():
             self._flash_toast("未找到本地视频文件")
@@ -2405,42 +2859,59 @@ class StudioWindow(QMainWindow):
         from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, make_item_key
         from ...core.cinema_store import WatchHistoryEntry
 
-        file_uri = fp.as_uri()
-        title = fp.stem or fp.name
-        ep = PlayEpisode(name=fp.name, url=file_uri, index=0)
+        siblings, active_idx = _collect_local_video_episodes(fp)
+        episodes = tuple(
+            PlayEpisode(name=label, url=_local_file_to_url(ep_path), index=idx)
+            for idx, (label, ep_path) in enumerate(siblings)
+        )
+        clicked_ep = episodes[active_idx]
+        if len(episodes) > 1:
+            parent_title = fp.parent.name.strip()
+            title = parent_title or fp.stem or fp.name
+            item_key = make_item_key(title, "", str(fp.parent))
+        else:
+            title = fp.stem or fp.name
+            item_key = make_item_key(title, "", str(fp))
         route = PlayRoute(
             name="本地作品库",
             source_id="direct",
             source_name="本地作品库",
-            episodes=(ep,),
+            episodes=episodes,
             is_direct_stream=True,
         )
         item = CinemaItem(
-            key=make_item_key(title, "", str(fp)),
+            key=item_key,
             title=title,
             source_id="direct",
             source_name="本地作品库",
             routes=(route,),
         )
-        resume_entry = None
-        if int(resume_ms or 0) > 0:
-            resume_entry = WatchHistoryEntry(
-                item_key=item.key,
-                title=item.title,
-                poster_url="",
-                source_id="direct",
-                vod_id="",
-                detail_url="",
-                route_name=route.name,
-                episode_index=0,
-                episode_name=ep.name,
-                episode_url=ep.url,
-                position_ms=int(resume_ms),
-                duration_ms=0,
-                updated_at=time.time(),
-            )
+        eff_resume_ms = max(0, int(resume_ms or 0))
+        if eff_resume_ms <= 0:
+            eff_resume_ms = self._get_local_resume_ms(str(fp))
+        resume_entry = WatchHistoryEntry(
+            item_key=item.key,
+            title=item.title,
+            poster_url="",
+            source_id="direct",
+            vod_id="",
+            detail_url="",
+            route_name=route.name,
+            episode_index=active_idx,
+            episode_name=clicked_ep.name,
+            episode_url=clicked_ep.url,
+            position_ms=eff_resume_ms,
+            duration_ms=0,
+            updated_at=time.time(),
+        )
+        self._bind_cinema_local_progress_sync(pg)
         pg.open_item(item, auto_play=True, resume_entry=resume_entry)
-        self._flash_toast(f"已在影院打开：{fp.name}")
+        self._bind_cinema_player_window(pg)
+        self._bind_cinema_local_progress_sync(pg, force=True)
+        if len(episodes) > 1:
+            self._flash_toast(f"已在影院打开：{fp.name}（共 {len(episodes)} 集）")
+        else:
+            self._flash_toast(f"已在影院打开：{fp.name}")
         return True
 
     def enqueue_local_audio_in_music(self, file_paths: object) -> int:
@@ -5577,6 +6048,7 @@ class StudioWindow(QMainWindow):
             )
             if hasattr(pg, "_resume_history_entry"):
                 pg._resume_history_entry(wh)
+            self._bind_cinema_local_progress_sync(pg)
         elif ws == "ebook":
             self.switch_workspace("ebook", target_page="ebook_reader")
             bid = str(payload.get("book_id") or data.get("item_id") or "")
@@ -5733,6 +6205,16 @@ class StudioWindow(QMainWindow):
                     self._pip_window.close()
             except Exception:
                 pass
+        local_store = getattr(self, "_local_playback_store", None)
+        if local_store is not None:
+            self._local_playback_store = None
+            close_fn = getattr(local_store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+        self._cinema_progress_bound_ids.clear()
         for pg in (
             self._page_capture,
             self._page_transfers,
