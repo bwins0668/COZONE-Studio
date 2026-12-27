@@ -30,6 +30,7 @@ import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QCoreApplication,
     QEvent,
     QModelIndex,
     QObject,
@@ -2769,6 +2770,104 @@ MAX_ACTIVE_HOVER_PREVIEWS = 1
 
 _ACTIVE_HOVER_PREVIEW_LOCK = threading.RLock()
 _ACTIVE_HOVER_PREVIEW_REF: weakref.ref["_VhubHoverPreviewOverlay"] | None = None
+_HOVER_PREVIEW_LIVE_OVERLAYS: weakref.WeakSet["_VhubHoverPreviewOverlay"] = weakref.WeakSet()
+_POOLED_HOVER_PLAYER: Any = None
+_POOLED_HOVER_VIDEO_WIDGET: Any = None
+_POOLED_HOVER_HAS_NATIVE_LOOPS: bool = False
+_POOLED_HOVER_CONNECTED_OWNER: weakref.ref["_VhubHoverPreviewOverlay"] | None = None
+_POOLED_HOVER_QUIT_HOOKED: bool = False
+
+
+def _has_live_hover_overlays(*, exclude: "_VhubHoverPreviewOverlay | None" = None) -> bool:
+    for ov in list(_HOVER_PREVIEW_LIVE_OVERLAYS):
+        if ov is exclude:
+            continue
+        if not getattr(ov, "_shut", False) and _is_valid_qobject(ov):
+            return True
+    return False
+
+
+def _widget_parent(widget: Any) -> Any:
+    if widget is None:
+        return None
+    pw = getattr(widget, "parentWidget", None)
+    if callable(pw):
+        try:
+            return pw()
+        except (RuntimeError, TypeError):
+            return None
+    pf = getattr(widget, "parent", None)
+    if callable(pf):
+        try:
+            return pf()
+        except (RuntimeError, TypeError):
+            return None
+    return None
+
+
+def _hook_hover_pool_app_quit() -> None:
+    global _POOLED_HOVER_QUIT_HOOKED
+    if _POOLED_HOVER_QUIT_HOOKED:
+        return
+    app = QCoreApplication.instance()
+    if app is None:
+        return
+    try:
+        app.aboutToQuit.connect(shutdown_hover_preview_pool)
+        _POOLED_HOVER_QUIT_HOOKED = True
+    except (RuntimeError, TypeError, AttributeError) as exc:
+        logger.debug("vhub hover pool quit hook skipped: %s", redact_log_text(str(exc)))
+
+
+def shutdown_hover_preview_pool() -> None:
+    """Explicitly destroy the pooled hover-preview QMediaPlayer and QVideoWidget."""
+    global _POOLED_HOVER_PLAYER, _POOLED_HOVER_VIDEO_WIDGET
+    global _POOLED_HOVER_HAS_NATIVE_LOOPS, _POOLED_HOVER_CONNECTED_OWNER
+    mp = _POOLED_HOVER_PLAYER
+    vw = _POOLED_HOVER_VIDEO_WIDGET
+    owner_ref = _POOLED_HOVER_CONNECTED_OWNER
+    _POOLED_HOVER_PLAYER = None
+    _POOLED_HOVER_VIDEO_WIDGET = None
+    _POOLED_HOVER_HAS_NATIVE_LOOPS = False
+    _POOLED_HOVER_CONNECTED_OWNER = None
+
+    owner = owner_ref() if owner_ref is not None else None
+    for ov in list(_HOVER_PREVIEW_LIVE_OVERLAYS):
+        if getattr(ov, "_player", None) is mp:
+            ov._player = None
+        if getattr(ov, "_video_widget", None) is vw:
+            ov._video_widget = None
+        ov._audio_output = None
+
+    if mp is not None and _is_valid_qobject(mp):
+        if owner is not None:
+            _safe_disconnect(getattr(mp, "errorOccurred", None), owner._on_media_error)
+            _safe_disconnect(getattr(mp, "mediaStatusChanged", None), owner._on_media_status)
+        try:
+            mp.stop()
+            mp.setSource(QUrl())
+            if hasattr(mp, "setVideoOutput"):
+                mp.setVideoOutput(None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover pool player teardown ignored: %s", redact_log_text(str(exc)))
+        if callable(getattr(mp, "deleteLater", None)):
+            try:
+                mp.deleteLater()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover pool player deleteLater ignored: %s", redact_log_text(str(exc)))
+
+    if vw is not None and _is_valid_qobject(vw):
+        try:
+            vw.hide()
+            if callable(getattr(vw, "setParent", None)):
+                vw.setParent(None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover pool widget detach ignored: %s", redact_log_text(str(exc)))
+        if callable(getattr(vw, "deleteLater", None)):
+            try:
+                vw.deleteLater()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover pool widget deleteLater ignored: %s", redact_log_text(str(exc)))
 
 
 def active_hover_preview_count() -> int:
@@ -2792,10 +2891,13 @@ def stop_all_hover_previews() -> int:
         ref = _ACTIVE_HOVER_PREVIEW_REF
         inst = ref() if ref is not None else None
         _ACTIVE_HOVER_PREVIEW_REF = None
+    stopped = 0
     if inst is not None and inst.active_decoder_count > 0:
         inst.stop()
-        return 1
-    return 0
+        stopped = 1
+    if not _has_live_hover_overlays():
+        shutdown_hover_preview_pool()
+    return stopped
 
 
 def _is_offscreen_qpa() -> bool:
@@ -2805,16 +2907,22 @@ def _is_offscreen_qpa() -> bool:
         from PySide6.QtGui import QGuiApplication
 
         return QGuiApplication.platformName().strip().lower() == "offscreen"
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("vhub offscreen platform probe fallback: %s", redact_log_text(str(exc)))
         return False
 
 
 class _VhubHoverPreviewOverlay(QObject):
-    """Single shared, zero-leak muted hover video preview controller for VhubCardView.
+    """Single pooled, zero-audio-output muted hover video preview controller for VhubCardView.
+
+    Pools and reuses a single ``QMediaPlayer`` + ``QVideoWidget`` with NO ``QAudioOutput``
+    attached so moving across cards only calls ``player.stop()`` + ``player.setSource(QUrl())``
+    and repositions/reparents the pooled video surface (destroying native resources only on
+    explicit ``shutdown()`` or application close).
 
     Enforces a strict process-wide single-active decoder cap (``MAX_ACTIVE_HOVER_PREVIEWS = 1``).
     Activates only after ``HOVER_PREVIEW_DELAY_MS`` (450 ms) dwell when preview is
-    enabled and the host section is visible; tears down deterministically in ``< 100 ms``
+    enabled and the host section is visible; stops and hides deterministically in ``< 100 ms``
     on leave, scroll-out, click, toggle-off, hideEvent, or tab switch.
     Strictly muted and never claims global media focus.
     """
@@ -2855,7 +2963,7 @@ class _VhubHoverPreviewOverlay(QObject):
 
         self._proxy: Any = None
         self._player: Any = None
-        self._audio_output: Any = None
+        self._audio_output: Any = None  # Always None: no QAudioOutput is ever created or attached
         self._video_widget: Any = None
         self._has_native_loops: bool = False
         self._shut: bool = False
@@ -2863,6 +2971,7 @@ class _VhubHoverPreviewOverlay(QObject):
         self._watched_hscroll: Any = None
         self._watched_tab_containers: list[Any] = []
         self._event_filter_targets: list[QObject] = []
+        _HOVER_PREVIEW_LIVE_OVERLAYS.add(self)
 
         card_view._card_delegate.set_providers(
             preview_row_provider=lambda: self._active_row if self._active else -1,
@@ -2889,8 +2998,8 @@ class _VhubHoverPreviewOverlay(QObject):
             try:
                 target.installEventFilter(self)
                 self._event_filter_targets.append(target)
-            except (RuntimeError, TypeError, AttributeError):
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                logger.debug("vhub hover eventFilter install skipped: %s", redact_log_text(str(exc)))
         self._bind_ancestor_tab_switches()
 
     def _unbind_ancestor_tab_switches(self) -> None:
@@ -2911,8 +3020,8 @@ class _VhubHoverPreviewOverlay(QObject):
                 try:
                     cur.currentChanged.connect(self._on_ancestor_tab_switched)
                     self._watched_tab_containers.append(cur)
-                except (RuntimeError, TypeError):
-                    pass
+                except (RuntimeError, TypeError) as exc:
+                    logger.debug("vhub ancestor tab hook skipped: %s", redact_log_text(str(exc)))
             cur = cur.parentWidget()
             depth += 1
 
@@ -2984,7 +3093,16 @@ class _VhubHoverPreviewOverlay(QObject):
 
     @property
     def active_decoder_count(self) -> int:
-        return 1 if (self._active or self._decoder_active or self._player is not None) else 0
+        return 1 if (self._active or self._decoder_active) else 0
+
+    @property
+    def has_pooled_player(self) -> bool:
+        return bool(
+            _POOLED_HOVER_PLAYER is not None
+            and _POOLED_HOVER_VIDEO_WIDGET is not None
+            and _is_valid_qobject(_POOLED_HOVER_PLAYER)
+            and _is_valid_qobject(_POOLED_HOVER_VIDEO_WIDGET)
+        )
 
     @property
     def last_teardown_ms(self) -> float:
@@ -3073,8 +3191,8 @@ class _VhubHoverPreviewOverlay(QObject):
             if proxied_url and self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
                 try:
                     self._proxy.cancel_stream(proxied_url)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub hover proxy cancel ignored: %s", redact_log_text(str(exc)))
             return
 
         self._claim_single_active_slot()
@@ -3104,73 +3222,126 @@ class _VhubHoverPreviewOverlay(QObject):
                     clear_seg_cache=False,
                 )
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover proxy register failed: %s", redact_log_text(str(exc)))
             return ""
 
+    def _bind_pooled_player_signals(self, mp: Any) -> None:
+        global _POOLED_HOVER_CONNECTED_OWNER
+        prev = _POOLED_HOVER_CONNECTED_OWNER() if _POOLED_HOVER_CONNECTED_OWNER is not None else None
+        if prev is self:
+            return
+        if prev is not None:
+            _safe_disconnect(getattr(mp, "errorOccurred", None), prev._on_media_error)
+            _safe_disconnect(getattr(mp, "mediaStatusChanged", None), prev._on_media_status)
+        if hasattr(mp, "errorOccurred"):
+            mp.errorOccurred.connect(self._on_media_error)
+        if hasattr(mp, "mediaStatusChanged"):
+            mp.mediaStatusChanged.connect(self._on_media_status)
+        _POOLED_HOVER_CONNECTED_OWNER = weakref.ref(self)
+
     def _ensure_native_player(self) -> bool:
-        if self._player is not None and self._video_widget is not None:
+        global _POOLED_HOVER_PLAYER, _POOLED_HOVER_VIDEO_WIDGET
+        global _POOLED_HOVER_HAS_NATIVE_LOOPS, _POOLED_HOVER_CONNECTED_OWNER
+        vp = self._view.viewport()
+        if vp is None or not _is_valid_qobject(vp):
+            return False
+
+        mp = _POOLED_HOVER_PLAYER
+        vw = _POOLED_HOVER_VIDEO_WIDGET
+        if (
+            mp is not None
+            and vw is not None
+            and _is_valid_qobject(mp)
+            and _is_valid_qobject(vw)
+        ):
+            self._bind_pooled_player_signals(mp)
+            if _widget_parent(vw) is not vp and callable(getattr(vw, "setParent", None)):
+                vw.setParent(vp)
+            self._player = mp
+            self._audio_output = None
+            self._video_widget = vw
+            self._has_native_loops = _POOLED_HOVER_HAS_NATIVE_LOOPS
             return True
+
+        if mp is not None or vw is not None:
+            shutdown_hover_preview_pool()
+
         from ..music_player import multimedia
 
         mm = multimedia()
         if mm is None:
             return False
-        QMediaPlayer, QAudioOutput = mm
+        QMediaPlayer, _unused_audio = mm
         try:
             from PySide6.QtMultimediaWidgets import QVideoWidget
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover QVideoWidget unavailable: %s", redact_log_text(str(exc)))
             return False
 
         try:
-            mp = QMediaPlayer(self)
-            ao = QAudioOutput(self)
-            ao.setMuted(True)
-            ao.setVolume(0.0)
-            mp.setAudioOutput(ao)
-            from ..audio_routing import follow_default_audio_output
-
-            follow_default_audio_output(ao, player=mp)
+            mp = QMediaPlayer(None)
+            # Explicitly keep NO QAudioOutput attached: zero WASAPI endpoint init/teardown hitch.
+            if hasattr(mp, "setAudioOutput"):
+                mp.setAudioOutput(None)
+            has_loops = False
             if hasattr(mp, "setLoops"):
                 loops_enum = getattr(QMediaPlayer, "Loops", QMediaPlayer)
                 infinite_val = getattr(loops_enum, "Infinite", getattr(QMediaPlayer, "Infinite", None))
                 if infinite_val is not None:
                     mp.setLoops(infinite_val)
-                    self._has_native_loops = True
-            mp.errorOccurred.connect(self._on_media_error)
-            mp.mediaStatusChanged.connect(self._on_media_status)
+                    has_loops = True
 
-            vw = QVideoWidget(self._view.viewport())
+            vw = QVideoWidget(vp)
             vw.setObjectName("vhubHoverPreviewVideo")
             vw.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             vw.setFocusPolicy(Qt.NoFocus)
-            vw.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+            if hasattr(vw, "setAspectRatioMode"):
+                vw.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
             vw.hide()
             mp.setVideoOutput(vw)
 
+            _POOLED_HOVER_PLAYER = mp
+            _POOLED_HOVER_VIDEO_WIDGET = vw
+            _POOLED_HOVER_HAS_NATIVE_LOOPS = has_loops
+            _POOLED_HOVER_CONNECTED_OWNER = None
+            self._bind_pooled_player_signals(mp)
+            _hook_hover_pool_app_quit()
+
             self._player = mp
-            self._audio_output = ao
+            self._audio_output = None
             self._video_widget = vw
+            self._has_native_loops = has_loops
             return True
-        except Exception:  # noqa: BLE001
-            self._teardown_native_player()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover pooled player init failed: %s", redact_log_text(str(exc)))
+            shutdown_hover_preview_pool()
+            self._player = None
+            self._audio_output = None
+            self._video_widget = None
             return False
 
     def _start_native_playback(self, row: int, proxied_url: str) -> None:
         if not self._ensure_native_player():
             return
         rect = self._view.cover_rect_for_row(row)
-        if rect.isEmpty():
+        vp = self._view.viewport()
+        if rect.isEmpty() or vp is None or not _is_valid_qobject(vp):
+            return
+        mp = self._player
+        vw = self._video_widget
+        if mp is None or vw is None:
             return
         try:
-            if self._audio_output is not None:
-                self._audio_output.setMuted(True)
-                self._audio_output.setVolume(0.0)
-            self._video_widget.setGeometry(rect)
-            self._video_widget.raise_()
-            self._video_widget.show()
-            self._player.setSource(QUrl(proxied_url))
-            self._player.play()
-        except Exception:  # noqa: BLE001
+            if _widget_parent(vw) is not vp and callable(getattr(vw, "setParent", None)):
+                vw.setParent(vp)
+            vw.setGeometry(rect)
+            vw.raise_()
+            vw.show()
+            mp.setSource(QUrl(proxied_url))
+            mp.play()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub hover pooled playback start failed: %s", redact_log_text(str(exc)))
             self.stop()
 
     def _on_media_error(self, *_args) -> None:
@@ -3189,15 +3360,45 @@ class _VhubHoverPreviewOverlay(QObject):
             try:
                 self._player.setPosition(0)
                 self._player.play()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover loop restart failed: %s", redact_log_text(str(exc)))
                 self.stop()
 
     def _repaint_row(self, row: int) -> None:
         if 0 <= row < self._view._card_model.rowCount():
             self._view.update(self._view._card_model.index(row, 0))
 
+    def _park_native_player(self) -> None:
+        """Stop playback, clear source, and hide the pooled video widget WITHOUT destroying it."""
+        mp = self._player
+        vw = self._video_widget
+        owner_is_self = (
+            _POOLED_HOVER_CONNECTED_OWNER is not None
+            and _POOLED_HOVER_CONNECTED_OWNER() is self
+        )
+        if mp is not None:
+            if _is_valid_qobject(mp):
+                if owner_is_self or mp is not _POOLED_HOVER_PLAYER:
+                    try:
+                        mp.stop()
+                        mp.setSource(QUrl())
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("vhub hover park player ignored: %s", redact_log_text(str(exc)))
+            else:
+                self._player = None
+        if vw is not None:
+            if _is_valid_qobject(vw):
+                vp = self._view.viewport() if _is_valid_qobject(self._view) else None
+                if owner_is_self or (vp is not None and _widget_parent(vw) is vp):
+                    try:
+                        vw.hide()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("vhub hover park widget hide ignored: %s", redact_log_text(str(exc)))
+            else:
+                self._video_widget = None
+
     def stop(self) -> None:
-        """Deterministic <100ms teardown of timer, decoder, video surface, proxy stream, and global slot."""
+        """Deterministic <100ms stop/hide of timer, decoder source, video surface, proxy stream, and slot."""
         t0 = time.perf_counter()
         self._preview_gen += 1
         self._timer.stop()
@@ -3216,67 +3417,59 @@ class _VhubHoverPreviewOverlay(QObject):
         if self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
             try:
                 self._proxy.cancel_stream(prev_proxied_url or "")
-            except Exception:  # noqa: BLE001
-                pass
-        if self._player is not None or self._audio_output is not None or self._video_widget is not None:
-            self._teardown_native_player()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover proxy cancel_stream ignored: %s", redact_log_text(str(exc)))
+        if self._player is not None or self._video_widget is not None:
+            self._park_native_player()
         if self._proxy is not None:
             try:
                 self._proxy.trim_caches()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover proxy trim_caches ignored: %s", redact_log_text(str(exc)))
         if was_active and prev_row >= 0:
             self._repaint_row(prev_row)
         self._last_teardown_ms = (time.perf_counter() - t0) * 1000.0
 
     def _teardown_native_player(self) -> None:
+        """Release pooled native player resources ONLY on explicit shutdown or when no live overlays remain."""
+        global _POOLED_HOVER_CONNECTED_OWNER
+        _HOVER_PREVIEW_LIVE_OVERLAYS.discard(self)
         mp = self._player
-        ao = self._audio_output
         vw = self._video_widget
         self._player = None
         self._audio_output = None
         self._video_widget = None
-        if mp is not None:
-            _safe_disconnect(getattr(mp, "errorOccurred", None), self._on_media_error)
-            _safe_disconnect(getattr(mp, "mediaStatusChanged", None), self._on_media_status)
-            try:
-                mp.stop()
-                mp.setSource(QUrl())
-                mp.setVideoOutput(None)
-                mp.setAudioOutput(None)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                mp.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
-        if ao is not None:
-            try:
-                from ..audio_routing import unfollow_default_audio_output
 
-                unfollow_default_audio_output(ao)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                ao.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
-        if vw is not None:
-            try:
-                vw.hide()
-                vw.setParent(None)
-                vw.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
+        if not _has_live_hover_overlays(exclude=self):
+            shutdown_hover_preview_pool()
+            return
+
+        if mp is not None and _is_valid_qobject(mp):
+            if _POOLED_HOVER_CONNECTED_OWNER is not None and _POOLED_HOVER_CONNECTED_OWNER() is self:
+                _safe_disconnect(getattr(mp, "errorOccurred", None), self._on_media_error)
+                _safe_disconnect(getattr(mp, "mediaStatusChanged", None), self._on_media_status)
+                _POOLED_HOVER_CONNECTED_OWNER = None
+        if vw is not None and _is_valid_qobject(vw):
+            vp = self._view.viewport() if _is_valid_qobject(self._view) else None
+            if vp is not None and _widget_parent(vw) is vp:
+                try:
+                    vw.hide()
+                    if callable(getattr(vw, "setParent", None)):
+                        vw.setParent(None)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub hover detach widget on shutdown ignored: %s", redact_log_text(str(exc)))
 
     def shutdown(self) -> None:
         if (
             self._shut
             and self._proxy is None
             and self._player is None
+            and self._video_widget is None
             and not self._event_filter_targets
             and not self._watched_tab_containers
         ):
+            if not _has_live_hover_overlays(exclude=self):
+                shutdown_hover_preview_pool()
             return
         self._shut = True
         self.stop()
@@ -3302,16 +3495,16 @@ class _VhubHoverPreviewOverlay(QObject):
             if _is_valid_qobject(target):
                 try:
                     target.removeEventFilter(self)
-                except (RuntimeError, TypeError, AttributeError):
-                    pass
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    logger.debug("vhub hover removeEventFilter ignored: %s", redact_log_text(str(exc)))
         self._teardown_native_player()
         proxy = self._proxy
         self._proxy = None
         if proxy is not None:
             try:
                 proxy.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover proxy stop ignored: %s", redact_log_text(str(exc)))
 
 
 # --------------------------------------------------------------------------- VhubAltSourceStrip
@@ -3320,15 +3513,25 @@ class _VhubHoverPreviewOverlay(QObject):
 class VhubAltSourceStrip(QFrame):
     """Compact theme-aware cross-source quick line switcher bar for healthy alternate mirrors."""
 
-    alternate_selected = Signal(object)  # VhubAlternateSource
+    alternate_selected = Signal(object)       # VhubAlternateSource
+    alternate_selected_at = Signal(object, int)  # (VhubAlternateSource, resume_position_ms)
     dismissed = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        position_provider: Callable[[], int] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("vhubAltSourceStrip")
         self.setFixedHeight(36)
         self._alternates: list[Any] = []
         self._pill_buttons: list[QPushButton] = []
+        self._position_provider: Callable[[], int] | None = position_provider
+        self._fallback_position_ms: int = 0
+        self._last_selected_position_ms: int = 0
+        self._emitting_from_pill: bool = False
         self._shut = False
         self._unbind_theme: Callable[[], None] | None = None
 
@@ -3361,6 +3564,29 @@ class VhubAltSourceStrip(QFrame):
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
         self.hide()
+
+    def set_position_provider(self, provider: Callable[[], int] | None) -> None:
+        """Bind a live playback timestamp callback used when forwarding cross-source switches."""
+        self._position_provider = provider
+
+    def set_resume_position_ms(self, position_ms: int) -> None:
+        """Store a fallback timestamp in milliseconds when live playback is paused or stalled."""
+        self._fallback_position_ms = max(0, int(position_ms or 0))
+
+    def current_position_ms(self) -> int:
+        """Return the current playback timestamp in milliseconds for cross-source resume."""
+        if callable(self._position_provider):
+            try:
+                live = max(0, int(self._position_provider() or 0))
+                if live > 0:
+                    return live
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub alt strip position_provider ignored: %s", redact_log_text(str(exc)))
+        return max(0, int(self._fallback_position_ms or 0))
+
+    @property
+    def last_selected_position_ms(self) -> int:
+        return int(self._last_selected_position_ms)
 
     def apply_theme(self) -> None:
         if self._shut:
@@ -3415,9 +3641,34 @@ class VhubAltSourceStrip(QFrame):
                 w.setParent(None)
                 w.deleteLater()
 
-    def set_alternates(self, title_hint: str, alternates: Sequence[Any]) -> None:
+    def _on_alt_pill_clicked(self, alt: Any) -> None:
+        pos_ms = self.current_position_ms()
+        self._last_selected_position_ms = pos_ms
+        self._emitting_from_pill = True
+        try:
+            self.alternate_selected_at.emit(alt, pos_ms)
+            self.alternate_selected.emit(alt)
+        finally:
+            self._emitting_from_pill = False
+
+    def set_alternates(
+        self,
+        title_hint: str,
+        alternates: Sequence[Any],
+        *,
+        resume_position_ms: int | None = None,
+    ) -> None:
         self._clear_pills()
         self._alternates = list(alternates or ())
+        if resume_position_ms is not None:
+            self._fallback_position_ms = max(0, int(resume_position_ms or 0))
+        elif callable(self._position_provider):
+            try:
+                snap = max(0, int(self._position_provider() or 0))
+                if snap > 0:
+                    self._fallback_position_ms = snap
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub alt strip snapshot position ignored: %s", redact_log_text(str(exc)))
         if not self._alternates:
             self.hide()
             return
@@ -3435,7 +3686,7 @@ class VhubAltSourceStrip(QFrame):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setToolTip("切换至该健康备用源")
             btn.setAccessibleName(f"切换备用源 {stitle}")
-            btn.clicked.connect(lambda _c=False, a=alt: self.alternate_selected.emit(a))
+            btn.clicked.connect(lambda _c=False, a=alt: self._on_alt_pill_clicked(a))
             self._pills_lay.addWidget(btn)
             self._pill_buttons.append(btn)
         self._pills_lay.addStretch(1)
@@ -3450,6 +3701,8 @@ class VhubAltSourceStrip(QFrame):
 
     def clear(self) -> None:
         self._alternates.clear()
+        self._fallback_position_ms = 0
+        self._last_selected_position_ms = 0
         self._clear_pills()
         self.hide()
 
@@ -3461,6 +3714,7 @@ class VhubAltSourceStrip(QFrame):
         if self._shut:
             return
         self._shut = True
+        self._position_provider = None
         unbind = getattr(self, "_unbind_theme", None)
         self._unbind_theme = None
         if callable(unbind):
