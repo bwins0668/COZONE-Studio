@@ -1376,12 +1376,26 @@ def rewrite_m3u8_manifest(
         live_catalog.validate_public_http_url(abs_u)
         validated_origins.add(origin)
 
-    def _call_sign(abs_u: str, *, is_key: bool = False, is_playlist: bool = False) -> str:
+    def _call_sign(
+        abs_u: str,
+        *,
+        is_key: bool = False,
+        is_playlist: bool = False,
+        is_init_map: bool = False,
+    ) -> str:
         _validate_public_once(abs_u)
         try:
-            return sign_url_fn(abs_u, is_key=is_key, is_playlist=is_playlist)
+            return sign_url_fn(
+                abs_u,
+                is_key=is_key,
+                is_playlist=is_playlist,
+                is_init_map=is_init_map,
+            )
         except TypeError:
-            return sign_url_fn(abs_u)
+            try:
+                return sign_url_fn(abs_u, is_key=is_key, is_playlist=is_playlist)
+            except TypeError:
+                return sign_url_fn(abs_u)
 
     raw_lines = (text or "").splitlines()
     had_endlist = any(ln.strip() == "#EXT-X-ENDLIST" for ln in raw_lines)
@@ -1691,9 +1705,11 @@ def rewrite_m3u8_manifest(
             out_lines.append("")
             continue
         if stripped.startswith("#"):
-            prev_was_stream_inf = stripped.startswith("#EXT-X-STREAM-INF")
-            is_key_tag = stripped.startswith("#EXT-X-KEY")
-            if is_key_tag:
+            prev_was_stream_inf = stripped.startswith("#EXT-X-STREAM-INF:")
+            is_ext_key = stripped.startswith("#EXT-X-KEY:")
+            is_session_key = stripped.startswith("#EXT-X-SESSION-KEY:")
+            is_key_tag = is_ext_key or is_session_key
+            if is_ext_key:
                 k_attrs = _parse_hls_attrs(stripped)
                 cur_key_method = k_attrs.get("METHOD", "").upper() or "NONE"
                 k_uri_raw = k_attrs.get("URI", "").strip()
@@ -1701,12 +1717,15 @@ def rewrite_m3u8_manifest(
                 k_sig = (cur_key_method, k_abs)
                 if not seen_key_sigs or seen_key_sigs[-1] != k_sig:
                     seen_key_sigs.append(k_sig)
-            if _URI_ATTR_RE.search(stripped):
-                is_media_pl = stripped.startswith("#EXT-X-MEDIA")
+            if stripped.startswith("#EXT-X-SESSION-DATA:"):
+                out_lines.append(ln)
+            elif _URI_ATTR_RE.search(stripped):
+                is_media_pl = stripped.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:"))
+                is_init_map = stripped.startswith("#EXT-X-MAP:")
 
-                def _repl(m, _k=is_key_tag, _pl=is_media_pl):
+                def _repl(m, _k=is_key_tag, _pl=is_media_pl, _map=is_init_map):
                     abs_u = urljoin(base_url, m.group(1).strip())
-                    return f'URI="{_call_sign(abs_u, is_key=_k, is_playlist=_pl)}"'
+                    return f'URI="{_call_sign(abs_u, is_key=_k, is_playlist=_pl, is_init_map=_map)}"'
 
                 out_lines.append(_URI_ATTR_RE.sub(_repl, ln))
             else:
@@ -1752,7 +1771,13 @@ class _AudioWavTranscodeSession:
         http_proxy: str | None = None,
         ffmpeg_exe: str | None = None,
     ) -> None:
-        from .live_ffmpeg_bridge import _kill_proc, _track_proc, resolve_ffmpeg_exe
+        from .live_ffmpeg_bridge import (
+            _kill_proc,
+            _normalize_ffmpeg_input,
+            _track_proc,
+            ffmpeg_creationflags,
+            resolve_ffmpeg_exe,
+        )
 
         self._kill_proc = _kill_proc
         exe = ffmpeg_exe or resolve_ffmpeg_exe()
@@ -1762,8 +1787,11 @@ class _AudioWavTranscodeSession:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
 
-        src = str(url or "").strip()
-        is_http = src.lower().startswith(("http://", "https://"))
+        src = _normalize_ffmpeg_input(str(url or "").strip())
+        if not src or any(ch in src for ch in ("\r", "\n", "\x00")):
+            raise ValueError("Invalid audio transcode input URL")
+        scheme = (urlsplit(src).scheme or "").lower()
+        is_http = scheme in ("http", "https")
         hdr_args: list[str] = []
         proxy_args: list[str] = []
         if is_http:
@@ -1799,7 +1827,8 @@ class _AudioWavTranscodeSession:
             "wav",
             "pipe:1",
         ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._cmd = tuple(cmd)
+        flags = ffmpeg_creationflags()
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -1813,6 +1842,10 @@ class _AudioWavTranscodeSession:
         except BaseException:
             self.close()
             raise
+
+    @property
+    def cmd(self) -> tuple[str, ...]:
+        return self._cmd
 
     def iter_chunks(self, chunk_size: int = 32768) -> Iterator[bytes]:
         proc = self._proc
@@ -3342,13 +3375,13 @@ class LocalCinemaProxy:
                 p_obj.shutdown(wait=False, cancel_futures=True)
             except (RuntimeError, OSError):
                 _log.debug("prefetch pool shutdown failed", exc_info=True)
-        if srv is not None or sessions or remux_list:
-            def _reap(_srv=srv, _sessions=sessions, _remux=remux_list) -> None:
-                for rmx in _remux:
-                    try:
-                        rmx.close()
-                    except (OSError, RuntimeError, ValueError):
-                        _log.debug("close remux session failed during stop reaper", exc_info=True)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux/audio session failed during stop", exc_info=True)
+        if srv is not None or sessions:
+            def _reap(_srv=srv, _sessions=sessions) -> None:
                 if _srv is not None:
                     try:
                         _srv.close_listening_socket_now()
@@ -3719,6 +3752,68 @@ class LocalCinemaProxy:
             fname = "video.mp4"
         return f"http://127.0.0.1:{self.port}/stream/{token}/{fname}"
 
+    def _cancel_sub_stream(self, u: str) -> None:
+        sub_tok = self._extract_token(u)
+        if not sub_tok:
+            return
+        with self._lock:
+            sub_reg = self._streams.get(sub_tok)
+            if sub_reg is not None:
+                sub_reg.cancelled = True
+                sub_reg.prefetch_gen += 1
+            sub_client = list(self._active_client_sockets.pop(sub_tok, ()))
+            sub_client.extend(self._pop_keepalive_sockets_locked(sub_tok))
+            sub_resps = list(self._active_upstream_resps.pop(sub_tok, ()))
+            sub_inflight = list(self._inflight_upstream_by_token.pop(sub_tok, ()))
+            for s in sub_inflight:
+                self._inflight_upstream_sockets.discard(s)
+        self._abort_unique_sockets(sub_client + sub_inflight)
+        for r in sub_resps:
+            self._abort_upstream_response(r)
+
+    def _close_all_audio(self) -> None:
+        with self._lock:
+            audio_tokens: set[str] = {tok for tok, reg in self._streams.items() if reg.is_audio}
+            tree_tokens: set[str] = set()
+            for tok in audio_tokens:
+                tree_tokens.update(self._resolve_tree_tokens_locked(tok))
+            audio_remux: list[object] = []
+            client_socks: list[object] = []
+            inflight_socks: list[object] = []
+            up_resps: list[object] = []
+            audio_futs, audio_psocks, audio_presps = self._pop_prefetch_resources_locked(
+                tree_tokens, bump_gen=False
+            )
+            inflight_socks.extend(audio_psocks)
+            up_resps.extend(audio_presps)
+            for tok in tree_tokens:
+                self._clear_pin_locked(tok)
+                reg = self._streams.get(tok)
+                if reg is not None:
+                    reg.cancelled = True
+                    reg.prefetch_gen += 1
+                tok_remux = self._active_remux_by_token.pop(tok, ())
+                for rmx in tok_remux:
+                    self._remux_sessions.discard(rmx)
+                    audio_remux.append(rmx)
+                client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                client_socks.extend(self._pop_keepalive_sockets_locked(tok))
+                up_resps.extend(self._active_upstream_resps.pop(tok, ()))
+                tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
+                for s in tok_inflight:
+                    self._inflight_upstream_sockets.discard(s)
+                    inflight_socks.append(s)
+        for fut in audio_futs:
+            self._cancel_future_quietly(fut)
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        for rmx in audio_remux:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close audio transcode session failed", exc_info=True)
+
     def register_audio_stream(
         self,
         url: str,
@@ -3731,6 +3826,7 @@ class LocalCinemaProxy:
         """Register a Hi-Res lossless audio stream at /audio/<id>/track.<ext> (with optional 24-bit WAV FFmpeg pipe)."""
         if not self.running:
             self.start()
+        self._close_all_audio()
         token = secrets.token_urlsafe(18)
         clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
         src = str(url or "").strip()
@@ -3773,14 +3869,38 @@ class LocalCinemaProxy:
                 handler.send_header("Connection", "close")
                 handler.end_headers()
                 return
-            audio_proxy = reg.proxy if (reg.proxy or "").startswith(("http://", "https://")) else None
+            if reg.cancelled:
+                handler.close_connection = True
+                return
+            sub_stream_url = ""
             try:
+                scheme = (urlsplit(reg.url).scheme or "").lower()
+                if scheme in ("http", "https"):
+                    # Route FFmpeg input through a child loopback /stream/ endpoint on this proxy so
+                    # socks5:// transport, SSRF redirect pinning, and cross-origin Cookie/Authorization
+                    # stripping all apply automatically without exposing raw credentials to FFmpeg.
+                    sub_stream_url = self.register_stream(
+                        reg.url,
+                        headers=reg.headers,
+                        proxy=reg.proxy,
+                        filter_ads=False,
+                        ad_strip=False,
+                        clear_seg_cache=False,
+                        public_only=reg.public_only,
+                        trusted_proxy=reg.trusted_proxy,
+                        root_token=reg.root_token or reg.token,
+                    )
+                    ffmpeg_src = sub_stream_url
+                else:
+                    ffmpeg_src = reg.url
                 session = _AudioWavTranscodeSession(
-                    reg.url,
-                    headers=reg.headers,
-                    http_proxy=audio_proxy,
+                    ffmpeg_src,
+                    headers=None,
+                    http_proxy=None,
                 )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                if sub_stream_url:
+                    self._cancel_sub_stream(sub_stream_url)
                 _log.debug("audio wav transcode start failed", exc_info=True)
                 try:
                     handler.send_error(502, f"Audio WAV transcode unavailable: {exc}")
@@ -3789,6 +3909,8 @@ class LocalCinemaProxy:
                 return
             if not self._register_remux_session(reg.token, session):
                 session.close()
+                if sub_stream_url:
+                    self._cancel_sub_stream(sub_stream_url)
                 handler.close_connection = True
                 return
             try:
@@ -3818,6 +3940,8 @@ class LocalCinemaProxy:
                 self._flush_recorded_bytes(reg)
                 session.close()
                 self._unregister_remux_session(reg.token, session)
+                if sub_stream_url:
+                    self._cancel_sub_stream(sub_stream_url)
             return
 
         if reg.cancelled:
@@ -4474,15 +4598,18 @@ class LocalCinemaProxy:
                     segs: list[str] = []
                     child_pl: list[str] = []
                     signed_keys: list[str] = []
+                    init_maps: list[str] = []
                     seen_uris: set[str] = set()
 
                     def _sign_track(
                         u: str,
                         is_key: bool = False,
                         is_playlist: bool = False,
+                        is_init_map: bool = False,
                         _segs: list[str] = segs,
                         _child_pl: list[str] = child_pl,
                         _signed_keys: list[str] = signed_keys,
+                        _init_maps: list[str] = init_maps,
                         _seen: set[str] = seen_uris,
                     ) -> str:
                         _seen.add(u)
@@ -4490,6 +4617,8 @@ class LocalCinemaProxy:
                             _child_pl.append(u)
                         elif is_key:
                             _signed_keys.append(u)
+                        elif is_init_map:
+                            _init_maps.append(u)
                         else:
                             _segs.append(u)
                         return self._seg_proxy_url(r_obj.token, u, is_key=is_key, is_playlist=is_playlist)
@@ -4515,11 +4644,14 @@ class LocalCinemaProxy:
                             root_reg = self._streams.get(r_obj.root_token)
                             if root_reg is not None:
                                 root_reg.encrypted_segments.update(enc_segs)
-                    m_map = _MAP_URI_RE.search(text)
-                    if m_map:
-                        map_u = urljoin(final_u, m_map.group(1).strip())
-                        if r_obj.public_only and map_u not in seen_uris:
-                            _validate_public_url_full(map_u)
+                    map_u = init_maps[0] if init_maps else ""
+                    if not map_u:
+                        m_map = _MAP_URI_RE.search(text)
+                        if m_map:
+                            map_u = urljoin(final_u, m_map.group(1).strip())
+                            if r_obj.public_only and map_u not in seen_uris:
+                                _validate_public_url_full(map_u)
+                    if map_u:
                         r_obj.init_map_url = map_u
                         if r_obj.root_token:
                             with self._lock:
@@ -4554,7 +4686,7 @@ class LocalCinemaProxy:
                         aes128_declared: set[str] = set()
                         for raw_ln in text.splitlines():
                             st_ln = raw_ln.strip()
-                            if st_ln.startswith("#EXT-X-KEY:"):
+                            if st_ln.startswith(("#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")):
                                 k_attrs = _parse_hls_attrs(st_ln)
                                 if k_attrs.get("METHOD", "").upper() == "AES-128":
                                     k_raw_uri = k_attrs.get("URI", "").strip()
@@ -4584,7 +4716,23 @@ class LocalCinemaProxy:
                             self._prewarm_head_segments(r_obj)
                         return
                     if child_pl:
-                        cur_u = child_pl[0]
+                        next_pl_u = child_pl[0]
+                        stream_inf_pending = False
+                        for raw_ln in text.splitlines():
+                            st_ln = raw_ln.strip()
+                            if not st_ln:
+                                continue
+                            if st_ln.startswith("#"):
+                                if st_ln.startswith("#EXT-X-STREAM-INF:"):
+                                    stream_inf_pending = True
+                                continue
+                            if stream_inf_pending:
+                                cand_u = urljoin(final_u, st_ln)
+                                if cand_u in child_pl:
+                                    next_pl_u = cand_u
+                                    break
+                                stream_inf_pending = False
+                        cur_u = next_pl_u
                         child_reg = self._register_child_stream(r_obj, cur_u)
                         r_obj = child_reg
                         with self._lock:
@@ -5367,11 +5515,14 @@ class LocalCinemaProxy:
             if is_m3u8_hint or is_key_req:
                 if is_key_req:
                     hit = None if reg.is_live else self._meta_cache.get(ckey, ttl=_PREWARM_CACHE_TTL)
-                elif reg.public_only or ckey in self._live_meta_keys:
-                    # Live sliding-window manifests must ALWAYS revalidate upstream, never RAM.
-                    hit = None
                 else:
-                    hit = self._meta_cache.get(ckey, ttl=cache_ttl)
+                    with self._lock:
+                        is_live_meta = ckey in self._live_meta_keys
+                    if reg.public_only or is_live_meta:
+                        # Live sliding-window manifests must ALWAYS revalidate upstream, never RAM.
+                        hit = None
+                    else:
+                        hit = self._meta_cache.get(ckey, ttl=cache_ttl)
                 if hit is not None:
                     with self._lock:
                         self._meta_hits += 1
@@ -5631,6 +5782,8 @@ class LocalCinemaProxy:
                     handler.close_connection = True
                     return
                 text = buf.decode("utf-8", errors="replace")
+                if reg.public_only and "#EXT-X-STREAM-INF" in text:
+                    text = _prune_live_master_playlist(text)
                 base_u = resp.url or target_url
                 m_td = _TARGETDURATION_RE.search(text)
                 if m_td:
@@ -5645,11 +5798,19 @@ class LocalCinemaProxy:
                     except ValueError:
                         pass
                 seg_urls_ordered: list[str] = []
+                init_map_urls: list[str] = []
                 seen_uris: set[str] = set()
 
-                def _sign_and_track(u: str, is_key: bool = False, is_playlist: bool = False) -> str:
+                def _sign_and_track(
+                    u: str,
+                    is_key: bool = False,
+                    is_playlist: bool = False,
+                    is_init_map: bool = False,
+                ) -> str:
                     seen_uris.add(u)
-                    if not is_key and not is_playlist:
+                    if is_init_map:
+                        init_map_urls.append(u)
+                    elif not is_key and not is_playlist:
                         seg_urls_ordered.append(u)
                     return self._seg_proxy_url(reg.token, u, is_key=is_key, is_playlist=is_playlist)
 
@@ -5673,11 +5834,14 @@ class LocalCinemaProxy:
                             root_reg = self._streams.get(reg.root_token)
                             if root_reg is not None:
                                 root_reg.encrypted_segments.update(enc_segs)
-                    m_map = _MAP_URI_RE.search(text)
-                    if m_map:
-                        map_u = urljoin(base_u, m_map.group(1).strip())
-                        if reg.public_only and map_u not in seen_uris:
-                            live_catalog.validate_public_http_url(map_u)
+                    map_u = init_map_urls[0] if init_map_urls else ""
+                    if not map_u:
+                        m_map = _MAP_URI_RE.search(text)
+                        if m_map:
+                            map_u = urljoin(base_u, m_map.group(1).strip())
+                            if reg.public_only and map_u not in seen_uris:
+                                live_catalog.validate_public_http_url(map_u)
+                    if map_u:
                         reg.init_map_url = map_u
                         if reg.root_token:
                             with self._lock:
@@ -5711,8 +5875,6 @@ class LocalCinemaProxy:
                             if root_reg is not None:
                                 root_reg.ads_stripped_segments = reg.ads_stripped_segments
                                 root_reg.ads_stripped_seconds = reg.ads_stripped_seconds
-                if reg.public_only and "#EXT-X-STREAM-INF" in rewritten:
-                    rewritten = _prune_live_master_playlist(rewritten)
                 if "#EXT-X-STREAM-INF" in rewritten:
                     bw = _extract_selected_bandwidth_bps(rewritten)
                     if bw > 0:

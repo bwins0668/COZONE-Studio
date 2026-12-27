@@ -934,14 +934,32 @@ class LiveFFmpegRemuxSession:
             )
             cmd = [exe, *remux_args]
         else:
-            proxy_args: list[str] = []
-            proxy_text = str(http_proxy or "").strip()
-            if (
-                proxy_text
-                and proxy_text.startswith(("http://", "https://"))
-                and not any(c in proxy_text for c in "\r\n")
-            ):
-                proxy_args = ["-http_proxy", proxy_text]
+            ffmpeg_input = _normalize_ffmpeg_input(self._url)
+            if not ffmpeg_input or any(ch in ffmpeg_input for ch in ("\r", "\n", "\x00")):
+                raise ValueError("Invalid remux input URL")
+            scheme = (urlsplit(ffmpeg_input).scheme or "").lower()
+            http_opts: list[str] = []
+            if scheme in ("http", "https"):
+                proxy_args: list[str] = []
+                proxy_text = str(http_proxy or "").strip()
+                if (
+                    proxy_text
+                    and proxy_text.startswith(("http://", "https://"))
+                    and not any(c in proxy_text for c in "\r\n")
+                ):
+                    proxy_args = ["-http_proxy", proxy_text]
+                http_opts = [
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-reconnect_delay_max",
+                    "3",
+                    "-rw_timeout",
+                    "8000000",
+                    *proxy_args,
+                    *_safe_headers_arg(headers),
+                ]
             seek_args = ["-ss", f"{ss:.3f}"] if ss > 2.0 else []
             cmd = [
                 exe,
@@ -949,19 +967,10 @@ class LiveFFmpegRemuxSession:
                 "-nostdin",
                 "-loglevel",
                 "error",
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "3",
-                "-rw_timeout",
-                "8000000",
-                *proxy_args,
-                *_safe_headers_arg(headers),
+                *http_opts,
                 *seek_args,
                 "-i",
-                self._url,
+                ffmpeg_input,
                 "-map",
                 "0:v:0?",
                 "-map",
@@ -987,7 +996,11 @@ class LiveFFmpegRemuxSession:
             creationflags=flags,
         )
         self._proc = proc
-        _track_proc(proc)
+        try:
+            _track_proc(proc)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def audio_offset_ms(self) -> int:
@@ -1182,97 +1195,116 @@ class LiveMP4Recorder:
         return max(0.0, time.monotonic() - self._started_at)
 
     def start(self) -> Path:
-        scheme = (urlsplit(self.url).scheme or "").lower()
-        http_opts: list[str] = []
-        if scheme in ("http", "https"):
-            http_opts = [
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "2",
-                "-rw_timeout",
-                "8000000",
-                *_safe_headers_arg(self._headers),
-            ]
-        if not self._is_ts and not self._caller_managed_part:
-            for stale in (self.part_path, self._faststart_tmp_path):
-                try:
-                    stale.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        mux_opts = (
-            ["-mpegts_flags", "+resend_headers", "-f", "mpegts"]
-            if self._is_ts
-            else [
-                "-flush_packets",
-                "1",
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-                "-f",
-                "mp4",
-            ]
-        )
-        capture_target = self.output_path if self._is_ts else self.part_path
-        cmd = [
-            self._exe,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            *http_opts,
-            "-i",
-            self._ffmpeg_input,
-            "-map",
-            "0:v:0?",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            *mux_opts,
-            str(capture_target),
-        ]
-        flags = ffmpeg_creationflags()
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-        )
-        with self._lock:
-            self._proc = proc
-            self._started_at = time.monotonic()
-            self._stopping = False
-            self._stopped = False
-            self._finalized = False
-            self._final_dur = 0.0
-            self._cancelled = False
-            self._exited_before_stop = False
-            self._flushed_cleanly = False
-            self._faststart_remuxed = False
-            self._salvaged_partial = False
-            self._finalization_mode = ""
-            self._creationflags = flags
-            self._remux_creationflags = 0
-            self._returncode = None
-            self._stop_future = None
-            self._last_probe = None
-        _track_proc(proc)
-        _track_recorder(self)
-        return self.output_path
+        with self._finalize_lock:
+            with self._lock:
+                existing = self._proc
+                if existing is not None and existing.poll() is None and not self._stopping:
+                    return self.output_path
+                self._proc = None
+            if existing is not None:
+                _kill_proc(existing)
 
-    def wait_finished(self, timeout: float | None = None) -> tuple[Path, int, float]:
-        proc = self._proc
+            scheme = (urlsplit(self.url).scheme or "").lower()
+            http_opts: list[str] = []
+            if scheme in ("http", "https"):
+                http_opts = [
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-reconnect_delay_max",
+                    "2",
+                    "-rw_timeout",
+                    "8000000",
+                    *_safe_headers_arg(self._headers),
+                ]
+            if not self._is_ts and not self._caller_managed_part:
+                for stale in (self.part_path, self._faststart_tmp_path):
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            mux_opts = (
+                ["-mpegts_flags", "+resend_headers", "-f", "mpegts"]
+                if self._is_ts
+                else [
+                    "-flush_packets",
+                    "1",
+                    "-movflags",
+                    "+frag_keyframe+empty_moov+default_base_moof",
+                    "-f",
+                    "mp4",
+                ]
+            )
+            capture_target = self.output_path if self._is_ts else self.part_path
+            cmd = [
+                self._exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                *http_opts,
+                "-i",
+                self._ffmpeg_input,
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                *mux_opts,
+                str(capture_target),
+            ]
+            flags = ffmpeg_creationflags()
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            with self._lock:
+                self._proc = proc
+                self._started_at = time.monotonic()
+                self._stopping = False
+                self._stopped = False
+                self._finalized = False
+                self._final_dur = 0.0
+                self._cancelled = False
+                self._exited_before_stop = False
+                self._flushed_cleanly = False
+                self._faststart_remuxed = False
+                self._salvaged_partial = False
+                self._finalization_mode = ""
+                self._creationflags = flags
+                self._remux_creationflags = 0
+                self._returncode = None
+                self._stop_future = None
+                self._last_probe = None
+            try:
+                _track_proc(proc)
+                _track_recorder(self)
+            except BaseException:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                _kill_proc(proc)
+                raise
+            return self.output_path
+
+    def wait_finished(self, timeout: float | None = None) -> tuple[Path, int, float] | bool:
+        with self._lock:
+            proc = self._proc
         if proc is not None:
             try:
                 proc.wait(timeout=timeout)
-            except Exception:
+            except subprocess.TimeoutExpired:
+                return False
+            except (OSError, ValueError):
                 pass
         return self.stop()
 
