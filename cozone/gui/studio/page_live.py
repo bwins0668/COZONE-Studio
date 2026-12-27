@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,8 @@ from PySide6.QtWidgets import (
     QSlider,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QTextEdit,
     QToolTip,
     QVBoxLayout,
@@ -180,6 +183,7 @@ DEFAULT_FAILOVER_TIMEOUT_SEC = 3.5
 PROBE_FLUSH_MS = 400
 BG_HEALTH_REFRESH_MS = 180_000
 BG_HEALTH_BATCH = 8
+EPG_TICK_INTERVAL_MS = 15_000
 MAX_RECENT_CHANNELS = 12
 _SEARCH_INDEX_CACHE_MAX = 8
 _SEARCH_INDEX_LOCK = threading.Lock()
@@ -539,6 +543,98 @@ def _format_bitrate_bps(bps: int) -> str:
     return f"{val} bps"
 
 
+class _LiveClickJumpSlider(QSlider):
+    """Horizontal QSlider with direct click-to-jump, smooth drag, and fine-step wheel control."""
+
+    def __init__(
+        self,
+        orientation: Qt.Orientation = Qt.Horizontal,
+        parent: QWidget | None = None,
+        *,
+        wheel_step: int = 2,
+    ) -> None:
+        super().__init__(orientation, parent)
+        self._press_dragging = False
+        self._wheel_step = max(1, int(wheel_step))
+        self.setSingleStep(self._wheel_step)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def _value_for_pos(self, pos_x: float) -> int:
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        if groove.width() > handle.width() and groove.width() > 2:
+            span_min = groove.x() + handle.width() // 2
+            span_len = max(1, groove.width() - handle.width())
+        else:
+            span_min = 0
+            span_len = max(1, self.width() - 1)
+        pos = max(0, min(span_len, int(round(pos_x)) - span_min))
+        return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), pos, span_len, opt.upsideDown)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.orientation() == Qt.Horizontal
+            and event.button() == Qt.LeftButton
+            and self.maximum() > self.minimum()
+        ):
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self._value_for_pos(x)
+            self._press_dragging = True
+            self.setSliderDown(True)
+            self.setValue(val)
+            self.sliderPressed.emit()
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_dragging and self.orientation() == Qt.Horizontal and self.maximum() > self.minimum():
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self._value_for_pos(x)
+            self.setValue(val)
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_dragging:
+            self._press_dragging = False
+            if self.orientation() == Qt.Horizontal and self.maximum() > self.minimum():
+                x = event.position().x() if hasattr(event, "position") else float(event.x())
+                val = self._value_for_pos(x)
+                self.setValue(val)
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if event is None or self.maximum() <= self.minimum():
+            super().wheelEvent(event)
+            return
+        if event.modifiers() & Qt.ControlModifier:
+            event.ignore()
+            return
+        delta = event.angleDelta().y() if hasattr(event, "angleDelta") else 0
+        if delta == 0 and hasattr(event, "angleDelta"):
+            delta = event.angleDelta().x()
+        if delta == 0 and hasattr(event, "pixelDelta"):
+            delta = event.pixelDelta().y() or event.pixelDelta().x()
+        if delta != 0:
+            notches = int(delta / 120) if abs(delta) >= 120 else (1 if delta > 0 else -1)
+            step = 1 if (event.modifiers() & Qt.ShiftModifier) else self._wheel_step
+            target = max(self.minimum(), min(self.maximum(), self.value() + notches * step))
+            self.setValue(target)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 class _EpgProgressBar(QFrame):
     """Monochrome 3px hairline EPG progress bar with Brushed Pearl fill."""
 
@@ -700,6 +796,57 @@ class _LazyChannelListModel(LiveChannelListModel):
                 updated_keys.append(ch_key)
         return updated_keys
 
+    def update_epg_rows(self, snapshot_fn, now_ts: float) -> int:
+        """Refresh EPG title, bounds, and progress on materialized rows without resetting scroll."""
+        updated = 0
+        is_virtual = self._virtual_factory is not None
+        entries = list(self._virtual_cache.items()) if is_virtual else list(enumerate(self._rows))
+        for row_idx, row in entries:
+            ch = getattr(row, "channel", None)
+            if ch is None:
+                continue
+            ch_key = str(getattr(ch, "key", "") or "")
+            if ch_key.startswith(("fl-radio-", "fl-webcams-")):
+                continue
+            snap = snapshot_fn(ch, now_ts=now_ts)
+            now_prog = snap.now_playing if snap is not None else None
+            new_title = now_prog.title if now_prog is not None else ""
+            new_prog = now_prog.progress_at(now_ts) if now_prog is not None else -1.0
+            new_start = float(now_prog.start_ts) if now_prog is not None else 0.0
+            new_stop = float(now_prog.stop_ts) if now_prog is not None else 0.0
+            changed = (
+                new_title != row.epg_now
+                or new_start != float(getattr(row, "epg_start_ts", 0.0) or 0.0)
+                or new_stop != float(getattr(row, "epg_stop_ts", 0.0) or 0.0)
+                or (
+                    new_prog >= 0.0
+                    and abs(new_prog - float(getattr(row, "epg_progress", -1.0))) >= 0.002
+                )
+            )
+            if not changed:
+                continue
+            if isinstance(row, _LazyChannelRow):
+                object.__setattr__(row, "epg_now", new_title)
+                object.__setattr__(row, "epg_progress", new_prog)
+                object.__setattr__(row, "epg_start_ts", new_start)
+                object.__setattr__(row, "epg_stop_ts", new_stop)
+            else:
+                new_row = replace(
+                    row,
+                    epg_now=new_title,
+                    epg_progress=new_prog,
+                    epg_start_ts=new_start,
+                    epg_stop_ts=new_stop,
+                )
+                if is_virtual:
+                    self._virtual_cache[row_idx] = new_row
+                elif 0 <= row_idx < len(self._rows):
+                    self._rows[row_idx] = new_row
+            model_idx = self.index(row_idx, 0)
+            self.dataChanged.emit(model_idx, model_idx, [Qt.DisplayRole])
+            updated += 1
+        return updated
+
 
 class _LiveStagePlaceholder(QFrame):
     """Right-stage guidance surface that adapts to empty/filtered/ready states while preserving QLabel text() API."""
@@ -817,10 +964,14 @@ class LiveHubPage(QWidget):
         self._bg_health_timer = QTimer(self)
         self._bg_health_timer.setInterval(BG_HEALTH_REFRESH_MS)
         self._bg_health_timer.timeout.connect(self._run_bg_health_refresh)
-        self._viewport_probe_timer = QTimer(self)
-        self._viewport_probe_timer.setSingleShot(True)
-        self._viewport_probe_timer.setInterval(250)
-        self._viewport_probe_timer.timeout.connect(self._probe_viewport_unknowns)
+        self._epg_tick_timer = QTimer(self)
+        self._epg_tick_timer.setInterval(EPG_TICK_INTERVAL_MS)
+        self._epg_tick_timer.timeout.connect(self._on_epg_tick)
+        self._viewport_probe_gen = 0
+        self._stage_osd_gen = 0
+        self._last_stage_osd_text = ""
+        self._fs_epg_has_content = False
+        self._watched_window: QWidget | None = None
         self._seed_load_timer = QTimer(self)
         self._seed_load_timer.setSingleShot(True)
         self._seed_load_timer.setInterval(16)
@@ -1207,6 +1358,7 @@ class LiveHubPage(QWidget):
         self.auto_failover_check = QCheckBox("自动换台", self._policy_panel)
         self.auto_failover_check.setToolTip("失败时换源或换台，最多试4路")
         self.auto_failover_check.setChecked(True)
+        self.auto_failover_check.toggled.connect(self._update_left_strategy_summary)
         policy_grid.addWidget(self.auto_failover_check, 0, 0)
         self.hide_dead_check = QCheckBox("隐藏失效", self._policy_panel)
         self.hide_dead_check.setToolTip("隐藏不可用、受限或需登录的频道")
@@ -1232,16 +1384,14 @@ class LiveHubPage(QWidget):
         self._policy_toggle_btn.setIconSize(QSize(13, 13))
         self._policy_toggle_btn.setToolTip("展开或收起播放策略")
         self._policy_toggle_btn.toggled.connect(self._toggle_policy_panel)
-        play_row.addWidget(self._policy_toggle_btn)
-        play_row.addStretch(1)
-        self.play_btn = self._button("播放", primary=True, parent=epg_page)
-        self.play_btn.setMinimumHeight(30)
-        self.play_btn.clicked.connect(self.play_selected)
-        play_row.addWidget(self.play_btn)
-        self.stop_btn = self._button("停止", parent=epg_page)
-        self.stop_btn.setMinimumHeight(30)
-        self.stop_btn.clicked.connect(self.stop_playback)
-        play_row.addWidget(self.stop_btn)
+        play_row.addWidget(self._policy_toggle_btn, 0)
+        self._left_strategy_summary_lbl = QLabel("自动换台 · 直连", epg_page)
+        self._left_strategy_summary_lbl.setObjectName("studioLiveStrategySummary")
+        self._left_strategy_summary_lbl.setProperty("role", "muted")
+        self._left_strategy_summary_lbl.setWordWrap(True)
+        self._left_strategy_summary_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._left_strategy_summary_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        play_row.addWidget(self._left_strategy_summary_lbl, 1)
         epg_lay.addLayout(play_row)
         self._side_stack.addWidget(epg_page)
 
@@ -1361,14 +1511,16 @@ class LiveHubPage(QWidget):
         ao_lay.addStretch(1)
         self.stage.addWidget(self._audio_only_card)
         self.stage.installEventFilter(self)
+        self.placeholder.installEventFilter(self)
+        self._audio_only_card.installEventFilter(self)
         player_layout.addWidget(self.stage, 1)
 
-        # Native Right-Stage Playback Control Bar (Play/Pause, Volume, Mute, Route Switch Pill, PiP, Fullscreen)
+        # Native Right-Stage Playback Control Bar (Play/Pause, Volume, Mute, Recall Pill, Route Pill, PiP, Fullscreen)
         self.stage_ctrl_bar = QFrame(player_panel)
         self.stage_ctrl_bar.setObjectName("studioLiveStageCtrlBar")
         scb_lay = QHBoxLayout(self.stage_ctrl_bar)
-        scb_lay.setContentsMargins(10, 6, 10, 6)
-        scb_lay.setSpacing(8)
+        scb_lay.setContentsMargins(8, 6, 8, 6)
+        scb_lay.setSpacing(6)
 
         self.stage_play_btn = self._button("播放", primary=True, parent=self.stage_ctrl_bar)
         self.stage_play_btn.setObjectName("studioLiveStagePlayBtn")
@@ -1393,14 +1545,13 @@ class LiveHubPage(QWidget):
         self.stage_mute_btn.clicked.connect(self._on_stage_mute_clicked)
         scb_lay.addWidget(self.stage_mute_btn, 0)
 
-        self.stage_vol_slider = QSlider(Qt.Horizontal, self.stage_ctrl_bar)
+        self.stage_vol_slider = _LiveClickJumpSlider(Qt.Horizontal, self.stage_ctrl_bar, wheel_step=2)
         self.stage_vol_slider.setObjectName("studioLiveStageVolSlider")
         self.stage_vol_slider.setRange(0, 100)
         self.stage_vol_slider.setValue(self._stage_volume)
-        self.stage_vol_slider.setMinimumWidth(72)
+        self.stage_vol_slider.setMinimumWidth(64)
         self.stage_vol_slider.setMaximumWidth(116)
-        self.stage_vol_slider.setCursor(Qt.PointingHandCursor)
-        self.stage_vol_slider.setToolTip("音量调节")
+        self.stage_vol_slider.setToolTip("点击或滚轮调音量")
         self.stage_vol_slider.setAccessibleName("直播音量")
         self.stage_vol_slider.valueChanged.connect(self._on_stage_volume_changed)
         scb_lay.addWidget(self.stage_vol_slider, 0)
@@ -1413,6 +1564,18 @@ class LiveHubPage(QWidget):
         scb_lay.addWidget(self.stage_vol_lbl, 0)
 
         scb_lay.addStretch(1)
+
+        self.stage_recall_btn = self._button("回看", parent=self.stage_ctrl_bar)
+        self.stage_recall_btn.setObjectName("studioLiveStageRecallPill")
+        self.stage_recall_btn.setProperty("pill", True)
+        self.stage_recall_btn.setMinimumHeight(28)
+        self.stage_recall_btn.setIcon(_theme_icon("history", "text", 13, fallback="timer"))
+        self.stage_recall_btn.setIconSize(QSize(13, 13))
+        self.stage_recall_btn.setToolTip("回看上一台 (Backspace)")
+        self.stage_recall_btn.setAccessibleName("回看上一台")
+        self.stage_recall_btn.setEnabled(False)
+        self.stage_recall_btn.clicked.connect(self.recall_previous_channel)
+        scb_lay.addWidget(self.stage_recall_btn, 0)
 
         self.stage_route_btn = self._button("切换线路", parent=self.stage_ctrl_bar)
         self.stage_route_btn.setObjectName("studioLiveStageRoutePill")
@@ -1447,6 +1610,18 @@ class LiveHubPage(QWidget):
         self.stage_fs_btn.clicked.connect(self.toggle_fullscreen)
         scb_lay.addWidget(self.stage_fs_btn, 0)
 
+        for _ctrl_w in (
+            self.stage_ctrl_bar,
+            self.stage_play_btn,
+            self.stage_mute_btn,
+            self.stage_vol_slider,
+            self.stage_recall_btn,
+            self.stage_route_btn,
+            self.stage_pip_btn,
+            self.stage_fs_btn,
+        ):
+            _ctrl_w.installEventFilter(self)
+
         player_layout.addWidget(self.stage_ctrl_bar, 0)
 
         # TV numeric keypad top-level Qt.Tool OSD badge ("008") — floats above native D3D11 surfaces
@@ -1463,6 +1638,46 @@ class LiveHubPage(QWidget):
         self._keypad_osd.setFont(mono_font(22.0))
         self._keypad_osd.setAlignment(Qt.AlignCenter)
         self._keypad_osd.hide()
+
+        # Crisp top-level Qt.Tool stage OSD pill (e.g. "回看上一台：<台名>") — floats above native D3D11 surfaces
+        self._stage_osd = QLabel(self)
+        self._stage_osd.setObjectName("studioLiveStageOsd")
+        self._stage_osd.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        self._stage_osd.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._stage_osd.setAlignment(Qt.AlignCenter)
+        self._stage_osd.setTextFormat(Qt.PlainText)
+        self._stage_osd.hide()
+
+        # Fullscreen top-level Qt.Tool EPG mini-bar (current programme title + mini progress bar)
+        self._fs_epg_bar = QFrame(self)
+        self._fs_epg_bar.setObjectName("studioLiveFsEpgBar")
+        self._fs_epg_bar.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        self._fs_epg_bar.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        fs_epg_lay = QVBoxLayout(self._fs_epg_bar)
+        fs_epg_lay.setContentsMargins(12, 6, 12, 6)
+        fs_epg_lay.setSpacing(4)
+        self._fs_epg_title_lbl = QLabel("", self._fs_epg_bar)
+        self._fs_epg_title_lbl.setObjectName("studioLiveFsEpgTitle")
+        self._fs_epg_title_lbl.setProperty("role", "strong")
+        self._fs_epg_title_lbl.setTextFormat(Qt.PlainText)
+        self._fs_epg_title_lbl.setAlignment(Qt.AlignCenter)
+        fs_epg_lay.addWidget(self._fs_epg_title_lbl)
+        self._fs_epg_progress_bar = _EpgProgressBar(self._fs_epg_bar)
+        self._fs_epg_progress_bar.setMinimumWidth(200)
+        fs_epg_lay.addWidget(self._fs_epg_progress_bar)
+        self._fs_epg_bar.hide()
 
         # Fullscreen top-level Qt.Tool channel drawer — never occluded by D3D11 video surfaces
         self._fs_drawer = QFrame(self)
@@ -1664,6 +1879,10 @@ class LiveHubPage(QWidget):
         panel_layout.addLayout(self.stage_actions)
         player_layout.addWidget(self.stage_panel, 0)
 
+        # Backward-compatible aliases pointing to the single right-stage transport controls
+        self.play_btn = self.stage_play_btn
+        self.stop_btn = self.stop_back_btn
+
         self._splitter = splitter
         splitter.setSizes((380, 820))
         self._sync_region_chips(DEFAULT_LIVE_SOURCE_KEY)
@@ -1680,6 +1899,7 @@ class LiveHubPage(QWidget):
         self.audio_only_check.setChecked(bool(prefs.get("audio_only_mode", False)) if self._auto_probe else False)
         self.audio_only_check.blockSignals(False)
         self._sync_live_proxy_ui()
+        self._update_left_strategy_summary()
         studio_theme.theme_changed.connect(self._refresh_theme_icons)
         self._refresh_theme_icons()
         self._sync_dpi_control_heights()
@@ -1811,6 +2031,28 @@ class LiveHubPage(QWidget):
     def _auto_switched(self, value: bool) -> None:
         self._auto_switch_hops = 1 if value else 0
 
+    @property
+    def _prev_channel(self) -> LiveChannel | None:
+        return self._previous_played_channel
+
+    @_prev_channel.setter
+    def _prev_channel(self, channel: LiveChannel | None) -> None:
+        self._previous_played_channel = channel
+
+    def _update_left_strategy_summary(self, *_args) -> None:
+        lbl = getattr(self, "_left_strategy_summary_lbl", None)
+        if not _qt_valid(lbl):
+            return
+        bits: list[str] = [
+            "自动换台" if (hasattr(self, "auto_failover_check") and self.auto_failover_check.isChecked()) else "手动换台",
+            "代理" if (hasattr(self, "live_proxy_check") and self.live_proxy_check.isChecked()) else "直连",
+        ]
+        if hasattr(self, "audio_only_check") and self.audio_only_check.isChecked():
+            bits.append("仅音频")
+        if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
+            bits.append("隐藏失效")
+        lbl.setText(" · ".join(bits))
+
     def _toggle_policy_panel(self, checked: bool) -> None:
         if hasattr(self, "_policy_panel"):
             self._policy_panel.setVisible(bool(checked) and not self._fullscreen)
@@ -1838,14 +2080,19 @@ class LiveHubPage(QWidget):
             hover_col_sc = studio_theme.token("hover")
             accent_col_sc = studio_theme.token("accent")
             track_col_sc = studio_theme.token("track")
+            disabled_col_sc = studio_theme.token("disabled")
             self.stage_ctrl_bar.setStyleSheet(
                 f"#studioLiveStageCtrlBar {{ background: {card_bg}; border: 1px solid {border_col_sc}; border-radius: 8px; }}"
                 f"#studioLiveStageVolSlider::groove:horizontal {{ height: 4px; background: {track_col_sc}; border-radius: 2px; }}"
                 f"#studioLiveStageVolSlider::sub-page:horizontal {{ height: 4px; background: {accent_col_sc}; border-radius: 2px; }}"
                 f"#studioLiveStageVolSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0px; "
                 f"border-radius: 6px; background: {accent_col_sc}; border: 1px solid {border_strong}; }}"
+                f"#studioLiveStageRecallPill {{ background: {card2}; color: {text_col}; "
+                f"border: 1px solid {border_col_sc}; border-radius: 13px; padding: 3px 8px; font-weight: 500; }}"
+                f"#studioLiveStageRecallPill:hover {{ background: {hover_col_sc}; border-color: {border_strong}; }}"
+                f"#studioLiveStageRecallPill:disabled {{ color: {disabled_col_sc}; }}"
                 f"#studioLiveStageRoutePill {{ background: {card2}; color: {text_col}; "
-                f"border: 1px solid {border_col_sc}; border-radius: 13px; padding: 3px 10px; font-weight: 500; }}"
+                f"border: 1px solid {border_col_sc}; border-radius: 13px; padding: 3px 8px; font-weight: 500; }}"
                 f"#studioLiveStageRoutePill:hover {{ background: {hover_col_sc}; border-color: {border_strong}; }}"
             )
         if hasattr(self, "channel_detail_card"):
@@ -1862,6 +2109,18 @@ class LiveHubPage(QWidget):
                 f"#studioLiveKeypadOsd {{ background: {surface3}; color: {text_col}; "
                 f"border: 1px solid {border_strong}; border-radius: 10px; "
                 f"padding: 6px 16px; font-weight: 700; }}"
+            )
+        if hasattr(self, "_stage_osd"):
+            self._stage_osd.setStyleSheet(
+                f"#studioLiveStageOsd {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"padding: 6px 14px; font-weight: 600; }}"
+            )
+        if hasattr(self, "_fs_epg_bar"):
+            self._fs_epg_bar.setStyleSheet(
+                f"#studioLiveFsEpgBar {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 8px; }}"
+                f"#studioLiveFsEpgTitle {{ color: {text_col}; background: transparent; border: none; font-weight: 600; }}"
             )
         if hasattr(self, "_fs_drawer"):
             self._fs_drawer.setStyleSheet(
@@ -1980,6 +2239,8 @@ class LiveHubPage(QWidget):
         self._apply_stage_theme_styles()
         if hasattr(self, "epg_progress_bar"):
             self.epg_progress_bar.update()
+        if hasattr(self, "_fs_epg_progress_bar") and _qt_valid(self._fs_epg_progress_bar):
+            self._fs_epg_progress_bar.update()
         for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
             if _qt_valid(lv) and _qt_valid(lv.viewport()):
                 lv.viewport().update()
@@ -2000,14 +2261,13 @@ class LiveHubPage(QWidget):
             ("recent_filter_pill", 28),
             ("favorite_filter_pill", 28),
             ("_policy_toggle_btn", 30),
-            ("play_btn", 30),
-            ("stop_btn", 30),
             ("import_btn", 28),
             ("import_local_btn", 28),
             ("failover_reprobe_btn", 26),
             ("failover_dismiss_btn", 26),
             ("stop_back_btn", 26),
             ("stage_play_btn", 30),
+            ("stage_recall_btn", 28),
             ("stage_route_btn", 28),
             ("stage_pip_btn", 28),
             ("stage_fs_btn", 28),
@@ -2068,7 +2328,12 @@ class LiveHubPage(QWidget):
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
-        if event is not None and event.type() in {
+        if event is None:
+            return
+        etype = event.type()
+        if etype == QEvent.Type.WindowStateChange:
+            self._sync_epg_tick_timer_visibility()
+        elif etype in {
             QEvent.Type.FontChange,
             QEvent.Type.StyleChange,
             QEvent.Type.PaletteChange,
@@ -2080,6 +2345,7 @@ class LiveHubPage(QWidget):
             self._save_prefs({"hide_dead_channels": bool(checked)})
         except (OSError, ValueError, TypeError) as exc:
             _LOG.debug("save hide_dead_channels pref failed: %s", exc)
+        self._update_left_strategy_summary()
         self._apply_filters()
 
     def _current_live_nav_mode(self) -> str:
@@ -2494,11 +2760,63 @@ class LiveHubPage(QWidget):
                 self.source_region_combo.setCurrentIndex(idx)
                 self.source_region_combo.blockSignals(False)
 
+    def _bind_window_state_filter(self) -> None:
+        if self._closed or not _qt_valid(self):
+            return
+        try:
+            win = self.window()
+        except RuntimeError:
+            win = None
+        target = win if (_qt_valid(win) and win is not self) else None
+        prev = self._watched_window
+        if prev is target:
+            return
+        if _qt_valid(prev):
+            try:
+                prev.removeEventFilter(self)
+            except RuntimeError as exc:
+                _LOG.debug("remove window event filter failed: %s", exc)
+        self._watched_window = target
+        if target is not None:
+            try:
+                target.installEventFilter(self)
+            except RuntimeError as exc:
+                _LOG.debug("install window event filter failed: %s", exc)
+
+    def _is_window_minimized(self) -> bool:
+        if not _qt_valid(self):
+            return True
+        if self.isMinimized() or bool(self.windowState() & Qt.WindowMinimized):
+            return True
+        try:
+            win = self.window()
+        except RuntimeError:
+            return False
+        if _qt_valid(win) and win is not self:
+            try:
+                if win.isMinimized() or bool(win.windowState() & Qt.WindowMinimized):
+                    return True
+            except RuntimeError:
+                return False
+        return False
+
+    def _sync_epg_tick_timer_visibility(self) -> None:
+        if self._closed or self._page_hidden or not self.isVisible() or self._is_window_minimized():
+            if _qt_valid(self._epg_tick_timer):
+                self._epg_tick_timer.stop()
+            if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar):
+                self._fs_epg_bar.hide()
+            return
+        if _qt_valid(self._epg_tick_timer) and not self._epg_tick_timer.isActive():
+            self._epg_tick_timer.start()
+        self._on_epg_tick()
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if self._closed:
             return
         self._page_hidden = False
+        self._bind_window_state_filter()
         self._resume_epg_reminders_on_show()
         if self._has_active_recorders():
             if not self._rec_monitor_timer.isActive():
@@ -2520,6 +2838,12 @@ class LiveHubPage(QWidget):
         if self._epg_refresh_pending_on_show and self._channels:
             self._epg_refresh_pending_on_show = False
             self._epg_refresh_timer.start()
+        if not self._is_window_minimized():
+            if not self._epg_tick_timer.isActive():
+                self._epg_tick_timer.start()
+            self._on_epg_tick()
+        else:
+            self._epg_tick_timer.stop()
         if self._auto_probe:
             if not self._bg_health_timer.isActive():
                 self._bg_health_timer.start()
@@ -3988,9 +4312,9 @@ class LiveHubPage(QWidget):
                 logo_url = ""
                 logo_bytes = None
             else:
-                snap = epg_service.get_snapshot(channel)
+                snap = self._get_epg_snapshot(channel, now_ts=now_ts)
                 epg_now = snap.now_playing.title if snap.now_playing is not None else ""
-                epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+                epg_progress = snap.now_playing.progress_at(now_ts) if snap.now_playing is not None else -1.0
                 epg_start_ts = snap.now_playing.start_ts if snap.now_playing is not None else 0.0
                 epg_stop_ts = snap.now_playing.stop_ts if snap.now_playing is not None else 0.0
                 logo_url = str(snap.logo_url or "")
@@ -4166,6 +4490,16 @@ class LiveHubPage(QWidget):
                 self.stage_vol_slider.blockSignals(False)
         if hasattr(self, "stage_vol_lbl") and _qt_valid(self.stage_vol_lbl):
             self.stage_vol_lbl.setText(f"{max(0, min(100, int(self._stage_volume)))}%")
+        if hasattr(self, "stage_recall_btn") and _qt_valid(self.stage_recall_btn):
+            prev = self._previous_played_channel
+            can_recall = bool(
+                prev is not None
+                and (self._current_channel is None or prev.key != self._current_channel.key)
+            )
+            self.stage_recall_btn.setEnabled(can_recall)
+            self.stage_recall_btn.setIcon(
+                _theme_icon("history", "text" if can_recall else "disabled", 13, fallback="timer")
+            )
         if hasattr(self, "stage_route_btn") and _qt_valid(self.stage_route_btn):
             cur = self._current_channel
             if cur is not None and cur.source_type in {"hls", "stream"}:
@@ -4374,6 +4708,30 @@ class LiveHubPage(QWidget):
         self.set_fullscreen_mode(target)
         self.fullscreen_requested.emit(target)
 
+    def _install_player_key_filters(self, player) -> None:
+        if not _qt_valid(player):
+            return
+        targets = [player]
+        for attr in (
+            "_video_widget",
+            "_stage_stack",
+            "_top_bar",
+            "_ctrl_bar",
+            "_radio_stage_card",
+            "_placeholder",
+        ):
+            sub = getattr(player, attr, None)
+            if _qt_valid(sub):
+                targets.append(sub)
+        for widget in targets:
+            if getattr(widget, "_e15_key_filtered", False):
+                continue
+            try:
+                widget.installEventFilter(self)
+                widget._e15_key_filtered = True
+            except (RuntimeError, AttributeError) as exc:
+                _LOG.debug("install player key filter failed: %s", exc)
+
     def _connect_player(self) -> None:
         for name, slot in (
             ("live_playback_failed", self._on_live_playback_failed),
@@ -4395,7 +4753,7 @@ class LiveHubPage(QWidget):
             if signal is not None:
                 signal.connect(slot)
         if _qt_valid(self._player):
-            self._player.installEventFilter(self)
+            self._install_player_key_filters(self._player)
             p_slider = getattr(self._player, "vol_slider", None)
             if _qt_valid(p_slider):
                 self._syncing_stage_audio = True
@@ -4589,10 +4947,7 @@ class LiveHubPage(QWidget):
     def _hook_player_media_state(self) -> None:
         if getattr(self, "_closed", False) or not _qt_valid(self._player):
             return
-        vw = getattr(self._player, "_video_widget", None)
-        if _qt_valid(vw) and not getattr(vw, "_d08_vw_filtered", False):
-            vw._d08_vw_filtered = True
-            vw.installEventFilter(self)
+        self._install_player_key_filters(self._player)
         mp = getattr(self._player, "_mp", None)
         if _qt_valid(mp) and mp is not self._hooked_error_mp and hasattr(mp, "errorOccurred"):
             if getattr(self._player, "_d08_error_hooked", False):
@@ -4663,6 +5018,7 @@ class LiveHubPage(QWidget):
         except (OSError, ValueError, TypeError) as exc:
             _LOG.debug("save use_live_proxy pref failed: %s", exc)
         self._sync_live_proxy_ui()
+        self._update_left_strategy_summary()
         if _qt_valid(self._player) and hasattr(self._player, "set_live_proxy"):
             self._player.set_live_proxy(self._live_proxy_url())
         if self._channels and not self._closed:
@@ -4674,6 +5030,7 @@ class LiveHubPage(QWidget):
                 self._save_prefs({"audio_only_mode": bool(checked)})
             except (OSError, ValueError, TypeError) as exc:
                 _LOG.debug("save audio_only_mode pref failed: %s", exc)
+        self._update_left_strategy_summary()
         self._sync_audio_only_surface()
         if checked:
             self._set_status("已隐藏画面，继续播放声音")
@@ -4688,7 +5045,7 @@ class LiveHubPage(QWidget):
         if channel is not None and channel.source_type in {"hls", "stream"} and self._player is not None:
             if audio_only:
                 self._audio_only_title.setText(f"正在收听 · {channel.name}")
-                snap = self.epg_service.get_snapshot(channel)
+                snap = self._get_epg_snapshot(channel)
                 sub = snap.now_detail_text if snap.now_playing is not None else channel.notes
                 self._audio_only_sub.setText(sub)
                 self._audio_only_sub.setVisible(bool(sub))
@@ -4762,8 +5119,33 @@ class LiveHubPage(QWidget):
             return
         self._play_channel(channel, reset_auto=True)
 
+    def _canonical_history_channel(self, channel: LiveChannel | None) -> LiveChannel | None:
+        if channel is None:
+            return None
+        orig = self._resolved_source_originals.get(channel.key, channel)
+        anchor = self._failover_anchor_channel
+        if (
+            anchor is not None
+            and orig.key != anchor.key
+            and orig not in self._channels
+            and anchor in self._channels
+        ):
+            return anchor
+        return orig
+
+    def _record_previous_channel_transition(
+        self,
+        previous_active: LiveChannel | None,
+        next_channel: LiveChannel | None,
+    ) -> None:
+        prev = self._canonical_history_channel(previous_active)
+        nxt = self._canonical_history_channel(next_channel)
+        if prev is not None and nxt is not None and prev.key != nxt.key:
+            self._previous_played_channel = prev
+
     def _play_youtube_live_channel(self, channel: LiveChannel, *, use_cache: bool = True) -> None:
         """Resolve YouTube webcam/TV live URLs to native HLS in background (100% pure-native)."""
+        self._record_previous_channel_transition(self._current_channel, channel)
         self.stop_playback(keep_fullscreen=True, _switching=True)
         seq = self._play_request_seq
         cancel_ev = threading.Event()
@@ -5080,8 +5462,8 @@ class LiveHubPage(QWidget):
             except (OSError, ValueError, TypeError) as exc:
                 _LOG.debug("save last_channel_key pref failed: %s", exc)
         previous_active = self._current_channel
-        if previous_active is not None and previous_active.key != channel.key and reset_auto:
-            self._previous_played_channel = previous_active
+        if reset_auto:
+            self._record_previous_channel_transition(previous_active, channel)
         preserve_notice = self._in_auto_failover_switch
         self.stop_playback(keep_fullscreen=True, _switching=True)
         self._current_channel = channel
@@ -5780,15 +6162,56 @@ class LiveHubPage(QWidget):
         if target is not None:
             self.play_channel(target)
 
+    def _place_stage_osd(self) -> None:
+        if not hasattr(self, "_stage_osd") or not _qt_valid(self._stage_osd):
+            return
+        self._stage_osd.adjustSize()
+        w = max(140, self._stage_osd.width())
+        h = max(34, self._stage_osd.height())
+        local_x = max(12, (self.stage.width() - w) // 2)
+        local_y = 54 if self._fullscreen else 18
+        if self._fullscreen and hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+            bar_bottom = self.stage.mapFromGlobal(
+                QPoint(self._fs_epg_bar.x(), self._fs_epg_bar.y() + self._fs_epg_bar.height())
+            ).y()
+            local_y = max(local_y, bar_bottom + 8)
+        gpos = self.stage.mapToGlobal(QPoint(local_x, local_y))
+        self._stage_osd.setGeometry(gpos.x(), gpos.y(), w, h)
+
+    def _hide_stage_osd(self, gen: int | None = None) -> None:
+        if gen is not None and gen != self._stage_osd_gen:
+            return
+        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd):
+            self._stage_osd.hide()
+
+    def _show_stage_osd(self, text: str, *, duration_ms: int = 1800) -> None:
+        clean = self._safe_text(text, limit=120)
+        if not clean or self._closed:
+            return
+        self._last_stage_osd_text = clean
+        self._stage_osd_gen += 1
+        gen = self._stage_osd_gen
+        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd):
+            self._stage_osd.setText(clean)
+            if not self._page_hidden and self.isVisible() and not self._is_window_minimized():
+                self._place_stage_osd()
+                self._stage_osd.show()
+                self._stage_osd.raise_()
+                if duration_ms > 0:
+                    QTimer.singleShot(duration_ms, self, lambda g=gen: self._hide_stage_osd(g))
+
     def recall_previous_channel(self) -> bool:
         """Ping-pong recall between the current channel and _previous_played_channel ('回看上一台')."""
         prev = self._previous_played_channel
         if prev is None or (self._current_channel is not None and prev.key == self._current_channel.key):
             self._set_status("暂无可回看的上一台记录。")
             return False
-        self._set_status(f"回看上一台 · 「{prev.name}」")
+        osd_text = f"回看上一台：{prev.name}"
         self.play_channel(prev)
         self.scroll_to_current_channel()
+        self._set_status(osd_text)
+        self._show_stage_osd(osd_text, duration_ms=1800)
+        self._sync_stage_control_bar()
         return True
 
     def jump_to_channel_number(self, number: int) -> bool:
@@ -5864,19 +6287,24 @@ class LiveHubPage(QWidget):
         return self.stage.currentWidget() is not self.placeholder
 
     def event(self, ev) -> bool:  # noqa: N802
-        if (
-            ev is not None
-            and ev.type() == QEvent.ShortcutOverride
-            and ev.key() == Qt.Key_Escape
-            and not (ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
-            and (
-                (hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible())
-                or bool(self._keypad_buffer)
-                or self._can_escape_stop_playback()
-            )
-        ):
-            ev.accept()
-            return True
+        if ev is not None and ev.type() == QEvent.ShortcutOverride:
+            mods = ev.modifiers()
+            if not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+                key = ev.key()
+                if key == Qt.Key_Escape and (
+                    (hasattr(self, "_fs_drawer") and _qt_valid(self._fs_drawer) and self._fs_drawer.isVisible())
+                    or bool(self._keypad_buffer)
+                    or self._can_escape_stop_playback()
+                ):
+                    ev.accept()
+                    return True
+                if (
+                    key == Qt.Key_Backspace
+                    and not self._is_text_input_focused()
+                    and (bool(self._keypad_buffer) or self._previous_played_channel is not None)
+                ):
+                    ev.accept()
+                    return True
         return super().event(ev)
 
     def _handle_keypad_key(self, event, *, allow_channel_nav: bool = True) -> bool:
@@ -5953,6 +6381,9 @@ class LiveHubPage(QWidget):
                         self._keypad_osd.hide()
                 event.accept()
                 return True
+            if event.isAutoRepeat():
+                event.accept()
+                return True
             if self._previous_played_channel is not None:
                 self.recall_previous_channel()
                 event.accept()
@@ -5982,11 +6413,50 @@ class LiveHubPage(QWidget):
         if event is None or self._closed:
             return super().eventFilter(watched, event)
         etype = event.type()
+        if watched is self._watched_window:
+            if etype == QEvent.Type.WindowStateChange:
+                self._sync_epg_tick_timer_visibility()
+            return super().eventFilter(watched, event)
+
         fs_drawer = getattr(self, "_fs_drawer", None)
         fs_search = getattr(self, "_fs_search_edit", None)
         fs_list = getattr(self, "_fs_channel_list", None)
         player = self._player
         player_vw = getattr(player, "_video_widget", None) if _qt_valid(player) else None
+        player_top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
+        player_stage_widgets = tuple(
+            w
+            for w in (
+                player,
+                player_vw,
+                getattr(player, "_stage_stack", None) if _qt_valid(player) else None,
+                player_top_bar,
+                getattr(player, "_ctrl_bar", None) if _qt_valid(player) else None,
+                getattr(player, "_radio_stage_card", None) if _qt_valid(player) else None,
+                getattr(player, "_placeholder", None) if _qt_valid(player) else None,
+            )
+            if _qt_valid(w)
+        )
+        local_stage_widgets = tuple(
+            w
+            for w in (
+                getattr(self, "stage", None),
+                getattr(self, "placeholder", None),
+                getattr(self, "_audio_only_card", None),
+                getattr(self, "stage_ctrl_bar", None),
+                getattr(self, "stage_play_btn", None),
+                getattr(self, "stage_mute_btn", None),
+                getattr(self, "stage_vol_slider", None),
+                getattr(self, "stage_recall_btn", None),
+                getattr(self, "stage_route_btn", None),
+                getattr(self, "stage_pip_btn", None),
+                getattr(self, "stage_fs_btn", None),
+            )
+            if _qt_valid(w)
+        )
+
+        if watched is player_top_bar and etype in (QEvent.Show, QEvent.Hide, QEvent.Resize, QEvent.Move):
+            self._sync_fs_epg_bar_visibility()
 
         if watched is getattr(self, "stage", None):
             if etype in (QEvent.Resize, QEvent.Move):
@@ -5994,20 +6464,40 @@ class LiveHubPage(QWidget):
                     self._place_fs_drawer()
                 if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
                     self._place_keypad_osd()
+                if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
+                    self._place_stage_osd()
+                if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+                    self._place_fs_epg_bar()
             elif etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
                 return True
-        elif watched is player or (player_vw is not None and watched is player_vw):
+
+        if watched in player_stage_widgets or watched in local_stage_widgets:
             if etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
                 return True
-            if etype == QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
-                if _qt_valid(fs_drawer) and fs_drawer.isVisible():
-                    event.accept()
-                    return True
-            if etype == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-                if _qt_valid(fs_drawer) and fs_drawer.isVisible():
+            if etype == QEvent.ShortcutOverride:
+                mods = event.modifiers()
+                if not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+                    if event.key() == Qt.Key_Escape and _qt_valid(fs_drawer) and fs_drawer.isVisible():
+                        event.accept()
+                        return True
+                    if (
+                        event.key() == Qt.Key_Backspace
+                        and not self._is_text_input_focused()
+                        and (bool(self._keypad_buffer) or self._previous_played_channel is not None)
+                    ):
+                        event.accept()
+                        return True
+            if etype == QEvent.KeyPress:
+                key = event.key()
+                if key == Qt.Key_Escape and _qt_valid(fs_drawer) and fs_drawer.isVisible():
                     fs_drawer.hide()
                     event.accept()
                     return True
+                if key == Qt.Key_Backspace and not (
+                    event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+                ):
+                    if self._handle_keypad_key(event):
+                        return True
         elif watched in (fs_drawer, fs_search, fs_list):
             if etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
                 return True
@@ -6053,7 +6543,7 @@ class LiveHubPage(QWidget):
         if target is None:
             self._set_status("选择频道后预约下一档节目。")
             return
-        snap = self.epg_service.get_snapshot(target)
+        snap = self._get_epg_snapshot(target)
         if snap.next_playing is None:
             self._set_status(f"「{target.name}」暂无后续节目单，无法预约。")
             return
@@ -6686,6 +7176,10 @@ class LiveHubPage(QWidget):
             self._place_fs_drawer()
         if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
             self._place_keypad_osd()
+        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
+            self._place_stage_osd()
+        if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+            self._place_fs_epg_bar()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -6693,6 +7187,10 @@ class LiveHubPage(QWidget):
             self._place_fs_drawer()
         if hasattr(self, "_keypad_osd") and _qt_valid(self._keypad_osd) and self._keypad_osd.isVisible():
             self._place_keypad_osd()
+        if hasattr(self, "_stage_osd") and _qt_valid(self._stage_osd) and self._stage_osd.isVisible():
+            self._place_stage_osd()
+        if hasattr(self, "_fs_epg_bar") and _qt_valid(self._fs_epg_bar) and self._fs_epg_bar.isVisible():
+            self._place_fs_epg_bar()
 
     def show_channel_list(self) -> None:
         if self._fullscreen:
@@ -6883,7 +7381,14 @@ class LiveHubPage(QWidget):
             or getattr(self.channel_list, "_programmatic_scroll", False)
         ):
             return
-        self._viewport_probe_timer.start()
+        self._viewport_probe_gen += 1
+        gen = self._viewport_probe_gen
+        QTimer.singleShot(250, self, lambda g=gen: self._on_viewport_probe_due(g))
+
+    def _on_viewport_probe_due(self, gen: int) -> None:
+        if gen != self._viewport_probe_gen or self._closed or self._page_hidden:
+            return
+        self._probe_viewport_unknowns()
 
     def _probe_viewport_unknowns(self) -> None:
         if (
@@ -7353,9 +7858,105 @@ class LiveHubPage(QWidget):
         self._sync_stage_control_bar()
         self._update_epg_and_detail_cards()
 
-    def _update_epg_and_detail_cards(self) -> None:
+    def _get_epg_snapshot(self, channel: LiveChannel, *, now_ts: float | None = None):
+        ts = self._now() if now_ts is None else float(now_ts)
+        try:
+            return self.epg_service.get_snapshot(channel, now_ts=ts)
+        except TypeError:
+            return self.epg_service.get_snapshot(channel)
+
+    @staticmethod
+    def _format_epg_remaining(remaining_sec: float) -> str:
+        rem = float(remaining_sec or 0.0)
+        if rem <= 0.0:
+            return ""
+        rem_min = max(1, int(math.ceil(rem / 60.0)))
+        return f"剩余 {rem_min} 分钟"
+
+    def _place_fs_epg_bar(self) -> None:
+        bar = getattr(self, "_fs_epg_bar", None)
+        if not _qt_valid(bar):
+            return
+        bar.adjustSize()
+        stage_w = max(240, self.stage.width())
+        max_w = max(220, min(520, stage_w - 48))
+        w = min(max_w, max(220, bar.sizeHint().width()))
+        h = max(34, bar.sizeHint().height())
+        local_x = max(12, (stage_w - w) // 2)
+        top_offset = 10
+        player = self._player
+        top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
+        if _qt_valid(top_bar) and top_bar.isVisible():
+            top_offset = max(10, top_bar.height() + 6)
+        gpos = self.stage.mapToGlobal(QPoint(local_x, top_offset))
+        bar.setGeometry(gpos.x(), gpos.y(), w, h)
+
+    def _sync_fs_epg_bar_visibility(self) -> None:
+        bar = getattr(self, "_fs_epg_bar", None)
+        if not _qt_valid(bar):
+            return
+        if (
+            self._closed
+            or self._page_hidden
+            or not self.isVisible()
+            or self._is_window_minimized()
+            or not self._fullscreen
+            or not self._fs_epg_has_content
+        ):
+            bar.hide()
+            return
+        player = self._player
+        top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
+        if _qt_valid(top_bar) and not top_bar.isVisible():
+            bar.hide()
+            return
+        self._place_fs_epg_bar()
+        bar.show()
+        bar.raise_()
+
+    def _update_fullscreen_epg_bar(
+        self,
+        target: LiveChannel | None,
+        snap,
+        *,
+        now_ts: float,
+    ) -> None:
+        bar = getattr(self, "_fs_epg_bar", None)
+        if not _qt_valid(bar):
+            return
+        now_prog = snap.now_playing if snap is not None else None
+        if target is None or now_prog is None:
+            self._fs_epg_has_content = False
+            self._fs_epg_title_lbl.setText("")
+            self._fs_epg_progress_bar.set_progress(-1.0)
+            bar.hide()
+            return
+        rem_txt = self._format_epg_remaining(float(now_prog.stop_ts) - now_ts)
+        title_txt = f"{now_prog.title} · {rem_txt}" if rem_txt else now_prog.title
+        self._fs_epg_title_lbl.setText(title_txt)
+        self._fs_epg_progress_bar.set_progress(now_prog.progress_at(now_ts))
+        self._fs_epg_has_content = True
+        self._sync_fs_epg_bar_visibility()
+
+    def _on_epg_tick(self) -> None:
+        """Visible-only 15s EPG ticker: refreshes remaining minutes, programme rollovers & fullscreen EPG bar."""
+        if self._closed or self._page_hidden or not self.isVisible() or self._is_window_minimized():
+            if _qt_valid(self._epg_tick_timer):
+                self._epg_tick_timer.stop()
+            return
+        now_ts = self._now()
+        self._update_epg_and_detail_cards(now_ts=now_ts)
+        model = getattr(self, "_channel_model", None)
+        if model is not None and hasattr(model, "update_epg_rows") and self._visible_channels:
+            model.update_epg_rows(self._get_epg_snapshot, now_ts)
+            for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+                if _qt_valid(lv) and lv.isVisible() and _qt_valid(lv.viewport()):
+                    lv.viewport().update()
+
+    def _update_epg_and_detail_cards(self, *, now_ts: float | None = None) -> None:
         if not hasattr(self, "epg_now_lbl"):
             return
+        cur_ts = self._now() if now_ts is None else float(now_ts)
         target = self._current_channel
         if target is None:
             focused = self._focused_channel
@@ -7374,6 +7975,7 @@ class LiveHubPage(QWidget):
             self.detail_bitrate_lbl.setText("码率：--")
             self.detail_latency_lbl.setText("延迟：--")
             self.detail_route_lbl.setText("线路：--")
+            self._update_fullscreen_epg_bar(None, None, now_ts=cur_ts)
             return
         is_non_tv = self._is_radio_channel(target) or str(target.key or "").startswith("fl-webcams-")
         if is_non_tv:
@@ -7386,11 +7988,18 @@ class LiveHubPage(QWidget):
             if hasattr(self, "epg_remind_btn"):
                 self.epg_remind_btn.setEnabled(False)
                 self.epg_remind_btn.setText("预约提醒 / 录制")
+            self._update_fullscreen_epg_bar(target, None, now_ts=cur_ts)
         else:
-            snap = self.epg_service.get_snapshot(target)
-            self.epg_now_lbl.setText(f"正在播出 · {snap.now_detail_text}")
-            prog = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
-            self.epg_progress_bar.set_progress(prog)
+            snap = self._get_epg_snapshot(target, now_ts=cur_ts)
+            if snap.now_playing is not None:
+                prog = snap.now_playing.progress_at(cur_ts)
+                rem_txt = self._format_epg_remaining(float(snap.now_playing.stop_ts) - cur_ts)
+                now_detail = f"{snap.now_detail_text} · {rem_txt}" if rem_txt else snap.now_detail_text
+                self.epg_now_lbl.setText(f"正在播出 · {now_detail}")
+                self.epg_progress_bar.set_progress(prog)
+            else:
+                self.epg_now_lbl.setText(f"正在播出 · {NO_EPG_TEXT}")
+                self.epg_progress_bar.set_progress(-1.0)
             self.epg_next_lbl.setText(f"接下来 · {snap.next_detail_text}")
             if hasattr(self, "epg_remind_btn"):
                 if snap.next_playing is not None:
@@ -7401,6 +8010,7 @@ class LiveHubPage(QWidget):
                 else:
                     self.epg_remind_btn.setEnabled(False)
                     self.epg_remind_btn.setText("预约提醒 / 录制")
+            self._update_fullscreen_epg_bar(target, snap, now_ts=cur_ts)
 
         rec = self._active_health(target)
         # Resolution + codec (strictly clean resolution & codec, never prefetch % or throughput)
@@ -7463,7 +8073,6 @@ class LiveHubPage(QWidget):
             self.source_region_combo, self.search_edit, self.country_combo, self.category_combo, self.availability_combo,
             self._quick_filter_bar, self.recent_filter_pill, self.favorite_filter_pill,
             self.auto_failover_check, self.hide_dead_check, self.live_proxy_check, self.audio_only_check,
-            self.play_btn, self.stop_btn,
         ):
             if _qt_valid(widget):
                 widget.setVisible(not active)
@@ -7495,6 +8104,8 @@ class LiveHubPage(QWidget):
                 top_back.setVisible(active)
         if active and player is not None:
             self.stage.setCurrentWidget(player)
+        self._update_epg_and_detail_cards()
+        self._sync_fs_epg_bar_visibility()
 
     def _on_player_fullscreen_toggled(self, active: bool) -> None:
         if not active:
@@ -7631,7 +8242,7 @@ class LiveHubPage(QWidget):
                 QToolTip.hideText()
             except RuntimeError as exc:
                 _LOG.debug("hide tooltip failed: %s", exc)
-        for attr in ("_keypad_osd", "_fs_drawer", "failover_banner"):
+        for attr in ("_keypad_osd", "_stage_osd", "_fs_epg_bar", "_fs_drawer", "failover_banner"):
             ov = getattr(self, attr, None)
             if _qt_valid(ov):
                 try:
@@ -7661,7 +8272,7 @@ class LiveHubPage(QWidget):
             self._probe_timer,
             self._hover_prewarm_timer,
             self._bg_health_timer,
-            self._viewport_probe_timer,
+            self._epg_tick_timer,
             self._seed_load_timer,
             self._keypad_timer,
             self._rec_monitor_timer,
@@ -7728,6 +8339,8 @@ class LiveHubPage(QWidget):
             self._resume_watchdog_on_show = False
         self._keypad_buffer = ""
         self._hover_prewarm_target = None
+        self._viewport_probe_gen += 1
+        self._stage_osd_gen += 1
         self._stop_all_ui_timers()
         self._cancel_load()
         if not has_pip:
@@ -7746,9 +8359,17 @@ class LiveHubPage(QWidget):
         self._epg_refresh_pending_on_show = False
         self._resume_watchdog_on_show = False
         self._unhook_player_media_state()
+        if _qt_valid(self._watched_window):
+            try:
+                self._watched_window.removeEventFilter(self)
+            except RuntimeError as exc:
+                _LOG.debug("remove window event filter on shutdown failed: %s", exc)
+        self._watched_window = None
         release_media_focus("live")
         self._keypad_buffer = ""
         self._hover_prewarm_target = None
+        self._viewport_probe_gen += 1
+        self._stage_osd_gen += 1
         self._stop_all_ui_timers()
         self._stop_scheduled_recorders()
         if hasattr(self, "loading_pulse_bar"):
