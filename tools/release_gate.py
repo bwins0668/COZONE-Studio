@@ -39,6 +39,7 @@ MACOS_MANIFEST_NAME = "SHA256SUMS-macos.txt"
 PACK_MANIFEST_NAME = "SHA256SUMS.txt"
 DELIVERY_RECEIPT_NAME = "交付回执.json"
 V140_MAX_SETUP_MB = 495.0
+V150_MAX_SETUP_MB = 495.0
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _INIT_VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
@@ -664,6 +665,15 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         ):
             if prev_130 in text:
                 raise ReleaseGateError(f"外测说明仍残留旧版 1.3.0 检查要求: {prev_130}")
+    if _version_tuple(ver) >= (1, 5, 0):
+        for prev_140 in (
+            "确认当前显示的版本号为 `1.4.0`",
+            '输出 JSON 中版本为 `"1.4.0"`',
+            "版本号（`1.4.0`）",
+            "COZONE-Setup-win64-v1.4.0.exe",
+        ):
+            if prev_140 in text:
+                raise ReleaseGateError(f"外测说明仍残留旧版 1.4.0 检查要求: {prev_140}")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),
@@ -2357,7 +2367,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0-v1.5.0, 510 for v1.1.5-v1.3.0)",
     )
 
     p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-*.txt via app_updater")
@@ -2370,7 +2380,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0-v1.5.0, 510 for v1.1.5-v1.3.0)",
     )
 
     p_del = sub.add_parser("verify-delivery", help="Verify delivered desktop package, manifest, and shortcut")
@@ -2388,7 +2398,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-setup-mb",
         type=float,
         default=None,
-        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0, 510 for v1.1.5-v1.3.0)",
+        help="Optional maximum allowed size in MiB for Windows Setup EXE (e.g. 495 for v1.4.0-v1.5.0, 510 for v1.1.5-v1.3.0)",
     )
     p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 
