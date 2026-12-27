@@ -113,10 +113,10 @@ def test_p1_p3_p4_p5_p6_studio3_shell_capture_transfers_discover_and_motion(app,
         # P4: Capture Hero progressive disclosure keeps all 37 chips while collapsed cleanly by default
         cap = win.page_capture
         assert isinstance(cap.sub_stack, M.FadeSlideStack)
-        assert len(cap._plat_chips) == len(PF.REGISTRY) >= 36
         assert cap.plats_collapsible.is_expanded is False
         cap.toggle_plats_btn.click()
         _flush(app)
+        assert len(cap._plat_chips) == len(PF.REGISTRY) >= 36
         assert cap.plats_collapsible.is_expanded is True
         assert "收起" in cap.toggle_plats_btn.text()
         cap.toggle_plats_btn.click()

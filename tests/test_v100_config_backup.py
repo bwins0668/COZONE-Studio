@@ -442,14 +442,20 @@ def test_v100_full_capsule_roundtrip_all_sections_and_inspect(tmp_path: Path) ->
         # Raw local audio tracks and folders must NEVER be migrated
         assert mstore2.stats()["total"] == 0
         assert mstore2.list_folders() == []
-        # Custom user playlist restored in music_prefs
-        row = mstore2._conn.execute(
+        # Custom user playlist restored into authoritative user_playlists table (no legacy zombie pref)
+        pls = mstore2.list_playlists()
+        assert len(pls) == 1 and pls[0]["name"] == "Late Night Coding"
+        ptracks = mstore2.get_playlist_tracks(pls[0]["id"])
+        assert len(ptracks) == 1
+        assert "path" not in ptracks[0] and "stream_url" not in ptracks[0]
+        mig_row = mstore2._conn.execute(
+            "SELECT value FROM music_prefs WHERE key = 'user_playlists_table_migrated_v1'"
+        ).fetchone()
+        assert mig_row is not None and mig_row["value"] == "1"
+        legacy_row = mstore2._conn.execute(
             "SELECT value FROM music_prefs WHERE key = 'user_playlists_v1'"
         ).fetchone()
-        assert row is not None
-        upl = json.loads(row["value"])
-        assert len(upl) == 1 and upl[0]["title"] == "Late Night Coding"
-        assert "path" not in upl[0]["tracks"][0] and "stream_url" not in upl[0]["tracks"][0]
+        assert legacy_row is None
     finally:
         mstore2.close()
 

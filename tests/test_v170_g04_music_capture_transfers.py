@@ -610,9 +610,10 @@ def test_capture_page_clipboard_guard_single_pass_async_workers_and_lazy_chips(
             return orig_badge(*args, **kwargs)
 
         monkeypatch.setattr(page, "_update_line_count_badge", _counted_badge)
-        page.link_edit.setPlainText("https://example.org/file1.mkv")
-        page.link_edit.setPlainText("https://example.org/file1.mkv\nhttps://example.org/file2.mkv")
-        assert badge_calls == [], "Keystrokes must not synchronously parse/update badge before 180ms timer"
+        huge_block = "\n".join(f"https://example.org/file_{i}.mkv" for i in range(600))
+        assert len(huge_block) > 16_384
+        page.link_edit.setPlainText(huge_block)
+        assert badge_calls == [], "Huge pastes (>16 KiB) must not synchronously parse/update badge before 180ms timer"
         assert _wait_until(qapp, lambda: len(badge_calls) == 1, timeout_s=2.0)
 
         # 3d. Async FnWorker local duplicate scan off GUI thread
@@ -646,9 +647,10 @@ def test_capture_page_clipboard_guard_single_pass_async_workers_and_lazy_chips(
 
         img = QImage(32, 32, QImage.Format.Format_ARGB32)
         img.fill(QColor(255, 255, 255))
-        page.handle_dropped_image(img)
-        assert _wait_until(qapp, lambda: "qrImgAsync1" in page.link_edit.toPlainText(), timeout_s=3.0)
-        assert qr_img_tids and qr_img_tids[0] != main_tid
+        n_img = page.handle_dropped_image(img)
+        assert n_img == 1
+        assert "qrImgAsync1" in page.link_edit.toPlainText()
+        assert qr_img_tids == [main_tid]
 
         png_path = tmp_path / "qr.png"
         assert img.save(str(png_path), "PNG")

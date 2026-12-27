@@ -28,7 +28,38 @@ from typing import Any, Callable
 import unicodedata
 from urllib.parse import urlsplit
 
-yt_dlp: Any = None
+class _LazyYtDlpProxy:
+    """Zero-startup-cost proxy that imports ``yt_dlp`` only on first attribute access.
+
+    Keeps GUI/module import free of ``yt_dlp`` (~277 ms / ~40 MB) while remaining
+    100% compatible with ``monkeypatch.setattr(module.yt_dlp, "YoutubeDL", ...)``.
+    """
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_mod", None)
+
+    def _load(self) -> Any:
+        mod = object.__getattribute__(self, "_mod")
+        if mod is None:
+            import yt_dlp as _yt_dlp
+
+            mod = _yt_dlp
+            object.__setattr__(self, "_mod", mod)
+        return mod
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Store overrides on the proxy itself so pytest monkeypatch.undo() never
+        # deletes attributes from the real yt_dlp module.
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        object.__delattr__(self, name)
+
+
+yt_dlp: Any = _LazyYtDlpProxy()
 
 from .bilibili_music_provider import (
     BILI_AUDIO_ID_320K,
@@ -628,9 +659,7 @@ def _extract_ytdlp_entries(
     try:
         mod = yt_dlp
         if mod is None:
-            import yt_dlp as _yt_dlp
-
-            mod = _yt_dlp
+            raise RuntimeError("yt_dlp unavailable")
         with mod.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(query, download=False)
     except Exception:

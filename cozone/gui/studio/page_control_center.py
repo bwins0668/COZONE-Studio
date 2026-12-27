@@ -3574,8 +3574,7 @@ class ControlCenterPage(QWidget):
             badge.show()
 
     def _refresh_toolchain_pills(self) -> None:
-        if "_toolchain_flow" not in self.__dict__:
-            return
+        self._ensure_tab_built("health")
         _kernel_txt, checks = self._collect_toolchain_checks(int(getattr(self, "_bridge_port", 0) or 0))
         self._apply_toolchain_checks(checks)
 

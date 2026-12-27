@@ -142,7 +142,9 @@ def test_g01_subprocess_import_audit_zero_eager_engines_or_ytdlp() -> None:
     assert "yt_dlp" not in p5_mods, "vhub_p5_client eagerly imported yt_dlp"
     assert not any(m.startswith("yt_dlp.") for m in p5_mods)
 
-    myf_mods = _subprocess_loaded_modules("import cozone.core.music_ytdlp_fallback as m; assert m.yt_dlp is None")
+    myf_mods = _subprocess_loaded_modules(
+        "import cozone.core.music_ytdlp_fallback as m; assert 'yt_dlp' not in sys.modules; assert type(m.yt_dlp).__name__ == '_LazyYtDlpProxy'"
+    )
     assert "yt_dlp" not in myf_mods, "music_ytdlp_fallback eagerly imported yt_dlp"
     assert not any(m.startswith("yt_dlp.") for m in myf_mods)
 

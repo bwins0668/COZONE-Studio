@@ -790,8 +790,14 @@ def test_d03_control_center_health_kernel_label_matches_four_bt_states(
         for enabled_flag, cap_dict, expected_text, expected_role in four_states:
             bt_policy.override_bt_enabled(enabled_flag)
             monkeypatch.setattr(bt_policy, "bt_capability_status", lambda c=cap_dict, **kw: dict(c))
-            cc.refresh_health_and_updates()
-            _flush(app, 2)
+            cc.refresh_health_and_updates(force=True)
+            import time as _time
+            deadline = _time.perf_counter() + 5.0
+            while _time.perf_counter() < deadline:
+                _flush(app, 2)
+                if cc._health_worker is None and expected_text in cc.kernel_lbl.text():
+                    break
+                _time.sleep(0.01)
             assert expected_text in cc.kernel_lbl.text(), (
                 f"state={cap_dict['state']} expected {expected_text!r} in {cc.kernel_lbl.text()!r}"
             )

@@ -390,6 +390,14 @@ def test_p1_offline_qr_decode_real_qimage_and_png_variants(request, tmp_path):
         assert cap.handle_dropped_image(img1) == 1
         assert payload1 in cap.link_edit.toPlainText()
         cap.handle_dropped_files([str(png_path)])
+        import time as _time
+        from PySide6.QtWidgets import QApplication as _QApp
+        _deadline = _time.perf_counter() + 5.0
+        while _time.perf_counter() < _deadline:
+            _QApp.processEvents()
+            if not cap._qr_workers and payload2 in cap.link_edit.toPlainText():
+                break
+            _time.sleep(0.01)
         assert payload2 in cap.link_edit.toPlainText()
         cap.shutdown()
     finally:

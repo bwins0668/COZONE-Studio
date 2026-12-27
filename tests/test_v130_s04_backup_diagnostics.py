@@ -535,7 +535,13 @@ def test_control_center_dual_theme_layout_legacy_optional_badge_and_wcag_audit(
         cc.resize(1260, 830)
         cc.show()
         cc.select_tab("health")
-        _flush(app, 4)
+        import time as _time
+        h_deadline = _time.perf_counter() + 5.0
+        while _time.perf_counter() < h_deadline:
+            _flush(app, 2)
+            if cc._health_worker is None and "正在" not in cc.subsystem_health_lbl.text():
+                break
+            _time.sleep(0.01)
 
         # Fresh profile displays legacy-optional badge cleanly (never degraded/error)
         badges = [b.text() for b in cc.findChildren(StatusBadge)]

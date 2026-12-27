@@ -408,7 +408,6 @@ class CinemaStore:
                     conn = self._open_raw_connection()
                     self._configure_and_create_schema(conn)
                     self._load_meta_ratings_snapshot_locked(conn)
-                    self._load_history_cache_locked(conn)
                     self._conn = conn
                     self._closed = False
                     _sqlite_base.register_store_conn(conn, "cinema", lock=self._lock)
@@ -525,16 +524,8 @@ class CinemaStore:
             e_parts = ek.split("|", 1) if ek else [""]
             e_base = e_parts[0].strip().lower() if e_parts else ""
             e_year = (extract_year(e_parts[1]) if len(e_parts) == 2 else "") or extract_year(entry.title)
-            bases: list[str] = []
             if e_base:
-                bases.append(e_base)
-            if entry.title:
-                t_key = make_item_key(entry.title, "")
-                t_base = t_key.split("|", 1)[0].strip().lower() or normalize_cinema_title(entry.title)
-                if t_base and t_base not in bases:
-                    bases.append(t_base)
-            for b in bases:
-                by_base.setdefault(b, []).append((e_year, entry))
+                by_base.setdefault(e_base, []).append((e_year, entry))
         self._history_cache = entries
         self._history_cache_limit = limit
         self._history_cache_complete = complete
@@ -664,10 +655,7 @@ class CinemaStore:
             committed = True
         finally:
             with self._lock:
-                if committed and not self._closed:
-                    self._apply_progress_batch_to_cache_locked(batch)
-                else:
-                    self._invalidate_history_cache_locked()
+                self._invalidate_history_cache_locked()
         self._invalidate_peer_caches(history=True)
 
     def _cancel_pending_writes(
@@ -1029,11 +1017,6 @@ class CinemaStore:
             return None
 
         candidates = by_base.get(want_base)
-        if not candidates and title:
-            t_key = make_item_key(title, "")
-            t_base = t_key.split("|", 1)[0].strip().lower() or normalize_cinema_title(title)
-            if t_base and t_base != want_base:
-                candidates = by_base.get(t_base)
         if not candidates:
             return None
 
@@ -1055,15 +1038,26 @@ class CinemaStore:
                 self._history_cache_complete or lim <= self._history_cache_limit
             ):
                 return list(cached[:lim])
-
-        def _op(conn: sqlite3.Connection) -> list[WatchHistoryEntry]:
-            if self._history_cache is None or not self._history_cache_complete:
-                entries = self._load_history_cache_locked(conn)
-            else:
-                entries = self._history_cache
-            return list(entries[:lim])
-
-        return self._run_locked(_op)
+            gen = self._history_gen
+        fetch_lim = max(lim, _HISTORY_CACHE_MIN_FETCH)
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT ?",
+                (fetch_lim,),
+            )
+        )
+        entries = tuple(WatchHistoryEntry(**dict(r)) for r in rows)
+        with self._lock:
+            if self._history_gen == gen and not self._closed:
+                complete = len(entries) < fetch_lim
+                if complete:
+                    self._set_history_cache_locked(entries, complete=True, limit=fetch_lim)
+                else:
+                    self._history_cache = entries
+                    self._history_cache_limit = fetch_lim
+                    self._history_cache_complete = False
+        return list(entries[:lim])
 
     def delete_history(self, item_key: str) -> None:
         if self._pending_writes or self._writer_in_flight:

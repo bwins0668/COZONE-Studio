@@ -200,6 +200,7 @@ def test_omnibar_intent_popover_and_capture_admission(app, tmp_path):
 
         # 3. Capture page platforms + multi-link submit
         w.switch_page("capture")
+        w.page_capture._ensure_platform_chips_built()
         assert len(w.page_capture._plat_chips) == len(PF.REGISTRY) >= 36
         w.page_capture.link_edit.setPlainText("https://www.bilibili.com/video/BV1GJ411x7h7\nhttps://www.instagram.com/nasa/")
         w.page_capture._refresh_analysis()

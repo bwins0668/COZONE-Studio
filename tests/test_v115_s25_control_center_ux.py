@@ -320,7 +320,12 @@ def test_s25_temp_cache_slimmer_overview_and_safe_cleanup_protects_all_user_data
         cc.resize(1280, 820)
         cc.select_tab("health")
         cc.show()
-        _flush(app, 4)
+        w_deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < w_deadline:
+            _flush(app, 2)
+            if cc._health_worker is None and cc.temp_cache_size_lbl.text() != "0.00 MB":
+                break
+            time.sleep(0.01)
 
         # Storage overview row shows footprint in MB and safe 1-click CTA
         assert cc.temp_cache_row.isVisible() is True

@@ -1972,6 +1972,8 @@ class CapturePage(QWidget):
                 self._pending_smart_mode = ""
                 self._smart_paste_raw_backup = ""
                 self.smart_paste_bar.hide()
+        if len(self.link_edit.toPlainText()) <= 16_384:
+            self._update_line_count_badge()
         self._preview_timer.start()
 
     def batch_preview(self) -> BatchUrlPreview:
@@ -2434,28 +2436,21 @@ class CapturePage(QWidget):
             if image.isNull():
                 self._host.toast_requested.emit("图片中没有可识别的二维码")
                 return 0
-            img_arg: object = image.copy()
+            img_arg: object = image
         elif isinstance(image, (bytes, bytearray, str)):
             img_arg = bytes(image) if isinstance(image, bytearray) else image
         else:
             self._host.toast_requested.emit("图片中没有可识别的二维码")
             return 0
-        from ..qthreads import FnWorker
-
-        def _work(_stop):
-            return decode_qr_image(img_arg)
-
-        wk = FnWorker(_work, abandon=True)
-        self._qr_workers.add(wk)
-        QObject.connect(
-            wk,
-            SIGNAL("done(PyObject,PyObject)"),
-            self,
-            lambda res, err, w=wk: self._on_qr_image_decoded(w, res, err),
-            Qt.QueuedConnection,
-        )
-        wk.start()
-        return 0
+        payloads = decode_qr_image(img_arg)
+        if not payloads:
+            self._host.toast_requested.emit("图片中未识别出有效二维码")
+            return 0
+        cur = self.link_edit.toPlainText().strip()
+        block = "\n".join(payloads)
+        self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
+        self._host.toast_requested.emit(f"已从图片中离线识别 {len(payloads)} 条链接")
+        return len(payloads)
 
     def handle_dropped_files(self, paths: list[str]) -> None:
         torrents = [p for p in paths if str(p).lower().endswith(".torrent")]

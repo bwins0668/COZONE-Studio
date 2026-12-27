@@ -4841,8 +4841,13 @@ class EbookReflowView(QWidget):
 
     def set_font_size(self, size_px: int) -> None:
         clamped = max(12, min(30, int(size_px)))
+        pending_resize = self._resize_reflow_timer.isActive()
+        if pending_resize:
+            self._resize_reflow_timer.stop()
         if clamped == self._font_px:
             self._sync_font_control_bounds()
+            if pending_resize:
+                self._on_resize_reflow_timeout()
             return
         self._interrupt_active_page_turn()
         anchor = self._current_char_offset() if self._has_open_book() else 0
