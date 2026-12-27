@@ -28,9 +28,11 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionSlider,
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
@@ -499,6 +501,150 @@ class _SourcesViewportHoverFilter(QObject):
         return super().eventFilter(watched, event)
 
 
+def _slider_value_for_x(slider: QSlider, x_pos: float) -> int:
+    """Map horizontal pointer x-coordinate inside ``slider`` to its exact proportional value."""
+    lo = int(slider.minimum())
+    hi = int(slider.maximum())
+    if hi <= lo:
+        return lo
+    opt = QStyleOptionSlider()
+    slider.initStyleOption(opt)
+    style = slider.style()
+    groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, slider)
+    handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, slider)
+    handle_w = max(0, int(handle.width()))
+    if groove.isValid() and groove.width() > handle_w:
+        span_min = groove.x() + handle_w // 2
+        span_len = max(1, groove.width() - handle_w)
+    elif groove.isValid() and groove.width() > 0:
+        span_min = groove.x()
+        span_len = max(1, groove.width())
+    else:
+        span_min = 0
+        span_len = max(1, slider.width())
+    pos = max(0, min(span_len, int(round(float(x_pos))) - span_min))
+    return int(QStyle.sliderValueFromPosition(lo, hi, pos, span_len, opt.upsideDown))
+
+
+class _EbookClickJumpSliderFilter(QObject):
+    """Upgrades any horizontal ``QSlider`` to direct click-to-jump, smooth drag & wheel fine-step."""
+
+    def __init__(self, slider: QSlider, *, wheel_step: int | None = None) -> None:
+        super().__init__(slider)
+        self._slider = slider
+        self._wheel_step = max(1, int(wheel_step)) if wheel_step is not None else None
+        self._dragging = False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is not self._slider or not is_qt_valid(self._slider):
+            return super().eventFilter(watched, event)
+        slider = self._slider
+        if slider.orientation() != Qt.Horizontal:
+            return super().eventFilter(watched, event)
+
+        et = event.type()
+        if et == QEvent.Type.MouseButtonPress:
+            if not slider.isEnabled():
+                return super().eventFilter(watched, event)
+            if event.button() == Qt.LeftButton and slider.maximum() > slider.minimum():
+                x = event.position().x() if hasattr(event, "position") else float(event.x())
+                val = _slider_value_for_x(slider, x)
+                self._dragging = True
+                slider.setSliderDown(True)
+                slider.sliderPressed.emit()
+                slider.setSliderPosition(val)
+                slider.setValue(val)
+                slider.sliderMoved.emit(val)
+                event.accept()
+                return True
+        elif et == QEvent.Type.MouseMove:
+            if self._dragging:
+                if not (event.buttons() & Qt.LeftButton) or not slider.isEnabled():
+                    self._dragging = False
+                    slider.setSliderDown(False)
+                    return super().eventFilter(watched, event)
+                if slider.maximum() > slider.minimum():
+                    x = event.position().x() if hasattr(event, "position") else float(event.x())
+                    val = _slider_value_for_x(slider, x)
+                    slider.setSliderPosition(val)
+                    slider.setValue(val)
+                    slider.sliderMoved.emit(val)
+                event.accept()
+                return True
+        elif et == QEvent.Type.MouseButtonRelease:
+            if self._dragging and event.button() == Qt.LeftButton:
+                self._dragging = False
+                if slider.maximum() > slider.minimum():
+                    x = event.position().x() if hasattr(event, "position") else float(event.x())
+                    val = _slider_value_for_x(slider, x)
+                    slider.setSliderPosition(val)
+                    slider.setValue(val)
+                slider.setSliderDown(False)
+                slider.sliderReleased.emit()
+                event.accept()
+                return True
+        elif et == QEvent.Type.Wheel:
+            if not slider.isEnabled() or slider.maximum() <= slider.minimum():
+                return super().eventFilter(watched, event)
+            ad = event.angleDelta()
+            delta = int(ad.y()) if ad.y() != 0 else int(ad.x())
+            if delta == 0:
+                pd = event.pixelDelta()
+                delta = int(pd.y()) if pd.y() != 0 else int(pd.x())
+            if delta == 0:
+                return super().eventFilter(watched, event)
+            step = self._wheel_step if self._wheel_step is not None else max(1, int(slider.singleStep() or 1))
+            direction = 1 if delta > 0 else -1
+            if slider.invertedControls():
+                direction = -direction
+            lo = int(slider.minimum())
+            hi = int(slider.maximum())
+            cur = int(slider.value())
+            nxt = max(lo, min(hi, cur + direction * step))
+            if nxt != cur:
+                slider.setValue(nxt)
+                slider.sliderMoved.emit(nxt)
+                slider.sliderReleased.emit()
+            event.accept()
+            return True
+
+        return super().eventFilter(watched, event)
+
+
+def install_ebook_slider_click_jump(slider: QSlider, *, wheel_step: int | None = None) -> bool:
+    """Install click-to-jump + wheel fine-step behavior on a horizontal ``QSlider`` idempotently."""
+    if not isinstance(slider, QSlider) or not is_qt_valid(slider):
+        return False
+    if slider.orientation() != Qt.Horizontal:
+        return False
+    if bool(slider.property("_ebook_click_jump_installed")):
+        return False
+    filt = _EbookClickJumpSliderFilter(slider, wheel_step=wheel_step)
+    slider.installEventFilter(filt)
+    slider.setProperty("_ebook_click_jump_installed", True)
+    slider._ebook_click_jump_filter = filt
+    slider.setCursor(Qt.PointingHandCursor)
+    if not str(slider.toolTip() or "").strip():
+        acc = str(slider.accessibleName() or "")
+        slider.setToolTip("点击或滚轮跳转页码" if ("页" in acc or "PDF" in acc) else "点击或滚轮跳转进度")
+    return True
+
+
+def audit_ebook_horizontal_sliders(root: QWidget) -> list[QSlider]:
+    """Audit ``root`` and ensure every horizontal ``QSlider`` has click-to-jump + wheel fine-step."""
+    if not is_qt_valid(root):
+        return []
+    found: list[QSlider] = []
+    if isinstance(root, QSlider) and root.orientation() == Qt.Horizontal:
+        install_ebook_slider_click_jump(root)
+        found.append(root)
+    for slider in root.findChildren(QSlider):
+        if is_qt_valid(slider) and slider.orientation() == Qt.Horizontal:
+            install_ebook_slider_click_jump(slider)
+            found.append(slider)
+    return found
+
+
 class EbookHubPage(QWidget):
     """电子书工作区主页面：统合聚合书城、离线书架、双模阅读器与书源及批量转码台。"""
 
@@ -627,6 +773,11 @@ class EbookHubPage(QWidget):
         for sec_key in _SECTION_KEYS:
             self.stack.addWidget(self._section_widgets[sec_key])
         self.stack.setCurrentWidget(self.discover_sec)
+        self.audit_horizontal_sliders()
+
+    def audit_horizontal_sliders(self) -> list[QSlider]:
+        """Ensure every horizontal ``QSlider`` inside the ebook workspace supports click-to-jump + wheel fine-step."""
+        return audit_ebook_horizontal_sliders(self)
 
     def _build_sources_section(self) -> QWidget:
         sec = QWidget(self)
@@ -1084,6 +1235,7 @@ class EbookHubPage(QWidget):
     # ------------------------------------------------------------------ Public API for StudioWindow
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self.audit_horizontal_sliders()
         self._sync_sources_responsive_layout()
         if self._current_section == "ebook_discover" and hasattr(self.discover_sec, "ensure_initial_load"):
             self.discover_sec.ensure_initial_load()
@@ -1101,6 +1253,7 @@ class EbookHubPage(QWidget):
         self._current_section = norm
         target = self._section_widgets.get(norm, self.discover_sec)
         self.stack.setCurrentWidget(target)
+        self.audit_horizontal_sliders()
 
         if norm == "ebook_discover":
             if hasattr(self.discover_sec, "ensure_initial_load"):
@@ -1957,6 +2110,7 @@ class EbookHubPage(QWidget):
             initial_mode=initial_mode,
         )
         dlg.setModal(True)
+        audit_ebook_horizontal_sliders(dlg)
         dlg.export_completed.connect(self._on_export_dialog_completed)
         self._last_export_dialog = dlg
         dlg.open()
@@ -3027,4 +3181,8 @@ class EbookHubPage(QWidget):
         return summary
 
 
-__all__ = ["EbookHubPage"]
+__all__ = [
+    "EbookHubPage",
+    "audit_ebook_horizontal_sliders",
+    "install_ebook_slider_click_jump",
+]
