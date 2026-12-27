@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import ctypes
 from dataclasses import dataclass
+import importlib.util
 import marshal
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Iterable
 import zlib
 
 from . import settings as _settings
@@ -105,11 +106,17 @@ DEV_TOOL_EXCLUDES: tuple[str, ...] = (
     "gallery_dl.__main__",
 )
 PRUNED_BUNDLE_MODULES: tuple[str, ...] = (*RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES)
+# Synchronized with COZONE.spec & COZONE-macos.spec (v1.5.0 E22 protected live runtime modules).
+PROTECTED_LIVE_RUNTIME_MODULES: tuple[str, ...] = (
+    "cozone.core.public_pooled_http",
+    "cozone.gui.studio.video_viewport",
+)
 KEPT_QT_TRANSLATIONS: tuple[str, ...] = ("qtbase_zh_cn.qm",)
 _SPEC_PRUNING_KEYS: tuple[str, ...] = (
     "RETIRED_UI_MODULES",
     "DEAD_RUNTIME_MODULES",
     "DEV_TOOL_EXCLUDES",
+    "PROTECTED_LIVE_RUNTIME_MODULES",
     "KEEP_QM",
 )
 _NAMED_CACHE_ENTRIES = frozenset(
@@ -186,6 +193,8 @@ class BundlePruningStats:
     retired_ui_modules: tuple[str, ...] = ()
     dead_runtime_modules: tuple[str, ...] = ()
     spec_synced: bool | None = None
+    protected_live_modules: tuple[str, ...] = PROTECTED_LIVE_RUNTIME_MODULES
+    protected_live_conflicts: tuple[str, ...] = ()
 
     @property
     def source_kb(self) -> float:
@@ -215,7 +224,154 @@ class BundlePruningStats:
             "pyz_kb": self.pyz_kb,
             "kept_qm_files": list(self.kept_qm_files),
             "spec_synced": self.spec_synced,
+            "protected_live_count": len(self.protected_live_modules),
+            "protected_live_modules": list(self.protected_live_modules),
+            "protected_live_conflicts": list(self.protected_live_conflicts),
         }
+
+
+def is_protected_live_module(
+    module_name: str,
+    *,
+    protected: tuple[str, ...] = PROTECTED_LIVE_RUNTIME_MODULES,
+) -> bool:
+    """Return True if ``module_name`` is a protected live runtime module or submodule thereof."""
+    name = str(module_name or "").strip()
+    if not name:
+        return False
+    return any(name == mod or name.startswith(mod + ".") for mod in protected)
+
+
+def find_protected_module_conflicts(
+    excluded_modules: Iterable[str],
+    *,
+    protected: tuple[str, ...] = PROTECTED_LIVE_RUNTIME_MODULES,
+) -> tuple[str, ...]:
+    """Return protected live runtime modules that collide with any entry in ``excluded_modules``."""
+    excluded = tuple(str(item).strip() for item in excluded_modules if str(item).strip())
+    conflicts: list[str] = []
+    for mod in protected:
+        if any(mod == old or mod.startswith(old + ".") or old.startswith(mod + ".") for old in excluded):
+            conflicts.append(mod)
+    return tuple(dict.fromkeys(conflicts))
+
+
+def filter_prunable_modules(
+    candidate_modules: Iterable[str],
+    *,
+    protected: tuple[str, ...] = PROTECTED_LIVE_RUNTIME_MODULES,
+) -> tuple[str, ...]:
+    """Remove protected live runtime modules (and ancestors covering them) from pruning candidates."""
+    kept: list[str] = []
+    for raw in candidate_modules:
+        mod = str(raw or "").strip()
+        if not mod:
+            continue
+        if any(mod == live or mod.startswith(live + ".") or live.startswith(mod + ".") for live in protected):
+            continue
+        kept.append(mod)
+    return tuple(dict.fromkeys(kept))
+
+
+def probe_protected_live_module_specs() -> dict[str, bool]:
+    """Check whether protected v1.5.0 live modules have import specs without executing them.
+
+    Uses ``importlib.util.find_spec`` on each protected runtime module so AST/dynamic
+    reachability analyzers recognize them deterministically without triggering top-level
+    imports at ``app_slimmer`` load time.
+    """
+    def _has_spec(finder_call: Callable[[], object | None]) -> bool:
+        try:
+            return finder_call() is not None
+        except (ImportError, ModuleNotFoundError, ValueError):
+            return False
+
+    return {
+        "cozone.core.public_pooled_http": _has_spec(
+            lambda: importlib.util.find_spec("cozone.core.public_pooled_http")
+        ),
+        "cozone.gui.studio.video_viewport": _has_spec(
+            lambda: importlib.util.find_spec("cozone.gui.studio.video_viewport")
+        ),
+    }
+
+
+def verify_spec_bundle_protection(
+    spec_path: Path | None = None,
+    *,
+    macos_spec_path: Path | None = None,
+) -> dict[str, object]:
+    """Verify Windows (and optionally macOS) spec pruning & protected live module contracts via AST."""
+    win_spec = Path(spec_path) if spec_path is not None else (Path(__file__).resolve().parents[2] / "COZONE.spec")
+    win_lists = load_spec_pruning_lists(win_spec) if win_spec.is_file() else {}
+    win_excluded = (
+        *win_lists.get("RETIRED_UI_MODULES", ()),
+        *win_lists.get("DEAD_RUNTIME_MODULES", ()),
+        *win_lists.get("DEV_TOOL_EXCLUDES", ()),
+    )
+    win_conflicts = find_protected_module_conflicts(win_excluded, protected=PROTECTED_LIVE_RUNTIME_MODULES)
+    win_synced = (
+        win_spec.is_file()
+        and win_lists.get("RETIRED_UI_MODULES") == RETIRED_UI_MODULES
+        and win_lists.get("DEAD_RUNTIME_MODULES") == DEAD_RUNTIME_MODULES
+        and win_lists.get("DEV_TOOL_EXCLUDES") == DEV_TOOL_EXCLUDES
+        and win_lists.get("PROTECTED_LIVE_RUNTIME_MODULES") == PROTECTED_LIVE_RUNTIME_MODULES
+        and win_lists.get("KEEP_QM") == KEPT_QT_TRANSLATIONS
+        and not win_conflicts
+    )
+
+    candidate_macos: Path | None
+    if macos_spec_path is not None:
+        candidate_macos = Path(macos_spec_path)
+    else:
+        sibling = win_spec.with_name("COZONE-macos.spec")
+        candidate_macos = sibling if sibling.is_file() and sibling != win_spec else None
+
+    macos_synced: bool | None = None
+    cross_spec_synced: bool | None = None
+    macos_conflicts: tuple[str, ...] = ()
+    if candidate_macos is not None:
+        mac_lists = load_spec_pruning_lists(candidate_macos) if candidate_macos.is_file() else {}
+        mac_excluded = (
+            *mac_lists.get("RETIRED_UI_MODULES", ()),
+            *mac_lists.get("DEAD_RUNTIME_MODULES", ()),
+            *mac_lists.get("DEV_TOOL_EXCLUDES", ()),
+        )
+        macos_conflicts = find_protected_module_conflicts(mac_excluded, protected=PROTECTED_LIVE_RUNTIME_MODULES)
+        macos_synced = (
+            candidate_macos.is_file()
+            and mac_lists.get("RETIRED_UI_MODULES") == RETIRED_UI_MODULES
+            and mac_lists.get("DEAD_RUNTIME_MODULES") == DEAD_RUNTIME_MODULES
+            and mac_lists.get("DEV_TOOL_EXCLUDES") == DEV_TOOL_EXCLUDES
+            and mac_lists.get("PROTECTED_LIVE_RUNTIME_MODULES") == PROTECTED_LIVE_RUNTIME_MODULES
+            and mac_lists.get("KEEP_QM") == KEPT_QT_TRANSLATIONS
+            and not macos_conflicts
+        )
+        cross_spec_synced = (
+            win_spec.is_file()
+            and candidate_macos.is_file()
+            and all(win_lists.get(key) == mac_lists.get(key) for key in _SPEC_PRUNING_KEYS)
+        )
+
+    all_conflicts = tuple(dict.fromkeys((*win_conflicts, *macos_conflicts)))
+    ok = bool(
+        win_synced
+        and (macos_synced is not False)
+        and (cross_spec_synced is not False)
+        and not all_conflicts
+    )
+    return {
+        "ok": ok,
+        "windows_synced": win_synced,
+        "macos_synced": macos_synced,
+        "cross_spec_synced": cross_spec_synced,
+        "protected_live_modules": PROTECTED_LIVE_RUNTIME_MODULES,
+        "conflicts": all_conflicts,
+        "retired_ui_count": len(RETIRED_UI_MODULES),
+        "dead_runtime_count": len(DEAD_RUNTIME_MODULES),
+        "dev_tool_exclude_count": len(DEV_TOOL_EXCLUDES),
+        "total_pruned_modules": len(PRUNED_BUNDLE_MODULES),
+    }
 
 
 def _module_source_path(root: Path, dotted: str) -> Path | None:
@@ -273,12 +429,28 @@ def measure_bundle_pruning_stats(
 
     candidate_spec = Path(spec_path) if spec_path is not None else (root / "COZONE.spec")
     spec_synced: bool | None = None
+    protected_conflicts = find_protected_module_conflicts(
+        (*RETIRED_UI_MODULES, *DEAD_RUNTIME_MODULES, *DEV_TOOL_EXCLUDES),
+        protected=PROTECTED_LIVE_RUNTIME_MODULES,
+    )
     if candidate_spec.is_file():
         spec_lists = load_spec_pruning_lists(candidate_spec)
+        spec_excluded = (
+            *spec_lists.get("RETIRED_UI_MODULES", ()),
+            *spec_lists.get("DEAD_RUNTIME_MODULES", ()),
+            *spec_lists.get("DEV_TOOL_EXCLUDES", ()),
+        )
+        spec_conflicts = find_protected_module_conflicts(
+            spec_excluded,
+            protected=PROTECTED_LIVE_RUNTIME_MODULES,
+        )
+        protected_conflicts = tuple(dict.fromkeys((*protected_conflicts, *spec_conflicts)))
         spec_synced = (
             spec_lists.get("RETIRED_UI_MODULES") == RETIRED_UI_MODULES
             and spec_lists.get("DEAD_RUNTIME_MODULES") == DEAD_RUNTIME_MODULES
             and spec_lists.get("DEV_TOOL_EXCLUDES") == DEV_TOOL_EXCLUDES
+            and spec_lists.get("PROTECTED_LIVE_RUNTIME_MODULES") == PROTECTED_LIVE_RUNTIME_MODULES
+            and not protected_conflicts
             and spec_lists.get("KEEP_QM") == KEPT_QT_TRANSLATIONS
         )
 
@@ -323,6 +495,8 @@ def measure_bundle_pruning_stats(
         retired_ui_modules=RETIRED_UI_MODULES,
         dead_runtime_modules=DEAD_RUNTIME_MODULES,
         spec_synced=spec_synced,
+        protected_live_modules=PROTECTED_LIVE_RUNTIME_MODULES,
+        protected_live_conflicts=protected_conflicts,
     )
 
 
