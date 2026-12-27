@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
@@ -55,15 +55,22 @@ from ...core.ebook_stream_reader import (
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_discover_section import EbookDiscoverSection
 from .ebook_export_dialog import EbookExportDialog
-from .ebook_pdf_view import EbookPdfView
-from .ebook_reflow_view import EbookReflowView
-from .ebook_shelf_section import EbookShelfSection
 from .ebook_widgets import (
     AsyncCoverPool,
     is_qt_valid,
     normalize_book_card_dict,
     retire_child_widget,
 )
+
+if TYPE_CHECKING:
+    from .ebook_pdf_view import EbookPdfView as _EbookPdfViewType
+    from .ebook_reflow_view import EbookReflowView as _EbookReflowViewType
+    from .ebook_shelf_section import EbookShelfSection as _EbookShelfSectionType
+
+# Lazily imported on first switch_section/open; kept as module globals for test monkeypatching.
+EbookPdfView: type[_EbookPdfViewType] | None = None
+EbookReflowView: type[_EbookReflowViewType] | None = None
+EbookShelfSection: type[_EbookShelfSectionType] | None = None
 from .motion import FadeSlideStack
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import (
@@ -727,14 +734,130 @@ class EbookHubPage(QWidget):
         self._build_ui()
         self._wire_signals()
         _bind_theme_changed(self, "_apply_sources_theme")
-        self._apply_sources_theme()
         self._sources_table_loaded: bool = False
-        # Reuse discover_sec's already-loaded source snapshot; defer heavy sources_table row/widget population
-        # until the user opens the Sources section or explicitly calls refresh_sources().
+        # Reuse discover_sec's already-loaded source snapshot; defer heavy sources_sec & sources_table
+        # construction until the user opens the Sources section or explicitly accesses it.
         snap = getattr(self.discover_sec, "_last_sources_snapshot", None)
         if isinstance(snap, list) and snap:
             self._sources_cache = list(snap)
+
+    _LAZY_SHELF_ATTRS = frozenset({"shelf_sec"})
+    _LAZY_REFLOW_ATTRS = frozenset({"reflow_view"})
+    _LAZY_PDF_ATTRS = frozenset({"pdf_view"})
+    _LAZY_SOURCES_ATTRS = frozenset({
+        "sources_sec",
+        "sources_header_card",
+        "sources_summary_badge",
+        "sources_status_lbl",
+        "source_filter_edit",
+        "source_kind_segment",
+        "btn_probe_sources",
+        "btn_import_legado",
+        "btn_open_exporter",
+        "btn_sources_more",
+        "sources_more_menu",
+        "transcode_strip_card",
+        "btn_export_format_menu",
+        "export_format_menu",
+        "quick_export_actions",
+        "quick_export_buttons",
+        "transcode_formats_lbl",
+        "btn_pick_local_transcode",
+        "sources_table_stack",
+        "sources_table",
+        "_sources_delegate",
+        "_sources_hover_filter",
+        "sources_empty_state",
+    })
+
+    def __getattr__(self, name: str):
+        if name in self._LAZY_SHELF_ATTRS:
+            return self._ensure_shelf_sec()
+        if name in self._LAZY_REFLOW_ATTRS:
+            return self._ensure_reflow_view()
+        if name in self._LAZY_PDF_ATTRS:
+            return self._ensure_pdf_view()
+        if name in self._LAZY_SOURCES_ATTRS:
+            self._ensure_sources_sec()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _replace_section_placeholder(self, sec_key: str, real_widget: QWidget) -> None:
+        slot = self._section_widgets.get(sec_key)
+        self._section_widgets[sec_key] = real_widget
+        if slot is not None and slot is not real_widget and is_qt_valid(slot):
+            idx = self.stack.indexOf(slot)
+            if idx >= 0:
+                self.stack.insertWidget(idx, real_widget)
+                self.stack.removeWidget(slot)
+                slot.deleteLater()
+                return
+        if self.stack.indexOf(real_widget) < 0:
+            self.stack.addWidget(real_widget)
+
+    def _bind_child_sliders_once(self, view: QWidget) -> list[QSlider]:
+        if not is_qt_valid(view):
+            return []
+        if bool(view.property("_ebook_sliders_bound")):
+            return []
+        found = audit_ebook_horizontal_sliders(view)
+        view.setProperty("_ebook_sliders_bound", True)
+        return found
+
+    def _ensure_shelf_sec(self):
+        shelf = self.__dict__.get("shelf_sec")
+        if shelf is not None and is_qt_valid(shelf):
+            return shelf
+        cls = globals().get("EbookShelfSection")
+        if cls is None:
+            from .ebook_shelf_section import EbookShelfSection as cls
+        shelf = cls(self.hub, self.store, self.cover_pool, self)
+        self.__dict__["shelf_sec"] = shelf
+        self._replace_section_placeholder("ebook_shelf", shelf)
+        self._wire_shelf_signals(shelf)
+        self._bind_child_sliders_once(shelf)
+        return shelf
+
+    def _ensure_reflow_view(self):
+        view = self.__dict__.get("reflow_view")
+        if view is not None and is_qt_valid(view):
+            return view
+        cls = globals().get("EbookReflowView")
+        if cls is None:
+            from .ebook_reflow_view import EbookReflowView as cls
+        view = cls(self)
+        self.__dict__["reflow_view"] = view
+        self.reader_stack.addWidget(view)
+        self._wire_reflow_signals(view)
+        self._bind_child_sliders_once(view)
+        return view
+
+    def _ensure_pdf_view(self):
+        view = self.__dict__.get("pdf_view")
+        if view is not None and is_qt_valid(view):
+            return view
+        cls = globals().get("EbookPdfView")
+        if cls is None:
+            from .ebook_pdf_view import EbookPdfView as cls
+        view = cls(self)
+        self.__dict__["pdf_view"] = view
+        self.reader_stack.addWidget(view)
+        self._wire_pdf_signals(view)
+        self._bind_child_sliders_once(view)
+        return view
+
+    def _ensure_sources_sec(self) -> QWidget:
+        sec = self.__dict__.get("sources_sec")
+        if sec is not None and is_qt_valid(sec):
+            return sec
+        sec = self._build_sources_section()
+        self.__dict__["sources_sec"] = sec
+        self._replace_section_placeholder("ebook_sources", sec)
+        self._apply_sources_theme()
         self._sync_sources_responsive_layout()
+        self._bind_child_sliders_once(sec)
+        return sec
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
@@ -746,38 +869,38 @@ class EbookHubPage(QWidget):
         self.stack.setObjectName("ebookHubStack")
         root.addWidget(self.stack, 1)
 
-        # 1) "ebook_discover" -> EbookDiscoverSection (方案 05)
+        # 1) "ebook_discover" -> EbookDiscoverSection (default active section)
         self.discover_sec = EbookDiscoverSection(self.hub, self.store, self.cover_pool, self)
+        self._bind_child_sliders_once(self.discover_sec)
 
-        # 2) "ebook_shelf" -> EbookShelfSection (方案 02)
-        self.shelf_sec = EbookShelfSection(self.hub, self.store, self.cover_pool, self)
-
-        # 3) "ebook_reader" -> QStackedWidget hosting EbookReflowView (03) & EbookPdfView (09)
+        # 2) Lightweight placeholders for lazy sections (shelf, reader views, sources)
+        self._shelf_placeholder = QWidget(self.stack)
         self.reader_stack = QStackedWidget(self)
         self.reader_stack.setObjectName("ebookReaderStack")
-        self.reflow_view = EbookReflowView(self)
-        self.pdf_view = EbookPdfView(self)
-        self.reader_stack.addWidget(self.reflow_view)
-        self.reader_stack.addWidget(self.pdf_view)
-        self.reader_stack.setCurrentWidget(self.reflow_view)
-
-        # 4) "ebook_sources" -> 书源健康管理与批量转码台
-        self.sources_sec = self._build_sources_section()
+        self._sources_placeholder = QWidget(self.stack)
 
         self._section_widgets: dict[str, QWidget] = {
             "ebook_discover": self.discover_sec,
-            "ebook_shelf": self.shelf_sec,
+            "ebook_shelf": self._shelf_placeholder,
             "ebook_reader": self.reader_stack,
-            "ebook_sources": self.sources_sec,
+            "ebook_sources": self._sources_placeholder,
         }
         for sec_key in _SECTION_KEYS:
             self.stack.addWidget(self._section_widgets[sec_key])
         self.stack.setCurrentWidget(self.discover_sec)
-        self.audit_horizontal_sliders()
 
-    def audit_horizontal_sliders(self) -> list[QSlider]:
-        """Ensure every horizontal ``QSlider`` inside the ebook workspace supports click-to-jump + wheel fine-step."""
-        return audit_ebook_horizontal_sliders(self)
+    def audit_horizontal_sliders(self, *, materialize_readers: bool = True) -> list[QSlider]:
+        """Audit horizontal ``QSlider`` widgets inside the ebook workspace and install click-to-jump idempotently."""
+        if materialize_readers and not self._shutting_down:
+            self._ensure_reflow_view()
+            self._ensure_pdf_view()
+            return audit_ebook_horizontal_sliders(self)
+        found: list[QSlider] = []
+        for attr in ("discover_sec", "shelf_sec", "reflow_view", "pdf_view", "sources_sec"):
+            sub = self.__dict__.get(attr)
+            if sub is not None and is_qt_valid(sub):
+                found.extend(audit_ebook_horizontal_sliders(sub))
+        return found
 
     def _build_sources_section(self) -> QWidget:
         sec = QWidget(self)
@@ -1016,44 +1139,44 @@ class EbookHubPage(QWidget):
         if hasattr(self.discover_sec, "manage_sources_requested"):
             self.discover_sec.manage_sources_requested.connect(lambda: self.switch_section("ebook_sources"))
 
-        # Shelf section (方案 02)
-        if hasattr(self.shelf_sec, "open_book_requested"):
-            self.shelf_sec.open_book_requested.connect(self._on_shelf_open_book)
-        if hasattr(self.shelf_sec, "cache_online_book_requested"):
-            self.shelf_sec.cache_online_book_requested.connect(self.cache_book_by_id)
-        if hasattr(self.shelf_sec, "export_book_requested"):
-            self.shelf_sec.export_book_requested.connect(self._on_shelf_export_books)
-        if hasattr(self.shelf_sec, "go_discover_requested"):
-            self.shelf_sec.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
+    def _wire_shelf_signals(self, shelf) -> None:
+        if hasattr(shelf, "open_book_requested"):
+            shelf.open_book_requested.connect(self._on_shelf_open_book)
+        if hasattr(shelf, "cache_online_book_requested"):
+            shelf.cache_online_book_requested.connect(self.cache_book_by_id)
+        if hasattr(shelf, "export_book_requested"):
+            shelf.export_book_requested.connect(self._on_shelf_export_books)
+        if hasattr(shelf, "go_discover_requested"):
+            shelf.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
 
-        # Reflow reader view (方案 03)
-        self.reflow_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
-        if hasattr(self.reflow_view, "go_shelf_requested"):
-            self.reflow_view.go_shelf_requested.connect(lambda: self.switch_section("ebook_shelf"))
-        if hasattr(self.reflow_view, "go_discover_requested"):
-            self.reflow_view.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
-        self.reflow_view.export_requested.connect(self._on_reflow_export_requested)
-        self.reflow_view.cache_full_requested.connect(self._on_reflow_cache_full_requested)
-        self.reflow_view.switch_source_requested.connect(self._on_reflow_switch_source_requested)
-        if hasattr(self.reflow_view, "chapter_changed"):
-            self.reflow_view.chapter_changed.connect(self._on_reflow_chapter_changed)
-        if hasattr(self.reflow_view, "_chapter_watchdog_timer"):
-            self.reflow_view._chapter_watchdog_timer.timeout.connect(self._on_reflow_chapter_stalled)
-        if hasattr(self.reflow_view, "retry_open_requested"):
-            self.reflow_view.retry_open_requested.connect(self._on_reflow_retry_open_requested)
+    def _wire_reflow_signals(self, reflow) -> None:
+        reflow.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        if hasattr(reflow, "go_shelf_requested"):
+            reflow.go_shelf_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        if hasattr(reflow, "go_discover_requested"):
+            reflow.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
+        reflow.export_requested.connect(self._on_reflow_export_requested)
+        reflow.cache_full_requested.connect(self._on_reflow_cache_full_requested)
+        reflow.switch_source_requested.connect(self._on_reflow_switch_source_requested)
+        if hasattr(reflow, "chapter_changed"):
+            reflow.chapter_changed.connect(self._on_reflow_chapter_changed)
+        if hasattr(reflow, "_chapter_watchdog_timer"):
+            reflow._chapter_watchdog_timer.timeout.connect(self._on_reflow_chapter_stalled)
+        if hasattr(reflow, "retry_open_requested"):
+            reflow.retry_open_requested.connect(self._on_reflow_retry_open_requested)
 
-        # PDF reader view (方案 09): hook top export + companion pane quick-export actions directly
-        self.pdf_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
-        self.pdf_view.export_requested.connect(self._on_pdf_export_requested)
-        if hasattr(self.pdf_view, "btn_export_txt"):
-            disconnect_all(self.pdf_view.btn_export_txt.clicked)
-            self.pdf_view.btn_export_txt.clicked.connect(lambda: self._on_pdf_export_requested("txt"))
-        if hasattr(self.pdf_view, "btn_export_epub"):
-            disconnect_all(self.pdf_view.btn_export_epub.clicked)
-            self.pdf_view.btn_export_epub.clicked.connect(lambda: self._on_pdf_export_requested("epub"))
-        if hasattr(self.pdf_view, "btn_export_page_md"):
-            disconnect_all(self.pdf_view.btn_export_page_md.clicked)
-            self.pdf_view.btn_export_page_md.clicked.connect(self._on_pdf_export_current_page_md)
+    def _wire_pdf_signals(self, pdf) -> None:
+        pdf.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        pdf.export_requested.connect(self._on_pdf_export_requested)
+        if hasattr(pdf, "btn_export_txt"):
+            disconnect_all(pdf.btn_export_txt.clicked)
+            pdf.btn_export_txt.clicked.connect(lambda: self._on_pdf_export_requested("txt"))
+        if hasattr(pdf, "btn_export_epub"):
+            disconnect_all(pdf.btn_export_epub.clicked)
+            pdf.btn_export_epub.clicked.connect(lambda: self._on_pdf_export_requested("epub"))
+        if hasattr(pdf, "btn_export_page_md"):
+            disconnect_all(pdf.btn_export_page_md.clicked)
+            pdf.btn_export_page_md.clicked.connect(self._on_pdf_export_current_page_md)
 
     # ------------------------------------------------------------------ Toast & Helpers
     def _flash_toast(self, message: str, *, level: str | None = None, duration_ms: int = 2800) -> None:
@@ -1108,18 +1231,24 @@ class EbookHubPage(QWidget):
     def _on_background_status_message(self, message: str) -> None:
         if self._shutting_down or not message:
             return
-        self.sources_status_lbl.setText(message)
-        if self._current_section == "ebook_reader" and self.reader_stack.currentWidget() is self.reflow_view:
+        status_lbl = self.__dict__.get("sources_status_lbl")
+        if is_qt_valid(status_lbl):
+            status_lbl.setText(message)
+        rv = self.__dict__.get("reflow_view")
+        if self._current_section == "ebook_reader" and rv is not None and is_qt_valid(rv) and self.reader_stack.currentWidget() is rv:
             if (
-                not self.reflow_view.loading_banner.isHidden()
-                and getattr(self.reflow_view, "_banner_level", "info") != "error"
+                not rv.loading_banner.isHidden()
+                and getattr(rv, "_banner_level", "info") != "error"
             ):
-                self.reflow_view.loading_lbl.setText(message)
+                rv.loading_lbl.setText(message)
 
     def _refresh_shelf(self, *, select_book_id: str = "") -> None:
         if self._shutting_down:
             return
-        fn = getattr(self.shelf_sec, "refresh_shelf", None)
+        shelf = self.__dict__.get("shelf_sec")
+        if shelf is None or not is_qt_valid(shelf):
+            return
+        fn = getattr(shelf, "refresh_shelf", None)
         if not callable(fn):
             return
         try:
@@ -1235,25 +1364,48 @@ class EbookHubPage(QWidget):
     # ------------------------------------------------------------------ Public API for StudioWindow
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self.audit_horizontal_sliders()
-        self._sync_sources_responsive_layout()
+        if "sources_sec" in self.__dict__:
+            self._sync_sources_responsive_layout()
         if self._current_section == "ebook_discover" and hasattr(self.discover_sec, "ensure_initial_load"):
             self.discover_sec.ensure_initial_load()
 
+    def hideEvent(self, event) -> None:  # noqa: N802
+        rv = self.__dict__.get("reflow_view")
+        if rv is not None and is_qt_valid(rv):
+            rv.flush_progress()
+        pv = self.__dict__.get("pdf_view")
+        if pv is not None and is_qt_valid(pv):
+            pv.flush_progress()
+        super().hideEvent(event)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._sync_sources_responsive_layout()
+        if "sources_sec" in self.__dict__:
+            self._sync_sources_responsive_layout()
 
     def switch_section(self, key: str) -> None:
         norm = _SECTION_ALIASES.get(str(key or "").strip().lower(), "ebook_discover")
         if self._current_section == "ebook_reader" and norm != "ebook_reader":
-            self.reflow_view.flush_progress()
-            self.pdf_view.flush_progress()
+            rv = self.__dict__.get("reflow_view")
+            if rv is not None and is_qt_valid(rv):
+                rv.flush_progress()
+            pv = self.__dict__.get("pdf_view")
+            if pv is not None and is_qt_valid(pv):
+                pv.flush_progress()
 
         self._current_section = norm
-        target = self._section_widgets.get(norm, self.discover_sec)
+        if norm == "ebook_shelf":
+            target = self._ensure_shelf_sec()
+        elif norm == "ebook_reader":
+            if self.reader_stack.count() == 0:
+                rv = self._ensure_reflow_view()
+                self.reader_stack.setCurrentWidget(rv)
+            target = self.reader_stack
+        elif norm == "ebook_sources":
+            target = self._ensure_sources_sec()
+        else:
+            target = self.discover_sec
         self.stack.setCurrentWidget(target)
-        self.audit_horizontal_sliders()
 
         if norm == "ebook_discover":
             if hasattr(self.discover_sec, "ensure_initial_load"):
@@ -1877,7 +2029,14 @@ class EbookHubPage(QWidget):
 
         self._clear_sources_table_widgets()
 
-        for sub in (self.reflow_view, self.pdf_view, self.discover_sec, self.shelf_sec, self.cover_pool):
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+
+        for attr in ("reflow_view", "pdf_view", "discover_sec", "shelf_sec", "cover_pool"):
+            sub = self.__dict__.get(attr)
+            if sub is None:
+                continue
             fn = getattr(sub, "shutdown", None)
             if callable(fn):
                 try:
@@ -1890,8 +2049,12 @@ class EbookHubPage(QWidget):
             self._active_session = None
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self.reflow_view.flush_progress()
-        self.pdf_view.flush_progress()
+        rv = self.__dict__.get("reflow_view")
+        if rv is not None and is_qt_valid(rv):
+            rv.flush_progress()
+        pv = self.__dict__.get("pdf_view")
+        if pv is not None and is_qt_valid(pv):
+            pv.flush_progress()
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ End-to-End Sub-Page Signal Handlers
@@ -1916,13 +2079,16 @@ class EbookHubPage(QWidget):
 
     def _on_shelf_export_books(self, book_ids: list[str], preset_fmt: str = "") -> None:
         entries: list[Any] = []
+        pv = self.__dict__.get("pdf_view")
         for bid in book_ids or ():
             clean_id = str(bid or "").strip()
             if not clean_id:
                 continue
             if (
-                self.pdf_view.current_book_id == clean_id
-                and self.pdf_view.page_count > 0
+                pv is not None
+                and is_qt_valid(pv)
+                and pv.current_book_id == clean_id
+                and pv.page_count > 0
             ):
                 entries.append(self._build_enriched_pdf_document(clean_id))
                 continue
@@ -1932,8 +2098,9 @@ class EbookHubPage(QWidget):
 
         if not entries:
             sel_id = ""
-            if hasattr(self.shelf_sec, "selected_book_id"):
-                sel_id = str(self.shelf_sec.selected_book_id() or "").strip()
+            shelf = self.__dict__.get("shelf_sec")
+            if shelf is not None and hasattr(shelf, "selected_book_id"):
+                sel_id = str(shelf.selected_book_id() or "").strip()
             if sel_id:
                 row = self.store.get_book(sel_id)
                 if isinstance(row, dict):
@@ -1998,14 +2165,17 @@ class EbookHubPage(QWidget):
         if not bid or self._shutting_down:
             return
         # If currently active in reflow_view with a live stream session, delegate & watch completion
+        rv = self.__dict__.get("reflow_view")
         if (
-            self.reflow_view.current_book_id == bid
-            and getattr(self.reflow_view, "_session", None) is not None
+            rv is not None
+            and is_qt_valid(rv)
+            and rv.current_book_id == bid
+            and getattr(rv, "_session", None) is not None
         ):
             row = self.store.get_book(bid) or {}
             title = str(row.get("title") or "当前书籍")
-            if getattr(self.reflow_view, "_cache_worker", None) is None:
-                self.reflow_view.start_offline_cache()
+            if getattr(rv, "_cache_worker", None) is None:
+                rv.start_offline_cache()
             self._bind_reflow_cache_worker_watcher(bid, title)
             return
 
@@ -2194,9 +2364,11 @@ class EbookHubPage(QWidget):
 
     def _open_batch_export_dialog(self, preset_fmt: str = "epub") -> None:
         books: list[Any] = list(self.store.list_books())
-        if not books and self.reflow_view.current_document() is not None:
-            books = [self.reflow_view.current_document()]
-        elif not books and self.pdf_view.page_count > 0:
+        rv = self.__dict__.get("reflow_view")
+        pv = self.__dict__.get("pdf_view")
+        if not books and rv is not None and is_qt_valid(rv) and rv.current_document() is not None:
+            books = [rv.current_document()]
+        elif not books and pv is not None and is_qt_valid(pv) and pv.page_count > 0:
             books = [self._build_enriched_pdf_document()]
         self.open_export_dialog(books, initial_format=preset_fmt)
 
@@ -2670,17 +2842,18 @@ class EbookHubPage(QWidget):
         self._populate_sources_table()
 
     def _clear_sources_table_widgets(self) -> None:
-        if not hasattr(self, "sources_table") or not is_qt_valid(self.sources_table):
+        tbl = self.__dict__.get("sources_table")
+        if tbl is None or not is_qt_valid(tbl):
             return
-        rows = self.sources_table.rowCount()
-        cols = self.sources_table.columnCount()
+        rows = tbl.rowCount()
+        cols = tbl.columnCount()
         for r in range(rows):
             for c in range(cols):
-                cw = self.sources_table.cellWidget(r, c)
+                cw = tbl.cellWidget(r, c)
                 if cw is not None:
-                    self.sources_table.removeCellWidget(r, c)
+                    tbl.removeCellWidget(r, c)
                     retire_child_widget(cw)
-        self.sources_table.setRowCount(0)
+        tbl.setRowCount(0)
 
     def _populate_sources_table(self) -> None:
         all_rows = self._sources_cache
@@ -2928,10 +3101,18 @@ class EbookHubPage(QWidget):
             return f"响应为空 {checked_hm}".strip()
         return "尚未执行本机测速"
 
+    def apply_theme(self) -> None:
+        self._apply_sources_theme()
+
     def _apply_sources_theme(self) -> None:
+        if self._last_source_dialog is not None and is_qt_valid(self._last_source_dialog):
+            self._last_source_dialog.apply_theme()
+        tbl = self.__dict__.get("sources_table")
+        if tbl is None or not is_qt_valid(tbl):
+            return
         tok = studio_theme.token
         sel_hex = _sources_table_selection_hex()
-        self.sources_table.setStyleSheet(
+        tbl.setStyleSheet(
             f"""
             QTableWidget#ebookSourcesTable {{
                 background: {tok('card')};
@@ -3004,39 +3185,46 @@ class EbookHubPage(QWidget):
             """
         )
         self._sync_sources_item_colors()
-        self.sources_table.viewport().update()
-        if self._last_source_dialog is not None and is_qt_valid(self._last_source_dialog):
-            self._last_source_dialog.apply_theme()
+        tbl.viewport().update()
 
     def _sync_sources_item_colors(self) -> None:
+        tbl = self.__dict__.get("sources_table")
+        if tbl is None or not is_qt_valid(tbl):
+            return
         text_col = QColor(studio_theme.token("text"))
         muted_col = QColor(studio_theme.token("muted"))
-        for r in range(self.sources_table.rowCount()):
+        for r in range(tbl.rowCount()):
             for c in (1, 2, 3, 4):
-                it = self.sources_table.item(r, c)
+                it = tbl.item(r, c)
                 if it is None:
                     continue
                 is_disabled_row = bool(it.data(Qt.UserRole + 1))
                 it.setForeground(muted_col if is_disabled_row else text_col)
 
     def _rebuild_sources_more_menu(self) -> None:
-        self.sources_more_menu.clear()
-        act_import = self.sources_more_menu.addAction("导入阅读3.0书源")
+        menu = self.__dict__.get("sources_more_menu")
+        if menu is None or not is_qt_valid(menu):
+            return
+        menu.clear()
+        act_import = menu.addAction("导入阅读3.0书源")
         act_import.triggered.connect(self._on_import_legado_clicked)
-        act_exporter = self.sources_more_menu.addAction("打开多格式导出弹窗")
+        act_exporter = menu.addAction("打开多格式导出弹窗")
         act_exporter.triggered.connect(lambda: self._open_batch_export_dialog("epub"))
-        act_local_tr = self.sources_more_menu.addAction("选择本地书籍转码")
+        act_local_tr = menu.addAction("选择本地书籍转码")
         act_local_tr.triggered.connect(self._on_pick_local_files_for_transcode)
 
-        self.sources_more_menu.addSeparator()
-        fmt_sub = self.sources_more_menu.addMenu("批量导出格式")
+        menu.addSeparator()
+        fmt_sub = menu.addMenu("批量导出格式")
         for fmt_key, fmt_label in _QUICK_EXPORT_FORMATS:
             sub_act = fmt_sub.addAction(fmt_label)
             sub_act.setData(fmt_key)
             sub_act.triggered.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
 
     def _sync_sources_responsive_layout(self) -> None:
-        sec_w = self.sources_sec.width() if self.sources_sec.width() > 100 else (
+        sec = self.__dict__.get("sources_sec")
+        if sec is None or not is_qt_valid(sec):
+            return
+        sec_w = sec.width() if sec.width() > 100 else (
             self.width() if self.width() > 100 else 1090
         )
         narrow = sec_w < 880

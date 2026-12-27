@@ -677,6 +677,7 @@ class StudioWindow(QMainWindow):
         self._page_refresh_timer.setInterval(0)
         self._page_refresh_timer.timeout.connect(self._run_scheduled_page_refresh)
         self._nav_icon_cache: dict[int, tuple[tuple[str, str], str, str]] = {}
+        self._defer_nav_icon_refresh: bool = False
 
         self.setObjectName("ogStudio")
         self.setWindowTitle("COZONE")
@@ -964,10 +965,14 @@ class StudioWindow(QMainWindow):
                 )
         self._setup_browser_bridge()
         self._setup_net_recovery()
-        self.omnibar.set_nav_rail_visible(True)
+        self._defer_nav_icon_refresh = True
+        try:
+            self.omnibar.set_nav_rail_visible(True)
+            self._set_rail_collapsed(True)
+            self.switch_workspace("cinema", target_page="cinema_discover")
+        finally:
+            self._defer_nav_icon_refresh = False
         self._refresh_nav_icons()
-        self._set_rail_collapsed(True)
-        self.switch_workspace("cinema", target_page="cinema_discover")
         self._refresh_lib_badge_cache()
         self._refresh_kw_badge_cache()
         self._refresh_shell_badges()
@@ -1442,7 +1447,6 @@ class StudioWindow(QMainWindow):
                     self._omnibar_direct_resume_wired.add(key)
         refresh_fn = getattr(bar, "refresh_resume_suggestions", None)
         if callable(refresh_fn):
-            refresh_fn()
             QTimer.singleShot(0, bar, refresh_fn)
 
     def _on_omnibar_direct_resume(self, entry_obj: object = None) -> None:
@@ -1842,10 +1846,73 @@ class StudioWindow(QMainWindow):
         self._flush_local_playback_store()
         self._sync_cinema_watch_live_indicator()
 
+    @staticmethod
+    def _cinema_watch_built(pg: object | None) -> bool:
+        if pg is None:
+            return False
+        pg_dict = getattr(pg, "__dict__", {})
+        return bool(pg_dict.get("_watch_built", True))
+
+    @classmethod
+    def _peek_cinema_player_win(cls, pg: object | None):
+        if pg is None:
+            return None
+        pg_dict = getattr(pg, "__dict__", {})
+        if "_player_win" in pg_dict:
+            return pg_dict.get("_player_win")
+        if not cls._cinema_watch_built(pg):
+            return None
+        return getattr(pg, "_player_win", None)
+
+    @classmethod
+    def _peek_cinema_player(cls, pg: object | None):
+        if pg is None:
+            return None
+        pg_dict = getattr(pg, "__dict__", {})
+        if "player" in pg_dict:
+            return pg_dict.get("player")
+        if not cls._cinema_watch_built(pg):
+            return None
+        return getattr(pg, "player", None)
+
+    def _on_cinema_watch_view_built(self, pg) -> None:
+        if self._shut or pg is None or not _qt_valid(pg):
+            return
+        self._bind_cinema_player_window(pg)
+        self._sync_cinema_watch_live_indicator()
+
+    def _sync_cinema_hero_banner_timer(self) -> None:
+        pc = self.page_cinema
+        if pc is None or not _qt_valid(pc):
+            return
+        hb = pc.__dict__.get("hero_banner")
+        if hb is None or not _qt_valid(hb):
+            return
+        paused = (
+            self._shut
+            or getattr(self, "_closing", False)
+            or bool(self.windowState() & Qt.WindowMinimized)
+            or self.isMinimized()
+            or self.isHidden()
+            or not self.isVisible()
+        )
+        if paused:
+            pause_fn = getattr(hb, "pause_auto_advance", None)
+            if callable(pause_fn):
+                pause_fn()
+            else:
+                tmr = getattr(hb, "_auto_timer", None)
+                if _qt_valid(tmr):
+                    tmr.stop()
+        else:
+            sync_fn = getattr(hb, "_sync_auto_timer", None)
+            if callable(sync_fn):
+                sync_fn()
+
     def _bind_cinema_local_progress_sync(self, pg, *, force: bool = False) -> None:
         if pg is None or self._shut or not _qt_valid(pg):
             return
-        watch_built = bool(getattr(pg, "_watch_built", True))
+        watch_built = self._cinema_watch_built(pg)
         pg_dict = getattr(pg, "__dict__", {})
         candidates: list[object] = []
 
@@ -2101,10 +2168,12 @@ class StudioWindow(QMainWindow):
         return self._record_local_file_playback_progress(target_url, int(pos_ms or 0), int(dur_ms or 0))
 
     def _bind_cinema_player_window(self, pg) -> None:
-        if pg is None:
+        if pg is None or not _qt_valid(pg):
+            return
+        if not self._cinema_watch_built(pg):
             return
         self._bind_cinema_local_progress_sync(pg)
-        pwin = getattr(pg, "_player_win", None)
+        pwin = self._peek_cinema_player_win(pg)
         if pwin is None or not _qt_valid(pwin) or getattr(pwin, "_studio_win_bound", False):
             return
         try:
@@ -2134,7 +2203,11 @@ class StudioWindow(QMainWindow):
                 pg.pip_requested.connect(lambda: self._toggle_pip("cinema"))
             if hasattr(pg, "search_4k_requested"):
                 pg.search_4k_requested.connect(self._search_4k_from_cinema)
-            self._bind_cinema_player_window(pg)
+            watch_sig = getattr(pg, "watch_view_built", None)
+            if watch_sig is not None and callable(getattr(watch_sig, "connect", None)):
+                watch_sig.connect(lambda p=pg: self._on_cinema_watch_view_built(p))
+            if self._cinema_watch_built(pg):
+                self._bind_cinema_player_window(pg)
             self.stack.addWidget(pg)
             self.page_cinema = pg
             self._sync_cinema_watch_live_indicator()
@@ -2227,13 +2300,7 @@ class StudioWindow(QMainWindow):
         if ws_id == "live" and self.page_live is not None and _qt_valid(self.page_live):
             return getattr(self.page_live, "_player", None) or getattr(self.page_live, "player", None)
         if ws_id == "cinema" and self.page_cinema is not None and _qt_valid(self.page_cinema):
-            if not getattr(self.page_cinema, "_watch_built", True):
-                return None
-            return (
-                self.page_cinema.__dict__.get("player")
-                if "player" in getattr(self.page_cinema, "__dict__", {})
-                else getattr(self.page_cinema, "player", None)
-            )
+            return self._peek_cinema_player(self.page_cinema)
         return None
 
     def _player_playback_generation(self, ws_id: str, player: object | None) -> int | None:
@@ -2377,8 +2444,8 @@ class StudioWindow(QMainWindow):
             self._close_pip()
         if ws_id == "cinema":
             pg = self._ensure_cinema_page()
-            player = pg.player
-            title = player.now_lbl.text().strip() if hasattr(player, "now_lbl") else "影院"
+            player = self._peek_cinema_player(pg)
+            title = player.now_lbl.text().strip() if (player is not None and hasattr(player, "now_lbl")) else "影院"
         elif ws_id == "live":
             pg = self._ensure_live_page()
             player = getattr(pg, "_player", None) or getattr(pg, "player", None)
@@ -2429,7 +2496,7 @@ class StudioWindow(QMainWindow):
         if ws == "cinema":
             self.switch_workspace("cinema", target_page="cinema_watch")
             if self.page_cinema is not None:
-                player = getattr(self.page_cinema, "player", None)
+                player = self._peek_cinema_player(self.page_cinema)
                 is_playing_fn = getattr(player, "is_playing", None)
                 try:
                     if callable(is_playing_fn) and is_playing_fn():
@@ -2473,13 +2540,14 @@ class StudioWindow(QMainWindow):
                 pass
             return
         try:
+            lb = lib.__dict__.get("lightbox") if hasattr(lib, "__dict__") else None
             if (
                 hasattr(lib, "stage_stack")
                 and lib.stage_stack.currentIndex() == 1
-                and hasattr(lib, "lightbox")
-                and hasattr(lib.lightbox, "stop_media")
+                and lb is not None
+                and hasattr(lb, "stop_media")
             ):
-                lib.lightbox.stop_media()
+                lb.stop_media()
         except RuntimeError:
             pass
 
@@ -2487,7 +2555,7 @@ class StudioWindow(QMainWindow):
         pc = self.page_cinema
         if pc is None:
             return False
-        pwin = getattr(pc, "_player_win", None)
+        pwin = self._peek_cinema_player_win(pc)
         if pwin is None:
             return False
         try:
@@ -2542,7 +2610,7 @@ class StudioWindow(QMainWindow):
         elif (
             not self._shut
             and self.page_cinema is not None
-            and watched is getattr(self.page_cinema, "_player_win", None)
+            and watched is self._peek_cinema_player_win(self.page_cinema)
             and event.type() in (QEvent.Show, QEvent.Hide, QEvent.Close)
         ):
             if event.type() == QEvent.Close:
@@ -2708,7 +2776,8 @@ class StudioWindow(QMainWindow):
             btn.setChecked(k == section)
         self.nav_rail.set_active_button(self._nav_buttons.get(section), animate=True)
         self._sync_cinema_watch_live_indicator()
-        self._refresh_nav_icons()
+        if not self._defer_nav_icon_refresh:
+            self._refresh_nav_icons()
 
     def _sync_live_nav_selection(self, section: str) -> None:
         if self._current_workspace != "live" or section not in _LIVE_NAV_KEYS:
@@ -2999,7 +3068,8 @@ class StudioWindow(QMainWindow):
             self.ws_quick_btn.setProperty("_icon_name", next_icons[next_workspace])
             if not self._rail_collapsed:
                 self.ws_quick_btn.setText(f"  {next_labels[next_workspace]}")
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
         self.omnibar.set_workspace_mode(ws_id)
         self.omnibar.set_nav_rail_visible(not self.nav_rail.isHidden())
         if self._workspace_popover is not None:
@@ -3105,7 +3175,8 @@ class StudioWindow(QMainWindow):
             elif hasattr(pg, "set_section"):
                 pg.set_section(key)
             self._sync_cinema_watch_live_indicator()
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
             self._refresh_mini_player()
             return
         if key in _MUSIC_NAV_KEYS:
@@ -3139,7 +3210,8 @@ class StudioWindow(QMainWindow):
             self.stack.setCurrentWidget(pg)
             pg.set_section(key)
             self._sync_cinema_watch_live_indicator()
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
             self._refresh_mini_player()
             return
         just_created = False
@@ -3728,7 +3800,8 @@ class StudioWindow(QMainWindow):
                 self._nav_buttons.get(self._current_page),
                 animate=motion_enabled(self),
             )
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
         finally:
             self.setUpdatesEnabled(was_updates)
         if not self._rail_collapsed and not self.disk_card.isHidden():
@@ -3872,6 +3945,7 @@ class StudioWindow(QMainWindow):
                     self._stop_live_playback()
                 self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
+                self._sync_cinema_hero_banner_timer()
             elif not self.isMinimized():
                 if self._auto_pip_active:
                     self._exit_auto_pip_on_restore()
@@ -3881,6 +3955,7 @@ class StudioWindow(QMainWindow):
                     and self.isVisible()
                 ):
                     self._restore_live_window_mode()
+                self._sync_cinema_hero_banner_timer()
 
     def _close_db_portal_if_still_hidden(self) -> None:
         self._pending_hide_portal_close = False
@@ -3912,6 +3987,7 @@ class StudioWindow(QMainWindow):
                 self._stop_live_playback()
                 self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
+                self._sync_cinema_hero_banner_timer()
             finally:
                 self._in_hide_event = False
         super().hideEvent(event)
@@ -3920,6 +3996,7 @@ class StudioWindow(QMainWindow):
         super().showEvent(event)
         if self._shut or getattr(self, "_closing", False):
             return
+        self._sync_cinema_hero_banner_timer()
         if not self.isMinimized() and self._auto_pip_active:
             self._exit_auto_pip_on_restore()
         if self._live_restore_pending and not self._live_fullscreen and not self.isMinimized():
@@ -5006,7 +5083,8 @@ class StudioWindow(QMainWindow):
             apply_windows_titlebar(self)
             self._nav_icon_cache.clear()
             self._apply_adaptive_rail_metrics()
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
             self.nav_rail.update()
             if self._page_transfers is not None:
                 self._page_transfers.list_view.doItemsLayout()
