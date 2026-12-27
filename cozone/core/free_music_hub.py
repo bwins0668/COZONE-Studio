@@ -84,6 +84,32 @@ _DEFAULT_FETCH_DOCUMENT = fetch_document
 _HUB_SESSION_LOCK = threading.Lock()
 _HUB_SHARED_SESSIONS: dict[str, requests.Session] = {}
 
+
+def _load_pooled_fetch_document():
+    """Return ``public_pooled_http.fetch_pooled_document`` when available, else None."""
+    mod_name = "cozone.core.public_pooled_http"
+    if mod_name in sys.modules:
+        mod = sys.modules[mod_name]
+        if mod is None:
+            return None
+        fn = getattr(mod, "fetch_pooled_document", None)
+        return fn if callable(fn) else None
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        return None
+    return fetch_pooled_document if callable(fetch_pooled_document) else None
+
+
+def _runtime_fetch_document(url: str, **kwargs):
+    """Dispatch anonymous document fetches with monkeypatch preservation and pooled fast path."""
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document(url, **kwargs)
+    pooled = _load_pooled_fetch_document()
+    if pooled is not None:
+        return pooled(url, **kwargs)
+    return _DEFAULT_FETCH_DOCUMENT(url, **kwargs)
+
 # Preserve 4-tier QUALITY_TIERS for legacy contract assertions (tests/test_v085_pearl_and_music.py);
 # expose full 5-tier audiophile ladder (including dsd_master) via HIFI_QUALITY_TIERS.
 QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
@@ -2942,8 +2968,8 @@ class FreeMusicHub:
         url = "https://u.y.qq.com/cgi-bin/musicu.fcg?" + urlencode(
             {"format": "json", "data": json.dumps(payload, separators=(",", ":"), ensure_ascii=False)}
         )
-        if self._custom_http_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
-            resp = fetch_document(
+        if self._custom_http_session is None and not self._use_legacy_opener():
+            resp = _runtime_fetch_document(
                 url,
                 cancel=stop,
                 timeout=6.0,
@@ -2952,7 +2978,11 @@ class FreeMusicHub:
                 max_bytes=2 * 1024 * 1024,
                 user_agent=_UA,
             )
-            if getattr(resp, "status", 200) != 200 or not getattr(resp, "body", b""):
+            if (
+                getattr(resp, "status", 200) != 200
+                or getattr(resp, "body_truncated", False)
+                or not getattr(resp, "body", b"")
+            ):
                 return []
             raw_bytes = resp.body
         else:
