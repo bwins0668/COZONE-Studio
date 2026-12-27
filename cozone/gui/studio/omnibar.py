@@ -41,7 +41,7 @@ from ...core.global_resume_hub import (
 from ...core.platform_groups import ALL_NETDISK_SET, LOGIN_PROMPT_NETDISK_KEYS
 from ...core.path_preview import describe_path
 from ...core.search_history_store import shared_search_history_store, should_record_query
-from ...engines.netdisk import text_pwd
+from ...core.netdisk_pwd import text_pwd
 from .motion import _qt_valid, animate_property, attach_console_hover, motion_enabled, spring_curve, stop_animations_for
 from .qt_utils import fmt_bytes
 from .search_history_bar import SearchHistoryBar
@@ -1413,7 +1413,10 @@ class IntentPopover(QFrame):
         if pw is not None:
             self._probe_worker = None
             try:
-                from ..qthreads import release
+                from ..qthreads import disconnect_all, release
+
+                pw.cancel()
+                disconnect_all(pw.done)
                 release(pw)
             except Exception:
                 pass

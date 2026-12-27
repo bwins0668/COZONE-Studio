@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import re
 import secrets
 import socketserver
 import sys
@@ -21,6 +22,11 @@ _log = logging.getLogger("cozone.browser_bridge")
 DEFAULT_BRIDGE_PORT = 19765
 BRIDGE_STATE_FILE = "browser_bridge.json"
 MAX_BRIDGE_BODY = 256 * 1024
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _strip_ctrl(value: Any, limit: int) -> str:
+    return _CTRL_CHAR_RE.sub("", str(value or ""))[:limit]
 
 
 def _is_valid_bridge_token(value: Any) -> bool:
@@ -88,6 +94,9 @@ def load_or_create_bridge_token(base_dir: Path | None = None) -> str:
 class _BridgeHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that suppresses traceback dumps to stderr and skips blocking reverse DNS."""
 
+    daemon_threads = True
+    block_on_close = False
+
     def server_bind(self) -> None:
         # Bypass HTTPServer.server_bind()'s blocking Windows socket.getfqdn("127.0.0.1") lookup.
         socketserver.TCPServer.server_bind(self)
@@ -133,6 +142,8 @@ class BrowserBridgeServer:
         bridge = self
 
         class _Handler(BaseHTTPRequestHandler):
+            timeout = 5.0
+
             def log_message(self, fmt, *args):
                 pass
 
@@ -210,16 +221,24 @@ class BrowserBridgeServer:
                         self._reply(400, {"ok": False, "error": "invalid_url"})
                         return
                     try:
+                        from .task_state import validate_rebind_source_url
+
+                        url = validate_rebind_source_url(url)
+                    except ValueError:
+                        self._reply(400, {"ok": False, "error": "invalid_url"})
+                        return
+                    try:
                         total_bytes = max(0, int(data.get("total_bytes") or 0))
                     except (TypeError, ValueError):
                         total_bytes = 0
                     payload = {
                         "url": url[:8192],
-                        "filename": str(data.get("filename") or "")[:256],
-                        "mime": str(data.get("mime") or "")[:128],
-                        "referer": str(data.get("referer") or "")[:2048],
-                        "cookie": str(data.get("cookie") or "")[:16384],
-                        "user_agent": str(data.get("user_agent") or "")[:512],
+                        "filename": _strip_ctrl(data.get("filename"), 256),
+                        "mime": _strip_ctrl(data.get("mime"), 128),
+                        "referer": _strip_ctrl(data.get("referer"), 2048),
+                        "cookie": _strip_ctrl(data.get("cookie"), 16384),
+                        "user_agent": _strip_ctrl(data.get("user_agent"), 512),
+                        "page_title": _strip_ctrl(data.get("page_title"), 512),
                         "total_bytes": total_bytes,
                     }
                     if callable(bridge._on_takeover):
@@ -479,7 +498,7 @@ document.addEventListener('DOMContentLoaded', async () => {{
       }});
       const list = (res && res.result) || [];
       const box = document.getElementById('scanBox');
-      box.innerHTML = '';
+      box.textContent = '';
       if (!list.length) {{
         el.textContent = '当前页面未发现网盘、磁力或 eD2k 链接';
         document.getElementById('sendScanned').style.display = 'none';
@@ -491,7 +510,15 @@ document.addEventListener('DOMContentLoaded', async () => {{
         let line = it.url;
         if (it.pwd) line += ` 提取码: ${{it.pwd}}`;
         if (it.unpack) line += ` 解压密码: ${{it.unpack}}`;
-        row.innerHTML = `<input type="checkbox" class="scItem" checked value="${{line.replace(/"/g,'&quot;')}}"> ${{line}}`;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'scItem';
+        cb.checked = true;
+        cb.value = line;
+        const span = document.createElement('span');
+        span.textContent = ` ${{line}}`;
+        row.appendChild(cb);
+        row.appendChild(span);
         box.appendChild(row);
       }});
       document.getElementById('sendScanned').style.display = 'block';

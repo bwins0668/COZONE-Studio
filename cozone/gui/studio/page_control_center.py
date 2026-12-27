@@ -405,20 +405,103 @@ class ControlCenterPage(QWidget):
     lan_remote_toggled = Signal(bool)
     theme_preference_changed = None  # optional hook wired by StudioWindow
 
+    _TAB_ORDER: tuple[str, ...] = ("general", "network", "engines", "health")
+    _HEALTH_REFRESH_TTL_S: float = 15.0
+    _LAZY_TAB_ATTRS: dict[str, str] = {
+        "proxy_edit": "network",
+        "cb_sys_proxy": "network",
+        "global_speed_spin": "network",
+        "speed_spin": "network",
+        "max_tasks_spin": "network",
+        "workers_spin": "network",
+        "chunks_spin": "network",
+        "cb_window": "network",
+        "win_start_edit": "network",
+        "win_end_edit": "network",
+        "_proxy_combos": "network",
+        "_proxy_custom_edits": "network",
+        "quality_combo": "engines",
+        "max_mb_spin": "engines",
+        "yt_codec_combo": "engines",
+        "yt_pace_combo": "engines",
+        "ig_pacing_combo": "engines",
+        "cb_bt_enabled": "engines",
+        "bt_dir_edit": "engines",
+        "bt_down_spin": "engines",
+        "bt_up_spin": "engines",
+        "bt_enc_combo": "engines",
+        "cb_bt_dht": "engines",
+        "cb_bt_pex": "engines",
+        "cb_bt_lsd": "engines",
+        "cb_bt_upnp": "engines",
+        "open_automation_btn": "engines",
+        "open_vault_btn": "engines",
+        "temp_cache_card": "health",
+        "slimmer_scan_btn": "health",
+        "slimmer_lzx_btn": "health",
+        "temp_cache_row": "health",
+        "temp_cache_size_lbl": "health",
+        "temp_cache_badge": "health",
+        "temp_cache_detail_lbl": "health",
+        "slimmer_purge_btn": "health",
+        "temp_cache_clean_btn": "health",
+        "slimmer_summary_lbl": "health",
+        "_toolchain_flow": "health",
+        "source_pool_card": "health",
+        "refresh_pool_health_btn": "health",
+        "reset_breaker_btn": "health",
+        "source_pool_summary_lbl": "health",
+        "source_pool_grid": "health",
+        "refresh_subsystem_btn": "health",
+        "wal_checkpoint_btn": "health",
+        "subsystem_health_lbl": "health",
+        "_subsystem_flow": "health",
+        "scan_btn": "health",
+        "clean_btn": "health",
+        "clear_search_history_btn": "health",
+        "clean_summary_lbl": "health",
+        "dup_scan_btn": "health",
+        "dup_clean_btn": "health",
+        "dup_summary_lbl": "health",
+        "app_update_btn": "health",
+        "check_kernel_btn": "health",
+        "update_dlg_btn": "health",
+        "diag_btn": "health",
+        "kernel_lbl": "health",
+        "probe_btn": "health",
+        "health_grid": "health",
+        "backup_card": "health",
+        "export_cfg_btn": "health",
+        "import_cfg_btn": "health",
+        "rollback_cfg_btn": "health",
+        "_backup_formats_flow": "health",
+        "backup_desktop_badge": "health",
+        "backup_web_badge": "health",
+        "backup_desc_lbl": "health",
+    }
+
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
         self._host = host_obj
         self._cleanup_plan = None
         self._last_storage_report = None
         self._bt_partials: list = []
+        self._dup_groups: tuple = ()
         self._loading_settings: bool = False
         self._suppress_external_theme_sync: bool = False
         self._dirty: bool = False
         self._shut: bool = False
         self._theme_unbind = None
         self._workers: set[FnWorker] = set()
+        self._health_worker: FnWorker | None = None
+        self._health_refresh_gen: int = 0
+        self._health_dirty: bool = True
+        self._last_health_refresh_at: float = 0.0
+        self._rollback_known_available: bool = False
         self._last_subsystem_health: dict | None = None
         self._last_source_pool_health: dict[str, Any] | None = None
+        self._built_tabs: set[str] = set()
+        self._current_tab: str = "general"
         self._section_pages: dict[str, QWidget] = {}
         self._section_scrolls: dict[str, QScrollArea] = {}
         self._last_scrolled_card_ref: weakref.ref[QWidget] | None = None
@@ -512,26 +595,15 @@ class ControlCenterPage(QWidget):
 
         self._tabs: dict[str, QPushButton] = dict(self.sub_seg._buttons)
         self.stack = FadeSlideStack(self)
-        sections = [
-            ("general", self._build_general()),
-            ("network", self._build_network()),
-            ("engines", self._build_engines()),
-            ("health", self._build_health()),
-        ]
-        for key, page in sections:
-            self._section_pages[key] = page
-            outer_page = QWidget()
-            olay = QVBoxLayout(outer_page)
-            olay.setContentsMargins(0, 0, 0, 0)
-            page.setMaximumWidth(880)
-            olay.addWidget(page, 0, Qt.AlignHCenter)
-            olay.addStretch(1)
-            sc = QScrollArea(self.stack)
-            sc.setWidgetResizable(True)
-            sc.setFrameShape(QFrame.NoFrame)
-            sc.setWidget(outer_page)
-            self._section_scrolls[key] = sc
-            self.stack.addWidget(sc)
+        # Construct ONLY default visible Tab 0 ("general"); Tabs 1..3 are built lazily on demand.
+        gen_page = self._build_general()
+        self._built_tabs.add("general")
+        self._section_pages["general"] = gen_page
+        gen_sc = self._wrap_section_scroll(gen_page)
+        self._section_scrolls["general"] = gen_sc
+        self.stack.addWidget(gen_sc)
+        for _lazy_key in self._TAB_ORDER[1:]:
+            self.stack.addWidget(QWidget(self.stack))
         root.addWidget(self.stack, 1)
 
         self.search_empty = EmptyState(
@@ -602,17 +674,83 @@ class ControlCenterPage(QWidget):
         except (AttributeError, RuntimeError, TypeError):
             pass
 
+    def __getattr__(self, name: str) -> Any:
+        tab = self._LAZY_TAB_ATTRS.get(name)
+        if tab is not None and "_built_tabs" in self.__dict__:
+            self._ensure_tab_built(tab)
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _wrap_section_scroll(self, page: QWidget) -> QScrollArea:
+        outer_page = QWidget()
+        olay = QVBoxLayout(outer_page)
+        olay.setContentsMargins(0, 0, 0, 0)
+        page.setMaximumWidth(880)
+        olay.addWidget(page, 0, Qt.AlignHCenter)
+        olay.addStretch(1)
+        sc = QScrollArea(self.stack)
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setWidget(outer_page)
+        return sc
+
+    def _ensure_tab_built(self, key: str) -> QWidget | None:
+        if key not in self._TAB_ORDER:
+            return None
+        if key in self._built_tabs:
+            return self._section_pages.get(key)
+        builders = {
+            "general": self._build_general,
+            "network": self._build_network,
+            "engines": self._build_engines,
+            "health": self._build_health,
+        }
+        page = builders[key]()
+        self._built_tabs.add(key)
+        self._section_pages[key] = page
+        sc = self._wrap_section_scroll(page)
+        self._section_scrolls[key] = sc
+        idx = self._TAB_ORDER.index(key)
+        cur_idx = self.stack.currentIndex()
+        old = self.stack.widget(idx)
+        if old is not None:
+            self.stack.removeWidget(old)
+            old.hide()
+            old.deleteLater()
+        self.stack.insertWidget(idx, sc)
+        if cur_idx >= 0 and cur_idx != idx:
+            self.stack.setCurrentIndex(cur_idx)
+        self._populate_tab_from(key, self._draft)
+        tab_draft_vals = self._read_tab_ui_values(key)
+        self._draft_ui_baseline.update(tab_draft_vals)
+        if not self._dirty:
+            self._committed_ui_baseline.update(copy.deepcopy(tab_draft_vals))
+        else:
+            self._committed_ui_baseline.update(self._settings_tab_ui_baseline(key, self._host.s))
+        self._connect_dirty_watchers_for(page)
+        return page
+
+    def _cancel_workers(self) -> None:
+        self._health_refresh_gen += 1
+        self._health_worker = None
+        for w in list(self._workers):
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+        self._workers.clear()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._cancel_workers()
+        super().closeEvent(event)
+
     def shutdown(self) -> None:
         self._shut = True
         unbind = getattr(self, "_theme_unbind", None)
         self._theme_unbind = None
         if callable(unbind):
             unbind()
-        for w in list(self._workers):
-            w.cancel()
-            disconnect_all(w.done)
-            release(w)
-        self._workers.clear()
+        self._cancel_workers()
 
     @staticmethod
     def _norm_dir_key(path_text: str) -> str:
@@ -672,24 +810,31 @@ class ControlCenterPage(QWidget):
             self._suppress_external_theme_sync = prev_sup
 
     def _refresh_scroll_layouts(self) -> None:
-        for key, sc in getattr(self, "_section_scrolls", {}).items():
-            page = self._section_pages.get(key)
-            if page is not None:
-                for lbl in page.findChildren(QLabel):
-                    lbl.updateGeometry()
-                for child_lay in page.findChildren(QLayout):
-                    child_lay.invalidate()
-                if page.layout() is not None:
-                    page.layout().invalidate()
-                    page.layout().activate()
-                page.updateGeometry()
-            inner = sc.widget()
-            if inner is not None:
-                if inner.layout() is not None:
-                    inner.layout().invalidate()
-                    inner.layout().activate()
-                inner.updateGeometry()
-                inner.adjustSize()
+        stack = self.__dict__.get("stack")
+        cur_sc = stack.currentWidget() if stack is not None else None
+        if not isinstance(cur_sc, QScrollArea):
+            return
+        page = None
+        for key, sc in self._section_scrolls.items():
+            if sc is cur_sc:
+                page = self._section_pages.get(key)
+                break
+        if page is not None:
+            for lbl in page.findChildren(QLabel):
+                lbl.updateGeometry()
+            for child_lay in page.findChildren(QLayout):
+                child_lay.invalidate()
+            if page.layout() is not None:
+                page.layout().invalidate()
+                page.layout().activate()
+            page.updateGeometry()
+        inner = cur_sc.widget()
+        if inner is not None:
+            if inner.layout() is not None:
+                inner.layout().invalidate()
+                inner.layout().activate()
+            inner.updateGeometry()
+            inner.adjustSize()
 
     def _on_external_theme_changed(self, _resolved: str) -> None:
         if self._shut:
@@ -727,30 +872,41 @@ class ControlCenterPage(QWidget):
             self.search_box.clear()
         self.select_tab(key)
 
-    def select_tab(self, key: str) -> None:
-        order = ("general", "network", "engines", "health")
-        if key not in order:
+    def set_section(self, section: int | str) -> None:
+        if isinstance(section, int):
+            if 0 <= section < len(self._TAB_ORDER):
+                self.select_tab(self._TAB_ORDER[section])
             return
-        idx = order.index(key)
+        self.select_tab(str(section or "").strip().lower())
+
+    def select_tab(self, key: str) -> None:
+        if key not in self._TAB_ORDER:
+            return
+        self._ensure_tab_built(key)
+        self._current_tab = key
+        idx = self._TAB_ORDER.index(key)
         self.stack.setCurrentIndex(idx)
         self.sub_seg.set_current(key, emit=False)
         self._refresh_scroll_layouts()
         if key == "health":
-            self.refresh_health_and_updates()
+            self.refresh_health_and_updates(force=False)
+
+    def _connect_dirty_watchers_for(self, page: QWidget) -> None:
+        for ed in page.findChildren(QLineEdit):
+            ed.textChanged.connect(self._on_widget_edited)
+            ed.textEdited.connect(self._on_widget_edited)
+        for cb in page.findChildren(QComboBox):
+            cb.currentIndexChanged.connect(self._on_widget_edited)
+        for sp in page.findChildren(QSpinBox):
+            sp.valueChanged.connect(self._on_widget_edited)
+        for dsp in page.findChildren(QDoubleSpinBox):
+            dsp.valueChanged.connect(self._on_widget_edited)
+        for chk in page.findChildren(QCheckBox):
+            chk.toggled.connect(self._on_widget_edited)
 
     def _connect_dirty_watchers(self) -> None:
         for page in self._section_pages.values():
-            for ed in page.findChildren(QLineEdit):
-                ed.textChanged.connect(self._on_widget_edited)
-                ed.textEdited.connect(self._on_widget_edited)
-            for cb in page.findChildren(QComboBox):
-                cb.currentIndexChanged.connect(self._on_widget_edited)
-            for sp in page.findChildren(QSpinBox):
-                sp.valueChanged.connect(self._on_widget_edited)
-            for dsp in page.findChildren(QDoubleSpinBox):
-                dsp.valueChanged.connect(self._on_widget_edited)
-            for chk in page.findChildren(QCheckBox):
-                chk.toggled.connect(self._on_widget_edited)
+            self._connect_dirty_watchers_for(page)
 
     def _on_widget_edited(self, *_args) -> None:
         if self._loading_settings:
@@ -1005,6 +1161,9 @@ class ControlCenterPage(QWidget):
 
         q = clean_q
         tokens = [tok for tok in q.split() if tok]
+        if tokens:
+            for k in self._TAB_ORDER:
+                self._ensure_tab_built(k)
         first_match_tab: str | None = None
         first_match_card: StudioCard | None = None
         title_match_tab: str | None = None
@@ -1761,7 +1920,6 @@ class ControlCenterPage(QWidget):
         self.slimmer_summary_lbl.setWordWrap(True)
         cl_slim.addWidget(self.slimmer_summary_lbl)
         lay.addWidget(c_slim)
-        self.refresh_temp_cache_overview()
 
         # Toolchain Capability Pills Card
         c_tc = StudioCard(w)
@@ -1772,7 +1930,6 @@ class ControlCenterPage(QWidget):
         self._toolchain_flow = FlowLayout(tc_host, margin=0, spacing=8)
         cl_tc.addWidget(tc_host)
         lay.addWidget(c_tc)
-        self._refresh_toolchain_pills()
 
         # Unified 6-Domain Resource Pool Health & Circuit-Breaker Management Card (v1.1.0)
         c_pool = StudioCard(w)
@@ -1834,7 +1991,6 @@ class ControlCenterPage(QWidget):
         self._subsystem_flow = FlowLayout(sub_pills_host, margin=0, spacing=8)
         cl_sub.addWidget(sub_pills_host)
         lay.addWidget(c_sub)
-        self.refresh_subsystem_health()
 
         # Cleanup Card
         c1 = StudioCard(w)
@@ -1881,7 +2037,6 @@ class ControlCenterPage(QWidget):
         self.dup_summary_lbl.setProperty("role", "muted")
         self.dup_summary_lbl.setWordWrap(True)
         cl_dup.addWidget(self.dup_summary_lbl)
-        self._dup_groups: tuple = ()
         lay.addWidget(c_dup)
 
         # Kernel Updates & Diagnostics Card
@@ -1976,7 +2131,10 @@ class ControlCenterPage(QWidget):
         cfg_sub.setWordWrap(True)
         self.backup_desc_lbl = cfg_sub
         cl4.addWidget(cfg_sub)
-        self._refresh_rollback_button()
+        self.rollback_cfg_btn.setEnabled(bool(self._rollback_known_available))
+        self.rollback_cfg_btn.setToolTip(
+            "回滚至上次导入前的自动备份" if self._rollback_known_available else "暂无可回滚的配置快照"
+        )
         lay.addWidget(c4)
 
         lay.addStretch(1)
@@ -2021,7 +2179,7 @@ class ControlCenterPage(QWidget):
             dlg.exec()
         finally:
             dlg.deleteLater()
-        self.refresh_health_and_updates()
+        self.refresh_health_and_updates(force=True)
 
     def set_bridge_info(self, port: int, token: str) -> None:
         self._bridge_port = int(port or 0)
@@ -2115,15 +2273,47 @@ class ControlCenterPage(QWidget):
             pass
 
     def _recycle_duplicate_files(self) -> None:
-        if not self._dup_groups:
+        groups = self._dup_groups
+        if not groups:
             return
-        from ...core.dedup_scanner import recycle_redundant_duplicates
-
-        removed, reclaimed = recycle_redundant_duplicates(self._dup_groups)
         self._dup_groups = ()
-        self.dup_clean_btn.setEnabled(False)
-        self.dup_summary_lbl.setText(f"已移入回收站 {removed} 个重复副本，释放 {fmt_bytes(reclaimed)}")
-        self._host.toast_requested.emit(f"已释放 {fmt_bytes(reclaimed)} 重复大文件空间（已入回收站可找回）")
+        if "dup_clean_btn" in self.__dict__:
+            self.dup_clean_btn.setEnabled(False)
+        if "dup_summary_lbl" in self.__dict__:
+            self.dup_summary_lbl.setText("正在将多余副本移入回收站…")
+
+        def _work(_stop):
+            from ...core.dedup_scanner import recycle_redundant_duplicates
+
+            return recycle_redundant_duplicates(groups)
+
+        w = FnWorker(_work)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_dup_recycle_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_dup_recycle_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
+        release(worker)
+        if self._shut:
+            return
+        try:
+            if err or not isinstance(res, tuple):
+                if "dup_summary_lbl" in self.__dict__:
+                    self.dup_summary_lbl.setText(f"移入回收站失败：{err}")
+                return
+            removed, reclaimed = res
+            if "dup_summary_lbl" in self.__dict__:
+                self.dup_summary_lbl.setText(f"已移入回收站 {removed} 个重复副本，释放 {fmt_bytes(reclaimed)}")
+            self._host.toast_requested.emit(f"已释放 {fmt_bytes(reclaimed)} 重复大文件空间（已入回收站可找回）")
+        except RuntimeError:
+            pass
 
     def _export_browser_extension(self) -> None:
         from ...core.browser_bridge import DEFAULT_BRIDGE_PORT, export_companion_extension, load_or_create_bridge_token
@@ -2145,19 +2335,45 @@ class ControlCenterPage(QWidget):
         if port <= 0:
             self._host.toast_requested.emit("本地桥接服务未启动")
             return
-        try:
+        if "ping_ext_btn" in self.__dict__:
+            self.ping_ext_btn.setEnabled(False)
+
+        def _work(_stop):
             import requests as _req
 
             with _req.Session() as sess:
                 sess.trust_env = False
                 r = sess.get(f"http://127.0.0.1:{port}/api/v1/ping", timeout=2.0)
-                data = r.json()
-            if data.get("ok"):
+                return r.json()
+
+        w = FnWorker(_work)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda data, err, wk=w, p=port: self._on_ping_bridge_done(wk, p, data, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_ping_bridge_done(self, worker: FnWorker, port: int, data, err) -> None:
+        self._workers.discard(worker)
+        release(worker)
+        if self._shut:
+            return
+        try:
+            if "ping_ext_btn" in self.__dict__:
+                self.ping_ext_btn.setEnabled(True)
+            if err:
+                self._host.toast_requested.emit(f"本地桥接不可达：{err}")
+                return
+            if isinstance(data, dict) and data.get("ok"):
                 self._host.toast_requested.emit(f"本地桥接正常：v{data.get('version')} (127.0.0.1:{port})")
             else:
                 self._host.toast_requested.emit("本地桥接响应异常")
-        except Exception as exc:
-            self._host.toast_requested.emit(f"本地桥接不可达：{exc}")
+        except RuntimeError:
+            pass
 
     _CAPSULE_EXPORT_FILTER: str = (
         f"{PRODUCT_NAME} 桌面端备份胶囊 (*.zip);;"
@@ -2400,19 +2616,23 @@ class ControlCenterPage(QWidget):
             studio_alert(self, "导出失败", str(exc), level="error")
             return None
 
-    def _refresh_rollback_button(self) -> None:
-        if not hasattr(self, "rollback_cfg_btn"):
+    def _apply_rollback_available(self, available: bool) -> None:
+        self._rollback_known_available = bool(available)
+        if "rollback_cfg_btn" not in self.__dict__:
             return
+        self.rollback_cfg_btn.setEnabled(self._rollback_known_available)
+        self.rollback_cfg_btn.setToolTip(
+            "回滚至上次导入前的自动备份" if self._rollback_known_available else "暂无可回滚的配置快照"
+        )
+
+    def _refresh_rollback_button(self) -> None:
         try:
             from ...core.config_backup import latest_pre_restore_backup
 
             snap = latest_pre_restore_backup(app_dir())
-            self.rollback_cfg_btn.setEnabled(snap is not None)
-            self.rollback_cfg_btn.setToolTip(
-                "回滚至上次导入前的自动备份" if snap is not None else "暂无可回滚的配置快照"
-            )
+            self._apply_rollback_available(snap is not None)
         except Exception:
-            self.rollback_cfg_btn.setEnabled(False)
+            self._apply_rollback_available(False)
 
     def _reload_after_capsule_import(self, root: Path, restored: dict[str, int]) -> None:
         from dataclasses import fields as _dc_fields
@@ -2530,7 +2750,7 @@ class ControlCenterPage(QWidget):
             restored = import_migration_capsule(src, base_dir=root)
             self._reload_after_capsule_import(root, restored)
             self._refresh_rollback_button()
-            if hasattr(self, "_subsystem_flow"):
+            if "_subsystem_flow" in self.__dict__:
                 try:
                     self.refresh_subsystem_health()
                 except Exception:
@@ -2598,166 +2818,233 @@ class ControlCenterPage(QWidget):
     def _import_config_backup(self) -> None:
         self.import_config_capsule()
 
-    def _read_ui_values(self) -> dict[str, Any]:
-        pol: dict[str, str] = {}
-        custom_map: dict[str, str] = {}
-        for p, cb in self._proxy_combos.items():
-            pol[p] = str(cb.currentData() or "global")
-            ce = self._proxy_custom_edits.get(p)
-            custom_map[p] = ce.text().strip() if ce is not None else ""
-        qdata = self.quality_combo.currentData()
-        qchoice = _MIXED_QUALITY_DATA if qdata == _MIXED_QUALITY_DATA else int(qdata or 0)
-        return {
-            "out_dir_norm": self._norm_dir_key(self.out_dir_edit.text()),
-            "theme": str(self.theme_combo.currentData() or "system"),
-            "ui_accent": str(self.accent_combo.currentData() or "cobalt"),
-            "ui_density": str(self.density_combo.currentData() or "comfortable"),
-            "ui_scale": int(self.scale_combo.currentData() or 100),
-            "motion_mode": str(self.motion_combo.currentData() or "system"),
-            "min_free_gb": round(float(self.min_free_spin.value()), 6),
-            "sub_auto_hours": int(self.sub_hours_spin.value()),
-            "archive_days": int(self.archive_days_spin.value()),
-            "stop_on_existing": int(self.stop_existing_spin.value()),
-            "default_max_items": int(self.default_max_spin.value()),
-            "restore_tasks": bool(self.cb_restore.isChecked()),
-            "minimize_to_tray": bool(self.cb_close_tray.isChecked()),
-            "autostart": bool(self.cb_autostart.isChecked()),
-            "check_updates": bool(self.cb_check_updates.isChecked()),
-            "captions": bool(self.cb_def_captions.isChecked()),
-            "audios": bool(self.cb_def_audios.isChecked()),
-            "documents": bool(self.cb_def_documents.isChecked()),
-            "proxy": self.proxy_edit.text().strip(),
-            "use_system_proxy": bool(self.cb_sys_proxy.isChecked()),
-            "global_download_kb": int(self.global_speed_spin.value()),
-            "speed_limit_kb": int(self.speed_spin.value()),
-            "max_tasks": int(self.max_tasks_spin.value()),
-            "file_workers": int(self.workers_spin.value()),
-            "chunks_per_file": int(self.chunks_spin.value()),
-            "window_enabled": bool(self.cb_window.isChecked()),
-            "window_start": self.win_start_edit.text().strip(),
-            "window_end": self.win_end_edit.text().strip(),
-            "proxy_policy": pol,
-            "proxy_custom": custom_map,
-            "quality_cap_choice": qchoice,
-            "max_file_mb": int(self.max_mb_spin.value()),
-            "yt_codec": str(self.yt_codec_combo.currentData() or "compat"),
-            "yt_pace": str(self.yt_pace_combo.currentData() or "safe"),
-            "ig_pacing_mode": str(self.ig_pacing_combo.currentData() or "on"),
-            "bt_enabled": bool(self.cb_bt_enabled.isChecked()),
-            "bt_dir_norm": self._norm_dir_key(self.bt_dir_edit.text()),
-            "bt_down_kb": int(self.bt_down_spin.value()),
-            "bt_up_kb": int(self.bt_up_spin.value()),
-            "bt_encryption": str(self.bt_enc_combo.currentData() or "enabled"),
-            "bt_dht": bool(self.cb_bt_dht.isChecked()),
-            "bt_pex": bool(self.cb_bt_pex.isChecked()),
-            "bt_lsd": bool(self.cb_bt_lsd.isChecked()),
-            "bt_upnp": bool(self.cb_bt_upnp.isChecked()),
-        }
-
-    def _populate_widgets_from(self, s: Settings) -> None:
-        self._loading_settings = True
-        try:
-            self.out_dir_edit.setText(str(s.out_dir or ""))
-            raw_theme = str(s.theme or "system").strip().lower()
-            norm_theme = _normalize_theme_choice(raw_theme)
-            ti = self.theme_combo.findData(norm_theme)
-            if ti >= 0:
-                self.theme_combo.setCurrentIndex(ti)
-            acc_val = str(getattr(s, "ui_accent", "cobalt") or "cobalt")
-            ai = self.accent_combo.findData(acc_val)
-            if ai >= 0:
-                self.accent_combo.setCurrentIndex(ai)
-            self._sync_visual_swatches(norm_theme, acc_val)
-            di = self.density_combo.findData(str(getattr(s, "ui_density", "comfortable") or "comfortable"))
-            if di >= 0:
-                self.density_combo.setCurrentIndex(di)
-            si = self.scale_combo.findData(int(getattr(s, "ui_scale", 100) or 100))
-            if si >= 0:
-                self.scale_combo.setCurrentIndex(si)
-            raw_mm = str(getattr(s, "motion_mode", "system") or "system").strip().lower()
-            mi = self.motion_combo.findData(raw_mm)
-            if mi < 0:
-                mi = self.motion_combo.findData("system")
-            if mi >= 0:
-                self.motion_combo.setCurrentIndex(mi)
-            if hasattr(self, "motion_feel_seg"):
-                self.motion_feel_seg.set_current(motion_feel_for(raw_mm), emit=False)
-            self.min_free_spin.setValue(float(getattr(s, "min_free_gb", 2.0) or 0.0))
-            self.sub_hours_spin.setValue(int(getattr(s, "sub_auto_hours", 0) or 0))
-            self.archive_days_spin.setValue(int(getattr(s, "archive_days", 30) or 0))
-            self.stop_existing_spin.setValue(int(getattr(s, "stop_on_existing", 10) or 10))
-            self.default_max_spin.setValue(int(getattr(s, "default_max_items", 0) or 0))
-            self.cb_restore.setChecked(bool(s.restore_tasks))
-            self.cb_close_tray.setChecked(bool(getattr(s, "minimize_to_tray", False)))
-            self.cb_autostart.setChecked(not external_test_active() and bool(getattr(s, "autostart", False)))
-            self.cb_check_updates.setChecked(bool(s.check_updates))
-            self.cb_def_captions.setChecked(bool(getattr(s, "captions", False)))
-            self.cb_def_audios.setChecked(bool(getattr(s, "audios", True)))
-            self.cb_def_documents.setChecked(bool(getattr(s, "documents", True)))
-
-            self.proxy_edit.setText(str(s.proxy or ""))
-            self.cb_sys_proxy.setChecked(bool(getattr(s, "use_system_proxy", True)))
-            self.global_speed_spin.setValue(int(getattr(s, "global_download_kb", 0) or 0))
-            self.speed_spin.setValue(int(getattr(s, "speed_limit_kb", 0) or 0))
-            self.max_tasks_spin.setValue(int(s.max_tasks or 6))
-            self.workers_spin.setValue(int(getattr(s, "file_workers", 4) or 4))
-            self.chunks_spin.setValue(int(getattr(s, "chunks_per_file", 4) or 4))
-            self.cb_window.setChecked(bool(getattr(s, "window_enabled", False)))
-            self.win_start_edit.setText(str(getattr(s, "window_start", "02:00") or "02:00"))
-            self.win_end_edit.setText(str(getattr(s, "window_end", "07:00") or "07:00"))
-            custom_map = dict(getattr(s, "proxy_custom", {}) or {})
+    def _read_tab_ui_values(self, key: str) -> dict[str, Any]:
+        if key == "general" and "general" in self._built_tabs:
+            return {
+                "out_dir_norm": self._norm_dir_key(self.out_dir_edit.text()),
+                "theme": str(self.theme_combo.currentData() or "system"),
+                "ui_accent": str(self.accent_combo.currentData() or "cobalt"),
+                "ui_density": str(self.density_combo.currentData() or "comfortable"),
+                "ui_scale": int(self.scale_combo.currentData() or 100),
+                "motion_mode": str(self.motion_combo.currentData() or "system"),
+                "min_free_gb": round(float(self.min_free_spin.value()), 6),
+                "sub_auto_hours": int(self.sub_hours_spin.value()),
+                "archive_days": int(self.archive_days_spin.value()),
+                "stop_on_existing": int(self.stop_existing_spin.value()),
+                "default_max_items": int(self.default_max_spin.value()),
+                "restore_tasks": bool(self.cb_restore.isChecked()),
+                "minimize_to_tray": bool(self.cb_close_tray.isChecked()),
+                "autostart": bool(self.cb_autostart.isChecked()),
+                "check_updates": bool(self.cb_check_updates.isChecked()),
+                "captions": bool(self.cb_def_captions.isChecked()),
+                "audios": bool(self.cb_def_audios.isChecked()),
+                "documents": bool(self.cb_def_documents.isChecked()),
+            }
+        if key == "network" and "network" in self._built_tabs:
+            pol: dict[str, str] = {}
+            custom_map: dict[str, str] = {}
             for p, cb in self._proxy_combos.items():
-                pol = (s.proxy_policy or {}).get(p, "global")
-                idx = cb.findData(pol)
-                if idx >= 0:
-                    cb.setCurrentIndex(idx)
+                pol[p] = str(cb.currentData() or "global")
                 ce = self._proxy_custom_edits.get(p)
-                if ce is not None:
-                    ce.setText(str(custom_map.get(p, "") or ""))
-                    ce.setVisible(pol == "custom")
+                custom_map[p] = ce.text().strip() if ce is not None else ""
+            return {
+                "proxy": self.proxy_edit.text().strip(),
+                "use_system_proxy": bool(self.cb_sys_proxy.isChecked()),
+                "global_download_kb": int(self.global_speed_spin.value()),
+                "speed_limit_kb": int(self.speed_spin.value()),
+                "max_tasks": int(self.max_tasks_spin.value()),
+                "file_workers": int(self.workers_spin.value()),
+                "chunks_per_file": int(self.chunks_spin.value()),
+                "window_enabled": bool(self.cb_window.isChecked()),
+                "window_start": self.win_start_edit.text().strip(),
+                "window_end": self.win_end_edit.text().strip(),
+                "proxy_policy": pol,
+                "proxy_custom": custom_map,
+            }
+        if key == "engines" and "engines" in self._built_tabs:
+            qdata = self.quality_combo.currentData()
+            qchoice = _MIXED_QUALITY_DATA if qdata == _MIXED_QUALITY_DATA else int(qdata or 0)
+            return {
+                "quality_cap_choice": qchoice,
+                "max_file_mb": int(self.max_mb_spin.value()),
+                "yt_codec": str(self.yt_codec_combo.currentData() or "compat"),
+                "yt_pace": str(self.yt_pace_combo.currentData() or "safe"),
+                "ig_pacing_mode": str(self.ig_pacing_combo.currentData() or "on"),
+                "bt_enabled": bool(self.cb_bt_enabled.isChecked()),
+                "bt_dir_norm": self._norm_dir_key(self.bt_dir_edit.text()),
+                "bt_down_kb": int(self.bt_down_spin.value()),
+                "bt_up_kb": int(self.bt_up_spin.value()),
+                "bt_encryption": str(self.bt_enc_combo.currentData() or "enabled"),
+                "bt_dht": bool(self.cb_bt_dht.isChecked()),
+                "bt_pex": bool(self.cb_bt_pex.isChecked()),
+                "bt_lsd": bool(self.cb_bt_lsd.isChecked()),
+                "bt_upnp": bool(self.cb_bt_upnp.isChecked()),
+            }
+        return {}
 
+    def _settings_tab_ui_baseline(self, key: str, s: Settings) -> dict[str, Any]:
+        if key == "network":
+            raw_pol = dict(getattr(s, "proxy_policy", {}) or {})
+            raw_custom = dict(getattr(s, "proxy_custom", {}) or {})
+            return {
+                "proxy": str(getattr(s, "proxy", "") or "").strip(),
+                "use_system_proxy": bool(getattr(s, "use_system_proxy", True)),
+                "global_download_kb": int(getattr(s, "global_download_kb", 0) or 0),
+                "speed_limit_kb": int(getattr(s, "speed_limit_kb", 0) or 0),
+                "max_tasks": int(getattr(s, "max_tasks", 6) or 6),
+                "file_workers": int(getattr(s, "file_workers", 4) or 4),
+                "chunks_per_file": int(getattr(s, "chunks_per_file", 4) or 4),
+                "window_enabled": bool(getattr(s, "window_enabled", False)),
+                "window_start": str(getattr(s, "window_start", "02:00") or "02:00").strip(),
+                "window_end": str(getattr(s, "window_end", "07:00") or "07:00").strip(),
+                "proxy_policy": {p: str(raw_pol.get(p, "global") or "global") for p in PLATFORMS},
+                "proxy_custom": {p: str(raw_custom.get(p, "") or "").strip() for p in PLATFORMS},
+            }
+        if key == "engines":
             qcap = dict(getattr(s, "quality_cap", {}) or {})
             if qcap:
                 qvals = [int(s.max_height_for(p)) for p in PLATFORMS] if hasattr(s, "max_height_for") else [int(v or 0) for v in qcap.values()]
             else:
                 qvals = [0]
-            mixed_idx = self.quality_combo.findData(_MIXED_QUALITY_DATA)
-            if mixed_idx >= 0:
-                self.quality_combo.removeItem(mixed_idx)
-            if len(set(qvals)) > 1:
-                self.quality_combo.insertItem(0, "分平台独立限额（保持现有）", _MIXED_QUALITY_DATA)
-                self.quality_combo.setCurrentIndex(0)
-            else:
-                cur_q = qvals[0] if qvals else 0
-                qi = self.quality_combo.findData(cur_q)
-                if qi >= 0:
-                    self.quality_combo.setCurrentIndex(qi)
+            qchoice = _MIXED_QUALITY_DATA if len(set(qvals)) > 1 else (qvals[0] if qvals else 0)
+            return {
+                "quality_cap_choice": qchoice,
+                "max_file_mb": int(getattr(s, "max_file_mb", 0) or 0),
+                "yt_codec": str(getattr(s, "yt_codec", "compat") or "compat"),
+                "yt_pace": str(getattr(s, "yt_pace", "safe") or "safe"),
+                "ig_pacing_mode": str((getattr(s, "ig_pacing", {}) or {}).get("mode", "on") or "on"),
+                "bt_enabled": bool(getattr(s, "bt_enabled", True)),
+                "bt_dir_norm": self._norm_dir_key(str(getattr(s, "bt_dir", "") or "")),
+                "bt_down_kb": int(getattr(s, "bt_down_kb", 0) or 0),
+                "bt_up_kb": int(getattr(s, "bt_up_kb", 0) or 0),
+                "bt_encryption": str(getattr(s, "bt_encryption", "enabled") or "enabled"),
+                "bt_dht": bool(getattr(s, "bt_dht", True)),
+                "bt_pex": bool(getattr(s, "bt_pex", True)),
+                "bt_lsd": bool(getattr(s, "bt_lsd", True)),
+                "bt_upnp": bool(getattr(s, "bt_upnp", False)),
+            }
+        return {}
 
-            self.max_mb_spin.setValue(int(getattr(s, "max_file_mb", 0) or 0))
-            yi = self.yt_codec_combo.findData(str(getattr(s, "yt_codec", "compat")))
-            if yi >= 0:
-                self.yt_codec_combo.setCurrentIndex(yi)
-            ypi = self.yt_pace_combo.findData(str(getattr(s, "yt_pace", "safe")))
-            if ypi >= 0:
-                self.yt_pace_combo.setCurrentIndex(ypi)
-            ig_mode = (getattr(s, "ig_pacing", {}) or {}).get("mode", "on")
-            igi = self.ig_pacing_combo.findData(ig_mode)
-            if igi >= 0:
-                self.ig_pacing_combo.setCurrentIndex(igi)
+    def _read_ui_values(self) -> dict[str, Any]:
+        vals: dict[str, Any] = {}
+        for key in ("general", "network", "engines"):
+            if key in self._built_tabs:
+                vals.update(self._read_tab_ui_values(key))
+        return vals
 
-            self.cb_bt_enabled.setChecked(bool(getattr(s, "bt_enabled", True)))
-            self.bt_dir_edit.setText(str(getattr(s, "bt_dir", "") or ""))
-            self.bt_down_spin.setValue(int(getattr(s, "bt_down_kb", 0) or 0))
-            self.bt_up_spin.setValue(int(getattr(s, "bt_up_kb", 0) or 0))
-            bi = self.bt_enc_combo.findData(str(getattr(s, "bt_encryption", "enabled")))
-            if bi >= 0:
-                self.bt_enc_combo.setCurrentIndex(bi)
-            self.cb_bt_dht.setChecked(bool(getattr(s, "bt_dht", True)))
-            self.cb_bt_pex.setChecked(bool(getattr(s, "bt_pex", True)))
-            self.cb_bt_lsd.setChecked(bool(getattr(s, "bt_lsd", True)))
-            self.cb_bt_upnp.setChecked(bool(getattr(s, "bt_upnp", False)))
+    def _populate_tab_from(self, key: str, s: Settings) -> None:
+        if key not in self._built_tabs:
+            return
+        prev_loading = self._loading_settings
+        self._loading_settings = True
+        try:
+            if key == "general":
+                self.out_dir_edit.setText(str(s.out_dir or ""))
+                raw_theme = str(s.theme or "system").strip().lower()
+                norm_theme = _normalize_theme_choice(raw_theme)
+                ti = self.theme_combo.findData(norm_theme)
+                if ti >= 0:
+                    self.theme_combo.setCurrentIndex(ti)
+                acc_val = str(getattr(s, "ui_accent", "cobalt") or "cobalt")
+                ai = self.accent_combo.findData(acc_val)
+                if ai >= 0:
+                    self.accent_combo.setCurrentIndex(ai)
+                self._sync_visual_swatches(norm_theme, acc_val)
+                di = self.density_combo.findData(str(getattr(s, "ui_density", "comfortable") or "comfortable"))
+                if di >= 0:
+                    self.density_combo.setCurrentIndex(di)
+                si = self.scale_combo.findData(int(getattr(s, "ui_scale", 100) or 100))
+                if si >= 0:
+                    self.scale_combo.setCurrentIndex(si)
+                raw_mm = str(getattr(s, "motion_mode", "system") or "system").strip().lower()
+                mi = self.motion_combo.findData(raw_mm)
+                if mi < 0:
+                    mi = self.motion_combo.findData("system")
+                if mi >= 0:
+                    self.motion_combo.setCurrentIndex(mi)
+                if "motion_feel_seg" in self.__dict__:
+                    self.motion_feel_seg.set_current(motion_feel_for(raw_mm), emit=False)
+                self.min_free_spin.setValue(float(getattr(s, "min_free_gb", 2.0) or 0.0))
+                self.sub_hours_spin.setValue(int(getattr(s, "sub_auto_hours", 0) or 0))
+                self.archive_days_spin.setValue(int(getattr(s, "archive_days", 30) or 0))
+                self.stop_existing_spin.setValue(int(getattr(s, "stop_on_existing", 10) or 10))
+                self.default_max_spin.setValue(int(getattr(s, "default_max_items", 0) or 0))
+                self.cb_restore.setChecked(bool(s.restore_tasks))
+                self.cb_close_tray.setChecked(bool(getattr(s, "minimize_to_tray", False)))
+                self.cb_autostart.setChecked(not external_test_active() and bool(getattr(s, "autostart", False)))
+                self.cb_check_updates.setChecked(bool(s.check_updates))
+                self.cb_def_captions.setChecked(bool(getattr(s, "captions", False)))
+                self.cb_def_audios.setChecked(bool(getattr(s, "audios", True)))
+                self.cb_def_documents.setChecked(bool(getattr(s, "documents", True)))
+            elif key == "network":
+                self.proxy_edit.setText(str(s.proxy or ""))
+                self.cb_sys_proxy.setChecked(bool(getattr(s, "use_system_proxy", True)))
+                self.global_speed_spin.setValue(int(getattr(s, "global_download_kb", 0) or 0))
+                self.speed_spin.setValue(int(getattr(s, "speed_limit_kb", 0) or 0))
+                self.max_tasks_spin.setValue(int(s.max_tasks or 6))
+                self.workers_spin.setValue(int(getattr(s, "file_workers", 4) or 4))
+                self.chunks_spin.setValue(int(getattr(s, "chunks_per_file", 4) or 4))
+                self.cb_window.setChecked(bool(getattr(s, "window_enabled", False)))
+                self.win_start_edit.setText(str(getattr(s, "window_start", "02:00") or "02:00"))
+                self.win_end_edit.setText(str(getattr(s, "window_end", "07:00") or "07:00"))
+                custom_map = dict(getattr(s, "proxy_custom", {}) or {})
+                for p, cb in self._proxy_combos.items():
+                    pol = (s.proxy_policy or {}).get(p, "global")
+                    idx = cb.findData(pol)
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
+                    ce = self._proxy_custom_edits.get(p)
+                    if ce is not None:
+                        ce.setText(str(custom_map.get(p, "") or ""))
+                        ce.setVisible(pol == "custom")
+            elif key == "engines":
+                qcap = dict(getattr(s, "quality_cap", {}) or {})
+                if qcap:
+                    qvals = [int(s.max_height_for(p)) for p in PLATFORMS] if hasattr(s, "max_height_for") else [int(v or 0) for v in qcap.values()]
+                else:
+                    qvals = [0]
+                mixed_idx = self.quality_combo.findData(_MIXED_QUALITY_DATA)
+                if mixed_idx >= 0:
+                    self.quality_combo.removeItem(mixed_idx)
+                if len(set(qvals)) > 1:
+                    self.quality_combo.insertItem(0, "分平台独立限额（保持现有）", _MIXED_QUALITY_DATA)
+                    self.quality_combo.setCurrentIndex(0)
+                else:
+                    cur_q = qvals[0] if qvals else 0
+                    qi = self.quality_combo.findData(cur_q)
+                    if qi >= 0:
+                        self.quality_combo.setCurrentIndex(qi)
+
+                self.max_mb_spin.setValue(int(getattr(s, "max_file_mb", 0) or 0))
+                yi = self.yt_codec_combo.findData(str(getattr(s, "yt_codec", "compat")))
+                if yi >= 0:
+                    self.yt_codec_combo.setCurrentIndex(yi)
+                ypi = self.yt_pace_combo.findData(str(getattr(s, "yt_pace", "safe")))
+                if ypi >= 0:
+                    self.yt_pace_combo.setCurrentIndex(ypi)
+                ig_mode = (getattr(s, "ig_pacing", {}) or {}).get("mode", "on")
+                igi = self.ig_pacing_combo.findData(ig_mode)
+                if igi >= 0:
+                    self.ig_pacing_combo.setCurrentIndex(igi)
+
+                self.cb_bt_enabled.setChecked(bool(getattr(s, "bt_enabled", True)))
+                self.bt_dir_edit.setText(str(getattr(s, "bt_dir", "") or ""))
+                self.bt_down_spin.setValue(int(getattr(s, "bt_down_kb", 0) or 0))
+                self.bt_up_spin.setValue(int(getattr(s, "bt_up_kb", 0) or 0))
+                bi = self.bt_enc_combo.findData(str(getattr(s, "bt_encryption", "enabled")))
+                if bi >= 0:
+                    self.bt_enc_combo.setCurrentIndex(bi)
+                self.cb_bt_dht.setChecked(bool(getattr(s, "bt_dht", True)))
+                self.cb_bt_pex.setChecked(bool(getattr(s, "bt_pex", True)))
+                self.cb_bt_lsd.setChecked(bool(getattr(s, "bt_lsd", True)))
+                self.cb_bt_upnp.setChecked(bool(getattr(s, "bt_upnp", False)))
         finally:
-            self._loading_settings = False
+            self._loading_settings = prev_loading
+
+    def _populate_widgets_from(self, s: Settings) -> None:
+        for key in ("general", "network", "engines"):
+            if key in self._built_tabs:
+                self._populate_tab_from(key, s)
 
     def _load_from_settings(self) -> None:
         self._draft = self._clone_settings(self._host.s)
@@ -2773,7 +3060,7 @@ class ControlCenterPage(QWidget):
         base_ui: dict[str, Any],
     ) -> None:
         def _changed(k: str) -> bool:
-            return cur_ui.get(k) != base_ui.get(k)
+            return k in cur_ui and cur_ui.get(k) != base_ui.get(k)
 
         if _changed("out_dir_norm"):
             new_dir = self.out_dir_edit.text().strip()
@@ -2922,7 +3209,7 @@ class ControlCenterPage(QWidget):
                 self._host.toast_requested.emit("设置保存失败，未写入磁盘，请检查配置目录的写入权限")
             return False
 
-        if self.quality_combo.currentData() != _MIXED_QUALITY_DATA:
+        if "engines" in self._built_tabs and self.quality_combo.currentData() != _MIXED_QUALITY_DATA:
             mixed_idx = self.quality_combo.findData(_MIXED_QUALITY_DATA)
             if mixed_idx >= 0:
                 self._loading_settings = True
@@ -3006,14 +3293,45 @@ class ControlCenterPage(QWidget):
             pass
 
     def apply_cleanup(self) -> None:
-        if self._cleanup_plan is None:
+        plan = self._cleanup_plan
+        if plan is None:
             return
-        keys = [c.key for c in self._cleanup_plan.categories if c.bytes > 0]
-        res = C.apply(self._cleanup_plan, keys)
+        keys = [c.key for c in plan.categories if c.bytes > 0]
         self._cleanup_plan = None
-        self.clean_btn.setEnabled(False)
-        self.clean_summary_lbl.setText(f"清理完成，已释放 {fmt_bytes(getattr(res, 'freed_bytes', 0))}")
-        self._host.toast_requested.emit("清理完成")
+        if "clean_btn" in self.__dict__:
+            self.clean_btn.setEnabled(False)
+        if "clean_summary_lbl" in self.__dict__:
+            self.clean_summary_lbl.setText("正在清理可释放文件…")
+
+        def _work(_stop):
+            return C.apply(plan, keys)
+
+        w = FnWorker(_work)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_cleanup_applied(wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_cleanup_applied(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
+        release(worker)
+        if self._shut:
+            return
+        try:
+            if err or res is None:
+                if "clean_summary_lbl" in self.__dict__:
+                    self.clean_summary_lbl.setText(f"清理失败：{err}")
+                return
+            if "clean_summary_lbl" in self.__dict__:
+                self.clean_summary_lbl.setText(f"清理完成，已释放 {fmt_bytes(getattr(res, 'freed_bytes', 0))}")
+            self._host.toast_requested.emit("清理完成")
+        except RuntimeError:
+            pass
 
     def clear_search_history(self) -> int:
         win = self.window()
@@ -3022,7 +3340,7 @@ class ControlCenterPage(QWidget):
             cleared = int(clear_fn() or 0)
         else:
             cleared = int(clear_all_workspace_search_history() or 0)
-        if hasattr(self, "clean_summary_lbl"):
+        if "clean_summary_lbl" in self.__dict__:
             self.clean_summary_lbl.setText(
                 f"已清空 {cleared} 条搜索历史记录。" if cleared else "当前没有可清空的搜索历史。"
             )
@@ -3037,20 +3355,19 @@ class ControlCenterPage(QWidget):
                 dirs.append(Path(raw))
         return tuple(dirs)
 
-    def refresh_temp_cache_overview(self) -> dict[str, Any]:
-        stats = scan_disposable_cache_footprint(exclude_dirs=self._protected_user_dirs())
+    def _apply_temp_cache_stats(self, stats: dict[str, Any]) -> dict[str, Any]:
         self._last_temp_cache_stats = stats
         total_mb = float(stats["total_mb"])
         poster_mb = stats["poster_bytes"] / (1024 * 1024)
         epg_mb = stats["epg_bytes"] / (1024 * 1024)
         stream_mb = stats["stream_temp_bytes"] / (1024 * 1024)
-        if hasattr(self, "temp_cache_size_lbl"):
+        if "temp_cache_size_lbl" in self.__dict__:
             self.temp_cache_size_lbl.setText(f"{total_mb:.2f} MB")
-        if hasattr(self, "temp_cache_detail_lbl"):
+        if "temp_cache_detail_lbl" in self.__dict__:
             self.temp_cache_detail_lbl.setText(
                 f"缩略图与海报 {poster_mb:.2f} MB · EPG {epg_mb:.2f} MB · 流媒体与临时 {stream_mb:.2f} MB"
             )
-        if hasattr(self, "temp_cache_badge"):
+        if "temp_cache_badge" in self.__dict__:
             if total_mb >= 50.0:
                 self.temp_cache_badge.set_badge("建议清理", "warn")
             elif stats["total_bytes"] > 0:
@@ -3058,6 +3375,10 @@ class ControlCenterPage(QWidget):
             else:
                 self.temp_cache_badge.set_badge("已精简", "ok")
         return stats
+
+    def refresh_temp_cache_overview(self) -> dict[str, Any]:
+        stats = scan_disposable_cache_footprint(exclude_dirs=self._protected_user_dirs())
+        return self._apply_temp_cache_stats(stats)
 
     def _scan_storage_footprint(self) -> None:
         self.slimmer_scan_btn.setEnabled(False)
@@ -3196,29 +3517,26 @@ class ControlCenterPage(QWidget):
         except RuntimeError:
             pass
 
-    def _refresh_toolchain_pills(self) -> None:
-        if not hasattr(self, "_toolchain_flow"):
-            return
-        while self._toolchain_flow.count():
-            it = self._toolchain_flow.takeAt(0)
-            tw = it.widget()
-            if tw is not None:
-                tw.hide()
-                tw.setParent(None)
-                tw.deleteLater()
+    @staticmethod
+    def _collect_toolchain_checks(bridge_port: int = 0) -> tuple[str, tuple[tuple[str, str, str], ...]]:
         vers = updater.recorded_versions()
+        v_parts = [f"{k}: {v[0]} ({v[1]})" for k, v in vers.items()] if isinstance(vers, dict) else []
+        bt_on = bt_enabled()
+        bt_cap = bt_policy.bt_capability_status()
+        if not bt_on and bt_cap.get("settings_enabled"):
+            bt_cap = {**bt_cap, "settings_enabled": False, "built_in_bt_download": False, "state": "disabled"}
+        bt_txt = bt_policy.bt_status_summary(bt_cap)
+        kernel_txt = " · ".join(v_parts + [bt_txt])
+
         has_webengine = importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None
         has_ffmpeg = bool(shutil.which("ffmpeg") or D._ffmpeg_present())
         has_aria2 = bool(shutil.which("aria2c"))
-        # recorded_versions uses Python package keys and includes bundled kernels.
-        # Their CLI entry points need not be on PATH in the portable application.
         has_yt = bool(isinstance(vers, dict) and vers.get("yt_dlp", ("?",))[0] not in ("", "?"))
         has_gd = bool(isinstance(vers, dict) and vers.get("gallery_dl", ("?",))[0] not in ("", "?"))
-        has_bridge = int(getattr(self, "_bridge_port", 0) or 0) > 0
-        if not bt_enabled():
+        has_bridge = int(bridge_port or 0) > 0
+        if not bt_on:
             bt_role, bt_st = "muted", "未启用"
         else:
-            bt_cap = bt_policy.bt_capability_status()
             bt_state = str(bt_cap.get("state") or "")
             if bt_state == "ready":
                 bt_role, bt_st = "ok", "已就绪"
@@ -3235,13 +3553,31 @@ class ControlCenterPage(QWidget):
             ("aria2c", "ok" if has_aria2 else "muted", "就绪" if has_aria2 else "可选"),
             ("BT 内核", bt_role, bt_st),
             ("WebEngine", "ok" if has_webengine else "warn", "可用" if has_webengine else "精简版"),
-            ("浏览器伴侣", "ok" if has_bridge else "muted", f":{self._bridge_port}" if has_bridge else "未启动"),
+            ("浏览器伴侣", "ok" if has_bridge else "muted", f":{bridge_port}" if has_bridge else "未启动"),
         )
+        return kernel_txt, checks
+
+    def _apply_toolchain_checks(self, checks: tuple[tuple[str, str, str], ...]) -> None:
+        if "_toolchain_flow" not in self.__dict__:
+            return
+        while self._toolchain_flow.count():
+            it = self._toolchain_flow.takeAt(0)
+            tw = it.widget()
+            if tw is not None:
+                tw.hide()
+                tw.setParent(None)
+                tw.deleteLater()
         parent_w = self._toolchain_flow.parentWidget()
         for name, role, st_txt in checks:
             badge = StatusBadge(f"{name} · {st_txt}", role, parent_w)
             self._toolchain_flow.addWidget(badge)
             badge.show()
+
+    def _refresh_toolchain_pills(self) -> None:
+        if "_toolchain_flow" not in self.__dict__:
+            return
+        _kernel_txt, checks = self._collect_toolchain_checks(int(getattr(self, "_bridge_port", 0) or 0))
+        self._apply_toolchain_checks(checks)
 
     _SOURCE_POOL_DOMAINS: tuple[tuple[str, str, int, int], ...] = (
         ("cinema", "影院", 30, 32),
@@ -3550,10 +3886,9 @@ class ControlCenterPage(QWidget):
             "total_cooldown": sum(d["cooldown"] for d in domains_out),
         }
 
-    def refresh_source_pool_health(self) -> dict[str, Any]:
-        snap = self.collect_source_pool_health()
+    def _apply_source_pool_health(self, snap: dict[str, Any]) -> dict[str, Any]:
         self._last_source_pool_health = snap
-        if hasattr(self, "source_pool_grid"):
+        if "source_pool_grid" in self.__dict__:
             while self.source_pool_grid.count():
                 it = self.source_pool_grid.takeAt(0)
                 cw = it.widget()
@@ -3604,7 +3939,7 @@ class ControlCenterPage(QWidget):
                 self.source_pool_grid.addWidget(cell, idx // 3, idx % 3)
                 cell.show()
 
-        if hasattr(self, "source_pool_summary_lbl"):
+        if "source_pool_summary_lbl" in self.__dict__:
             mode_txt = "实时健康路由" if snap["router_active"] else "内置基数巡检"
             cd_total = int(snap["total_cooldown"])
             cool_summary = f"熔断冷却 {cd_total} 源" if cd_total > 0 else "当前无熔断冷却节点"
@@ -3612,6 +3947,10 @@ class ControlCenterPage(QWidget):
                 f"六大资源域已启用 {snap['total_enabled']}/{snap['total_sources']} 源 ｜ {mode_txt} ｜ {cool_summary}"
             )
         return snap
+
+    def refresh_source_pool_health(self) -> dict[str, Any]:
+        snap = self.collect_source_pool_health()
+        return self._apply_source_pool_health(snap)
 
     def reset_source_circuit_breakers(self) -> dict[str, Any]:
         """Idempotently clear all runtime circuit-breaker cooldowns across all 6 resource domains."""
@@ -3762,10 +4101,9 @@ class ControlCenterPage(QWidget):
         "ebook_library.db": "电子书",
     }
 
-    def refresh_subsystem_health(self) -> dict:
-        report = D.collect_subsystem_health(app_dir())
+    def _apply_subsystem_health(self, report: dict) -> dict:
         self._last_subsystem_health = report
-        if hasattr(self, "_subsystem_flow"):
+        if "_subsystem_flow" in self.__dict__:
             while self._subsystem_flow.count():
                 it = self._subsystem_flow.takeAt(0)
                 tw = it.widget()
@@ -3791,7 +4129,7 @@ class ControlCenterPage(QWidget):
                 badge = StatusBadge(f"{label} · {st_txt}", role, parent_w)
                 self._subsystem_flow.addWidget(badge)
                 badge.show()
-        if hasattr(self, "subsystem_health_lbl"):
+        if "subsystem_health_lbl" in self.__dict__:
             existing = int(report.get("existing_count") or 0)
             healthy = int(report.get("healthy_count") or 0)
             unhealthy = int(report.get("unhealthy_count") or 0)
@@ -3810,8 +4148,12 @@ class ControlCenterPage(QWidget):
             self.subsystem_health_lbl.setText(" ｜ ".join(extras) + rec_txt)
         return report
 
+    def refresh_subsystem_health(self) -> dict:
+        report = D.collect_subsystem_health(app_dir())
+        return self._apply_subsystem_health(report)
+
     def run_wal_checkpoint(self) -> None:
-        if not hasattr(self, "wal_checkpoint_btn") or not self.wal_checkpoint_btn.isEnabled():
+        if "wal_checkpoint_btn" not in self.__dict__ or not self.wal_checkpoint_btn.isEnabled():
             return
         self.wal_checkpoint_btn.setEnabled(False)
         self.wal_checkpoint_btn.setText("正在整理 WAL…")
@@ -3851,19 +4193,107 @@ class ControlCenterPage(QWidget):
         except RuntimeError:
             pass
 
-    def refresh_health_and_updates(self) -> None:
-        vers = updater.recorded_versions()
-        v_parts = [f"{k}: {v[0]} ({v[1]})" for k, v in vers.items()] if isinstance(vers, dict) else []
-        bt_cap = bt_policy.bt_capability_status()
-        if not bt_enabled() and bt_cap.get("settings_enabled"):
-            bt_cap = {**bt_cap, "settings_enabled": False, "built_in_bt_download": False, "state": "disabled"}
-        bt_txt = bt_policy.bt_status_summary(bt_cap)
-        self.kernel_lbl.setText(" · ".join(v_parts + [bt_txt]))
-        self.refresh_temp_cache_overview()
-        self._refresh_toolchain_pills()
-        self.refresh_source_pool_health()
-        self.refresh_subsystem_health()
-        self._refresh_rollback_button()
+    def _start_async_health_refresh(self) -> None:
+        prev = self._health_worker
+        if prev is not None:
+            self._health_worker = None
+            self._workers.discard(prev)
+            prev.cancel()
+            disconnect_all(prev.done)
+            release(prev)
+        self._health_refresh_gen += 1
+        gen = self._health_refresh_gen
+        root = app_dir()
+        cache_root = cache_dir()
+        excluded = self._protected_user_dirs()
+        bridge_port = int(getattr(self, "_bridge_port", 0) or 0)
+
+        def _work(stop):
+            if stop():
+                return None
+            kernel_txt, toolchain_checks = self._collect_toolchain_checks(bridge_port)
+            if stop():
+                return None
+            temp_stats = scan_disposable_cache_footprint(root, cache_root, exclude_dirs=excluded)
+            if stop():
+                return None
+            sub_report = D.collect_subsystem_health(root)
+            if stop():
+                return None
+            pool_snap = self.collect_source_pool_health()
+            if stop():
+                return None
+            rollback_avail = False
+            try:
+                from ...core.config_backup import latest_pre_restore_backup
+
+                rollback_avail = latest_pre_restore_backup(root) is not None
+            except Exception:
+                rollback_avail = False
+            return {
+                "kernel_txt": kernel_txt,
+                "toolchain_checks": toolchain_checks,
+                "temp_stats": temp_stats,
+                "sub_report": sub_report,
+                "pool_snap": pool_snap,
+                "rollback_avail": rollback_avail,
+            }
+
+        w = FnWorker(_work)
+        self._health_worker = w
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda payload, err, g=gen, wk=w: self._on_health_refresh_done(g, wk, payload, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_health_refresh_done(self, gen: int, worker: FnWorker, payload, err) -> None:
+        if worker is self._health_worker:
+            self._health_worker = None
+        self._workers.discard(worker)
+        release(worker)
+        if self._shut or gen != self._health_refresh_gen or err or not isinstance(payload, dict):
+            return
+        try:
+            if "kernel_lbl" in self.__dict__:
+                self.kernel_lbl.setText(str(payload.get("kernel_txt") or ""))
+            checks = payload.get("toolchain_checks")
+            if checks is not None:
+                self._apply_toolchain_checks(checks)
+            temp_stats = payload.get("temp_stats")
+            if isinstance(temp_stats, dict):
+                self._apply_temp_cache_stats(temp_stats)
+            sub_report = payload.get("sub_report")
+            if isinstance(sub_report, dict):
+                self._apply_subsystem_health(sub_report)
+            pool_snap = payload.get("pool_snap")
+            if isinstance(pool_snap, dict):
+                self._apply_source_pool_health(pool_snap)
+            self._apply_rollback_available(bool(payload.get("rollback_avail", False)))
+        except RuntimeError:
+            pass
+
+    def refresh_health_and_updates(self, *, force: bool = False) -> bool:
+        if self._shut:
+            return False
+        if not force and self._current_tab != "health":
+            self._health_dirty = True
+            return False
+        now = time.monotonic()
+        if (
+            not force
+            and not self._health_dirty
+            and self._last_health_refresh_at > 0.0
+            and (now - self._last_health_refresh_at) < self._HEALTH_REFRESH_TTL_S
+        ):
+            return False
+        self._ensure_tab_built("health")
+        self._health_dirty = False
+        self._last_health_refresh_at = now
 
         while self.health_grid.count():
             it = self.health_grid.takeAt(0)
@@ -3892,11 +4322,17 @@ class ControlCenterPage(QWidget):
             self.health_grid.addWidget(row, idx // 3, idx % 3)
             row.show()
 
+        self._start_async_health_refresh()
+        return True
+
     def _run_health_probe(self) -> None:
         if self._host.start_health_probe():
             self._host.toast_requested.emit("正在检查平台可用性…")
             if self._host._health_thread is not None:
-                self._host._health_thread.finished.connect(self.refresh_health_and_updates, Qt.QueuedConnection)
+                self._host._health_thread.finished.connect(
+                    lambda: self.refresh_health_and_updates(force=True),
+                    Qt.QueuedConnection,
+                )
 
     def _build_diagnostics(self) -> None:
         if not self.diag_btn.isEnabled():

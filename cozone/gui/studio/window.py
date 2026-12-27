@@ -2259,14 +2259,31 @@ class StudioWindow(QMainWindow):
         pm = self.page_music
         if pm is not None:
             hist_store = getattr(pm, "_history_store", None)
-            if hist_store is not None and hasattr(hist_store, "entries"):
+            if hist_store is not None:
                 try:
-                    entries = hist_store.entries()
-                    if entries:
-                        top = entries[0]
-                        recent_title = str(getattr(top, "title", "") or "")
-                        quality_label = str(getattr(top, "quality", "") or "")
-                except (AttributeError, IndexError, RuntimeError):
+                    rows = None
+                    if callable(getattr(hist_store, "records", None)):
+                        rows = hist_store.records()
+                    elif callable(getattr(hist_store, "entries", None)):
+                        rows = hist_store.entries()
+                    if rows:
+                        top = rows[0]
+                        if isinstance(top, dict):
+                            recent_title = str(top.get("title") or "")
+                            quality_label = str(
+                                top.get("quality_label")
+                                or top.get("actual_quality")
+                                or top.get("quality")
+                                or ""
+                            )
+                        else:
+                            recent_title = str(getattr(top, "title", "") or "")
+                            quality_label = str(
+                                getattr(top, "quality_label", "")
+                                or getattr(top, "quality", "")
+                                or ""
+                            )
+                except (AttributeError, IndexError, KeyError, RuntimeError, TypeError):
                     pass
         if hasattr(self, "omnibar") and hasattr(self.omnibar, "set_music_download_queue"):
             self.omnibar.set_music_download_queue(
@@ -2405,6 +2422,18 @@ class StudioWindow(QMainWindow):
         self._auto_pip_workspace = ws_id
         return True
 
+    def _pause_cinema_on_media_focus_preempted(self) -> None:
+        pg = getattr(self, "page_cinema", None)
+        if pg is None or not _qt_valid(pg):
+            return
+        cb = getattr(pg, "_pause_on_media_focus_preempted", None)
+        if callable(cb):
+            cb()
+            return
+        fallback = getattr(pg, "pause_if_playing", None)
+        if callable(fallback):
+            fallback()
+
     def _exit_auto_pip_on_restore(self) -> bool:
         if not self._auto_pip_active:
             return False
@@ -2422,7 +2451,7 @@ class StudioWindow(QMainWindow):
             player = self._player_for_workspace("cinema")
             if self._is_player_actively_playing(player):
                 try:
-                    claim_media_focus("cinema", self.page_cinema.pause_if_playing)
+                    claim_media_focus("cinema", self._pause_cinema_on_media_focus_preempted)
                 except RuntimeError:
                     pass
         elif ws == "live" and self.page_live is not None and _qt_valid(self.page_live):
@@ -2500,7 +2529,7 @@ class StudioWindow(QMainWindow):
                 is_playing_fn = getattr(player, "is_playing", None)
                 try:
                     if callable(is_playing_fn) and is_playing_fn():
-                        claim_media_focus("cinema", self.page_cinema.pause_if_playing)
+                        claim_media_focus("cinema", self._pause_cinema_on_media_focus_preempted)
                 except RuntimeError:
                     pass
         elif ws == "live":
@@ -3250,9 +3279,7 @@ class StudioWindow(QMainWindow):
             if not just_created:
                 self._schedule_page_refresh("library")
         elif key == "control":
-            if just_created:
-                self.page_control.refresh_health_and_updates()
-            else:
+            if not just_created:
                 self._schedule_page_refresh("control")
         self._refresh_nav_icons()
         self._refresh_mini_player()
@@ -3279,7 +3306,7 @@ class StudioWindow(QMainWindow):
             elif key == "library" and self._page_library is not None:
                 self._page_library.refresh()
             elif key == "control" and self._page_control is not None:
-                self._page_control.refresh_health_and_updates()
+                self._page_control.refresh_health_and_updates(force=False)
         except RuntimeError:
             pass
 
@@ -4290,9 +4317,23 @@ class StudioWindow(QMainWindow):
         pwd_note = f"（提取码：{password} 已置顶）" if password else ""
         self._flash_toast(f"已打开网页{pwd_note}，点击网页下载按钮可接管下载")
 
-    def offer_clipboard_text(self, text: str, *, async_probe: bool = True, probe_fn=None) -> bool:
+    def offer_clipboard_text(self, text: str | None = None, *, async_probe: bool = True, probe_fn=None) -> bool:
         """Analyze copied text and show ClipboardBar immediately, then refine async if short/netdisk link."""
-        raw = str(text or "").strip()
+        if text is None:
+            cb = QApplication.clipboard()
+            md = cb.mimeData() if cb is not None else None
+            if cb is None or md is None or not md.hasText():
+                return False
+            raw_in = cb.text() or ""
+        elif hasattr(text, "hasText") and callable(getattr(text, "hasText", None)):
+            if not text.hasText():
+                return False
+            raw_in = str(text.text() if callable(getattr(text, "text", None)) else "")
+        else:
+            raw_in = str(text or "")
+        if len(raw_in) > 65_536:
+            return False
+        raw = raw_in.strip()
         if not raw:
             return False
         info = self.host.analyse_text(raw)
@@ -4343,7 +4384,15 @@ class StudioWindow(QMainWindow):
                 if wk is getattr(self, "_clip_probe_worker", None):
                     self._clip_probe_worker = None
                 release(wk)
-                if g != getattr(self, "_clip_probe_gen", 0) or err or res is None or not self.clip_bar.isVisible():
+                if getattr(self, "_shut", False) or not _qt_valid(self):
+                    return
+                if (
+                    g != getattr(self, "_clip_probe_gen", 0)
+                    or err
+                    or res is None
+                    or not _qt_valid(getattr(self, "clip_bar", None))
+                    or not self.clip_bar.isVisible()
+                ):
                     return
                 res_lbl = (
                     PF.label(res.platform)
@@ -4366,7 +4415,7 @@ class StudioWindow(QMainWindow):
                 resolved_url = str(getattr(res, "resolved_url", "") or "").strip()
                 if res_code:
                     from ...core.input_analysis import apply_netdisk_code
-                    from ...engines.netdisk import pwd_from_query, text_pwd
+                    from ...core.netdisk_pwd import pwd_from_query, text_pwd
 
                     if resolved_url and resolved_url != raw and not pwd_from_query(resolved_url):
                         offered_raw = apply_netdisk_code(resolved_url, res_code)
@@ -5597,7 +5646,11 @@ class StudioWindow(QMainWindow):
 
     def _tray_download_clipboard(self) -> None:
         cb = QApplication.clipboard()
-        txt = (cb.text() if cb is not None else "").strip()
+        md = cb.mimeData() if cb is not None else None
+        if cb is None or md is None or not md.hasText():
+            self._flash_toast("剪贴板为空")
+            return
+        txt = (cb.text() or "").strip()
         if not txt:
             self._flash_toast("剪贴板为空")
             return

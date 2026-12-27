@@ -28,7 +28,7 @@ from typing import Any, Callable
 import unicodedata
 from urllib.parse import urlsplit
 
-import yt_dlp
+yt_dlp: Any = None
 
 from .bilibili_music_provider import (
     BILI_AUDIO_ID_320K,
@@ -626,7 +626,12 @@ def _extract_ytdlp_entries(
         return [], False
     opts = build_ytdlp_options(proxy=proxy, socket_timeout=DEFAULT_SOCKET_TIMEOUT_S)
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        mod = yt_dlp
+        if mod is None:
+            import yt_dlp as _yt_dlp
+
+            mod = _yt_dlp
+        with mod.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(query, download=False)
     except Exception:
         return [], True

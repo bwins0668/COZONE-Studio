@@ -21,7 +21,7 @@ import requests
 
 _log = logging.getLogger(__name__)
 
-from ..engines.netdisk import pwd_from_query, text_pwd
+from .netdisk_pwd import pwd_from_query, text_pwd
 from .netdisk_search_models import (
     ALL_NETDISK_FILTER_PLATFORMS,
     ALL_SEARCH_PLATFORMS,
@@ -41,7 +41,6 @@ from .netdisk_source_health import (
     NetdiskSourceCircuitBreaker,
     is_dead_source_error,
 )
-from .share_probe import probe_netdisk_hit
 
 _EXPLICIT_SIZE_RE = re.compile(
     r"(?:大小|体积|容量|文件大小|软件大小|资源大小|Size)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?\s*(?:bytes?|B|KB|MB|GB|TB|KiB|MiB|GiB|TiB|[KMGT]))",
@@ -2447,6 +2446,8 @@ def check_netdisk_link_validity(
     url = (hit.url or "").strip()
     if not url or not url.startswith(("http://", "https://")) or _is_private_or_loopback_host(url):
         return VALIDITY_UNKNOWN
+    from .share_probe import probe_netdisk_hit
+
     return probe_netdisk_hit(
         hit,
         proxy=proxy,

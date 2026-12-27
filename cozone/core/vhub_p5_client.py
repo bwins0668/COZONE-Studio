@@ -1,6 +1,6 @@
 """Encrypted HTTP client and account/catalog/stream service for P5 VOD (p5vod).
 
-Pure stdlib + ``requests`` + ``certifi`` + ``yt_dlp.aes`` + ``cozone.core.*`` —
+Pure stdlib + ``requests`` + ``certifi`` + ``cozone.engines.aes_pure`` + ``cozone.core.*`` —
 zero ``PySide6`` or ``pycryptodome`` imports so both Full and Lite builds remain
 clean and headless-testable.
 """
@@ -20,7 +20,7 @@ import uuid
 import certifi
 import requests
 from requests.adapters import HTTPAdapter
-from yt_dlp.aes import aes_cbc_decrypt_bytes, aes_cbc_encrypt_bytes
+from ..engines.aes_pure import aes_cbc_decrypt_bytes, aes_cbc_encrypt_bytes
 
 from . import durable, settings
 from .vhub_models import (
