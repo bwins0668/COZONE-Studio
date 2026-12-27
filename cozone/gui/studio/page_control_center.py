@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import fields as _dc_fields
+from datetime import datetime
 import importlib
 import importlib.util
 import os
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 from ...core import autostart, bt_policy, cleanup as C, diagnostics as D, relocate, settings as _settings_mod, updater
 from ...core.bt_policy import bt_enabled
 from ...core.external_test_profile import external_test_active
+from ...core.legacy_names import PRODUCT_NAME
 from ...core.models import PLATFORM_LABELS, Platform
 from ...core.platform_groups import builtin_netdisk_source_count
 from ...core.search_history_store import clear_all_workspace_search_history
@@ -1649,15 +1651,19 @@ class ControlCenterPage(QWidget):
         from .automation_dialog import AutomationRulesDialog
 
         dlg = AutomationRulesDialog(self)
-        dlg.exec()
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_password_vault_dialog(self) -> None:
         from .automation_dialog import PasswordVaultDialog
 
         dlg = PasswordVaultDialog(self)
-        dlg.exec()
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_shortcuts_guide(self) -> None:
         win = self.window()
@@ -1923,16 +1929,26 @@ class ControlCenterPage(QWidget):
         self.health_grid.setSpacing(8)
         cl3.addLayout(self.health_grid)
         lay.addWidget(c3)
-        # Config Capsule Backup & Restore Card (v1.0)
+        # Config Capsule Backup & Restore Card (v1.5.0 Desktop .zip + Web Schema v3 .json)
         c4 = StudioCard(w)
-        c4.setProperty("search_keywords", "配置备份 迁移 胶囊 导出 恢复 回滚 音乐下载偏好 音源")
+        c4.setObjectName("controlBackupCard")
+        c4.setProperty(
+            "search_keywords",
+            "配置备份 迁移 胶囊 导出 恢复 回滚 桌面端 网页端 zip json 音乐下载偏好 音源 歌单 影院片单 跳过点 直播收藏 电子书架 批注",
+        )
+        self.backup_card = c4
         cl4 = c4.body_layout()
         top4 = QHBoxLayout()
         top4.addWidget(_make_card_title("配置备份", c4))
         top4.addStretch(1)
         self.export_cfg_btn = QPushButton("导出配置包…", c4)
+        self.export_cfg_btn.setCursor(Qt.PointingHandCursor)
+        self.export_cfg_btn.setToolTip("导出桌面端或兼容 JSON 配置包")
         self.export_cfg_btn.clicked.connect(lambda: self.export_config_capsule())
         self.import_cfg_btn = QPushButton("从配置包恢复…", c4)
+        self.import_cfg_btn.setProperty("tier", "primary")
+        self.import_cfg_btn.setCursor(Qt.PointingHandCursor)
+        self.import_cfg_btn.setToolTip("导入 .zip 或网页端 .json 胶囊")
         self.import_cfg_btn.clicked.connect(lambda: self.import_config_capsule())
         self.rollback_cfg_btn = QPushButton("回滚上次恢复", c4)
         self.rollback_cfg_btn.setProperty("tier", "ghost")
@@ -1942,12 +1958,23 @@ class ControlCenterPage(QWidget):
         top4.addWidget(self.import_cfg_btn)
         top4.addWidget(self.rollback_cfg_btn)
         cl4.addLayout(top4)
+        backup_badges_host = QWidget(c4)
+        self._backup_formats_flow = FlowLayout(backup_badges_host, margin=0, spacing=8)
+        self.backup_desktop_badge = StatusBadge(f"{PRODUCT_NAME} 桌面端 · .zip", "ok", backup_badges_host)
+        self.backup_web_badge = StatusBadge(
+            f"{PRODUCT_NAME}-Web 网页端 · Schema v3 .json", "accent", backup_badges_host
+        )
+        self._backup_formats_flow.addWidget(self.backup_desktop_badge)
+        self._backup_formats_flow.addWidget(self.backup_web_badge)
+        cl4.addWidget(backup_badges_host)
         cfg_sub = QLabel(
-            "导出或恢复设置、影院、直播、音乐下载偏好与音源、电子书、网盘源、BT 源与订阅，不含明文 Cookie 与密钥。",
+            "支持桌面端 .zip 与网页端 Schema v3 .json 配置胶囊：导出或恢复设置、影院片单与跳过点、直播收藏与自定义源、音乐歌单与下载偏好、电子书架与批注、网盘源、BT 源与订阅，不含明文 Cookie 与密钥。",
             c4,
         )
+        cfg_sub.setObjectName("controlBackupDescLbl")
         cfg_sub.setProperty("role", "muted")
         cfg_sub.setWordWrap(True)
+        self.backup_desc_lbl = cfg_sub
         cl4.addWidget(cfg_sub)
         self._refresh_rollback_button()
         lay.addWidget(c4)
@@ -1977,8 +2004,10 @@ class ControlCenterPage(QWidget):
     def _open_proxy_dialog(self) -> None:
         from ..proxy_manager_dialog import ProxyManagerDialog
         dlg = ProxyManagerDialog(self, manager=self._host.proxy_manager())
-        dlg.exec()
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_app_updater(self) -> None:
         win = self.window()
@@ -1988,8 +2017,10 @@ class ControlCenterPage(QWidget):
     def _open_updater(self) -> None:
         from ..update_dialog import UpdateDialog
         dlg = UpdateDialog(self)
-        dlg.exec()
-        dlg.deleteLater()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self.refresh_health_and_updates()
 
     def set_bridge_info(self, port: int, token: str) -> None:
@@ -2128,19 +2159,39 @@ class ControlCenterPage(QWidget):
         except Exception as exc:
             self._host.toast_requested.emit(f"本地桥接不可达：{exc}")
 
+    _CAPSULE_EXPORT_FILTER: str = (
+        f"{PRODUCT_NAME} 桌面端备份胶囊 (*.zip);;"
+        f"{PRODUCT_NAME}-Web 兼容 JSON 备份 (*.json)"
+    )
+    _CAPSULE_IMPORT_FILTER: str = (
+        f"配置备份胶囊 (*.zip *.json);;"
+        f"{PRODUCT_NAME} 桌面端备份胶囊 (*.zip);;"
+        f"{PRODUCT_NAME}-Web 网页端 Schema v3 备份 (*.json)"
+    )
+
     _BACKUP_SECTION_LABELS: dict[str, str] = {
         "settings.json": "常规设置",
-        "cinema_state.json": "影院记录",
+        "cinema_state.json": "影院片单与跳过点",
+        "cinema_state": "影院片单与跳过点",
+        "cinema_skip_markers": "影院跳过点",
         "cinema_sources.json": "影院源",
-        "live-prefs.json": "直播偏好",
-        "live-custom-sources.json": "直播源",
+        "live-prefs.json": "直播收藏与偏好",
+        "live_prefs.json": "直播收藏与偏好",
+        "live_prefs": "直播收藏与偏好",
+        "live-custom-sources.json": "直播自定义源",
+        "live_custom_sources.json": "直播自定义源",
+        "live_custom_sources": "直播自定义源",
         "vhub_modules.json": "视频模块",
         "vhub_sources.json": "自定义视频源",
         "music_downloader_prefs.json": "音乐下载偏好",
         "custom_music_sources.json": "自定义音源",
-        "music_library_state.json": "旧版音乐数据",
-        "music_playlist_favorites.json": "旧版歌单记录",
-        "music_last_session.json": "旧版音乐会话",
+        "music_library_state.json": "音乐歌单",
+        "music_library_state": "音乐歌单",
+        "music_playlists": "音乐歌单",
+        "music_playlist_favorites.json": "音乐歌单",
+        "music_last_session.json": "音乐播放记录",
+        "music_taste_summary.json": "音乐偏好摘要",
+        "hifi_audio_prefs_sanitized.json": "音频偏好",
         "keyword_watches.json": "关键词追更",
         "subscriptions.json": "订阅",
         "netdisk_sources.json": "网盘源",
@@ -2148,36 +2199,183 @@ class ControlCenterPage(QWidget):
         "aggregation_sources.json": "聚合源",
         "automation_rules.json": "后处理规则",
         "library_playback.json": "播放进度",
-        "ebook_library_state.json": "电子书阅读记录",
+        "ebook_library_state.json": "电子书架与批注",
+        "ebook_bookshelf": "电子书架",
+        "ebook_progress": "电子书进度",
+        "ebook_bookmarks": "电子书批注",
+        "ebook_prefs": "电子书阅读设置",
         "comic_state.json": "漫画书架与进度",
         "tasks.json": "任务队列快照",
     }
 
+    _CAPSULE_CATEGORY_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+        (
+            "影院片单与跳过点",
+            frozenset({"cinema_state.json", "cinema_state", "cinema_skip_markers", "cinema_sources.json"}),
+        ),
+        (
+            "直播收藏与自定义源",
+            frozenset(
+                {
+                    "live-prefs.json",
+                    "live_prefs.json",
+                    "live_prefs",
+                    "live-custom-sources.json",
+                    "live_custom_sources.json",
+                    "live_custom_sources",
+                }
+            ),
+        ),
+        (
+            "音乐歌单",
+            frozenset(
+                {
+                    "music_library_state.json",
+                    "music_library_state",
+                    "music_playlists",
+                    "music_playlist_favorites.json",
+                    "music_last_session.json",
+                    "music_downloader_prefs.json",
+                    "custom_music_sources.json",
+                }
+            ),
+        ),
+        (
+            "电子书架与批注",
+            frozenset(
+                {
+                    "ebook_library_state.json",
+                    "ebook_bookshelf",
+                    "ebook_progress",
+                    "ebook_bookmarks",
+                    "ebook_prefs",
+                }
+            ),
+        ),
+        (
+            "常规设置与规则",
+            frozenset(
+                {
+                    "settings.json",
+                    "automation_rules.json",
+                    "library_playback.json",
+                    "hifi_audio_prefs_sanitized.json",
+                    "music_taste_summary.json",
+                }
+            ),
+        ),
+        (
+            "漫画与订阅资源源",
+            frozenset(
+                {
+                    "comic_state.json",
+                    "subscriptions.json",
+                    "keyword_watches.json",
+                    "netdisk_sources.json",
+                    "resource_sources.json",
+                    "aggregation_sources.json",
+                    "vhub_modules.json",
+                    "vhub_sources.json",
+                    "tasks.json",
+                }
+            ),
+        ),
+    )
+
+    @classmethod
+    def _format_capsule_source_app(cls, info: dict) -> str:
+        raw_app = str(info.get("app") or info.get("source_app") or "").strip()
+        origin = str(info.get("origin") or info.get("platform") or "").strip().lower()
+        if bool(info.get("is_web")) or origin == "web" or "web" in raw_app.lower():
+            return f"{PRODUCT_NAME}-Web 网页端"
+        return f"{PRODUCT_NAME} 桌面端"
+
+    @classmethod
+    def _format_capsule_schema_version(cls, info: dict) -> str:
+        raw_schema = info.get("schema")
+        if raw_schema is None:
+            raw_schema = info.get("schema_version")
+        if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema > 0:
+            return f"Schema v{raw_schema}"
+        if isinstance(raw_schema, str):
+            digits = raw_schema.strip().lstrip("vV")
+            if digits.isdigit() and int(digits) > 0:
+                return f"Schema v{int(digits)}"
+        return "Schema 未知"
+
+    @classmethod
+    def _format_capsule_timestamp(cls, info: dict) -> str:
+        for key in ("created_at", "exported_at"):
+            raw = info.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)) and raw > 0:
+                ts_sec = float(raw) / 1000.0 if float(raw) >= 1e11 else float(raw)
+                return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_sec))
+            if isinstance(raw, str):
+                text = raw.strip()
+                if not text:
+                    continue
+                try:
+                    num = float(text)
+                    if num > 0:
+                        ts_sec = num / 1000.0 if num >= 1e11 else num
+                        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_sec))
+                except ValueError:
+                    pass
+                try:
+                    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone()
+                    return dt.strftime("%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+        return "未知"
+
+    @classmethod
+    def _extract_capsule_categories(cls, sections: dict[str, int]) -> list[tuple[str, int]]:
+        if not isinstance(sections, dict) or not sections:
+            return []
+        non_empty: list[tuple[str, int]] = []
+        present: list[tuple[str, int]] = []
+        for label, keys in cls._CAPSULE_CATEGORY_GROUPS:
+            matched = [k for k in sections if k in keys]
+            if not matched:
+                continue
+            subtotal = sum(max(0, int(sections[k] or 0)) for k in matched)
+            present.append((label, subtotal))
+            if subtotal > 0:
+                non_empty.append((label, subtotal))
+        return non_empty if non_empty else present
+
     @classmethod
     def _format_capsule_sections(cls, counts: dict[str, int]) -> str:
-        parts: list[str] = []
+        merged: dict[str, int] = {}
         for key, cnt in counts.items():
             label = cls._BACKUP_SECTION_LABELS.get(key, key)
-            parts.append(f"{label} {cnt}" if cnt > 0 else label)
-        if len(parts) > 5:
-            return "、".join(parts[:5]) + f" 等 {len(parts)} 项"
+            val = max(0, int(cnt or 0))
+            merged[label] = merged.get(label, 0) + val
+        parts = [f"{label} {cnt}" if cnt > 0 else label for label, cnt in merged.items()]
+        if len(parts) > 6:
+            return "、".join(parts[:6]) + f" 等 {len(parts)} 项"
         return "、".join(parts)
 
     def export_config_capsule(self, target_path: Path | str | None = None) -> Path | None:
         from ...core.config_backup import export_migration_capsule, inspect_backup_capsule
 
         if target_path is None:
-            fn, _ = QFileDialog.getSaveFileName(
+            fn, selected_filter = QFileDialog.getSaveFileName(
                 self,
                 "导出脱敏配置备份包",
                 "cozone_config_capsule.zip",
-                "配置备份胶囊 (*.zip);;JSON 备份 (*.json)",
+                self._CAPSULE_EXPORT_FILTER,
             )
             if not fn:
                 return None
             dest = Path(fn)
             if not dest.suffix:
-                dest = dest.with_suffix(".zip")
+                want_json = ".json" in str(selected_filter or "").lower() and ".zip" not in str(selected_filter or "").lower()
+                dest = dest.with_suffix(".json" if want_json else ".zip")
         else:
             dest = Path(target_path)
 
@@ -2268,15 +2466,30 @@ class ControlCenterPage(QWidget):
 
     @classmethod
     def _format_capsule_preview(cls, info: dict) -> str:
-        ver = str(info.get("version") or "未知")
-        ts = int(info.get("created_at") or 0)
-        ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts > 0 else "未知"
-        sec_map = info.get("sections") or {}
+        source_app = cls._format_capsule_source_app(info)
+        schema_text = cls._format_capsule_schema_version(info)
+        raw_ver = str(info.get("version") or "").strip()
+        ver_clean = raw_ver.lstrip("vV")
+        if ver_clean and ver_clean.lower() != "web":
+            ver_display = f"v{ver_clean}（{schema_text}）"
+        else:
+            ver_display = schema_text
+        ts_text = cls._format_capsule_timestamp(info)
+        raw_sec = info.get("sections") or info.get("section_counts") or {}
+        sec_map = raw_sec if isinstance(raw_sec, dict) else {}
+        categories = cls._extract_capsule_categories(sec_map)
+        cat_text = (
+            "、".join(f"{name} ({cnt})" if cnt > 0 else name for name, cnt in categories)
+            if categories
+            else "无数据分类"
+        )
         sec_text = cls._format_capsule_sections(sec_map) if sec_map else "无配置项"
-        total = int(info.get("total_items") or sum(sec_map.values()))
+        total = int(info.get("total_items") or sum(max(0, int(v or 0)) for v in sec_map.values()))
         return (
-            f"来源版本：v{ver}\n"
+            f"来源应用：{source_app}\n"
+            f"来源版本：{ver_display}\n"
             f"导出时间：{ts_text}\n"
+            f"数据分类：{cat_text}\n"
             f"包含项目：{sec_text}（共 {total} 项）\n\n"
             "恢复前会自动备份当前配置，可随时点击「回滚上次恢复」还原。"
         )
@@ -2291,9 +2504,9 @@ class ControlCenterPage(QWidget):
         if source_path is None:
             fn, _ = QFileDialog.getOpenFileName(
                 self,
-                "选择配置备份包恢复",
+                "选择配置备份包恢复（.zip / .json）",
                 "",
-                "配置备份 (*.zip *.json);;配置备份胶囊 (*.zip);;JSON 备份 (*.json)",
+                self._CAPSULE_IMPORT_FILTER,
             )
             if not fn:
                 return {}
@@ -2317,9 +2530,22 @@ class ControlCenterPage(QWidget):
             restored = import_migration_capsule(src, base_dir=root)
             self._reload_after_capsule_import(root, restored)
             self._refresh_rollback_button()
+            if hasattr(self, "_subsystem_flow"):
+                try:
+                    self.refresh_subsystem_health()
+                except Exception:
+                    pass
 
             summary = self._format_capsule_sections(restored)
-            self._host.toast_requested.emit(f"已恢复 {len(restored)} 项配置（{summary}），设置与主题已生效")
+            source_app = self._format_capsule_source_app(info)
+            if "settings.json" in restored:
+                self._host.toast_requested.emit(
+                    f"已恢复 {source_app} {len(restored)} 项配置（{summary}），设置与主题已生效"
+                )
+            else:
+                self._host.toast_requested.emit(
+                    f"已恢复 {source_app} {len(restored)} 项数据（{summary}），配置已同步生效"
+                )
             return restored
         except Exception as exc:
             self._host.toast_requested.emit(f"恢复失败：{exc}")
