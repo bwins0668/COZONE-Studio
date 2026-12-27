@@ -63,8 +63,10 @@ from ...core.cinema_sources import (
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, release
 from .cinema_poster_wall import _ensure_wcag_contrast
+from .qt_utils import is_qt_valid as _qt_valid
 from .theme import TOKENS, resolved_tokens, studio_theme
 from .widgets import StudioCard, _bind_theme_changed
+from .widgets_dialogs import exec_and_cleanup_dialog, exec_and_cleanup_menu
 
 _MAX_CONCURRENT_PROBES = 6
 FAST_LATENCY_THRESHOLD_MS = 1000
@@ -541,22 +543,21 @@ class CinemaSourcesPanel(QWidget):
         self._add_card.setVisible(bool(checked))
 
     def _open_more_menu(self) -> None:
+        if getattr(self, "_shut", False) or not _qt_valid(self):
+            return
         from PySide6.QtCore import QPoint
         from PySide6.QtWidgets import QMenu
 
         menu = QMenu(self)
-        try:
-            menu.addAction("导入 JSON 文件…").triggered.connect(self._import_from_file)
-            menu.addAction("导出片源订阅包…").triggered.connect(self._export_to_file)
-            menu.addSeparator()
-            menu.addAction("禁用失效片源").triggered.connect(self._disable_dead_sources)
-            menu.addAction("影院诊断与清理缓存").triggered.connect(self._open_diagnostics)
-            menu.addSeparator()
-            menu.addAction("恢复默认片源").triggered.connect(self._reset_defaults)
-            menu.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
-        finally:
-            menu.hide()
-            menu.deleteLater()
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
+        menu.addAction("导入 JSON 文件…").triggered.connect(self._import_from_file)
+        menu.addAction("导出片源订阅包…").triggered.connect(self._export_to_file)
+        menu.addSeparator()
+        menu.addAction("禁用失效片源").triggered.connect(self._disable_dead_sources)
+        menu.addAction("影院诊断与清理缓存").triggered.connect(self._open_diagnostics)
+        menu.addSeparator()
+        menu.addAction("恢复默认片源").triggered.connect(self._reset_defaults)
+        exec_and_cleanup_menu(menu, self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
 
     def current_sources(self) -> list[CinemaSource]:
         return list(self._sources)
@@ -1032,11 +1033,15 @@ class CinemaSourcesPanel(QWidget):
         )
 
     def _open_diagnostics(self) -> None:
+        if getattr(self, "_shut", False) or not _qt_valid(self):
+            return
         from .widgets import StatusBadge, polish_studio_dialog, style_dialog_buttons
 
         diag = collect_cinema_diagnostics(self._sources, self._store._dir)
         body = self._format_diagnostics_body(diag)
         dlg = QDialog(self)
+        dlg.setObjectName("ogStudioModal")
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.setWindowTitle("在线影院健康诊断")
         dlg.setMinimumWidth(440)
         dlg.setMaximumWidth(560)
@@ -1070,11 +1075,7 @@ class CinemaSourcesPanel(QWidget):
         btn_row.addWidget(clear_btn)
         btn_row.addWidget(close_btn)
         lay.addLayout(btn_row)
-        try:
-            dlg.exec()
-        finally:
-            dlg.hide()
-            dlg.deleteLater()
+        exec_and_cleanup_dialog(dlg)
         if clear_requested[0]:
             cnt, freed = clear_cinema_caches(self._store._dir)
             self._cached_latencies.clear()
@@ -1335,3 +1336,62 @@ class CinemaSourcesPanel(QWidget):
             release(w)
         self._probe_workers.clear()
         self._clear_table_cell_widgets()
+
+
+class CinemaSourcesDialog(QDialog):
+    """Modal dialog host for :class:`CinemaSourcesPanel` with ``WA_DeleteOnClose`` hygiene."""
+
+    sources_changed = Signal()
+    toast_requested = Signal(str)
+
+    def __init__(self, host_obj=None, parent: QWidget | None = None) -> None:
+        from .widgets import style_dialog_buttons
+
+        super().__init__(parent)
+        self.setObjectName("ogStudioModal")
+        self.setProperty("studioModal", True)
+        self.setWindowTitle("片源与测速")
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setMinimumSize(820, 520)
+        self._shut = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        self.panel = CinemaSourcesPanel(host_obj, self)
+        self.panel.sources_changed.connect(self.sources_changed.emit)
+        self.panel.toast_requested.connect(self.toast_requested.emit)
+        lay.addWidget(self.panel, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        self.close_btn = QPushButton("关闭", self)
+        self.close_btn.setDefault(True)
+        self.close_btn.setToolTip("关闭片源管理窗口")
+        self.close_btn.clicked.connect(self.accept)
+        style_dialog_buttons(primary=(self.close_btn,))
+        btn_row.addWidget(self.close_btn)
+        lay.addLayout(btn_row)
+
+    def apply_theme(self, *_args) -> None:
+        if not self._shut and _qt_valid(self) and _qt_valid(self.panel):
+            self.panel.apply_theme(*_args)
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        panel = getattr(self, "panel", None)
+        if panel is not None and _qt_valid(panel):
+            panel.shutdown()
+
+    def done(self, result: int) -> None:
+        self.shutdown()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
