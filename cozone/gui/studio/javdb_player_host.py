@@ -315,8 +315,9 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
         self._last_saved_ui_prefs = self._current_ui_prefs()
 
     def _setup_portal_viewport(self) -> None:
-        """Install permanent black viewport container when base CinemaPlayerWidget lacks 5-mode viewport."""
-        if len(CinemaPlayerWidget._ASPECTS) >= 5 or getattr(self, "_video_viewport", None) is not None:
+        """Install permanent black viewport container eagerly when not yet attached."""
+        if getattr(self, "_video_viewport", None) is not None:
+            self._portal_viewport = self._video_viewport
             return
         viewport_cls = _PortalVideoViewport
         try:
@@ -333,6 +334,7 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
         vp.installEventFilter(self)
         self._stage_stack.addWidget(vp)
         self._portal_viewport = vp
+        self._video_viewport = vp
         orig_set_cur = self._stage_stack.setCurrentWidget
 
         def _redirect_current(widget: QWidget) -> None:
@@ -414,7 +416,8 @@ class _IsolatedCinemaPlayer(CinemaPlayerWidget):
 
     def audio_offset_ms(self) -> int:
         if hasattr(CinemaPlayerWidget, "audio_offset_ms"):
-            return int(super().audio_offset_ms())
+            raw = getattr(super(), "audio_offset_ms", self._audio_offset_ms)
+            return int(raw() if callable(raw) else raw)
         return int(self._audio_offset_ms)
 
     def adjust_audio_offset(self, delta_ms: int) -> int:

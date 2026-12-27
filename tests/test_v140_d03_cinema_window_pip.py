@@ -435,11 +435,11 @@ def test_window_key_forwarding_m_b_x_c_z_comma_period_brackets_and_text_entry_sa
             assert steps == [-1, 1]
             monkeypatch.setattr(player, "step_frame", orig_step)
 
-            # [ / ] -> subtitle offset -500ms / +500ms (EXACTLY ONCE per keypress, never doubled by QShortcut!)
+            # [ / ] -> fine subtitle offset -100ms / +100ms (EXACTLY ONCE per keypress, never doubled by QShortcut!)
             player._sub_offset_ms = 0
             QTest.keyClick(target_btn, Qt.Key_BracketLeft)
             qapp.processEvents()
-            assert player._sub_offset_ms == -500
+            assert player._sub_offset_ms == -100
             QTest.keyClick(target_btn, Qt.Key_BracketRight)
             qapp.processEvents()
             assert player._sub_offset_ms == 0

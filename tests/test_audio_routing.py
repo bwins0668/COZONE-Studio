@@ -427,10 +427,12 @@ def test_viewer_player_follows_and_unfollows_default_audio_output(qapp, monkeypa
 def test_every_player_audio_output_site_is_wired():
     root = Path(__file__).resolve().parents[1] / "cozone"
     # v1.4.0 D11: gui/studio/vhub_widgets.py uses pooled muted hover preview with ZERO QAudioOutput (setAudioOutput(None)).
+    # v1.5.0 E13: gui/studio/javdb_player_host.py wires follow_default_audio_output(ao, player=mp).
     expected_sites = {
         "gui/music_player.py",
         "gui/viewer_player.py",
         "gui/studio/cinema_player.py",
+        "gui/studio/javdb_player_host.py",
         "gui/studio/library_lightbox.py",
     }
     found_set_audio = set()

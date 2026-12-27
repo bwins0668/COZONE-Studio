@@ -722,9 +722,10 @@ def test_preserved_invariants_single_header_move_sync_async_writer_wcag_and_hygi
         exp_win = anchor.mapToGlobal(QPoint(anchor.width() // 2, max(16, anchor.height() - 28)))
         assert sub.pos() == QPoint(exp_win.x() - sub.width() // 2, exp_win.y() - sub.height())
 
-        monkeypatch.setattr(player, "_subtitle_bottom_inset_px", 108, raising=False)
         player.set_fullscreen_state(True)
         win.set_fullscreen(True)
+        qapp.processEvents()
+        monkeypatch.setattr(player, "_subtitle_bottom_inset_px", 108, raising=False)
         win._sync_floating_overlays()
         qapp.processEvents()
         exp_fs = anchor.mapToGlobal(QPoint(anchor.width() // 2, max(16, anchor.height() - 108)))

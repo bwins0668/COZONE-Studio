@@ -415,8 +415,10 @@ def test_e12_prewarm_hls_aes128_key_master_to_child_skips_stripped_ad_key() -> N
                 f"http://127.0.0.1:{up.port}/master.m3u8", filter_ads=True, public_only=False
             )
             assert _wait_until(
-                lambda: any(p == "/vod/s0.ts" for _m, p, _r in up.hits)
-                and any(p == "/vod/main.key" for _m, p, _r in up.hits),
+                lambda: all(
+                    any(p == want for _m, p, _r in up.hits)
+                    for want in ("/vod/s0.ts", "/vod/s1.ts", "/vod/s2.ts", "/vod/main.key")
+                ),
                 timeout=4.0,
             )
 

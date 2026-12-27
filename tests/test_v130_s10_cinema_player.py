@@ -367,9 +367,9 @@ def test_next_episode_background_prefetch_end_and_outro_threshold_under_500ms(
             assert player.play_episode(item, item.routes[0], item.routes[0].episodes[0]) is True
             player._on_dur(600_000)
 
-            # 50s remaining (> 45s): MUST NOT trigger prefetch yet
-            mp.pos = 550_000
-            player._on_pos(550_000)
+            # 100s remaining (< 85% and > 60s): MUST NOT trigger prefetch yet
+            mp.pos = 500_000
+            player._on_pos(500_000)
             qapp.processEvents()
             assert player.prewarmed_next_info()["proxy_url"] == ""
             with srv.hits_lock:
@@ -420,8 +420,8 @@ def test_next_episode_background_prefetch_end_and_outro_threshold_under_500ms(
             player.set_series_skip_prefs(0, 90, announce=False)
             player._on_dur(600_000)
 
-            mp.pos = 460_000  # 50s before 510s outro threshold -> not yet
-            player._on_pos(460_000)
+            mp.pos = 420_000  # 90s before 510s outro threshold (< 85% and > 60s) -> not yet
+            player._on_pos(420_000)
             qapp.processEvents()
             assert player.prewarmed_next_info()["proxy_url"] == ""
             with srv.hits_lock:

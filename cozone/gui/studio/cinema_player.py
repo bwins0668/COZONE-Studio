@@ -5647,6 +5647,8 @@ class CinemaPlayerWidget(QFrame):
             ev.accept()
             return True
         if key == Qt.Key_Backslash and mods == Qt.NoModifier:
+            if self._live_mode:
+                return False
             self.reset_subtitle_offset()
             ev.accept()
             return True
@@ -5742,8 +5744,9 @@ class CinemaPlayerWidget(QFrame):
             Qt.Key_B,
             Qt.Key_BracketLeft,
             Qt.Key_BracketRight,
-            Qt.Key_Backslash,
         ):
+            return True
+        if mods == Qt.NoModifier and key == Qt.Key_Backslash and not self._live_mode:
             return True
         has_ctrl = bool(mods & Qt.ControlModifier)
         has_shift = bool(mods & Qt.ShiftModifier)
@@ -5751,8 +5754,9 @@ class CinemaPlayerWidget(QFrame):
         if has_ctrl and not has_alt and not has_shift and key in (
             Qt.Key_BracketLeft,
             Qt.Key_BracketRight,
-            Qt.Key_Backslash,
         ):
+            return True
+        if mods == Qt.NoModifier and key == Qt.Key_Backslash and not self._live_mode:
             return True
         if not has_ctrl and not has_alt and (
             key in (Qt.Key_BraceLeft, Qt.Key_BraceRight)
@@ -6775,7 +6779,10 @@ class CinemaPlayerWidget(QFrame):
             self._prefetch_inflight.clear()
         if reset_emitted:
             self._prewarm_next_emitted = False
-            self._cancel_next_countdown(suppress_episode=False, announce=False)
+            try:
+                self._cancel_next_countdown(suppress_episode=False, announce=False)
+            except TypeError:
+                self._cancel_next_countdown(by_user=False)
         if fut is not None:
             try:
                 fut.cancel()

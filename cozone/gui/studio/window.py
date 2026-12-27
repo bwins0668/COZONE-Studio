@@ -407,6 +407,8 @@ def _collect_local_video_episodes(fp: Path) -> tuple[list[tuple[str, Path]], int
                 cand_p = Path(pair[1]).resolve()
                 if not cand_p.is_file():
                     continue
+                if cand_p.name.lower().endswith(".og-audio" + cand_p.suffix.lower()):
+                    continue
                 norm = os.path.normcase(os.path.abspath(str(cand_p)))
                 if norm in seen_norms:
                     continue
@@ -423,7 +425,16 @@ def _collect_local_video_episodes(fp: Path) -> tuple[list[tuple[str, Path]], int
                         found_idx = raw_idx
                 if found_idx >= 0:
                     if len(cleaned) == 1:
-                        cleaned[0] = (target.name, cleaned[0][1])
+                        return [(target.name, cleaned[0][1])], 0
+                    from ...core.cinema_models import extract_episode_number
+
+                    lbls = [lbl for lbl, _p in cleaned]
+                    nums = [extract_episode_number(s) for s in lbls]
+                    non_none = [n for n in nums if n is not None]
+                    has_collision = len(non_none) != len(set(non_none)) or len({s.casefold() for s in lbls}) != len(lbls)
+                    is_mono = all(non_none[i] < non_none[i + 1] for i in range(len(non_none) - 1))
+                    if has_collision or not is_mono:
+                        return _label_sibling_video_paths([p for _lbl, p in cleaned], target), found_idx
                     return cleaned, found_idx
         except (OSError, TypeError, ValueError, RuntimeError):
             pass

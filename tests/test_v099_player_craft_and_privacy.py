@@ -438,10 +438,10 @@ def test_cinema_player_craft_cancel_order_and_subtitle_dialog(
         assert player._next_banner.objectName() == "studioNextBanner"
         assert "dashed" not in player._next_banner.styleSheet().lower()
 
-        # Unified spacing(4) across init, fullscreen, and exit_fullscreen.
+        # v1.5.0 E10: spacing(4) windowed, spacing(0) in fullscreen to eliminate edge gaps, restored to 4 on exit.
         assert player._root_lay.spacing() == 4
         player.toggle_fullscreen()
-        assert player._root_lay.spacing() == 4
+        assert player._root_lay.spacing() == 0
         assert player.fs_btn.text() == "退出全屏"
         player.exit_fullscreen()
         assert player._root_lay.spacing() == 4

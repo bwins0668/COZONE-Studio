@@ -480,7 +480,10 @@ def collect_sibling_video_episodes(
             try:
                 with os.scandir(scan_dir) as it:
                     for dirent in it:
-                        if os.path.splitext(dirent.name)[1].lower() not in _SIBLING_VIDEO_EXTS:
+                        ext = os.path.splitext(dirent.name)[1].lower()
+                        if ext not in _SIBLING_VIDEO_EXTS:
+                            continue
+                        if dirent.name.lower().endswith(".og-audio" + ext):
                             continue
                         try:
                             if dirent.is_file():

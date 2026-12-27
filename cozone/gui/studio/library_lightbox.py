@@ -2333,7 +2333,13 @@ class LightboxOverlay(QWidget):
         gen = self._next_decode_generation()
         p = self._current_file_path()
         ext_cur = os.path.splitext(p)[1].lower() if p else ""
-        self.stop_media(preserve_fullscreen=(ext_cur in _VIDEO_EXTS))
+        if ext_cur in _VIDEO_EXTS and getattr(self, "_is_fullscreen", False):
+            try:
+                self.stop_media(preserve_fullscreen=True)
+            except TypeError:
+                self.stop_media()
+        else:
+            self.stop_media()
         total = len(self._files)
         self.prev_file_btn.setEnabled(self._file_idx > 0)
         self.next_file_btn.setEnabled(self._file_idx + 1 < total)

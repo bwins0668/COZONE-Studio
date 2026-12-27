@@ -341,6 +341,11 @@ class VideoViewportContainer(QWidget):
         child.installEventFilter(self)
         self._video_widget = child
 
+    def set_video_widget(self, child: QWidget) -> None:
+        """Attach a child video widget permanently without reparenting when already owned."""
+        self._bind_permanent_child(child)
+        self.update_video_geometry()
+
     @property
     def video_widget(self) -> QWidget | None:
         return self._video_widget if _qt_valid(self._video_widget) else None
