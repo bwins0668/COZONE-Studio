@@ -8,6 +8,7 @@ video widget until :meth:`shutdown` runs.
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -16,7 +17,7 @@ import threading
 import weakref
 
 from PySide6.QtCore import SIGNAL, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -55,6 +56,7 @@ _GEOMETRY_KEY = "cinema_player/geometry"
 _ONTOP_KEY = "cinema_player/on_top"
 _PROGRESS_SNAPSHOT_SIGNAL = "progress_snapshot(PyObject,QString,int,QString,QString,int,int)"
 _PREFS_CHANGED_SIGNAL = "prefs_changed(QVariantMap)"
+_SIGNIFICANT_MODIFIERS = Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
 _FORWARDED_PLAYER_KEYS: frozenset[Qt.Key] = frozenset(
     {
         Qt.Key_M,
@@ -62,10 +64,16 @@ _FORWARDED_PLAYER_KEYS: frozenset[Qt.Key] = frozenset(
         Qt.Key_X,
         Qt.Key_C,
         Qt.Key_Z,
+        Qt.Key_S,
+        Qt.Key_A,
+        Qt.Key_I,
+        Qt.Key_N,
+        Qt.Key_P,
         Qt.Key_Comma,
         Qt.Key_Period,
         Qt.Key_BracketLeft,
         Qt.Key_BracketRight,
+        Qt.Key_Backslash,
     }
 )
 _NON_REPEAT_FORWARDED_KEYS: frozenset[Qt.Key] = frozenset(
@@ -75,12 +83,66 @@ _NON_REPEAT_FORWARDED_KEYS: frozenset[Qt.Key] = frozenset(
         Qt.Key_X,
         Qt.Key_C,
         Qt.Key_Z,
+        Qt.Key_S,
+        Qt.Key_A,
+        Qt.Key_I,
+        Qt.Key_N,
+        Qt.Key_P,
+        Qt.Key_Backslash,
+    }
+)
+_SHIFT_SYNC_KEYS: frozenset[Qt.Key] = frozenset(
+    {
+        Qt.Key_BracketLeft,
+        Qt.Key_BracketRight,
+        Qt.Key_BraceLeft,
+        Qt.Key_BraceRight,
+    }
+)
+_CTRL_SYNC_KEYS: frozenset[Qt.Key] = frozenset(
+    {
+        Qt.Key_BracketLeft,
+        Qt.Key_BracketRight,
+        Qt.Key_Backslash,
     }
 )
 _WINDOW_SHORTCUT_OVERRIDE_KEYS: frozenset[Qt.Key] = (
     frozenset({Qt.Key_Space, Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_F})
     | _FORWARDED_PLAYER_KEYS
 )
+_COUNTDOWN_CANCEL_USER_KWARGS: tuple[str, ...] = (
+    "by_user",
+    "user",
+    "user_cancelled",
+    "user_initiated",
+    "mark_cancelled",
+    "mark_ep_cancelled",
+    "suppress_episode",
+    "suppress_current",
+    "cancel_current",
+    "cancel_episode",
+    "remember_cancelled",
+    "announce",
+)
+
+
+def _invoke_countdown_cancel(fn: Callable[..., object]) -> object:
+    """Invoke a player's countdown-cancel hook, passing user-cancel bool kwargs when supported."""
+    kwargs: dict[str, object] = {}
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        for name, param in sig.parameters.items():
+            if (
+                name in _COUNTDOWN_CANCEL_USER_KWARGS
+                and param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                and isinstance(param.default, bool)
+                and param.default is False
+            ):
+                kwargs[name] = True
+    return fn(**kwargs)
 
 
 class _AsyncProgressWriter:
@@ -421,6 +483,11 @@ def clamp_geometry_to_screen(
 
 class CinemaPlayerWindow(QWidget):
     """Standalone widescreen player window owning CinemaPlayerWidget & slide-over drawer."""
+
+    _FORWARDED_PLAYER_KEYS: frozenset[Qt.Key] = _FORWARDED_PLAYER_KEYS
+    _NON_REPEAT_FORWARDED_KEYS: frozenset[Qt.Key] = _NON_REPEAT_FORWARDED_KEYS
+    _SHIFT_SYNC_KEYS: frozenset[Qt.Key] = _SHIFT_SYNC_KEYS
+    _CTRL_SYNC_KEYS: frozenset[Qt.Key] = _CTRL_SYNC_KEYS
 
     closed_by_user = Signal()
     back_requested = Signal()
@@ -1160,7 +1227,17 @@ class CinemaPlayerWindow(QWidget):
                     max_w = max(240, int(aw * 0.86))
                     if sub.maximumWidth() != max_w:
                         sub.setMaximumWidth(max_w)
-                    bottom_center = anchor.mapToGlobal(QPoint(aw // 2, max(16, ah - 28)))
+                    bottom_inset = 28
+                    if self._fullscreen or player.is_fullscreen:
+                        inset_probe = getattr(player, "_subtitle_bottom_inset_px", None)
+                        if callable(inset_probe):
+                            try:
+                                bottom_inset = max(16, int(inset_probe()))
+                            except (RuntimeError, TypeError, ValueError):
+                                bottom_inset = 28
+                        elif isinstance(inset_probe, int) and not isinstance(inset_probe, bool):
+                            bottom_inset = max(16, inset_probe)
+                    bottom_center = anchor.mapToGlobal(QPoint(aw // 2, max(16, ah - bottom_inset)))
                     sub.move(bottom_center.x() - sub.width() // 2, bottom_center.y() - sub.height())
                     if not sub.isHidden():
                         sub.raise_()
@@ -1368,15 +1445,171 @@ class CinemaPlayerWindow(QWidget):
             except RuntimeError:
                 pass
 
+    def _is_player_next_countdown_active(self) -> bool:
+        """Return True when the embedded CinemaPlayerWidget's 5s next-episode countdown is running."""
+        if self._shut or not hasattr(self, "player") or not _qt_valid(self.player):
+            return False
+        player = self.player
+        for attr in ("is_next_countdown_active", "next_countdown_active", "_is_next_countdown_active"):
+            probe = getattr(player, attr, None)
+            if callable(probe):
+                try:
+                    if bool(probe()):
+                        return True
+                except (RuntimeError, TypeError, ValueError):
+                    pass
+            elif isinstance(probe, bool) and probe:
+                return True
+        cd_timer = getattr(player, "_next_countdown_timer", None)
+        if cd_timer is not None and _qt_valid(cd_timer):
+            is_active = getattr(cd_timer, "isActive", None)
+            if callable(is_active):
+                try:
+                    if bool(is_active()):
+                        return True
+                except (RuntimeError, TypeError, ValueError):
+                    pass
+        return False
+
+    def _cancel_player_next_countdown(self) -> bool:
+        """Cancel an active 5s next-episode countdown FIRST without mutating global auto_next."""
+        if not self._is_player_next_countdown_active():
+            return False
+        player = self.player
+        invoked = False
+        for attr in (
+            "cancel_next_episode_countdown",
+            "cancel_next_countdown",
+            "_cancel_next_episode_countdown",
+            "_cancel_next_countdown",
+            "_on_cancel_next_countdown",
+            "_on_next_countdown_cancel",
+            "_dismiss_next_countdown",
+        ):
+            cancel_fn = getattr(player, attr, None)
+            if callable(cancel_fn):
+                try:
+                    _invoke_countdown_cancel(cancel_fn)
+                    invoked = True
+                    break
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _log.debug("[E_NEXT_COUNTDOWN_CANCEL] %s: %s", attr, exc)
+        cd_timer = getattr(player, "_next_countdown_timer", None)
+        if cd_timer is not None and _qt_valid(cd_timer):
+            is_active = getattr(cd_timer, "isActive", None)
+            stop_fn = getattr(cd_timer, "stop", None)
+            if callable(is_active) and callable(stop_fn):
+                try:
+                    if is_active():
+                        stop_fn()
+                except RuntimeError:
+                    pass
+        if not invoked:
+            banner = getattr(player, "_next_banner", None)
+            if banner is not None and _qt_valid(banner) and not banner.isHidden():
+                try:
+                    banner.hide()
+                except RuntimeError:
+                    pass
+        return True
+
+    @classmethod
+    def _is_window_shortcut_override(cls, key: int, clean_mods: Qt.KeyboardModifiers) -> bool:
+        """Return True when (key, clean_mods) should bypass child QShortcuts and route via window key handler."""
+        if clean_mods == Qt.NoModifier:
+            return key in _WINDOW_SHORTCUT_OVERRIDE_KEYS
+        if clean_mods == Qt.ShiftModifier:
+            return key in cls._SHIFT_SYNC_KEYS
+        if clean_mods == Qt.ControlModifier:
+            return key in cls._CTRL_SYNC_KEYS
+        return False
+
     def _forward_player_key(self, event, *, target_obj: object = None) -> bool:
-        """Forward player hotkeys (M/B/X/C/Z/,/./[/]) cleanly to embedded CinemaPlayerWidget."""
+        """Forward player hotkeys (M/B/X/C/Z/S/A/I/N/P/,/./[/]/\\ + Shift/Ctrl sync) to CinemaPlayerWidget."""
         key = event.key()
+        clean_mods = event.modifiers() & _SIGNIFICANT_MODIFIERS
         if bool(self.player._handle_player_key_press(event, target_obj=target_obj)):
             return True
-        if key in _NON_REPEAT_FORWARDED_KEYS and event.isAutoRepeat():
+        if clean_mods == Qt.ShiftModifier and key in (Qt.Key_BraceLeft, Qt.Key_BraceRight):
+            mapped = Qt.Key_BracketLeft if key == Qt.Key_BraceLeft else Qt.Key_BracketRight
+            norm_ev = QKeyEvent(
+                event.type(),
+                mapped,
+                event.modifiers(),
+                "",
+                event.isAutoRepeat(),
+                event.count(),
+            )
+            if bool(self.player._handle_player_key_press(norm_ev, target_obj=target_obj)):
+                event.accept()
+                return True
+        if event.isAutoRepeat() and (
+            (clean_mods == Qt.NoModifier and key in self._NON_REPEAT_FORWARDED_KEYS)
+            or (clean_mods == Qt.ControlModifier and key == Qt.Key_Backslash)
+        ):
             event.accept()
             return True
         live = bool(self.player.is_live_mode())
+        if clean_mods == Qt.ControlModifier:
+            if live:
+                return False
+            if key == Qt.Key_BracketLeft:
+                adj_audio = getattr(self.player, "adjust_audio_offset", None) or getattr(
+                    self.player, "adjust_audio_delay", None
+                )
+                if callable(adj_audio):
+                    adj_audio(-100)
+                    event.accept()
+                    return True
+                return False
+            if key == Qt.Key_BracketRight:
+                adj_audio = getattr(self.player, "adjust_audio_offset", None) or getattr(
+                    self.player, "adjust_audio_delay", None
+                )
+                if callable(adj_audio):
+                    adj_audio(100)
+                    event.accept()
+                    return True
+                return False
+            if key == Qt.Key_Backslash:
+                reset_audio = getattr(self.player, "reset_audio_offset", None) or getattr(
+                    self.player, "reset_audio_delay", None
+                )
+                if callable(reset_audio):
+                    reset_audio()
+                    event.accept()
+                    return True
+                set_audio = getattr(self.player, "set_audio_offset", None) or getattr(
+                    self.player, "set_audio_delay", None
+                )
+                if callable(set_audio):
+                    set_audio(0)
+                    event.accept()
+                    return True
+                adj_audio = getattr(self.player, "adjust_audio_offset", None) or getattr(
+                    self.player, "adjust_audio_delay", None
+                )
+                if callable(adj_audio):
+                    cur_audio = int(getattr(self.player, "_audio_offset_ms", 0) or 0)
+                    adj_audio(-cur_audio)
+                    event.accept()
+                    return True
+                return False
+            return False
+        if clean_mods == Qt.ShiftModifier:
+            if live:
+                return False
+            if key in (Qt.Key_BracketLeft, Qt.Key_BraceLeft):
+                self.player.adjust_subtitle_offset(-500)
+                event.accept()
+                return True
+            if key in (Qt.Key_BracketRight, Qt.Key_BraceRight):
+                self.player.adjust_subtitle_offset(500)
+                event.accept()
+                return True
+            return False
+        if clean_mods != Qt.NoModifier:
+            return False
         if key == Qt.Key_M:
             if hasattr(self.player, "_on_m_hotkey"):
                 self.player._on_m_hotkey()
@@ -1384,6 +1617,43 @@ class CinemaPlayerWindow(QWidget):
                 self.player.mute_btn.toggle()
             event.accept()
             return True
+        if key == Qt.Key_S:
+            cap_fn = getattr(self.player, "capture_screenshot", None)
+            if callable(cap_fn):
+                cap_fn()
+                event.accept()
+                return True
+            return False
+        if key == Qt.Key_A:
+            aspect_fn = getattr(self.player, "cycle_aspect_mode", None) or getattr(
+                self.player, "_cycle_aspect", None
+            )
+            if callable(aspect_fn):
+                aspect_fn()
+                event.accept()
+                return True
+            return False
+        if key == Qt.Key_I:
+            hud_fn = getattr(self.player, "_toggle_tech_hud", None)
+            if callable(hud_fn):
+                hud_fn()
+                event.accept()
+                return True
+            return False
+        if key == Qt.Key_N:
+            next_fn = getattr(self.player, "_request_next_channel", None)
+            if callable(next_fn):
+                next_fn()
+                event.accept()
+                return True
+            return False
+        if key == Qt.Key_P:
+            prev_fn = getattr(self.player, "_request_previous_channel", None)
+            if callable(prev_fn):
+                prev_fn()
+                event.accept()
+                return True
+            return False
         if live:
             return False
         if key == Qt.Key_B:
@@ -1429,6 +1699,15 @@ class CinemaPlayerWindow(QWidget):
             self.player.adjust_subtitle_offset(500)
             event.accept()
             return True
+        if key == Qt.Key_Backslash:
+            reset_sub = getattr(self.player, "reset_subtitle_offset", None)
+            if callable(reset_sub):
+                reset_sub()
+            else:
+                cur_sub = int(getattr(self.player, "_sub_offset_ms", 0) or 0)
+                self.player.adjust_subtitle_offset(-cur_sub)
+            event.accept()
+            return True
         return False
 
     def _handle_window_key_press(self, event, *, target_obj: object = None) -> bool:
@@ -1439,8 +1718,11 @@ class CinemaPlayerWindow(QWidget):
             event.accept()
             return True
         key = event.key()
-        mods = event.modifiers()
+        clean_mods = event.modifiers() & _SIGNIFICANT_MODIFIERS
         if key == Qt.Key_Escape:
+            if self._cancel_player_next_countdown():
+                event.accept()
+                return True
             if self._fullscreen or self.player.is_fullscreen:
                 self.player.exit_fullscreen()
                 if self._fullscreen:
@@ -1457,7 +1739,7 @@ class CinemaPlayerWindow(QWidget):
             return False
         if _is_text_entry_widget(target_obj) or _is_text_entry_widget(QApplication.focusWidget()):
             return False
-        if mods == Qt.NoModifier:
+        if clean_mods == Qt.NoModifier:
             if key == Qt.Key_Space:
                 if not event.isAutoRepeat():
                     self.player.toggle_play()
@@ -1483,8 +1765,12 @@ class CinemaPlayerWindow(QWidget):
                     self.player.toggle_fullscreen()
                 event.accept()
                 return True
-            if key in _FORWARDED_PLAYER_KEYS:
+            if key in self._FORWARDED_PLAYER_KEYS:
                 return self._forward_player_key(event, target_obj=target_obj)
+        elif (clean_mods == Qt.ShiftModifier and key in self._SHIFT_SYNC_KEYS) or (
+            clean_mods == Qt.ControlModifier and key in self._CTRL_SYNC_KEYS
+        ):
+            return self._forward_player_key(event, target_obj=target_obj)
         return False
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
@@ -1515,10 +1801,11 @@ class CinemaPlayerWindow(QWidget):
             return False
         if etype == QEvent.ShortcutOverride:
             key = ev.key()
-            mods = ev.modifiers()
+            clean_mods = ev.modifiers() & _SIGNIFICANT_MODIFIERS
             if key == Qt.Key_Escape:
                 if (
-                    self._fullscreen
+                    self._is_player_next_countdown_active()
+                    or self._fullscreen
                     or (hasattr(self, "player") and _qt_valid(self.player) and self.player.is_fullscreen)
                     or self._drawer_open
                     or not self._watch_side.isHidden()
@@ -1526,10 +1813,9 @@ class CinemaPlayerWindow(QWidget):
                     ev.accept()
                     return True
             elif (
-                mods == Qt.NoModifier
-                and key in _WINDOW_SHORTCUT_OVERRIDE_KEYS
-                and not _is_text_entry_widget(obj)
+                not _is_text_entry_widget(obj)
                 and not _is_text_entry_widget(QApplication.focusWidget())
+                and self._is_window_shortcut_override(key, clean_mods)
             ):
                 ev.accept()
                 return True
