@@ -23,6 +23,7 @@ from functools import lru_cache
 import html
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -87,6 +88,7 @@ ALL_PAGES: tuple[str, ...] = (
 DPI_PROBE_PAGES: tuple[str, ...] = (
     "capture",
     "transfers",
+    "library",
     "music",
     "live",
     "ebook_sources",
@@ -253,7 +255,7 @@ def assert_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 # Qt / WCAG 2.1 Color Math & QSS Cascade Resolver
 # ---------------------------------------------------------------------------
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QImage, QPalette  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPalette  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractScrollArea,
     QApplication,
@@ -1302,6 +1304,184 @@ def check_omnibar_workspace_dedup(win: QWidget) -> dict[str, Any]:
     }
 
 
+def check_library_stats_badge_clipping(
+    win: QWidget,
+    *,
+    theme: str = "obsidian",
+    theme_mode: str = "hot_switch",
+    size_label: str = "1260x830",
+    dpi_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Verify ``page_library.stats_badge`` has zero horizontal right-edge text clipping."""
+    page_lib = getattr(win, "page_library", None) or getattr(win, "_page_library", None)
+    if page_lib is None and hasattr(win, "stats_badge"):
+        page_lib = win
+    badge = getattr(page_lib, "stats_badge", None) if page_lib is not None else None
+    if not isinstance(badge, QWidget) or not _is_effectively_visible(badge):
+        return {
+            "kind": "library_stats_badge_clip",
+            "checked": False,
+            "ok": True,
+            "clipped": False,
+            "page": "library",
+            "theme": theme,
+            "theme_mode": theme_mode,
+            "size": size_label,
+            "dpi_scale": float(dpi_scale),
+            "right_clip_px": 0,
+        }
+
+    text = _widget_readable_text(badge)
+    fm = badge.fontMetrics()
+    fmf = QFontMetricsF(badge.font())
+    text_w = max(
+        int(math.ceil(fmf.horizontalAdvance(text))),
+        int(fm.horizontalAdvance(text)),
+        int(fm.boundingRect(text).width()),
+    ) if text else 0
+    contents_w = int(badge.contentsRect().width())
+    widget_w = int(badge.width())
+    hint_w = int(badge.sizeHint().width())
+
+    # Internal horizontal clipping: widget interior cannot fit rendered text width
+    internal_clip_px = max(0, text_w - contents_w, text_w - widget_w)
+
+    # Enclosing container right-edge clipping: badge right edge pushed past parent/header/page/window
+    parent_overflow_px = 0
+    containers: list[QWidget] = []
+    for cand in (
+        getattr(page_lib, "page_header", None),
+        badge.parentWidget(),
+        page_lib if isinstance(page_lib, QWidget) else None,
+        win if isinstance(win, QWidget) else None,
+    ):
+        if isinstance(cand, QWidget) and cand is not badge and cand.isVisible() and cand not in containers:
+            containers.append(cand)
+    for anc in containers:
+        if not anc.isAncestorOf(badge):
+            continue
+        try:
+            right_pt = badge.mapTo(anc, QPoint(max(0, widget_w - 1), 0))
+            overflow = int(right_pt.x()) - int(anc.rect().right())
+            if overflow > parent_overflow_px:
+                parent_overflow_px = overflow
+        except (RuntimeError, TypeError, ValueError) as exc:
+            _LOG.debug("stats_badge mapTo(%s) skipped: %s", type(anc).__name__, exc)
+
+    # Right-side sibling overlap clipping inside the badge's immediate parent container
+    sibling_overlap_px = 0
+    parent_box = badge.parentWidget()
+    if parent_box is not None:
+        b_rect = badge.geometry()
+        for child in parent_box.children():
+            if child is badge or not isinstance(child, QWidget):
+                continue
+            if not _is_effectively_visible(child) or _is_intentional_overlay_widget(child):
+                continue
+            inter = b_rect.intersected(child.geometry())
+            if inter.width() >= 2 and inter.height() >= 2:
+                sibling_overlap_px = max(sibling_overlap_px, int(inter.width()))
+
+    right_clip_px = max(internal_clip_px, parent_overflow_px, sibling_overlap_px)
+    clipped = bool(right_clip_px > 0)
+    return {
+        "kind": "library_stats_badge_clip",
+        "checked": True,
+        "ok": not clipped,
+        "clipped": clipped,
+        "page": "library",
+        "theme": theme,
+        "theme_mode": theme_mode,
+        "size": size_label,
+        "dpi_scale": float(dpi_scale),
+        "widget_class": type(badge).__name__,
+        "objectName": _widget_object_label(badge),
+        "text": text[:120],
+        "text_width_px": text_w,
+        "contents_width_px": contents_w,
+        "widget_width_px": widget_w,
+        "size_hint_width_px": hint_w,
+        "internal_clip_px": internal_clip_px,
+        "parent_overflow_px": parent_overflow_px,
+        "sibling_overlap_px": sibling_overlap_px,
+        "right_clip_px": right_clip_px,
+    }
+
+
+def check_omnibar_cmd_btn_compact_restore(
+    win: QWidget,
+    app: QApplication | None = None,
+    *,
+    theme: str = "obsidian",
+    theme_mode: str = "hot_switch",
+    size_label: str = "1260x830",
+    dpi_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Verify ``OmniBar.cmd_btn`` (Ctrl+K) becomes visible after ``set_compact(True)`` -> ``set_compact(False)``."""
+    omnibar = getattr(win, "omnibar", None)
+    if omnibar is None and hasattr(win, "cmd_btn") and hasattr(win, "set_compact"):
+        omnibar = win
+    cmd_btn = getattr(omnibar, "cmd_btn", None) if omnibar is not None else None
+    set_compact = getattr(omnibar, "set_compact", None) if omnibar is not None else None
+    if not isinstance(omnibar, QWidget) or not isinstance(cmd_btn, QWidget) or not callable(set_compact):
+        return {
+            "kind": "omnibar_cmd_btn_restore",
+            "checked": False,
+            "ok": True,
+            "theme": theme,
+            "theme_mode": theme_mode,
+            "size": size_label,
+            "dpi_scale": float(dpi_scale),
+            "hidden_in_compact": False,
+            "visible_after_restore": True,
+            "is_hidden_after_restore": False,
+        }
+
+    qapp = app or QApplication.instance()
+    prev_compact = bool(getattr(omnibar, "_compact", False))
+    prev_cmd_hidden = bool(cmd_btn.isHidden())
+    try:
+        set_compact(True)
+        if isinstance(qapp, QApplication):
+            _flush_events(qapp, 3)
+        hidden_in_compact = bool(cmd_btn.isHidden())
+
+        set_compact(False)
+        if isinstance(qapp, QApplication):
+            _flush_events(qapp, 3)
+        is_hidden_after_restore = bool(cmd_btn.isHidden())
+        visible_after_restore = (
+            bool(cmd_btn.isVisible()) if omnibar.isVisible() else (not is_hidden_after_restore)
+        )
+        ok = bool((not is_hidden_after_restore) and visible_after_restore)
+        cmd_text = _widget_readable_text(cmd_btn)
+    finally:
+        try:
+            set_compact(prev_compact)
+            if bool(cmd_btn.isHidden()) != prev_cmd_hidden:
+                cmd_btn.setVisible(not prev_cmd_hidden)
+            if isinstance(qapp, QApplication):
+                _flush_events(qapp, 2)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            _LOG.debug("OmniBar compact restore cleanup skipped: %s", exc)
+
+    return {
+        "kind": "omnibar_cmd_btn_restore",
+        "checked": True,
+        "ok": ok,
+        "theme": theme,
+        "theme_mode": theme_mode,
+        "size": size_label,
+        "dpi_scale": float(dpi_scale),
+        "widget_class": type(cmd_btn).__name__,
+        "objectName": _widget_object_label(cmd_btn),
+        "cmd_btn_text": cmd_text,
+        "hidden_in_compact": hidden_in_compact,
+        "visible_after_restore": visible_after_restore,
+        "is_hidden_after_restore": is_hidden_after_restore,
+    }
+
+
 def tooltip_max_height_for_dpi(dpi_scale: float) -> int:
     """Compact single-line QToolTip height budget (<=48px @ 100% DPI, <=68px @ 150% DPI)."""
     scale = max(1.0, float(dpi_scale))
@@ -1624,6 +1804,19 @@ def evaluate_v115_regressions(report: Mapping[str, Any]) -> list[str]:
         failures.append(f"left_edge_clip_violations={left_edge_cnt}")
     if report.get("tooltip_size_ok") is False:
         failures.append("tooltip_size_ok failed (QToolTip exceeded DPI height budget)")
+    return failures
+
+
+def evaluate_v140_regressions(report: Mapping[str, Any]) -> list[str]:
+    """Return human-readable failure reasons for v1.4.0 visual regression gates."""
+    failures: list[str] = []
+    badge_clips = int(report.get("library_stats_badge_clip_violations") or 0)
+    if badge_clips > 0 or report.get("library_stats_badge_ok") is False:
+        failures.append(f"library_stats_badge_clip_violations={badge_clips}")
+    if report.get("omnibar_cmd_btn_restore_ok") is False:
+        failures.append(
+            "omnibar_cmd_btn_restore_ok failed (OmniBar.cmd_btn stayed hidden after set_compact(True) -> set_compact(False))"
+        )
     return failures
 
 
@@ -2583,6 +2776,7 @@ def _run_dpi_worker_in_process(
     size_label: str,
     pages: Sequence[str],
     result_path: Path,
+    sizes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run inside a dedicated DPI worker subprocess with QT_SCALE_FACTOR=<dpi_scale>."""
     assert_sandbox_env()
@@ -2591,6 +2785,7 @@ def _run_dpi_worker_in_process(
 
     dl_dir = Path(os.environ["TEMP"]) / f"s23_dpi_{str(dpi_scale).replace('.', '_')}" / "downloads"
     w_px, h_px = _parse_size_label(size_label)
+    badge_sizes = [s.strip().lower() for s in (sizes or (size_label,)) if str(s).strip()] or [size_label]
 
     spy = UnauthorizedPopupSpy(app)
     spy.set_context(
@@ -2608,6 +2803,8 @@ def _run_dpi_worker_in_process(
     all_clip: list[dict[str, Any]] = []
     all_left_edge_clip: list[dict[str, Any]] = []
     all_hex_leaks: list[dict[str, Any]] = []
+    all_stats_badge_samples: list[dict[str, Any]] = []
+    all_stats_badge_clips: list[dict[str, Any]] = []
     tooltip_check: dict[str, Any] = {}
     try:
         win.resize(w_px, h_px)
@@ -2636,6 +2833,25 @@ def _run_dpi_worker_in_process(
             all_clip.extend(res["clip_violations"])
             all_left_edge_clip.extend(res.get("left_edge_clip_violations", ()))
             all_hex_leaks.extend(res.get("hex_leak_violations", ()))
+
+            if pg == "library":
+                for b_sz in badge_sizes:
+                    bw, bh = _parse_size_label(b_sz)
+                    spy.set_context(view="library:stats_badge", size=b_sz)
+                    win.resize(bw, bh)
+                    _flush_events(app, 4)
+                    b_res = check_library_stats_badge_clipping(
+                        win,
+                        theme=theme,
+                        theme_mode="dpi_cold_start",
+                        size_label=b_sz,
+                        dpi_scale=dpi_scale,
+                    )
+                    all_stats_badge_samples.append(b_res)
+                    if b_res.get("checked") and not b_res.get("ok", True):
+                        all_stats_badge_clips.append(b_res)
+                win.resize(w_px, h_px)
+                _flush_events(app, 3)
     finally:
         _dismiss_overlays(win, app)
         _shutdown_studio_window(app, win)
@@ -2652,6 +2868,8 @@ def _run_dpi_worker_in_process(
         "clip_violations": all_clip,
         "left_edge_clip_violations": all_left_edge_clip,
         "hex_leak_violations": all_hex_leaks,
+        "library_stats_badge_samples": all_stats_badge_samples,
+        "library_stats_badge_clip_violations": all_stats_badge_clips,
         "rogue_popup_violations": spy.violations,
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2666,6 +2884,7 @@ def _spawn_dpi_subprocess(
     size_label: str,
     pages: Sequence[str],
     work_dir: Path,
+    sizes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     tag = str(dpi_scale).replace(".", "_")
     res_file = work_dir / f"dpi_{tag}.json"
@@ -2685,6 +2904,7 @@ def _spawn_dpi_subprocess(
     env["QT_SCALE_FACTOR"] = str(dpi_scale)
     env["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
 
+    sizes_arg = ",".join(sizes) if sizes else size_label
     cmd = [
         sys.executable,
         "-B",
@@ -2698,7 +2918,7 @@ def _spawn_dpi_subprocess(
         "--themes",
         theme,
         "--sizes",
-        size_label,
+        sizes_arg,
         "--pages",
         ",".join(pages),
     ]
@@ -2787,6 +3007,18 @@ def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 it.get("objectName"),
                 it.get("leaked_hex"),
             )
+        elif kind == "library_stats_badge_clip":
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("right_clip_px"),
+            )
         else:
             key = (
                 kind,
@@ -2818,6 +3050,7 @@ def run_visual_audit(
     audit_secondary_windows: bool = True,
     fail_on_rogue_popups: bool = False,
     fail_on_v115_regressions: bool = False,
+    fail_on_v140_regressions: bool = False,
     fail_on_hex_leaks: bool = False,
     measure_workspace_switch: bool = True,
     app: QApplication | None = None,
@@ -2849,6 +3082,9 @@ def run_visual_audit(
     clip_items: list[dict[str, Any]] = []
     left_edge_clip_items: list[dict[str, Any]] = []
     hex_leak_items: list[dict[str, Any]] = []
+    stats_badge_samples: list[dict[str, Any]] = []
+    stats_badge_clip_items: list[dict[str, Any]] = []
+    cmd_restore_samples: list[dict[str, Any]] = []
     rogue_items: list[dict[str, Any]] = []
     dedup_samples: list[dict[str, Any]] = []
     tooltip_samples: list[dict[str, Any]] = []
@@ -2912,6 +3148,17 @@ def run_visual_audit(
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     hex_leak_items.extend(res.get("hex_leak_violations", ()))
+                    if pg == "library":
+                        b_res = check_library_stats_badge_clipping(
+                            win,
+                            theme=theme_name,
+                            theme_mode="cold_start",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                        )
+                        stats_badge_samples.append(b_res)
+                        if b_res.get("checked") and not b_res.get("ok", True):
+                            stats_badge_clip_items.append(b_res)
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 dedup_res = check_omnibar_workspace_dedup(win)
@@ -2919,6 +3166,24 @@ def run_visual_audit(
                 dedup_res["theme_mode"] = "cold_start"
                 dedup_res["size"] = base_size
                 dedup_samples.append(dedup_res)
+
+                spy.set_context(
+                    view="omnibar_cmd_btn_restore",
+                    theme=theme_name,
+                    theme_mode="cold_start",
+                    size=base_size,
+                    dpi_scale=1.0,
+                )
+                cmd_restore_samples.append(
+                    check_omnibar_cmd_btn_compact_restore(
+                        win,
+                        qapp,
+                        theme=theme_name,
+                        theme_mode="cold_start",
+                        size_label=base_size,
+                        dpi_scale=1.0,
+                    )
+                )
 
                 # Capture cold-start representative screenshot per theme
                 shot_name = f"S23_theme_{theme_name}_{base_size}.png"
@@ -2974,6 +3239,17 @@ def run_visual_audit(
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     hex_leak_items.extend(res.get("hex_leak_violations", ()))
+                    if pg == "library":
+                        b_res = check_library_stats_badge_clipping(
+                            win,
+                            theme=theme_name,
+                            theme_mode="hot_switch",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                        )
+                        stats_badge_samples.append(b_res)
+                        if b_res.get("checked") and not b_res.get("ok", True):
+                            stats_badge_clip_items.append(b_res)
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                     if pg == "transfers":
@@ -3041,6 +3317,24 @@ def run_visual_audit(
             dedup_hot["theme_mode"] = "hot_switch"
             dedup_hot["size"] = base_size
             dedup_samples.append(dedup_hot)
+
+            spy.set_context(
+                view="omnibar_cmd_btn_restore",
+                theme=primary_theme,
+                theme_mode="hot_switch",
+                size=base_size,
+                dpi_scale=1.0,
+            )
+            cmd_restore_samples.append(
+                check_omnibar_cmd_btn_compact_restore(
+                    win,
+                    qapp,
+                    theme=primary_theme,
+                    theme_mode="hot_switch",
+                    size_label=base_size,
+                    dpi_scale=1.0,
+                )
+            )
 
             spy.set_context(view="tooltip_size_probe", theme=primary_theme, theme_mode="hot_switch", size=base_size, dpi_scale=1.0)
             tip_res = check_tooltip_size(win, qapp, dpi_scale=1.0)
@@ -3111,6 +3405,17 @@ def run_visual_audit(
                     clip_items.extend(res["clip_violations"])
                     left_edge_clip_items.extend(res.get("left_edge_clip_violations", ()))
                     hex_leak_items.extend(res.get("hex_leak_violations", ()))
+                    if pg == "library":
+                        b_res = check_library_stats_badge_clipping(
+                            win,
+                            theme=primary_theme,
+                            theme_mode="hot_switch",
+                            size_label=sz,
+                            dpi_scale=1.0,
+                        )
+                        stats_badge_samples.append(b_res)
+                        if b_res.get("checked") and not b_res.get("ok", True):
+                            stats_badge_clip_items.append(b_res)
                     page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
                 sname = f"S23_size_{sz}_{primary_theme}.png"
@@ -3146,6 +3451,7 @@ def run_visual_audit(
                     size_label=base_size,
                     pages=dpi_pages,
                     work_dir=dpi_work,
+                    sizes=sizes_list,
                 ): sc
                 for sc in dpi_list
             }
@@ -3158,6 +3464,8 @@ def run_visual_audit(
                 clip_items.extend(worker_res["clip_violations"])
                 left_edge_clip_items.extend(worker_res.get("left_edge_clip_violations", ()))
                 hex_leak_items.extend(worker_res.get("hex_leak_violations", ()))
+                stats_badge_samples.extend(worker_res.get("library_stats_badge_samples", ()))
+                stats_badge_clip_items.extend(worker_res.get("library_stats_badge_clip_violations", ()))
                 rogue_items.extend(worker_res.get("rogue_popup_violations", ()))
                 if isinstance(worker_res.get("tooltip_size"), dict) and worker_res["tooltip_size"]:
                     tooltip_samples.append(worker_res["tooltip_size"])
@@ -3172,6 +3480,7 @@ def run_visual_audit(
     clip_dedup = _dedupe_violations(clip_items)
     left_edge_dedup = _dedupe_violations(left_edge_clip_items)
     hex_leak_dedup = _dedupe_violations(hex_leak_items)
+    stats_badge_clip_dedup = _dedupe_violations(stats_badge_clip_items)
     rogue_dedup = _dedupe_violations(rogue_items)
     all_violations = contrast_dedup + overlap_dedup + clip_dedup + hex_leak_dedup + rogue_dedup
 
@@ -3179,6 +3488,16 @@ def run_visual_audit(
     omnibar_dedup_ok = all(bool(s.get("ok")) for s in checked_dedup) if checked_dedup else True
     checked_tooltips = [s for s in tooltip_samples if s.get("checked")]
     tooltip_size_ok = all(bool(s.get("ok")) for s in checked_tooltips) if checked_tooltips else True
+    checked_stats_badge = [s for s in stats_badge_samples if s.get("checked")]
+    library_stats_badge_ok = (
+        len(stats_badge_clip_dedup) == 0 and all(bool(s.get("ok")) for s in checked_stats_badge)
+        if checked_stats_badge
+        else True
+    )
+    checked_cmd_restore = [s for s in cmd_restore_samples if s.get("checked")]
+    omnibar_cmd_btn_restore_ok = (
+        all(bool(s.get("ok")) for s in checked_cmd_restore) if checked_cmd_restore else True
+    )
 
     summary: dict[str, Any] = {
         "contrast_violations": len(contrast_dedup),
@@ -3186,6 +3505,9 @@ def run_visual_audit(
         "clip_violations": len(clip_dedup),
         "left_edge_clip_violations": len(left_edge_dedup),
         "hex_leak_violations": len(hex_leak_dedup),
+        "library_stats_badge_clip_violations": len(stats_badge_clip_dedup),
+        "library_stats_badge_ok": library_stats_badge_ok,
+        "omnibar_cmd_btn_restore_ok": omnibar_cmd_btn_restore_ok,
         "disabled_contrast_count": len(disabled_dedup),
         "rogue_popups": len(rogue_dedup),
         "rogue_top_level_popups": len(rogue_dedup),
@@ -3215,6 +3537,22 @@ def run_visual_audit(
         "left_edge_clip_items": left_edge_dedup,
         "hex_leak_violations": len(hex_leak_dedup),
         "hex_leak_items": hex_leak_dedup,
+        "library_stats_badge_clip_violations": len(stats_badge_clip_dedup),
+        "library_stats_badge_clip_items": stats_badge_clip_dedup,
+        "library_stats_badge_ok": library_stats_badge_ok,
+        "library_stats_badge_details": {
+            "ok": library_stats_badge_ok,
+            "checked_count": len(checked_stats_badge),
+            "sizes_checked": sorted({str(s.get("size", "")) for s in checked_stats_badge if s.get("size")}),
+            "dpi_scales_checked": sorted({float(s.get("dpi_scale", 1.0)) for s in checked_stats_badge}),
+            "samples": stats_badge_samples,
+        },
+        "omnibar_cmd_btn_restore_ok": omnibar_cmd_btn_restore_ok,
+        "omnibar_cmd_btn_restore_details": {
+            "ok": omnibar_cmd_btn_restore_ok,
+            "checked_count": len(checked_cmd_restore),
+            "samples": cmd_restore_samples,
+        },
         "omnibar_workspace_dedup": omnibar_dedup_ok,
         "omnibar_workspace_dedup_details": {
             "ok": omnibar_dedup_ok,
@@ -3239,6 +3577,7 @@ def run_visual_audit(
         "screenshots": screenshots,
         "fail_on_rogue_popups": bool(fail_on_rogue_popups),
         "fail_on_v115_regressions": bool(fail_on_v115_regressions),
+        "fail_on_v140_regressions": bool(fail_on_v140_regressions),
         "fail_on_hex_leaks": bool(fail_on_hex_leaks),
     }
 
@@ -3295,6 +3634,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Return non-zero exit code if omnibar_workspace_dedup, left_edge_clip_violations, or tooltip_size_ok fails.",
     )
     ap.add_argument(
+        "--fail-on-v140-regressions",
+        action="store_true",
+        help="Return non-zero exit code if page_library.stats_badge clips horizontally or OmniBar.cmd_btn fails compact restore.",
+    )
+    ap.add_argument(
         "--fail-on-hex-leaks",
         action="store_true",
         help="Return non-zero exit code if any cross-theme QSS/text hex leak is detected.",
@@ -3324,12 +3668,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dpi_result is None:
             print("--dpi-result is required with --dpi-worker", file=sys.stderr)
             return 2
+        worker_base_size = "1260x830" if "1260x830" in sizes else (sizes[0] if sizes else "1260x830")
         _run_dpi_worker_in_process(
             args.dpi_worker,
             theme=themes[0] if themes else "obsidian",
-            size_label=sizes[0] if sizes else "1260x830",
+            size_label=worker_base_size,
             pages=pages,
             result_path=args.dpi_result,
+            sizes=sizes or [worker_base_size],
         )
         return 0
 
@@ -3347,11 +3693,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_dpi_subprocesses=not args.no_dpi_subprocesses,
         fail_on_rogue_popups=bool(args.fail_on_rogue_popups),
         fail_on_v115_regressions=bool(args.fail_on_v115_regressions),
+        fail_on_v140_regressions=bool(args.fail_on_v140_regressions),
         fail_on_hex_leaks=bool(args.fail_on_hex_leaks),
     )
     rogue_cnt = int(report.get("summary", {}).get("rogue_popups", 0))
     left_edge_cnt = int(report.get("left_edge_clip_violations", 0))
     hex_leak_cnt = int(report.get("hex_leak_violations", 0))
+    stats_badge_clip_cnt = int(report.get("library_stats_badge_clip_violations", 0))
+    cmd_restore_ok = report.get("omnibar_cmd_btn_restore_ok", True)
     dedup_ok = report.get("omnibar_workspace_dedup", True)
     tip_ok = report.get("tooltip_size_ok", True)
     ws_p95 = report.get("workspace_switch_p95_ms", 0.0)
@@ -3360,7 +3709,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"dpi={len(report['dpi_scales'])} pages={len(report['pages_audited'])} "
         f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
         f"clip={report['clip_violations']} left_edge_clip={left_edge_cnt} "
-        f"hex_leaks={hex_leak_cnt} omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} "
+        f"hex_leaks={hex_leak_cnt} stats_badge_clip={stats_badge_clip_cnt} "
+        f"cmd_btn_restore={cmd_restore_ok} omnibar_dedup={dedup_ok} tooltip_ok={tip_ok} "
         f"ws_p95_ms={ws_p95} rogue_popups={rogue_cnt} "
         f"disabled_low_contrast={report['disabled_contrast_count']} "
         f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
@@ -3382,6 +3732,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if v115_failures:
             print(
                 "[S30 V1.1.5 REGRESSION GATE FAILED] " + "; ".join(v115_failures),
+                file=sys.stderr,
+            )
+            return 1
+    if args.fail_on_v140_regressions:
+        v140_failures = evaluate_v140_regressions(report)
+        if v140_failures:
+            print(
+                "[D23 V1.4.0 REGRESSION GATE FAILED] " + "; ".join(v140_failures),
                 file=sys.stderr,
             )
             return 1
