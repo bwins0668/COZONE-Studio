@@ -131,6 +131,14 @@ def _validate_public_url_syntactic(url: str) -> str:
     return validated
 
 
+def _validate_public_url_full(url: str) -> str:
+    """Run full public-IP DNS SSRF validation (on proxy worker threads only, never UI thread)."""
+    try:
+        return live_catalog.validate_public_http_url(url, resolve_dns=True)
+    except TypeError:
+        return live_catalog.validate_public_http_url(url)
+
+
 def _is_encrypted_key_line(tag_line: str) -> bool:
     """Return True when an #EXT-X-KEY tag enables encryption (METHOD neither empty nor NONE)."""
     if not tag_line:
@@ -247,6 +255,20 @@ def _is_m3u8_url(url: str) -> bool:
         return True
     query_low = (sp.query or "").lower()
     if "m3u8" in query_low:
+        return True
+    return False
+
+
+def _is_direct_mp4_url(url: str) -> bool:
+    """Return True if *url* points directly to an MP4/M4V stream rather than an HLS playlist."""
+    if _is_m3u8_url(url):
+        return False
+    sp = urlsplit(url or "")
+    path_low = (sp.path or "").lower()
+    if path_low.endswith((".mp4", ".m4v")):
+        return True
+    query_low = (sp.query or "").lower()
+    if ".mp4" in query_low and "m3u8" not in query_low:
         return True
     return False
 
@@ -933,7 +955,9 @@ class _RegisteredStream:
     access_seq: int = 0
     pin_gen: int = 0
     start_sec: float = 0.0
+    audio_offset_ms: int = 0
     is_prewarm: bool = False
+    was_prewarmed: bool = False
     encrypted_segments: set[str] = field(default_factory=set)
 
     @property
@@ -949,6 +973,11 @@ _TIMESHIFT_MAX_SEGMENTS = 48
 _TIMESHIFT_MAX_BYTES = 64 * 1024 * 1024
 _STARTUP_BURST_SEGMENTS = 2
 _HEAD_PREFETCH_SEGMENTS = 3
+_DEFAULT_CACHE_TTL = 120.0
+_PREWARM_CACHE_TTL = 600.0
+_MP4_PREWARM_HEADER_BYTES = 512 * 1024  # 512 KiB (Range: bytes=0-524287) for ftyp+moov fast-start
+_MAX_PREWARM_AES_KEYS = 4
+_MAX_AUDIO_OFFSET_MS = 30_000
 
 _AD_PATH_RE = re.compile(
     r"(?:^|/)(?:adjump|ads?|ad[-_]?insert|ad[-_]?break|advert|guanggao|promo|sponsor|commercial|preroll|midroll|postroll|ssai)(?:/|[._-])",
@@ -982,7 +1011,7 @@ def _url_dir_signature(abs_url: str) -> tuple[str, str]:
 
 
 class _BoundedByteCache:
-    """Thread-safe bounded LRU byte cache for HLS manifests, keys, and prefetched TS chunks."""
+    """Thread-safe bounded LRU byte cache for HLS manifests, keys, MP4 headers, and prefetched TS chunks."""
 
     def __init__(self, *, max_entries: int = 12, max_bytes: int = 24 * 1024 * 1024):
         self._lock = threading.Lock()
@@ -990,6 +1019,7 @@ class _BoundedByteCache:
         self._max_bytes = max_bytes
         self._total = 0
         self._data: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+        self._pinned: set[str] = set()
 
     def get(self, key: str, *, ttl: float = 300.0) -> tuple[bytes, str] | None:
         now = time.monotonic()
@@ -1000,12 +1030,13 @@ class _BoundedByteCache:
             ts, payload, ctype = entry
             if now - ts > ttl:
                 self._data.pop(key, None)
+                self._pinned.discard(key)
                 self._total = max(0, self._total - len(payload))
                 return None
             self._data.move_to_end(key)
             return payload, ctype
 
-    def put(self, key: str, payload: bytes, ctype: str = "") -> None:
+    def put(self, key: str, payload: bytes, ctype: str = "", *, pinned: bool = False) -> None:
         sz = len(payload)
         if sz == 0 or sz > 8 * 1024 * 1024:
             return
@@ -1014,21 +1045,55 @@ class _BoundedByteCache:
             old = self._data.pop(key, None)
             if old is not None:
                 self._total = max(0, self._total - len(old[1]))
+            if pinned:
+                self._pinned.add(key)
+            else:
+                self._pinned.discard(key)
             while (len(self._data) >= self._max_entries or self._total + sz > self._max_bytes) and self._data:
-                _k, (_t, p, _c) = self._data.popitem(last=False)
-                self._total = max(0, self._total - len(p))
+                evict_k = None
+                for cand_k in self._data:
+                    if cand_k not in self._pinned:
+                        evict_k = cand_k
+                        break
+                if evict_k is not None:
+                    _t, p, _c = self._data.pop(evict_k)
+                    self._total = max(0, self._total - len(p))
+                else:
+                    ev_k, (_t, p, _c) = self._data.popitem(last=False)
+                    self._pinned.discard(ev_k)
+                    self._total = max(0, self._total - len(p))
             self._data[key] = (now, payload, ctype)
             self._total += sz
 
     def discard(self, key: str) -> None:
         with self._lock:
             old = self._data.pop(key, None)
+            self._pinned.discard(key)
             if old is not None:
                 self._total = max(0, self._total - len(old[1]))
+
+    def discard_prefix(self, prefix: str) -> list[str]:
+        removed: list[str] = []
+        with self._lock:
+            for k in list(self._data.keys()):
+                if k.startswith(prefix):
+                    old = self._data.pop(k, None)
+                    self._pinned.discard(k)
+                    if old is not None:
+                        self._total = max(0, self._total - len(old[1]))
+                    removed.append(k)
+        return removed
+
+    def unpin_prefix(self, prefix: str) -> None:
+        with self._lock:
+            for k in list(self._pinned):
+                if k.startswith(prefix):
+                    self._pinned.discard(k)
 
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
+            self._pinned.clear()
             self._total = 0
 
 
@@ -1885,9 +1950,12 @@ class LocalCinemaProxy:
         self.port: int = 0
         # Pooled sessions are separated by proxy URL and egress policy to preserve TLS connections safely.
         self._sessions: dict[tuple[str, bool, bool], requests.Session] = {}
-        # Manifest/key cache + lookahead TS segment prefetcher for zero-stutter HLS playback & instant seek
-        self._meta_cache = _BoundedByteCache(max_entries=32, max_bytes=4 * 1024 * 1024)
-        self._seg_cache = _BoundedByteCache(max_entries=12, max_bytes=32 * 1024 * 1024)
+        # Manifest/key cache + lookahead TS segment / MP4 header prefetcher for zero-stutter HLS/MP4 playback
+        self._meta_cache = _BoundedByteCache(max_entries=48, max_bytes=4 * 1024 * 1024)
+        self._seg_cache = _BoundedByteCache(max_entries=16, max_bytes=32 * 1024 * 1024)
+        # Cached direct-MP4 512 KB header range metadata keyed by "<token>|<url>":
+        # (total_size_or_None, accept_ranges, is_complete_file)
+        self._mp4_header_meta: dict[str, tuple[int | None, bool, bool]] = {}
         # Live sliding-window manifests must NEVER be served from RAM: remember their keys
         # so a URL that once returned a live media playlist can never hit the meta cache again.
         self._live_meta_keys: OrderedDict[str, None] = OrderedDict()
@@ -1967,12 +2035,40 @@ class LocalCinemaProxy:
                 "speed_bps": speed_bps,
             }
 
+    def _stream_cache_ttl(self, reg: _RegisteredStream) -> float:
+        """Return 600s cache TTL for prewarmed or pinned streams (survives 85%->100% of 45m episodes); 120s otherwise."""
+        with self._lock:
+            if reg.is_prewarm or reg.was_prewarmed:
+                return _PREWARM_CACHE_TTL
+            root = reg.root_token or reg.token
+            if root in self._pinned_roots or reg.token in self._pinned_roots:
+                return _PREWARM_CACHE_TTL
+            if root != reg.token:
+                root_reg = self._streams.get(root)
+                if root_reg is not None and (root_reg.is_prewarm or root_reg.was_prewarmed):
+                    return _PREWARM_CACHE_TTL
+        return _DEFAULT_CACHE_TTL
+
+    def _discard_token_caches(self, tokens: Iterable[str]) -> None:
+        prefixes = [f"{t}|" for t in tokens if t]
+        if not prefixes:
+            return
+        for pref in prefixes:
+            self._meta_cache.discard_prefix(pref)
+            self._seg_cache.discard_prefix(pref)
+        with self._lock:
+            if self._mp4_header_meta:
+                for mk in list(self._mp4_header_meta.keys()):
+                    if any(mk.startswith(pref) for pref in prefixes):
+                        self._mp4_header_meta.pop(mk, None)
+
     def trim_caches(self) -> None:
         """Release prefetched TS segment memory when Cinema playback is paused or backgrounded."""
         with self._lock:
             self._prefetch_inflight.clear()
             self._burst_pending_by_root.clear()
             self._burst_deferred_by_root.clear()
+            self._mp4_header_meta.clear()
         self._seg_cache.clear()
 
     @property
@@ -2632,6 +2728,7 @@ class LocalCinemaProxy:
                     remux_list.append(rmx)
         for fut in prefetch_futs:
             self._cancel_future_quietly(fut)
+        self._discard_token_caches(tree)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2683,6 +2780,8 @@ class LocalCinemaProxy:
                     remux_list.append(rmx)
         for fut in prefetch_futs:
             self._cancel_future_quietly(fut)
+        if cancel_stream:
+            self._discard_token_caches(tree)
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2727,6 +2826,9 @@ class LocalCinemaProxy:
             remux_list = list(self._remux_sessions)
             self._remux_sessions.clear()
             self._active_remux_by_token.clear()
+            self._mp4_header_meta.clear()
+        self._meta_cache.clear()
+        self._seg_cache.clear()
         for fut in prefetch_futs:
             self._cancel_future_quietly(fut)
         self._abort_unique_sockets(client_socks + inflight_socks)
@@ -2995,6 +3097,7 @@ class LocalCinemaProxy:
         self._active_remux_by_token.clear()
         self._meta_cache.clear()
         self._seg_cache.clear()
+        self._mp4_header_meta.clear()
         self._prune_draining_locked()
         return srv, srv_thread, pools, prefetch_futs, sessions, client_socks, inflight_socks, up_resps, remux_list
 
@@ -3245,6 +3348,13 @@ class LocalCinemaProxy:
                 break
             evicted.cancelled = True
             evicted.prefetch_gen += 1
+            ev_prefix = f"{evict_key}|"
+            self._meta_cache.discard_prefix(ev_prefix)
+            self._seg_cache.discard_prefix(ev_prefix)
+            if self._mp4_header_meta:
+                for mk in list(self._mp4_header_meta.keys()):
+                    if mk.startswith(ev_prefix):
+                        self._mp4_header_meta.pop(mk, None)
             ev_futs, ev_psocks, ev_presps = self._pop_prefetch_resources_locked(
                 (evict_key,), bump_gen=False
             )
@@ -3315,6 +3425,7 @@ class LocalCinemaProxy:
                 access_seq=self._access_seq,
                 pin_gen=self._pin_generations.get(root, 0),
                 is_prewarm=bool(parent_reg.is_prewarm or root_reg.is_prewarm),
+                was_prewarmed=bool(parent_reg.was_prewarmed or root_reg.was_prewarmed),
             )
             evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=root)
             self._streams[child_token] = child_reg
@@ -3391,6 +3502,8 @@ class LocalCinemaProxy:
         if clear_seg_cache:
             self._abort_prefetch_resources(superseded_futs, superseded_socks, superseded_resps)
             self._seg_cache.clear()
+            with self._lock:
+                self._mp4_header_meta.clear()
             self._close_all_remux()
         fname = _proxy_filename(reg.url, is_hls_segment=False)
         if fname in ("chunk.ts", "stream.bin") and ".mp4" in reg.url.lower():
@@ -3685,8 +3798,13 @@ class LocalCinemaProxy:
         public_only: bool = True,
         trusted_proxy: str | None = None,
         start_sec: float = 0.0,
+        audio_offset_ms: int = 0,
     ) -> str:
-        """Register a stream to be transparently remuxed via bundled FFmpeg MPEG-TS pipe."""
+        """Register a stream to be transparently remuxed via bundled FFmpeg MPEG-TS pipe.
+
+        When ``audio_offset_ms != 0``, spawns a zero-transcode ``-itsoffset`` stream-copy pipeline
+        (``-c copy``) that shifts audio PTS relative to video without re-encoding.
+        """
         if public_only:
             _validate_public_url_syntactic(url)
         trusted = _validate_trusted_proxy(trusted_proxy)
@@ -3696,9 +3814,16 @@ class LocalCinemaProxy:
         token = secrets.token_urlsafe(18)
         clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
         try:
-            ss = max(0.0, float(start_sec or 0.0))
-        except (TypeError, ValueError):
+            raw_ss = float(start_sec or 0.0)
+            ss = max(0.0, raw_ss) if math.isfinite(raw_ss) else 0.0
+        except (TypeError, ValueError, OverflowError):
             ss = 0.0
+        try:
+            raw_off = float(audio_offset_ms or 0)
+            a_offset_ms = int(round(raw_off)) if math.isfinite(raw_off) else 0
+        except (TypeError, ValueError, OverflowError):
+            a_offset_ms = 0
+        a_offset_ms = max(-_MAX_AUDIO_OFFSET_MS, min(_MAX_AUDIO_OFFSET_MS, a_offset_ms))
         reg = _RegisteredStream(
             token=token,
             url=str(url or "").strip(),
@@ -3709,6 +3834,7 @@ class LocalCinemaProxy:
             trusted_proxy=trusted,
             is_remux=True,
             start_sec=ss,
+            audio_offset_ms=a_offset_ms,
         )
         with self._lock:
             self._access_seq += 1
@@ -3764,13 +3890,15 @@ class LocalCinemaProxy:
                 trusted_proxy=reg.trusted_proxy,
                 root_token=reg.root_token or reg.token,
             )
-            session = LiveFFmpegRemuxSession(
-                sub_stream_url,
-                headers=None,
-                public_only=False,
-                http_proxy=None,
-                start_sec=reg.start_sec,
-            )
+            remux_kwargs: dict[str, object] = {
+                "headers": None,
+                "public_only": False,
+                "http_proxy": None,
+                "start_sec": reg.start_sec,
+            }
+            if reg.audio_offset_ms != 0:
+                remux_kwargs["audio_offset_ms"] = reg.audio_offset_ms
+            session = LiveFFmpegRemuxSession(sub_stream_url, **remux_kwargs)
         except live_catalog.PublicHTTPURLError:
             if sub_stream_url:
                 _cancel_sub_only(sub_stream_url)
@@ -3823,6 +3951,167 @@ class LocalCinemaProxy:
             if sub_stream_url:
                 _cancel_sub_only(sub_stream_url)
 
+    def _cache_mp4_header_from_response(
+        self,
+        r_obj: _RegisteredStream,
+        resp: requests.Response,
+        cur_gen: int,
+        *,
+        cache_url: str,
+    ) -> None:
+        """Read at most 512 KB (ftyp+moov header) from *resp* into proxy cache with 600s prewarm protection."""
+        norm_ctype = _normalize_content_type(resp.headers.get("Content-Type") or "")
+        ctype_low = norm_ctype.lower()
+        if "text/html" in ctype_low or "application/xhtml" in ctype_low:
+            return
+        total_size: int | None = None
+        accept_ranges = False
+        if resp.status_code == 206:
+            cr = (resp.headers.get("Content-Range") or "").strip()
+            m_cr = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", cr, re.I)
+            if not m_cr or int(m_cr.group(1)) != 0:
+                return
+            if m_cr.group(3) != "*":
+                try:
+                    total_size = int(m_cr.group(3))
+                except ValueError:
+                    total_size = None
+            accept_ranges = True
+        elif resp.status_code == 200:
+            raw_cl = resp.headers.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    total_size = max(0, int(raw_cl))
+                except ValueError:
+                    total_size = None
+            accept_ranges = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+        else:
+            return
+
+        buf = bytearray()
+        truncated_large_200 = False
+        for ch in resp.iter_content(chunk_size=32768):
+            if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
+                return
+            if ch:
+                remaining = _MP4_PREWARM_HEADER_BYTES - len(buf)
+                if remaining <= 0:
+                    truncated_large_200 = resp.status_code == 200
+                    break
+                if len(ch) >= remaining:
+                    buf.extend(ch[:remaining])
+                    if resp.status_code == 200 and (total_size is None or total_size > _MP4_PREWARM_HEADER_BYTES):
+                        truncated_large_200 = True
+                    break
+                buf.extend(ch)
+        if truncated_large_200:
+            # Close unread tail socket cleanly so requests never attempts to drain a multi-GB body on reuse.
+            self._abort_upstream_response(resp)
+        if not buf or r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
+            return
+        head = bytes(buf)
+        if head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U"):
+            return
+        is_complete = total_size is not None and len(head) >= total_size and total_size <= _MP4_PREWARM_HEADER_BYTES
+        if is_complete and len(head) > total_size:
+            head = head[:total_size]
+        ckey = f"{r_obj.token}|{cache_url}"
+        out_ctype = norm_ctype or "video/mp4"
+        self._seg_cache.put(ckey, head, out_ctype, pinned=bool(r_obj.is_prewarm))
+        with self._lock:
+            self._mp4_header_meta[ckey] = (total_size, accept_ranges, is_complete)
+            while len(self._mp4_header_meta) > 64:
+                self._mp4_header_meta.pop(next(iter(self._mp4_header_meta)))
+
+    def _prefetch_aes128_keys(
+        self,
+        r_obj: _RegisteredStream,
+        sess: requests.Session,
+        key_urls: list[str],
+        cur_gen: int,
+    ) -> None:
+        """Prefetch AES-128 `.key` bytes for a VOD HLS stream with full SSRF public-IP validation (600s TTL)."""
+        if not key_urls or r_obj.is_live or r_obj.cancelled:
+            return
+        for key_u in key_urls[:_MAX_PREWARM_AES_KEYS]:
+            if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
+                return
+            scheme = (urlsplit(key_u).scheme or "").lower()
+            if scheme not in ("http", "https"):
+                continue
+            ckey = f"{r_obj.token}|{key_u}"
+            if self._meta_cache.get(ckey, ttl=_PREWARM_CACHE_TTL) is not None:
+                continue
+            if r_obj.public_only:
+                try:
+                    _validate_public_url_full(key_u)
+                except live_catalog.PublicHTTPURLError:
+                    _log.debug("prewarm AES-128 key rejected by SSRF policy: %s", key_u)
+                    continue
+            k_hdrs = _strip_cross_origin_auth_headers(
+                {"User-Agent": _DEFAULT_UA, **r_obj.headers},
+                r_obj.url,
+                key_u,
+            )
+            k_resp = None
+            try:
+                with self._upstream_request_ctx(r_obj.token, is_prefetch=True, prefetch_gen=cur_gen):
+                    k_resp = sess.get(
+                        key_u,
+                        headers=k_hdrs,
+                        timeout=(6.0, 10.0),
+                        stream=True,
+                        allow_redirects=True,
+                    )
+                if not self._register_upstream_resp(
+                    r_obj.token, k_resp, is_prefetch=True, prefetch_gen=cur_gen
+                ):
+                    try:
+                        k_resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        pass
+                    return
+                if k_resp.status_code == 200:
+                    k_buf = bytearray()
+                    for ch in k_resp.iter_content(chunk_size=4096):
+                        if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
+                            return
+                        if ch:
+                            k_buf.extend(ch)
+                            if len(k_buf) >= 4096:
+                                break
+                    key_bytes = bytes(k_buf[:4096])
+                    cc_low = (k_resp.headers.get("Cache-Control") or "").lower()
+                    key_no_cache = (
+                        r_obj.is_live
+                        or "no-store" in cc_low
+                        or "no-cache" in cc_low
+                        or "max-age=0" in cc_low
+                    )
+                    if (
+                        len(key_bytes) == 16
+                        and not key_no_cache
+                        and not r_obj.cancelled
+                        and r_obj.prefetch_gen == cur_gen
+                    ):
+                        self._meta_cache.put(
+                            ckey,
+                            key_bytes,
+                            "application/octet-stream",
+                            pinned=bool(r_obj.is_prewarm),
+                        )
+            except live_catalog.PublicHTTPURLError:
+                _log.debug("prewarm AES-128 key redirect rejected by SSRF policy: %s", key_u)
+            except (OSError, ValueError, requests.RequestException):
+                _log.debug("prewarm AES-128 key fetch failed: %s", key_u, exc_info=True)
+            finally:
+                if k_resp is not None:
+                    self._unregister_upstream_resp(r_obj.token, k_resp)
+                    try:
+                        k_resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        _log.debug("close prewarm key response failed", exc_info=True)
+
     def prewarm_next_stream(
         self,
         url: str,
@@ -3834,7 +4123,13 @@ class LocalCinemaProxy:
         public_only: bool = False,
         trusted_proxy: str | None = None,
     ) -> str:
-        """Register & asynchronously prewarm an upcoming episode's manifest + head TS chunks for seamless autoplay."""
+        """Register & asynchronously prewarm an upcoming episode for seamless autoplay (600s TTL).
+
+        - HLS VOD streams: caches rewritten M3U8 manifest, AES-128 `.key` bytes (with full SSRF
+          validation), fMP4 init map, and initial TS head segments.
+        - Direct `.mp4` streams: issues a `Range: bytes=0-524287` (512 KB `ftyp+moov` header)
+          prefetch into proxy cache so switching starts in <250ms.
+        """
         proxy_url = self.register_stream(
             url,
             headers=headers,
@@ -3852,6 +4147,7 @@ class LocalCinemaProxy:
             return proxy_url
         with self._lock:
             reg.is_prewarm = True
+            reg.was_prewarmed = True
             start_gen = reg.prefetch_gen
 
         def _prewarm_job(r_obj: _RegisteredStream = reg, init_gen: int = start_gen) -> None:
@@ -3863,14 +4159,19 @@ class LocalCinemaProxy:
                     r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
                 )
                 cur_u = r_obj.url
-                for _hop in range(2):
+                for hop_idx in range(2):
                     if r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
                         return
+                    if r_obj.public_only:
+                        _validate_public_url_full(cur_u)
                     hdrs = _strip_cross_origin_auth_headers(
                         {"User-Agent": _DEFAULT_UA, **r_obj.headers},
                         r_obj.url,
                         cur_u,
                     )
+                    is_mp4_target = hop_idx == 0 and _is_direct_mp4_url(cur_u)
+                    if is_mp4_target:
+                        hdrs["Range"] = f"bytes=0-{_MP4_PREWARM_HEADER_BYTES - 1}"
                     with self._upstream_request_ctx(r_obj.token, is_prefetch=True, prefetch_gen=cur_gen):
                         resp = sess.get(cur_u, headers=hdrs, timeout=(6.0, 12.0), stream=True, allow_redirects=True)
                     if not self._register_upstream_resp(
@@ -3898,6 +4199,23 @@ class LocalCinemaProxy:
                             )
                         ctype = _normalize_content_type(resp.headers.get("Content-Type") or "").lower()
                         final_u = resp.url or cur_u
+                        if is_mp4_target or (
+                            hop_idx == 0
+                            and not _is_m3u8_url(final_u)
+                            and "mpegurl" not in ctype
+                            and (
+                                _is_direct_mp4_url(final_u)
+                                or "video/mp4" in ctype
+                                or "video/x-m4v" in ctype
+                            )
+                        ):
+                            self._cache_mp4_header_from_response(
+                                r_obj,
+                                resp,
+                                cur_gen,
+                                cache_url=r_obj.url,
+                            )
+                            return
                         if not _is_m3u8_url(final_u) and "mpegurl" not in ctype:
                             return
                         buf = bytearray()
@@ -3938,6 +4256,7 @@ class LocalCinemaProxy:
                             pass
                     segs: list[str] = []
                     child_pl: list[str] = []
+                    signed_keys: list[str] = []
                     seen_uris: set[str] = set()
 
                     def _sign_track(
@@ -3946,12 +4265,15 @@ class LocalCinemaProxy:
                         is_playlist: bool = False,
                         _segs: list[str] = segs,
                         _child_pl: list[str] = child_pl,
+                        _signed_keys: list[str] = signed_keys,
                         _seen: set[str] = seen_uris,
                     ) -> str:
                         _seen.add(u)
                         if is_playlist:
                             _child_pl.append(u)
-                        elif not is_key:
+                        elif is_key:
+                            _signed_keys.append(u)
+                        else:
                             _segs.append(u)
                         return self._seg_proxy_url(r_obj.token, u, is_key=is_key, is_playlist=is_playlist)
 
@@ -3980,7 +4302,7 @@ class LocalCinemaProxy:
                     if m_map:
                         map_u = urljoin(final_u, m_map.group(1).strip())
                         if r_obj.public_only and map_u not in seen_uris:
-                            live_catalog.validate_public_http_url(map_u)
+                            _validate_public_url_full(map_u)
                         r_obj.init_map_url = map_u
                         if r_obj.root_token:
                             with self._lock:
@@ -4009,7 +4331,21 @@ class LocalCinemaProxy:
                             f"{r_obj.token}|{cur_u}",
                             rewritten.encode("utf-8"),
                             "application/vnd.apple.mpegurl; charset=utf-8",
+                            pinned=bool(r_obj.is_prewarm),
                         )
+                    if kind != "live" and signed_keys:
+                        aes128_declared: set[str] = set()
+                        for raw_ln in text.splitlines():
+                            st_ln = raw_ln.strip()
+                            if st_ln.startswith("#EXT-X-KEY:"):
+                                k_attrs = _parse_hls_attrs(st_ln)
+                                if k_attrs.get("METHOD", "").upper() == "AES-128":
+                                    k_raw_uri = k_attrs.get("URI", "").strip()
+                                    if k_raw_uri:
+                                        aes128_declared.add(urljoin(final_u, k_raw_uri))
+                        aes128_targets = [ku for ku in dict.fromkeys(signed_keys) if ku in aes128_declared]
+                        if aes128_targets:
+                            self._prefetch_aes128_keys(r_obj, sess, aes128_targets, cur_gen)
                     if segs:
                         r_obj.segments = segs
                         r_obj.seg_index = {u: i for i, u in enumerate(segs)}
@@ -4088,6 +4424,7 @@ class LocalCinemaProxy:
 
         to_submit: list[tuple[str, str]] = []
         immediate_bg: list[str] = []
+        cache_ttl = self._stream_cache_ttl(reg)
         with self._lock:
             if self._stopping or reg.cancelled or reg.token not in self._streams or reg.prefetch_gen != gen:
                 return
@@ -4095,7 +4432,7 @@ class LocalCinemaProxy:
                 ckey = f"{reg.token}|{next_u}"
                 if ckey in self._prefetch_inflight:
                     continue
-                if self._seg_cache.get(ckey, ttl=120.0) is not None:
+                if self._seg_cache.get(ckey, ttl=cache_ttl) is not None:
                     continue
                 self._prefetch_inflight.add(ckey)
                 to_submit.append((next_u, ckey))
@@ -4170,7 +4507,7 @@ class LocalCinemaProxy:
                             if len(data) < len(raw_data) or urlsplit(u).path.lower().endswith((".ts", ".m2ts")):
                                 seg_ctype = "video/mp2t"
                             if not r_obj.cancelled and r_obj.prefetch_gen == g:
-                                self._seg_cache.put(k, data, seg_ctype)
+                                self._seg_cache.put(k, data, seg_ctype, pinned=bool(r_obj.is_prewarm))
                                 if r_obj.is_live or r_obj.public_only:
                                     self._store_timeshift_segment_bytes(r_obj, u, data, seg_ctype)
                     finally:
@@ -4537,6 +4874,222 @@ class LocalCinemaProxy:
         fname = _proxy_filename(abs_url, is_key=is_key, is_playlist=is_playlist, is_hls_segment=True)
         return f"http://127.0.0.1:{self.port}/seg/{eff_token}/{fname}?u={quote(abs_url, safe='')}&sig={sig}"
 
+    def _serve_cached_mp4_request(
+        self,
+        handler: BaseHTTPRequestHandler,
+        reg: _RegisteredStream,
+        target_url: str,
+        *,
+        payload: bytes,
+        ctype: str,
+        meta: tuple[int | None, bool, bool],
+        head_only: bool,
+    ) -> bool:
+        """Serve direct-MP4 requests from the prefetched 512 KB header cache (instant RAM hit or splice)."""
+        total_size, accept_ranges, is_complete = meta
+        cached_len = len(payload)
+        if cached_len <= 0:
+            return False
+        out_ctype = ctype or "video/mp4"
+
+        if head_only:
+            if total_size is None:
+                return False
+            handler.send_response(200)
+            handler.send_header("Content-Type", out_ctype)
+            handler.send_header("Content-Length", str(total_size))
+            if accept_ranges:
+                handler.send_header("Accept-Ranges", "bytes")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            return True
+
+        rng_hdr = (handler.headers.get("Range") or "").strip()
+        start_b = 0
+        end_b = cached_len - 1
+        send_206 = False
+        need_tail = False
+        expected_total: int | None = total_size
+
+        if not rng_hdr:
+            if is_complete:
+                end_b = cached_len - 1
+                expected_total = cached_len
+            elif accept_ranges and total_size is not None and total_size > cached_len:
+                end_b = total_size - 1
+                need_tail = True
+                expected_total = total_size
+            else:
+                return False
+        elif rng_hdr.lower().startswith("bytes="):
+            spec_raw = rng_hdr[6:].strip()
+            if "," in spec_raw or "-" not in spec_raw:
+                return False
+            s_part, e_part = (p.strip() for p in spec_raw.split("-", 1))
+            if not s_part and e_part:
+                try:
+                    suffix = int(e_part)
+                except ValueError:
+                    return False
+                if suffix <= 0 or not (is_complete and total_size is not None and total_size > 0):
+                    return False
+                start_b = max(0, total_size - suffix)
+                end_b = total_size - 1
+                send_206 = True
+                expected_total = total_size
+            elif s_part and not e_part:
+                try:
+                    start_b = int(s_part)
+                except ValueError:
+                    return False
+                if start_b < 0 or start_b >= cached_len:
+                    return False
+                if is_complete and total_size is not None:
+                    end_b = total_size - 1
+                    send_206 = True
+                    expected_total = total_size
+                elif accept_ranges and total_size is not None and total_size > cached_len:
+                    end_b = total_size - 1
+                    need_tail = True
+                    send_206 = True
+                    expected_total = total_size
+                else:
+                    return False
+            elif s_part and e_part:
+                try:
+                    start_b = int(s_part)
+                    req_end = int(e_part)
+                except ValueError:
+                    return False
+                if start_b < 0 or req_end < start_b:
+                    return False
+                if total_size is not None:
+                    if start_b >= total_size:
+                        return False
+                    end_b = min(req_end, total_size - 1)
+                else:
+                    end_b = req_end
+                if end_b < cached_len:
+                    send_206 = True
+                elif start_b < cached_len and accept_ranges and total_size is not None and end_b < total_size:
+                    send_206 = True
+                    need_tail = True
+                else:
+                    return False
+            else:
+                return False
+        else:
+            return False
+
+        content_length = end_b - start_b + 1
+        with self._lock:
+            self._seg_hits += 1
+            self._sync_health_to_root_locked(reg, reset_seg_err=True)
+
+        handler.send_response(206 if send_206 else 200)
+        handler.send_header("Content-Type", out_ctype)
+        if accept_ranges or send_206:
+            handler.send_header("Accept-Ranges", "bytes")
+        if send_206:
+            total_str = str(expected_total) if expected_total is not None else "*"
+            handler.send_header("Content-Range", f"bytes {start_b}-{end_b}/{total_str}")
+        handler.send_header("Content-Length", str(content_length))
+        handler.send_header("Cache-Control", "no-store")
+        keep_alive = (not need_tail) and (not reg.cancelled) and self._is_handler_server_active(handler)
+        handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+        if not keep_alive:
+            handler.close_connection = True
+        handler.end_headers()
+
+        prefix_end = min(end_b, cached_len - 1)
+        prefix_bytes = payload[start_b : prefix_end + 1]
+        try:
+            handler.wfile.write(prefix_bytes)
+            if need_tail:
+                handler.wfile.flush()
+            self._record_bytes(len(prefix_bytes), reg)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            handler.close_connection = True
+            return True
+
+        if not need_tail:
+            return True
+        if reg.cancelled or not self._is_handler_server_active(handler):
+            handler.close_connection = True
+            return True
+
+        # Seamlessly splice the remaining bytes [cached_len..end_b] from upstream.
+        remaining_needed = end_b - cached_len + 1
+        if remaining_needed <= 0:
+            return True
+        if reg.public_only:
+            try:
+                _validate_public_url_full(target_url)
+            except live_catalog.PublicHTTPURLError:
+                handler.close_connection = True
+                return True
+        req_hdrs = _strip_cross_origin_auth_headers(
+            {"User-Agent": _DEFAULT_UA, **reg.headers},
+            reg.url,
+            target_url,
+        )
+        req_hdrs["Range"] = f"bytes={cached_len}-{end_b}"
+        sess = self._get_http_session(reg.proxy, public_only=reg.public_only, trusted_proxy=reg.trusted_proxy)
+        tail_resp = None
+        try:
+            with self._upstream_request_ctx(reg.token):
+                tail_resp = sess.get(
+                    target_url,
+                    headers=req_hdrs,
+                    stream=True,
+                    timeout=(8.0, 20.0),
+                    allow_redirects=True,
+                )
+            if not self._register_upstream_resp(reg.token, tail_resp):
+                handler.close_connection = True
+                return True
+            if tail_resp.status_code != 206:
+                handler.close_connection = True
+                return True
+            t_cr = (tail_resp.headers.get("Content-Range") or "").strip()
+            m_tcr = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", t_cr, re.I)
+            if not m_tcr or int(m_tcr.group(1)) != cached_len:
+                handler.close_connection = True
+                return True
+            if expected_total is not None and m_tcr.group(3) != "*" and int(m_tcr.group(3)) != expected_total:
+                handler.close_connection = True
+                return True
+            sent_tail = 0
+            for chunk in tail_resp.iter_content(chunk_size=65536):
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return True
+                if not chunk:
+                    continue
+                rem = remaining_needed - sent_tail
+                if rem <= 0:
+                    break
+                out_ch = chunk[:rem] if len(chunk) > rem else chunk
+                try:
+                    handler.wfile.write(out_ch)
+                    sent_tail += len(out_ch)
+                    self._record_bytes(len(out_ch), reg)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    handler.close_connection = True
+                    return True
+        except (OSError, ValueError, requests.RequestException, live_catalog.PublicHTTPURLError):
+            _log.debug("direct mp4 tail splice interrupted: %s", target_url, exc_info=True)
+            handler.close_connection = True
+        finally:
+            if tail_resp is not None:
+                self._unregister_upstream_resp(reg.token, tail_resp)
+                try:
+                    tail_resp.close()
+                except (OSError, ValueError, requests.RequestException):
+                    _log.debug("close mp4 tail splice response failed", exc_info=True)
+        return True
+
     def _proxy_request(
         self,
         handler: BaseHTTPRequestHandler,
@@ -4557,6 +5110,7 @@ class LocalCinemaProxy:
                     root_reg = self._streams.get(reg.root_token)
                     if root_reg is not None:
                         root_reg.is_prewarm = False
+        cache_ttl = self._stream_cache_ttl(reg)
         is_m3u8_hint = req_fname.endswith(".m3u8") or _is_m3u8_url(target_url)
         is_key_req = req_fname.endswith(".key")
         is_ts_chunk = req_fname.endswith(".ts")
@@ -4568,16 +5122,36 @@ class LocalCinemaProxy:
         )
         ckey = f"{reg.token}|{target_url}"
 
+        # Fast-path RAM hit for prefetched direct-MP4 512 KB ftyp+moov headers (HEAD / Range / splice)!
+        if target_url == reg.url and not is_m3u8_hint and not is_key_req:
+            with self._lock:
+                mp4_meta = self._mp4_header_meta.get(ckey)
+            if mp4_meta is not None:
+                mp4_hit = self._seg_cache.get(ckey, ttl=cache_ttl)
+                if mp4_hit is None:
+                    with self._lock:
+                        self._mp4_header_meta.pop(ckey, None)
+                elif self._serve_cached_mp4_request(
+                    handler,
+                    reg,
+                    target_url,
+                    payload=mp4_hit[0],
+                    ctype=mp4_hit[1],
+                    meta=mp4_meta,
+                    head_only=head_only,
+                ):
+                    return
+
         # Fast-path RAM hit for cached manifests, AES-128 keys, and prefetched media segments!
         if not head_only:
             if is_m3u8_hint or is_key_req:
                 if is_key_req:
-                    hit = None if reg.is_live else self._meta_cache.get(ckey, ttl=600.0)
+                    hit = None if reg.is_live else self._meta_cache.get(ckey, ttl=_PREWARM_CACHE_TTL)
                 elif reg.public_only or ckey in self._live_meta_keys:
                     # Live sliding-window manifests must ALWAYS revalidate upstream, never RAM.
                     hit = None
                 else:
-                    hit = self._meta_cache.get(ckey, ttl=120.0)
+                    hit = self._meta_cache.get(ckey, ttl=cache_ttl)
                 if hit is not None:
                     with self._lock:
                         self._meta_hits += 1
@@ -4597,7 +5171,7 @@ class LocalCinemaProxy:
                         handler.close_connection = True
                     return
             elif is_ts_chunk or is_media_seg:
-                hit = self._seg_cache.get(ckey, ttl=120.0)
+                hit = self._seg_cache.get(ckey, ttl=cache_ttl)
                 if hit is None and (reg.is_live or reg.public_only):
                     with self._lock:
                         ts_entry = reg.timeshift_ring.get(target_url)
