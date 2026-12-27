@@ -84,14 +84,28 @@ _FORBIDDEN_PORTAL_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _BUILTIN_LIVE_CHANNEL_MAP: dict[str, tuple[str, str, str, str]] | None = None
+_BUILTIN_LIVE_CHANNEL_SPECS: dict[str, dict[str, Any]] | None = None
+_MAX_LIVE_BACKUP_URLS = 16
 
 
 def _finite_float(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         res = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         return default
     return res if math.isfinite(res) else default
+
+
+def _positive_finite_float(*values: object) -> float:
+    for val in values:
+        if val is None or isinstance(val, bool):
+            continue
+        num = _finite_float(val, 0.0)
+        if num > 0.0:
+            return num
+    return 0.0
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -101,6 +115,106 @@ def _safe_int(value: object, default: int = 0) -> int:
 def _clean_text(value: object, *, max_len: int = 160) -> str:
     txt = " ".join(str(value or "").split())
     return txt[:max_len] if len(txt) > max_len else txt
+
+
+def _clean_str_field(value: object, *, max_len: int = 160) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _clean_text(value, max_len=max_len)
+
+
+def _clone_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_json_value(v) for v in value)
+    return value
+
+
+def _clean_live_url(value: object, *, max_len: int = 2048) -> str:
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw or len(raw) > max_len:
+        return ""
+    try:
+        from . import live_catalog as _lc
+
+        return _lc.validate_public_http_url(raw, resolve_dns=False)
+    except (ImportError, ValueError, TypeError):
+        return ""
+
+
+def _is_youtube_live_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        from .live_youtube_resolver import is_youtube_live_url
+
+        return bool(is_youtube_live_url(url))
+    except (ImportError, ValueError, TypeError):
+        return False
+
+
+def _normalize_live_source_type(raw_source_type: str, stream_url: str) -> tuple[str, bool]:
+    """Normalize a Live channel source_type in memory.
+
+    Returns ``(source_type, is_retired_official_web)``.
+    """
+    st = raw_source_type.strip().lower()
+    if st in {"hls", "stream", "youtube_live"}:
+        return st, False
+    if st == "official_web":
+        if stream_url and _is_youtube_live_url(stream_url):
+            return "youtube_live", False
+        return "", True
+    if not stream_url:
+        return "", False
+    if _is_youtube_live_url(stream_url):
+        return "youtube_live", False
+    if ".m3u8" in stream_url.lower():
+        return "hls", False
+    return "stream", False
+
+
+def _extract_backup_urls(
+    *sources: object,
+    primary_url: str = "",
+    max_items: int = _MAX_LIVE_BACKUP_URLS,
+) -> tuple[list[str], bool]:
+    """Extract ordered, deduplicated public HTTP(S) backup URLs.
+
+    Returns ``(urls, had_private_marker)``.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    if primary_url:
+        seen.add(primary_url)
+    for src in sources:
+        if isinstance(src, str):
+            candidates: list[object] = [src]
+        elif isinstance(src, (list, tuple)):
+            candidates = list(src)
+        else:
+            continue
+        for item in candidates:
+            raw_u: object = item
+            if isinstance(item, dict):
+                raw_u = item.get("url") or item.get("stream_url")
+            if not isinstance(raw_u, str):
+                continue
+            if _contains_private_portal_marker(raw_u):
+                return [], True
+            clean_u = _clean_live_url(raw_u)
+            if not clean_u or clean_u in seen:
+                continue
+            seen.add(clean_u)
+            out.append(clean_u)
+            if len(out) >= max_items:
+                return out, False
+    return out, False
 
 
 def format_duration_seconds(seconds: float) -> str:
@@ -134,6 +248,58 @@ def _contains_private_portal_marker(*values: object) -> bool:
     return False
 
 
+def _payload_privacy_values(payload: dict[str, Any]) -> list[object]:
+    vals: list[object] = [
+        payload.get("source_id"),
+        payload.get("source_key"),
+        payload.get("provider_id"),
+        payload.get("provider"),
+        payload.get("source"),
+        payload.get("channel_key"),
+        payload.get("channel_id"),
+        payload.get("active_line_key"),
+        payload.get("channel_name"),
+        payload.get("group"),
+        payload.get("detail_url"),
+        payload.get("episode_url"),
+        payload.get("source_url"),
+        payload.get("stream_url"),
+        payload.get("url"),
+        payload.get("logo"),
+        payload.get("referrer"),
+    ]
+    backups = payload.get("backup_urls")
+    if isinstance(backups, (list, tuple)):
+        vals.extend(backups)
+    elif isinstance(backups, str):
+        vals.append(backups)
+    lwc = payload.get("last_watched_channel")
+    if isinstance(lwc, dict):
+        for k in (
+            "key",
+            "active_line_key",
+            "name",
+            "provider",
+            "group",
+            "source_key",
+            "source_id",
+            "url",
+            "stream_url",
+            "logo",
+            "tvg_id",
+            "referrer",
+        ):
+            vals.append(lwc.get(k))
+        lwc_backups = lwc.get("backup_urls")
+        if isinstance(lwc_backups, (list, tuple)):
+            vals.extend(lwc_backups)
+        elif isinstance(lwc_backups, str):
+            vals.append(lwc_backups)
+    elif isinstance(lwc, str):
+        vals.append(lwc)
+    return vals
+
+
 def is_private_portal_entry(entry_or_mapping: object) -> bool:
     """Return True if an entry or dict belongs to or references any private portal."""
     if entry_or_mapping is None:
@@ -148,13 +314,7 @@ def is_private_portal_entry(entry_or_mapping: object) -> bool:
             entry_or_mapping.item_id,
             entry_or_mapping.title,
             entry_or_mapping.subtitle,
-            payload.get("source_id"),
-            payload.get("provider_id"),
-            payload.get("source"),
-            payload.get("detail_url"),
-            payload.get("episode_url"),
-            payload.get("source_url"),
-            payload.get("url"),
+            *_payload_privacy_values(payload),
         )
     if isinstance(entry_or_mapping, dict):
         ws = str(entry_or_mapping.get("workspace") or "").strip().lower()
@@ -168,13 +328,7 @@ def is_private_portal_entry(entry_or_mapping: object) -> bool:
             entry_or_mapping.get("title"),
             entry_or_mapping.get("subtitle"),
             entry_or_mapping.get("source_id"),
-            p_dict.get("source_id"),
-            p_dict.get("provider_id"),
-            p_dict.get("source"),
-            p_dict.get("detail_url"),
-            p_dict.get("episode_url"),
-            p_dict.get("source_url"),
-            p_dict.get("url"),
+            *_payload_privacy_values(p_dict),
         )
     return True
 
@@ -216,7 +370,7 @@ class ResumeEntry:
             "progress_label": self.progress_label,
             "position_value": float(self.position_value),
             "updated_at": float(self.updated_at),
-            "payload": dict(self.payload),
+            "payload": _clone_json_value(self.payload),
         }
 
 
@@ -403,11 +557,11 @@ def _parse_authors_json(raw: object) -> str:
     return ""
 
 
-def _builtin_live_channels() -> dict[str, tuple[str, str, str, str]]:
-    global _BUILTIN_LIVE_CHANNEL_MAP
-    if _BUILTIN_LIVE_CHANNEL_MAP is not None:
-        return _BUILTIN_LIVE_CHANNEL_MAP
-    mapping: dict[str, tuple[str, str, str, str]] = {}
+def _builtin_live_channel_specs() -> dict[str, dict[str, Any]]:
+    global _BUILTIN_LIVE_CHANNEL_SPECS
+    if _BUILTIN_LIVE_CHANNEL_SPECS is not None:
+        return _BUILTIN_LIVE_CHANNEL_SPECS
+    specs: dict[str, dict[str, Any]] = {}
     try:
         from . import live_catalog as _lc
 
@@ -423,17 +577,52 @@ def _builtin_live_channels() -> dict[str, tuple[str, str, str, str]]:
             groups.append(regional)
         for group in groups:
             for ch in group:
-                key = str(getattr(ch, "key", "") or "").strip()
-                name = _clean_text(getattr(ch, "name", ""), max_len=80)
-                if key and name and key not in mapping:
-                    mapping[key] = (
-                        name,
-                        _clean_text(getattr(ch, "country", ""), max_len=32),
-                        _clean_text(getattr(ch, "category", ""), max_len=32),
-                        _clean_text(getattr(ch, "provider", ""), max_len=48),
-                    )
-    except Exception:
+                key = _clean_str_field(getattr(ch, "key", ""), max_len=160)
+                name = _clean_str_field(getattr(ch, "name", ""), max_len=120)
+                if not key or not name or key in specs:
+                    continue
+                raw_url = _clean_live_url(getattr(ch, "url", ""))
+                raw_st = _clean_str_field(getattr(ch, "source_type", ""), max_len=24)
+                st, retired = _normalize_live_source_type(raw_st, raw_url)
+                if retired:
+                    continue
+                backups, had_priv = _extract_backup_urls(getattr(ch, "backup_urls", ()), primary_url=raw_url)
+                if had_priv:
+                    continue
+                specs[key] = {
+                    "key": key,
+                    "name": name,
+                    "provider": _clean_str_field(getattr(ch, "provider", ""), max_len=80),
+                    "country": _clean_str_field(getattr(ch, "country", ""), max_len=48),
+                    "language": _clean_str_field(getattr(ch, "language", ""), max_len=48),
+                    "category": _clean_str_field(getattr(ch, "category", ""), max_len=48),
+                    "url": raw_url,
+                    "backup_urls": backups,
+                    "source_type": st,
+                    "logo": _clean_live_url(getattr(ch, "logo", ""), max_len=1024),
+                    "group": _clean_str_field(getattr(ch, "group", ""), max_len=120),
+                    "tvg_id": _clean_str_field(getattr(ch, "tvg_id", ""), max_len=120),
+                    "referrer": _clean_live_url(getattr(ch, "referrer", ""), max_len=1024),
+                    "user_agent": _clean_str_field(getattr(ch, "user_agent", ""), max_len=256),
+                }
+    except (ImportError, AttributeError, TypeError, ValueError):
         pass
+    _BUILTIN_LIVE_CHANNEL_SPECS = specs
+    return specs
+
+
+def _builtin_live_channels() -> dict[str, tuple[str, str, str, str]]:
+    global _BUILTIN_LIVE_CHANNEL_MAP
+    if _BUILTIN_LIVE_CHANNEL_MAP is not None:
+        return _BUILTIN_LIVE_CHANNEL_MAP
+    mapping: dict[str, tuple[str, str, str, str]] = {}
+    for key, spec in _builtin_live_channel_specs().items():
+        mapping[key] = (
+            _clean_text(spec.get("name"), max_len=80),
+            _clean_text(spec.get("country"), max_len=32),
+            _clean_text(spec.get("category"), max_len=32),
+            _clean_text(spec.get("provider"), max_len=48),
+        )
     _BUILTIN_LIVE_CHANNEL_MAP = mapping
     return mapping
 
@@ -509,7 +698,7 @@ class GlobalResumeHub:
             return False
         target = entry
         if explicit:
-            payload = dict(entry.payload)
+            payload = _clone_json_value(entry.payload)
             payload["explicit"] = True
             target = ResumeEntry(
                 workspace=entry.workspace,
@@ -1220,28 +1409,244 @@ class GlobalResumeHub:
         if prefs is None:
             return []
 
-        ch_key = _clean_text(prefs.get("last_channel_key"), max_len=160)
+        raw_lwc = prefs.get("last_watched_channel")
+        top_last_key = _clean_str_field(prefs.get("last_channel_key"), max_len=160)
+        lwc_dict: dict[str, Any] | None = raw_lwc if isinstance(raw_lwc, dict) else None
+        legacy_lwc_str = _clean_str_field(raw_lwc, max_len=160) if isinstance(raw_lwc, str) else ""
+
+        # Strictly read-only in-memory filter for retired non-YouTube official_web snapshots.
+        if lwc_dict is not None:
+            raw_dict_url = _clean_str_field(lwc_dict.get("url") or lwc_dict.get("stream_url"), max_len=2048)
+            raw_dict_st = _clean_str_field(lwc_dict.get("source_type"), max_len=24)
+            _norm_st, is_retired = _normalize_live_source_type(raw_dict_st, _clean_live_url(raw_dict_url))
+            if is_retired:
+                retired_key = _clean_str_field(
+                    lwc_dict.get("key")
+                    or lwc_dict.get("channel_key")
+                    or lwc_dict.get("channel_id")
+                    or lwc_dict.get("id")
+                    or lwc_dict.get("active_line_key"),
+                    max_len=160,
+                )
+                lwc_dict = None
+                if not top_last_key or top_last_key == retired_key:
+                    return []
+
+        lwc_key = ""
+        lwc_active_key = ""
+        lwc_name = ""
+        raw_lwc_url = ""
+        if lwc_dict is not None:
+            lwc_key = _clean_str_field(
+                lwc_dict.get("key")
+                or lwc_dict.get("channel_key")
+                or lwc_dict.get("channel_id")
+                or lwc_dict.get("id")
+                or lwc_dict.get("active_line_key"),
+                max_len=160,
+            )
+            lwc_active_key = _clean_str_field(lwc_dict.get("active_line_key"), max_len=160)
+            lwc_name = _clean_str_field(
+                lwc_dict.get("name") or lwc_dict.get("channel_name"),
+                max_len=120,
+            )
+            raw_lwc_url = _clean_str_field(
+                lwc_dict.get("url") or lwc_dict.get("stream_url"),
+                max_len=2048,
+            )
+
+        ch_key = lwc_key or legacy_lwc_str or top_last_key
+        if not ch_key and lwc_dict is not None and lwc_name and _clean_live_url(raw_lwc_url):
+            ch_key = lwc_name
         if not ch_key:
             return []
-        src_key = _clean_text(prefs.get("last_source_key"), max_len=64)
-        explicit_name = _clean_text(prefs.get("last_channel_name"), max_len=80)
-        if _contains_private_portal_marker(ch_key, src_key, explicit_name):
+
+        active_line_key = lwc_active_key or ch_key
+        allow_top_channel_fallback = (
+            lwc_dict is None
+            or not top_last_key
+            or top_last_key in (ch_key, active_line_key)
+        )
+
+        # Secondary metadata lookup from persisted recent_channels (matching key) and builtin catalog.
+        recent_match: dict[str, Any] = {}
+        raw_recent = prefs.get("recent_channels")
+        if isinstance(raw_recent, list):
+            for item in raw_recent:
+                if not isinstance(item, dict):
+                    continue
+                rk = _clean_str_field(
+                    item.get("key") or item.get("channel_key") or item.get("channel_id") or item.get("id"),
+                    max_len=160,
+                )
+                if rk and rk in (ch_key, active_line_key):
+                    recent_match = item
+                    break
+
+        specs = _builtin_live_channel_specs()
+        cat_spec = specs.get(active_line_key) or specs.get(ch_key) or {}
+
+        raw_top_name = _clean_str_field(prefs.get("last_channel_name"), max_len=120) if allow_top_channel_fallback else ""
+        raw_top_country = (
+            _clean_str_field(prefs.get("last_channel_country"), max_len=48) if allow_top_channel_fallback else ""
+        )
+        raw_top_category = (
+            _clean_str_field(prefs.get("last_channel_category"), max_len=48) if allow_top_channel_fallback else ""
+        )
+        raw_top_url = _clean_str_field(prefs.get("last_channel_url"), max_len=2048) if allow_top_channel_fallback else ""
+        raw_top_src = _clean_str_field(prefs.get("last_source_key"), max_len=64)
+
+        raw_lwc_src_key = _clean_str_field(lwc_dict.get("source_key"), max_len=64) if lwc_dict else ""
+        raw_lwc_src_id = _clean_str_field(lwc_dict.get("source_id"), max_len=64) if lwc_dict else ""
+        raw_lwc_provider = _clean_str_field(lwc_dict.get("provider"), max_len=80) if lwc_dict else ""
+        raw_lwc_country = _clean_str_field(lwc_dict.get("country"), max_len=48) if lwc_dict else ""
+        raw_lwc_language = _clean_str_field(lwc_dict.get("language"), max_len=48) if lwc_dict else ""
+        raw_lwc_category = _clean_str_field(lwc_dict.get("category"), max_len=48) if lwc_dict else ""
+        raw_lwc_group = _clean_str_field(lwc_dict.get("group"), max_len=120) if lwc_dict else ""
+        raw_lwc_logo = _clean_str_field(lwc_dict.get("logo"), max_len=1024) if lwc_dict else ""
+        raw_lwc_tvg_id = _clean_str_field(lwc_dict.get("tvg_id"), max_len=120) if lwc_dict else ""
+        raw_lwc_referrer = _clean_str_field(lwc_dict.get("referrer"), max_len=1024) if lwc_dict else ""
+        raw_lwc_ua = _clean_str_field(lwc_dict.get("user_agent"), max_len=256) if lwc_dict else ""
+
+        recent_name = _clean_str_field(recent_match.get("name") or recent_match.get("channel_name"), max_len=120)
+        recent_provider = _clean_str_field(recent_match.get("provider"), max_len=80)
+        recent_country = _clean_str_field(recent_match.get("country"), max_len=48)
+        recent_language = _clean_str_field(recent_match.get("language"), max_len=48)
+        recent_category = _clean_str_field(recent_match.get("category"), max_len=48)
+        recent_group = _clean_str_field(recent_match.get("group"), max_len=120)
+        recent_tvg_id = _clean_str_field(recent_match.get("tvg_id"), max_len=120)
+        recent_url = _clean_str_field(recent_match.get("url") or recent_match.get("stream_url"), max_len=2048)
+        recent_logo = _clean_str_field(recent_match.get("logo"), max_len=1024)
+        recent_st = _clean_str_field(recent_match.get("source_type"), max_len=24)
+
+        if _contains_private_portal_marker(
+            ch_key,
+            active_line_key,
+            lwc_name,
+            raw_top_name,
+            raw_top_src,
+            raw_top_url,
+            raw_lwc_src_key,
+            raw_lwc_src_id,
+            raw_lwc_provider,
+            raw_lwc_group,
+            raw_lwc_url,
+            raw_lwc_logo,
+            raw_lwc_tvg_id,
+            raw_lwc_referrer,
+            recent_name,
+            recent_provider,
+            recent_group,
+            recent_url,
+            recent_logo,
+            recent_tvg_id,
+        ):
             return []
 
-        catalog = _builtin_live_channels()
-        meta = catalog.get(ch_key)
-        if meta is not None:
-            ch_name, country, category, provider = meta
-        else:
-            ch_name = explicit_name or ch_key
-            country = _clean_text(prefs.get("last_channel_country"), max_len=32)
-            category = _clean_text(prefs.get("last_channel_category"), max_len=32)
-            provider = ""
+        ch_name = lwc_name or recent_name or str(cat_spec.get("name") or "") or raw_top_name or ch_key
+        provider = raw_lwc_provider or recent_provider or str(cat_spec.get("provider") or "")
+        country = raw_lwc_country or recent_country or str(cat_spec.get("country") or "") or raw_top_country
+        language = raw_lwc_language or recent_language or str(cat_spec.get("language") or "")
+        category = raw_lwc_category or recent_category or str(cat_spec.get("category") or "") or raw_top_category
+        group = raw_lwc_group or recent_group or str(cat_spec.get("group") or "")
+        tvg_id = raw_lwc_tvg_id or recent_tvg_id or str(cat_spec.get("tvg_id") or "")
 
-        subtitle = " · ".join(p for p in (country, category) if p) or (provider or "直播频道")
-        ts = _finite_float(prefs.get("updated_at") or prefs.get("last_played_at"), 0.0)
+        source_key = raw_lwc_src_key or raw_top_src or raw_lwc_src_id
+        source_id = raw_lwc_src_id or raw_lwc_src_key or raw_top_src
+
+        stream_url = (
+            _clean_live_url(raw_lwc_url)
+            or _clean_live_url(recent_url)
+            or str(cat_spec.get("url") or "")
+            or _clean_live_url(raw_top_url)
+        )
+        logo = (
+            _clean_live_url(raw_lwc_logo, max_len=1024)
+            or _clean_live_url(recent_logo, max_len=1024)
+            or str(cat_spec.get("logo") or "")
+        )
+        referrer = _clean_live_url(raw_lwc_referrer, max_len=1024) or str(cat_spec.get("referrer") or "")
+        user_agent = raw_lwc_ua or str(cat_spec.get("user_agent") or "")
+
+        backup_urls, had_private_backup = _extract_backup_urls(
+            lwc_dict.get("backup_urls") if lwc_dict else None,
+            lwc_dict.get("lines") if lwc_dict else None,
+            recent_match.get("backup_urls"),
+            recent_match.get("lines"),
+            cat_spec.get("backup_urls"),
+            primary_url=stream_url,
+        )
+        if had_private_backup:
+            return []
+
+        raw_st = (
+            _clean_str_field(lwc_dict.get("source_type"), max_len=24) if lwc_dict else ""
+        ) or recent_st or str(cat_spec.get("source_type") or "")
+        source_type, st_retired = _normalize_live_source_type(raw_st, stream_url)
+        if st_retired:
+            return []
+
+        subtitle = " · ".join(p for p in (country, category) if p) or (provider or group or "直播频道")
+        ts = _positive_finite_float(
+            lwc_dict.get("watched_at") if lwc_dict else None,
+            lwc_dict.get("updated_at") if lwc_dict else None,
+            lwc_dict.get("timestamp") if lwc_dict else None,
+            lwc_dict.get("last_played_at") if lwc_dict else None,
+            prefs.get("updated_at"),
+            prefs.get("last_played_at"),
+            prefs.get("watched_at"),
+            prefs.get("timestamp"),
+        )
         if ts <= 0.0:
             ts = max(0.0, pmtime)
+
+        channel_snapshot: dict[str, Any] = {
+            "key": ch_key,
+            "active_line_key": active_line_key,
+            "name": ch_name,
+            "provider": provider,
+            "country": country,
+            "language": language,
+            "category": category,
+            "url": stream_url,
+            "backup_urls": list(backup_urls),
+            "source_type": source_type,
+            "logo": logo,
+            "group": group,
+            "tvg_id": tvg_id,
+            "source_key": source_key,
+            "source_id": source_id,
+            "watched_at": ts,
+        }
+        if referrer:
+            channel_snapshot["referrer"] = referrer
+        if user_agent:
+            channel_snapshot["user_agent"] = user_agent
+
+        payload: dict[str, Any] = {
+            "channel_key": ch_key,
+            "channel_id": ch_key,
+            "active_line_key": active_line_key,
+            "channel_name": ch_name,
+            "name": ch_name,
+            "url": stream_url,
+            "stream_url": stream_url,
+            "backup_urls": list(backup_urls),
+            "source_type": source_type,
+            "source_key": source_key,
+            "source_id": source_id,
+            "provider": provider,
+            "country": country,
+            "language": language,
+            "category": category,
+            "group": group,
+            "logo": logo,
+            "tvg_id": tvg_id,
+            "watched_at": ts,
+            "timestamp": ts,
+            "target_page": "live_home",
+            "last_watched_channel": channel_snapshot,
+        }
 
         entry = ResumeEntry(
             workspace="live",
@@ -1251,14 +1656,7 @@ class GlobalResumeHub:
             progress_label="上次频道",
             position_value=0.0,
             updated_at=ts,
-            payload={
-                "channel_key": ch_key,
-                "channel_name": ch_name,
-                "source_key": src_key,
-                "country": country,
-                "category": category,
-                "target_page": "live_home",
-            },
+            payload=payload,
         )
         return [] if is_private_portal_entry(entry) else [entry]
 
