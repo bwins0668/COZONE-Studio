@@ -209,6 +209,9 @@ _AUTO_ARTIST_DISLIKE_THRESHOLD: int = 2
 _ARTIST_DISLIKE_PREFIX: str = "artist:"
 _MAX_COOCCURRENCE_SESSION_LEN: int = 100
 _MAX_EVENTS_SCAN: int = 20_000
+MAX_TASTE_EVENTS: int = 20_000
+MAX_COOCCURRENCE_EDGES: int = 20_000
+MAX_DISLIKED_ENTITIES: int = 4_096
 
 _CACHED_TAGGER: Any = None
 _CACHED_TAXONOMY_CHECKED: bool = False
@@ -609,6 +612,93 @@ class TasteProfileStore:
         self._run_locked(_op)
 
     @staticmethod
+    def _prune_events_conn(conn: sqlite3.Connection, max_rows: int | None = None) -> int:
+        cap = max(1, int(MAX_TASTE_EVENTS if max_rows is None else max_rows))
+        cnt_row = _query_one(conn, "SELECT COUNT(*) AS n FROM music_taste_events")
+        total = int(cnt_row[0] or 0) if cnt_row is not None else 0
+        if total <= cap:
+            return 0
+        cur = conn.execute(
+            """
+            DELETE FROM music_taste_events
+            WHERE id NOT IN (
+                SELECT id FROM music_taste_events
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+            )
+            """,
+            (cap,),
+        )
+        try:
+            return max(0, int(cur.rowcount or 0))
+        finally:
+            cur.close()
+
+    @staticmethod
+    def _prune_cooccurrence_conn(conn: sqlite3.Connection, max_rows: int | None = None) -> int:
+        cap = max(1, int(MAX_COOCCURRENCE_EDGES if max_rows is None else max_rows))
+        cnt_row = _query_one(conn, "SELECT COUNT(*) AS n FROM music_cooccurrence")
+        total = int(cnt_row[0] or 0) if cnt_row is not None else 0
+        if total <= cap:
+            return 0
+        cur = conn.execute(
+            """
+            DELETE FROM music_cooccurrence
+            WHERE rowid NOT IN (
+                SELECT rowid FROM music_cooccurrence
+                ORDER BY weight DESC, updated_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (cap,),
+        )
+        try:
+            return max(0, int(cur.rowcount or 0))
+        finally:
+            cur.close()
+
+    @staticmethod
+    def _prune_disliked_conn(conn: sqlite3.Connection, max_rows: int | None = None) -> int:
+        cap = max(1, int(MAX_DISLIKED_ENTITIES if max_rows is None else max_rows))
+        cnt_row = _query_one(conn, "SELECT COUNT(*) AS n FROM music_disliked_entities")
+        total = int(cnt_row[0] or 0) if cnt_row is not None else 0
+        if total <= cap:
+            return 0
+        cur = conn.execute(
+            """
+            DELETE FROM music_disliked_entities
+            WHERE entity_key NOT IN (
+                SELECT entity_key FROM music_disliked_entities
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (cap,),
+        )
+        try:
+            return max(0, int(cur.rowcount or 0))
+        finally:
+            cur.close()
+
+    def prune_tables(
+        self,
+        *,
+        max_events: int | None = None,
+        max_cooccurrence: int | None = None,
+        max_disliked: int | None = None,
+    ) -> dict[str, int]:
+        """Prune behavioral ledger, co-occurrence edges, and disliked entities to bounded capacities."""
+        def _op(conn: sqlite3.Connection) -> dict[str, int]:
+            with conn:
+                return {
+                    "events_pruned": self._prune_events_conn(conn, max_rows=max_events),
+                    "cooccurrence_pruned": self._prune_cooccurrence_conn(conn, max_rows=max_cooccurrence),
+                    "disliked_pruned": self._prune_disliked_conn(conn, max_rows=max_disliked),
+                }
+
+        return self._run_locked(_op)
+
+    @staticmethod
     def _update_bandit_conn(
         conn: sqlite3.Connection,
         genre_ids: Sequence[str],
@@ -704,6 +794,7 @@ class TasteProfileStore:
                 finally:
                     cur.close()
                 self._update_bandit_conn(conn, genres, resolved_weight, ts)
+                self._prune_events_conn(conn)
                 return row_id
 
         row_id = self._run_locked(_op)
@@ -831,6 +922,8 @@ class TasteProfileStore:
                                 (f"{_ARTIST_DISLIKE_PREFIX}{clean_artist}", artist_reason, ts),
                             )
                         artist_saved = True
+                self._prune_events_conn(conn)
+                self._prune_disliked_conn(conn)
             return track_saved, artist_saved
 
         track_saved, artist_saved = self._run_locked(_op)
@@ -1010,6 +1103,7 @@ class TasteProfileStore:
                         """,
                         (seed_k, neigh_k, round(w_delta, 6), ts),
                     )
+                self._prune_cooccurrence_conn(conn)
             return len(pair_deltas)
 
         return self._run_locked(_op)

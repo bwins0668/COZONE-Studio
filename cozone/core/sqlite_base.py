@@ -135,10 +135,34 @@ def has_invalid_sqlite_header(db_path: Path) -> str | None:
     return None
 
 
+def register_store_conn(
+    conn: sqlite3.Connection,
+    subsystem: str,
+    *,
+    readonly: bool = False,
+    lock: Any = None,
+) -> str:
+    """Register a store connection in ``db_pool_tuning.DEFAULT_SQLITE_COORDINATOR``."""
+    return db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(
+        conn,
+        subsystem,
+        readonly=readonly,
+        lock=lock,
+    )
+
+
+def unregister_store_conn(conn: sqlite3.Connection | None) -> bool:
+    """Unregister a store connection from ``db_pool_tuning.DEFAULT_SQLITE_COORDINATOR``."""
+    if conn is None:
+        return False
+    return db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(conn)
+
+
 def abort_corrupt_conn(conn: sqlite3.Connection | None, db_path: Path | None = None) -> None:
     """Safely close a corrupt SQLite connection while preserving ``-wal``/``-shm``/``-journal`` sidecars."""
     if conn is None:
         return
+    unregister_store_conn(conn)
     held_sides: list[tuple[Path, Path]] = []
     if db_path is not None:
         for suf in ("-wal", "-shm", "-journal"):
@@ -181,23 +205,8 @@ def abort_corrupt_conn(conn: sqlite3.Connection | None, db_path: Path | None = N
 
 
 def close_healthy_conn(conn: sqlite3.Connection | None) -> None:
-    """Deterministically unmap MMAP, truncate WAL, and close a healthy SQLite connection."""
-    if conn is None:
-        return
-    try:
-        if conn.in_transaction:
-            conn.rollback()
-    except Exception:
-        pass
-    for sql in ("PRAGMA busy_timeout=100", "PRAGMA mmap_size=0", "PRAGMA wal_checkpoint(TRUNCATE)"):
-        try:
-            exec_sql(conn, sql)
-        except Exception:
-            pass
-    try:
-        conn.close()
-    except Exception:
-        pass
+    """Unregister, unmap MMAP, run safe WAL TRUNCATE, and close a healthy SQLite connection."""
+    db_pool_tuning.close_connection_safely(conn, checkpoint_truncate=True)
 
 
 def retry_locked_op(
@@ -234,10 +243,13 @@ def configure_sqlite_pragmas(
     temp_store_memory: bool = True,
     apply_pool_tuning: bool = True,
     retry_timeout_sec: float = DEFAULT_LOCK_RETRY_TIMEOUT_SEC,
+    mmap_bytes: int | None = None,
+    subsystem: str | None = None,
 ) -> None:
     """Apply standard WAL/busy_timeout/synchronous PRAGMAs and optional ``db_pool_tuning`` safely.
 
     Raises ``sqlite3.DatabaseError`` if the database is corrupt so callers can trigger quarantine.
+    Secondary stores default to ``db_pool_tuning.SECONDARY_MMAP_BYTES`` (8 MiB).
     """
     exec_sql(conn, f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
     retry_locked_op(conn, lambda c: exec_sql(c, "PRAGMA journal_mode=WAL"), timeout_sec=retry_timeout_sec)
@@ -247,10 +259,17 @@ def configure_sqlite_pragmas(
     if foreign_keys:
         exec_sql(conn, "PRAGMA foreign_keys=ON")
     if apply_pool_tuning:
+        if mmap_bytes is not None:
+            eff_mmap = int(mmap_bytes)
+        elif subsystem is not None:
+            eff_mmap = db_pool_tuning.default_mmap_bytes_for_subsystem(subsystem)
+        else:
+            eff_mmap = db_pool_tuning.SECONDARY_MMAP_BYTES
         # Integrates with db_pool_tuning for unified cache_size / mmap_size without masking corruption
         # (journal_mode=WAL above already surfaced corruption before this step).
         db_pool_tuning.apply_studio_sqlite_pragmas(
             conn,
+            mmap_bytes=eff_mmap,
             busy_timeout_ms=int(busy_timeout_ms),
         )
 
@@ -397,6 +416,8 @@ __all__ = [
     "quarantine_corrupt_db",
     "query_all",
     "query_one",
+    "register_store_conn",
     "retry_locked_op",
     "run_with_lock_retry",
+    "unregister_store_conn",
 ]

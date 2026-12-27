@@ -23,6 +23,7 @@ import ipaddress
 import logging
 import math
 from pathlib import Path
+import queue
 import re
 import secrets
 import socket
@@ -413,6 +414,11 @@ def create_connection(
         try:
             sock = socket.socket(af, socktype, proto)
             _set_socket_options(sock, socket_options)
+            if socktype == socket.SOCK_STREAM:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             if timeout is not _DEFAULT_TIMEOUT:
                 sock.settimeout(timeout)
             if source_address:
@@ -947,6 +953,7 @@ class _RegisteredStream:
     timeshift_ring: OrderedDict[str, dict[str, object]] = field(default_factory=OrderedDict)
     _timeshift_ram_box: list[int] = field(default_factory=lambda: [0])
     _bw_window: deque[tuple[float, int]] = field(default_factory=deque)
+    _bw_window_total: int = 0
     cancelled: bool = False
     root_token: str = ""
     _child_tokens: dict[str, str] = field(default_factory=dict)
@@ -976,6 +983,11 @@ _HEAD_PREFETCH_SEGMENTS = 3
 _DEFAULT_CACHE_TTL = 120.0
 _PREWARM_CACHE_TTL = 600.0
 _MP4_PREWARM_HEADER_BYTES = 512 * 1024  # 512 KiB (Range: bytes=0-524287) for ftyp+moov fast-start
+_MAX_206_DRAIN_BYTES = 65536
+_BW_BATCH_BYTES = 256 * 1024
+_BW_BATCH_INTERVAL_SEC = 0.1
+_PROXY_SERVER_MAX_WORKERS = 32
+_PROXY_REQUEST_QUEUE_SIZE = 64
 _MAX_PREWARM_AES_KEYS = 4
 _MAX_AUDIO_OFFSET_MS = 30_000
 
@@ -1825,17 +1837,105 @@ class _AudioWavTranscodeSession:
         self._kill_proc(proc)
 
 
+class _BoundedDaemonRequestPool:
+    """Bounded daemon-thread worker pool cleanly drained on shutdown (zero non-daemon exit hangs)."""
+
+    def __init__(self, max_workers: int, *, thread_name_prefix: str) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._prefix = str(thread_name_prefix)
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[tuple[object, tuple[object, ...]] | None] = queue.SimpleQueue()
+        self._threads: set[threading.Thread] = set()
+        self._pending_count: int = 0
+        self._busy_workers: int = 0
+        self._next_id: int = 0
+        self._shutdown: bool = False
+
+    def submit(self, fn, *args) -> bool:
+        spawn_thread: threading.Thread | None = None
+        with self._lock:
+            if self._shutdown:
+                return False
+            self._pending_count += 1
+            self._queue.put((fn, args))
+            if (
+                self._pending_count + self._busy_workers > len(self._threads)
+                and len(self._threads) < self._max_workers
+            ):
+                self._next_id += 1
+                spawn_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"{self._prefix}-{self._next_id}",
+                    daemon=True,
+                )
+                self._threads.add(spawn_thread)
+        if spawn_thread is not None:
+            spawn_thread.start()
+        return True
+
+    def _worker_loop(self) -> None:
+        cur = threading.current_thread()
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                fn, args = item
+                with self._lock:
+                    self._pending_count = max(0, self._pending_count - 1)
+                    if self._shutdown:
+                        return
+                    self._busy_workers += 1
+                try:
+                    fn(*args)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                finally:
+                    with self._lock:
+                        self._busy_workers = max(0, self._busy_workers - 1)
+        finally:
+            with self._lock:
+                self._threads.discard(cur)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            self._pending_count = 0
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            wake_n = max(len(self._threads), self._max_workers) + 1
+            for _ in range(wake_n):
+                self._queue.put(None)
+
+    def active_threads(self) -> list[threading.Thread]:
+        with self._lock:
+            return [t for t in self._threads if t.is_alive()]
+
+
 class _TrackedProxyHTTPServer(ThreadingHTTPServer):
-    """Loopback ThreadingHTTPServer with tracked worker threads and immediate listening socket close."""
+    """Loopback ThreadingHTTPServer with a bounded 32-thread daemon pool and immediate listening socket close."""
 
     daemon_threads = True
     allow_reuse_address = False
     block_on_close = False
+    request_queue_size = _PROXY_REQUEST_QUEUE_SIZE
+    disable_nagle_algorithm = True
+    max_workers = _PROXY_SERVER_MAX_WORKERS
 
     def __init__(self, server_address: tuple[str, int], RequestHandlerClass) -> None:
         self._closing = threading.Event()
         self._worker_lock = threading.Lock()
-        self._worker_threads: set[threading.Thread] = set()
+        self._pool_shutdown = False
+        self._pending_requests: set[object] = set()
+        self._worker_pool = _BoundedDaemonRequestPool(
+            max_workers=self.max_workers,
+            thread_name_prefix="og-cinema-proxy-worker",
+        )
         super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self) -> None:
@@ -1849,28 +1949,45 @@ class _TrackedProxyHTTPServer(ThreadingHTTPServer):
         if self._closing.is_set():
             self.shutdown_request(request)
             return
-        t = threading.Thread(
-            target=self.process_request_thread,
-            args=(request, client_address),
-            name="og-cinema-proxy-worker",
-            daemon=True,
-        )
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
         with self._worker_lock:
-            self._worker_threads.add(t)
-        t.start()
+            if self._closing.is_set() or self._pool_shutdown:
+                self.shutdown_request(request)
+                return
+            self._pending_requests.add(request)
+            if not self._worker_pool.submit(self.process_request_thread, request, client_address):
+                self._pending_requests.discard(request)
+                self.shutdown_request(request)
 
     def process_request_thread(self, request, client_address) -> None:
-        cur = threading.current_thread()
+        with self._worker_lock:
+            self._pending_requests.discard(request)
+        if self._closing.is_set():
+            self.shutdown_request(request)
+            return
         try:
             super().process_request_thread(request, client_address)
         except (OSError, ValueError):
             pass
-        finally:
-            with self._worker_lock:
-                self._worker_threads.discard(cur)
+
+    def _shutdown_worker_pool(self) -> None:
+        with self._worker_lock:
+            self._pool_shutdown = True
+            pool = self._worker_pool
+            pending = list(self._pending_requests)
+            self._pending_requests.clear()
+        pool.shutdown()
+        for req in pending:
+            try:
+                self.shutdown_request(req)
+            except (OSError, ValueError):
+                pass
 
     def close_listening_socket_now(self) -> None:
-        """Stop accepting immediately, wake select() (<1ms), signal serve_forever exit, and close listening socket."""
+        """Stop accepting immediately, wake select() (<1ms), signal serve_forever exit, and drain worker pool."""
         was_closing = self._closing.is_set()
         self._closing.set()
         try:
@@ -1893,6 +2010,7 @@ class _TrackedProxyHTTPServer(ThreadingHTTPServer):
             self.server_close()
         except OSError:
             pass
+        self._shutdown_worker_pool()
 
     def serve_forever(self, poll_interval: float = 0.01) -> None:
         try:
@@ -1907,11 +2025,10 @@ class _TrackedProxyHTTPServer(ThreadingHTTPServer):
                 pass
 
     def active_worker_threads(self) -> list[threading.Thread]:
-        with self._worker_lock:
-            dead = [t for t in self._worker_threads if not t.is_alive()]
-            for t in dead:
-                self._worker_threads.discard(t)
-            return list(self._worker_threads)
+        pool = getattr(self, "_worker_pool", None)
+        if pool is None:
+            return []
+        return pool.active_threads()
 
 
 class LocalCinemaProxy:
@@ -1967,23 +2084,28 @@ class LocalCinemaProxy:
         self._seg_misses = 0
         self._meta_hits = 0
         self._bw_samples: deque[tuple[float, int]] = deque()
+        self._bw_samples_total: int = 0
+        self._bw_batch_tls = threading.local()
 
-    def _record_bytes(self, nbytes: int, reg: _RegisteredStream | None = None) -> None:
+    def _commit_recorded_bytes(self, nbytes: int, reg: _RegisteredStream | None, now: float) -> None:
         if nbytes <= 0:
             return
-        now = time.monotonic()
         with self._lock:
-            self._bw_samples.append((now, int(nbytes)))
+            self._bw_samples.append((now, nbytes))
+            self._bw_samples_total += nbytes
             cutoff = now - 3.5
             while self._bw_samples and self._bw_samples[0][0] < cutoff:
-                self._bw_samples.popleft()
+                _ts, old_b = self._bw_samples.popleft()
+                self._bw_samples_total = max(0, self._bw_samples_total - old_b)
             if reg is not None:
                 reg.last_bytes_ts = now
-                reg._bw_window.append((now, int(nbytes)))
+                reg._bw_window.append((now, nbytes))
+                reg._bw_window_total += nbytes
                 win_cutoff = now - 8.0
                 while reg._bw_window and reg._bw_window[0][0] < win_cutoff:
-                    reg._bw_window.popleft()
-                tot_b = sum(b for _t, b in reg._bw_window)
+                    _ts, old_b = reg._bw_window.popleft()
+                    reg._bw_window_total = max(0, reg._bw_window_total - old_b)
+                tot_b = reg._bw_window_total
                 if len(reg._bw_window) >= 2:
                     span = max(1.0, now - reg._bw_window[0][0])
                 elif reg.target_duration > 0:
@@ -1998,6 +2120,91 @@ class LocalCinemaProxy:
                         if root_reg is not None:
                             root_reg.measured_bitrate_bps = bps
                             root_reg.last_bytes_ts = now
+
+    def _flush_recorded_bytes(self, reg: _RegisteredStream | None = None) -> None:
+        batches: dict[int, list[object]] | None = getattr(self._bw_batch_tls, "batches", None)
+        if not batches:
+            return
+        now = time.monotonic()
+        if reg is not None:
+            entry = batches.pop(id(reg), None)
+            if entry is not None:
+                pending = int(entry[1])
+                if pending > 0:
+                    self._commit_recorded_bytes(pending, reg, now)
+            return
+        items = list(batches.values())
+        batches.clear()
+        for target_reg, pending_raw, _started in items:
+            pending = int(pending_raw)
+            if pending > 0:
+                self._commit_recorded_bytes(pending, target_reg, now)
+
+    def _record_bytes(self, nbytes: int, reg: _RegisteredStream | None = None, *, flush: bool = False) -> None:
+        if nbytes <= 0 and not flush:
+            return
+        now = time.monotonic()
+        if reg is not None and nbytes > 0:
+            reg.last_bytes_ts = now
+        batches: dict[int, list[object]] | None = getattr(self._bw_batch_tls, "batches", None)
+        if batches is None:
+            batches = {}
+            self._bw_batch_tls.batches = batches
+        key = id(reg) if reg is not None else 0
+        entry = batches.get(key)
+        if entry is None:
+            if nbytes <= 0:
+                return
+            entry = [reg, int(nbytes), now]
+            batches[key] = entry
+        else:
+            entry[1] = int(entry[1]) + max(0, int(nbytes))
+        pending = int(entry[1])
+        batch_start = float(entry[2])
+        if flush or pending >= _BW_BATCH_BYTES or (now - batch_start) >= _BW_BATCH_INTERVAL_SEC:
+            batches.pop(key, None)
+            self._commit_recorded_bytes(pending, reg, now)
+
+    @staticmethod
+    def _drain_small_206_and_release(
+        resp: requests.Response | None,
+        *,
+        max_drain_bytes: int = _MAX_206_DRAIN_BYTES,
+    ) -> bool:
+        """Drain tiny unread HTTP 206 bodies to EOF before release_conn() so warm TLS sockets return to pool."""
+        if resp is None or getattr(resp, "status_code", None) != 206:
+            return False
+        raw = getattr(resp, "raw", None)
+        if raw is None:
+            return False
+        rem = getattr(raw, "length_remaining", None)
+        if isinstance(rem, int) and rem > max_drain_bytes:
+            return False
+        drained = 0
+        reached_eof = False
+        try:
+            while drained <= max_drain_bytes:
+                step = min(8192, max_drain_bytes - drained + 1)
+                chunk = raw.read(step, decode_content=False)
+                if not chunk:
+                    reached_eof = True
+                    break
+                drained += len(chunk)
+        except (OSError, ValueError, requests.RequestException, AttributeError, TypeError):
+            return False
+        if not reached_eof:
+            return False
+        try:
+            resp._content_consumed = True
+        except AttributeError:
+            pass
+        release_conn = getattr(raw, "release_conn", None)
+        if callable(release_conn):
+            try:
+                release_conn()
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+        return True
 
     def has_recent_stream_activity(self, proxy_url: str, *, max_age_sec: float = 4.5) -> bool:
         """Return True if *proxy_url*'s stream recently received HTTP 200 or forwarded media bytes."""
@@ -2024,8 +2231,9 @@ class LocalCinemaProxy:
         with self._lock:
             cutoff = now - 3.5
             while self._bw_samples and self._bw_samples[0][0] < cutoff:
-                self._bw_samples.popleft()
-            tot_b = sum(b for _t, b in self._bw_samples)
+                _ts, old_b = self._bw_samples.popleft()
+                self._bw_samples_total = max(0, self._bw_samples_total - old_b)
+            tot_b = self._bw_samples_total
             span = max(0.5, (now - self._bw_samples[0][0]) if self._bw_samples else 1.0)
             speed_bps = int(tot_b / span) if tot_b > 0 else 0
             return {
@@ -2862,6 +3070,7 @@ class LocalCinemaProxy:
 
             class _Handler(BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
+                disable_nagle_algorithm = True
 
                 def log_message(self, format, *args):  # noqa: A002
                     return
@@ -3606,6 +3815,7 @@ class LocalCinemaProxy:
                 _log.debug("audio wav stream interrupted", exc_info=True)
                 handler.close_connection = True
             finally:
+                self._flush_recorded_bytes(reg)
                 session.close()
                 self._unregister_remux_session(reg.token, session)
             return
@@ -3713,6 +3923,8 @@ class LocalCinemaProxy:
                 handler.close_connection = True
             handler.end_headers()
             if head_only:
+                if resp.status_code == 206 and not reg.cancelled:
+                    self._drain_small_206_and_release(resp)
                 return
             written = 0
             for chunk in resp.iter_content(chunk_size=65536):
@@ -3732,6 +3944,7 @@ class LocalCinemaProxy:
                     _log.debug("audio client write error", exc_info=True)
                     handler.close_connection = True
                     return
+            self._flush_recorded_bytes(reg)
             if has_known_cl and written != expected_cl:
                 handler.close_connection = True
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -3740,6 +3953,7 @@ class LocalCinemaProxy:
             _log.debug("audio upstream stream interrupted: %s", reg.url, exc_info=True)
             handler.close_connection = True
         finally:
+            self._flush_recorded_bytes(reg)
             self._unregister_upstream_resp(reg.token, resp)
             try:
                 resp.close()
@@ -3946,6 +4160,7 @@ class LocalCinemaProxy:
             _log.debug("remux stream interrupted", exc_info=True)
             handler.close_connection = True
         finally:
+            self._flush_recorded_bytes(reg)
             session.close()
             self._unregister_remux_session(reg.token, session)
             if sub_stream_url:
@@ -4007,6 +4222,8 @@ class LocalCinemaProxy:
         if truncated_large_200:
             # Close unread tail socket cleanly so requests never attempts to drain a multi-GB body on reuse.
             self._abort_upstream_response(resp)
+        elif resp.status_code == 206 and not r_obj.cancelled and r_obj.prefetch_gen == cur_gen:
+            self._drain_small_206_and_release(resp)
         if not buf or r_obj.cancelled or r_obj.prefetch_gen != cur_gen:
             return
         head = bytes(buf)
@@ -5078,10 +5295,13 @@ class LocalCinemaProxy:
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     handler.close_connection = True
                     return True
+            if sent_tail >= remaining_needed and not reg.cancelled:
+                self._drain_small_206_and_release(tail_resp)
         except (OSError, ValueError, requests.RequestException, live_catalog.PublicHTTPURLError):
             _log.debug("direct mp4 tail splice interrupted: %s", target_url, exc_info=True)
             handler.close_connection = True
         finally:
+            self._flush_recorded_bytes(reg)
             if tail_resp is not None:
                 self._unregister_upstream_resp(reg.token, tail_resp)
                 try:
@@ -5910,6 +6130,7 @@ class LocalCinemaProxy:
             _log.debug("upstream proxy stream interrupted: %s", target_url, exc_info=True)
             handler.close_connection = True
         finally:
+            self._flush_recorded_bytes(reg)
             self._unregister_upstream_resp(reg.token, resp)
             try:
                 resp.close()

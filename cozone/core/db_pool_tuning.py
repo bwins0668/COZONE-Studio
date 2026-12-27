@@ -27,12 +27,15 @@ import time
 from typing import Any
 from urllib.parse import quote as _url_quote
 
-DEFAULT_MMAP_BYTES = 67_108_864  # 64 MiB
+DEFAULT_MMAP_BYTES = 67_108_864  # 64 MiB (primary library.db)
+SECONDARY_MMAP_BYTES = 8 * 1024 * 1024  # 8 MiB (secondary subsystem DBs)
 DEFAULT_CACHE_KIB = 8_192        # 8 MiB (PRAGMA cache_size = -8192)
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 DEFAULT_SYNCHRONOUS = "NORMAL"
 DEFAULT_TEMP_STORE = "MEMORY"
 TUNING_PROFILE_NAME = "studio_mmap_wal_v110"
+
+PRIMARY_SUBSYSTEM_NAMES: frozenset[str] = frozenset({"library"})
 
 STUDIO_SUBSYSTEM_DBS: tuple[tuple[str, str], ...] = (
     ("library", "library.db"),
@@ -70,6 +73,12 @@ def infer_subsystem_from_path(db_path: Path | str | None) -> str:
     if not leaf:
         return "default"
     return STUDIO_DB_TO_SUBSYSTEM.get(leaf, "custom")
+
+
+def default_mmap_bytes_for_subsystem(subsystem: str | None) -> int:
+    """Return 64 MiB for the primary library DB and 8 MiB for all secondary Studio DBs."""
+    sub = normalize_subsystem_name(subsystem)
+    return DEFAULT_MMAP_BYTES if sub in PRIMARY_SUBSYSTEM_NAMES else SECONDARY_MMAP_BYTES
 
 
 def _clamp_nonneg_int(val: Any, default: int) -> int:
@@ -524,7 +533,7 @@ class SqliteMemoryCoordinator:
         *,
         subsystem: str | None = None,
         readonly: bool = False,
-        mmap_bytes: int = DEFAULT_MMAP_BYTES,
+        mmap_bytes: int | None = None,
         cache_kib: int = DEFAULT_CACHE_KIB,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         register: bool = True,
@@ -532,6 +541,8 @@ class SqliteMemoryCoordinator:
     ) -> sqlite3.Connection:
         """Open a SQLite connection with Studio PRAGMAs applied and optional coordinator registration."""
         target = Path(db_path)
+        sub = normalize_subsystem_name(subsystem) if subsystem else infer_subsystem_from_path(target)
+        eff_mmap = default_mmap_bytes_for_subsystem(sub) if mmap_bytes is None else mmap_bytes
         timeout_s = max(1.0, float(_clamp_nonneg_int(busy_timeout_ms, DEFAULT_BUSY_TIMEOUT_MS)) / 1000.0)
         if readonly:
             abs_p = Path(os.path.abspath(os.fspath(target)))
@@ -547,12 +558,11 @@ class SqliteMemoryCoordinator:
             apply_studio_sqlite_pragmas(
                 conn,
                 readonly=readonly,
-                mmap_bytes=mmap_bytes,
+                mmap_bytes=eff_mmap,
                 cache_kib=cache_kib,
                 busy_timeout_ms=busy_timeout_ms,
             )
             if register:
-                sub = normalize_subsystem_name(subsystem) if subsystem else infer_subsystem_from_path(target)
                 self.register(conn, sub, readonly=readonly)
             return conn
         except BaseException:
@@ -774,6 +784,49 @@ class SqliteMemoryCoordinator:
 DEFAULT_SQLITE_COORDINATOR = SqliteMemoryCoordinator()
 
 
+def close_connection_safely(
+    conn: sqlite3.Connection | None,
+    *,
+    checkpoint_truncate: bool = True,
+    coordinator: SqliteMemoryCoordinator | None = None,
+) -> None:
+    """Unregister, unmap MMAP, run safe non-blocking WAL TRUNCATE, and close a SQLite handle.
+
+    Gracefully degrades on read-only, busy/locked, or already-closed handles so Windows
+    ``gc.disable()`` directory cleanup always succeeds immediately.
+    """
+    if conn is None:
+        return
+    coord = DEFAULT_SQLITE_COORDINATOR if coordinator is None else coordinator
+    try:
+        coord.unregister(conn)
+    except Exception:
+        pass
+    try:
+        if getattr(conn, "in_transaction", False):
+            conn.rollback()
+    except sqlite3.Error:
+        pass
+    try:
+        _exec_drain(conn, "PRAGMA busy_timeout=0")
+    except sqlite3.Error:
+        pass
+    try:
+        _exec_drain(conn, "PRAGMA mmap_size=0")
+    except sqlite3.Error:
+        pass
+    if checkpoint_truncate:
+        try:
+            if not bool(_pragma_int(conn, "PRAGMA query_only", 0)):
+                _exec_one_row(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
 def get_sqlite_memory_coordinator() -> SqliteMemoryCoordinator:
     """Return the process-wide default ``SqliteMemoryCoordinator``."""
     return DEFAULT_SQLITE_COORDINATOR
@@ -792,12 +845,16 @@ __all__ = [
     "DEFAULT_SQLITE_COORDINATOR",
     "DEFAULT_SYNCHRONOUS",
     "DEFAULT_TEMP_STORE",
+    "PRIMARY_SUBSYSTEM_NAMES",
+    "SECONDARY_MMAP_BYTES",
     "STUDIO_DB_TO_SUBSYSTEM",
     "STUDIO_SUBSYSTEM_DBS",
     "STUDIO_SUBSYSTEM_NAMES",
     "TUNING_PROFILE_NAME",
     "SqliteMemoryCoordinator",
     "apply_studio_sqlite_pragmas",
+    "close_connection_safely",
+    "default_mmap_bytes_for_subsystem",
     "get_sqlite_memory_coordinator",
     "infer_subsystem_from_path",
     "normalize_subsystem_name",

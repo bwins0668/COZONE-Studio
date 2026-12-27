@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 
+from . import db_pool_tuning
 from . import settings as _settings
 from .comic_models import ComicItem
 
@@ -111,12 +112,38 @@ class ComicStore:
     def _db(self):
         with self._lock:
             c = sqlite3.connect(self.path, timeout=3)
+            registered = False
             try:
                 c.execute("PRAGMA busy_timeout=3000")
+                c.execute("PRAGMA temp_store=MEMORY")
+                c.execute(f"PRAGMA cache_size=-{db_pool_tuning.DEFAULT_CACHE_KIB}")
+                c.execute(f"PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}")
+                db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(c, "comic", lock=self._lock)
+                registered = True
                 with c:
                     yield c
             finally:
-                c.close()
+                if registered:
+                    db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(c)
+                db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
+
+    def close(self) -> None:
+        """Best-effort non-blocking WAL truncation on close (gracefully degrades on readonly/busy)."""
+        with self._lock:
+            wal_path = Path(f"{self.path}-wal")
+            try:
+                if not self.path.is_file() or not wal_path.is_file():
+                    return
+            except OSError:
+                return
+            c: sqlite3.Connection | None = None
+            try:
+                c = sqlite3.connect(self.path, timeout=0.0)
+                db_pool_tuning.close_connection_safely(c, checkpoint_truncate=True)
+                c = None
+            except (sqlite3.Error, OSError):
+                if c is not None:
+                    db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
 
     def _prepare(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

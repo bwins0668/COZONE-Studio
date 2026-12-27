@@ -454,7 +454,6 @@ def _build_channel_from_fields(
     )
 
 
-@functools.lru_cache(maxsize=1)
 def _load_bundled_raw() -> dict:
     path = _catalog_resource_path()
     if not path.is_file():
@@ -465,6 +464,79 @@ def _load_bundled_raw() -> dict:
     if not isinstance(data, dict):
         return {"v": 1, "modes": {}}
     return data
+
+
+# Keep lru_cache-compatible attributes without permanently pinning ~23 MiB of raw JSON in RAM.
+_load_bundled_raw.cache_clear = lambda: None  # type: ignore[attr-defined]
+_load_bundled_raw.__wrapped__ = _load_bundled_raw  # type: ignore[attr-defined]
+
+
+def _row_has_candidate_source(row: object) -> bool:
+    if not isinstance(row, (list, tuple)) or len(row) < 8:
+        return False
+    streams = row[4]
+    if isinstance(streams, (list, tuple)):
+        for s in streams:
+            if isinstance(s, str) and s.startswith(("http://", "https://")):
+                return True
+    youtube = row[5]
+    if isinstance(youtube, (list, tuple)):
+        for y in youtube:
+            if isinstance(y, str) and y.startswith(("http://", "https://")):
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=4)
+def _load_lightweight_counts_cached(
+    path_key: str,
+    mtime_ns: int,
+    size_bytes: int,
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """Compute summary & per-category counts directly from raw catalog without building LiveChannel objects."""
+    del path_key, mtime_ns, size_bytes
+    raw = _load_bundled_raw()
+    modes_blob = raw.get("modes") or {}
+    per_mode_counts: dict[str, dict[str, int]] = {}
+    summary: dict[str, int] = {}
+    total = 0
+    for mode in ("tv", "radio", "webcams"):
+        blob = modes_blob.get(mode) or {}
+        cats = list(blob.get("cats") or ())
+        items = blob.get("items") or ()
+        cat_counts: dict[str, int] = {"all": 0}
+        valid_slugs = {spec.slug for spec in FAMELACK_CATEGORIES.get(mode, ())}
+        for spec in FAMELACK_CATEGORIES.get(mode, ()):
+            cat_counts[spec.slug] = 0
+        mode_total = 0
+        for row in items:
+            if not _row_has_candidate_source(row):
+                continue
+            mode_total += 1
+            cat_idxs = row[7]
+            if cat_idxs:
+                for idx in cat_idxs:
+                    if isinstance(idx, int) and 0 <= idx < len(cats):
+                        slug = cats[idx]
+                        if slug in valid_slugs:
+                            cat_counts[slug] += 1
+        cat_counts["all"] = mode_total
+        per_mode_counts[mode] = cat_counts
+        summary[mode] = mode_total
+        total += mode_total
+    summary["total"] = total
+    summary["categories"] = sum(len(v) for v in FAMELACK_CATEGORIES.values())
+    return summary, per_mode_counts
+
+
+def _get_lightweight_counts() -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    path = _catalog_resource_path()
+    try:
+        st = path.stat()
+        key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        key = (str(path), 0, 0)
+    return _load_lightweight_counts_cached(*key)
 
 
 @functools.lru_cache(maxsize=4)
@@ -518,26 +590,21 @@ def get_famelack_category_counts(mode: str) -> dict[str, int]:
     norm_mode = str(mode or "").strip().lower()
     if norm_mode not in FAMELACK_MODE_MAP:
         return {}
+    _summary, per_mode = _get_lightweight_counts()
+    counts = per_mode.get(norm_mode)
+    if counts is not None:
+        return dict(counts)
     all_chs, by_slug = _load_mode_index(norm_mode)
-    counts: dict[str, int] = {"all": len(all_chs)}
+    out: dict[str, int] = {"all": len(all_chs)}
     for spec in FAMELACK_CATEGORIES.get(norm_mode, ()):
-        counts[spec.slug] = len(by_slug.get(spec.slug, ()))
-    return counts
+        out[spec.slug] = len(by_slug.get(spec.slug, ()))
+    return out
 
 
 def get_famelack_summary_counts() -> dict[str, int]:
-    """Return ``{'tv': N, 'radio': N, 'webcams': N, 'total': N, 'categories': 78}``."""
-    tv_n = len(_load_mode_index("tv")[0])
-    radio_n = len(_load_mode_index("radio")[0])
-    webcams_n = len(_load_mode_index("webcams")[0])
-    cat_n = sum(len(v) for v in FAMELACK_CATEGORIES.values())
-    return {
-        "tv": tv_n,
-        "radio": radio_n,
-        "webcams": webcams_n,
-        "total": tv_n + radio_n + webcams_n,
-        "categories": cat_n,
-    }
+    """Return ``{'tv': N, 'radio': N, 'webcams': N, 'total': N, 'categories': 78}`` without materializing LiveChannel objects."""
+    summary, _per_mode = _get_lightweight_counts()
+    return dict(summary)
 
 
 def search_famelack_channels(
@@ -724,4 +791,5 @@ def parse_famelack_source_key(source_key: str) -> tuple[str, str] | None:
 def clear_famelack_cache() -> None:
     """Clear in-memory LRU caches (used by tests)."""
     _load_mode_index.cache_clear()
+    _load_lightweight_counts_cached.cache_clear()
     _load_bundled_raw.cache_clear()

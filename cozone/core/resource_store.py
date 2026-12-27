@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 
+from . import db_pool_tuning
 from .resource_models import MAX_SOURCES, ResourceHit, ResourceSource
 from .resource_results import merge_hits
 
@@ -230,8 +231,14 @@ class ResourceStore:
             raise ValueError('资源存储不能使用 library.db')
         path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(str(path), timeout=5.0)
+        registered = False
         try:
             db.execute('PRAGMA busy_timeout=5000')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute(f'PRAGMA cache_size=-{db_pool_tuning.DEFAULT_CACHE_KIB}')
+            db.execute(f'PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}')
+            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(db, 'resource', readonly=(not write))
+            registered = True
             try:
                 mode_row = db.execute('PRAGMA journal_mode').fetchone()
                 if not mode_row or str(mode_row[0] or '').lower() != 'wal':
@@ -262,7 +269,9 @@ class ResourceStore:
                 db.rollback()
             raise
         finally:
-            db.close()
+            if registered:
+                db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(db)
+            db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)
 
     def save_favorites(self, hits):
         hits = merge_hits(hits)
@@ -338,3 +347,20 @@ class ResourceStore:
 
     def close(self):
         self._closed = True
+        path = self._path
+        if path is None or path.name.lower() == 'library.db':
+            return
+        wal_path = Path(f'{path}-wal')
+        try:
+            if not path.is_file() or not wal_path.is_file():
+                return
+        except OSError:
+            return
+        db = None
+        try:
+            db = sqlite3.connect(str(path), timeout=0.0)
+            db_pool_tuning.close_connection_safely(db, checkpoint_truncate=True)
+            db = None
+        except (sqlite3.Error, OSError):
+            if db is not None:
+                db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)

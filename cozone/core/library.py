@@ -58,6 +58,8 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from . import db_pool_tuning
+
 from . import settings
 from .cleanup import PART_SUFFIXES, is_part_file
 from .models import BT_FOLDER
@@ -545,14 +547,21 @@ class Library:
                     pass
                 c.execute("PRAGMA foreign_keys=ON")
                 c.execute("PRAGMA synchronous=NORMAL")
+                if self.path != ":memory:":
+                    db_pool_tuning.apply_studio_sqlite_pragmas(
+                        c,
+                        mmap_bytes=db_pool_tuning.DEFAULT_MMAP_BYTES,
+                        busy_timeout_ms=5000,
+                    )
             except BaseException:
                 # (v0.13: e.g. 'file is not a database'.  Dropped unclosed, the connection keeps the file open until a
                 # garbage collection runs - 一键恢复 then cannot rename library.db)
-                c.close()
+                db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
                 raise
             with self._conn_lock:
                 self._connections.add(c)
                 gen = self._conn_gen
+            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(c, "library", lock=self._wlock)
             self._local.conn = c
             self._local.conn_gen = gen
         return c
@@ -564,10 +573,11 @@ class Library:
         if c is not None:
             with self._conn_lock:
                 self._connections.discard(c)
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
+                is_last = not self._connections
+            db_pool_tuning.close_connection_safely(
+                c,
+                checkpoint_truncate=(is_last and self.path != ":memory:"),
+            )
 
     def close_all(self) -> None:
         """Close every thread-local SQLite connection opened on this Library instance."""
@@ -579,11 +589,15 @@ class Library:
         if local_c is not None and local_c not in conns:
             conns.append(local_c)
         self._local.__dict__.clear()
+        if not conns:
+            return
+        last_c = conns.pop()
         for c in conns:
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
+            db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
+        db_pool_tuning.close_connection_safely(
+            last_c,
+            checkpoint_truncate=(self.path != ":memory:"),
+        )
 
     def _init_schema(self, fts: Optional[bool]) -> None:
         with self._wlock:

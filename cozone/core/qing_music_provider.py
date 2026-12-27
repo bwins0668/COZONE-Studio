@@ -19,6 +19,7 @@ real bytes before anything is published.
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -70,7 +71,8 @@ _TLS_SAN_ERROR_TOKENS: tuple[str, ...] = (
     "sslerror",
 )
 _QING_SESSION_LOCK = threading.Lock()
-_QING_SHARED_SESSIONS: dict[str, requests.Session] = {}
+_MAX_QING_SHARED_SESSIONS = 8
+_QING_SHARED_SESSIONS: OrderedDict[str, requests.Session] = OrderedDict()
 _MAX_TIER_PROBE_S = 4.5
 QING_FAST_TIMEOUT_S = 1.8
 _GATEWAY_RESOLVE_TIMEOUT_S = 3.2
@@ -102,8 +104,9 @@ _METING_SERVER_MAP = {
 }
 _HTTP_STATUS_RE = re.compile(r"(?<![A-Za-z])HTTP[\s/:]*([1-5][0-9]{2})\b", re.IGNORECASE)
 _BREAKER_LOCK = threading.Lock()
-_NODE_COOLDOWN_UNTIL: dict[str, float] = {}
-_NODE_TIMEOUT_COUNTS: dict[str, int] = {}
+_MAX_NODE_COOLDOWN_ENTRIES = 512
+_NODE_COOLDOWN_UNTIL: OrderedDict[str, float] = OrderedDict()
+_NODE_TIMEOUT_COUNTS: OrderedDict[str, int] = OrderedDict()
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 _GD_ENDPOINT = "https://music-api.gdstudio.xyz/api.php"
@@ -177,18 +180,32 @@ def is_qing_node_tripped(host: str = HAITANGW_HOST) -> bool:
         return True
 
 
+def _prune_breaker_dicts_locked(now: float) -> None:
+    if len(_NODE_COOLDOWN_UNTIL) > _MAX_NODE_COOLDOWN_ENTRIES:
+        expired = [k for k, exp in _NODE_COOLDOWN_UNTIL.items() if exp <= now]
+        for k in expired:
+            _NODE_COOLDOWN_UNTIL.pop(k, None)
+        while len(_NODE_COOLDOWN_UNTIL) > _MAX_NODE_COOLDOWN_ENTRIES:
+            _NODE_COOLDOWN_UNTIL.popitem(last=False)
+    while len(_NODE_TIMEOUT_COUNTS) > _MAX_NODE_COOLDOWN_ENTRIES:
+        _NODE_TIMEOUT_COUNTS.popitem(last=False)
+
+
 def trip_qing_node(host: str = HAITANGW_HOST, *, cooldown_s: float = HAITANGW_COOLDOWN_S) -> None:
     """Place ``host`` into fast circuit-breaker cooldown (default 60 seconds)."""
     key = _normalize_node_key(host)
     if not key:
         return
     dur = max(0.0, float(cooldown_s))
+    now = time.monotonic()
     with _BREAKER_LOCK:
         _NODE_TIMEOUT_COUNTS.pop(key, None)
         if dur <= 0.0:
             _NODE_COOLDOWN_UNTIL.pop(key, None)
         else:
-            _NODE_COOLDOWN_UNTIL[key] = time.monotonic() + dur
+            _NODE_COOLDOWN_UNTIL[key] = now + dur
+            _NODE_COOLDOWN_UNTIL.move_to_end(key)
+            _prune_breaker_dicts_locked(now)
 
 
 def record_qing_node_timeout(
@@ -207,15 +224,20 @@ def record_qing_node_timeout(
         return False
     limit = max(1, int(threshold))
     dur = max(0.0, float(cooldown_s))
+    now = time.monotonic()
     with _BREAKER_LOCK:
         count = _NODE_TIMEOUT_COUNTS.get(key, 0) + 1
         if count >= limit:
             _NODE_TIMEOUT_COUNTS.pop(key, None)
             if dur > 0.0:
-                _NODE_COOLDOWN_UNTIL[key] = time.monotonic() + dur
+                _NODE_COOLDOWN_UNTIL[key] = now + dur
+                _NODE_COOLDOWN_UNTIL.move_to_end(key)
+                _prune_breaker_dicts_locked(now)
                 return True
             return False
         _NODE_TIMEOUT_COUNTS[key] = count
+        _NODE_TIMEOUT_COUNTS.move_to_end(key)
+        _prune_breaker_dicts_locked(now)
         return False
 
 
@@ -744,13 +766,24 @@ def build_qing_http_session(*, proxy: str | None = None, user_agent: str = _UA) 
 
 
 def get_qing_http_session(proxy: str | None = None) -> requests.Session:
-    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96) keyed by proxy."""
+    """Return a shared, thread-safe keep-alive :class:`requests.Session` (pool=96, bounded max=8) keyed by proxy."""
     key = str(proxy or "").strip()
+    evicted: list[requests.Session] = []
     with _QING_SESSION_LOCK:
         sess = _QING_SHARED_SESSIONS.get(key)
-        if sess is None:
-            sess = _QING_SHARED_SESSIONS[key] = build_qing_http_session(proxy=key or None)
-        return sess
+        if sess is not None:
+            _QING_SHARED_SESSIONS.move_to_end(key)
+            return sess
+        sess = build_qing_http_session(proxy=key or None)
+        _QING_SHARED_SESSIONS[key] = sess
+        _QING_SHARED_SESSIONS.move_to_end(key)
+        while len(_QING_SHARED_SESSIONS) > _MAX_QING_SHARED_SESSIONS:
+            _old_key, old_sess = _QING_SHARED_SESSIONS.popitem(last=False)
+            evicted.append(old_sess)
+    for old_sess in evicted:
+        with suppress(Exception):
+            old_sess.close()
+    return sess
 
 
 def close_qing_http_sessions() -> int:
