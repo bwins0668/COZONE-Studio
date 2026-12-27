@@ -52,6 +52,33 @@ from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import MediaCancelled
 
 _log = logging.getLogger("cozone.music_hires_open_sources")
+_DEFAULT_FETCH_DOCUMENT = fetch_document
+
+
+def _load_pooled_fetch_document():
+    """Return ``public_pooled_http.fetch_pooled_document`` when available, else None."""
+    mod_name = "cozone.core.public_pooled_http"
+    if mod_name in sys.modules:
+        mod = sys.modules[mod_name]
+        if mod is None:
+            return None
+        fn = getattr(mod, "fetch_pooled_document", None)
+        return fn if callable(fn) else None
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        return None
+    return fetch_pooled_document if callable(fetch_pooled_document) else None
+
+
+def _runtime_fetch_document(url: str, **kwargs: Any) -> Any:
+    """Dispatch anonymous document fetches with monkeypatch preservation and pooled fast path."""
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document(url, **kwargs)
+    pooled = _load_pooled_fetch_document()
+    if pooled is not None:
+        return pooled(url, **kwargs)
+    return _DEFAULT_FETCH_DOCUMENT(url, **kwargs)
 
 ARCHIVE_ORIGIN = "https://archive.org"
 DEFAULT_TIMEOUT_S = 15.0
@@ -787,8 +814,9 @@ class OpenHiResArchiveProvider:
         allowed_hosts = self._allowed_hosts()
 
         # Always run SSRF validation BEFORE touching any transport (real or injected).
-        resolve_dns = self._http_get is None and self._fetch is None
-        checked_url = validate_open_hires_url(url, resolve_dns=resolve_dns, allowed_hosts=allowed_hosts)
+        # Real transports (public_pooled_http / aggregation_http) enforce DNS-pinned public IP
+        # resolution on the wire, avoiding redundant unpinned lookups and keeping offline mocks inert.
+        checked_url = validate_open_hires_url(url, resolve_dns=False, allowed_hosts=allowed_hosts)
         _check_cancel(cancel)
 
         if self._http_get is not None:
@@ -814,7 +842,7 @@ class OpenHiResArchiveProvider:
             )
             if self._user_agent:
                 kwargs["user_agent"] = self._user_agent
-            raw = fetch_document(checked_url, **kwargs)
+            raw = _runtime_fetch_document(checked_url, **kwargs)
 
         _check_cancel(cancel)
         return _decode_json_payload(raw, max_bytes=self._max_bytes, allowed_hosts=allowed_hosts)

@@ -28,6 +28,7 @@ import math
 from pathlib import PurePosixPath
 import re
 import ssl
+import sys
 import threading
 import time
 import unicodedata
@@ -763,6 +764,70 @@ def close_qing_http_sessions() -> int:
     return len(sessions)
 
 
+def _load_pooled_fetch_document():
+    """Return ``public_pooled_http.fetch_pooled_document`` when available, else None."""
+    mod_name = "cozone.core.public_pooled_http"
+    if mod_name in sys.modules:
+        mod = sys.modules[mod_name]
+        if mod is None:
+            return None
+        fn = getattr(mod, "fetch_pooled_document", None)
+        return fn if callable(fn) else None
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        return None
+    return fetch_pooled_document if callable(fetch_pooled_document) else None
+
+
+def _runtime_fetch_document(
+    url: str,
+    *,
+    referer: str = "",
+    cancel=None,
+    timeout: float = 25.0,
+    max_bytes: int = MAX_BODY,
+    proxy: str | None = None,
+    user_agent: str = _UA,
+):
+    """Route anonymous document fetches with monkeypatch preservation, pooled fast path & Kuwo SAN guard."""
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document(
+            url,
+            referer=referer,
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            user_agent=user_agent,
+        )
+    transport = _load_pooled_fetch_document() or _DEFAULT_FETCH_DOCUMENT
+    try:
+        return transport(
+            url,
+            referer=referer,
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            user_agent=user_agent,
+        )
+    except Exception as exc:
+        if is_kuwo_sycdn_san_error(url, exc):
+            fb_url = kuwo_sycdn_http_fallback_url(url)
+            if fb_url:
+                return transport(
+                    fb_url,
+                    referer=referer,
+                    cancel=cancel,
+                    timeout=timeout,
+                    max_bytes=max_bytes,
+                    proxy=proxy,
+                    user_agent=user_agent,
+                )
+        raise
+
+
 def _fetch_via_pooled_session(
     url: str,
     *,
@@ -970,8 +1035,8 @@ class QingLineProvider:
         proxy: str | None = None,
         user_agent: str = _UA,
     ):
-        if self._custom_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
-            return fetch_document(
+        if self._custom_session is not None:
+            return _fetch_via_pooled_session(
                 url,
                 referer=referer,
                 cancel=cancel,
@@ -979,8 +1044,9 @@ class QingLineProvider:
                 max_bytes=max_bytes,
                 proxy=proxy,
                 user_agent=user_agent,
+                session=self._custom_session,
             )
-        return _fetch_via_pooled_session(
+        return _runtime_fetch_document(
             url,
             referer=referer,
             cancel=cancel,
@@ -988,7 +1054,6 @@ class QingLineProvider:
             max_bytes=max_bytes,
             proxy=proxy,
             user_agent=user_agent,
-            session=self.http_session(proxy),
         )
 
     def _probe_media_url(self, url: str, *, cancel, timeout: float):
@@ -3246,8 +3311,8 @@ class QingMiguProvider:
         proxy: str | None = None,
         user_agent: str = _UA,
     ):
-        if self._custom_session is None and fetch_document is not _DEFAULT_FETCH_DOCUMENT:
-            return fetch_document(
+        if self._custom_session is not None:
+            return _fetch_via_pooled_session(
                 url,
                 referer=referer,
                 cancel=cancel,
@@ -3255,8 +3320,9 @@ class QingMiguProvider:
                 max_bytes=max_bytes,
                 proxy=proxy,
                 user_agent=user_agent,
+                session=self._custom_session,
             )
-        return _fetch_via_pooled_session(
+        return _runtime_fetch_document(
             url,
             referer=referer,
             cancel=cancel,
@@ -3264,7 +3330,6 @@ class QingMiguProvider:
             max_bytes=max_bytes,
             proxy=proxy,
             user_agent=user_agent,
-            session=self.http_session(proxy),
         )
 
     def _should_expand_albums(self) -> bool:
