@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import time
@@ -339,6 +340,53 @@ class _TransfersStatusBadge(StatusBadge):
 class _ThemedStudioTaskDelegate(StudioTaskDelegate):
     """Theme-reactive StudioTaskDelegate enforcing >= 4.5:1 contrast across obsidian, midnight, alabaster & paper."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paused_platforms_snap: frozenset[str] = frozenset()
+        self._font_cache: dict[tuple, tuple[QFont, QFontMetrics]] = {}
+
+    def set_paused_platforms(self, paused) -> None:
+        if isinstance(paused, frozenset):
+            self._paused_platforms_snap = paused
+        elif isinstance(paused, dict):
+            self._paused_platforms_snap = frozenset(paused.keys())
+        else:
+            self._paused_platforms_snap = frozenset(paused or ())
+
+    def clear_font_cache(self) -> None:
+        self._font_cache.clear()
+
+    def _cached_font_metrics(
+        self,
+        base_font: QFont,
+        *,
+        pt: float | None = None,
+        weight: QFont.Weight | None = None,
+        mono: bool = False,
+        bold: bool = False,
+    ) -> tuple[QFont, QFontMetrics]:
+        if mono:
+            key = ("mono", pt, bool(bold), studio_theme.scale_pct)
+        else:
+            w_val = int(weight) if weight is not None else int(base_font.weight())
+            key = ("ui", base_font.family(), base_font.pointSizeF(), pt, w_val)
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._font_cache) >= 64:
+            self._font_cache.clear()
+        if mono:
+            font = mono_font(pt if pt is not None else 8.3, bold=bold)
+        else:
+            font = QFont(base_font)
+            if pt is not None:
+                font.setPointSizeF(pt)
+            if weight is not None:
+                font.setWeight(weight)
+        pair = (font, QFontMetrics(font))
+        self._font_cache[key] = pair
+        return pair
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         st: TaskState | None = index.data(Qt.UserRole)
         if st is None:
@@ -389,9 +437,7 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
         painter.drawRoundedRect(av, 10.0, 10.0)
         av_blended_bg = _alpha_blend_color(p_hex, 34, bg_hex).name()
         av_fg = QColor(_ensure_wcag_fg(p_hex, (av_blended_bg,), 4.5))
-        f_av = QFont(option.font)
-        f_av.setPointSizeF(9.0)
-        f_av.setWeight(QFont.Weight.DemiBold)
+        f_av, _ = self._cached_font_metrics(option.font, pt=9.0, weight=QFont.Weight.DemiBold)
         painter.setFont(f_av)
         painter.setPen(av_fg)
         short = PF.short(plat) if PF.is_known(plat) else plat[:2].upper()
@@ -432,10 +478,8 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
         text_right = (self._folder_rect(card).left() - 10) if has_folder else (self._cta_rect(card).left() - 12)
         avail_w = max(80.0, text_right - text_left)
 
-        mdl_host = getattr(index.model(), "_host", None)
-        sched = getattr(mdl_host, "sched", None)
-        paused_map = sched.paused_platforms() if sched is not None else {}
-        is_plat_paused = st.status in (QUEUED, PAUSED) and st.spec.platform in paused_map
+        paused_snap = self._paused_platforms_snap
+        is_plat_paused = st.status in (QUEUED, PAUSED) and st.spec.platform in paused_snap
         badge_txt = status_label(st)
         if is_plat_paused:
             badge_txt = "平台已暂停"
@@ -461,20 +505,17 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
         raw_fg_hex = studio_theme.token({"ok": "ok", "warn": "warn", "err": "err", "accent": "accent"}.get(role, "muted"))
         fg = QColor(_ensure_wcag_fg(raw_fg_hex, (bg_pill_hex,), 4.5))
         bg_pill = QColor(bg_pill_hex)
-        f_b = mono_font(8.3, bold=True) if (st.status == RUNNING and getattr(st, "speed", 0) > 0) else QFont(option.font)
-        if not (st.status == RUNNING and getattr(st, "speed", 0) > 0):
-            f_b.setPointSizeF(8.5)
-            f_b.setWeight(QFont.Weight.DemiBold)
-        badge_w = min(176.0, max(52.0, float(QFontMetrics(f_b).horizontalAdvance(badge_txt) + 20)))
+        if st.status == RUNNING and getattr(st, "speed", 0) > 0:
+            f_b, fm_b = self._cached_font_metrics(option.font, pt=8.3, mono=True, bold=True)
+        else:
+            f_b, fm_b = self._cached_font_metrics(option.font, pt=8.5, weight=QFont.Weight.DemiBold)
+        badge_w = min(176.0, max(52.0, float(fm_b.horizontalAdvance(badge_txt) + 20)))
 
         title = _human_task_title(st)
-        f_title = QFont(option.font)
-        f_title.setPointSizeF(10.0)
-        f_title.setWeight(QFont.Weight.DemiBold)
+        f_title, fm_title = self._cached_font_metrics(option.font, pt=10.0, weight=QFont.Weight.DemiBold)
         painter.setFont(f_title)
         title_fg = QColor(_ensure_wcag_fg(studio_theme.token("text"), (bg_hex,), 4.5))
         painter.setPen(title_fg)
-        fm_title = QFontMetrics(f_title)
         title_max_w = max(60.0, avail_w - badge_w - 14.0)
         elided_title = fm_title.elidedText(str(title), Qt.ElideRight, int(title_max_w))
         painter.drawText(QRectF(text_left, card.top() + 10, title_max_w, 20), Qt.AlignVCenter | Qt.AlignLeft, elided_title)
@@ -509,10 +550,8 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
         meta_y = card.top() + 34
         ch_tag = _channel_badge_text(st)
         if ch_tag:
-            f_ch = QFont(option.font)
-            f_ch.setPointSizeF(7.8)
-            f_ch.setWeight(QFont.Weight.DemiBold)
-            ch_w = min(132.0, float(QFontMetrics(f_ch).horizontalAdvance(ch_tag) + 14))
+            f_ch, fm_ch = self._cached_font_metrics(option.font, pt=7.8, weight=QFont.Weight.DemiBold)
+            ch_w = min(132.0, float(fm_ch.horizontalAdvance(ch_tag) + 14))
             ch_r = QRectF(meta_x, meta_y + 1, ch_w, 16.0)
             ch_bg_hex = studio_theme.token("accent_bg")
             ch_fg_hex = _ensure_wcag_fg(studio_theme.token("accent"), (ch_bg_hex,), 4.5)
@@ -546,19 +585,20 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
             pct_txt = ""
         pct_w = 0.0
         if pct_txt:
-            f_pct = mono_font(8.2, bold=True)
-            pct_w = float(QFontMetrics(f_pct).horizontalAdvance(pct_txt) + 6)
+            f_pct, fm_pct = self._cached_font_metrics(option.font, pt=8.2, mono=True, bold=True)
+            pct_w = float(fm_pct.horizontalAdvance(pct_txt) + 6)
             painter.setFont(f_pct)
             painter.setPen(muted_on_bg)
             painter.drawText(QRectF(text_right - pct_w, meta_y, pct_w, 18), Qt.AlignVCenter | Qt.AlignRight, pct_txt)
 
-        painter.setFont(option.font)
+        f_meta, fm_meta = self._cached_font_metrics(option.font)
+        painter.setFont(f_meta)
         painter.setPen(meta_fg_col)
         meta_r = QRectF(meta_x, meta_y, max(40.0, text_right - meta_x - pct_w - 6.0), 18)
         painter.drawText(
             meta_r,
             Qt.AlignVCenter | Qt.AlignLeft,
-            QFontMetrics(option.font).elidedText(str(base_meta), Qt.ElideRight, int(meta_r.width())),
+            fm_meta.elidedText(str(base_meta), Qt.ElideRight, int(meta_r.width())),
         )
 
         track = QRectF(card.left() + 14.0, card.bottom() - 8.5, max(60.0, card.width() - 28.0), 3.6)
@@ -611,14 +651,16 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
                 painter.drawPixmap(int(round(f_r.center().x() - 7)), int(round(f_r.center().y() - 7)), 14, 14, f_pix)
             painter.restore()
 
-        act_key, act_lbl = _primary_action_info(st, paused_map)
+        act_key, act_lbl = _primary_action_info(st, paused_snap)
         cta = self._cta_rect(card)
         is_primary = act_key in ("login", "verify", "code", "resume_platform", "sniff_takeover", "rebind_url")
         is_framed_recovery = is_primary or act_key == "retry"
         cta_hov = zone == "cta"
-        f_btn = QFont(option.font)
-        f_btn.setPointSizeF(8.9)
-        f_btn.setWeight(QFont.Weight.DemiBold if is_framed_recovery else QFont.Weight.Medium)
+        f_btn, _ = self._cached_font_metrics(
+            option.font,
+            pt=8.9,
+            weight=QFont.Weight.DemiBold if is_framed_recovery else QFont.Weight.Medium,
+        )
         painter.setFont(f_btn)
         if is_primary:
             cta_bg = studio_theme.token("accent_hover" if cta_hov else "accent")
@@ -694,10 +736,7 @@ class _ThemedStudioTaskDelegate(StudioTaskDelegate):
                 if self._has_folder_btn(st) and self._folder_rect(card).contains(pos):
                     tip = "打开目录"
                 elif self._cta_rect(card).contains(pos):
-                    mdl_host = getattr(index.model(), "_host", None)
-                    sched = getattr(mdl_host, "sched", None)
-                    paused_map = sched.paused_platforms() if sched is not None else {}
-                    _, act_lbl = _primary_action_info(st, paused_map)
+                    _, act_lbl = _primary_action_info(st, self._paused_platforms_snap)
                     tip = act_lbl
                 elif self._log_rect(card).contains(pos):
                     tip = "查看详情"
@@ -937,6 +976,10 @@ class TransfersPage(QWidget):
         self._arch_load_gen: int = 0
         self._arch_worker = None
         self._unpack_workers: set = set()
+        self._inspector_workers: set = set()
+        self._rename_plan_gen: int = 0
+        self._rename_plan_worker = None
+        self._paused_platforms_snap: frozenset[str] = frozenset()
         self._saved_speed_limit_kb = int(getattr(self._host.s, "global_download_kb", 0) or 0)
         self._saved_speed_limits: tuple[int, int] | None = None
         self._spark_timer = QTimer(self)
@@ -1586,6 +1629,8 @@ class TransfersPage(QWidget):
             self.setStyleSheet(qss)
 
         self._active_theme_key = studio_theme.name
+        if hasattr(self, "delegate") and self.delegate is not None:
+            self.delegate.clear_font_cache()
         self._sync_header_icons()
         self._restyle_kpi_cards()
 
@@ -1757,9 +1802,31 @@ class TransfersPage(QWidget):
             )
         return tuple((st.id, st.status, st.login_problem, st.order) for st in tasks)
 
+    def _refresh_paused_platforms_snap(self, paused_plats: dict | set | frozenset | None = None) -> frozenset[str]:
+        if paused_plats is None:
+            sched = getattr(self._host, "sched", None)
+            if sched is None:
+                snap: frozenset[str] = frozenset()
+            else:
+                try:
+                    raw = sched.paused_platforms() or {}
+                    snap = frozenset(raw.keys()) if isinstance(raw, dict) else frozenset(raw)
+                except (AttributeError, RuntimeError, TypeError):
+                    _log.debug("刷新暂停平台快照失败", exc_info=True)
+                    snap = frozenset()
+        elif isinstance(paused_plats, dict):
+            snap = frozenset(paused_plats.keys())
+        else:
+            snap = frozenset(paused_plats)
+        self._paused_platforms_snap = snap
+        if hasattr(self, "delegate") and self.delegate is not None:
+            self.delegate.set_paused_platforms(snap)
+        return snap
+
     def _on_tasks_updated(self) -> None:
         if self._shut:
             return
+        self._refresh_paused_platforms_snap()
         cur_tasks = list(self._host.sched.tasks.values())
         succeeded_batch = TransfersPage._evaluate_batch_transition(self, cur_tasks)
         if succeeded_batch:
@@ -1782,6 +1849,7 @@ class TransfersPage(QWidget):
             self._progress_refresh_timer.start()
 
     def _on_status_changed(self) -> None:
+        self._refresh_paused_platforms_snap()
         if not self.isVisible():
             self._paused_dirty = True
             return
@@ -2141,6 +2209,7 @@ class TransfersPage(QWidget):
         sched = self._host.sched
         paused_global = bool(sched.paused)
         paused_plats = dict(sched.paused_platforms() or {})
+        self._refresh_paused_platforms_snap(paused_plats)
 
         def _clear_pause_banner() -> None:
             clear_sig = ("clear",)
@@ -2748,9 +2817,7 @@ class TransfersPage(QWidget):
             pr_row.addWidget(bot_b)
             lay.addLayout(pr_row)
         if st.status == DONE:
-            from pathlib import Path as _Path
             from ...core.archive_extract import detect_split_archive_group, find_extractable_archive
-            from ...core.post_process import plan_episode_renames
 
             owned_files = self._collect_task_owned_artifacts(st, list(self._host.sched.tasks.values()))
             arc_path = None
@@ -2792,10 +2859,12 @@ class TransfersPage(QWidget):
                     tag_b = QPushButton("写入音轨标题 / 歌手标签…", panel)
                     tag_b.clicked.connect(lambda _c=False, fp=done_file, task=st: self._ffmpeg_tag_audio(fp, task))
                     lay.addWidget(tag_b)
-            if st.folder and _Path(st.folder).is_dir() and len(plan_episode_renames(st.folder)) >= 2:
+            if st.folder and Path(st.folder).is_dir():
                 ren_btn = QPushButton("剧集批量规范重命名预览…", panel)
+                ren_btn.hide()
                 ren_btn.clicked.connect(lambda _c=False, fd=st.folder: self._preview_episode_rename(fd))
                 lay.addWidget(ren_btn)
+                self._probe_inspector_episode_renames(st.folder, ren_btn)
 
         if st.spec.platform != "bt":
             plat_row = QHBoxLayout()
@@ -3398,42 +3467,162 @@ class TransfersPage(QWidget):
         files = sorted((f for f in p.iterdir() if f.is_file()), key=lambda x: x.stat().st_size, reverse=True)
         return files[0] if files else None
 
-    def _compute_sha256_file(self, file_path) -> None:
-        from ...core.post_process import compute_file_sha256
+    def _cancel_rename_plan_worker(self) -> None:
+        self._rename_plan_gen += 1
+        rw = getattr(self, "_rename_plan_worker", None)
+        if rw is not None:
+            self._rename_plan_worker = None
+            try:
+                from ..qthreads import disconnect_all, release
 
+                rw.cancel()
+                disconnect_all(rw.done)
+                release(rw)
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("取消剧集重命名扫描线程失败", exc_info=True)
+
+    def _probe_inspector_episode_renames(self, folder: str, ren_btn: QPushButton) -> None:
+        if self._shut:
+            return
+        self._cancel_rename_plan_worker()
+        from ..qthreads import FnWorker
+
+        self._rename_plan_gen += 1
+        gen = self._rename_plan_gen
+
+        def _work(stop, _fd=str(folder)):
+            if stop():
+                return []
+            from ...core.post_process import plan_episode_renames
+
+            return plan_episode_renames(_fd)
+
+        wk = FnWorker(_work, abandon=True)
+        self._rename_plan_worker = wk
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, w=wk, btn=ren_btn: self._on_inspector_episode_plan_done(g, w, btn, res, err),
+            Qt.QueuedConnection,
+        )
+        wk.start()
+
+    def _on_inspector_episode_plan_done(self, gen: int, wk, ren_btn: QPushButton, res, err) -> None:
+        if self._rename_plan_worker is wk:
+            self._rename_plan_worker = None
         try:
-            digest = compute_file_sha256(file_path)
+            from ..qthreads import release
+
+            release(wk)
+        except (ImportError, RuntimeError, TypeError, AttributeError):
+            _log.debug("释放剧集重命名探测线程失败", exc_info=True)
+        if self._shut or gen != self._rename_plan_gen or err:
+            return
+        if isinstance(res, list) and len(res) >= 2 and _is_qt_valid(ren_btn):
+            ren_btn.show()
+
+    def _start_inspector_worker(self, fn, on_done, *, busy_toast: str = ""):
+        if self._shut:
+            return None
+        from ..qthreads import FnWorker
+
+        if busy_toast:
+            self._host.toast_requested.emit(busy_toast)
+        wk = FnWorker(fn, abandon=True)
+        self._inspector_workers.add(wk)
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, w=wk: self._finish_inspector_worker(w, on_done, res, err),
+            Qt.QueuedConnection,
+        )
+        wk.start()
+        return wk
+
+    def _finish_inspector_worker(self, worker, on_done, res, err) -> None:
+        self._inspector_workers.discard(worker)
+        try:
+            from ..qthreads import release
+
+            release(worker)
+        except (ImportError, RuntimeError, TypeError, AttributeError):
+            _log.debug("释放任务详情后台工作线程失败", exc_info=True)
+        if self._shut or not _is_qt_valid(self):
+            return
+        on_done(res, err)
+
+    def _compute_sha256_file(self, file_path) -> None:
+        fp = Path(file_path)
+
+        def _work(stop, _p=fp):
+            if stop():
+                return ""
+            from ...core.post_process import compute_file_sha256
+
+            return compute_file_sha256(_p)
+
+        def _done(digest, err) -> None:
+            if err:
+                self._host.toast_requested.emit(f"计算 SHA-256 失败：{err}")
+                return
+            if not digest:
+                return
             cb = QGuiApplication.clipboard()
             if cb is not None:
-                cb.setText(digest)
+                cb.setText(str(digest))
             self._host.toast_requested.emit(f"SHA-256 已复制：{digest[:16]}…{digest[-8:]}")
-        except Exception as exc:
-            self._host.toast_requested.emit(f"计算 SHA-256 失败：{exc}")
+
+        self._start_inspector_worker(_work, _done, busy_toast=f"正在后台计算 SHA-256：{fp.name}…")
 
     def _ffmpeg_remux(self, file_path) -> None:
-        from ...core.post_process import remux_to_mp4
+        fp = Path(file_path)
+        ff_bin = getattr(self._host.s, "ffmpeg_path", None) or None
 
-        try:
-            dst = remux_to_mp4(file_path, ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None)
+        def _work(stop, _p=fp, _ff=ff_bin):
+            if stop():
+                return None
+            from ...core.post_process import remux_to_mp4
+
+            return remux_to_mp4(_p, ffmpeg_bin=_ff)
+
+        def _done(dst, err) -> None:
+            if err:
+                self._host.toast_requested.emit(f"封装失败：{err}")
+                return
+            if dst is None:
+                return
             self._host.toast_requested.emit(f"已完成无损 MP4 封装：{dst.name}")
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst.parent)))
-        except Exception as exc:
-            self._host.toast_requested.emit(f"封装失败：{exc}")
+
+        self._start_inspector_worker(_work, _done, busy_toast=f"正在后台无损封装 MP4：{fp.name}…")
 
     def _ffmpeg_extract_audio(self, file_path) -> None:
-        from ...core.post_process import extract_audio_track
+        fp = Path(file_path)
+        ff_bin = getattr(self._host.s, "ffmpeg_path", None) or None
 
-        try:
-            dst = extract_audio_track(file_path, fmt="mp3", ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None)
+        def _work(stop, _p=fp, _ff=ff_bin):
+            if stop():
+                return None
+            from ...core.post_process import extract_audio_track
+
+            return extract_audio_track(_p, fmt="mp3", ffmpeg_bin=_ff)
+
+        def _done(dst, err) -> None:
+            if err:
+                self._host.toast_requested.emit(f"提取音轨失败：{err}")
+                return
+            if dst is None:
+                return
             self._host.toast_requested.emit(f"已提取音轨：{dst.name}")
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst.parent)))
-        except Exception as exc:
-            self._host.toast_requested.emit(f"提取音轨失败：{exc}")
+
+        self._start_inspector_worker(_work, _done, busy_toast=f"正在后台提取音轨：{fp.name}…")
 
     def _ffmpeg_tag_audio(self, file_path, task: TaskState | None = None) -> None:
-        from ...core.post_process import embed_audio_metadata
-
-        default_title = file_path.stem
+        fp = Path(file_path)
+        default_title = fp.stem
         title, ok = studio_prompt(self, "写入音频元信息", "输入标题（留空沿用文件名）：", text=default_title)
         if not ok:
             return
@@ -3443,51 +3632,71 @@ class TransfersPage(QWidget):
             "输入歌手 / 创作者（选填）：",
             text=platform_text(task) if task is not None else "",
         )
-        try:
-            embed_audio_metadata(
-                file_path,
-                title=title.strip() or default_title,
-                artist=artist.strip(),
-                ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None,
-            )
-            self._host.toast_requested.emit(f"已写入元信息标签：{file_path.name}")
-        except Exception as exc:
-            self._host.toast_requested.emit(f"写入元信息失败：{exc}")
+        clean_title = title.strip() or default_title
+        clean_artist = artist.strip()
+        ff_bin = getattr(self._host.s, "ffmpeg_path", None) or None
+
+        def _work(stop, _p=fp, _t=clean_title, _a=clean_artist, _ff=ff_bin):
+            if stop():
+                return None
+            from ...core.post_process import embed_audio_metadata
+
+            return embed_audio_metadata(_p, title=_t, artist=_a, ffmpeg_bin=_ff)
+
+        def _done(_res, err) -> None:
+            if err:
+                self._host.toast_requested.emit(f"写入元信息失败：{err}")
+                return
+            self._host.toast_requested.emit(f"已写入元信息标签：{fp.name}")
+
+        self._start_inspector_worker(_work, _done, busy_toast=f"正在后台写入元信息标签：{fp.name}…")
 
     def _preview_episode_rename(self, folder: str) -> None:
-        from ...core.post_process import apply_episode_renames, plan_episode_renames, undo_episode_renames
+        def _work(stop, _fd=str(folder)):
+            if stop():
+                return []
+            from ...core.post_process import plan_episode_renames
 
-        plan = plan_episode_renames(folder)
-        if not plan:
-            self._host.toast_requested.emit("当前目录未识别到可规范化的多集视频文件")
-            return
-        preview_lines = [f"{src.name}  →  {dst.name}" for src, dst in plan[:12]]
-        if len(plan) > 12:
-            preview_lines.append(f"… 共 {len(plan)} 个文件")
-        if not studio_confirm(
-            self,
-            "剧集批量规范重命名预览",
-            "确认按以下规则重命名？\n\n" + "\n".join(preview_lines),
-            ok_text="确认重命名",
-            cancel_text="取消",
-            default_ok=False,
-        ):
-            return
-        done = apply_episode_renames(plan)
-        self._last_rename_undo = done
-        self._host.toast_requested.emit(f"已规范重命名 {len(done)} 集（如误改可在弹窗撤回）")
-        if done:
-            keep = studio_confirm(
+            return plan_episode_renames(_fd)
+
+        def _done(plan, err) -> None:
+            if err:
+                self._host.toast_requested.emit(f"扫描剧集重命名方案失败：{err}")
+                return
+            if not plan:
+                self._host.toast_requested.emit("当前目录未识别到可规范化的多集视频文件")
+                return
+            from ...core.post_process import apply_episode_renames, undo_episode_renames
+
+            preview_lines = [f"{src.name}  →  {dst.name}" for src, dst in plan[:12]]
+            if len(plan) > 12:
+                preview_lines.append(f"… 共 {len(plan)} 个文件")
+            if not studio_confirm(
                 self,
-                "重命名完成",
-                f"已完成 {len(done)} 个视频文件规范重命名。\n若不满意可点击「立即撤回」恢复原文件名。",
-                ok_text="保留命名",
-                cancel_text="立即撤回",
-                default_ok=True,
-            )
-            if not keep:
-                n = undo_episode_renames(done)
-                self._host.toast_requested.emit(f"已撤销 {n} 个文件重命名")
+                "剧集批量规范重命名预览",
+                "确认按以下规则重命名？\n\n" + "\n".join(preview_lines),
+                ok_text="确认重命名",
+                cancel_text="取消",
+                default_ok=False,
+            ):
+                return
+            done = apply_episode_renames(plan)
+            self._last_rename_undo = done
+            self._host.toast_requested.emit(f"已规范重命名 {len(done)} 集（如误改可在弹窗撤回）")
+            if done:
+                keep = studio_confirm(
+                    self,
+                    "重命名完成",
+                    f"已完成 {len(done)} 个视频文件规范重命名。\n若不满意可点击「立即撤回」恢复原文件名。",
+                    ok_text="保留命名",
+                    cancel_text="立即撤回",
+                    default_ok=True,
+                )
+                if not keep:
+                    n = undo_episode_renames(done)
+                    self._host.toast_requested.emit(f"已撤销 {n} 个文件重命名")
+
+        self._start_inspector_worker(_work, _done, busy_toast="正在后台扫描剧集重命名方案…")
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -3577,6 +3786,7 @@ class TransfersPage(QWidget):
                 release(aw)
             except (ImportError, RuntimeError, TypeError, AttributeError):
                 _log.debug("关闭归档加载工作线程失败", exc_info=True)
+        self._cancel_rename_plan_worker()
         for uw in list(getattr(self, "_unpack_workers", ())):
             self._unpack_workers.discard(uw)
             try:
@@ -3586,6 +3796,16 @@ class TransfersPage(QWidget):
                 release(uw)
             except (ImportError, RuntimeError, TypeError, AttributeError):
                 _log.debug("关闭解压工作线程失败", exc_info=True)
+        for iw in list(getattr(self, "_inspector_workers", ())):
+            self._inspector_workers.discard(iw)
+            try:
+                from ..qthreads import disconnect_all, release
+
+                iw.cancel()
+                disconnect_all(iw.done)
+                release(iw)
+            except (ImportError, RuntimeError, TypeError, AttributeError):
+                _log.debug("关闭任务详情后台工作线程失败", exc_info=True)
         clk = getattr(self, "_shimmer_clock", None)
         if clk is not None:
             try:

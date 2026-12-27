@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import inspect
 import ipaddress
 import os
@@ -63,6 +64,7 @@ _QUEUE_STATUS_ORDER = {
 }
 
 _MAGNET_CODE_KEYS = frozenset({"bt", "github", "huggingface", "sites"})
+_MAX_CLIPBOARD_WATCH_CHARS = 65_536
 
 _NOISE_STOP = (
     r"(?:https?://|magnet:\?|ed2k://|thunder://|flashget://|qqdl://|"
@@ -558,9 +560,13 @@ class CapturePage(QWidget):
         self._dock_dirty: bool = True
         self._probe_timer = QTimer(self, singleShot=True, interval=420, timeout=self._start_intent_probe)
         self._queue_refresh_timer = QTimer(self, singleShot=True, interval=120, timeout=self._refresh_right_dock)
-        self._last_clip = ""
+        self._last_clip: bytes = b""
         self._last_clip_sig: tuple[tuple[str, str], ...] = ()
         self._seen_clip_sigs: set[tuple[tuple[str, str], ...]] = set()
+        self._dup_scan_gen: int = 0
+        self._dup_scan_worker = None
+        self._submit_dup_workers: set = set()
+        self._qr_workers: set = set()
         self._dismissed_inline_noise_sig: str = ""
         self._pending_smart_paste: list[tuple[str, str]] = []
         self._pending_smart_mode: str = ""
@@ -1124,47 +1130,27 @@ class CapturePage(QWidget):
             overview_list.addWidget(row_w)
         pcl.addLayout(overview_list)
 
-        # Collapsible full registry chips (preserves all len(PF.REGISTRY) chips, collapsed by default)
+        # Collapsible full registry chips (lazily built on first expand to avoid cold-start widget overhead)
         flow_host = QWidget(plat_card)
         flow_outer = QVBoxLayout(flow_host)
         flow_outer.setContentsMargins(0, 4, 0, 0)
         flow_outer.setSpacing(8)
+        self._plat_flow_host = flow_host
+        self._plat_flow_outer = flow_outer
+        self._plat_group_specs = [(g_title, list(g_items)) for g_title, g_items, _g_hint in group_specs]
         self._plat_chips: list[QLabel] = []
         self._plat_chip_keys: list[str] = []
-        seen_keys: set[str] = set()
-        for g_title, g_items, _g_hint in group_specs:
-            uniq = [p for p in g_items if p.key not in seen_keys]
-            if not uniq:
-                continue
-            gh_lbl = QLabel(g_title, flow_host)
-            gh_lbl.setProperty("role", "subtle")
-            flow_outer.addWidget(gh_lbl)
-            sub_host = QWidget(flow_host)
-            sub_flow = FlowLayout(sub_host, margin=0, spacing=6)
-            for p in uniq:
-                seen_keys.add(p.key)
-                chip = QLabel(p.label, sub_host)
-                chip.setObjectName("studioPlatformChip")
-                chip.setToolTip(p.links)
-                sub_flow.addWidget(chip)
-                self._plat_chips.append(chip)
-                self._plat_chip_keys.append(p.key)
-            flow_outer.addWidget(sub_host)
-        # Ensure any remaining registry platform not matched above is still included
-        remaining = [p for p in PF.REGISTRY if p.key not in seen_keys]
-        if remaining:
-            rem_host = QWidget(flow_host)
-            rem_flow = FlowLayout(rem_host, margin=0, spacing=6)
-            for p in remaining:
-                chip = QLabel(p.label, rem_host)
-                chip.setObjectName("studioPlatformChip")
-                chip.setToolTip(p.links)
-                rem_flow.addWidget(chip)
-                self._plat_chips.append(chip)
-                self._plat_chip_keys.append(p.key)
-            flow_outer.addWidget(rem_host)
+        self._plat_chips_built: bool = False
 
         self.plats_collapsible = CollapsibleSection(flow_host, plat_card, expanded=False)
+        _orig_plats_set_expanded = self.plats_collapsible.set_expanded
+
+        def _lazy_set_expanded(expanded: bool, *, animate: bool = True) -> None:
+            if expanded:
+                self._ensure_platform_chips_built()
+            _orig_plats_set_expanded(expanded, animate=animate)
+
+        self.plats_collapsible.set_expanded = _lazy_set_expanded
         pcl.addWidget(self.plats_collapsible)
         left_lay.addWidget(plat_card)
         left_lay.addStretch(1)
@@ -1301,8 +1287,50 @@ class CapturePage(QWidget):
             "magnet_code": magnet_code,
         }
 
+    def _ensure_platform_chips_built(self) -> None:
+        if self._plat_chips_built:
+            return
+        self._plat_chips_built = True
+        flow_host = self._plat_flow_host
+        flow_outer = self._plat_flow_outer
+        seen_keys: set[str] = set()
+        for g_title, g_items in self._plat_group_specs:
+            uniq = [p for p in g_items if p.key not in seen_keys]
+            if not uniq:
+                continue
+            gh_lbl = QLabel(g_title, flow_host)
+            gh_lbl.setProperty("role", "subtle")
+            flow_outer.addWidget(gh_lbl)
+            sub_host = QWidget(flow_host)
+            sub_flow = FlowLayout(sub_host, margin=0, spacing=6)
+            for p in uniq:
+                seen_keys.add(p.key)
+                chip = QLabel(p.label, sub_host)
+                chip.setObjectName("studioPlatformChip")
+                chip.setToolTip(p.links)
+                sub_flow.addWidget(chip)
+                self._plat_chips.append(chip)
+                self._plat_chip_keys.append(p.key)
+            flow_outer.addWidget(sub_host)
+        remaining = [p for p in PF.REGISTRY if p.key not in seen_keys]
+        if remaining:
+            rem_host = QWidget(flow_host)
+            rem_flow = FlowLayout(rem_host, margin=0, spacing=6)
+            for p in remaining:
+                chip = QLabel(p.label, rem_host)
+                chip.setObjectName("studioPlatformChip")
+                chip.setToolTip(p.links)
+                rem_flow.addWidget(chip)
+                self._plat_chips.append(chip)
+                self._plat_chip_keys.append(p.key)
+            flow_outer.addWidget(rem_host)
+        flow_host.adjustSize()
+        flow_host.updateGeometry()
+
     def _toggle_platforms_panel(self) -> None:
         exp = not self.plats_collapsible.is_expanded
+        if exp:
+            self._ensure_platform_chips_built()
         self.plats_collapsible.set_expanded(exp, animate=True)
         self.toggle_plats_btn.setText("收起列表" if exp else "展开全部")
         self.toggle_plats_btn.setIcon(studio_theme.icon("chevron_up" if exp else "chevron_down", "muted", 14))
@@ -1944,7 +1972,6 @@ class CapturePage(QWidget):
                 self._pending_smart_mode = ""
                 self._smart_paste_raw_backup = ""
                 self.smart_paste_bar.hide()
-        self._update_line_count_badge()
         self._preview_timer.start()
 
     def batch_preview(self) -> BatchUrlPreview:
@@ -2121,10 +2148,33 @@ class CapturePage(QWidget):
             return "网页链接"
         return PF.label(plat) if PF.is_known(plat) else plat
 
+    def _cancel_dup_scan_worker(self) -> None:
+        self._dup_scan_gen += 1
+        wk = self._dup_scan_worker
+        self._dup_scan_worker = None
+        if wk is not None:
+            from ..qthreads import disconnect_all, release
+
+            wk.cancel()
+            disconnect_all(wk.done)
+            release(wk)
+
     def shutdown(self) -> None:
         self._shut = True
         self._cancel_intent_probe()
         self._cancel_batch_probe()
+        self._cancel_dup_scan_worker()
+        for wk_set in (self._submit_dup_workers, self._qr_workers):
+            for wk in list(wk_set):
+                wk_set.discard(wk)
+                try:
+                    from ..qthreads import disconnect_all, release
+
+                    wk.cancel()
+                    disconnect_all(wk.done)
+                    release(wk)
+                except Exception:
+                    pass
         self._queue_refresh_timer.stop()
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
@@ -2273,21 +2323,37 @@ class CapturePage(QWidget):
         self._smart_paste_raw_backup = ""
         self.smart_paste_bar.hide()
 
+    @staticmethod
+    def _clip_digest(text: str) -> bytes:
+        return hashlib.blake2s(text.encode("utf-8", errors="replace"), digest_size=16).digest()
+
     def _on_clipboard_changed(self) -> None:
         if self._shut or not self.clip_watch_cb.isChecked():
             return
-        text = (QGuiApplication.clipboard().text() or "").strip()
-        if not text or text == self._last_clip:
+        cb = QGuiApplication.clipboard()
+        if cb is None:
+            return
+        md = cb.mimeData()
+        if md is None or not md.hasText():
+            return
+        raw_text = md.text() or ""
+        if len(raw_text) > _MAX_CLIPBOARD_WATCH_CHARS:
+            return
+        text = raw_text.strip()
+        if not text:
+            return
+        digest = self._clip_digest(text)
+        if digest == self._last_clip:
             return
         pairs = extract_smart_paste_links(text)
         if not pairs:
-            self._last_clip = text
+            self._last_clip = digest
             return
         sig = tuple(pairs)
         if sig == self._last_clip_sig or sig in self._seen_clip_sigs:
-            self._last_clip = text
+            self._last_clip = digest
             return
-        self._last_clip = text
+        self._last_clip = digest
         self._last_clip_sig = sig
         if len(self._seen_clip_sigs) >= 64:
             self._seen_clip_sigs.clear()
@@ -2320,7 +2386,7 @@ class CapturePage(QWidget):
             clean_block = format_smart_paste_links(pairs)
             raw_backup = (cur + "\n" + txt).strip() if cur else txt
             merged = (cur + "\n" + clean_block).strip() if cur else clean_block
-            self._last_clip = txt
+            self._last_clip = self._clip_digest(txt)
             self._last_clip_sig = tuple(pairs)
             self._seen_clip_sigs.add(self._last_clip_sig)
             self._dismissed_inline_noise_sig = ""
@@ -2329,21 +2395,67 @@ class CapturePage(QWidget):
             return
         self.link_edit.setPlainText((cur + "\n" + txt).strip() if cur else txt)
 
-    def handle_dropped_image(self, image) -> int:
-        if isinstance(image, QImage) and not image.isNull():
-            payloads = decode_qr_image(image)
-        elif isinstance(image, (bytes, bytearray, str)):
-            payloads = decode_qr_image(image)
-        else:
-            payloads = ()
+    def _on_qr_image_decoded(self, wk, res: object, err: object) -> None:
+        from ..qthreads import release
+
+        self._qr_workers.discard(wk)
+        release(wk)
+        if self._shut:
+            return
+        payloads = tuple(res or ()) if not err else ()
         if not payloads:
             self._host.toast_requested.emit("图片中没有可识别的二维码")
-            return 0
+            return
         block = "\n".join(payloads)
         cur = self.link_edit.toPlainText().strip()
         self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
         self._host.toast_requested.emit(f"离线识别到 {len(payloads)} 条二维码链接")
-        return len(payloads)
+
+    def _on_qr_files_decoded(self, wk, image_count: int, res: object, err: object) -> None:
+        from ..qthreads import release
+
+        self._qr_workers.discard(wk)
+        release(wk)
+        if self._shut:
+            return
+        payloads = tuple(res or ()) if not err else ()
+        if payloads:
+            block = "\n".join(payloads)
+            cur = self.link_edit.toPlainText().strip()
+            self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
+            self._host.toast_requested.emit(f"已从 {image_count} 张图片中离线识别 {len(payloads)} 条链接")
+        else:
+            self._host.toast_requested.emit("图片中未识别出有效二维码")
+
+    def handle_dropped_image(self, image) -> int:
+        if self._shut:
+            return 0
+        if isinstance(image, QImage):
+            if image.isNull():
+                self._host.toast_requested.emit("图片中没有可识别的二维码")
+                return 0
+            img_arg: object = image.copy()
+        elif isinstance(image, (bytes, bytearray, str)):
+            img_arg = bytes(image) if isinstance(image, bytearray) else image
+        else:
+            self._host.toast_requested.emit("图片中没有可识别的二维码")
+            return 0
+        from ..qthreads import FnWorker
+
+        def _work(_stop):
+            return decode_qr_image(img_arg)
+
+        wk = FnWorker(_work, abandon=True)
+        self._qr_workers.add(wk)
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, w=wk: self._on_qr_image_decoded(w, res, err),
+            Qt.QueuedConnection,
+        )
+        wk.start()
+        return 0
 
     def handle_dropped_files(self, paths: list[str]) -> None:
         torrents = [p for p in paths if str(p).lower().endswith(".torrent")]
@@ -2358,15 +2470,24 @@ class CapturePage(QWidget):
             n = self._host.import_bulk_files(lists)
             if n:
                 self.open_bulk_batches_requested.emit()
-        if images:
-            payloads = extract_qr_payloads_from_files(images)
-            if payloads:
-                block = "\n".join(payloads)
-                cur = self.link_edit.toPlainText().strip()
-                self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
-                self._host.toast_requested.emit(f"已从 {len(images)} 张图片中离线识别 {len(payloads)} 条链接")
-            else:
-                self._host.toast_requested.emit("图片中未识别出有效二维码")
+        if images and not self._shut:
+            from ..qthreads import FnWorker
+
+            img_paths = list(images)
+
+            def _work(_stop):
+                return extract_qr_payloads_from_files(img_paths)
+
+            wk = FnWorker(_work, abandon=True)
+            self._qr_workers.add(wk)
+            QObject.connect(
+                wk,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda res, err, w=wk, n_imgs=len(img_paths): self._on_qr_files_decoded(w, n_imgs, res, err),
+                Qt.QueuedConnection,
+            )
+            wk.start()
 
     def pick_qr_images(self) -> None:
         ext_pat = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
@@ -2586,8 +2707,25 @@ class CapturePage(QWidget):
         self.recog_frame.show()
         self.recog_collapsible.set_expanded(True)
 
+    def _on_preadmit_dup_scan_done(self, gen: int, wk, res: object, err: object) -> None:
+        from ..qthreads import release
+
+        if self._dup_scan_worker is wk:
+            self._dup_scan_worker = None
+        release(wk)
+        if self._shut or gen != self._dup_scan_gen:
+            return
+        if err:
+            return
+        dup_n = int(res or 0)
+        if dup_n > 0:
+            self.preadmit_badge.set_badge(f"目录同名 ×{dup_n}", "warn")
+            self.preadmit_badge.setToolTip("下载目录内已存在同名文件")
+            self.preadmit_badge.show()
+
     def _refresh_preadmit_health(self, cands: list) -> None:
-        """Offline zero-latency pre-admission health/dedup check against active queue, paused platforms & local dir."""
+        """Pre-admission health/dedup check against active queue, paused platforms & async local dir scan."""
+        self._cancel_dup_scan_worker()
         if not cands:
             self.preadmit_badge.hide()
             return
@@ -2607,36 +2745,59 @@ class CapturePage(QWidget):
 
         in_queue = sum(1 for c in cands if str(getattr(c, "url", "") or "").strip().rstrip("/") in active_urls)
         paused_hits = [PF.label(c.platform) if PF.is_known(c.platform) else c.platform for c in cands if getattr(c, "platform", "") in paused_plats]
-        dup_n = 0
+
+        if paused_hits:
+            self.preadmit_badge.set_badge("平台已暂停", "warn")
+            self.preadmit_badge.setToolTip(f"{paused_hits[0]} 已暂停，可在入队后恢复")
+            self.preadmit_badge.show()
+            return
+        if in_queue:
+            self.preadmit_badge.set_badge(f"队列已有 ×{in_queue}", "accent")
+            self.preadmit_badge.setToolTip("提交时跳过相同链接")
+            self.preadmit_badge.show()
+            return
+
+        self.preadmit_badge.setToolTip("")
+        self.preadmit_badge.hide()
+
+        out_dir = str(getattr(self._host.s, "out_dir", "") or "").strip()
+        if not out_dir or self._shut:
+            return
         try:
             from urllib.parse import unquote as _unquote, urlsplit as _urlsplit
-            from ...core.archive_extract import find_local_duplicates
 
             fnames = [
                 os.path.basename(_unquote(_urlsplit(c.url).path))
                 for c in cands
                 if "." in os.path.basename(_urlsplit(c.url).path)
             ]
-            if fnames and self._host.s.out_dir:
-                dup_n = len(find_local_duplicates(str(self._host.s.out_dir), fnames))
         except Exception:
-            dup_n = 0
+            fnames = []
+        if not fnames:
+            return
 
-        if paused_hits:
-            self.preadmit_badge.set_badge("平台已暂停", "warn")
-            self.preadmit_badge.setToolTip(f"{paused_hits[0]} 已暂停，可在入队后恢复")
-            self.preadmit_badge.show()
-        elif in_queue:
-            self.preadmit_badge.set_badge(f"队列已有 ×{in_queue}", "accent")
-            self.preadmit_badge.setToolTip("提交时跳过相同链接")
-            self.preadmit_badge.show()
-        elif dup_n:
-            self.preadmit_badge.set_badge(f"目录同名 ×{dup_n}", "warn")
-            self.preadmit_badge.setToolTip("下载目录内已存在同名文件")
-            self.preadmit_badge.show()
-        else:
-            self.preadmit_badge.setToolTip("")
-            self.preadmit_badge.hide()
+        from ..qthreads import FnWorker
+
+        self._dup_scan_gen += 1
+        gen = self._dup_scan_gen
+
+        def _scan_dups(stop):
+            if stop():
+                return 0
+            from ...core.archive_extract import find_local_duplicates
+
+            return len(find_local_duplicates(out_dir, fnames))
+
+        wk = FnWorker(_scan_dups, abandon=True)
+        self._dup_scan_worker = wk
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, w=wk: self._on_preadmit_dup_scan_done(g, w, res, err),
+            Qt.QueuedConnection,
+        )
+        wk.start()
 
     def _cancel_batch_probe(self) -> None:
         self._batch_probe_gen += 1
@@ -3005,11 +3166,10 @@ class CapturePage(QWidget):
             self.link_edit.setFocus()
             return
 
-        # Lightweight local duplicate check for direct filename URLs
+        # Non-blocking async local duplicate check for direct filename URLs
         try:
             import os as _os
             from urllib.parse import unquote as _unquote, urlsplit as _urlsplit
-            from ...core.archive_extract import find_local_duplicates
 
             cands = list(info.get("candidates") or ())
             fnames = [
@@ -3017,9 +3177,34 @@ class CapturePage(QWidget):
                 for c in cands
                 if "." in _os.path.basename(_urlsplit(c.url).path)
             ]
-            dups = find_local_duplicates(str(self._host.s.out_dir or ""), fnames) if fnames else []
-            if dups:
-                self._host.toast_requested.emit(f"下载目录已有同名文件「{dups[0].name}」，任务仍已加入")
+            out_dir = str(getattr(self._host.s, "out_dir", "") or "").strip()
+            if fnames and out_dir and not self._shut:
+                from ..qthreads import FnWorker, release
+
+                def _scan_submit_dups(stop, _dir=out_dir, _names=list(fnames)):
+                    if stop():
+                        return []
+                    from ...core.archive_extract import find_local_duplicates
+
+                    return find_local_duplicates(_dir, _names)
+
+                def _on_submit_dups_done(res, err, w):
+                    self._submit_dup_workers.discard(w)
+                    release(w)
+                    if self._shut or err or not res:
+                        return
+                    self._host.toast_requested.emit(f"下载目录已有同名文件「{res[0].name}」，任务仍已加入")
+
+                swk = FnWorker(_scan_submit_dups, abandon=True)
+                self._submit_dup_workers.add(swk)
+                QObject.connect(
+                    swk,
+                    SIGNAL("done(PyObject,PyObject)"),
+                    self,
+                    lambda res, err, w=swk: _on_submit_dups_done(res, err, w),
+                    Qt.QueuedConnection,
+                )
+                swk.start()
         except Exception:
             pass
         if info.get("has_bt") and bt_enabled():

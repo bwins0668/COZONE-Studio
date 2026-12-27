@@ -23,7 +23,7 @@ import time
 import uuid
 
 import shiboken6
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -299,6 +299,9 @@ class MusicDownloadHistoryStore:
         self._records = loaded
         return self.records()
 
+    def save(self) -> None:
+        self._save()
+
     def _save(self) -> None:
         try:
             payload = {
@@ -331,7 +334,7 @@ class MusicDownloadHistoryStore:
         if len(self._records) > self._max_items:
             self._records = self._records[: self._max_items]
         if persist:
-            self._save()
+            self.save()
         return dict(clean)
 
     def remove(self, record_id: str, *, persist: bool = True) -> bool:
@@ -339,7 +342,7 @@ class MusicDownloadHistoryStore:
         self._records = [r for r in self._records if r.get("record_id") != record_id]
         changed = len(self._records) != before
         if changed and persist:
-            self._save()
+            self.save()
         return changed
 
     def clear_completed(self, *, persist: bool = True) -> int:
@@ -347,7 +350,7 @@ class MusicDownloadHistoryStore:
         self._records = [r for r in self._records if r.get("state") != "completed"]
         removed = before - len(self._records)
         if removed > 0 and persist:
-            self._save()
+            self.save()
         return removed
 
     def counts(self) -> dict[str, int]:
@@ -761,10 +764,17 @@ class MusicHubPage(QWidget):
         else:
             self._download_dir = MD.default_music_download_dir(getattr(host_obj, "s", None))
 
-        # Persistent history store (up to 200 items, atomic write)
+        # Persistent history store (up to 200 items, atomic write, coalesced 250ms saves)
         self._history_store = MusicDownloadHistoryStore(self._history_path, max_items=_HISTORY_MAX_ITEMS)
         self._history_expanded: bool = False
         self._history_rows: list[_HistoryRecordRow] = []
+        self._history_rows_dirty: bool = False
+        self._batch_enqueuing: bool = False
+        self._history_save_dirty: bool = False
+        self._history_save_timer = QTimer(self)
+        self._history_save_timer.setSingleShot(True)
+        self._history_save_timer.setInterval(250)
+        self._history_save_timer.timeout.connect(self._flush_history_save)
         self._task_meta: dict[str, dict[str, object]] = {}
 
         # Search state
@@ -773,6 +783,7 @@ class MusicHubPage(QWidget):
         self._last_query: str = ""
         self._all_tracks: list[FreeMusicTrack] = []
         self._source_counts: dict[str, int] = {}
+        self._all_track_rows: dict[str, _AggregateTrackRow] = {}
         self._track_rows: dict[str, _AggregateTrackRow] = {}
         self._track_snapshots: dict[str, MD.DownloadTaskSnapshot] = {}
 
@@ -876,7 +887,7 @@ class MusicHubPage(QWidget):
                     self.quality_combo.setCurrentIndex(i)
                     self.quality_combo.blockSignals(False)
                     break
-        for row in self._track_rows.values():
+        for row in self._all_track_rows.values():
             if shiboken6.isValid(row):
                 row.set_quality(q, is_global_sync=True)
 
@@ -927,7 +938,10 @@ class MusicHubPage(QWidget):
         p = str(platform or "all").strip().lower() or "all"
         self._platform_filter = p
         self._update_filter_pills_checked()
-        self._rebuild_visible_rows()
+        if self._all_track_rows or not self._all_tracks:
+            self._apply_platform_filter_visibility()
+        else:
+            self._rebuild_visible_rows()
 
     def set_organize_by_artist(self, enabled: bool) -> None:
         self._organize_by_artist = bool(enabled)
@@ -960,6 +974,9 @@ class MusicHubPage(QWidget):
     def set_history_panel_expanded(self, expanded: bool) -> None:
         self._history_expanded = bool(expanded)
         if self._history_expanded:
+            if self._history_rows_dirty or (not self._history_rows and self._history_store.counts()["total"] > 0):
+                self._rebuild_history_rows()
+                self._history_rows_dirty = False
             self.queue_dock.show()
             self.history_panel.show()
         else:
@@ -1797,7 +1814,7 @@ class MusicHubPage(QWidget):
         q = MD.normalize_quality(str(self.quality_combo.currentData() or MD.DEFAULT_DOWNLOAD_QUALITY))
         self._quality = q
         self._save_pref("default_quality", q)
-        for row in self._track_rows.values():
+        for row in self._all_track_rows.values():
             if shiboken6.isValid(row):
                 row.set_quality(q, is_global_sync=True)
 
@@ -1959,47 +1976,81 @@ class MusicHubPage(QWidget):
             btn.setChecked(p_key == self._platform_filter)
 
     def _clear_track_rows(self) -> None:
-        for row in self._track_rows.values():
+        for row in self._all_track_rows.values():
             if shiboken6.isValid(row):
                 row.setParent(None)
                 row.deleteLater()
+        self._all_track_rows.clear()
         self._track_rows.clear()
 
+    def _row_matches_filter(self, row: _AggregateTrackRow) -> bool:
+        return self._platform_filter == "all" or str(row.track.source or "").lower() == self._platform_filter
+
+    def _visible_track_rows(self) -> list[_AggregateTrackRow]:
+        return [
+            r
+            for r in self._track_rows.values()
+            if shiboken6.isValid(r) and self._row_matches_filter(r)
+        ]
+
+    def _apply_platform_filter_visibility(self) -> None:
+        self.results_container.setUpdatesEnabled(False)
+        try:
+            visible_map: dict[str, _AggregateTrackRow] = {}
+            for tid, row in self._all_track_rows.items():
+                if not shiboken6.isValid(row):
+                    continue
+                visible = self._row_matches_filter(row)
+                row.setVisible(visible)
+                if visible:
+                    visible_map[tid] = row
+            self._track_rows = visible_map
+            has_rows = bool(visible_map)
+            self.empty_panel.setVisible(not has_rows)
+            self.batch_toolbar.setVisible(has_rows)
+        finally:
+            self.results_container.setUpdatesEnabled(True)
+        self._update_batch_button()
+
     def _rebuild_visible_rows(self) -> None:
-        self._clear_track_rows()
-        if self._platform_filter == "all":
-            shown = list(self._all_tracks)
-        else:
-            shown = [
-                tr for tr in self._all_tracks
-                if str(tr.source or "").lower() == self._platform_filter
-            ]
+        self.results_container.setUpdatesEnabled(False)
+        try:
+            self._clear_track_rows()
+            tracks = list(self._all_tracks)
+            if not tracks:
+                self.empty_panel.setVisible(True)
+                self.batch_toolbar.setVisible(False)
+                self._update_batch_button()
+                return
 
-        has_rows = bool(shown)
-        self.empty_panel.setVisible(not has_rows)
-        self.batch_toolbar.setVisible(has_rows)
-        if not has_rows:
-            self._update_batch_button()
-            return
+            # Insert all track rows once before the trailing stretch; platform filter toggles visibility in-place
+            insert_pos = max(0, self.results_lay.count() - 1)
+            for idx, track in enumerate(tracks):
+                row = _AggregateTrackRow(
+                    idx,
+                    track,
+                    default_quality=self._quality,
+                    parent=self.results_container,
+                )
+                row.download_requested.connect(self._on_row_download_requested)
+                row.cancel_requested.connect(self._on_row_cancel_requested)
+                row.reveal_requested.connect(lambda p: _reveal_file_in_explorer(Path(p)))
+                row.selection_changed.connect(self._update_batch_button)
+                existing_snap = self._track_snapshots.get(track.track_id)
+                if existing_snap is not None:
+                    row.apply_snapshot(existing_snap)
+                visible = self._row_matches_filter(row)
+                row.setVisible(visible)
+                self.results_lay.insertWidget(insert_pos + idx, row)
+                self._all_track_rows[track.track_id] = row
+                if visible:
+                    self._track_rows[track.track_id] = row
 
-        # Insert track rows right before the trailing stretch
-        insert_pos = max(0, self.results_lay.count() - 1)
-        for idx, track in enumerate(shown):
-            row = _AggregateTrackRow(
-                idx,
-                track,
-                default_quality=self._quality,
-                parent=self.results_container,
-            )
-            row.download_requested.connect(self._on_row_download_requested)
-            row.cancel_requested.connect(self._on_row_cancel_requested)
-            row.reveal_requested.connect(lambda p: _reveal_file_in_explorer(Path(p)))
-            row.selection_changed.connect(self._update_batch_button)
-            existing_snap = self._track_snapshots.get(track.track_id)
-            if existing_snap is not None:
-                row.apply_snapshot(existing_snap)
-            self.results_lay.insertWidget(insert_pos + idx, row)
-            self._track_rows[track.track_id] = row
+            has_rows = bool(self._track_rows)
+            self.empty_panel.setVisible(not has_rows)
+            self.batch_toolbar.setVisible(has_rows)
+        finally:
+            self.results_container.setUpdatesEnabled(True)
 
         self._update_batch_button()
 
@@ -2007,12 +2058,12 @@ class MusicHubPage(QWidget):
     def selected_track_ids(self) -> list[str]:
         return [
             r.track_id
-            for r in self._track_rows.values()
-            if shiboken6.isValid(r) and r.check.isChecked()
+            for r in self._visible_track_rows()
+            if r.check.isChecked()
         ]
 
     def _update_batch_button(self) -> None:
-        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        rows = self._visible_track_rows()
         total = len(rows)
         checked = sum(1 for r in rows if r.check.isChecked())
         lossless_n = sum(1 for r in rows if _track_is_lossless(r.track))
@@ -2028,7 +2079,7 @@ class MusicHubPage(QWidget):
         self.invert_select_btn.setEnabled(bool(rows))
 
     def _toggle_select_all(self) -> None:
-        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        rows = self._visible_track_rows()
         if not rows:
             return
         all_checked = all(r.check.isChecked() for r in rows)
@@ -2041,7 +2092,7 @@ class MusicHubPage(QWidget):
     select_all_page = _toggle_select_all
 
     def _select_lossless_only(self) -> None:
-        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        rows = self._visible_track_rows()
         if not rows:
             return
         matched = 0
@@ -2059,7 +2110,7 @@ class MusicHubPage(QWidget):
     select_lossless_only = _select_lossless_only
 
     def _invert_selection(self) -> None:
-        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        rows = self._visible_track_rows()
         if not rows:
             return
         for r in rows:
@@ -2152,6 +2203,16 @@ class MusicHubPage(QWidget):
             return None
 
         if task_id:
+            norm_q = MD.normalize_quality(quality)
+            existing_snap = self._track_snapshots.get(track.track_id)
+            if existing_snap is None or existing_snap.task_id != task_id:
+                self._track_snapshots[track.track_id] = MD.DownloadTaskSnapshot(
+                    task_id=task_id,
+                    track=track,
+                    requested_quality=norm_q,
+                    state="queued",
+                    stage_text="排队中…",
+                )
             meta = {
                 "dest_dir": str(target_dir),
                 "naming_template": tpl,
@@ -2163,7 +2224,7 @@ class MusicHubPage(QWidget):
             self._record_history_entry(
                 record_id=task_id,
                 track=track,
-                requested_quality=MD.normalize_quality(quality),
+                requested_quality=norm_q,
                 state="pending",
                 stage_text="排队中…",
                 meta=meta,
@@ -2180,16 +2241,25 @@ class MusicHubPage(QWidget):
         self._queue.cancel_task(task_id)
 
     def _download_selected_tracks(self) -> None:
-        rows = [r for r in self._track_rows.values() if shiboken6.isValid(r)]
+        rows = self._visible_track_rows()
         picked = [r for r in rows if r.check.isChecked()]
         if not picked:
             picked = rows
         if not picked:
             return
         count = 0
-        for row in picked:
-            if self._enqueue_track(row.track, row.selected_quality(), track_number=row.row_index + 1):
-                count += 1
+        prev_batch = self._batch_enqueuing
+        self._batch_enqueuing = True
+        try:
+            for row in picked:
+                if self._enqueue_track(row.track, row.selected_quality(), track_number=row.row_index + 1):
+                    count += 1
+        finally:
+            self._batch_enqueuing = prev_batch
+        if not self._batch_enqueuing:
+            if self._history_save_dirty and not self._closed and not self._history_save_timer.isActive():
+                self._history_save_timer.start()
+            self._refresh_history_ui()
         if count > 0:
             self._toast(f"已将 {count} 首加入并发下载队列（最多 {self._queue.max_workers} 路并发）")
 
@@ -2200,7 +2270,8 @@ class MusicHubPage(QWidget):
         track = _track_from_history_record(rec)
         dest_str = str(rec.get("dest_dir") or "").strip()
         dest_path = Path(dest_str) if (dest_str and Path(dest_str).parent.exists()) else self._download_dir
-        self._history_store.remove(record_id, persist=True)
+        self._history_store.remove(record_id, persist=False)
+        self._schedule_history_save()
         task_id = self._enqueue_track(
             track,
             str(rec.get("requested_quality") or self._quality),
@@ -2210,34 +2281,44 @@ class MusicHubPage(QWidget):
             embed_lyrics=bool(rec.get("embed_lyrics", self._embed_lyrics)),
             organize_by_artist=bool(rec.get("organize_by_artist", self._organize_by_artist)),
         )
-        self._refresh_history_ui()
+        if not self._batch_enqueuing:
+            self._refresh_history_ui()
         return bool(task_id)
 
     def _retry_all_failed(self) -> int:
-        # 1. Retry failed tasks currently tracked by the live queue
-        live_requeued = self._queue.retry_failed()
-        retried_track_ids: set[str] = set()
-        for tid in live_requeued:
-            snap = next((s for s in self._track_snapshots.values() if s.task_id == tid), None)
-            if snap is not None:
-                retried_track_ids.add(snap.track.track_id)
+        prev_batch = self._batch_enqueuing
+        self._batch_enqueuing = True
+        try:
+            # 1. Retry failed tasks currently tracked by the live queue
+            live_requeued = self._queue.retry_failed()
+            retried_track_ids: set[str] = set()
+            for tid in live_requeued:
+                snap = next((s for s in self._track_snapshots.values() if s.task_id == tid), None)
+                if snap is not None:
+                    retried_track_ids.add(snap.track.track_id)
 
-        # 2. Retry any persisted failed records (e.g. surviving restart)
-        persisted_failed = [r for r in self._history_store.records() if r.get("state") == "failed"]
-        extra_count = 0
-        for rec in persisted_failed:
-            rid = str(rec.get("record_id") or "")
-            tid = str(rec.get("track_id") or "")
-            if tid and (tid in retried_track_ids or self._queue.active_task_for_track(tid) is not None):
-                self._history_store.remove(rid, persist=False)
-                continue
-            if self._retry_history_record(rid):
-                extra_count += 1
-                if tid:
-                    retried_track_ids.add(tid)
+            # 2. Retry any persisted failed records (e.g. surviving restart)
+            persisted_failed = [r for r in self._history_store.records() if r.get("state") == "failed"]
+            extra_count = 0
+            for rec in persisted_failed:
+                rid = str(rec.get("record_id") or "")
+                tid = str(rec.get("track_id") or "")
+                if tid and (tid in retried_track_ids or self._queue.active_task_for_track(tid) is not None):
+                    self._history_store.remove(rid, persist=False)
+                    self._schedule_history_save()
+                    continue
+                if self._retry_history_record(rid):
+                    extra_count += 1
+                    if tid:
+                        retried_track_ids.add(tid)
+        finally:
+            self._batch_enqueuing = prev_batch
 
         total = len(live_requeued) + extra_count
-        self._refresh_history_ui()
+        if not self._batch_enqueuing:
+            if self._history_save_dirty and not self._closed and not self._history_save_timer.isActive():
+                self._history_save_timer.start()
+            self._refresh_history_ui()
         if total > 0:
             self._toast(f"已重新加入 {total} 首失败任务")
         return total
@@ -2245,7 +2326,9 @@ class MusicHubPage(QWidget):
     retry_failed_downloads = _retry_all_failed
 
     def _clear_completed_history(self) -> int:
-        removed = self._history_store.clear_completed(persist=True)
+        removed = self._history_store.clear_completed(persist=False)
+        if removed > 0:
+            self._schedule_history_save()
         s = self._queue.summary()
         if s.active == 0 and s.queued == 0 and s.failed == 0:
             self._queue.clear_finished()
@@ -2288,6 +2371,21 @@ class MusicHubPage(QWidget):
         self._sync_history_toggle_buttons()
 
     # ------------------------------------------------------------------ History persistence & UI sync
+    def _schedule_history_save(self) -> None:
+        self._history_save_dirty = True
+        if self._batch_enqueuing or self._closed:
+            return
+        if not self._history_save_timer.isActive():
+            self._history_save_timer.start()
+
+    def _flush_history_save(self) -> None:
+        if hasattr(self, "_history_save_timer") and self._history_save_timer.isActive():
+            self._history_save_timer.stop()
+        if not self._history_save_dirty:
+            return
+        self._history_save_dirty = False
+        self._history_store.save()
+
     def _record_history_entry(
         self,
         *,
@@ -2343,9 +2441,13 @@ class MusicHubPage(QWidget):
                 "total_bytes": total_bytes,
                 "updated_at": time.time(),
             },
-            persist=True,
+            persist=False,
         )
-        self._refresh_history_ui()
+        self._schedule_history_save()
+        if not self._batch_enqueuing:
+            self._refresh_history_ui()
+        else:
+            self._history_rows_dirty = True
 
     def _sync_history_toggle_buttons(self) -> None:
         counts = self._history_store.counts()
@@ -2362,40 +2464,51 @@ class MusicHubPage(QWidget):
             self.queue_toggle_btn.blockSignals(False)
 
     def _rebuild_history_rows(self) -> None:
-        for row in self._history_rows:
-            if shiboken6.isValid(row):
-                row.setParent(None)
-                row.deleteLater()
-        self._history_rows.clear()
+        self.history_container.setUpdatesEnabled(False)
+        try:
+            for row in self._history_rows:
+                if shiboken6.isValid(row):
+                    row.setParent(None)
+                    row.deleteLater()
+            self._history_rows.clear()
 
-        records = self._history_store.records()
-        self.history_empty_lbl.setVisible(not records)
-        if not records:
-            self.history_cap_lbl.hide()
-            return
+            records = self._history_store.records()
+            self.history_empty_lbl.setVisible(not records)
+            if not records:
+                self.history_cap_lbl.hide()
+                return
 
-        shown = records[:_HISTORY_VISIBLE_LIMIT]
-        insert_pos = max(0, self.history_lay.count() - 1)
-        for idx, rec in enumerate(shown):
-            tid = str(rec.get("track_id") or "")
-            is_active = bool(tid and self._queue.active_task_for_track(tid) is not None)
-            row = _HistoryRecordRow(rec, is_active=is_active, parent=self.history_container)
-            row.retry_requested.connect(self._retry_history_record)
-            row.locate_requested.connect(lambda p: _reveal_file_in_explorer(Path(p)))
-            self.history_lay.insertWidget(insert_pos + idx, row)
-            self._history_rows.append(row)
+            shown = records[:_HISTORY_VISIBLE_LIMIT]
+            insert_pos = max(0, self.history_lay.count() - 1)
+            for idx, rec in enumerate(shown):
+                tid = str(rec.get("track_id") or "")
+                is_active = bool(tid and self._queue.active_task_for_track(tid) is not None)
+                row = _HistoryRecordRow(rec, is_active=is_active, parent=self.history_container)
+                row.retry_requested.connect(self._retry_history_record)
+                row.locate_requested.connect(lambda p: _reveal_file_in_explorer(Path(p)))
+                self.history_lay.insertWidget(insert_pos + idx, row)
+                self._history_rows.append(row)
 
-        if len(records) > _HISTORY_VISIBLE_LIMIT:
-            self.history_cap_lbl.setText(f"展示最近 {_HISTORY_VISIBLE_LIMIT} 条（共保留 {len(records)} 条）")
-            self.history_cap_lbl.show()
-        else:
-            self.history_cap_lbl.hide()
+            if len(records) > _HISTORY_VISIBLE_LIMIT:
+                self.history_cap_lbl.setText(f"展示最近 {_HISTORY_VISIBLE_LIMIT} 条（共保留 {len(records)} 条）")
+                self.history_cap_lbl.show()
+            else:
+                self.history_cap_lbl.hide()
+        finally:
+            self.history_container.setUpdatesEnabled(True)
 
     def _refresh_history_ui(self) -> None:
         if self._closed or not shiboken6.isValid(self):
             return
+        if self._batch_enqueuing:
+            self._history_rows_dirty = True
+            return
         self._sync_history_toggle_buttons()
-        self._rebuild_history_rows()
+        if self._history_expanded:
+            self._rebuild_history_rows()
+            self._history_rows_dirty = False
+        else:
+            self._history_rows_dirty = True
         self._refresh_queue_dock_state()
 
     def _refresh_queue_dock_state(self) -> None:
@@ -2505,7 +2618,7 @@ class MusicHubPage(QWidget):
             return
         prev_state = prev.state if (prev is not None and prev.task_id == snap_obj.task_id) else ""
         self._track_snapshots[snap_obj.track.track_id] = snap_obj
-        row = self._track_rows.get(snap_obj.track.track_id)
+        row = self._all_track_rows.get(snap_obj.track.track_id) or self._track_rows.get(snap_obj.track.track_id)
         if row is not None and shiboken6.isValid(row):
             row.apply_snapshot(snap_obj)
 
@@ -2523,12 +2636,52 @@ class MusicHubPage(QWidget):
 
     def _on_summary_update(self, summary_obj: object) -> None:
         del summary_obj
-        if self._closed or not shiboken6.isValid(self):
+        if self._closed or self._batch_enqueuing or not shiboken6.isValid(self):
             return
         self._refresh_queue_dock_state()
 
+    def _sync_terminal_queue_snapshots_to_history(self) -> None:
+        lock = getattr(self._queue, "_lock", None)
+        records = getattr(self._queue, "_records", None)
+        snap_fn = getattr(self._queue, "_snapshot", None)
+        if lock is None or not isinstance(records, dict) or not callable(snap_fn):
+            return
+        with lock:
+            snaps = [
+                snap_fn(rec)
+                for rec in records.values()
+                if rec.state in ("done", "skipped", "failed", "cancelled")
+            ]
+        if not snaps:
+            return
+        prev_batch = self._batch_enqueuing
+        self._batch_enqueuing = True
+        try:
+            for snap in snaps:
+                prev = self._track_snapshots.get(snap.track.track_id)
+                if prev is not None and prev.task_id == snap.task_id and prev.state == snap.state:
+                    continue
+                self._track_snapshots[snap.track.track_id] = snap
+                self._record_history_entry(
+                    record_id=snap.task_id,
+                    track=snap.track,
+                    requested_quality=snap.requested_quality,
+                    state=snap.state,
+                    stage_text=snap.stage_text,
+                    result=snap.result,
+                )
+        finally:
+            self._batch_enqueuing = prev_batch
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._sync_terminal_queue_snapshots_to_history()
+        self._flush_history_save()
+        super().closeEvent(event)
+
     def shutdown(self) -> None:
+        self._sync_terminal_queue_snapshots_to_history()
         self._closed = True
+        self._flush_history_save()
         self._cancel_search()
         self._queue.shutdown()
         unbind = getattr(self, "_unbind_theme", None)

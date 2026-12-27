@@ -1491,7 +1491,7 @@ def _stream_url_to_file(
         final_dest = resolve_final_path(content_type, magic_head) if callable(resolve_final_path) else dest_path
         final_dest.parent.mkdir(parents=True, exist_ok=True)
         _emit_progress(on_progress, written, total or written, speed_bps)
-        os.replace(part_path, final_dest)
+        _replace_with_retry(part_path, final_dest)
         return written, content_type, magic_head
     except BaseException:
         try:
@@ -1506,6 +1506,35 @@ def _stream_url_to_file(
                 sess.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Atomic File Replace with Bounded Retry for Transient Windows AV/Indexer Locks
+# ---------------------------------------------------------------------------
+_REPLACE_RETRY_DELAYS_S: tuple[float, ...] = (0.005, 0.01, 0.02, 0.04, 0.08, 0.16)
+_TRANSIENT_WINERRORS: frozenset[int] = frozenset({5, 32, 33})
+
+
+def _is_transient_replace_error(exc: OSError) -> bool:
+    winerr = getattr(exc, "winerror", None)
+    if winerr is not None:
+        return winerr in _TRANSIENT_WINERRORS
+    if isinstance(exc, PermissionError):
+        return exc.errno in (None, errno.EACCES)
+    return exc.errno == errno.EACCES
+
+
+def _replace_with_retry(src: Path | str, dst: Path | str) -> None:
+    """Atomically replace *dst* with *src*, retrying transient Windows Defender/Indexer file locks."""
+    for delay_s in _REPLACE_RETRY_DELAYS_S:
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _is_transient_replace_error(exc):
+                raise
+            time.sleep(delay_s)
+    os.replace(src, dst)
 
 
 # ---------------------------------------------------------------------------
@@ -1751,7 +1780,7 @@ def _tag_flac_file(
             _fsync_best_effort(dst.fileno())
 
         if tmp_path.stat().st_size == expected_total:
-            os.replace(tmp_path, file_path)
+            _replace_with_retry(tmp_path, file_path)
             tmp_path = None
             return True
     except OSError as exc:
@@ -1973,7 +2002,7 @@ def _tag_mp3_file(
             _fsync_best_effort(dst.fileno())
 
         if tmp_path.stat().st_size == expected_total:
-            os.replace(tmp_path, file_path)
+            _replace_with_retry(tmp_path, file_path)
             tmp_path = None
             return True
     except OSError as exc:
@@ -2041,7 +2070,7 @@ def write_lrc_sidecar(
             fh.write(payload)
             fh.flush()
             _fsync_best_effort(fh.fileno())
-        os.replace(tmp_path, lrc_path)
+        _replace_with_retry(tmp_path, lrc_path)
         committed = True
         return lrc_path
     finally:
@@ -2949,6 +2978,12 @@ def download_aggregated_track(
 # ---------------------------------------------------------------------------
 # Concurrent Aggregate Download Queue (Non-blocking, Per-Task Cancel & Retry)
 # ---------------------------------------------------------------------------
+MAX_FINISHED_QUEUE_RECORDS = 500
+_PROGRESS_THROTTLE_S = 0.25
+_SUMMARY_THROTTLE_S = 0.25
+_TERMINAL_QUEUE_STATES: frozenset[str] = frozenset({"done", "skipped", "failed", "cancelled"})
+
+
 @dataclass
 class _QueueRecord:
     task_id: str
@@ -2974,6 +3009,9 @@ class _QueueRecord:
     stage_text: str = "排队中…"
     result: MusicDownloadResult | None = None
     future: Future | None = None
+    last_emit_ts: float = 0.0
+    last_emit_pct: int = -1
+    finished_ts: float = 0.0
 
 
 class AggregateDownloadQueue:
@@ -3001,6 +3039,10 @@ class AggregateDownloadQueue:
         self._records: dict[str, _QueueRecord] = {}
         self._sessions: dict[str, requests.Session] = {}
         self._closed = False
+        self._summary_dirty: bool = True
+        self._cached_summary: QueueSummary | None = None
+        self._cached_summary_ts: float = 0.0
+        self._last_summary_emit_ts: float = 0.0
         self._pool = ThreadPoolExecutor(
             max_workers=self._max_workers,
             thread_name_prefix="cozone-music-dl",
@@ -3032,8 +3074,30 @@ class AggregateDownloadQueue:
             result=rec.result,
         )
 
-    def summary(self) -> QueueSummary:
+    def _prune_finished_records_locked(self) -> int:
+        finished_ids = [
+            tid for tid, rec in self._records.items()
+            if rec.state in _TERMINAL_QUEUE_STATES
+        ]
+        excess = len(finished_ids) - MAX_FINISHED_QUEUE_RECORDS
+        if excess <= 0:
+            return 0
+        finished_ids.sort(key=lambda tid: self._records[tid].finished_ts)
+        for tid in finished_ids[:excess]:
+            self._records.pop(tid, None)
+        self._summary_dirty = True
+        return excess
+
+    def summary(self, *, force: bool = False) -> QueueSummary:
+        now = time.monotonic()
         with self._lock:
+            if (
+                not force
+                and not self._summary_dirty
+                and self._cached_summary is not None
+                and (now - self._cached_summary_ts) < _SUMMARY_THROTTLE_S
+            ):
+                return self._cached_summary
             active = queued = done = skipped = failed = cancelled = 0
             total_speed = 0.0
             bytes_done = 0
@@ -3058,7 +3122,7 @@ class AggregateDownloadQueue:
                     failed += 1
                 elif st == "cancelled":
                     cancelled += 1
-            return QueueSummary(
+            snap = QueueSummary(
                 active=active,
                 queued=queued,
                 done=done,
@@ -3069,18 +3133,32 @@ class AggregateDownloadQueue:
                 total_bytes_done=bytes_done,
                 total_bytes_known=bytes_known,
             )
+            self._cached_summary = snap
+            self._cached_summary_ts = now
+            self._summary_dirty = False
+            return snap
 
-    def _emit(self, snap: DownloadTaskSnapshot) -> None:
+    def _emit(self, snap: DownloadTaskSnapshot, *, force_summary: bool = True) -> None:
         if callable(self._on_task_update):
             try:
                 self._on_task_update(snap)
             except Exception:  # noqa: BLE001
                 pass
         if callable(self._on_summary_update):
-            try:
-                self._on_summary_update(self.summary())
-            except Exception:  # noqa: BLE001
-                pass
+            now = time.monotonic()
+            should_emit = force_summary
+            if not should_emit:
+                with self._lock:
+                    if (now - self._last_summary_emit_ts) >= _SUMMARY_THROTTLE_S:
+                        should_emit = True
+            if should_emit:
+                summary_snap = self.summary(force=force_summary)
+                with self._lock:
+                    self._last_summary_emit_ts = now
+                try:
+                    self._on_summary_update(summary_snap)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def active_task_for_track(self, track_id: str) -> DownloadTaskSnapshot | None:
         with self._lock:
@@ -3140,10 +3218,12 @@ class AggregateDownloadQueue:
                 fetch_lyrics=bool(fetch_lyrics),
             )
             self._records[task_id] = rec
+            self._prune_finished_records_locked()
+            self._summary_dirty = True
             rec.future = self._pool.submit(self._run_task, rec)
             snap = self._snapshot(rec)
 
-        self._emit(snap)
+        self._emit(snap, force_summary=True)
         return task_id
 
     def _run_task(self, rec: _QueueRecord) -> None:
@@ -3152,15 +3232,19 @@ class AggregateDownloadQueue:
                 rec.state = "cancelled"
                 rec.speed_bps = 0.0
                 rec.stage_text = "已取消"
+                rec.finished_ts = time.monotonic()
+                self._summary_dirty = True
+                self._prune_finished_records_locked()
                 snap = self._snapshot(rec)
-            self._emit(snap)
+            self._emit(snap, force_summary=True)
             return
 
         with self._lock:
             rec.state = "resolving"
             rec.stage_text = f"解析 {quality_short_badge(rec.requested_quality)}…"
+            self._summary_dirty = True
             snap = self._snapshot(rec)
-        self._emit(snap)
+        self._emit(snap, force_summary=True)
 
         proxy = None
         if callable(self._proxy_getter):
@@ -3186,13 +3270,18 @@ class AggregateDownloadQueue:
                 else:
                     rec.state = "resolving"
                 rec.stage_text = msg
+                self._summary_dirty = True
                 s = self._snapshot(rec)
-            self._emit(s)
+            self._emit(s, force_summary=True)
 
         def _on_progress(done_b: int, total_b: int, speed_bps: float = 0.0) -> None:
+            snap_to_emit: DownloadTaskSnapshot | None = None
+            is_transition = False
+            now = time.monotonic()
             with self._lock:
                 if rec.stop_event.is_set():
                     return
+                prev_state = rec.state
                 rec.state = "downloading"
                 rec.downloaded_bytes = max(0, int(done_b))
                 rec.total_bytes = max(0, int(total_b))
@@ -3202,9 +3291,19 @@ class AggregateDownloadQueue:
                     spd = f" · {format_speed(rec.speed_bps)}" if rec.speed_bps > 0 else ""
                     rec.stage_text = f"下载中 {pct}%{spd}"
                 else:
+                    pct = -1
                     rec.stage_text = f"已下载 {format_bytes(rec.downloaded_bytes)}"
-                s = self._snapshot(rec)
-            self._emit(s)
+                is_transition = prev_state != "downloading"
+                if is_transition:
+                    self._summary_dirty = True
+                pct_changed = pct >= 0 and pct != rec.last_emit_pct
+                elapsed = now - rec.last_emit_ts
+                if is_transition or pct_changed or elapsed >= _PROGRESS_THROTTLE_S:
+                    rec.last_emit_ts = now
+                    rec.last_emit_pct = pct
+                    snap_to_emit = self._snapshot(rec)
+            if snap_to_emit is not None:
+                self._emit(snap_to_emit, force_summary=is_transition)
 
         res = download_aggregated_track(
             rec.track,
@@ -3252,8 +3351,11 @@ class AggregateDownloadQueue:
             else:
                 rec.state = "failed"
                 rec.stage_text = res.error or "下载失败"
+            rec.finished_ts = time.monotonic()
+            self._summary_dirty = True
+            self._prune_finished_records_locked()
             snap = self._snapshot(rec)
-        self._emit(snap)
+        self._emit(snap, force_summary=True)
 
     def cancel_task(self, task_id: str) -> bool:
         with self._lock:
@@ -3267,16 +3369,20 @@ class AggregateDownloadQueue:
                 rec.state = "cancelled"
                 rec.speed_bps = 0.0
                 rec.stage_text = "已取消"
+                rec.finished_ts = time.monotonic()
+                self._summary_dirty = True
+                self._prune_finished_records_locked()
                 snap = self._snapshot(rec)
             else:
                 rec.stage_text = "正在取消…"
                 snap = self._snapshot(rec)
-        self._emit(snap)
+        self._emit(snap, force_summary=True)
         return True
 
     def cancel_all(self) -> int:
         cancelled_snaps: list[DownloadTaskSnapshot] = []
         with self._lock:
+            now = time.monotonic()
             for rec in self._records.values():
                 if rec.state in ("queued", "resolving", "downloading", "tagging"):
                     rec.stop_event.set()
@@ -3286,11 +3392,15 @@ class AggregateDownloadQueue:
                         rec.state = "cancelled"
                         rec.speed_bps = 0.0
                         rec.stage_text = "已取消"
+                        rec.finished_ts = now
+                        self._summary_dirty = True
                     else:
                         rec.stage_text = "正在取消…"
                     cancelled_snaps.append(self._snapshot(rec))
+            if cancelled_snaps:
+                self._prune_finished_records_locked()
         for snap in cancelled_snaps:
-            self._emit(snap)
+            self._emit(snap, force_summary=True)
         return len(cancelled_snaps)
 
     def retry_task(self, task_id: str, *, quality: str | None = None, dest_dir: Path | None = None) -> str | None:
@@ -3314,6 +3424,7 @@ class AggregateDownloadQueue:
             fetch_lrc = rec.fetch_lyrics
             if rec.state in ("failed", "cancelled"):
                 self._records.pop(task_id, None)
+                self._summary_dirty = True
         return self.enqueue(
             track,
             dest_dir=d,
@@ -3349,9 +3460,10 @@ class AggregateDownloadQueue:
                 k for k, rec in self._records.items() if rec.state in ("done", "skipped", "failed", "cancelled")
             ]:
                 self._records.pop(tid, None)
+            self._summary_dirty = True
         if callable(self._on_summary_update):
             try:
-                self._on_summary_update(self.summary())
+                self._on_summary_update(self.summary(force=True))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -3384,6 +3496,7 @@ __all__ = [
     "DownloadTaskSnapshot",
     "FULL_TRACK_MIN_EXPECTED_DURATION_S",
     "MAX_CONCURRENT_DOWNLOADS",
+    "MAX_FINISHED_QUEUE_RECORDS",
     "MUSIC_DOWNLOAD_SOURCES",
     "MUSIC_NAMING_TEMPLATES",
     "MUSIC_QUALITY_TIERS",
