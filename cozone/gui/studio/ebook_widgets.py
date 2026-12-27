@@ -50,6 +50,11 @@ from .qt_utils import wcag_contrast, wcag_rel_luminance
 from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
 
+try:
+    from .widgets import ClickJumpSlider, install_click_jump_behavior
+except ImportError:  # Wave-1 standalone fallback before widgets.ClickJumpSlider merges
+    from .player_tools import ClickJumpSlider, install_click_jump_behavior
+
 _log = logging.getLogger("cozone.ebook_widgets")
 
 # Editorial hardcover jacket palettes: (top_rgb, bottom_rgb, rule_rgb, title_rgb, author_rgb)
@@ -1629,10 +1634,54 @@ class EbookCatalogCard(QFrame):
         p.end()
 
 
+def ebook_slider_stylesheet() -> str:
+    """Return 4-theme dynamic stylesheet for ebook click-to-jump horizontal sliders (zero hardcoded hex)."""
+    t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+    handle_bg = _best_contrast_fg(t["accent"], t)
+    return (
+        f"QSlider#ebookProgressSlider {{ background: transparent; }}"
+        f"QSlider#ebookProgressSlider::groove:horizontal {{"
+        f"  height: 4px; background: {t['track']}; border-radius: 2px;"
+        f"}}"
+        f"QSlider#ebookProgressSlider::sub-page:horizontal {{"
+        f"  height: 4px; background: {t['accent']}; border-radius: 2px;"
+        f"}}"
+        f"QSlider#ebookProgressSlider::handle:horizontal {{"
+        f"  width: 12px; height: 12px; margin: -4px 0; border-radius: 6px;"
+        f"  background: {handle_bg}; border: 2px solid {t['accent']};"
+        f"}}"
+    )
+
+
+class EbookProgressSlider(ClickJumpSlider):
+    """4-theme click-to-jump + wheel fine-step horizontal progress/page slider for ebook views."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Horizontal, parent)
+        self.setObjectName("ebookProgressSlider")
+        self.setFixedHeight(22)
+        self.setSingleStep(1)
+        self.setPageStep(10)
+        self.setToolTip("拖动或点击跳转阅读进度")
+        self.setAccessibleName("阅读进度滑块")
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if not shiboken6.isValid(self):
+            return
+        self.setStyleSheet(ebook_slider_stylesheet())
+        self.update()
+
+
 __all__ = [
     "AsyncCoverPool",
+    "ClickJumpSlider",
     "EbookCatalogCard",
     "EbookCoverWidget",
+    "EbookProgressSlider",
+    "ebook_slider_stylesheet",
+    "install_click_jump_behavior",
     "is_qt_valid",
     "normalize_book_card_dict",
     "retire_child_widget",

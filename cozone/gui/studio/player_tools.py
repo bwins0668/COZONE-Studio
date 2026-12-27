@@ -24,13 +24,35 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSpinBox, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QStyle,
+    QStyleOptionSlider,
+    QWidget,
+)
 
 from ...core.db_diag import log_step
 from .theme import studio_theme
 from .widgets import _bind_theme_changed
+
+try:
+    from .widgets import ClickJumpSlider as _WidgetsClickJumpSlider
+except ImportError:  # Wave-1 standalone fallback before widgets.ClickJumpSlider merges
+    _WidgetsClickJumpSlider = None
+
+try:
+    from .widgets import install_click_jump_behavior as _widgets_install_click_jump
+except ImportError:
+    _widgets_install_click_jump = None
 
 _log = logging.getLogger("cozone.player_tools")
 
@@ -1542,13 +1564,249 @@ class IntroOutroMemory(QObject):
         self._timings.clear()
 
 
-# -------------------------------------------------------------------------------- unified v1.4.0 key hints
+# ------------------------------------------------------------------ click-to-jump + wheel fine-step slider fallback
+def _slider_value_for_point(slider: QSlider, pos_x: float, pos_y: float) -> int:
+    """Map a local widget point directly to a slider value using QStyle groove/handle geometry."""
+    opt = QStyleOptionSlider()
+    slider.initStyleOption(opt)
+    style = slider.style()
+    groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, slider)
+    handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, slider)
+    if slider.orientation() == Qt.Vertical:
+        if groove.height() <= 0:
+            groove = slider.rect()
+        handle_h = max(0, min(handle.height(), max(0, groove.height() - 1)))
+        span_min = groove.y() + handle_h // 2
+        span_len = max(1, groove.height() - handle_h)
+        pos = max(0, min(span_len, int(round(pos_y)) - span_min))
+        return QStyle.sliderValueFromPosition(
+            slider.minimum(), slider.maximum(), pos, span_len, not opt.upsideDown
+        )
+    if groove.width() <= 0:
+        groove = slider.rect()
+    handle_w = max(0, min(handle.width(), max(0, groove.width() - 1)))
+    span_min = groove.x() + handle_w // 2
+    span_len = max(1, groove.width() - handle_w)
+    pos = max(0, min(span_len, int(round(pos_x)) - span_min))
+    return QStyle.sliderValueFromPosition(
+        slider.minimum(), slider.maximum(), pos, span_len, opt.upsideDown
+    )
+
+
+def _apply_slider_wheel_step(slider: QSlider, event, wheel_step: int | None = None) -> bool:
+    """Apply fine-step mouse wheel adjustment to ``slider``, honoring singleStep and invertedControls."""
+    if not slider.isEnabled() or slider.maximum() <= slider.minimum():
+        return False
+    angle = event.angleDelta()
+    delta = angle.y() if angle.y() != 0 else angle.x()
+    if delta != 0:
+        notches = delta / 120.0
+        steps = int(notches) if abs(notches) >= 1.0 else (1 if delta > 0 else -1)
+    else:
+        pixel = event.pixelDelta()
+        pdelta = pixel.y() if pixel.y() != 0 else pixel.x()
+        if pdelta == 0:
+            return False
+        steps = 1 if pdelta > 0 else -1
+    step_unit = int(wheel_step) if (wheel_step is not None and int(wheel_step) > 0) else max(1, int(slider.singleStep()))
+    if slider.invertedControls():
+        steps = -steps
+    target = max(slider.minimum(), min(slider.maximum(), slider.value() + steps * step_unit))
+    slider.setValue(target)
+    event.accept()
+    return True
+
+
+class _LocalClickJumpSlider(QSlider):
+    """Click-to-jump + smooth drag + wheel fine-step QSlider (Wave-1 fallback for widgets.ClickJumpSlider)."""
+
+    jump_committed = Signal(int)
+
+    def __init__(
+        self,
+        orientation: Qt.Orientation | QWidget | None = Qt.Horizontal,
+        parent: QWidget | None = None,
+        *,
+        wheel_step: int | None = None,
+    ) -> None:
+        if isinstance(orientation, QWidget) and parent is None:
+            parent = orientation
+            orientation = Qt.Horizontal
+        elif orientation is None:
+            orientation = Qt.Horizontal
+        super().__init__(orientation, parent)
+        self._wheel_step: int = int(wheel_step) if (wheel_step is not None and int(wheel_step) > 0) else 0
+        self._press_dragging: bool = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_wheel_step(self, step: int | None) -> None:
+        self._wheel_step = int(step) if (step is not None and int(step) > 0) else 0
+
+    def wheel_step(self) -> int:
+        return self._wheel_step if self._wheel_step > 0 else max(1, int(self.singleStep()))
+
+    def value_for_point(self, x: float, y: float = 0.0) -> int:
+        return _slider_value_for_point(self, x, y)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.isEnabled() and self.maximum() > self.minimum():
+            pt = event.position() if hasattr(event, "position") else event.pos()
+            val = _slider_value_for_point(self, float(pt.x()), float(pt.y()))
+            self._press_dragging = True
+            self.setSliderDown(True)
+            self.setSliderPosition(val)
+            if self.hasTracking() and self.value() != val:
+                self.setValue(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._press_dragging
+            and (event.buttons() & Qt.LeftButton)
+            and self.isEnabled()
+            and self.maximum() > self.minimum()
+        ):
+            pt = event.position() if hasattr(event, "position") else event.pos()
+            val = _slider_value_for_point(self, float(pt.x()), float(pt.y()))
+            self.setSliderPosition(val)
+            if self.hasTracking() and self.value() != val:
+                self.setValue(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_dragging:
+            self._press_dragging = False
+            pt = event.position() if hasattr(event, "position") else event.pos()
+            val = _slider_value_for_point(self, float(pt.x()), float(pt.y()))
+            self.setSliderPosition(val)
+            if self.value() != val:
+                self.setValue(val)
+            self.setSliderDown(False)
+            self.jump_committed.emit(val)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if _apply_slider_wheel_step(self, event, self._wheel_step or None):
+            self.jump_committed.emit(self.value())
+            return
+        super().wheelEvent(event)
+
+
+class _ClickJumpEventFilter(QObject):
+    """Idempotent event filter adding click-to-jump + drag + wheel fine-step to any existing QSlider."""
+
+    def __init__(self, slider: QSlider, *, wheel_step: int | None = None) -> None:
+        super().__init__(slider)
+        self._slider = slider
+        self._wheel_step = int(wheel_step) if (wheel_step is not None and int(wheel_step) > 0) else 0
+        self._dragging = False
+
+    def set_wheel_step(self, step: int | None) -> None:
+        self._wheel_step = int(step) if (step is not None and int(step) > 0) else 0
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        slider = self._slider
+        if obj is not slider or not _qt_valid(slider) or event is None:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.LeftButton and slider.isEnabled() and slider.maximum() > slider.minimum():
+                pt = event.position() if hasattr(event, "position") else event.pos()
+                val = _slider_value_for_point(slider, float(pt.x()), float(pt.y()))
+                self._dragging = True
+                slider.setSliderDown(True)
+                slider.setSliderPosition(val)
+                if slider.hasTracking() and slider.value() != val:
+                    slider.setValue(val)
+                event.accept()
+                return True
+        elif etype == QEvent.Type.MouseMove:
+            if (
+                self._dragging
+                and (event.buttons() & Qt.LeftButton)
+                and slider.isEnabled()
+                and slider.maximum() > slider.minimum()
+            ):
+                pt = event.position() if hasattr(event, "position") else event.pos()
+                val = _slider_value_for_point(slider, float(pt.x()), float(pt.y()))
+                slider.setSliderPosition(val)
+                if slider.hasTracking() and slider.value() != val:
+                    slider.setValue(val)
+                event.accept()
+                return True
+        elif etype == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.LeftButton and self._dragging:
+                self._dragging = False
+                pt = event.position() if hasattr(event, "position") else event.pos()
+                val = _slider_value_for_point(slider, float(pt.x()), float(pt.y()))
+                slider.setSliderPosition(val)
+                if slider.value() != val:
+                    slider.setValue(val)
+                slider.setSliderDown(False)
+                event.accept()
+                return True
+        elif etype == QEvent.Type.Wheel:
+            if _apply_slider_wheel_step(slider, event, self._wheel_step or None):
+                return True
+        return False
+
+
+ClickJumpSlider = _WidgetsClickJumpSlider if _WidgetsClickJumpSlider is not None else _LocalClickJumpSlider
+
+
+def install_click_jump_behavior(slider: QSlider, *, wheel_step: int | None = None) -> QSlider:
+    """Attach click-to-jump + wheel fine-step behavior to ``slider`` (delegating to widgets when available)."""
+    if _widgets_install_click_jump is not None:
+        try:
+            res = _widgets_install_click_jump(slider, wheel_step=wheel_step)
+        except TypeError:
+            res = _widgets_install_click_jump(slider)
+        return res if isinstance(res, QSlider) else slider
+    if isinstance(slider, _LocalClickJumpSlider):
+        if wheel_step is not None:
+            slider.set_wheel_step(wheel_step)
+        return slider
+    existing = getattr(slider, "_og_click_jump_filter", None)
+    if isinstance(existing, _ClickJumpEventFilter) and _qt_valid(existing):
+        if wheel_step is not None:
+            existing.set_wheel_step(wheel_step)
+        return slider
+    flt = _ClickJumpEventFilter(slider, wheel_step=wheel_step)
+    slider.installEventFilter(flt)
+    slider.setCursor(Qt.PointingHandCursor)
+    slider.setMouseTracking(True)
+    setattr(slider, "_og_click_jump_filter", flt)
+    return slider
+
+
+# -------------------------------------------------------------------------------- unified v1.4.0 + v1.5.0 key hints
 UNIFIED_PLAYER_KEY_HINTS: tuple[tuple[str, str], ...] = (
     ("M", "静音"),
     ("B", "书签"),
     ("X", "减速"),
     ("C", "加速"),
     ("Z", "重置1.0x"),
+)
+
+PRO_VIDEO_KEY_HINTS: tuple[tuple[str, str], ...] = (
+    ("S", "截图到剪贴板"),
+    ("A", "画面比例"),
+    ("[/]", "字幕±0.1s"),
+    ("Shift+[/]", "字幕±0.5s"),
+    ("\\", "字幕归零"),
+    ("Ctrl+[/]", "音画±0.1s"),
+    ("Ctrl+\\", "音画归零"),
+)
+
+ALL_PLAYER_KEY_HINTS: tuple[tuple[str, str], ...] = (
+    UNIFIED_PLAYER_KEY_HINTS + PRO_VIDEO_KEY_HINTS
 )
 
 UNIFIED_PLAYER_TOOLTIPS: dict[str, str] = {
@@ -1558,16 +1816,24 @@ UNIFIED_PLAYER_TOOLTIPS: dict[str, str] = {
     "speed_up": "加速播放 (C)",
     "speed_reset": "重置1.0x倍速 (Z)",
     "speed": "X减速 C加速 Z重置1.0x",
+    "screenshot": "截图到剪贴板 (S)",
+    "aspect": "切换画面比例 (A)",
+    "sub_offset": "字幕±0.1s ([/])",
+    "sub_offset_coarse": "字幕±0.5s (Shift+[/])",
+    "sub_offset_reset": "字幕归零 (\\)",
+    "audio_offset": "音画±0.1s (Ctrl+[/])",
+    "audio_offset_reset": "音画归零 (Ctrl+\\)",
     "ab_loop": "A-B 区间循环状态",
     "transform": "画面旋转与镜像状态",
     "sleep": "定时休眠状态",
     "skip": "片头片尾跳过状态",
     "keys": "M静音 B书签 X/C调速 Z重置",
+    "pro_keys": "S截图 A比例 [/]字幕 Ctrl音画",
 }
 
 
 def format_unified_key_hint(action: str) -> str:
-    """Return a concise unified v1.4.0 shortcut tooltip (<= 20 non-whitespace chars) for ``action``."""
+    """Return a concise unified v1.4.0/v1.5.0 shortcut tooltip (<= 20 non-whitespace chars) for ``action``."""
     return UNIFIED_PLAYER_TOOLTIPS.get(str(action or "").strip().lower(), "")
 
 
@@ -1749,6 +2015,15 @@ class PlayerToolsPanel(QFrame):
         self.keys_btn.clicked.connect(self._open_keys_menu)
         lay.addWidget(self.keys_btn)
 
+        self.pro_keys_btn = QPushButton("音画键", self)
+        self.pro_keys_btn.setObjectName("playerToolsBtn")
+        self.pro_keys_btn.setFixedHeight(26)
+        self.pro_keys_btn.setCursor(Qt.PointingHandCursor)
+        self.pro_keys_btn.setToolTip("S截图 A比例 [/]字幕 Ctrl音画")
+        self.pro_keys_btn.setAccessibleName("音画控制快捷键")
+        self.pro_keys_btn.clicked.connect(self._open_pro_keys_menu)
+        lay.addWidget(self.pro_keys_btn)
+
         self._bind_tools()
         self._theme_bound = True
         _bind_theme_changed(self, "apply_theme")
@@ -1847,9 +2122,19 @@ class PlayerToolsPanel(QFrame):
             self._ab_loop.clear()
 
     @staticmethod
-    def unified_key_hints() -> tuple[tuple[str, str], ...]:
-        """Return unified v1.4.0 muscle-memory player shortcut bindings."""
-        return UNIFIED_PLAYER_KEY_HINTS
+    def unified_key_hints(*, include_pro: bool = False) -> tuple[tuple[str, str], ...]:
+        """Return unified player shortcut bindings (v1.4.0 core by default, or all v1.5.0 with include_pro=True)."""
+        return ALL_PLAYER_KEY_HINTS if include_pro else UNIFIED_PLAYER_KEY_HINTS
+
+    @staticmethod
+    def pro_video_key_hints() -> tuple[tuple[str, str], ...]:
+        """Return v1.5.0 pro video shortcut bindings (screenshot, aspect, subtitle & audio sync)."""
+        return PRO_VIDEO_KEY_HINTS
+
+    @staticmethod
+    def all_player_key_hints() -> tuple[tuple[str, str], ...]:
+        """Return combined v1.4.0 + v1.5.0 player shortcut bindings."""
+        return ALL_PLAYER_KEY_HINTS
 
     def _open_keys_menu(self) -> None:
         if self._shut or not _qt_valid(self):
@@ -1865,6 +2150,21 @@ class PlayerToolsPanel(QFrame):
             act = menu.addAction(f"{key}  {desc}")
             act.triggered.connect(lambda _c=False, k=key: self.key_hint_selected.emit(k))
         exec_and_cleanup_menu(menu, self.keys_btn.mapToGlobal(QPoint(0, self.keys_btn.height())))
+
+    def _open_pro_keys_menu(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QMenu
+
+        from .widgets_dialogs import exec_and_cleanup_menu
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
+        for key, desc in PRO_VIDEO_KEY_HINTS:
+            act = menu.addAction(f"{key}  {desc}")
+            act.triggered.connect(lambda _c=False, k=key: self.key_hint_selected.emit(k))
+        exec_and_cleanup_menu(menu, self.pro_keys_btn.mapToGlobal(QPoint(0, self.pro_keys_btn.height())))
 
     def _on_tool_state_changed(self, *_args) -> None:
         self.refresh_state()
@@ -2011,11 +2311,14 @@ class PlayerToolsPanel(QFrame):
 
 
 __all__ = [
+    "ALL_PLAYER_KEY_HINTS",
     "AbLoop",
     "BookmarkList",
+    "ClickJumpSlider",
     "FrameStepper",
     "FrameTransform",
     "IntroOutroMemory",
+    "PRO_VIDEO_KEY_HINTS",
     "PersistResult",
     "PlayerToolsPanel",
     "ResumeMemory",
@@ -2034,6 +2337,7 @@ __all__ = [
     "clamp_skip_seconds",
     "clamp_widget_to_available_screens",
     "format_unified_key_hint",
+    "install_click_jump_behavior",
     "plan_nonconflicting_path",
     "player_tools_theme_tokens",
     "sanitize_storage_key",
