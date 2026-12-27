@@ -517,6 +517,15 @@ class _ClickJumpSlider(QSlider):
         pos = max(0, min(span_len, int(round(x)) - span_min))
         return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), pos, span_len, opt.upsideDown)
 
+    def _buffer_bar_color(self) -> QColor:
+        if studio_theme.is_dark:
+            col = studio_theme.color("text")
+            col.setAlpha(92)
+            return col
+        col = studio_theme.color("muted")
+        col.setAlpha(138)
+        return col
+
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         span = self.maximum() - self.minimum()
@@ -541,7 +550,7 @@ class _ClickJumpSlider(QSlider):
                 bar_h = max(3.0, min(5.0, float(groove.height())))
                 y0 = groove.center().y() - bar_h / 2.0 + 0.5
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(255, 255, 255, 68))
+                p.setBrush(self._buffer_bar_color())
                 p.drawRoundedRect(QRectF(x0, y0, max(2.0, x1 - x0), bar_h), 2.0, 2.0)
         if draw_marks:
             handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
@@ -675,7 +684,10 @@ class _FloatingOSD(QLabel):
         # Avoid spawning floating top-level tool windows under offscreen headless QPA tests
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
             if _qt_valid(self._hide_timer):
-                self._hide_timer.start(duration_ms)
+                if duration_ms <= 0:
+                    self._hide_timer.stop()
+                else:
+                    self._hide_timer.start(duration_ms)
             return
         win = anchor_widget.window()
         if win is not None and not win.isActiveWindow():
@@ -685,7 +697,10 @@ class _FloatingOSD(QLabel):
         self.show()
         self.raise_()
         if _qt_valid(self._hide_timer):
-            self._hide_timer.start(duration_ms)
+            if duration_ms <= 0:
+                self._hide_timer.stop()
+            else:
+                self._hide_timer.start(duration_ms)
 
     def stop_timer(self) -> None:
         if _qt_valid(self._hide_timer):
@@ -763,6 +778,17 @@ class _SubtitleOverlay(QLabel):
             "}"
         )
 
+    @staticmethod
+    def _should_display_for_anchor(anchor_widget: QWidget) -> bool:
+        """Keep floating subtitles visible on multi-monitor unfocused or always-on-top windows."""
+        if not _qt_valid(anchor_widget) or not anchor_widget.isVisible():
+            return False
+        win = anchor_widget.window()
+        if win is not None and _qt_valid(win):
+            if win.isMinimized() or not win.isVisible():
+                return False
+        return True
+
     def set_cue(self, anchor_widget: QWidget, text: str) -> None:
         if self._shut or not _qt_valid(self) or not _qt_valid(anchor_widget):
             return
@@ -777,14 +803,10 @@ class _SubtitleOverlay(QLabel):
         max_w = max(240, int(anchor_widget.width() * 0.86))
         self.setMaximumWidth(max_w)
         self.adjustSize()
+        if not self._should_display_for_anchor(anchor_widget):
+            self.hide()
+            return
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-            return
-        if not anchor_widget.isVisible():
-            self.hide()
-            return
-        win = anchor_widget.window()
-        if win is not None and not win.isActiveWindow():
-            self.hide()
             return
         bottom_center = anchor_widget.mapToGlobal(
             QPoint(anchor_widget.width() // 2, max(16, anchor_widget.height() - 28))
@@ -1007,6 +1029,8 @@ class CinemaPlayerWidget(QFrame):
     record_toggled = Signal(bool)
     live_line_selected = Signal(str)
     live_remux_started = Signal()
+    route_switch_requested = Signal()
+    route_selected = Signal(int)
 
     _RATES: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
     _ASPECTS: tuple[tuple[str, str], ...] = (
@@ -1026,6 +1050,7 @@ class CinemaPlayerWidget(QFrame):
     ):
         super().__init__(parent)
         self.setObjectName("studioSurfaceCard")
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self._host = host_obj
         from ...core.cinema_proxy import LocalCinemaProxy
@@ -1053,7 +1078,11 @@ class CinemaPlayerWidget(QFrame):
         self._video_widget = None
         self._dur_ms = 0
         self._dragging = False
+        self._drag_origin_val: int = -1
+        self._last_drag_preview_ts: float = 0.0
+        self._pending_drag_preview_ms: int = -1
         self._seek_hold_until = 0.0
+        self._seek_hold_target_ms: int = -1
         self._rate_idx = 2  # 1.0x
         self._aspect_idx = 0
         self._pending_seek_ms = 0
@@ -1113,6 +1142,8 @@ class CinemaPlayerWidget(QFrame):
         self._temp_boost_active = False
         self._pre_boost_rate = 1.0
         self._right_key_down = False
+        self._right_key_down_ts: float = 0.0
+        self._drawer_open_hint: bool = False
         self._last_click_ts: float = 0.0
         self._pre_click_playing: bool | None = None
         self._pre_click_paused_flag: bool = False
@@ -1373,6 +1404,47 @@ class CinemaPlayerWidget(QFrame):
         rs_outer.addWidget(self._radio_inner_card, 0, Qt.AlignCenter)
         self._stage_stack.addWidget(self._radio_stage_card)
 
+        # Crisp loading stage overlay card for unbound films before first playable route resolves
+        self._loading_stage_card = QFrame(self._stage_stack)
+        self._loading_stage_card.setObjectName("cinemaLoadingStageCard")
+        ls_outer = QVBoxLayout(self._loading_stage_card)
+        ls_outer.setAlignment(Qt.AlignCenter)
+        ls_outer.setContentsMargins(32, 24, 32, 24)
+        self._loading_inner_card = QFrame(self._loading_stage_card)
+        self._loading_inner_card.setObjectName("cinemaLoadingInnerCard")
+        self._loading_inner_card.setMinimumWidth(380)
+        self._loading_inner_card.setMaximumWidth(560)
+        self._loading_inner_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        ls_lay = QVBoxLayout(self._loading_inner_card)
+        ls_lay.setAlignment(Qt.AlignCenter)
+        ls_lay.setContentsMargins(32, 26, 32, 26)
+        ls_lay.setSpacing(12)
+        self._loading_badge_lbl = QLabel("正在匹配线路", self._loading_inner_card)
+        self._loading_badge_lbl.setObjectName("cinemaLoadingBadge")
+        self._loading_badge_lbl.setAlignment(Qt.AlignCenter)
+        self._loading_badge_lbl.setTextFormat(Qt.PlainText)
+        ls_lay.addWidget(self._loading_badge_lbl, 0, Qt.AlignHCenter)
+        self._loading_title_lbl = QLabel("正在加载影片…", self._loading_inner_card)
+        self._loading_title_lbl.setObjectName("cinemaLoadingTitle")
+        self._loading_title_lbl.setProperty("role", "title")
+        self._loading_title_lbl.setAlignment(Qt.AlignCenter)
+        self._loading_title_lbl.setWordWrap(True)
+        self._loading_title_lbl.setMinimumWidth(316)
+        self._loading_title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self._loading_title_lbl.setTextFormat(Qt.PlainText)
+        ls_lay.addWidget(self._loading_title_lbl)
+        self._loading_sub_lbl = QLabel("正在匹配可用播放线路，请稍候…", self._loading_inner_card)
+        self._loading_sub_lbl.setObjectName("cinemaLoadingSub")
+        self._loading_sub_lbl.setProperty("role", "muted")
+        self._loading_sub_lbl.setAlignment(Qt.AlignCenter)
+        self._loading_sub_lbl.setWordWrap(True)
+        self._loading_sub_lbl.setMinimumWidth(316)
+        self._loading_sub_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self._loading_sub_lbl.setTextFormat(Qt.PlainText)
+        ls_lay.addWidget(self._loading_sub_lbl)
+        ls_outer.addWidget(self._loading_inner_card, 0, Qt.AlignCenter)
+        self._stage_stack.addWidget(self._loading_stage_card)
+
         self._root_lay.addWidget(self._stage_stack, 1)
 
         # Gentle actionable banner shown in final 45s before autoplay next episode
@@ -1410,14 +1482,33 @@ class CinemaPlayerWidget(QFrame):
         self._dlna_banner.hide()
         self._root_lay.addWidget(self._dlna_banner)
 
-        # Streamlined Theater Bottom Control Bar (Infuse / Bilibili cleanliness)
+        # Dual-Row Theater Bottom Control Bar: top row = full-width 26px seekbar, bottom row = theater controls
         self._ctrl_bar = QWidget(self)
         self._ctrl_bar.setObjectName("cinemaCtrlBar")
         self._ctrl_bar.setAttribute(Qt.WA_StyledBackground, True)
         self._ctrl_bar.setMouseTracking(True)
-        ctrl = QHBoxLayout(self._ctrl_bar)
-        ctrl.setContentsMargins(2, 6, 2, 2)
+        self._ctrl_lay = QVBoxLayout(self._ctrl_bar)
+        self._ctrl_lay.setContentsMargins(4, 4, 4, 2)
+        self._ctrl_lay.setSpacing(2)
+
+        self.seek_slider = _ClickJumpSlider(Qt.Horizontal, self._ctrl_bar, tooltip_fmt=None)
+        self._pos_slider = self.seek_slider
+        self.seek_slider.setFixedHeight(26)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setSingleStep(5_000)
+        self.seek_slider.setPageStep(10_000)
+        self.seek_slider.sliderPressed.connect(self._on_seek_slider_pressed)
+        self.seek_slider.sliderMoved.connect(self._preview_seek)
+        self.seek_slider.jump_committed.connect(self._jump_to_ms)
+        self.seek_slider.actionTriggered.connect(self._on_seek_slider_action)
+        self.seek_slider.hover_moved.connect(self._on_seek_hover_moved)
+        self.seek_slider.hover_left.connect(self._hide_scrub_bubble)
+        self._ctrl_lay.addWidget(self.seek_slider)
+
+        ctrl = QHBoxLayout()
+        ctrl.setContentsMargins(0, 0, 0, 0)
         ctrl.setSpacing(4)
+        self._ctrl_row_lay = ctrl
 
         self.play_btn = QPushButton("", self._ctrl_bar)
         self.play_btn.setProperty("tier", "primary")
@@ -1474,39 +1565,28 @@ class CinemaPlayerWidget(QFrame):
         self.timeshift_btn.hide()
         ctrl.addWidget(self.timeshift_btn)
 
-        self._live_spacer = QWidget(self._ctrl_bar)
-        self._live_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        ctrl.addWidget(self._live_spacer, 1)
-
-        self.seek_slider = _ClickJumpSlider(Qt.Horizontal, self._ctrl_bar, tooltip_fmt=None)
-        self._pos_slider = self.seek_slider
-        self.seek_slider.setMinimumHeight(22)
-        self.seek_slider.setRange(0, 0)
-        self.seek_slider.setSingleStep(5_000)
-        self.seek_slider.setPageStep(10_000)
-        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_dragging", True))
-        self.seek_slider.sliderMoved.connect(self._preview_seek)
-        self.seek_slider.sliderReleased.connect(self._commit_seek)
-        self.seek_slider.jump_committed.connect(self._jump_to_ms)
-        self.seek_slider.hover_moved.connect(self._on_seek_hover_moved)
-        self.seek_slider.hover_left.connect(self._hide_scrub_bubble)
-        ctrl.addWidget(self.seek_slider, 1)
-
         self.time_lbl = QLabel("00:00 / 00:00", self._ctrl_bar)
         self.time_lbl.setFont(mono_font(9.2))
         self.time_lbl.setProperty("role", "muted")
         ctrl.addWidget(self.time_lbl)
 
-        self.rate_btn = QPushButton("1x", self._ctrl_bar)
-        self.rate_btn.setProperty("chrome", "tool")
-        self.rate_btn.setProperty("tier", "ghost")
-        self.rate_btn.setFont(mono_font(9.0, bold=True))
-        self.rate_btn.setFixedHeight(28)
-        self.rate_btn.setCursor(Qt.PointingHandCursor)
-        self.rate_btn.setToolTip("倍速（C 切换，长按三倍速）")
-        self.rate_btn.setAccessibleName("播放倍速")
-        self.rate_btn.clicked.connect(self._cycle_rate)
-        ctrl.addWidget(self.rate_btn)
+        self.route_pill_btn = QPushButton("线路", self._ctrl_bar)
+        self.route_pill_btn.setObjectName("cinemaRoutePillBtn")
+        self.route_pill_btn.setProperty("chrome", "tool")
+        self.route_pill_btn.setProperty("tier", "ghost")
+        self.route_pill_btn.setFixedHeight(28)
+        self.route_pill_btn.setMaximumWidth(132)
+        self.route_pill_btn.setCursor(Qt.PointingHandCursor)
+        self.route_pill_btn.setToolTip("切换播放线路")
+        self.route_pill_btn.setAccessibleName("切换播放线路")
+        self.route_pill_btn.clicked.connect(self._on_route_pill_clicked)
+        ctrl.addWidget(self.route_pill_btn)
+
+        self._live_spacer = QWidget(self._ctrl_bar)
+        self._live_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        ctrl.addWidget(self._live_spacer, 1)
+
+        ctrl.addStretch(1)
 
         self.mute_btn = QPushButton("", self._ctrl_bar)
         self.mute_btn.setProperty("chrome", "tool")
@@ -1527,6 +1607,30 @@ class CinemaPlayerWidget(QFrame):
         self.vol_slider.setFixedWidth(68)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
         ctrl.addWidget(self.vol_slider)
+
+        self.rate_btn = QPushButton("1x", self._ctrl_bar)
+        self.rate_btn.setProperty("chrome", "tool")
+        self.rate_btn.setProperty("tier", "ghost")
+        self.rate_btn.setFont(mono_font(9.0, bold=True))
+        self.rate_btn.setFixedHeight(28)
+        self.rate_btn.setCursor(Qt.PointingHandCursor)
+        self.rate_btn.setToolTip("倍速（C 切换，长按三倍速）")
+        self.rate_btn.setAccessibleName("播放倍速")
+        self.rate_btn.clicked.connect(self._cycle_rate)
+        ctrl.addWidget(self.rate_btn)
+
+        self.subtitle_btn = QPushButton("", self._ctrl_bar)
+        self.subtitle_btn.setObjectName("cinemaSubtitleBtn")
+        self.subtitle_btn.setProperty("chrome", "tool")
+        self.subtitle_btn.setProperty("tier", "ghost")
+        self.subtitle_btn.setProperty("iconOnly", True)
+        self.subtitle_btn.setIconSize(QSize(15, 15))
+        self.subtitle_btn.setFixedSize(30, 30)
+        self.subtitle_btn.setCursor(Qt.PointingHandCursor)
+        self.subtitle_btn.setToolTip("字幕与音轨")
+        self.subtitle_btn.setAccessibleName("字幕与音轨")
+        self.subtitle_btn.clicked.connect(self._open_subtitle_quick_menu)
+        ctrl.addWidget(self.subtitle_btn)
 
         self.settings_btn = QPushButton("", self._ctrl_bar)
         self.settings_btn.setProperty("chrome", "tool")
@@ -1582,6 +1686,7 @@ class CinemaPlayerWidget(QFrame):
         self.fs_btn.clicked.connect(self.toggle_fullscreen)
         ctrl.addWidget(self.fs_btn)
 
+        self._ctrl_lay.addLayout(ctrl)
         self._root_lay.addWidget(self._ctrl_bar)
 
         # Debounce volume persistence timer
@@ -1625,17 +1730,29 @@ class CinemaPlayerWidget(QFrame):
         self._stall_timer.setInterval(self._vod_stall_poll_interval_ms())
         self._stall_timer.timeout.connect(self._check_mid_playback_stall)
 
-        # Auto-hide chrome timer in fullscreen mode (hover-safe)
+        # Auto-hide chrome timer in fullscreen mode (hover-safe, 2600ms idle hide)
         self._fs_hide_timer = QTimer(self)
         self._fs_hide_timer.setSingleShot(True)
-        self._fs_hide_timer.setInterval(4200)
+        self._fs_hide_timer.setInterval(2600)
         self._fs_hide_timer.timeout.connect(self._hide_fullscreen_chrome)
 
-        # Hold-Right temporary fast-forward timer
+        # Hold-Right temporary fast-forward timer (280ms threshold prevents premature auto-repeat)
         self._boost_hold_timer = QTimer(self)
         self._boost_hold_timer.setSingleShot(True)
-        self._boost_hold_timer.setInterval(320)
+        self._boost_hold_timer.setInterval(280)
         self._boost_hold_timer.timeout.connect(self._begin_temp_boost)
+
+        # 90ms-throttled live drag preview timer for local files and buffered seek ranges
+        self._drag_preview_timer = QTimer(self)
+        self._drag_preview_timer.setSingleShot(True)
+        self._drag_preview_timer.setInterval(90)
+        self._drag_preview_timer.timeout.connect(self._flush_drag_preview)
+
+        # 180ms single-click debounce timer (cancelled on double-click so fullscreen never glitches)
+        self._click_debounce_timer = QTimer(self)
+        self._click_debounce_timer.setSingleShot(True)
+        self._click_debounce_timer.setInterval(180)
+        self._click_debounce_timer.timeout.connect(self._on_stage_single_click_commit)
 
         # Theater Pro Toolkit (sleep timer, A-B loop, bookmarks, frame stepping, rotation/mirror)
         self._sleep_timer = SleepTimer(self._on_sleep_timer_fired, self)
@@ -1651,6 +1768,8 @@ class CinemaPlayerWidget(QFrame):
 
         self._setup_shortcuts()
         for child_ctrl in (
+            self._top_bar,
+            self._ctrl_bar,
             self._stage_stack,
             self.seek_slider,
             self.vol_slider,
@@ -1660,8 +1779,10 @@ class CinemaPlayerWidget(QFrame):
             self.channel_list_btn,
             self.next_channel_btn,
             self.timeshift_btn,
+            self.route_pill_btn,
             self.rate_btn,
             self.mute_btn,
+            self.subtitle_btn,
             self.settings_btn,
             self.widescreen_btn,
             self.record_btn,
@@ -1704,11 +1825,14 @@ class CinemaPlayerWidget(QFrame):
             (Qt.Key_PageDown, self._request_next_channel),
             (Qt.Key_M, self._on_m_hotkey),
             ("Shift+M", lambda: self.mute_btn.toggle()),
+            (Qt.Key_B, self.add_bookmark),
             (Qt.Key_N, self._request_next_channel),
             (Qt.Key_P, self._request_previous_channel),
             (Qt.Key_S, self.capture_screenshot),
             (Qt.Key_I, self._toggle_tech_hud),
-            (Qt.Key_C, self._cycle_rate),
+            (Qt.Key_X, lambda: self._step_rate(-1)),
+            (Qt.Key_C, lambda: self._step_rate(1)),
+            (Qt.Key_Z, self._reset_rate),
             (Qt.Key_BracketLeft, lambda: self.adjust_subtitle_offset(-500)),
             (Qt.Key_BracketRight, lambda: self.adjust_subtitle_offset(500)),
         ):
@@ -1717,10 +1841,7 @@ class CinemaPlayerWidget(QFrame):
             sc.activated.connect(_guard(fn))
 
     def _on_m_hotkey(self) -> None:
-        if self._live_mode:
-            self.mute_btn.toggle()
-        else:
-            self.add_bookmark()
+        self.mute_btn.toggle()
 
     def set_hidden_actions(self, actions: set[str]) -> None:
         """Hide host-inapplicable actions everywhere (menus, buttons, error card, shortcuts).
@@ -1736,6 +1857,8 @@ class CinemaPlayerWidget(QFrame):
     def _apply_hidden_actions(self) -> None:
         vod = not self._live_mode
         self.next_ep_btn.setVisible(vod and not self._hides("episodes"))
+        self.route_pill_btn.setVisible(vod and not self._hides("retry_sources"))
+        self.subtitle_btn.setVisible(vod)
         self.widescreen_btn.setVisible(vod and not self._is_fullscreen and not self._hides("widescreen"))
         self.record_btn.setVisible(not vod and not self._hides("record"))
         self.fs_drawer_btn.setVisible(self._is_fullscreen and not self._hides("episodes"))
@@ -1762,7 +1885,15 @@ class CinemaPlayerWidget(QFrame):
         self._last_live_pos = -1
         self._last_live_pos_at = 0.0
         self._live_pos_advances = 0
-        for widget in (self.seek_slider, self.time_lbl, self.rate_btn, self.next_ep_btn, self.widescreen_btn):
+        for widget in (
+            self.seek_slider,
+            self.time_lbl,
+            self.route_pill_btn,
+            self.rate_btn,
+            self.subtitle_btn,
+            self.next_ep_btn,
+            self.widescreen_btn,
+        ):
             widget.setVisible(not self._live_mode)
         for widget in (self.prev_channel_btn, self.channel_list_btn, self.next_channel_btn, self._live_spacer, self.record_btn):
             widget.setVisible(self._live_mode)
@@ -1776,10 +1907,10 @@ class CinemaPlayerWidget(QFrame):
         self._stage_stack.setMinimumHeight(min_h)
         if self._video_widget is not None:
             self._video_widget.setMinimumHeight(min_h)
+        self.mute_btn.setToolTip("静音 / 取消静音 (M)")
         if self._live_mode:
             self._next_banner.hide()
             self.seek_slider.set_bookmarks(())
-            self.mute_btn.setToolTip("静音 / 取消静音 (M)")
             self.fs_drawer_btn.setText("频道列表")
             self.fs_drawer_btn.setToolTip("展开或收起频道列表")
             self.settings_btn.setToolTip("播放设置与工具")
@@ -1788,7 +1919,6 @@ class CinemaPlayerWidget(QFrame):
                 self.state_badge.setText(self._live_channel_status or "LIVE")
             self._placeholder.setText("选择频道开始播放")
         else:
-            self.mute_btn.setToolTip("静音 / 取消静音 (Shift+M)")
             self.fs_drawer_btn.setText("选集与线路")
             self.fs_drawer_btn.setToolTip("展开或收起选集与线路")
             self.settings_btn.setToolTip("播放设置与工具")
@@ -1798,6 +1928,8 @@ class CinemaPlayerWidget(QFrame):
         self._refresh_error_card_text()
         if self.hidden_actions:
             self._apply_hidden_actions()
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
 
     def is_live_mode(self) -> bool:
         return self._live_mode
@@ -2250,7 +2382,8 @@ class CinemaPlayerWidget(QFrame):
             return
         clamped = max(0, min(self._dur_ms, int(target_ms))) if self._dur_ms > 0 else max(0, int(target_ms))
         self._last_valid_pos_ms = clamped
-        self._seek_hold_until = time.monotonic() + 0.35
+        self._seek_hold_target_ms = clamped
+        self._seek_hold_until = time.monotonic() + 1.8
         self._last_stall_pos = clamped
         self._stall_since = time.monotonic()
         self.seek_slider.blockSignals(True)
@@ -2652,6 +2785,8 @@ class CinemaPlayerWidget(QFrame):
             dlg.exec()
         finally:
             _cleanup()
+            if _qt_valid(dlg):
+                dlg.deleteLater()
 
     def _populate_pro_tools_menus(self, menu: QMenu) -> None:
         # Sleep timer submenu
@@ -2722,8 +2857,8 @@ class CinemaPlayerWidget(QFrame):
             clr_ab.triggered.connect(self.clear_ab_loop)
 
             marks = self.list_bookmarks()
-            bm_sub = menu.addMenu(f"进度书签 ({len(marks)})" if marks else "进度书签 (M)")
-            bm_sub.addAction("在当前位置打标 (M)").triggered.connect(lambda _c=False: self.add_bookmark())
+            bm_sub = menu.addMenu(f"进度书签 ({len(marks)})" if marks else "进度书签 (B)")
+            bm_sub.addAction("在当前位置打标 (B)").triggered.connect(lambda _c=False: self.add_bookmark())
             if marks:
                 bm_sub.addSeparator()
                 for ms in marks[:20]:
@@ -3141,7 +3276,11 @@ class CinemaPlayerWidget(QFrame):
 
         polish_studio_dialog(dlg, lay, "片头与片尾跳过设置", "按剧集记忆片头和片尾自动跳过秒数")
         style_dialog_buttons(primary=(ok_btn,), ghost=(cancel_btn,))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            if _qt_valid(dlg):
+                dlg.deleteLater()
 
     def embedded_audio_tracks(self) -> list[dict[str, object]]:
         """Safely enumerate embedded audio tracks from the active media player."""
@@ -3370,7 +3509,111 @@ class CinemaPlayerWidget(QFrame):
         act_hud.setChecked(self._show_tech_hud)
         act_hud.triggered.connect(lambda _c=False: self._toggle_tech_hud())
 
-        menu.exec(self.settings_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        try:
+            menu.exec(self.settings_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        finally:
+            if _qt_valid(menu):
+                menu.deleteLater()
+
+    def _open_subtitle_quick_menu(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        menu = QMenu(self)
+        self._populate_tracks_submenu(menu)
+        try:
+            menu.exec(self.subtitle_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        finally:
+            if _qt_valid(menu):
+                menu.deleteLater()
+
+    def _sync_route_pill(self) -> None:
+        if self._shut or not _qt_valid(self) or not hasattr(self, "route_pill_btn"):
+            return
+        rt = self._cur_route
+        if rt is None:
+            self.route_pill_btn.setText("线路")
+            return
+        rname = str(rt.name or rt.source_name or "线路").strip()
+        qtag = str(rt.quality or "").strip()
+        if qtag and qtag.lower() not in rname.lower() and len(rname) <= 6:
+            lbl = f"{rname} · {qtag}"
+        else:
+            lbl = rname
+        if len(lbl) > 12:
+            lbl = lbl[:11] + "…"
+        self.route_pill_btn.setText(lbl)
+
+    def _on_route_pill_clicked(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        item = self._cur_item
+        if item is not None and len(item.routes) > 1 and not self._live_mode:
+            menu = QMenu(self)
+            cur_rt = self._cur_route
+            for idx, rt in enumerate(item.routes):
+                qtag = f" · {rt.quality}" if rt.quality else ""
+                lat_tag = f" ({rt.latency_ms}ms)" if rt.latency_ms else ""
+                act = menu.addAction(f"{rt.name}{qtag}{lat_tag}")
+                act.setCheckable(True)
+                is_cur = (
+                    cur_rt is not None
+                    and (rt is cur_rt or (rt.source_id == cur_rt.source_id and rt.name == cur_rt.name))
+                )
+                act.setChecked(is_cur)
+                act.triggered.connect(lambda _c=False, r_idx=idx: self._switch_to_route_index(r_idx))
+            try:
+                menu.exec(self.route_pill_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+            finally:
+                if _qt_valid(menu):
+                    menu.deleteLater()
+            return
+        has_handler = False
+        try:
+            has_handler = self.receivers(SIGNAL("route_switch_requested()")) > 0
+        except Exception:
+            has_handler = False
+        self.route_switch_requested.emit()
+        if not has_handler:
+            if not self._hides("retry_sources"):
+                self.retry_other_source_requested.emit()
+            else:
+                self.show_osd("当前仅有一条可用线路")
+
+    def _switch_to_route_index(self, route_idx: int) -> None:
+        if self._shut or not _qt_valid(self) or self._live_mode or self._cur_item is None:
+            return
+        routes = self._cur_item.routes
+        if not (0 <= int(route_idx) < len(routes)):
+            return
+        has_sel_handler = False
+        try:
+            has_sel_handler = self.receivers(SIGNAL("route_selected(int)")) > 0
+        except Exception:
+            has_sel_handler = False
+        self.route_selected.emit(int(route_idx))
+        if has_sel_handler:
+            return
+        target_rt = routes[int(route_idx)]
+        if not target_rt.episodes:
+            return
+        ep_idx = (
+            match_episode_index(
+                target_rt.episodes,
+                self._cur_episode,
+                fallback_idx=max(0, int(getattr(self._cur_episode, "index", 0) or 0)),
+            )
+            if self._cur_episode is not None
+            else 0
+        )
+        keep_ms = self._vod_failover_pos_ms(self.current_position_ms())
+        self.play_episode(
+            self._cur_item,
+            target_rt,
+            target_rt.episodes[ep_idx],
+            resume_ms=keep_ms,
+            headers=self._cur_headers,
+        )
+        self.show_osd(f"线路：{target_rt.name}")
 
     def _set_skip_intro(self, sec: int) -> None:
         self.set_skip_intro(sec, announce=True)
@@ -3561,6 +3804,7 @@ class CinemaPlayerWidget(QFrame):
             self._preferred_sub_lang = ""
         if announce:
             self.show_osd(f"字幕：{label}")
+        self._refresh_icons()
         return True
 
     def _select_subtitle_track(self, idx: int, name: str) -> None:
@@ -3801,14 +4045,28 @@ class CinemaPlayerWidget(QFrame):
             except Exception:
                 pass
         track.offset_ms = 0
-        label = name or track.source_name or "外挂字幕"
+        label = str(name or track.source_name or "外挂字幕").strip()
         if self._active_ext_sub_idx < 0 and self._ext_sub_tracks and label:
-            for idx, (lang, lbl, _u) in enumerate(self._ext_sub_tracks):
-                if label in (lbl, lang) or (lbl and lbl == label):
-                    self._active_ext_sub_idx = idx
-                    self._ext_sub_cache[idx] = track
+            low_label = label.lower()
+            matched_idx = -1
+            for idx, (lang, lbl, u) in enumerate(self._ext_sub_tracks):
+                if label == lbl or label == lang or label == u:
+                    matched_idx = idx
                     break
+            if matched_idx < 0:
+                for idx, (lang, lbl, u) in enumerate(self._ext_sub_tracks):
+                    low_lbl = (lbl or "").lower()
+                    if low_lbl and (low_label == low_lbl or low_lbl.endswith(f" · {low_label}") or low_label in low_lbl):
+                        matched_idx = idx
+                        break
+                    if u and Path(urlsplit(u).path).name.lower() == low_label:
+                        matched_idx = idx
+                        break
+            if matched_idx >= 0:
+                self._active_ext_sub_idx = matched_idx
+                self._ext_sub_cache[matched_idx] = track
         self._update_subtitle_overlay(self.current_position_ms())
+        self._refresh_icons()
         self.show_osd(f"已挂载字幕：{label}（{len(track)} 条）")
         self.status_message.emit(f"已挂载字幕：{label}（共 {len(track)} 条，[ / ] 可调 ±0.5s 偏移）")
 
@@ -3996,6 +4254,8 @@ class CinemaPlayerWidget(QFrame):
             dlg.exec()
         finally:
             _cleanup_workers()
+            if _qt_valid(dlg):
+                dlg.deleteLater()
 
     def _pick_external_subtitle(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -4015,6 +4275,7 @@ class CinemaPlayerWidget(QFrame):
         self._sub_track = None
         self._sub_offset_ms = 0
         self._subtitle_overlay.set_cue(self._stage_stack, "")
+        self._refresh_icons()
         self.show_osd("已清除外挂字幕")
 
     def _on_widescreen_toggled(self, checked: bool) -> None:
@@ -4038,6 +4299,9 @@ class CinemaPlayerWidget(QFrame):
             )
             self.next_ep_btn.setIcon(studio_theme.icon("skip_forward", "text", 15))
             self.mute_btn.setIcon(studio_theme.icon("volume_mute" if self.mute_btn.isChecked() else "volume", "text", 15))
+            if hasattr(self, "subtitle_btn") and _qt_valid(self.subtitle_btn):
+                sub_active = self._sub_track is not None or self._active_embedded_sub_idx >= 0
+                self.subtitle_btn.setIcon(studio_theme.icon("subtitles", "accent" if sub_active else "text", 15))
             self.settings_btn.setIcon(studio_theme.icon("sliders", "text", 15))
             self.pip_btn.setIcon(studio_theme.icon("pip", "text", 15))
             self.fs_btn.setIcon(studio_theme.icon("minimize" if self._is_fullscreen else "maximize", "text", 14))
@@ -4048,23 +4312,35 @@ class CinemaPlayerWidget(QFrame):
                     self._stage_stack.setStyleSheet(
                         f"background: {t('surface')}; border: 1px solid {t('qss_border')}; border-radius: 10px;"
                     )
+            if hasattr(self, "_loading_stage_card") and _qt_valid(self._loading_stage_card):
+                self._loading_stage_card.setStyleSheet(
+                    "QFrame#cinemaLoadingStageCard { background: transparent; border: none; }"
+                    f"QFrame#cinemaLoadingInnerCard {{"
+                    f"  background: {t('card2')};"
+                    f"  border: 1px solid {t('border_strong')};"
+                    f"  border-radius: 14px;"
+                    f"}}"
+                    f"QLabel#cinemaLoadingBadge {{"
+                    f"  background: {t('accent_bg')};"
+                    f"  color: {t('accent')};"
+                    f"  border: 1px solid {t('qss_border')};"
+                    f"  border-radius: 10px;"
+                    f"  padding: 3px 12px;"
+                    f"  font-size: 11px;"
+                    f"  font-weight: 600;"
+                    f"}}"
+                    f"QLabel#cinemaLoadingTitle {{"
+                    f"  background: transparent; border: none; padding: 2px 4px; color: {t('text')}; font-size: 18px; font-weight: 700;"
+                    f"}}"
+                    f"QLabel#cinemaLoadingSub {{"
+                    f"  background: transparent; border: none; padding: 2px 4px; color: {t('muted')}; font-size: 13px;"
+                    f"}}"
+                )
             if hasattr(self, "_osd") and _qt_valid(self._osd):
                 self._osd.apply_theme()
             if hasattr(self, "_subtitle_overlay") and _qt_valid(self._subtitle_overlay):
                 self._subtitle_overlay.apply_theme()
-            self._top_bar.setStyleSheet(f"QWidget#cinemaTopBar {{ background: {t('bg')}; }}")
-            self._ctrl_bar.setStyleSheet(
-                f"QWidget#cinemaCtrlBar {{ background: {t('bg')}; }}"
-                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"] {{'
-                f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px; padding: 0 7px;"
-                f"}}"
-                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"][iconOnly="true"] {{ padding: 0px; }}'
-                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:hover {{ background: {t('hover')}; color: {t('text')}; }}'
-                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:pressed {{ background: {t('pressed')}; }}'
-                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:checked {{'
-                f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
-                f"}}"
-            )
+            self._refresh_chrome_bar_styles()
             self._next_banner.setStyleSheet(
                 f"QFrame#studioNextBanner {{ background: {t('card2')}; border: 1px solid {t('qss_border')}; border-radius: 8px; }}"
             )
@@ -4101,6 +4377,38 @@ class CinemaPlayerWidget(QFrame):
                 self._scrub_bubble_popup.apply_theme()
         except RuntimeError:
             pass
+
+    def _refresh_chrome_bar_styles(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        t = studio_theme.token
+        if self._is_fullscreen:
+            bg = studio_theme.color("bg")
+            bd = studio_theme.color("border_strong")
+            top_alpha = 212 if studio_theme.is_dark else 232
+            ctrl_alpha = 220 if studio_theme.is_dark else 236
+            top_bg = f"rgba({bg.red()}, {bg.green()}, {bg.blue()}, {top_alpha})"
+            ctrl_bg = f"rgba({bg.red()}, {bg.green()}, {bg.blue()}, {ctrl_alpha})"
+            bd_rgba = f"rgba({bd.red()}, {bd.green()}, {bd.blue()}, 120)"
+            self._top_bar.setStyleSheet(
+                f"QWidget#cinemaTopBar {{ background: {top_bg}; border-bottom: 1px solid {bd_rgba}; }}"
+            )
+            ctrl_head = f"QWidget#cinemaCtrlBar {{ background: {ctrl_bg}; border-top: 1px solid {bd_rgba}; }}"
+        else:
+            self._top_bar.setStyleSheet(f"QWidget#cinemaTopBar {{ background: {t('bg')}; border: none; }}")
+            ctrl_head = f"QWidget#cinemaCtrlBar {{ background: {t('bg')}; border: none; }}"
+        self._ctrl_bar.setStyleSheet(
+            ctrl_head
+            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"] {{'
+            + f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px; padding: 0 7px;"
+            + "}"
+            + 'QWidget#cinemaCtrlBar QPushButton[chrome="tool"][iconOnly="true"] { padding: 0px; }'
+            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:hover {{ background: {t("hover")}; color: {t("text")}; }}'
+            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:pressed {{ background: {t("pressed")}; }}'
+            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:checked {{'
+            + f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+            + "}"
+        )
 
     def _effective_duration_ms(self) -> int:
         if self._live_mode:
@@ -4636,11 +4944,12 @@ class CinemaPlayerWidget(QFrame):
                 self._temp_boost_active = False
                 self.status_message.emit(f"临时快进失败（E_PLAYBACK_RATE）：{exc}")
                 return
-        self.show_osd(f"{boost_rate:g}x 临时快进中（松开恢复）", duration_ms=3000)
+        self.show_osd(f"{boost_rate:g}x 倍速快进中", duration_ms=0)
 
     def _end_temp_boost(self) -> None:
         self._boost_hold_timer.stop()
         self._right_key_down = False
+        self._right_key_down_ts = 0.0
         if not self._temp_boost_active:
             return
         self._temp_boost_active = False
@@ -4679,12 +4988,18 @@ class CinemaPlayerWidget(QFrame):
                 ev.accept()
                 return True
             if ev.isAutoRepeat():
-                if not self._temp_boost_active:
+                if (
+                    self._right_key_down
+                    and not self._temp_boost_active
+                    and self._right_key_down_ts > 0.0
+                    and (time.monotonic() - self._right_key_down_ts) >= 0.28
+                ):
                     self._boost_hold_timer.stop()
                     self._begin_temp_boost()
                 ev.accept()
                 return True
             self._right_key_down = True
+            self._right_key_down_ts = time.monotonic()
             self._boost_hold_timer.start()
             ev.accept()
             return True
@@ -4706,9 +5021,19 @@ class CinemaPlayerWidget(QFrame):
                 self.toggle_fullscreen()
             ev.accept()
             return True
+        if key == Qt.Key_X and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self._step_rate(-1)
+            ev.accept()
+            return True
         if key == Qt.Key_C and mods == Qt.NoModifier:
             if not ev.isAutoRepeat():
-                self._cycle_rate()
+                self._step_rate(1)
+            ev.accept()
+            return True
+        if key == Qt.Key_Z and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self._reset_rate()
             ev.accept()
             return True
         if not self._live_mode and mods == Qt.NoModifier and not self._has_db_player_window_ancestor():
@@ -4724,12 +5049,18 @@ class CinemaPlayerWidget(QFrame):
             self._on_m_hotkey()
             ev.accept()
             return True
+        if key == Qt.Key_B and mods == Qt.NoModifier and not ev.isAutoRepeat():
+            if not self._live_mode:
+                self.add_bookmark()
+            ev.accept()
+            return True
         return False
 
     def _handle_player_key_release(self, ev, *, target_obj: object = None) -> bool:
         if ev.key() == Qt.Key_Right and not ev.isAutoRepeat():
             if self._live_mode:
                 self._right_key_down = False
+                self._right_key_down_ts = 0.0
                 ev.accept()
                 return True
             if self._temp_boost_active:
@@ -4738,6 +5069,7 @@ class CinemaPlayerWidget(QFrame):
                 self._boost_hold_timer.stop()
                 self.seek_relative(_SEEK_STEP_MS)
             self._right_key_down = False
+            self._right_key_down_ts = 0.0
             ev.accept()
             return True
         if (
@@ -4750,9 +5082,23 @@ class CinemaPlayerWidget(QFrame):
             return True
         return False
 
+    def _on_stage_single_click_commit(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self.toggle_play()
+        if self._is_fullscreen:
+            self._reveal_fullscreen_chrome()
+
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         etype = ev.type()
-        if obj is self._video_widget:
+        if obj in (self._top_bar, self._ctrl_bar):
+            if etype == QEvent.MouseMove and self._is_fullscreen:
+                self._reveal_fullscreen_chrome()
+        is_stage_surface = (obj is self._video_widget and self._video_widget is not None) or (obj is self._stage_stack)
+        if is_stage_surface:
+            interactive_stage = not (
+                obj is self._stage_stack and self._stage_stack.currentWidget() is self._error_card
+            )
             if etype == QEvent.MouseMove and self._is_fullscreen:
                 self._reveal_fullscreen_chrome()
             elif etype == QEvent.Wheel:
@@ -4764,65 +5110,29 @@ class CinemaPlayerWidget(QFrame):
                     self._step_volume(notches * 5)
                     ev.accept()
                     return True
-            elif etype == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+            elif interactive_stage and etype == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
                 self._ignore_next_left_release = False
-            elif etype == QEvent.MouseButtonDblClick and ev.button() == Qt.LeftButton:
-                now = time.monotonic()
+                if not _is_text_entry_widget(QApplication.focusWidget()):
+                    self.setFocus(Qt.MouseFocusReason)
+            elif interactive_stage and etype == QEvent.MouseButtonDblClick and ev.button() == Qt.LeftButton:
+                self._click_debounce_timer.stop()
                 self._ignore_next_left_release = True
-                self._dblclick_ts = now
-                dbl_window_s = max(0.35, QApplication.doubleClickInterval() / 1000.0)
-                if self._pre_click_playing is not None and (now - self._last_click_ts) <= dbl_window_s:
-                    want_playing = self._pre_click_playing
-                    prev_paused_flag = self._pre_click_paused_flag
-                    prev_wd_rem = self._pre_click_load_wd_rem
-                    prev_stall_active = self._pre_click_stall_active
-                    prev_stall_interval = self._pre_click_stall_interval
-                    self._pre_click_playing = None
-                    self._last_click_ts = 0.0
-                    self._osd.hide()
-                    self._user_paused_or_stopped = prev_paused_flag
-                    if self._mp is not None and self.is_playing() != want_playing:
-                        try:
-                            if want_playing:
-                                self._mp.play()
-                            else:
-                                self._mp.pause()
-                        except Exception as exc:
-                            _diag_log("E_PLAYBACK_STATE", exc)
-                        self._refresh_icons()
-                    if want_playing and not prev_paused_flag:
-                        if prev_wd_rem > 0:
-                            self._load_watchdog.start(prev_wd_rem)
-                        if prev_stall_active:
-                            self._stall_since = now
-                            self._last_stall_pos = self.current_position_ms()
-                            self._stall_timer.start(prev_stall_interval or (1000 if self._live_mode else 3000))
-                    else:
-                        self._disarm_playback_watchdogs()
-                else:
-                    self._pre_click_playing = None
-                    self._last_click_ts = 0.0
+                self._dblclick_ts = time.monotonic()
                 self.toggle_fullscreen()
+                ev.accept()
                 return True
-            elif etype == QEvent.MouseButtonRelease and ev.button() == Qt.RightButton:
+            elif interactive_stage and etype == QEvent.MouseButtonRelease and ev.button() == Qt.RightButton:
                 gpos = ev.globalPosition().toPoint() if hasattr(ev, "globalPosition") else QCursor.pos()
                 self._open_video_context_menu(gpos)
                 return True
-            elif etype == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+            elif interactive_stage and etype == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
                 now = time.monotonic()
                 if self._ignore_next_left_release:
                     self._ignore_next_left_release = False
                     if (now - self._dblclick_ts) <= 0.5:
                         return True
-                self._pre_click_playing = self.is_playing()
-                self._pre_click_paused_flag = self._user_paused_or_stopped
-                self._pre_click_load_wd_rem = (
-                    self._load_watchdog.remainingTime() if self._load_watchdog.isActive() else -1
-                )
-                self._pre_click_stall_active = self._stall_timer.isActive()
-                self._pre_click_stall_interval = self._stall_timer.interval()
                 self._last_click_ts = now
-                self.toggle_play()
+                self._click_debounce_timer.start(180)
                 if self._is_fullscreen:
                     self._reveal_fullscreen_chrome()
                 return True
@@ -4835,7 +5145,11 @@ class CinemaPlayerWidget(QFrame):
                     Qt.Key_Up,
                     Qt.Key_Down,
                     Qt.Key_F,
+                    Qt.Key_X,
                     Qt.Key_C,
+                    Qt.Key_Z,
+                    Qt.Key_M,
+                    Qt.Key_B,
                 ):
                     ev.accept()
                     return True
@@ -4860,7 +5174,11 @@ class CinemaPlayerWidget(QFrame):
                     Qt.Key_Up,
                     Qt.Key_Down,
                     Qt.Key_F,
+                    Qt.Key_X,
                     Qt.Key_C,
+                    Qt.Key_Z,
+                    Qt.Key_M,
+                    Qt.Key_B,
                 ):
                     ev.accept()
                     return True
@@ -4970,6 +5288,11 @@ class CinemaPlayerWidget(QFrame):
             self._boost_hold_timer.isActive() or self._temp_boost_active or self._right_key_down
         ):
             self._end_temp_boost()
+        if hasattr(self, "_drag_preview_timer") and _qt_valid(self._drag_preview_timer):
+            self._drag_preview_timer.stop()
+        self._pending_drag_preview_ms = -1
+        if hasattr(self, "_click_debounce_timer") and _qt_valid(self._click_debounce_timer):
+            self._click_debounce_timer.stop()
         if _qt_valid(self._record_timer) and self._record_timer.isActive():
             if remember_for_show:
                 self._suspended_timers.add("record")
@@ -5029,6 +5352,8 @@ class CinemaPlayerWidget(QFrame):
         super().showEvent(event)
         if not self._shut:
             self.resume_idle_timers()
+            if self._is_fullscreen:
+                self._position_fullscreen_overlays()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._hide_scrub_bubble()
@@ -5039,6 +5364,8 @@ class CinemaPlayerWidget(QFrame):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
         popup_vis = (
             hasattr(self, "_scrub_bubble_popup")
             and _qt_valid(self._scrub_bubble_popup)
@@ -5081,8 +5408,59 @@ class CinemaPlayerWidget(QFrame):
     def is_fullscreen(self) -> bool:
         return self._is_fullscreen
 
+    def set_drawer_open_hint(self, open_flag: bool) -> None:
+        self._drawer_open_hint = bool(open_flag)
+
+    def _is_episode_drawer_open(self) -> bool:
+        if self._drawer_open_hint:
+            return True
+        p = self.parentWidget()
+        while p is not None and _qt_valid(p):
+            if getattr(p, "drawer_open", False) or getattr(p, "_fs_drawer_open", False):
+                return True
+            drawer = getattr(p, "_fs_drawer", None) or getattr(p, "_watch_side", None)
+            if drawer is not None and _qt_valid(drawer) and not drawer.isHidden():
+                return True
+            p = p.parentWidget()
+        win = self.window()
+        if win is not None and win is not self and _qt_valid(win):
+            if getattr(win, "drawer_open", False):
+                return True
+            drawer = getattr(win, "_fs_drawer", None) or getattr(win, "_watch_side", None)
+            if drawer is not None and _qt_valid(drawer) and not drawer.isHidden():
+                return True
+        return False
+
+    def _should_block_fullscreen_autohide(self) -> bool:
+        if self._dragging or self._cursor_over_chrome():
+            return True
+        if QApplication.activePopupWidget() is not None:
+            return True
+        if QApplication.activeModalWidget() is not None:
+            return True
+        if self._is_episode_drawer_open():
+            return True
+        return False
+
+    def _position_fullscreen_overlays(self) -> None:
+        if not self._is_fullscreen or self._shut or not _qt_valid(self):
+            return
+        rect = self._stage_stack.geometry()
+        if not rect.isValid() or rect.width() <= 0 or rect.height() <= 0:
+            rect = self.rect()
+        w = max(1, rect.width())
+        h = max(1, rect.height())
+        top_h = min(h, max(36, self._top_bar.sizeHint().height()))
+        min_ctrl_h = 40 if self._live_mode else 62
+        ctrl_h = min(h, max(min_ctrl_h, self._ctrl_bar.sizeHint().height()))
+        self._top_bar.setGeometry(rect.x(), rect.y(), w, top_h)
+        self._ctrl_bar.setGeometry(rect.x(), max(rect.y(), rect.y() + h - ctrl_h), w, ctrl_h)
+        self._top_bar.raise_()
+        self._ctrl_bar.raise_()
+        self._raise_scrub_bubble_if_active()
+
     def set_fullscreen_state(self, active: bool) -> None:
-        """Apply visual fullscreen layout state WITHOUT touching QVideoWidget's parent/HWND."""
+        """Apply zero-jump fullscreen overlay state WITHOUT touching QVideoWidget's parent/HWND."""
         self._is_fullscreen = bool(active)
         self.fs_btn.setText("退出全屏" if self._is_fullscreen else "全屏")
         self.fs_btn.setIcon(studio_theme.icon("minimize" if self._is_fullscreen else "maximize", "text", 14))
@@ -5093,14 +5471,34 @@ class CinemaPlayerWidget(QFrame):
         )
         t = studio_theme.token
         if self._is_fullscreen:
+            if self._root_lay.indexOf(self._top_bar) >= 0:
+                self._root_lay.removeWidget(self._top_bar)
+            if self._root_lay.indexOf(self._ctrl_bar) >= 0:
+                self._root_lay.removeWidget(self._ctrl_bar)
+            top_lay = self._top_bar.layout()
+            if top_lay is not None:
+                top_lay.setContentsMargins(12, 5, 12, 5)
+            self._ctrl_lay.setContentsMargins(14, 4, 14, 8)
             self._root_lay.setContentsMargins(0, 0, 0, 0)
             self._root_lay.setSpacing(4)
             self._stage_stack.setStyleSheet(f"background: {t('bg')}; border-radius: 0px;")
+            self._refresh_chrome_bar_styles()
+            self._root_lay.activate()
+            self._position_fullscreen_overlays()
             self._reveal_fullscreen_chrome()
         else:
             self._fs_hide_timer.stop()
             if self._video_widget is not None:
                 self._video_widget.unsetCursor()
+            self._stage_stack.unsetCursor()
+            top_lay = self._top_bar.layout()
+            if top_lay is not None:
+                top_lay.setContentsMargins(2, 0, 2, 0)
+            self._ctrl_lay.setContentsMargins(4, 4, 4, 2)
+            if self._root_lay.indexOf(self._top_bar) < 0:
+                self._root_lay.insertWidget(0, self._top_bar)
+            if self._root_lay.indexOf(self._ctrl_bar) < 0:
+                self._root_lay.addWidget(self._ctrl_bar)
             self._top_bar.show()
             self._ctrl_bar.show()
             self._root_lay.setContentsMargins(10, 10, 10, 10)
@@ -5108,6 +5506,8 @@ class CinemaPlayerWidget(QFrame):
             self._stage_stack.setStyleSheet(
                 f"background: {t('surface')}; border: 1px solid {t('qss_border')}; border-radius: 10px;"
             )
+            self._refresh_chrome_bar_styles()
+            self._root_lay.activate()
 
     def _cursor_over_chrome(self) -> bool:
         try:
@@ -5124,25 +5524,30 @@ class CinemaPlayerWidget(QFrame):
             return
         if self._video_widget is not None:
             self._video_widget.unsetCursor()
+        self._stage_stack.unsetCursor()
+        self._position_fullscreen_overlays()
         self._top_bar.show()
         self._ctrl_bar.show()
+        self._top_bar.raise_()
+        self._ctrl_bar.raise_()
         self._raise_scrub_bubble_if_active()
         if self.is_playing():
-            self._fs_hide_timer.start()
+            self._fs_hide_timer.start(2600)
         else:
             self._fs_hide_timer.stop()
 
     def _hide_fullscreen_chrome(self) -> None:
         if not self._is_fullscreen or not self.is_playing() or self._dragging:
             return
-        if self._cursor_over_chrome():
-            self._fs_hide_timer.start(2000)
+        if self._should_block_fullscreen_autohide():
+            self._fs_hide_timer.start(2600)
             return
         self._hide_scrub_bubble()
         self._top_bar.hide()
         self._ctrl_bar.hide()
         if self._video_widget is not None:
             self._video_widget.setCursor(Qt.BlankCursor)
+        self._stage_stack.setCursor(Qt.BlankCursor)
 
     def toggle_fullscreen(self) -> None:
         target = not self._is_fullscreen
@@ -5236,7 +5641,11 @@ class CinemaPlayerWidget(QFrame):
                 )
         menu.addAction("外置播放器打开").triggered.connect(self._open_in_external_player)
         menu.addAction("退出全屏 (Esc)" if self._is_fullscreen else "全屏播放 (F)").triggered.connect(self.toggle_fullscreen)
-        menu.exec(global_pos)
+        try:
+            menu.exec(global_pos)
+        finally:
+            if _qt_valid(menu):
+                menu.deleteLater()
 
     def _copy_stream_url(self) -> None:
         if self._cur_episode is None or self._hides("copy_url"):
@@ -5724,6 +6133,7 @@ class CinemaPlayerWidget(QFrame):
         self._cur_item = item
         self._cur_route = route
         self._cur_episode = episode
+        self._sync_route_pill()
 
     def _has_untried_backup_route(self) -> bool:
         return self._find_next_untried_backup_route() is not None
@@ -5853,6 +6263,12 @@ class CinemaPlayerWidget(QFrame):
         )
         if preserve_failover_pos:
             resume_ms = self._vod_failover_pos_ms(resume_ms)
+        is_same_episode_route_switch = (
+            same_vod_episode
+            and self._cur_route is not None
+            and route is not None
+            and (route.source_id != self._cur_route.source_id or route.name != self._cur_route.name)
+        )
         if not _is_retry and not _is_auto_failover:
             if not preserve_failover_pos:
                 self._emit_progress()
@@ -5864,21 +6280,25 @@ class CinemaPlayerWidget(QFrame):
             self._sw_decode_retried = False
             self._sw_decode_active = False
             self._sw_decode_reason = ""
+            self._restore_software_decode_env()
             self._active_embedded_audio_idx = -1
             self._active_embedded_sub_idx = -1
-            self._cancel_ext_sub_worker()
-            if self._ext_sub_tracks:
+            if not is_same_episode_route_switch:
+                self._cancel_ext_sub_worker()
                 self._ext_sub_tracks.clear()
                 self._ext_sub_cache.clear()
                 self._ext_sub_fetcher = None
                 self._ext_sub_proxy = None
-                if self._active_ext_sub_idx >= 0:
-                    self._active_ext_sub_idx = -1
-                    self._sub_track = None
-                    self._subtitle_overlay.set_cue(self._stage_stack, "")
+                self._active_ext_sub_idx = -1
+                self._ext_sub_path = ""
+                self._sub_track = None
+                self._sub_offset_ms = 0
+                self._subtitle_overlay.set_cue(self._stage_stack, "")
         elif _is_auto_failover:
             self._mid_retries = 0
             self._remux_retried = False
+            self._sw_decode_active = False
+            self._restore_software_decode_env()
         if not self._live_mode and item is not None:
             self._mark_route_tried(item, route)
             if hasattr(self, "_intro_outro") and _qt_valid(self._intro_outro):
@@ -5916,6 +6336,13 @@ class CinemaPlayerWidget(QFrame):
             )
         self._ab_loop.clear()
         self._dur_ms = 0
+        self._dragging = False
+        self._drag_origin_val = -1
+        self._pending_drag_preview_ms = -1
+        self._drag_preview_timer.stop()
+        self._click_debounce_timer.stop()
+        self._seek_hold_until = 0.0
+        self._seek_hold_target_ms = -1
         self._cancel_auto_seek()
         self._pending_seek_ms = 0 if self._live_mode else max(0, int(resume_ms or 0))
         self._auto_failover_seeking = bool(
@@ -5945,6 +6372,7 @@ class CinemaPlayerWidget(QFrame):
         self.seek_slider.set_buffer_progress(0.0)
         self.time_lbl.setText("LIVE" if self._live_mode else "缓冲中…")
         self.state_badge.setText("缓冲中…")
+        self._sync_route_pill()
         if self._live_mode:
             self.now_lbl.setText(self._live_channel_title or item.title)
         else:
@@ -6086,6 +6514,8 @@ class CinemaPlayerWidget(QFrame):
         elif self._video_widget is not None:
             self._stage_stack.setCurrentWidget(self._video_widget)
             self._raise_scrub_bubble_if_active()
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
         if self._frame_transform.active:
             self._frame_transform.sync()
         self._suspended_timers.clear()
@@ -6110,6 +6540,31 @@ class CinemaPlayerWidget(QFrame):
         self._stall_timer.start(1000 if self._live_mode else self._vod_stall_poll_interval_ms())
         return True
 
+    def show_loading_stage(self, title: str = "", subtitle: str = "") -> None:
+        """Immediately clear old media and display a crisp loading overlay on the main video stage."""
+        if self._shut or not _qt_valid(self):
+            return
+        keep_fs = self._is_fullscreen
+        self.stop_playback(keep_fullscreen=keep_fs)
+        self._cur_item = None
+        self._cur_episode = None
+        self._cur_route = None
+        self._cur_headers = None
+        self._user_paused_or_stopped = False
+        clean_title = str(title or "").strip()
+        clean_sub = str(subtitle or "").strip()
+        self.now_lbl.setText(clean_title or "正在加载影片…")
+        self.state_badge.setText("加载中…")
+        self.time_lbl.setText("LIVE" if self._live_mode else "缓冲中…")
+        self._loading_badge_lbl.setText("正在匹配线路")
+        self._loading_title_lbl.setText(clean_title or "正在加载影片…")
+        self._loading_sub_lbl.setText(clean_sub or "正在匹配可用播放线路，请稍候…")
+        self._loading_sub_lbl.setVisible(True)
+        self._stage_stack.setCurrentWidget(self._loading_stage_card)
+        self._sync_route_pill()
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
+
     def stop_playback(self, *, keep_fullscreen: bool = False) -> None:
         self.stop_recording()
         self._hide_scrub_bubble()
@@ -6129,8 +6584,16 @@ class CinemaPlayerWidget(QFrame):
         self._sw_decode_retried = False
         self._sw_decode_active = False
         self._sw_decode_reason = ""
+        self._restore_software_decode_env()
         self._active_embedded_audio_idx = -1
         self._active_embedded_sub_idx = -1
+        self._dragging = False
+        self._drag_origin_val = -1
+        self._pending_drag_preview_ms = -1
+        self._drag_preview_timer.stop()
+        self._click_debounce_timer.stop()
+        self._seek_hold_until = 0.0
+        self._seek_hold_target_ms = -1
         self.cancel_next_episode_prefetch(reset_emitted=True)
         self._cancel_auto_seek()
         self._save_timer.stop()
@@ -6149,11 +6612,15 @@ class CinemaPlayerWidget(QFrame):
         self._active_ext_sub_idx = -1
         self._ext_sub_fetcher = None
         self._ext_sub_proxy = None
+        self._ext_sub_path = ""
+        self._sub_track = None
+        self._sub_offset_ms = 0
         self._pre_click_playing = None
         self._last_click_ts = 0.0
         self._ignore_next_left_release = False
         self._osd._hide_timer.stop()
         self._osd.hide()
+        self._subtitle_overlay.set_cue(self._stage_stack, "")
         self._subtitle_overlay.hide()
         prev_base_url = self._base_live_proxy_url
         self._timeshift_offset_sec = 0
@@ -6192,7 +6659,10 @@ class CinemaPlayerWidget(QFrame):
         self.time_lbl.setText("00:00 / 00:00")
         self.state_badge.setText("已停止")
         self.media_info_lbl.hide()
+        self._sync_route_pill()
         self._stage_stack.setCurrentWidget(self._placeholder)
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
         self._refresh_icons()
 
     def pause_if_playing(self) -> None:
@@ -6246,8 +6716,85 @@ class CinemaPlayerWidget(QFrame):
         sec = abs(int(delta_ms)) // 1000
         self.show_osd(f"{'+' if delta_ms >= 0 else '-'}{sec}s · {_fmt_ms(target)}")
 
+    def _on_seek_slider_pressed(self) -> None:
+        self._dragging = True
+        self._drag_origin_val = int(self.seek_slider.value())
+
+    def _on_seek_slider_action(self, action: int) -> None:
+        if self._shut or self._live_mode or self._dragging:
+            return
+        act_val = int(getattr(action, "value", action))
+        step_actions = (
+            int(QSlider.SliderAction.SliderSingleStepAdd.value),
+            int(QSlider.SliderAction.SliderSingleStepSub.value),
+            int(QSlider.SliderAction.SliderPageStepAdd.value),
+            int(QSlider.SliderAction.SliderPageStepSub.value),
+            int(QSlider.SliderAction.SliderToMinimum.value),
+            int(QSlider.SliderAction.SliderToMaximum.value),
+        )
+        if act_val in step_actions:
+            self._jump_to_ms(int(self.seek_slider.sliderPosition()))
+
+    def _can_live_drag_preview(self, target_ms: int) -> bool:
+        if self._live_mode or self._shut or self._mp is None or not _qt_valid(self._mp):
+            return False
+        if self._dur_ms <= 0:
+            return False
+        raw_u = str(self._cur_proxy_url or self._cur_raw_url or "").strip()
+        low_u = raw_u.lower()
+        if low_u.startswith("file:"):
+            return True
+        if raw_u and not low_u.startswith(("http://", "https://")):
+            try:
+                if Path(raw_u).is_file():
+                    return True
+            except OSError:
+                pass
+        buf_ratio = float(getattr(self.seek_slider, "_buffer_ratio", 0.0) or 0.0)
+        if buf_ratio > 0.01:
+            buffered_ms = int(self._dur_ms * buf_ratio)
+            if 0 <= int(target_ms) <= buffered_ms:
+                return True
+        return False
+
+    def _apply_drag_preview(self, target_ms: int) -> None:
+        if self._shut or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp):
+            return
+        self._last_drag_preview_ts = time.monotonic()
+        try:
+            self._mp.setPosition(target_ms)
+        except Exception as exc:
+            _diag_log("E_DRAG_PREVIEW_SEEK", exc, warn=False)
+        if self._sub_track is not None:
+            self._update_subtitle_overlay(target_ms)
+
+    def _flush_drag_preview(self) -> None:
+        if not self._dragging or self._pending_drag_preview_ms < 0:
+            self._pending_drag_preview_ms = -1
+            return
+        target = self._pending_drag_preview_ms
+        self._pending_drag_preview_ms = -1
+        if self._can_live_drag_preview(target):
+            self._apply_drag_preview(target)
+
     def _preview_seek(self, val: int) -> None:
         self.time_lbl.setText(f"{_fmt_ms(val)} / {_fmt_ms(self._dur_ms)}")
+        if not self._dragging or not self._can_live_drag_preview(val):
+            return
+        clamped = max(0, min(self._dur_ms, int(val)))
+        if self._drag_origin_val >= 0 and clamped == self._drag_origin_val:
+            return
+        self._drag_origin_val = -1
+        now = time.monotonic()
+        if (now - self._last_drag_preview_ts) >= 0.090:
+            self._drag_preview_timer.stop()
+            self._pending_drag_preview_ms = -1
+            self._apply_drag_preview(clamped)
+        else:
+            self._pending_drag_preview_ms = clamped
+            if not self._drag_preview_timer.isActive():
+                rem_ms = max(1, int(round((0.090 - (now - self._last_drag_preview_ts)) * 1000.0)))
+                self._drag_preview_timer.start(rem_ms)
 
     def _resume_unfinished(self) -> bool:
         """A wanted resume position has not been reached yet (so the current position is not progress)."""
@@ -6441,6 +6988,9 @@ class CinemaPlayerWidget(QFrame):
         self._cancel_auto_seek()  # the user's own seek wins over a pending resume
         self._failover_pending = False
         self._dragging = False
+        self._drag_origin_val = -1
+        self._pending_drag_preview_ms = -1
+        self._drag_preview_timer.stop()
         clamped = max(0, min(self._dur_ms, int(target_ms))) if self._dur_ms > 0 else max(0, int(target_ms))
         if not self._live_mode:
             self._last_valid_pos_ms = clamped
@@ -6455,7 +7005,8 @@ class CinemaPlayerWidget(QFrame):
                 or clamped <= 1000
             ):
                 self.cancel_next_episode_prefetch(reset_emitted=True)
-        self._seek_hold_until = time.monotonic() + 0.65
+        self._seek_hold_target_ms = clamped
+        self._seek_hold_until = time.monotonic() + 1.8
         self._last_stall_pos = clamped
         self._stall_since = time.monotonic()
         self.seek_slider.blockSignals(True)
@@ -6626,6 +7177,8 @@ class CinemaPlayerWidget(QFrame):
             self._error_ext_btn.setVisible(True)
         self._hide_error_actions()
         self._stage_stack.setCurrentWidget(self._error_card)
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
 
     def _on_pos(self, pos: int) -> None:
         if self._shut or not _qt_valid(self):
@@ -6634,10 +7187,17 @@ class CinemaPlayerWidget(QFrame):
             return
         now = time.monotonic()
         pos_i = int(pos)
+        seek_hold_active = False
+        if not self._live_mode and self._seek_hold_target_ms >= 0:
+            if now >= self._seek_hold_until or abs(pos_i - self._seek_hold_target_ms) <= 12_000:
+                self._seek_hold_target_ms = -1
+                self._seek_hold_until = 0.0
+            else:
+                seek_hold_active = True
         if not self._live_mode and not self._user_paused_or_stopped and pos_i > 0:
             if self._resume_unfinished():
                 self._last_valid_pos_ms = max(self._last_valid_pos_ms, self._pending_seek_ms)
-            else:
+            elif not seek_hold_active:
                 self._last_valid_pos_ms = pos_i
                 self._failover_pending = False
         if self._sub_track is not None:
@@ -6664,7 +7224,7 @@ class CinemaPlayerWidget(QFrame):
             self._last_live_pos_at = now
             if self._live_pos_advances >= 2:
                 self._mark_live_playback_started()
-        if not self._live_mode and not self._dragging and now >= self._seek_hold_until:
+        if not self._live_mode and not self._dragging and not seek_hold_active:
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(pos_i)
             self.seek_slider.blockSignals(False)
@@ -6747,6 +7307,8 @@ class CinemaPlayerWidget(QFrame):
             self.state_badge.setText("播放中")
             if self._video_widget is not None:
                 self._stage_stack.setCurrentWidget(self._video_widget)
+                if self._is_fullscreen:
+                    self._position_fullscreen_overlays()
                 self._raise_scrub_bubble_if_active()
             self._refresh_media_info()
         self.seek_slider.setRange(0, self._dur_ms)
@@ -6831,6 +7393,8 @@ class CinemaPlayerWidget(QFrame):
                 self._refresh_media_info()
                 if self._video_widget is not None:
                     self._stage_stack.setCurrentWidget(self._video_widget)
+                    if self._is_fullscreen:
+                        self._position_fullscreen_overlays()
                     self._raise_scrub_bubble_if_active()
                 self._maybe_arm_pending_resume(immediate_on_loaded=True)
                 self._maybe_arm_intro_skip(immediate_on_loaded=True)
@@ -6883,11 +7447,24 @@ class CinemaPlayerWidget(QFrame):
         self._is_buffering_state = False
         self._failover_pending = True
         self._last_valid_pos_ms = max(0, int(saved_pos or 0))
+        self._restore_software_decode_env()
         msg = str(reason or "线路缓冲超时")
+        host_took_over = False
+        try:
+            host_took_over = self.receivers(SIGNAL("playback_failed(QString)")) > 0
+        except Exception:
+            host_took_over = False
         gen_before = self._playback_generation
         self.route_failover_requested.emit(msg, self._last_valid_pos_ms)
         self.playback_failed.emit(msg)
         if self._shut or not _qt_valid(self) or self._user_paused_or_stopped:
+            return True
+        if host_took_over:
+            if self._playback_generation != gen_before:
+                if self._cur_item is not None and self._cur_route is not None:
+                    self._mark_route_tried(self._cur_item, self._cur_route)
+                if self._pending_seek_ms > 0:
+                    self._auto_failover_seeking = True
             return True
         if self._playback_generation == gen_before:
             self._mark_route_tried(self._cur_item, next_route)
@@ -7196,6 +7773,8 @@ class CinemaPlayerWidget(QFrame):
                 f"当前线路播放失败：{msg}\n\n正在换源，仍无法播放时可用外置播放器"
             )
         self._stage_stack.setCurrentWidget(self._placeholder)
+        if self._is_fullscreen:
+            self._position_fullscreen_overlays()
         if not self._live_mode:
             self.route_failover_requested.emit(msg, saved_pos)
         self.playback_failed.emit(msg)
@@ -7207,9 +7786,19 @@ class CinemaPlayerWidget(QFrame):
             return
         nxt = max(0, min(len(self._RATES) - 1, self._rate_idx + delta))
         if nxt == self._rate_idx:
+            self.show_osd(f"倍速：{self._RATES[self._rate_idx]:g}x")
             return
         self._rate_idx = nxt
         self._apply_current_rate()
+
+    def _reset_rate(self) -> None:
+        if self._live_mode:
+            return
+        default_idx = self._RATES.index(1.0)
+        if self._rate_idx != default_idx:
+            self._step_rate(default_idx - self._rate_idx)
+        else:
+            self._apply_current_rate()
 
     def _cycle_rate(self) -> None:
         if self._live_mode:
