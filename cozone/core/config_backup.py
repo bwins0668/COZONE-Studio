@@ -38,20 +38,28 @@ BACKUP_SCHEMA = 3
 SUPPORTED_BACKUP_SCHEMAS: frozenset[int] = frozenset({1, 2, 3})
 SUPPORTED_CAPSULE_SCHEMAS: frozenset[int] = frozenset({1, 2, 3, 4})
 _WEB_APP_NAME = "COZONE-Web"
-_WEB_FLAT_SECTION_KEYS: frozenset[str] = frozenset(
+_WEB_CAPSULE_KEYS: frozenset[str] = frozenset(
     {
         "cinema_state",
+        "cinema_progress",
         "cinema_skip_markers",
         "live_prefs",
+        "live_state",
+        "live_recent_channels",
+        "last_channel_key",
         "live_custom_sources",
         "music_library_state",
         "music_playlists",
         "ebook_bookshelf",
         "ebook_progress",
         "ebook_bookmarks",
+        "ebook_notes",
+        "ebook_quotes",
         "ebook_prefs",
+        "settings",
     }
 )
+_WEB_FLAT_SECTION_KEYS: frozenset[str] = _WEB_CAPSULE_KEYS
 _FORBIDDEN_PROTO_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
 _EBOOK_COLOR_ALIASES: dict[str, str] = {
     "amber": "sand",
@@ -186,6 +194,76 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
         "bearer_token",
         "auth_token",
         "session_token",
+        "pin",
+        "welfare_pin",
+        "auth_key",
+        "vkey",
+        "wssecret",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-oss-signature",
+        "q-signature",
+    }
+)
+_FORBIDDEN_URL_SCHEMES: frozenset[str] = frozenset({"file", "javascript", "data", "vbscript"})
+_CTRL_WS_EDGE_RE = re.compile(r"^[\x00-\x20\x7f]+|[\x00-\x20\x7f]+$")
+_CTRL_WS_ALL_RE = re.compile(r"[\x00-\x20\x7f\s]+")
+_RELATIVE_QUERY_URL_RE = re.compile(
+    r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?\?[^#\s]*="
+)
+_SNAPSHOT_URL_KEY_HINTS: tuple[str, ...] = (
+    "url",
+    "uri",
+    "href",
+    "link",
+    "logo",
+    "icon",
+    "poster",
+    "cover",
+    "pic",
+    "artwork",
+    "thumb",
+    "image",
+    "img",
+    "src",
+    "stream",
+    "epg",
+    "endpoint",
+    "homepage",
+    "feed",
+    "backup",
+    "play",
+    "preview",
+)
+_NULLABLE_LIST_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "watches",
+        "sources",
+        "rules",
+        "playlists",
+        "tracks",
+        "favorites",
+        "bookmarks",
+        "notes",
+        "quotes",
+        "channels",
+        "recent_channels",
+        "watchlist",
+        "watch_history",
+        "subscriptions",
+        "items",
+        "queue",
+        "books",
+        "reading_progress",
+        "annotations",
+        "collections",
+        "book_collection_map",
+        "custom_sources",
+        "series_prefs",
+        "shelf",
+        "progress",
+        "backup_urls",
     }
 )
 _LOCAL_AUDIO_PATH_KEYS: frozenset[str] = frozenset(
@@ -689,10 +767,13 @@ def _has_embedded_secret(text: str) -> bool:
 
 
 def _sanitize_http_url(raw: str) -> str:
-    s = str(raw or "").strip()
+    s = _CTRL_WS_EDGE_RE.sub("", str(raw or "").strip())
     if not s:
         return ""
-    sp = urlsplit(s)
+    try:
+        sp = urlsplit(s)
+    except ValueError:
+        return ""
     return _strip_url_secrets(s) if sp.scheme.lower() in ("http", "https") else ""
 
 
@@ -771,18 +852,23 @@ def _safe_nonneg_int(raw: Any, default: int = 0) -> int:
     return max(0, int(round(_safe_nonneg_float(raw, float(default)))))
 
 
+def _is_welfare_or_vhub_key(raw_key: Any) -> bool:
+    low = str(raw_key or "").strip().lower()
+    if not low:
+        return False
+    return low in ("welfare", "vhub") or low.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+
+
 def _is_welfare_or_private_web_record(item: Any) -> bool:
     if not isinstance(item, dict):
         return False
     if item.get("is_welfare") is True or item.get("welfare") is True:
         return True
-    for k in ("source", "source_id", "owner", "kind", "tab", "section"):
-        low = str(item.get(k) or "").strip().lower()
-        if low in ("welfare", "vhub") or low.startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+    for k in ("source", "source_id", "provider_id", "owner", "kind", "tab", "section", "group", "category", "region"):
+        if _is_welfare_or_vhub_key(item.get(k)):
             return True
-    for k in ("id", "item_key", "book_id", "bookId", "key", "channel_key"):
-        low = str(item.get(k) or "").strip().lower()
-        if low.startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+    for k in ("id", "item_key", "book_id", "bookId", "key", "channel_key", "channel_id"):
+        if _is_welfare_or_vhub_key(item.get(k)):
             return True
     return False
 
@@ -956,6 +1042,31 @@ def _dedupe_live_favorites(*lists: Iterable[Any]) -> list[str]:
     return out
 
 
+def _filter_url_query(
+    raw_query: str,
+    *,
+    strip_all_query: bool = False,
+    allowed_query_keys: frozenset[str] | None = None,
+    preserve_braces: bool = False,
+) -> str:
+    if strip_all_query or not raw_query:
+        return ""
+    kept: list[tuple[str, str]] = []
+    for k, v in parse_qsl(raw_query, keep_blank_values=True):
+        kl = k.strip().lower()
+        if not kl:
+            continue
+        if allowed_query_keys is not None:
+            if kl not in allowed_query_keys:
+                continue
+        elif kl in _SENSITIVE_QUERY_KEYS or _is_sensitive_key_name(kl):
+            continue
+        elif _has_embedded_secret(v):
+            continue
+        kept.append((k, v))
+    return urlencode(kept, doseq=True, safe="{}" if preserve_braces else "")
+
+
 def _strip_url_secrets(
     url: str,
     *,
@@ -963,48 +1074,57 @@ def _strip_url_secrets(
     allowed_query_keys: frozenset[str] | None = None,
     preserve_braces: bool = False,
 ) -> str:
-    text = str(url or "").strip()
+    text = _CTRL_WS_EDGE_RE.sub("", str(url or "").strip())
     if not text:
+        return ""
+    compact_head = _CTRL_WS_ALL_RE.sub("", text).lower()
+    if any(compact_head.startswith(f"{bad}:") for bad in _FORBIDDEN_URL_SCHEMES):
         return ""
     try:
         sp = urlsplit(text)
     except ValueError:
         return ""
     scheme = sp.scheme.lower()
-    if scheme == "file":
+    if scheme in _FORBIDDEN_URL_SCHEMES:
         return ""
-    if not scheme or not sp.netloc:
-        return text if "://" not in text and "@" not in text else ""
-    host = sp.hostname
-    if not host:
-        return ""
-    try:
-        port = sp.port
-    except ValueError:
-        return ""
-    host_literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    clean_netloc = f"{host_literal}:{port}" if port is not None else host_literal
+
     clean_path = _MATRIX_SESSION_RE.sub("", sp.path)
+    clean_query = _filter_url_query(
+        sp.query,
+        strip_all_query=strip_all_query,
+        allowed_query_keys=allowed_query_keys,
+        preserve_braces=preserve_braces,
+    )
 
-    if strip_all_query or not sp.query:
-        clean_query = ""
-    else:
-        kept: list[tuple[str, str]] = []
-        for k, v in parse_qsl(sp.query, keep_blank_values=True):
-            kl = k.strip().lower()
-            if not kl:
-                continue
-            if allowed_query_keys is not None:
-                if kl not in allowed_query_keys:
-                    continue
-            elif kl in _SENSITIVE_QUERY_KEYS or _is_sensitive_key_name(kl):
-                continue
-            elif _has_embedded_secret(v):
-                continue
-            kept.append((k, v))
-        clean_query = urlencode(kept, doseq=True, safe="{}" if preserve_braces else "")
+    if scheme and sp.netloc:
+        host = sp.hostname
+        if not host:
+            return ""
+        try:
+            port = sp.port
+        except ValueError:
+            return ""
+        host_literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        clean_netloc = f"{host_literal}:{port}" if port is not None else host_literal
+        return urlunsplit((scheme, clean_netloc, clean_path, clean_query, ""))
 
-    return urlunsplit((scheme, clean_netloc, clean_path, clean_query, ""))
+    if not scheme and sp.netloc:
+        if "://" in text:
+            return ""
+        host = sp.hostname
+        if not host:
+            return ""
+        try:
+            port = sp.port
+        except ValueError:
+            return ""
+        host_literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        clean_netloc = f"{host_literal}:{port}" if port is not None else host_literal
+        return urlunsplit(("", clean_netloc, clean_path, clean_query, ""))
+
+    if "://" in text or "@" in text:
+        return ""
+    return urlunsplit((scheme, "", clean_path, clean_query, ""))
 
 
 def _sanitize_header_mapping(raw_headers: dict) -> dict[str, Any]:
@@ -1206,6 +1326,8 @@ def _redact_settings(data: dict, *, strip_machine_paths: bool = True) -> dict:
 
 def _redact_netdisk_sources(data: dict | list) -> dict | list:
     cleaned = copy.deepcopy(data)
+    if isinstance(cleaned, dict) and "sources" in cleaned and cleaned["sources"] is None:
+        cleaned["sources"] = []
     rows = cleaned.get("sources") if isinstance(cleaned, dict) else (cleaned if isinstance(cleaned, list) else None)
     if isinstance(rows, list):
         for row in rows:
@@ -1318,6 +1440,9 @@ def _redact_music_track_dict(raw: dict) -> dict:
             continue
         if kl == "url":
             # Never keep local paths or ephemeral signed stream URLs in music track snapshots.
+            continue
+        if kl in ("added_at", "updated_at", "favorited_at") and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 1e11:
+            out[ks] = _normalize_timestamp_sec(v, default=0.0)
             continue
         out[ks] = copy.deepcopy(v)
     return out
@@ -1508,12 +1633,16 @@ def _redact_custom_music_sources(data: dict | list, *, root: Path | None = None)
             or kl in _MUSIC_DOWNLOADER_PATH_KEYS
         ):
             continue
-        if kl == "sources" and isinstance(v, list):
-            cleaned_map[ks] = [
-                sub
-                for item in v
-                if isinstance(item, dict) and (sub := _sanitize_music_source_item(item, root=root)) is not None
-            ]
+        if kl == "sources" and (v is None or isinstance(v, list)):
+            cleaned_map[ks] = (
+                []
+                if v is None
+                else [
+                    sub
+                    for item in v
+                    if isinstance(item, dict) and (sub := _sanitize_music_source_item(item, root=root)) is not None
+                ]
+            )
         elif isinstance(v, dict):
             if not v:
                 cleaned_map[ks] = {}
@@ -1601,7 +1730,9 @@ def _redact_music_downloader_prefs(
             out[ks] = bool(v)
             continue
         if kl in ("custom_sources", "custom_music_sources", "music_sources", "sources"):
-            if isinstance(v, (list, dict)):
+            if v is None:
+                out[ks] = []
+            elif isinstance(v, (list, dict)):
                 out[ks] = _redact_custom_music_sources(v, root=root)
             continue
         if kl in (
@@ -1612,7 +1743,10 @@ def _redact_music_downloader_prefs(
             "source_enabled",
             "platform_filter",
         ):
-            if isinstance(v, str):
+            if v is None:
+                if kl in ("enabled_sources", "disabled_sources", "preferred_sources", "source_priority"):
+                    out[ks] = []
+            elif isinstance(v, str):
                 sv = v.strip()
                 if sv and not _has_embedded_secret(sv) and not _is_private_abs_path(sv):
                     out[ks] = sv[:64]
@@ -1685,12 +1819,14 @@ def _redact_music_last_session(data: dict) -> dict:
         kl = ks.lower()
         if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or kl in _EPHEMERAL_MEDIA_KEYS or _is_sensitive_key_name(kl):
             continue
-        if kl in ("queue", "tracks", "items") and isinstance(v, list):
-            cleaned[ks] = [_redact_music_track_dict(item) for item in v if isinstance(item, dict)]
+        if kl in ("queue", "tracks", "items") and (v is None or isinstance(v, list)):
+            cleaned[ks] = [] if v is None else [_redact_music_track_dict(item) for item in v if isinstance(item, dict)]
         elif kl in ("current", "active_track", "track") and isinstance(v, dict):
             cleaned[ks] = _redact_music_track_dict(v)
         elif kl == "cover_url" and isinstance(v, str):
             cleaned[ks] = _sanitize_http_url(v)
+        elif kl in ("updated_at", "updatedat", "created_at", "ts") and v is not None:
+            cleaned[ks] = _normalize_timestamp_sec(v, default=0.0)
         else:
             cleaned[ks] = copy.deepcopy(v)
     return cleaned
@@ -1698,6 +1834,8 @@ def _redact_music_last_session(data: dict) -> dict:
 
 def _redact_keyword_watches(data: dict | list) -> dict | list:
     cleaned = copy.deepcopy(data)
+    if isinstance(cleaned, dict) and "watches" in cleaned and cleaned["watches"] is None:
+        cleaned["watches"] = []
     rows = cleaned.get("watches") if isinstance(cleaned, dict) else (cleaned if isinstance(cleaned, list) else None)
     if isinstance(rows, list):
         for w in rows:
@@ -1706,6 +1844,8 @@ def _redact_keyword_watches(data: dict | list) -> dict | list:
             for k in list(w.keys()):
                 if _is_sensitive_key_name(k):
                     w.pop(k, None)
+            if "new_hits" in w and w["new_hits"] is None:
+                w["new_hits"] = []
             nh = w.get("new_hits")
             if isinstance(nh, list):
                 for hit in nh:
@@ -1718,6 +1858,8 @@ def _redact_keyword_watches(data: dict | list) -> dict | list:
 
 def _redact_automation_rules(data: dict | list, *, strip_machine_paths: bool = True) -> dict | list:
     cleaned = copy.deepcopy(data)
+    if isinstance(cleaned, dict) and "rules" in cleaned and cleaned["rules"] is None:
+        cleaned["rules"] = []
     rows = cleaned.get("rules") if isinstance(cleaned, dict) else (cleaned if isinstance(cleaned, list) else None)
     if isinstance(rows, list):
         for r in rows:
@@ -2658,8 +2800,8 @@ def _sanitize_playlist_dict(raw: dict) -> dict | None:
         kl = ks.lower()
         if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or kl in _EPHEMERAL_MEDIA_KEYS or _is_sensitive_key_name(kl):
             continue
-        if kl in ("tracks", "items", "songs") and isinstance(v, list):
-            cleaned[ks] = [_normalize_music_track_entry(t) for t in v if isinstance(t, dict)]
+        if kl in ("tracks", "items", "songs") and (v is None or isinstance(v, list)):
+            cleaned[ks] = [] if v is None else [_normalize_music_track_entry(t) for t in v if isinstance(t, dict)]
         elif kl in ("cover_url", "cover", "pic_url", "pic") and isinstance(v, str) and v.strip():
             safe_u = _unwrap_web_proxy_image_url(v)
             if safe_u:
@@ -4337,17 +4479,118 @@ def _validate_dict_table_section(
             raise ValueError(f"{fname} {map_k} 必须是对象")
 
 
+def _sanitize_snapshot_string(text: str, *, key_hint: str = "") -> str:
+    trimmed = _CTRL_WS_EDGE_RE.sub("", str(text or "").strip())
+    if not trimmed:
+        return ""
+    compact_head = _CTRL_WS_ALL_RE.sub("", trimmed).lower()
+    if any(compact_head.startswith(f"{bad}:") for bad in _FORBIDDEN_URL_SCHEMES):
+        return ""
+    try:
+        sp = urlsplit(trimmed)
+    except ValueError:
+        sp = None
+    if sp is not None and sp.path.lower().rstrip("/") == "/api/proxy/image" and sp.query:
+        return _unwrap_web_proxy_image_url(trimmed)
+    kh = key_hint.strip().lower()
+    looks_url = (
+        any(hint in kh for hint in _SNAPSHOT_URL_KEY_HINTS)
+        or "://" in trimmed
+        or trimmed.startswith(("/", "//", "./", "../", "?"))
+        or bool(_RELATIVE_QUERY_URL_RE.match(trimmed))
+    )
+    if looks_url:
+        return _strip_url_secrets(trimmed)
+    return trimmed
+
+
+def _sanitize_snapshot_value(val: Any, *, key_hint: str = "", depth: int = 0) -> Any:
+    if depth > 16:
+        return None
+    if isinstance(val, str):
+        return _sanitize_snapshot_string(val, key_hint=key_hint)
+    if isinstance(val, dict):
+        if _is_welfare_or_private_web_record(val):
+            return None
+        return _sanitize_snapshot_dict(val, depth=depth + 1)
+    if isinstance(val, list):
+        out_list: list[Any] = []
+        for item in val:
+            if isinstance(item, str):
+                cleaned_s = _sanitize_snapshot_string(item, key_hint=key_hint)
+                if cleaned_s or not item.strip():
+                    out_list.append(cleaned_s)
+            elif isinstance(item, dict):
+                if _is_welfare_or_private_web_record(item):
+                    continue
+                out_list.append(_sanitize_snapshot_dict(item, depth=depth + 1))
+            elif isinstance(item, list):
+                out_list.append(_sanitize_snapshot_value(item, key_hint=key_hint, depth=depth + 1))
+            else:
+                out_list.append(copy.deepcopy(item))
+        return out_list
+    return copy.deepcopy(val)
+
+
+def _sanitize_snapshot_dict(raw: dict, *, depth: int = 0) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if (
+            not ks
+            or kl in _FORBIDDEN_PROTO_KEYS
+            or _is_sensitive_key_name(kl)
+            or _is_welfare_or_vhub_key(ks)
+        ):
+            continue
+        if v is None and kl in _NULLABLE_LIST_FIELD_KEYS:
+            cleaned[ks] = []
+            continue
+        if kl in ("ts", "updated_at", "updatedat", "added_at", "created_at") and v is not None:
+            cleaned[ks] = _normalize_timestamp_sec(v, default=0.0)
+            continue
+        if isinstance(v, dict) and _is_welfare_or_private_web_record(v):
+            continue
+        cleaned[ks] = _sanitize_snapshot_value(v, key_hint=kl, depth=depth + 1)
+    return cleaned
+
+
+def _sanitize_live_snapshots(raw_snaps: Any) -> dict[str, Any] | list[dict[str, Any]]:
+    if isinstance(raw_snaps, dict):
+        snaps: dict[str, Any] = {}
+        for sk, sv in raw_snaps.items():
+            sks = str(sk or "").strip()
+            if (
+                not sks
+                or sks in _FORBIDDEN_PROTO_KEYS
+                or _is_sensitive_key_name(sks)
+                or _is_welfare_or_vhub_key(sks)
+                or not isinstance(sv, dict)
+                or _is_welfare_or_private_web_record(sv)
+            ):
+                continue
+            snaps[sks] = _sanitize_snapshot_dict(sv)
+        return snaps
+    if isinstance(raw_snaps, list):
+        out_list: list[dict[str, Any]] = []
+        for sv in raw_snaps:
+            if not isinstance(sv, dict) or _is_welfare_or_private_web_record(sv):
+                continue
+            out_list.append(_sanitize_snapshot_dict(sv))
+        return out_list
+    return {}
+
+
 def _normalize_live_recent_channel(raw: dict) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or _is_welfare_or_private_web_record(raw):
         return None
     key = str(raw.get("key") or raw.get("channel_key") or raw.get("channel_id") or raw.get("id") or "").strip()
-    low_k = key.lower()
     if (
         not key
         or len(key) > 256
         or "://" in key
-        or low_k in ("welfare", "vhub")
-        or low_k.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+        or _is_welfare_or_vhub_key(key)
     ):
         return None
     name = " ".join(str(raw.get("name") or raw.get("title") or key).split())[:160] or key
@@ -4356,6 +4599,8 @@ def _normalize_live_recent_channel(raw: dict) -> dict[str, Any] | None:
         ks = str(k or "").strip()
         kl = ks.lower()
         if not ks or _is_sensitive_key_name(kl) or kl in _FORBIDDEN_PROTO_KEYS:
+            continue
+        if kl in ("stream_url", "logo_url", "icon") and isinstance(v, str):
             continue
         out[ks] = copy.deepcopy(v)
     out["key"] = key
@@ -4381,6 +4626,13 @@ def _normalize_live_recent_channel(raw: dict) -> dict[str, Any] | None:
             out["url"] = safe_u
         else:
             out.pop("url", None)
+    if "backup_urls" in out:
+        if out["backup_urls"] is None:
+            out["backup_urls"] = []
+        elif isinstance(out["backup_urls"], list):
+            out["backup_urls"] = [
+                su for bu in out["backup_urls"] if isinstance(bu, str) and (su := _strip_url_secrets(bu))
+            ]
     st = str(raw.get("source_type") or "").strip().lower()
     out["source_type"] = st if st in ("hls", "stream", "youtube_live") else "hls"
     if raw.get("ts") is not None or raw.get("updated_at") is not None:
@@ -4405,18 +4657,13 @@ def _normalize_live_prefs_section(
             continue
         if kl in ("favorites", "recent_channels", "last_channel_key"):
             continue
-        if kl == "favorite_snapshots" and isinstance(v, dict):
-            snaps: dict[str, Any] = {}
-            for sk, sv in v.items():
-                sks = str(sk or "").strip()
-                if not sks or not isinstance(sv, dict) or _is_welfare_or_private_web_record(sv):
-                    continue
-                snap_copy = copy.deepcopy(sv)
-                if isinstance(snap_copy.get("logo"), str) and snap_copy["logo"]:
-                    snap_copy["logo"] = _unwrap_web_proxy_image_url(snap_copy["logo"])
-                snaps[sks] = snap_copy
+        if kl in ("favorite_snapshots", "recent_snapshots"):
+            snaps = _sanitize_live_snapshots(v)
             if snaps:
-                out["favorite_snapshots"] = snaps
+                out[kl] = snaps
+            continue
+        if kl == "recent_channel_ids" and v is None:
+            out[ks] = []
             continue
         out[ks] = copy.deepcopy(v)
 
@@ -4424,6 +4671,8 @@ def _normalize_live_prefs_section(
         favs = _dedupe_live_favorites(raw["favorites"])
         if favs or "favorites" in raw:
             out["favorites"] = favs
+    elif "favorites" in raw and raw["favorites"] is None:
+        out["favorites"] = []
 
     raw_recent = raw.get("recent_channels") if isinstance(raw.get("recent_channels"), list) else extra_recent
     if isinstance(raw_recent, list):
@@ -4439,17 +4688,17 @@ def _normalize_live_prefs_section(
             out["recent_channels"] = norm_recent
             if norm_recent and "recent_channel_ids" not in out:
                 out["recent_channel_ids"] = [ch["key"] for ch in norm_recent]
+    elif "recent_channels" in raw and raw["recent_channels"] is None:
+        out["recent_channels"] = []
 
     raw_last = raw.get("last_channel_key") if raw.get("last_channel_key") is not None else extra_last_key
     if isinstance(raw_last, str):
         clean_last = raw_last.strip()
-        low_l = clean_last.lower()
         if (
             clean_last
             and len(clean_last) <= 256
             and "://" not in clean_last
-            and low_l not in ("welfare", "vhub")
-            and not low_l.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+            and not _is_welfare_or_vhub_key(clean_last)
         ):
             out["last_channel_key"] = clean_last
         elif not clean_last and "last_channel_key" in raw:
@@ -4519,6 +4768,8 @@ def _normalize_live_custom_source_entry(raw: dict, *, strip_secrets: bool = True
                 channels.append(clean_ch)
         if channels or not clean_url:
             out["channels"] = channels
+    elif "channels" in raw and raw["channels"] is None:
+        out["channels"] = []
 
     if not clean_url and not channels:
         return None
@@ -4560,9 +4811,9 @@ def _normalize_live_custom_sources_section(
         return {"version": 1, "sources": sources}
 
     out = copy.deepcopy(raw)
-    if isinstance(out.get("sources"), list):
+    if "sources" in out and (out["sources"] is None or isinstance(out["sources"], list)):
         cleaned_sources: list[dict[str, Any]] = []
-        for entry in out["sources"]:
+        for entry in out["sources"] or ():
             clean = _normalize_live_custom_source_entry(entry, strip_secrets=strip_secrets) if isinstance(entry, dict) else None
             if clean is not None:
                 cleaned_sources.append(clean)
@@ -4746,6 +4997,8 @@ def _convert_web_ebook_sections(
     bookmarks: Any,
     prefs: Any,
     *,
+    notes: Any = None,
+    quotes: Any = None,
     now_ts: float | None = None,
 ) -> dict[str, Any] | None:
     now = time.time() if now_ts is None else float(now_ts)
@@ -4835,7 +5088,7 @@ def _convert_web_ebook_sections(
                 or item.get("id")
                 or (f"{src_id}:{item_id}" if (src_id and item_id) else (f"book:{title}" if title else ""))
             ).strip()
-            if not bid:
+            if not bid or _is_welfare_or_vhub_key(bid):
                 continue
             kind = str(item.get("kind") or "").strip().lower()
             is_local = item.get("is_local") is True or kind == "local"
@@ -4923,10 +5176,21 @@ def _convert_web_ebook_sections(
                 0.0,
             ),
         )
-        if pv.get("progress_pct") is not None:
-            pct = min(100.0, _safe_nonneg_float(pv.get("progress_pct"), 0.0))
-        elif tot_ch > 0:
-            pct = round(min(100.0, max(0.0, ((ch_idx + scroll) / float(tot_ch)) * 100.0)), 2)
+        explicit_pct: float | None = None
+        for pct_k in ("progress_pct", "progressPct", "percent"):
+            if pct_k in pv and pv[pct_k] is not None and not isinstance(pv[pct_k], bool):
+                try:
+                    raw_p = float(pv[pct_k])
+                except (TypeError, ValueError):
+                    raw_p = -1.0
+                if math.isfinite(raw_p) and raw_p >= 0.0:
+                    explicit_pct = round(min(100.0, raw_p), 2)
+                    break
+        eff_tot_ch = tot_ch or int((books_by_id.get(bid) or {}).get("total_chapters") or 0)
+        if explicit_pct is not None:
+            pct = explicit_pct
+        elif eff_tot_ch > 0:
+            pct = round(min(100.0, max(0.0, ((ch_idx + scroll) / float(eff_tot_ch)) * 100.0)), 2)
         else:
             pct = round(min(100.0, max(0.0, scroll * 100.0)), 2)
         upd = _normalize_timestamp_sec(
@@ -4979,85 +5243,196 @@ def _convert_web_ebook_sections(
 
     bm_rows: list[dict[str, Any]] = []
     ann_rows: list[dict[str, Any]] = []
-    bm_groups: list[tuple[str, list[Any]]] = []
-    if isinstance(bookmarks, dict):
-        for bk, blist in bookmarks.items():
-            clean_bk = str(bk or "").strip()
-            if clean_bk and isinstance(blist, list):
-                bm_groups.append((clean_bk, blist))
-    elif isinstance(bookmarks, list):
-        bm_groups.append(("", bookmarks))
+    seen_bm_ids: set[str] = set()
+    seen_ann_ids: set[str] = set()
 
-    for fallback_bid, blist in bm_groups:
-        for idx, bm in enumerate(blist):
-            if not isinstance(bm, dict) or _is_welfare_or_private_web_record(bm):
-                continue
-            bid = str(bm.get("book_id") or bm.get("bookId") or fallback_bid).strip()
-            if not bid or bid.lower().startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
-                continue
-            ch_idx = _safe_nonneg_int(
-                bm.get("chapter_index") if bm.get("chapter_index") is not None else bm.get("chapterIndex"),
-                0,
-            )
-            ch_title = str(
-                bm.get("chapter_title")
-                if bm.get("chapter_title") is not None
-                else (bm.get("chapterTitle") or "")
-            ).strip()
-            quote = str(
-                bm.get("quote")
-                if bm.get("quote") is not None
-                else (bm.get("quote_text") if bm.get("quote_text") is not None else (bm.get("excerpt") or bm.get("text") or ""))
-            ).strip()
-            note = str(
-                bm.get("note") if bm.get("note") is not None else (bm.get("note_text") or "")
-            ).strip()
-            created_at = _normalize_timestamp_sec(
-                bm.get("created_at")
-                if bm.get("created_at") is not None
-                else (bm.get("createdAt") if bm.get("createdAt") is not None else bm.get("updated_at")),
-                default=now,
-            )
-            updated_at = _normalize_timestamp_sec(
-                bm.get("updated_at") if bm.get("updated_at") is not None else bm.get("created_at"),
-                default=created_at if created_at > 0.0 else now,
-            )
-            entry_id = str(bm.get("id") or bm.get("annotation_id") or bm.get("bookmark_id") or "").strip()
-            if not entry_id:
-                seed = f"{bid}|{ch_idx}|{quote[:64]}|{note[:64]}|{idx}"
-                entry_id = ("ann_" if note else "bm_") + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
-            if note:
-                ann_rows.append(
-                    {
-                        "annotation_id": entry_id,
-                        "book_id": bid,
-                        "chapter_index": ch_idx,
-                        "chapter_title": ch_title,
-                        "page_index": _safe_nonneg_int(bm.get("page_index"), 0),
-                        "start_offset": _safe_nonneg_int(bm.get("start_offset"), 0),
-                        "end_offset": _safe_nonneg_int(bm.get("end_offset"), 0),
-                        "quote_text": quote,
-                        "note_text": note,
-                        "color_key": _normalize_ebook_color_key(
-                            bm.get("color_key") if bm.get("color_key") is not None else bm.get("colorKey")
-                        ),
-                        "created_at": created_at if created_at > 0.0 else now,
-                        "updated_at": updated_at if updated_at > 0.0 else (created_at if created_at > 0.0 else now),
-                    }
+    def _iter_ebook_entry_groups(container: Any) -> list[tuple[str, list[Any]]]:
+        groups: list[tuple[str, list[Any]]] = []
+        if isinstance(container, dict):
+            for bk, blist in container.items():
+                clean_bk = str(bk or "").strip()
+                if clean_bk and not _is_welfare_or_vhub_key(clean_bk) and isinstance(blist, list):
+                    groups.append((clean_bk, blist))
+        elif isinstance(container, list):
+            groups.append(("", container))
+        return groups
+
+    def _ingest_ebook_entries(container: Any, *, mode: str) -> None:
+        for fallback_bid, blist in _iter_ebook_entry_groups(container):
+            for idx, bm in enumerate(blist):
+                if not isinstance(bm, dict) or _is_welfare_or_private_web_record(bm):
+                    continue
+                bid = str(bm.get("book_id") or bm.get("bookId") or fallback_bid).strip()
+                if not bid or _is_welfare_or_vhub_key(bid):
+                    continue
+                ch_idx = _safe_nonneg_int(
+                    bm.get("chapter_index") if bm.get("chapter_index") is not None else bm.get("chapterIndex"),
+                    0,
                 )
-            else:
-                bm_rows.append(
-                    {
-                        "bookmark_id": entry_id,
-                        "book_id": bid,
-                        "chapter_index": ch_idx,
-                        "page_index": _safe_nonneg_int(bm.get("page_index"), 0),
-                        "char_offset": _safe_nonneg_int(bm.get("char_offset"), 0),
-                        "title": str(bm.get("title") or ch_title or f"第 {ch_idx + 1} 章").strip(),
-                        "excerpt": quote,
-                        "created_at": created_at if created_at > 0.0 else now,
-                    }
+                ch_title = str(
+                    bm.get("chapter_title")
+                    if bm.get("chapter_title") is not None
+                    else (bm.get("chapterTitle") or "")
+                ).strip()
+                if mode == "note":
+                    quote = str(
+                        bm.get("quote")
+                        if bm.get("quote") is not None
+                        else (
+                            bm.get("quote_text")
+                            if bm.get("quote_text") is not None
+                            else (
+                                bm.get("quoteText")
+                                if bm.get("quoteText") is not None
+                                else (bm.get("excerpt") or bm.get("selected_text") or bm.get("highlight") or "")
+                            )
+                        )
+                    ).strip()
+                    note = str(
+                        bm.get("note")
+                        if bm.get("note") is not None
+                        else (
+                            bm.get("note_text")
+                            if bm.get("note_text") is not None
+                            else (
+                                bm.get("noteText")
+                                if bm.get("noteText") is not None
+                                else (bm.get("content") or bm.get("body") or bm.get("text") or "")
+                            )
+                        )
+                    ).strip()
+                elif mode == "quote":
+                    quote = str(
+                        bm.get("quote")
+                        if bm.get("quote") is not None
+                        else (
+                            bm.get("quote_text")
+                            if bm.get("quote_text") is not None
+                            else (
+                                bm.get("quoteText")
+                                if bm.get("quoteText") is not None
+                                else (bm.get("text") or bm.get("excerpt") or bm.get("content") or bm.get("selected_text") or "")
+                            )
+                        )
+                    ).strip()
+                    note = str(
+                        bm.get("note")
+                        if bm.get("note") is not None
+                        else (
+                            bm.get("note_text")
+                            if bm.get("note_text") is not None
+                            else (bm.get("noteText") or bm.get("comment") or "")
+                        )
+                    ).strip()
+                else:
+                    quote = str(
+                        bm.get("quote")
+                        if bm.get("quote") is not None
+                        else (
+                            bm.get("quote_text")
+                            if bm.get("quote_text") is not None
+                            else (bm.get("quoteText") or bm.get("excerpt") or bm.get("text") or "")
+                        )
+                    ).strip()
+                    note = str(
+                        bm.get("note")
+                        if bm.get("note") is not None
+                        else (bm.get("note_text") if bm.get("note_text") is not None else (bm.get("noteText") or ""))
+                    ).strip()
+                if mode in ("note", "quote") and not note and not quote:
+                    continue
+                created_at = _normalize_timestamp_sec(
+                    bm.get("created_at")
+                    if bm.get("created_at") is not None
+                    else (
+                        bm.get("createdAt")
+                        if bm.get("createdAt") is not None
+                        else (bm.get("updated_at") if bm.get("updated_at") is not None else bm.get("updatedAt"))
+                    ),
+                    default=now,
                 )
+                updated_at = _normalize_timestamp_sec(
+                    bm.get("updated_at")
+                    if bm.get("updated_at") is not None
+                    else (
+                        bm.get("updatedAt")
+                        if bm.get("updatedAt") is not None
+                        else (bm.get("created_at") if bm.get("created_at") is not None else bm.get("createdAt"))
+                    ),
+                    default=created_at if created_at > 0.0 else now,
+                )
+                entry_id = str(
+                    bm.get("id")
+                    or bm.get("annotation_id")
+                    or bm.get("note_id")
+                    or bm.get("quote_id")
+                    or bm.get("bookmark_id")
+                    or ""
+                ).strip()
+                as_annotation = mode in ("note", "quote") or bool(note)
+                if not entry_id:
+                    seed = f"{bid}|{mode}|{ch_idx}|{quote[:64]}|{note[:64]}|{idx}"
+                    pref = "ann_" if (mode == "note" or note) else ("qt_" if mode == "quote" else "bm_")
+                    entry_id = pref + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                if as_annotation:
+                    if entry_id in seen_ann_ids:
+                        continue
+                    seen_ann_ids.add(entry_id)
+                    ann_rows.append(
+                        {
+                            "annotation_id": entry_id,
+                            "book_id": bid,
+                            "chapter_index": ch_idx,
+                            "chapter_title": ch_title,
+                            "page_index": _safe_nonneg_int(
+                                bm.get("page_index") if bm.get("page_index") is not None else bm.get("pageIndex"),
+                                0,
+                            ),
+                            "start_offset": _safe_nonneg_int(
+                                bm.get("start_offset") if bm.get("start_offset") is not None else bm.get("startOffset"),
+                                0,
+                            ),
+                            "end_offset": _safe_nonneg_int(
+                                bm.get("end_offset") if bm.get("end_offset") is not None else bm.get("endOffset"),
+                                0,
+                            ),
+                            "quote_text": quote,
+                            "note_text": note,
+                            "color_key": _normalize_ebook_color_key(
+                                bm.get("color_key")
+                                if bm.get("color_key") is not None
+                                else (bm.get("colorKey") if bm.get("colorKey") is not None else bm.get("color"))
+                            ),
+                            "created_at": created_at if created_at > 0.0 else now,
+                            "updated_at": updated_at if updated_at > 0.0 else (created_at if created_at > 0.0 else now),
+                        }
+                    )
+                else:
+                    if entry_id in seen_bm_ids:
+                        continue
+                    seen_bm_ids.add(entry_id)
+                    bm_rows.append(
+                        {
+                            "bookmark_id": entry_id,
+                            "book_id": bid,
+                            "chapter_index": ch_idx,
+                            "page_index": _safe_nonneg_int(
+                                bm.get("page_index") if bm.get("page_index") is not None else bm.get("pageIndex"),
+                                0,
+                            ),
+                            "char_offset": _safe_nonneg_int(
+                                bm.get("char_offset") if bm.get("char_offset") is not None else bm.get("charOffset"),
+                                0,
+                            ),
+                            "title": str(bm.get("title") or ch_title or f"第 {ch_idx + 1} 章").strip(),
+                            "excerpt": quote,
+                            "created_at": created_at if created_at > 0.0 else now,
+                        }
+                    )
+
+    _ingest_ebook_entries(bookmarks, mode="bookmark")
+    _ingest_ebook_entries(notes, mode="note")
+    _ingest_ebook_entries(quotes, mode="quote")
 
     books_list = list(books_by_id.values())
     if not books_list and not reading_progress and not bm_rows and not ann_rows and not reader_prefs:
@@ -5076,46 +5451,393 @@ def _convert_web_ebook_sections(
     }
 
 
+def _canonicalize_bundle_filename(fname: str) -> str:
+    if fname == "live_prefs.json":
+        return "live-prefs.json"
+    if fname == "live_custom_sources.json":
+        return "live-custom-sources.json"
+    return fname
+
+
+def _is_effectively_empty_section(canon_name: str, data: Any) -> bool:
+    if data is None:
+        return True
+    if isinstance(data, list):
+        return len(data) == 0
+    if isinstance(data, dict):
+        if not data:
+            return True
+        if canon_name == _CINEMA_STATE_VIRTUAL:
+            return not any(
+                isinstance(data.get(tbl), list) and bool(data.get(tbl))
+                for tbl in _CINEMA_TABLES
+            )
+        if canon_name == "live-prefs.json":
+            return not any(
+                bool(v) if isinstance(v, (list, dict, str)) else v is not None
+                for v in data.values()
+            )
+        if canon_name == "live-custom-sources.json":
+            srcs = data.get("sources")
+            return (srcs is None or (isinstance(srcs, list) and not srcs)) and all(
+                k in ("sources", "version") for k in data
+            )
+        if canon_name == _MUSIC_LIBRARY_STATE_VIRTUAL:
+            return (
+                not (isinstance(data.get("favorites"), list) and data["favorites"])
+                and not (isinstance(data.get("playlists"), list) and data["playlists"])
+                and not (isinstance(data.get("prefs"), dict) and data["prefs"])
+                and not isinstance(data.get("last_queue"), dict)
+            )
+        if canon_name == _EBOOK_LIBRARY_STATE_VIRTUAL:
+            return (
+                not any(
+                    isinstance(data.get(tbl), list) and bool(data.get(tbl))
+                    for tbl in (*_EBOOK_TABLES.keys(), "custom_sources", "notes", "quotes")
+                )
+                and not (isinstance(data.get("reader_prefs"), dict) and bool(data["reader_prefs"]))
+                and not (isinstance(data.get("source_enabled"), dict) and bool(data["source_enabled"]))
+            )
+    return False
+
+
+def _normalize_ebook_library_state(data: dict) -> dict[str, Any]:
+    out = copy.deepcopy(data)
+    for tbl in (*_EBOOK_TABLES.keys(), "custom_sources"):
+        if tbl in out and out[tbl] is None:
+            out[tbl] = []
+    for map_k in ("reader_prefs", "source_enabled"):
+        if map_k in out and out[map_k] is None:
+            out[map_k] = {}
+
+    if isinstance(out.get("books"), list):
+        clean_books: list[dict[str, Any]] = []
+        for row in out["books"]:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            rec = dict(row)
+            bid = str(rec.get("book_id") or "").strip()
+            if bid and _is_welfare_or_vhub_key(bid):
+                continue
+            for ts_k in ("added_at", "last_opened_at"):
+                if ts_k in rec and rec[ts_k] is not None:
+                    rec[ts_k] = _normalize_timestamp_sec(rec[ts_k], default=0.0)
+            if isinstance(rec.get("cover_url"), str) and rec["cover_url"]:
+                rec["cover_url"] = _unwrap_web_proxy_image_url(rec["cover_url"])
+            if isinstance(rec.get("source_url"), str) and rec["source_url"]:
+                rec["source_url"] = _strip_url_secrets(rec["source_url"])
+            clean_books.append(rec)
+        out["books"] = clean_books
+
+    if isinstance(out.get("reading_progress"), list):
+        clean_prog: list[dict[str, Any]] = []
+        for row in out["reading_progress"]:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            rec = dict(row)
+            bid = str(rec.get("book_id") or "").strip()
+            if bid and _is_welfare_or_vhub_key(bid):
+                continue
+            if "updated_at" in rec and rec["updated_at"] is not None:
+                rec["updated_at"] = _normalize_timestamp_sec(rec["updated_at"], default=0.0)
+            if "progress_pct" not in rec or rec["progress_pct"] is None:
+                for alt_k in ("progressPct", "percent"):
+                    if alt_k in rec and rec[alt_k] is not None and not isinstance(rec[alt_k], bool):
+                        rec["progress_pct"] = round(min(100.0, _safe_nonneg_float(rec[alt_k], 0.0)), 2)
+                        break
+            clean_prog.append(rec)
+        out["reading_progress"] = clean_prog
+
+    ann_list: list[dict[str, Any]] = []
+    seen_ann_ids: set[str] = set()
+    if isinstance(out.get("annotations"), list):
+        for row in out["annotations"]:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            rec = dict(row)
+            aid = str(rec.get("annotation_id") or rec.get("id") or "").strip()
+            if aid:
+                rec["annotation_id"] = aid
+                seen_ann_ids.add(aid)
+            if "color_key" in rec:
+                rec["color_key"] = _normalize_ebook_color_key(rec["color_key"])
+            for ts_k in ("created_at", "updated_at"):
+                if ts_k in rec and rec[ts_k] is not None:
+                    rec[ts_k] = _normalize_timestamp_sec(rec[ts_k], default=0.0)
+            ann_list.append(rec)
+
+    if isinstance(out.get("bookmarks"), list):
+        clean_bms: list[dict[str, Any]] = []
+        for idx, row in enumerate(out["bookmarks"]):
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            rec = dict(row)
+            if "created_at" in rec and rec["created_at"] is not None:
+                rec["created_at"] = _normalize_timestamp_sec(rec["created_at"], default=0.0)
+            if "updated_at" in rec and rec["updated_at"] is not None:
+                rec["updated_at"] = _normalize_timestamp_sec(rec["updated_at"], default=0.0)
+            raw_note = str(rec.get("note") or rec.get("note_text") or "").strip()
+            raw_quote = str(rec.get("quote") or rec.get("quote_text") or rec.get("excerpt") or "").strip()
+            if raw_note:
+                bid = str(rec.get("book_id") or "").strip()
+                aid = str(rec.get("annotation_id") or rec.get("bookmark_id") or rec.get("id") or "").strip()
+                if not aid and bid:
+                    seed = f"{bid}|{rec.get('chapter_index', 0)}|{raw_quote[:64]}|{raw_note[:64]}|{idx}"
+                    aid = "ann_" + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                if aid and aid not in seen_ann_ids:
+                    seen_ann_ids.add(aid)
+                    cts = float(rec.get("created_at") or 0.0)
+                    uts = float(rec.get("updated_at") or cts)
+                    ann_list.append(
+                        {
+                            "annotation_id": aid,
+                            "book_id": bid,
+                            "chapter_index": _safe_nonneg_int(rec.get("chapter_index"), 0),
+                            "chapter_title": str(rec.get("chapter_title") or rec.get("title") or "").strip(),
+                            "page_index": _safe_nonneg_int(rec.get("page_index"), 0),
+                            "start_offset": _safe_nonneg_int(rec.get("start_offset"), 0),
+                            "end_offset": _safe_nonneg_int(rec.get("end_offset"), 0),
+                            "quote_text": raw_quote,
+                            "note_text": raw_note,
+                            "color_key": _normalize_ebook_color_key(rec.get("color_key")),
+                            "created_at": cts,
+                            "updated_at": uts,
+                        }
+                    )
+                continue
+            if not rec.get("excerpt") and raw_quote:
+                rec["excerpt"] = raw_quote
+            if not rec.get("title") and rec.get("chapter_title"):
+                rec["title"] = str(rec["chapter_title"]).strip()
+            clean_bms.append(rec)
+        out["bookmarks"] = clean_bms
+
+    for extra_key in ("notes", "quotes"):
+        if extra_key in out:
+            if out[extra_key] is None:
+                out[extra_key] = []
+            elif isinstance(out[extra_key], list):
+                for idx, item in enumerate(out[extra_key]):
+                    if not isinstance(item, dict) or _is_welfare_or_private_web_record(item):
+                        continue
+                    bid = str(item.get("book_id") or item.get("bookId") or "").strip()
+                    if not bid or _is_welfare_or_vhub_key(bid):
+                        continue
+                    quote_s = str(
+                        item.get("quote")
+                        or item.get("quote_text")
+                        or item.get("quoteText")
+                        or item.get("excerpt")
+                        or (item.get("text") if extra_key == "quotes" else "")
+                        or ""
+                    ).strip()
+                    note_s = str(
+                        item.get("note")
+                        or item.get("note_text")
+                        or item.get("noteText")
+                        or (item.get("content") or item.get("text") if extra_key == "notes" else "")
+                        or ""
+                    ).strip()
+                    if not quote_s and not note_s:
+                        continue
+                    aid = str(item.get("annotation_id") or item.get("id") or "").strip()
+                    if not aid:
+                        seed = f"{bid}|{extra_key}|{quote_s[:64]}|{note_s[:64]}|{idx}"
+                        aid = ("ann_" if extra_key == "notes" else "qt_") + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                    if aid not in seen_ann_ids:
+                        seen_ann_ids.add(aid)
+                        cts = _normalize_timestamp_sec(
+                            item.get("created_at") if item.get("created_at") is not None else item.get("createdAt"),
+                            default=0.0,
+                        )
+                        uts = _normalize_timestamp_sec(
+                            item.get("updated_at") if item.get("updated_at") is not None else item.get("updatedAt"),
+                            default=cts,
+                        )
+                        ann_list.append(
+                            {
+                                "annotation_id": aid,
+                                "book_id": bid,
+                                "chapter_index": _safe_nonneg_int(
+                                    item.get("chapter_index") if item.get("chapter_index") is not None else item.get("chapterIndex"),
+                                    0,
+                                ),
+                                "chapter_title": str(
+                                    item.get("chapter_title") or item.get("chapterTitle") or item.get("title") or ""
+                                ).strip(),
+                                "page_index": _safe_nonneg_int(
+                                    item.get("page_index") if item.get("page_index") is not None else item.get("pageIndex"),
+                                    0,
+                                ),
+                                "start_offset": _safe_nonneg_int(
+                                    item.get("start_offset") if item.get("start_offset") is not None else item.get("startOffset"),
+                                    0,
+                                ),
+                                "end_offset": _safe_nonneg_int(
+                                    item.get("end_offset") if item.get("end_offset") is not None else item.get("endOffset"),
+                                    0,
+                                ),
+                                "quote_text": quote_s,
+                                "note_text": note_s,
+                                "color_key": _normalize_ebook_color_key(
+                                    item.get("color_key") if item.get("color_key") is not None else item.get("colorKey")
+                                ),
+                                "created_at": cts,
+                                "updated_at": uts,
+                            }
+                        )
+    if ann_list or "annotations" in out:
+        out["annotations"] = ann_list
+
+    for tbl in ("collections", "book_collection_map"):
+        if isinstance(out.get(tbl), list):
+            for row in out[tbl]:
+                if isinstance(row, dict):
+                    for ts_k in ("created_at", "added_at"):
+                        if ts_k in row and row[ts_k] is not None:
+                            row[ts_k] = _normalize_timestamp_sec(row[ts_k], default=0.0)
+
+    return out
+
+
 def _is_web_flat_capsule(bundle: dict) -> bool:
+    if not isinstance(bundle, dict):
+        return False
+    is_web_app = str(bundle.get("app") or "").strip().lower() == _WEB_APP_NAME.lower()
+    has_web_keys = bool(_WEB_CAPSULE_KEYS & set(bundle.keys()))
+    if is_web_app and has_web_keys:
+        return True
     if "files" in bundle and bundle["files"] is not None:
         return False
-    if bundle.get("app") == _WEB_APP_NAME:
+    if is_web_app:
         return True
-    return any(k in bundle for k in _WEB_FLAT_SECTION_KEYS)
+    return has_web_keys
+
+
+def _merge_cinema_web_inputs(
+    raw_cinema: dict | None,
+    raw_progress: dict | list | None,
+    raw_skip: dict | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    watch_history: list[Any] = []
+    watchlist: list[Any] = []
+    series_prefs: list[Any] = []
+    skip_map: dict[str, Any] = {}
+
+    if isinstance(raw_cinema, dict):
+        if isinstance(raw_cinema.get("watch_history"), list):
+            watch_history.extend(raw_cinema["watch_history"])
+        if isinstance(raw_cinema.get("watchlist"), list):
+            watchlist.extend(raw_cinema["watchlist"])
+        if isinstance(raw_cinema.get("series_prefs"), list):
+            series_prefs.extend(raw_cinema["series_prefs"])
+        if isinstance(raw_cinema.get("cinema_skip_markers"), dict):
+            skip_map.update(raw_cinema["cinema_skip_markers"])
+
+    if isinstance(raw_progress, list):
+        watch_history.extend(raw_progress)
+    elif isinstance(raw_progress, dict):
+        if any(k in raw_progress for k in ("watch_history", "watchlist", "series_prefs", "cinema_skip_markers")):
+            _validate_dict_table_section("cinema_progress", raw_progress, list_tables=_CINEMA_TABLES)
+            if isinstance(raw_progress.get("watch_history"), list):
+                watch_history.extend(raw_progress["watch_history"])
+            if isinstance(raw_progress.get("watchlist"), list):
+                watchlist.extend(raw_progress["watchlist"])
+            if isinstance(raw_progress.get("series_prefs"), list):
+                series_prefs.extend(raw_progress["series_prefs"])
+            if isinstance(raw_progress.get("cinema_skip_markers"), dict):
+                skip_map.update(raw_progress["cinema_skip_markers"])
+        else:
+            for ck, cv in raw_progress.items():
+                if not isinstance(cv, dict):
+                    continue
+                entry = copy.deepcopy(cv)
+                if not entry.get("item_key") and not entry.get("id"):
+                    entry["item_key"] = str(ck or "").strip()
+                watch_history.append(entry)
+
+    if isinstance(raw_skip, dict):
+        skip_map.update(raw_skip)
+
+    combined: dict[str, Any] = {
+        "watch_history": watch_history,
+        "watchlist": watchlist,
+        "series_prefs": series_prefs,
+    }
+    return combined, (skip_map if skip_map else None)
 
 
 def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
-    """Convert a flat COZONE-Web Schema v1-v3 capsule dict into canonical Desktop ``files`` sections."""
+    """Convert a COZONE-Web Schema v1-v3 capsule (flat or dual-envelope) into canonical Desktop ``files`` sections."""
     now = time.time()
     files: dict[str, Any] = {}
+    top_level_domains: set[str] = set()
 
-    # 1. Cinema (cinema_state + cinema_skip_markers)
+    # 1. Cinema (cinema_state + cinema_progress + cinema_skip_markers)
     raw_cinema = bundle.get("cinema_state")
+    raw_cinema_prog = bundle.get("cinema_progress")
     raw_skip = bundle.get("cinema_skip_markers")
     if raw_cinema is not None and not isinstance(raw_cinema, dict):
         raise ValueError("cinema_state 格式无效：必须是 JSON 对象")
+    if raw_cinema_prog is not None and not isinstance(raw_cinema_prog, (dict, list)):
+        raise ValueError("cinema_progress 格式无效：必须是对象或数组")
     if raw_skip is not None and not isinstance(raw_skip, dict):
         raise ValueError("cinema_skip_markers 格式无效：必须是 JSON 对象")
     if isinstance(raw_cinema, dict):
         _validate_dict_table_section("cinema_state.json", raw_cinema, list_tables=_CINEMA_TABLES)
-    if raw_cinema is not None or raw_skip is not None:
+    if raw_cinema is not None or raw_cinema_prog is not None or raw_skip is not None:
+        top_level_domains.add(_CINEMA_STATE_VIRTUAL)
+        merged_cinema, merged_skip = _merge_cinema_web_inputs(
+            raw_cinema if isinstance(raw_cinema, dict) else None,
+            raw_cinema_prog if isinstance(raw_cinema_prog, (dict, list)) else None,
+            raw_skip if isinstance(raw_skip, dict) else None,
+        )
         norm_cinema = _normalize_cinema_state(
-            raw_cinema if isinstance(raw_cinema, dict) else {},
-            skip_markers=raw_skip if isinstance(raw_skip, dict) else None,
+            merged_cinema,
+            skip_markers=merged_skip,
             now_ts=now,
         )
         if any(norm_cinema.values()):
             files[_CINEMA_STATE_VIRTUAL] = norm_cinema
 
-    # 2. Live prefs (favorites, recent_channels, last_channel_key)
+    # 2. Live prefs (live_state + live_prefs + live_recent_channels + last_channel_key)
+    raw_live_state = bundle.get("live_state")
     raw_live_prefs = bundle.get("live_prefs")
+    if raw_live_state is not None and not isinstance(raw_live_state, dict):
+        raise ValueError("live_state 格式无效：必须是 JSON 对象")
     if raw_live_prefs is not None and not isinstance(raw_live_prefs, dict):
         raise ValueError("live_prefs 格式无效：必须是 JSON 对象")
     extra_recent = bundle.get("live_recent_channels")
     extra_last_key = bundle.get("last_channel_key")
-    if raw_live_prefs is not None or extra_recent is not None or extra_last_key is not None:
+    live_state_sources: Any = None
+    if isinstance(raw_live_state, dict):
+        for sk in ("live_custom_sources", "custom_sources"):
+            if raw_live_state.get(sk) is not None:
+                live_state_sources = raw_live_state[sk]
+                break
+    if raw_live_state is not None or raw_live_prefs is not None or extra_recent is not None or extra_last_key is not None:
+        top_level_domains.add("live-prefs.json")
+        combined_live: dict[str, Any] = {}
+        if isinstance(raw_live_state, dict):
+            for lk, lv in raw_live_state.items():
+                if str(lk or "").strip().lower() in ("custom_sources", "live_custom_sources"):
+                    continue
+                combined_live[lk] = copy.deepcopy(lv)
+        if isinstance(raw_live_prefs, dict):
+            for lk, lv in raw_live_prefs.items():
+                kl = str(lk or "").strip().lower()
+                if kl == "favorites" and isinstance(combined_live.get("favorites"), list) and isinstance(lv, list):
+                    combined_live["favorites"] = [*combined_live["favorites"], *lv]
+                elif kl == "recent_channels" and isinstance(combined_live.get("recent_channels"), list) and isinstance(lv, list):
+                    combined_live["recent_channels"] = [*combined_live["recent_channels"], *lv]
+                elif kl in ("favorite_snapshots", "recent_snapshots") and isinstance(combined_live.get(kl), dict) and isinstance(lv, dict):
+                    merged_snaps = dict(combined_live[kl])
+                    merged_snaps.update(lv)
+                    combined_live[kl] = merged_snaps
+                else:
+                    combined_live[lk] = copy.deepcopy(lv)
         norm_lp = _normalize_live_prefs_section(
-            raw_live_prefs if isinstance(raw_live_prefs, dict) else {},
+            combined_live,
             extra_recent=extra_recent,
             extra_last_key=extra_last_key,
         )
@@ -5126,15 +5848,25 @@ def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
         if has_lp_data:
             files["live-prefs.json"] = norm_lp
 
-    # 3. Live custom sources (including Web inline channels)
+    # 3. Live custom sources (including Web inline channels & live_state.custom_sources)
     raw_live_sources = bundle.get("live_custom_sources")
-    if raw_live_sources is not None:
-        if not isinstance(raw_live_sources, (list, dict)):
-            raise ValueError("live_custom_sources 格式无效：必须是数组或对象")
-        norm_ls = _normalize_live_custom_sources_section(raw_live_sources, strip_secrets=True)
-        src_list = norm_ls.get("sources") if isinstance(norm_ls, dict) else norm_ls
-        if isinstance(src_list, list) and src_list:
-            files["live-custom-sources.json"] = norm_ls
+    if raw_live_sources is not None and not isinstance(raw_live_sources, (list, dict)):
+        raise ValueError("live_custom_sources 格式无效：必须是数组或对象")
+    if live_state_sources is not None and not isinstance(live_state_sources, (list, dict)):
+        raise ValueError("live_state custom_sources 格式无效：必须是数组或对象")
+    if raw_live_sources is not None or live_state_sources is not None:
+        top_level_domains.add("live-custom-sources.json")
+        combined_ls: list[Any] = []
+        for src_blk in (live_state_sources, raw_live_sources):
+            if isinstance(src_blk, list):
+                combined_ls.extend(src_blk)
+            elif isinstance(src_blk, dict) and isinstance(src_blk.get("sources"), list):
+                combined_ls.extend(src_blk["sources"])
+        if combined_ls:
+            norm_ls = _normalize_live_custom_sources_section(combined_ls, strip_secrets=True)
+            src_list = norm_ls.get("sources") if isinstance(norm_ls, dict) else norm_ls
+            if isinstance(src_list, list) and src_list:
+                files["live-custom-sources.json"] = norm_ls
 
     # 4. Music (music_library_state + music_playlists + last_queue -> music_last_session.json)
     raw_music = bundle.get("music_library_state")
@@ -5144,6 +5876,7 @@ def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
     if raw_playlists is not None and not isinstance(raw_playlists, list):
         raise ValueError("music_playlists 格式无效：必须是数组")
     if raw_music is not None or raw_playlists is not None:
+        top_level_domains.add(_MUSIC_LIBRARY_STATE_VIRTUAL)
         music_in = raw_music if isinstance(raw_music, dict) else {}
         if "favorites" in music_in and music_in["favorites"] is not None and not isinstance(music_in["favorites"], list):
             raise ValueError("music_library_state favorites 必须是数组")
@@ -5161,10 +5894,12 @@ def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
         if last_session is not None:
             files["music_last_session.json"] = last_session
 
-    # 5. Ebook (ebook_bookshelf + ebook_progress + ebook_bookmarks + ebook_prefs)
+    # 5. Ebook (ebook_bookshelf + ebook_progress + ebook_bookmarks + ebook_notes + ebook_quotes + ebook_prefs)
     raw_shelf = bundle.get("ebook_bookshelf")
     raw_prog = bundle.get("ebook_progress")
     raw_bms = bundle.get("ebook_bookmarks")
+    raw_notes = bundle.get("ebook_notes")
+    raw_quotes = bundle.get("ebook_quotes")
     raw_eprefs = bundle.get("ebook_prefs")
     if raw_shelf is not None and not isinstance(raw_shelf, list):
         raise ValueError("ebook_bookshelf 格式无效：必须是数组")
@@ -5172,12 +5907,49 @@ def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
         raise ValueError("ebook_progress 格式无效：必须是对象或数组")
     if raw_bms is not None and not isinstance(raw_bms, (dict, list)):
         raise ValueError("ebook_bookmarks 格式无效：必须是对象或数组")
+    if raw_notes is not None and not isinstance(raw_notes, (dict, list)):
+        raise ValueError("ebook_notes 格式无效：必须是对象或数组")
+    if raw_quotes is not None and not isinstance(raw_quotes, (dict, list)):
+        raise ValueError("ebook_quotes 格式无效：必须是对象或数组")
     if raw_eprefs is not None and not isinstance(raw_eprefs, dict):
         raise ValueError("ebook_prefs 格式无效：必须是 JSON 对象")
-    if any(x is not None for x in (raw_shelf, raw_prog, raw_bms, raw_eprefs)):
-        ebook_state = _convert_web_ebook_sections(raw_shelf, raw_prog, raw_bms, raw_eprefs, now_ts=now)
+    if any(x is not None for x in (raw_shelf, raw_prog, raw_bms, raw_notes, raw_quotes, raw_eprefs)):
+        top_level_domains.add(_EBOOK_LIBRARY_STATE_VIRTUAL)
+        ebook_state = _convert_web_ebook_sections(
+            raw_shelf,
+            raw_prog,
+            raw_bms,
+            raw_eprefs,
+            notes=raw_notes,
+            quotes=raw_quotes,
+            now_ts=now,
+        )
         if ebook_state is not None:
             files[_EBOOK_LIBRARY_STATE_VIRTUAL] = ebook_state
+
+    # 6. Top-level settings
+    raw_settings = bundle.get("settings")
+    if raw_settings is not None:
+        if not isinstance(raw_settings, dict):
+            raise ValueError("settings 格式无效：必须是 JSON 对象")
+        top_level_domains.add("settings.json")
+        clean_settings = _redact_settings(raw_settings, strip_machine_paths=False)
+        if clean_settings:
+            files["settings.json"] = clean_settings
+
+    # 7. Dual-envelope merge: merge ONLY non-None entries from bundle["files"] whose canonical key was NOT
+    #    already generated by authoritative top-level conversion (and ignore empty mirrors of handled domains).
+    raw_files = bundle.get("files")
+    if isinstance(raw_files, dict):
+        for raw_fname, raw_val in raw_files.items():
+            if raw_val is None:
+                continue
+            canon_name = _canonicalize_bundle_filename(str(raw_fname))
+            if canon_name in files:
+                continue
+            if canon_name in top_level_domains and _is_effectively_empty_section(canon_name, raw_val):
+                continue
+            files[canon_name] = copy.deepcopy(raw_val)
 
     return files
 
@@ -5191,7 +5963,11 @@ def _validate_and_normalize_bundle(
     """Validate top-level and per-section JSON schemas BEFORE any file is written on disk."""
     from .legacy_names import LEGACY_APP_NAME
 
-    if not isinstance(bundle, dict) or bundle.get("app") not in ("COZONE", _WEB_APP_NAME, LEGACY_APP_NAME):
+    raw_app = str(bundle.get("app") or "").strip() if isinstance(bundle, dict) else ""
+    if not isinstance(bundle, dict) or (
+        raw_app not in ("COZONE", _WEB_APP_NAME, LEGACY_APP_NAME)
+        and raw_app.lower() != _WEB_APP_NAME.lower()
+    ):
         raise ValueError("配置备份文件无效，请选择从设置导出的备份")
 
     _assert_no_proto_pollution(bundle, context="备份包")
@@ -5213,6 +5989,14 @@ def _validate_and_normalize_bundle(
             ks = str(top_key)
             if _is_forbidden_artifact_name(ks):
                 raise ValueError(f"备份包包含受禁止的敏感凭据文件: {ks}")
+        raw_files_block = bundle.get("files")
+        if raw_files_block is not None:
+            if not isinstance(raw_files_block, dict):
+                raise ValueError("备份包 files 字段格式无效：必须是 JSON 对象")
+            for fname in raw_files_block:
+                _check_safe_relative_name(fname, context="配置项")
+                if _is_forbidden_artifact_name(fname):
+                    raise ValueError(f"备份包包含受禁止的敏感凭据文件: {fname}")
         _assert_no_high_entropy_bearer_tokens(bundle, context="备份包")
         files = _convert_web_capsule_to_files(bundle)
         if not files and not allow_empty:
@@ -5229,10 +6013,12 @@ def _validate_and_normalize_bundle(
 
     validated: list[tuple[str, Any]] = []
     synthesized_last_session: dict[str, Any] | None = None
-    has_explicit_last_session = "music_last_session.json" in files
+    has_explicit_last_session = isinstance(files.get("music_last_session.json"), dict)
 
     for fname, data in files.items():
         if fname not in _ALLOWED_BUNDLE_FILES:
+            continue
+        if data is None:
             continue
 
         if fname == "settings.json":
@@ -5263,13 +6049,24 @@ def _validate_and_normalize_bundle(
             _validate_dict_table_section(
                 fname,
                 data,
-                list_tables=(*_EBOOK_TABLES.keys(), "custom_sources"),
+                list_tables=(*_EBOOK_TABLES.keys(), "custom_sources", "notes", "quotes"),
                 dict_keys=("reader_prefs", "source_enabled"),
             )
-            validated.append((fname, copy.deepcopy(data)))
+            validated.append((fname, _normalize_ebook_library_state(data)))
         elif fname == _COMIC_STATE_VIRTUAL:
             _validate_dict_table_section(fname, data, list_tables=_COMIC_TABLES, dict_keys=("prefs",))
-            validated.append((fname, copy.deepcopy(data)))
+            norm_comic = copy.deepcopy(data)
+            for tbl in _COMIC_TABLES:
+                if tbl in norm_comic and norm_comic[tbl] is None:
+                    norm_comic[tbl] = []
+            if "prefs" in norm_comic and norm_comic["prefs"] is None:
+                norm_comic["prefs"] = {}
+            for tbl, ts_k in (("shelf", "added"), ("progress", "at")):
+                if isinstance(norm_comic.get(tbl), list):
+                    for row in norm_comic[tbl]:
+                        if isinstance(row, dict) and row.get(ts_k) is not None:
+                            row[ts_k] = _normalize_timestamp_sec(row[ts_k], default=0.0)
+            validated.append((fname, norm_comic))
         elif fname == TASKS_SNAPSHOT_FILENAME:
             if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
                 raise ValueError("tasks.json 格式无效：必须是任务对象数组")
@@ -5285,7 +6082,7 @@ def _validate_and_normalize_bundle(
         elif fname == "keyword_watches.json":
             if not isinstance(data, (dict, list)):
                 raise ValueError("keyword_watches.json 格式无效")
-            if isinstance(data, dict) and "watches" in data and not isinstance(data["watches"], list):
+            if isinstance(data, dict) and "watches" in data and data["watches"] is not None and not isinstance(data["watches"], list):
                 raise ValueError("keyword_watches.json watches 必须是数组")
             validated.append((fname, _redact_keyword_watches(data)))
         elif fname == MUSIC_DOWNLOADER_PREFS_FILENAME:
@@ -5314,13 +6111,13 @@ def _validate_and_normalize_bundle(
         elif fname == "netdisk_sources.json":
             if not isinstance(data, (dict, list)):
                 raise ValueError("netdisk_sources.json 格式无效")
-            if isinstance(data, dict) and "sources" in data and not isinstance(data["sources"], list):
+            if isinstance(data, dict) and "sources" in data and data["sources"] is not None and not isinstance(data["sources"], list):
                 raise ValueError("netdisk_sources.json sources 必须是数组")
             validated.append((fname, _redact_netdisk_sources(data)))
         elif fname == "automation_rules.json":
             if not isinstance(data, (dict, list)):
                 raise ValueError("automation_rules.json 格式无效")
-            if isinstance(data, dict) and "rules" in data and not isinstance(data["rules"], list):
+            if isinstance(data, dict) and "rules" in data and data["rules"] is not None and not isinstance(data["rules"], list):
                 raise ValueError("automation_rules.json rules 必须是数组")
             validated.append((fname, _redact_automation_rules(data, strip_machine_paths=False)))
         elif fname in ("live-prefs.json", "live_prefs.json"):
@@ -5338,7 +6135,12 @@ def _validate_and_normalize_bundle(
         else:
             if not isinstance(data, (dict, list)):
                 raise ValueError(f"{fname} 格式无效：必须是 JSON 对象或数组")
-            validated.append((fname, copy.deepcopy(data)))
+            copied = copy.deepcopy(data)
+            if isinstance(copied, dict):
+                for lk in list(copied.keys()):
+                    if str(lk or "").strip().lower() in _NULLABLE_LIST_FIELD_KEYS and copied[lk] is None:
+                        copied[lk] = []
+            validated.append((fname, copied))
 
     if synthesized_last_session is not None:
         validated.append(("music_last_session.json", _redact_music_last_session(synthesized_last_session)))
@@ -5542,6 +6344,24 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
                     merged_favs = _dedupe_live_favorites(existing_favs, live_health_favs)
                     if merged_favs or "favorites" in data:
                         data["favorites"] = merged_favs
+                elif "favorites" in data and data["favorites"] is None:
+                    data["favorites"] = []
+                for snap_key in ("favorite_snapshots", "recent_snapshots"):
+                    if snap_key in data:
+                        sanitized_snaps = _sanitize_live_snapshots(data[snap_key])
+                        if sanitized_snaps:
+                            data[snap_key] = sanitized_snaps
+                        else:
+                            data.pop(snap_key, None)
+                if "recent_channels" in data:
+                    if data["recent_channels"] is None:
+                        data["recent_channels"] = []
+                    elif isinstance(data["recent_channels"], list):
+                        data["recent_channels"] = [
+                            ch
+                            for item in data["recent_channels"]
+                            if isinstance(item, dict) and (ch := _normalize_live_recent_channel(item)) is not None
+                        ]
         if data is not None:
             if not include_sensitive and fname == "live-custom-sources.json" and isinstance(data, (dict, list)):
                 data = _normalize_live_custom_sources_section(data, strip_secrets=True)
