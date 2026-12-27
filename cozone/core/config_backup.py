@@ -4,7 +4,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
+import hashlib
 import io
 import json
 import math
@@ -25,12 +27,76 @@ from .. import __version__
 from . import durable as _durable
 from . import settings as _settings
 from .cinema_store import CINEMA_DB_FILENAME, CinemaStore
-from .live_health import default_prefs_path as _default_live_prefs_path
+from .live_health import (
+    LiveHealthStore,
+    default_health_path as _default_live_health_path,
+    default_prefs_path as _default_live_prefs_path,
+)
 from .live_sources_store import default_custom_sources_path as _default_live_custom_sources_path
 
 BACKUP_SCHEMA = 3
 SUPPORTED_BACKUP_SCHEMAS: frozenset[int] = frozenset({1, 2, 3})
 SUPPORTED_CAPSULE_SCHEMAS: frozenset[int] = frozenset({1, 2, 3, 4})
+_WEB_APP_NAME = "COZONE-Web"
+_WEB_FLAT_SECTION_KEYS: frozenset[str] = frozenset(
+    {
+        "cinema_state",
+        "cinema_skip_markers",
+        "live_prefs",
+        "live_custom_sources",
+        "music_library_state",
+        "music_playlists",
+        "ebook_bookshelf",
+        "ebook_progress",
+        "ebook_bookmarks",
+        "ebook_prefs",
+    }
+)
+_FORBIDDEN_PROTO_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+_EBOOK_COLOR_ALIASES: dict[str, str] = {
+    "amber": "sand",
+    "yellow": "sand",
+    "gold": "sand",
+    "sand": "sand",
+    "sage": "sage",
+    "green": "sage",
+    "mint": "sage",
+    "lavender": "lavender",
+    "purple": "lavender",
+    "violet": "lavender",
+    "clay": "clay",
+    "rose": "clay",
+    "pink": "clay",
+    "red": "clay",
+}
+_WEB_EBOOK_FONT_TO_LABEL: dict[str, str] = {
+    "serif": "宋体",
+    "songti": "宋体",
+    "kaiti": "楷体",
+    "sans": "微软雅黑",
+    "system": "微软雅黑",
+    "mono": "微软雅黑",
+}
+_MUSIC_PROVIDER_TO_DESKTOP: dict[str, str] = {
+    "qq": "tx",
+    "qing_tx": "tx",
+    "tencent": "tx",
+    "qqmusic": "tx",
+    "tx": "tx",
+    "qing_wy": "wy",
+    "netease": "wy",
+    "wy": "wy",
+}
+_MUSIC_PROVIDER_TO_WEB: dict[str, str] = {
+    "tx": "qq",
+    "qing_tx": "qq",
+    "tencent": "qq",
+    "qqmusic": "qq",
+    "qq": "qq",
+    "qing_wy": "wy",
+    "netease": "wy",
+    "wy": "wy",
+}
 
 MAX_ZIP_ENTRIES = 64
 MAX_ZIP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB
@@ -630,6 +696,266 @@ def _sanitize_http_url(raw: str) -> str:
     return _strip_url_secrets(s) if sp.scheme.lower() in ("http", "https") else ""
 
 
+def _unwrap_web_proxy_image_url(raw: Any) -> str:
+    """Unwrap relative or absolute ``/api/proxy/image?u=<encoded>`` image URLs to a sanitized ``http(s)://`` URL."""
+    if not isinstance(raw, str):
+        return ""
+    cur = raw.strip()
+    if not cur or any(ord(ch) < 32 for ch in cur):
+        return ""
+    for _ in range(4):
+        try:
+            sp = urlsplit(cur)
+        except ValueError:
+            return ""
+        if sp.path.lower().rstrip("/") == "/api/proxy/image" and sp.query:
+            inner = ""
+            for k, v in parse_qsl(sp.query, keep_blank_values=False):
+                if k == "u" and v.strip():
+                    inner = v.strip()
+                    break
+            if not inner:
+                return ""
+            cur = inner
+            continue
+        break
+    return _sanitize_http_url(cur)
+
+
+def _normalize_timestamp_sec(raw: Any, *, default: float = 0.0) -> float:
+    """Normalize epoch seconds, JS epoch milliseconds (>= 1e11), or ISO-8601 timestamps into float seconds."""
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            return float(default)
+        if val == 0.0:
+            return 0.0
+        return val / 1000.0 if val >= 1e11 else val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return float(default)
+        try:
+            num = float(text)
+            if math.isfinite(num) and num >= 0.0:
+                if num == 0.0:
+                    return 0.0
+                return num / 1000.0 if num >= 1e11 else num
+        except ValueError:
+            pass
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+            return ts if math.isfinite(ts) and ts >= 0.0 else float(default)
+        except ValueError:
+            return float(default)
+    return float(default)
+
+
+def _safe_nonneg_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return val if math.isfinite(val) and val >= 0.0 else float(default)
+
+
+def _safe_nonneg_int(raw: Any, default: int = 0) -> int:
+    return max(0, int(round(_safe_nonneg_float(raw, float(default)))))
+
+
+def _is_welfare_or_private_web_record(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("is_welfare") is True or item.get("welfare") is True:
+        return True
+    for k in ("source", "source_id", "owner", "kind", "tab", "section"):
+        low = str(item.get(k) or "").strip().lower()
+        if low in ("welfare", "vhub") or low.startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+            return True
+    for k in ("id", "item_key", "book_id", "bookId", "key", "channel_key"):
+        low = str(item.get(k) or "").strip().lower()
+        if low.startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+            return True
+    return False
+
+
+def _assert_no_proto_pollution(obj: Any, *, context: str = "备份包") -> None:
+    seen: set[int] = set()
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 64:
+            raise ValueError(f"{context}嵌套层级超出安全上限")
+        if isinstance(cur, dict):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            for k, v in cur.items():
+                ks = str(k)
+                if ks in _FORBIDDEN_PROTO_KEYS:
+                    raise ValueError(f"{context}包含受禁止的原型污染键: {ks}")
+                stack.append((v, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            for item in cur:
+                stack.append((item, depth + 1))
+
+
+def _normalize_music_provider_code(raw: Any, *, to_web: bool = False) -> str:
+    code = str(raw or "").strip().lower()
+    if not code:
+        return ""
+    table = _MUSIC_PROVIDER_TO_WEB if to_web else _MUSIC_PROVIDER_TO_DESKTOP
+    return table.get(code, code)
+
+
+def _normalize_music_track_id(raw_id: Any, *, source: str = "", rid: str = "", to_web: bool = False) -> str:
+    clean = str(raw_id or "").strip()
+    norm_src = _normalize_music_provider_code(source, to_web=to_web)
+    clean_rid = str(rid or "").strip()
+    if clean:
+        if ":" in clean and "://" not in clean:
+            pref, rest = clean.split(":", 1)
+            norm_pref = _normalize_music_provider_code(pref, to_web=to_web)
+            if norm_pref and rest.strip():
+                return f"{norm_pref}:{rest.strip()}"
+        return clean
+    if norm_src and clean_rid:
+        return f"{norm_src}:{clean_rid}"
+    return ""
+
+
+def _normalize_ebook_color_key(raw: Any) -> str:
+    key = str(raw or "").strip().lower()
+    return _EBOOK_COLOR_ALIASES.get(key, "sand")
+
+
+def _normalize_music_track_entry(raw: dict, *, include_sensitive: bool = False) -> dict[str, Any]:
+    """Normalize a Desktop or COZONE-Web music track dict into canonical Desktop format."""
+    base = copy.deepcopy(raw) if include_sensitive else _redact_music_track_dict(raw)
+    for lk in _LOCAL_AUDIO_PATH_KEYS:
+        base.pop(lk, None)
+    for ek in _EPHEMERAL_MEDIA_KEYS:
+        base.pop(ek, None)
+    base.pop("url", None)
+
+    norm_src = _normalize_music_provider_code(base.get("source"))
+    if norm_src:
+        base["source"] = norm_src
+
+    raw_rid = str(base.get("rid") or base.get("song_id") or base.get("mid") or "").strip()
+    raw_tid = str(base.get("track_id") or base.get("id") or base.get("track_key") or "").strip()
+    norm_tid = _normalize_music_track_id(raw_tid, source=norm_src, rid=raw_rid)
+    if not norm_src and ":" in norm_tid and "://" not in norm_tid:
+        pref, rest = norm_tid.split(":", 1)
+        cand_src = _normalize_music_provider_code(pref)
+        if cand_src in ("tx", "wy"):
+            norm_src = cand_src
+            base["source"] = norm_src
+            if not raw_rid and rest.strip():
+                raw_rid = rest.strip()
+    if not raw_rid and norm_tid and ":" in norm_tid and "://" not in norm_tid:
+        raw_rid = norm_tid.split(":", 1)[1].strip()
+
+    if norm_tid:
+        base["track_id"] = norm_tid
+        if "id" in base or not raw_tid:
+            base["id"] = norm_tid
+    if raw_rid:
+        if "rid" in base or "rid" in raw:
+            base["rid"] = raw_rid
+        if "song_id" not in base and ("rid" in raw or "mid" in raw):
+            base["song_id"] = raw_rid
+
+    if not base.get("title") and isinstance(raw.get("name"), str) and raw["name"].strip():
+        base["title"] = raw["name"].strip()
+    if not base.get("artist") and isinstance(raw.get("singer"), str) and raw["singer"].strip():
+        base["artist"] = raw["singer"].strip()
+
+    cover_candidate = ""
+    for ck in ("cover_url", "cover", "pic_url", "pic", "artwork_url", "poster"):
+        val = raw.get(ck)
+        if isinstance(val, str) and val.strip():
+            unwrapped = _unwrap_web_proxy_image_url(val)
+            if unwrapped:
+                cover_candidate = unwrapped
+                break
+    if cover_candidate:
+        base["cover_url"] = cover_candidate
+    base.pop("cover", None)
+
+    if "duration_sec" not in base:
+        dur = 0.0
+        for dk in ("duration_sec", "duration_s", "duration"):
+            cand = _safe_nonneg_float(raw.get(dk), 0.0)
+            if cand > 0.0:
+                dur = cand
+                break
+        if dur > 0.0:
+            base["duration_sec"] = dur
+    base.pop("duration", None)
+
+    for ts_k in ("added_at", "updated_at", "favorited_at"):
+        if ts_k in base and base[ts_k] is not None:
+            base[ts_k] = _normalize_timestamp_sec(base[ts_k], default=0.0)
+
+    if isinstance(base.get("alt_candidates"), list):
+        norm_alts: list[dict[str, str]] = []
+        for cand in base["alt_candidates"]:
+            if not isinstance(cand, dict):
+                continue
+            cs = _normalize_music_provider_code(cand.get("source"))
+            cr = str(cand.get("rid") or cand.get("song_id") or cand.get("mid") or "").strip()
+            if cs and cr:
+                norm_alts.append({"source": cs, "rid": cr})
+        if norm_alts:
+            base["alt_candidates"] = norm_alts
+        else:
+            base.pop("alt_candidates", None)
+
+    base.pop("position", None)
+    return base
+
+
+def _dedupe_live_favorites(*lists: Iterable[Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for seq in lists:
+        if not isinstance(seq, (list, tuple, set, frozenset)):
+            continue
+        for item in seq:
+            if not isinstance(item, str):
+                continue
+            key = item.strip()
+            low = key.lower()
+            if (
+                not key
+                or len(key) > 256
+                or "://" in key
+                or any(ord(ch) < 32 for ch in key)
+                or key in _FORBIDDEN_PROTO_KEYS
+                or low in ("welfare", "vhub")
+                or low.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+                or key in seen
+            ):
+                continue
+            seen.add(key)
+            out.append(key)
+    return out
+
+
 def _strip_url_secrets(
     url: str,
     *,
@@ -984,11 +1310,11 @@ def _redact_music_track_dict(raw: dict) -> dict:
         kl = ks.lower()
         if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or kl in _EPHEMERAL_MEDIA_KEYS or _is_sensitive_key_name(kl):
             continue
-        if kl in ("cover_url", "pic_url", "artwork_url"):
+        if kl in ("cover_url", "pic_url", "artwork_url", "cover", "pic"):
             if isinstance(v, str):
-                safe_u = _sanitize_http_url(v)
+                safe_u = _unwrap_web_proxy_image_url(v)
                 if safe_u:
-                    out[ks] = safe_u
+                    out["cover_url" if kl in ("cover", "pic") else ks] = safe_u
             continue
         if kl == "url":
             # Never keep local paths or ephemeral signed stream URLs in music track snapshots.
@@ -1679,6 +2005,25 @@ def _resolve_live_file(fname: str, base_dir: Path | None) -> Path:
     return _default_live_custom_sources_path()
 
 
+def _resolve_live_health_file(base_dir: Path | None) -> Path:
+    if base_dir is not None:
+        return Path(base_dir) / "live-health.json"
+    return _default_live_health_path()
+
+
+def _read_live_health_favorites(base_dir: Path | None, root: Path) -> list[str]:
+    cand = _resolve_live_health_file(base_dir)
+    if not _is_safe_regular_file(cand) and base_dir is None:
+        cand = root / "live-health.json"
+    if not _is_safe_regular_file(cand):
+        return []
+    store = LiveHealthStore(cand, flush_delay_sec=0.0)
+    try:
+        return sorted(store.favorites())
+    finally:
+        store.close()
+
+
 def _sqlite_readonly_uri(db_path: Path) -> str:
     abs_path = Path(os.path.abspath(os.fspath(db_path)))
     posix = abs_path.as_posix()
@@ -2033,6 +2378,225 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
     return result
 
 
+def _normalize_cinema_state(
+    data: dict,
+    *,
+    skip_markers: dict | None = None,
+    now_ts: float | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Normalize Desktop and COZONE-Web cinema watch_history, watchlist & series_prefs/cinema_skip_markers."""
+    now = time.time() if now_ts is None else float(now_ts)
+    norm_history: list[dict[str, Any]] = []
+    raw_hist = data.get("watch_history")
+    if isinstance(raw_hist, list):
+        for row in raw_hist:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            src = str(row.get("source_id") if row.get("source_id") is not None else (row.get("source") or "")).strip()
+            vid = str(row.get("vod_id") if row.get("vod_id") is not None else (row.get("vodId") or "")).strip()
+            ikey = str(row.get("item_key") or row.get("id") or (f"{src}:{vid}" if (src and vid) else "")).strip()
+            if not ikey:
+                continue
+            title = str(row.get("title") or ikey).strip() or ikey
+            poster = ""
+            for pk in ("poster_url", "poster", "proxy_poster", "cover", "pic"):
+                val = row.get(pk)
+                if isinstance(val, str) and val.strip():
+                    poster = _unwrap_web_proxy_image_url(val)
+                    if poster:
+                        break
+            if row.get("position_ms") is not None:
+                pos_ms = _safe_nonneg_int(row.get("position_ms"), 0)
+            else:
+                pos_s = _safe_nonneg_float(
+                    row.get("pos_sec")
+                    if row.get("pos_sec") is not None
+                    else (row.get("position_sec") if row.get("position_sec") is not None else row.get("posSec")),
+                    0.0,
+                )
+                pos_ms = max(0, int(round(pos_s * 1000.0)))
+            if row.get("duration_ms") is not None:
+                dur_ms = _safe_nonneg_int(row.get("duration_ms"), 0)
+            else:
+                dur_s = _safe_nonneg_float(
+                    row.get("duration_sec")
+                    if row.get("duration_sec") is not None
+                    else (row.get("durationSec") if row.get("durationSec") is not None else row.get("duration")),
+                    0.0,
+                )
+                dur_ms = max(0, int(round(dur_s * 1000.0)))
+            ep_name = str(
+                row.get("episode_name")
+                if row.get("episode_name") is not None
+                else (row.get("episode_title") if row.get("episode_title") is not None else (row.get("episodeTitle") or ""))
+            ).strip()
+            ep_url = _strip_url_secrets(str(row.get("episode_url") or row.get("episodeUrl") or ""))
+            detail_url = _strip_url_secrets(str(row.get("detail_url") or ""))
+            upd = _normalize_timestamp_sec(
+                row.get("updated_at") if row.get("updated_at") is not None else row.get("updatedAt"),
+                default=now,
+            )
+            norm_history.append(
+                {
+                    "item_key": ikey,
+                    "title": title,
+                    "poster_url": poster,
+                    "source_id": src,
+                    "vod_id": vid,
+                    "detail_url": detail_url,
+                    "route_name": str(row.get("route_name") or "").strip(),
+                    "episode_index": _safe_nonneg_int(row.get("episode_index"), 0),
+                    "episode_name": ep_name,
+                    "episode_url": ep_url,
+                    "position_ms": pos_ms,
+                    "duration_ms": dur_ms,
+                    "updated_at": upd if upd > 0.0 else now,
+                }
+            )
+
+    norm_watchlist: list[dict[str, Any]] = []
+    raw_wl = data.get("watchlist")
+    if isinstance(raw_wl, list):
+        for row in raw_wl:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            src = str(row.get("source_id") if row.get("source_id") is not None else (row.get("source") or "")).strip()
+            vid = str(row.get("vod_id") if row.get("vod_id") is not None else (row.get("vodId") or "")).strip()
+            ikey = str(row.get("item_key") or row.get("id") or (f"{src}:{vid}" if (src and vid) else "")).strip()
+            if not ikey:
+                continue
+            title = str(row.get("title") or ikey).strip() or ikey
+            poster = ""
+            for pk in ("poster_url", "poster", "proxy_poster", "cover", "pic"):
+                val = row.get(pk)
+                if isinstance(val, str) and val.strip():
+                    poster = _unwrap_web_proxy_image_url(val)
+                    if poster:
+                        break
+            remarks = str(row.get("remarks") or "").strip()
+            last_rem = str(row.get("last_remarks") if row.get("last_remarks") is not None else remarks).strip()
+            latest_rem = str(
+                row.get("latest_remarks") if row.get("latest_remarks") is not None else (remarks or last_rem)
+            ).strip()
+            added_at = _normalize_timestamp_sec(
+                row.get("added_at")
+                if row.get("added_at") is not None
+                else (row.get("updated_at") if row.get("updated_at") is not None else row.get("created_at")),
+                default=now,
+            )
+            checked_at = _normalize_timestamp_sec(row.get("checked_at"), default=0.0)
+            norm_watchlist.append(
+                {
+                    "item_key": ikey,
+                    "title": title,
+                    "poster_url": poster,
+                    "source_id": src,
+                    "vod_id": vid,
+                    "detail_url": _strip_url_secrets(str(row.get("detail_url") or "")),
+                    "category": str(
+                        row.get("category") if row.get("category") is not None else (row.get("genre") or "")
+                    ).strip(),
+                    "year": str(row.get("year") or "").strip(),
+                    "last_remarks": last_rem,
+                    "latest_remarks": latest_rem,
+                    "has_update": int(bool(row.get("has_update", 0))),
+                    "added_at": added_at if added_at > 0.0 else now,
+                    "checked_at": checked_at,
+                }
+            )
+
+    series_by_key: dict[str, dict[str, Any]] = {}
+    raw_sp = data.get("series_prefs")
+    if isinstance(raw_sp, list):
+        for row in raw_sp:
+            if not isinstance(row, dict) or _is_welfare_or_private_web_record(row):
+                continue
+            ikey = str(row.get("item_key") or row.get("id") or "").strip()
+            if not ikey:
+                continue
+            intro = _safe_nonneg_int(
+                row.get("skip_intro_sec")
+                if row.get("skip_intro_sec") is not None
+                else (row.get("introSec") if row.get("introSec") is not None else row.get("intro_sec")),
+                0,
+            )
+            outro = _safe_nonneg_int(
+                row.get("skip_outro_sec")
+                if row.get("skip_outro_sec") is not None
+                else (row.get("outroSec") if row.get("outroSec") is not None else row.get("outro_sec")),
+                0,
+            )
+            rate = _safe_nonneg_float(row.get("playback_rate"), 1.0)
+            if rate <= 0.0:
+                rate = 1.0
+            vol = _safe_nonneg_int(row.get("volume"), 85) if row.get("volume") is not None else 85
+            upd = _normalize_timestamp_sec(
+                row.get("updated_at") if row.get("updated_at") is not None else row.get("updatedAt"),
+                default=now,
+            )
+            series_by_key[ikey] = {
+                "item_key": ikey,
+                "skip_intro_sec": intro,
+                "skip_outro_sec": outro,
+                "playback_rate": rate,
+                "aspect_mode": str(row.get("aspect_mode") or "fit").strip() or "fit",
+                "volume": min(100, vol),
+                "muted": int(bool(row.get("muted", 0))),
+                "updated_at": upd if upd > 0.0 else now,
+            }
+
+    markers_src = skip_markers if isinstance(skip_markers, dict) else (
+        data.get("cinema_skip_markers") if isinstance(data.get("cinema_skip_markers"), dict) else None
+    )
+    if isinstance(markers_src, dict):
+        for raw_key, marker in markers_src.items():
+            if not isinstance(marker, dict) or _is_welfare_or_private_web_record(marker):
+                continue
+            ikey = str(raw_key or "").strip()
+            low_k = ikey.lower()
+            if not ikey or low_k.startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+                continue
+            intro = _safe_nonneg_int(
+                marker.get("skip_intro_sec")
+                if marker.get("skip_intro_sec") is not None
+                else (marker.get("introSec") if marker.get("introSec") is not None else marker.get("intro_sec")),
+                0,
+            )
+            outro = _safe_nonneg_int(
+                marker.get("skip_outro_sec")
+                if marker.get("skip_outro_sec") is not None
+                else (marker.get("outroSec") if marker.get("outroSec") is not None else marker.get("outro_sec")),
+                0,
+            )
+            upd = _normalize_timestamp_sec(
+                marker.get("updated_at") if marker.get("updated_at") is not None else marker.get("updatedAt"),
+                default=now,
+            )
+            prev = series_by_key.get(ikey)
+            if prev is not None:
+                prev["skip_intro_sec"] = intro
+                prev["skip_outro_sec"] = outro
+                if upd > prev["updated_at"]:
+                    prev["updated_at"] = upd
+            else:
+                series_by_key[ikey] = {
+                    "item_key": ikey,
+                    "skip_intro_sec": intro,
+                    "skip_outro_sec": outro,
+                    "playback_rate": 1.0,
+                    "aspect_mode": "fit",
+                    "volume": 85,
+                    "muted": 0,
+                    "updated_at": upd if upd > 0.0 else now,
+                }
+
+    return {
+        "watch_history": norm_history,
+        "watchlist": norm_watchlist,
+        "series_prefs": list(series_by_key.values()),
+    }
+
+
 def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _StagedTarget | None]:
     if not isinstance(data, dict):
         return 0, None
@@ -2043,6 +2607,7 @@ def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _
     staged_db = db_stage_dir / CINEMA_DB_FILENAME
     _seed_staged_db_from_existing(target_db, staged_db)
 
+    normalized = _normalize_cinema_state(data)
     store = CinemaStore(base_dir=db_stage_dir)
     try:
 
@@ -2050,7 +2615,7 @@ def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _
             count = 0
             with conn:
                 for table, cols in _CINEMA_TABLES.items():
-                    rows = data.get(table)
+                    rows = normalized.get(table)
                     if not isinstance(rows, list) or not rows:
                         continue
                     placeholders = ", ".join("?" for _ in cols)
@@ -2058,11 +2623,7 @@ def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _
                     for row in rows:
                         if not isinstance(row, dict) or not row.get("item_key"):
                             continue
-                        rec = dict(row)
-                        for uk in ("poster_url", "detail_url", "episode_url"):
-                            if isinstance(rec.get(uk), str) and rec[uk]:
-                                rec[uk] = _strip_url_secrets(rec[uk])
-                        vals = [rec.get(c) for c in cols]
+                        vals = [row.get(c) for c in cols]
                         cur = conn.execute(sql, vals)
                         cur.close()
                         count += 1
@@ -2098,9 +2659,17 @@ def _sanitize_playlist_dict(raw: dict) -> dict | None:
         if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or kl in _EPHEMERAL_MEDIA_KEYS or _is_sensitive_key_name(kl):
             continue
         if kl in ("tracks", "items", "songs") and isinstance(v, list):
-            cleaned[ks] = [_redact_music_track_dict(t) for t in v if isinstance(t, dict)]
-        elif kl == "cover_url" and isinstance(v, str) and v.strip():
-            cleaned[ks] = _sanitize_http_url(v)
+            cleaned[ks] = [_normalize_music_track_entry(t) for t in v if isinstance(t, dict)]
+        elif kl in ("cover_url", "cover", "pic_url", "pic") and isinstance(v, str) and v.strip():
+            safe_u = _unwrap_web_proxy_image_url(v)
+            if safe_u:
+                cleaned["cover_url"] = safe_u
+        elif kl == "source" and isinstance(v, str):
+            norm_s = _normalize_music_provider_code(v)
+            if norm_s:
+                cleaned[ks] = norm_s
+        elif kl in ("created_at", "updated_at", "added_at") and v is not None:
+            cleaned[ks] = _normalize_timestamp_sec(v, default=0.0)
         else:
             cleaned[ks] = copy.deepcopy(v)
     return cleaned if cleaned else None
@@ -2381,6 +2950,110 @@ def _export_music_db_snapshots(
                     )
 
                 try:
+                    tables = {
+                        str(row["name"])
+                        for row in _sql_exec_close(conn, "SELECT name FROM sqlite_master WHERE type='table'")
+                    }
+                except sqlite3.Error:
+                    tables = set()
+
+                seen_pl_ids: set[str] = set()
+                # Authoritative SQLite user_playlists JOIN user_playlist_tracks (ORDER BY position ASC)
+                if "user_playlists" in tables:
+                    if "user_playlist_tracks" in tables:
+                        try:
+                            joined_rows = _sql_exec_close(
+                                conn,
+                                "SELECT p.id AS pl_id, p.name AS pl_name, p.created_at AS pl_created_at, "
+                                "p.updated_at AS pl_updated_at, t.position AS tr_position, "
+                                "t.track_id AS tr_track_id, t.payload_json AS tr_payload_json, "
+                                "t.added_at AS tr_added_at "
+                                "FROM user_playlists p "
+                                "LEFT JOIN user_playlist_tracks t ON t.playlist_id = p.id "
+                                "ORDER BY p.updated_at DESC, p.created_at DESC, p.id ASC, "
+                                "t.position ASC, t.added_at ASC",
+                            )
+                        except sqlite3.Error:
+                            joined_rows = []
+                        grouped: dict[str, dict[str, Any]] = {}
+                        order_ids: list[str] = []
+                        for jr in joined_rows:
+                            pid = str(jr["pl_id"] or "").strip()
+                            if not pid:
+                                continue
+                            pl_entry = grouped.get(pid)
+                            if pl_entry is None:
+                                pl_entry = {
+                                    "id": pid,
+                                    "name": str(jr["pl_name"] or ""),
+                                    "created_at": float(jr["pl_created_at"] or 0.0),
+                                    "updated_at": float(jr["pl_updated_at"] or 0.0),
+                                    "tracks": [],
+                                }
+                                grouped[pid] = pl_entry
+                                order_ids.append(pid)
+                            tr_id = jr["tr_track_id"]
+                            if tr_id is not None and str(tr_id).strip():
+                                tr_id_s = str(tr_id).strip()
+                                try:
+                                    tr_payload = json.loads(str(jr["tr_payload_json"] or "{}"))
+                                except Exception:
+                                    tr_payload = {}
+                                if not isinstance(tr_payload, dict):
+                                    tr_payload = {}
+                                clean_tr = (
+                                    copy.deepcopy(tr_payload)
+                                    if include_sensitive
+                                    else _redact_music_track_dict(tr_payload)
+                                )
+                                for lk in _LOCAL_AUDIO_PATH_KEYS:
+                                    clean_tr.pop(lk, None)
+                                clean_tr["track_id"] = tr_id_s
+                                if jr["tr_added_at"] is not None and "added_at" not in clean_tr:
+                                    clean_tr["added_at"] = float(jr["tr_added_at"] or 0.0)
+                                pl_entry["tracks"].append(clean_tr)
+                        for pid in order_ids:
+                            sp = _sanitize_playlist_dict(grouped[pid])
+                            if sp is not None:
+                                playlists.append(sp)
+                                seen_pl_ids.add(pid)
+                    else:
+                        try:
+                            pl_rows = _sql_exec_close(conn, "SELECT * FROM user_playlists")
+                        except sqlite3.Error:
+                            pl_rows = []
+                        for pr in pl_rows:
+                            row_dict = {k: pr[k] for k in pr.keys()}
+                            sp = _sanitize_playlist_dict(row_dict)
+                            if sp is not None:
+                                playlists.append(sp)
+                                pid = str(sp.get("id") or sp.get("playlist_id") or "").strip()
+                                if pid:
+                                    seen_pl_ids.add(pid)
+
+                if "music_playlists" in tables:
+                    try:
+                        pl_rows = _sql_exec_close(conn, "SELECT * FROM music_playlists")
+                    except sqlite3.Error:
+                        pl_rows = []
+                    for pr in pl_rows:
+                        row_dict = {k: pr[k] for k in pr.keys()}
+                        if isinstance(row_dict.get("payload_json"), str):
+                            try:
+                                parsed = json.loads(row_dict["payload_json"])
+                                if isinstance(parsed, dict):
+                                    row_dict = parsed
+                            except Exception:
+                                pass
+                        sp = _sanitize_playlist_dict(row_dict)
+                        if sp is not None:
+                            pid = str(sp.get("id") or sp.get("playlist_id") or "").strip()
+                            if not pid or pid not in seen_pl_ids:
+                                playlists.append(sp)
+                                if pid:
+                                    seen_pl_ids.add(pid)
+
+                try:
                     pref_rows = _sql_exec_close(conn, "SELECT key, value FROM music_prefs ORDER BY key ASC")
                 except sqlite3.Error:
                     pref_rows = []
@@ -2396,38 +3069,16 @@ def _export_music_db_snapshots(
                                 for pl in pl_list:
                                     sp = _sanitize_playlist_dict(pl) if isinstance(pl, dict) else None
                                     if sp is not None:
+                                        pid = str(sp.get("id") or sp.get("playlist_id") or "").strip()
+                                        if pid and pid in seen_pl_ids:
+                                            continue
                                         playlists.append(sp)
+                                        if pid:
+                                            seen_pl_ids.add(pid)
                         except Exception:
                             pass
                         continue
                     prefs[pk] = pv
-
-                # Support optional dedicated user_playlists / music_playlists SQLite table if present
-                try:
-                    tables = {
-                        str(row["name"])
-                        for row in _sql_exec_close(conn, "SELECT name FROM sqlite_master WHERE type='table'")
-                    }
-                except sqlite3.Error:
-                    tables = set()
-                for tbl in ("user_playlists", "music_playlists"):
-                    if tbl in tables:
-                        try:
-                            pl_rows = _sql_exec_close(conn, f"SELECT * FROM {tbl}")
-                        except sqlite3.Error:
-                            pl_rows = []
-                        for pr in pl_rows:
-                            row_dict = {k: pr[k] for k in pr.keys()}
-                            if isinstance(row_dict.get("payload_json"), str):
-                                try:
-                                    parsed = json.loads(row_dict["payload_json"])
-                                    if isinstance(parsed, dict):
-                                        row_dict = parsed
-                                except Exception:
-                                    pass
-                            sp = _sanitize_playlist_dict(row_dict)
-                            if sp is not None:
-                                playlists.append(sp)
 
                 taste_summary = _export_taste_summary_from_conn(conn, db_path, tables=tables, now_ts=now_ts)
         except sqlite3.Error:
@@ -2563,7 +3214,12 @@ def _stage_music_library_state(
             sp = _sanitize_playlist_dict(raw_pl) if isinstance(raw_pl, dict) else None
             if sp is None:
                 continue
-            if sp.get("source") in ("wy", "tx") and sp.get("kind") in ("playlist", "album") and sp.get("playlist_id"):
+            if (
+                sp.get("source") in ("wy", "tx")
+                and sp.get("kind") in ("playlist", "album")
+                and sp.get("playlist_id")
+                and not isinstance(sp.get("tracks"), list)
+            ):
                 pf_compatible.append(sp)
             else:
                 custom_playlists.append(sp)
@@ -2601,22 +3257,103 @@ def _stage_music_library_state(
                             (_USER_PLAYLISTS_PREF_KEY, json.dumps(custom_playlists, ensure_ascii=False), now),
                         )
                         cur.close()
+                        for pl in custom_playlists:
+                            pid = str(pl.get("id") or pl.get("playlist_id") or "").strip()
+                            pname = str(pl.get("name") or pl.get("title") or pid).strip()[:120]
+                            if not pid and pname:
+                                pid = "pl_" + hashlib.sha1(pname.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                            if not pid:
+                                continue
+                            if not pname:
+                                pname = pid
+                            pl_created = _normalize_timestamp_sec(pl.get("created_at"), default=now)
+                            if pl_created <= 0.0:
+                                pl_created = now
+                            pl_updated = _normalize_timestamp_sec(pl.get("updated_at"), default=pl_created)
+                            if pl_updated <= 0.0:
+                                pl_updated = pl_created
+                            cur = conn.execute(
+                                "INSERT OR REPLACE INTO user_playlists(id, name, created_at, updated_at) "
+                                "VALUES (?, ?, ?, ?)",
+                                (pid, pname, pl_created, pl_updated),
+                            )
+                            cur.close()
+                            raw_tracks = pl.get("tracks")
+                            if not isinstance(raw_tracks, list):
+                                raw_tracks = (
+                                    pl.get("items")
+                                    if isinstance(pl.get("items"), list)
+                                    else pl.get("songs")
+                                )
+                            if isinstance(raw_tracks, list):
+                                cur_del = conn.execute(
+                                    "DELETE FROM user_playlist_tracks WHERE playlist_id = ?",
+                                    (pid,),
+                                )
+                                cur_del.close()
+                                for t_idx, raw_t in enumerate(raw_tracks):
+                                    if not isinstance(raw_t, dict) or _is_welfare_or_private_web_record(raw_t):
+                                        continue
+                                    clean_t = _normalize_music_track_entry(raw_t)
+                                    t_id = str(clean_t.get("track_id") or "").strip()
+                                    if not t_id:
+                                        t_id = MusicLibraryStore._resolve_track_id(clean_t)
+                                    if not t_id:
+                                        continue
+                                    clean_t["track_id"] = t_id
+                                    raw_pos = raw_t.get("position")
+                                    pos = (
+                                        int(raw_pos)
+                                        if isinstance(raw_pos, int) and not isinstance(raw_pos, bool) and raw_pos >= 0
+                                        else t_idx
+                                    )
+                                    t_added = _normalize_timestamp_sec(
+                                        raw_t.get("added_at")
+                                        if raw_t.get("added_at") is not None
+                                        else clean_t.get("added_at"),
+                                        default=pl_updated,
+                                    )
+                                    if t_added <= 0.0:
+                                        t_added = pl_updated
+                                    cur = conn.execute(
+                                        "INSERT OR REPLACE INTO user_playlist_tracks"
+                                        "(playlist_id, position, track_id, payload_json, added_at) "
+                                        "VALUES (?, ?, ?, ?, ?)",
+                                        (pid, pos, t_id, json.dumps(clean_t, ensure_ascii=False), t_added),
+                                    )
+                                    cur.close()
                     if isinstance(fav_rows, list):
                         for idx, entry in enumerate(fav_rows):
-                            if not isinstance(entry, dict):
+                            if not isinstance(entry, dict) or _is_welfare_or_private_web_record(entry):
                                 continue
                             raw_payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-                            clean_payload = _redact_music_track_dict(raw_payload)
-                            tid = str(
+                            clean_payload = _normalize_music_track_entry(raw_payload)
+                            tid = _normalize_music_track_id(
                                 entry.get("track_id")
                                 or clean_payload.get("track_id")
                                 or clean_payload.get("id")
-                                or ""
-                            ).strip()
+                                or entry.get("id")
+                                or "",
+                                source=str(clean_payload.get("source") or entry.get("source") or ""),
+                                rid=str(clean_payload.get("rid") or entry.get("rid") or ""),
+                            )
+                            if not tid:
+                                tid = MusicLibraryStore._resolve_track_id(clean_payload)
                             if not tid:
                                 continue
                             clean_payload["track_id"] = tid
-                            fav_ts = float(entry.get("favorited_at") or (now - idx * 0.001))
+                            raw_fav_ts = (
+                                entry.get("favorited_at")
+                                if entry.get("favorited_at") is not None
+                                else (
+                                    entry.get("added_at")
+                                    if entry.get("added_at") is not None
+                                    else raw_payload.get("added_at")
+                                )
+                            )
+                            fav_ts = _normalize_timestamp_sec(raw_fav_ts, default=now - idx * 0.001)
+                            if fav_ts <= 0.0:
+                                fav_ts = now - idx * 0.001
                             cur = conn.execute(
                                 "INSERT OR REPLACE INTO music_favorites(track_id, payload_json, favorited_at) VALUES (?, ?, ?)",
                                 (tid, json.dumps(clean_payload, ensure_ascii=False), fav_ts),
@@ -2894,9 +3631,16 @@ def _stage_ebook_library_state(
                             for pk in ("file_path", "cover_path"):
                                 if isinstance(supplied.get(pk), str) and supplied[pk]:
                                     supplied[pk] = _strip_user_profile_path(supplied[pk], root=root)
-                            for uk in ("cover_url", "source_url"):
-                                if isinstance(supplied.get(uk), str) and supplied[uk]:
-                                    supplied[uk] = _strip_url_secrets(supplied[uk])
+                            if isinstance(supplied.get("cover_url"), str) and supplied["cover_url"]:
+                                supplied["cover_url"] = _unwrap_web_proxy_image_url(supplied["cover_url"])
+                            if isinstance(supplied.get("source_url"), str) and supplied["source_url"]:
+                                supplied["source_url"] = _strip_url_secrets(supplied["source_url"])
+                            for ts_k in ("added_at", "last_opened_at"):
+                                if ts_k in supplied:
+                                    supplied[ts_k] = _normalize_timestamp_sec(
+                                        supplied[ts_k],
+                                        default=(now if ts_k == "added_at" else 0.0),
+                                    )
                             existing = conn.execute(
                                 "SELECT file_path, cover_path FROM books WHERE book_id = ?", (bid,)
                             ).fetchone()
@@ -2952,6 +3696,7 @@ def _stage_ebook_library_state(
                             for c in cols:
                                 if c in row and row[c] is not None:
                                     rec[c] = row[c]
+                            rec["updated_at"] = _normalize_timestamp_sec(rec.get("updated_at"), default=now)
                             rec["book_id"] = bid
                             cur = conn.execute(sql, [rec[c] for c in cols])
                             cur.close()
@@ -2983,6 +3728,7 @@ def _stage_ebook_library_state(
                             for c in cols:
                                 if c in row and row[c] is not None:
                                     rec[c] = row[c]
+                            rec["created_at"] = _normalize_timestamp_sec(rec.get("created_at"), default=now)
                             rec["bookmark_id"] = bmid
                             rec["book_id"] = bid
                             cur = conn.execute(sql, [rec[c] for c in cols])
@@ -3019,6 +3765,11 @@ def _stage_ebook_library_state(
                             for c in cols:
                                 if c in row and row[c] is not None:
                                     rec[c] = row[c]
+                            rec["color_key"] = _normalize_ebook_color_key(rec.get("color_key"))
+                            rec["created_at"] = _normalize_timestamp_sec(rec.get("created_at"), default=now)
+                            rec["updated_at"] = _normalize_timestamp_sec(
+                                rec.get("updated_at"), default=rec["created_at"]
+                            )
                             rec["annotation_id"] = aid
                             rec["book_id"] = bid
                             cur = conn.execute(sql, [rec[c] for c in cols])
@@ -3051,7 +3802,7 @@ def _stage_ebook_library_state(
                                         cname,
                                         str(row.get("icon") or "folder"),
                                         int(row.get("sort_order") or 0),
-                                        float(row.get("created_at") or now),
+                                        _normalize_timestamp_sec(row.get("created_at"), default=now),
                                     ),
                                 )
                                 cur.close()
@@ -3074,7 +3825,7 @@ def _stage_ebook_library_state(
                                 cur = conn.execute(
                                     "INSERT OR REPLACE INTO book_collection_map (collection_id, book_id, added_at) "
                                     "VALUES (?, ?, ?)",
-                                    (cid, bid, float(row.get("added_at") or now)),
+                                    (cid, bid, _normalize_timestamp_sec(row.get("added_at"), default=now)),
                                 )
                                 cur.close()
 
@@ -3270,7 +4021,7 @@ def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _S
                         str(row.get("title") or ""),
                         cover,
                         str(row.get("subtitle") or ""),
-                        float(row.get("added") or now),
+                        _normalize_timestamp_sec(row.get("added"), default=now),
                     ),
                 )
                 shelf_n += 1
@@ -3299,7 +4050,7 @@ def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _S
                         int(row.get("pages") or 0),
                         str(row.get("mode") or "vertical"),
                         int(bool(row.get("rtl", False))),
-                        float(row.get("at") or now),
+                        _normalize_timestamp_sec(row.get("at"), default=now),
                     ),
                 )
                 prog_n += 1
@@ -3586,6 +4337,851 @@ def _validate_dict_table_section(
             raise ValueError(f"{fname} {map_k} 必须是对象")
 
 
+def _normalize_live_recent_channel(raw: dict) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or _is_welfare_or_private_web_record(raw):
+        return None
+    key = str(raw.get("key") or raw.get("channel_key") or raw.get("channel_id") or raw.get("id") or "").strip()
+    low_k = key.lower()
+    if (
+        not key
+        or len(key) > 256
+        or "://" in key
+        or low_k in ("welfare", "vhub")
+        or low_k.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+    ):
+        return None
+    name = " ".join(str(raw.get("name") or raw.get("title") or key).split())[:160] or key
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks or _is_sensitive_key_name(kl) or kl in _FORBIDDEN_PROTO_KEYS:
+            continue
+        out[ks] = copy.deepcopy(v)
+    out["key"] = key
+    out["name"] = name
+    if "region" in raw and isinstance(raw.get("region"), str):
+        out["region"] = raw["region"].strip().lower()[:32]
+    grp = str(raw.get("group") or raw.get("category") or "").strip()[:120]
+    if grp:
+        out["group"] = grp
+        out.setdefault("category", grp)
+    elif "category" in raw and isinstance(raw.get("category"), str) and raw["category"].strip():
+        out["category"] = raw["category"].strip()[:80]
+    logo_raw = raw.get("logo") or raw.get("logo_url") or raw.get("icon") or ""
+    logo = _unwrap_web_proxy_image_url(logo_raw)
+    if logo:
+        out["logo"] = logo
+    elif "logo" in out:
+        out["logo"] = ""
+    raw_url = raw.get("url") or raw.get("stream_url") or ""
+    if isinstance(raw_url, str) and raw_url.strip():
+        safe_u = _sanitize_http_url(raw_url)
+        if safe_u:
+            out["url"] = safe_u
+        else:
+            out.pop("url", None)
+    st = str(raw.get("source_type") or "").strip().lower()
+    out["source_type"] = st if st in ("hls", "stream", "youtube_live") else "hls"
+    if raw.get("ts") is not None or raw.get("updated_at") is not None:
+        out["ts"] = _normalize_timestamp_sec(
+            raw.get("ts") if raw.get("ts") is not None else raw.get("updated_at"),
+            default=0.0,
+        )
+    return out
+
+
+def _normalize_live_prefs_section(
+    raw: dict,
+    *,
+    extra_recent: Any = None,
+    extra_last_key: Any = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks or _is_sensitive_key_name(kl) or kl in _FORBIDDEN_PROTO_KEYS:
+            continue
+        if kl in ("favorites", "recent_channels", "last_channel_key"):
+            continue
+        if kl == "favorite_snapshots" and isinstance(v, dict):
+            snaps: dict[str, Any] = {}
+            for sk, sv in v.items():
+                sks = str(sk or "").strip()
+                if not sks or not isinstance(sv, dict) or _is_welfare_or_private_web_record(sv):
+                    continue
+                snap_copy = copy.deepcopy(sv)
+                if isinstance(snap_copy.get("logo"), str) and snap_copy["logo"]:
+                    snap_copy["logo"] = _unwrap_web_proxy_image_url(snap_copy["logo"])
+                snaps[sks] = snap_copy
+            if snaps:
+                out["favorite_snapshots"] = snaps
+            continue
+        out[ks] = copy.deepcopy(v)
+
+    if isinstance(raw.get("favorites"), list):
+        favs = _dedupe_live_favorites(raw["favorites"])
+        if favs or "favorites" in raw:
+            out["favorites"] = favs
+
+    raw_recent = raw.get("recent_channels") if isinstance(raw.get("recent_channels"), list) else extra_recent
+    if isinstance(raw_recent, list):
+        norm_recent: list[dict[str, Any]] = []
+        seen_rk: set[str] = set()
+        for item in raw_recent:
+            clean_ch = _normalize_live_recent_channel(item) if isinstance(item, dict) else None
+            if clean_ch is None or clean_ch["key"] in seen_rk:
+                continue
+            seen_rk.add(clean_ch["key"])
+            norm_recent.append(clean_ch)
+        if norm_recent or "recent_channels" in raw:
+            out["recent_channels"] = norm_recent
+            if norm_recent and "recent_channel_ids" not in out:
+                out["recent_channel_ids"] = [ch["key"] for ch in norm_recent]
+
+    raw_last = raw.get("last_channel_key") if raw.get("last_channel_key") is not None else extra_last_key
+    if isinstance(raw_last, str):
+        clean_last = raw_last.strip()
+        low_l = clean_last.lower()
+        if (
+            clean_last
+            and len(clean_last) <= 256
+            and "://" not in clean_last
+            and low_l not in ("welfare", "vhub")
+            and not low_l.startswith(("welfare:", "welfare_", "vhub:", "vhub_"))
+        ):
+            out["last_channel_key"] = clean_last
+        elif not clean_last and "last_channel_key" in raw:
+            out["last_channel_key"] = ""
+
+    return out
+
+
+def _normalize_live_custom_channel(raw: dict) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or _is_welfare_or_private_web_record(raw):
+        return None
+    url = _sanitize_http_url(str(raw.get("url") or raw.get("stream_url") or ""))
+    if not url:
+        return None
+    name = " ".join(str(raw.get("name") or raw.get("title") or "未命名频道").split())[:160] or "未命名频道"
+    key = str(raw.get("key") or raw.get("id") or f"{name}:{url}").strip()[:256]
+    backups: list[str] = []
+    seen_b: set[str] = {url}
+    if isinstance(raw.get("backup_urls"), list):
+        for bu in raw["backup_urls"]:
+            if not isinstance(bu, str):
+                continue
+            clean_bu = _sanitize_http_url(bu)
+            if clean_bu and clean_bu not in seen_b:
+                seen_b.add(clean_bu)
+                backups.append(clean_bu)
+                if len(backups) >= 16:
+                    break
+    logo = _unwrap_web_proxy_image_url(raw.get("logo") or raw.get("logo_url") or "")
+    return {
+        "key": key,
+        "name": name,
+        "category": str(raw.get("category") or raw.get("group") or "自定义").strip()[:80] or "自定义",
+        "region": str(raw.get("region") or "custom").strip()[:32] or "custom",
+        "url": url,
+        "logo": logo,
+        "backup_urls": backups,
+    }
+
+
+def _normalize_live_custom_source_entry(raw: dict, *, strip_secrets: bool = True) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or _is_welfare_or_private_web_record(raw):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks or _is_sensitive_key_name(kl) or kl in _FORBIDDEN_PROTO_KEYS:
+            continue
+        if kl in ("url", "channels", "added_at", "updated_at"):
+            continue
+        out[ks] = copy.deepcopy(v)
+
+    raw_url = raw.get("url")
+    clean_url = ""
+    if isinstance(raw_url, str) and raw_url.strip():
+        clean_url = _strip_url_secrets(raw_url) if strip_secrets else raw_url.strip()
+        if clean_url:
+            out["url"] = clean_url
+
+    channels: list[dict[str, Any]] = []
+    has_channels_key = isinstance(raw.get("channels"), list)
+    if has_channels_key:
+        for ch in raw["channels"]:
+            clean_ch = _normalize_live_custom_channel(ch) if isinstance(ch, dict) else None
+            if clean_ch is not None:
+                channels.append(clean_ch)
+        if channels or not clean_url:
+            out["channels"] = channels
+
+    if not clean_url and not channels:
+        return None
+
+    name = " ".join(str(raw.get("name") or "自定义直播源").split())[:120] or "自定义直播源"
+    out["name"] = name
+    src_id = str(raw.get("key") or raw.get("id") or "").strip()
+    if src_id:
+        out.setdefault("key", src_id)
+        if "id" in raw:
+            out["id"] = str(raw["id"]).strip() or src_id
+    elif clean_url:
+        out["key"] = "custom-" + hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:12]
+    else:
+        out["key"] = "custom-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+
+    if raw.get("updated_at") is not None:
+        upd = _normalize_timestamp_sec(raw.get("updated_at"), default=0.0)
+        out["updated_at"] = upd
+        if raw.get("added_at") is None:
+            out["added_at"] = upd
+    if raw.get("added_at") is not None:
+        out["added_at"] = _normalize_timestamp_sec(raw.get("added_at"), default=0.0)
+
+    return out
+
+
+def _normalize_live_custom_sources_section(
+    raw: dict | list,
+    *,
+    strip_secrets: bool = True,
+) -> dict[str, Any] | list[dict[str, Any]]:
+    if isinstance(raw, list):
+        sources: list[dict[str, Any]] = []
+        for entry in raw:
+            clean = _normalize_live_custom_source_entry(entry, strip_secrets=strip_secrets) if isinstance(entry, dict) else None
+            if clean is not None:
+                sources.append(clean)
+        return {"version": 1, "sources": sources}
+
+    out = copy.deepcopy(raw)
+    if isinstance(out.get("sources"), list):
+        cleaned_sources: list[dict[str, Any]] = []
+        for entry in out["sources"]:
+            clean = _normalize_live_custom_source_entry(entry, strip_secrets=strip_secrets) if isinstance(entry, dict) else None
+            if clean is not None:
+                cleaned_sources.append(clean)
+        out["sources"] = cleaned_sources
+    out.setdefault("version", 1)
+    return out
+
+
+def _convert_web_music_last_queue(raw_queue: Any, *, now_ts: float | None = None) -> dict[str, Any] | None:
+    if not isinstance(raw_queue, dict):
+        return None
+    raw_tracks = raw_queue.get("tracks")
+    if not isinstance(raw_tracks, list):
+        raw_tracks = raw_queue.get("queue") if isinstance(raw_queue.get("queue"), list) else raw_queue.get("items")
+    if not isinstance(raw_tracks, list):
+        return None
+
+    tracks: list[dict[str, Any]] = []
+    for item in raw_tracks:
+        if not isinstance(item, dict) or _is_welfare_or_private_web_record(item):
+            continue
+        clean_t = _normalize_music_track_entry(item)
+        if clean_t.get("track_id") or clean_t.get("title"):
+            tracks.append(clean_t)
+    if not tracks:
+        return None
+
+    raw_idx = raw_queue.get(
+        "currentIndex",
+        raw_queue.get("current_index", raw_queue.get("active_index", raw_queue.get("index", 0))),
+    )
+    try:
+        idx_val = int(raw_idx) if not isinstance(raw_idx, bool) and raw_idx is not None else 0
+    except (TypeError, ValueError):
+        idx_val = 0
+    active_index = max(0, min(idx_val, len(tracks) - 1))
+
+    raw_mode = str(raw_queue.get("mode") or raw_queue.get("play_mode") or "loop").strip().lower()
+    play_mode = raw_mode if raw_mode in ("loop", "one", "shuffle") else "loop"
+    raw_quality = str(raw_queue.get("quality") or "").strip().lower()
+    quality = raw_quality if raw_quality in ("standard", "exhigh", "lossless", "hires") else ""
+
+    if raw_queue.get("positionSec") is not None:
+        pos_s = _safe_nonneg_float(raw_queue.get("positionSec"), 0.0)
+    elif raw_queue.get("position_sec") is not None:
+        pos_s = _safe_nonneg_float(raw_queue.get("position_sec"), 0.0)
+    elif raw_queue.get("position_s") is not None:
+        pos_s = _safe_nonneg_float(raw_queue.get("position_s"), 0.0)
+    elif raw_queue.get("currentTime") is not None:
+        pos_s = _safe_nonneg_float(raw_queue.get("currentTime"), 0.0)
+    elif raw_queue.get("position_ms") is not None:
+        pos_s = _safe_nonneg_float(raw_queue.get("position_ms"), 0.0) / 1000.0
+    else:
+        pos_s = 0.0
+
+    active_tr = tracks[active_index]
+    cur_id = _normalize_music_track_id(
+        raw_queue.get("currentId") or raw_queue.get("current_id") or active_tr.get("track_id") or "",
+        source=str(active_tr.get("source") or ""),
+        rid=str(active_tr.get("rid") or ""),
+    )
+    cur_rid = str(raw_queue.get("currentRid") or raw_queue.get("current_rid") or active_tr.get("rid") or "").strip()
+    now = time.time() if now_ts is None else float(now_ts)
+    upd = _normalize_timestamp_sec(
+        raw_queue.get("updated_at") if raw_queue.get("updated_at") is not None else raw_queue.get("updatedAt"),
+        default=now,
+    )
+    out: dict[str, Any] = {
+        "schema": 1,
+        "active_index": active_index,
+        "queue": tracks,
+        "play_mode": play_mode,
+        "position_s": round(pos_s, 3),
+        "position_sec": round(pos_s, 3),
+        "current_id": cur_id,
+        "current_rid": cur_rid,
+        "updated_at": upd if upd > 0.0 else now,
+    }
+    if quality:
+        out["quality"] = quality
+    return out
+
+
+def _normalize_music_library_section(
+    data: dict,
+    *,
+    extra_playlists: Any = None,
+    now_ts: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    now = time.time() if now_ts is None else float(now_ts)
+    prefs: dict[str, str] = {}
+    if isinstance(data.get("prefs"), dict):
+        for pk, pv in data["prefs"].items():
+            ks = str(pk or "").strip()
+            if ks and not _is_sensitive_key_name(ks):
+                prefs[ks] = str(pv)
+
+    favorites: list[dict[str, Any]] = []
+    seen_fav_ids: set[str] = set()
+    raw_favs = data.get("favorites")
+    if isinstance(raw_favs, list):
+        for idx, entry in enumerate(raw_favs):
+            if not isinstance(entry, dict) or _is_welfare_or_private_web_record(entry):
+                continue
+            raw_payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+            clean_payload = _normalize_music_track_entry(raw_payload)
+            tid = _normalize_music_track_id(
+                entry.get("track_id")
+                or clean_payload.get("track_id")
+                or clean_payload.get("id")
+                or entry.get("id")
+                or "",
+                source=str(clean_payload.get("source") or entry.get("source") or ""),
+                rid=str(clean_payload.get("rid") or entry.get("rid") or ""),
+            )
+            if not tid:
+                seed = f"{clean_payload.get('title') or ''}|{clean_payload.get('artist') or ''}"
+                if seed.strip("|"):
+                    tid = "tr_" + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            if not tid or tid in seen_fav_ids:
+                continue
+            seen_fav_ids.add(tid)
+            clean_payload["track_id"] = tid
+            raw_ts = (
+                entry.get("favorited_at")
+                if entry.get("favorited_at") is not None
+                else (
+                    entry.get("added_at")
+                    if entry.get("added_at") is not None
+                    else raw_payload.get("added_at")
+                )
+            )
+            fav_ts = _normalize_timestamp_sec(raw_ts, default=now - idx * 0.001)
+            if fav_ts <= 0.0:
+                fav_ts = now - idx * 0.001
+            favorites.append(
+                {
+                    "track_id": tid,
+                    "favorited_at": fav_ts,
+                    "payload": clean_payload,
+                }
+            )
+
+    playlists: list[dict[str, Any]] = []
+    seen_pl_keys: set[str] = set()
+    combined_pl: list[Any] = []
+    if isinstance(data.get("playlists"), list):
+        combined_pl.extend(data["playlists"])
+    if isinstance(extra_playlists, list):
+        combined_pl.extend(extra_playlists)
+    for raw_pl in combined_pl:
+        if not isinstance(raw_pl, dict) or _is_welfare_or_private_web_record(raw_pl):
+            continue
+        sp = _sanitize_playlist_dict(raw_pl)
+        if sp is None:
+            continue
+        pkey = (
+            f"{sp.get('source', '')}:{sp.get('kind', '')}:{sp.get('playlist_id', '')}"
+            if sp.get("playlist_id")
+            else str(sp.get("id") or sp.get("name") or sp.get("title") or "")
+        ).strip()
+        if pkey and pkey in seen_pl_keys:
+            continue
+        if pkey:
+            seen_pl_keys.add(pkey)
+        playlists.append(sp)
+
+    last_session = _convert_web_music_last_queue(data.get("last_queue"), now_ts=now)
+    music_state = {
+        "schema": 1,
+        "prefs": prefs,
+        "favorites": favorites,
+        "playlists": playlists,
+    }
+    return music_state, last_session
+
+
+def _convert_web_ebook_sections(
+    bookshelf: Any,
+    progress: Any,
+    bookmarks: Any,
+    prefs: Any,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    now = time.time() if now_ts is None else float(now_ts)
+    reader_prefs: dict[str, str] = {}
+    default_layout = "dual"
+
+    if isinstance(prefs, dict):
+        raw_theme = prefs.get("paperTheme") if prefs.get("paperTheme") is not None else prefs.get("paper_theme")
+        if isinstance(raw_theme, str) and raw_theme.strip():
+            reader_prefs["paper_theme"] = raw_theme.strip().lower()[:32]
+
+        raw_size = prefs.get("fontSize") if prefs.get("fontSize") is not None else prefs.get("font_size")
+        if raw_size is not None and not isinstance(raw_size, bool):
+            try:
+                sz = max(12, min(36, int(round(float(raw_size)))))
+                reader_prefs["font_size"] = str(sz)
+                reader_prefs["reader_font_px"] = str(sz)
+            except (TypeError, ValueError):
+                pass
+
+        raw_lh = prefs.get("lineHeight") if prefs.get("lineHeight") is not None else prefs.get("line_height")
+        if raw_lh is not None and not isinstance(raw_lh, bool):
+            try:
+                lh = round(max(1.2, min(2.8, float(raw_lh))), 2)
+                reader_prefs["line_height"] = str(lh)
+            except (TypeError, ValueError):
+                pass
+
+        raw_mw = prefs.get("maxWidth") if prefs.get("maxWidth") is not None else prefs.get("max_width")
+        if raw_mw is not None and not isinstance(raw_mw, bool):
+            try:
+                mw = max(480, min(1200, int(round(float(raw_mw)))))
+                reader_prefs["max_width"] = str(mw)
+            except (TypeError, ValueError):
+                pass
+
+        raw_ff = prefs.get("fontFamily") if prefs.get("fontFamily") is not None else prefs.get("font_family")
+        if isinstance(raw_ff, str) and raw_ff.strip():
+            ff = raw_ff.strip().lower()[:32]
+            reader_prefs["font_family"] = ff
+            lbl = _WEB_EBOOK_FONT_TO_LABEL.get(ff)
+            if lbl:
+                reader_prefs["reader_font_label"] = lbl
+
+        raw_mode = prefs.get("readerMode") if prefs.get("readerMode") is not None else prefs.get("reader_mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            rm = raw_mode.strip().lower()[:32]
+            reader_prefs["reader_mode"] = rm
+            if rm in ("curl", "slide"):
+                reader_prefs["reader_turn_style"] = rm
+            elif rm in ("scroll", "none"):
+                reader_prefs["reader_turn_style"] = "none"
+            elif rm in ("paged", "page"):
+                reader_prefs["reader_turn_style"] = "curl"
+
+        raw_spread = prefs.get("pageSpread") if prefs.get("pageSpread") is not None else prefs.get("page_spread")
+        if isinstance(raw_spread, str) and raw_spread.strip():
+            sp = raw_spread.strip().lower()[:32]
+            reader_prefs["page_spread"] = sp
+            if sp == "single":
+                default_layout = "single"
+
+        handled_pref_keys = {
+            "papertheme", "paper_theme", "fontsize", "font_size", "lineheight", "line_height",
+            "maxwidth", "max_width", "fontfamily", "font_family", "readermode", "reader_mode",
+            "pagespread", "page_spread",
+        }
+        for pk, pv in prefs.items():
+            ks = str(pk or "").strip()
+            kl = ks.lower()
+            if not ks or kl in handled_pref_keys or _is_sensitive_key_name(kl) or kl in _FORBIDDEN_PROTO_KEYS:
+                continue
+            if isinstance(pv, (str, int, float, bool)):
+                reader_prefs[ks] = str(pv)
+
+    books_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(bookshelf, list):
+        for item in bookshelf:
+            if not isinstance(item, dict) or _is_welfare_or_private_web_record(item):
+                continue
+            src_id = str(item.get("provider_id") or item.get("source_id") or item.get("source") or "").strip()
+            item_id = str(item.get("remote_id") or item.get("item_id") or item.get("itemId") or "").strip()
+            title = str(item.get("title") or item.get("name") or "").strip()
+            bid = str(
+                item.get("book_id")
+                or item.get("bookId")
+                or item.get("id")
+                or (f"{src_id}:{item_id}" if (src_id and item_id) else (f"book:{title}" if title else ""))
+            ).strip()
+            if not bid:
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            is_local = item.get("is_local") is True or kind == "local"
+            src_type = str(item.get("source_type") or ("local" if is_local else "online")).strip() or "online"
+            raw_authors = item.get("authors")
+            if isinstance(item.get("authors_json"), str) and item["authors_json"].strip():
+                authors_json = item["authors_json"]
+            elif isinstance(raw_authors, list):
+                authors_json = json.dumps(
+                    [str(a).strip() for a in raw_authors if a is not None and str(a).strip()],
+                    ensure_ascii=False,
+                )
+            else:
+                author_s = str(item.get("author") or "").strip()
+                authors_json = json.dumps([author_s] if author_s else [], ensure_ascii=False)
+            cover_url = _unwrap_web_proxy_image_url(
+                item.get("cover_url") or item.get("cover") or item.get("poster") or ""
+            )
+            source_url = _strip_url_secrets(
+                str(item.get("source_url") or item.get("book_url") or item.get("url") or "")
+            )
+            added_at = _normalize_timestamp_sec(
+                item.get("added_at")
+                if item.get("added_at") is not None
+                else (item.get("created_at") if item.get("created_at") is not None else item.get("updated_at")),
+                default=now,
+            )
+            last_opened = _normalize_timestamp_sec(
+                item.get("last_opened_at") if item.get("last_opened_at") is not None else item.get("updated_at"),
+                default=0.0,
+            )
+            rec: dict[str, Any] = {
+                "book_id": bid,
+                "source_type": src_type,
+                "provider_id": src_id,
+                "source_name": str(item.get("source_name") or item.get("sourceName") or "").strip(),
+                "remote_id": item_id,
+                "title": title or bid,
+                "authors_json": authors_json,
+                "category": str(item.get("category") or "").strip(),
+                "description": str(item.get("description") or item.get("intro") or "").strip(),
+                "format": str(item.get("format") or ("txt" if is_local else "stream")).strip().lower().lstrip("."),
+                "cover_url": cover_url,
+                "source_url": source_url,
+                "total_chapters": _safe_nonneg_int(
+                    item.get("total_chapters")
+                    if item.get("total_chapters") is not None
+                    else item.get("totalChapters"),
+                    0,
+                ),
+                "added_at": added_at if added_at > 0.0 else now,
+                "last_opened_at": last_opened,
+            }
+            if "is_favorite" in item and item["is_favorite"] is not None:
+                rec["is_favorite"] = 1 if bool(item["is_favorite"]) else 0
+            books_by_id[bid] = rec
+
+    reading_progress: list[dict[str, Any]] = []
+    prog_pairs: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(progress, dict):
+        for pk, pv in progress.items():
+            if isinstance(pv, dict) and not _is_welfare_or_private_web_record(pv):
+                prog_pairs.append((str(pk or "").strip(), pv))
+    elif isinstance(progress, list):
+        for pv in progress:
+            if isinstance(pv, dict) and not _is_welfare_or_private_web_record(pv):
+                prog_pairs.append(("", pv))
+
+    for fallback_bid, pv in prog_pairs:
+        bid = str(pv.get("book_id") or pv.get("bookId") or pv.get("id") or fallback_bid).strip()
+        if not bid or bid.lower().startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+            continue
+        ch_idx = _safe_nonneg_int(
+            pv.get("chapter_index") if pv.get("chapter_index") is not None else pv.get("chapterIndex"),
+            0,
+        )
+        tot_ch = _safe_nonneg_int(
+            pv.get("total_chapters") if pv.get("total_chapters") is not None else pv.get("totalChapters"),
+            0,
+        )
+        scroll = min(
+            1.0,
+            _safe_nonneg_float(
+                pv.get("scroll_ratio") if pv.get("scroll_ratio") is not None else pv.get("scrollRatio"),
+                0.0,
+            ),
+        )
+        if pv.get("progress_pct") is not None:
+            pct = min(100.0, _safe_nonneg_float(pv.get("progress_pct"), 0.0))
+        elif tot_ch > 0:
+            pct = round(min(100.0, max(0.0, ((ch_idx + scroll) / float(tot_ch)) * 100.0)), 2)
+        else:
+            pct = round(min(100.0, max(0.0, scroll * 100.0)), 2)
+        upd = _normalize_timestamp_sec(
+            pv.get("updated_at") if pv.get("updated_at") is not None else pv.get("updatedAt"),
+            default=now,
+        )
+        reading_progress.append(
+            {
+                "book_id": bid,
+                "chapter_index": ch_idx,
+                "page_index": _safe_nonneg_int(pv.get("page_index"), 0),
+                "total_pages": _safe_nonneg_int(pv.get("total_pages"), 0),
+                "char_offset": _safe_nonneg_int(pv.get("char_offset"), 0),
+                "scroll_ratio": scroll,
+                "progress_pct": pct,
+                "layout_mode": str(pv.get("layout_mode") or default_layout).strip() or default_layout,
+                "zoom_factor": _safe_nonneg_float(pv.get("zoom_factor"), 1.0) or 1.0,
+                "reading_seconds": _safe_nonneg_int(pv.get("reading_seconds"), 0),
+                "updated_at": upd if upd > 0.0 else now,
+            }
+        )
+        existing_b = books_by_id.get(bid)
+        if existing_b is None:
+            p_title = str(pv.get("title") or "").strip()
+            p_author = str(pv.get("author") or "").strip()
+            p_cover = _unwrap_web_proxy_image_url(pv.get("cover_url") or pv.get("cover") or pv.get("poster") or "")
+            p_src = str(pv.get("source_id") or pv.get("source") or "").strip()
+            p_url = _strip_url_secrets(str(pv.get("book_url") or pv.get("source_url") or pv.get("url") or ""))
+            p_item = str(pv.get("item_id") or pv.get("itemId") or "").strip()
+            p_kind = str(pv.get("kind") or "").strip().lower()
+            books_by_id[bid] = {
+                "book_id": bid,
+                "source_type": "local" if p_kind == "local" else "online",
+                "provider_id": p_src,
+                "remote_id": p_item,
+                "title": p_title or bid,
+                "authors_json": json.dumps([p_author] if p_author else [], ensure_ascii=False),
+                "format": "txt" if p_kind == "local" else "stream",
+                "cover_url": p_cover,
+                "source_url": p_url,
+                "total_chapters": tot_ch,
+                "added_at": upd if upd > 0.0 else now,
+                "last_opened_at": upd if upd > 0.0 else now,
+            }
+        else:
+            if tot_ch > 0 and not existing_b.get("total_chapters"):
+                existing_b["total_chapters"] = tot_ch
+            if upd > float(existing_b.get("last_opened_at") or 0.0):
+                existing_b["last_opened_at"] = upd
+
+    bm_rows: list[dict[str, Any]] = []
+    ann_rows: list[dict[str, Any]] = []
+    bm_groups: list[tuple[str, list[Any]]] = []
+    if isinstance(bookmarks, dict):
+        for bk, blist in bookmarks.items():
+            clean_bk = str(bk or "").strip()
+            if clean_bk and isinstance(blist, list):
+                bm_groups.append((clean_bk, blist))
+    elif isinstance(bookmarks, list):
+        bm_groups.append(("", bookmarks))
+
+    for fallback_bid, blist in bm_groups:
+        for idx, bm in enumerate(blist):
+            if not isinstance(bm, dict) or _is_welfare_or_private_web_record(bm):
+                continue
+            bid = str(bm.get("book_id") or bm.get("bookId") or fallback_bid).strip()
+            if not bid or bid.lower().startswith(("welfare:", "welfare_", "vhub:", "vhub_")):
+                continue
+            ch_idx = _safe_nonneg_int(
+                bm.get("chapter_index") if bm.get("chapter_index") is not None else bm.get("chapterIndex"),
+                0,
+            )
+            ch_title = str(
+                bm.get("chapter_title")
+                if bm.get("chapter_title") is not None
+                else (bm.get("chapterTitle") or "")
+            ).strip()
+            quote = str(
+                bm.get("quote")
+                if bm.get("quote") is not None
+                else (bm.get("quote_text") if bm.get("quote_text") is not None else (bm.get("excerpt") or bm.get("text") or ""))
+            ).strip()
+            note = str(
+                bm.get("note") if bm.get("note") is not None else (bm.get("note_text") or "")
+            ).strip()
+            created_at = _normalize_timestamp_sec(
+                bm.get("created_at")
+                if bm.get("created_at") is not None
+                else (bm.get("createdAt") if bm.get("createdAt") is not None else bm.get("updated_at")),
+                default=now,
+            )
+            updated_at = _normalize_timestamp_sec(
+                bm.get("updated_at") if bm.get("updated_at") is not None else bm.get("created_at"),
+                default=created_at if created_at > 0.0 else now,
+            )
+            entry_id = str(bm.get("id") or bm.get("annotation_id") or bm.get("bookmark_id") or "").strip()
+            if not entry_id:
+                seed = f"{bid}|{ch_idx}|{quote[:64]}|{note[:64]}|{idx}"
+                entry_id = ("ann_" if note else "bm_") + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            if note:
+                ann_rows.append(
+                    {
+                        "annotation_id": entry_id,
+                        "book_id": bid,
+                        "chapter_index": ch_idx,
+                        "chapter_title": ch_title,
+                        "page_index": _safe_nonneg_int(bm.get("page_index"), 0),
+                        "start_offset": _safe_nonneg_int(bm.get("start_offset"), 0),
+                        "end_offset": _safe_nonneg_int(bm.get("end_offset"), 0),
+                        "quote_text": quote,
+                        "note_text": note,
+                        "color_key": _normalize_ebook_color_key(
+                            bm.get("color_key") if bm.get("color_key") is not None else bm.get("colorKey")
+                        ),
+                        "created_at": created_at if created_at > 0.0 else now,
+                        "updated_at": updated_at if updated_at > 0.0 else (created_at if created_at > 0.0 else now),
+                    }
+                )
+            else:
+                bm_rows.append(
+                    {
+                        "bookmark_id": entry_id,
+                        "book_id": bid,
+                        "chapter_index": ch_idx,
+                        "page_index": _safe_nonneg_int(bm.get("page_index"), 0),
+                        "char_offset": _safe_nonneg_int(bm.get("char_offset"), 0),
+                        "title": str(bm.get("title") or ch_title or f"第 {ch_idx + 1} 章").strip(),
+                        "excerpt": quote,
+                        "created_at": created_at if created_at > 0.0 else now,
+                    }
+                )
+
+    books_list = list(books_by_id.values())
+    if not books_list and not reading_progress and not bm_rows and not ann_rows and not reader_prefs:
+        return None
+    return {
+        "schema": 1,
+        "books": books_list,
+        "reading_progress": reading_progress,
+        "bookmarks": bm_rows,
+        "annotations": ann_rows,
+        "collections": [],
+        "book_collection_map": [],
+        "reader_prefs": reader_prefs,
+        "custom_sources": [],
+        "source_enabled": {},
+    }
+
+
+def _is_web_flat_capsule(bundle: dict) -> bool:
+    if "files" in bundle and bundle["files"] is not None:
+        return False
+    if bundle.get("app") == _WEB_APP_NAME:
+        return True
+    return any(k in bundle for k in _WEB_FLAT_SECTION_KEYS)
+
+
+def _convert_web_capsule_to_files(bundle: dict) -> dict[str, Any]:
+    """Convert a flat COZONE-Web Schema v1-v3 capsule dict into canonical Desktop ``files`` sections."""
+    now = time.time()
+    files: dict[str, Any] = {}
+
+    # 1. Cinema (cinema_state + cinema_skip_markers)
+    raw_cinema = bundle.get("cinema_state")
+    raw_skip = bundle.get("cinema_skip_markers")
+    if raw_cinema is not None and not isinstance(raw_cinema, dict):
+        raise ValueError("cinema_state 格式无效：必须是 JSON 对象")
+    if raw_skip is not None and not isinstance(raw_skip, dict):
+        raise ValueError("cinema_skip_markers 格式无效：必须是 JSON 对象")
+    if isinstance(raw_cinema, dict):
+        _validate_dict_table_section("cinema_state.json", raw_cinema, list_tables=_CINEMA_TABLES)
+    if raw_cinema is not None or raw_skip is not None:
+        norm_cinema = _normalize_cinema_state(
+            raw_cinema if isinstance(raw_cinema, dict) else {},
+            skip_markers=raw_skip if isinstance(raw_skip, dict) else None,
+            now_ts=now,
+        )
+        if any(norm_cinema.values()):
+            files[_CINEMA_STATE_VIRTUAL] = norm_cinema
+
+    # 2. Live prefs (favorites, recent_channels, last_channel_key)
+    raw_live_prefs = bundle.get("live_prefs")
+    if raw_live_prefs is not None and not isinstance(raw_live_prefs, dict):
+        raise ValueError("live_prefs 格式无效：必须是 JSON 对象")
+    extra_recent = bundle.get("live_recent_channels")
+    extra_last_key = bundle.get("last_channel_key")
+    if raw_live_prefs is not None or extra_recent is not None or extra_last_key is not None:
+        norm_lp = _normalize_live_prefs_section(
+            raw_live_prefs if isinstance(raw_live_prefs, dict) else {},
+            extra_recent=extra_recent,
+            extra_last_key=extra_last_key,
+        )
+        has_lp_data = any(
+            bool(v) if isinstance(v, (list, dict, str)) else v is not None
+            for v in norm_lp.values()
+        )
+        if has_lp_data:
+            files["live-prefs.json"] = norm_lp
+
+    # 3. Live custom sources (including Web inline channels)
+    raw_live_sources = bundle.get("live_custom_sources")
+    if raw_live_sources is not None:
+        if not isinstance(raw_live_sources, (list, dict)):
+            raise ValueError("live_custom_sources 格式无效：必须是数组或对象")
+        norm_ls = _normalize_live_custom_sources_section(raw_live_sources, strip_secrets=True)
+        src_list = norm_ls.get("sources") if isinstance(norm_ls, dict) else norm_ls
+        if isinstance(src_list, list) and src_list:
+            files["live-custom-sources.json"] = norm_ls
+
+    # 4. Music (music_library_state + music_playlists + last_queue -> music_last_session.json)
+    raw_music = bundle.get("music_library_state")
+    raw_playlists = bundle.get("music_playlists")
+    if raw_music is not None and not isinstance(raw_music, dict):
+        raise ValueError("music_library_state 格式无效：必须是 JSON 对象")
+    if raw_playlists is not None and not isinstance(raw_playlists, list):
+        raise ValueError("music_playlists 格式无效：必须是数组")
+    if raw_music is not None or raw_playlists is not None:
+        music_in = raw_music if isinstance(raw_music, dict) else {}
+        if "favorites" in music_in and music_in["favorites"] is not None and not isinstance(music_in["favorites"], list):
+            raise ValueError("music_library_state favorites 必须是数组")
+        if "playlists" in music_in and music_in["playlists"] is not None and not isinstance(music_in["playlists"], list):
+            raise ValueError("music_library_state playlists 必须是数组")
+        if "prefs" in music_in and music_in["prefs"] is not None and not isinstance(music_in["prefs"], dict):
+            raise ValueError("music_library_state prefs 必须是对象")
+        norm_music, last_session = _normalize_music_library_section(
+            music_in,
+            extra_playlists=raw_playlists,
+            now_ts=now,
+        )
+        if norm_music["favorites"] or norm_music["playlists"] or norm_music["prefs"]:
+            files[_MUSIC_LIBRARY_STATE_VIRTUAL] = norm_music
+        if last_session is not None:
+            files["music_last_session.json"] = last_session
+
+    # 5. Ebook (ebook_bookshelf + ebook_progress + ebook_bookmarks + ebook_prefs)
+    raw_shelf = bundle.get("ebook_bookshelf")
+    raw_prog = bundle.get("ebook_progress")
+    raw_bms = bundle.get("ebook_bookmarks")
+    raw_eprefs = bundle.get("ebook_prefs")
+    if raw_shelf is not None and not isinstance(raw_shelf, list):
+        raise ValueError("ebook_bookshelf 格式无效：必须是数组")
+    if raw_prog is not None and not isinstance(raw_prog, (dict, list)):
+        raise ValueError("ebook_progress 格式无效：必须是对象或数组")
+    if raw_bms is not None and not isinstance(raw_bms, (dict, list)):
+        raise ValueError("ebook_bookmarks 格式无效：必须是对象或数组")
+    if raw_eprefs is not None and not isinstance(raw_eprefs, dict):
+        raise ValueError("ebook_prefs 格式无效：必须是 JSON 对象")
+    if any(x is not None for x in (raw_shelf, raw_prog, raw_bms, raw_eprefs)):
+        ebook_state = _convert_web_ebook_sections(raw_shelf, raw_prog, raw_bms, raw_eprefs, now_ts=now)
+        if ebook_state is not None:
+            files[_EBOOK_LIBRARY_STATE_VIRTUAL] = ebook_state
+
+    return files
+
+
 def _validate_and_normalize_bundle(
     bundle: Any,
     *,
@@ -3595,27 +5191,46 @@ def _validate_and_normalize_bundle(
     """Validate top-level and per-section JSON schemas BEFORE any file is written on disk."""
     from .legacy_names import LEGACY_APP_NAME
 
-    if not isinstance(bundle, dict) or bundle.get("app") not in ("COZONE", LEGACY_APP_NAME):
+    if not isinstance(bundle, dict) or bundle.get("app") not in ("COZONE", _WEB_APP_NAME, LEGACY_APP_NAME):
         raise ValueError("配置备份文件无效，请选择从设置导出的备份")
 
-    raw_schema = bundle.get("schema")
-    if raw_schema is not None:
+    _assert_no_proto_pollution(bundle, context="备份包")
+
+    if "schema" in bundle and bundle["schema"] is not None:
+        raw_schema = bundle["schema"]
         if isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema not in supported_schemas:
             raise ValueError(f"不支持的备份配置版本: schema={raw_schema!r}")
+    if "schema_version" in bundle:
+        raw_sv = bundle["schema_version"]
+        if isinstance(raw_sv, bool) or not isinstance(raw_sv, int) or raw_sv not in supported_schemas:
+            raise ValueError(f"不支持的备份配置版本: schema_version={raw_sv!r}")
 
-    files = bundle.get("files")
-    if not isinstance(files, dict) or (not files and not allow_empty):
-        raise ValueError("备份文件中不包含任何可恢复的配置项")
-
-    # Bidirectional secret guard: explicitly reject forbidden filenames (incl. browser_bridge.json)
-    # and high-entropy bearer/token credentials BEFORE normalizing or writing any file.
-    for fname in files:
-        _check_safe_relative_name(fname, context="配置项")
-        if _is_forbidden_artifact_name(fname):
-            raise ValueError(f"备份包包含受禁止的敏感凭据文件: {fname}")
-    _assert_no_high_entropy_bearer_tokens(bundle, context="备份包")
+    # Bidirectional secret guard: explicitly reject forbidden filenames (incl. browser_bridge.json,
+    # db_cache_state.json) and high-entropy bearer/token credentials BEFORE normalizing or writing.
+    is_web_flat = _is_web_flat_capsule(bundle)
+    if is_web_flat:
+        for top_key in bundle:
+            ks = str(top_key)
+            if _is_forbidden_artifact_name(ks):
+                raise ValueError(f"备份包包含受禁止的敏感凭据文件: {ks}")
+        _assert_no_high_entropy_bearer_tokens(bundle, context="备份包")
+        files = _convert_web_capsule_to_files(bundle)
+        if not files and not allow_empty:
+            raise ValueError("备份文件中不包含任何可恢复的配置项")
+    else:
+        files = bundle.get("files")
+        if not isinstance(files, dict) or (not files and not allow_empty):
+            raise ValueError("备份文件中不包含任何可恢复的配置项")
+        for fname in files:
+            _check_safe_relative_name(fname, context="配置项")
+            if _is_forbidden_artifact_name(fname):
+                raise ValueError(f"备份包包含受禁止的敏感凭据文件: {fname}")
+        _assert_no_high_entropy_bearer_tokens(bundle, context="备份包")
 
     validated: list[tuple[str, Any]] = []
+    synthesized_last_session: dict[str, Any] | None = None
+    has_explicit_last_session = "music_last_session.json" in files
+
     for fname, data in files.items():
         if fname not in _ALLOWED_BUNDLE_FILES:
             continue
@@ -3626,7 +5241,7 @@ def _validate_and_normalize_bundle(
             validated.append((fname, _redact_settings(data, strip_machine_paths=False)))
         elif fname == _CINEMA_STATE_VIRTUAL:
             _validate_dict_table_section(fname, data, list_tables=_CINEMA_TABLES)
-            validated.append((fname, data))
+            validated.append((fname, _normalize_cinema_state(data)))
         elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
             if not isinstance(data, dict):
                 raise ValueError("music_library_state.json 格式无效：必须是 JSON 对象")
@@ -3636,7 +5251,10 @@ def _validate_and_normalize_bundle(
                 raise ValueError("music_library_state.json playlists 必须是数组")
             if "prefs" in data and data["prefs"] is not None and not isinstance(data["prefs"], dict):
                 raise ValueError("music_library_state.json prefs 必须是对象")
-            validated.append((fname, data))
+            norm_music, derived_sess = _normalize_music_library_section(data)
+            validated.append((fname, norm_music))
+            if derived_sess is not None and not has_explicit_last_session:
+                synthesized_last_session = derived_sess
         elif fname == _MUSIC_TASTE_SUMMARY_VIRTUAL:
             validated.append((fname, _sanitize_music_taste_summary(data, strict=True)))
         elif fname == _HIFI_AUDIO_PREFS_VIRTUAL:
@@ -3708,11 +5326,11 @@ def _validate_and_normalize_bundle(
         elif fname in ("live-prefs.json", "live_prefs.json"):
             if not isinstance(data, dict):
                 raise ValueError("live-prefs.json 格式无效：必须是 JSON 对象")
-            validated.append(("live-prefs.json", copy.deepcopy(data)))
+            validated.append(("live-prefs.json", _normalize_live_prefs_section(data)))
         elif fname in ("live-custom-sources.json", "live_custom_sources.json"):
             if not isinstance(data, (dict, list)):
                 raise ValueError("live-custom-sources.json 格式无效")
-            validated.append(("live-custom-sources.json", copy.deepcopy(data)))
+            validated.append(("live-custom-sources.json", _normalize_live_custom_sources_section(data, strip_secrets=True)))
         elif fname == "library_playback.json":
             if not isinstance(data, dict):
                 raise ValueError("library_playback.json 格式无效：必须是 JSON 对象")
@@ -3721,6 +5339,9 @@ def _validate_and_normalize_bundle(
             if not isinstance(data, (dict, list)):
                 raise ValueError(f"{fname} 格式无效：必须是 JSON 对象或数组")
             validated.append((fname, copy.deepcopy(data)))
+
+    if synthesized_last_session is not None:
+        validated.append(("music_last_session.json", _redact_music_last_session(synthesized_last_session)))
 
     if not validated and not allow_empty:
         raise ValueError("备份文件中未识别到有效配置")
@@ -3772,6 +5393,7 @@ def _read_safe_zip_capsule(src: Path) -> tuple[dict | None, dict]:
 
             # Stream-read all entries with strict cumulative byte cap to defeat spoofed-header ZipBombs.
             raw_blobs: dict[str, bytes] = {}
+            extra_json_blobs: dict[str, bytes] = {}
             actual_total = 0
             for info in infos:
                 if info.is_dir():
@@ -3791,13 +5413,24 @@ def _read_safe_zip_capsule(src: Path) -> tuple[dict | None, dict]:
                     raw_blobs[info.filename] = blob
                 else:
                     _assert_raw_blob_clean(blob, context=f"压缩包条目 {info.filename}")
+                    if info.filename.lower().endswith(".json"):
+                        extra_json_blobs[info.filename] = blob
     except zipfile.BadZipFile as exc:
         raise ValueError("迁移胶囊压缩包已损坏或不是有效的 ZIP 文件") from exc
 
-    if "bundle.json" not in raw_blobs:
+    bundle_blob = raw_blobs.get("bundle.json")
+    if bundle_blob is None and len(extra_json_blobs) == 1:
+        cand_blob = next(iter(extra_json_blobs.values()))
+        try:
+            cand_parsed = json.loads(cand_blob.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            cand_parsed = None
+        if isinstance(cand_parsed, dict) and _is_web_flat_capsule(cand_parsed):
+            bundle_blob = cand_blob
+    if bundle_blob is None:
         raise ValueError("迁移胶囊压缩包缺少 bundle.json")
     try:
-        bundle = json.loads(raw_blobs["bundle.json"].decode("utf-8-sig"))
+        bundle = json.loads(bundle_blob.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("迁移胶囊 bundle.json 解析失败") from exc
 
@@ -3893,18 +5526,25 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
                 data = _redact_library_playback(data)
         bundle["files"][fname] = data
 
+    live_health_favs = _read_live_health_favorites(base_dir, root)
     for fname in _LIVE_JSON_FILES:
         target = _resolve_live_file(fname, base_dir)
         data = _read_json(target)
         if data is None and base_dir is None:
             data = _read_json(root / fname)
-        if data is not None:
-            if not include_sensitive and fname == "live-custom-sources.json" and isinstance(data, dict):
+        if fname == "live-prefs.json":
+            if data is None and live_health_favs:
+                data = {"favorites": _dedupe_live_favorites(live_health_favs)}
+            elif isinstance(data, dict):
                 data = copy.deepcopy(data)
-                if isinstance(data.get("sources"), list):
-                    for row in data["sources"]:
-                        if isinstance(row, dict) and isinstance(row.get("url"), str):
-                            row["url"] = _strip_url_secrets(row["url"])
+                if live_health_favs or isinstance(data.get("favorites"), list):
+                    existing_favs = data.get("favorites") if isinstance(data.get("favorites"), list) else []
+                    merged_favs = _dedupe_live_favorites(existing_favs, live_health_favs)
+                    if merged_favs or "favorites" in data:
+                        data["favorites"] = merged_favs
+        if data is not None:
+            if not include_sensitive and fname == "live-custom-sources.json" and isinstance(data, (dict, list)):
+                data = _normalize_live_custom_sources_section(data, strip_secrets=True)
             bundle["files"][fname] = data
 
     music_state, taste_summary = _export_music_db_snapshots(
@@ -3987,6 +5627,12 @@ def import_config_bundle(
             live_target = _reject_reparse_path(_resolve_live_file(fname, base_dir), context="直播配置文件")
             if live_target.parent != root and live_target.parent not in external_live_parents:
                 external_live_parents.append(live_target.parent)
+            if fname == "live-prefs.json":
+                live_health_target = _reject_reparse_path(
+                    _resolve_live_health_file(base_dir), context="直播收藏健康状态文件"
+                )
+                if live_health_target.parent != root and live_health_target.parent not in external_live_parents:
+                    external_live_parents.append(live_health_target.parent)
         elif fname == _CINEMA_STATE_VIRTUAL:
             _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
         elif fname in (_MUSIC_LIBRARY_STATE_VIRTUAL, _MUSIC_TASTE_SUMMARY_VIRTUAL):
@@ -4107,8 +5753,49 @@ def import_config_bundle(
                     st_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.stage.tmp")
                     _reject_reparse_path(st_path, context="临时直播配置文件")
                     external_temps.append(st_path)
-                _stage_json_payload(st_path, data)
+                payload_to_write = data
+                restored_live_favs: list[str] = []
+                if fname == "live-prefs.json" and isinstance(data, dict):
+                    cur_lp = _read_json(target)
+                    if isinstance(cur_lp, dict):
+                        merged_lp = copy.deepcopy(cur_lp)
+                        incoming_lp = copy.deepcopy(data)
+                        if isinstance(cur_lp.get("favorites"), list) and isinstance(incoming_lp.get("favorites"), list):
+                            incoming_lp["favorites"] = _dedupe_live_favorites(
+                                cur_lp["favorites"], incoming_lp["favorites"]
+                            )
+                        merged_lp.update(incoming_lp)
+                        payload_to_write = merged_lp
+                    if isinstance(data.get("favorites"), list):
+                        restored_live_favs = _dedupe_live_favorites(data["favorites"])
+                _stage_json_payload(st_path, payload_to_write)
                 staged_items.append(_StagedTarget(kind="json", dst=target, stage_path=st_path, section=fname))
+                if fname == "live-prefs.json" and restored_live_favs:
+                    health_target = _resolve_live_health_file(base_dir)
+                    _reject_reparse_path(health_target, context="直播收藏健康状态文件")
+                    if health_target.parent == root:
+                        health_st_path = stage_dir / f"json_{idx}_live-health.json"
+                    else:
+                        health_target.parent.mkdir(parents=True, exist_ok=True)
+                        _reject_reparse_path(health_target.parent, context="直播配置目录")
+                        health_st_path = health_target.with_name(
+                            f".{health_target.name}.{os.getpid()}.{threading.get_ident()}.stage.tmp"
+                        )
+                        _reject_reparse_path(health_st_path, context="临时直播健康状态文件")
+                        external_temps.append(health_st_path)
+                    if _is_safe_regular_file(health_target):
+                        shutil.copy2(health_target, health_st_path)
+                    hstore = LiveHealthStore(health_st_path, flush_delay_sec=60.0)
+                    try:
+                        for fk in restored_live_favs:
+                            if not hstore.is_favorite(fk):
+                                hstore.toggle_favorite(fk)
+                        hstore.save_atomic()
+                    finally:
+                        hstore.close()
+                    staged_items.append(
+                        _StagedTarget(kind="json", dst=health_target, stage_path=health_st_path, section=fname)
+                    )
                 restored[fname] = _count_section_items(fname, data)
             else:
                 st_path = stage_dir / f"json_{idx}_{fname}"
@@ -4164,8 +5851,12 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
         section_counts[fname] = _count_section_items(fname, data)
 
     raw_schema = bundle.get("schema")
+    if raw_schema is None:
+        raw_schema = bundle.get("schema_version")
     if raw_schema is None and isinstance(manifest, dict):
         raw_schema = manifest.get("schema")
+        if raw_schema is None:
+            raw_schema = manifest.get("schema_version")
     schema_num = int(raw_schema) if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) else 1
 
     created_raw = (
@@ -4175,10 +5866,7 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
         or (manifest.get("exported_at") if isinstance(manifest, dict) else None)
         or 0
     )
-    try:
-        created_at = int(created_raw)
-    except (TypeError, ValueError):
-        created_at = 0
+    created_at = int(_normalize_timestamp_sec(created_raw, default=0.0))
 
     version_str = str(
         bundle.get("version")
