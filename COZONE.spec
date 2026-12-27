@@ -226,6 +226,31 @@ if not LITE:
     hidden += ["libtorrent"]
     datas += copy_metadata("libtorrent")
 
+# v1.6.0 F02: unused stdlib & POSIX-only modules verified to have zero runtime imports in cozone/.
+UNUSED_STDLIB_POSIX_EXCLUDES = (
+    "xmlrpc",
+    "curses",
+    "wsgiref",
+    "cProfile",
+    "profile",
+    "pstats",
+    "timeit",
+    "trace",
+    "tabnanny",
+    "symtable",
+    "modulefinder",
+    "mailbox",
+    "pydoc_data",
+    "turtle",
+    "turtledemo",
+    "multiprocessing.popen_fork",
+    "multiprocessing.popen_forkserver",
+    "multiprocessing.popen_spawn_posix",
+    "multiprocessing.forkserver",
+    "multiprocessing.resource_sharer",
+    "asyncio.unix_events",
+)
+
 # Qt modules the app never imports (both variants).  QtWebEngineWidgets does not need QML/Quick
 # (only QtWebEngineQuick does), so the whole Quick/Qml stack is dropped from the full build too.
 excludes = ["tkinter", "matplotlib", "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.Qt3DAnimation",
@@ -241,6 +266,7 @@ excludes = ["tkinter", "matplotlib", "PySide6.Qt3DCore", "PySide6.Qt3DRender", "
             "PySide6.QtConcurrent", "PySide6.QtDBus", "PySide6.QtNetworkAuth", "PySide6.QtSvgWidgets",
             "PySide6.QtOpenGLWidgets", "setuptools", "pkg_resources", "pydoc", "doctest",
             "idlelib", "lib2to3", "ensurepip", "venv",
+            *UNUSED_STDLIB_POSIX_EXCLUDES,
             *BUNDLE_EXCLUDES]
 if LITE:
     # no built-in login browser / no Chromium: ~340 MB smaller.  QtPrintSupport is only here because
