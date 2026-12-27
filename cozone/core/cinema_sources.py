@@ -249,6 +249,61 @@ FORBIDDEN_CINEMA_DOMAIN_TOKENS: tuple[str, ...] = (
     "qysq",
 )
 
+# Cross-platform MacCMS source hygiene synced from cozone-web live audits:
+# Built-in entries stay enabled in default_cinema_sources() (preserving the 54 total / 52 active contract),
+# while runtime health ranking & Wave-1 scheduling demote known dead/poisoned sources until a local probe proves recovery.
+DEMOTED_MACCMS_SOURCE_IDS: frozenset[str] = frozenset(
+    {
+        "vod_maoyan",
+        "vod_wujin",
+        "vod_shandian",
+        "vod_okzy",
+        "vod_ruyi",
+    }
+)
+
+DEAD_STREAM_HOST_SUFFIXES: tuple[str, ...] = (
+    "maoyanplay.top",
+    "ppqrrs.com",
+    "qqqrst.com",
+    "yaaabc.com",
+    "ryiplay18.com",
+)
+
+SHARED_CDN_GROUPS: dict[str, str] = {
+    "vod_hongniu": "bfvvs",
+    "vod_hongniu_bak": "bfvvs",
+    "vod_hongniu_cdn": "bfvvs",
+    "vod_jyzy": "kuktxu",
+    "vod_jinying_bak": "kuktxu",
+    "vod_jyzy_cdn": "kuktxu",
+    "vod_jinying_cdn": "kuktxu",
+    "vod_modu": "modu",
+    "vod_modu_bak": "modu",
+    "vod_xinlang": "xluuss",
+    "vod_subo": "xluuss",
+    "vod_subo_cdn": "xluuss",
+}
+
+
+def is_source_hygiene_demoted(source_id: str) -> bool:
+    """Return True if *source_id* is flagged in the cross-platform dead/poisoned MacCMS hygiene demotion set."""
+    return str(source_id or "").strip() in DEMOTED_MACCMS_SOURCE_IDS
+
+
+def is_dead_stream_url(url: str) -> bool:
+    """Return True if *url* points to a known dead/poisoned MacCMS stream CDN host."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlsplit(raw).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in DEAD_STREAM_HOST_SUFFIXES)
+
 # 8 expanded Cinema discovery verticals (5 new verticals beyond Movies & TV)
 CINEMA_VERTICALS: tuple[tuple[str, str], ...] = (
     ("curated", "精选热榜"),
