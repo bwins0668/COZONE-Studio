@@ -272,19 +272,26 @@ def test_first_start_is_marked_done_without_an_overlay_and_keeps_the_download_di
 
 
 def test_mini_pause_button_toggles_real_scheduler_and_metrics(studio, app):
+    from types import SimpleNamespace
+
     pill = studio.mini_pill
     assert not pill.pause_btn.icon().isNull()
-    before = bool(studio.host.sched.paused)
-    pill.pause_btn.click()
-    assert bool(studio.host.sched.paused) is not before
-    studio._update_mini_pill_metrics()
-    _flush(app)
-    assert pill._paused is not before
-    assert not pill.pause_btn.icon().isNull()
-    pill.pause_btn.click()
-    assert bool(studio.host.sched.paused) is before
-    studio._update_mini_pill_metrics()
-    assert pill._paused is before
+    # Seed a queued task so v1.4.0 empty-queue pause guard reflects active pause toggling.
+    studio.host.sched.tasks["_mini_pause_probe"] = SimpleNamespace(status="queued", current_speed=lambda: 0)
+    try:
+        before = bool(studio.host.sched.paused)
+        pill.pause_btn.click()
+        assert bool(studio.host.sched.paused) is not before
+        studio._update_mini_pill_metrics()
+        _flush(app)
+        assert pill._paused is not before
+        assert not pill.pause_btn.icon().isNull()
+        pill.pause_btn.click()
+        assert bool(studio.host.sched.paused) is before
+        studio._update_mini_pill_metrics()
+        assert pill._paused is before
+    finally:
+        studio.host.sched.tasks.pop("_mini_pause_probe", None)
 
 
 @pytest.mark.parametrize("theme", ["obsidian", "alabaster"])

@@ -466,8 +466,8 @@ def test_d01_unbound_douban_card_loading_stage_fast_mode_and_bg_backfill(
         # Playback was NOT restarted when backup routes merged in background (still only 1 play for Movie B)
         assert len(mp.sources) == 2
 
-        # Step 3: Graceful fallback when player.show_loading_stage does NOT exist (Wave-1 standalone)
-        monkeypatch.delattr(page.player, "show_loading_stage", raising=False)
+        # Step 3: Graceful fallback when player.show_loading_stage is unavailable
+        monkeypatch.setattr(page.player, "show_loading_stage", None, raising=False)
         assert getattr(page.player, "show_loading_stage", None) is None
 
         # Also test inspect.signature compatibility with a legacy callable lacking fast_mode!

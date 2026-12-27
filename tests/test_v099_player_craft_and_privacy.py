@@ -563,10 +563,12 @@ def test_redteam_light_fullscreen_ctrl_bar_theme_disconnect_and_zero_toast_timer
             outer.show()
             qapp.processEvents()
             img = player._ctrl_bar.grab().toImage()
-            # Edge pixel of _ctrl_bar must paint opaque light bg rather than transparent black #000000.
+            # Edge pixel of _ctrl_bar must paint themed Soft Sand light scrim (v1.4.0 translucent overlay),
+            # never transparent black #000000.
             corner_col = img.pixelColor(1, 1)
-            assert corner_col.name().lower() == expected_bg, (
-                f"{light_theme} fullscreen _ctrl_bar bg={corner_col.name()} != {expected_bg}"
+            bg_luma = 0.2126 * corner_col.red() + 0.7152 * corner_col.green() + 0.0722 * corner_col.blue()
+            assert bg_luma >= 200.0 and abs(corner_col.red() - 0xE4) <= 16 and abs(corner_col.green() - 0xE1) <= 16, (
+                f"{light_theme} fullscreen _ctrl_bar bg={corner_col.name()} (luma={bg_luma:.1f}) != light Soft Sand (~{expected_bg})"
             )
             # Icon button in _ctrl_bar must render dark ink pixels over the light background.
             btn_img = player.settings_btn.grab().toImage()

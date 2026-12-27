@@ -353,8 +353,8 @@ def test_c05_quick_help_context_and_unified_unpicked_cinema_guard(studio_env) ->
         assert expected_title in win.quick_help._ws_title_lbl.text()
         texts = " | ".join(lbl.text() for lbl in win.quick_help.findChildren(QLabel))
         assert "Ctrl + Shift + 1 ~ 5" in texts
-        assert "Ctrl + 1 ~ 6" in texts
-        assert "Ctrl + 7" in texts
+        assert "Ctrl + 1 ~ 7" in texts
+        assert "Ctrl+7" in texts or "Ctrl + 7" in texts
         assert "Ctrl + K" in texts
         assert "Ctrl + F" in texts
         for name in ("影院", "直播", "音乐", "采集", "电子书"):

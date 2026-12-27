@@ -560,13 +560,13 @@ def test_public_source_session_keepalive_adapter_24_and_host_isolation():
 
         for prefix in ("https://", "http://"):
             adapter = s_a1.get_adapter(prefix)
-            assert adapter._pool_connections == 24
-            assert adapter._pool_maxsize == 48
+            assert adapter._pool_connections == 96
+            assert adapter._pool_maxsize == 96
 
         stats = PSS.public_session_pool_stats()
         assert stats["active_host_pools"] == 3
-        assert stats["pool_connections"] == 24
-        assert stats["pool_maxsize"] == 48
+        assert stats["pool_connections"] == 96
+        assert stats["pool_maxsize"] == 96
     finally:
         closed = PSS.close_public_sessions()
         assert closed >= 0

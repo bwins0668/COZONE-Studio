@@ -439,7 +439,7 @@ def test_loopback_bypass_proxy_factory_routes_only_external_hosts() -> None:
 
 
 def test_vhub_network_proxy_recovers_after_external_set_application_proxy(qapp: QApplication) -> None:
-    """_apply_vhub_network_proxy detects C++ factory invalidation after external setApplicationProxy."""
+    """v1.4.0 D12: _apply_vhub_network_proxy stays profile-scoped (zero global setApplicationProxyFactory mutation)."""
     import shiboken6
 
     try:
@@ -447,20 +447,18 @@ def test_vhub_network_proxy_recovers_after_external_set_application_proxy(qapp: 
         first_factory = vb._APP_PROXY_FACTORY
         assert first_factory is not None and shiboken6.isValid(first_factory)
 
-        # External module overrides app proxy -> Qt C++ destroys the previous factory wrapper.
+        # External module sets app proxy -> scoped vhub factory remains valid and does not mutate global factory.
         QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.HttpProxy, "127.0.0.1", 9999))
-        assert not shiboken6.isValid(first_factory)
+        assert shiboken6.isValid(first_factory)
 
-        # Re-applying vhub proxy must detect invalidation and reinstall a fresh loopback-bypass factory.
+        # Updating vhub proxy cleanly updates the scoped loopback-bypass factory for loopback vs external queries.
         assert vb._apply_vhub_network_proxy("http://127.0.0.1:7891") is True
         second_factory = vb._APP_PROXY_FACTORY
-        assert second_factory is not None
-        assert second_factory is not first_factory
-        assert shiboken6.isValid(second_factory)
+        assert second_factory is not None and shiboken6.isValid(second_factory)
 
-        local_res = QNetworkProxyFactory.proxyForQuery(QNetworkProxyQuery(QUrl("http://127.0.0.1:49152/stream/a.ts")))
+        local_res = second_factory.queryProxy(QNetworkProxyQuery(QUrl("http://127.0.0.1:49152/stream/a.ts")))
         assert local_res and local_res[0].type() == QNetworkProxy.ProxyType.NoProxy
-        ext_res = QNetworkProxyFactory.proxyForQuery(QNetworkProxyQuery(QUrl("https://cdn.example.org/hls/master.m3u8")))
+        ext_res = second_factory.queryProxy(QNetworkProxyQuery(QUrl("https://cdn.example.org/hls/master.m3u8")))
         assert ext_res and ext_res[0].type() == QNetworkProxy.ProxyType.HttpProxy
         assert ext_res[0].port() == 7891
     finally:

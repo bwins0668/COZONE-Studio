@@ -210,6 +210,7 @@ class _FillPosterListView(CinemaPosterWall):
     """Spread the spare width over the columns with native QListView viewport virtualization."""
 
     def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
         base = _CARD_W + 6
         vp = self.viewport()
         vp_w = vp.width() if vp is not None and vp.width() > 0 else event.size().width()
@@ -217,7 +218,6 @@ class _FillPosterListView(CinemaPosterWall):
         cell = max(base, avail // max(1, avail // base))
         if self.gridSize().width() != cell:
             self.setGridSize(QSize(cell, _CARD_H + 6))
-        super().resizeEvent(event)
 
 
 class _JavdbPosterShimmerSkeleton(ShimmerSkeleton):

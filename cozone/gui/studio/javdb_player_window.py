@@ -503,6 +503,7 @@ class JavdbPlayerWindow(QWidget):
         self._screen_signals_bound = False
         self._controls_auto_hidden = False
         self._showing_controls_chrome = False
+        self._hiding_controls_chrome = False
         self._right_key_down = False
         self._right_press_ts = 0.0
         self._temp_boost_active = False
@@ -1628,7 +1629,7 @@ class JavdbPlayerWindow(QWidget):
         index: int = 0,
         is_preview: bool = False,
         headers_for: Callable[[str], dict],
-        resume_ms: int = 0,
+        resume_ms: int | None = None,
     ) -> bool:
         """Show the window and play ``candidates[index]``; the current title is replaced, the queue stays."""
         cands = tuple(candidates)
@@ -1661,12 +1662,15 @@ class JavdbPlayerWindow(QWidget):
         self._fill_combos()
         self._refresh_bookmarks()
         self._present()
-        effective_resume = max(0, int(resume_ms or 0))
-        if not effective_resume and not self._is_preview:
-            if cross_source_same and prev_pos > 0:
-                effective_resume = prev_pos
-            else:
-                effective_resume = max(0, int(self.resume.get(_key(item)) or 0))
+        if resume_ms is not None:
+            effective_resume = max(0, int(resume_ms))
+        else:
+            effective_resume = 0
+            if not self._is_preview:
+                if cross_source_same and prev_pos > 0:
+                    effective_resume = prev_pos
+                else:
+                    effective_resume = max(0, int(self.resume.get(_key(item)) or 0))
         self._last_pos_ms = effective_resume
         is_switch = bool(effective_resume > 0 and not self._is_preview and (cross_source_same or prev_item is not None))
         started = self._start(effective_resume, is_stream_switch=is_switch)
@@ -1940,7 +1944,7 @@ class JavdbPlayerWindow(QWidget):
                 pass
 
     def _show_controls_chrome(self, *, restart_timer: bool = True) -> None:
-        if self._shut or self._closing or self._showing_controls_chrome:
+        if self._shut or self._closing or self._showing_controls_chrome or self._hiding_controls_chrome:
             return
         self._showing_controls_chrome = True
         try:
@@ -1994,24 +1998,28 @@ class JavdbPlayerWindow(QWidget):
         if self._has_active_popup_or_menu() or self._pointer_over_controls():
             self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
             return
-        self._controls_auto_hidden = True
-        self.tool_row.hide()
-        if self._top_strip.isVisible():
-            self._top_strip.hide()
-        hide_fn = getattr(self.player, "_hide_fullscreen_chrome", None)
-        if callable(hide_fn):
-            hide_fn()
-        if not self.player._top_bar.isHidden():
-            self.player._top_bar.hide()
-        if not self.player._ctrl_bar.isHidden():
-            self.player._ctrl_bar.hide()
-        vw = getattr(self.player, "_video_widget", None)
-        if vw is not None:
-            try:
-                vw.setCursor(Qt.BlankCursor)
-            except RuntimeError:
-                pass
-        self._stop_all_idle_timers()
+        self._hiding_controls_chrome = True
+        try:
+            self._controls_auto_hidden = True
+            self.tool_row.hide()
+            if self._top_strip.isVisible():
+                self._top_strip.hide()
+            hide_fn = getattr(self.player, "_hide_fullscreen_chrome", None)
+            if callable(hide_fn):
+                hide_fn()
+            if not self.player._top_bar.isHidden():
+                self.player._top_bar.hide()
+            if not self.player._ctrl_bar.isHidden():
+                self.player._ctrl_bar.hide()
+            vw = getattr(self.player, "_video_widget", None)
+            if vw is not None:
+                try:
+                    vw.setCursor(Qt.BlankCursor)
+                except RuntimeError:
+                    pass
+            self._stop_all_idle_timers()
+        finally:
+            self._hiding_controls_chrome = False
 
     def _on_playback_state_changed(self, _state: object) -> None:
         if self._shut or self._closing:

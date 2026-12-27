@@ -399,11 +399,13 @@ def test_cinema_player_window_shortcuts_work_regardless_of_child_button_focus(
             qapp.processEvents()
             assert player.vol_slider.value() == vol0, f"Down volume failed on {btn}"
 
-            # C -> cycle speed
+            # C -> v1.4.0 unified speed step up (clamped at max rate; Z resets to 1.0x)
+            QTest.keyClick(btn, Qt.Key_Z)
+            qapp.processEvents()
             rate_idx_before = player._rate_idx
             QTest.keyClick(btn, Qt.Key_C)
             qapp.processEvents()
-            assert player._rate_idx == (rate_idx_before + 1) % len(player._RATES), f"C speed failed on {btn}"
+            assert player._rate_idx == min(len(player._RATES) - 1, rate_idx_before + 1), f"C speed failed on {btn}"
 
             # F -> fullscreen, Esc -> exit fullscreen
             assert win._fullscreen is False and player.is_fullscreen is False
@@ -424,12 +426,16 @@ def test_cinema_player_window_shortcuts_work_regardless_of_child_button_focus(
             assert win.drawer_open is False
             assert win.isVisible() is True
 
-        # Hold-Right auto-repeat boost still works when a child button has focus!
+        # Hold-Right auto-repeat boost (>=280ms v1.4.0 threshold) still works when a child button has focus!
+        import time
+
         player._rate_idx = 2  # 1.0x
         mp.rate = 1.0
         player.mute_btn.setFocus()
         qapp.processEvents()
         QApplication.sendEvent(player.mute_btn, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", False))
+        time.sleep(0.30)
+        qapp.processEvents()
         QApplication.sendEvent(player.mute_btn, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", True))
         assert player._temp_boost_active is True and mp.rate >= 2.5
         QApplication.sendEvent(player.mute_btn, QKeyEvent(QEvent.KeyRelease, Qt.Key_Right, Qt.NoModifier, "", False))

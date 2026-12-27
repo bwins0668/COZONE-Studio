@@ -617,8 +617,11 @@ def test_three_tier_self_healing_under_15s_with_backup_failover(qapp, public_fix
             assert player._mid_retries == 1
             assert page._current_channel is ch_primary
 
-            # Tier 2: FFmpeg /remux fallback on error
-            player._on_error(object(), "segment 404 fault")
+            # Tier 2 (v1.4.0 D08): codec-only error still falls back to FFmpeg /remux;
+            # HTTP/network errors bypass 6-10s remux to jump straight to prewarmed backup in <1.5s!
+            from PySide6.QtMultimedia import QMediaPlayer
+
+            player._on_error(QMediaPlayer.Error.FormatError, "unsupported codec format")
             assert player._remux_retried is True
             assert "/remux/" in player._cur_proxy_url
             assert page._current_channel is ch_primary

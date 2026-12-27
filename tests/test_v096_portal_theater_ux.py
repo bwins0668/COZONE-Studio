@@ -774,7 +774,7 @@ def test_cinema_player_zero_delay_click_wheel_osd_right_hold_and_async_subtitles
         player.show()
         qapp.processEvents()
 
-        # Left-click toggles play -> pause immediately at 0ms (no delay timer).
+        # Left-click toggles play -> pause cleanly after v1.4.0 180ms dblclick-debounce window.
         assert player.is_playing() is True
         pt = QPointF(100.0, 100.0)
         QApplication.sendEvent(
@@ -783,15 +783,23 @@ def test_cinema_player_zero_delay_click_wheel_osd_right_hold_and_async_subtitles
         QApplication.sendEvent(
             vw, QMouseEvent(QEvent.MouseButtonRelease, pt, pt, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
         )
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline and player.is_playing():
+            qapp.processEvents()
+            time.sleep(0.02)
         assert player.is_playing() is False
 
-        # Second click immediately toggles pause -> play.
+        # Second click toggles pause -> play after 180ms debounce window.
         QApplication.sendEvent(
             vw, QMouseEvent(QEvent.MouseButtonPress, pt, pt, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         )
         QApplication.sendEvent(
             vw, QMouseEvent(QEvent.MouseButtonRelease, pt, pt, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
         )
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline and not player.is_playing():
+            qapp.processEvents()
+            time.sleep(0.02)
         assert player.is_playing() is True
 
         # Wheel ±5% volume OSD (auto-unmuting on upward scroll).
@@ -816,10 +824,12 @@ def test_cinema_player_zero_delay_click_wheel_osd_right_hold_and_async_subtitles
         assert player.vol_slider.value() == 50
         assert player._last_osd_text == "音量 50%"
 
-        # Right-arrow hold -> 2.5x boost; release -> restore prior 1x rate.
+        # Right-arrow hold (>=280ms v1.4.0 threshold) -> 2.5x boost; release -> restore prior 1x rate.
         player._rate_idx = 2  # 1.0x
         fake_mp.setPlaybackRate(1.0)
         QApplication.sendEvent(vw, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", False))
+        time.sleep(0.30)
+        qapp.processEvents()
         QApplication.sendEvent(vw, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", True))
         assert player._temp_boost_active is True
         assert fake_mp.rate == pytest.approx(2.5)

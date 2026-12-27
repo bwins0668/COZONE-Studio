@@ -341,7 +341,7 @@ def test_proxy_forwarding_and_pooled_keepalive_sessions(monkeypatch: pytest.Monk
 
     pooled_sess = vhub_models.get_vhub_http_session()
     assert pooled_sess.trust_env is False
-    assert pooled_sess.get_adapter("https://example.invalid")._pool_maxsize == 24
+    assert pooled_sess.get_adapter("https://example.invalid")._pool_maxsize == 96
 
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
     recorded_calls: list[tuple[int, str, dict[str, Any]]] = []

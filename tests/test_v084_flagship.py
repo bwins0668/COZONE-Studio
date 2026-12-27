@@ -200,8 +200,11 @@ def test_four_workspaces_music_hub_and_lazy_hydration(qapp, tmp_path: Path, monk
         assert "music_discover" in win._nav_buttons
         assert win.page_music.current_source() == "aggregate"
 
-        # OmniBar music search emits music_search_requested
+        # OmniBar music search emits music_search_requested (stub page_music network search in offline test)
         received: list[str] = []
+        monkeypatch.setattr(win.page_music, "search_tracks", lambda *_a, **_kw: None, raising=False)
+        monkeypatch.setattr(win.page_music, "search_keyword", lambda *_a, **_kw: None, raising=False)
+        monkeypatch.setattr(win.page_music, "_start_search", lambda *_a, **_kw: None, raising=False)
         win.omnibar.music_search_requested.connect(received.append)
         win.omnibar.set_workspace_mode("music")
         win.omnibar.input.setText("坂本龙一")

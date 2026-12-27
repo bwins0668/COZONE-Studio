@@ -86,18 +86,21 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
     try:
         bar = win.omnibar
 
-        # cmd_btn and bridge_btn are instantiated for compatibility but permanently hidden
+        # cmd_btn is restored on non-compact mode (v1.4.0 D16); bridge_btn remains hidden
         assert hasattr(bar, "cmd_btn")
         assert hasattr(bar, "bridge_btn")
-        assert bar.cmd_btn.isHidden() is True
+        assert bar.cmd_btn.isHidden() is False
         assert bar.bridge_btn.isHidden() is True
+        bar.set_compact(True)
+        qapp.processEvents()
+        assert bar.cmd_btn.isHidden() is True
         bar.set_compact(False)
         bar.set_bridge_status(18923)
         qapp.processEvents()
-        assert bar.cmd_btn.isHidden() is True
+        assert bar.cmd_btn.isHidden() is False
         assert bar.bridge_btn.isHidden() is True
 
-        # speed_btn hidden when completely idle, shown when active/queued or paused
+        # speed_btn hidden when completely idle or empty-paused, shown when active/queued or paused with queued work
         win.host.sched.paused = False
         win.host.sched.tasks.clear()
         bar.refresh_status()
@@ -113,8 +116,14 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
         win.host.sched.paused = True
         bar.refresh_status()
         qapp.processEvents()
+        assert bar.speed_btn.isHidden() is True
+
+        win.host.sched.tasks["t2"] = SimpleNamespace(status="queued", current_speed=lambda: 0)
+        bar.refresh_status()
+        qapp.processEvents()
         assert bar.speed_btn.isHidden() is False
 
+        win.host.sched.tasks.clear()
         win.host.sched.paused = False
         bar.refresh_status()
         qapp.processEvents()

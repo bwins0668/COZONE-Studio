@@ -661,7 +661,7 @@ def test_existing_player_locks_and_light_theme_contrast_preserved(
             tip = re.sub(r"\s+", "", btn.toolTip() or "")
             assert len(tip) <= 20, f"Tooltip > 20 chars on {btn.objectName() or btn.text()}: {tip!r}"
 
-        # Light-mode #cinemaCtrlBar contrast lock in fullscreen.
+        # Light-mode #cinemaCtrlBar contrast lock in fullscreen (v1.4.0 translucent Soft Sand overlay).
         for light_theme, expected_bg in (("alabaster", "#e4e1db"), ("paper", "#e4e1db")):
             studio_theme.apply(light_theme, app=qapp)
             player.set_fullscreen_state(True)
@@ -669,7 +669,11 @@ def test_existing_player_locks_and_light_theme_contrast_preserved(
             outer.show()
             qapp.processEvents()
             img = player._ctrl_bar.grab().toImage()
-            assert img.pixelColor(1, 1).name().lower() == expected_bg
+            c = img.pixelColor(1, 1)
+            luma = 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+            assert luma >= 200.0 and abs(c.red() - 0xE4) <= 16 and abs(c.green() - 0xE1) <= 16, (
+                f"{light_theme} fullscreen _ctrl_bar bg={c.name()} != ~{expected_bg}"
+            )
 
         player.set_fullscreen_state(False)
 

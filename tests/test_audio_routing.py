@@ -426,18 +426,25 @@ def test_viewer_player_follows_and_unfollows_default_audio_output(qapp, monkeypa
 
 def test_every_player_audio_output_site_is_wired():
     root = Path(__file__).resolve().parents[1] / "cozone"
+    # v1.4.0 D11: gui/studio/vhub_widgets.py uses pooled muted hover preview with ZERO QAudioOutput (setAudioOutput(None)).
     expected_sites = {
         "gui/music_player.py",
         "gui/viewer_player.py",
         "gui/studio/cinema_player.py",
         "gui/studio/library_lightbox.py",
-        "gui/studio/vhub_widgets.py",
     }
     found_set_audio = set()
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         if ".setAudioOutput(" in text:
+            # Ignore explicit detachment calls (.setAudioOutput(None)) where no QAudioOutput is attached.
+            non_none_attach = any(
+                ".setAudioOutput(" in line and ".setAudioOutput(None)" not in line
+                for line in text.splitlines()
+            )
+            if not non_none_attach:
+                continue
             found_set_audio.add(rel)
             assert "follow_default_audio_output(" in text, (
                 f"{rel} attaches a QAudioOutput without calling follow_default_audio_output()"

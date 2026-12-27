@@ -777,7 +777,7 @@ def test_cinema_back_and_esc_stop_playback_and_block_late_callbacks(
 
         monkeypatch.setattr(player, "play_episode", _fake_play_episode)
 
-        # Single-click on _video_widget pauses immediately (0ms, no timer delay).
+        # Single-click on _video_widget toggles pause after v1.4.0 180ms dblclick-debounce window.
         vw = QWidget(player._stage_stack)
         vw.resize(640, 360)
         vw.installEventFilter(player)
@@ -795,6 +795,10 @@ def test_cinema_back_and_esc_stop_playback_and_block_late_callbacks(
         QApplication.sendEvent(
             vw, QMouseEvent(QEvent.MouseButtonRelease, pt, pt, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
         )
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline and fake_mp.playbackState() != QMediaPlayer.PlaybackState.PausedState:
+            qapp.processEvents()
+            time.sleep(0.02)
         assert fake_mp.playbackState() == QMediaPlayer.PlaybackState.PausedState
 
         # A. Open unplayable item with slow detail fetch + active playback, then click "‹ 返回海报墙".
@@ -846,18 +850,18 @@ def test_cinema_back_and_esc_stop_playback_and_block_late_callbacks(
         assert play_ep_calls == []
         assert fake_mp.playbackState() == QMediaPlayer.PlaybackState.StoppedState
 
-        # B. In-flight preflight worker cancelled when pressing Esc in non-fullscreen cinema_watch.
-        preflight_started = threading.Event()
-        preflight_release = threading.Event()
+        # B. v1.4.0 optimistic instant play skips blocking preflight and pressing Esc in
+        # non-fullscreen cinema_watch cancels playback and prevents late failover replay.
+        preflight_calls: list[str] = []
 
-        def _slow_verify(_url, **_kw):
-            preflight_started.set()
-            preflight_release.wait(timeout=3.0)
+        def _unexpected_verify(url, **_kw):
+            preflight_calls.append(str(url))
             return True
 
-        monkeypatch.setattr(pc_mod, "verify_stream_url", _slow_verify)
+        monkeypatch.setattr(pc_mod, "verify_stream_url", _unexpected_verify)
         cinema.open_item(item, auto_play=True)
-        assert preflight_started.wait(timeout=3.0)
+        _flush_qt(qapp, rounds=5)
+        assert preflight_calls == []
         assert win._current_workspace == "cinema"
         assert win._current_page == "cinema_watch"
         assert cinema._fullscreen is False
@@ -865,6 +869,7 @@ def test_cinema_back_and_esc_stop_playback_and_block_late_callbacks(
         fake_mp.play()
         assert fake_mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
 
+        play_ep_calls.clear()
         win._handle_escape()
         qapp.processEvents()
         assert win._current_page == "cinema_discover"
@@ -872,8 +877,7 @@ def test_cinema_back_and_esc_stop_playback_and_block_late_callbacks(
         assert cinema._play_gen > gen_before_esc
         assert fake_mp.playbackState() != QMediaPlayer.PlaybackState.PlayingState
 
-        # Unblock preflight worker & fire failover / load_watchdog -> ZERO playback in background!
-        preflight_release.set()
+        # Late failover / load_watchdog after Esc -> ZERO playback in background!
         time.sleep(0.05)
         _flush_qt(qapp, rounds=5)
         cinema._on_player_failover("Esc 后晚到故障")

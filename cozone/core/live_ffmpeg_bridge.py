@@ -1291,13 +1291,31 @@ def stop_recording_async(
     grace_timeout: float | None = None,
     verify_integrity: bool = False,
 ) -> Future[tuple[Path, int, float]]:
-    """Module-level bridge wrapper delegating to ``recorder.stop_recording_async(...)``."""
-    return recorder.stop_recording_async(
-        on_done=on_done,
-        cancel=cancel,
-        grace_timeout=grace_timeout,
-        verify_integrity=verify_integrity,
-    )
+    """Module-level bridge wrapper delegating to ``recorder.stop_recording_async(...)`` with legacy fallback."""
+    async_fn = getattr(recorder, "stop_recording_async", None)
+    if callable(async_fn):
+        return async_fn(
+            on_done=on_done,
+            cancel=cancel,
+            grace_timeout=grace_timeout,
+            verify_integrity=verify_integrity,
+        )
+    fut: Future[tuple[Path, int, float]] = Future()
+
+    def _run_legacy() -> None:
+        try:
+            try:
+                res = recorder.stop(cancel=cancel)
+            except TypeError:
+                res = recorder.stop()
+            fut.set_result(res)
+            if callable(on_done):
+                on_done(res)
+        except Exception as exc:  # noqa: BLE001
+            fut.set_exception(exc)
+
+    threading.Thread(target=_run_legacy, name="live-rec-stop-legacy", daemon=True).start()
+    return fut
 
 
 stop_async = stop_recording_async

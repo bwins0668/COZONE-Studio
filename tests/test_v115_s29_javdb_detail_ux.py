@@ -460,10 +460,10 @@ def test_player_keyboard_shortcuts_space_seek_fullscreen_and_escape_precedence(q
             assert rep.isAccepted() is True
             assert win.player.is_playing() is True
 
-            # Left seeks -10s; Right seeks +10s
+            # Left seeks -5s; Right seeks +5s (v1.4.0 unified player arrow step)
             QTest.keyClick(target, Qt.Key_Left)
             qapp.processEvents()
-            assert mp.position() == 110_000
+            assert mp.position() == 115_000
 
             QTest.keyClick(target, Qt.Key_Right)
             qapp.processEvents()

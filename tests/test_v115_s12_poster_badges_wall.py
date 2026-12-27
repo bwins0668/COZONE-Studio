@@ -258,7 +258,9 @@ def test_poster_wall_repaints_only_rows_intersecting_visible_viewport(
         vis_rect = wall.visible_viewport_rect()
         assert vis_rect.isValid() and not vis_rect.isEmpty()
         assert vis_rect.height() <= 430
-        assert wall.viewport().height() > 2000
+        # v1.4.0 D04: native virtualized QListView keeps bounded viewport height with internal scroll range
+        assert wall.viewport().height() <= 800
+        assert wall.verticalScrollBar().maximum() > 1000
 
         vis_rows = wall.visible_row_indices()
         assert 0 in vis_rows
@@ -299,7 +301,7 @@ def test_poster_wall_repaints_only_rows_intersecting_visible_viewport(
         assert len(update_args) == 1
 
         # Scroll down to bottom: now row 35 IS visible and row 0 is NOT!
-        sb = sa.verticalScrollBar()
+        sb = wall.verticalScrollBar()
         sb.setValue(sb.maximum())
         _flush_qt(qapp)
         update_args.clear()

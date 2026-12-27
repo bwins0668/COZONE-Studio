@@ -3521,7 +3521,7 @@ class LiveHubPage(QWidget):
             if qf in name_low:
                 out.append(idx)
                 continue
-            meta_low = f"{name_low} {ch.country} {ch.category} {ch.group} {ch.provider}".casefold()
+            meta_low = f"{name_low} {ch.country} {ch.language} {ch.category} {ch.group} {ch.provider} {ch.notes}".casefold()
             if qf in meta_low or (qc and qc != qf and qc in _SEARCH_COMPACT_RE.sub("", meta_low)):
                 out.append(idx)
                 continue
@@ -6465,7 +6465,9 @@ class LiveHubPage(QWidget):
                     fut = async_fn()
                 if fut is not None and callable(getattr(fut, "result", None)):
                     fut.result()
-            elif callable(getattr(_bridge_mod, "stop_recording_async", None)):
+            elif isinstance(recorder, _bridge_mod.LiveMP4Recorder) and callable(
+                getattr(_bridge_mod, "stop_recording_async", None)
+            ):
                 try:
                     fut = _bridge_mod.stop_recording_async(recorder, cancel=cancel)
                 except TypeError:

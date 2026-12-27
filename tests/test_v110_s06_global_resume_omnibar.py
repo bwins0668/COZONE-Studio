@@ -547,19 +547,27 @@ def test_omnibar_empty_click_and_refresh_resume_suggestions_emit_signal(qapp: QA
         assert emitted[0].title == "星际穿越"
         assert not pop.isVisible()
 
-        # 3) In cinema workspace (where input is hidden), clicking bar.resume_btn opens the dropdown & emits on click
+        # 3) In cinema workspace (where input is hidden), clicking bar.resume_btn performs 1-click direct resume,
+        # while bar.resume_menu_btn opens the multi-workspace dropdown & emits on chip click (v1.4.0 D16)
         bar.set_workspace_mode("cinema")
         _flush(qapp)
         assert not bar.input.isVisible()
         assert bar.resume_btn.isVisible()
+        assert bar.resume_menu_btn.isVisible()
         bar.resume_btn.click()
+        _flush(qapp)
+        assert not pop.isVisible()
+        assert len(emitted) == 2
+        assert emitted[1].workspace == "ebook"
+        assert emitted[1].item_id == "book:three-body"
+        bar.resume_menu_btn.click()
         _flush(qapp)
         assert pop.isVisible()
         bar.resume_chip_buttons()[0].click()
         _flush(qapp)
-        assert len(emitted) == 2
-        assert emitted[1].workspace == "ebook"
-        assert emitted[1].item_id == "book:three-body"
+        assert len(emitted) == 3
+        assert emitted[2].workspace == "ebook"
+        assert emitted[2].item_id == "book:three-body"
     finally:
         pop.dismiss()
         bar.shutdown()

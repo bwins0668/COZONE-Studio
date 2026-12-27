@@ -969,11 +969,13 @@ def test_cinema_full_page_scroll_and_infinite_autoload(tmp_path, monkeypatch):
         pg._show_grid_items(page1, "")
         app.processEvents()
 
-        # Grid expands cleanly to full content height with no internal scrollbar (unified full-page scroll)
-        assert pg.grid_view.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
-        assert pg.grid_view.height() >= 850
-        sb = pg._discover_scroll.verticalScrollBar()
-        assert sb.maximum() > 200
+        # v1.4.0 D04: native virtualized QListView with internal scrollbar + automatic page-2 autoload
+        assert pg.grid_view.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
+        assert pg.grid_view.uniformItemSizes() is True
+        sb = pg.grid_view.verticalScrollBar()
+        if sb.maximum() <= 0:
+            sb = pg._discover_scroll.verticalScrollBar()
+        assert sb.maximum() > 50
 
         # Scrolling near the bottom automatically triggers loading page 2 without manual pagination clicks!
         sb.setValue(sb.maximum())

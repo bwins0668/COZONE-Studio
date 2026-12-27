@@ -836,10 +836,12 @@ def test_hold_right_boost_works_from_focused_child_control(qapp, tmp_path):
         player.show()
         qapp.processEvents()
 
-        # Focus play_btn (NOT _video_widget!) and send Right auto-repeat hold + release
+        # Focus play_btn (NOT _video_widget!) and send Right hold (>=280ms v1.4.0 threshold) + auto-repeat + release
         player.play_btn.setFocus()
         qapp.processEvents()
         QApplication.sendEvent(player.play_btn, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", False))
+        time.sleep(0.30)
+        qapp.processEvents()
         QApplication.sendEvent(player.play_btn, QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", True))
         assert player._temp_boost_active is True
         assert fake_mp.rate >= 2.5
@@ -1081,12 +1083,12 @@ def test_theater_pro_toolkit_sleep_ab_bookmarks_step_transform(qapp, tmp_path):
         QTest.keyClick(player, Qt.Key_Comma)
         assert fake_mp.pos == 15_000
 
-        # 4. BookmarkList + _ClickJumpSlider neutral platinum ticks
+        # 4. BookmarkList + _ClickJumpSlider neutral platinum ticks (v1.4.0 unified B=bookmark, M=mute)
         fake_mp.pos = 45_000
         assert player.add_bookmark() is True
         assert player.add_bookmark() is False  # merged within 1s
         fake_mp.pos = 120_000
-        QTest.keyClick(player, Qt.Key_M)
+        QTest.keyClick(player, Qt.Key_B)
         marks = player.list_bookmarks()
         assert marks == [45_000, 120_000]
         assert player.seek_slider.bookmark_positions() == [45_000, 120_000]

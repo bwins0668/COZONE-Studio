@@ -1041,7 +1041,9 @@ def test_wall_fits_its_width(qapp, wall, width):
     _assert_children_fit(wall)
     assert _columns(wall) >= 2
     last = wall._row_rect_in_content(wall.grid_model.rowCount() - 1)
-    assert last.bottom() <= wall.grid_view.geometry().bottom()  # no card is cut off
+    # v1.4.0 D04: native QListView viewport virtualization scrolls vertically while fitting horizontally.
+    assert last.right() <= wall.grid_view.viewport().width()
+    assert wall.grid_view.verticalScrollBar().maximum() >= 0
 
 
 def test_wall_search_and_pills_are_usable_when_narrow(qapp, wall):

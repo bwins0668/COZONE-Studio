@@ -75,7 +75,11 @@ from ...core.cinema_providers import (
     verify_stream_url,
 )
 from ...core.cinema_curated import WEEKDAY_LABELS, get_curated_vertical_items
-from ...core.cinema_metadata import resolve_rating_badge
+from ...core.cinema_metadata import (
+    resolve_rating_badge,
+    update_rating_cache,
+    warm_rating_cache,
+)
 from ...core.cinema_sources import (
     CINEMA_VERTICALS,
     CinemaSourceStore,
@@ -308,6 +312,7 @@ class CinemaHubPage(QWidget):
         self._base_dir = base_dir
         self._source_store = CinemaSourceStore(base_dir)
         self._store = CinemaStore(base_dir)
+        warm_rating_cache(self._store)
         self._sources: list[CinemaSource] = self._source_store.load()
         self._current_section = "cinema_discover"
         self._current_vertical = "curated"
@@ -969,6 +974,7 @@ class CinemaHubPage(QWidget):
         self.grid_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid_view.customContextMenuRequested.connect(self._on_grid_context_menu)
         self.grid_view.height_changed.connect(self._on_grid_height_changed)
+        self.grid_view.verticalScrollBar().valueChanged.connect(self._on_grid_view_scroll)
         self.grid_model.modelReset.connect(self._sync_discover_grid_height)
         self.grid_model.rowsInserted.connect(self._sync_discover_grid_height)
         self._grid_stack.addWidget(self.grid_view)
@@ -1961,7 +1967,7 @@ class CinemaHubPage(QWidget):
         cached = self._rating_mem_cache.get(cache_key)
         if cached is not None:
             return cached
-        rating = resolve_rating_badge(item.title, remarks=item.remarks, store=self._store) or ""
+        rating = resolve_rating_badge(item.title, remarks=item.remarks, store=None) or ""
         if len(self._rating_mem_cache) >= 2048:
             self._rating_mem_cache.clear()
         self._rating_mem_cache[cache_key] = rating
@@ -2289,6 +2295,20 @@ class CinemaHubPage(QWidget):
         ):
             return
         sb = self._discover_scroll.verticalScrollBar()
+        if sb is not None and sb.maximum() > 0 and value >= sb.maximum() - 280:
+            self._load_more_page()
+
+    def _on_grid_view_scroll(self, value: int) -> None:
+        if (
+            self._shut
+            or self._current_keyword
+            or not self._loaded_once
+            or self._loading_more
+            or not self._has_more_pages
+            or not self._raw_discover_items
+        ):
+            return
+        sb = self.grid_view.verticalScrollBar()
         if sb is not None and sb.maximum() > 0 and value >= sb.maximum() - 280:
             self._load_more_page()
 
@@ -3899,6 +3919,7 @@ class CinemaHubPage(QWidget):
                     actor=res.actor,
                 )
                 if res.rating:
+                    update_rating_cache(item.title, res.rating, year=item.year)
                     stale_keys = [k for k in self._rating_mem_cache if k[0] == item.title]
                     for sk in stale_keys:
                         self._rating_mem_cache.pop(sk, None)

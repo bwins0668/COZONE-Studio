@@ -476,12 +476,13 @@ def test_zero_jump_fullscreen_overlay_and_autohide_blocking_2600ms(
         assert player._ctrl_bar.isHidden() is True
 
         # Exiting fullscreen re-attaches _top_bar and _ctrl_bar cleanly to _root_lay!
+        # In CinemaPlayerWindow windowed mode (D03 single-header), win._watch_hdr is the visible top header.
         player.set_fullscreen_state(False)
         win.set_fullscreen(False)
         qapp.processEvents()
         assert player._root_lay.indexOf(player._top_bar) == 0
         assert player._root_lay.indexOf(player._ctrl_bar) >= 0
-        assert player._top_bar.isHidden() is False
+        assert win._watch_hdr.isHidden() is False
         assert player._ctrl_bar.isHidden() is False
     finally:
         win.shutdown()

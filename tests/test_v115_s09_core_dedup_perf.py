@@ -222,8 +222,8 @@ def test_durable_existing_public_api_unchanged_and_exported(tmp_path: Path):
 def test_public_source_session_pool_24_48_and_tls_proxy_header_contracts():
     PSS.close_public_sessions()
     try:
-        assert PSS.PUBLIC_POOL_CONNECTIONS == 24
-        assert PSS.PUBLIC_POOL_MAXSIZE == 48
+        assert PSS.PUBLIC_POOL_CONNECTIONS == 96
+        assert PSS.PUBLIC_POOL_MAXSIZE == 96
 
         s_direct = PSS.get_public_http_session("https://mirror-a.example.test/api/list?token=xyz")
         s_same = PSS.get_public_http_session("http://mirror-a.example.test/api/detail")
@@ -252,16 +252,16 @@ def test_public_source_session_pool_24_48_and_tls_proxy_header_contracts():
 
         for prefix in ("http://", "https://"):
             adapter = s_direct.get_adapter(prefix)
-            assert adapter._pool_connections == 24
-            assert adapter._pool_maxsize == 48
+            assert adapter._pool_connections == 96
+            assert adapter._pool_maxsize == 96
             proxy_adapter = s_proxy.get_adapter(prefix)
-            assert proxy_adapter._pool_connections == 24
-            assert proxy_adapter._pool_maxsize == 48
+            assert proxy_adapter._pool_connections == 96
+            assert proxy_adapter._pool_maxsize == 96
 
         stats = PSS.public_session_pool_stats()
         assert stats["active_host_pools"] == 3
-        assert stats["pool_connections"] == 24
-        assert stats["pool_maxsize"] == 48
+        assert stats["pool_connections"] == 96
+        assert stats["pool_maxsize"] == 96
     finally:
         PSS.close_public_sessions()
         assert PSS.public_session_pool_stats()["active_host_pools"] == 0
