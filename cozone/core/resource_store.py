@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import threading
 
 from . import db_pool_tuning
 from .resource_models import MAX_SOURCES, ResourceHit, ResourceSource
@@ -213,6 +214,7 @@ def _write_sources(db, sources):
 class ResourceStore:
     def __init__(self, path=None):
         self._path = Path(path) if path is not None else None
+        self._lock = threading.RLock()
         self._closed = False
 
     @property
@@ -224,54 +226,57 @@ class ResourceStore:
 
     @contextmanager
     def _connection(self, *, write: bool = True):
-        if self._closed:
-            raise RuntimeError('资源存储已关闭')
-        path = self.path
-        if path.name.lower() == 'library.db':
-            raise ValueError('资源存储不能使用 library.db')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(str(path), timeout=5.0)
-        registered = False
-        try:
-            db.execute('PRAGMA busy_timeout=5000')
-            db.execute('PRAGMA temp_store=MEMORY')
-            db.execute(f'PRAGMA cache_size=-{db_pool_tuning.DEFAULT_CACHE_KIB}')
-            db.execute(f'PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}')
-            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(db, 'resource', readonly=(not write))
-            registered = True
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('资源存储已关闭')
+            path = self.path
+            if path.name.lower() == 'library.db':
+                raise ValueError('资源存储不能使用 library.db')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
+            registered = False
             try:
-                mode_row = db.execute('PRAGMA journal_mode').fetchone()
-                if not mode_row or str(mode_row[0] or '').lower() != 'wal':
-                    db.execute('PRAGMA journal_mode=WAL')
-            except sqlite3.DatabaseError:
-                pass
-            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN DEFERRED')
-            appid = db.execute('PRAGMA application_id').fetchone()[0]
-            version = db.execute('PRAGMA user_version').fetchone()[0]
-            tables = db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%'").fetchall()
-            if appid != _APPLICATION_ID:
-                if appid or version or tables:
-                    raise ValueError('不是资源结果数据库，拒绝修改')
-                db.execute('PRAGMA application_id=%d' % _APPLICATION_ID)
-                db.execute('CREATE TABLE favorites (key TEXT PRIMARY KEY, data TEXT NOT NULL)')
-                db.execute('CREATE TABLE sources (id TEXT PRIMARY KEY, position INTEGER NOT NULL, data TEXT NOT NULL)')
-                db.execute('PRAGMA user_version=%d' % _VERSION)
-            elif version != _VERSION:
-                raise ValueError('不支持的资源数据库版本')
-            # Optional provenance is read without creating its table. A damaged
-            # marker must never be overwritten by a source or favorite action.
-            _read_provenance(db, _read_sources(db))
-            yield db
-            if db.in_transaction:
-                db.commit()
-        except BaseException:
-            if db.in_transaction:
-                db.rollback()
-            raise
-        finally:
-            if registered:
-                db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(db)
-            db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)
+                db.execute('PRAGMA busy_timeout=5000')
+                db.execute('PRAGMA temp_store=MEMORY')
+                db.execute(f'PRAGMA cache_size=-{db_pool_tuning.DEFAULT_CACHE_KIB}')
+                db.execute(f'PRAGMA mmap_size={db_pool_tuning.SECONDARY_MMAP_BYTES}')
+                db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(
+                    db, 'resource', readonly=(not write), lock=self._lock
+                )
+                registered = True
+                try:
+                    mode_row = db.execute('PRAGMA journal_mode').fetchone()
+                    if not mode_row or str(mode_row[0] or '').lower() != 'wal':
+                        db.execute('PRAGMA journal_mode=WAL')
+                except sqlite3.DatabaseError:
+                    pass
+                db.execute('BEGIN IMMEDIATE' if write else 'BEGIN DEFERRED')
+                appid = db.execute('PRAGMA application_id').fetchone()[0]
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                tables = db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%'").fetchall()
+                if appid != _APPLICATION_ID:
+                    if appid or version or tables:
+                        raise ValueError('不是资源结果数据库，拒绝修改')
+                    db.execute('PRAGMA application_id=%d' % _APPLICATION_ID)
+                    db.execute('CREATE TABLE favorites (key TEXT PRIMARY KEY, data TEXT NOT NULL)')
+                    db.execute('CREATE TABLE sources (id TEXT PRIMARY KEY, position INTEGER NOT NULL, data TEXT NOT NULL)')
+                    db.execute('PRAGMA user_version=%d' % _VERSION)
+                elif version != _VERSION:
+                    raise ValueError('不支持的资源数据库版本')
+                # Optional provenance is read without creating its table. A damaged
+                # marker must never be overwritten by a source or favorite action.
+                _read_provenance(db, _read_sources(db))
+                yield db
+                if db.in_transaction:
+                    db.commit()
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+            finally:
+                if registered:
+                    db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(db)
+                db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)
 
     def save_favorites(self, hits):
         hits = merge_hits(hits)
@@ -346,21 +351,22 @@ class ResourceStore:
                            'ON CONFLICT(key) DO UPDATE SET data=excluded.data', (_CATALOG_KEY, raw))
 
     def close(self):
-        self._closed = True
-        path = self._path
-        if path is None or path.name.lower() == 'library.db':
-            return
-        wal_path = Path(f'{path}-wal')
-        try:
-            if not path.is_file() or not wal_path.is_file():
+        with self._lock:
+            self._closed = True
+            path = self._path
+            if path is None or path.name.lower() == 'library.db':
                 return
-        except OSError:
-            return
-        db = None
-        try:
-            db = sqlite3.connect(str(path), timeout=0.0)
-            db_pool_tuning.close_connection_safely(db, checkpoint_truncate=True)
+            wal_path = Path(f'{path}-wal')
+            try:
+                if not path.is_file() or not wal_path.is_file():
+                    return
+            except OSError:
+                return
             db = None
-        except (sqlite3.Error, OSError):
-            if db is not None:
-                db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)
+            try:
+                db = sqlite3.connect(str(path), timeout=0.0, check_same_thread=False)
+                db_pool_tuning.close_connection_safely(db, checkpoint_truncate=True)
+                db = None
+            except (sqlite3.Error, OSError):
+                if db is not None:
+                    db_pool_tuning.close_connection_safely(db, checkpoint_truncate=False)

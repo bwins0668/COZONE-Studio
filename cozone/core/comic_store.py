@@ -111,7 +111,7 @@ class ComicStore:
     @contextmanager
     def _db(self):
         with self._lock:
-            c = sqlite3.connect(self.path, timeout=3)
+            c = sqlite3.connect(self.path, timeout=3, check_same_thread=False)
             registered = False
             try:
                 c.execute("PRAGMA busy_timeout=3000")
@@ -138,7 +138,7 @@ class ComicStore:
                 return
             c: sqlite3.Connection | None = None
             try:
-                c = sqlite3.connect(self.path, timeout=0.0)
+                c = sqlite3.connect(self.path, timeout=0.0, check_same_thread=False)
                 db_pool_tuning.close_connection_safely(c, checkpoint_truncate=True)
                 c = None
             except (sqlite3.Error, OSError):

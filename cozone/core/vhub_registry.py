@@ -23,6 +23,7 @@ from typing import Any
 import unicodedata
 from urllib.parse import urlsplit
 
+from . import durable as _durable
 from .settings import app_dir
 from .vhub_models import (
     DEFAULT_DESKTOP_UA,
@@ -488,15 +489,18 @@ def _read_store() -> dict[str, Any]:
 
 def _write_store(store: dict[str, Any]) -> None:
     path = sources_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema": SOURCES_SCHEMA,
         "toggles": dict(store.get("toggles") or {}),
         "custom_sources": list(store.get("custom_sources") or []),
     }
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _durable.atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+        retries=_durable.BACKGROUND_RETRIES,
+        max_wait=_durable.BACKGROUND_MAX_WAIT,
+    )
     _invalidate_store_cache()
 
 

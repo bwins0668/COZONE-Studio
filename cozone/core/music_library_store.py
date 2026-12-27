@@ -54,6 +54,23 @@ def _close_all_music_stores() -> None:
             pass
 
 
+def detach_live_music_stores_for_path(target_path: Path | str | None = None) -> int:
+    """Detach live MusicLibraryStore connections matching ``target_path`` (or all) for safe hot DB replacement."""
+    target_key = _sqlite_base.norm_db_path_key(target_path) if target_path is not None else None
+    with _MUSIC_STORES_LOCK:
+        stores = list(_LIVE_MUSIC_STORES)
+    detached = 0
+    for st in stores:
+        if target_key is not None and st._db_key != target_key:
+            continue
+        try:
+            if st.detach_for_hot_replace():
+                detached += 1
+        except Exception:
+            pass
+    return detached
+
+
 atexit.register(_close_all_music_stores)
 
 
@@ -455,6 +472,7 @@ class MusicLibraryStore:
             self.db_path = (cand / "music_library.db") if cand.is_dir() else cand
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._db_key = _sqlite_base.norm_db_path_key(self.db_path)
         self._conn: sqlite3.Connection | None = None
         self._closed = False
         self.last_quarantined_path: Path | None = None
@@ -896,6 +914,23 @@ class MusicLibraryStore:
 
     # ---- custom SQLite user playlists ----
 
+    _LEGACY_PLAYLISTS_PREF_KEYS: tuple[str, ...] = ("user_playlists_v1", "user_playlists", "playlists")
+    _PLAYLISTS_MIGRATED_PREF_KEY = "user_playlists_table_migrated_v1"
+
+    @classmethod
+    def _purge_legacy_playlists_pref_conn(cls, conn: sqlite3.Connection, now: float) -> None:
+        """Purge stale music_prefs['user_playlists_v1'] and record table-authoritative marker."""
+        _exec(
+            conn,
+            "DELETE FROM music_prefs WHERE key IN (?, ?, ?)",
+            cls._LEGACY_PLAYLISTS_PREF_KEYS,
+        )
+        _exec(
+            conn,
+            "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, '1', ?)",
+            (cls._PLAYLISTS_MIGRATED_PREF_KEY, now),
+        )
+
     def create_playlist(self, name: str) -> dict:
         clean = str(name or "").strip()[:120]
         if not clean:
@@ -910,6 +945,7 @@ class MusicLibraryStore:
                     "INSERT INTO user_playlists(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
                     (pid, clean, now, now),
                 )
+                self._purge_legacy_playlists_pref_conn(conn, now)
 
         self._run_locked(_op)
         return {
@@ -963,9 +999,12 @@ class MusicLibraryStore:
                     (clean, now, pid),
                 )
                 try:
-                    return int(cur.rowcount or 0) > 0
+                    updated = int(cur.rowcount or 0) > 0
                 finally:
                     cur.close()
+                if updated:
+                    self._purge_legacy_playlists_pref_conn(conn, now)
+                return updated
 
         return self._run_locked(_op)
 
@@ -973,15 +1012,18 @@ class MusicLibraryStore:
         pid = str(playlist_id or "").strip()
         if not pid:
             return False
+        now = time.time()
 
         def _op(conn: sqlite3.Connection) -> bool:
             with conn:
                 _exec(conn, "DELETE FROM user_playlist_tracks WHERE playlist_id = ?", (pid,))
                 cur = conn.execute("DELETE FROM user_playlists WHERE id = ?", (pid,))
                 try:
-                    return int(cur.rowcount or 0) > 0
+                    deleted = int(cur.rowcount or 0) > 0
                 finally:
                     cur.close()
+                self._purge_legacy_playlists_pref_conn(conn, now)
+                return deleted
 
         return self._run_locked(_op)
 
@@ -1031,6 +1073,7 @@ class MusicLibraryStore:
                         """,
                         (raw, pid, track_id),
                     )
+                    self._purge_legacy_playlists_pref_conn(conn, now)
                     return True
                 mx = _query_one(
                     conn,
@@ -1048,6 +1091,7 @@ class MusicLibraryStore:
                     (pid, pos, track_id, raw, now),
                 )
                 _exec(conn, "UPDATE user_playlists SET updated_at = ? WHERE id = ?", (now, pid))
+                self._purge_legacy_playlists_pref_conn(conn, now)
                 return True
 
         return self._run_locked(_op)
@@ -1071,6 +1115,7 @@ class MusicLibraryStore:
                     cur.close()
                 if removed:
                     _exec(conn, "UPDATE user_playlists SET updated_at = ? WHERE id = ?", (now, pid))
+                    self._purge_legacy_playlists_pref_conn(conn, now)
                 return removed
 
         return self._run_locked(_op)
@@ -1620,6 +1665,19 @@ class MusicLibraryStore:
             "removed": removed,
             "total": self.stats()["total"],
         }
+
+    def detach_for_hot_replace(self) -> bool:
+        """Unmap MMAP and close the active SQLite handle without marking the store closed.
+
+        The next read/write transparently reconnects via ``_ensure_conn_locked()``.
+        """
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+            if conn is None:
+                return False
+            _close_healthy_conn(conn)
+            return True
 
     def close(self) -> None:
         """Flush SQLite WAL and close the persistent connection deterministically."""
