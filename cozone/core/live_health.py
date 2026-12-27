@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Iterable
 from dataclasses import dataclass, fields
 import errno
 from enum import Enum
@@ -93,8 +94,8 @@ def _integer(value, default=0):
 
 def _safe_key(value) -> str:
     text = str(value or "").strip()
-    # Keys are opaque catalog IDs. Never accidentally persist a pasted URL as one.
-    if not text or len(text) > 256 or _URL.search(text):
+    # Keys are opaque catalog IDs. Never accidentally persist a pasted URL or control chars as one.
+    if not text or len(text) > 256 or _URL.search(text) or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text
 
@@ -401,8 +402,18 @@ class LiveHealthStore:
             valid.sort(key=lambda item: (max(item.checked_at, _number(item.tested_at)), item.key), reverse=True)
             self._records = {item.key: item for item in valid[:MAX_HEALTH_RECORDS]}
         favorites = value.get("favorites", [])
-        if isinstance(favorites, list) and len(favorites) <= MAX_HEALTH_RECORDS:
-            self._favorites = {_safe_key(item) for item in favorites if isinstance(item, str)}
+        if isinstance(favorites, list):
+            loaded_favorites: set[str] = set()
+            for item in favorites:
+                if not isinstance(item, str):
+                    continue
+                cleaned = item.strip()
+                if not cleaned:
+                    continue
+                loaded_favorites.add(_safe_key(cleaned))
+                if len(loaded_favorites) >= MAX_HEALTH_RECORDS:
+                    break
+            self._favorites = loaded_favorites
 
     def _build_payload_locked(self) -> dict:
         records = sorted(
@@ -416,7 +427,7 @@ class LiveHealthStore:
         return {
             "version": 1,
             "records": serialized,
-            "favorites": sorted(self._favorites),
+            "favorites": sorted(self._favorites)[:MAX_HEALTH_RECORDS],
         }
 
     def _write_payload_unlocked(self, payload: dict) -> bool:
@@ -657,9 +668,60 @@ class LiveHealthStore:
             self.flush()
         return favorite
 
+    @staticmethod
+    def _normalize_favorite_keys(channel_keys: Iterable[str] | None) -> list[str]:
+        if channel_keys is None:
+            return []
+        if isinstance(channel_keys, (str, bytes)):
+            raise TypeError("channel_keys must be an iterable of channel key strings, not str or bytes")
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for item in channel_keys:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if not text:
+                continue
+            safe = _safe_key(text)
+            if safe not in seen:
+                seen.add(safe)
+                cleaned.append(safe)
+        return cleaned
+
     def favorites(self) -> set[str]:
         with self._lock:
             return set(self._favorites)
+
+    def export_favorites(self) -> list[str]:
+        """Return a deterministic sorted list of favorite channel keys."""
+        with self._lock:
+            return sorted(self._favorites)
+
+    def set_favorites(self, channel_keys: Iterable[str] | None, *, merge: bool = False) -> int:
+        """Atomically replace (or merge when ``merge=True``) favorite channel keys.
+
+        Existing channel health/latency records are preserved untouched.
+        Returns the resulting number of stored favorite keys.
+        """
+        cleaned = self._normalize_favorite_keys(channel_keys)
+        with self._lock:
+            if merge:
+                updated = set(self._favorites)
+                for key in cleaned:
+                    if len(updated) >= MAX_HEALTH_RECORDS:
+                        break
+                    updated.add(key)
+            else:
+                updated = set(cleaned[:MAX_HEALTH_RECORDS])
+            self._favorites = updated
+            self._dirty = True
+            count = len(updated)
+        self.save_atomic()
+        return count
+
+    def merge_favorites(self, channel_keys: Iterable[str] | None) -> int:
+        """Atomically merge ``channel_keys`` into stored favorites without altering health records."""
+        return self.set_favorites(channel_keys, merge=True)
 
 
 def classify_live_failure(
