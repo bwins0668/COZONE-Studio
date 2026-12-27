@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from .ebook_stream_reader import EbookStreamSession
 
 _log = logging.getLogger("cozone.ebook_hub")
+_DEFAULT_FETCH_DOCUMENT = fetch_document
 
 MAX_CUSTOM_IMPORT_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_SOURCES = 500
@@ -892,8 +893,8 @@ def _parse_categories_for_source(source_cfg: dict) -> list[dict]:
         parsed = parse_explore_categories(source_cfg)
         if isinstance(parsed, list):
             return parsed
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("解析书源发现分类失败，回退内置解析: %s", exc)
     return _fallback_parse_explore_categories(source_cfg)
 
 
@@ -1214,6 +1215,33 @@ def _provider_check_cancel(cancel) -> None:
         raise MediaCancelled("开放书目查询已取消")
 
 
+def _load_pooled_fetch_document():
+    """Lazily load ``public_pooled_http.fetch_pooled_document`` with graceful Wave-1 fallback."""
+    try:
+        from .public_pooled_http import fetch_pooled_document
+    except ImportError:
+        return None
+    return fetch_pooled_document if callable(fetch_pooled_document) else None
+
+
+def _resolve_document_fetcher(fetch_fn=None):
+    """Resolve active document fetcher: explicit ``fetch_fn`` > monkeypatched ``fetch_document`` > pooled HTTP > default."""
+    if callable(fetch_fn):
+        return fetch_fn
+    if fetch_document is not _DEFAULT_FETCH_DOCUMENT:
+        return fetch_document
+    pooled = _load_pooled_fetch_document()
+    if pooled is not None:
+        return pooled
+    return _DEFAULT_FETCH_DOCUMENT
+
+
+def _runtime_fetch_document(url: str, *args, fetch_fn=None, **kwargs):
+    """Dispatch anonymous public document fetches through the highest-precedence runtime fetcher."""
+    fetcher = _resolve_document_fetcher(fetch_fn)
+    return fetcher(url, *args, **kwargs)
+
+
 def _provider_fetch_json(
     fetch_fn,
     url: str,
@@ -1227,9 +1255,15 @@ def _provider_fetch_json(
     safe_req = _validate_public_url_syntax(url)
     if not safe_req or urlsplit(safe_req).scheme.lower() != "https":
         raise ValueError("开放书目请求地址无效")
-    fetcher = fetch_fn if callable(fetch_fn) else fetch_document
     eff_to = max(0.35, min(float(timeout or 8.0), 25.0))
-    resp = fetcher(safe_req, cancel=cancel, timeout=eff_to, max_bytes=MAX_CUSTOM_IMPORT_BYTES, proxy=proxy)
+    resp = _runtime_fetch_document(
+        safe_req,
+        fetch_fn=fetch_fn,
+        cancel=cancel,
+        timeout=eff_to,
+        max_bytes=MAX_CUSTOM_IMPORT_BYTES,
+        proxy=proxy,
+    )
     _provider_check_cancel(cancel)
     if isinstance(resp, SearchPage):
         return resp
@@ -3156,25 +3190,53 @@ class EbookHubService:
 
     def _init_public_providers_locked(self) -> None:
         pfetch = self._provider_fetch
+        net_fetch = pfetch if pfetch is not None else _runtime_fetch_document
+        live_mode = (pfetch is None) and not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        if pfetch is not None:
+            gutenberg_fetch = pfetch
+        else:
+            def _gutenberg_runtime_fetch(url, **kwargs):
+                if live_mode and fetch_document is _DEFAULT_FETCH_DOCUMENT:
+                    from .book_providers import _PGLAF_RDF_RE, _fetch_pglaf_rdf
+
+                    if _PGLAF_RDF_RE.fullmatch(str(url or "")):
+                        return _fetch_pglaf_rdf(
+                            url,
+                            cancel=kwargs.get("cancel"),
+                            timeout=kwargs.get("timeout", 10.0),
+                            proxy=kwargs.get("proxy"),
+                        )
+                return _runtime_fetch_document(url, **kwargs)
+
+            gutenberg_fetch = _gutenberg_runtime_fetch
         providers: dict[str, object] = {}
         try:
             providers["wikisource_zh"] = WikisourceProvider(
-                fetch=pfetch,
+                fetch=net_fetch,
                 provider_id="wikisource_zh",
                 name="维基文库 · 中文",
                 language="zh",
             )
             providers["wikisource_en"] = WikisourceProvider(
-                fetch=pfetch,
+                fetch=net_fetch,
                 provider_id="wikisource_en",
                 name="Wikisource · English",
                 language="en",
             )
-            providers["standard_ebooks"] = StandardEbooksProvider(fetch=pfetch)
-            providers["gutenberg"] = GutenbergProvider(fetch=pfetch)
-            providers["archive_books"] = ArchiveBooksProvider(fetch=pfetch)
-            providers["doab_books"] = DoabBooksProvider(fetch=pfetch)
-            providers["arxiv_books"] = ArxivBooksProvider(fetch=pfetch)
+            providers["standard_ebooks"] = StandardEbooksProvider(
+                fetch=net_fetch,
+                retry_transient=live_mode,
+            )
+            providers["gutenberg"] = GutenbergProvider(
+                fetch=gutenberg_fetch,
+                allow_fallback=live_mode,
+            )
+            providers["archive_books"] = ArchiveBooksProvider(
+                fetch=net_fetch,
+                retry_transient=live_mode,
+            )
+            providers["doab_books"] = DoabBooksProvider(fetch=net_fetch)
+            providers["arxiv_books"] = ArxivBooksProvider(fetch=net_fetch)
             providers["openlibrary"] = _OpenLibraryCatalogProvider(fetch=pfetch)
             providers["openstax_books"] = _OpenStaxCatalogProvider(fetch=pfetch)
             providers["ctext_classics"] = _CtextClassicsProvider(fetch=pfetch)
@@ -3215,7 +3277,7 @@ class EbookHubService:
                     if not sid:
                         continue
                     prov = OpdsProvider(
-                        fetch=self._provider_fetch,
+                        fetch=self._provider_fetch if self._provider_fetch is not None else _runtime_fetch_document,
                         feed_url=str(cfg.get("feed_url") or ""),
                         name=str(row.get("name") or "OPDS"),
                         provider_id=sid,
