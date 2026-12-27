@@ -50,6 +50,7 @@ from ...core.vhub_models import (
     extract_av_code,
     filter_compliant_catalog_page,
     is_compliant_vhub_text,
+    validate_vhub_url,
 )
 from ...core.vhub_resolver import VhubCatalogLoader, VhubStreamResolver
 from ..qthreads import FnWorker, disconnect_all, release
@@ -65,6 +66,8 @@ from .vhub_browser import (
     _is_valid_qobject,
     make_vhub_profile,
     redact_log_text,
+    redact_sensitive_url,
+    should_block_vhub_request,
     webengine_available,
 )
 from .vhub_player_bridge import VhubPlayerBridge
@@ -209,8 +212,21 @@ class VhubSection(DbSectionPage):
         self._alt_worker: FnWorker | None = None
         self._alt_cancel_ev: threading.Event | None = None
         self._alt_gen: int = 0
+        self._hover_preresolve_enabled: bool | None = None
         self._hover_preresolve_row: int = -1
         self._hover_preresolve_worker: FnWorker | None = None
+        self._hover_preresolve_key: tuple[str, str] | None = None
+        self._hover_preresolve_item: VhubVideoItem | None = None
+        self._hover_preresolve_gen: int = 0
+        self._hover_preresolve_lock = threading.Lock()
+        self._hover_preresolve_ready: dict[tuple[str, str], tuple[VhubVideoItem, VhubStreamResult]] = {}
+        self._hover_preresolve_promoted: tuple[VhubVideoItem, bool, int] | None = None
+        self._prewarm_bound_signals: list[tuple[weakref.ref[Any], Any]] = []
+        self._next_prewarm_gen: int = 0
+        self._next_prewarm_worker: FnWorker | None = None
+        self._next_prewarm_inflight_key: tuple[str, str] | None = None
+        self._next_prewarmed_key: tuple[str, str] | None = None
+        self._next_prewarmed_url: str = ""
         self._retry_action: Callable[[], None] = self._load_catalog
         self._empty_action: Callable[[], None] = self._load_catalog
         self._empty_secondary_action: Callable[[], None] | None = None
@@ -258,8 +274,12 @@ class VhubSection(DbSectionPage):
         if hasattr(self.player_bridge, "set_cache_options"):
             self.player_bridge.set_cache_options(section_key=KEY)
         self.player_bridge.resolve_item_requested.connect(self._on_player_resolve_next)
+        if hasattr(self.player_bridge, "playback_started"):
+            pb_started = getattr(self.player_bridge, "playback_started", None)
+            if pb_started is not None and callable(getattr(pb_started, "connect", None)):
+                pb_started.connect(self._on_bridge_playback_started)
         if hasattr(self.player_bridge, "player_closed"):
-            self.player_bridge.player_closed.connect(self._cancel_stream_resolution)
+            self.player_bridge.player_closed.connect(self._on_player_closed)
         if hasattr(self.player_bridge, "fast_maccms_fallback_requested"):
             self.player_bridge.fast_maccms_fallback_requested.connect(self._on_bridge_fast_maccms_fallback)
 
@@ -276,6 +296,7 @@ class VhubSection(DbSectionPage):
         self._build_ui()
         self._bind_theme()
         self._bind_cache_listener()
+        self._bind_player_prewarm_signal()
         self._refresh_sources(preserve_current=False)
         self.refresh_cache_dir_hint()
 
@@ -694,10 +715,17 @@ class VhubSection(DbSectionPage):
     def active_preview_url(self) -> str:
         return self._hover_preview.active_preview_url
 
-    def stop_hover_preview(self) -> None:
-        """Immediately stop any pending or running muted hover video preview (0 ms)."""
+    def stop_hover_preview(self, *, preserve_cache: bool = False) -> None:
+        """Immediately stop any pending or running muted hover video preview (0 ms).
+
+        Never invalidates in-memory resolved stream cache entries in ``self._stream_cache``.
+        """
         hp = getattr(self, "_hover_preview", None)
-        if hp is not None:
+        if hp is None:
+            return
+        try:
+            hp.stop(preserve_cache=preserve_cache)
+        except TypeError:
             hp.stop()
 
     def _resolve_upstream_proxy(self) -> str | None:
@@ -895,7 +923,8 @@ class VhubSection(DbSectionPage):
         self.stop_hover_preview()
         self.clear_alternate_sources()
         self._cancel_stale_covers(prune_caches=False)
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
+        self._cancel_next_item_prewarm()
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
         bridge = self.player_bridge
@@ -976,7 +1005,12 @@ class VhubSection(DbSectionPage):
         self.stop_hover_preview()
         self.clear_alternate_sources()
         self._cancel_stale_covers(prune_caches=True)
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
+        self._cancel_next_item_prewarm()
+        self._unbind_player_prewarm_signals()
+        if getattr(self, "player_bridge", None) is not None:
+            _safe_disconnect(getattr(self.player_bridge, "playback_started", None), self._on_bridge_playback_started)
+            _safe_disconnect(getattr(self.player_bridge, "player_closed", None), self._on_player_closed)
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
         self._clear_stream_cache()
@@ -1227,13 +1261,36 @@ class VhubSection(DbSectionPage):
     def _stream_cache_key(self, item: Any) -> tuple[str, str] | None:
         if item is None:
             return None
-        site_key = str(getattr(item, "site_key", "") or self._current_key or "").strip()
-        url = str(getattr(item, "url", "") or "").strip()
-        if not site_key or not url:
+        site_key = str(
+            getattr(item, "site_key", "")
+            or getattr(item, "source_id", "")
+            or self._current_key
+            or ""
+        ).strip()
+        raw_url = str(getattr(item, "url", "") or getattr(item, "detail_url", "") or "").strip()
+        norm_url = _normalize_dedup_url(raw_url)
+        if not site_key or not norm_url:
             return None
-        return (site_key, url)
+        return (site_key, norm_url)
+
+    def _harvest_hover_preresolve_ready(self) -> int:
+        """Move any already-completed hover pre-resolve results into the RAM stream cache."""
+        with self._hover_preresolve_lock:
+            if not self._hover_preresolve_ready:
+                return 0
+            drained = list(self._hover_preresolve_ready.values())
+            self._hover_preresolve_ready.clear()
+        added = 0
+        if self._db_section_shut:
+            return 0
+        for ready_item, ready_stream in drained:
+            if ready_stream is not None and getattr(ready_stream, "url", ""):
+                self._put_cached_stream(ready_item, ready_stream)
+                added += 1
+        return added
 
     def _get_cached_stream(self, item: Any) -> VhubStreamResult | None:
+        self._harvest_hover_preresolve_ready()
         key = self._stream_cache_key(item)
         if key is None:
             return None
@@ -1259,7 +1316,11 @@ class VhubSection(DbSectionPage):
             self._stream_cache.popitem(last=False)
 
     def _clear_stream_cache(self) -> None:
+        with self._hover_preresolve_lock:
+            self._hover_preresolve_ready.clear()
         self._stream_cache.clear()
+        self._next_prewarmed_key = None
+        self._next_prewarmed_url = ""
 
     @staticmethod
     def _catalog_cache_key(site_key: str, category: str, page: int, query: str) -> tuple[str, str, int, str]:
@@ -1375,7 +1436,7 @@ class VhubSection(DbSectionPage):
         if key not in self.source_bar.source_keys():
             return
         self.stop_hover_preview()
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
         self._cancel_stale_covers(prune_caches=False)
         self._empty_append_streak = 0
         self._federated_active = False
@@ -1470,7 +1531,7 @@ class VhubSection(DbSectionPage):
 
     def _on_category_changed(self, key: str) -> None:
         self.stop_hover_preview()
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
         self._cancel_stale_covers(prune_caches=False)
         self._empty_append_streak = 0
         self._federated_active = False
@@ -1490,7 +1551,7 @@ class VhubSection(DbSectionPage):
         if not key:
             return
         self.stop_hover_preview()
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
         self._cancel_stale_covers(prune_caches=False)
         self._empty_append_streak = 0
         self._federated_active = False
@@ -1591,7 +1652,7 @@ class VhubSection(DbSectionPage):
         self._pending_challenge_retry = None
         self._pending_challenge_keyword = ""
         self.stop_hover_preview()
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
@@ -1806,7 +1867,7 @@ class VhubSection(DbSectionPage):
         self._interrupted_catalog_query = None
         self._empty_append_streak = 0
         self.stop_hover_preview()
-        self._cancel_hover_preresolve()
+        self._cancel_hover_preresolve(force=True)
         self._cancel_stale_covers(prune_caches=False)
         self._cancel_catalog_load()
         self._cancel_stream_resolve(silent=True)
@@ -2914,6 +2975,54 @@ class VhubSection(DbSectionPage):
                 self.card_model.set_cover_image(ck[0], img, animate=False)
 
     # ------------------------------------------------------------------ hover Tier-1 stream pre-resolve
+    def _is_hover_preresolve_enabled(self) -> bool:
+        if self._hover_preresolve_enabled is not None:
+            return bool(self._hover_preresolve_enabled)
+        return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+    def _normalize_resolved_stream(
+        self,
+        adapter: VhubSiteAdapter | None,
+        item: VhubVideoItem,
+        result: Any,
+    ) -> VhubStreamResult | None:
+        if result is None:
+            return None
+        raw_url = str(getattr(result, "url", "") or "").strip()
+        if not raw_url.lower().startswith(("http://", "https://")):
+            return None
+        if should_block_vhub_request(raw_url):
+            return None
+        allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+        try:
+            safe_url = validate_vhub_url(raw_url, allow_loopback_for_tests=allow_lb)
+        except ValueError:
+            return None
+        hdrs_raw = getattr(result, "headers", None)
+        hdrs = dict(hdrs_raw) if isinstance(hdrs_raw, dict) else {}
+        if not hdrs and adapter is not None:
+            try:
+                hdrs = dict(adapter.stream_headers(safe_url, referer_url=str(getattr(item, "url", "") or "")) or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub hover stream_headers fallback ignored: %s", redact_log_text(str(exc)))
+                hdrs = {}
+        if isinstance(result, VhubStreamResult):
+            if safe_url != result.url or hdrs != dict(result.headers or {}):
+                try:
+                    return replace(result, url=safe_url, headers=hdrs)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub stream result copy skipped: %s", redact_log_text(str(exc)))
+            return result
+        return VhubStreamResult(
+            url=safe_url,
+            headers=hdrs,
+            is_hls=bool(getattr(result, "is_hls", ".m3u8" in safe_url.lower())),
+            candidates=tuple(getattr(result, "candidates", ()) or ()),
+            subtitles=tuple(getattr(result, "subtitles", ()) or ()),
+            title=str(getattr(result, "title", "") or getattr(item, "title", "") or ""),
+            code=str(getattr(result, "code", "") or getattr(item, "code", "") or ""),
+        )
+
     def _on_card_hovered_for_preresolve(self, row: int) -> None:
         self._hover_preresolve_timer.stop()
         self._hover_preresolve_row = -1
@@ -2921,14 +3030,21 @@ class VhubSection(DbSectionPage):
             row < 0
             or self._db_section_shut
             or not self.isVisible()
-            or os.environ.get("PYTEST_CURRENT_TEST")
+            or not self._is_hover_preresolve_enabled()
         ):
             self._cancel_hover_preresolve()
             return
-        if self._stream_req_id or self._resolving_item is not None:
+        if self._stream_req_id or self._resolving_item is not None or self._hover_preresolve_promoted is not None:
             return
         item = self.card_model.item_at(row)
         if item is None or self._get_cached_stream(item) is not None:
+            return
+        cache_key = self._stream_cache_key(item)
+        if (
+            cache_key is not None
+            and self._hover_preresolve_worker is not None
+            and self._hover_preresolve_key == cache_key
+        ):
             return
         adapter = self._adapter_for_item(item)
         if (
@@ -2956,19 +3072,37 @@ class VhubSection(DbSectionPage):
     def _start_hover_preresolve_item(self, item: VhubVideoItem) -> None:
         if self._db_section_shut or item is None or self._get_cached_stream(item) is not None:
             return
+        if self._hover_preresolve_promoted is not None:
+            return
         adapter = self._adapter_for_item(item)
         if adapter is None or (
             getattr(adapter, "requires_webengine_stream", False)
             and not getattr(item, "direct_play_url", "")
         ):
             return
+        cache_key = self._stream_cache_key(item)
+        if (
+            cache_key is not None
+            and self._hover_preresolve_worker is not None
+            and self._hover_preresolve_key == cache_key
+        ):
+            return
         self._cancel_hover_preresolve()
+        self._hover_preresolve_gen += 1
+        gen = self._hover_preresolve_gen
+        self._hover_preresolve_key = cache_key
+        self._hover_preresolve_item = item
         cookies = self._cookies_for(item.url) or None
 
         def _work(stop: Callable[[], bool]) -> VhubStreamResult | None:
-            if stop():
+            if stop() or self._db_section_shut or gen != self._hover_preresolve_gen:
                 return None
-            return adapter.resolve_stream_static(item, cookies=cookies, stop=stop)
+            raw = adapter.resolve_stream_static(item, cookies=cookies, stop=stop)
+            norm = self._normalize_resolved_stream(adapter, item, raw)
+            if norm is not None and cache_key is not None and not self._db_section_shut:
+                with self._hover_preresolve_lock:
+                    self._hover_preresolve_ready[cache_key] = (item, norm)
+            return norm
 
         worker = FnWorker(_work, abandon=True)
         self._hover_preresolve_worker = worker
@@ -2976,30 +3110,95 @@ class VhubSection(DbSectionPage):
             worker,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, wk=worker, it=item: self._on_hover_preresolve_done(wk, it, res, err),
+            lambda res, err, g=gen, wk=worker, it=item, ck=cache_key: self._on_hover_preresolve_done(
+                g, wk, it, ck, res, err
+            ),
             Qt.QueuedConnection,
         )
         worker.start()
 
     def _on_hover_preresolve_done(
         self,
+        gen: int,
         worker: FnWorker,
         item: VhubVideoItem,
+        cache_key: tuple[str, str] | None,
         result: Any,
         error: Any,
     ) -> None:
         if self._hover_preresolve_worker is worker:
             self._hover_preresolve_worker = None
+            self._hover_preresolve_key = None
+            self._hover_preresolve_item = None
             disconnect_all(worker.done)
             release(worker)
-        if self._db_section_shut or error is not None:
-            return
-        if isinstance(result, VhubStreamResult) and result.url:
+        self._harvest_hover_preresolve_ready()
+        if not self._db_section_shut and error is None and isinstance(result, VhubStreamResult) and result.url:
             self._put_cached_stream(item, result)
 
-    def _cancel_hover_preresolve(self) -> None:
+        promoted = self._hover_preresolve_promoted
+        if promoted is None or gen != self._hover_preresolve_gen:
+            return
+        promoted_item, allow_cross_site, resume_ms = promoted
+        if cache_key is not None and self._stream_cache_key(promoted_item) != cache_key:
+            return
+        self._hover_preresolve_promoted = None
+        self._resolving_item = None
+        self._resolving_started_at = 0.0
+        self._resolving_cross_site = False
+        self._resolving_resume_ms = 0
+        self.card_model.set_resolving_url("")
+        self.card_view.sync_animation_state()
+        if self._db_section_shut:
+            return
+
+        cached = self._get_cached_stream(promoted_item)
+        if cached is not None:
+            started = self._play_stream_on_bridge(
+                promoted_item,
+                cached,
+                queue=self.card_model.items(),
+                resume_position_ms=resume_ms,
+            )
+            if started:
+                short_title = (promoted_item.title or promoted_item.code or promoted_item.video_id)[:36]
+                self.state.show()
+                self.state.set(f"正在原生播放器中播放：{short_title}", retry=False)
+                return
+            key = self._stream_cache_key(promoted_item)
+            if key is not None:
+                self._stream_cache.pop(key, None)
+        # Static hover pre-resolve returned empty/failed -> seamlessly continue with full resolver
+        self._resolve_and_play(
+            promoted_item,
+            bypass_cache=True,
+            allow_cross_site=allow_cross_site,
+            resume_position_ms=resume_ms,
+        )
+
+    def _cancel_hover_preresolve(
+        self,
+        *,
+        preserve_key: tuple[str, str] | None = None,
+        force: bool = False,
+    ) -> None:
+        self._harvest_hover_preresolve_ready()
         self._hover_preresolve_timer.stop()
         self._hover_preresolve_row = -1
+        if not force and self._hover_preresolve_promoted is not None:
+            return
+        if (
+            not force
+            and preserve_key is not None
+            and self._hover_preresolve_worker is not None
+            and self._hover_preresolve_key == preserve_key
+        ):
+            return
+        self._hover_preresolve_gen += 1
+        self._hover_preresolve_key = None
+        self._hover_preresolve_item = None
+        if force:
+            self._hover_preresolve_promoted = None
         wk = self._hover_preresolve_worker
         self._hover_preresolve_worker = None
         if wk is not None:
@@ -3021,7 +3220,7 @@ class VhubSection(DbSectionPage):
 
     # ------------------------------------------------------------------ card click & native player
     def _on_card_clicked(self, index: QModelIndex) -> None:
-        self.stop_hover_preview()
+        self.stop_hover_preview(preserve_cache=True)
         if self.body_stack.currentWidget() is not self.card_view:
             return
         if not self._federated_active:
@@ -3052,19 +3251,29 @@ class VhubSection(DbSectionPage):
             return
         self._resolve_and_play(item)
 
+    def _on_player_closed(self) -> None:
+        self._cancel_stream_resolution()
+        self._cancel_next_item_prewarm()
+
     def _cancel_stream_resolution(self) -> None:
         """Cancel active stream resolution cleanly when the standalone player closes."""
         self._cancel_stream_resolve(silent=True)
 
     def _cancel_stream_resolve(self, *, silent: bool = False) -> None:
-        had_active = bool(self._stream_req_id or self.card_model.resolving_url())
+        had_active = bool(
+            self._stream_req_id
+            or self._hover_preresolve_promoted is not None
+            or self.card_model.resolving_url()
+        )
+        if self._hover_preresolve_promoted is not None:
+            self._cancel_hover_preresolve(force=True)
         if self._stream_req_id:
             req = self._stream_req_id
             self._stream_req_id = ""
             try:
                 self.stream_resolver.cancel(req)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub stream_resolver cancel ignored: %s", redact_log_text(str(exc)))
         self._resolving_item = None
         self._resolving_started_at = 0.0
         self._resolving_cross_site = False
@@ -3173,9 +3382,355 @@ class VhubSection(DbSectionPage):
             kwargs["resume_ms"] = pos_ms
             forwarded_kw = True
         started = bool(play_fn(item, stream, **kwargs))
+        self._bind_player_prewarm_signal()
         if started and pos_ms > 0 and not forwarded_kw:
             self._apply_bridge_resume_fallback(bridge, pos_ms)
         return started
+
+    # ------------------------------------------------------------------ 85% queue background pre-resolve & prewarm
+    def _on_bridge_playback_started(self, _item: Any = None) -> None:
+        if not self._db_section_shut:
+            self._bind_player_prewarm_signal()
+
+    def _bind_player_prewarm_signal(self) -> bool:
+        """Safely bind ``next_item_prewarm_requested`` on the standalone player window (or bridge) if present."""
+        if self._db_section_shut:
+            return False
+        alive: list[tuple[weakref.ref[Any], Any]] = []
+        bound_objs: list[Any] = []
+        for ref, sig in self._prewarm_bound_signals:
+            obj = ref()
+            if obj is not None and (not isinstance(obj, QObject) or _is_valid_qobject(obj)):
+                alive.append((ref, sig))
+                bound_objs.append(obj)
+        self._prewarm_bound_signals = alive
+
+        bridge = getattr(self, "player_bridge", None)
+        win = (
+            getattr(bridge, "player_window", None) or getattr(bridge, "_window", None)
+            if bridge is not None
+            else None
+        )
+        for target in (bridge, win):
+            if target is None:
+                continue
+            if isinstance(target, QObject) and not _is_valid_qobject(target):
+                continue
+            if any(existing is target for existing in bound_objs):
+                continue
+            sig = getattr(target, "next_item_prewarm_requested", None)
+            if sig is None or not callable(getattr(sig, "connect", None)):
+                continue
+            try:
+                sig.connect(self._on_next_item_prewarm_requested)
+                self._prewarm_bound_signals.append((weakref.ref(target), sig))
+                bound_objs.append(target)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                logger.debug("vhub prewarm signal connect skipped: %s", redact_log_text(str(exc)))
+        return bool(self._prewarm_bound_signals)
+
+    def _unbind_player_prewarm_signals(self) -> None:
+        bound = list(self._prewarm_bound_signals)
+        self._prewarm_bound_signals.clear()
+        for ref, sig in bound:
+            obj = ref()
+            if obj is None or (isinstance(obj, QObject) and not _is_valid_qobject(obj)):
+                continue
+            _safe_disconnect(sig, self._on_next_item_prewarm_requested)
+
+    def _cancel_next_item_prewarm(self) -> None:
+        self._next_prewarm_gen += 1
+        self._next_prewarm_inflight_key = None
+        wk = self._next_prewarm_worker
+        self._next_prewarm_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
+    def _resolve_vhub_item_for_prewarm(self, entry: Any = None, *extra: Any) -> VhubVideoItem | None:
+        bridge = getattr(self, "player_bridge", None)
+        win = (
+            getattr(bridge, "player_window", None) or getattr(bridge, "_window", None)
+            if bridge is not None
+            else None
+        )
+        candidate = entry
+        if isinstance(candidate, int):
+            if extra and extra[0] is not None:
+                candidate = extra[0]
+            else:
+                row_idx = candidate
+                candidate = None
+                if win is not None:
+                    q = getattr(win, "_queue", None)
+                    if isinstance(q, Sequence) and 0 <= row_idx < len(q):
+                        candidate = q[row_idx]
+                if candidate is None:
+                    candidate = self.card_model.item_at(row_idx)
+        elif candidate is None:
+            if win is not None:
+                q = getattr(win, "_queue", None)
+                qpos = getattr(win, "_queue_pos", -1)
+                if isinstance(q, Sequence) and 0 <= int(qpos) + 1 < len(q):
+                    candidate = q[int(qpos) + 1]
+            if candidate is None and bridge is not None:
+                cur_it = getattr(bridge, "current_item", None)
+                if cur_it is not None:
+                    cur_key = self._stream_cache_key(cur_it)
+                    items = self.card_model.items()
+                    for idx, it in enumerate(items):
+                        if it is cur_it or (cur_key is not None and self._stream_cache_key(it) == cur_key):
+                            if idx + 1 < len(items):
+                                candidate = items[idx + 1]
+                            break
+
+        if candidate is None:
+            return None
+        if isinstance(candidate, VhubVideoItem):
+            return candidate
+        if hasattr(candidate, "site_key") and hasattr(candidate, "url") and not hasattr(candidate, "detail_url"):
+            return candidate  # duck-typed VhubVideoItem
+
+        vod_id = str(getattr(candidate, "vod_id", "") or "").strip()
+        cand_key = str(getattr(candidate, "key", "") or "").strip()
+        detail_url = _normalize_dedup_url(str(getattr(candidate, "detail_url", "") or getattr(candidate, "url", "") or ""))
+        item_map = getattr(bridge, "_item_by_vod_id", None) if bridge is not None else None
+        if isinstance(item_map, dict) and vod_id:
+            direct_hit = item_map.get(vod_id)
+            if direct_hit is not None:
+                return direct_hit
+
+        search_pools: list[Any] = []
+        if isinstance(item_map, dict):
+            search_pools.extend(item_map.values())
+        search_pools.extend(self.card_model.items())
+
+        clean_key_fn = getattr(bridge, "_clean_cinema_key", None) if bridge is not None else None
+        for item in search_pools:
+            if item is None:
+                continue
+            it_url = _normalize_dedup_url(str(getattr(item, "url", "") or ""))
+            if detail_url and it_url and it_url == detail_url:
+                return item
+            it_site = str(getattr(item, "site_key", "") or "").strip()
+            it_vid = str(getattr(item, "video_id", "") or "").strip()
+            if cand_key and it_site and it_vid and f"{it_site}:{it_vid}" == cand_key:
+                return item
+            if cand_key and callable(clean_key_fn):
+                try:
+                    if clean_key_fn(item) == cand_key:
+                        return item
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("vhub prewarm key match skipped: %s", redact_log_text(str(exc)))
+            it_code = str(getattr(item, "code", "") or "").strip()
+            if vod_id and (it_vid == vod_id or (it_code and it_code == vod_id)):
+                return item
+
+        raw_detail = str(getattr(candidate, "detail_url", "") or getattr(candidate, "url", "") or "").strip()
+        src_key = str(getattr(candidate, "source_id", "") or self._current_key or "").strip()
+        if raw_detail.lower().startswith(("http://", "https://")) and src_key:
+            return VhubVideoItem(
+                site_key=src_key,
+                video_id=vod_id or cand_key or raw_detail,
+                title=str(getattr(candidate, "title", "") or vod_id or ""),
+                url=raw_detail,
+                cover_url=str(getattr(candidate, "poster_url", "") or ""),
+                code=str(getattr(candidate, "remarks", "") or ""),
+            )
+        return None
+
+    @staticmethod
+    def _primary_playable_url_for_stream(stream: Any) -> str:
+        raw_cands = getattr(stream, "candidates", None) or ()
+        first_cand_url = ""
+        seen: set[str] = set()
+        for cand in raw_cands:
+            cu = str(getattr(cand, "url", "") or "").strip()
+            if not cu or cu in seen or should_block_vhub_request(cu):
+                continue
+            seen.add(cu)
+            if not first_cand_url:
+                first_cand_url = cu
+        primary_url = str(getattr(stream, "url", "") or "").strip()
+        if primary_url and primary_url not in seen and not should_block_vhub_request(primary_url):
+            return primary_url
+        return first_cand_url or primary_url
+
+    @staticmethod
+    def _invoke_prewarm_callable(
+        fn: Callable[..., Any],
+        stream_url: str,
+        *,
+        headers: dict[str, str],
+        upstream_proxy: str | None,
+    ) -> str:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_varkw or "headers" in params:
+            kwargs["headers"] = dict(headers)
+        if "background" in params:
+            kwargs["background"] = True
+        if "episode_name" in params:
+            # Never disclose film title or site name in privacy player overlays
+            kwargs["episode_name"] = ""
+        if "proxy" in params:
+            kwargs["proxy"] = upstream_proxy
+        if "filter_ads" in params:
+            kwargs["filter_ads"] = True
+        if "ad_strip" in params:
+            kwargs["ad_strip"] = True
+        return str(fn(stream_url, **kwargs) or "")
+
+    def _dispatch_proxy_prewarm(self, item: VhubVideoItem, stream: VhubStreamResult) -> str:
+        if self._db_section_shut or item is None or stream is None:
+            return ""
+        stream_url = self._primary_playable_url_for_stream(stream)
+        if not stream_url.lower().startswith(("http://", "https://")) or should_block_vhub_request(stream_url):
+            return ""
+        adapter = self._adapter_for_item(item)
+        allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+        try:
+            safe_url = validate_vhub_url(stream_url, allow_loopback_for_tests=allow_lb)
+        except ValueError:
+            return ""
+
+        headers = dict(getattr(stream, "headers", None) or {})
+        if not any(k.lower() == "user-agent" for k in headers):
+            headers["User-Agent"] = DEFAULT_DESKTOP_UA
+
+        bridge = getattr(self, "player_bridge", None)
+        win = (
+            getattr(bridge, "player_window", None) or getattr(bridge, "_window", None)
+            if bridge is not None
+            else None
+        )
+        if isinstance(win, QObject) and not _is_valid_qobject(win):
+            win = None
+        player = getattr(win, "player", None) if win is not None else None
+        if isinstance(player, QObject) and not _is_valid_qobject(player):
+            player = None
+        proxy = (
+            getattr(player, "_proxy", None)
+            or getattr(bridge, "_proxy", None)
+            or getattr(win, "_proxy", None)
+        )
+        upstream = self._resolve_upstream_proxy()
+
+        targets = (
+            getattr(player, "prewarm_next_episode", None),
+            getattr(proxy, "prewarm_next_stream", None),
+            getattr(bridge, "prewarm_next_stream", None),
+            getattr(win, "prewarm_next_stream", None),
+        )
+        for fn in targets:
+            if not callable(fn):
+                continue
+            try:
+                res_url = self._invoke_prewarm_callable(
+                    fn,
+                    safe_url,
+                    headers=headers,
+                    upstream_proxy=upstream,
+                )
+                self._next_prewarmed_key = self._stream_cache_key(item)
+                self._next_prewarmed_url = safe_url
+                logger.debug(
+                    "vhub background queue prewarm dispatched url=%s",
+                    redact_sensitive_url(safe_url),
+                )
+                return res_url
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub proxy prewarm target skipped: %s", redact_log_text(str(exc)))
+        return ""
+
+    def _on_next_item_prewarm_requested(self, entry: Any = None, *extra: Any) -> None:
+        if self._db_section_shut:
+            return
+        vhub_item = self._resolve_vhub_item_for_prewarm(entry, *extra)
+        if vhub_item is None:
+            return
+        self.prewarm_next_queued_item(vhub_item)
+
+    def prewarm_next_queued_item(self, item: Any) -> bool:
+        """Resolve (into RAM only) and background-prewarm the next queued video via ``prewarm_next_stream``."""
+        if self._db_section_shut or item is None:
+            return False
+        vhub_item = item if isinstance(item, VhubVideoItem) else self._resolve_vhub_item_for_prewarm(item)
+        if vhub_item is None:
+            return False
+        local_path = self._find_cached_path_for_item(vhub_item)
+        if local_path is not None and local_path.is_file():
+            return False
+
+        cache_key = self._stream_cache_key(vhub_item)
+        if cache_key is not None and self._next_prewarm_inflight_key == cache_key:
+            return False
+
+        cached = self._get_cached_stream(vhub_item)
+        if cached is not None:
+            cached_url = self._primary_playable_url_for_stream(cached)
+            if cache_key is not None and self._next_prewarmed_key == cache_key and self._next_prewarmed_url == cached_url:
+                return True
+            self._dispatch_proxy_prewarm(vhub_item, cached)
+            return True
+
+        adapter = self._adapter_for_item(vhub_item)
+        if adapter is None or (
+            getattr(adapter, "requires_webengine_stream", False)
+            and not getattr(vhub_item, "direct_play_url", "")
+        ):
+            return False
+
+        self._cancel_next_item_prewarm()
+        gen = self._next_prewarm_gen
+        self._next_prewarm_inflight_key = cache_key
+        cookies = self._cookies_for(vhub_item.url) or None
+
+        def _work(stop: Callable[[], bool]) -> VhubStreamResult | None:
+            if stop() or self._db_section_shut or gen != self._next_prewarm_gen:
+                return None
+            raw = adapter.resolve_stream_static(vhub_item, cookies=cookies, stop=stop)
+            return self._normalize_resolved_stream(adapter, vhub_item, raw)
+
+        worker = FnWorker(_work, abandon=True)
+        self._next_prewarm_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, wk=worker, it=vhub_item, ck=cache_key: self._on_next_item_prewarm_done(
+                g, wk, it, ck, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+        return True
+
+    def _on_next_item_prewarm_done(
+        self,
+        gen: int,
+        worker: FnWorker,
+        item: VhubVideoItem,
+        cache_key: tuple[str, str] | None,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._next_prewarm_worker is worker:
+            self._next_prewarm_worker = None
+            disconnect_all(worker.done)
+            release(worker)
+        if cache_key is not None and self._next_prewarm_inflight_key == cache_key:
+            self._next_prewarm_inflight_key = None
+        if self._db_section_shut or gen != self._next_prewarm_gen or error is not None:
+            return
+        if isinstance(result, VhubStreamResult) and result.url:
+            self._put_cached_stream(item, result)
+            self._dispatch_proxy_prewarm(item, result)
 
     # ------------------------------------------------------------------ cross-source quick line switcher
     def _cancel_alt_source_search(self) -> None:
@@ -3379,9 +3934,8 @@ class VhubSection(DbSectionPage):
         resume_position_ms: int = 0,
     ) -> None:
         resume_ms = max(0, int(resume_position_ms or 0))
-        self.stop_hover_preview()
-        self._cancel_hover_preresolve()
-        self._cancel_stream_resolve(silent=True)
+        self.stop_hover_preview(preserve_cache=True)
+        self._harvest_hover_preresolve_ready()
         self.verify_btn.hide()
         self.fast_direct_btn.hide()
         self.alt_source_btn.hide()
@@ -3389,6 +3943,8 @@ class VhubSection(DbSectionPage):
             cur_key = str(self._current_key or "").strip()
             item_site = str(getattr(item, "site_key", "") or "").strip()
             if cur_key and item_site and item_site != cur_key:
+                self._cancel_hover_preresolve(force=True)
+                self._cancel_stream_resolve(silent=True)
                 self.state.show()
                 self.state.set("内容来源与当前选中源不一致，请刷新当前源", retry=self._has_visible_cards())
                 return
@@ -3397,14 +3953,20 @@ class VhubSection(DbSectionPage):
                     item = replace(item, site_key=cur_key)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("vhub item site_key fill skipped: %s", redact_log_text(str(exc)))
+
+        target_key = self._stream_cache_key(item)
         if not bypass_local_cache:
             local_path = self._find_cached_path_for_item(item)
             if local_path is not None and local_path.is_file():
+                self._cancel_hover_preresolve(preserve_key=target_key)
+                self._cancel_stream_resolve(silent=True)
                 if self._play_local_cached_item(item, local_path, resume_position_ms=resume_ms):
                     return
         if not bypass_cache:
             cached = self._get_cached_stream(item)
             if cached is not None:
+                self._cancel_hover_preresolve(preserve_key=target_key)
+                self._cancel_stream_resolve(silent=True)
                 started = self._play_stream_on_bridge(
                     item,
                     cached,
@@ -3419,6 +3981,36 @@ class VhubSection(DbSectionPage):
                 key = self._stream_cache_key(item)
                 if key is not None:
                     self._stream_cache.pop(key, None)
+
+            if (
+                target_key is not None
+                and self._hover_preresolve_worker is not None
+                and self._hover_preresolve_key == target_key
+            ):
+                # Promote the already-running hover pre-resolve for this exact card instead of restarting it.
+                if self._stream_req_id:
+                    req = self._stream_req_id
+                    self._stream_req_id = ""
+                    try:
+                        self.stream_resolver.cancel(req)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("vhub stream_resolver cancel ignored: %s", redact_log_text(str(exc)))
+                self._hover_preresolve_promoted = (item, bool(allow_cross_site), resume_ms)
+                self._resolving_item = item
+                self._resolving_started_at = time.monotonic()
+                self._resolving_cross_site = bool(allow_cross_site)
+                self._resolving_resume_ms = resume_ms
+                self._retry_action = lambda it=item, cs=allow_cross_site, pos=resume_ms: self._resolve_and_play(
+                    it, bypass_cache=True, allow_cross_site=cs, resume_position_ms=pos
+                )
+                self.card_model.set_resolving_url(item.url)
+                self.card_view.sync_animation_state()
+                short_title = (item.title or item.code or item.video_id)[:30]
+                self.state.set(f"正在解析「{short_title}」…", retry=False)
+                return
+
+        self._cancel_hover_preresolve(force=True)
+        self._cancel_stream_resolve(silent=True)
 
         adapter = (
             self._current_adapter()
@@ -3982,6 +4574,7 @@ class VhubSection(DbSectionPage):
                 kwargs["resume_ms"] = pos_ms
                 forwarded_kw = True
             started = bool(play_local(item, local_path, **kwargs))
+            self._bind_player_prewarm_signal()
             if started and pos_ms > 0 and not forwarded_kw:
                 self._apply_bridge_resume_fallback(self.player_bridge, pos_ms)
         if started:
