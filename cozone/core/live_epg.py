@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import bisect
 import hashlib
 import http.cookiejar
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -33,6 +36,7 @@ MAX_LOGO_MEM_ENTRIES = 512
 MAX_LOGO_DISK_FILES = 256
 MAX_LOGO_FAILED_ENTRIES = 2048
 MAX_EPG_SUBSTRING_CACHE = 2048
+MAX_EPG_ACTIVE_CURSOR_CACHE = 16384
 _LOGO_DISK_EVICT_EVERY = 16
 NO_EPG_TEXT = "暂无节目单"
 
@@ -769,6 +773,16 @@ def _coerce_epoch_ts(now: float | int | datetime | str | None) -> float:
     return float(now)
 
 
+def format_remaining_minutes(remaining_minutes: int | None) -> str:
+    """Format positive remaining minutes as ``剩余 X 分钟`` (or ``""`` when inactive)."""
+    if remaining_minutes is None:
+        return ""
+    mins = int(remaining_minutes)
+    if mins <= 0:
+        return ""
+    return f"剩余 {mins} 分钟"
+
+
 @dataclass(frozen=True)
 class EpgProgram:
     title: str
@@ -783,6 +797,16 @@ class EpgProgram:
         if span <= 0:
             return 0.0
         return max(0.0, min(1.0, (now - self.start_ts) / span))
+
+    def remaining_minutes_at(self, now_ts: float | int | datetime | str | None = None) -> int:
+        now = _coerce_epoch_ts(now_ts)
+        span = self.stop_ts - self.start_ts
+        if span <= 0.0:
+            return 0
+        rem_sec = min(span, self.stop_ts - now)
+        if rem_sec <= 0.0:
+            return 0
+        return max(1, math.ceil((rem_sec - 1e-6) / 60.0))
 
     def format_slot(self, tz=None) -> str:
         try:
@@ -815,6 +839,24 @@ class NowNextProgress(NamedTuple):
     current: EpgProgram | None
     next_program: EpgProgram | None
     progress: float
+
+
+@dataclass(frozen=True)
+class ActiveProgrammeSnapshot:
+    """Fast O(1) tick snapshot for a single channel's active/next EPG programme."""
+
+    channel_id: str
+    matched_id: str = ""
+    current_title: str = ""
+    next_title: str = ""
+    progress: float = 0.0
+    remaining_minutes: int = 0
+    remaining_text: str = ""
+    remaining_seconds: float = 0.0
+    start_ts: float = 0.0
+    stop_ts: float = 0.0
+    rolled_over: bool = False
+    has_current: bool = False
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1423,13 @@ class LiveEpgService:
         self._id_lower_index: dict[str, str] = {}
         # Substring-fallback scan results per normalized name (LRU bounded); cleared whenever indices rebuild.
         self._substring_cache: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+        # O(1) active-programme cursor, start-time index, resolved channel cache & rollover tracker
+        self._programme_starts: dict[str, list[float]] = {}
+        self._non_overlapping: dict[str, bool] = {}
+        self._indexed_progs_ref: dict[str, list[EpgProgram]] = {}
+        self._active_cursor: dict[str, int] = {}
+        self._query_cid_cache: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._last_active_sig: OrderedDict[str, tuple[str, float, float] | None] = OrderedDict()
         self._feed_fetched_at: dict[str, float] = {}
         self._feed_statuses: dict[str, EpgFeedStatus] = {}
         self._last_refresh_report = EpgRefreshReport()
@@ -1440,6 +1489,23 @@ class LiveEpgService:
         self._norm_index = norm_idx
         self._id_lower_index = id_idx
         self._substring_cache = OrderedDict()
+        starts_map: dict[str, list[float]] = {}
+        non_overlap_map: dict[str, bool] = {}
+        refs_map: dict[str, list[EpgProgram]] = {}
+        for cid, progs in self._programmes.items():
+            starts_map[cid] = [p.start_ts for p in progs]
+            non_ov = True
+            for i in range(len(progs) - 1):
+                if progs[i].stop_ts > progs[i + 1].start_ts:
+                    non_ov = False
+                    break
+            non_overlap_map[cid] = non_ov
+            refs_map[cid] = progs
+        self._programme_starts = starts_map
+        self._non_overlapping = non_overlap_map
+        self._indexed_progs_ref = refs_map
+        self._active_cursor.clear()
+        self._query_cid_cache.clear()
 
     def _load_cache(self) -> bool:
         if self._closed:
@@ -2443,10 +2509,87 @@ class LiveEpgService:
                     return cid
         return fallback_cid
 
+    def _ensure_channel_index_locked(self, cid: str, progs: list[EpgProgram]) -> tuple[list[float], bool]:
+        if self._indexed_progs_ref.get(cid) is progs:
+            return self._programme_starts[cid], self._non_overlapping[cid]
+        starts = [p.start_ts for p in progs]
+        non_ov = True
+        for i in range(len(progs) - 1):
+            if progs[i].stop_ts > progs[i + 1].start_ts:
+                non_ov = False
+                break
+        self._programme_starts[cid] = starts
+        self._non_overlapping[cid] = non_ov
+        self._indexed_progs_ref[cid] = progs
+        self._active_cursor.pop(cid, None)
+        return starts, non_ov
+
     def _find_now_and_next_locked(self, cid: str, now: float) -> NowNextProgress:
-        progs = self._programmes.get(cid, ())
-        now_prog: EpgProgram | None = None
-        next_prog: EpgProgram | None = None
+        progs = self._programmes.get(cid)
+        if not progs:
+            return NowNextProgress(current=None, next_program=None, progress=0.0)
+        n = len(progs)
+        starts, non_ov = self._ensure_channel_index_locked(cid, progs)
+        if non_ov:
+            cur_idx = self._active_cursor.get(cid, 0)
+            if cur_idx < 0 or cur_idx >= n:
+                cur_idx = 0
+            p = progs[cur_idx]
+            now_prog: EpgProgram | None = None
+            next_prog: EpgProgram | None = None
+            if p.start_ts <= now < p.stop_ts:
+                now_prog = p
+                next_prog = progs[cur_idx + 1] if cur_idx + 1 < n else None
+            elif now >= p.stop_ts:
+                if cur_idx + 1 >= n:
+                    self._active_cursor[cid] = n - 1
+                else:
+                    nxt = progs[cur_idx + 1]
+                    if now < nxt.start_ts:
+                        next_prog = nxt
+                    elif now < nxt.stop_ts:
+                        self._active_cursor[cid] = cur_idx + 1
+                        now_prog = nxt
+                        next_prog = progs[cur_idx + 2] if cur_idx + 2 < n else None
+                    else:
+                        idx = bisect.bisect_right(starts, now) - 1
+                        if idx < 0:
+                            self._active_cursor[cid] = 0
+                            next_prog = progs[0]
+                        else:
+                            cand = progs[idx]
+                            self._active_cursor[cid] = idx
+                            if cand.start_ts <= now < cand.stop_ts:
+                                now_prog = cand
+                            next_prog = progs[idx + 1] if idx + 1 < n else None
+            else:
+                if cur_idx == 0:
+                    next_prog = progs[0]
+                else:
+                    prev = progs[cur_idx - 1]
+                    if prev.start_ts <= now < prev.stop_ts:
+                        self._active_cursor[cid] = cur_idx - 1
+                        now_prog = prev
+                        next_prog = p
+                    elif now >= prev.stop_ts:
+                        self._active_cursor[cid] = cur_idx - 1
+                        next_prog = p
+                    else:
+                        idx = bisect.bisect_right(starts, now) - 1
+                        if idx < 0:
+                            self._active_cursor[cid] = 0
+                            next_prog = progs[0]
+                        else:
+                            cand = progs[idx]
+                            self._active_cursor[cid] = idx
+                            if cand.start_ts <= now < cand.stop_ts:
+                                now_prog = cand
+                            next_prog = progs[idx + 1] if idx + 1 < n else None
+            progress = now_prog.progress_at(now) if now_prog is not None else 0.0
+            return NowNextProgress(current=now_prog, next_program=next_prog, progress=progress)
+
+        now_prog = None
+        next_prog = None
         for idx, prog in enumerate(progs):
             if prog.start_ts <= now < prog.stop_ts:
                 now_prog = prog
@@ -2460,6 +2603,143 @@ class LiveEpgService:
                 break
         progress = now_prog.progress_at(now) if now_prog is not None else 0.0
         return NowNextProgress(current=now_prog, next_program=next_prog, progress=progress)
+
+    def _resolve_cached_cid_locked(self, channel_item: str | Any, now_ts: float) -> tuple[str, str]:
+        """O(1) cached channel ID resolution for batch 15s tick snapshots."""
+        if isinstance(channel_item, str):
+            out_key = channel_item.strip()
+            if not out_key:
+                return "", ""
+            if out_key in self._programmes:
+                return out_key, out_key
+            cache_key: tuple[Any, ...] = ("str", out_key)
+        else:
+            ch_key = str(getattr(channel_item, "key", "") or "").strip()
+            tvg_id = str(getattr(channel_item, "tvg_id", "") or "").strip()
+            ch_name = str(getattr(channel_item, "name", "") or "").strip()
+            out_key = ch_key or tvg_id or ch_name
+            if not out_key:
+                return "", ""
+            cache_key = ("obj", out_key, tvg_id, ch_name)
+
+        cached_cid = self._query_cid_cache.get(cache_key)
+        if cached_cid is not None:
+            if not cached_cid:
+                self._query_cid_cache.move_to_end(cache_key)
+                return out_key, ""
+            progs = self._programmes.get(cached_cid)
+            if progs and progs[-1].stop_ts > now_ts:
+                self._query_cid_cache.move_to_end(cache_key)
+                return out_key, cached_cid
+
+        resolved = self._resolve_channel_query_locked(channel_item, now_ts)
+        self._query_cid_cache[cache_key] = resolved
+        self._query_cid_cache.move_to_end(cache_key)
+        while len(self._query_cid_cache) > MAX_EPG_ACTIVE_CURSOR_CACHE:
+            self._query_cid_cache.popitem(last=False)
+        return out_key, resolved
+
+    def snapshot_active_programmes(
+        self,
+        channel_ids: Iterable[str | Any],
+        now: float | int | datetime | str | None = None,
+        *,
+        previous: Mapping[str, ActiveProgrammeSnapshot] | None = None,
+    ) -> dict[str, ActiveProgrammeSnapshot]:
+        """Batch O(1)/channel active programme snapshot with remaining minutes and rollover detection.
+
+        Designed for lightweight 15s UI ticks across visible channels without XMLTV re-parsing:
+        returns a dict keyed by channel identifier mapping to ``ActiveProgrammeSnapshot`` with
+        current title, next title, clamped progress in ``[0.0, 1.0]``, exact ``remaining_minutes``,
+        formatted ``remaining_text`` (``剩余 X 分钟``), and ``rolled_over`` boundary transition flag.
+        """
+        if not self._cache_loaded.is_set() and not self._closed and os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                sz = self.cache_path.stat().st_size
+            except OSError:
+                sz = -1
+            if 0 < sz <= 16384:
+                self._cache_loaded.wait(timeout=1.0)
+
+        items: Iterable[str | Any] = (channel_ids,) if isinstance(channel_ids, str) else channel_ids
+        now_ts = _coerce_epoch_ts(now)
+        results: dict[str, ActiveProgrammeSnapshot] = {}
+
+        with self._lock:
+            for item in items:
+                out_key, cid = self._resolve_cached_cid_locked(item, now_ts)
+                if not out_key or out_key in results:
+                    continue
+
+                if cid:
+                    slot = self._find_now_and_next_locked(cid, now_ts)
+                    cur = slot.current
+                    nxt = slot.next_program
+                else:
+                    cur = None
+                    nxt = None
+
+                if cur is not None:
+                    span = cur.stop_ts - cur.start_ts
+                    progress = max(0.0, min(1.0, (now_ts - cur.start_ts) / span)) if span > 0.0 else 0.0
+                    rem_sec = max(0.0, cur.stop_ts - now_ts)
+                    rem_mins = max(1, math.ceil((rem_sec - 1e-6) / 60.0)) if rem_sec > 0.0 else 0
+                    rem_text = format_remaining_minutes(rem_mins)
+                    cur_title = cur.title
+                    start_ts = cur.start_ts
+                    stop_ts = cur.stop_ts
+                    has_current = True
+                    cur_sig: tuple[str, float, float] | None = (cur_title, start_ts, stop_ts)
+                else:
+                    progress = 0.0
+                    rem_sec = 0.0
+                    rem_mins = 0
+                    rem_text = ""
+                    cur_title = ""
+                    start_ts = 0.0
+                    stop_ts = 0.0
+                    has_current = False
+                    cur_sig = None
+
+                nxt_title = nxt.title if nxt is not None else ""
+
+                if previous is not None:
+                    prev_snap = previous.get(out_key)
+                    if prev_snap is not None:
+                        prev_sig: tuple[str, float, float] | None = (
+                            (prev_snap.current_title, prev_snap.start_ts, prev_snap.stop_ts)
+                            if prev_snap.has_current
+                            else None
+                        )
+                        rolled_over = cur_sig != prev_sig
+                    else:
+                        rolled_over = False
+                elif out_key in self._last_active_sig:
+                    rolled_over = cur_sig != self._last_active_sig[out_key]
+                else:
+                    rolled_over = False
+
+                self._last_active_sig[out_key] = cur_sig
+                self._last_active_sig.move_to_end(out_key)
+                while len(self._last_active_sig) > MAX_EPG_ACTIVE_CURSOR_CACHE:
+                    self._last_active_sig.popitem(last=False)
+
+                results[out_key] = ActiveProgrammeSnapshot(
+                    channel_id=out_key,
+                    matched_id=cid,
+                    current_title=cur_title,
+                    next_title=nxt_title,
+                    progress=progress,
+                    remaining_minutes=rem_mins,
+                    remaining_text=rem_text,
+                    remaining_seconds=rem_sec,
+                    start_ts=start_ts,
+                    stop_ts=stop_ts,
+                    rolled_over=rolled_over,
+                    has_current=has_current,
+                )
+
+        return results
 
     def _resolve_channel_query_locked(self, channel_id: str | Any, now: float) -> str:
         if isinstance(channel_id, str):

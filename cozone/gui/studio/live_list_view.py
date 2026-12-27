@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import bisect
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import logging
+import math
 import re
 import threading
 import time
@@ -520,6 +521,9 @@ class VirtualChannelRow:
     category_label: str = ""
     latency_ms: int = 0
     tested_at: float = 0.0
+    epg_next: str = ""
+    epg_remaining_minutes: int | None = None
+    epg_remaining_text: str = ""
 
     @property
     def display_text(self) -> str:
@@ -651,7 +655,103 @@ def _row_visual_equal(a: VirtualChannelRow, b: VirtualChannelRow) -> bool:
         and a.category_label == b.category_label
         and getattr(a, "latency_ms", 0) == getattr(b, "latency_ms", 0)
         and getattr(a, "tested_at", 0.0) == getattr(b, "tested_at", 0.0)
+        and getattr(a, "epg_next", "") == getattr(b, "epg_next", "")
+        and getattr(a, "epg_remaining_minutes", None) == getattr(b, "epg_remaining_minutes", None)
+        and getattr(a, "epg_remaining_text", "") == getattr(b, "epg_remaining_text", "")
     )
+
+
+def _extract_epg_tick_fields(
+    snap: object,
+) -> tuple[str, str, float, float, float, int | None, str] | None:
+    """Normalize an ActiveProgrammeSnapshot, ChannelEpgSnapshot, or dict into row EPG fields."""
+    if snap is None:
+        return None
+    if isinstance(snap, Mapping):
+        raw_now = str(snap.get("current_title", snap.get("epg_now", "")) or "")
+        raw_next = str(snap.get("next_title", snap.get("epg_next", "")) or "")
+        has_cur_flag = snap.get("has_current")
+        active = bool(has_cur_flag) if has_cur_flag is not None else bool(raw_now)
+        if not active:
+            return ("", raw_next, -1.0, 0.0, 0.0, 0, "")
+        start_ts = float(snap.get("start_ts", snap.get("epg_start_ts", 0.0)) or 0.0)
+        stop_ts = float(snap.get("stop_ts", snap.get("epg_stop_ts", 0.0)) or 0.0)
+        raw_prog = snap.get("progress", snap.get("epg_progress", 0.0))
+        progress = max(0.0, min(1.0, float(raw_prog))) if raw_prog is not None and float(raw_prog) >= 0.0 else 0.0
+        raw_rem = snap.get("remaining_minutes", snap.get("epg_remaining_minutes"))
+        rem_mins = int(raw_rem) if raw_rem is not None else 0
+        if rem_mins <= 0 and start_ts > 0.0 and stop_ts > start_ts:
+            rem_sec = max(0.0, (1.0 - progress) * (stop_ts - start_ts))
+            rem_mins = max(1, math.ceil((rem_sec - 1e-6) / 60.0)) if rem_sec > 0.0 else 0
+        rem_text = str(snap.get("remaining_text", snap.get("epg_remaining_text", "")) or "")
+        if not rem_text and rem_mins > 0:
+            rem_text = f"剩余 {rem_mins} 分钟"
+        return (raw_now, raw_next, progress, start_ts, stop_ts, rem_mins, rem_text)
+
+    if hasattr(snap, "current_title"):
+        raw_now = str(getattr(snap, "current_title", "") or "")
+        raw_next = str(getattr(snap, "next_title", "") or "")
+        active = bool(getattr(snap, "has_current", bool(raw_now)))
+        if not active:
+            return ("", raw_next, -1.0, 0.0, 0.0, 0, "")
+        start_ts = float(getattr(snap, "start_ts", 0.0) or 0.0)
+        stop_ts = float(getattr(snap, "stop_ts", 0.0) or 0.0)
+        raw_prog = getattr(snap, "progress", 0.0)
+        progress = max(0.0, min(1.0, float(raw_prog))) if raw_prog is not None and float(raw_prog) >= 0.0 else 0.0
+        raw_rem = getattr(snap, "remaining_minutes", 0)
+        rem_mins = int(raw_rem) if raw_rem is not None else 0
+        rem_text = str(getattr(snap, "remaining_text", "") or "")
+        if not rem_text and rem_mins > 0:
+            rem_text = f"剩余 {rem_mins} 分钟"
+        return (raw_now, raw_next, progress, start_ts, stop_ts, rem_mins, rem_text)
+
+    if hasattr(snap, "now_playing"):
+        now_prog = getattr(snap, "now_playing", None)
+        next_prog = getattr(snap, "next_playing", None)
+        raw_next = str(getattr(next_prog, "title", "") or "") if next_prog is not None else ""
+        if now_prog is None:
+            return ("", raw_next, -1.0, 0.0, 0.0, 0, "")
+        raw_now = str(getattr(now_prog, "title", "") or "")
+        start_ts = float(getattr(now_prog, "start_ts", 0.0) or 0.0)
+        stop_ts = float(getattr(now_prog, "stop_ts", 0.0) or 0.0)
+        progress = max(0.0, min(1.0, float(now_prog.progress_at()))) if hasattr(now_prog, "progress_at") else 0.0
+        rem_mins = int(now_prog.remaining_minutes_at()) if hasattr(now_prog, "remaining_minutes_at") else 0
+        rem_text = f"剩余 {rem_mins} 分钟" if rem_mins > 0 else ""
+        return (raw_now, raw_next, progress, start_ts, stop_ts, rem_mins, rem_text)
+
+    return None
+
+
+def _apply_epg_fields_to_row(
+    row: VirtualChannelRow,
+    *,
+    epg_now: str,
+    epg_next: str,
+    epg_progress: float,
+    epg_start_ts: float,
+    epg_stop_ts: float,
+    epg_remaining_minutes: int | None,
+    epg_remaining_text: str,
+) -> VirtualChannelRow:
+    if type(row) is VirtualChannelRow:
+        return replace(
+            row,
+            epg_now=epg_now,
+            epg_next=epg_next,
+            epg_progress=epg_progress,
+            epg_start_ts=epg_start_ts,
+            epg_stop_ts=epg_stop_ts,
+            epg_remaining_minutes=epg_remaining_minutes,
+            epg_remaining_text=epg_remaining_text,
+        )
+    object.__setattr__(row, "epg_now", epg_now)
+    object.__setattr__(row, "epg_next", epg_next)
+    object.__setattr__(row, "epg_progress", epg_progress)
+    object.__setattr__(row, "epg_start_ts", epg_start_ts)
+    object.__setattr__(row, "epg_stop_ts", epg_stop_ts)
+    object.__setattr__(row, "epg_remaining_minutes", epg_remaining_minutes)
+    object.__setattr__(row, "epg_remaining_text", epg_remaining_text)
+    return row
 
 
 class LiveChannelListModel(QAbstractListModel):
@@ -791,6 +891,89 @@ class LiveChannelListModel(QAbstractListModel):
             return row.is_active
         return None
 
+    def apply_epg_ticks_for_rows(
+        self,
+        row_indices: Sequence[int],
+        epg_snapshots: Mapping[str, object],
+    ) -> list[int]:
+        """Update EPG progress/title/remaining-minutes strictly in place for ``row_indices`` without model reset."""
+        if not row_indices or not epg_snapshots:
+            return []
+        total = self.rowCount()
+        if total <= 0:
+            return []
+        is_virtual = self._virtual_factory is not None
+        updated_rows: list[int] = []
+
+        for row_idx in row_indices:
+            if not (0 <= row_idx < total):
+                continue
+            row_key = self._row_keys[row_idx]
+            snap = epg_snapshots.get(row_key)
+            row: VirtualChannelRow | None = None
+            if snap is None:
+                row = self.row_at(row_idx)
+                if row is None:
+                    continue
+                tvg_id = str(getattr(row.channel, "tvg_id", "") or "")
+                ch_name = str(getattr(row.channel, "name", "") or "")
+                if tvg_id:
+                    snap = epg_snapshots.get(tvg_id)
+                if snap is None and ch_name:
+                    snap = epg_snapshots.get(ch_name)
+                if snap is None:
+                    continue
+
+            fields = _extract_epg_tick_fields(snap)
+            if fields is None:
+                continue
+            new_now, new_next, new_prog, new_start, new_stop, new_rem_min, new_rem_txt = fields
+            if row is None:
+                row = self.row_at(row_idx)
+                if row is None:
+                    continue
+
+            changed = (
+                row.epg_now != new_now
+                or getattr(row, "epg_next", "") != new_next
+                or abs(float(row.epg_progress) - new_prog) > 1e-6
+                or float(getattr(row, "epg_start_ts", 0.0) or 0.0) != new_start
+                or float(getattr(row, "epg_stop_ts", 0.0) or 0.0) != new_stop
+                or getattr(row, "epg_remaining_minutes", None) != new_rem_min
+                or getattr(row, "epg_remaining_text", "") != new_rem_txt
+            )
+            if not changed:
+                continue
+
+            new_row = _apply_epg_fields_to_row(
+                row,
+                epg_now=new_now,
+                epg_next=new_next,
+                epg_progress=new_prog,
+                epg_start_ts=new_start,
+                epg_stop_ts=new_stop,
+                epg_remaining_minutes=new_rem_min,
+                epg_remaining_text=new_rem_txt,
+            )
+            if is_virtual:
+                self._virtual_cache[row_idx] = new_row
+                self._virtual_cache.move_to_end(row_idx)
+            else:
+                self._rows[row_idx] = new_row
+            updated_rows.append(row_idx)
+
+        if updated_rows:
+            run_start = updated_rows[0]
+            run_prev = run_start
+            for r_idx in updated_rows[1:]:
+                if r_idx == run_prev + 1:
+                    run_prev = r_idx
+                else:
+                    self.dataChanged.emit(self.index(run_start, 0), self.index(run_prev, 0), [Qt.DisplayRole])
+                    run_start = run_prev = r_idx
+            self.dataChanged.emit(self.index(run_start, 0), self.index(run_prev, 0), [Qt.DisplayRole])
+        return updated_rows
+
 
 class LiveChannelDelegate(QStyledItemDelegate):
     """4-theme WCAG-safe and HiDPI-aware custom row renderer (zero QWidget allocations)."""
@@ -869,6 +1052,10 @@ class LiveChannelDelegate(QStyledItemDelegate):
         sources_fg = _ensure_min_contrast(studio_theme.color("accent"), sources_bg, 4.7)
         fav_bg = QColor(active_bg)
         fav_fg = _ensure_min_contrast(studio_theme.color("accent"), fav_bg, 4.7)
+        epg_rem_bg = QColor(active_bg if not is_dark else card2_bg)
+        epg_rem_fg = _ensure_min_contrast_all(studio_theme.color("muted"), (epg_rem_bg, *all_row_bgs), 4.7)
+        epg_rem_soon_fg, epg_rem_soon_bg = self._semantic_badge_pair("warn", "warn_bg", 36.0, is_dark)
+        epg_rem_soon_fg = _ensure_min_contrast_all(epg_rem_soon_fg, (epg_rem_soon_bg, *all_row_bgs), 4.7)
         track_col = studio_theme.color("track")
         epg_progress_fill = _ensure_min_contrast_all(
             studio_theme.color("accent"),
@@ -913,6 +1100,10 @@ class LiveChannelDelegate(QStyledItemDelegate):
             "badge_sources_bg": sources_bg,
             "badge_fav_fg": fav_fg,
             "badge_fav_bg": fav_bg,
+            "badge_epg_rem_fg": epg_rem_fg,
+            "badge_epg_rem_bg": epg_rem_bg,
+            "badge_epg_rem_soon_fg": epg_rem_soon_fg,
+            "badge_epg_rem_soon_bg": epg_rem_soon_bg,
         }
         self._palette_sig = sig
         self._palette_cache = pal
@@ -950,6 +1141,47 @@ class LiveChannelDelegate(QStyledItemDelegate):
             return UNPROBED_LABEL, "unprobed", pal["latency_unprobed_fg"], pal["latency_unprobed_bg"]
         return None
 
+    def remaining_badge_spec(
+        self,
+        row: VirtualChannelRow,
+        palette: dict[str, QColor] | None = None,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[str, int, QColor, QColor] | None:
+        """Return ``(label, remaining_minutes, fg_color, bg_color)`` for active EPG remaining time, or None."""
+        pal = palette if palette is not None else self.resolved_palette()
+        raw_rem = getattr(row, "epg_remaining_minutes", None)
+        raw_txt = str(getattr(row, "epg_remaining_text", "") or "").strip()
+        rem_mins = 0
+        text = ""
+
+        if raw_rem is not None:
+            rem_mins = int(raw_rem)
+            if rem_mins <= 0:
+                return None
+            text = raw_txt or f"剩余 {rem_mins} 分钟"
+        elif raw_txt:
+            m = re.search(r"\d+", raw_txt)
+            rem_mins = int(m.group(0)) if m else 1
+            if rem_mins <= 0:
+                return None
+            text = raw_txt
+        else:
+            start_ts = float(getattr(row, "epg_start_ts", 0.0) or 0.0)
+            stop_ts = float(getattr(row, "epg_stop_ts", 0.0) or 0.0)
+            if start_ts > 0.0 and stop_ts > start_ts:
+                now = time.time() if now_ts is None else float(now_ts)
+                if start_ts <= now < stop_ts:
+                    rem_sec = stop_ts - now
+                    rem_mins = max(1, math.ceil((rem_sec - 1e-6) / 60.0))
+                    text = f"剩余 {rem_mins} 分钟"
+
+        if rem_mins <= 0 or not text:
+            return None
+        if rem_mins <= 5:
+            return text, rem_mins, pal["badge_epg_rem_soon_fg"], pal["badge_epg_rem_soon_bg"]
+        return text, rem_mins, pal["badge_epg_rem_fg"], pal["badge_epg_rem_bg"]
+
     def compute_metrics(self, base_font: QFont | None = None) -> RowLayoutMetrics:
         """Compute HiDPI-safe vertical & horizontal layout metrics directly from ``QFontMetrics``."""
         src_font = QFont(base_font) if isinstance(base_font, QFont) else QFont(QApplication.font())
@@ -983,11 +1215,12 @@ class LiveChannelDelegate(QStyledItemDelegate):
         star_fm = QFontMetrics(star_font)
 
         title_h = max(title_fm.height(), title_fm.boundingRect("中央电视台综合频道·中国Ag").height()) + 2
-        epg_h = max(epg_fm.height(), epg_fm.boundingRect("新闻资讯 · 3源 · 本机实测 · 跨夜报道Ag").height()) + 2
+        epg_text_h = max(epg_fm.height(), epg_fm.boundingRect("新闻资讯 · 3源 · 本机实测 · 跨夜报道Ag").height()) + 2
         badge_pad_y = max(2, round(badge_fm.height() * 0.16))
         badge_pad_x = max(6, round(badge_fm.height() * 0.42))
-        badge_glyph_h = max(badge_fm.height(), badge_fm.boundingRect("未测速1450ms3源4K").height())
+        badge_glyph_h = max(badge_fm.height(), badge_fm.boundingRect("未测速1450ms3源4K剩余 120 分钟").height())
         badge_h = badge_glyph_h + 2 * badge_pad_y
+        epg_h = max(epg_text_h, badge_h)
         top_slot_h = max(title_h, badge_h)
 
         pad_v = max(4, round(title_fm.height() * 0.20))
@@ -1007,10 +1240,14 @@ class LiveChannelDelegate(QStyledItemDelegate):
         tile_height = max(18, min(top_slot_h + epg_h - 4, round(title_fm.height() * 1.05)))
         star_width = max(self.STAR_WIDTH, star_fm.horizontalAdvance("★") + 14)
         text_left_offset = 14 + num_width + 4 + tile_width + 6
+        rem_sample_w = (
+            max(badge_fm.horizontalAdvance("剩余 120 分钟"), badge_fm.boundingRect("剩余 120 分钟").width())
+            + 2 * badge_pad_x
+        )
 
         metrics = RowLayoutMetrics(
             row_height=row_height,
-            min_width=max(260, text_left_offset + star_width + 120),
+            min_width=max(260, text_left_offset + star_width + rem_sample_w + 80),
             pad_v=pad_v,
             line_gap=line_gap,
             title_height=title_h,
@@ -1061,13 +1298,52 @@ class LiveChannelDelegate(QStyledItemDelegate):
         """Compute elapsed EPG progress in [0.0, 1.0] from start/end timestamps or explicit ratio, else -1.0."""
         start_ts = float(getattr(row, "epg_start_ts", 0.0) or 0.0)
         stop_ts = float(getattr(row, "epg_stop_ts", 0.0) or 0.0)
-        if start_ts > 0.0 and stop_ts > start_ts:
-            now = time.time() if now_ts is None else float(now_ts)
-            return max(0.0, min(1.0, (now - start_ts) / (stop_ts - start_ts)))
         explicit = float(getattr(row, "epg_progress", -1.0))
+        if now_ts is not None:
+            if start_ts > 0.0 and stop_ts > start_ts:
+                return max(0.0, min(1.0, (float(now_ts) - start_ts) / (stop_ts - start_ts)))
+            return explicit if 0.0 <= explicit <= 1.0 else -1.0
+        has_tick_rem = (
+            getattr(row, "epg_remaining_minutes", None) is not None
+            or bool(getattr(row, "epg_remaining_text", ""))
+        )
+        if has_tick_rem:
+            return explicit if 0.0 <= explicit <= 1.0 else -1.0
+        if start_ts > 0.0 and stop_ts > start_ts:
+            return max(0.0, min(1.0, (time.time() - start_ts) / (stop_ts - start_ts)))
         if 0.0 <= explicit <= 1.0:
             return explicit
         return -1.0
+
+    def remaining_badge_rect(
+        self,
+        option_rect: QRect,
+        row: VirtualChannelRow,
+        metrics: RowLayoutMetrics | None = None,
+        *,
+        now_ts: float | None = None,
+        spec: tuple[str, int, QColor, QColor] | None = None,
+    ) -> QRect | None:
+        """Return the HiDPI-safe bounding rect of the Row-2 remaining-minute badge pill, or None."""
+        rem_spec = spec if spec is not None else self.remaining_badge_spec(row, now_ts=now_ts)
+        if rem_spec is None:
+            return None
+        rem_text = rem_spec[0]
+        m = metrics if metrics is not None else self.compute_metrics()
+        inner = option_rect.adjusted(2, 1, -2, -1)
+        star_left = inner.right() - m.star_width
+        num_right = inner.left() + 14 + m.num_width - 1
+        tile_right = num_right + 4 + m.tile_width - 1
+        text_left = tile_right + 6
+        epg_right = star_left - 6
+        badge_fm = QFontMetrics(m.badge_font)
+        rem_text_w = max(badge_fm.horizontalAdvance(rem_text), badge_fm.boundingRect(rem_text).width())
+        rem_w = rem_text_w + 2 * m.badge_pad_x
+        if epg_right - rem_w <= text_left + 44:
+            return None
+        epg_y = option_rect.top() + m.epg_top
+        rem_y = epg_y + max(0, (m.epg_height - m.badge_height) // 2)
+        return QRect(epg_right - rem_w, rem_y, rem_w, m.badge_height)
 
     @staticmethod
     def epg_progress_bar_rect(option_rect: QRect, metrics: RowLayoutMetrics) -> QRect:
@@ -1299,12 +1575,29 @@ class LiveChannelDelegate(QStyledItemDelegate):
         elif row.status_key == "youtube_live":
             meta_bits.append("原生直连")
         has_epg = bool(row.epg_now and row.epg_now != "暂无节目单")
+        epg_next = str(getattr(row, "epg_next", "") or "").strip()
         if has_epg:
             meta_bits.append(row.epg_now)
+        elif epg_next:
+            meta_bits.append(f"即将：{epg_next}")
         sub_text = " · ".join(meta_bits) if meta_bits else "暂无节目单"
 
         epg_y = option.rect.top() + metrics.epg_top
-        epg_rect = QRect(text_left, epg_y, max(40, star_rect.left() - 6 - text_left), metrics.epg_height)
+        epg_text_right = star_rect.left() - 6
+        rem_spec = self.remaining_badge_spec(row, pal)
+        if rem_spec is not None:
+            rem_rect = self.remaining_badge_rect(option.rect, row, metrics, spec=rem_spec)
+            if rem_rect is not None:
+                rem_text, _rem_mins, rem_fg, rem_bg = rem_spec
+                painter.setBrush(rem_bg)
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(rem_rect, 4, 4)
+                painter.setFont(metrics.badge_font)
+                painter.setPen(rem_fg)
+                painter.drawText(rem_rect, Qt.AlignCenter, rem_text)
+                epg_text_right = rem_rect.left() - 6
+
+        epg_rect = QRect(text_left, epg_y, max(40, epg_text_right - text_left), metrics.epg_height)
         painter.setFont(metrics.epg_font)
         painter.setPen(pal["epg_fg"] if (has_epg or meta_bits) else pal["epg_empty_fg"])
         elided_sub = QFontMetrics(metrics.epg_font).elidedText(sub_text, Qt.ElideRight, epg_rect.width())
@@ -1618,6 +1911,89 @@ class VirtualChannelListView(QListView):
             scroll_to_selected=scroll_to_selected,
             update_model=update_model,
         )
+
+    def visible_row_range(self) -> tuple[int, int]:
+        """Return inclusive ``(first_row, last_row)`` currently intersecting the viewport, or ``(-1, -1)``."""
+        total = self._model.rowCount()
+        if total <= 0:
+            return (-1, -1)
+        vp = self.viewport()
+        if vp is None:
+            return (-1, -1)
+        vp_rect = vp.rect()
+        vp_h = vp_rect.height()
+        if vp_h <= 0:
+            return (-1, -1)
+        top_idx = self.indexAt(QPoint(4, 1))
+        if not top_idx.isValid():
+            top_idx = self.indexAt(QPoint(4, min(4, max(0, vp_h - 1))))
+        if top_idx.isValid():
+            first_row = int(top_idx.row())
+            bot_idx = self.indexAt(QPoint(4, max(1, vp_h - 2)))
+            last_row = int(bot_idx.row()) if bot_idx.isValid() else (total - 1)
+            return (max(0, first_row), min(total - 1, max(first_row, last_row)))
+        vbar = self.verticalScrollBar()
+        scroll_px = int(vbar.value()) if vbar is not None else 0
+        pitch = max(1, self._effective_row_pitch())
+        first_row = max(0, min(total - 1, scroll_px // pitch))
+        vis_count = max(1, (vp_h + pitch - 1) // pitch + 1)
+        last_row = min(total - 1, first_row + vis_count - 1)
+        return (first_row, last_row)
+
+    def visible_channel_keys(self) -> list[str]:
+        """Return channel keys for rows currently visible in the viewport."""
+        first_row, last_row = self.visible_row_range()
+        if first_row < 0 or last_row < first_row:
+            return []
+        keys: list[str] = []
+        for idx in range(first_row, last_row + 1):
+            k = self._model.key_at(idx)
+            if k:
+                keys.append(k)
+        return keys
+
+    def refresh_visible_epg_ticks(self, epg_snapshots: Mapping[str, object] | None) -> int:
+        """Repaint visible rows' EPG progress bars and remaining-minute badges in place with zero scroll jump."""
+        if not epg_snapshots or self._model.rowCount() <= 0:
+            return 0
+        first_row, last_row = self.visible_row_range()
+        if first_row < 0 or last_row < first_row:
+            return 0
+
+        vbar = self.verticalScrollBar()
+        saved_vbar = int(vbar.value()) if vbar is not None else 0
+        visible_indices = range(first_row, last_row + 1)
+
+        prev_suppress = self._suppress_auto_scroll
+        self._suppress_auto_scroll = True
+        try:
+            updated_rows = self._model.apply_epg_ticks_for_rows(visible_indices, epg_snapshots)
+        finally:
+            self._suppress_auto_scroll = prev_suppress
+
+        if updated_rows:
+            vp = self.viewport()
+            if vp is not None:
+                dirty_rect = QRect()
+                for row_idx in updated_rows:
+                    r = self.visualRect(self._model.index(row_idx, 0))
+                    if r.isValid():
+                        dirty_rect = r if dirty_rect.isNull() else dirty_rect.united(r)
+                if not dirty_rect.isNull():
+                    vp.update(dirty_rect)
+                else:
+                    vp.update()
+
+        if vbar is not None and int(vbar.value()) != saved_vbar:
+            self._programmatic_scroll = True
+            prev_block = vbar.blockSignals(True)
+            try:
+                vbar.setValue(max(0, min(saved_vbar, int(vbar.maximum()))))
+            finally:
+                vbar.blockSignals(prev_block)
+                self._programmatic_scroll = False
+
+        return len(updated_rows)
 
     def clear(self) -> None:
         self._clear_compat_widgets()
