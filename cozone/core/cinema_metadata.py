@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+import importlib
 import os
 import re
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
-
-import requests
 
 from .cinema_curated import (
     _RATING_INDEX,
@@ -19,6 +18,35 @@ from .cinema_curated import (
     lookup_curated_rating,
     strip_season_suffix,
 )
+
+if TYPE_CHECKING:
+    import requests  # noqa: F401
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "requests": ("requests", None),
+}
+
+
+def _lazy_resolve(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        val = getattr(mod, attr_name) if attr_name else mod
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 _SEASON_NOISE_RE = re.compile(r"(?:第[一二三四五六七八九十\d]+[季部期]|Season\s*\d+|HD|1080[pP]|4[kK]|国语|粤语|中字).*$")
 
@@ -439,10 +467,12 @@ def fetch_open_cinema_metadata(
     proxies = {"http": proxy, "https": proxy} if proxy else None
     hdrs = {"User-Agent": "COZONE/0.80 (Desktop Media Metadata)"}
 
+    req_mod = _lazy_resolve("requests")
+
     # 1. Bangumi public API (great for anime, East Asian dramas & films, returns Chinese synopsis + rating!)
     try:
         url = f"https://api.bgm.tv/search/subject/{quote(query, safe='')}?responseGroup=medium&max_results=3"
-        with requests.Session() as sess:
+        with req_mod.Session() as sess:
             sess.trust_env = False
             resp = sess.get(url, headers=hdrs, proxies=proxies, timeout=timeout)
             if resp.status_code == 200:
@@ -474,7 +504,7 @@ def fetch_open_cinema_metadata(
     # 2. Apple iTunes public movie/TV search API (global fallback for Western/HK/TW films)
     try:
         url = f"https://itunes.apple.com/search?term={quote(query, safe='')}&media=movie&country=cn&limit=3"
-        with requests.Session() as sess:
+        with req_mod.Session() as sess:
             sess.trust_env = False
             resp = sess.get(url, headers=hdrs, proxies=proxies, timeout=timeout)
             if resp.status_code == 200:

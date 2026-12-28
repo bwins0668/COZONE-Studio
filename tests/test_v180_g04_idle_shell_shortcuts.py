@@ -644,17 +644,19 @@ def test_ship_ps1_and_check_ps1_single_bom_and_ps51_native_stderr_guards(tmp_pat
 
 
 def test_version_1_8_0_consistency_across_package_iss_and_release_gate() -> None:
-    assert cozone.__version__ == "1.9.0"
+    assert cozone.__version__ == "1.10.0"
+    slug = cozone.__version__.replace(".", "")
+    assert slug == "1100"
 
     iss_path = REPO_ROOT / "tools" / "COZONE.iss"
     iss_raw = iss_path.read_bytes()
     assert iss_raw.startswith(b"\xef\xbb\xbf")
     assert not iss_raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
     assert b"\r\n" not in iss_raw
-    assert '#define CozoneVersion "1.9.0"' in iss_raw.decode("utf-8-sig")
+    assert '#define CozoneVersion "1.10.0"' in iss_raw.decode("utf-8-sig")
 
-    res = release_gate.verify_repo_docs(REPO_ROOT, "1.9.0")
-    assert res["version"] == "1.9.0"
-    assert res["external_test_doc"] == "v190-external-test.md"
+    res = release_gate.verify_repo_docs(REPO_ROOT, "1.10.0")
+    assert res["version"] == "1.10.0"
+    assert res["external_test_doc"] == "v1100-external-test.md"
     assert res["broken_links"] == 0
     assert res["forbidden_disclosure_hits"] == 0

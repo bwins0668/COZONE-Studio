@@ -163,6 +163,10 @@ def test_cozone_iss_bom_lf_installdelete_excludes_and_solid_sources() -> None:
     assert b"\r\n" not in raw, "tools/COZONE.iss must preserve pure LF line endings"
 
     text = raw.decode("utf-8-sig")
+    ver_m = re.search(r'(?m)^\s*#define\s+CozoneVersion\s+"([^"]+)"\s*$', text)
+    assert ver_m is not None and ver_m.group(1) == "1.10.0"
+    slug = ver_m.group(1).replace(".", "")
+    assert slug == "1100"
     sections = _parse_iss_sections(text)
     section_names = [name for name, _ in sections]
     section_map = dict(sections)
@@ -265,7 +269,7 @@ def test_cozone_iss_iscc_syntax_check_passes(tmp_path: Path) -> None:
         cmd = [
             str(iscc),
             "/O-",
-            "/DCozoneVersion=1.9.0",
+            "/DCozoneVersion=1.10.0",
             f"/DCozoneOutput={out_dir}",
             f"/DCozoneBundle={dummy_dist}",
             f"/DCozoneLanguage={isl}",

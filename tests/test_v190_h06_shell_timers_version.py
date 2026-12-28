@@ -699,32 +699,36 @@ def test_capture_drag_over_hoisted_qss_and_property_deduplication(
 
 
 def test_version_1_9_0_consistency_and_historical_docs_intact(tmp_path: Path) -> None:
-    assert cozone.__version__ == "1.9.0"
+    assert cozone.__version__ == "1.10.0"
+    slug = cozone.__version__.replace(".", "")
+    assert slug == "1100"
 
     iss_path = REPO_ROOT / "tools" / "COZONE.iss"
     iss_raw = iss_path.read_bytes()
     assert iss_raw.startswith(b"\xef\xbb\xbf"), "COZONE.iss must retain UTF-8 BOM"
     assert not iss_raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"), "COZONE.iss must not have double BOM"
     assert b"\r" not in iss_raw, "COZONE.iss must retain pure LF line endings"
-    assert '#define CozoneVersion "1.9.0"' in iss_raw.decode("utf-8-sig")
+    assert '#define CozoneVersion "1.10.0"' in iss_raw.decode("utf-8-sig")
 
-    # Historical v170 & v180 external test docs must remain intact
+    # Historical v170, v180 & v190 external test docs must remain intact alongside v1100
     v170_doc = REPO_ROOT / "docs" / "v170-external-test.md"
     v180_doc = REPO_ROOT / "docs" / "v180-external-test.md"
     v190_doc = REPO_ROOT / "docs" / "v190-external-test.md"
+    v1100_doc = REPO_ROOT / "docs" / "v1100-external-test.md"
     assert v170_doc.is_file() and "# COZONE v1.7.0 外测使用说明" in v170_doc.read_text(encoding="utf-8")
     assert v180_doc.is_file() and "# COZONE v1.8.0 外测使用说明" in v180_doc.read_text(encoding="utf-8")
     assert v190_doc.is_file() and "# COZONE v1.9.0 外测使用说明" in v190_doc.read_text(encoding="utf-8")
+    assert v1100_doc.is_file() and "# COZONE v1.10.0 外测使用说明" in v1100_doc.read_text(encoding="utf-8")
 
-    repo_res = release_gate.verify_repo_docs(REPO_ROOT, "1.9.0")
-    assert repo_res["version"] == "1.9.0"
-    assert repo_res["external_test_doc"] == "v190-external-test.md"
+    repo_res = release_gate.verify_repo_docs(REPO_ROOT, "1.10.0")
+    assert repo_res["version"] == "1.10.0"
+    assert repo_res["external_test_doc"] == "v1100-external-test.md"
     assert repo_res["broken_links"] == 0
     assert repo_res["forbidden_disclosure_hits"] == 0
 
-    bundle_dir = tmp_path / "COZONE_v190_bundle"
+    bundle_dir = tmp_path / "COZONE_v1100_bundle"
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    bundle_res = release_gate.prepare_bundle_docs(REPO_ROOT, bundle_dir, "1.9.0")
-    assert bundle_res["version"] == "1.9.0"
-    assert bundle_res["external_test_doc"] == "v190-external-test.md"
+    bundle_res = release_gate.prepare_bundle_docs(REPO_ROOT, bundle_dir, "1.10.0")
+    assert bundle_res["version"] == "1.10.0"
+    assert bundle_res["external_test_doc"] == "v1100-external-test.md"
     assert release_gate.find_broken_markdown_links(bundle_dir) == []

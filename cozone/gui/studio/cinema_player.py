@@ -1118,6 +1118,9 @@ class _FloatingScrubPopup(QLabel):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._shut = False
+        self._size_cache: dict[str, QSize] = {}
+        self._last_fixed_size: QSize | None = None
+        self._last_pos: QPoint | None = None
         self.setObjectName("cinemaScrubBubblePopup")
         self.setWindowFlags(
             Qt.Tool
@@ -1138,9 +1141,43 @@ class _FloatingScrubPopup(QLabel):
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
 
+    def _clear_geometry_cache(self) -> None:
+        self._size_cache.clear()
+        self._last_fixed_size = None
+        self._last_pos = None
+
+    def setFont(self, font) -> None:  # noqa: N802
+        self._size_cache.clear()
+        self._last_fixed_size = None
+        super().setFont(font)
+
+    def _cached_pill_size(self, text: str) -> QSize:
+        clean = str(text or "")
+        cached = self._size_cache.get(clean)
+        if cached is not None:
+            return QSize(cached)
+        if len(self._size_cache) >= 256:
+            self._size_cache.clear()
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        br = fm.boundingRect(clean)
+        adv = fm.horizontalAdvance(clean)
+        text_w = max(br.width(), adv)
+        text_h = max(br.height(), fm.height(), fm.ascent() + fm.descent())
+        pad_x = max(18, int(round(text_h * 0.95)))
+        pad_y = max(10, int(round(text_h * 0.55)))
+        hint = self.sizeHint()
+        sz = QSize(
+            max(hint.width(), text_w + pad_x, 56),
+            max(hint.height(), text_h + pad_y, 24),
+        )
+        self._size_cache[clean] = QSize(sz)
+        return sz
+
     def apply_theme(self) -> None:
         if self._shut or not _qt_valid(self):
             return
+        self._clear_geometry_cache()
         t = studio_theme.token
         bg = QColor(t("surface3"))
         self.setFont(mono_font(8.8, bold=True))
@@ -1154,8 +1191,19 @@ class _FloatingScrubPopup(QLabel):
             "}"
         )
         if self.text():
-            self.setFixedSize(_measure_scrub_pill_size(self, self.text()))
+            sz = self._cached_pill_size(self.text())
+            if self._last_fixed_size != sz:
+                self._last_fixed_size = QSize(sz)
+                self.setFixedSize(sz)
         self.update()
+
+    def hide(self) -> None:
+        self._clear_geometry_cache()
+        super().hide()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._clear_geometry_cache()
+        super().hideEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
@@ -1181,10 +1229,13 @@ class _FloatingScrubPopup(QLabel):
     def show_at(self, text: str, global_pos: QPoint) -> None:
         if self._shut or not _qt_valid(self):
             return
-        if self.text() != text:
+        text_changed = self.text() != text
+        if text_changed:
             self.setText(text)
-        sz = _measure_scrub_pill_size(self, text)
-        self.setFixedSize(sz)
+        sz = self._cached_pill_size(text)
+        if self._last_fixed_size != sz:
+            self._last_fixed_size = QSize(sz)
+            self.setFixedSize(sz)
         pos = QPoint(global_pos)
         scr = QApplication.screenAt(pos) or self.screen() or QApplication.primaryScreen()
         if scr is not None:
@@ -1197,11 +1248,15 @@ class _FloatingScrubPopup(QLabel):
                         max(avail.left(), min(max_x, pos.x())),
                         max(avail.top(), min(max_y, pos.y())),
                     )
-        self.move(pos)
-        if self.isHidden():
+        if self._last_pos != pos:
+            self._last_pos = QPoint(pos)
+            self.move(pos)
+        was_hidden = self.isHidden()
+        if was_hidden:
             self.show()
-        self.raise_()
-        self.update()
+            self.raise_()
+        if text_changed or was_hidden:
+            self.update()
 
     def shutdown(self) -> None:
         if self._shut:
@@ -2908,12 +2963,12 @@ class CinemaPlayerWidget(QFrame):
         self._dlna_workers.append(worker)
 
         def _on_cast_done(res: object, err: object, wk: FnWorker = worker, dev: dlna_cast.DlnaDevice = device) -> None:
-            if wk in self._dlna_workers:
-                self._dlna_workers.remove(wk)
             disconnect_all(wk.done)
             release(wk)
             if self._shut or not _qt_valid(self):
                 return
+            if wk in self._dlna_workers:
+                self._dlna_workers.remove(wk)
             if err or not res:
                 self.show_osd(f"投屏失败：{err or '连接电视失败'}", duration_ms=2200)
                 self.status_message.emit(f"DLNA 投屏失败：{err or '未知错误'}")
@@ -2947,10 +3002,10 @@ class CinemaPlayerWidget(QFrame):
             self._dlna_workers.append(worker)
 
             def _on_stop_done(_res: object, _err: object, wk: FnWorker = worker) -> None:
-                if wk in self._dlna_workers:
-                    self._dlna_workers.remove(wk)
                 disconnect_all(wk.done)
                 release(wk)
+                if not self._shut and _qt_valid(self) and wk in self._dlna_workers:
+                    self._dlna_workers.remove(wk)
 
             _connect_worker_done(worker, self, _on_stop_done)
             worker.start()

@@ -12,7 +12,6 @@ import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
-from urllib.request import url2pathname
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QIcon, QKeySequence, QShortcut
@@ -33,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from ... import __version__
 from ...core.platform_groups import ALL_NETDISK_SET
-from ...core.scheduler import FAILED, NEED_LOGIN, NEED_VERIFY, QUEUED, RUNNING
+from ...core.task_state import FAILED, NEED_LOGIN, NEED_VERIFY, QUEUED, RUNNING
 from ...core.search_history_store import (
     SCOPE_LABELS,
     clear_all_workspace_search_history_report,
@@ -319,6 +318,8 @@ def _file_url_to_local_path(raw: str) -> str:
     text = str(raw or "").strip()
     if not text or not text.lower().startswith("file:"):
         return ""
+    from urllib.request import url2pathname
+
     q = QUrl(text)
     if q.isLocalFile():
         host = str(q.host() or "").strip()
@@ -1019,11 +1020,19 @@ class StudioWindow(QMainWindow):
         self._refresh_lib_badge_cache()
         self._refresh_kw_badge_cache()
         self._refresh_shell_badges()
+        self._unreg_update_drain = None
+        QTimer.singleShot(500, self, self._register_update_drain_hook)
+        if self._should_check_app_updates():
+            QTimer.singleShot(1800, self, self._start_background_app_update_check)
+
+    def _register_update_drain_hook(self) -> None:
+        if self._shut or getattr(self, "_closing", False) or not _qt_valid(self):
+            return
+        if self._unreg_update_drain is not None:
+            return
         from ...core.app_updater import register_pre_update_drain_hook
 
         self._unreg_update_drain = register_pre_update_drain_hook(self._drain_before_update_handoff)
-        if self._should_check_app_updates():
-            QTimer.singleShot(1800, self, self._start_background_app_update_check)
 
     # ------------------------------------------------------------------ cold-start lazy page & overlay hydration
     @property
@@ -5282,9 +5291,16 @@ class StudioWindow(QMainWindow):
 
     def _refresh_kw_badge_cache(self) -> None:
         try:
+            base = app_dir()
+            if not (base / "keyword_watches.json").exists():
+                self._cached_kw_new = 0
+                return
             from ...core.keyword_watch import KeywordWatchStore
 
-            self._cached_kw_new = sum(len(w.new_items) for w in KeywordWatchStore(app_dir()).load())
+            self._cached_kw_new = sum(
+                len(getattr(w, "new_hits", None) or getattr(w, "new_items", ()))
+                for w in KeywordWatchStore(base).load()
+            )
         except Exception:
             self._cached_kw_new = 0
 

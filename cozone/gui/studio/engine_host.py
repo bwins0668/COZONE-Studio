@@ -21,14 +21,9 @@ from ...core import durable
 from ...core import health as H
 from ...core import platforms as PF
 from ...core import router as _router
-from ...core import userdata
 from ...core.bt_policy import BT_REMOVED_MESSAGE, bt_enabled
-from ...core.bulk_dispatch import BulkDispatcher
-from ...core.bulk_queue import BulkQueue
-from ...core.input_analysis import analyse_input, apply_netdisk_code, candidates_from_text
 from ...core.library import AsyncIndexer, Library, library_file
 from ...core.models import LONG_PLATFORMS, LinkKind, Platform, TaskOptions, TaskSpec
-from ...core.notify_policy import NotifyPolicy
 from ...core.netdisk_pwd import pwd_from_query, text_pwd
 from ...core.scheduler import (
     BT_STOP_GRACE,
@@ -56,33 +51,22 @@ from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.subscriptions import SubscriptionStore, sub_backoff_active
 from urllib.parse import quote
 
-from ..bulk_input import link_key
-from ..task_archive import (
-    ARCHIVE_DAYS_DEFAULT,
-    ARCHIVE_KEEP_DEFAULT,
-    MAX_SAVED_TASKS,
-    append_archive,
-    archive_split,
-    archived_task_ids,
-)
-from .queue_persistence import (
-    QueueRecoveryResult,
-    clear_delta_files,
-    filter_already_archived,
-    merge_base_and_delta,
-    read_delta_records,
-    record_task_id,
-    tasks_delta_path,
-    write_delta_records,
-)
-
 from .qt_utils import safe_disconnect as _safe_disconnect
 
 if TYPE_CHECKING:
     from ...core import torrent_meta as TM
+    from ...core.bulk_dispatch import BulkDispatcher
+    from ...core.bulk_queue import BulkQueue
+    from ...core.notify_policy import NotifyPolicy
     from ..health_dialog import HealthWorker
+    from .queue_persistence import QueueRecoveryResult
 
 _log = logging.getLogger("cozone.studio")
+
+ARCHIVE_DAYS_DEFAULT = 30
+ARCHIVE_KEEP_DEFAULT = 2000
+MAX_SAVED_TASKS = 2000
+_TASKS_DELTA_FILE = "tasks_readonly_delta.json"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "HealthWorker": ("..health_dialog", "HealthWorker"),
@@ -90,6 +74,29 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "torrent_meta": ("...core.torrent_meta", None),
     "TM": ("...core.torrent_meta", None),
     "_sites": ("...core.sites", None),
+    "link_key": ("..bulk_input", "link_key"),
+    "task_archive": ("..task_archive", None),
+    "append_archive": ("..task_archive", "append_archive"),
+    "archive_split": ("..task_archive", "archive_split"),
+    "archived_task_ids": ("..task_archive", "archived_task_ids"),
+    "delete_archive_entries": ("..task_archive", "delete_archive_entries"),
+    "clear_archive": ("..task_archive", "clear_archive"),
+    "BulkDispatcher": ("...core.bulk_dispatch", "BulkDispatcher"),
+    "BulkQueue": ("...core.bulk_queue", "BulkQueue"),
+    "input_analysis": ("...core.input_analysis", None),
+    "analyse_input": ("...core.input_analysis", "analyse_input"),
+    "apply_netdisk_code": ("...core.input_analysis", "apply_netdisk_code"),
+    "candidates_from_text": ("...core.input_analysis", "candidates_from_text"),
+    "NotifyPolicy": ("...core.notify_policy", "NotifyPolicy"),
+    "userdata": ("...core.userdata", None),
+    "QueueRecoveryResult": (".queue_persistence", "QueueRecoveryResult"),
+    "clear_delta_files": (".queue_persistence", "clear_delta_files"),
+    "filter_already_archived": (".queue_persistence", "filter_already_archived"),
+    "merge_base_and_delta": (".queue_persistence", "merge_base_and_delta"),
+    "read_delta_records": (".queue_persistence", "read_delta_records"),
+    "record_task_id": (".queue_persistence", "record_task_id"),
+    "tasks_delta_path": (".queue_persistence", "tasks_delta_path"),
+    "write_delta_records": (".queue_persistence", "write_delta_records"),
 }
 
 
@@ -101,12 +108,18 @@ def _resolve_lazy_export(name: str) -> Any:
     if spec is not None:
         mod_name, attr_name = spec
         mod = importlib.import_module(mod_name, __package__)
-        return getattr(mod, attr_name) if attr_name else mod
+        val = getattr(mod, attr_name) if attr_name else mod
+        g[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __getattr__(name: str) -> Any:
     return _resolve_lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
 def compact_magnet(info: TM.TorrentInfo) -> str:
@@ -195,6 +208,7 @@ class StudioHost(QObject):
         self._next_notice_id = 1
         self._bulk_store: BulkQueue | None = None
         self._bulk_dispatcher: BulkDispatcher | None = None
+        self._bulk_init_attempted = False
         self._bulk_summary_data: dict = {}
         self._health_thread: HealthWorker | None = None
         self._proxy_manager = None
@@ -536,13 +550,17 @@ class StudioHost(QObject):
     # ------------------------------------------------------------------ library
     def _init_library(self) -> None:
         try:
-            self.library = Library(library_file())
-            if userdata.check_due():
-                bad = self.library.quick_check()
-                if bad not in ("ok", ""):
-                    raise sqlite3.DatabaseError(bad)
-                if bad == "ok":
-                    userdata.check_passed()
+            lib_path = library_file()
+            lib_existed = lib_path.exists()
+            self.library = Library(lib_path)
+            if lib_existed:
+                ud_mod = _resolve_lazy_export("userdata")
+                if ud_mod.check_due():
+                    bad = self.library.quick_check()
+                    if bad not in ("ok", ""):
+                        raise sqlite3.DatabaseError(bad)
+                    if bad == "ok":
+                        ud_mod.check_passed()
             self._indexer = AsyncIndexer(self.library, root=lambda: self.s.out_dir)
         except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, RuntimeError):
             _log.debug("初始化媒体库失败", exc_info=True)
@@ -588,10 +606,25 @@ class StudioHost(QObject):
                 pass
 
     # ------------------------------------------------------------------ bulk queue
+    @staticmethod
+    def _bulk_db_path() -> Path:
+        return app_dir() / "bulk_queue.sqlite3"
+
     def _init_bulk(self) -> None:
+        if self._bulk_db_path().exists():
+            self._ensure_bulk()
+
+    def _ensure_bulk(self) -> BulkQueue | None:
+        if self._bulk_store is not None:
+            return self._bulk_store
+        if self._shut or self._exit_saved or self._bulk_init_attempted:
+            return None
+        self._bulk_init_attempted = True
         try:
-            self._bulk_store = BulkQueue()
-            self._bulk_dispatcher = BulkDispatcher(
+            bq_cls = _resolve_lazy_export("BulkQueue")
+            bd_cls = _resolve_lazy_export("BulkDispatcher")
+            self._bulk_store = bq_cls()
+            self._bulk_dispatcher = bd_cls(
                 self._bulk_store,
                 self.sched,
                 on_summary=self.bridge.bulk_summary.emit,
@@ -607,10 +640,23 @@ class StudioHost(QObject):
                     _log.debug("清理失败的批量队列连接失败", exc_info=True)
             self._bulk_store = None
             self._bulk_dispatcher = None
+        return self._bulk_store
+
+    @property
+    def bulk_queue(self) -> BulkQueue | None:
+        return self._ensure_bulk()
+
+    @property
+    def bulk_dispatcher(self) -> BulkDispatcher | None:
+        self._ensure_bulk()
+        return self._bulk_dispatcher
 
     def bulk_batches(self) -> list[dict]:
         if self._bulk_store is None:
-            return []
+            if not self._bulk_db_path().exists():
+                return []
+            if self._ensure_bulk() is None:
+                return []
         try:
             return self._bulk_store.list_batches(limit=100, offset=0)
         except (sqlite3.Error, OSError, ValueError, RuntimeError):
@@ -618,7 +664,9 @@ class StudioHost(QObject):
             return []
 
     def import_bulk_files(self, paths: list[str]) -> int:
-        if self._bulk_store is None:
+        if not paths:
+            return 0
+        if self._ensure_bulk() is None:
             return 0
         count = 0
         for path in paths:
@@ -635,7 +683,7 @@ class StudioHost(QObject):
         return count
 
     def pause_bulk_batch(self, batch_id: str) -> None:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return
         try:
             tids = self._bulk_store.pause_batch(batch_id) or ()
@@ -650,7 +698,7 @@ class StudioHost(QObject):
             self.toast_requested.emit(f"暂停批次失败：{exc}")
 
     def resume_bulk_batch(self, batch_id: str) -> None:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return
         try:
             tids = self._bulk_store.resume_batch(batch_id) or ()
@@ -665,7 +713,7 @@ class StudioHost(QObject):
             self.toast_requested.emit(f"恢复批次失败：{exc}")
 
     def retry_bulk_batch(self, batch_id: str) -> int:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return 0
         try:
             n = int(self._bulk_store.retry_failed(batch_id) or 0)
@@ -681,7 +729,7 @@ class StudioHost(QObject):
             return 0
 
     def cancel_bulk_batch(self, batch_id: str) -> None:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return
         try:
             if self._bulk_dispatcher is not None:
@@ -696,7 +744,7 @@ class StudioHost(QObject):
             self.toast_requested.emit(f"取消批次失败：{exc}")
 
     def delete_bulk_batch(self, batch_id: str) -> bool:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return False
         try:
             batch = self._bulk_store.get_batch(batch_id)
@@ -736,7 +784,7 @@ class StudioHost(QObject):
         self.status_changed.emit()
 
     def cancel_bulk_batches(self, batch_ids: list[str]) -> int:
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return 0
         cnt = 0
         for bid in list(batch_ids or ()):
@@ -749,7 +797,7 @@ class StudioHost(QObject):
 
     def delete_bulk_batches(self, batch_ids: list[str]) -> tuple[int, int]:
         """Delete finished/canceled batches and cancel active ones. Returns (deleted, canceled_pending)."""
-        if self._bulk_store is None:
+        if self._bulk_store is None and (not self._bulk_db_path().exists() or self._ensure_bulk() is None):
             return 0, 0
         deleted, canceled_pending = 0, 0
         for bid in list(batch_ids or ()):
@@ -768,17 +816,13 @@ class StudioHost(QObject):
         return deleted, canceled_pending
 
     def delete_archive_records(self, keys: list[str]) -> int:
-        from ..task_archive import delete_archive_entries
-
-        n = delete_archive_entries(keys)
+        n = _resolve_lazy_export("delete_archive_entries")(keys)
         if n:
             self.tasks_updated.emit()
         return n
 
     def clear_archive_records(self) -> int:
-        from ..task_archive import clear_archive
-
-        n = clear_archive()
+        n = _resolve_lazy_export("clear_archive")()
         if n:
             self.tasks_updated.emit()
         return n
@@ -795,8 +839,8 @@ class StudioHost(QObject):
             }
         from ...core.share_extract import extract_ed2k_links
 
-        candidates = candidates_from_text(raw, revision=1)
-        analysis = analyse_input(candidates, ())
+        candidates = _resolve_lazy_export("candidates_from_text")(raw, revision=1)
+        analysis = _resolve_lazy_export("analyse_input")(candidates, ())
         platforms = []
         needs_code = False
         has_bt = False
@@ -931,7 +975,7 @@ class StudioHost(QObject):
         norm_lines = norm_for_lines.splitlines()
         work_lines = orig_lines if len(orig_lines) == len(norm_lines) and orig_lines else (norm_lines or [raw])
 
-        candidates = list(candidates_from_text(orig_text, revision=1))
+        candidates = list(_resolve_lazy_export("candidates_from_text")(orig_text, revision=1))
         cand_items: list[tuple[int, str, str, str, str, str]] = []
         if candidates:
             for c in candidates:
@@ -1090,13 +1134,13 @@ class StudioHost(QObject):
                     )
                     if manual_code:
                         if manual_code != existing_q_pwd:
-                            target_url = apply_netdisk_code(target_url, manual_code)
+                            target_url = _resolve_lazy_export("apply_netdisk_code")(target_url, manual_code)
                     else:
                         eff_code = line_code or single_fallback_code
                         if eff_code and not existing_q_pwd:
-                            target_url = apply_netdisk_code(target_url, eff_code)
+                            target_url = _resolve_lazy_export("apply_netdisk_code")(target_url, eff_code)
 
-            key = link_key(target_url)
+            key = _resolve_lazy_export("link_key")(target_url)
             if admissions is None and (key in seen_keys or self.sched.find_active(target_url) is not None):
                 dup += 1
                 existing_st = self.sched.find_active(target_url)
@@ -1851,7 +1895,7 @@ class StudioHost(QObject):
             return
         now = time.time()
         try:
-            userdata.daily(self.library, now, root=str(self.s.out_dir or ""))
+            _resolve_lazy_export("userdata").daily(self.library, now, root=str(self.s.out_dir or ""))
         except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
             _log.debug("执行每日数据巡检失败", exc_info=True)
         if self.s.probe_scope() == "off":
@@ -1915,7 +1959,7 @@ class StudioHost(QObject):
 
     def tasks_delta_path(self) -> Path:
         """Isolated incremental staging file used while ``tasks.json`` is in read-only protection mode."""
-        return tasks_delta_path(tasks_file())
+        return tasks_file().with_name(_TASKS_DELTA_FILE)
 
     def _current_regular_snapshot(self) -> list[dict]:
         return (
@@ -1940,7 +1984,7 @@ class StudioHost(QObject):
         delta_p = self.tasks_delta_path()
         snap = self._current_regular_snapshot()
         try:
-            write_delta_records(delta_p, snap)
+            _resolve_lazy_export("write_delta_records")(delta_p, snap)
         except (OSError, ValueError, TypeError):
             _log.exception("写入只读增量暂存文件失败: %s", delta_p)
         self._notify_readonly_protection()
@@ -1990,12 +2034,13 @@ class StudioHost(QObject):
         if readonly:
             staged = self._current_regular_snapshot()
             if not staged and (delta_p.exists() or durable.bak_path(delta_p).exists()):
-                staged = read_delta_records(delta_p)
+                staged = _resolve_lazy_export("read_delta_records")(delta_p)
         elif delta_p.exists() or durable.bak_path(delta_p).exists():
-            staged = read_delta_records(delta_p)
+            staged = _resolve_lazy_export("read_delta_records")(delta_p)
         else:
             staged = []
-        staged_ids = [tid for d in staged if (tid := record_task_id(d))]
+        rec_id_fn = _resolve_lazy_export("record_task_id") if staged else None
+        staged_ids = [tid for d in staged if rec_id_fn is not None and (tid := rec_id_fn(d))]
         lock_err = str(self._tasks_lock_error or "") if readonly else ""
         arch_err = str(self._archive_error or "")
         save_err = str(self._save_error or "")
@@ -2074,7 +2119,7 @@ class StudioHost(QObject):
 
     def _restore_tasks(self) -> None:
         tf = tasks_file()
-        delta_p = tasks_delta_path(tf)
+        delta_p = tf.with_name(_TASKS_DELTA_FILE)
         has_main = tf.exists() or durable.bak_path(tf).exists()
         has_delta = delta_p.exists() or durable.bak_path(delta_p).exists()
         if not has_main and not has_delta:
@@ -2088,7 +2133,7 @@ class StudioHost(QObject):
                     res.error or ("tasks.json 格式损坏" if res.source == "corrupt" else "tasks.json 被独占锁定")
                 )
                 if has_delta:
-                    prior_delta = read_delta_records(delta_p)
+                    prior_delta = _resolve_lazy_export("read_delta_records")(delta_p)
                     self._restore_states_into_scheduler(self._deserialize_states(prior_delta))
                 self._notify_readonly_protection(corrupt=(res.source == "corrupt"))
                 self._emit_persistence_state()
@@ -2100,9 +2145,10 @@ class StudioHost(QObject):
         self._tasks_readonly = False
         self._tasks_lock_error = ""
 
-        delta_data = read_delta_records(delta_p) if has_delta else []
-        merged_data, _merged_n = merge_base_and_delta(base_data, delta_data)
-        clean_data, reconciled_arch_ids = filter_already_archived(merged_data, archived_task_ids())
+        delta_data = _resolve_lazy_export("read_delta_records")(delta_p) if has_delta else []
+        merged_data, _merged_n = _resolve_lazy_export("merge_base_and_delta")(base_data, delta_data)
+        arch_ids = _resolve_lazy_export("archived_task_ids")() if merged_data else set()
+        clean_data, reconciled_arch_ids = _resolve_lazy_export("filter_already_archived")(merged_data, arch_ids)
 
         self._restore_states_into_scheduler(self._deserialize_states(clean_data))
 
@@ -2110,7 +2156,7 @@ class StudioHost(QObject):
             self._tasks_dirty = True
             self.save_tasks(force=True)
             if not self._save_error and not self._archive_error and has_delta:
-                clear_delta_files(delta_p)
+                _resolve_lazy_export("clear_delta_files")(delta_p)
         self._emit_persistence_state()
 
     def retry_restore_tasks(
@@ -2120,8 +2166,9 @@ class StudioHost(QObject):
         max_wait: float | None = None,
     ) -> QueueRecoveryResult:
         """Retry reading ``tasks.json``, exit read-only protection, and merge isolated delta tasks without duplicates."""
+        qrr_cls = _resolve_lazy_export("QueueRecoveryResult")
         if not self._tasks_readonly:
-            return QueueRecoveryResult(
+            return qrr_cls(
                 ok=True,
                 readonly=False,
                 restored_count=0,
@@ -2131,7 +2178,7 @@ class StudioHost(QObject):
             )
 
         tf = tasks_file()
-        delta_p = tasks_delta_path(tf)
+        delta_p = tf.with_name(_TASKS_DELTA_FILE)
         read_kw: dict = {}
         read_kw["retries"] = 3 if retries is None else max(1, int(retries))
         read_kw["max_wait"] = 0.35 if max_wait is None else max(0.0, float(max_wait))
@@ -2148,7 +2195,7 @@ class StudioHost(QObject):
             self._stage_readonly_delta()
             self._notify_readonly_protection(corrupt=(res.source == "corrupt"))
             self._emit_persistence_state()
-            return QueueRecoveryResult(
+            return qrr_cls(
                 ok=False,
                 readonly=True,
                 total_count=len(self.sched.tasks),
@@ -2157,13 +2204,16 @@ class StudioHost(QObject):
             )
 
         raw_base = [d for d in (res.data if isinstance(res.data, list) else ()) if isinstance(d, dict)]
-        clean_base, _reconciled = filter_already_archived(raw_base, archived_task_ids())
-        disk_delta = read_delta_records(delta_p)
+        arch_ids = _resolve_lazy_export("archived_task_ids")() if raw_base else set()
+        clean_base, _reconciled = _resolve_lazy_export("filter_already_archived")(raw_base, arch_ids)
+        disk_delta = _resolve_lazy_export("read_delta_records")(delta_p)
         live_snap = self._current_regular_snapshot()
-        delta_combined, _ = merge_base_and_delta(disk_delta, live_snap)
-        merged_records, merged_delta_n = merge_base_and_delta(clean_base, delta_combined)
+        merge_fn = _resolve_lazy_export("merge_base_and_delta")
+        rec_id_fn = _resolve_lazy_export("record_task_id")
+        delta_combined, _ = merge_fn(disk_delta, live_snap)
+        merged_records, merged_delta_n = merge_fn(clean_base, delta_combined)
 
-        desired_ids = [tid for d in merged_records if (tid := record_task_id(d))]
+        desired_ids = [tid for d in merged_records if (tid := rec_id_fn(d))]
         desired_set = set(desired_ids)
 
         # Drop any untouched queued duplicate in memory that was folded into an already-active base task.
@@ -2174,7 +2224,7 @@ class StudioHost(QObject):
 
         new_records_to_restore = [
             d for d in merged_records
-            if (tid := record_task_id(d)) and tid not in self.sched.tasks
+            if (tid := rec_id_fn(d)) and tid not in self.sched.tasks
         ]
         new_states = self._deserialize_states(new_records_to_restore)
         restored_n = self._restore_states_into_scheduler(new_states, pause_unfinished=True)
@@ -2195,7 +2245,7 @@ class StudioHost(QObject):
         self._tasks_dirty = True
         self.save_tasks(force=True)
         if not self._save_error and not self._archive_error:
-            clear_delta_files(delta_p)
+            _resolve_lazy_export("clear_delta_files")(delta_p)
 
         self._idle_status_settled = False
         self._emit_tasks_updated_now()
@@ -2203,7 +2253,7 @@ class StudioHost(QObject):
         self.toast_requested.emit(
             f"队列已恢复并合并（历史 {restored_n} 项，本次新增 {merged_delta_n} 项）"
         )
-        return QueueRecoveryResult(
+        return qrr_cls(
             ok=True,
             readonly=False,
             restored_count=restored_n,
@@ -2254,14 +2304,17 @@ class StudioHost(QObject):
 
         snap = self._current_regular_snapshot()
         days, keep_n = self._archive_limits()
-        data, to_archive = archive_split(snap, days=days, keep_n=keep_n, now=now)
+        if snap:
+            data, to_archive = _resolve_lazy_export("archive_split")(snap, days=days, keep_n=keep_n, now=now)
+        else:
+            data, to_archive = [], []
 
         # B15 Phase 1: confirm idempotent archive persistence BEFORE removing entries from tasks.json snapshot.
         archive_failed_msg = ""
         archived_ok = False
         if to_archive:
             try:
-                written = append_archive(to_archive, now=now)
+                written = _resolve_lazy_export("append_archive")(to_archive, now=now)
                 if written != len(to_archive):
                     archive_failed_msg = f"归档追加未完成（预期 {len(to_archive)} 条，实际 {written} 条）"
                 else:
@@ -2307,7 +2360,8 @@ class StudioHost(QObject):
 
         # B15 Phase 2 complete: both archive JSONL and trimmed tasks.json are durable on disk; now evict in memory.
         if archived_ok and to_archive:
-            archived_ids = [tid for d in to_archive if (tid := record_task_id(d))]
+            rec_id_fn = _resolve_lazy_export("record_task_id")
+            archived_ids = [tid for d in to_archive if (tid := rec_id_fn(d))]
             if archived_ids:
                 for tid in archived_ids:
                     self.sched.remove(tid)
