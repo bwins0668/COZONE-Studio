@@ -15,6 +15,7 @@ import inspect
 import logging
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable
 
@@ -43,7 +44,7 @@ from ..qthreads import FnWorker, disconnect_all, release
 from .db_section import DbSectionPage
 from .motion import bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar
-from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine
+from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine, is_qt_valid as _qt_valid
 from .skeleton_views import clear_layout_safely
 from .theme import mono_font, studio_theme
 from .vhub_browser import _ensure_wcag_contrast, redact_log_text
@@ -403,6 +404,7 @@ class DbP5AccountDialog(QDialog):
         self._worker: FnWorker | None = None
         self._req_seq: int = 0
         self._farm_worker: FnWorker | None = None
+        self._farm_stop_ev: threading.Event | None = None
         self._farm_seq: int = 0
         self._farm_running: bool = False
         self._shut: bool = False
@@ -916,6 +918,10 @@ class DbP5AccountDialog(QDialog):
         self.oauth_edit.setEnabled(not running)
 
     def _cancel_farm_worker(self) -> None:
+        ev = self._farm_stop_ev
+        self._farm_stop_ev = None
+        if ev is not None:
+            ev.set()
         wk = self._farm_worker
         self._farm_worker = None
         self._farm_running = False
@@ -931,16 +937,19 @@ class DbP5AccountDialog(QDialog):
         client = self._client
         self._farm_seq += 1
         seq = self._farm_seq
+        cancel_ev = threading.Event()
+        self._farm_stop_ev = cancel_ev
 
         def _work(stop: Callable[[], bool]) -> Any:
             from ...core.vhub_p5_farm import farm_coins
 
             def _progress(i: int, total: int, ok: int, est: int) -> None:
-                self.farm_progress.emit(int(i), int(total), int(ok), int(est))
+                if not self._shut and _qt_valid(self):
+                    self.farm_progress.emit(int(i), int(total), int(ok), int(est))
 
-            return farm_coins(client, times, progress=_progress, stop=stop)
+            return farm_coins(client, times, progress=_progress, stop=lambda: stop() or cancel_ev.is_set())
 
-        worker = FnWorker(_work, abandon=False)
+        worker = FnWorker(_work, abandon=True)
         self._farm_worker = worker
         QObject.connect(
             worker,
@@ -957,7 +966,9 @@ class DbP5AccountDialog(QDialog):
         wk = self._farm_worker
         if wk is None:
             return
-        wk.cancel()
+        ev = self._farm_stop_ev
+        if ev is not None:
+            ev.set()
         self.farm_stop_btn.setEnabled(False)
         self._set_farm_status("正在停止，等待当前请求返回…")
 
@@ -986,6 +997,7 @@ class DbP5AccountDialog(QDialog):
     def _on_farm_done(self, worker: FnWorker, seq: int, res: Any, err: Any) -> None:
         if self._farm_worker is worker:
             self._farm_worker = None
+            self._farm_stop_ev = None
         disconnect_all(worker.done)
         release(worker)
         was_running = self._farm_running

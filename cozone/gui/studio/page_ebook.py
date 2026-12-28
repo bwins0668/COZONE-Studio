@@ -14,7 +14,7 @@ import unicodedata
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, SIGNAL, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -45,10 +45,6 @@ from PySide6.QtWidgets import (
 from ...core import settings as _settings
 from ...core.ebook_ast import BookDocument, BookMetadata, ChapterNode, normalize_category_key
 from ...core.ebook_hub import EbookHubService, _fold_tc_to_sc, match_chapter_index
-from ...core.ebook_legado_engine import (
-    is_invalid_chapter_content,
-    is_trial_or_truncated_text,
-)
 from ...core.ebook_store import (
     EbookStore,
     detach_live_ebook_stores_for_path,
@@ -89,10 +85,12 @@ SUPPORTED_EBOOK_EXTS: frozenset[str] = frozenset(
     {".epub", ".pdf", ".txt", ".mobi", ".azw3", ".fb2", ".md", ".markdown", ".html", ".htm"}
 )
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "EbookExportDialog": (".ebook_export_dialog", "EbookExportDialog"),
     "import_local_ebooks": ("...core.ebook_importer", "import_local_ebooks"),
     "download_whole_file_book": ("...core.ebook_stream_reader", "download_whole_file_book"),
+    "is_invalid_chapter_content": ("...core.ebook_legado_engine", "is_invalid_chapter_content"),
+    "is_trial_or_truncated_text": ("...core.ebook_legado_engine", "is_trial_or_truncated_text"),
 }
 
 
@@ -102,13 +100,17 @@ def _resolve_lazy_export(name: str) -> Any:
         return g[name]
     mod_name, attr_name = _LAZY_EXPORTS[name]
     mod = importlib.import_module(mod_name, __package__)
-    return getattr(mod, attr_name)
+    return getattr(mod, attr_name) if attr_name else mod
 
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_EXPORTS:
         return _resolve_lazy_export(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 _log = logging.getLogger("cozone.page_ebook")
 BOOK_OPEN_WATCHDOG_MS = 9500
@@ -451,6 +453,18 @@ class _AlternativeSourceDialog(QDialog):
             self._chosen = dict(self._alternatives[row])
             self.source_chosen.emit(dict(self._chosen))
             self.accept()
+
+    def done(self, result: int) -> None:
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        super().closeEvent(event)
 
 
 def _sources_table_selection_hex() -> str:
@@ -1192,6 +1206,13 @@ class EbookHubPage(QWidget):
             reflow._chapter_watchdog_timer.timeout.connect(self._on_reflow_chapter_stalled)
         if hasattr(reflow, "retry_open_requested"):
             reflow.retry_open_requested.connect(self._on_reflow_retry_open_requested)
+        if hasattr(reflow, "page_turn_style_changed"):
+            reflow.page_turn_style_changed.connect(self._on_reflow_turn_style_changed)
+
+    def _on_reflow_turn_style_changed(self, style: str) -> None:
+        pv = self.__dict__.get("pdf_view")
+        if pv is not None and is_qt_valid(pv) and hasattr(pv, "set_page_turn_style"):
+            pv.set_page_turn_style(style, persist=False)
 
     def _wire_pdf_signals(self, pdf) -> None:
         pdf.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
@@ -1240,12 +1261,34 @@ class EbookHubPage(QWidget):
         try:
             if not is_qt_valid(dlg):
                 return
+            unbind = getattr(dlg, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
+            shutdown_fn = getattr(dlg, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
             if hide_first:
                 dlg.hide()
                 dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
             dlg.close()
+            dlg.deleteLater()
         except (RuntimeError, AttributeError) as exc:
             _log.debug("关闭电子书弹窗跳过 (%s): %s", label or "dialog", exc)
+
+    def _retire_modal_dialog(self, attr_name: str, dlg: Any) -> None:
+        if is_qt_valid(self) and getattr(self, attr_name, None) is dlg:
+            setattr(self, attr_name, None)
+        if dlg is not None and is_qt_valid(dlg):
+            unbind = getattr(dlg, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
+            shutdown_fn = getattr(dlg, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                except (RuntimeError, OSError, ValueError, AttributeError) as exc:
+                    _log.debug("释放弹窗资源跳过 (%s): %s", attr_name, exc)
+            dlg.deleteLater()
 
     def _sync_discover_sources(self) -> None:
         refresh_fn = getattr(self.discover_sec, "refresh_sources", None)
@@ -1544,7 +1587,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_parse_job, parent=None, abandon=True))
         self._open_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda doc, err, g=gen, w=worker: self._on_local_doc_loaded(g, w, bid, title, init_ch, doc, err),
             Qt.QueuedConnection,
         )
@@ -1560,10 +1606,13 @@ class EbookHubPage(QWidget):
         doc: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
-        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
+        if self._shutting_down or gen != self._open_gen:
             return
         self.reflow_view.loading_banner.hide()
         if error is not None or doc is None:
@@ -1756,7 +1805,10 @@ class EbookHubPage(QWidget):
 
             worker = self._register_worker(FnWorker(_direct_job, parent=None, abandon=True))
             self._open_worker = worker
-            worker.done.connect(
+            QObject.connect(
+                worker,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
                 lambda res, err, g=gen, w=worker: self._on_direct_book_opened(
                     g, w, title, initial_chapter, res, err, start_download=start_download
                 ),
@@ -1784,7 +1836,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_legado_job, parent=None, abandon=True))
         self._open_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, w=worker: self._on_online_session_opened(
                 g,
                 w,
@@ -1811,19 +1866,24 @@ class EbookHubPage(QWidget):
         *,
         start_download: bool = False,
     ) -> None:
-        if self._open_watchdog_gen == gen:
-            self._stop_open_watchdog()
-        if self._open_worker is worker:
-            self._open_worker = None
-        self._retire_worker(worker, cancel=False)
-
+        release(worker)
         is_fallback_stream = (
             error is None
             and isinstance(result, tuple)
             and len(result) == 3
             and result[0] == "__fallback_stream__"
         )
-        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
+        if not is_qt_valid(self):
+            if is_fallback_stream:
+                EbookHubPage._safe_close_session(result[1], context="stale_direct_fallback")
+            return
+        if self._open_watchdog_gen == gen:
+            self._stop_open_watchdog()
+        if self._open_worker is worker:
+            self._open_worker = None
+        self._retire_worker(worker, cancel=False)
+
+        if self._shutting_down or gen != self._open_gen:
             if is_fallback_stream:
                 self._safe_close_session(result[1], context="stale_direct_fallback")
             return
@@ -1890,16 +1950,19 @@ class EbookHubPage(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
+        fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
+        if not is_qt_valid(self):
+            EbookHubPage._safe_close_session(sess, context="stale_online_open")
+            return
         if self._open_watchdog_gen == gen:
             self._stop_open_watchdog()
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
 
-        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
-        fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
-
-        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
+        if self._shutting_down or gen != self._open_gen:
             self._safe_close_session(sess, context="stale_online_open")
             return
 
@@ -1951,7 +2014,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_import_job, parent=None, abandon=True))
         self._import_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda ids, err, w=worker: self._on_paths_imported_and_open(w, ids, err, open_after=True),
             Qt.QueuedConnection,
         )
@@ -1966,10 +2032,13 @@ class EbookHubPage(QWidget):
         open_after: bool = True,
         export_after: bool = False,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if self._import_worker is worker:
             self._import_worker = None
         self._retire_worker(worker, cancel=False)
-        if not is_qt_valid(self) or self._shutting_down:
+        if self._shutting_down:
             return
         if error is not None:
             self._flash_toast(f"导入本地电子书失败：{error}", level="err")
@@ -2208,7 +2277,10 @@ class EbookHubPage(QWidget):
 
         worker = FnWorker(_cache_job, parent=None, abandon=True)
         self._track_bg_worker(worker)
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda bid, err, k=cache_key, t=title, w=worker: self._on_background_cache_done(k, t, w, bid, err),
             Qt.QueuedConnection,
         )
@@ -2271,12 +2343,26 @@ class EbookHubPage(QWidget):
         if cw is None or getattr(cw, "_og_hub_watched", False):
             return
         cw._og_hub_watched = True
-        cw.done.connect(
-            lambda res, err, bid=book_id, t=title: self._on_reflow_internal_cache_finished(bid, t, res, err),
+        QObject.connect(
+            cw,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, bid=book_id, t=title, w=cw: self._on_reflow_internal_cache_finished(
+                bid, t, res, err, worker=w
+            ),
             Qt.QueuedConnection,
         )
 
-    def _on_reflow_internal_cache_finished(self, book_id: str, title: str, result: Any, error: Any) -> None:
+    def _on_reflow_internal_cache_finished(
+        self,
+        book_id: str,
+        title: str,
+        result: Any,
+        error: Any,
+        *,
+        worker: FnWorker | None = None,
+    ) -> None:
+        release(worker)
         if not is_qt_valid(self) or self._shutting_down:
             return
         if error is not None:
@@ -2296,9 +2382,12 @@ class EbookHubPage(QWidget):
         book_id: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         self._caching_keys.discard(cache_key)
         self._release_bg_worker(worker)
-        if not is_qt_valid(self) or self._shutting_down:
+        if self._shutting_down:
             return
         if error is not None:
             self._flash_toast(f"离线缓存《{title}》失败：{error}", level="err")
@@ -2338,6 +2427,10 @@ class EbookHubPage(QWidget):
         audit_ebook_horizontal_sliders(dlg)
         dlg.export_completed.connect(self._on_export_dialog_completed)
         self._last_export_dialog = dlg
+        if hasattr(dlg, "finished"):
+            dlg.finished.connect(
+                lambda _res=0, d=dlg: self._retire_modal_dialog("_last_export_dialog", d)
+            )
         dlg.open()
         return dlg
 
@@ -2450,7 +2543,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_job, parent=None, abandon=True))
         self._import_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda ids, err, w=worker: self._on_paths_imported_and_open(
                 w, ids, err, open_after=False, export_after=True
             ),
@@ -2484,10 +2580,12 @@ class EbookHubPage(QWidget):
             return True, ""
         body_text = str(getattr(ch_node, "content_text", "") or "")
         body_html = str(getattr(ch_node, "content_html", "") or "")
-        invalid, reason = is_invalid_chapter_content(body_text, body_html)
+        invalid_fn = _resolve_lazy_export("is_invalid_chapter_content")
+        invalid, reason = invalid_fn(body_text, body_html)
         if invalid:
             return False, reason
-        if is_trial_or_truncated_text(body_text):
+        trial_fn = _resolve_lazy_export("is_trial_or_truncated_text")
+        if trial_fn(body_text):
             return False, "当前章节存在乱码或试读截断"
         return True, ""
 
@@ -2699,7 +2797,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_find_job, parent=None, abandon=True))
         self._switch_src_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda alts, err, g=gen, w=worker: self._on_alternative_sources_found(
                 g,
                 w,
@@ -2729,10 +2830,13 @@ class EbookHubPage(QWidget):
         *,
         auto_apply: bool = False,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if self._switch_src_worker is worker:
             self._switch_src_worker = None
         self._retire_worker(worker, cancel=False)
-        if not is_qt_valid(self) or self._shutting_down or gen != self._switch_src_gen:
+        if self._shutting_down or gen != self._switch_src_gen:
             return
         self.reflow_view.loading_banner.hide()
 
@@ -2774,6 +2878,10 @@ class EbookHubPage(QWidget):
             )
         )
         self._last_source_dialog = dlg
+        if hasattr(dlg, "finished"):
+            dlg.finished.connect(
+                lambda _res=0, d=dlg: self._retire_modal_dialog("_last_source_dialog", d)
+            )
         dlg.open()
 
     def apply_alternative_source(
@@ -2822,7 +2930,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_switch_job, parent=None, abandon=True))
         self._open_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, w=worker: self._on_alternative_source_applied(
                 g, w, merged_item, title, src_name, res, err
             ),
@@ -2844,16 +2955,19 @@ class EbookHubPage(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
+        resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
+        if not is_qt_valid(self):
+            EbookHubPage._safe_close_session(sess, context="stale_switch_source")
+            return
         if self._open_watchdog_gen == gen:
             self._stop_open_watchdog()
         if self._open_worker is worker:
             self._open_worker = None
         self._retire_worker(worker, cancel=False)
 
-        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
-        resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
-
-        if not is_qt_valid(self) or self._shutting_down or gen != self._open_gen:
+        if self._shutting_down or gen != self._open_gen:
             self._safe_close_session(sess, context="stale_switch_source")
             return
 
@@ -3333,7 +3447,10 @@ class EbookHubPage(QWidget):
 
         worker = self._register_worker(FnWorker(_probe_job, parent=None, abandon=True))
         self._probe_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda reports, err, g=gen, w=worker: self._on_sources_probed(g, w, reports, err),
             Qt.QueuedConnection,
         )
@@ -3346,10 +3463,13 @@ class EbookHubPage(QWidget):
         reports: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if self._probe_worker is worker:
             self._probe_worker = None
         self._retire_worker(worker, cancel=False)
-        if not is_qt_valid(self) or self._shutting_down or gen != self._probe_gen:
+        if self._shutting_down or gen != self._probe_gen:
             return
 
         self.btn_probe_sources.setEnabled(True)

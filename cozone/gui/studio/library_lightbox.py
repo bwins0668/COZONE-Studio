@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 
 from ...core.library import author_label
 from ..library_presentation import _fmt_date, _label_platform, src_label, tag_list, type_badge
-from ..task_model import fmt_bytes
+from .qt_utils import fmt_bytes
 from .motion import _CrossfadeVeil, animate_property, motion_enabled
 from .qt_utils import safe_disconnect
 from .theme import ensure_wcag_contrast, mono_font, studio_theme

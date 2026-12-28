@@ -708,6 +708,14 @@ def test_release_gate_v110_prepare_docs_delivery_and_strict_zip_rejection(tmp_pa
 
 
 def test_v110_external_test_doc_zero_forbidden_words_and_feature_coverage() -> None:
+    import cozone
+
+    assert cozone.__version__ == "1.10.0"
+    slug = cozone.__version__.replace(".", "")
+    assert slug == "1100"
+    assert "v110-external-test.md" not in release_gate.external_test_doc_candidates("1.10.0")
+    assert release_gate.resolve_external_test_doc(REPO_ROOT, "1.10.0") == REPO_ROOT / "docs" / "v1100-external-test.md"
+
     doc_path = release_gate.resolve_external_test_doc(REPO_ROOT, "1.1.0")
     assert doc_path == REPO_ROOT / "docs" / "v110-external-test.md"
     text = doc_path.read_text(encoding="utf-8")

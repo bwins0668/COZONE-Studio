@@ -1,6 +1,6 @@
-# COZONE v1.9.0（Windows x64）
+# COZONE v1.10.0（Windows x64）
 
-当前版本：**v1.9.0**。
+当前版本：**v1.10.0**。
 
 COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简无损音乐下载、公开网络内容采集与电子书阅读管理应用（仅面向 Windows x64 构建与发行，永不构建 macOS 产物）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -23,11 +23,11 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.9.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0`、LZMA2 Ultra64 联合固实压缩（含 GPL 源码伴侣固实去重）、21 项非运行时标准库/POSIX 裁剪与 `[InstallDelete]` 升级残留清理，将安装包收紧至 `<365 MB`（`~332 MB`），配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.10.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0`、LZMA2 Ultra64 联合固实压缩（含 GPL 源码伴侣固实去重）、21 项非运行时标准库/POSIX 裁剪与 `[InstallDelete]` 升级残留清理，将安装包收紧至 `<365 MB`（`~332 MB`），配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.9.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v190-external-test.md](docs/v190-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.10.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v1100-external-test.md](docs/v1100-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
   - `Ctrl+1..6`（macOS `⌘1..6`）：切换当前活动工作台内子导航；`Ctrl+7`（`⌘7`）进入控制中心
@@ -47,6 +47,15 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 ---
 
 ## 历史版本记录
+
+### v1.10.0
+
+- **零功能膨胀冷启动重依赖剥离、240Hz 悬浮时间码几何去重与双位次版本门禁精准消歧**：本版本严格遵循「零新增功能膨胀」原则（零新增冗余按钮、菜单或特性），进一步削减冷启动模块导入与空闲磁盘建库开销、消除高刷新率下播放器进度气泡的 `SetWindowPos` 几何抖动，并彻底打通双位次版本号（`1.10.0` / `v1100`）发行校验闭环，安装包继续保持 `<365 MB`（`~332 MB`）轻量水准。
+- **冷启动 `-140ms` 惰性加载与无队列零建库**：
+  - 将 `StudioWindow` 更新排空钩子推迟至首屏渲染后异步挂载（免除启动期同步导入 `app_updater`），将关键词订阅角标在无配置文件时收敛至 `O(1)` 快速短路，将影院海报线程池改为首次请求按需创建，并将 `cinema_metadata`、`keyword_watch` 与 `StudioHost` 的批量队列、任务归档、输入解析及用户快照依赖全面迁入 `_LAZY_EXPORTS` 按需解析；无 `bulk_queue.sqlite3` 时推迟至首次批量操作再建库启动。
+- **播放器 240Hz 进度气泡几何去重与 `v1.10.0` 语义版本门禁加固**：
+  - 为 `_FloatingScrubPopup` 引入尺寸与全局坐标缓存（换肤、字号变更与隐藏时自动失效），仅在尺寸或坐标实际变化时调用 `setFixedSize` / `move`，彻底消除 240Hz 鼠标滑动下的冗余窗口重排。
+  - 修复 `release_gate.py` 与 `deliver.ps1` 在双位次版本号下的外测文档候选消歧（优先匹配 `docs/v1100-external-test.md`，杜绝与历史 `v1.1.0` 的 `v110-external-test.md` 碰撞），并新增旧版残留字样拦截与语义版本元组比较回归门禁。
 
 ### v1.9.0
 

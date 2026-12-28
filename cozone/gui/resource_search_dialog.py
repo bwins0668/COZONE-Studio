@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from html import escape
+import importlib
 import time
+from typing import Any
 
 from PySide6.QtCore import QItemSelectionModel, QSize, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -28,7 +30,27 @@ from .resource_catalog_sync import (
     save_resource_catalog_state as save_resource_catalog_state,
 )
 from .resource_search_model import KEY_ROLE, ResourceSearchModel, format_size
-from .resource_sources_dialog import ResourceSourcesDialog, ResourceSourcesModel
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "ResourceSourcesDialog": (".resource_sources_dialog", "ResourceSourcesDialog"),
+    "ResourceSourcesModel": (".resource_sources_dialog", "ResourceSourcesModel"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name) if attr_name else mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 _STATE_LABELS = {"idle": "尚未搜索", "searching": "正在搜索", "resolving": "正在读取详情磁力", "paused": "已暂停",
     "fault": "清理未确认，已停止",
@@ -57,7 +79,18 @@ class ResourceSearchWidget(ResourceCatalogSyncMixin, QWidget):
     download_requested = Signal(object, int)  # (tuple[ResourceHit, ...], cap KiB/s) for the main-window bridge
     external_open_selected = Signal(object)  # one ResourceHit for the OS default external BT client
 
-    def __init__(self, parent=None, *, store=None, controller=None, embedded_in_discover=False):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        store=None,
+        controller=None,
+        embedded_in_discover=False,
+        preloaded_catalog=None,
+        preloaded_sources=None,
+        preloaded_provenance=None,
+        preloaded_omitted=(),
+    ):
         super().__init__(parent)
         self._embedded = bool(embedded_in_discover)
         self.setObjectName("resourceSearchWidget")
@@ -96,11 +129,14 @@ class ResourceSearchWidget(ResourceCatalogSyncMixin, QWidget):
         self._child_dialogs = []
         self._connections = []
         errors = []
-        try:
-            from ..core.resource_rules import load_builtin_catalog
-            self._catalog = load_builtin_catalog()
-        except (ImportError, OSError, ValueError) as exc:
-            errors.append(f"内置 catalog 未就绪：{exc}")
+        if preloaded_catalog is not None:
+            self._catalog = preloaded_catalog
+        else:
+            try:
+                from ..core.resource_rules import load_builtin_catalog
+                self._catalog = load_builtin_catalog()
+            except (ImportError, OSError, ValueError) as exc:
+                errors.append(f"内置 catalog 未就绪：{exc}")
         if self._store is None:
             try:
                 from ..core.resource_store import ResourceStore
@@ -110,8 +146,13 @@ class ResourceSearchWidget(ResourceCatalogSyncMixin, QWidget):
         sources = self._catalog.sources
         if self._store is not None:
             try:
-                saved, self._source_provenance = resource_catalog_state(self._store)
-                sources, omitted = reconcile_resource_sources(sources, saved, self._source_provenance)
+                if preloaded_sources is not None:
+                    sources = tuple(preloaded_sources)
+                    self._source_provenance = preloaded_provenance
+                    omitted = tuple(preloaded_omitted or ())
+                else:
+                    saved, self._source_provenance = resource_catalog_state(self._store)
+                    sources, omitted = reconcile_resource_sources(sources, saved, self._source_provenance)
                 if self._source_provenance is not None:
                     # Do not label persisted public rules with the bundled
                     # snapshot's URLs or hashes, which may describe older rules.
@@ -217,7 +258,7 @@ class ResourceSearchWidget(ResourceCatalogSyncMixin, QWidget):
         self.catalog_label = _label(f"资源库状态（{len(sources)}）", self)
         self.catalog_label.setToolTip("动态源使用隔离浏览器")
         source_layout.addWidget(self.catalog_label)
-        self.source_model = ResourceSourcesModel(sources, self)
+        self.source_model = __getattr__("ResourceSourcesModel")(sources, self)
         self.source_table = QTableView(self)
         self.source_table.setAccessibleName("各资源库搜索状态与错误")
         self.source_table.setModel(self.source_model)
@@ -1251,7 +1292,7 @@ class ResourceSearchWidget(ResourceCatalogSyncMixin, QWidget):
         if self.property("resourceSourcesOmitted"):
             self._message("目录超出显示上限，整理后可保存。原自定义源已保留。")
             return
-        dialog = ResourceSourcesDialog(self.source_model.sources, self,
+        dialog = __getattr__("ResourceSourcesDialog")(self.source_model.sources, self,
             metadata=self._catalog.metadata, states=self._source_states)
         try:
             if dialog.exec() != QDialog.Accepted or self._closed:

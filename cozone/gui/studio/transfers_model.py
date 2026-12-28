@@ -23,7 +23,7 @@ from ...core.task_state import (
     is_expired_direct_link_task,
     validate_rebind_source_url,
 )
-from ..task_model import fmt_bytes
+from .qt_utils import fmt_bytes
 from .motion import AnimatedProgressTracker, motion_enabled
 from .theme import ensure_wcag_contrast, mono_font, platform_accent, studio_theme
 from .widgets import paint_checkbox_indicator

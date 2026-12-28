@@ -152,12 +152,20 @@ if (-not $manifestMatch) {
 }
 
 $vParts = $Version.Split('.')
-$docCandidates = @(
-    ("docs\v{0}.{1}.{2}-external-test.md" -f $vParts[0], $vParts[1], $vParts[2]),
-    ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], ($(if ([int]$vParts[0] -eq 0) { $vParts[1].PadLeft(2, '0') } else { $vParts[1] })), $vParts[2]),
-    ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], $vParts[1].PadLeft(2, '0'), $vParts[2].PadLeft(2, '0'))
-)
-if ([int]$vParts[2] -eq 0) {
+if ([int]$vParts[0] -ge 1) {
+    $docCandidates = @(
+        ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], $vParts[1], $vParts[2]),
+        ("docs\v{0}.{1}.{2}-external-test.md" -f $vParts[0], $vParts[1], $vParts[2]),
+        ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], $vParts[1].PadLeft(2, '0'), $vParts[2].PadLeft(2, '0'))
+    )
+} else {
+    $docCandidates = @(
+        ("docs\v{0}.{1}.{2}-external-test.md" -f $vParts[0], $vParts[1], $vParts[2]),
+        ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], $vParts[1].PadLeft(2, '0'), $vParts[2]),
+        ("docs\v{0}{1}{2}-external-test.md" -f $vParts[0], $vParts[1].PadLeft(2, '0'), $vParts[2].PadLeft(2, '0'))
+    )
+}
+if ([int]$vParts[0] -eq 0 -and [int]$vParts[2] -eq 0) {
     $docCandidates += ("docs\v{0}{1}-external-test.md" -f $vParts[0], $vParts[1].PadLeft(2, '0'))
 }
 $testDoc = $docCandidates | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
@@ -167,6 +175,11 @@ if (-not $testDoc) {
 }
 if (-not $testDoc) {
     throw "versioned external test instructions missing for v$Version (checked: $($docCandidates -join ', '))"
+}
+$testDocContent = [System.IO.File]::ReadAllText($testDoc, [System.Text.Encoding]::UTF8)
+$exactVerPattern = '(?<!\d)(?<!\d\.)v' + [regex]::Escape($Version) + '(?!(?:\.\d|\d))'
+if ($testDocContent -notmatch $exactVerPattern) {
+    throw "external test instructions version mismatch in ${testDoc}: expected v$Version"
 }
 
 if (-not (Test-Path -LiteralPath $desk -PathType Container)) { New-Item -ItemType Directory -Force -Path $desk | Out-Null }

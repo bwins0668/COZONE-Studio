@@ -439,12 +439,19 @@ def external_test_doc_candidates(version: str) -> list[str]:
     """Return candidate filenames in ``docs/`` for ``version`` (most specific first)."""
     ver = validate_version_str(version)
     major, minor, patch = ver.split(".")
-    cands = [
-        f"v{major}.{minor}.{patch}-external-test.md",
-        f"v{major}{minor.zfill(2) if int(major) == 0 else minor}{patch}-external-test.md",
-        f"v{major}{minor.zfill(2)}{patch.zfill(2)}-external-test.md",
-    ]
-    if int(patch) == 0:
+    if int(major) >= 1:
+        cands = [
+            f"v{major}{minor}{patch}-external-test.md",
+            f"v{major}.{minor}.{patch}-external-test.md",
+            f"v{major}{minor.zfill(2)}{patch.zfill(2)}-external-test.md",
+        ]
+    else:
+        cands = [
+            f"v{major}.{minor}.{patch}-external-test.md",
+            f"v{major}{minor.zfill(2)}{patch}-external-test.md",
+            f"v{major}{minor.zfill(2)}{patch.zfill(2)}-external-test.md",
+        ]
+    if int(major) == 0 and int(patch) == 0:
         cands.append(f"v{major}{minor.zfill(2)}-external-test.md")
     out: list[str] = []
     for c in cands:
@@ -456,11 +463,13 @@ def external_test_doc_candidates(version: str) -> list[str]:
 def resolve_external_test_doc(repo_root: Path, version: str) -> Path:
     ver = validate_version_str(version)
     docs_dir = repo_root / "docs"
+    exact_v_re = re.compile(rf"(?<!\d)(?<!\d\.)v{re.escape(ver)}(?!(?:\.\d|\d))")
+    exact_num_re = re.compile(rf"(?<!\d)(?<!\d\.){re.escape(ver)}(?!(?:\.\d|\d))")
     for name in external_test_doc_candidates(ver):
         cand = docs_dir / name
         if cand.is_file():
             txt = cand.read_text(encoding="utf-8")
-            if f"v{ver}" not in txt or ver not in txt:
+            if not exact_v_re.search(txt) or not exact_num_re.search(txt):
                 raise ReleaseGateError(
                     f"外测说明文档版本不匹配: {cand} 未包含完整版本号 {ver}"
                 )
@@ -674,6 +683,11 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
         ):
             if prev_140 in text:
                 raise ReleaseGateError(f"外测说明仍残留旧版 1.4.0 检查要求: {prev_140}")
+    if _version_tuple(ver) >= (1, 10, 0):
+        if "1.9.0" in text:
+            raise ReleaseGateError("外测说明仍残留旧版 1.9.0 检查要求: 1.9.0")
+        if "v190" in text.lower():
+            raise ReleaseGateError("外测说明仍残留旧版 v190 标识: v190")
     for kw, desc in (
         ("电子书", "电子书第五工作台"),
         ("Ctrl+Shift+1 / 2 / 3 / 4 / 5", "五工作台快捷键"),

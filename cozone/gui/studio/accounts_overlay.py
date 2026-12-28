@@ -34,10 +34,10 @@ from ...core.settings import LOGIN_PLATFORMS, CookieChoice
 from ..login_dialog import LoginBrowser, confirm_logout, is_logged_in, logout, webengine_available
 from ..qthreads import FnWorker, disconnect_all, release
 from .search_history_bar import (
-    _contrast_ratio,
+    _contrast_ratio,  # noqa: F401 - re-exported alias
     _ensure_min_contrast,
     _rel_luminance,
-    _wcag_contrast,
+    _wcag_contrast,  # noqa: F401 - re-exported alias
 )
 from .theme import apply_windows_titlebar, studio_theme
 from .widgets import (
@@ -958,12 +958,13 @@ class AccountsDialog(QDialog):
         def _work(_stop):
             return CK.check_login(p, settings_copy, "")
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._check_workers.append(w)
 
         def _done(res, err):
             if w in self._check_workers:
                 self._check_workers.remove(w)
+            disconnect_all(w.done)
             release(w)
             if self._closed:
                 return

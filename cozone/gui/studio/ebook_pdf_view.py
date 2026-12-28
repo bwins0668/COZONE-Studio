@@ -1,7 +1,7 @@
 """原生 PDFium 矢量精读 + 暗夜护眼反色 + 流式纯文本重排双视图阅读器（方案 09）。"""
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 import errno
 import os
@@ -12,14 +12,17 @@ import time
 from PySide6.QtCore import (
     QBuffer,
     QByteArray,
+    QEvent,
     QIODevice,
     QMetaMethod,
     QModelIndex,
+    QObject,
     QPoint,
     QRectF,
     QSize,
     Qt,
     QTimer,
+    SIGNAL,
     Signal,
 )
 from PySide6.QtGui import (
@@ -952,10 +955,12 @@ class EbookPdfView(QWidget):
         self._search_scan_timer.timeout.connect(self._run_search_scan_slice)
 
         self._thumb_rendered: set[int] = set()
-        self._thumb_queue: list[int] = []
+        self._thumb_queue: deque[int] = deque()
+        self._last_thumb_top_idx: int = -1
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setInterval(12)
         self._thumb_timer.timeout.connect(self._render_next_thumbnail_batch)
+        self._cached_turn_style: tuple[int, str] | None = None
 
         self._render_gen: int = 0
         self._loading_active: bool = False
@@ -972,6 +977,17 @@ class EbookPdfView(QWidget):
         self._neighbor_prefetch_timer.timeout.connect(self._run_next_neighbor_prefetch_step)
 
         self._export_worker: FnWorker | None = None
+        self._live_workers: set[FnWorker] = set()
+        live_workers_ref = self._live_workers
+
+        def _cleanup_workers_on_destroy(*_args, _workers=live_workers_ref) -> None:
+            for w in list(_workers):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _workers.clear()
+
+        self.destroyed.connect(_cleanup_workers_on_destroy)
         self._last_export_error: str = ""
         self._last_flush_ts: float = time.monotonic()
         self._syncing_ui: bool = False
@@ -1230,6 +1246,7 @@ class EbookPdfView(QWidget):
         self.dock_stack.addWidget(outline_wrap)
 
         dk_lay.addWidget(self.dock_stack, 1)
+        self.left_dock.installEventFilter(self)
         body_row.addWidget(self.left_dock, 0)
 
         # Center Split Panes: Center-Left Vector PDF Canvas + Center-Right Streamed Plain-Text Reflow Companion
@@ -1796,6 +1813,7 @@ class EbookPdfView(QWidget):
         except OSError:
             self._file_size = 0
         self._store = store
+        self._refresh_cached_page_turn_style()
         self._book_id = str(book_id or "").strip()
         self._book_title = str(title or p.stem or "PDF 文档").strip()
         self.title_lbl.setText(self._book_title)
@@ -1873,18 +1891,48 @@ class EbookPdfView(QWidget):
         return True
 
     # ------------------------------------------------------------------ Thumbnails & Bookmarks Outline
+    def _is_thumbs_visible(self) -> bool:
+        return (
+            hasattr(self, "left_dock")
+            and not self.left_dock.isHidden()
+            and hasattr(self, "dock_stack")
+            and self.dock_stack.currentIndex() == 0
+        )
+
+    def _sync_thumb_timer_state(self, *, prioritize: bool = False) -> None:
+        if not self._is_thumbs_visible():
+            if self._thumb_timer.isActive():
+                self._thumb_timer.stop()
+            return
+        if prioritize:
+            self._prioritize_visible_thumbnails(force=True)
+        elif self._thumb_queue and not self._thumb_timer.isActive():
+            self._thumb_timer.start()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is getattr(self, "left_dock", None) and event is not None:
+            et = event.type()
+            if et in (QEvent.Type.Hide, QEvent.Type.HideToParent):
+                if self.left_dock.isHidden() and self._thumb_timer.isActive():
+                    self._thumb_timer.stop()
+            elif et in (QEvent.Type.Show, QEvent.Type.ShowToParent):
+                if not self.left_dock.isHidden():
+                    self._sync_thumb_timer_state(prioritize=True)
+        return super().eventFilter(watched, event)
+
     def _on_dock_toggled(self, checked: bool) -> None:
         self.left_dock.setVisible(bool(checked))
+        self._sync_thumb_timer_state(prioritize=bool(checked))
 
     def _on_dock_tab_changed(self, key: str) -> None:
         self.dock_stack.setCurrentIndex(0 if key == "thumbs" else 1)
-        if key == "thumbs":
-            self._prioritize_visible_thumbnails()
+        self._sync_thumb_timer_state(prioritize=(key == "thumbs"))
 
     def _init_thumbnail_placeholders(self) -> None:
         self._thumb_timer.stop()
         self._thumb_rendered.clear()
         self._thumb_queue.clear()
+        self._last_thumb_top_idx = -1
         self.thumb_list.clear()
 
         pm = QPixmap(84, 116)
@@ -1898,34 +1946,56 @@ class EbookPdfView(QWidget):
             self.thumb_list.addItem(item)
         self._syncing_ui = False
 
-        self._thumb_queue = list(range(self._page_count))
-        if self._thumb_queue:
+        self._thumb_queue = deque(range(self._page_count))
+        if self._thumb_queue and self._is_thumbs_visible():
             self._thumb_timer.start()
 
-    def _prioritize_visible_thumbnails(self) -> None:
+    def _prioritize_visible_thumbnails(self, *, force: bool = False) -> None:
         if self._page_count <= 0:
+            return
+        if not self._is_thumbs_visible():
+            if self._thumb_timer.isActive():
+                self._thumb_timer.stop()
+            return
+        if len(self._thumb_rendered) >= self._page_count:
+            self._thumb_queue.clear()
+            if self._thumb_timer.isActive():
+                self._thumb_timer.stop()
             return
         top_idx = self.thumb_list.indexAt(QPoint(10, 10)).row()
         if top_idx < 0:
             top_idx = self._current_page
+        if not force and top_idx == self._last_thumb_top_idx:
+            if self._thumb_queue and not self._thumb_timer.isActive():
+                self._thumb_timer.start()
+            return
+        self._last_thumb_top_idx = top_idx
+        rendered = self._thumb_rendered
         window = [
             i
             for i in range(max(0, top_idx - 2), min(self._page_count, top_idx + 14))
-            if i not in self._thumb_rendered
+            if i not in rendered
         ]
         if window:
-            rest = [i for i in self._thumb_queue if i not in window and i not in self._thumb_rendered]
-            self._thumb_queue = window + rest
-            if not self._thumb_timer.isActive():
-                self._thumb_timer.start()
+            window_set = set(window)
+            rest = [i for i in self._thumb_queue if i not in window_set and i not in rendered]
+            self._thumb_queue = deque(window)
+            self._thumb_queue.extend(rest)
+        if self._thumb_queue and not self._thumb_timer.isActive():
+            self._thumb_timer.start()
 
     def _render_next_thumbnail_batch(self) -> None:
-        if self._pdf_doc is None or not HAS_QTPDF or not self._thumb_queue:
+        if (
+            self._pdf_doc is None
+            or not HAS_QTPDF
+            or not self._thumb_queue
+            or not self._is_thumbs_visible()
+        ):
             self._thumb_timer.stop()
             return
         rendered_now = 0
         while self._thumb_queue and rendered_now < 2:
-            idx = self._thumb_queue.pop(0)
+            idx = self._thumb_queue.popleft()
             if idx in self._thumb_rendered or idx < 0 or idx >= self.thumb_list.count():
                 continue
             self._thumb_rendered.add(idx)
@@ -2015,16 +2085,47 @@ class EbookPdfView(QWidget):
             self.jump_to_toc_page(page_val)
 
     # ------------------------------------------------------------------ Page Navigation, Modes & Zoom
-    def _resolve_page_turn_style(self) -> str:
-        if self._store is not None:
-            get_pref = getattr(self._store, "get_pref", None)
+    def _refresh_cached_page_turn_style(self) -> str:
+        style = DEFAULT_PAGE_TURN_STYLE
+        store = self._store
+        store_id = id(store) if store is not None else 0
+        if store is not None:
+            get_pref = getattr(store, "get_pref", None)
             if callable(get_pref):
                 try:
                     raw = get_pref("reader_turn_style", DEFAULT_PAGE_TURN_STYLE)
-                    return normalize_page_turn_style(raw)
+                    style = normalize_page_turn_style(raw)
+                except Exception:
+                    style = DEFAULT_PAGE_TURN_STYLE
+        self._cached_turn_style = (store_id, style)
+        return style
+
+    def invalidate_page_turn_style_cache(self) -> None:
+        self._cached_turn_style = None
+
+    def set_page_turn_style(self, style: str, *, persist: bool = True) -> str:
+        norm = normalize_page_turn_style(style)
+        store = self._store
+        store_id = id(store) if store is not None else 0
+        self._cached_turn_style = (store_id, norm)
+        if norm == "none" and hasattr(self, "page_curl_overlay"):
+            self.page_curl_overlay.finish_immediately()
+        if persist and store is not None:
+            set_pref = getattr(store, "set_pref", None)
+            if callable(set_pref):
+                try:
+                    set_pref("reader_turn_style", norm)
                 except Exception:
                     pass
-        return DEFAULT_PAGE_TURN_STYLE
+        return norm
+
+    def _resolve_page_turn_style(self) -> str:
+        store = self._store
+        store_id = id(store) if store is not None else 0
+        cached = self._cached_turn_style
+        if cached is not None and cached[0] == store_id:
+            return cached[1]
+        return self._refresh_cached_page_turn_style()
 
     def _visible_pdf_book_rect(self) -> QRectF:
         vp_rect = QRectF(self.canvas.viewport().rect())
@@ -2244,8 +2345,9 @@ class EbookPdfView(QWidget):
         self._refresh_reflow_pane()
         # Re-tint thumbnails lazily to match current dark_invert state
         self._thumb_rendered.clear()
-        self._thumb_queue = list(range(self._page_count))
-        self._prioritize_visible_thumbnails()
+        self._last_thumb_top_idx = -1
+        self._thumb_queue = deque(range(self._page_count))
+        self._prioritize_visible_thumbnails(force=True)
         self._schedule_adjacent_page_prefetch()
 
     # ------------------------------------------------------------------ Reflowed Plain-Text Companion Pane (Plan 09)
@@ -2811,11 +2913,13 @@ class EbookPdfView(QWidget):
             return self._write_doc_export_sync(doc, target, fmt, protected_paths=protected)
 
         worker = FnWorker(_job, parent=None)
+        self._live_workers.add(worker)
 
         def _on_done(res, err, w: FnWorker = worker) -> None:
             release(w)
             if not _qt_valid(self) or not _qt_valid(self.reflow_status_lbl):
                 return
+            self._live_workers.discard(w)
             if self._export_worker is w:
                 self._export_worker = None
             if err:
@@ -2826,7 +2930,13 @@ class EbookPdfView(QWidget):
                 self._last_export_error = ""
                 self.reflow_status_lbl.setText(f"已导出：{Path(res).name}")
 
-        worker.done.connect(_on_done, Qt.QueuedConnection)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            _on_done,
+            Qt.QueuedConnection,
+        )
         self._export_worker = worker
         worker.start()
 
@@ -2885,7 +2995,10 @@ class EbookPdfView(QWidget):
         self._thumb_timer.stop()
         self._thumb_queue.clear()
         self._thumb_rendered.clear()
+        self._last_thumb_top_idx = -1
+        self._cached_turn_style = None
         if self._export_worker is not None:
+            self._live_workers.discard(self._export_worker)
             self._export_worker.cancel()
             disconnect_all(self._export_worker.done)
             release(self._export_worker)

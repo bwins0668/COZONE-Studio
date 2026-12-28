@@ -61,7 +61,9 @@ def example_dns(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_v083_version_string():
-    assert __version__ >= "0.83.0"
+    from cozone.core.app_updater import parse_version_tuple
+
+    assert parse_version_tuple(__version__) >= parse_version_tuple("0.83.0")
 
 
 def test_region_naming_contract_and_normalize_region_name(example_dns):

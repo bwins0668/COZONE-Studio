@@ -49,7 +49,7 @@ from PySide6.QtWidgets import QAbstractItemView, QStyle, QStyledItemDelegate, QS
 from ...core.library import author_label, kind_of
 from ..library_presentation import _fmt_date, _label_platform, tag_list, thumb_source, type_badge
 from ..qthreads import FnWorker, disconnect_all, release
-from ..task_model import fmt_bytes
+from .qt_utils import fmt_bytes
 from ..thumbs import ThumbLoader, cache_dir, find_ffmpeg, read_image_scaled, rename_cached
 from .motion import motion_enabled
 from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance

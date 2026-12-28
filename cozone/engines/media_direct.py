@@ -17,6 +17,7 @@ from ..core.models import TaskSpec
 from ..core.task_state import free_space
 from .base import Engine, is_dry_run
 from .bandwidth_runtime import MediaBudget, active_budget
+from .netdisk import close_quietly
 
 MAX_CAPTURE_BYTES = 64 * 1024 ** 3
 _REP = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -318,16 +319,21 @@ class MediaDirectEngine(Engine):
             for k, v in load_takeover_secrets(tok).items():
                 headers.setdefault(k, v)
         sess = _requests.Session()
-        sess.trust_env = False
-        if spec.proxy:
-            sess.proxies = {"http": spec.proxy, "https": spec.proxy}
-        want_chunks = min(4, max(1, int(getattr(spec.options, "chunks", 4) or 4)))
-        opts = getattr(spec, "options", None)
-        dl_spec = _replace(spec, options=_replace(opts, chunks=want_chunks)) if opts is not None else spec
-        size_hint = _integer(takeover.get("total_bytes")) or None
-        dl = MediaDownloader(dl_spec, em, session=sess)
-        dl.add(url, target, headers=headers or None, size=size_hint)
-        dl.wait()
+        dl = None
+        try:
+            sess.trust_env = False
+            if spec.proxy:
+                sess.proxies = {"http": spec.proxy, "https": spec.proxy}
+            want_chunks = min(4, max(1, int(getattr(spec.options, "chunks", 4) or 4)))
+            opts = getattr(spec, "options", None)
+            dl_spec = _replace(spec, options=_replace(opts, chunks=want_chunks)) if opts is not None else spec
+            size_hint = _integer(takeover.get("total_bytes")) or None
+            dl = MediaDownloader(dl_spec, em, session=sess)
+            dl.add(url, target, headers=headers or None, size=size_hint)
+            dl.wait()
+        finally:
+            close_quietly(dl)
+            close_quietly(sess)
         if em.fail:
             raise TransientError("浏览器接管下载未完成，请重试或重新触发网页下载")
 

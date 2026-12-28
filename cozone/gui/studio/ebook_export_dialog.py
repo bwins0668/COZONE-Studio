@@ -9,7 +9,7 @@ import re
 import threading
 from typing import Any, Callable
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -34,6 +34,7 @@ from ...core.settings import default_download_dir
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     EbookCoverWidget,
+    is_qt_valid,
     normalize_book_card_dict,
     shared_cover_pool,
 )
@@ -199,7 +200,28 @@ class EbookExportDialog(QDialog):
         )
         self._worker: FnWorker | None = None
         self._cancel_event: threading.Event | None = None
+        self._live_workers: set[FnWorker] = set()
+        self._live_cancel_events: set[threading.Event] = set()
         self._shut: bool = False
+
+        live_workers_ref = self._live_workers
+        live_cancels_ref = self._live_cancel_events
+
+        def _cleanup_on_destroy(
+            *_args,
+            _workers=live_workers_ref,
+            _cancels=live_cancels_ref,
+        ) -> None:
+            for ev in list(_cancels):
+                ev.set()
+            _cancels.clear()
+            for w in list(_workers):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _workers.clear()
+
+        self.destroyed.connect(_cleanup_on_destroy)
         self._exported_paths: list[Path] = []
         self._mode: str = "notes" if str(initial_mode or "").strip().lower() == "notes" else "full"
         self._preferred_full_fmt: str = str(initial_format or "epub").strip().lower().lstrip(".") or "epub"
@@ -1168,9 +1190,11 @@ class EbookExportDialog(QDialog):
 
         cancel_ev = threading.Event()
         self._cancel_event = cancel_ev
+        self._live_cancel_events.add(cancel_ev)
 
         def _run_batch(stop: Callable[[], bool]) -> list[tuple[int, str, str, str]]:
-            effective_stop = lambda: cancel_ev.is_set() or stop()
+            def effective_stop() -> bool:
+                return cancel_ev.is_set() or stop()
             out_dir.mkdir(parents=True, exist_ok=True)
             run_total = len(target_indices)
             updates: list[tuple[int, str, str, str]] = []
@@ -1276,20 +1300,29 @@ class EbookExportDialog(QDialog):
 
             return updates
 
-        worker = FnWorker(_run_batch, parent=None)
+        worker = FnWorker(_run_batch, parent=None, abandon=True)
         self._worker = worker
-        worker.done.connect(
+        self._live_workers.add(worker)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, w=worker: self._on_export_done(w, res, err),
             Qt.QueuedConnection,
         )
         worker.start()
 
     def _on_export_done(self, worker: FnWorker, result: Any, error: Any) -> None:
+        release(worker)
+        disconnect_all(worker.done)
+        if not is_qt_valid(self):
+            return
+        self._live_workers.discard(worker)
         if self._worker is worker:
             self._worker = None
+            if self._cancel_event is not None:
+                self._live_cancel_events.discard(self._cancel_event)
             self._cancel_event = None
-        disconnect_all(worker.done)
-        release(worker)
         if self._shut:
             return
 
@@ -1359,9 +1392,11 @@ class EbookExportDialog(QDialog):
         self._cancel_event = None
         if cancel_ev is not None:
             cancel_ev.set()
+            self._live_cancel_events.discard(cancel_ev)
         worker = self._worker
         self._worker = None
         if worker is not None:
+            self._live_workers.discard(worker)
             worker.cancel()
             disconnect_all(worker.done)
             release(worker)
@@ -1384,8 +1419,15 @@ class EbookExportDialog(QDialog):
 
     def shutdown(self) -> None:
         self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
         disconnect_all(self._progress_signal)
         self._teardown_worker()
+
+    def done(self, result: int) -> None:
+        self.shutdown()
+        super().done(result)
 
     def reject(self) -> None:
         self.shutdown()

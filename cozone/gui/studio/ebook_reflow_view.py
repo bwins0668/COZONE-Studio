@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, SIGNAL, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QAction,
@@ -1704,6 +1704,27 @@ class EbookReflowView(QWidget):
         self._prefetch_worker: FnWorker | None = None
         self._prefetch_cancel_event: threading.Event | None = None
         self._cache_worker: FnWorker | None = None
+        self._live_workers: set[FnWorker] = set()
+        self._live_cancel_events: set[threading.Event] = set()
+
+        live_workers_ref = self._live_workers
+        live_cancels_ref = self._live_cancel_events
+
+        def _cleanup_workers_on_destroy(
+            *_args,
+            _workers=live_workers_ref,
+            _cancels=live_cancels_ref,
+        ) -> None:
+            for ev in list(_cancels):
+                ev.set()
+            _cancels.clear()
+            for w in list(_workers):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _workers.clear()
+
+        self.destroyed.connect(_cleanup_workers_on_destroy)
         self._book_generation: int = 0
         self._load_generation: int = 0
         self._prefetch_generation: int = 0
@@ -3344,6 +3365,7 @@ class EbookReflowView(QWidget):
             self._chapter_watchdog_timer.stop()
         self._chapter_watchdog_key = None
         if self._chapter_worker is not None:
+            self._live_workers.discard(self._chapter_worker)
             self._chapter_worker.cancel()
             disconnect_all(self._chapter_worker.done)
             release(self._chapter_worker)
@@ -3381,8 +3403,10 @@ class EbookReflowView(QWidget):
         self._prefetch_generation += 1
         if self._prefetch_cancel_event is not None:
             self._prefetch_cancel_event.set()
+            self._live_cancel_events.discard(self._prefetch_cancel_event)
             self._prefetch_cancel_event = None
         if self._prefetch_worker is not None:
+            self._live_workers.discard(self._prefetch_worker)
             self._prefetch_worker.cancel()
             disconnect_all(self._prefetch_worker.done)
             release(self._prefetch_worker)
@@ -3417,6 +3441,7 @@ class EbookReflowView(QWidget):
         self._cancel_prefetch_worker()
         cancel_ev = threading.Event()
         self._prefetch_cancel_event = cancel_ev
+        self._live_cancel_events.add(cancel_ev)
         book_gen = self._book_generation
         pf_gen = self._prefetch_generation
         book_id = self._book_id
@@ -3542,13 +3567,18 @@ class EbookReflowView(QWidget):
             return warmed, marked_indices
 
         worker = FnWorker(_prefetch_job, parent=None, abandon=True)
+        self._live_workers.add(worker)
 
         def _on_prefetch_done(payload, _error, w: FnWorker = worker) -> None:
             release(w)
             if not is_qt_valid(self):
                 return
+            self._live_workers.discard(w)
             if self._prefetch_worker is w:
                 self._prefetch_worker = None
+                if self._prefetch_cancel_event is not None:
+                    self._live_cancel_events.discard(self._prefetch_cancel_event)
+                    self._prefetch_cancel_event = None
             if book_gen != self._book_generation or pf_gen != self._prefetch_generation or self._session is not session:
                 return
             if not isinstance(payload, tuple) or len(payload) != 2:
@@ -3569,7 +3599,13 @@ class EbookReflowView(QWidget):
                 self._refresh_offline_badge(is_online=True)
                 self._populate_toc_widget()
 
-        worker.done.connect(_on_prefetch_done, Qt.QueuedConnection)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            _on_prefetch_done,
+            Qt.QueuedConnection,
+        )
         self._prefetch_worker = worker
         worker.start()
 
@@ -3624,11 +3660,13 @@ class EbookReflowView(QWidget):
             )
 
         worker = FnWorker(_fetch_job, parent=None, abandon=True)
+        self._live_workers.add(worker)
 
         def _on_fetched(result, error, w: FnWorker = worker) -> None:
             release(w)
             if not is_qt_valid(self):
                 return
+            self._live_workers.discard(w)
             if self._chapter_worker is w:
                 self._chapter_worker = None
             if book_gen != self._book_generation or gen != self._load_generation or self._session is not session:
@@ -3664,7 +3702,13 @@ class EbookReflowView(QWidget):
                 self.chapter_changed.emit(chapter_idx)
             self._schedule_upcoming_prefetch(chapter_idx)
 
-        worker.done.connect(_on_fetched, Qt.QueuedConnection)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            _on_fetched,
+            Qt.QueuedConnection,
+        )
         self._chapter_worker = worker
         worker.start()
 
@@ -5491,11 +5535,13 @@ class EbookReflowView(QWidget):
             return dl_fn(max_workers=6, cancel=_is_aborted)
 
         worker = FnWorker(_job, parent=None, abandon=True)
+        self._live_workers.add(worker)
 
         def _on_done(result, error, w: FnWorker = worker) -> None:
             release(w)
             if not is_qt_valid(self):
                 return
+            self._live_workers.discard(w)
             if self._cache_worker is w:
                 self._cache_worker = None
             if book_gen != self._book_generation or self._session is not session:
@@ -5514,7 +5560,13 @@ class EbookReflowView(QWidget):
             self._refresh_offline_badge(is_online=True)
             self._populate_toc_widget()
 
-        worker.done.connect(_on_done, Qt.QueuedConnection)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            _on_done,
+            Qt.QueuedConnection,
+        )
         self._cache_worker = worker
         worker.start()
 
@@ -5731,6 +5783,7 @@ class EbookReflowView(QWidget):
         self._cancel_prefetch_worker()
         self._cancel_chapter_worker()
         if self._cache_worker is not None:
+            self._live_workers.discard(self._cache_worker)
             self._cache_worker.cancel()
             disconnect_all(self._cache_worker.done)
             release(self._cache_worker)

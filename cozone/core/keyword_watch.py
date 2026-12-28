@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import importlib
 import json
 from pathlib import Path
 import re
 import time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 import uuid
 
 from . import durable
-from .netdisk_search_adapters import search_netdisk_sources
 from .netdisk_search_models import (
     ALL_NETDISK_FILTER_PLATFORMS,
     VALIDITY_EXPIRED,
@@ -21,6 +21,32 @@ from .netdisk_search_models import (
     rank_netdisk_hits,
 )
 from .settings import app_dir
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "search_netdisk_sources": (".netdisk_search_adapters", "search_netdisk_sources"),
+}
+
+
+def _lazy_resolve(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        val = getattr(mod, attr_name) if attr_name else mod
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 WATCH_FILENAME = "keyword_watches.json"
 MAX_WATCHES = 64
@@ -381,7 +407,8 @@ def check_keyword_watch(
 
     search_query = kw_pat if (kw_is_regex and kw_pat) else watch.keyword
     try:
-        hits, _states = search_netdisk_sources(
+        search_fn = _lazy_resolve("search_netdisk_sources")
+        hits, _states = search_fn(
             list(sources),
             search_query,
             platforms=watch.platforms,

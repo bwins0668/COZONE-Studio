@@ -1,15 +1,10 @@
 """Comprehensive offline regression suite for COZONE v0.84.0 flagship pillars."""
 from __future__ import annotations
 
-import http.server
-import io
 import json
-import socketserver
 import sqlite3
 import sys
-import threading
 import urllib.request
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -31,8 +26,9 @@ def qapp():
 
 def test_v084_version_and_smart_gate_ast_selection(tmp_path: Path) -> None:
     import cozone
+    from cozone.core.app_updater import parse_version_tuple
 
-    assert cozone.__version__ >= "0.84.0"
+    assert parse_version_tuple(cozone.__version__) >= parse_version_tuple("0.84.0")
 
     scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
     if str(scripts_dir) not in sys.path:

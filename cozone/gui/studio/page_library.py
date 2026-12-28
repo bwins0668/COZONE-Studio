@@ -85,7 +85,7 @@ from ...core.library import (
 )
 from ..library_presentation import _label_platform, src_label, tag_list
 from ..qthreads import FnWorker, disconnect_all, release
-from ..task_model import fmt_bytes
+from .qt_utils import fmt_bytes
 from ..thumbs import ThumbLoader, rename_cached
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar

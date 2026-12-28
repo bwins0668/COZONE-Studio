@@ -423,7 +423,7 @@ class CinemaHubPage(QWidget):
         self._auto_sub_worker: FnWorker | None = None
         self._poster_cache = _PosterCache(disk_dir=base_dir / "cinema_posters")
         self._poster_inflight: set[str] = set()
-        self._poster_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="og-poster")
+        self._poster_pool: ThreadPoolExecutor | None = None
         self._poster_sessions: dict[str, requests.Session] = {}
         self._poster_sessions_lock = threading.Lock()
         self._hooked_mp = None
@@ -3068,6 +3068,15 @@ class CinemaHubPage(QWidget):
             sess.proxies = {"http": proxy, "https": proxy}
         return sess
 
+    def _ensure_poster_pool(self) -> ThreadPoolExecutor | None:
+        if self._shut:
+            return None
+        pool = self._poster_pool
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="og-poster")
+            self._poster_pool = pool
+        return pool
+
     def _request_poster(self, url: str) -> None:
         if self._shut or not url or url in self._poster_inflight or self._poster_cache.is_failed(url):
             return
@@ -3115,7 +3124,11 @@ class CinemaHubPage(QWidget):
             self._poster_ready.emit(url, QImage(), b"", dpr)
 
         try:
-            self._poster_pool.submit(_job)
+            pool = self._ensure_poster_pool()
+            if pool is None:
+                self._poster_inflight.discard(url)
+                return
+            pool.submit(_job)
         except (RuntimeError, OSError) as exc:
             _log.debug("poster pool submit failed for %s: %s", url, exc)
             self._poster_inflight.discard(url)
@@ -6262,12 +6275,15 @@ class CinemaHubPage(QWidget):
             release(w)
         self._active_workers.clear()
         self._catalog_worker = None
-        pool_shutdown = getattr(self._poster_pool, "shutdown", None)
-        if callable(pool_shutdown):
-            try:
-                pool_shutdown(wait=False, cancel_futures=True)
-            except (RuntimeError, OSError) as exc:
-                _log.debug("poster pool shutdown failed: %s", exc)
+        pool = getattr(self, "_poster_pool", None)
+        self._poster_pool = None
+        if pool is not None:
+            pool_shutdown = getattr(pool, "shutdown", None)
+            if callable(pool_shutdown):
+                try:
+                    pool_shutdown(wait=False, cancel_futures=True)
+                except (RuntimeError, OSError) as exc:
+                    _log.debug("poster pool shutdown failed: %s", exc)
         lock = getattr(self, "_poster_sessions_lock", None)
         if lock is not None:
             with lock:

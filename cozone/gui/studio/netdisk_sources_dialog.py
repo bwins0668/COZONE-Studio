@@ -991,7 +991,7 @@ class NetdiskSourcesDialog(QDialog):
         def _work(_stop):
             return sync_remote_netdisk_feed(feed_url, snap)
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._workers.add(w)
         QObject.connect(
             w,
@@ -1004,6 +1004,7 @@ class NetdiskSourcesDialog(QDialog):
 
     def _on_sync_feed_done(self, worker: FnWorker, res, err) -> None:
         self._workers.discard(worker)
+        disconnect_all(worker.done)
         release(worker)
         if self._shut:
             return
@@ -1061,7 +1062,7 @@ class NetdiskSourcesDialog(QDialog):
             ms = max(1, int(round((time.monotonic() - t0) * 1000)))
             return len(hits), states.get(probe_src.id) or {}, ms, probe_src.id, time.time()
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._workers.add(w)
         QObject.connect(
             w,
@@ -1074,6 +1075,7 @@ class NetdiskSourcesDialog(QDialog):
 
     def _on_test_done(self, worker: FnWorker, res, err, *, fallback_sid: str = "") -> None:
         self._workers.discard(worker)
+        disconnect_all(worker.done)
         release(worker)
         if self._shut:
             return

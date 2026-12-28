@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import time
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
@@ -67,6 +68,7 @@ from .common import (CAP, GAP_TAIL, GAVEUP, DateGate, EngineError, IncompleteMar
                      plan_scan, run_range)
 from .dy_sign import (BROWSER_CRASHED, SCROLL_TIMEOUT, SCROLL_TIMEOUT_LOGIN, ArgusBlocked, BrowserCrashed,
                       BrowserUnavailable, CaptchaRequired, DyClient, browser_available, mem_text)
+from .netdisk import close_quietly
 
 REFERER = "https://www.douyin.com/"
 # what the user can do (GUI: the 登录管理 dialog; right-click 「登录 抖音 并重试」 exists on 需要登录 tasks only)
@@ -351,20 +353,23 @@ class DouyinEngine(Engine):
         self.spec, self.em = spec, em
         self.sleep = max(float(o.sleep or 0), 1.0)
         jar = load_cookiejar(spec)
-        session = make_session(spec, {"Referer": REFERER})
-        session.cookies.clear()  # media CDN needs no cookies
-        dl = MediaDownloader(spec, em, session)
-        # anonymous: the requests client keeps its ttwid / s_v_web_id / msToken between tasks (core/visitor.py)
-        cl = DyClient(proxy=spec.proxy, cookiejar=jar, log=em.log, visitor_identity=True)
-        cl.api_timeout = max(float(o.timeout or 30), 20.0)
-        self.cl, self.dl = cl, dl
-        self.logged_in = cl.has_login_cookie
-        if self.logged_in and kind != "video" and getattr(cl, "login_expired", False):
-            # only a hint: the cookies are still sent and Douyin decides
-            em.warn(LOGIN_FILE_EXPIRED.format(day=time.strftime("%Y-%m-%d", time.localtime(cl.login_expires))))
-        self._gate = DateGate(o, em)  # newest-first listing position, pinned-work detection
-        self._last_mem = None
+        session = None
+        dl = None
+        cl = None
         try:
+            session = make_session(spec, {"Referer": REFERER})
+            session.cookies.clear()  # media CDN needs no cookies
+            dl = MediaDownloader(spec, em, session)
+            # anonymous: the requests client keeps its ttwid / s_v_web_id / msToken between tasks (core/visitor.py)
+            cl = DyClient(proxy=spec.proxy, cookiejar=jar, log=em.log, visitor_identity=True)
+            cl.api_timeout = max(float(o.timeout or 30), 20.0)
+            self.cl, self.dl = cl, dl
+            self.logged_in = cl.has_login_cookie
+            if self.logged_in and kind != "video" and getattr(cl, "login_expired", False):
+                # only a hint: the cookies are still sent and Douyin decides
+                em.warn(LOGIN_FILE_EXPIRED.format(day=time.strftime("%Y-%m-%d", time.localtime(cl.login_expires))))
+            self._gate = DateGate(o, em)  # newest-first listing position, pinned-work detection
+            self._last_mem = None
             if kind == "video":
                 self._single(ident)
             elif kind == "user":
@@ -372,10 +377,16 @@ class DouyinEngine(Engine):
             else:
                 self._mix(ident)
         finally:
-            if kind != "video":
-                self._note_mem(None, final=True)
-            cl.close()
-            dl.wait()
+            interrupted = sys.exc_info()[0] is not None
+            try:
+                if kind != "video":
+                    self._note_mem(None, final=True)
+                if dl is not None and not interrupted:
+                    dl.wait()
+            finally:
+                close_quietly(dl)
+                close_quietly(cl)
+                close_quietly(session)
 
     # ------------------------------------------------------------ API helpers
     def _browser_json(self, path: str, params: dict, page_url: str):

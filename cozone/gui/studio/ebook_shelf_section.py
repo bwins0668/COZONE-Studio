@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QEvent, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, QSignalBlocker, Qt, SIGNAL, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -1126,7 +1126,25 @@ class EbookShelfSection(QWidget):
         self._batch_checked_ids: set[str] = set()
         self._grid_cards: dict[str, EbookShelfGridCard] = {}
         self._workers: list[FnWorker] = []
+        self._live_workers: set[FnWorker] = set()
         self._toc_worker: FnWorker | None = None
+
+        live_workers_ref = self._live_workers
+        workers_list_ref = self._workers
+
+        def _cleanup_on_destroy(
+            *_args,
+            _live=live_workers_ref,
+            _wlist=workers_list_ref,
+        ) -> None:
+            for w in list(_live):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _live.clear()
+            _wlist.clear()
+
+        self.destroyed.connect(_cleanup_on_destroy)
         self._toc_gen: int = 0
         self._local_toc_cache: dict[str, list[tuple[int, str, int]]] = {}
         self._last_toc_emit_ts: float = 0.0
@@ -1750,7 +1768,11 @@ class EbookShelfSection(QWidget):
 
         worker = FnWorker(_job, parent=None, abandon=True)
         self._workers.append(worker)
-        worker.done.connect(
+        self._live_workers.add(worker)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, w=worker, cb=on_done: self._on_import_worker_done(w, res, err, cb),
             Qt.QueuedConnection,
         )
@@ -1775,6 +1797,7 @@ class EbookShelfSection(QWidget):
             pass
         workers = list(self._workers)
         self._workers.clear()
+        self._live_workers.clear()
         for w in workers:
             w.cancel()
             disconnect_all(w.done)
@@ -2403,6 +2426,7 @@ class EbookShelfSection(QWidget):
         if self._toc_worker is not None:
             w = self._toc_worker
             self._toc_worker = None
+            self._live_workers.discard(w)
             w.cancel()
             disconnect_all(w.done)
             release(w)
@@ -2426,7 +2450,11 @@ class EbookShelfSection(QWidget):
 
         worker = FnWorker(_job, parent=None, abandon=True)
         self._toc_worker = worker
-        worker.done.connect(
+        self._live_workers.add(worker)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, w=worker, bid=book_id, g=gen, cidx=current_idx: self._on_local_toc_done(
                 w, bid, g, cidx, res, err
             ),
@@ -2443,9 +2471,13 @@ class EbookShelfSection(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        disconnect_all(worker.done)
+        if not is_qt_valid(self):
+            return
+        self._live_workers.discard(worker)
         if self._toc_worker is worker:
             self._toc_worker = None
-        release(worker)
         if self._shut or gen != self._toc_gen or book_id != self._selected_book_id:
             return
         if error is None and isinstance(result, list) and result:
@@ -2597,9 +2629,13 @@ class EbookShelfSection(QWidget):
         error: Any,
         on_done: Callable[..., Any] | None,
     ) -> None:
+        release(worker)
+        disconnect_all(worker.done)
+        if not is_qt_valid(self):
+            return
+        self._live_workers.discard(worker)
         if worker in self._workers:
             self._workers.remove(worker)
-        release(worker)
         if self._shut:
             return
 

@@ -4,17 +4,18 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import errno
+import importlib
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import weakref
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, SIGNAL, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -37,14 +38,6 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import durable, platforms as PF, settings as _settings
-from ...core.keyword_watch import (
-    KeywordWatch,
-    KeywordWatchStore,
-    check_keyword_watch,
-    validate_watch_patterns,
-)
-from ...core.netdisk_search_models import NetdiskHit
-from ...core.netdisk_search_store import NetdiskSourceStore
 from ...core.router import extract_urls
 from ...core.settings import QUALITY_HEIGHTS, quality_label
 from ...core.subscriptions import (
@@ -58,7 +51,13 @@ from ...core.subscriptions import (
 )
 from ..qthreads import FnWorker, disconnect_all, release
 from .motion import AnimatedProgressTracker, FadeSlideStack, ShimmerSkeleton, animate_variant
-from .theme import studio_theme
+from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .theme import (
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    relative_luminance as _theme_relative_luminance,
+    studio_theme,
+    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
+)
 from .widgets import (
     EmptyState,
     KpiMetricCard,
@@ -70,6 +69,37 @@ from .widgets import (
     _bind_theme_changed,
     studio_confirm,
 )
+
+if TYPE_CHECKING:
+    from ...core.keyword_watch import (
+        KeywordWatch,
+        KeywordWatchStore,
+    )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "KeywordWatch": ("...core.keyword_watch", "KeywordWatch"),
+    "KeywordWatchStore": ("...core.keyword_watch", "KeywordWatchStore"),
+    "check_keyword_watch": ("...core.keyword_watch", "check_keyword_watch"),
+    "validate_watch_patterns": ("...core.keyword_watch", "validate_watch_patterns"),
+    "NetdiskHit": ("...core.netdisk_search_models", "NetdiskHit"),
+    "NetdiskSourceStore": ("...core.netdisk_search_store", "NetdiskSourceStore"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name) if attr_name else mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 try:
     from .section_kit import is_qt_valid as _is_qt_valid
@@ -106,13 +136,6 @@ except ImportError:
                 os.unlink(path)
             except OSError:
                 pass
-
-from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
-from .theme import (
-    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-    relative_luminance as _theme_relative_luminance,
-    wcag_contrast_ratio as _theme_wcag_contrast_ratio,
-)
 
 IMPORT_MAX_BYTES = 2 * 1024 * 1024
 _REFRESH_STATE_FILENAME = "subscription_refresh_state.json"
@@ -691,13 +714,52 @@ class SubscriptionsPage(QWidget):
     open_library_new = Signal(str)       # sub_key
     inspect_requested = Signal(str, object)
 
+    _LAZY_KW_ATTRS: frozenset[str] = frozenset({
+        "kw_add_edit",
+        "_kw_search_action",
+        "kw_check_all_btn",
+        "kw_fmt_combo",
+        "kw_require_alive_cb",
+        "kw_auto_dl_cb",
+        "kw_regex_cb",
+        "_kw_batch_bar",
+        "kw_sel_all_cb",
+        "kw_sel_lbl",
+        "kw_content_stack",
+        "_kw_scroll",
+        "_kw_host",
+        "_kw_lay",
+        "kw_loading_skeleton",
+    })
+
+    @property
+    def _kw_store(self) -> KeywordWatchStore:
+        store = self._kw_store_obj
+        if store is None:
+            store = __getattr__("KeywordWatchStore")(_settings.app_dir())
+            self._kw_store_obj = store
+        return store
+
+    @_kw_store.setter
+    def _kw_store(self, value: KeywordWatchStore | None) -> None:
+        self._kw_store_obj = value
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._LAZY_KW_ATTRS and not self.__dict__.get("_kw_building", False):
+            self._ensure_keywords_page()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def __init__(self, host_obj, parent: QWidget | None = None, *, defer_initial_load: bool = False):
         super().__init__(parent)
         self._host = host_obj
         self._shut = False
         self._filter = "all"
         self._initial_loading: bool = bool(defer_initial_load)
-        self._kw_store = KeywordWatchStore(_settings.app_dir())
+        self._kw_store_obj: KeywordWatchStore | None = None
+        self._kw_built: bool = False
+        self._kw_building: bool = False
         self._kw_workers: list[FnWorker] = []
         self._poll_workers: list[FnWorker] = []
         self._sub_selected_keys: set[str] = set()
@@ -892,7 +954,50 @@ class SubscriptionsPage(QWidget):
         cl.addWidget(self.creators_content_stack, 1)
         self.mode_stack.addWidget(creators_page)
 
-        # Page 1: Netdisk Keyword Watch (v0.61)
+        # Page 1: Netdisk Keyword Watch (v0.61) — lazily materialized on tab switch or attribute access
+        self._kw_placeholder = QWidget(self.mode_stack)
+        self._kw_page: QWidget = self._kw_placeholder
+        self.mode_stack.addWidget(self._kw_placeholder)
+
+        self._host.subscriptions_changed.connect(self.refresh)
+        self._host.library_changed.connect(self.refresh)
+        _bind_theme_changed(self, "apply_theme")
+        if self._initial_loading:
+            self.set_loading(True)
+        else:
+            self.refresh()
+
+    def _ensure_keywords_page(self) -> None:
+        if self._kw_built or self._kw_building:
+            return
+        self._kw_building = True
+        try:
+            kw_page = self._build_keywords_page()
+            placeholder = getattr(self, "_kw_placeholder", None)
+            if placeholder is not None and _is_qt_valid(placeholder):
+                idx = self.mode_stack.indexOf(placeholder)
+                if idx >= 0:
+                    cur = self.mode_stack.currentIndex()
+                    self.mode_stack.removeWidget(placeholder)
+                    self.mode_stack.insertWidget(idx, kw_page)
+                    if cur == idx:
+                        self.mode_stack.setCurrentIndex(idx)
+                else:
+                    self.mode_stack.addWidget(kw_page)
+                placeholder.deleteLater()
+            else:
+                self.mode_stack.addWidget(kw_page)
+            self._kw_placeholder = None
+            self._kw_page = kw_page
+            self._kw_built = True
+            if self._initial_loading:
+                self.kw_content_stack.setCurrentWidget(self.kw_loading_skeleton)
+            else:
+                self.kw_content_stack.setCurrentWidget(self._kw_scroll)
+        finally:
+            self._kw_building = False
+
+    def _build_keywords_page(self) -> QWidget:
         kw_page = QWidget(self.mode_stack)
         kl = QVBoxLayout(kw_page)
         kl.setContentsMargins(0, 0, 0, 0)
@@ -984,15 +1089,7 @@ class SubscriptionsPage(QWidget):
         self.kw_loading_skeleton.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.kw_content_stack.addWidget(self.kw_loading_skeleton)
         kl.addWidget(self.kw_content_stack, 1)
-        self.mode_stack.addWidget(kw_page)
-
-        self._host.subscriptions_changed.connect(self.refresh)
-        self._host.library_changed.connect(self.refresh)
-        _bind_theme_changed(self, "apply_theme")
-        if self._initial_loading:
-            self.set_loading(True)
-        else:
-            self.refresh()
+        return kw_page
 
     # ------------------------------------------------------------------ refresh state persistence & helpers
     def _refresh_state_path(self) -> Path:
@@ -1220,10 +1317,12 @@ class SubscriptionsPage(QWidget):
         self._initial_loading = bool(active)
         if self._initial_loading:
             self.creators_content_stack.setCurrentWidget(self.loading_skeleton)
-            self.kw_content_stack.setCurrentWidget(self.kw_loading_skeleton)
+            if self._kw_built:
+                self.kw_content_stack.setCurrentWidget(self.kw_loading_skeleton)
         else:
             self.creators_content_stack.setCurrentWidget(self._creators_scroll)
-            self.kw_content_stack.setCurrentWidget(self._kw_scroll)
+            if self._kw_built:
+                self.kw_content_stack.setCurrentWidget(self._kw_scroll)
 
     @staticmethod
     def _progress_bar_qss() -> str:
@@ -1348,7 +1447,7 @@ class SubscriptionsPage(QWidget):
                 self._more_btn.setIcon(studio_theme.icon("more", "muted", 14))
             if getattr(self, "_add_action", None) is not None:
                 self._add_action.setIcon(studio_theme.icon("paste", "muted", 14))
-            if getattr(self, "_kw_search_action", None) is not None:
+            if self._kw_built and self.__dict__.get("_kw_search_action") is not None:
                 self._kw_search_action.setIcon(studio_theme.icon("search", "muted", 14))
             if hasattr(self, "refresh_prog_widget"):
                 self.refresh_prog_widget.setStyleSheet(self._progress_bar_qss())
@@ -1407,20 +1506,34 @@ class SubscriptionsPage(QWidget):
         self._refresh_batch_keys.clear()
         if hasattr(self, "refresh_progress_bar") and _is_qt_valid(self.refresh_progress_bar):
             self.refresh_progress_bar.hide()
-        for sk in (getattr(self, "loading_skeleton", None), getattr(self, "kw_loading_skeleton", None)):
+        sk_list = [getattr(self, "loading_skeleton", None)]
+        if self._kw_built:
+            sk_list.append(self.__dict__.get("kw_loading_skeleton"))
+        for sk in sk_list:
             if sk is not None and _is_qt_valid(sk):
                 sk.hide()
         self._cancel_and_release_workers(self._kw_workers)
         self._cancel_and_release_workers(self._poll_workers)
+        kw_store = self._kw_store_obj
+        if kw_store is not None:
+            close_fn = getattr(kw_store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
         super().closeEvent(event)
 
     def _on_mode_changed(self, key: str) -> None:
-        self.mode_stack.setCurrentIndex(1 if key == "keywords" else 0)
         if key == "keywords":
+            self._ensure_keywords_page()
+            self.mode_stack.setCurrentIndex(1)
             self.refresh_keywords()
+        else:
+            self.mode_stack.setCurrentIndex(0)
 
     def _add_keyword_watch(self) -> None:
         kw = self.kw_add_edit.text().strip()
@@ -1430,7 +1543,7 @@ class SubscriptionsPage(QWidget):
         live_only = bool(self.kw_require_alive_cb.isChecked()) if hasattr(self, "kw_require_alive_cb") else True
         auto_dl = bool(self.kw_auto_dl_cb.isChecked()) if hasattr(self, "kw_auto_dl_cb") else False
         use_regex = bool(self.kw_regex_cb.isChecked()) if hasattr(self, "kw_regex_cb") else False
-        for vr in validate_watch_patterns(kw, use_regex=use_regex):
+        for vr in __getattr__("validate_watch_patterns")(kw, use_regex=use_regex):
             if not vr.valid:
                 self._host.toast_requested.emit(f"无法添加关键词：{vr.error}")
                 return
@@ -1508,7 +1621,7 @@ class SubscriptionsPage(QWidget):
         subs_raw = getattr(self._host, "subs", None)
         subs = list(subs_raw) if subs_raw is not None else []
         try:
-            watches = list(self._kw_store.load())
+            watches = list(self._kw_store_obj.load()) if self._kw_store_obj is not None else []
         except Exception:
             watches = []
         new_counts = {}
@@ -1539,6 +1652,7 @@ class SubscriptionsPage(QWidget):
     def refresh_keywords(self) -> None:
         if self._shut or not _is_qt_valid(self):
             return
+        self._ensure_keywords_page()
         self._kw_checks.clear()
         while self._kw_lay.count():
             it = self._kw_lay.takeAt(0)
@@ -1644,18 +1758,24 @@ class SubscriptionsPage(QWidget):
     def _check_one_keyword(self, watch: KeywordWatch) -> None:
         if self._shut:
             return
-        sources = NetdiskSourceStore(_settings.app_dir()).load()
+        sources = __getattr__("NetdiskSourceStore")(_settings.app_dir()).load()
         proxy = self._host.s.proxy_for("sites")
         self._host.toast_requested.emit(f"正在检查「{watch.keyword}」")
 
         def _work(stop):
             if stop():
                 return None
-            return check_keyword_watch(watch, sources, proxy=proxy)
+            return __getattr__("check_keyword_watch")(watch, sources, proxy=proxy)
 
         kw_wk = FnWorker(_work, abandon=True)
         self._kw_workers.append(kw_wk)
-        kw_wk.done.connect(lambda res, err, w=kw_wk: self._on_kw_checked(w, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            kw_wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, w=kw_wk: self._on_kw_checked(w, res, err),
+            Qt.QueuedConnection,
+        )
         kw_wk.start()
 
     def _check_all_keywords(self) -> None:
@@ -1671,6 +1791,7 @@ class SubscriptionsPage(QWidget):
     def _on_kw_checked(self, kw_wk: FnWorker, res, err) -> None:
         if kw_wk in self._kw_workers:
             self._kw_workers.remove(kw_wk)
+        disconnect_all(kw_wk.done)
         release(kw_wk)
         if self._shut or not _is_qt_valid(self):
             return
@@ -1684,7 +1805,7 @@ class SubscriptionsPage(QWidget):
             if added_n > 0:
                 if getattr(updated, "auto_download", False) and updated.new_hits:
                     try:
-                        best = NetdiskHit.from_dict(updated.new_hits[0])
+                        best = __getattr__("NetdiskHit").from_dict(updated.new_hits[0])
                         admitted, _dup, _e = self._host.admit_text(best.admit_line())
                         if admitted:
                             self._host.toast_requested.emit(f"「{updated.keyword}」新增 {added_n} 条资源，已自动安排下载")
@@ -1707,7 +1828,7 @@ class SubscriptionsPage(QWidget):
         lay.addWidget(QLabel(f"「{watch.keyword}」本次发现 {len(watch.new_hits)} 条新网盘资源：", panel))
         for raw in watch.new_hits[:20]:
             try:
-                hit = NetdiskHit.from_dict(raw)
+                hit = __getattr__("NetdiskHit").from_dict(raw)
             except ValueError:
                 continue
             c = StudioCard(panel, padding=(10, 8, 10, 8), spacing=4)
