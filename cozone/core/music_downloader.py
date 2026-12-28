@@ -43,7 +43,7 @@ if TYPE_CHECKING:
         is_tls_san_mismatch_error,
     )
 
-_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "requests": ("requests", ""),
     "HTTPAdapter": ("requests.adapters", "HTTPAdapter"),
     "FreeMusicHub": (".free_music_hub", "FreeMusicHub"),
@@ -60,6 +60,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "is_tls_san_mismatch_error": (".qing_gateway", "is_tls_san_mismatch_error"),
     "kuwo_sycdn_http_fallback_url": (".qing_gateway", "kuwo_sycdn_http_fallback_url"),
 }
+_LAZY_IMPORTS = _LAZY_EXPORTS
 
 
 def _lazy_resolve(name: str) -> Any:

@@ -159,6 +159,8 @@ def _child(evidence, scenario):
             _fields_ = [(key, ctypes.c_int64) for key in ("user", "kernel", "period_user", "period_kernel")] + [
                 (key, wintypes.DWORD) for key in ("faults", "total", "active", "terminated")]
         handle = scheduler._job.handle
+        if handle is None and bool(getattr(scheduler, "_stop", False)):
+            return 0
         assert handle, "real Scheduler Windows Job handle required"
         function = ctypes.WinDLL("kernel32", use_last_error=True).QueryInformationJobObject
         function.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
@@ -356,6 +358,8 @@ def _child(evidence, scenario):
                 saved_file=byte_manifest["saved_file"], no_staging_left=True)
         manager.close()
         until(lambda: manager.physical_active_count == 0)
+        until(workers_finished)
+        until(lambda: active_job_count() == 0)
         scheduler.shutdown()
         until(workers_finished)
         until(lambda: active_job_count() == 0)

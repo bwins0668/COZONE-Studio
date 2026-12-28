@@ -89,7 +89,7 @@ from .widgets import EmptyState, StudioPageHeader, _bind_theme_changed
 _LOG = logging.getLogger(__name__)
 NO_EPG_TEXT = "暂无节目单"
 
-_LAZY_MODULE_ATTRS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FAMELACK_CATEGORIES": ("...core.famelack_catalog", "FAMELACK_CATEGORIES"),
     "FAMELACK_CATEGORY_LABEL_MAP": ("...core.famelack_catalog", "FAMELACK_CATEGORY_LABEL_MAP"),
     "FAMELACK_MODE_MAP": ("...core.famelack_catalog", "FAMELACK_MODE_MAP"),
@@ -107,6 +107,7 @@ _LAZY_MODULE_ATTRS: dict[str, tuple[str, str]] = {
     "is_youtube_live_url": ("...core.live_youtube_resolver", "is_youtube_live_url"),
     "resolve_youtube_live_hls": ("...core.live_youtube_resolver", "resolve_youtube_live_hls"),
 }
+_LAZY_MODULE_ATTRS = _LAZY_EXPORTS
 _LAZY_MOD_CACHE: dict[str, Any] = {}
 _FAMELACK_MODE_KEYS: frozenset[str] = frozenset({"tv", "radio", "webcams"})
 _HANDLED_LIVE_FILTER_EVENTS: frozenset[QEvent.Type] = frozenset({
