@@ -61,6 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from ..core import durable
 from .base import caption_exists, ext_from_url, file_exists, is_dry_run
 from .common import day_str
 
@@ -597,6 +598,8 @@ class Ledger:
             self.positions[self._key()] = keep
             return
         tmp = ""
+        fd = -1
+        fd_owned = False
         try:
             with _ledger_lock():
                 self._read()                    # (what another task appended meanwhile stays)
@@ -613,10 +616,22 @@ class Ledger:
                 lines += [f"@ {c or '-'} {t or '-'} {'end' if e else 'more'}" + (f" {m}" if m else "")
                           for m, (c, t, e) in self.positions.items()]
                 fd, tmp = tempfile.mkstemp(prefix=".og_opus_", suffix=".tmp", dir=str(self.folder))
+                fd_owned = True
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd_owned = False
                     f.write("\n".join(lines) + "\n")
-                os.replace(tmp, self.path)
+                    f.flush()
+                    durable._sync(f.fileno())
+                durable._replace(tmp, self.path, durable.GUI_RETRIES, durable.GUI_MAX_WAIT)
+                tmp = ""
         except OSError:
+            pass
+        finally:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if tmp:
                 try:
                     os.unlink(tmp)
@@ -717,9 +732,27 @@ class Quota:
         return out
 
     def _save(self, st: dict) -> None:
-        tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(st), "utf-8")
-        os.replace(tmp, self.path)
+        fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
+        fd_owned = True
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd_owned = False
+                f.write(json.dumps(st))
+                f.flush()
+                durable._sync(f.fileno())
+            durable._replace(tmp, self.path, durable.GUI_RETRIES, durable.GUI_MAX_WAIT)
+            tmp = ""
+        finally:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _update(self, fn) -> dict:
         today = day_str(clock())

@@ -47,6 +47,7 @@ from .common import (LISTING_ERRORS, DateGate, ListDepth, NeedLogin, PermanentEr
                      as_engine_error, dash_job, day_str, failed_before, finish_listing, guard, listing_interrupted,
                      make_streak)
 from .gdl_runner import GDL_DAY
+from .netdisk import close_quietly
 from .ig_api import (Gated, GraphQLServiceError, IGClient, RateLimited, best_image, caption_text, is_video,
                      media_items, video_plan)
 
@@ -172,17 +173,11 @@ class InstagramEngine(Engine):
         finally:
             interrupted = sys.exc_info()[0] is not None
             try:
-                try:
+                if not interrupted:
                     self.dl.wait()
-                except BaseException as exc:
-                    if not interrupted:
-                        raise
-                    em.log(f"任务中断后下载池收尾：{type(exc).__name__}", "debug")
             finally:
-                try:
-                    session.close()
-                except Exception as exc:  # noqa: BLE001 - cleanup must retain the extraction's real outcome
-                    em.log(f"关闭下载会话失败：{type(exc).__name__}", "debug")
+                close_quietly(self.dl)
+                close_quietly(session)
 
     def _logged_in_failure(self, anon: EngineError) -> EngineError:
         """v0.16: the anonymous route of a logged-in task failed as well: the error names the logged-in run's reason

@@ -1872,16 +1872,19 @@ def run_gallery_dl(spec: TaskSpec, em: Emitter, url: Optional[str] = None,
                 raise type(stop)(str(stop), local=stop.local)
     finally:
         interrupted = sys.exc_info()[0] is not None
+        dl = ctx["dl"]
         try:
-            if ctx["dl"] is not None:
+            if dl is not None:
                 try:
-                    ctx["dl"].wait()
-                except BaseException as exc:
                     if not interrupted:
-                        raise
-                    em.log(f"任务中断后下载池收尾：{type(exc).__name__}", "debug")
+                        dl.wait()
                 finally:
-                    close_session(ctx["dl"].session)
+                    from .netdisk import close_quietly
+
+                    close_quietly(dl)
+                    dl_session = getattr(dl, "session", None)
+                    if dl_session is not None:
+                        close_session(dl_session)
         finally:
             root.removeHandler(handler)
             for ex in extractors:

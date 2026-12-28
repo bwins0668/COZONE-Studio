@@ -51,11 +51,13 @@ import hashlib
 import os
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
+from ..core import durable
 from . import xiaohongshu_parse as X
 from .base import (DEFAULT_UA, Engine, MediaDownloader, TooLarge, add_media, caption_exists, file_exists, height_cap,
                    is_dry_run, make_session, note_quality, report_planned, safe_name, user_dir, write_caption)
@@ -63,6 +65,7 @@ from .dy_sign import BROWSER_CRASHED, mem_text
 from .common import (GAP_TAIL, DateGate, ListDepth, NeedLogin, NeedVerify, PermanentError, RateLimitedError,
                      TransientError, day_str, failed_before, finish_listing, gap_tail, guard, listing_interrupted,
                      make_streak, request_error)
+from .netdisk import close_quietly
 
 PLATFORM_LABEL = "小红书"
 MIN_SLEEP = 2.0             # seconds between two page requests of one task (settings default: 3 s)
@@ -259,6 +262,18 @@ def existing_image(path: Path) -> Optional[Path]:
     return None
 
 
+def _close_dl(dl, *, interrupted: bool) -> None:
+    """Wait for ``dl`` only on normal exit; always close the downloader pool and its session quietly."""
+    if dl is None:
+        return
+    try:
+        if not interrupted:
+            dl.wait()
+    finally:
+        close_quietly(dl)
+        close_quietly(getattr(dl, "session", None))
+
+
 def fix_image_ext(path: Path) -> Path:
     """Rename a downloaded ``.jpg`` whose bytes are another image type (PNG / WebP / HEIC …); returns the final path."""
     try:
@@ -273,7 +288,7 @@ def fix_image_ext(path: Path) -> Path:
     if target.exists():
         return path
     try:
-        os.replace(path, target)
+        durable._replace(path, target, durable.GUI_RETRIES, durable.GUI_MAX_WAIT)
         return target
     except OSError:
         return path
@@ -288,32 +303,37 @@ class XiaohongshuEngine(Engine):
         o = spec.options
         self.sleep = max(float(o.sleep or 0), MIN_SLEEP)
         self.timeout = max(float(o.timeout or 30), 10.0)
-        self.s = make_session(spec)
-        self.logged_in = any(c.name == "web_session" and c.value and X.is_host((c.domain or "").lstrip("."),
-                                                                                X.SITE_HOSTS)
-                             for c in self.s.cookies)
-        # the site(s) holding the login: page requests go there (its cookies are never sent to the other one)
-        self.sites = X.login_sites(self.s.cookies) if self.logged_in else []
-        self.site = self.sites[0] if self.sites else X.SITE
-        self._good_variant: Optional[tuple[str, bool, bool]] = None    # (site, h5, anonymous) that answered last
-        self._anon = None                       # cookie-less session (anonymous_session), made when needed
-        self._anon_warned = False
-        self._ledgers: dict[Path, _Ledger] = {}
-        self._stored_identity = not self.logged_in and any(c.name == "a1" for c in self.s.cookies)
-        self._fresh_tried = False
-        self._last_page = 0.0
-        self._ensure_device_id()
-        if self.logged_in:
-            em.log(f"使用小红书登录状态（Cookie，{self.site.split('//', 1)[-1]}）", "debug")
-        url = spec.url
-        note_id, user_id = X.note_target(url), X.profile_target(url)
-        q = X.query_params(url)
-        if note_id:
-            return self._single(note_id, q)
-        if user_id:
-            return self._profile(user_id, q)
-        raise PermanentError("无法从链接中识别小红书笔记或用户主页（支持 /explore/…、/discovery/item/…、"
-                             "/user/profile/… 和 xhslink 分享链接；分享短链接也可能已经失效）")
+        self.s = None
+        self._anon = None
+        try:
+            self.s = make_session(spec)
+            self.logged_in = any(c.name == "web_session" and c.value and X.is_host((c.domain or "").lstrip("."),
+                                                                                    X.SITE_HOSTS)
+                                 for c in self.s.cookies)
+            # the site(s) holding the login: page requests go there (its cookies are never sent to the other one)
+            self.sites = X.login_sites(self.s.cookies) if self.logged_in else []
+            self.site = self.sites[0] if self.sites else X.SITE
+            self._good_variant: Optional[tuple[str, bool, bool]] = None    # (site, h5, anonymous) that answered last
+            self._anon_warned = False
+            self._ledgers: dict[Path, _Ledger] = {}
+            self._stored_identity = not self.logged_in and any(c.name == "a1" for c in self.s.cookies)
+            self._fresh_tried = False
+            self._last_page = 0.0
+            self._ensure_device_id()
+            if self.logged_in:
+                em.log(f"使用小红书登录状态（Cookie，{self.site.split('//', 1)[-1]}）", "debug")
+            url = spec.url
+            note_id, user_id = X.note_target(url), X.profile_target(url)
+            q = X.query_params(url)
+            if note_id:
+                return self._single(note_id, q)
+            if user_id:
+                return self._profile(user_id, q)
+            raise PermanentError("无法从链接中识别小红书笔记或用户主页（支持 /explore/…、/discovery/item/…、"
+                                 "/user/profile/… 和 xhslink 分享链接；分享短链接也可能已经失效）")
+        finally:
+            close_quietly(self._anon)
+            close_quietly(self.s)
 
     def _ensure_device_id(self, force: bool = False) -> None:
         """The page's own anonymous device cookies ``a1`` / ``webId`` (a browser has them after its first visit);
@@ -494,7 +514,7 @@ class XiaohongshuEngine(Engine):
         try:
             queued, _ = self._queue(dl, user_dir(self.spec, author, account=note.user_id or ""), note)
         finally:
-            dl.wait()
+            _close_dl(dl, interrupted=sys.exc_info()[0] is not None)
         if queued == 0:
             o = self.spec.options
             if not (o.images and o.videos):
@@ -816,7 +836,7 @@ class XiaohongshuEngine(Engine):
         try:
             self._take(usable, run)
         finally:
-            run["dl"].wait()
+            _close_dl(run.get("dl"), interrupted=sys.exc_info()[0] is not None)
         if run["stop"] == "interrupted":
             return                                             # listing_interrupted marked the task incomplete
         finish_listing(em, run["folder"], complete=True, partial=self._partial(run))
@@ -962,7 +982,7 @@ class XiaohongshuEngine(Engine):
                     incomplete = "翻页没有新的笔记"
                     break
         finally:
-            run["dl"].wait()
+            _close_dl(run.get("dl"), interrupted=sys.exc_info()[0] is not None)
             self._note_mem(getattr(b, "mem", None), final=True)
         if run["stop"] == "interrupted":
             return                                             # listing_interrupted marked the task incomplete

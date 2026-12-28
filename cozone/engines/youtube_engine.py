@@ -58,6 +58,7 @@ import math
 import os
 import random
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -79,6 +80,7 @@ from .base import (REFUSED_STATUS, Engine, MediaDownloader, TooLarge, date_check
                    make_session, user_dir, write_caption)
 from .common import (YT_OUTNAME, ListDepth, finish_listing, full_scan_note, gap_tail, limit_text, merge_streams, og_id,
                      plan_scan, run_range)
+from .netdisk import close_quietly
 from .ytdl_runner import YtdlRunner
 
 WATCH_URL = "https://www.youtube.com/watch?v={id}"
@@ -508,6 +510,7 @@ class YouTubeEngine(Engine):
             else:
                 self._listing(route)
         finally:
+            interrupted = sys.exc_info()[0] is not None
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)
@@ -515,11 +518,20 @@ class YouTubeEngine(Engine):
                     os.environ[k] = v
             if self._dl is not None:
                 try:
-                    self._dl.pool.shutdown(wait=True)
+                    if not interrupted:
+                        self._dl.pool.shutdown(wait=True)
+                    else:
+                        pool = getattr(self._dl, "pool", None)
+                        if pool is not None:
+                            try:
+                                pool.shutdown(wait=False, cancel_futures=True)
+                            except Exception:  # noqa: BLE001
+                                pass
                 finally:
-                    self._dl.session.close()
+                    close_quietly(self._dl)
+                    close_quietly(getattr(self._dl, "session", None))
             if self.yr is not None:
-                self.yr.close()
+                close_quietly(self.yr)
             for folder in self._folders:
                 try:
                     os.rmdir(Path(folder) / FALLBACK_TEMP)
