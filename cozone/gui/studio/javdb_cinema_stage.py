@@ -20,14 +20,17 @@ from PySide6.QtCore import (
     QAbstractAnimation,
     QEvent,
     QModelIndex,
+    QObject,
     QPoint,
     QRectF,
     QSize,
     Qt,
     QTimer,
     QVariantAnimation,
+    SIGNAL,
     Signal,
 )
+import shiboken6
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout,
@@ -469,6 +472,25 @@ class JavdbCinemaStage(QWidget):
         self._poster_fetcher: Callable[[str], bytes] | None = poster_fetcher
         self._poster_cache = _PosterCache(disk_dir=None, max_items=240)
         self._poster_workers: list[FnWorker] = []
+        poster_workers = self._poster_workers
+
+        def _cleanup_posters_on_destroy(*_args) -> None:
+            active = list(poster_workers)
+            poster_workers.clear()
+            for wk in active:
+                if wk is None:
+                    continue
+                try:
+                    wk.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                disconnect_all(wk.done)
+                release(wk)
+
+        try:
+            self.destroyed.connect(_cleanup_posters_on_destroy)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
         self._poster_inflight: set[str] = set()
         self._poster_queue: deque[str] = deque()
         self._poster_queued_set: set[str] = set()
@@ -1338,26 +1360,42 @@ class JavdbCinemaStage(QWidget):
 
             worker = FnWorker(_work, parent=None, abandon=True)
             self._poster_workers.append(worker)
-
-            def _done(res, err, wk: FnWorker = worker, u: str = url, scale: float = dpr, g: int = gen) -> None:
-                if wk in self._poster_workers:
-                    self._poster_workers.remove(wk)
-                disconnect_all(wk.done)
-                release(wk)
-                self._poster_inflight.discard(u)
-                if self._shut or g != self._poster_gen:
-                    return
-                if err is None and isinstance(res, QImage) and not res.isNull():
-                    pix = QPixmap.fromImage(res)
-                    pix.setDevicePixelRatio(scale)
-                    self._poster_cache.put(u, pix, raw_bytes=None)
-                    self.grid_model.notify_url_loaded(u)
-                else:
-                    self._poster_cache.mark_failed(u)
-                self._pump_poster_queue()
-
-            worker.done.connect(_done, Qt.QueuedConnection)
+            QObject.connect(
+                worker,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda res, err, wk=worker, u=url, scale=dpr, g=gen: self._on_poster_worker_done(
+                    res, err, wk, u, scale, g
+                ),
+                Qt.QueuedConnection,
+            )
             worker.start()
+
+    def _on_poster_worker_done(
+        self,
+        res: object,
+        err: object,
+        wk: FnWorker,
+        u: str,
+        scale: float,
+        g: int,
+    ) -> None:
+        if wk is not None:
+            disconnect_all(wk.done)
+        release(wk)
+        if wk in self._poster_workers:
+            self._poster_workers.remove(wk)
+        self._poster_inflight.discard(u)
+        if not shiboken6.isValid(self) or self._shut or g != self._poster_gen:
+            return
+        if err is None and isinstance(res, QImage) and not res.isNull():
+            pix = QPixmap.fromImage(res)
+            pix.setDevicePixelRatio(scale)
+            self._poster_cache.put(u, pix, raw_bytes=None)
+            self.grid_model.notify_url_loaded(u)
+        else:
+            self._poster_cache.mark_failed(u)
+        self._pump_poster_queue()
 
     # ------------------------------------------------------------------ Internal Helpers & Slots
     def _show_banner(self, text: str, *, level: str = "warn") -> None:

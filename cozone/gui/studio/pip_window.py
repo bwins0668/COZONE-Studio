@@ -106,6 +106,7 @@ class MiniPiPWindow(QWidget):
         self._toggling_pin = False
         self._shut = False
         self._theme_bound = False
+        self._applied_theme_sig: tuple[object, ...] | None = None
         self._screen_signals_bound = False
         self._tracked_screen = None
         self._last_frame_ts = 0.0
@@ -269,6 +270,23 @@ class MiniPiPWindow(QWidget):
         if self._shut or not _qt_valid(self):
             return
         toks = self.theme_tokens()
+        theme_sig = (
+            toks["theme"],
+            toks["canvas_bg"],
+            toks["hud_bg"],
+            toks["title_fg"],
+            toks["icon_fg"],
+            toks["placeholder_fg"],
+            toks["rim"],
+            toks["hover_bg"],
+            toks["pressed_bg"],
+            toks["checked_bg"],
+            toks["accent"],
+            toks["track"],
+        )
+        if self._applied_theme_sig == theme_sig and bool(self._top_hud.styleSheet()):
+            return
+        self._applied_theme_sig = theme_sig
         hud_col = QColor(toks["hud_bg"])
         hover_col = QColor(toks["hover_bg"])
         pressed_col = QColor(toks["pressed_bg"])

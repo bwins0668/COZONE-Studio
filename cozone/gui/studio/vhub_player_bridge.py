@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+import importlib
 import inspect
 import logging
 from pathlib import Path
@@ -20,11 +21,9 @@ from PySide6.QtCore import QObject, SIGNAL, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QWidget
 
 from ...core.cinema_models import CinemaItem
-from ...core.cinema_subtitles import download_online_subtitle
 from ...core.javdb_models import JavdbStreamCandidate
 from ...core.vhub_missav import COVER_UA as DEFAULT_DESKTOP_UA
 from ..qthreads import FnWorker, disconnect_all, release
-from .javdb_player_window import JavdbPlayerWindow
 from .player_tools import sanitize_storage_key
 from .theme import studio_theme
 from .vhub_browser import _is_valid_qobject, redact_log_text, redact_sensitive_url, should_block_vhub_request
@@ -37,6 +36,32 @@ except ImportError:  # fallback before canonical section_kit safe_disconnect is 
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...core.vhub_models import VhubStreamResult, VhubVideoItem
+    from .javdb_player_window import JavdbPlayerWindow
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "JavdbPlayerWindow": (".javdb_player_window", "JavdbPlayerWindow"),
+    "download_online_subtitle": ("...core.cinema_subtitles", "download_online_subtitle"),
+}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    return getattr(mod, attr_name)
+
+
+def _default_subtitle_fetcher(*args: Any, **kwargs: Any) -> Any:
+    fn = _resolve_lazy_export("download_online_subtitle")
+    return fn(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +249,7 @@ class VhubPlayerBridge(QObject):
         self._pending_item: Any | None = None
         self._pending_cancels: list[Callable[[], None]] = []
         self._attached_gates: list[Any] = []
-        self._subtitle_fetcher: Callable[..., Any] = download_online_subtitle
+        self._subtitle_fetcher: Callable[..., Any] = _default_subtitle_fetcher
         self._play_gen = 0
         self._last_resume_position_ms = 0
         self._shut = False
@@ -1015,7 +1040,8 @@ class VhubPlayerBridge(QObject):
     def _ensure_window(self) -> JavdbPlayerWindow:
         if self._window is None:
             parent_win = self._host if isinstance(self._host, QWidget) else None
-            win = JavdbPlayerWindow(self._resolve_proxy, parent_window=parent_win)
+            win_cls = _resolve_lazy_export("JavdbPlayerWindow")
+            win = win_cls(self._resolve_proxy, parent_window=parent_win)
             win.resolve_requested.connect(self._on_player_resolve_requested)
             win.closed.connect(self._on_player_closed)
             if hasattr(win, "cache_requested"):

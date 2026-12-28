@@ -17,22 +17,22 @@ import urllib.parse
 import urllib.request
 import weakref
 
-try:
-    import shiboken6 as _shiboken6
-except ImportError:  # pragma: no cover - fallback if shiboken6 unavailable
-    _shiboken6 = None
+import shiboken6
+import shiboken6 as _shiboken6
 
 from PySide6.QtCore import (
     QEvent,
     QItemSelection,
     QItemSelectionModel,
     QModelIndex,
+    QObject,
     QPoint,
     QPointF,
     QRectF,
     QSize,
     QTimer,
     Qt,
+    SIGNAL,
     Signal,
 )
 from PySide6.QtGui import (
@@ -95,35 +95,6 @@ if TYPE_CHECKING:
     from ..library_export import OpWorker
     from ..library_organize import LibraryOrganizeDialog
     from ..viewer import ViewerDialog
-try:
-    from .media_focus import claim_media_focus, register_media_actions, release_media_focus
-except ImportError:  # pragma: no cover
-    def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None, actions=None) -> None:
-        return None
-
-    def register_media_actions(_owner: str, _actions=None) -> None:
-        return None
-
-    def release_media_focus(_owner: str) -> None:
-        return None
-from .widgets import (
-    EmptyState,
-    FlowLayout,
-    PillSegment,
-    StatusBadge,
-    StudioCard,
-    StudioPageHeader,
-    _bind_theme_changed,
-    polish_studio_dialog,
-    studio_alert,
-    studio_confirm,
-    studio_prompt,
-    style_dialog_buttons,
-)
-try:
-    from .widgets import ClickJumpSlider as _BaseClickJumpSlider
-except ImportError:
-    _BaseClickJumpSlider = None
 
 from .library_lightbox import (
     _AUDIO_EXTS as _AUDIO_EXTS,
@@ -160,6 +131,37 @@ from .library_model import (
     plan_missing_file_relinks as plan_missing_file_relinks,
     plan_orphan_record_cleanup as plan_orphan_record_cleanup,
 )
+from .widgets import (
+    EmptyState,
+    FlowLayout,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    StudioPageHeader,
+    _bind_theme_changed,
+    polish_studio_dialog,
+    studio_alert,
+    studio_confirm,
+    studio_prompt,
+    style_dialog_buttons,
+)
+
+try:
+    from .media_focus import claim_media_focus, register_media_actions, release_media_focus
+except ImportError:  # pragma: no cover
+    def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None, actions=None) -> None:
+        return None
+
+    def register_media_actions(_owner: str, _actions=None) -> None:
+        return None
+
+    def release_media_focus(_owner: str) -> None:
+        return None
+
+try:
+    from .widgets import ClickJumpSlider as _BaseClickJumpSlider
+except ImportError:
+    _BaseClickJumpSlider = None
 
 _LOG = logging.getLogger(__name__)
 
@@ -1170,6 +1172,26 @@ class LibraryPage(QWidget):
         self._op_kind: str = ""
         self._query_gen: int = 0
         self._query_wk: FnWorker | None = None
+        self_ref = weakref.ref(self)
+
+        def _cleanup_query_on_destroy(*_args) -> None:
+            w = self_ref()
+            if w is None:
+                return
+            wk = w.__dict__.get("_query_wk")
+            w.__dict__["_query_wk"] = None
+            if wk is not None:
+                try:
+                    wk.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                disconnect_all(wk.done)
+                release(wk)
+
+        try:
+            self.destroyed.connect(_cleanup_query_on_destroy)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
         self._skeleton_loading: bool = False
         self._viewer: ViewerDialog | None = None
         self._organize_dlg: LibraryOrganizeDialog | None = None
@@ -2365,7 +2387,10 @@ class LibraryPage(QWidget):
 
         q_wk = FnWorker(_work, abandon=True)
         self._query_wk = q_wk
-        q_wk.done.connect(
+        QObject.connect(
+            q_wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=q_wk: self._on_async_query_done(g, wk, res, err),
             Qt.QueuedConnection,
         )
@@ -2373,10 +2398,12 @@ class LibraryPage(QWidget):
         return gen
 
     def _on_async_query_done(self, gen: int, q_wk: FnWorker, payload: object, err: object) -> None:
+        if q_wk is not None:
+            disconnect_all(q_wk.done)
+        release(q_wk)
         if self._query_wk is q_wk:
             self._query_wk = None
-        release(q_wk)
-        if self._shut or gen != self._query_gen:
+        if not shiboken6.isValid(self) or self._shut or gen != self._query_gen:
             return
         plat_opts = None
         tag_opts = None

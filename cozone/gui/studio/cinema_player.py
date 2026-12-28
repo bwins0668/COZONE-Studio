@@ -751,6 +751,7 @@ class _SubtitleOverlay(QLabel):
         super().__init__(parent)
         self._shut = False
         self._bottom_inset_px: int = 28
+        self._last_geometry_sig: tuple[object, ...] | None = None
         self.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -785,6 +786,18 @@ class _SubtitleOverlay(QLabel):
         p.end()
         super().paintEvent(event)
 
+    def hide(self) -> None:
+        self._last_geometry_sig = None
+        super().hide()
+
+    def clear(self) -> None:
+        self._last_geometry_sig = None
+        super().clear()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._last_geometry_sig = None
+        super().hideEvent(event)
+
     @property
     def bottom_inset_px(self) -> int:
         return int(self._bottom_inset_px)
@@ -797,24 +810,31 @@ class _SubtitleOverlay(QLabel):
             return
         if bottom_inset_px is not None:
             self.set_bottom_inset(bottom_inset_px)
-        max_w = max(240, int(anchor_widget.width() * 0.86))
+        aw = int(anchor_widget.width())
+        ah = int(anchor_widget.height())
+        max_w = max(240, int(aw * 0.86))
         self.setMinimumWidth(0)
         if self.maximumWidth() != max_w:
             self.setMaximumWidth(max_w)
-        if self.text().strip():
+        clean = self.text().strip()
+        if clean:
             self.resize(self.sizeHint().boundedTo(QSize(max_w, 400)))
             self.adjustSize()
         inset = max(16, int(self._bottom_inset_px or 28))
-        bottom_center = anchor_widget.mapToGlobal(
-            QPoint(anchor_widget.width() // 2, max(16, anchor_widget.height() - inset))
-        )
+        anchor_origin = anchor_widget.mapToGlobal(QPoint(0, 0))
+        bottom_center = QPoint(anchor_origin.x() + aw // 2, anchor_origin.y() + max(16, ah - inset))
         self.move(bottom_center.x() - self.width() // 2, bottom_center.y() - self.height())
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        self._last_geometry_sig = (
+            (clean, aw, ah, anchor_origin.x(), anchor_origin.y(), inset, is_offscreen) if clean else None
+        )
         if not self.isHidden():
             self.raise_()
 
     def apply_theme(self) -> None:
         if self._shut or not _qt_valid(self):
             return
+        self._last_geometry_sig = None
         t = studio_theme.token
         bg = QColor(t("bg") if studio_theme.is_dark else t("text"))
         fg = t("text") if studio_theme.is_dark else t("surface")
@@ -859,24 +879,34 @@ class _SubtitleOverlay(QLabel):
                 self.setText("")
             self.hide()
             return
-        if clean != self.text():
-            self.setText(clean)
-        max_w = max(240, int(anchor_widget.width() * 0.86))
-        self.setMinimumWidth(0)
-        self.setMaximumWidth(max_w)
-        self.resize(self.sizeHint().boundedTo(QSize(max_w, 400)))
-        self.adjustSize()
         if not self._should_display_for_anchor(anchor_widget):
+            if clean != self.text():
+                self.setText(clean)
             self.hide()
             return
         inset = max(16, int(self._bottom_inset_px or 28))
-        bottom_center = anchor_widget.mapToGlobal(
-            QPoint(anchor_widget.width() // 2, max(16, anchor_widget.height() - inset))
-        )
-        self.move(bottom_center.x() - self.width() // 2, bottom_center.y() - self.height())
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        aw = int(anchor_widget.width())
+        ah = int(anchor_widget.height())
+        anchor_origin = anchor_widget.mapToGlobal(QPoint(0, 0))
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        geom_sig = (clean, aw, ah, anchor_origin.x(), anchor_origin.y(), inset, is_offscreen)
+        if self._last_geometry_sig == geom_sig and self.text() == clean and (is_offscreen or not self.isHidden()):
             return
-        self.show()
+        if clean != self.text():
+            self.setText(clean)
+        max_w = max(240, int(aw * 0.86))
+        self.setMinimumWidth(0)
+        if self.maximumWidth() != max_w:
+            self.setMaximumWidth(max_w)
+        self.resize(self.sizeHint().boundedTo(QSize(max_w, 400)))
+        self.adjustSize()
+        bottom_center = QPoint(anchor_origin.x() + aw // 2, anchor_origin.y() + max(16, ah - inset))
+        self.move(bottom_center.x() - self.width() // 2, bottom_center.y() - self.height())
+        self._last_geometry_sig = geom_sig
+        if is_offscreen:
+            return
+        if self.isHidden():
+            self.show()
         self.raise_()
 
     def shutdown(self) -> None:
@@ -3207,7 +3237,7 @@ class CinemaPlayerWidget(QFrame):
         )
 
     def _arm_playback_watchdogs_on_resume(self) -> None:
-        if not self._cur_proxy_url and self._cur_episode is None:
+        if not self._cur_proxy_url and self._cur_episode is None and not self.is_playing():
             return
         self._stall_since = time.monotonic()
         self._last_stall_pos = self.current_position_ms()
@@ -4930,13 +4960,13 @@ class CinemaPlayerWidget(QFrame):
             ctrl_head = f"QWidget#cinemaCtrlBar {{ background: {t('bg')}; border: none; }}"
         self._ctrl_bar.setStyleSheet(
             ctrl_head
-            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"] {{'
+            + 'QWidget#cinemaCtrlBar QPushButton[chrome="tool"] {'
             + f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px; padding: 0 7px;"
             + "}"
             + 'QWidget#cinemaCtrlBar QPushButton[chrome="tool"][iconOnly="true"] { padding: 0px; }'
             + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:hover {{ background: {t("hover")}; color: {t("text")}; }}'
             + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:pressed {{ background: {t("pressed")}; }}'
-            + f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:checked {{'
+            + 'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:checked {'
             + f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
             + "}"
         )
@@ -5998,7 +6028,7 @@ class CinemaPlayerWidget(QFrame):
         self._suspended_load_rem_ms = 0
         if not suspended:
             return
-        active_stream = bool(self._cur_proxy_url or self._cur_episode is not None)
+        active_stream = bool(self._cur_proxy_url or self._cur_episode is not None or self.is_playing())
         if "save" in suspended and not self._user_paused_or_stopped and active_stream:
             if _qt_valid(self._save_timer):
                 self._save_timer.start()
@@ -6032,6 +6062,7 @@ class CinemaPlayerWidget(QFrame):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._hide_scrub_bubble()
         if hasattr(self, "_subtitle_overlay") and _qt_valid(self._subtitle_overlay):
+            self._sub_was_visible_before_hide = not self._subtitle_overlay.isHidden()
             self._subtitle_overlay.hide()
         self.suspend_idle_timers(flush=True, remember_for_show=True)
         super().hideEvent(event)

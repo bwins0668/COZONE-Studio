@@ -795,6 +795,7 @@ class JavdbPlayerHost(QFrame):
         self._badge_text: str = "待机"
         self._badge_role: str = "muted"
         self._theme_unbind: Callable[[], None] | None = None
+        self._applied_frame_style_sig: tuple[object, ...] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1037,12 +1038,20 @@ class JavdbPlayerHost(QFrame):
     def _apply_player_frame_style(self) -> None:
         if self._in_fullscreen:
             fs_bg = studio_theme.token("bg")
+            sig: tuple[object, ...] = ("fullscreen", fs_bg)
+            if self._applied_frame_style_sig == sig and bool(self._player_frame.styleSheet()):
+                return
+            self._applied_frame_style_sig = sig
             self._player_frame.setStyleSheet(
                 f"QFrame#javdbPlayerFrame {{ background: {fs_bg}; border: none; border-radius: 0px; }}"
                 "QFrame#javdbPlayerFrame > QFrame#studioSurfaceCard { background: transparent; border: none; }"
             )
             return
         if self._standalone:
+            sig = ("standalone",)
+            if self._applied_frame_style_sig == sig and bool(self._player_frame.styleSheet()):
+                return
+            self._applied_frame_style_sig = sig
             self._player_frame.setStyleSheet(
                 "QFrame#javdbPlayerFrame { background: transparent; border: none; border-radius: 8px; }"
                 "QFrame#javdbPlayerFrame > QFrame#studioSurfaceCard { background: transparent; border: none; }"
@@ -1050,6 +1059,10 @@ class JavdbPlayerHost(QFrame):
             return
         card = studio_theme.token("card")
         border_strong = studio_theme.token("border_strong")
+        sig = ("embedded", card, border_strong)
+        if self._applied_frame_style_sig == sig and bool(self._player_frame.styleSheet()):
+            return
+        self._applied_frame_style_sig = sig
         self._player_frame.setStyleSheet(
             f"QFrame#javdbPlayerFrame {{ background: {card}; border: 1px solid {border_strong}; "
             f"border-radius: 12px; }}"

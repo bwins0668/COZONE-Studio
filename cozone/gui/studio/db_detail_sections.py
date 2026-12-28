@@ -10,7 +10,8 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QDateTime, QObject, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QDateTime, QObject, QRect, QRectF, QSize, Qt, QTimer, SIGNAL, Signal
+import shiboken6
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -790,6 +791,25 @@ class MemImages(QObject):
         self._active: set[str] = set()
         self._workers: list[FnWorker] = []
         self._closed = False
+        workers_list = self._workers
+
+        def _cleanup_on_destroy(*_args) -> None:
+            active = list(workers_list)
+            workers_list.clear()
+            for wk in active:
+                if wk is None:
+                    continue
+                try:
+                    wk.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                disconnect_all(wk.done)
+                release(wk)
+
+        try:
+            self.destroyed.connect(_cleanup_on_destroy)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
 
     def request(self, url: str) -> None:
         if (self._closed or not url or url in self._full or url in self._active
@@ -880,24 +900,31 @@ class MemImages(QObject):
             self._active.add(url)
             wk = FnWorker(lambda _stop, u=url: self._work(u), abandon=True)
             self._workers.append(wk)
-
-            def _done(img, err, u=url, wk=wk) -> None:
-                if wk in self._workers:
-                    self._workers.remove(wk)
-                release(wk)
-                self._active.discard(u)
-                if self._closed:
-                    return
-                if err is None and isinstance(img, QImage):
-                    self._put(u, img)
-                    self.loaded.emit(u)
-                else:
-                    self._scaled.mark_failed(u)
-                    self.failed.emit(u)
-                self._pump()
-
-            wk.done.connect(_done, Qt.QueuedConnection)
+            QObject.connect(
+                wk,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda img, err, u=url, w=wk: self._on_worker_done(img, err, u, w),
+                Qt.QueuedConnection,
+            )
             wk.start()
+
+    def _on_worker_done(self, img: object, err: object, u: str, wk: FnWorker) -> None:
+        if wk is not None:
+            disconnect_all(wk.done)
+        release(wk)
+        if wk in self._workers:
+            self._workers.remove(wk)
+        self._active.discard(u)
+        if not shiboken6.isValid(self) or self._closed:
+            return
+        if err is None and isinstance(img, QImage):
+            self._put(u, img)
+            self.loaded.emit(u)
+        else:
+            self._scaled.mark_failed(u)
+            self.failed.emit(u)
+        self._pump()
 
     def _put(self, url: str, img: QImage) -> None:
         self._full[url] = img
