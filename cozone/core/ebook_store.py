@@ -834,6 +834,21 @@ class EbookStore:
                     "CREATE INDEX IF NOT EXISTS idx_cache_entries_lru "
                     "ON cache_entries(pinned, last_accessed_at ASC)",
                 )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_book_chapters_words "
+                    "ON book_chapters(book_id, word_count)",
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_book_collection_map_book "
+                    "ON book_collection_map(book_id)",
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_cache_entries_book "
+                    "ON cache_entries(book_id) WHERE book_id != ''",
+                )
                 has_cached_idx = (
                     _query_one(
                         c,
@@ -1103,15 +1118,15 @@ class EbookStore:
         return _row_to_book_dict(row) if row is not None else None
 
     def find_book_by_sha256(self, sha256: str) -> dict[str, Any] | None:
-        digest = str(sha256 or "").strip().lower()
-        if not digest:
+        norm = str(sha256 or "").strip()
+        if not norm:
             return None
         row = self._run_locked(
             lambda conn: _query_one(
                 conn,
-                f"{_JOINED_BOOKS_SELECT} WHERE LOWER(b.content_sha256) = ? "
+                f"{_JOINED_BOOKS_SELECT} WHERE b.content_sha256 != '' AND b.content_sha256 IN (?, ?) "
                 "ORDER BY b.last_opened_at DESC, b.added_at DESC LIMIT 1",
-                (digest,),
+                (norm.lower(), norm.upper()),
             )
         )
         return _row_to_book_dict(row) if row is not None else None
@@ -1241,7 +1256,7 @@ class EbookStore:
 
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
-                _exec(conn, "UPDATE cache_entries SET book_id = '' WHERE book_id = ?", (bid,))
+                _exec(conn, "UPDATE cache_entries SET book_id = '' WHERE book_id != '' AND book_id = ?", (bid,))
                 _exec(conn, "DELETE FROM books WHERE book_id = ?", (bid,))
 
         self._run_locked(_op)
@@ -3320,6 +3335,7 @@ def shared_ebook_store() -> EbookStore:
     """
     cur_dir = Path(_settings.app_dir())
     key = _norm_path_key(cur_dir)
+    evicted: list[EbookStore] = []
     with _SHARED_STORES_LOCK:
         store = _SHARED_EBOOK_STORES.get(key)
         if store is not None and not store._closed:
@@ -3329,8 +3345,14 @@ def shared_ebook_store() -> EbookStore:
         _SHARED_EBOOK_STORES[key] = store
         _SHARED_EBOOK_STORES.move_to_end(key)
         while len(_SHARED_EBOOK_STORES) > _MAX_SHARED_STORE_CACHE:
-            _SHARED_EBOOK_STORES.popitem(last=False)
-        return store
+            _ev_key, ev_store = _SHARED_EBOOK_STORES.popitem(last=False)
+            evicted.append(ev_store)
+    for ev_store in evicted:
+        try:
+            ev_store.close()
+        except (sqlite3.Error, OSError, RuntimeError):
+            pass
+    return store
 
 
 def detach_live_ebook_stores_for_path(target_path: Path | str | None = None) -> int:

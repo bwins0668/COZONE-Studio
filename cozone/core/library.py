@@ -49,6 +49,7 @@ connection (WAL mode, ``timeout=``) and writes are serialised with a lock.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import queue
 import re
@@ -56,10 +57,11 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
+import weakref
 
 from . import db_pool_tuning
-
+from . import durable
 from . import settings
 from .cleanup import PART_SUFFIXES, is_part_file
 from .models import BT_FOLDER
@@ -480,6 +482,10 @@ def _linked_by_names(copies: list[dict]) -> list[list[dict]]:
     return list(linked.values())
 
 
+class _ThreadConnSentinel:
+    """Weakref-able per-thread TLS marker destroyed deterministically on OS/QThread exit."""
+
+
 class Library:
     """SQLite index of downloaded posts and files; safe to use from several threads."""
 
@@ -489,6 +495,11 @@ class Library:
         self._local = threading.local()
         self._conn_lock = threading.Lock()
         self._connections: set[sqlite3.Connection] = set()
+        self._thread_conns: dict[
+            int,
+            tuple[weakref.ReferenceType[threading.Thread], sqlite3.Connection, threading.RLock],
+        ] = {}
+        self._thread_sentinels: dict[int, weakref.ReferenceType[_ThreadConnSentinel]] = {}
         self._conn_gen = 0
         self._wlock = threading.RLock()
         self.revision = 0            # bumped on every write; the GUI polls it to refresh
@@ -528,12 +539,66 @@ class Library:
                 f"{fav}, {new}, {_TAGS_COL}")
 
     # ------------------------------------------------------------------ connections
+    def _ensure_thread_lock(self) -> threading.RLock:
+        lock = getattr(self._local, "conn_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._local.conn_lock = lock
+        return lock
+
+    def _is_thread_entry_dead(
+        self,
+        cid: int,
+        t_ref: weakref.ReferenceType[threading.Thread],
+    ) -> bool:
+        s_ref = self._thread_sentinels.get(cid)
+        if s_ref is not None and s_ref() is None:
+            return True
+        t = t_ref()
+        if t is None:
+            return True
+        dummy_cls = getattr(threading, "_DummyThread", None)
+        if dummy_cls is not None and isinstance(t, dummy_cls):
+            return False
+        return not t.is_alive()
+
+    def _reap_dead_connections(self, *, truncate_if_empty: bool = False) -> int:
+        dead: list[tuple[sqlite3.Connection, threading.RLock]] = []
+        is_empty = False
+        with self._conn_lock:
+            if not self._thread_conns:
+                return 0
+            for cid, (t_ref, conn, conn_lock) in list(self._thread_conns.items()):
+                if self._is_thread_entry_dead(cid, t_ref):
+                    self._thread_conns.pop(cid, None)
+                    self._thread_sentinels.pop(cid, None)
+                    self._connections.discard(conn)
+                    dead.append((conn, conn_lock))
+            is_empty = not self._connections
+        if not dead:
+            return 0
+        last_idx = len(dead) - 1
+        for idx, (dead_c, dead_lock) in enumerate(dead):
+            do_trunc = bool(truncate_if_empty and is_empty and idx == last_idx and self.path != ":memory:")
+            acquired = db_pool_tuning._acquire_optional_lock(dead_lock, 0.5)
+            try:
+                db_pool_tuning.close_connection_safely(dead_c, checkpoint_truncate=do_trunc)
+            finally:
+                if acquired:
+                    db_pool_tuning._release_optional_lock(dead_lock)
+        return len(dead)
+
     def _conn(self) -> sqlite3.Connection:
+        if len(self._thread_conns) > 1:
+            self._reap_dead_connections(truncate_if_empty=False)
         c = getattr(self._local, "conn", None)
         if c is not None and getattr(self._local, "conn_gen", -1) != self._conn_gen:
             c = None
             self._local.conn = None
+            self._local.conn_sentinel = None
         if c is None:
+            self._reap_dead_connections(truncate_if_empty=False)
+            conn_lock = self._ensure_thread_lock()
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             c = sqlite3.connect(self.path, timeout=self.timeout, check_same_thread=False)
@@ -558,50 +623,97 @@ class Library:
                 # garbage collection runs - 一键恢复 then cannot rename library.db)
                 db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
                 raise
+            cur_thread = threading.current_thread()
+            sentinel = _ThreadConnSentinel()
+            self._local.conn = c
+            self._local.conn_sentinel = sentinel
+            cid = id(c)
             with self._conn_lock:
                 self._connections.add(c)
+                self._thread_conns[cid] = (weakref.ref(cur_thread), c, conn_lock)
+                self._thread_sentinels[cid] = weakref.ref(sentinel)
                 gen = self._conn_gen
-            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(c, "library", lock=self._wlock)
-            self._local.conn = c
             self._local.conn_gen = gen
+            db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.register(c, "library", lock=conn_lock)
         return c
+
+    @contextmanager
+    def _locked_conn(self) -> Iterator[sqlite3.Connection]:
+        lock = self._ensure_thread_lock()
+        with lock:
+            yield self._conn()
 
     def close(self) -> None:
         """Close the calling thread's connection only (preserves v0.23 per-thread worker cleanup & :memory: scopes)."""
         c = getattr(self._local, "conn", None)
+        conn_lock = getattr(self._local, "conn_lock", None)
         self._local.conn = None
-        if c is not None:
-            with self._conn_lock:
-                self._connections.discard(c)
-                is_last = not self._connections
+        self._local.conn_sentinel = None
+        if c is None:
+            self._reap_dead_connections(truncate_if_empty=True)
+            return
+        cid = id(c)
+        with self._conn_lock:
+            entry = self._thread_conns.pop(cid, None)
+            self._thread_sentinels.pop(cid, None)
+            self._connections.discard(c)
+        if conn_lock is None and entry is not None:
+            conn_lock = entry[2]
+        self._reap_dead_connections(truncate_if_empty=False)
+        with self._conn_lock:
+            is_last = not self._connections
+        acquired = db_pool_tuning._acquire_optional_lock(conn_lock, 0.5)
+        try:
             db_pool_tuning.close_connection_safely(
                 c,
                 checkpoint_truncate=(is_last and self.path != ":memory:"),
             )
+        finally:
+            if acquired:
+                db_pool_tuning._release_optional_lock(conn_lock)
 
     def close_all(self) -> None:
         """Close every thread-local SQLite connection opened on this Library instance."""
         with self._conn_lock:
-            conns = list(self._connections)
+            entries: list[tuple[sqlite3.Connection, threading.RLock | None]] = [
+                (c, lk) for (_tref, c, lk) in self._thread_conns.values()
+            ]
+            seen_ids = {id(c) for c, _lk in entries}
+            for c in self._connections:
+                if id(c) not in seen_ids:
+                    entries.append((c, None))
+                    seen_ids.add(id(c))
             self._connections.clear()
+            self._thread_conns.clear()
+            self._thread_sentinels.clear()
             self._conn_gen += 1
         local_c = getattr(self._local, "conn", None)
-        if local_c is not None and local_c not in conns:
-            conns.append(local_c)
+        local_lk = getattr(self._local, "conn_lock", None)
+        if local_c is not None and id(local_c) not in seen_ids:
+            entries.append((local_c, local_lk))
         self._local.__dict__.clear()
-        if not conns:
+        if not entries:
             return
-        last_c = conns.pop()
-        for c in conns:
-            db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
-        db_pool_tuning.close_connection_safely(
-            last_c,
-            checkpoint_truncate=(self.path != ":memory:"),
-        )
+        last_c, last_lk = entries.pop()
+        for c, lk in entries:
+            acq = db_pool_tuning._acquire_optional_lock(lk, 0.5)
+            try:
+                db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
+            finally:
+                if acq:
+                    db_pool_tuning._release_optional_lock(lk)
+        acq_last = db_pool_tuning._acquire_optional_lock(last_lk, 0.5)
+        try:
+            db_pool_tuning.close_connection_safely(
+                last_c,
+                checkpoint_truncate=(self.path != ":memory:"),
+            )
+        finally:
+            if acq_last:
+                db_pool_tuning._release_optional_lock(last_lk)
 
     def _init_schema(self, fts: Optional[bool]) -> None:
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 c.executescript(_SCHEMA)
             self._migrate(c)
@@ -788,8 +900,7 @@ class Library:
                 m[k] = str(v)
         m.setdefault("caption", "")
         m.setdefault("url", "")
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             row = self._item_row(c, m, "id, caption, url, date, folder")
             new_item = row is None
             # (v0.13) a folder the index spells in another case is the same folder: the file row takes its spelling
@@ -845,8 +956,7 @@ class Library:
         except OSError:
             return None
         m = derive_meta(txt, root)
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             row = self._item_row(c, m, "id, folder")
             if row is None:
                 return None
@@ -864,8 +974,7 @@ class Library:
         return self._remove_missing()["removed"]
 
     def _remove_missing(self) -> dict:
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             gone = [(r["id"], r["item_id"], r["path"]) for r in c.execute("SELECT id, item_id, path FROM files")
                     if not os.path.isfile(r["path"])]
             return self.drop_files(gone)
@@ -878,8 +987,7 @@ class Library:
         top = _norm(root).rstrip("\\/") + os.sep
         bases = [_norm(root / BT_FOLDER)] + [n for n in (_norm(s) for s in skip or ()) if n.startswith(top)]
         prefixes = tuple(b.rstrip("\\/") + os.sep for b in bases)
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             gone = [(r["id"], r["item_id"], r["path"]) for r in c.execute("SELECT id, item_id, path FROM files")
                     if _norm(r["path"]).startswith(prefixes)]
             return self.drop_files(gone) if gone else {"removed": 0, "reattached": 0, "kept": 0}
@@ -895,8 +1003,7 @@ class Library:
         names: dict[int, set[str]] = {}
         for _fid, iid, path in gone:
             names.setdefault(int(iid), set()).add(os.path.basename(str(path)).casefold())
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 ids = [int(g[0]) for g in gone]
                 for chunk in _chunks(ids):
@@ -983,8 +1090,7 @@ class Library:
         fav = "favorite" if self.has_favorite else "0 AS favorite"
         new = "is_new, new_src" if self.has_new else "0 AS is_new, '' AS new_src"
         kept = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 rows: dict[int, sqlite3.Row] = {}
                 for chunk in _chunks(sorted({a for a, _b in pairs})):
@@ -1029,14 +1135,14 @@ class Library:
                     items += int(r["new_item"])
                 batch += 1
                 if batch >= _BATCH:
-                    with self._wlock:
-                        self._conn().commit()
+                    with self._wlock, self._locked_conn() as c:
+                        c.commit()
                         self.revision += 1          # readers may have cached a summary before this commit
                     batch = 0
                 if progress_cb is not None and seen % 20 == 0:
                     progress_cb(seen, str(path))
-            with self._wlock:
-                self._conn().commit()
+            with self._wlock, self._locked_conn() as c:
+                c.commit()
                 self.revision += 1
         gone = {"removed": 0, "reattached": 0, "kept": 0} if cancelled else self._remove_missing()
         if not cancelled and tops is None and root.is_dir():
@@ -1063,7 +1169,8 @@ class Library:
                     yield Path(dirpath) / name
 
     def count_files(self) -> int:
-        return int(self._conn().execute("SELECT COUNT(*) FROM files").fetchone()[0])
+        with self._locked_conn() as c:
+            return int(c.execute("SELECT COUNT(*) FROM files").fetchone()[0])
 
     # ------------------------------------------------------------------ reading
     def _where(self, text: str, platform, author, date_from, date_to, kind,
@@ -1236,7 +1343,8 @@ class Library:
                f"FROM ({inner}) AS i "
                f"JOIN files f ON f.item_id = i.id{join} "
                f"GROUP BY i.id ORDER BY {_OUTER_ORDER[sort]}")
-        rows = self._conn().execute(sql, params).fetchall()
+        with self._locked_conn() as c:
+            rows = c.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def count(self, text: str = "", platform: Optional[str] = None, author: Optional[str] = None,
@@ -1248,11 +1356,13 @@ class Library:
         where, params, _join = self._where(text, platform, author, date_from, date_to, kind, None, favorite, tag,
                                            new, src, added_since, author_contains=author_contains)
         sql = f"SELECT COUNT(*) FROM items i{where}"
-        return int(self._conn().execute(sql, params).fetchone()[0])
+        with self._locked_conn() as c:
+            return int(c.execute(sql, params).fetchone()[0])
 
     def files_of(self, item_id: int) -> list[dict]:
-        rows = self._conn().execute("SELECT id, item_id, path, size, ext, kind, mtime FROM files WHERE item_id=? "
-                                    "ORDER BY path", (int(item_id),)).fetchall()
+        with self._locked_conn() as c:
+            rows = c.execute("SELECT id, item_id, path, size, ext, kind, mtime FROM files WHERE item_id=? "
+                             "ORDER BY path", (int(item_id),)).fetchall()
         return [dict(r) for r in rows]
 
     def stats(self) -> dict:
@@ -1260,39 +1370,42 @@ class Library:
         return dict(self._cached(("stats",), self._stats))
 
     def _stats(self) -> dict:
-        c = self._conn()
-        items = int(c.execute("SELECT COUNT(*) FROM items").fetchone()[0])
-        files, size = c.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files").fetchone()
-        kinds = {r[0]: r[1] for r in c.execute("SELECT kind, COUNT(*) FROM files GROUP BY kind")}
-        plats = {r[0]: r[1] for r in c.execute("SELECT platform, COUNT(*) FROM items GROUP BY platform ORDER BY 2 DESC")}
+        with self._locked_conn() as c:
+            items = int(c.execute("SELECT COUNT(*) FROM items").fetchone()[0])
+            files, size = c.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files").fetchone()
+            kinds = {r[0]: r[1] for r in c.execute("SELECT kind, COUNT(*) FROM files GROUP BY kind")}
+            plats = {r[0]: r[1] for r in c.execute("SELECT platform, COUNT(*) FROM items GROUP BY platform ORDER BY 2 DESC")}
         return {"items": items, "files": int(files), "size": int(size), "images": kinds.get("image", 0),
                 "videos": kinds.get("video", 0), "audios": kinds.get("audio", 0),
                 "subtitles": kinds.get("subtitle", 0), "documents": kinds.get("document", 0),
                 "other": kinds.get("other", 0), "platforms": plats}
 
     def platforms(self) -> list[str]:
-        return list(self._cached(("platforms",), lambda: [
-            r[0] for r in self._conn().execute("SELECT DISTINCT platform FROM items ORDER BY platform")]))
+        def compute() -> list[str]:
+            with self._locked_conn() as c:
+                return [r[0] for r in c.execute("SELECT DISTINCT platform FROM items ORDER BY platform")]
+        return list(self._cached(("platforms",), compute))
 
     def platform_options(self) -> list[tuple[str, int]]:
         """Registry order, with per-domain children of sites. Counts are posts with indexed files."""
         def compute():
             from . import platforms
 
-            rows = self._conn().execute(
-                "SELECT platform, COUNT(*) FROM items i WHERE EXISTS "
-                "(SELECT 1 FROM files f WHERE f.item_id=i.id) GROUP BY platform")
-            counts = dict(rows)
-            order = [p.key for p in platforms.REGISTRY if p.key in counts]
-            order += sorted(set(counts) - set(order))
-            out = []
-            for p in order:
-                out.append((p, counts[p]))
-                if p == "sites":
-                    out.extend(("sites:" + r[0], r[1]) for r in self._conn().execute(
-                        "SELECT og_site(folder) site, COUNT(*) FROM items i WHERE platform='sites' AND EXISTS "
-                        "(SELECT 1 FROM files f WHERE f.item_id=i.id) GROUP BY site ORDER BY site") if r[0])
-            return out
+            with self._locked_conn() as c:
+                rows = c.execute(
+                    "SELECT platform, COUNT(*) FROM items i WHERE EXISTS "
+                    "(SELECT 1 FROM files f WHERE f.item_id=i.id) GROUP BY platform")
+                counts = dict(rows)
+                order = [p.key for p in platforms.REGISTRY if p.key in counts]
+                order += sorted(set(counts) - set(order))
+                out = []
+                for p in order:
+                    out.append((p, counts[p]))
+                    if p == "sites":
+                        out.extend(("sites:" + r[0], r[1]) for r in c.execute(
+                            "SELECT og_site(folder) site, COUNT(*) FROM items i WHERE platform='sites' AND EXISTS "
+                            "(SELECT 1 FROM files f WHERE f.item_id=i.id) GROUP BY site ORDER BY site") if r[0])
+                return out
         return list(self._cached(("platform_options",), compute))
 
     def author_options(self, platform: Optional[str] = None, limit: int = 300) -> list[dict]:
@@ -1301,11 +1414,12 @@ class Library:
             conds, params = platform_filter(platform)
             conds += ["i.author<>''", "EXISTS (SELECT 1 FROM files f WHERE f.item_id=i.id)"]
             site = "CASE WHEN i.platform='sites' THEN og_site(i.folder) ELSE '' END"
-            rows = self._conn().execute(
-                f"SELECT i.author, {site} site, COUNT(*) n FROM items i WHERE {' AND '.join(conds)} "
-                f"GROUP BY i.author, {site} ORDER BY n DESC, i.author, site LIMIT ?", (*params, int(limit)))
-            return [{"key": f"{r[1]}\x1f{r[0]}" if r[1] else r[0],
-                     "label": f"{r[0]}（{r[1]}）" if r[1] else r[0], "count": r[2]} for r in rows]
+            with self._locked_conn() as c:
+                rows = c.execute(
+                    f"SELECT i.author, {site} site, COUNT(*) n FROM items i WHERE {' AND '.join(conds)} "
+                    f"GROUP BY i.author, {site} ORDER BY n DESC, i.author, site LIMIT ?", (*params, int(limit)))
+                return [{"key": f"{r[1]}\x1f{r[0]}" if r[1] else r[0],
+                         "label": f"{r[0]}（{r[1]}）" if r[1] else r[0], "count": r[2]} for r in rows]
         return [dict(r) for r in self._cached(("author_options", platform or "", limit), compute)]
 
     def authors(self, platform: Optional[str] = None, limit: Optional[int] = None) -> list[str]:
@@ -1314,45 +1428,48 @@ class Library:
         return list(self._cached(("authors", platform or "", limit), lambda: self._authors(platform, limit)))
 
     def _authors(self, platform: Optional[str], limit: Optional[int]) -> list[str]:
-        c = self._conn()
         tail = " LIMIT ?" if limit is not None else ""
         lim: tuple = (int(limit),) if limit is not None else ()
         conds, params = platform_filter(platform)
         conds.append("author<>''")
-        rows = c.execute(f"SELECT author, COUNT(*) n FROM items i WHERE {' AND '.join(conds)} "
-                         f"GROUP BY author ORDER BY n DESC, author{tail}", (*params, *lim))
-        return [r[0] for r in rows]
+        with self._locked_conn() as c:
+            rows = c.execute(f"SELECT author, COUNT(*) n FROM items i WHERE {' AND '.join(conds)} "
+                             f"GROUP BY author ORDER BY n DESC, author{tail}", (*params, *lim))
+            return [r[0] for r in rows]
 
     def has_author(self, author: str, platform: Optional[str] = None) -> bool:
         """True when at least one post has exactly this author folder name (one index probe)."""
         if not author:
             return False
-        c = self._conn()
         conds, params = platform_filter(platform)
         site, raw = split_author_filter(author)
         if site:
             conds.extend(["i.platform='sites'", "og_site(i.folder)=?"])
             params.append(site)
         conds.append("i.author=?")
-        r = c.execute(f"SELECT 1 FROM items i WHERE {' AND '.join(conds)} LIMIT 1", (*params, raw)).fetchone()
+        with self._locked_conn() as c:
+            r = c.execute(f"SELECT 1 FROM items i WHERE {' AND '.join(conds)} LIMIT 1", (*params, raw)).fetchone()
         return r is not None
 
     # ------------------------------------------------------------------ favorites / tags (v0.8)
     def capture_scope(self, query: dict | None = None, rows: Iterable[dict] | None = None,
                       cancelled: Callable[[], bool] | None = None) -> LibraryScope:
         """Capture original matching identities (all matches, or the given original displayed rows)."""
-        return _capture_scope(self, query=query, rows=rows, cancelled=cancelled)
+        with self._wlock, self._ensure_thread_lock():
+            return _capture_scope(self, query=query, rows=rows, cancelled=cancelled)
 
     def organize_scope(self, scope: LibraryScope, *, add_tags=(), remove_tags=(),
                        favorite: bool | None = None, mark_seen: bool = False,
                        cancelled=None) -> LibraryOrganizeReceipt:
         """Atomically organize a fixed scope; cancellation and errors never leave a partial edit."""
-        return _organize_scope(self, scope, add_tags=add_tags, remove_tags=remove_tags,
-                               favorite=favorite, mark_seen=mark_seen, cancelled=cancelled)
+        with self._wlock, self._ensure_thread_lock():
+            return _organize_scope(self, scope, add_tags=add_tags, remove_tags=remove_tags,
+                                   favorite=favorite, mark_seen=mark_seen, cancelled=cancelled)
 
     def scope_files(self, scope: LibraryScope, cancelled=None) -> tuple[dict, ...]:
         """Read a validated SQL snapshot only; callers inspect media outside the library lock."""
-        return _scope_files(self, scope, cancelled=cancelled)
+        with self._wlock, self._ensure_thread_lock():
+            return _scope_files(self, scope, cancelled=cancelled)
 
     @staticmethod
     def _ids(item_ids: Iterable[int] | int) -> list[int]:
@@ -1368,8 +1485,7 @@ class Library:
             return 0
         val = 1 if on else 0
         n = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 for chunk in _chunks(ids):
                     n += c.execute(f"UPDATE items SET favorite=? WHERE favorite<>? AND id IN "
@@ -1385,8 +1501,7 @@ class Library:
         if not ids or not tl:
             return 0
         n = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 for chunk in _chunks(ids):
                     marks = ",".join("?" * len(chunk))
@@ -1403,8 +1518,7 @@ class Library:
         if not ids or not tl:
             return 0
         n = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 for chunk in _chunks(ids):
                     n += c.execute(f"DELETE FROM tags WHERE tag IN ({','.join('?' * len(tl))}) AND item_id IN "
@@ -1415,16 +1529,18 @@ class Library:
 
     def tags_of(self, item_id: int) -> list[str]:
         """The tags of one post, sorted case-insensitively."""
-        return [r[0] for r in self._conn().execute("SELECT tag FROM tags WHERE item_id=? ORDER BY tag",
-                                                    (int(item_id),))]
+        with self._locked_conn() as c:
+            return [r[0] for r in c.execute("SELECT tag FROM tags WHERE item_id=? ORDER BY tag",
+                                            (int(item_id),))]
 
     def all_tags(self, limit: Optional[int] = 200) -> list[tuple[str, int]]:
         """``[(tag, posts), ...]``: every tag in use, most used first, then by name (cached per revision)."""
         def compute() -> list[tuple[str, int]]:
             tail = " LIMIT ?" if limit is not None else ""
             lim: tuple = (int(limit),) if limit is not None else ()
-            return [(r[0], int(r[1])) for r in self._conn().execute(
-                f"SELECT tag, COUNT(*) n FROM tags GROUP BY tag ORDER BY n DESC, tag{tail}", lim)]
+            with self._locked_conn() as c:
+                return [(r[0], int(r[1])) for r in c.execute(
+                    f"SELECT tag, COUNT(*) n FROM tags GROUP BY tag ORDER BY n DESC, tag{tail}", lim)]
         return list(self._cached(("all_tags", limit), compute))
 
     # ------------------------------------------------------------------ 新内容 (v0.9)
@@ -1434,8 +1550,7 @@ class Library:
         if not ids or not self.has_new:
             return 0
         n = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 for chunk in _chunks(ids):
                     marks = ",".join("?" * len(chunk))
@@ -1455,8 +1570,7 @@ class Library:
         if not ids or not self.has_new:
             return 0
         n = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 for chunk in _chunks(ids):
                     n += c.execute(f"UPDATE items SET is_new=0 WHERE is_new=1 AND id IN "
@@ -1469,8 +1583,7 @@ class Library:
         """「全部标为已看」: no post is new any more.  Returns how many were."""
         if not self.has_new:
             return 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 n = c.execute("UPDATE items SET is_new=0 WHERE is_new=1").rowcount
             if n:
@@ -1482,15 +1595,17 @@ class Library:
         so it is not cached)."""
         if not self.has_new:
             return 0
-        return int(self._conn().execute("SELECT COUNT(*) FROM items WHERE is_new = 1").fetchone()[0])
+        with self._locked_conn() as c:
+            return int(c.execute("SELECT COUNT(*) FROM items WHERE is_new = 1").fetchone()[0])
 
     def new_counts(self) -> dict[str, int]:
         """``{new_src: 「新」 posts}`` - per subscription (``subscriptions.sub_key``) whose update brought them;
         posts marked without a source count under ``""``."""
         if not self.has_new:
             return {}
-        return {str(r[0] or ""): int(r[1]) for r in self._conn().execute(
-            "SELECT new_src, COUNT(*) FROM items WHERE is_new = 1 GROUP BY new_src")}
+        with self._locked_conn() as c:
+            return {str(r[0] or ""): int(r[1]) for r in c.execute(
+                "SELECT new_src, COUNT(*) FROM items WHERE is_new = 1 GROUP BY new_src")}
 
     def rename_src(self, old: str, new: str) -> int:
         """v0.12: a subscription's key changed (B站 list keys, 修改链接): every post whose ``new_src`` is ``old`` gets
@@ -1499,8 +1614,7 @@ class Library:
         old, new = str(old or ""), str(new or "")
         if not self.has_new or not old or old == new:
             return 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 n = c.execute("UPDATE items SET new_src=? WHERE new_src=?", (new, old)).rowcount
             if n:
@@ -1516,27 +1630,32 @@ class Library:
 
     def folder_posts(self) -> dict[str, int]:
         """``{folder as stored: posts}`` (cached per revision)."""
-        return dict(self._cached(("folder_posts",), lambda: {
-            str(r[0]): int(r[1]) for r in self._conn().execute("SELECT folder, COUNT(*) FROM items GROUP BY folder")}))
+        def compute() -> dict[str, int]:
+            with self._locked_conn() as c:
+                return {str(r[0]): int(r[1]) for r in c.execute("SELECT folder, COUNT(*) FROM items GROUP BY folder")}
+        return dict(self._cached(("folder_posts",), compute))
 
     def paths_under(self, folder: str) -> list[str]:
         """The stored paths of every file inside ``folder`` (as stored, sub-folders included)."""
         lo, hi = self._below(folder)
-        return [r[0] for r in self._conn().execute("SELECT path FROM files WHERE path >= ? AND path < ?", (lo, hi))]
+        with self._locked_conn() as c:
+            return [r[0] for r in c.execute("SELECT path FROM files WHERE path >= ? AND path < ?", (lo, hi))]
 
     def items_in(self, folder: str) -> list[int]:
         """Ids of the posts with files inside ``folder`` (as stored, sub-folders included)."""
         lo, hi = self._below(folder)
-        return [int(r[0]) for r in self._conn().execute(
-            "SELECT DISTINCT item_id FROM files WHERE path >= ? AND path < ?", (lo, hi))]
+        with self._locked_conn() as c:
+            return [int(r[0]) for r in c.execute(
+                "SELECT DISTINCT item_id FROM files WHERE path >= ? AND path < ?", (lo, hi))]
 
     def sources_in(self, folder: str) -> list[str]:
         """The ``new_src`` of the posts directly in ``folder`` (as stored): the subscriptions whose automatic updates
         brought them, seen or not ('' left out; v0.12 「文件夹改名…」 of a folder without an account record)."""
         if not self.has_new:
             return []
-        return [str(r[0]) for r in self._conn().execute(
-            "SELECT DISTINCT new_src FROM items WHERE folder = ? AND new_src <> ''", (str(folder).rstrip("\\/"),))]
+        with self._locked_conn() as c:
+            return [str(r[0]) for r in c.execute(
+                "SELECT DISTINCT new_src FROM items WHERE folder = ? AND new_src <> ''", (str(folder).rstrip("\\/"),))]
 
     def sources_by_folder(self) -> dict[str, list[str]]:
         """``{folder as stored: its sources_in() list}`` of every folder, from one read (v0.13 「重复作品」 asks about
@@ -1544,9 +1663,10 @@ class Library:
         if not self.has_new:
             return {}
         out: dict[str, list[str]] = {}
-        for r in self._conn().execute(
-                "SELECT DISTINCT folder, new_src FROM items WHERE new_src <> '' ORDER BY folder, new_src"):
-            out.setdefault(str(r[0]), []).append(str(r[1]))
+        with self._locked_conn() as c:
+            for r in c.execute(
+                    "SELECT DISTINCT folder, new_src FROM items WHERE new_src <> '' ORDER BY folder, new_src"):
+                out.setdefault(str(r[0]), []).append(str(r[1]))
         return out
 
     def folders_of_src(self, src: str) -> list[str]:
@@ -1554,14 +1674,16 @@ class Library:
         account: the old account's folders record its id first)."""
         if not self.has_new or not src:
             return []
-        return [str(r[0]) for r in self._conn().execute(
-            "SELECT DISTINCT folder FROM items WHERE new_src = ?", (str(src),))]
+        with self._locked_conn() as c:
+            return [str(r[0]) for r in c.execute(
+                "SELECT DISTINCT folder FROM items WHERE new_src = ?", (str(src),))]
 
     def longest_path_under(self, folder: str) -> int:
         """The length of the longest stored file path inside ``folder`` (0 = none)."""
         lo, hi = self._below(folder)
-        r = self._conn().execute("SELECT MAX(length(path)) FROM files WHERE path >= ? AND path < ?",
-                                 (lo, hi)).fetchone()
+        with self._locked_conn() as c:
+            r = c.execute("SELECT MAX(length(path)) FROM files WHERE path >= ? AND path < ?",
+                          (lo, hi)).fetchone()
         return int(r[0] or 0)
 
     def move_folders(self, moves: Iterable[tuple[str, str]], rename_author: bool = False) -> dict:
@@ -1576,8 +1698,7 @@ class Library:
         if not by_old:
             return {"posts": 0, "files": 0}
         few = len(by_old) <= 20
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             cache = int(c.execute("PRAGMA cache_size").fetchone()[0])
             auto = int(c.execute("PRAGMA wal_autocheckpoint").fetchone()[0])
             c.execute("PRAGMA cache_size = -65536")       # 64 MB while the path index is rewritten (half the time)
@@ -1625,15 +1746,23 @@ class Library:
         auto = dest is None
         out = Path(dest) if dest is not None else src.with_name(
             f"{src.stem}-backup-{time.strftime('%Y%m%d-%H%M%S')}{src.suffix or '.db'}")
-        tmp = out.with_name(out.name + ".tmp")
-        with self._wlock:
-            target = sqlite3.connect(str(tmp), timeout=10.0)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = durable.tmp_path(out)
+        try:
+            with self._wlock, self._locked_conn() as c:
+                target = sqlite3.connect(str(tmp), timeout=10.0)
+                try:
+                    target.execute("PRAGMA busy_timeout=5000")
+                    c.backup(target)
+                finally:
+                    target.close()
+            durable._replace(tmp, out, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
+        except BaseException:
             try:
-                target.execute("PRAGMA busy_timeout=5000")
-                self._conn().backup(target)
-            finally:
-                target.close()
-        os.replace(tmp, out)
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         if auto and keep > 0:
             old = sorted(src.parent.glob(f"{src.stem}-backup-*{src.suffix or '.db'}"))
             for p in old[:-keep]:
@@ -1647,7 +1776,8 @@ class Library:
     def quick_check(self) -> str:
         """``PRAGMA quick_check``: "ok", or the first problem SQLite reports (a damaged page).  Raises
         ``sqlite3.DatabaseError`` when the file is no database at all (about 0.3 s for a 76 MB index)."""
-        r = self._conn().execute("PRAGMA quick_check(1)").fetchone()
+        with self._locked_conn() as c:
+            r = c.execute("PRAGMA quick_check(1)").fetchone()
         return str(r[0]) if r is not None else "ok"
 
     def user_data(self) -> list[dict]:
@@ -1660,11 +1790,11 @@ class Library:
         conds = ["EXISTS (SELECT 1 FROM tags t WHERE t.item_id = i.id)"]
         conds += ["i.favorite = 1"] if self.has_favorite else []
         conds += ["i.is_new = 1"] if self.has_new else []
-        c = self._conn()
-        rows = c.execute(
-            f"SELECT i.id, i.platform, i.work_id, i.date, i.folder, {fav} AS favorite, {new} AS is_new, "
-            f"{src} AS new_src, i.added_at, (SELECT GROUP_CONCAT(t.tag, char(10)) FROM tags t WHERE t.item_id = i.id) "
-            f"AS tags FROM items i WHERE {' OR '.join(conds)} ORDER BY i.id").fetchall()
+        with self._locked_conn() as c:
+            rows = c.execute(
+                f"SELECT i.id, i.platform, i.work_id, i.date, i.folder, {fav} AS favorite, {new} AS is_new, "
+                f"{src} AS new_src, i.added_at, (SELECT GROUP_CONCAT(t.tag, char(10)) FROM tags t WHERE t.item_id = i.id) "
+                f"AS tags FROM items i WHERE {' OR '.join(conds)} ORDER BY i.id").fetchall()
         out = [dict(r) for r in rows]
         files = self.files_of_items([d["id"] for d in out])
         for d in out:
@@ -1685,8 +1815,7 @@ class Library:
         out = {"entries": len(entries), "matched": 0, "posts": 0, "missed": 0}
         if not entries:
             return out
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 hits: dict[int, list[tuple[int, str]]] = {}
                 for i in range(0, len(entries), 300):           # one join per 300 entries (platform + work id index)
@@ -1760,15 +1889,16 @@ class Library:
 
         def compute() -> list[dict]:
             agg: dict[str, dict] = {}
-            for r in self._conn().execute(
-                    "SELECT new_src, platform, author, COUNT(*) AS n, SUM(is_new) AS nn FROM items "
-                    "WHERE new_src <> '' GROUP BY new_src, platform, author"):
-                a = agg.setdefault(r["new_src"], {"src": r["new_src"], "posts": 0, "new": 0, "author": "",
-                                                  "platform": "", "top": -1})
-                a["posts"] += int(r["n"])
-                a["new"] += int(r["nn"] or 0)
-                if int(r["n"]) > a["top"]:
-                    a["top"], a["author"], a["platform"] = int(r["n"]), r["author"], r["platform"]
+            with self._locked_conn() as c:
+                for r in c.execute(
+                        "SELECT new_src, platform, author, COUNT(*) AS n, SUM(is_new) AS nn FROM items "
+                        "WHERE new_src <> '' GROUP BY new_src, platform, author"):
+                    a = agg.setdefault(r["new_src"], {"src": r["new_src"], "posts": 0, "new": 0, "author": "",
+                                                      "platform": "", "top": -1})
+                    a["posts"] += int(r["n"])
+                    a["new"] += int(r["nn"] or 0)
+                    if int(r["n"]) > a["top"]:
+                        a["top"], a["author"], a["platform"] = int(r["n"]), r["author"], r["platform"]
             out = sorted(agg.values(), key=lambda a: (-a["posts"], a["src"]))
             for a in out:
                 del a["top"]
@@ -1778,8 +1908,10 @@ class Library:
 
     def folders(self) -> list[str]:
         """Every distinct post folder of the index (cached per revision)."""
-        return list(self._cached(("folders",), lambda: [
-            r[0] for r in self._conn().execute("SELECT DISTINCT folder FROM items")]))
+        def compute() -> list[str]:
+            with self._locked_conn() as c:
+                return [r[0] for r in c.execute("SELECT DISTINCT folder FROM items")]
+        return list(self._cached(("folders",), compute))
 
     def duplicate_groups(self, limit: int = 2000, names: bool = False) -> list[list[dict]]:
         """The same work (platform + work id + date) in more than one folder - an author renamed, another
@@ -1791,27 +1923,27 @@ class Library:
         v0.13 ``names``: every copy keeps ``"names"``, the set of its file names (lower case) - 「重复作品」 checks
         whether the copy in use has every file of the others - and ``"paths"`` (its files as stored: the window looks
         which of them are on disk now, v0.13 final review)."""
-        c = self._conn()
-        # (platform, work id) walks the UNIQUE(platform, work_id, folder) index; the date is compared below
-        keys = [(r[0], r[1]) for r in c.execute(
-            "SELECT platform, work_id FROM items WHERE length(work_id) >= 3 GROUP BY platform, work_id "
-            "HAVING COUNT(*) > 1 LIMIT ?", (int(limit),))]
-        if not keys:
-            return []
-        wanted = set(keys)
-        groups: dict[tuple, list[dict]] = {}
-        for chunk in _chunks(sorted({w for _p, w in keys})):
-            for r in c.execute(
-                    f"SELECT i.id, i.platform, i.work_id, i.author, i.folder, i.date, i.added_at, "
-                    f"COUNT(f.id) AS n_files, COALESCE(SUM(f.size), 0) AS size, MIN(f.path) AS first_file, "
-                    f"GROUP_CONCAT(f.path, char(10)) AS paths "
-                    f"FROM items i JOIN files f ON f.item_id = i.id "
-                    f"WHERE i.work_id IN ({','.join('?' * len(chunk))}) AND i.date <> '' GROUP BY i.id", chunk):
-                if (r["platform"], r["work_id"]) in wanted:
-                    d = dict(r)
-                    d["paths"] = [p for p in str(d.pop("paths") or "").split("\n") if p]
-                    d["names"] = {p.replace("\\", "/").rsplit("/", 1)[-1].casefold() for p in d["paths"]}
-                    groups.setdefault((d["platform"], d["work_id"], d["date"]), []).append(d)
+        with self._locked_conn() as c:
+            # (platform, work id) walks the UNIQUE(platform, work_id, folder) index; the date is compared below
+            keys = [(r[0], r[1]) for r in c.execute(
+                "SELECT platform, work_id FROM items WHERE length(work_id) >= 3 GROUP BY platform, work_id "
+                "HAVING COUNT(*) > 1 LIMIT ?", (int(limit),))]
+            if not keys:
+                return []
+            wanted = set(keys)
+            groups: dict[tuple, list[dict]] = {}
+            for chunk in _chunks(sorted({w for _p, w in keys})):
+                for r in c.execute(
+                        f"SELECT i.id, i.platform, i.work_id, i.author, i.folder, i.date, i.added_at, "
+                        f"COUNT(f.id) AS n_files, COALESCE(SUM(f.size), 0) AS size, MIN(f.path) AS first_file, "
+                        f"GROUP_CONCAT(f.path, char(10)) AS paths "
+                        f"FROM items i JOIN files f ON f.item_id = i.id "
+                        f"WHERE i.work_id IN ({','.join('?' * len(chunk))}) AND i.date <> '' GROUP BY i.id", chunk):
+                    if (r["platform"], r["work_id"]) in wanted:
+                        d = dict(r)
+                        d["paths"] = [p for p in str(d.pop("paths") or "").split("\n") if p]
+                        d["names"] = {p.replace("\\", "/").rsplit("/", 1)[-1].casefold() for p in d["paths"]}
+                        groups.setdefault((d["platform"], d["work_id"], d["date"]), []).append(d)
         out = []
         for (platform, _w, _d), copies in groups.items():
             for g in (_linked_by_names(copies) if platform in _SPLIT_ID_PLATFORMS else [copies]):
@@ -1833,7 +1965,8 @@ class Library:
                f"MIN(CASE WHEN f.kind = 'video' THEN f.path END) AS first_video, "
                f"GROUP_CONCAT(DISTINCT f.kind) AS kinds "
                f"FROM items i JOIN files f ON f.item_id = i.id WHERE i.id = ? GROUP BY i.id")
-        r = self._conn().execute(sql, (int(item_id),)).fetchone()
+        with self._locked_conn() as c:
+            r = c.execute(sql, (int(item_id),)).fetchone()
         return dict(r) if r is not None else None
 
     # ------------------------------------------------------------------ bulk file operations (v0.8: 回收站 / 导出)
@@ -1848,40 +1981,41 @@ class Library:
             conds.append("i.author = ?")
             params.append(author)
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
-        return [int(r[0]) for r in self._conn().execute(
-            f"SELECT id FROM items i{where} ORDER BY date DESC, id DESC", params)]
+        with self._locked_conn() as c:
+            return [int(r[0]) for r in c.execute(
+                f"SELECT id FROM items i{where} ORDER BY date DESC, id DESC", params)]
 
     def items_by_id(self, item_ids: Iterable[int]) -> list[dict]:
         """The item columns of the given posts (no file aggregation), in the order given; unknown ids skipped."""
         ids = self._ids(item_ids)
         found: dict[int, dict] = {}
-        c = self._conn()
-        for chunk in _chunks(ids):
-            for r in c.execute(f"SELECT id, platform, author, work_id, date, url, caption, folder FROM items "
-                               f"WHERE id IN ({','.join('?' * len(chunk))})", chunk):
-                found[int(r["id"])] = dict(r)
+        with self._locked_conn() as c:
+            for chunk in _chunks(ids):
+                for r in c.execute(f"SELECT id, platform, author, work_id, date, url, caption, folder FROM items "
+                                   f"WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+                    found[int(r["id"])] = dict(r)
         return [found[i] for i in ids if i in found]
 
     def files_of_items(self, item_ids: Iterable[int]) -> dict[int, list[dict]]:
         """``{item_id: [file rows sorted by path]}`` for many posts at once (chunked ``IN`` queries)."""
         ids = self._ids(item_ids)
         out: dict[int, list[dict]] = {i: [] for i in ids}
-        c = self._conn()
-        for chunk in _chunks(ids):
-            for r in c.execute(f"SELECT id, item_id, path, size, ext, kind, mtime FROM files WHERE item_id IN "
-                               f"({','.join('?' * len(chunk))}) ORDER BY item_id, path", chunk):
-                out[int(r["item_id"])].append(dict(r))
+        with self._locked_conn() as c:
+            for chunk in _chunks(ids):
+                for r in c.execute(f"SELECT id, item_id, path, size, ext, kind, mtime FROM files WHERE item_id IN "
+                                   f"({','.join('?' * len(chunk))}) ORDER BY item_id, path", chunk):
+                    out[int(r["item_id"])].append(dict(r))
         return out
 
     def items_usage(self, item_ids: Iterable[int]) -> dict:
         """``{"posts", "files", "bytes"}`` over *all* files of the given posts (whatever the kind filter)."""
         ids = self._ids(item_ids)
         posts = files = size = 0
-        c = self._conn()
-        for chunk in _chunks(ids):
-            p, f, b = c.execute(f"SELECT COUNT(DISTINCT item_id), COUNT(*), COALESCE(SUM(COALESCE(size, 0)), 0) "
-                                f"FROM files WHERE item_id IN ({','.join('?' * len(chunk))})", chunk).fetchone()
-            posts, files, size = posts + int(p), files + int(f), size + int(b)
+        with self._locked_conn() as c:
+            for chunk in _chunks(ids):
+                p, f, b = c.execute(f"SELECT COUNT(DISTINCT item_id), COUNT(*), COALESCE(SUM(COALESCE(size, 0)), 0) "
+                                    f"FROM files WHERE item_id IN ({','.join('?' * len(chunk))})", chunk).fetchone()
+                posts, files, size = posts + int(p), files + int(f), size + int(b)
         return {"posts": posts, "files": files, "bytes": size}
 
     def forget_files(self, paths: Iterable[str]) -> dict:
@@ -1891,8 +2025,7 @@ class Library:
         if not plist:
             return {"files": 0, "items": 0}
         n_files = n_items = 0
-        with self._wlock:
-            c = self._conn()
+        with self._wlock, self._locked_conn() as c:
             with c:
                 touched: set[int] = set()
                 for chunk in _chunks(plist):
@@ -1911,8 +2044,10 @@ class Library:
     # ------------------------------------------------------------------ storage usage (maintenance dialog)
     def total_bytes(self) -> int:
         """Sum of all indexed file sizes in bytes (cached per revision)."""
-        return int(self._cached(("total_bytes",), lambda: int(
-            self._conn().execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0])))
+        def compute() -> int:
+            with self._locked_conn() as c:
+                return int(c.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0])
+        return int(self._cached(("total_bytes",), compute))
 
     def usage(self, group_by: str = "platform", platform: Optional[str] = None, limit: int = 200,
               author: Optional[str] = None) -> list[dict]:
@@ -1942,7 +2077,8 @@ class Library:
                f"COUNT(DISTINCT i.id) AS posts, COALESCE(MAX(i.date), '') AS last "
                f"FROM files f JOIN items i ON i.id = f.item_id{where} "
                f"GROUP BY {col} ORDER BY bytes DESC, name LIMIT ?")
-        rows = self._conn().execute(sql, (*params, int(limit))).fetchall()
+        with self._locked_conn() as c:
+            rows = c.execute(sql, (*params, int(limit))).fetchall()
         return [{"name": r["name"] or "", "files": int(r["files"]), "bytes": int(r["bytes"]),
                  "posts": int(r["posts"]), "last": r["last"] or ""} for r in rows]
 

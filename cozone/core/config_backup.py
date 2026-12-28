@@ -2431,7 +2431,7 @@ def _run_staged_import(
 
 
 def _detach_live_stores_for_db_path(target_path: Path) -> int:
-    """Detach live CinemaStore / MusicLibraryStore / EbookStore handles on ``target_path`` before hot replace."""
+    """Detach live CinemaStore / MusicLibraryStore / EbookStore / ComicStore handles on ``target_path`` before hot replace."""
     target_key = os.path.normcase(os.path.abspath(os.fspath(target_path)))
     detached = 0
     try:
@@ -2445,6 +2445,15 @@ def _detach_live_stores_for_db_path(target_path: Path) -> int:
         if callable(detach_music):
             try:
                 detached += int(detach_music(target_path) or 0)
+            except Exception:
+                pass
+
+    comic_mod = sys.modules.get("cozone.core.comic_store")
+    if comic_mod is not None:
+        detach_comic = getattr(comic_mod, "detach_live_comic_stores_for_path", None)
+        if callable(detach_comic):
+            try:
+                detached += int(detach_comic(target_path) or 0)
             except Exception:
                 pass
 
@@ -3660,12 +3669,41 @@ def _stage_music_library_state(
                                 continue
                             if not pname:
                                 pname = pid
-                            pl_created = _normalize_timestamp_sec(pl.get("created_at"), default=now)
-                            if pl_created <= 0.0:
-                                pl_created = now
-                            pl_updated = _normalize_timestamp_sec(pl.get("updated_at"), default=pl_created)
-                            if pl_updated <= 0.0:
-                                pl_updated = pl_created
+                            raw_created = (
+                                pl.get("created_at") if pl.get("created_at") is not None else pl.get("createdAt")
+                            )
+                            raw_updated = (
+                                pl.get("updated_at") if pl.get("updated_at") is not None else pl.get("updatedAt")
+                            )
+                            has_explicit_ts = raw_updated is not None or raw_created is not None
+                            inc_created = (
+                                _normalize_timestamp_sec(raw_created, default=0.0)
+                                if raw_created is not None
+                                else now
+                            )
+                            inc_updated = (
+                                _normalize_timestamp_sec(raw_updated, default=0.0)
+                                if raw_updated is not None
+                                else inc_created
+                            )
+                            ex_cur = conn.execute(
+                                "SELECT created_at, updated_at FROM user_playlists WHERE id = ?",
+                                (pid,),
+                            )
+                            try:
+                                existing_pl = ex_cur.fetchone()
+                            finally:
+                                ex_cur.close()
+                            if existing_pl is not None:
+                                ex_ts = float(existing_pl["updated_at"] or existing_pl["created_at"] or 0.0)
+                                cmp_ts = inc_updated if has_explicit_ts else now
+                                if cmp_ts < ex_ts:
+                                    continue
+                                ex_created = float(existing_pl["created_at"] or 0.0)
+                                if ex_created > 0.0 and (inc_created <= 0.0 or ex_created < inc_created):
+                                    inc_created = ex_created
+                            pl_created = inc_created if inc_created > 0.0 else now
+                            pl_updated = inc_updated if inc_updated > 0.0 else pl_created
                             cur = conn.execute(
                                 "INSERT OR REPLACE INTO user_playlists(id, name, created_at, updated_at) "
                                 "VALUES (?, ?, ?, ?)",
@@ -4053,20 +4091,87 @@ def _stage_ebook_library_state(
                                         default=(now if ts_k == "added_at" else 0.0),
                                     )
                             existing = conn.execute(
-                                "SELECT file_path, cover_path FROM books WHERE book_id = ?", (bid,)
+                                "SELECT * FROM books WHERE book_id = ?", (bid,)
                             ).fetchone()
                             if existing is None:
                                 rec = dict(defaults)
                                 rec.update(supplied)
+                                if not str(rec.get("format") or "").strip() and str(rec.get("source_type") or "").strip().lower() == "local":
+                                    rec["format"] = "txt"
                                 rec["book_id"] = bid
                                 cur = conn.execute(sql, [rec[c] for c in cols])
                             else:
                                 # Update in place: INSERT OR REPLACE would delete the row and
                                 # cascade away offline chapters, progress, notes and collection
-                                # links. Keep this machine's local paths over redacted ones.
+                                # links. Keep this machine's local paths and richer Desktop
+                                # metadata over redacted/empty Web capsule defaults.
                                 for pk in ("file_path", "cover_path"):
-                                    if existing[pk]:
+                                    if existing[pk] or not str(supplied.get(pk) or "").strip():
                                         supplied.pop(pk, None)
+                                for sk in (
+                                    "description",
+                                    "category",
+                                    "subtitle",
+                                    "isbn",
+                                    "language",
+                                    "publisher",
+                                    "pub_year",
+                                    "provider_id",
+                                    "source_name",
+                                    "remote_id",
+                                    "cover_url",
+                                    "source_url",
+                                    "content_sha256",
+                                ):
+                                    if sk in supplied and not str(supplied[sk] or "").strip() and str(existing[sk] or "").strip():
+                                        supplied.pop(sk, None)
+                                if "title" in supplied:
+                                    inc_title = str(supplied["title"] or "").strip()
+                                    ex_title = str(existing["title"] or "").strip()
+                                    if not inc_title or (inc_title == bid and ex_title not in ("", bid)):
+                                        supplied.pop("title", None)
+                                for jk in ("authors_json", "tags_json"):
+                                    if (
+                                        jk in supplied
+                                        and str(supplied[jk] or "").strip() in ("", "[]")
+                                        and str(existing[jk] or "").strip() not in ("", "[]")
+                                    ):
+                                        supplied.pop(jk, None)
+                                for nk in ("word_count", "total_chapters", "total_pages", "file_size"):
+                                    if nk in supplied:
+                                        inc_n = _safe_nonneg_int(supplied[nk], 0)
+                                        ex_n = _safe_nonneg_int(existing[nk], 0)
+                                        if inc_n <= ex_n:
+                                            supplied.pop(nk, None)
+                                        else:
+                                            supplied[nk] = inc_n
+                                if "format" in supplied:
+                                    inc_fmt = str(supplied["format"] or "").strip().lower().lstrip(".")
+                                    ex_fmt = str(existing["format"] or "").strip().lower().lstrip(".")
+                                    if not inc_fmt or (inc_fmt == "stream" and ex_fmt):
+                                        supplied.pop("format", None)
+                                    else:
+                                        supplied["format"] = inc_fmt
+                                if "source_type" in supplied:
+                                    inc_st = str(supplied["source_type"] or "").strip().lower()
+                                    ex_st = str(existing["source_type"] or "").strip().lower()
+                                    if (ex_st in ("local", "offline") or str(existing["file_path"] or "").strip()) and inc_st in ("", "online"):
+                                        supplied.pop("source_type", None)
+                                if "status" in supplied:
+                                    inc_stat = str(supplied["status"] or "").strip().lower()
+                                    ex_stat = str(existing["status"] or "").strip().lower()
+                                    if ex_stat in ("local", "offline") and inc_stat in ("", "ready"):
+                                        supplied.pop("status", None)
+                                if "added_at" in supplied:
+                                    inc_add = float(supplied["added_at"] or 0.0)
+                                    ex_add = float(existing["added_at"] or 0.0)
+                                    if ex_add > 0.0 and (inc_add <= 0.0 or inc_add > ex_add):
+                                        supplied.pop("added_at", None)
+                                if "last_opened_at" in supplied:
+                                    inc_open = float(supplied["last_opened_at"] or 0.0)
+                                    ex_open = float(existing["last_opened_at"] or 0.0)
+                                    if inc_open <= ex_open:
+                                        supplied.pop("last_opened_at", None)
                                 if not supplied:
                                     op_primary += 1
                                     continue
@@ -4107,7 +4212,29 @@ def _stage_ebook_library_state(
                             for c in cols:
                                 if c in row and row[c] is not None:
                                     rec[c] = row[c]
-                            rec["updated_at"] = _normalize_timestamp_sec(rec.get("updated_at"), default=now)
+                            raw_upd = row.get("updated_at") if row.get("updated_at") is not None else row.get("updatedAt")
+                            inc_ts = _normalize_timestamp_sec(raw_upd, default=0.0) if raw_upd is not None else now
+                            inc_sec = _safe_nonneg_int(rec.get("reading_seconds"), 0)
+                            ex_rp = conn.execute(
+                                "SELECT reading_seconds, updated_at FROM reading_progress WHERE book_id = ?",
+                                (bid,),
+                            ).fetchone()
+                            if ex_rp is not None:
+                                ex_ts = float(ex_rp["updated_at"] or 0.0)
+                                ex_sec = _safe_nonneg_int(ex_rp["reading_seconds"], 0)
+                                if inc_ts < ex_ts:
+                                    if inc_sec > ex_sec:
+                                        cur_sec = conn.execute(
+                                            "UPDATE reading_progress SET reading_seconds = ? WHERE book_id = ?",
+                                            (inc_sec, bid),
+                                        )
+                                        cur_sec.close()
+                                    op_primary += 1
+                                    continue
+                                rec["reading_seconds"] = max(ex_sec, inc_sec)
+                            else:
+                                rec["reading_seconds"] = inc_sec
+                            rec["updated_at"] = inc_ts if inc_ts > 0.0 else now
                             rec["book_id"] = bid
                             cur = conn.execute(sql, [rec[c] for c in cols])
                             cur.close()
@@ -4177,10 +4304,38 @@ def _stage_ebook_library_state(
                                 if c in row and row[c] is not None:
                                     rec[c] = row[c]
                             rec["color_key"] = _normalize_ebook_color_key(rec.get("color_key"))
-                            rec["created_at"] = _normalize_timestamp_sec(rec.get("created_at"), default=now)
-                            rec["updated_at"] = _normalize_timestamp_sec(
-                                rec.get("updated_at"), default=rec["created_at"]
+                            raw_created = (
+                                row.get("created_at") if row.get("created_at") is not None else row.get("createdAt")
                             )
+                            raw_upd = (
+                                row.get("updated_at") if row.get("updated_at") is not None else row.get("updatedAt")
+                            )
+                            has_explicit_ts = raw_upd is not None or raw_created is not None
+                            inc_created = (
+                                _normalize_timestamp_sec(raw_created, default=0.0)
+                                if raw_created is not None
+                                else now
+                            )
+                            inc_ts = (
+                                _normalize_timestamp_sec(raw_upd, default=0.0)
+                                if raw_upd is not None
+                                else inc_created
+                            )
+                            ex_ann = conn.execute(
+                                "SELECT created_at, updated_at FROM annotations WHERE annotation_id = ?",
+                                (aid,),
+                            ).fetchone()
+                            if ex_ann is not None:
+                                ex_ts = float(ex_ann["updated_at"] or ex_ann["created_at"] or 0.0)
+                                cmp_ts = inc_ts if has_explicit_ts else now
+                                if cmp_ts < ex_ts:
+                                    op_primary += 1
+                                    continue
+                                ex_created = float(ex_ann["created_at"] or 0.0)
+                                if ex_created > 0.0 and (inc_created <= 0.0 or ex_created < inc_created):
+                                    inc_created = ex_created
+                            rec["created_at"] = inc_created if inc_created > 0.0 else now
+                            rec["updated_at"] = inc_ts if inc_ts > 0.0 else rec["created_at"]
                             rec["annotation_id"] = aid
                             rec["book_id"] = bid
                             cur = conn.execute(sql, [rec[c] for c in cols])
@@ -4449,6 +4604,17 @@ def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _S
                 chap = str(row.get("chapter") or "")
                 if "://" in chap:
                     chap = _strip_url_secrets(chap)
+                raw_at = row.get("at") if row.get("at") is not None else row.get("updated_at")
+                inc_at = _normalize_timestamp_sec(raw_at, default=0.0) if raw_at is not None else now
+                ex_prog = conn.execute(
+                    "SELECT at FROM progress WHERE source = ? AND id = ?",
+                    (src_k, cid),
+                ).fetchone()
+                if ex_prog is not None:
+                    ex_at = float(ex_prog[0] or 0.0)
+                    if inc_at < ex_at:
+                        prog_n += 1
+                        continue
                 conn.execute(
                     "INSERT OR REPLACE INTO progress(source, id, chapter, chapter_title, page, pages, mode, rtl, at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -4457,11 +4623,11 @@ def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _S
                         cid,
                         chap,
                         str(row.get("chapter_title") or ""),
-                        int(row.get("page") or 0),
-                        int(row.get("pages") or 0),
+                        _safe_nonneg_int(row.get("page"), 0),
+                        _safe_nonneg_int(row.get("pages"), 0),
                         str(row.get("mode") or "vertical"),
                         int(bool(row.get("rtl", False))),
-                        _normalize_timestamp_sec(row.get("at"), default=now),
+                        inc_at if inc_at > 0.0 else now,
                     ),
                 )
                 prog_n += 1
@@ -5399,7 +5565,7 @@ def _convert_web_ebook_sections(
                 "authors_json": authors_json,
                 "category": str(item.get("category") or "").strip(),
                 "description": str(item.get("description") or item.get("intro") or "").strip(),
-                "format": str(item.get("format") or ("txt" if is_local else "stream")).strip().lower().lstrip("."),
+                "format": str(item.get("format") or ("" if is_local else "stream")).strip().lower().lstrip("."),
                 "cover_url": cover_url,
                 "source_url": source_url,
                 "total_chapters": _safe_nonneg_int(
@@ -5497,7 +5663,7 @@ def _convert_web_ebook_sections(
                 "remote_id": p_item,
                 "title": p_title or bid,
                 "authors_json": json.dumps([p_author] if p_author else [], ensure_ascii=False),
-                "format": "txt" if p_kind == "local" else "stream",
+                "format": "" if p_kind == "local" else "stream",
                 "cover_url": p_cover,
                 "source_url": p_url,
                 "total_chapters": tot_ch,
@@ -6333,8 +6499,14 @@ def _validate_and_normalize_bundle(
             for tbl, ts_k in (("shelf", "added"), ("progress", "at")):
                 if isinstance(norm_comic.get(tbl), list):
                     for row in norm_comic[tbl]:
-                        if isinstance(row, dict) and row.get(ts_k) is not None:
-                            row[ts_k] = _normalize_timestamp_sec(row[ts_k], default=0.0)
+                        if isinstance(row, dict):
+                            if row.get(ts_k) is not None:
+                                row[ts_k] = _normalize_timestamp_sec(row[ts_k], default=0.0)
+                            if tbl == "progress":
+                                if "page" in row:
+                                    row["page"] = _safe_nonneg_int(row.get("page"), 0)
+                                if "pages" in row:
+                                    row["pages"] = _safe_nonneg_int(row.get("pages"), 0)
             validated.append((fname, norm_comic))
         elif fname == TASKS_SNAPSHOT_FILENAME:
             if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
