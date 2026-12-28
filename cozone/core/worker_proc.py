@@ -161,6 +161,7 @@ class _JobObject:
     _EXTENDED_LIMIT_INFORMATION = 9
 
     def __init__(self):
+        self._lock = threading.Lock()
         self.handle = None
         self._k32 = None
         if os.name != "nt":
@@ -193,6 +194,7 @@ class _JobObject:
             k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
             k32.AssignProcessToJobObject.restype = wt.BOOL
             k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
             k32.CloseHandle.argtypes = [wt.HANDLE]
             h = k32.CreateJobObjectW(None, None)
             if not h:
@@ -208,12 +210,35 @@ class _JobObject:
             self.handle = None
 
     def assign(self, proc: subprocess.Popen) -> bool:
-        if not self.handle or self._k32 is None:
+        h = self.handle
+        k32 = self._k32
+        if not h or k32 is None:
             return False
         try:
-            return bool(self._k32.AssignProcessToJobObject(self.handle, int(proc._handle)))
+            return bool(k32.AssignProcessToJobObject(h, int(proc._handle)))
         except Exception:  # noqa: BLE001
             return False
+
+    def close(self) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                h, self.handle = self.handle, None
+                k32 = self._k32
+        else:
+            h, self.handle = getattr(self, "handle", None), None
+            k32 = getattr(self, "_k32", None)
+        if h and k32 is not None:
+            try:
+                k32.CloseHandle(h)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 KILL_TREE_TIMEOUT = 10.0     # v0.17: taskkill gets this long, then the process itself is killed (an exit never hangs)

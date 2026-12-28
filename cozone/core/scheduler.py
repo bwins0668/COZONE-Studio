@@ -580,7 +580,8 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
         self._pace_session: dict[str, dict] = {}
         self._job = _JobObject()
         _log.info("调度器已启动")
-        threading.Thread(target=self._loop, daemon=True, name="scheduler").start()
+        self._loop_thread = threading.Thread(target=self._loop, daemon=True, name="scheduler")
+        self._loop_thread.start()
 
     # --------------------------------------------------------------- public
     @property
@@ -2424,6 +2425,20 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
             for proc in procs:
                 _kill_tree(proc)
         self._wake.set()
+        loop_t = getattr(self, "_loop_thread", None)
+        is_alive_fn = getattr(loop_t, "is_alive", None)
+        join_fn = getattr(loop_t, "join", None)
+        if (
+            loop_t is not None
+            and loop_t is not threading.current_thread()
+            and callable(is_alive_fn)
+            and callable(join_fn)
+            and is_alive_fn()
+        ):
+            join_fn(timeout=2.0)
+        close_job = getattr(getattr(self, "_job", None), "close", None)
+        if callable(close_job):
+            close_job()
         _log.info("调度器已停止：结束 %d 个下载进程，%d 个任务重新排队", len(procs), requeued)
 
     # --------------------------------------------------------------- internals

@@ -21,6 +21,15 @@ _PATH = re.compile(r"^/video/(?P<id>\d+)(?:/ep-(?P<ep>\d+))?/?$")
 _API = "https://huangguoai.com/api/videos/{id}/episodes/{ep}/playback"
 
 
+def close_quietly(obj) -> None:
+    fn = getattr(obj, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def match(url: str):
     parsed = urlsplit(str(url or ""))
     if (parsed.hostname or "").lower() not in _HOSTS:
@@ -34,31 +43,39 @@ def resolve_playlist(url: str, *, session=None, check=None, proxy: str | None = 
     if m is None:
         raise PermanentError("不是 huangguoai 视频页")
     vid, ep = m.group("id"), m.group("ep") or "1"
-    if session is None:
+    owns_session = session is None
+    if owns_session:
         sess = requests.Session()
         sess.trust_env = False
         if proxy:
             sess.proxies = {"http": proxy, "https": proxy}
     else:
         sess = session
-    if check:
-        check()
     try:
-        resp = sess.post(_API.format(id=vid, ep=ep), json={}, timeout=25,
-                         headers={"User-Agent": "Mozilla/5.0", "Referer": str(url)})
-    except requests.RequestException as exc:
-        raise TransientError(f"huangguoai 播放接口请求失败：{type(exc).__name__}") from None
-    if resp.status_code != 200:
-        raise TransientError(f"huangguoai 播放接口返回 HTTP {resp.status_code}")
-    try:
-        data = resp.json()["data"]
-        main = data["streams"]["main"]
-        title = data.get("title") or f"第{ep}集"
-    except (ValueError, KeyError, TypeError):
-        raise PermanentError("huangguoai 播放接口未返回可用清单（可能需登录或已下架）") from None
-    if not main:
-        raise PermanentError("huangguoai 该集暂无公开播放源")
-    return title, main
+        if check:
+            check()
+        try:
+            resp = sess.post(_API.format(id=vid, ep=ep), json={}, timeout=25,
+                             headers={"User-Agent": "Mozilla/5.0", "Referer": str(url)})
+        except requests.RequestException as exc:
+            raise TransientError(f"huangguoai 播放接口请求失败：{type(exc).__name__}") from None
+        try:
+            if resp.status_code != 200:
+                raise TransientError(f"huangguoai 播放接口返回 HTTP {resp.status_code}")
+            try:
+                data = resp.json()["data"]
+                main = data["streams"]["main"]
+                title = data.get("title") or f"第{ep}集"
+            except (ValueError, KeyError, TypeError):
+                raise PermanentError("huangguoai 播放接口未返回可用清单（可能需登录或已下架）") from None
+        finally:
+            close_quietly(resp)
+        if not main:
+            raise PermanentError("huangguoai 该集暂无公开播放源")
+        return title, main
+    finally:
+        if owns_session:
+            close_quietly(sess)
 
 
 def run(spec, em) -> None:

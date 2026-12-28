@@ -40,6 +40,15 @@ CDN_HEADERS = {"Referer": api.BASE + "/", "Origin": api.BASE}
 QUOTE_GONE_NOTE = "被引用的帖子已删除或不公开，无法获取：只下载这条帖子自己的图片 / 视频"
 
 
+def close_quietly(obj) -> None:
+    fn = getattr(obj, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def on_disk(folder):
     """v0.13: an author folder as the download folder already spells it (a link's @Name vs the post's name: one folder
     on Windows, but the library keys folders by their spelling - see x_engine.on_disk)."""
@@ -61,24 +70,29 @@ class ThreadsEngine(Engine):
     def run(self, spec, em):
         route = classify(spec.url)
         self.spec, self.em = spec, em
+        self.dl = None
         self.session = make_session(spec, headers={"Accept-Language": "en-US,en;q=0.9"})
-        # cookies exported from the old threads.net domain also work for threads.com
-        for c in list(self.session.cookies):
-            if c.domain.lstrip(".").endswith("threads.net"):
-                self.session.cookies.set(c.name, c.value, domain=".threads.com", path=c.path or "/")
-        self.logged = any(c.name == "sessionid" and "threads" in c.domain for c in self.session.cookies)
-        self.client = api.Client(self.session, spec.options.timeout, em.log)
-        self.dl = MediaDownloader(spec, em, self.session)
-        self.posts = 0
         try:
-            if route.kind.value == "single":
-                self._single(route.ident, spec.url)
-            elif route.kind.value == "profile":
-                self._profile(route.ident)
-            else:
-                raise PermanentError("无法识别的 Threads 链接（支持 /@用户名 与 /@用户名/post/代码）")
+            # cookies exported from the old threads.net domain also work for threads.com
+            for c in list(self.session.cookies):
+                if c.domain.lstrip(".").endswith("threads.net"):
+                    self.session.cookies.set(c.name, c.value, domain=".threads.com", path=c.path or "/")
+            self.logged = any(c.name == "sessionid" and "threads" in c.domain for c in self.session.cookies)
+            self.client = api.Client(self.session, spec.options.timeout, em.log)
+            self.dl = MediaDownloader(spec, em, self.session)
+            self.posts = 0
+            try:
+                if route.kind.value == "single":
+                    self._single(route.ident, spec.url)
+                elif route.kind.value == "profile":
+                    self._profile(route.ident)
+                else:
+                    raise PermanentError("无法识别的 Threads 链接（支持 /@用户名 与 /@用户名/post/代码）")
+            finally:
+                self.dl.wait()
         finally:
-            self.dl.wait()
+            close_quietly(self.dl)
+            close_quietly(self.session)
 
     # ------------------------------------------------------------------ helpers
     def _login_hint(self) -> str:

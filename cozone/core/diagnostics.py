@@ -59,6 +59,7 @@ Nothing here starts a child process or touches the network.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import math
@@ -863,20 +864,19 @@ def _is_quarantine_name(name: str, db_filename: str) -> bool:
 
 
 def _exec_fetch_one_ro(conn: sqlite3.Connection, sql: str) -> Any:
-    cur = conn.execute(sql)
-    try:
+    with contextlib.closing(conn.execute(sql)) as cur:
         row = cur.fetchone()
         return row[0] if row is not None and len(row) > 0 else None
-    finally:
-        cur.close()
 
 
 def _close_sqlite_quietly(conn: sqlite3.Connection | None) -> None:
     if conn is not None:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+        close_fn = getattr(conn, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _file_size_or_zero(path: Path) -> int:
@@ -887,32 +887,37 @@ def _file_size_or_zero(path: Path) -> int:
 
 
 def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
-    conn: sqlite3.Connection | None = None
     try:
+        uri = f"file:{quote(db_path.as_posix(), safe='/:')}?mode=ro"
+        need_query_only = False
         try:
-            uri = f"file:{quote(db_path.as_posix(), safe='/:')}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         except sqlite3.Error:
             conn = sqlite3.connect(str(db_path), timeout=2.0)
+            need_query_only = True
+        try:
+            if need_query_only:
+                try:
+                    _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
+                except sqlite3.Error:
+                    pass
             try:
-                _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
+                _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
             except sqlite3.Error:
                 pass
-        try:
-            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
-        except sqlite3.Error:
-            pass
-        qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
-        res = str(qval).strip() if qval is not None else "ok"
-        qc = "ok" if res.lower() == "ok" else res[:160]
-        journal_mode = ""
-        try:
-            jval = _exec_fetch_one_ro(conn, "PRAGMA journal_mode")
-            if jval is not None:
-                journal_mode = str(jval).strip().lower()
-        except sqlite3.Error:
+            qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
+            res = str(qval).strip() if qval is not None else "ok"
+            qc = "ok" if res.lower() == "ok" else res[:160]
             journal_mode = ""
-        return qc, journal_mode
+            try:
+                jval = _exec_fetch_one_ro(conn, "PRAGMA journal_mode")
+                if jval is not None:
+                    journal_mode = str(jval).strip().lower()
+            except sqlite3.Error:
+                journal_mode = ""
+            return qc, journal_mode
+        finally:
+            _close_sqlite_quietly(conn)
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         err_name = type(exc).__name__
@@ -924,8 +929,6 @@ def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
         err_name = type(exc).__name__
         del exc
         return f"error: {err_name}", ""
-    finally:
-        _close_sqlite_quietly(conn)
 
 
 def _file_intact_binary(path: Path) -> bool:
@@ -1303,7 +1306,6 @@ def _inspect_music_taste_tables_readonly(db_path: Path) -> bool:
     except OSError:
         return False
 
-    conn: sqlite3.Connection | None = None
     try:
         abs_path = Path(os.path.abspath(os.fspath(db_path)))
         posix = abs_path.as_posix()
@@ -1312,23 +1314,21 @@ def _inspect_music_taste_tables_readonly(db_path: Path) -> bool:
         uri = f"file:{quote(posix, safe='/:')}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
-            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
-            _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
-        except sqlite3.Error:
-            pass
-        qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
-        if str(qval or "").strip().lower() != "ok":
-            return False
-        cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        try:
-            tables = {str(row[0]) for row in cur.fetchall() if row and row[0]}
+            try:
+                _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=2000")
+                _exec_fetch_one_ro(conn, "PRAGMA query_only=ON")
+            except sqlite3.Error:
+                pass
+            qval = _exec_fetch_one_ro(conn, "PRAGMA quick_check(1)")
+            if str(qval or "").strip().lower() != "ok":
+                return False
+            with contextlib.closing(conn.execute("SELECT name FROM sqlite_master WHERE type='table'")) as cur:
+                tables = {str(row[0]) for row in cur.fetchall() if row and row[0]}
+            return _MUSIC_TASTE_REQUIRED_TABLES.issubset(tables)
         finally:
-            cur.close()
-        return _MUSIC_TASTE_REQUIRED_TABLES.issubset(tables)
+            _close_sqlite_quietly(conn)
     except (sqlite3.Error, OSError):
         return False
-    finally:
-        _close_sqlite_quietly(conn)
 
 
 def collect_hifi_audio_summary(
@@ -1540,27 +1540,27 @@ def checkpoint_subsystem_databases(root: Path | None = None) -> dict[str, Any]:
         checked += 1
         wal_path = Path(f"{db_path}-wal")
         before_wal = _file_size_or_zero(wal_path)
-        conn: sqlite3.Connection | None = None
         ok = False
         mode_used = "TRUNCATE"
         err_text = ""
         busy_flag = 0
         try:
             conn = sqlite3.connect(str(db_path), timeout=5.0)
-            _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=5000")
-            bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-            busy_flag = int(bval) if bval is not None else 0
-            if busy_flag != 0:
-                mode_used = "PASSIVE"
-                bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(PASSIVE)")
+            try:
+                _exec_fetch_one_ro(conn, "PRAGMA busy_timeout=5000")
+                bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
                 busy_flag = int(bval) if bval is not None else 0
-            ok = True
-            checkpointed += 1
+                if busy_flag != 0:
+                    mode_used = "PASSIVE"
+                    bval = _exec_fetch_one_ro(conn, "PRAGMA wal_checkpoint(PASSIVE)")
+                    busy_flag = int(bval) if bval is not None else 0
+                ok = True
+                checkpointed += 1
+            finally:
+                _close_sqlite_quietly(conn)
         except sqlite3.Error as exc:
             err_text = f"{type(exc).__name__}: {exc}"[:120]
             del exc
-        finally:
-            _close_sqlite_quietly(conn)
         after_wal = _file_size_or_zero(wal_path)
         reclaimed = max(0, before_wal - after_wal)
         reclaimed_wal_bytes += reclaimed

@@ -4,9 +4,12 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import secrets
 import socket
+import socketserver
+import sys
 import threading
 import time
 from typing import Callable
@@ -42,6 +45,31 @@ _CONTENT_SECURITY_POLICY = (
     "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'none'"
 )
+
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class _LanHTTPServer(ThreadingHTTPServer):
+    """Threading HTTP server without Windows getfqdn() DNS stall or client-disconnect tracebacks."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host or "127.0.0.1")
+        self.server_port = int(port)
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
 
 class PinAttemptLimiter:
@@ -520,14 +548,17 @@ class LanRemoteServer:
 
             def _reply_json(self, code: int, body: dict, *, retry_after: int | None = None) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                if retry_after is not None:
-                    self.send_header("Retry-After", str(retry_after))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    if retry_after is not None:
+                        self.send_header("Retry-After", str(retry_after))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (*_CLIENT_DISCONNECT_ERRORS, OSError):
+                    self.close_connection = True
 
             def _client_ip(self) -> str:
                 return str((self.client_address or ("", 0))[0])
@@ -553,15 +584,18 @@ class LanRemoteServer:
                 return True
 
             def _serve_index(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
-                self.end_headers()
-                self.wfile.write(html_bytes)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                except (*_CLIENT_DISCONNECT_ERRORS, OSError):
+                    self.close_connection = True
 
             def do_GET(self):  # noqa: N802
                 path = urlsplit(self.path).path
@@ -616,21 +650,30 @@ class LanRemoteServer:
                         if not cand.is_relative_to(base_dir) or not cand.is_file():
                             self._reply_json(403, {"ok": False, "error": "forbidden_or_missing"})
                             return
-                        size = cand.stat().st_size
+                        fp = open(cand, "rb")
+                    except OSError:
+                        self._reply_json(404, {"ok": False, "error": "read_failed"})
+                        return
+                    with fp:
+                        try:
+                            size = os.fstat(fp.fileno()).st_size
+                        except OSError:
+                            self._reply_json(404, {"ok": False, "error": "read_failed"})
+                            return
                         ctype = mimetypes.guess_type(cand.name)[0] or "application/octet-stream"
-                        self.send_response(200)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Content-Length", str(size))
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.end_headers()
-                        with open(cand, "rb") as fp:
+                        try:
+                            self.send_response(200)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Content-Length", str(size))
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.end_headers()
                             while True:
                                 buf = fp.read(65536)
                                 if not buf:
                                     break
                                 self.wfile.write(buf)
-                    except OSError:
-                        self._reply_json(404, {"ok": False, "error": "read_failed"})
+                        except (*_CLIENT_DISCONNECT_ERRORS, OSError):
+                            self.close_connection = True
                     return
                 self._reply_json(404, {"ok": False, "error": "not_found"})
 
@@ -720,9 +763,9 @@ class LanRemoteServer:
                 self._reply_json(404, {"ok": False, "error": "not_found"})
 
         try:
-            srv = ThreadingHTTPServer((self._bind_host, self._requested_port), _Handler)
+            srv = _LanHTTPServer((self._bind_host, self._requested_port), _Handler)
         except OSError:
-            srv = ThreadingHTTPServer((self._bind_host, 0), _Handler)
+            srv = _LanHTTPServer((self._bind_host, 0), _Handler)
         self._server = srv
         self.port = int(srv.server_address[1])
         self._thread = threading.Thread(target=srv.serve_forever, name="COZONELanRemote", daemon=True)
@@ -731,10 +774,16 @@ class LanRemoteServer:
 
     def stop(self) -> None:
         srv, self._server = self._server, None
+        th, self._thread = self._thread, None
         self.port = 0
         if srv is not None:
             try:
                 srv.shutdown()
+            except Exception:
+                pass
+            try:
                 srv.server_close()
             except Exception:
                 pass
+        if th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=2.0)

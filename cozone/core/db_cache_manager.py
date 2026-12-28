@@ -1669,6 +1669,15 @@ class PortalCacheManager:
                     proc.wait(timeout=0.5)
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            for pipe_name in ("stdin", "stdout", "stderr"):
+                pipe = getattr(proc, pipe_name, None)
+                close_fn = getattr(pipe, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     @staticmethod
     def _cleanup_paths(paths: set[Path] | list[Path]) -> None:
@@ -2752,7 +2761,12 @@ class PortalCacheManager:
                         )
                         if init_sz <= 0:
                             raise RuntimeError("HLS 初始化分片为空")
-                        os.replace(init_part, init_path)
+                        durable._replace(
+                            init_part,
+                            init_path,
+                            retries=durable.BACKGROUND_RETRIES,
+                            max_wait=durable.BACKGROUND_MAX_WAIT,
+                        )
                     finally:
                         try:
                             init_part.unlink(missing_ok=True)
@@ -2859,7 +2873,12 @@ class PortalCacheManager:
                         )
                         if seg_sz <= 0:
                             raise RuntimeError(f"分片 #{seg.index} 为空")
-                        os.replace(seg_part, seg_file)
+                        durable._replace(
+                            seg_part,
+                            seg_file,
+                            retries=durable.BACKGROUND_RETRIES,
+                            max_wait=durable.BACKGROUND_MAX_WAIT,
+                        )
                         break
                     except _TaskInterrupted:
                         try:
@@ -3002,7 +3021,12 @@ class PortalCacheManager:
                 fallback_ext = ".mp4" if is_fmp4 else ".ts"
                 out_tmp_raw = target_dir / f".{stem}.{os.getpid()}.{threading.get_ident()}.tmp{fallback_ext}"
                 try:
-                    os.replace(concat_path, out_tmp_raw)
+                    durable._replace(
+                        concat_path,
+                        out_tmp_raw,
+                        retries=durable.BACKGROUND_RETRIES,
+                        max_wait=durable.BACKGROUND_MAX_WAIT,
+                    )
                     if not out_tmp_raw.is_file() or out_tmp_raw.stat().st_size <= 0:
                         raise RuntimeError("输出视频文件为空")
                     final_path = self._resolve_target_path(
@@ -3064,38 +3088,98 @@ class PortalCacheManager:
             if rt is not None and rt.generation == gen:
                 rt.active_procs.add(proc)
 
+        tail_buf = bytearray()
+        tail_cap = 8192
+
+        def _drain_stderr() -> None:
+            pipe = proc.stderr
+            if pipe is None:
+                return
+            raw_pipe = getattr(pipe, "raw", None)
+            read_fn = getattr(raw_pipe, "read", None) if raw_pipe is not None else None
+            if not callable(read_fn):
+                read_fn = getattr(pipe, "read", None)
+            if not callable(read_fn):
+                return
+            try:
+                while True:
+                    chunk = read_fn(4096)
+                    if not chunk:
+                        break
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", errors="replace")
+                    if len(chunk) >= tail_cap:
+                        tail_buf[:] = chunk[-tail_cap:]
+                    else:
+                        overflow = len(tail_buf) + len(chunk) - tail_cap
+                        if overflow > 0:
+                            del tail_buf[:overflow]
+                        tail_buf.extend(chunk)
+            except Exception:  # noqa: BLE001
+                pass
+
+        stderr_thread: threading.Thread | None = None
+        if proc.stderr is not None and callable(getattr(proc.stderr, "read", None)):
+            stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                name=f"portal-ffmpeg-stderr-{task_id[:16]}",
+                daemon=True,
+            )
+            stderr_thread.start()
+
         deadline = time.monotonic() + _FFMPEG_TIMEOUT_S
         try:
             while proc.poll() is None:
                 if self._is_stopped(task_id, gen):
                     self._terminate_proc(proc)
+                    if stderr_thread is not None:
+                        stderr_thread.join(timeout=1.0)
                     self._check_interrupted(task_id, gen)
                     return False, "interrupted"
                 if time.monotonic() >= deadline:
                     self._terminate_proc(proc)
+                    if stderr_thread is not None:
+                        stderr_thread.join(timeout=1.0)
                     logger.warning("FFmpeg 无损封装超时，回退原始流")
                     return False, "timeout"
                 time.sleep(0.05)
-            _, stderr_raw = proc.communicate(timeout=2.0)
-            err_txt = (stderr_raw or b"").decode("utf-8", errors="replace").strip()[-300:]
+            if stderr_thread is not None:
+                wait_fn = getattr(proc, "wait", None)
+                if callable(wait_fn):
+                    wait_fn(timeout=2.0)
+                stderr_thread.join(timeout=2.0)
+                err_txt = bytes(tail_buf).decode("utf-8", errors="replace").strip()
+            else:
+                comm_fn = getattr(proc, "communicate", None)
+                _, stderr_raw = comm_fn(timeout=2.0) if callable(comm_fn) else (b"", b"")
+                err_txt = (stderr_raw or b"").decode("utf-8", errors="replace").strip()
             if proc.returncode != 0:
-                logger.debug("FFmpeg 封装返回非零(%s)，回退原始流：%s", proc.returncode, err_txt)
+                logger.debug("FFmpeg 封装返回非零(%s)，回退原始流：%s", proc.returncode, err_txt[-300:])
                 return False, err_txt
             return True, ""
         except _TaskInterrupted:
             self._terminate_proc(proc)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
             raise
         except Exception as exc:  # noqa: BLE001
             self._terminate_proc(proc)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
             logger.debug("FFmpeg 封装异常，回退原始流：%s", exc)
             return False, str(exc)
         finally:
             if proc is not None:
-                try:
-                    if proc.stderr is not None:
-                        proc.stderr.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                for pipe_name in ("stdin", "stdout", "stderr"):
+                    pipe = getattr(proc, pipe_name, None)
+                    close_fn = getattr(pipe, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
+                if stderr_thread is not None and stderr_thread.is_alive():
+                    stderr_thread.join(timeout=0.5)
                 with self._lock:
                     rt = self._runtime.get(task_id)
                     if rt is not None:

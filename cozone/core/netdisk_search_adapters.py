@@ -10,16 +10,11 @@ import logging
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Callable, Iterable
-from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from typing import Callable, Iterable
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
-if TYPE_CHECKING:
-    from .netdisk_source_health import NetdiskSourceCircuitBreaker
-
 import requests
-
-_log = logging.getLogger(__name__)
 
 from .netdisk_pwd import pwd_from_query, text_pwd
 from .netdisk_search_models import (
@@ -41,6 +36,8 @@ from .netdisk_source_health import (
     NetdiskSourceCircuitBreaker,
     is_dead_source_error,
 )
+
+_log = logging.getLogger(__name__)
 
 _EXPLICIT_SIZE_RE = re.compile(
     r"(?:大小|体积|容量|文件大小|软件大小|资源大小|Size)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?\s*(?:bytes?|B|KB|MB|GB|TB|KiB|MiB|GiB|TiB|[KMGT]))",
@@ -718,21 +715,19 @@ def _http_fetch(
                 stream=True,
                 allow_redirects=False,
             )
-            final_url = str(resp.url or cur_url)
-            status = int(resp.status_code)
-            location = resp.headers.get("Location") or resp.headers.get("location")
-            if status not in _REDIRECT_CODES or not location:
-                raw = _read_bounded_body(resp)
-                text = decode_html_bytes(raw, resp.headers.get("Content-Type", ""), resp.encoding)
+            try:
+                final_url = str(resp.url or cur_url)
+                status = int(resp.status_code)
+                location = resp.headers.get("Location") or resp.headers.get("location")
+                if status not in _REDIRECT_CODES or not location:
+                    raw = _read_bounded_body(resp)
+                    text = decode_html_bytes(raw, resp.headers.get("Content-Type", ""), resp.encoding)
+                    return status, text, final_url
+            finally:
                 try:
                     resp.close()
                 except (OSError, RuntimeError) as exc:
                     _log.debug("netdisk_adapters: response close error: %s", exc)
-                return status, text, final_url
-            try:
-                resp.close()
-            except (OSError, RuntimeError) as exc:
-                _log.debug("netdisk_adapters: redirect response close error: %s", exc)
             if hop >= _MAX_REDIRECTS:
                 raise ValueError(f"重定向次数超过上限（{_MAX_REDIRECTS} 次），已中止")
             next_url = urljoin(final_url, str(location).strip())

@@ -66,6 +66,15 @@ GDL_PINNED = "locals().get('pinned')"
 GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 
 
+def close_quietly(obj) -> None:
+    fn = getattr(obj, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ---------------------------------------------------------------- helpers
 def on_disk(folder: Optional[Path]) -> Optional[Path]:
     """v0.13: an author folder as the download folder already spells it.  Links name a handle in any case (x.com/nasa)
@@ -366,63 +375,66 @@ class XEngine(Engine):
         if not tid.isdigit():
             raise PermanentError(f"无法识别推文 ID: {spec.url}")
         session = make_session(spec)
-        timeout = spec.options.timeout
-        native = [("syndication", self._fetch_syndication),
-                  ("fxtwitter", self._fetch_fxtwitter),
-                  ("vxtwitter", self._fetch_vxtwitter)]
-        order: list = ([("gallery-dl", None)] + native) if spec.cookies else (native + [("gallery-dl", None)])
+        try:
+            timeout = spec.options.timeout
+            native = [("syndication", self._fetch_syndication),
+                      ("fxtwitter", self._fetch_fxtwitter),
+                      ("vxtwitter", self._fetch_vxtwitter)]
+            order: list = ([("gallery-dl", None)] + native) if spec.cookies else (native + [("gallery-dl", None)])
 
-        last_err = ""
-        empty_tweet = None
-        quote_gone = False
-        rate_limited = False
-        for name, fn in order:
-            if fn is None:
+            last_err = ""
+            empty_tweet = None
+            quote_gone = False
+            rate_limited = False
+            for name, fn in order:
+                if fn is None:
+                    try:
+                        em.log("尝试 gallery-dl（GraphQL）获取推文" + ("（使用 Cookie）" if spec.cookies else "（游客模式）"))
+                        if self._gdl(spec, em, f"https://x.com/i/status/{tid}", "{author[name]}",
+                                     quoted=bool(spec.cookies)):
+                            em.log("来源: gallery-dl GraphQL")
+                            return
+                    except NeedLogin as e:
+                        last_err = str(e)
+                    except RateLimitedError as e:
+                        last_err = str(e)
+                        rate_limited = True
+                    except Exception as e:  # noqa: BLE001
+                        last_err = f"gallery-dl: {type(e).__name__}: {e}"
+                        em.warn(last_err)
+                    continue
                 try:
-                    em.log("尝试 gallery-dl（GraphQL）获取推文" + ("（使用 Cookie）" if spec.cookies else "（游客模式）"))
-                    if self._gdl(spec, em, f"https://x.com/i/status/{tid}", "{author[name]}",
-                                 quoted=bool(spec.cookies)):
-                        em.log("来源: gallery-dl GraphQL")
-                        return
-                except NeedLogin as e:
-                    last_err = str(e)
-                except RateLimitedError as e:
-                    last_err = str(e)
-                    rate_limited = True
+                    tw = fn(session, tid, timeout, height_cap(spec), em)
                 except Exception as e:  # noqa: BLE001
-                    last_err = f"gallery-dl: {type(e).__name__}: {e}"
-                    em.warn(last_err)
-                continue
-            try:
-                tw = fn(session, tid, timeout, height_cap(spec), em)
-            except Exception as e:  # noqa: BLE001
-                last_err = f"{name}: {type(e).__name__}: {e}"
-                em.log(last_err, "debug")
-                continue
-            if not tw:
-                continue
-            quoted = tw.get("quoted")
-            quote_gone = quote_gone or bool(tw.get("quote_gone"))
-            if not tw["media"] and not (quoted and quoted["media"]):
-                empty_tweet = empty_tweet or tw
-                continue
-            em.log(f"来源: {name}（@{tw['user']}，{len(tw['media'])} 个媒体）")
-            if tw["media"]:
-                self._download_tweets(spec, em, session, [tw], tw["user"])
-            self._download_quoted(spec, em, session, tw)
-            return
+                    last_err = f"{name}: {type(e).__name__}: {e}"
+                    em.log(last_err, "debug")
+                    continue
+                if not tw:
+                    continue
+                quoted = tw.get("quoted")
+                quote_gone = quote_gone or bool(tw.get("quote_gone"))
+                if not tw["media"] and not (quoted and quoted["media"]):
+                    empty_tweet = empty_tweet or tw
+                    continue
+                em.log(f"来源: {name}（@{tw['user']}，{len(tw['media'])} 个媒体）")
+                if tw["media"]:
+                    self._download_tweets(spec, em, session, [tw], tw["user"])
+                self._download_quoted(spec, em, session, tw)
+                return
 
-        if empty_tweet is not None:
-            if quote_gone:
-                em.log(QUOTE_GONE_NOTE)
-            em.warn(f"推文 {tid} 没有可下载的图片或视频（@{empty_tweet['user']}）")
-            return
-        if rate_limited:
-            raise RateLimitedError(f"X 请求过于频繁，暂时无法获取推文 {tid}：{last_err}")
-        if spec.cookies:
-            raise TransientError(f"无法获取推文 {tid}：{last_err or '所有来源都失败'}")
-        raise NeedLogin("无法匿名获取该推文（可能是敏感内容、受保护账号或已删除），"
-                        "请导入 X 的 Cookie（auth_token、ct0）后重试。" + (f"\n{last_err}" if last_err else ""))
+            if empty_tweet is not None:
+                if quote_gone:
+                    em.log(QUOTE_GONE_NOTE)
+                em.warn(f"推文 {tid} 没有可下载的图片或视频（@{empty_tweet['user']}）")
+                return
+            if rate_limited:
+                raise RateLimitedError(f"X 请求过于频繁，暂时无法获取推文 {tid}：{last_err}")
+            if spec.cookies:
+                raise TransientError(f"无法获取推文 {tid}：{last_err or '所有来源都失败'}")
+            raise NeedLogin("无法匿名获取该推文（可能是敏感内容、受保护账号或已删除），"
+                            "请导入 X 的 Cookie（auth_token、ct0）后重试。" + (f"\n{last_err}" if last_err else ""))
+        finally:
+            close_quietly(session)
 
     @staticmethod
     def _fetch_syndication(session, tid, timeout, max_height: int = 0, em=None):
@@ -509,7 +521,11 @@ class XEngine(Engine):
                 local_err = e
         if tweets:
             em.log(f"来源: syndication timeline-profile（仅最近 {len(tweets)} 条推文）")
-            self._download_tweets(spec, em, make_session(spec), tweets, user)
+            dl_session = make_session(spec)
+            try:
+                self._download_tweets(spec, em, dl_session, tweets, user)
+            finally:
+                close_quietly(dl_session)
             if self._synd_stopped:
                 # max / date reached inside those: a deliberate stop, but the folder's marker stays (partial)
                 finish_listing(em, on_disk(user_dir(spec, user)), complete=True, partial=True)
@@ -530,11 +546,18 @@ class XEngine(Engine):
 
     def _syndication_timeline(self, spec, em, user):
         s = make_session(spec)
-        r = s.get(f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{user}",
-                  timeout=spec.options.timeout)
-        if r.status_code != 200:
-            raise OSError(f"HTTP {r.status_code}")
-        m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', r.text, re.S)
+        try:
+            r = s.get(f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{user}",
+                      timeout=spec.options.timeout)
+            try:
+                if r.status_code != 200:
+                    raise OSError(f"HTTP {r.status_code}")
+                page_text = r.text
+            finally:
+                close_quietly(r)
+        finally:
+            close_quietly(s)
+        m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page_text, re.S)
         if not m:
             return None
         data = json.loads(m.group(1))
@@ -593,24 +616,27 @@ class XEngine(Engine):
         folder = on_disk(user_dir(spec, folder_user))
         dl = MediaDownloader(spec, em, session)
         try:
-            for tw in tweets:
-                queued = 0
-                stem = safe_name(f"{tw['date']}_{tw['id']}", 60)
-                for n, (kind, url, ext) in enumerate(tw["media"], 1):
-                    if kind == "image" and not o.images or kind == "video" and not o.videos:
-                        continue
-                    if kind == "video":
-                        ext = ext_from_url(url, ".mp4")
-                    name = safe_name(f"{stem}_{n}{ext}")
-                    if carried and secondary_deleted(folder / name, em):
-                        continue
-                    dl.add(url, folder / name, headers={"Referer": "https://x.com/"})
-                    queued += 1
-                if queued and o.captions and not (carried and secondary_deleted(folder / f"{stem}.txt", em)):
-                    nick = tw.get("nick") or ""
-                    write_caption(folder, stem, platform=spec.platform,
-                                  author=f"{nick} (@{tw['user']})" if nick else f"@{tw['user']}",
-                                  date=tw["date"], url=f"https://x.com/{tw['user']}/status/{tw['id']}",
-                                  text=tw.get("text") or "")
+            try:
+                for tw in tweets:
+                    queued = 0
+                    stem = safe_name(f"{tw['date']}_{tw['id']}", 60)
+                    for n, (kind, url, ext) in enumerate(tw["media"], 1):
+                        if kind == "image" and not o.images or kind == "video" and not o.videos:
+                            continue
+                        if kind == "video":
+                            ext = ext_from_url(url, ".mp4")
+                        name = safe_name(f"{stem}_{n}{ext}")
+                        if carried and secondary_deleted(folder / name, em):
+                            continue
+                        dl.add(url, folder / name, headers={"Referer": "https://x.com/"})
+                        queued += 1
+                    if queued and o.captions and not (carried and secondary_deleted(folder / f"{stem}.txt", em)):
+                        nick = tw.get("nick") or ""
+                        write_caption(folder, stem, platform=spec.platform,
+                                      author=f"{nick} (@{tw['user']})" if nick else f"@{tw['user']}",
+                                      date=tw["date"], url=f"https://x.com/{tw['user']}/status/{tw['id']}",
+                                      text=tw.get("text") or "")
+            finally:
+                dl.wait()
         finally:
-            dl.wait()
+            close_quietly(dl)

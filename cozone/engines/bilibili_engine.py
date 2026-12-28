@@ -129,6 +129,15 @@ class RiskControl(Exception):
     pass
 
 
+def close_quietly(obj) -> None:
+    fn = getattr(obj, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # v0.12: what B站 图文 / 动态 / 专栏 links end with when yt-dlp finds no video in them (opus_flow: BiliBiliDynamicIE
 # 「No valid video URL found」, the generic extractor 「Unsupported URL」)
 TEXT_POST_UNSUPPORTED = "B站 图文 / 专栏暂不支持下载，未下载任何内容"
@@ -251,6 +260,9 @@ class BiliApi:
         # v0.11: the last space listing (space_videos): source name, its own total, ran to its end, distinct videos
         self.list_source, self.list_total, self.list_done, self.list_count = "", None, False, 0
         self._src_total = None
+
+    def close(self) -> None:
+        close_quietly(getattr(self, "s", None))
 
     # ---------------------------------------------------------------- setup
     def _has(self, name: str) -> bool:
@@ -1088,6 +1100,7 @@ class _OpusPhase:
         self.full = int(self.o.stop_on_existing or 0) <= 0 and not getattr(self.o, "rescan", False)
         self._quota: Optional[bili_opus.Quota] = None
         self.dl: Optional[MediaDownloader] = None
+        self._cdn_sess = None
         self.seen: Optional[_Seen] = None
         self.pages: dict[str, bili_opus.FeedPage] = {}
         self.handled: set[str] = set()
@@ -1312,7 +1325,8 @@ class _OpusPhase:
     def downloader(self) -> MediaDownloader:
         if self.dl is None:
             self.seen = _Seen(self.side)
-            self.dl = MediaDownloader(self.spec, self.seen, self.eng._cdn_session())
+            self._cdn_sess = self.eng._cdn_session()
+            self.dl = MediaDownloader(self.spec, self.seen, self._cdn_sess)
         return self.dl
 
     def lay_out(self, op: bili_opus.Opus, folder: Optional[Path] = None) -> int:
@@ -1558,6 +1572,12 @@ class _OpusPhase:
         if self.dl is not None:
             self.dl.wait()
 
+    def close(self) -> None:
+        dl, self.dl = self.dl, None
+        sess, self._cdn_sess = self._cdn_sess, None
+        close_quietly(dl)
+        close_quietly(sess)
+
     def report(self) -> None:
         got = self.got
         n = sum(got.values())
@@ -1625,47 +1645,62 @@ class BilibiliEngine(Engine):
     def run(self, spec: TaskSpec, em: Emitter) -> None:
         self.spec, self.em = spec, em
         self._dl: Optional[MediaDownloader] = None
+        self._cdn_sessions: list = []
+        self.api: Optional[BiliApi] = None
         o = spec.options
         if not o.videos and not o.images:
             em.warn("视频和图片都未勾选，B站没有可下载的内容")
             return
         self.api = BiliApi(spec, em)
-        if not spec.cookies:
-            em.log("B站未登录模式：最高 1080P；1080P60/4K/HDR 及付费/大会员内容需要提供 Cookie")
+        try:
+            if not spec.cookies:
+                em.log("B站未登录模式：最高 1080P；1080P60/4K/HDR 及付费/大会员内容需要提供 Cookie")
 
-        url = spec.url.strip()
-        u = urlparse(url if "://" in url else "https://" + url)
-        host = (u.hostname or "").lower()
-        parts = [p for p in u.path.split("/") if p]
-        q = parse_qs(u.query)
+            url = spec.url.strip()
+            u = urlparse(url if "://" in url else "https://" + url)
+            host = (u.hostname or "").lower()
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
 
-        if host.startswith("space.") and parts and parts[0].isdigit():
-            mid = parts[0]
-            sub = parts[1] if len(parts) > 1 else ""
-            if "fid" in q or sub == "favlist":
-                return self._favlist(mid, (q.get("fid") or [""])[0])
-            if sub == "lists" and len(parts) > 2:
-                typ = (q.get("type") or ["season"])[0]
-                return self._season(mid, parts[2], series=(typ == "series"))
-            if sub == "channel" and len(parts) > 2 and "sid" in q:
-                return self._season(mid, q["sid"][0], series=parts[2].startswith("series"))
-            if _section(url) == "opus":         # v0.13: the 图文 page - a one-off task downloads the 图文 only
-                return self._opus_only(mid)
-            return self._profile(mid)           # (the works page and the 动态 page: videos, then the 图文)
-        if parts and parts[0] == "medialist" and len(parts) > 2 and parts[2].startswith("ml"):
-            return self._favlist("", parts[2][2:])
-        if parts and parts[0] == "video" and len(parts) > 1:
-            return self._single(parts[1], q)
-        m = re.search(r"/video/((?:BV|bv)[0-9A-Za-z]{10}|av\d+)", url)
-        if m:
-            return self._single(m.group(1), q)
-        if parts and parts[0] == "bangumi":
-            return self._generic(url, "番剧", "bangumi")
-        oid = bili_opus.link_id(url)            # v0.13: one 图文 / 动态
-        if oid and not bili_opus.switched_off():
-            return self._opus_link(oid, url)
-        # list/<mid>?sid=..., festival, ... -> let yt-dlp try
-        return self._generic(url, "其他", "other")
+            if host.startswith("space.") and parts and parts[0].isdigit():
+                mid = parts[0]
+                sub = parts[1] if len(parts) > 1 else ""
+                if "fid" in q or sub == "favlist":
+                    return self._favlist(mid, (q.get("fid") or [""])[0])
+                if sub == "lists" and len(parts) > 2:
+                    typ = (q.get("type") or ["season"])[0]
+                    return self._season(mid, parts[2], series=(typ == "series"))
+                if sub == "channel" and len(parts) > 2 and "sid" in q:
+                    return self._season(mid, q["sid"][0], series=parts[2].startswith("series"))
+                if _section(url) == "opus":         # v0.13: the 图文 page - a one-off task downloads the 图文 only
+                    return self._opus_only(mid)
+                return self._profile(mid)           # (the works page and the 动态 page: videos, then the 图文)
+            if parts and parts[0] == "medialist" and len(parts) > 2 and parts[2].startswith("ml"):
+                return self._favlist("", parts[2][2:])
+            if parts and parts[0] == "video" and len(parts) > 1:
+                return self._single(parts[1], q)
+            m = re.search(r"/video/((?:BV|bv)[0-9A-Za-z]{10}|av\d+)", url)
+            if m:
+                return self._single(m.group(1), q)
+            if parts and parts[0] == "bangumi":
+                return self._generic(url, "番剧", "bangumi")
+            oid = bili_opus.link_id(url)            # v0.13: one 图文 / 动态
+            if oid and not bili_opus.switched_off():
+                return self._opus_link(oid, url)
+            # list/<mid>?sid=..., festival, ... -> let yt-dlp try
+            return self._generic(url, "其他", "other")
+        finally:
+            self._close_resources()
+
+    def _close_resources(self) -> None:
+        dl, self._dl = getattr(self, "_dl", None), None
+        close_quietly(dl)
+        cdn_sessions = list(self.__dict__.get("_cdn_sessions") or ())
+        if "_cdn_sessions" in self.__dict__:
+            self._cdn_sessions.clear()
+        for sess in cdn_sessions:
+            close_quietly(sess)
+        close_quietly(getattr(self, "api", None))
 
     # ------------------------------------------------------------ helpers
     def _dated(self) -> bool:
@@ -1754,16 +1789,21 @@ class BilibiliEngine(Engine):
 
     def _covers(self, folder: Path, items: list) -> None:
         dl = MediaDownloader(self.spec, self.em, self.api.s)
-        for it in items:
-            pic = it.get("pic") or ""
-            if not pic:
-                continue
-            if pic.startswith("//"):
-                pic = "https:" + pic
-            pic = pic.replace("http://", "https://", 1)
-            name = f"{_date(it.get('pubdate'))}_{it['bvid']}_{safe_name(it.get('title') or '', 50)}.jpg"
-            dl.add(pic, folder / name, headers={"Referer": "https://www.bilibili.com/"})
-        dl.wait()
+        try:
+            try:
+                for it in items:
+                    pic = it.get("pic") or ""
+                    if not pic:
+                        continue
+                    if pic.startswith("//"):
+                        pic = "https:" + pic
+                    pic = pic.replace("http://", "https://", 1)
+                    name = f"{_date(it.get('pubdate'))}_{it['bvid']}_{safe_name(it.get('title') or '', 50)}.jpg"
+                    dl.add(pic, folder / name, headers={"Referer": "https://www.bilibili.com/"})
+            finally:
+                dl.wait()
+        finally:
+            close_quietly(dl)
 
     def _download_items(self, folder: Path, items: list, stop_after: Optional[int] = None,
                         track_failed: bool = False) -> None:
@@ -1848,7 +1888,7 @@ class BilibiliEngine(Engine):
 
     # ------------------------------------------------------------ direct download
     def _downloader(self) -> MediaDownloader:
-        if self._dl is None:
+        if getattr(self, "_dl", None) is None:
             self._dl = MediaDownloader(self.spec, self.em, self._cdn_session())
         return self._dl
 
@@ -1858,6 +1898,7 @@ class BilibiliEngine(Engine):
             # the CDN needs no cookies; an anonymous session would otherwise carry (and at exit save back)
             # the visitor identity as it was when the task started, over the API session's newer one
             s.cookies.clear()
+        self.__dict__.setdefault("_cdn_sessions", []).append(s)
         return s
 
     def _grab(self, yr: YtdlRunner, url: str, playlistend: Optional[int] = None) -> bool:
@@ -2331,37 +2372,40 @@ class BilibiliEngine(Engine):
         ph = _OpusPhase(self, mid, folder, cap=None if page else self._opus_cap())
         try:
             try:
-                ph.run()
-            finally:
-                ph.wait()                       # (raises the LocalError a download stopped the task with)
-        except LocalError:
-            raise
-        except RiskControl as e:
-            ph.quota.stop()
-            if page and not ph.files:
-                raise _opus_error(e, "图文列表") from None
-            cut = getattr(self.em, "rate_cut", None)
-            if callable(cut):
-                cut(f"B站图文被风控截断（{e}）")
-            self.em.warn(f"B站风控拦截了图文请求（{e}）：本次不再下载图文"
-                         + ("" if page else "，视频照常") + "；今天不再补更早的图文")
-        except Exception as e:  # noqa: BLE001 - B站 changed / a request failed: never the video part's failure
-            err = request_error(e, "获取 B站图文失败") if isinstance(e, OSError) else None
-            if isinstance(err, LocalError):
-                raise err from e
-            if page and not ph.files:
-                raise (err or _opus_error(e, "图文列表")) from e
-            why = f"{type(e).__name__}: {e}" if err is not None else str(e)
-            self.em.warn(OPUS_SKIP_WARN.format(why=why[:200]))
-        else:
-            if page and ph.pages and not any(fp.ids for fp in ph.pages.values()):
-                self.em.warn("没有找到任何图文")      # (the 图文 page: as 「没有找到任何视频」 for the works page)
-        try:
-            ph.settle()                         # (the downloads ended: 图文 left incomplete count one more update)
-            ph.release_top()                    # (... and the top moves past the new ones that are complete now)
-        except Exception as e:  # noqa: BLE001 - the bookkeeping never fails the task
-            self.em.log(f"图文台账更新失败: {type(e).__name__}: {e}", "debug")
-        ph.report()
+                try:
+                    ph.run()
+                finally:
+                    ph.wait()                       # (raises the LocalError a download stopped the task with)
+            except LocalError:
+                raise
+            except RiskControl as e:
+                ph.quota.stop()
+                if page and not ph.files:
+                    raise _opus_error(e, "图文列表") from None
+                cut = getattr(self.em, "rate_cut", None)
+                if callable(cut):
+                    cut(f"B站图文被风控截断（{e}）")
+                self.em.warn(f"B站风控拦截了图文请求（{e}）：本次不再下载图文"
+                             + ("" if page else "，视频照常") + "；今天不再补更早的图文")
+            except Exception as e:  # noqa: BLE001 - B站 changed / a request failed: never the video part's failure
+                err = request_error(e, "获取 B站图文失败") if isinstance(e, OSError) else None
+                if isinstance(err, LocalError):
+                    raise err from e
+                if page and not ph.files:
+                    raise (err or _opus_error(e, "图文列表")) from e
+                why = f"{type(e).__name__}: {e}" if err is not None else str(e)
+                self.em.warn(OPUS_SKIP_WARN.format(why=why[:200]))
+            else:
+                if page and ph.pages and not any(fp.ids for fp in ph.pages.values()):
+                    self.em.warn("没有找到任何图文")      # (the 图文 page: as 「没有找到任何视频」 for the works page)
+            try:
+                ph.settle()                         # (the downloads ended: 图文 left incomplete count one more update)
+                ph.release_top()                    # (... and the top moves past the new ones that are complete now)
+            except Exception as e:  # noqa: BLE001 - the bookkeeping never fails the task
+                self.em.log(f"图文台账更新失败: {type(e).__name__}: {e}", "debug")
+            ph.report()
+        finally:
+            close_quietly(ph)
 
     def _opus_article(self, op: bili_opus.Opus) -> bili_opus.Opus:
         """A 专栏-style 图文: every picture and the whole text from its page."""
@@ -2420,9 +2464,12 @@ class BilibiliEngine(Engine):
         em.log(f"图文 {op.id} · {op.author or op.mid}：{len(op.pics)} 张图 → {folder}")
         ph = _OpusPhase(self, op.mid, folder, cap=None, secondary=not primary)
         try:
-            ph.lay_out(op)
+            try:
+                ph.lay_out(op)
+            finally:
+                ph.wait()
         finally:
-            ph.wait()
+            close_quietly(ph)
 
     @staticmethod
     def _link_error(e: BaseException) -> EngineError:

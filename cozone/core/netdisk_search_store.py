@@ -179,10 +179,10 @@ def atomic_write_validated_text(
     committed = False
     try:
         with os.fdopen(fd, "wb") as fh:
+            fd = -1
             fh.write(raw_bytes)
             fh.flush()
             _fsync_strict(fh.fileno())
-        fd = -1
 
         st = os.stat(tmp_path, follow_symlinks=False)
         cur_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None

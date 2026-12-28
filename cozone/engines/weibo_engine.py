@@ -87,6 +87,15 @@ _PLAN_NAME = re.compile(r"[iv]\d{1,3}(?:_live)?\.[A-Za-z0-9]{2,5}")
 SHOW_GAP = 0.5                # seconds between two statuses/show calls of a listing
 
 
+def close_quietly(obj) -> None:
+    fn = getattr(obj, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _user_cookies(spec) -> bool:
     """Whether the task sends the user's own cookies (``base.make_session``'s rule: a cookies file that
     exists or a browser to read them from).  Without them the session holds at most a visitor identity."""
@@ -220,21 +229,24 @@ class WeiboEngine(Engine):
         self.spec, self.em = spec, em
         self.sleep = spec.options.sleep or DEFAULT_SLEEP
         self.s = make_session(spec, API_HEADERS)
-        # a SUB the session got from the visitor store (anonymous task) is a visitor, not a login
-        self.anonymous = not _user_cookies(spec)
-        self.logged_in = not self.anonymous and any(c.name == "SUB" and "weibo" in c.domain for c in self.s.cookies)
-        if not self.logged_in:
-            self._visitor()
+        try:
+            # a SUB the session got from the visitor store (anonymous task) is a visitor, not a login
+            self.anonymous = not _user_cookies(spec)
+            self.logged_in = not self.anonymous and any(c.name == "SUB" and "weibo" in c.domain for c in self.s.cookies)
+            if not self.logged_in:
+                self._visitor()
 
-        u = urlparse(spec.url if "://" in spec.url else "https://" + spec.url)
-        parts = [p for p in u.path.split("/") if p]
-        q = parse_qs(u.query)
-        kind = spec.kind
-        if kind == "single":
-            if (u.hostname or "").lower() == "video.weibo.com" and q.get("fid"):
-                parts = ["tv", q["fid"][0]]       # video.weibo.com/show?fid=1034:xxx == /tv/show/1034:xxx
-            return self._single(parts)
-        return self._profile(parts, u)
+            u = urlparse(spec.url if "://" in spec.url else "https://" + spec.url)
+            parts = [p for p in u.path.split("/") if p]
+            q = parse_qs(u.query)
+            kind = spec.kind
+            if kind == "single":
+                if (u.hostname or "").lower() == "video.weibo.com" and q.get("fid"):
+                    parts = ["tv", q["fid"][0]]       # video.weibo.com/show?fid=1034:xxx == /tv/show/1034:xxx
+                return self._single(parts)
+            return self._profile(parts, u)
+        finally:
+            close_quietly(self.s)
 
     def _has_visitor(self) -> bool:
         names = {c.name for c in self.s.cookies if "weibo" in (c.domain or "")}
@@ -554,9 +566,12 @@ class WeiboEngine(Engine):
         user = u.get("screen_name") or str(u.get("id") or "weibo")
         dl = MediaDownloader(self.spec, em, self.s)
         try:
-            n, _ = self._queue(dl, user_dir(self.spec, user, account=str(u.get("idstr") or u.get("id") or "")), st)
+            try:
+                n, _ = self._queue(dl, user_dir(self.spec, user, account=str(u.get("idstr") or u.get("id") or "")), st)
+            finally:
+                dl.wait()
         finally:
-            dl.wait()
+            close_quietly(dl)
         if n == 0:
             em.warn("这条微博没有可下载的图片或视频")
 
@@ -601,95 +616,98 @@ class WeiboEngine(Engine):
         em.log(f"微博用户: {name} (uid {uid})" + (f"，共 {user['statuses_count']} 条微博" if user.get("statuses_count") else ""))
         folder = user_dir(self.spec, name, account=uid)
         dl = MediaDownloader(self.spec, em, self.s)
-        posts = seen = 0
-        self._dated = 0   # posts _iter_anonymous dropped by date without fetching them
-        gate = DateGate(o, em)
-        streak = make_streak(self.spec, em, folder)
-        # media plans of image-wall posts (v0.12: full scans trust them too, OG_WEIBO_REFETCH=1 = v0.11)
-        self._plans = _Plans(folder)
-        self._use_plans = streak.limit > 0 or not _refetch()
-        self._source_errors: list[tuple[str, Exception]] = []   # anonymous sources that failed on page 1
-        depth = ListDepth()                                       # v0.12: how deep the listing got (rounds)
-        complete = False
         try:
-            source = None
-            if self.logged_in:
-                self._mymblog_refused = ""
-                source = self._iter_mymblog(uid)
-                first = next(source, None)
-                if first is None:
-                    em.warn("使用 Cookie 读取完整时间线失败（Cookie 可能已失效），改用免登录方式")
-                    if self._mymblog_refused:
-                        # contract ④: tell the user the Cookie is no good (the anonymous listing decides the rest)
-                        em.error(f"微博 Cookie 可能已失效（完整时间线被拒绝：{self._mymblog_refused}），"
-                                 "已改用免登录方式；请重新导出微博的 Cookie", kind="need_login")
-                    source = None
-                    for c in list(self.s.cookies):  # drop stale login cookies, become a visitor
-                        if "weibo" in (c.domain or ""):
-                            self.s.cookies.clear(c.domain, c.path, c.name)
-                    self._visitor()
-                else:
-                    em.log("来源: 完整时间线 statuses/mymblog（已登录，包含转发）")
-                    source = _chain([first], source)
-            if source is None:
-                em.log("来源: 免登录（视频瀑布流 + 图片墙；仅原创的图片/视频微博）")
-                source = self._iter_anonymous(uid)
-            gate.announce()
+            posts = seen = 0
+            self._dated = 0   # posts _iter_anonymous dropped by date without fetching them
+            gate = DateGate(o, em)
+            streak = make_streak(self.spec, em, folder)
+            # media plans of image-wall posts (v0.12: full scans trust them too, OG_WEIBO_REFETCH=1 = v0.11)
+            self._plans = _Plans(folder)
+            self._use_plans = streak.limit > 0 or not _refetch()
+            self._source_errors: list[tuple[str, Exception]] = []   # anonymous sources that failed on page 1
+            depth = ListDepth()                                       # v0.12: how deep the listing got (rounds)
+            complete = False
             try:
-                for st in source:
-                    seen += 1
-                    mid = st.get("idstr") or st.get("mid") or st.get("id")
-                    dc = gate.check(_ymd(st), ident=str(mid))
-                    if dc == 1:
-                        depth.post(None)
-                        continue
-                    if dc == -1:
-                        break
-                    n_files = n_existing = 0
-                    with guard(em, mid):
-                        n_files, n_existing = self._queue(dl, folder, st)
-                    # (v0.12: a post whose files failed in an earlier run is an old one, no new one on top: rounds)
-                    failed = n_existing < n_files and failed_before(em, folder, mid)
-                    depth.post(ListDepth.had(n_files, n_existing, failed))
-                    if n_files:
-                        posts += 1
-                        if o.max_items and posts >= o.max_items:
+                source = None
+                if self.logged_in:
+                    self._mymblog_refused = ""
+                    source = self._iter_mymblog(uid)
+                    first = next(source, None)
+                    if first is None:
+                        em.warn("使用 Cookie 读取完整时间线失败（Cookie 可能已失效），改用免登录方式")
+                        if self._mymblog_refused:
+                            # contract ④: tell the user the Cookie is no good (the anonymous listing decides the rest)
+                            em.error(f"微博 Cookie 可能已失效（完整时间线被拒绝：{self._mymblog_refused}），"
+                                     "已改用免登录方式；请重新导出微博的 Cookie", kind="need_login")
+                        source = None
+                        for c in list(self.s.cookies):  # drop stale login cookies, become a visitor
+                            if "weibo" in (c.domain or ""):
+                                self.s.cookies.clear(c.domain, c.path, c.name)
+                        self._visitor()
+                    else:
+                        em.log("来源: 完整时间线 statuses/mymblog（已登录，包含转发）")
+                        source = _chain([first], source)
+                if source is None:
+                    em.log("来源: 免登录（视频瀑布流 + 图片墙；仅原创的图片/视频微博）")
+                    source = self._iter_anonymous(uid)
+                gate.announce()
+                try:
+                    for st in source:
+                        seen += 1
+                        mid = st.get("idstr") or st.get("mid") or st.get("id")
+                        dc = gate.check(_ymd(st), ident=str(mid))
+                        if dc == 1:
+                            depth.post(None)
+                            continue
+                        if dc == -1:
                             break
-                    if streak.update(n_files, n_existing):
-                        break
-                else:
-                    complete = True
-            except LISTING_ERRORS as e:
-                # the listing generator (waterfall / image wall / statuses/show) hit a rate limit, an API
-                # failure or a network error: nothing yet -> raise; otherwise keep what we have, mark incomplete
-                dl.wait()
-                # v0.12: a rate limit cuts the listing at this depth (a round, common.finish_listing)
-                cut = depth if isinstance(e, RateLimitedError) else None
-                listing_interrupted(em, folder, e, posts, f"{name} 的微博列表", depth=cut)
-            else:
-                if self._source_errors:
+                        n_files = n_existing = 0
+                        with guard(em, mid):
+                            n_files, n_existing = self._queue(dl, folder, st)
+                        # (v0.12: a post whose files failed in an earlier run is an old one, no new one on top: rounds)
+                        failed = n_existing < n_files and failed_before(em, folder, mid)
+                        depth.post(ListDepth.had(n_files, n_existing, failed))
+                        if n_files:
+                            posts += 1
+                            if o.max_items and posts >= o.max_items:
+                                break
+                        if streak.update(n_files, n_existing):
+                            break
+                    else:
+                        complete = True
+                except LISTING_ERRORS as e:
+                    # the listing generator (waterfall / image wall / statuses/show) hit a rate limit, an API
+                    # failure or a network error: nothing yet -> raise; otherwise keep what we have, mark incomplete
                     dl.wait()
-                    self._one_source_failed(folder, posts or dl.added)
+                    # v0.12: a rate limit cuts the listing at this depth (a round, common.finish_listing)
+                    cut = depth if isinstance(e, RateLimitedError) else None
+                    listing_interrupted(em, folder, e, posts, f"{name} 的微博列表", depth=cut)
                 else:
-                    # 最多 N 条 / a date range looked at part of the timeline only: the folder's marker stays
-                    limited = bool(gate.skipped or self._dated or (o.max_items and posts >= o.max_items))
-                    finish_listing(em, folder, complete=True, partial=limited)
+                    if self._source_errors:
+                        dl.wait()
+                        self._one_source_failed(folder, posts or dl.added)
+                    else:
+                        # 最多 N 条 / a date range looked at part of the timeline only: the folder's marker stays
+                        limited = bool(gate.skipped or self._dated or (o.max_items and posts >= o.max_items))
+                        finish_listing(em, folder, complete=True, partial=limited)
+            finally:
+                dl.wait()
+            skipped = gate.skipped + self._dated
+            if skipped:
+                em.log(f"日期筛选跳过了 {skipped} 条不在范围内的微博")
+            if not complete and (gate.stopped or streak.stopped or (o.max_items and posts >= o.max_items)):
+                complete = True  # a deliberate stop is a complete listing
+            if posts == 0 and dl.added == 0:
+                if skipped or (seen and (o.date_from or o.date_to)):
+                    em.warn("没有符合日期范围的图片/视频微博")
+                    return
+                if self.logged_in:
+                    em.warn("没有找到可下载的图片或视频")
+                    return
+                raise NeedLogin("未登录状态下没有获取到该用户的任何图片/视频（可能设置了仅粉丝可见或需要登录），"
+                                "请导入微博 Cookie 后重试。")
         finally:
-            dl.wait()
-        skipped = gate.skipped + self._dated
-        if skipped:
-            em.log(f"日期筛选跳过了 {skipped} 条不在范围内的微博")
-        if not complete and (gate.stopped or streak.stopped or (o.max_items and posts >= o.max_items)):
-            complete = True  # a deliberate stop is a complete listing
-        if posts == 0 and dl.added == 0:
-            if skipped or (seen and (o.date_from or o.date_to)):
-                em.warn("没有符合日期范围的图片/视频微博")
-                return
-            if self.logged_in:
-                em.warn("没有找到可下载的图片或视频")
-                return
-            raise NeedLogin("未登录状态下没有获取到该用户的任何图片/视频（可能设置了仅粉丝可见或需要登录），"
-                            "请导入微博 Cookie 后重试。")
+            close_quietly(dl)
 
     def _one_source_failed(self, folder, got) -> None:
         """One anonymous source failed on its first page and the other one was listed alone: the listing is

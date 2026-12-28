@@ -1,6 +1,7 @@
 """Read-only, zero-side-effect cross-workspace resume aggregator for Cinema, Ebook, Music & Live."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import json
 import math
@@ -454,9 +455,18 @@ def _open_readonly_sqlite_uri(db_path: Path, *, busy_timeout_ms: int = DEFAULT_S
     uri = f"{resolved.as_uri()}?mode=ro"
     timeout_s = max(0.1, float(busy_timeout_ms) / 1000.0)
     conn = sqlite3.connect(uri, uri=True, timeout=timeout_s, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout={max(100, int(busy_timeout_ms))}")
-    conn.execute("PRAGMA query_only=ON")
+    try:
+        conn.row_factory = sqlite3.Row
+        with contextlib.closing(conn.execute(f"PRAGMA busy_timeout={max(100, int(busy_timeout_ms))}")) as _cur:
+            pass
+        with contextlib.closing(conn.execute("PRAGMA query_only=ON")) as _cur:
+            pass
+    except BaseException:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
     return conn
 
 
@@ -498,20 +508,16 @@ def _query_readonly_sqlite(
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
-    cur = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-        (table_name,),
-    )
-    try:
+    with contextlib.closing(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        )
+    ) as cur:
         if cur.fetchone() is None:
             return set()
-    finally:
-        cur.close()
-    cur = conn.execute(f"PRAGMA table_info({table_name})")
-    try:
+    with contextlib.closing(conn.execute(f"PRAGMA table_info({table_name})")) as cur:
         return {str(row["name"]) for row in cur.fetchall() if row["name"]}
-    finally:
-        cur.close()
 
 
 def _read_bounded_json_dict(
@@ -810,11 +816,8 @@ class GlobalResumeHub:
                 f"SELECT {', '.join(select_cols)} FROM watch_history "
                 f"WHERE LENGTH(TRIM(title)) > 0 ORDER BY {order_col} DESC LIMIT ?"
             )
-            cur = conn.execute(sql, (scan_limit,))
-            try:
+            with contextlib.closing(conn.execute(sql, (scan_limit,))) as cur:
                 rows = cur.fetchall()
-            finally:
-                cur.close()
 
             meaningful: list[ResumeEntry] = []
             accidental: list[ResumeEntry] = []
@@ -1013,11 +1016,8 @@ class GlobalResumeHub:
                     LIMIT ?
                 """
 
-            cur = conn.execute(sql, (cap * 2,))
-            try:
+            with contextlib.closing(conn.execute(sql, (cap * 2,))) as cur:
                 rows = cur.fetchall()
-            finally:
-                cur.close()
 
             out: list[ResumeEntry] = []
             for row in rows:
@@ -1196,15 +1196,14 @@ class GlobalResumeHub:
             pref_cols = _table_columns(conn, "music_prefs")
             if {"key", "value"}.issubset(pref_cols):
                 ts_col = "updated_at" if "updated_at" in pref_cols else "0.0"
-                cur = conn.execute(
-                    f"SELECT key, value, {ts_col} AS ts FROM music_prefs "
-                    "WHERE key IN ('last_session', 'last_session_json', 'resume_state') "
-                    "ORDER BY ts DESC LIMIT 1"
-                )
-                try:
+                with contextlib.closing(
+                    conn.execute(
+                        f"SELECT key, value, {ts_col} AS ts FROM music_prefs "
+                        "WHERE key IN ('last_session', 'last_session_json', 'resume_state') "
+                        "ORDER BY ts DESC LIMIT 1"
+                    )
+                ) as cur:
                     prow = cur.fetchone()
-                finally:
-                    cur.close()
                 if prow is not None:
                     try:
                         pdata = json.loads(str(prow["value"] or ""))
@@ -1231,27 +1230,26 @@ class GlobalResumeHub:
                     if (join_up and "updated_at" in up_cols)
                     else added_col
                 )
-                cur = conn.execute(
-                    f"""
-                    SELECT
-                        upt.playlist_id AS playlist_id,
-                        upt.position AS position,
-                        upt.track_id AS track_id,
-                        upt.payload_json AS payload_json,
-                        {pl_name_expr} AS playlist_name,
-                        {pl_ts_expr} AS recency_ts,
-                        (SELECT COUNT(*) FROM user_playlist_tracks c WHERE c.playlist_id = upt.playlist_id) AS pl_total
-                    FROM user_playlist_tracks upt
-                    {join_up}
-                    ORDER BY recency_ts DESC, upt.position ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-                try:
+                with contextlib.closing(
+                    conn.execute(
+                        f"""
+                        SELECT
+                            upt.playlist_id AS playlist_id,
+                            upt.position AS position,
+                            upt.track_id AS track_id,
+                            upt.payload_json AS payload_json,
+                            {pl_name_expr} AS playlist_name,
+                            {pl_ts_expr} AS recency_ts,
+                            (SELECT COUNT(*) FROM user_playlist_tracks c WHERE c.playlist_id = upt.playlist_id) AS pl_total
+                        FROM user_playlist_tracks upt
+                        {join_up}
+                        ORDER BY recency_ts DESC, upt.position ASC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    )
+                ) as cur:
                     pl_rows = cur.fetchall()
-                finally:
-                    cur.close()
                 for row in pl_rows:
                     try:
                         meta = json.loads(str(row["payload_json"] or "{}"))
@@ -1301,21 +1299,20 @@ class GlobalResumeHub:
                 album_expr = "album" if "album" in tr_cols else "''"
                 dur_expr = "duration_sec" if "duration_sec" in tr_cols else "0.0"
                 added_expr = "added_at" if "added_at" in tr_cols else "0.0"
-                cur = conn.execute(
-                    f"""
-                    SELECT id, title, {artist_expr} AS artist, {album_expr} AS album,
-                           {dur_expr} AS duration_sec, {added_expr} AS added_at
-                    FROM music_tracks
-                    WHERE LENGTH(TRIM(title)) > 0
-                    ORDER BY {added_expr} DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                )
-                try:
+                with contextlib.closing(
+                    conn.execute(
+                        f"""
+                        SELECT id, title, {artist_expr} AS artist, {album_expr} AS album,
+                               {dur_expr} AS duration_sec, {added_expr} AS added_at
+                        FROM music_tracks
+                        WHERE LENGTH(TRIM(title)) > 0
+                        ORDER BY {added_expr} DESC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    )
+                ) as cur:
                     trows = cur.fetchall()
-                finally:
-                    cur.close()
                 for row in trows:
                     title = _clean_text(row["title"], max_len=120)
                     tid = _clean_text(row["id"], max_len=120)
