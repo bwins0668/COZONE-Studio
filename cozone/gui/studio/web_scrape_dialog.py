@@ -24,9 +24,9 @@ from ...core.netdisk_search_models import VALIDITY_VALID
 from ...core.web_share_scraper import ScrapedWebShare, WebScrapeResult, scrape_webpage_shares
 from ..qthreads import FnWorker, disconnect_all, release
 from .page_sniff import (
-    _contrast_ratio,
+    _contrast_ratio,  # noqa: F401 - re-exported alias
     _ensure_wcag_fg,
-    _rel_luminance,
+    _rel_luminance,  # noqa: F401 - re-exported alias
     _set_label_fg,
 )
 from .theme import apply_windows_titlebar, studio_theme
@@ -388,7 +388,7 @@ class WebScrapePickerDialog(QDialog):
         def _work(_stop):
             return fn(url, proxy=proxy)
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._worker = w
         QObject.connect(
             w,
@@ -402,6 +402,7 @@ class WebScrapePickerDialog(QDialog):
     def _on_loaded(self, worker: FnWorker, res, exc) -> None:
         if worker is self._worker:
             self._worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed:
             return

@@ -16,9 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..task_model import fmt_bytes
 from .motion import LoadingPulseBar, ShimmerSkeleton
-from .qt_utils import wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
+from .qt_utils import fmt_bytes, wcag_contrast, wcag_ensure_contrast, wcag_rel_luminance
 from .theme import (
     ensure_wcag_contrast as _theme_ensure_wcag_contrast,
     relative_luminance as _theme_relative_luminance,
@@ -143,6 +142,7 @@ class SniffStudioPage(QWidget):
         self._syncing_filters = False
         self._sniff_loading = False
         self._applied_theme: str = ""
+        self._applied_theme_sig: tuple | None = None
         self._contrast_pairs: list[tuple[str, str, str]] = []
 
         lay = QVBoxLayout(self)
@@ -361,6 +361,10 @@ class SniffStudioPage(QWidget):
 
     def apply_theme(self, *_args) -> None:
         """Re-apply theme tokens, contrast-safe colors, and crisp icons across all 4 themes."""
+        dlg = self._embedded
+        sig = (studio_theme.name, id(dlg) if dlg is not None else 0)
+        if sig == getattr(self, "_applied_theme_sig", None):
+            return
         bg_hex = studio_theme.token("bg")
         card_hex = studio_theme.token("card")
         card2_hex = studio_theme.token("card2")
@@ -430,6 +434,7 @@ class SniffStudioPage(QWidget):
             self._sync_embedded_theme(dlg, text_on_card, muted_on_card, icon_on_input, pri_fg)
 
         self._applied_theme = studio_theme.name
+        self._applied_theme_sig = sig
 
     def _sync_embedded_theme(
         self,

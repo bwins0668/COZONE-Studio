@@ -5,12 +5,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import logging
 import re
-import threading
 import uuid
 
 import shiboken6
 
-_log = logging.getLogger(__name__)
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
@@ -44,6 +42,8 @@ from .motion import FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_en
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import PillSegment, StudioCard, StudioPageHeader, _bind_theme_changed
+
+_log = logging.getLogger(__name__)
 
 # Failure-message markers that indicate a proxy/network problem worth a contextual CTA.
 _PROXY_HINT_MARKERS = (
@@ -775,13 +775,18 @@ class DiscoverHubPage(QWidget):
         self.music_hifi_bar.setMinimumHeight(bar_min_h)
 
     def apply_theme(self, _name: str = "") -> None:
+        state = self._tab_states.get(self.current_tab(), "idle")
+        mw = self._widgets.get("music")
+        mw_id = id(mw) if (mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table")) else 0
+        sig = (studio_theme.name, state, mw_id)
+        if sig == getattr(self, "_applied_theme_sig", None):
+            return
         self._refresh_header_icons()
         try:
             pairs = self.theme_contrast_pairs()
             text_fg, card_bg = pairs["state_text"]
             btn_fg, btn_bg = pairs["primary_btn"]
             border_col = studio_theme.token("border")
-            state = self._tab_states.get(self.current_tab(), "idle")
             if state == "error":
                 badge_fg, badge_bg = pairs["badge_error"]
                 strip_border = badge_fg
@@ -809,9 +814,9 @@ class DiscoverHubPage(QWidget):
             for pbtn in (self.search_cur_btn, self.state_retry_btn, self.state_bt_settings_btn):
                 pbtn.setStyleSheet(primary_qss)
             self._sync_music_hifi_bar_style()
-            mw = self._widgets.get("music")
-            if mw is not None and shiboken6.isValid(mw) and hasattr(mw, "results_table"):
+            if mw_id:
                 self._decorate_music_table_badges(mw)
+            self._applied_theme_sig = sig
         except RuntimeError as exc:
             _log.debug("discover: apply_theme skipped on deleted widget: %s", exc)
 
@@ -2261,16 +2266,29 @@ class DiscoverHubPage(QWidget):
         from ..resource_search_controller import ResourceSearchController
         from ..resource_search_dialog import ResourceSearchWidget, reconcile_resource_sources, resource_catalog_state
 
+        catalog = load_builtin_catalog()
         store = ResourceStore()
+        prov = None
+        omitted = ()
+        preloaded_sources = None
         try:
             saved, prov = resource_catalog_state(store)
-            sources, _omitted = reconcile_resource_sources(load_builtin_catalog().sources, saved, prov)
+            sources, omitted = reconcile_resource_sources(catalog.sources, saved, prov)
+            preloaded_sources = sources
         except Exception:
-            sources = load_builtin_catalog().sources
-        self._proxy_manager_obj()
+            sources = catalog.sources
         ctrl = ResourceSearchController(sources, parent=parent, proxy_provider=lambda: self._proxy_manager_obj().acquire())
         self._controllers.append(ctrl)
-        w = ResourceSearchWidget(parent, store=store, controller=ctrl, embedded_in_discover=True)
+        w = ResourceSearchWidget(
+            parent,
+            store=store,
+            controller=ctrl,
+            embedded_in_discover=True,
+            preloaded_catalog=catalog,
+            preloaded_sources=preloaded_sources,
+            preloaded_provenance=prov,
+            preloaded_omitted=omitted,
+        )
         w.proxy_requested.connect(self.open_proxy_manager)
         w.download_requested.connect(self._on_magnet_download)
         w.external_open_selected.connect(self._on_magnet_external)

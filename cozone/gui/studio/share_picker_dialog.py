@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.netdisk_preview import SharePreview, list_share_files
-from ..qthreads import FnWorker, release
-from ..task_model import fmt_bytes
+from ..qthreads import FnWorker, disconnect_all, release
+from .qt_utils import fmt_bytes
 from .page_sniff import (
-    _contrast_ratio,
+    _contrast_ratio,  # noqa: F401 - re-exported alias
     _ensure_wcag_fg,
-    _rel_luminance,
+    _rel_luminance,  # noqa: F401 - re-exported alias
     _set_label_fg,
 )
 from .theme import apply_windows_titlebar, studio_theme
@@ -514,7 +514,7 @@ class ShareFilePickerDialog(QDialog):
                 return fn(url, pwd, proxy=proxy, cookie_spec=cookie_spec, stop=stop)
             return fn(url, pwd, proxy=proxy, stop=stop)
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._worker = w
         QObject.connect(
             w,
@@ -528,6 +528,7 @@ class ShareFilePickerDialog(QDialog):
     def _on_loaded(self, worker: FnWorker, res, err) -> None:
         if worker is self._worker:
             self._worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed:
             return
@@ -675,13 +676,14 @@ class ShareFilePickerDialog(QDialog):
 
     def _cleanup_worker(self) -> None:
         self._closed = True
-        if self._worker is not None:
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            disconnect_all(worker.done)
             try:
-                self._worker.cancel()
+                worker.cancel()
             except Exception:
                 pass
-            release(self._worker)
-            self._worker = None
+            release(worker)
 
     def done(self, result: int) -> None:
         self._cleanup_worker()

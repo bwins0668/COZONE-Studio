@@ -85,7 +85,7 @@ from ...core.netdisk_source_health import (
 )
 from ...core.resource_handoff import encode_thunder_uri, open_in_thunder
 from ...core.search_history_store import shared_search_history_store, should_record_query
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .discover_admission import ensure_wcag_foreground
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
 from .theme import studio_theme
@@ -1442,7 +1442,7 @@ class NetdiskSearchWidget(QWidget):
                 explicit_retry=(len(enabled) == 1),
             )
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._search_worker = w
         QObject.connect(
             w,
@@ -1485,34 +1485,37 @@ class NetdiskSearchWidget(QWidget):
     def _cancel_share_precheck(self) -> None:
         self._precheck_seq += 1
         if self._precheck_worker is not None:
+            wk, self._precheck_worker = self._precheck_worker, None
+            disconnect_all(wk.done)
             try:
-                self._precheck_worker.cancel()
+                wk.cancel()
             except (RuntimeError, AttributeError) as exc:
                 _log.debug("netdisk: precheck_worker cancel skipped: %s", exc)
-            release(self._precheck_worker)
-            self._precheck_worker = None
+            release(wk)
 
     def _cancel_auto_probe(self) -> None:
         self._probe_seq += 1
         if self._auto_probe_worker is not None:
+            wk, self._auto_probe_worker = self._auto_probe_worker, None
+            disconnect_all(wk.done)
             try:
-                self._auto_probe_worker.cancel()
+                wk.cancel()
             except (RuntimeError, AttributeError) as exc:
                 _log.debug("netdisk: auto_probe_worker cancel skipped: %s", exc)
-            release(self._auto_probe_worker)
-            self._auto_probe_worker = None
+            release(wk)
 
     def cancel_search(self) -> None:
         self._search_seq += 1
         self._cancel_auto_probe()
         self._cancel_share_precheck()
         if self._search_worker is not None:
+            wk, self._search_worker = self._search_worker, None
+            disconnect_all(wk.done)
             try:
-                self._search_worker.cancel()
+                wk.cancel()
             except (RuntimeError, AttributeError) as exc:
                 _log.debug("netdisk: search_worker cancel skipped: %s", exc)
-            release(self._search_worker)
-            self._search_worker = None
+            release(wk)
             self.search_status.emit('cancelled')
         self.search_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
@@ -1522,6 +1525,7 @@ class NetdiskSearchWidget(QWidget):
         is_current = worker is self._search_worker
         if is_current:
             self._search_worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed or not is_current:
             return
@@ -2089,7 +2093,7 @@ class NetdiskSearchWidget(QWidget):
                 on_result=lambda k, r: (not self._closed) and self._precheck_item_ready.emit(seq, k, r),
             )
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._precheck_worker = w
         QObject.connect(
             w,
@@ -2111,6 +2115,7 @@ class NetdiskSearchWidget(QWidget):
         is_current = worker is self._precheck_worker
         if is_current:
             self._precheck_worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed or not is_current or seq != self._precheck_seq:
             return
@@ -2153,7 +2158,7 @@ class NetdiskSearchWidget(QWidget):
                 on_result=lambda r: (not self._closed) and self._probe_item_ready.emit(seq, r),
             )
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._auto_probe_worker = w
         QObject.connect(
             w,
@@ -2184,6 +2189,7 @@ class NetdiskSearchWidget(QWidget):
         is_current = worker is self._auto_probe_worker
         if is_current:
             self._auto_probe_worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed or not is_current or seq != self._probe_seq:
             return
@@ -2297,7 +2303,7 @@ class NetdiskSearchWidget(QWidget):
                 enable_engine_probe=(fetcher is None),
             )
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._verify_worker = w
         QObject.connect(
             w,
@@ -2311,6 +2317,7 @@ class NetdiskSearchWidget(QWidget):
     def _on_verify_done(self, worker: FnWorker, res, err) -> None:
         if worker is self._verify_worker:
             self._verify_worker = None
+        disconnect_all(worker.done)
         release(worker)
         if self._closed:
             return
@@ -2371,9 +2378,10 @@ class NetdiskSearchWidget(QWidget):
                 _log.debug("netdisk: theme_changed disconnect skipped: %s", exc)
         self.cancel_search()
         if self._verify_worker is not None:
+            wk, self._verify_worker = self._verify_worker, None
+            disconnect_all(wk.done)
             try:
-                self._verify_worker.cancel()
+                wk.cancel()
             except (RuntimeError, AttributeError) as exc:
                 _log.debug("netdisk: verify_worker cancel skipped on shutdown: %s", exc)
-            release(self._verify_worker)
-            self._verify_worker = None
+            release(wk)
