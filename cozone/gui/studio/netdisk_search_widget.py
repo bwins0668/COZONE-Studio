@@ -79,7 +79,7 @@ from ...core.netdisk_source_health import (
     ShareLinkPrecheckCache,
     ShareLinkPrecheckResult,
     group_netdisk_hits,
-    probe_share_link_status,
+    probe_share_link_status,  # noqa: F401
     probe_share_links_batch,
     select_fallback_mirror,
 )
@@ -89,6 +89,7 @@ from ..qthreads import FnWorker, release
 from .discover_admission import ensure_wcag_foreground
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
 from .theme import studio_theme
+from .widgets_dialogs import exec_and_cleanup_menu
 from .widgets import (
     EmptyState,
     FloatingActionDock,
@@ -1111,7 +1112,7 @@ class NetdiskSearchWidget(QWidget):
         )
         menu.addSeparator()
         menu.addAction("清空历史").triggered.connect(lambda _c=False: self._clear_search_history())
-        menu.exec(chip.mapToGlobal(pos))
+        exec_and_cleanup_menu(menu, chip.mapToGlobal(pos))
 
     def _refresh_history_chips(self) -> None:
         while self._history_lay.count():
@@ -1992,7 +1993,7 @@ class NetdiskSearchWidget(QWidget):
         menu.addAction("全选当前列表 (Ctrl+A)", self._select_all_rows)
         menu.addAction(f"从列表移除所选 ({len(sel)}) (Del)", self._remove_selected_rows)
         menu.addAction("清空当前搜索结果", self._clear_all_rows)
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        exec_and_cleanup_menu(menu, self.table.viewport().mapToGlobal(pos))
 
     def precheck_status_for(self, hit_or_key: NetdiskHit | str) -> ShareLinkPrecheckResult | None:
         """Return the latest share-link precheck verdict for a hit or hit key."""

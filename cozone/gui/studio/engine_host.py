@@ -278,7 +278,8 @@ class StudioHost(QObject):
             self._update_timer.start()
 
         has_running, has_queued = self._scheduler_activity_flags()
-        if not has_running and not has_queued:
+        sched_paused = bool(getattr(getattr(self, "sched", None), "paused", False))
+        if not has_running and not (has_queued and not sched_paused):
             self._idle_status_settled_flag = True
         self._sync_polling_cadence(has_running=has_running, has_queued=has_queued)
 
@@ -359,6 +360,44 @@ class StudioHost(QObject):
                     break
         return has_running, has_queued
 
+    def _has_active_or_unpaused_tasks(self) -> bool:
+        sched = getattr(self, "sched", None)
+        tasks = getattr(sched, "tasks", None) if sched is not None else None
+        if not tasks:
+            return False
+        sched_paused = bool(getattr(sched, "paused", False))
+        paused_plats: set[str] = set()
+        paused_fn = getattr(sched, "paused_platforms", None)
+        if callable(paused_fn):
+            try:
+                raw_pp = paused_fn()
+                if isinstance(raw_pp, dict):
+                    paused_plats = {str(k) for k, v in raw_pp.items() if v}
+                elif isinstance(raw_pp, (set, list, tuple, frozenset)):
+                    paused_plats = {str(k) for k in raw_pp if k}
+            except Exception:
+                paused_plats = set()
+        for t in list(tasks.values()):
+            st = getattr(t, "status", "")
+            if st == RUNNING:
+                return True
+            if st == QUEUED and not sched_paused:
+                plat = str(getattr(getattr(t, "spec", None), "platform", "") or "")
+                if plat not in paused_plats:
+                    return True
+        return False
+
+    def _wake_status_if_active(self) -> None:
+        status_tmr = getattr(self, "_status_timer", None)
+        tmr_active = False
+        if status_tmr is not None:
+            try:
+                tmr_active = bool(status_tmr.isActive())
+            except (RuntimeError, TypeError):
+                tmr_active = False
+        if self._has_active_or_unpaused_tasks() or tmr_active:
+            self._idle_status_settled = False
+
     def _has_scheduled_subscriptions(self) -> bool:
         subs = getattr(self, "subs", None)
         if not subs:
@@ -408,11 +447,13 @@ class StudioHost(QObject):
         if has_running is None or has_queued is None:
             has_running, has_queued = self._scheduler_activity_flags()
         has_active = bool(has_running or has_queued)
+        sched_paused = bool(getattr(getattr(self, "sched", None), "paused", False))
+        status_active = bool(has_running or (has_queued and not sched_paused))
 
         status_tmr = getattr(self, "_status_timer", None)
         if status_tmr is not None:
             try:
-                if has_active or not self._idle_status_settled_flag:
+                if status_active or not self._idle_status_settled_flag:
                     if status_tmr.interval() != self._STATUS_ACTIVE_INTERVAL_MS:
                         status_tmr.setInterval(self._STATUS_ACTIVE_INTERVAL_MS)
                     if not status_tmr.isActive():
@@ -664,7 +705,7 @@ class StudioHost(QObject):
         self._tasks_dirty = True
         if self._tasks_readonly:
             self._stage_readonly_delta()
-        self._idle_status_settled = False
+        self._wake_status_if_active()
         self._emit_tasks_updated_now()
         self.status_changed.emit()
 
@@ -1259,7 +1300,7 @@ class StudioHost(QObject):
     # ------------------------------------------------------------------ task control
     def set_paused(self, paused: bool) -> None:
         self.sched.set_paused(bool(paused))
-        self._idle_status_settled = False
+        self._wake_status_if_active()
         self.status_changed.emit()
 
     def toggle_paused(self) -> bool:
@@ -1312,7 +1353,7 @@ class StudioHost(QObject):
         self._tasks_dirty = True
         if self._tasks_readonly:
             self._stage_readonly_delta()
-        self._idle_status_settled = False
+        self._wake_status_if_active()
         self._emit_tasks_updated_now()
         self.status_changed.emit()
         return len(ids)
@@ -1676,12 +1717,12 @@ class StudioHost(QObject):
             self.s.save()
         except (OSError, ValueError, TypeError):
             _log.debug("保存平台暂停状态失败", exc_info=True)
-        self._idle_status_settled = False
+        self._wake_status_if_active()
         self.status_changed.emit()
 
     def _on_bulk_summary(self, data) -> None:
         self._bulk_summary_data = dict(data) if isinstance(data, dict) else {}
-        self._idle_status_settled = False
+        self._wake_status_if_active()
         self.bulk_changed.emit()
         self.status_changed.emit()
 

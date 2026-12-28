@@ -29,8 +29,16 @@ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     exit 2
 }
 # A directory that merely exists is not an environment: verify the tools the checks import before running.
-& $Python -c "import pytest, ruff, PySide6, PyInstaller" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ok = $false
+try {
+    $ErrorActionPreference = 'Continue'
+    & $Python -c "import pytest, ruff, PySide6, PyInstaller" 2>$null
+    $ok = ($LASTEXITCODE -eq 0)
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if (-not $ok) {
     Write-Host "Python 环境不完整（需要 pytest、ruff、PySide6、PyInstaller）：$Python"
     exit 2
 }
@@ -147,8 +155,16 @@ try {
                 & $Python -X utf8 tests/gui_scripts/screenshots.py --scale 1.5 --themes light,dark --out $out --no-readme --platform windows
                 $code = $LASTEXITCODE
                 if ($code -eq 0) {
-                    & $Python -X utf8 -c "import json,sys; sys.path.insert(0, 'tests'); from test_screenshots import _violations; d = json.load(open(sys.argv[1], encoding='utf-8')); bad = [t + ': ' + v for t, r in d.items() if isinstance(r, dict) and 'results' in r for v in _violations(r['results'])]; print('\n'.join(bad[:60]) if bad else '0 条发现'); sys.exit(1 if bad else 0)" (Join-Path $out "checks@150.json")
-                    $code = $LASTEXITCODE
+                    $prevEap = $ErrorActionPreference
+                    $ok = $false
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        & $Python -X utf8 -c "import json,sys; sys.path.insert(0, 'tests'); from test_screenshots import _violations; d = json.load(open(sys.argv[1], encoding='utf-8')); bad = [t + ': ' + v for t, r in d.items() if isinstance(r, dict) and 'results' in r for v in _violations(r['results'])]; print('\n'.join(bad[:60]) if bad else '0 条发现'); sys.exit(1 if bad else 0)" (Join-Path $out "checks@150.json")
+                        $ok = ($LASTEXITCODE -eq 0)
+                        $code = $(if ($ok) { 0 } else { $LASTEXITCODE })
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
                 }
                 Note "截图门禁 1.5 倍" $code $t0
             } finally {

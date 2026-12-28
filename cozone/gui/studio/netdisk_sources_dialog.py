@@ -70,6 +70,7 @@ from .discover_admission import (
     _wcag_contrast as _wcag_contrast,
 )
 from .theme import mono_font, platform_accent, studio_theme
+from .widgets_dialogs import exec_and_cleanup_menu
 from .widgets import (
     StatusBadge,
     _bind_theme_changed,
@@ -842,7 +843,7 @@ class NetdiskSourcesDialog(QDialog):
                     self.list_widget.setCurrentRow(len(self._sources) - 1),
                 ),
             )
-        menu.exec(self.cursor().pos())
+        exec_and_cleanup_menu(menu, self.cursor().pos())
 
     def _delete_current(self) -> None:
         rows = sorted({idx.row() for idx in self.list_widget.selectionModel().selectedIndexes()}, reverse=True)

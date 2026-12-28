@@ -32,7 +32,7 @@ _DEFAULT_MIN_H = 170
 
 
 try:
-    from .motion import _qt_valid as _qt_valid
+    from .motion import _qt_valid as _qt_valid, stop_animations_for
 except ImportError:  # pragma: no cover
     def _qt_valid(obj: object) -> bool:
         if obj is None:
@@ -43,6 +43,9 @@ except ImportError:  # pragma: no cover
             return bool(isValid(obj))
         except (ImportError, TypeError):
             return True
+
+    def stop_animations_for(_widget: object, *, recursive: bool = True) -> int:
+        return 0
 
 
 def _rgba_css(color: QColor, alpha: int) -> str:
@@ -1149,6 +1152,7 @@ class MiniPiPWindow(QWidget):
         if self._shut:
             return
         self._shut = True
+        stop_animations_for(self)
         self._stop_internal_timers()
         for timer, slot in (
             (self._resync_timer, self._resync_player_bindings),
@@ -1166,6 +1170,11 @@ class MiniPiPWindow(QWidget):
             unbind = getattr(self, "_unbind_theme", None)
             if callable(unbind):
                 unbind()
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
 
 
 PipWindow = MiniPiPWindow
