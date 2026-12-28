@@ -38,7 +38,7 @@ from .cinema_models import (
     title_match_score,
 )
 from .cinema_sources import (
-    CINEMA_SOURCE_KINDS,
+    CINEMA_SOURCE_KINDS as CINEMA_SOURCE_KINDS,
     SHARED_CDN_GROUPS,
     default_cinema_sources,
     is_dead_stream_url,
@@ -1893,6 +1893,75 @@ register_site_adapter(ArchiveOpenSiteAdapter.kind, ArchiveOpenSiteAdapter)
 
 
 # --------------------------------------------------------------------------- Playability Engine & Hard Gate
+_MAX_STREAM_REDIRECT_HOPS = 5
+_STREAM_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+def _is_m3u8_url_hint(target_url: str) -> bool:
+    sp = urlsplit(target_url)
+    return ".m3u8" in sp.path.lower() or "m3u8" in sp.query.lower()
+
+
+def _validate_stream_response_urls(resp: Any, fallback_url: str) -> tuple[bool, str]:
+    """Validate every redirect hop in ``resp.history`` and ``resp.url`` against ``validate_cinema_endpoint``."""
+    for hop_resp in getattr(resp, "history", None) or ():
+        hop_url = str(getattr(hop_resp, "url", "") or "").strip()
+        if hop_url and not validate_cinema_endpoint(hop_url)[0]:
+            return False, ""
+        hop_hdrs = getattr(hop_resp, "headers", None) or {}
+        if hasattr(hop_hdrs, "get"):
+            hop_loc = str(hop_hdrs.get("Location") or hop_hdrs.get("location") or "").strip()
+            if hop_loc:
+                resolved_hop = urljoin(hop_url or fallback_url, hop_loc)
+                if not validate_cinema_endpoint(resolved_hop)[0]:
+                    return False, ""
+    final_u = str(getattr(resp, "url", "") or "").strip() or fallback_url
+    if not validate_cinema_endpoint(final_u)[0]:
+        return False, ""
+    return True, final_u
+
+
+def _safe_stream_get(
+    sess: Any,
+    url: str,
+    *,
+    headers: dict[str, str],
+    base_headers: dict[str, str] | None = None,
+    timeout: Any,
+    max_redirects: int = _MAX_STREAM_REDIRECT_HOPS,
+) -> tuple[Any | None, str]:
+    """Perform a stream GET that validates every pre-redirect target, ``history`` hop, and final ``url``."""
+    cur_url = str(url or "").strip()
+    if not cur_url or not validate_cinema_endpoint(cur_url)[0]:
+        return None, ""
+    cur_hdrs = headers
+    for _hop in range(max_redirects + 1):
+        try:
+            resp = sess.get(cur_url, headers=cur_hdrs, timeout=timeout, stream=True, allow_redirects=False)
+        except TypeError:
+            resp = sess.get(cur_url, headers=cur_hdrs, timeout=timeout, stream=True)
+        ok_urls, eff_url = _validate_stream_response_urls(resp, cur_url)
+        if not ok_urls:
+            resp.close()
+            return None, ""
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status in _STREAM_REDIRECT_STATUSES:
+            resp_hdrs = getattr(resp, "headers", None) or {}
+            loc = str(resp_hdrs.get("Location") or resp_hdrs.get("location") or "").strip() if hasattr(resp_hdrs, "get") else ""
+            resp.close()
+            if not loc:
+                return None, ""
+            next_url = urljoin(eff_url, loc)
+            if not validate_cinema_endpoint(next_url)[0]:
+                return None, ""
+            cur_url = next_url
+            if base_headers is not None and _is_m3u8_url_hint(cur_url):
+                cur_hdrs = dict(base_headers)
+            continue
+        return resp, eff_url
+    return None, ""
+
+
 def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy: str | None = None, timeout: float = 4.5) -> bool:
     """Live pooled 3-hop pre-flight check ensuring HLS master -> media playlist -> first TS segment respond cleanly."""
     if not is_direct_stream_url(url) or not validate_cinema_endpoint(url)[0]:
@@ -1902,18 +1971,25 @@ def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy:
     if headers:
         base_hdrs.update(headers)
     try:
-        is_m3u8_hint = ".m3u8" in urlsplit(url).path.lower() or "m3u8" in urlsplit(url).query.lower()
+        is_m3u8_hint = _is_m3u8_url_hint(url)
         req_hdrs = dict(base_hdrs) if is_m3u8_hint else {**base_hdrs, "Range": "bytes=0-2047"}
-        r = sess.get(url, headers=req_hdrs, timeout=timeout, stream=True, allow_redirects=True)
+        r, final_url = _safe_stream_get(
+            sess,
+            url,
+            headers=req_hdrs,
+            base_headers=base_hdrs,
+            timeout=timeout,
+        )
+        if r is None:
+            return False
         try:
             if r.status_code not in (200, 206):
                 return False
             ctype = (r.headers.get("Content-Type") or "").lower()
             chunk = next(r.iter_content(chunk_size=12288), b"")
-            final_url = r.url or url
         finally:
             r.close()
-        if is_m3u8_hint or ".m3u8" in urlsplit(final_url).path.lower() or "mpegurl" in ctype:
+        if is_m3u8_hint or _is_m3u8_url_hint(final_url) or "mpegurl" in ctype:
             head = chunk.decode("utf-8", errors="ignore")
             if "#EXTM3U" not in head:
                 return False
@@ -1927,12 +2003,21 @@ def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy:
                 child_rel = next((ln.strip() for ln in head.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
                 if child_rel:
                     child_url = urljoin(final_url, child_rel)
-                    rc = sess.get(child_url, headers=base_hdrs, timeout=timeout, stream=True, allow_redirects=True)
+                    if not validate_cinema_endpoint(child_url)[0]:
+                        return False
+                    rc, child_final_url = _safe_stream_get(
+                        sess,
+                        child_url,
+                        headers=base_hdrs,
+                        timeout=timeout,
+                    )
+                    if rc is None:
+                        return False
                     try:
                         if rc.status_code not in (200, 206):
                             return False
                         c_chunk = next(rc.iter_content(chunk_size=12288), b"")
-                        media_base = rc.url or child_url
+                        media_base = child_final_url or child_url
                     finally:
                         rc.close()
                     media_text = c_chunk.decode("utf-8", errors="ignore")
@@ -1945,7 +2030,16 @@ def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy:
             )
             if first_seg:
                 seg_url = urljoin(media_base, first_seg)
-                rs = sess.get(seg_url, headers={**base_hdrs, "Range": "bytes=0-511"}, timeout=min(_timeout_scalar(timeout, 3.0), 3.0), stream=True, allow_redirects=True)
+                if not validate_cinema_endpoint(seg_url)[0]:
+                    return False
+                rs, _seg_final_url = _safe_stream_get(
+                    sess,
+                    seg_url,
+                    headers={**base_hdrs, "Range": "bytes=0-511"},
+                    timeout=min(_timeout_scalar(timeout, 3.0), 3.0),
+                )
+                if rs is None:
+                    return False
                 try:
                     if rs.status_code not in (200, 206):
                         return False

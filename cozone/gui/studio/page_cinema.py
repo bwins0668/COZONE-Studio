@@ -10,6 +10,7 @@ Key v2.0 upgrades:
 """
 from __future__ import annotations
 
+import importlib
 import inspect
 import logging
 import os
@@ -22,7 +23,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QRectF, QSize, QTimer, QUrl, Qt, Signal
@@ -46,8 +47,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-import requests
-from requests.adapters import HTTPAdapter
 
 from ...core.cinema_models import (
     CinemaCategory,
@@ -67,15 +66,6 @@ from ...core.cinema_models import (
     match_episode_index,
     rank_backup_routes,
 )
-from ...core.cinema_providers import (
-    fetch_cinema_detail,
-    fetch_playable_catalog_page,
-    get_source_latency_ms,
-    match_playable_routes,
-    search_cinema_sources,
-    verify_stream_url,
-)
-from ...core.cinema_curated import WEEKDAY_LABELS, get_curated_vertical_items
 from ...core.cinema_metadata import (
     resolve_rating_badge,
     update_rating_cache,
@@ -88,12 +78,6 @@ from ...core.cinema_sources import (
     match_vertical_provider_category,
 )
 from ...core.cinema_store import CinemaStore, WatchHistoryEntry, WatchlistEntry
-from ...core.cinema_subtitles import (
-    SUPPORTED_SUBTITLE_EXTS,
-    download_online_subtitle,
-    scan_local_subtitles,
-    search_online_subtitles,
-)
 from ...core.search_history_store import shared_search_history_store
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
@@ -112,27 +96,79 @@ from .cinema_poster_wall import (
     _scale_crop_qimage,
     aggregate_cinema_search_results,
     cinema_search_group_key,
-    format_poster_route_badge,
-    format_poster_source_latency_badge,
-    format_resume_badge,
+    format_poster_route_badge as format_poster_route_badge,
+    format_poster_source_latency_badge as format_poster_source_latency_badge,
+    format_resume_badge as format_resume_badge,
     merge_poster_card_item,
-    normalize_cinema_media_type,
-    normalize_cinema_search_title,
-    resolve_poster_wall_palette,
+    normalize_cinema_media_type as normalize_cinema_media_type,
+    normalize_cinema_search_title as normalize_cinema_search_title,
+    resolve_poster_wall_palette as resolve_poster_wall_palette,
 )
-from .cinema_sources_dialog import CinemaSourcesPanel
 from .qt_utils import wcag_ensure_contrast
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import FlowLayout, StudioCard, _bind_theme_changed
 
 if TYPE_CHECKING:
+    import requests
+
     from .cinema_player import CinemaPlayerWidget as _CinemaPlayerWidgetType
     from .cinema_player_window import CinemaPlayerWindow as _CinemaPlayerWindowType
+    from .cinema_sources_dialog import CinemaSourcesPanel
 
 # Sunk lazily into _ensure_watch_view(); kept as module globals so tests can monkeypatch them cleanly.
 CinemaPlayerWidget: type[_CinemaPlayerWidgetType] | None = None
 CinemaPlayerWindow: type[_CinemaPlayerWindowType] | None = None
+
+WEEKDAY_LABELS: tuple[tuple[int, str], ...] = (
+    (1, "周一"),
+    (2, "周二"),
+    (3, "周三"),
+    (4, "周四"),
+    (5, "周五"),
+    (6, "周六"),
+    (7, "周日"),
+)
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "requests": ("requests", ""),
+    "HTTPAdapter": ("requests.adapters", "HTTPAdapter"),
+    "fetch_cinema_detail": ("...core.cinema_providers", "fetch_cinema_detail"),
+    "fetch_playable_catalog_page": ("...core.cinema_providers", "fetch_playable_catalog_page"),
+    "get_source_latency_ms": ("...core.cinema_providers", "get_source_latency_ms"),
+    "match_playable_routes": ("...core.cinema_providers", "match_playable_routes"),
+    "search_cinema_sources": ("...core.cinema_providers", "search_cinema_sources"),
+    "verify_stream_url": ("...core.cinema_providers", "verify_stream_url"),
+    "get_curated_vertical_items": ("...core.cinema_curated", "get_curated_vertical_items"),
+    "SUPPORTED_SUBTITLE_EXTS": ("...core.cinema_subtitles", "SUPPORTED_SUBTITLE_EXTS"),
+    "download_online_subtitle": ("...core.cinema_subtitles", "download_online_subtitle"),
+    "scan_local_subtitles": ("...core.cinema_subtitles", "scan_local_subtitles"),
+    "search_online_subtitles": ("...core.cinema_subtitles", "search_online_subtitles"),
+    "CinemaSourcesPanel": (".cinema_sources_dialog", "CinemaSourcesPanel"),
+}
+_LAZY_MODS: dict[str, Any] = {}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = _LAZY_MODS.get(mod_name)
+    if mod is None:
+        mod = importlib.import_module(mod_name, __package__)
+        _LAZY_MODS[mod_name] = mod
+    return getattr(mod, attr_name) if attr_name else mod
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
 def _fmt_ms(ms: int) -> str:
@@ -245,7 +281,7 @@ def _call_match_playable_routes(
     stop=None,
 ) -> tuple[PlayRoute, ...]:
     """Invoke ``match_playable_routes`` safely across Wave-1/Wave-2/mock signatures via inspect."""
-    fn = match_playable_routes
+    fn = _resolve_lazy_export("match_playable_routes")
     kwargs: dict[str, object] = {
         "year": year,
         "proxy": proxy,
@@ -1420,7 +1456,8 @@ class CinemaHubPage(QWidget):
         self._replace_stack_placeholder("_watchlist_placeholder_slot", page)
 
     def _build_sources_view(self) -> None:
-        self.sources_panel = CinemaSourcesPanel(self._host, self.sub_stack)
+        panel_cls = _resolve_lazy_export("CinemaSourcesPanel")
+        self.sources_panel = panel_cls(self._host, self.sub_stack)
         src_lay = self.sources_panel.layout()
         if src_lay is not None:
             src_lay.setContentsMargins(14, 6, 12, 12)
@@ -2232,7 +2269,7 @@ class CinemaHubPage(QWidget):
         proxy = self._proxy_addr()
         v_label = dict(CINEMA_VERTICALS).get(vertical_id, vertical_id)
         if os.environ.get("PYTEST_CURRENT_TEST"):
-            items = get_curated_vertical_items(vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy)
+            items = _resolve_lazy_export("get_curated_vertical_items")(vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy)
             self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
             self._show_grid_items(items, f"{v_label}暂无精选条目")
             return
@@ -2240,7 +2277,9 @@ class CinemaHubPage(QWidget):
         self.catalog_status_lbl.setText(f"正在加载「{v_label}」…")
         self._show_skeletons(10)
         w = FnWorker(
-            lambda _stop: get_curated_vertical_items(vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy, timeout=5.0),
+            lambda _stop: _resolve_lazy_export("get_curated_vertical_items")(
+                vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy, timeout=5.0
+            ),
             abandon=True,
         )
         self._catalog_worker = w
@@ -2252,7 +2291,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if g != self._req_gen:
+            if self._shut or not _qt_valid(self) or g != self._req_gen:
                 return
             items = list(res) if (not err and res) else []
             self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
@@ -2440,8 +2479,9 @@ class CinemaHubPage(QWidget):
 
     def _known_source_latencies(self) -> dict[str, int]:
         out: dict[str, int] = {}
+        latency_fn = _resolve_lazy_export("get_source_latency_ms")
         for src in self._sources:
-            ms = get_source_latency_ms(src.id)
+            ms = latency_fn(src.id)
             if ms > 0:
                 out[src.id] = ms
         return out
@@ -2612,7 +2652,9 @@ class CinemaHubPage(QWidget):
         if hasattr(self, "_infinite_foot_lbl"):
             self._infinite_foot_lbl.setText(f"正在自动加载第 {pg} 页…")
         w = FnWorker(
-            lambda stop: fetch_playable_catalog_page(src, all_srcs, category=cat, page=pg, proxy=proxy, timeout=8.0, stop=stop),
+            lambda stop: _resolve_lazy_export("fetch_playable_catalog_page")(
+                src, all_srcs, category=cat, page=pg, proxy=proxy, timeout=8.0, stop=stop
+            ),
             abandon=True,
         )
         self._active_workers.append(w)
@@ -2621,7 +2663,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if g != self._req_gen:
+            if self._shut or not _qt_valid(self) or g != self._req_gen:
                 return
             self._loading_more = False
             if err or res is None:
@@ -2701,6 +2743,15 @@ class CinemaHubPage(QWidget):
             self._catalog_worker = None
             if prev in self._active_workers:
                 self._active_workers.remove(prev)
+            if _qt_valid(prev):
+                try:
+                    prev.cancel()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("cancel catalog worker failed: %s", exc)
+                try:
+                    disconnect_all(prev.done)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _log.debug("disconnect catalog worker failed: %s", exc)
             release(prev)
 
     def _on_stream_cats(self, gen: int, cats: list[CinemaCategory]) -> None:
@@ -2759,8 +2810,9 @@ class CinemaHubPage(QWidget):
         all_srcs = list(self._sources)
 
         def _work(stop):
+            fetch_fn = _resolve_lazy_export("fetch_playable_catalog_page")
             try:
-                return fetch_playable_catalog_page(
+                return fetch_fn(
                     src,
                     all_srcs,
                     category=cat,
@@ -2772,7 +2824,7 @@ class CinemaHubPage(QWidget):
                     stop=stop,
                 )
             except TypeError:
-                return fetch_playable_catalog_page(
+                return fetch_fn(
                     src,
                     all_srcs,
                     category=cat,
@@ -2792,7 +2844,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if g != self._req_gen:
+            if self._shut or not _qt_valid(self) or g != self._req_gen:
                 return
             self._clear_pending_stream_updates()
             if err or res is None:
@@ -2927,8 +2979,9 @@ class CinemaHubPage(QWidget):
         sel_site = self._active_source()
 
         def _work(stop):
+            search_fn = _resolve_lazy_export("search_cinema_sources")
             try:
-                return search_cinema_sources(
+                return search_fn(
                     srcs,
                     kw,
                     selected_site=sel_site,
@@ -2938,7 +2991,7 @@ class CinemaHubPage(QWidget):
                     stop=stop,
                 )
             except TypeError:
-                return search_cinema_sources(
+                return search_fn(
                     srcs,
                     kw,
                     selected_site=sel_site,
@@ -2957,7 +3010,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if g != self._req_gen:
+            if self._shut or not _qt_valid(self) or g != self._req_gen:
                 return
             self._clear_pending_stream_updates()
             if err or res is None:
@@ -3000,13 +3053,15 @@ class CinemaHubPage(QWidget):
 
     @staticmethod
     def _build_poster_session(proxy: str | None) -> requests.Session:
-        sess = requests.Session()
+        req_mod = _resolve_lazy_export("requests")
+        adapter_cls = _resolve_lazy_export("HTTPAdapter")
+        sess = req_mod.Session()
         sess.trust_env = False
         sess.headers["User-Agent"] = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         )
-        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=24)
+        adapter = adapter_cls(pool_connections=12, pool_maxsize=24)
         sess.mount("http://", adapter)
         sess.mount("https://", adapter)
         if proxy:
@@ -3055,7 +3110,7 @@ class CinemaHubPage(QWidget):
                             return
                 finally:
                     r.close()
-            except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+            except (_resolve_lazy_export("requests").RequestException, OSError, ValueError, RuntimeError) as exc:
                 _log.debug("poster fetch failed for %s: %s", url, exc)
             self._poster_ready.emit(url, QImage(), b"", dpr)
 
@@ -3305,7 +3360,11 @@ class CinemaHubPage(QWidget):
         pgen = self._play_gen
 
         def _work(stop):
-            detailed = fetch_cinema_detail(src, item, proxy=proxy, timeout=6.0, stop=stop) if src is not None else item
+            detailed = (
+                _resolve_lazy_export("fetch_cinema_detail")(src, item, proxy=proxy, timeout=6.0, stop=stop)
+                if src is not None
+                else item
+            )
             used_fast = False
             if not detailed.playable:
                 matched = _call_match_playable_routes(
@@ -3344,7 +3403,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if not self._can_auto_play_watch(g, orig_key):
+            if self._shut or not _qt_valid(self) or not self._can_auto_play_watch(g, orig_key):
                 return
             if err or res is None:
                 self.meta_lbl.setText(f"详情加载失败：{err}")
@@ -3399,7 +3458,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if err or not res or not self._can_auto_play_watch(g, orig_key):
+            if self._shut or not _qt_valid(self) or err or not res or not self._can_auto_play_watch(g, orig_key):
                 return
             self._upgrade_history_stub_route(res, play_gen=g)
             self._merge_extra_routes_preserving_playback(res, announce=False, play_gen=g)
@@ -3445,7 +3504,7 @@ class CinemaHubPage(QWidget):
             return
         proxy = self._proxy_addr()
         w = FnWorker(
-            lambda stop: fetch_cinema_detail(src, item, proxy=proxy, timeout=8.0, stop=stop),
+            lambda stop: _resolve_lazy_export("fetch_cinema_detail")(src, item, proxy=proxy, timeout=8.0, stop=stop),
             abandon=True,
         )
         self._active_workers.append(w)
@@ -3457,7 +3516,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if err or res is None or not self._can_auto_play_watch(g, orig_key):
+            if self._shut or not _qt_valid(self) or err or res is None or not self._can_auto_play_watch(g, orig_key):
                 return
             self._cur_item = replace(
                 self._cur_item,
@@ -3599,9 +3658,10 @@ class CinemaHubPage(QWidget):
 
         candidates: list[tuple[tuple[int, int, str], Path]] = []
         seen_paths: set[str] = set()
+        supported_exts = _resolve_lazy_export("SUPPORTED_SUBTITLE_EXTS")
         for _folder, folder_entries in search_folders:
             for low_name, (entry_path, _sz, is_f) in folder_entries.items():
-                if not is_f or entry_path.suffix.lower() not in SUPPORTED_SUBTITLE_EXTS:
+                if not is_f or entry_path.suffix.lower() not in supported_exts:
                     continue
                 norm_p = os.path.normcase(os.path.abspath(str(entry_path)))
                 if norm_p in seen_paths:
@@ -3887,9 +3947,9 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            self._invalidate_scandir_cache(cache_dir)
-            if getattr(self, "_shut", False):
+            if self._shut or not _qt_valid(self):
                 return
+            self._invalidate_scandir_cache(cache_dir)
             self.cancel_cache_btn.hide()
             self.cancel_cache_btn.setEnabled(False)
             self.local_cache_btn.setEnabled(True)
@@ -3987,7 +4047,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if err or res is None or getattr(self, "_shut", False):
+            if self._shut or not _qt_valid(self) or err or res is None:
                 return
             try:
                 self._store.save_cached_metadata(
@@ -4038,10 +4098,11 @@ class CinemaHubPage(QWidget):
     def _pick_lowest_ewma_route_index(routes: Sequence[PlayRoute]) -> int:
         best_idx = 0
         best_key: tuple[int, int, int] | None = None
+        latency_fn = _resolve_lazy_export("get_source_latency_ms")
         for idx, rt in enumerate(routes):
             if not rt.episodes:
                 continue
-            ewma = get_source_latency_ms(rt.source_id) if rt.source_id else 0
+            ewma = latency_fn(rt.source_id) if rt.source_id else 0
             lat = ewma if ewma > 0 else int(getattr(rt, "latency_ms", 0) or 0)
             key = (0, lat, idx) if lat > 0 else (1, 0, idx)
             if best_key is None or key < best_key:
@@ -4367,11 +4428,11 @@ class CinemaHubPage(QWidget):
             self.auto_sub_btn.setText("匹配中…")
 
         def _fetch_sub(_stop):
-            hits = search_online_subtitles(query, proxy=proxy, session=eff_sess, limit=6)
+            hits = _resolve_lazy_export("search_online_subtitles")(query, proxy=proxy, session=eff_sess, limit=6)
             if not hits:
                 return ([], None, None)
             top = hits[0]
-            track = download_online_subtitle(
+            track = _resolve_lazy_export("download_online_subtitle")(
                 top.download_url,
                 fmt=top.format,
                 source_name=top.title,
@@ -4391,7 +4452,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if getattr(self, "_shut", False):
+            if self._shut or not _qt_valid(self):
                 return
             if hasattr(self, "auto_sub_btn"):
                 self.auto_sub_btn.setEnabled(True)
@@ -4408,7 +4469,7 @@ class CinemaHubPage(QWidget):
             ext_tuples = [(h.language, f"{h.language} · {h.title}", h.download_url) for h in hits]
             self.player.set_external_subtitles(
                 ext_tuples,
-                fetcher=lambda u, source_name="", proxy=proxy: download_online_subtitle(
+                fetcher=lambda u, source_name="", proxy=proxy: _resolve_lazy_export("download_online_subtitle")(
                     u,
                     source_name=source_name,
                     proxy=proxy,
@@ -5095,7 +5156,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if not self._can_auto_play_watch(g, orig_key):
+            if self._shut or not _qt_valid(self) or not self._can_auto_play_watch(g, orig_key):
                 return
             if err or not res:
                 if do_play:
@@ -5945,7 +6006,7 @@ class CinemaHubPage(QWidget):
                         rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
                         if self._store.mark_update(e.item_key, rem):
                             updated += 1
-                except (requests.RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                except (_resolve_lazy_export("requests").RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                     _log.debug("background watchlist check failed for %s: %s", e.title, exc)
                     continue
             return updated
@@ -5962,8 +6023,9 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if not self._shut:
-                self.watchlist_badge_changed.emit(self._store.count_updates())
+            if self._shut or not _qt_valid(self):
+                return
+            self.watchlist_badge_changed.emit(self._store.count_updates())
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
@@ -5995,7 +6057,7 @@ class CinemaHubPage(QWidget):
                         rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
                         if self._store.mark_update(e.item_key, rem):
                             updated += 1
-                except (requests.RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                except (_resolve_lazy_export("requests").RequestException, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                     _log.debug("watchlist check failed for %s: %s", e.title, exc)
                     continue
             return updated
@@ -6007,7 +6069,7 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
-            if getattr(self, "_shut", False):
+            if self._shut or not _qt_valid(self):
                 return
             n = int(res or 0) if not err else 0
             self._refresh_watchlist_views()
@@ -6172,9 +6234,34 @@ class CinemaHubPage(QWidget):
             self.hero_banner.shutdown()
         if hasattr(self, "grid_view") and _qt_valid(self.grid_view) and hasattr(self.grid_view, "shutdown"):
             self.grid_view.shutdown()
+        sub_wk = getattr(self, "_auto_sub_worker", None)
+        self._auto_sub_worker = None
+        if sub_wk is not None:
+            if sub_wk in self._active_workers:
+                self._active_workers.remove(sub_wk)
+            if _qt_valid(sub_wk):
+                try:
+                    sub_wk.cancel()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("cancel subtitle worker on shutdown failed: %s", exc)
+                try:
+                    disconnect_all(sub_wk.done)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _log.debug("disconnect subtitle worker on shutdown failed: %s", exc)
+            release(sub_wk)
         for w in list(self._active_workers):
+            if _qt_valid(w):
+                try:
+                    w.cancel()
+                except (RuntimeError, AttributeError) as exc:
+                    _log.debug("cancel active worker on shutdown failed: %s", exc)
+                try:
+                    disconnect_all(w.done)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    _log.debug("disconnect active worker on shutdown failed: %s", exc)
             release(w)
         self._active_workers.clear()
+        self._catalog_worker = None
         pool_shutdown = getattr(self._poster_pool, "shutdown", None)
         if callable(pool_shutdown):
             try:

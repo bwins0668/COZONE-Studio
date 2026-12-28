@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,8 +40,6 @@ from ...core.search_history_store import (
     shared_search_history_store,
 )
 from ...core.settings import Settings, app_dir
-from ..library_restore import offer_library_restore
-from ..task_model import fmt_bytes
 from . import media_focus as media_focus_mod
 from .engine_host import StudioHost
 from .media_focus import claim_media_focus, release_media_focus, subscribe_focus_changed
@@ -98,16 +96,38 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SniffStudioPage": (".page_sniff", "SniffStudioPage"),
     "SubscriptionsPage": (".page_subscriptions", "SubscriptionsPage"),
     "TransfersPage": (".page_transfers", "TransfersPage"),
+    "offer_library_restore": ("..library_restore", "offer_library_restore"),
 }
 
 
-def __getattr__(name: str):
+def _fmt_bytes(n: float | int | None) -> str:
+    if not n:
+        return "0"
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024:
+            return f"{val:.0f}{unit}" if unit == "B" else f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{val:.1f}TB"
+
+
+fmt_bytes = _fmt_bytes
+
+
+def _resolve_lazy_export(name: str):
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
     spec = _LAZY_EXPORTS.get(name)
     if spec is not None:
         mod_name, attr_name = spec
         mod = importlib.import_module(mod_name, __package__)
         return getattr(mod, attr_name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str):
+    return _resolve_lazy_export(name)
 
 
 _NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -668,6 +688,28 @@ class StudioWindow(QMainWindow):
         self._auto_prompted_update_version = ""
         self._net_recovery_worker = None
         self._cached_lib_new: int = 0
+        win_dict = self.__dict__
+
+        def _release_workers_on_destroy(*_args) -> None:
+            from ..qthreads import disconnect_all, release
+
+            for key in (
+                "_clip_probe_worker",
+                "_app_update_worker",
+                "_net_recovery_worker",
+                "_desktop_entry_worker",
+                "_disk_worker",
+            ):
+                wk = win_dict.pop(key, None)
+                if wk is not None:
+                    try:
+                        wk.cancel()
+                        disconnect_all(wk.done)
+                        release(wk)
+                    except Exception:
+                        pass
+
+        self.destroyed.connect(_release_workers_on_destroy)
         self._cached_kw_new: int = 0
         self._disk_sample_at: float = 0.0
         self._disk_sample_gen: int = 0
@@ -4423,14 +4465,14 @@ class StudioWindow(QMainWindow):
             def _work(stop):
                 return fn(raw, settings=settings_obj, stop=stop)
 
-            w = FnWorker(_work)
+            w = FnWorker(_work, abandon=True)
             self._clip_probe_worker = w
 
             def _done(res, err, g=gen, wk=w):
-                if wk is getattr(self, "_clip_probe_worker", None):
+                if wk is not None and wk is self.__dict__.get("_clip_probe_worker"):
                     self._clip_probe_worker = None
                 release(wk)
-                if getattr(self, "_shut", False) or not _qt_valid(self):
+                if not _qt_valid(self) or getattr(self, "_shut", False):
                     return
                 if (
                     g != getattr(self, "_clip_probe_gen", 0)
@@ -4477,7 +4519,13 @@ class StudioWindow(QMainWindow):
                 can_pick_now = res.platform in ALL_NETDISK_SET
                 self._offer_clip_bar(offered_raw, msg, can_pick=can_pick_now)
 
-            w.done.connect(_done, Qt.QueuedConnection)
+            QObject.connect(
+                w,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                _done,
+                Qt.QueuedConnection,
+            )
             w.start()
         return True
 
@@ -4608,18 +4656,24 @@ class StudioWindow(QMainWindow):
 
             return check_latest_release(proxy=proxy)
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._app_update_worker = w
-        w.done.connect(lambda res, err, wk=w: self._on_background_app_update_checked(wk, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_background_app_update_checked(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_background_app_update_checked(self, worker, info, err) -> None:
         from ..qthreads import release
 
-        if worker is getattr(self, "_app_update_worker", None):
+        if worker is not None and worker is self.__dict__.get("_app_update_worker"):
             self._app_update_worker = None
         release(worker)
-        if self._shut or err or info is None:
+        if not _qt_valid(self) or getattr(self, "_shut", False) or err or info is None:
             return
         self._apply_app_release_visibility(info)
         if bool(getattr(info, "update_available", False)) and not self._shut:
@@ -5311,13 +5365,17 @@ class StudioWindow(QMainWindow):
         self._disk_sample_at = now
         self._disk_sample_gen += 1
         gen = self._disk_sample_gen
+        sample_fn = self._sample_disk_usage
 
         def _work(_stop):
-            return self._sample_disk_usage(root)
+            return sample_fn(root)
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._disk_worker = w
-        w.done.connect(
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=w: self._on_disk_sampled(g, wk, res, err),
             Qt.QueuedConnection,
         )
@@ -5326,10 +5384,10 @@ class StudioWindow(QMainWindow):
     def _on_disk_sampled(self, gen: int, worker, sample, err) -> None:
         from ..qthreads import release
 
-        if worker is self._disk_worker:
+        if worker is not None and worker is self.__dict__.get("_disk_worker"):
             self._disk_worker = None
         release(worker)
-        if self._shut or gen != self._disk_sample_gen:
+        if not _qt_valid(self) or getattr(self, "_shut", False) or gen != self._disk_sample_gen:
             return
         if err:
             self._apply_disk_usage(None)
@@ -5492,6 +5550,11 @@ class StudioWindow(QMainWindow):
         self._tray = tray
         self._tray_menu = menu
 
+    def _run_deferred_library_restore(self) -> None:
+        if not _qt_valid(self) or getattr(self, "_shut", False):
+            return
+        _resolve_lazy_export("offer_library_restore")(self)
+
     def show_initial(self) -> None:
         if self._start_in_tray and self._tray is not None and self._tray.isVisible():
             if sys.platform == "win32":
@@ -5499,7 +5562,7 @@ class StudioWindow(QMainWindow):
             self.hide()
         else:
             self.show()
-        QTimer.singleShot(300, self, lambda: offer_library_restore(self))
+        QTimer.singleShot(300, self, self._run_deferred_library_restore)
         QTimer.singleShot(2500, self, self._ensure_desktop_entry)
         if self.s.onboarding_state == "pending" and not self.s.read_only:
             self.s.onboarding_state = "done"
@@ -5542,18 +5605,24 @@ class StudioWindow(QMainWindow):
                 pass
             return previous, result
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._desktop_entry_worker = w
-        w.done.connect(lambda res, err, wk=w: self._on_desktop_entry_checked(wk, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_desktop_entry_checked(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_desktop_entry_checked(self, worker, res, err) -> None:
         from ..qthreads import release
 
-        if worker is getattr(self, "_desktop_entry_worker", None):
+        if worker is not None and worker is self.__dict__.get("_desktop_entry_worker"):
             self._desktop_entry_worker = None
         release(worker)
-        if self._shut or err or not res:
+        if not _qt_valid(self) or getattr(self, "_shut", False) or err or not res:
             return
         previous, result = res
         message = desktop_entry_message(previous, result, __version__, Path(sys.executable).resolve().parent)
@@ -5886,21 +5955,26 @@ class StudioWindow(QMainWindow):
             if t.status == FAILED and any(m in (t.message or "").lower() for m in net_markers)
         ]
 
-    def _on_net_recovery_worker_done(self, ok, err) -> None:
-        if self._shut or not _qt_valid(self):
-            return
-        wk = self.sender() or getattr(self, "_net_recovery_worker", None)
+    def _on_net_recovery_worker_done(self, ok, err, worker=None) -> None:
+        wk = worker
+        if wk is None and _qt_valid(self):
+            try:
+                wk = self.sender()
+            except RuntimeError:
+                wk = None
+        if wk is None:
+            wk = self.__dict__.get("_net_recovery_worker")
         self._on_net_recovery_probed(wk, ok, err)
 
     def _on_net_recovery_probed(self, worker, ok, err) -> None:
-        if self._shut or not _qt_valid(self):
-            return
         from ..qthreads import release
 
-        if worker is getattr(self, "_net_recovery_worker", None):
+        if worker is not None and worker is self.__dict__.get("_net_recovery_worker"):
             self._net_recovery_worker = None
         release(worker)
-        if self._shut or self.host.sched.paused or err or not ok:
+        if not _qt_valid(self) or getattr(self, "_shut", False):
+            return
+        if self.host.sched.paused or err or not ok:
             return
         candidates = self._net_recovery_candidates()
         if not candidates:
@@ -5941,9 +6015,15 @@ class StudioWindow(QMainWindow):
             except OSError:
                 return False
 
-        w = FnWorker(_probe_work)
+        w = FnWorker(_probe_work, abandon=True)
         self._net_recovery_worker = w
-        w.done.connect(self._on_net_recovery_worker_done, Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda ok, err, wk=w: self._on_net_recovery_worker_done(ok, err, wk),
+            Qt.QueuedConnection,
+        )
         w.start()
         return 0
 
@@ -6465,8 +6545,14 @@ class StudioWindow(QMainWindow):
         if dw is not None:
             self._disk_worker = None
             try:
-                from ..qthreads import release
                 dw.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(dw.done)
+            except Exception:
+                pass
+            try:
                 release(dw)
             except Exception:
                 pass

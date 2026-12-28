@@ -42,8 +42,10 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QUrl,
+    SIGNAL,
     Signal,
 )
+import shiboken6
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -908,6 +910,24 @@ class VhubSourceDrawer(QDialog):
             self._webengine_ok = bool(webengine_ok)
 
         self._workers: dict[str, FnWorker] = {}
+        workers_map = self._workers
+
+        def _cleanup_probes_on_destroy(*_args) -> None:
+            for k in list(workers_map.keys()):
+                wk = workers_map.pop(k, None)
+                if wk is None:
+                    continue
+                try:
+                    wk.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                disconnect_all(wk.done)
+                release(wk)
+
+        try:
+            self.destroyed.connect(_cleanup_probes_on_destroy)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
         self._latency_labels: dict[str, QLabel] = {}
         self._probe_results: dict[str, tuple[bool, int, str]] = {}
         self._archived_toggle_btn: QPushButton | None = None
@@ -1355,26 +1375,41 @@ class VhubSourceDrawer(QDialog):
 
         wk = FnWorker(_work, abandon=True)
         self._workers[key] = wk
-
-        def _done(result, error, k=key, worker=wk, expected_gen=gen) -> None:
-            if self._shut or expected_gen != self._probe_gen or self._workers.get(k) is not worker:
-                disconnect_all(worker.done)
-                release(worker)
-                return
-            self._workers.pop(k, None)
-            release(worker)
-            if error is not None or not isinstance(result, tuple) or len(result) < 2:
-                ok, ms, msg = False, -1, "不可达"
-            else:
-                ok = bool(result[0])
-                ms = int(result[1]) if result[1] is not None else -1
-                msg = str(result[2] if len(result) > 2 else "")
-            self._probe_results[k] = (ok, ms, msg)
-            self._refresh_latency_label(k)
-            self.latency_updated.emit(k, ok, ms if ok else None)
-
-        wk.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error, k=key, worker=wk, expected_gen=gen: self._on_probe_done(
+                result, error, k, worker, expected_gen
+            ),
+            Qt.QueuedConnection,
+        )
         wk.start()
+
+    def _on_probe_done(
+        self,
+        result: object,
+        error: object,
+        k: str,
+        worker: FnWorker,
+        expected_gen: int,
+    ) -> None:
+        if worker is not None:
+            disconnect_all(worker.done)
+        release(worker)
+        if self._workers.get(k) is worker:
+            self._workers.pop(k, None)
+        if not shiboken6.isValid(self) or self._shut or expected_gen != self._probe_gen:
+            return
+        if error is not None or not isinstance(result, tuple) or len(result) < 2:
+            ok, ms, msg = False, -1, "不可达"
+        else:
+            ok = bool(result[0])
+            ms = int(result[1]) if result[1] is not None else -1
+            msg = str(result[2] if len(result) > 2 else "")
+        self._probe_results[k] = (ok, ms, msg)
+        self._refresh_latency_label(k)
+        self.latency_updated.emit(k, ok, ms if ok else None)
 
     def _cancel_all_probes(self) -> None:
         self._probe_gen += 1

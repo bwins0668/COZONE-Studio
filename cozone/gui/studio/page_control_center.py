@@ -14,6 +14,11 @@ import time
 from typing import Any
 import weakref
 
+try:
+    import shiboken6
+except ImportError:  # pragma: no cover
+    shiboken6 = None  # type: ignore[assignment]
+
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
@@ -1115,7 +1120,15 @@ class ControlCenterPage(QWidget):
             owner = self_ref()
             scroll_area = sc_ref()
             target = card_ref()
-            if owner is None or getattr(owner, "_shut", False) or scroll_area is None or target is None:
+            if owner is None or scroll_area is None or target is None:
+                return
+            if shiboken6 is not None and (
+                not shiboken6.isValid(owner)
+                or not shiboken6.isValid(scroll_area)
+                or not shiboken6.isValid(target)
+            ):
+                return
+            if getattr(owner, "_shut", False):
                 return
             try:
                 if target.isVisible():
@@ -1123,7 +1136,7 @@ class ControlCenterPage(QWidget):
             except RuntimeError:
                 pass
 
-        QTimer.singleShot(0, _deferred_scroll)
+        QTimer.singleShot(0, self, _deferred_scroll)
 
     def _on_search(self, text: str) -> None:
         raw_q = (text or "").strip().lower()

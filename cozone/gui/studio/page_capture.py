@@ -477,23 +477,35 @@ class _DropTextEdit(QPlainTextEdit):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self._drag_over = False
+        self.setProperty("captureDragOver", False)
+
+    def _set_drag_over(self, active: bool) -> None:
+        target = bool(active)
+        if self._drag_over is target and bool(self.property("captureDragOver")) is target:
+            return
+        self._drag_over = target
+        self.setProperty("captureDragOver", target)
+        style = self.style()
+        if style is not None and is_qt_valid(style):
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         md = event.mimeData()
         if md is not None and (md.hasUrls() or md.hasImage() or md.hasText() or md.hasHtml()):
-            self.setStyleSheet(
-                f"border: 1.5px dashed {studio_theme.token('accent')}; background: {studio_theme.token('accent_bg')};"
-            )
+            self._set_drag_over(True)
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
-        self.setStyleSheet("")
+        self._set_drag_over(False)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        self.setStyleSheet("")
+        self._set_drag_over(False)
         md = event.mimeData()
         files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md is not None and md.hasUrls() else []
         if files:

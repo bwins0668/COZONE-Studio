@@ -12,6 +12,8 @@ Provides a focused, zero-clutter aggregate music downloader without any playback
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import importlib
 import inspect
 import json
 import os
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING, Any
 import uuid
 
 import shiboken6
@@ -44,16 +47,46 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import music_downloader as MD
-from ...core.free_music_hub import FreeMusicTrack
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core.settings import app_dir as _cozone_app_dir
 from .theme import build_music_downloader_qss, mono_font, studio_theme
 from .widgets import _bind_theme_changed
 
+if TYPE_CHECKING:
+    from ...core.free_music_hub import FreeMusicTrack
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "FreeMusicTrack": ("...core.free_music_hub", "FreeMusicTrack"),
+}
+
+
+def _lazy_resolve(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    val = getattr(mod, attr_name) if attr_name else mod
+    g[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy_resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
 _PREFS_FILENAME = "music_downloader_prefs.json"
 _HISTORY_FILENAME = "music_download_history.json"
 _HISTORY_MAX_ITEMS = 200
 _HISTORY_VISIBLE_LIMIT = 50
+_MAX_LIVE_TASK_CACHE = 500
+_COMPLETED_TASK_STATES: tuple[str, ...] = ("done", "skipped")
+_TERMINAL_TASK_STATES: tuple[str, ...] = ("done", "skipped", "failed", "cancelled")
 
 MUSIC_NAMING_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("artist_title", "歌手 - 歌名"),
@@ -381,7 +414,8 @@ class MusicDownloadHistoryStore:
 
 
 def _track_from_history_record(rec: dict[str, object]) -> FreeMusicTrack:
-    return FreeMusicTrack(
+    track_cls = _lazy_resolve("FreeMusicTrack")
+    return track_cls(
         track_id=str(rec.get("track_id") or rec.get("record_id") or ""),
         source=str(rec.get("source") or "qq"),
         rid=str(rec.get("rid") or ""),
@@ -776,7 +810,7 @@ class MusicHubPage(QWidget):
         self._history_save_timer.setSingleShot(True)
         self._history_save_timer.setInterval(250)
         self._history_save_timer.timeout.connect(self._flush_history_save)
-        self._task_meta: dict[str, dict[str, object]] = {}
+        self._task_meta: OrderedDict[str, dict[str, object]] = OrderedDict()
 
         # Search state
         self._search_gen: int = 0
@@ -786,7 +820,7 @@ class MusicHubPage(QWidget):
         self._source_counts: dict[str, int] = {}
         self._all_track_rows: dict[str, _AggregateTrackRow] = {}
         self._track_rows: dict[str, _AggregateTrackRow] = {}
-        self._track_snapshots: dict[str, MD.DownloadTaskSnapshot] = {}
+        self._track_snapshots: OrderedDict[str, MD.DownloadTaskSnapshot] = OrderedDict()
 
         # Concurrent download queue (3 parallel workers)
         self._queue = MD.AggregateDownloadQueue(
@@ -1963,6 +1997,7 @@ class MusicHubPage(QWidget):
                     state="queued",
                     stage_text="排队中…",
                 )
+            self._track_snapshots.move_to_end(track.track_id)
             meta = {
                 "dest_dir": str(target_dir),
                 "naming_template": tpl,
@@ -1971,6 +2006,8 @@ class MusicHubPage(QWidget):
                 "organize_by_artist": org_artist,
             }
             self._task_meta[task_id] = meta
+            self._task_meta.move_to_end(task_id)
+            self._prune_task_caches()
             self._record_history_entry(
                 record_id=task_id,
                 track=track,
@@ -1980,6 +2017,44 @@ class MusicHubPage(QWidget):
                 meta=meta,
             )
         return task_id
+
+    def _prune_task_caches(self, *, remove_states: tuple[str, ...] | None = None) -> None:
+        if remove_states:
+            for tid in [
+                k for k, snap in self._track_snapshots.items() if snap.state in remove_states
+            ]:
+                evicted = self._track_snapshots.pop(tid, None)
+                if evicted is not None:
+                    self._task_meta.pop(evicted.task_id, None)
+            live_task_ids = {snap.task_id for snap in self._track_snapshots.values()}
+            for task_id in [k for k in self._task_meta if k not in live_task_ids]:
+                self._task_meta.pop(task_id, None)
+
+        if len(self._track_snapshots) > _MAX_LIVE_TASK_CACHE:
+            excess = len(self._track_snapshots) - _MAX_LIVE_TASK_CACHE
+            terminal_tids = [
+                tid for tid, snap in self._track_snapshots.items() if snap.state in _TERMINAL_TASK_STATES
+            ]
+            for tid in terminal_tids[:excess]:
+                evicted = self._track_snapshots.pop(tid, None)
+                if evicted is not None:
+                    self._task_meta.pop(evicted.task_id, None)
+            while len(self._track_snapshots) > _MAX_LIVE_TASK_CACHE:
+                _tid, evicted = self._track_snapshots.popitem(last=False)
+                self._task_meta.pop(evicted.task_id, None)
+
+        if len(self._task_meta) > _MAX_LIVE_TASK_CACHE:
+            active_task_ids = {
+                snap.task_id
+                for snap in self._track_snapshots.values()
+                if snap.state not in _TERMINAL_TASK_STATES
+            }
+            excess_meta = len(self._task_meta) - _MAX_LIVE_TASK_CACHE
+            removable_meta = [k for k in self._task_meta if k not in active_task_ids]
+            for task_id in removable_meta[:excess_meta]:
+                self._task_meta.pop(task_id, None)
+            while len(self._task_meta) > _MAX_LIVE_TASK_CACHE:
+                self._task_meta.popitem(last=False)
 
     def _on_row_download_requested(self, track_id: str, quality: str) -> None:
         row = self._track_rows.get(track_id)
@@ -2079,6 +2154,7 @@ class MusicHubPage(QWidget):
         removed = self._history_store.clear_completed(persist=False)
         if removed > 0:
             self._schedule_history_save()
+        self._prune_task_caches(remove_states=_COMPLETED_TASK_STATES)
         s = self._queue.summary()
         if s.active == 0 and s.queued == 0 and s.failed == 0:
             self._queue.clear_finished()
@@ -2115,6 +2191,7 @@ class MusicHubPage(QWidget):
 
     def _dismiss_queue_dock(self) -> None:
         self._queue.clear_finished()
+        self._prune_task_caches(remove_states=_TERMINAL_TASK_STATES)
         self._history_expanded = False
         self.history_panel.hide()
         self.queue_dock.hide()
@@ -2368,6 +2445,7 @@ class MusicHubPage(QWidget):
             return
         prev_state = prev.state if (prev is not None and prev.task_id == snap_obj.task_id) else ""
         self._track_snapshots[snap_obj.track.track_id] = snap_obj
+        self._track_snapshots.move_to_end(snap_obj.track.track_id)
         row = self._all_track_rows.get(snap_obj.track.track_id) or self._track_rows.get(snap_obj.track.track_id)
         if row is not None and shiboken6.isValid(row):
             row.apply_snapshot(snap_obj)
@@ -2383,6 +2461,7 @@ class MusicHubPage(QWidget):
                 stage_text=snap_obj.stage_text,
                 result=snap_obj.result,
             )
+        self._prune_task_caches()
 
     def _on_summary_update(self, summary_obj: object) -> None:
         del summary_obj
@@ -2412,6 +2491,7 @@ class MusicHubPage(QWidget):
                 if prev is not None and prev.task_id == snap.task_id and prev.state == snap.state:
                     continue
                 self._track_snapshots[snap.track.track_id] = snap
+                self._track_snapshots.move_to_end(snap.track.track_id)
                 self._record_history_entry(
                     record_id=snap.task_id,
                     track=snap.track,
@@ -2420,6 +2500,7 @@ class MusicHubPage(QWidget):
                     stage_text=snap.stage_text,
                     result=snap.result,
                 )
+            self._prune_task_caches()
         finally:
             self._batch_enqueuing = prev_batch
 

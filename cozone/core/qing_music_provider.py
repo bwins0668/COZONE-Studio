@@ -19,6 +19,7 @@ real bytes before anything is published.
 from __future__ import annotations
 
 import ast
+import atexit
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -795,6 +796,9 @@ def close_qing_http_sessions() -> int:
         with suppress(Exception):
             sess.close()
     return len(sessions)
+
+
+atexit.register(close_qing_http_sessions)
 
 
 def _load_pooled_fetch_document():

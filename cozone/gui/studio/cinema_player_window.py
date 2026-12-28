@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSpinBox,
@@ -535,6 +536,9 @@ class CinemaPlayerWindow(QWidget):
         self._syncing_skip_spins = False
         self._screen_signals_bound = False
         self._tracked_screen = None
+        self._minimized_suspended = False
+        self._minimized_sub_state: tuple[bool, str] = (False, "")
+        self._minimized_tool_overlays: list[weakref.ReferenceType[QWidget]] = []
 
         attach_window_frame_clock(self, getattr(host_obj, "s", None))
 
@@ -1908,21 +1912,130 @@ class CinemaPlayerWindow(QWidget):
             return
         super().keyReleaseEvent(event)
 
+    def _suspend_for_minimize(self) -> None:
+        if self._shut or self._closing or not _qt_valid(self):
+            return
+        player = getattr(self, "player", None)
+        sub = getattr(player, "_subtitle_overlay", None) if (player is not None and _qt_valid(player)) else None
+        osd = getattr(player, "_osd", None) if (player is not None and _qt_valid(player)) else None
+        scrub_popup = (
+            getattr(player, "_scrub_bubble_popup", None) if (player is not None and _qt_valid(player)) else None
+        )
+        if not self._minimized_suspended:
+            self._minimized_suspended = True
+            if sub is not None and _qt_valid(sub):
+                was_vis = (not sub.isHidden()) or bool(getattr(player, "_sub_was_visible_before_hide", False))
+                if player is not None:
+                    player._sub_was_visible_before_hide = False
+                self._minimized_sub_state = (was_vis, sub.text().strip())
+            else:
+                self._minimized_sub_state = (False, "")
+            self._minimized_tool_overlays.clear()
+            for child in self.findChildren(QWidget):
+                if child in (sub, osd, scrub_popup) or not _qt_valid(child):
+                    continue
+                if bool(child.windowFlags() & Qt.Tool) and not child.isHidden():
+                    if not isinstance(child, QMenu):
+                        self._minimized_tool_overlays.append(weakref.ref(child))
+                    child.hide()
+        else:
+            for child in self.findChildren(QWidget):
+                if child in (sub, osd, scrub_popup) or not _qt_valid(child):
+                    continue
+                if bool(child.windowFlags() & Qt.Tool) and not child.isHidden():
+                    child.hide()
+        if sub is not None and _qt_valid(sub):
+            sub.hide()
+        if osd is not None and _qt_valid(osd):
+            stop_fn = getattr(osd, "stop_timer", None)
+            if callable(stop_fn):
+                stop_fn()
+            osd.hide()
+        if player is not None and _qt_valid(player):
+            hide_scrub = getattr(player, "_hide_scrub_bubble", None)
+            if callable(hide_scrub):
+                hide_scrub()
+            elif scrub_popup is not None and _qt_valid(scrub_popup):
+                scrub_popup.hide()
+            player.suspend_idle_timers(flush=True, remember_for_show=True)
+        self.clear_toasts()
+
+    def _restore_after_unminimize(self) -> None:
+        if not self._minimized_suspended:
+            return
+        self._minimized_suspended = False
+        had_sub_visible, had_sub_text = self._minimized_sub_state
+        self._minimized_sub_state = (False, "")
+        saved_overlays = list(self._minimized_tool_overlays)
+        self._minimized_tool_overlays.clear()
+        if self._shut or self._closing or not _qt_valid(self):
+            return
+        player = getattr(self, "player", None)
+        if player is not None and _qt_valid(player):
+            player.resume_idle_timers()
+        for ref in saved_overlays:
+            ov = ref()
+            if ov is not None and _qt_valid(ov) and self.isVisible():
+                ov.show()
+                ov.raise_()
+        if player is not None and _qt_valid(player):
+            self._restore_subtitle_for_unminimize(had_sub_visible, had_sub_text)
+            sub = getattr(player, "_subtitle_overlay", None)
+            if (
+                sub is not None
+                and _qt_valid(sub)
+                and sub.isHidden()
+                and (getattr(player, "_sub_track", None) is not None or had_sub_text)
+            ):
+                QTimer.singleShot(
+                    0,
+                    self,
+                    lambda vis=had_sub_visible, txt=had_sub_text: self._restore_subtitle_for_unminimize(vis, txt),
+                )
+        self._sync_floating_overlays()
+
+    def _restore_subtitle_for_unminimize(self, had_sub_visible: bool, had_sub_text: str) -> None:
+        if self._shut or self._closing or not _qt_valid(self) or self.isMinimized():
+            return
+        player = getattr(self, "player", None)
+        if player is None or not _qt_valid(player):
+            return
+        sub = getattr(player, "_subtitle_overlay", None)
+        anchor = getattr(player, "_stage_stack", None)
+        if anchor is None or not _qt_valid(anchor):
+            anchor = player
+        if sub is None or not _qt_valid(sub) or not _qt_valid(anchor):
+            return
+        if getattr(player, "_sub_track", None) is not None:
+            player._update_subtitle_overlay(player.current_position_ms())
+            if had_sub_visible and sub.text().strip() and sub.isHidden() and sub._should_display_for_anchor(anchor):
+                sub.show()
+        elif had_sub_text:
+            sub.set_cue(anchor, had_sub_text)
+            if had_sub_visible and sub.isHidden() and sub._should_display_for_anchor(anchor):
+                sub.show()
+        self._sync_floating_overlays()
+
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         etype = event.type()
-        if (
-            etype == QEvent.WindowStateChange
-            and self._fullscreen
-            and not self._closing
-            and not self.isFullScreen()
-            and not self.isMinimized()
-        ):
-            QTimer.singleShot(
-                0,
-                self,
-                lambda: self.player.exit_fullscreen() if (not self._shut and not self.isFullScreen()) else None,
-            )
+        if etype == QEvent.WindowStateChange:
+            if self.isMinimized():
+                self._suspend_for_minimize()
+                return
+            if self._minimized_suspended:
+                self._restore_after_unminimize()
+            if (
+                self._fullscreen
+                and not self._closing
+                and not self.isFullScreen()
+                and not self.isMinimized()
+            ):
+                QTimer.singleShot(
+                    0,
+                    self,
+                    lambda: self.player.exit_fullscreen() if (not self._shut and not self.isFullScreen()) else None,
+                )
         elif etype in (
             getattr(QEvent, "ScreenChangeInternal", None),
             getattr(QEvent, "DevicePixelRatioChange", None),

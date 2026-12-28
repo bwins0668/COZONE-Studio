@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import importlib
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 
@@ -20,8 +21,7 @@ from ...core import durable
 from ...core import health as H
 from ...core import platforms as PF
 from ...core import router as _router
-from ...core import sites as _sites
-from ...core import torrent_meta as TM, userdata
+from ...core import userdata
 from ...core.bt_policy import BT_REMOVED_MESSAGE, bt_enabled
 from ...core.bulk_dispatch import BulkDispatcher
 from ...core.bulk_queue import BulkQueue
@@ -57,8 +57,6 @@ from ...core.subscriptions import SubscriptionStore, sub_backoff_active
 from urllib.parse import quote
 
 from ..bulk_input import link_key
-from ..health_dialog import HealthWorker
-from ..library_restore import damaged_library
 from ..task_archive import (
     ARCHIVE_DAYS_DEFAULT,
     ARCHIVE_KEEP_DEFAULT,
@@ -80,7 +78,35 @@ from .queue_persistence import (
 
 from .qt_utils import safe_disconnect as _safe_disconnect
 
+if TYPE_CHECKING:
+    from ...core import torrent_meta as TM
+    from ..health_dialog import HealthWorker
+
 _log = logging.getLogger("cozone.studio")
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "HealthWorker": ("..health_dialog", "HealthWorker"),
+    "damaged_library": ("..library_restore", "damaged_library"),
+    "torrent_meta": ("...core.torrent_meta", None),
+    "TM": ("...core.torrent_meta", None),
+    "_sites": ("...core.sites", None),
+}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name) if attr_name else mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy_export(name)
 
 
 def compact_magnet(info: TM.TorrentInfo) -> str:
@@ -527,7 +553,7 @@ class StudioHost(QObject):
                 except (sqlite3.Error, OSError, RuntimeError):
                     _log.debug("关闭异常媒体库句柄失败", exc_info=True)
             self.library = None
-            self._lib_problem = damaged_library(library_file())
+            self._lib_problem = _resolve_lazy_export("damaged_library")(library_file())
 
     def adopt_library(self, lib: Library) -> None:
         self.library = lib
@@ -1029,7 +1055,7 @@ class StudioHost(QObject):
                         "unknown",
                     )
                     continue
-                cached = _sites.match_cached(unwrapped)
+                cached = _resolve_lazy_export("_sites").match_cached(unwrapped)
                 if cached is not None and cached.verdict in ("unsupported", "broken", "login", "owned"):
                     _record_fail(
                         ln1,
@@ -1282,13 +1308,20 @@ class StudioHost(QObject):
     def import_torrents(self, paths: list[str]) -> tuple[int, int, list[str]]:
         if not bt_enabled():
             return 0, 0, ["未开启内置 BT 开关或当前为精简版"]
+        g = globals()
+        if "torrent_meta" in g and g["torrent_meta"] is not None:
+            tm = g["torrent_meta"]
+        elif "TM" in g and g["TM"] is not None:
+            tm = g["TM"]
+        else:
+            tm = _resolve_lazy_export("torrent_meta")
         added, dup = 0, 0
         errs: list[str] = []
         for p in paths:
             try:
-                info = TM.read_torrent(str(p))
+                info = tm.read_torrent(str(p))
                 magnet = compact_magnet(info)
-                TM.store_torrent(str(p))
+                tm.store_torrent(str(p))
                 a, d, e = self.admit_text(magnet)
                 added += a
                 dup += d
@@ -1834,7 +1867,8 @@ class StudioHost(QObject):
         if self._health_thread is not None and self._health_thread.isRunning():
             return False
         plats = list(platforms or [p for p in PLATFORMS if p != "instagram"])
-        w = HealthWorker(H.HealthProbe(), plats)
+        hw_cls = _resolve_lazy_export("HealthWorker")
+        w = hw_cls(H.HealthProbe(), plats)
         w.results_ready.connect(self._on_health_results, Qt.QueuedConnection)
         w.finished.connect(w.deleteLater)
         self._health_thread = w

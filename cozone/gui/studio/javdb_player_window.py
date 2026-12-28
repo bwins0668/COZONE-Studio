@@ -517,6 +517,11 @@ class JavdbPlayerWindow(QWidget):
         self._temp_boost_active = False
         self._pre_boost_rate = 1.0
         self._active_boost_rate = 2.5
+        self._minimized_suspended = False
+        self._minimized_controls_timer = False
+        self._minimized_sleep_active = False
+        self._minimized_sub_state: tuple[bool, str] = (False, "")
+        self._minimized_tool_overlays: list[weakref.ReferenceType[QWidget]] = []
         self._controls_idle_timer = QTimer(self)
         self._controls_idle_timer.setSingleShot(True)
         self._controls_idle_timer.setInterval(_CONTROLS_IDLE_MS)
@@ -3460,18 +3465,189 @@ class JavdbPlayerWindow(QWidget):
             return
         super().keyReleaseEvent(event)
 
+    def _suspend_for_minimize(self) -> None:
+        if self._shut or self._closing:
+            return
+        player = getattr(self, "player", None)
+        sub = getattr(player, "_subtitle_overlay", None) if player is not None else None
+        osd = getattr(player, "_osd", None) if player is not None else None
+        scrub_popup = getattr(player, "_scrub_bubble_popup", None) if player is not None else None
+        pip = getattr(self, "_pip", None)
+        if not self._minimized_suspended:
+            self._minimized_suspended = True
+            self._minimized_controls_timer = self._controls_idle_timer.isActive()
+            sleep_tmr = getattr(getattr(self, "sleep", None), "_timer", None)
+            self._minimized_sleep_active = bool(sleep_tmr is not None and sleep_tmr.isActive())
+            if sub is not None:
+                try:
+                    was_vis = (not sub.isHidden()) or bool(getattr(player, "_sub_was_visible_before_hide", False))
+                    if player is not None:
+                        player._sub_was_visible_before_hide = False
+                    self._minimized_sub_state = (was_vis, sub.text().strip())
+                except RuntimeError:
+                    self._minimized_sub_state = (False, "")
+            else:
+                self._minimized_sub_state = (False, "")
+            self._minimized_tool_overlays.clear()
+            for child in self.findChildren(QWidget):
+                if child in (sub, osd, scrub_popup, pip):
+                    continue
+                try:
+                    if bool(child.windowFlags() & Qt.Tool) and not child.isHidden():
+                        if not isinstance(child, QMenu):
+                            self._minimized_tool_overlays.append(weakref.ref(child))
+                        child.hide()
+                except RuntimeError:
+                    pass
+        else:
+            for child in self.findChildren(QWidget):
+                if child in (sub, osd, scrub_popup, pip):
+                    continue
+                try:
+                    if bool(child.windowFlags() & Qt.Tool) and not child.isHidden():
+                        child.hide()
+                except RuntimeError:
+                    pass
+        if sub is not None:
+            try:
+                sub.hide()
+            except RuntimeError:
+                pass
+        if osd is not None:
+            try:
+                stop_fn = getattr(osd, "stop_timer", None)
+                if callable(stop_fn):
+                    stop_fn()
+                osd.hide()
+            except RuntimeError:
+                pass
+        if player is not None:
+            try:
+                hide_scrub = getattr(player, "_hide_scrub_bubble", None)
+                if callable(hide_scrub):
+                    hide_scrub()
+                elif scrub_popup is not None:
+                    scrub_popup.hide()
+            except RuntimeError:
+                pass
+        if getattr(self, "sleep_menu", None) is not None and self.sleep_menu.isVisible():
+            self.sleep_menu.hide()
+        self._clear_toasts()
+        self._stop_all_idle_timers()
+        self._boost_hold_timer.stop()
+        if self._temp_boost_active or self._right_key_down:
+            self._end_temp_boost(announce=False)
+        if hasattr(self, "host") and self.host is not None:
+            self.host.flush_ui_prefs(only_if_pending=True)
+        if player is not None:
+            for tmr_attr in ("_ui_prefs_sync_timer", "_audio_offset_timer"):
+                tmr = getattr(player, tmr_attr, None)
+                if tmr is not None and hasattr(tmr, "stop"):
+                    try:
+                        tmr.stop()
+                    except RuntimeError:
+                        pass
+            suspend_fn = getattr(player, "suspend_idle_timers", None)
+            if callable(suspend_fn):
+                suspend_fn(flush=True, remember_for_show=True)
+        if hasattr(self, "transform") and self.transform is not None:
+            self.transform.stop_timers()
+        if hasattr(self, "sleep") and self.sleep is not None:
+            self.sleep.pause_timer()
+
+    def _restore_after_unminimize(self) -> None:
+        if not self._minimized_suspended:
+            return
+        self._minimized_suspended = False
+        had_controls_timer = self._minimized_controls_timer
+        had_sleep_active = self._minimized_sleep_active
+        had_sub_visible, had_sub_text = self._minimized_sub_state
+        self._minimized_controls_timer = False
+        self._minimized_sleep_active = False
+        self._minimized_sub_state = (False, "")
+        saved_overlays = list(self._minimized_tool_overlays)
+        self._minimized_tool_overlays.clear()
+        if self._shut or self._closing:
+            return
+        player = getattr(self, "player", None)
+        if player is not None:
+            resume_fn = getattr(player, "resume_idle_timers", None)
+            if callable(resume_fn):
+                resume_fn()
+        if had_sleep_active and hasattr(self, "sleep") and self.sleep is not None:
+            self.sleep.resume_timer()
+        if hasattr(self, "transform") and self.transform is not None and self.transform.active:
+            self.transform.sync()
+        if (had_controls_timer or (self._fullscreen and not self._controls_auto_hidden)) and self._is_media_playing():
+            self._controls_idle_timer.start(_CONTROLS_IDLE_MS)
+        for ref in saved_overlays:
+            ov = ref()
+            if ov is not None and self.isVisible():
+                try:
+                    ov.show()
+                    ov.raise_()
+                except RuntimeError:
+                    pass
+        if player is not None:
+            self._restore_subtitle_for_unminimize(had_sub_visible, had_sub_text)
+            sub = getattr(player, "_subtitle_overlay", None)
+            if (
+                sub is not None
+                and sub.isHidden()
+                and (getattr(player, "_sub_track", None) is not None or had_sub_text)
+            ):
+                QTimer.singleShot(
+                    0,
+                    self,
+                    lambda vis=had_sub_visible, txt=had_sub_text: self._restore_subtitle_for_unminimize(vis, txt),
+                )
+        if self._fullscreen:
+            self._position_fullscreen_tool_row()
+
+    def _restore_subtitle_for_unminimize(self, had_sub_visible: bool, had_sub_text: str) -> None:
+        if self._shut or self._closing or self.isMinimized():
+            return
+        player = getattr(self, "player", None)
+        if player is None:
+            return
+        sub = getattr(player, "_subtitle_overlay", None)
+        anchor = getattr(player, "_stage_stack", None) or player
+        if sub is None or anchor is None:
+            return
+        try:
+            if getattr(player, "_sub_track", None) is not None:
+                player._update_subtitle_overlay(player.current_position_ms())
+                if (
+                    had_sub_visible
+                    and sub.text().strip()
+                    and sub.isHidden()
+                    and sub._should_display_for_anchor(anchor)
+                ):
+                    sub.show()
+            elif had_sub_text:
+                sub.set_cue(anchor, had_sub_text)
+                if had_sub_visible and sub.isHidden() and sub._should_display_for_anchor(anchor):
+                    sub.show()
+        except RuntimeError:
+            pass
+
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
-        # the window manager left fullscreen on its own
-        if (
-            event.type() == QEvent.WindowStateChange
-            and getattr(self, "_fullscreen", False)
-            and not self._closing
-            and not self.is_docked_in_portal
-            and not self.isFullScreen()
-            and not self.isMinimized()
-        ):
-            QTimer.singleShot(0, self, lambda: self.player.exit_fullscreen() if not self.isFullScreen() else None)
+        if event.type() == QEvent.WindowStateChange:
+            if self.isMinimized():
+                self._suspend_for_minimize()
+                return
+            if self._minimized_suspended:
+                self._restore_after_unminimize()
+            # the window manager left fullscreen on its own
+            if (
+                getattr(self, "_fullscreen", False)
+                and not self._closing
+                and not self.is_docked_in_portal
+                and not self.isFullScreen()
+                and not self.isMinimized()
+            ):
+                QTimer.singleShot(0, self, lambda: self.player.exit_fullscreen() if not self.isFullScreen() else None)
 
     # ---------------------------------------------------------------- closing
     def _clear_toasts(self) -> None:

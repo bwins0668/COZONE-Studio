@@ -2243,6 +2243,7 @@ class _CinemaHeroBanner(QFrame):
         root.addLayout(right)
 
         self._shut = False
+        self._applied_theme_sig: tuple[str, str] | None = None
         self._watched_window: QWidget | None = None
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(12_000)
@@ -2251,8 +2252,11 @@ class _CinemaHeroBanner(QFrame):
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
 
-    def apply_theme(self, *_args) -> None:
+    def apply_theme(self, *_args, force: bool = False) -> None:
         if self._shut:
+            return
+        theme_sig = (str(studio_theme.name or "obsidian"), str(studio_theme.accent_key or "cobalt"))
+        if not force and theme_sig == self._applied_theme_sig:
             return
         try:
             pal = resolve_poster_wall_palette()
@@ -2284,6 +2288,7 @@ class _CinemaHeroBanner(QFrame):
             )
             self._prev_btn.setStyleSheet(nav_qss)
             self._next_btn.setStyleSheet(nav_qss)
+            self._applied_theme_sig = theme_sig
             self.update()
         except RuntimeError:
             unbind = getattr(self, "_unbind_theme", None)

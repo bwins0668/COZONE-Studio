@@ -39,6 +39,7 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 
+from . import durable
 from .ebook_ast import (
     ANNOTATION_COLORS,
     AnnotationItem,
@@ -1440,22 +1441,27 @@ def atomic_write_export_bytes(
 
     tmp_path: Path | None = None
     tmp_ident: tuple[int, int] | None = None
+    fd: int | None = None
+    fd_owned = False
     try:
         fd, tmp_name = tempfile.mkstemp(
             dir=str(final.parent),
             prefix=f".{final.name}.",
             suffix=".tmp",
         )
+        fd_owned = True
         tmp_path = Path(tmp_name)
         try:
             st = os.fstat(fd)
             tmp_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
         except OSError:
             tmp_ident = None
-        with os.fdopen(fd, "wb") as fp:
+        fp = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fp:
             fp.write(data)
             fp.flush()
-            os.fsync(fp.fileno())
+            durable._sync(fp.fileno())
         _check_cancel(cancel)
         size = os.stat(tmp_path, follow_symlinks=False).st_size
         if size != len(data) or size <= 0:
@@ -1469,11 +1475,26 @@ def atomic_write_export_bytes(
             final = resolve_export_target(final, protected_paths=protected_paths, on_conflict=on_conflict)
         if tmp_ident is not None and file_identity(tmp_path, follow_symlinks=False) != tmp_ident:
             raise ExportWriteError(errno.EEXIST, "导出临时文件在提交前已被外部替换", os.fspath(tmp_path))
-        os.replace(os.fspath(tmp_path), os.fspath(final))
+        durable._replace(
+            os.fspath(tmp_path),
+            os.fspath(final),
+            durable.BACKGROUND_RETRIES,
+            durable.BACKGROUND_MAX_WAIT,
+        )
     except BaseException as exc:
+        if fd_owned and fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd_owned = False
         if tmp_path is not None:
             _unlink_owned_temp(tmp_path, tmp_ident)
-        if isinstance(exc, OSError) and not isinstance(exc, ExportWriteError) and exc.errno in _NO_SPACE_ERRNOS:
+        if (
+            isinstance(exc, OSError)
+            and not isinstance(exc, ExportWriteError)
+            and (exc.errno in _NO_SPACE_ERRNOS or durable.is_full(exc))
+        ):
             raise ExportWriteError(
                 errno.ENOSPC,
                 "磁盘空间不足，导出未完成；已清理临时文件，原有文件未改动",

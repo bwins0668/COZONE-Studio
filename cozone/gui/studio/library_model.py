@@ -15,7 +15,22 @@ import threading
 import time
 from typing import Callable, Iterable
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRect, QRectF, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    QTimer,
+    Qt,
+    QUrl,
+    SIGNAL,
+    Signal,
+)
+import shiboken6
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -68,6 +83,9 @@ _FIRST_SCREEN_ROWS = 24
 _DEFERRED_REQ_BATCH = 12
 _EXISTS_PROBE_BATCH = 64
 _EXISTS_CACHE_MAX = 8192
+_PIX_CACHE_MAX = 500
+_FAILED_THUMB_MAX = 1024
+_FFMPEG_RETRIED_MAX = 1024
 _EXISTS_CACHE_TTL_SEC = 30.0
 _FRAME_PIX_BUDGET = 12
 _FRAME_BUDGET_MS = 4.0
@@ -891,10 +909,10 @@ class StudioLibraryModel(QAbstractListModel):
         self._filter_size_bucket: str = "all"
         self._filter_existence: str = "all"
         self.last_filter_ms: float = 0.0
-        self._pix: dict[str, QPixmap] = {}
+        self._pix: OrderedDict[str, QPixmap] = OrderedDict()
         self._pix_loaded_at: dict[str, float] = {}
         self._pending: set[str] = set()
-        self._failed: set[str] = set()
+        self._failed: OrderedDict[str, None] = OrderedDict()
         self._has_more = False
         self._visible_range: tuple[int, int] = (0, _FIRST_SCREEN_ROWS - 1)
         self._defer_all_requests: bool = False
@@ -907,7 +925,7 @@ class StudioLibraryModel(QAbstractListModel):
         self._frame_pix_ts: float = 0.0
         self._ffmpeg_exe: str | None = None
         self._ffprobe_exe: str | None = None
-        self._ffmpeg_retried: set[str] = set()
+        self._ffmpeg_retried: OrderedDict[str, None] = OrderedDict()
         self._fallback_workers: list[FnWorker] = []
         self._fallback_gen: int = 0
         self._shut: bool = False
@@ -932,6 +950,40 @@ class StudioLibraryModel(QAbstractListModel):
         self._exists_probe_timer.setSingleShot(True)
         self._exists_probe_timer.setInterval(32)
         self._exists_probe_timer.timeout.connect(self._dispatch_exists_probe_batch)
+
+        fallback_workers = self._fallback_workers
+        exists_workers = self._exists_workers
+
+        def _cleanup_on_destroy(*_args) -> None:
+            for w_list in (fallback_workers, exists_workers):
+                active = list(w_list)
+                w_list.clear()
+                for wk in active:
+                    if wk is None:
+                        continue
+                    try:
+                        wk.cancel()
+                    except (RuntimeError, AttributeError):
+                        pass
+                    disconnect_all(wk.done)
+                    release(wk)
+
+        try:
+            self.destroyed.connect(_cleanup_on_destroy)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _mark_thumb_failed(self, key: str) -> None:
+        self._failed[key] = None
+        self._failed.move_to_end(key)
+        while len(self._failed) > _FAILED_THUMB_MAX:
+            self._failed.popitem(last=False)
+
+    def _mark_ffmpeg_retried(self, key: str) -> None:
+        self._ffmpeg_retried[key] = None
+        self._ffmpeg_retried.move_to_end(key)
+        while len(self._ffmpeg_retried) > _FFMPEG_RETRIED_MAX:
+            self._ffmpeg_retried.popitem(last=False)
 
     def _cancel_worker_list(self, workers: list[FnWorker]) -> None:
         active = list(workers)
@@ -1031,6 +1083,8 @@ class StudioLibraryModel(QAbstractListModel):
 
     def invalidate_exists_cache(self, paths=None) -> None:
         """Invalidate cached existence entries (all or selected paths) after cleanup/rescan/rename."""
+        self._failed.clear()
+        self._ffmpeg_retried.clear()
         if paths is None:
             self._exists_cache.clear()
             self._exists_queue.clear()
@@ -1106,19 +1160,24 @@ class StudioLibraryModel(QAbstractListModel):
 
         wk = FnWorker(_work, abandon=True)
         self._exists_workers.append(wk)
-        wk.done.connect(
+        QObject.connect(
+            wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, _err, paths=batch, w=wk: self._on_exists_probe_done(paths, res, w),
             Qt.QueuedConnection,
         )
         wk.start()
 
     def _on_exists_probe_done(self, batch: list[str], result: object, wk: FnWorker) -> None:
+        if wk is not None:
+            disconnect_all(wk.done)
+        release(wk)
         if wk in self._exists_workers:
             self._exists_workers.remove(wk)
-        release(wk)
         for p in batch:
             self._exists_pending.discard(p)
-        if not _is_qt_valid(self):
+        if not shiboken6.isValid(self) or self._shut:
             return
         changed_paths: set[str] = set()
         if isinstance(result, list):
@@ -1422,6 +1481,7 @@ class StudioLibraryModel(QAbstractListModel):
         if role == Qt.DecorationRole:
             key = str(r.get("id") or "")
             if key in self._pix:
+                self._pix.move_to_end(key)
                 return self._pix[key]
             src = thumb_source(r)
             if src and key not in self._pending and key not in self._failed:
@@ -1515,7 +1575,7 @@ class StudioLibraryModel(QAbstractListModel):
         eff_ffmpeg = self._ffmpeg_exe or shutil.which("ffmpeg")
         if not eff_ffmpeg:
             return False
-        self._ffmpeg_retried.add(key)
+        self._mark_ffmpeg_retried(key)
         self._pending.add(key)
         side = int(getattr(self._loader, "long_side", 220) or 220)
         eff_ffprobe = self._ffprobe_exe
@@ -1533,7 +1593,10 @@ class StudioLibraryModel(QAbstractListModel):
         fb_wk = FnWorker(_work, abandon=True)
         self._fallback_workers.append(fb_wk)
         gen = self._fallback_gen
-        fb_wk.done.connect(
+        QObject.connect(
+            fb_wk,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, _err, k=key, wk=fb_wk, g=gen: self._on_fallback_thumb_done(k, res, wk, g),
             Qt.QueuedConnection,
         )
@@ -1547,10 +1610,12 @@ class StudioLibraryModel(QAbstractListModel):
         fb_wk: FnWorker,
         gen: int | None = None,
     ) -> None:
+        if fb_wk is not None:
+            disconnect_all(fb_wk.done)
+        release(fb_wk)
         if fb_wk in self._fallback_workers:
             self._fallback_workers.remove(fb_wk)
-        release(fb_wk)
-        if self._shut or not _is_qt_valid(self):
+        if not shiboken6.isValid(self) or self._shut:
             return
         if gen is not None and gen != self._fallback_gen:
             return
@@ -1560,18 +1625,17 @@ class StudioLibraryModel(QAbstractListModel):
         self._pending.discard(key)
         self._deferred_requests.pop(key, None)
         if isinstance(image, QImage) and not image.isNull():
-            self._failed.discard(key)
+            self._failed.pop(key, None)
             self._pix[key] = QPixmap.fromImage(image)
+            self._pix.move_to_end(key)
             self._pix_loaded_at[key] = time.perf_counter()
-            if len(self._pix) > 500:
-                oldest = next(iter(self._pix))
-                if oldest != key:
-                    self._pix.pop(oldest, None)
-                    self._pix_loaded_at.pop(oldest, None)
+            while len(self._pix) > _PIX_CACHE_MAX:
+                oldest, _ = self._pix.popitem(last=False)
+                self._pix_loaded_at.pop(oldest, None)
         else:
             if self._maybe_start_ffmpeg_fallback(key):
                 return
-            self._failed.add(key)
+            self._mark_thumb_failed(key)
         try:
             idx = self.index_of_id(int(key))
         except ValueError:

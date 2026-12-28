@@ -5,7 +5,7 @@ import re
 import sys
 import time
 from urllib.parse import urlsplit  # noqa: F401
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, SIGNAL, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -388,6 +388,21 @@ class IntentPopover(QFrame):
         self._probe_gen = 0
         self._probe_worker = None
         self._probe_fn = None
+        pop_dict = self.__dict__
+
+        def _release_probe_on_destroy(*_args) -> None:
+            pw = pop_dict.pop("_probe_worker", None)
+            if pw is not None:
+                try:
+                    from ..qthreads import disconnect_all, release
+
+                    pw.cancel()
+                    disconnect_all(pw.done)
+                    release(pw)
+                except Exception:
+                    pass
+
+        self.destroyed.connect(_release_probe_on_destroy)
         self._resume_entries: list[ResumeEntry] = []
         self._resume_suppressed = False
         self._theme_dirty = True
@@ -1305,20 +1320,25 @@ class IntentPopover(QFrame):
                 release(prev_pw)
             except Exception:
                 pass
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._probe_worker = w
-        w.done.connect(lambda res, err, g=gen, wk=w, ho=host_obj: self._on_probe_done(g, wk, res, err, ho), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, wk=w, ho=host_obj: self._on_probe_done(g, wk, res, err, ho),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_probe_done(self, gen: int, worker, res, err, host_obj) -> None:
         from ..qthreads import release
 
-        if not _qt_valid(self):
-            release(worker)
-            return
-        if worker is self._probe_worker:
+        if worker is not None and worker is self.__dict__.get("_probe_worker"):
             self._probe_worker = None
         release(worker)
+        if not _qt_valid(self):
+            return
         if gen != self._probe_gen or err or res is None or self.isHidden():
             return
         label = _friendly_platform_label(res.platform)
@@ -2404,6 +2424,18 @@ class OmniBar(QWidget):
                     pass
         stop_animations_for(self)
         if self.popover is not None and _qt_valid(self.popover):
+            self.popover._probe_gen += 1
+            pw = self.popover._probe_worker
+            if pw is not None:
+                self.popover._probe_worker = None
+                try:
+                    from ..qthreads import disconnect_all, release
+
+                    pw.cancel()
+                    disconnect_all(pw.done)
+                    release(pw)
+                except Exception:
+                    pass
             stop_animations_for(self.popover)
 
     def set_frameless_controls(self, enabled: bool) -> None:
