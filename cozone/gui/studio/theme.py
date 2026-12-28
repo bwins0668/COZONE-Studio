@@ -2177,6 +2177,10 @@ def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "com
     QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
         border: 1px solid {t['accent']};
     }}
+    QPlainTextEdit[captureDragOver="true"], QPlainTextEdit[captureDragOver="true"]:focus {{
+        border: 1.5px dashed {t['accent']};
+        background: {t['accent_bg']};
+    }}
     QComboBox::drop-down {{
         subcontrol-origin: padding;
         subcontrol-position: top right;

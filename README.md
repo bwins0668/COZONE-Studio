@@ -1,6 +1,6 @@
-# COZONE v1.8.0（Windows x64）
+# COZONE v1.9.0（Windows x64）
 
-当前版本：**v1.8.0**。
+当前版本：**v1.9.0**。
 
 COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简无损音乐下载、公开网络内容采集与电子书阅读管理应用（仅面向 Windows x64 构建与发行，永不构建 macOS 产物）。界面精简为 **深色（`obsidian`）** 与 **浅色 · 磨砂暖砂（`alabaster`，低眩光柔和护眼配色）** 两套核心主题（自动兼容旧配置平滑迁移），原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -23,11 +23,11 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.8.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0`、LZMA2 Ultra64 联合固实压缩（含 GPL 源码伴侣固实去重）、21 项非运行时标准库/POSIX 裁剪与 `[InstallDelete]` 升级残留清理，将安装包收紧至 `<365 MB`（`~332 MB`），配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
+| Windows x64 完整版（向导安装程序） | `COZONE-Setup-win64-v1.9.0.exe` | 含五大主工作台、纯聚合音乐下载器 2.0、动态嗅探与内置 BT 引擎，启用 `PYINSTALLER_ZLIB_COMPRESSION_LEVEL=0`、LZMA2 Ultra64 联合固实压缩（含 GPL 源码伴侣固实去重）、21 项非运行时标准库/POSIX 裁剪与 `[InstallDelete]` 升级残留清理，将安装包收紧至 `<365 MB`（`~332 MB`），配官方 `SHA256SUMS-win64.txt` 校验清单，支持向导安装、断点续下与覆盖升级 |
 
 ## 快速上手与快捷键
 
-- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.8.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v180-external-test.md](docs/v180-external-test.md)，安装目录同步提供 `外测说明.md`）。
+- **Windows 向导安装、自动更新与隔离外测**：下载并运行官方向导安装程序 `COZONE-Setup-win64-v1.9.0.exe`（默认安装至当前用户目录 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，升级时自动保留既有个人设置、书架、下载记录与自定义来源），安装完成后默认在桌面创建「`COZONE 最新版`」快捷方式并可立即启动；后续在应用内点击左侧底栏「更新 / 检查更新」支持 `.part` 断点续下，经官方 `SHA256SUMS-win64.txt` 与 PE 头校验及主程序零占用句柄预排空后自动拉起图形化安装进度窗完成覆盖升级、刷新「`COZONE 最新版`」桌面快捷方式并自动重启到新版本。如需隔离外测，可在安装目录双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v190-external-test.md](docs/v190-external-test.md)，安装目录同步提供 `外测说明.md`）。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
   - `Ctrl+1..6`（macOS `⌘1..6`）：切换当前活动工作台内子导航；`Ctrl+7`（`⌘7`）进入控制中心
@@ -47,6 +47,16 @@ COZONE 是面向 Windows 桌面端的综合媒体播放、电视直播、极简�
 ---
 
 ## 历史版本记录
+
+### v1.9.0
+
+- **零功能膨胀壳层冷导入剥离、后台线程无阻塞放弃、全站单次定时器上下文闭环与拖拽样式上浮**：本版本严格遵循「零新增功能膨胀」原则（零新增冗余按钮、菜单或特性），深度剥离主窗口与后台宿主冷导入重依赖、统一全部单次定时器与后台工作线程的 `QObject` 接收器生命周期守卫，并消除采集拖拽高频局部 QSS 解析，安装包继续保持 `<365 MB`（`~332 MB`）轻量水准。
+- **主窗与宿主惰性导入解耦及可放弃后台工作线程（`abandon=True`）生命周期加固**：
+  - 移除 `StudioWindow` 顶层对旧版 `task_model`（连带 `gui.app`）与 `library_restore` 的急切导入，并将 `StudioHost` 中的健康探测线程、损坏媒体库诊断、种子元数据与站点缓存匹配全部改为按需惰性加载。
+  - 为主窗剪贴板预检、应用更新探测、磁盘空间采样、桌面快捷方式巡检、网络恢复探活及顶栏 `OmniBar` 意图探测全部启用 `abandon=True` 守护化可放弃线程与 `QObject.connect` 接收器上下文绑定，确保退出期首句无条件 `release(worker)` 与磁盘采样信号全解绑，彻底杜绝慢网络/慢磁盘下的退出阻塞与销毁后回调崩溃。
+- **全工作台双参 `QTimer.singleShot` 清零与采集拖拽动态属性去重**：
+  - 将 `cozone/gui/studio` 全目录剩余双参数 `QTimer.singleShot` 全部收敛为三参数接收器上下文调用（双参调用数归 **`0`**）并补齐 `shiboken6.isValid` 底层 C++ 存活守卫。
+  - 将采集输入框拖拽悬停虚线高亮（`[captureDragOver="true"]`）上浮至全局缓存样式表，并以布尔状态去重的动态属性切换取代每次拖拽事件中的重复 `setStyleSheet` 编译。
 
 ### v1.8.0
 

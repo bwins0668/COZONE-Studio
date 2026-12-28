@@ -5,6 +5,11 @@ import math
 import weakref
 from typing import Callable
 
+try:
+    import shiboken6
+except ImportError:  # pragma: no cover
+    shiboken6 = None  # type: ignore[assignment]
+
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -355,14 +360,14 @@ class PillSegment(QFrame):
 
         def _sync_later() -> None:
             w = ref()
-            if w is None:
+            if w is None or (shiboken6 is not None and not shiboken6.isValid(w)):
                 return
             try:
                 w._sync_pill(animate=False)
             except RuntimeError:
                 pass
 
-        QTimer.singleShot(0, _sync_later)
+        QTimer.singleShot(0, self, _sync_later)
 
     def set_icons(self, icon_map: dict[str, str], size: int = 14) -> None:
         """Bind monochrome Studio SVG icons onto matching segment buttons with active/muted contrast."""
@@ -2348,7 +2353,7 @@ class AccentDotButton(QPushButton):
 
 def apply_studio_chrome(widget: QWidget, *, animate: bool = True) -> None:
     """Apply Studio modal property, Windows 11 DWM titlebar styling, and non-blocking dialog reveal motion."""
-    if widget is None:
+    if widget is None or (shiboken6 is not None and isinstance(widget, QObject) and not shiboken6.isValid(widget)):
         return
     from . import theme as _theme
     from .motion import attach_dialog_motion
@@ -2363,25 +2368,18 @@ def apply_studio_chrome(widget: QWidget, *, animate: bool = True) -> None:
 
         def _repolish() -> None:
             w = repolish_ref()
-            if w is None:
+            if w is None or (shiboken6 is not None and not shiboken6.isValid(w)):
                 return
-            try:
-                from shiboken6 import isValid
-
-                if not isValid(w):
-                    return
-            except (ImportError, TypeError):
-                pass
             try:
                 w.setProperty("_og_chrome_repolish_pending", False)
                 style = w.style()
-                if style is not None:
+                if style is not None and (shiboken6 is None or shiboken6.isValid(style)):
                     style.unpolish(w)
                     style.polish(w)
             except RuntimeError:
                 pass
 
-        QTimer.singleShot(0, _repolish)
+        QTimer.singleShot(0, widget, _repolish)
 
     if animate:
         attach_dialog_motion(widget)
