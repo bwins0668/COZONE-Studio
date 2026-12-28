@@ -10,7 +10,7 @@ import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, SIGNAL, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -113,7 +113,30 @@ class EbookDiscoverSection(QWidget):
         self._req_gen = 0
         self._active_worker: FnWorker | None = None
         self._active_cancel_event: threading.Event | None = None
+        self._live_workers: set[FnWorker] = set()
+        self._live_cancel_events: set[threading.Event] = set()
+        self._sources_init_pending: bool = True
+        self._last_sources_snapshot: list[dict[str, Any]] = []
         self._active_request_key: tuple[int, str, str, str, int] | None = None
+
+        live_workers_ref = self._live_workers
+        live_cancels_ref = self._live_cancel_events
+
+        def _cleanup_on_destroy(
+            *_args,
+            _workers=live_workers_ref,
+            _cancels=live_cancels_ref,
+        ) -> None:
+            for ev in list(_cancels):
+                ev.set()
+            _cancels.clear()
+            for w in list(_workers):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _workers.clear()
+
+        self.destroyed.connect(_cleanup_on_destroy)
         self._interrupted_request: dict[str, Any] | None = None
         self._retry_target: dict[str, Any] | None = None
         self._auto_resume_on_show: bool = False
@@ -153,7 +176,8 @@ class EbookDiscoverSection(QWidget):
         self._build_ui()
         self.apply_theme()
         _bind_theme_changed(self, "apply_theme")
-        self.refresh_sources()
+        self._init_default_source_pill()
+        QTimer.singleShot(0, self, self._deferred_init_sources)
         self._show_idle_empty_state()
 
     # ------------------------------------------------------------------ UI construction
@@ -528,6 +552,7 @@ class EbookDiscoverSection(QWidget):
                 "request_key": self._active_request_key,
             }
         self._shut = True
+        self._sources_init_pending = False
         self._req_gen += 1
         self._active_request_key = None
         self._reset_partial_throttle()
@@ -646,6 +671,7 @@ class EbookDiscoverSection(QWidget):
         hub_ref = self.hub
         cancel_ev = threading.Event()
         self._active_cancel_event = cancel_ev
+        self._live_cancel_events.add(cancel_ev)
 
         def _emit_partial(
             partial_items: list[dict[str, Any]],
@@ -668,7 +694,8 @@ class EbookDiscoverSection(QWidget):
                 pass
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
-            effective_stop = lambda: cancel_ev.is_set() or stop()
+            def effective_stop() -> bool:
+                return cancel_ev.is_set() or stop()
             if effective_stop():
                 return {"items": [], "sources": []}
             sources = hub_ref.list_sources()
@@ -689,7 +716,11 @@ class EbookDiscoverSection(QWidget):
 
         worker = FnWorker(_job, parent=None, abandon=True)
         self._active_worker = worker
-        worker.done.connect(
+        self._live_workers.add(worker)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, rk=req_key, w=worker: self._on_category_done(rk, w, res, err),
             Qt.QueuedConnection,
         )
@@ -750,6 +781,7 @@ class EbookDiscoverSection(QWidget):
         hub_ref = self.hub
         cancel_ev = threading.Event()
         self._active_cancel_event = cancel_ev
+        self._live_cancel_events.add(cancel_ev)
 
         def _emit_partial(
             partial_items: list[dict[str, Any]],
@@ -772,7 +804,8 @@ class EbookDiscoverSection(QWidget):
                 pass
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
-            effective_stop = lambda: cancel_ev.is_set() or stop()
+            def effective_stop() -> bool:
+                return cancel_ev.is_set() or stop()
             if effective_stop():
                 return {"items": [], "source_counts": {}, "sources": []}
             sources = hub_ref.list_sources()
@@ -803,7 +836,11 @@ class EbookDiscoverSection(QWidget):
 
         worker = FnWorker(_job, parent=None, abandon=True)
         self._active_worker = worker
-        worker.done.connect(
+        self._live_workers.add(worker)
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, rk=req_key, w=worker: self._on_search_done(rk, w, res, err),
             Qt.QueuedConnection,
         )
@@ -818,9 +855,11 @@ class EbookDiscoverSection(QWidget):
         self._active_cancel_event = None
         if cancel_ev is not None:
             cancel_ev.set()
+            self._live_cancel_events.discard(cancel_ev)
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:
+            self._live_workers.discard(worker)
             worker.cancel()
             disconnect_all(worker.done)
             release(worker)
@@ -1150,12 +1189,18 @@ class EbookDiscoverSection(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if worker is not None:
+            self._live_workers.discard(worker)
+            disconnect_all(worker.done)
             if self._active_worker is worker:
                 self._active_worker = None
+                if self._active_cancel_event is not None:
+                    self._live_cancel_events.discard(self._active_cancel_event)
                 self._active_cancel_event = None
-            release(worker)
-        if self._shut or not is_qt_valid(self):
+        if self._shut:
             return
         validated = self._validate_callback_key(req_key, expected_mode="category", worker=worker)
         if validated is None:
@@ -1224,12 +1269,18 @@ class EbookDiscoverSection(QWidget):
         result: Any,
         error: Any,
     ) -> None:
+        release(worker)
+        if not is_qt_valid(self):
+            return
         if worker is not None:
+            self._live_workers.discard(worker)
+            disconnect_all(worker.done)
             if self._active_worker is worker:
                 self._active_worker = None
+                if self._active_cancel_event is not None:
+                    self._live_cancel_events.discard(self._active_cancel_event)
                 self._active_cancel_event = None
-            release(worker)
-        if self._shut or not is_qt_valid(self):
+        if self._shut:
             return
         validated = self._validate_callback_key(req_key, expected_mode="search", worker=worker)
         if validated is None:
@@ -1303,8 +1354,31 @@ class EbookDiscoverSection(QWidget):
 
     # ------------------------------------------------------------------ Source matrix & filters
 
+    def _init_default_source_pill(self) -> None:
+        """Build only the default '全部书源' pill on initial cold-switch frame."""
+        btn = QPushButton("全部书源", self._src_pills_host)
+        btn.setObjectName("ebookSrcPill_all")
+        btn.setProperty("pill", True)
+        btn.setCheckable(True)
+        btn.setChecked(True)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setMinimumHeight(26)
+        btn.setToolTip("显示全部书源结果")
+        btn.clicked.connect(lambda _c=False: self._on_source_pill_clicked(""))
+        self._src_pill_pool[""] = btn
+        self._src_flow.addWidget(btn)
+        self.source_buttons[""] = btn
+
+    def _deferred_init_sources(self) -> None:
+        """Asynchronously populate all source pills after the cold-switch frame completes."""
+        if self._shut or not is_qt_valid(self) or not self._sources_init_pending:
+            return
+        self._sources_init_pending = False
+        self.refresh_sources()
+
     def refresh_sources(self, *, sources_snapshot: list[dict[str, Any]] | None = None) -> None:
         """Rebuild the Live Source Matrix Strip from ``hub.list_sources()`` and hit counts."""
+        self._sources_init_pending = False
         if sources_snapshot is None:
             try:
                 sources = [dict(s) for s in (self.hub.list_sources() or ()) if isinstance(s, dict)]

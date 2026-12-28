@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable
 import weakref
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, SIGNAL, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -1128,19 +1128,22 @@ class AsyncCoverPool(QObject):
 
             worker = FnWorker(_job, parent=None, abandon=True)
             self._inflight[key] = worker
-            worker.done.connect(
+            QObject.connect(
+                worker,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
                 lambda res, err, k=key, w=worker: self._on_worker_done(k, w, res, err),
                 Qt.QueuedConnection,
             )
             worker.start()
 
     def _on_worker_done(self, key: str, worker: FnWorker, result: Any, error: Any) -> None:
-        if self._inflight.get(key) is worker:
-            self._inflight.pop(key, None)
-        disconnect_all(worker.done)
         release(worker)
+        disconnect_all(worker.done)
         if not shiboken6.isValid(self):
             return
+        if self._inflight.get(key) is worker:
+            self._inflight.pop(key, None)
         payload = self._pending_payloads.pop(key, None)
         refs = self._subscribers.pop(key, [])
 

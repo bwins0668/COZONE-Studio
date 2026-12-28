@@ -18,6 +18,7 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 import hashlib
 import html
+import importlib
 import inspect
 import ipaddress
 import json
@@ -35,11 +36,6 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 from . import durable, settings
 from .aggregation_http import fetch_document
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
-from .book_providers import (
-    ArchiveBooksProvider,
-    GutenbergProvider,
-    StandardEbooksProvider,
-)
 from .ebook_ast import (
     BookMetadata,
     CATEGORY_LABELS,
@@ -47,13 +43,40 @@ from .ebook_ast import (
     normalize_category_key,
 )
 from .media_transport import MediaCancelled
-from .open_books_ext import ArxivBooksProvider, DoabBooksProvider
-from .opds_provider import OpdsProvider
-from .wikisource_provider import WikisourceProvider
 
 if TYPE_CHECKING:
     from .ebook_store import EbookStore
     from .ebook_stream_reader import EbookStreamSession
+    from .opds_provider import OpdsProvider
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "ArchiveBooksProvider": (".book_providers", "ArchiveBooksProvider"),
+    "GutenbergProvider": (".book_providers", "GutenbergProvider"),
+    "StandardEbooksProvider": (".book_providers", "StandardEbooksProvider"),
+    "ArxivBooksProvider": (".open_books_ext", "ArxivBooksProvider"),
+    "DoabBooksProvider": (".open_books_ext", "DoabBooksProvider"),
+    "OpdsProvider": (".opds_provider", "OpdsProvider"),
+    "WikisourceProvider": (".wikisource_provider", "WikisourceProvider"),
+}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    return getattr(mod, attr_name) if attr_name else mod
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 _log = logging.getLogger("cozone.ebook_hub")
 _DEFAULT_FETCH_DOCUMENT = fetch_document
@@ -3262,32 +3285,38 @@ class EbookHubService:
             gutenberg_fetch = _gutenberg_runtime_fetch
         providers: dict[str, object] = {}
         try:
-            providers["wikisource_zh"] = WikisourceProvider(
+            wikisource_cls = _resolve_lazy_export("WikisourceProvider")
+            standard_cls = _resolve_lazy_export("StandardEbooksProvider")
+            gutenberg_cls = _resolve_lazy_export("GutenbergProvider")
+            archive_cls = _resolve_lazy_export("ArchiveBooksProvider")
+            doab_cls = _resolve_lazy_export("DoabBooksProvider")
+            arxiv_cls = _resolve_lazy_export("ArxivBooksProvider")
+            providers["wikisource_zh"] = wikisource_cls(
                 fetch=net_fetch,
                 provider_id="wikisource_zh",
                 name="维基文库 · 中文",
                 language="zh",
             )
-            providers["wikisource_en"] = WikisourceProvider(
+            providers["wikisource_en"] = wikisource_cls(
                 fetch=net_fetch,
                 provider_id="wikisource_en",
                 name="Wikisource · English",
                 language="en",
             )
-            providers["standard_ebooks"] = StandardEbooksProvider(
+            providers["standard_ebooks"] = standard_cls(
                 fetch=net_fetch,
                 retry_transient=live_mode,
             )
-            providers["gutenberg"] = GutenbergProvider(
+            providers["gutenberg"] = gutenberg_cls(
                 fetch=gutenberg_fetch,
                 allow_fallback=live_mode,
             )
-            providers["archive_books"] = ArchiveBooksProvider(
+            providers["archive_books"] = archive_cls(
                 fetch=net_fetch,
                 retry_transient=live_mode,
             )
-            providers["doab_books"] = DoabBooksProvider(fetch=net_fetch)
-            providers["arxiv_books"] = ArxivBooksProvider(fetch=net_fetch)
+            providers["doab_books"] = doab_cls(fetch=net_fetch)
+            providers["arxiv_books"] = arxiv_cls(fetch=net_fetch)
             providers["openlibrary"] = _OpenLibraryCatalogProvider(fetch=pfetch)
             providers["openstax_books"] = _OpenStaxCatalogProvider(fetch=pfetch)
             providers["ctext_classics"] = _CtextClassicsProvider(fetch=pfetch)
@@ -3327,7 +3356,8 @@ class EbookHubService:
                     sid = str(row.get("id") or "").strip().lower()
                     if not sid:
                         continue
-                    prov = OpdsProvider(
+                    opds_cls = _resolve_lazy_export("OpdsProvider")
+                    prov = opds_cls(
                         fetch=self._provider_fetch if self._provider_fetch is not None else _runtime_fetch_document,
                         feed_url=str(cfg.get("feed_url") or ""),
                         name=str(row.get("name") or "OPDS"),
