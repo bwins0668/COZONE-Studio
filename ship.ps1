@@ -88,16 +88,33 @@ if ($PublishRelease) {
     $ghCmd = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $ghCmd) { throw 'GitHub CLI (gh) is required when -PublishRelease is specified' }
     $tagName = "v$Version"
-    & $ghCmd.Source release view $tagName --repo $Repo *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $prevEap = $ErrorActionPreference
+    $ok = $false
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $ghCmd.Source release view $tagName --repo $Repo *> $null
+        $ok = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($ok) {
         & $ghCmd.Source release upload $tagName $setupExe $sumsPath --repo $Repo --clobber
         if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tagName" }
     } else {
         & $ghCmd.Source release create $tagName $setupExe $sumsPath --repo $Repo --title $tagName --notes ''
         if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tagName" }
     }
-    $assetsJson = & $ghCmd.Source release view $tagName --repo $Repo --json assets
-    if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+    $prevEap = $ErrorActionPreference
+    $ok = $false
+    $assetsJson = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        $assetsJson = & $ghCmd.Source release view $tagName --repo $Repo --json assets 2>$null
+        $ok = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($ok -and $assetsJson) {
         $relObj = $assetsJson | ConvertFrom-Json
         foreach ($asset in @($relObj.assets)) {
             if ($asset.name -match '^COZONE-win64(?:-[A-Za-z0-9]+)?-v[0-9]+\.[0-9]+\.[0-9]+\.zip$') {

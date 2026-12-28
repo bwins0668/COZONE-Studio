@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
+import copy
 from dataclasses import replace
 from difflib import SequenceMatcher
 import hashlib
@@ -29,7 +30,7 @@ import threading
 import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 from . import durable, settings
 from .aggregation_http import fetch_document
@@ -135,6 +136,16 @@ _UNSAFE_SCRIPT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:java|Packages)\s*\.[A-Za-z_]", re.ASCII),
     re.compile(r"\b(?:eval|Function)\s*\(", re.ASCII),
 )
+
+_UNSAFE_SCRIPT_ANY_RE: re.Pattern[str] = re.compile(
+    r"@js\s*:|<\s*/?\s*js\s*>|\b(?:javascript|vbscript)\s*:|\b(?:java|Packages)\s*\.[A-Za-z_]|\b(?:eval|Function)\s*\(",
+    re.IGNORECASE | re.ASCII,
+)
+
+_BUILTIN_LEGADO_CACHE_MAX = 8
+_BUILTIN_LEGADO_CACHE_LOCK = threading.Lock()
+_BUILTIN_LEGADO_TEMPLATE_CACHE: OrderedDict[tuple, list[dict]] = OrderedDict()
+_FALLBACK_COVER_DEADLINE_S = 8.0
 
 _AUTH_HEADER_KEYS: frozenset[str] = frozenset({
     "cookie",
@@ -796,6 +807,8 @@ def _validate_public_url_syntax(raw_url: str) -> str:
 def _find_unsafe_script_reason(value: object, path: str = "root") -> str:
     """Recursively ensure zero @js:, <js>, eval(), javascript:, or Java bridge calls exist."""
     if isinstance(value, str):
+        if not _UNSAFE_SCRIPT_ANY_RE.search(value):
+            return ""
         for pat in _UNSAFE_SCRIPT_PATTERNS:
             if pat.search(value):
                 return f"字段 {path} 含有不安全的脚本指令 ({pat.pattern})"
@@ -3018,6 +3031,14 @@ class EbookHubService:
         self._bg_refresh_inflight: set[str] = set()
         self._public_providers: dict[str, object] = {}
         self._opds_providers: dict[str, tuple[dict, OpdsProvider]] = {}
+        self._closed: bool = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
 
     def _resolve_app_dir(self) -> Path:
         return Path(self._app_dir_fn())
@@ -3069,31 +3090,61 @@ class EbookHubService:
             b_sig = _file_sig(builtin_path)
             if b_sig != self._builtin_sig:
                 self._builtin_sig = b_sig
-                rows: list[dict] = []
-                seen_ids: set[str] = set()
-                seen_hosts: set[str] = set()
-                if b_sig is not None and b_sig[1] > 0:
-                    for raw_entry in self._load_json_list_safe(builtin_path):
-                        norm, _ = _normalize_legado_entry(raw_entry, builtin=True, strict=False)
-                        if norm is not None and norm["source_id"] not in seen_ids:
-                            seen_ids.add(norm["source_id"])
+                default_bpath = _default_builtin_sources_path()
+                is_default_bpath = (
+                    b_sig is None
+                    or self._explicit_builtin_path is None
+                    or os.path.normcase(os.path.abspath(os.fspath(builtin_path)))
+                    == os.path.normcase(os.path.abspath(os.fspath(default_bpath)))
+                )
+                b_cache_key = (
+                    (b_sig, bool(self._include_extended_legado))
+                    if is_default_bpath
+                    else (
+                        b_sig,
+                        bool(self._include_extended_legado),
+                        os.path.normcase(os.path.abspath(os.fspath(builtin_path))),
+                    )
+                )
+                cached_builtin: list[dict] | None = None
+                with _BUILTIN_LEGADO_CACHE_LOCK:
+                    hit = _BUILTIN_LEGADO_TEMPLATE_CACHE.get(b_cache_key)
+                    if hit is not None:
+                        _BUILTIN_LEGADO_TEMPLATE_CACHE.move_to_end(b_cache_key)
+                        cached_builtin = copy.deepcopy(hit)
+                if cached_builtin is not None:
+                    self._builtin_legado = cached_builtin
+                else:
+                    rows: list[dict] = []
+                    seen_ids: set[str] = set()
+                    seen_hosts: set[str] = set()
+                    if b_sig is not None and b_sig[1] > 0:
+                        for raw_entry in self._load_json_list_safe(builtin_path):
+                            norm, _ = _normalize_legado_entry(raw_entry, builtin=True, strict=False)
+                            if norm is not None and norm["source_id"] not in seen_ids:
+                                seen_ids.add(norm["source_id"])
+                                h = (urlsplit(norm["bookSourceUrl"]).hostname or "").lower().removeprefix("www.")
+                                if h:
+                                    seen_hosts.add(h)
+                                rows.append(norm)
+                    if self._include_extended_legado:
+                        for ext_entry in _EXTENDED_BUILTIN_LEGADO_SOURCES:
+                            norm, _ = _normalize_legado_entry(ext_entry, builtin=True, strict=True)
+                            if norm is None or norm["source_id"] in seen_ids:
+                                continue
                             h = (urlsplit(norm["bookSourceUrl"]).hostname or "").lower().removeprefix("www.")
+                            if h and h in seen_hosts:
+                                continue
+                            seen_ids.add(norm["source_id"])
                             if h:
                                 seen_hosts.add(h)
                             rows.append(norm)
-                if self._include_extended_legado:
-                    for ext_entry in _EXTENDED_BUILTIN_LEGADO_SOURCES:
-                        norm, _ = _normalize_legado_entry(ext_entry, builtin=True, strict=True)
-                        if norm is None or norm["source_id"] in seen_ids:
-                            continue
-                        h = (urlsplit(norm["bookSourceUrl"]).hostname or "").lower().removeprefix("www.")
-                        if h and h in seen_hosts:
-                            continue
-                        seen_ids.add(norm["source_id"])
-                        if h:
-                            seen_hosts.add(h)
-                        rows.append(norm)
-                self._builtin_legado = rows
+                    with _BUILTIN_LEGADO_CACHE_LOCK:
+                        _BUILTIN_LEGADO_TEMPLATE_CACHE[b_cache_key] = copy.deepcopy(rows)
+                        _BUILTIN_LEGADO_TEMPLATE_CACHE.move_to_end(b_cache_key)
+                        while len(_BUILTIN_LEGADO_TEMPLATE_CACHE) > _BUILTIN_LEGADO_CACHE_MAX:
+                            _BUILTIN_LEGADO_TEMPLATE_CACHE.popitem(last=False)
+                    self._builtin_legado = rows
 
             # 2. User-imported custom Legado sources
             custom_path = self._custom_sources_path(app_dir)
@@ -4337,7 +4388,10 @@ class EbookHubService:
             ordered_results: dict[int, list[dict]] = {}
             source_counts: dict[str, int] = {cfg["source_id"]: 0 for _, cfg, _, _ in legado_tasks}
             wave_cancel_ev = threading.Event()
-            effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+            def effective_cancel() -> bool:
+                return wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
             started_at: dict[str, float] = {}
             started_lock = threading.Lock()
             finished_sids: set[str] = set()
@@ -4556,7 +4610,9 @@ class EbookHubService:
         workers = min(8, len(queries))
         results_by_idx: dict[int, list[dict]] = {}
         wave_cancel_ev = threading.Event()
-        effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+        def effective_cancel() -> bool:
+            return wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
         def _run_pub(idx: int, sid: str, kw: str) -> tuple[int, list[dict]]:
             if effective_cancel():
@@ -4874,7 +4930,10 @@ class EbookHubService:
         total_tasks = len(wave_a_tasks) + len(wave_b_tasks)
 
         wave_cancel_ev = threading.Event()
-        effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+        def effective_cancel() -> bool:
+            return wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
         started_at: dict[str, float] = {}
         recorded_sids: set[str] = set()
         started_lock = threading.Lock()
@@ -5337,7 +5396,9 @@ class EbookHubService:
 
         if all_tasks and not _is_cancelled(cancel_fn):
             wave_cancel_ev = threading.Event()
-            eff_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+            def eff_cancel() -> bool:
+                return wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
             def _search_alt_task(kind: str, payload: Any, sid: str, wave_tag: str) -> None:
                 if eff_cancel():
@@ -5510,7 +5571,9 @@ class EbookHubService:
                 toc_budget_s = 2.6 if self._is_live_mode() else 8.0
                 toc_deadline = _mono() + toc_budget_s
                 toc_cancel_ev = threading.Event()
-                toc_cancel_fn = lambda: toc_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                def toc_cancel_fn() -> bool:
+                    return toc_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
                 def _resolve_one_toc(cand: dict[str, Any]) -> None:
                     sid = str(cand.get("source_id") or "")
@@ -5784,7 +5847,9 @@ class EbookHubService:
                     rescue_budget_s = 2.8 if is_live else 8.0
                     rescue_deadline = _mono() + rescue_budget_s
                     rescue_cancel_ev = threading.Event()
-                    rescue_cancel_fn = lambda: rescue_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                    def rescue_cancel_fn() -> bool:
+                        return rescue_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
                     def _rescue_one(cfg: dict):
                         sid = cfg["source_id"]
@@ -6006,7 +6071,9 @@ class EbookHubService:
                     pre_budget_s = 2.4 if is_live else 8.0
                     pre_deadline = _mono() + pre_budget_s
                     pre_cancel_ev = threading.Event()
-                    pre_cancel_fn = lambda: pre_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                    def pre_cancel_fn() -> bool:
+                        return pre_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
                     def _load_prematched(entry: tuple[str, str, dict, dict]):
                         sid, b_url, cfg, cand = entry
@@ -6131,7 +6198,9 @@ class EbookHubService:
                         alt_budget_s = 2.5 if is_live else 8.0
                         alt_deadline = _mono() + alt_budget_s
                         alt_cancel_ev = threading.Event()
-                        alt_cancel_fn = lambda: alt_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+
+                        def alt_cancel_fn() -> bool:
+                            return alt_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
                         def _discover_one(cfg: dict):
                             sid = cfg["source_id"]
@@ -6246,7 +6315,37 @@ class EbookHubService:
                     cached_alt_engines = backups
                 return list(backups)
 
+        session_ref: list[Any] = []
+
+        def _cover_aborted() -> bool:
+            if _is_cancelled(cancel_fn):
+                return True
+            if bool(getattr(self, "closed", False)) or bool(getattr(self, "_closed", False)):
+                return True
+            hub_ev = getattr(self, "_shutdown_event", None) or getattr(self, "_stop_event", None)
+            if hub_ev is not None and callable(getattr(hub_ev, "is_set", None)) and hub_ev.is_set():
+                return True
+            if session_ref:
+                sess_obj = session_ref[0]
+                if bool(getattr(sess_obj, "closed", False)) or bool(getattr(sess_obj, "_closed", False)):
+                    return True
+                sess_ev = getattr(sess_obj, "_stop_event", None)
+                if sess_ev is not None and callable(getattr(sess_ev, "is_set", None)) and sess_ev.is_set():
+                    return True
+            if store is not None and (
+                bool(getattr(store, "closed", False)) or bool(getattr(store, "_closed", False))
+            ):
+                return True
+            return False
+
         def _fallback_cover_finder(title_arg: object = "", primary_author: str = "") -> bytes:
+            if _cover_aborted():
+                return b""
+            cover_deadline = _mono() + _FALLBACK_COVER_DEADLINE_S
+
+            def _finder_cancelled() -> bool:
+                return _cover_aborted() or (_mono() >= cover_deadline)
+
             if isinstance(title_arg, BookMetadata):
                 t_val = title_arg.title
                 a_val = title_arg.primary_author
@@ -6256,25 +6355,43 @@ class EbookHubService:
 
             # 1) Check pre-matched alternative Legado hits for valid cover bytes
             for cand in candidates:
+                if _finder_cancelled():
+                    return b""
+                rem_s = cover_deadline - _mono()
+                if rem_s <= 0.05:
+                    return b""
                 cu = str(cand.get("cover_url") or "").strip()
                 sid = str(cand.get("source_id") or "").strip()
                 if not cu or cu == primary_meta.cover_url:
                     continue
                 cfg = legado_by_id.get(sid) or active_cfg
-                eng = self._make_legado_engine(cfg) if cfg else primary_engine
+                if cfg and is_live:
+                    eng = self._make_interactive_legado_engine(
+                        cfg,
+                        cancel_fn=_finder_cancelled,
+                        deadline_mono=cover_deadline,
+                        connect_timeout=min(1.5, max(0.25, rem_s)),
+                        read_timeout=min(5.0, max(0.3, rem_s)),
+                    )
+                else:
+                    eng = self._make_legado_engine(cfg) if cfg else primary_engine
                 try:
-                    raw = eng.fetch_cover_bytes(
+                    raw = _call_with_supported_kwargs(
+                        eng.fetch_cover_bytes,
                         cu,
                         referer=str(cfg.get("bookSourceUrl") or ""),
-                        timeout=5.0,
+                        cancel=_finder_cancelled,
+                        timeout=min(5.0, max(0.2, rem_s)),
                     )
                     if raw and len(raw) >= 600:
                         return raw
                 except Exception:
+                    if _finder_cancelled():
+                        return b""
                     continue
 
             # 2) On-demand sibling Legado cover lookup by (title, primary_author)
-            if t_val:
+            if t_val and not _finder_cancelled():
                 target_k = _dedup_book_key(t_val, a_val)
                 cover_q = _fold_tc_to_sc(t_val) or t_val
                 with self._lock:
@@ -6292,20 +6409,49 @@ class EbookHubService:
                     )
                 cover_cfgs = [c for c in cover_cfgs if not self.is_source_in_cooldown(c["source_id"])][:3]
                 for cfg in cover_cfgs:
-                    eng = self._make_legado_engine(cfg)
+                    if _finder_cancelled():
+                        return b""
+                    rem_s = cover_deadline - _mono()
+                    if rem_s <= 0.05:
+                        return b""
+                    if is_live:
+                        eng = self._make_interactive_legado_engine(
+                            cfg,
+                            cancel_fn=_finder_cancelled,
+                            deadline_mono=cover_deadline,
+                            connect_timeout=min(1.5, max(0.25, rem_s)),
+                            read_timeout=min(4.5, max(0.3, rem_s)),
+                        )
+                    else:
+                        eng = self._make_legado_engine(cfg)
                     try:
-                        hits = eng.search(cover_q, page=1, timeout=4.5)
+                        hits = _call_with_supported_kwargs(
+                            eng.search,
+                            cover_q,
+                            page=1,
+                            cancel=_finder_cancelled,
+                            timeout=min(4.5, max(0.2, rem_s)),
+                        )
                         for h in hits or ():
+                            if _finder_cancelled():
+                                return b""
+                            rem_h = cover_deadline - _mono()
+                            if rem_h <= 0.05:
+                                return b""
                             hk = _dedup_book_key(h.title, h.author)
                             if hk[0] == target_k[0] and h.cover_url:
-                                raw = eng.fetch_cover_bytes(
+                                raw = _call_with_supported_kwargs(
+                                    eng.fetch_cover_bytes,
                                     h.cover_url,
                                     referer=str(cfg.get("bookSourceUrl") or ""),
-                                    timeout=5.0,
+                                    cancel=_finder_cancelled,
+                                    timeout=min(5.0, max(0.2, rem_h)),
                                 )
                                 if raw and len(raw) >= 600:
                                     return raw
                     except Exception:
+                        if _finder_cancelled():
+                            return b""
                         continue
             return b""
 
@@ -6318,11 +6464,14 @@ class EbookHubService:
             alternative_engines_fn=_alternative_engines_fn,
             fallback_cover_finder=_fallback_cover_finder,
         )
+        session_ref.append(session)
         ensure_fn = getattr(session, "ensure_registered", None)
         if callable(ensure_fn):
             ensure_fn()
 
         def _run_cover_enrich() -> None:
+            if _cover_aborted():
+                return
             try:
                 from .ebook_stream_reader import resolve_and_cache_cover
 
@@ -6333,6 +6482,7 @@ class EbookHubService:
                     store=store,
                     proxy=self._proxy,
                     fetch_fn=self._fetch_fn,
+                    cancel=_cover_aborted,
                     timeout=4.5,
                 )
             except Exception as exc:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit  # noqa: F401
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -1224,7 +1224,7 @@ class IntentPopover(QFrame):
                 netdisk_cands = [c for c in cands if c.platform in ALL_NETDISK_SET]
                 if len(netdisk_cands) == 1:
                     self.pwd_edit.setPlaceholderText("提取码（若有）")
-                    from ...engines.netdisk import pwd_from_query
+                    from ...core.netdisk_pwd import pwd_from_query
                     found_pwd = pwd_from_query(netdisk_cands[0].raw_url) or pwd_from_query(self._raw) or text_pwd(self._raw)
                     if found_pwd:
                         self.pwd_edit.setText(found_pwd)

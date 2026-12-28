@@ -26,6 +26,7 @@ import shiboken6
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QMouseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -46,7 +47,7 @@ from ...core import music_downloader as MD
 from ...core.free_music_hub import FreeMusicTrack
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core.settings import app_dir as _cozone_app_dir
-from .theme import mono_font, studio_theme
+from .theme import build_music_downloader_qss, mono_font, studio_theme
 from .widgets import _bind_theme_changed
 
 _PREFS_FILENAME = "music_downloader_prefs.json"
@@ -1530,9 +1531,12 @@ class MusicHubPage(QWidget):
     def _apply_theme(self) -> None:
         if self._closed or not shiboken6.isValid(self):
             return
+        qapp = QApplication.instance()
+        has_global_qss = bool(
+            isinstance(qapp, QApplication) and "QMainWindow#ogStudio" in qapp.styleSheet()
+        )
         theme_sig = (
-            0,
-            round(float(self.devicePixelRatioF() or 1.0), 2),
+            has_global_qss,
             (
                 studio_theme.name,
                 studio_theme.accent_key,
@@ -1544,267 +1548,13 @@ class MusicHubPage(QWidget):
         if theme_sig == self._applied_theme_sig:
             return
         self._applied_theme_sig = theme_sig
-        t = studio_theme.token
-        bg = t("bg")
-        surface = t("card")
-        surface2 = t("card2")
-        inp = t("input")
-        border = t("border")
-        border_strong = t("border_strong")
-        track_bg = t("track")
-        text = t("text")
-        text2 = t("text")
-        muted = t("muted")
-        accent = t("accent")
-        accent_hover = t("accent_hover")
-        accent_text = t("accent_fg")
-        accent_tint = t("accent_bg")
-        ok = t("ok")
-        ok_bg = t("ok_bg")
-        warn = t("warn")
-        danger = t("err")
-        err_bg = t("err_bg")
-
-        qss = (
-            f"""
-            QWidget#musicDownloaderPage {{
-                background: {bg};
-                color: {text};
-            }}
-            QFrame#musicDlSearchCard, QFrame#musicDlQueueDock,
-            QFrame#musicDlEmptyPanel, QFrame#musicDlBatchToolbar {{
-                background: {surface};
-                border: 1px solid {border};
-                border-radius: 12px;
-            }}
-            QFrame#musicDlHistoryPanel {{
-                background: transparent;
-                border: none;
-            }}
-            QLabel#musicDlPageTitle, QLabel#musicDlEmptyTitle,
-            QLabel#musicDlRowTitle, QLabel#musicDlHistoryTitle {{
-                color: {text};
-                background: transparent;
-            }}
-            QLabel#musicDlPageSub, QLabel#musicDlStatusLbl, QLabel#musicDlEmptyHint,
-            QLabel#musicDlChipHdr, QLabel#musicDlRowSub, QLabel#musicDlRowIdx,
-            QLabel#musicDlRowDur, QLabel#musicDlPrefLbl, QLabel#musicDlBatchSummary,
-            QLabel#musicDlHistoryDetail, QLabel#musicDlHistoryEmpty, QLabel#musicDlHistoryCap {{
-                color: {muted};
-                background: transparent;
-            }}
-            QLineEdit#musicDlSearchEdit {{
-                background: {inp};
-                color: {text};
-                border: 1px solid {border_strong};
-                border-radius: 9px;
-                padding: 4px 12px;
-                selection-background-color: {accent};
-                selection-color: {accent_text};
-            }}
-            QLineEdit#musicDlSearchEdit:focus {{
-                border: 1px solid {accent};
-            }}
-            QComboBox#musicDlQualityCombo, QComboBox#musicDlRowQuality,
-            QComboBox#musicDlTemplateCombo {{
-                background: {surface2};
-                color: {text};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 3px 10px;
-            }}
-            QComboBox#musicDlQualityCombo:hover, QComboBox#musicDlRowQuality:hover,
-            QComboBox#musicDlTemplateCombo:hover {{
-                border-color: {accent};
-            }}
-            QComboBox#musicDlQualityCombo QAbstractItemView,
-            QComboBox#musicDlRowQuality QAbstractItemView,
-            QComboBox#musicDlTemplateCombo QAbstractItemView {{
-                background: {surface};
-                color: {text};
-                border: 1px solid {border_strong};
-                selection-background-color: {accent_tint};
-                selection-color: {accent};
-            }}
-            QPushButton#musicDlSearchBtn, QPushButton#musicDlBatchBtn {{
-                background: {accent};
-                color: {accent_text};
-                border: none;
-                border-radius: 8px;
-                padding: 4px 12px;
-                font-weight: 600;
-            }}
-            QPushButton#musicDlSearchBtn:hover, QPushButton#musicDlBatchBtn:hover {{
-                background: {accent_hover};
-            }}
-            QPushButton#musicDlSourcesBtn, QPushButton#musicDlDirBtn, QPushButton#musicDlOpenDirBtn,
-            QPushButton#musicDlUtilBtn, QPushButton#musicDlQuickChip, QPushButton#musicDlQueueActionBtn,
-            QPushButton#musicDlHistoryToggleBtn, QPushButton#musicDlQueueToggleBtn {{
-                background: {surface2};
-                color: {text2};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 4px 10px;
-            }}
-            QPushButton#musicDlSourcesBtn:hover, QPushButton#musicDlDirBtn:hover,
-            QPushButton#musicDlOpenDirBtn:hover, QPushButton#musicDlUtilBtn:hover,
-            QPushButton#musicDlQuickChip:hover, QPushButton#musicDlQueueActionBtn:hover,
-            QPushButton#musicDlHistoryToggleBtn:hover, QPushButton#musicDlQueueToggleBtn:hover {{
-                border-color: {accent};
-                color: {text};
-            }}
-            QPushButton#musicDlHistoryToggleBtn:checked, QPushButton#musicDlQueueToggleBtn:checked {{
-                background: {accent_tint};
-                color: {accent};
-                border-color: {accent};
-                font-weight: 600;
-            }}
-            QPushButton#musicDlFilterPill {{
-                background: {surface2};
-                color: {text2};
-                border: 1px solid {border_strong};
-                border-radius: 13px;
-                padding: 2px 10px;
-            }}
-            QPushButton#musicDlFilterPill:checked {{
-                background: {accent_tint};
-                color: {accent};
-                border-color: {accent};
-                font-weight: 600;
-            }}
-            QCheckBox#musicDlArtistDirChk, QCheckBox#musicDlLrcSidecarChk,
-            QCheckBox#musicDlEmbedLyricsChk {{
-                color: {text2};
-                spacing: 6px;
-            }}
-            QScrollArea#musicDlResultsScroll, QWidget#musicDlResultsContainer,
-            QScrollArea#musicDlHistoryScroll, QWidget#musicDlHistoryContainer {{
-                background: transparent;
-                border: none;
-            }}
-            QFrame#musicDlTrackRow {{
-                background: {surface};
-                border: 1px solid {border};
-                border-radius: 10px;
-            }}
-            QFrame#musicDlTrackRow:hover {{
-                border-color: {accent};
-                background: {surface2};
-            }}
-            QFrame#musicDlHistoryRow {{
-                background: {surface2};
-                border: 1px solid {border};
-                border-radius: 8px;
-            }}
-            QLabel#musicDlQualityBadge {{
-                background: {surface2};
-                color: {muted};
-                border: 1px solid {border_strong};
-                border-radius: 6px;
-                padding: 2px 7px;
-                font-weight: 600;
-            }}
-            QLabel#musicDlQualityBadge[lossless="true"] {{
-                background: {accent_tint};
-                color: {accent};
-                border: 1px solid {accent};
-            }}
-            QLabel#musicDlHistoryBadge {{
-                background: {accent_tint};
-                color: {accent};
-                border-radius: 6px;
-                padding: 2px 7px;
-                font-weight: 600;
-            }}
-            QLabel#musicDlHistoryBadge[tone="ok"] {{
-                background: {ok_bg};
-                color: {ok};
-            }}
-            QLabel#musicDlHistoryBadge[tone="danger"] {{
-                background: {err_bg};
-                color: {danger};
-            }}
-            QLabel#musicDlRowStateLbl[tone="accent"] {{
-                color: {accent};
-                background: transparent;
-            }}
-            QLabel#musicDlRowStateLbl[tone="ok"] {{
-                color: {ok};
-                background: transparent;
-            }}
-            QLabel#musicDlRowStateLbl[tone="warn"] {{
-                color: {warn};
-                background: transparent;
-            }}
-            QLabel#musicDlRowStateLbl[tone="danger"] {{
-                color: {danger};
-                background: transparent;
-            }}
-            QLabel#musicDlRowStateLbl[tone="muted"] {{
-                color: {muted};
-                background: transparent;
-            }}
-            QPushButton#musicDlRowBtn, QPushButton#musicDlHistoryRowBtn {{
-                background: {accent_tint};
-                color: {accent};
-                border: 1px solid {accent};
-                border-radius: 8px;
-                padding: 3px 10px;
-                font-weight: 600;
-            }}
-            QPushButton#musicDlRowBtn:hover, QPushButton#musicDlHistoryRowBtn:hover {{
-                background: {accent};
-                color: {accent_text};
-            }}
-            QPushButton#musicDlRowBtn[tone="done"], QPushButton#musicDlHistoryRowBtn[tone="done"] {{
-                background: {ok_bg};
-                color: {ok};
-                border: 1px solid {ok};
-            }}
-            QPushButton#musicDlRowBtn[tone="done"]:hover, QPushButton#musicDlHistoryRowBtn[tone="done"]:hover {{
-                background: {ok};
-                color: {accent_text};
-            }}
-            QPushButton#musicDlRowBtn[tone="cancel"], QPushButton#musicDlQueueCancelBtn {{
-                background: {err_bg};
-                color: {danger};
-                border: 1px solid {danger};
-                border-radius: 8px;
-                padding: 3px 10px;
-                font-weight: 600;
-            }}
-            QPushButton#musicDlRowBtn[tone="cancel"]:hover, QPushButton#musicDlQueueCancelBtn:hover {{
-                background: {danger};
-                color: {accent_text};
-            }}
-            QPushButton#musicDlRowBtn[tone="retry"], QPushButton#musicDlHistoryRowBtn[tone="retry"] {{
-                background: {surface2};
-                color: {warn};
-                border: 1px solid {warn};
-            }}
-            QPushButton#musicDlRowBtn[tone="retry"]:hover, QPushButton#musicDlHistoryRowBtn[tone="retry"]:hover {{
-                background: {warn};
-                color: {accent_text};
-            }}
-            QProgressBar#musicDlRowProgress, QProgressBar#musicDlQueueProgress {{
-                background: {track_bg};
-                border: 1px solid {border_strong};
-                border-radius: 3px;
-            }}
-            QProgressBar#musicDlRowProgress::chunk, QProgressBar#musicDlQueueProgress::chunk {{
-                background: {accent};
-                border-radius: 3px;
-            }}
-            QLabel#musicDlQueueTitle {{
-                color: {text};
-                font-weight: 600;
-                background: transparent;
-            }}
-            QLabel#musicDlQueueSpeed {{
-                color: {accent};
-                background: transparent;
-            }}
-            """
+        if has_global_qss:
+            if self.styleSheet():
+                self.setStyleSheet("")
+            return
+        qss = build_music_downloader_qss(
+            studio_theme.name,
+            accent_key=studio_theme.accent_key,
         )
         if self.styleSheet() != qss:
             self.setStyleSheet(qss)

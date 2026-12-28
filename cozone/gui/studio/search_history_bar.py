@@ -26,6 +26,7 @@ from .qt_utils import (
 )
 from .theme import studio_theme
 from .widgets import _bind_theme_changed
+from .widgets_dialogs import exec_and_cleanup_menu
 
 
 def _to_qcolor(col: QColor | str) -> QColor:
@@ -271,7 +272,7 @@ class SearchHistoryBar(QWidget):
         menu.addAction("删除此条记录").triggered.connect(lambda _c=False, q=query: self.query_removed.emit(q))
         menu.addSeparator()
         menu.addAction("清空搜索历史").triggered.connect(lambda _c=False: self.clear_requested.emit())
-        menu.exec(chip.mapToGlobal(pos))
+        exec_and_cleanup_menu(menu, chip.mapToGlobal(pos))
 
     def _rebuild(self) -> None:
         if not _qt_valid(self):

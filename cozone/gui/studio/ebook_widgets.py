@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any, Callable
 import weakref
 
@@ -900,6 +901,8 @@ class AsyncCoverPool(QObject):
     """Shared bounded async cover loader fetching & caching covers via resolve_and_cache_cover."""
 
     cover_loaded = Signal(str, str)
+    _MAX_FAILED_KEYS: int = 512
+    _FAILED_KEY_TTL_SEC: float = 60.0
 
     def __init__(
         self,
@@ -907,13 +910,17 @@ class AsyncCoverPool(QObject):
         *,
         max_workers: int = 4,
         max_cache_entries: int = 160,
+        max_failed_keys: int = _MAX_FAILED_KEYS,
+        failed_ttl_sec: float = _FAILED_KEY_TTL_SEC,
     ) -> None:
         super().__init__(parent)
         self._max_workers = max(1, int(max_workers))
         self._max_cache_entries = max(16, int(max_cache_entries))
+        self._max_failed_keys = max(1, int(max_failed_keys))
+        self._failed_ttl_sec = max(0.0, float(failed_ttl_sec))
         self._pixmap_cache: OrderedDict[str, QPixmap] = OrderedDict()
         self._path_cache: dict[str, str] = {}
-        self._failed_keys: set[str] = set()
+        self._failed_keys: OrderedDict[str, float] = OrderedDict()
         self._subscribers: dict[str, list[weakref.ReferenceType[EbookCoverWidget]]] = {}
         self._pending_payloads: dict[str, tuple[BookMetadata, str, Any, Any, str]] = {}
         self._queue: deque[str] = deque()
@@ -954,6 +961,24 @@ class AsyncCoverPool(QObject):
         while len(self._pixmap_cache) > self._max_cache_entries:
             old_k, _ = self._pixmap_cache.popitem(last=False)
             self._path_cache.pop(old_k, None)
+
+    def _is_failed_key_active(self, key: str) -> bool:
+        failed_at = self._failed_keys.get(key)
+        if failed_at is None:
+            return False
+        if (time.monotonic() - float(failed_at)) >= self._failed_ttl_sec:
+            self._failed_keys.pop(key, None)
+            return False
+        return True
+
+    def _record_failed_key(self, key: str) -> None:
+        if not key or self._shut:
+            return
+        self._failed_keys[key] = time.monotonic()
+        self._failed_keys.move_to_end(key)
+        max_failed = max(1, int(self._max_failed_keys))
+        while len(self._failed_keys) > max_failed:
+            self._failed_keys.popitem(last=False)
 
     def get_cached_pixmap(self, key: str) -> QPixmap | None:
         pix = self._pixmap_cache.get(key)
@@ -1008,7 +1033,7 @@ class AsyncCoverPool(QObject):
             widget.clear_cover()
 
         has_remote_or_bytes = bool(norm.get("cover_url") or cover_bytes or fallback_cover_finder is not None)
-        if self._shut or not has_remote_or_bytes or key in self._failed_keys:
+        if self._shut or not has_remote_or_bytes or self._is_failed_key_active(key):
             return key
 
         # Subscribe widget via weakref, pruning any deleted C++ wrappers
@@ -1123,6 +1148,7 @@ class AsyncCoverPool(QObject):
             path_str, img = result
             pix = QPixmap.fromImage(img) if isinstance(img, QImage) else QPixmap()
             if not pix.isNull():
+                self._failed_keys.pop(key, None)
                 self._remember_pixmap(key, pix, path_str)
                 if payload is not None:
                     _meta, _ref, _finder, store, book_id = payload
@@ -1137,9 +1163,9 @@ class AsyncCoverPool(QObject):
                         w.set_cover_pixmap(pix)
                 self.cover_loaded.emit(key, path_str)
             else:
-                self._failed_keys.add(key)
-        elif error is not None or result is None:
-            self._failed_keys.add(key)
+                self._record_failed_key(key)
+        elif not self._shut and (error is not None or result is None):
+            self._record_failed_key(key)
 
         self._pump()
 
@@ -1159,6 +1185,7 @@ class AsyncCoverPool(QObject):
     def shutdown(self) -> None:
         self._shut = True
         self.cancel_all()
+        self._failed_keys.clear()
 
 
 _SHARED_COVER_POOL: AsyncCoverPool | None = None

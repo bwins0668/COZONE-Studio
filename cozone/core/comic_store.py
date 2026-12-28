@@ -1,6 +1,7 @@
 """Comic shelf, reading progress and downloaded chapters: ``comic_state.db`` (v0.93).  Pictures are never stored."""
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+import weakref
 
 from . import db_pool_tuning
 from . import settings as _settings
@@ -24,7 +26,59 @@ CREATE TABLE IF NOT EXISTS progress(source TEXT NOT NULL, id TEXT NOT NULL, chap
   rtl INTEGER NOT NULL, at REAL NOT NULL, PRIMARY KEY(source, id));
 CREATE TABLE IF NOT EXISTS downloads(chapter TEXT PRIMARY KEY, comic TEXT NOT NULL, title TEXT NOT NULL,
   pages INTEGER NOT NULL, root TEXT NOT NULL, at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_comic_downloads_comic_at ON downloads(comic, at);
 """
+
+_COMIC_STORES_LOCK = threading.Lock()
+_LIVE_COMIC_STORES: weakref.WeakSet[ComicStore] = weakref.WeakSet()
+
+
+def _norm_comic_path_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _close_all_comic_stores() -> None:
+    with _COMIC_STORES_LOCK:
+        stores = list(_LIVE_COMIC_STORES)
+    for st in stores:
+        try:
+            st.close()
+        except Exception:
+            pass
+
+
+def detach_live_comic_stores_for_path(db_path: Path | str | None = None) -> int:
+    """Detach live ``ComicStore`` instances matching ``db_path`` (or all if None) for hot DB replacement."""
+    target_key: str | None = None
+    target_dir_db_key: str | None = None
+    if db_path is not None:
+        p = Path(db_path)
+        target_key = _norm_comic_path_key(p)
+        if p.name.lower() != DB_NAME.lower():
+            target_dir_db_key = _norm_comic_path_key(p / DB_NAME)
+
+    with _COMIC_STORES_LOCK:
+        stores = list(_LIVE_COMIC_STORES)
+    detached = 0
+    for st in stores:
+        if target_key is not None:
+            st_db_key = st._db_key
+            st_dir_key = _norm_comic_path_key(st.path.parent)
+            if (
+                st_db_key != target_key
+                and st_dir_key != target_key
+                and (target_dir_db_key is None or st_db_key != target_dir_db_key)
+            ):
+                continue
+        try:
+            if st.detach_for_hot_replace():
+                detached += 1
+        except Exception:
+            pass
+    return detached
+
+
+atexit.register(_close_all_comic_stores)
 
 
 @dataclass(frozen=True)
@@ -91,7 +145,10 @@ class ComicStore:
     def __init__(self, base: Path | None = None):
         self._lock = threading.RLock()
         self.path = Path(base if base is not None else _settings.app_dir()) / DB_NAME
+        self._db_key = _norm_comic_path_key(self.path)
         self.problem = ""
+        with _COMIC_STORES_LOCK:
+            _LIVE_COMIC_STORES.add(self)
         try:
             with self._lock:
                 self._prepare()
@@ -127,6 +184,29 @@ class ComicStore:
                     db_pool_tuning.DEFAULT_SQLITE_COORDINATOR.unregister(c)
                 db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
 
+    def detach_for_hot_replace(self) -> bool:
+        """Wait for active operations, drain/truncate WAL sidecars, and prepare for hot DB replacement."""
+        with self._lock:
+            wal_path = Path(f"{self.path}-wal")
+            try:
+                has_db = self.path.is_file()
+                has_wal = wal_path.is_file()
+            except OSError:
+                return False
+            if not has_db and not has_wal:
+                return False
+            if has_db and has_wal:
+                c: sqlite3.Connection | None = None
+                try:
+                    c = sqlite3.connect(self.path, timeout=0.0, check_same_thread=False)
+                    db_pool_tuning.close_connection_safely(c, checkpoint_truncate=True)
+                    c = None
+                except (sqlite3.Error, OSError):
+                    if c is not None:
+                        db_pool_tuning.close_connection_safely(c, checkpoint_truncate=False)
+            self.problem = ""
+            return True
+
     def close(self) -> None:
         """Best-effort non-blocking WAL truncation on close (gracefully degrades on readonly/busy)."""
         with self._lock:
@@ -156,7 +236,8 @@ class ComicStore:
             if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("malformed")
             for statement in _SCHEMA.split(";"):
-                c.execute(statement)
+                if statement.strip():
+                    c.execute(statement)
             if version != VERSION:
                 c.execute(f"PRAGMA user_version={VERSION}")
 

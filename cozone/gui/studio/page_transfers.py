@@ -39,6 +39,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -74,7 +75,16 @@ from ..task_archive import archive_file, archive_record_key, read_archive
 from ..task_model import fmt_bytes
 from ..task_result_dialog import TaskResultDialog
 from .motion import FadeSlideStack, bind_frame_clock, motion_enabled
-from .theme import mono_font, platform_accent, studio_theme
+from .qt_utils import wcag_ensure_contrast as _qt_wcag_ensure_contrast
+from .theme import (
+    build_transfers_page_qss,
+    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
+    mono_font,
+    platform_accent,
+    relative_luminance as _relative_luminance,  # noqa: F401
+    studio_theme,
+    wcag_contrast_ratio as _wcag_contrast_ratio,
+)
 from .widgets import (
     EmptyState,
     KpiMetricCard,
@@ -137,14 +147,6 @@ def _safe_delete_later(obj: object | None) -> None:
             fn()
         except RuntimeError:
             _log.debug("延迟释放传输页子控件时对象已销毁", exc_info=True)
-
-
-from .qt_utils import wcag_ensure_contrast as _qt_wcag_ensure_contrast
-from .theme import (
-    ensure_wcag_contrast as _theme_ensure_wcag_contrast,
-    relative_luminance as _relative_luminance,  # noqa: F401
-    wcag_contrast_ratio as _wcag_contrast_ratio,
-)
 
 
 def _alpha_blend_color(fg: QColor | str, alpha_255: int, bg: QColor | str) -> QColor:
@@ -765,6 +767,7 @@ class TransfersPage(QWidget):
         self.setObjectName("studioTransfersPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._contrast_pairs: list[tuple[str, str, str]] = []
+        self._applied_theme_sig: tuple | None = None
         self._active_theme_key: str = ""
         self._rebuilding_inspector_theme: bool = False
 
@@ -1338,6 +1341,21 @@ class TransfersPage(QWidget):
         """Idempotently reskin TransfersPage across obsidian, midnight, alabaster & paper (all >= 4.5:1)."""
         if getattr(self, "_shut", False) or not _is_qt_valid(self):
             return
+        qapp = QApplication.instance()
+        has_global_qss = bool(
+            isinstance(qapp, QApplication) and "QMainWindow#ogStudio" in qapp.styleSheet()
+        )
+        theme_sig = (
+            has_global_qss,
+            studio_theme.name,
+            studio_theme.accent_key,
+            studio_theme.density,
+            int(getattr(studio_theme, "scale_pct", 100) or 100),
+        )
+        if theme_sig == self._applied_theme_sig and self._contrast_pairs:
+            return
+        self._applied_theme_sig = theme_sig
+
         bg_hex = studio_theme.token("bg")
         surface_hex = studio_theme.token("surface")
         card_hex = studio_theme.token("card")
@@ -1346,10 +1364,6 @@ class TransfersPage(QWidget):
         hover_hex = studio_theme.token("hover")
         pressed_hex = studio_theme.token("pressed")
         sel_hex = studio_theme.token("sel")
-        divider_hex = studio_theme.token("divider")
-        border_hex = studio_theme.token("qss_border")
-        border_strong_hex = studio_theme.token("qss_border_strong")
-        border_solid_hex = studio_theme.token("border_strong")
         accent_hex = studio_theme.token("accent")
         accent_bg_hex = studio_theme.token("accent_bg")
         ok_bg_hex = studio_theme.token("ok_bg")
@@ -1365,8 +1379,6 @@ class TransfersPage(QWidget):
         all_surfaces = (bg_hex, surface_hex, card_hex, card2_hex, input_hex, hover_hex, sel_hex)
         text_fg = _ensure_wcag_fg(studio_theme.token("text"), all_surfaces, 4.5)
         muted_fg = _ensure_wcag_fg(studio_theme.token("muted"), all_surfaces, 4.5)
-        subtle_fg = _ensure_wcag_fg(studio_theme.token("subtle"), (bg_hex, surface_hex, card_hex, card2_hex, input_hex), 4.5)
-        disabled_fg = studio_theme.token("disabled")
 
         seg_pill_bg = card2_hex if is_dark else card_hex
         seg_idle_fg = _ensure_wcag_fg(studio_theme.token("muted"), (input_hex, hover_hex), 4.5)
@@ -1374,11 +1386,9 @@ class TransfersPage(QWidget):
 
         btn_fg = _ensure_wcag_fg(studio_theme.token("text"), (card2_hex, hover_hex, pressed_hex), 4.5)
         ghost_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex, card2_hex, hover_hex), 4.5)
-        pill_idle_fg = _ensure_wcag_fg(studio_theme.token("muted"), (bg_hex, surface_hex, card_hex, card2_hex), 4.5)
 
         ok_on_surface = _ensure_wcag_fg(studio_theme.token("ok"), (surface_hex, card_hex), 4.5)
         ok_on_badge = _ensure_wcag_fg(studio_theme.token("ok"), (ok_bg_hex,), 4.5)
-        warn_on_surface = _ensure_wcag_fg(studio_theme.token("warn"), (surface_hex, card_hex), 4.5)
         warn_on_badge = _ensure_wcag_fg(studio_theme.token("warn"), (warn_bg_hex,), 4.5)
         err_on_surface = _ensure_wcag_fg(studio_theme.token("err"), (surface_hex, card_hex), 4.5)
         err_on_badge = _ensure_wcag_fg(studio_theme.token("err"), (err_bg_hex,), 4.5)
@@ -1427,206 +1437,17 @@ class TransfersPage(QWidget):
             ("button_danger_on_err_bg", err_on_badge, err_bg_hex),
         ]
 
-        card_r = int(studio_theme.metric("card_r"))
-        btn_py = int(studio_theme.metric("btn_py"))
-        btn_px = int(studio_theme.metric("btn_px"))
-        pill_py = int(studio_theme.metric("pill_py"))
-        pill_px = int(studio_theme.metric("pill_px"))
-
-        qss = f"""
-        QWidget#studioTransfersPage {{
-            background: {bg_hex};
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QLabel {{
-            background: transparent;
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QLabel[role="title"],
-        QWidget#studioTransfersPage QLabel[role="section"],
-        QWidget#studioTransfersPage QLabel[role="strong"] {{
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QLabel[role="muted"] {{
-            color: {muted_fg};
-        }}
-        QWidget#studioTransfersPage QLabel[role="subtle"] {{
-            color: {subtle_fg};
-        }}
-        QWidget#studioTransfersPage QLabel[role="ok"] {{
-            color: {ok_on_surface};
-        }}
-        QWidget#studioTransfersPage QLabel[role="warn"] {{
-            color: {warn_on_surface};
-        }}
-        QWidget#studioTransfersPage QLabel[role="err"],
-        QWidget#studioTransfersPage QLabel[role="danger"] {{
-            color: {err_on_surface};
-        }}
-        QWidget#studioTransfersPage QFrame#studioSegmentBox {{
-            background: {input_hex};
-            border: 1px solid {border_hex};
-            border-radius: 8px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton {{
-            background: transparent;
-            color: {seg_idle_fg};
-            border: none;
-            border-radius: 6px;
-            padding: 5px 12px;
-            font-weight: 500;
-        }}
-        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:hover {{
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:checked {{
-            background: transparent;
-            color: {seg_active_fg};
-            font-weight: 600;
-        }}
-        QWidget#studioTransfersPage QFrame#studioCard,
-        QWidget#studioTransfersPage QFrame[card="true"] {{
-            background: {card_hex};
-            border: 1px solid {border_hex};
-            border-radius: {card_r}px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioSurfaceCard {{
-            background: {surface_hex};
-            border: 1px solid {border_hex};
-            border-radius: {card_r}px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioKpiCard {{
-            background: {surface_hex};
-            border: 1px solid {border_hex};
-            border-radius: 12px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioSplitInspector {{
-            background: {surface_hex};
-            border: 1px solid {border_strong_hex};
-            border-radius: {card_r}px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioInlineCodeBar,
-        QWidget#studioTransfersPage QFrame#studioBulkBar {{
-            background: {card2_hex};
-            border: 1px solid {accent_hex};
-            border-radius: 12px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioEmptyState {{
-            background: transparent;
-            border: 1px solid {border_hex};
-            border-radius: 12px;
-        }}
-        QWidget#studioTransfersPage QFrame#studioDialogDivider {{
-            background: {divider_hex};
-            border: none;
-        }}
-        QWidget#studioTransfersPage QLineEdit,
-        QWidget#studioTransfersPage QPlainTextEdit,
-        QWidget#studioTransfersPage QComboBox {{
-            background: {input_hex};
-            color: {text_fg};
-            border: 1px solid {border_hex};
-            border-radius: 8px;
-            padding: 6px 10px;
-            selection-background-color: {sel_hex};
-            selection-color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QLineEdit:focus,
-        QWidget#studioTransfersPage QPlainTextEdit:focus,
-        QWidget#studioTransfersPage QComboBox:focus {{
-            border: 1px solid {accent_hex};
-        }}
-        QWidget#studioTransfersPage QCheckBox {{
-            color: {text_fg};
-            spacing: 8px;
-        }}
-        QWidget#studioTransfersPage QPushButton {{
-            background: {card2_hex};
-            color: {btn_fg};
-            border: 1px solid {border_hex};
-            border-radius: 8px;
-            padding: {btn_py}px {btn_px}px;
-            font-weight: 500;
-        }}
-        QWidget#studioTransfersPage QPushButton:hover {{
-            background: {hover_hex};
-            color: {text_fg};
-            border-color: {border_strong_hex};
-        }}
-        QWidget#studioTransfersPage QPushButton:pressed {{
-            background: {pressed_hex};
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QPushButton:disabled {{
-            background: {card_hex};
-            color: {disabled_fg};
-            border-color: {border_hex};
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="primary"] {{
-            background: {pri_bg};
-            color: {pri_fg};
-            border: 1px solid {pri_bg};
-            border-radius: 8px;
-            font-weight: 600;
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="primary"]:hover {{
-            background: {pri_hover};
-            color: {pri_fg};
-            border-color: {pri_hover};
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="primary"]:pressed {{
-            background: {pri_pressed};
-            color: {pri_fg};
-            border-color: {pri_pressed};
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="ghost"] {{
-            background: transparent;
-            color: {ghost_fg};
-            border: 1px solid transparent;
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="ghost"]:hover {{
-            background: {hover_hex};
-            color: {text_fg};
-        }}
-        QWidget#studioTransfersPage QPushButton[tier="danger"] {{
-            background: {err_bg_hex};
-            color: {err_on_badge};
-            border: 1px solid {err_on_badge};
-            font-weight: 600;
-        }}
-        QWidget#studioTransfersPage QPushButton[pill="true"] {{
-            border-radius: 13px;
-            padding: {pill_py}px {pill_px}px;
-            background: transparent;
-            color: {pill_idle_fg};
-            border: 1px solid {border_solid_hex};
-            font-weight: 500;
-        }}
-        QWidget#studioTransfersPage QPushButton[pill="true"]:hover {{
-            background: {hover_hex};
-            color: {text_fg};
-            border-color: {accent_hex};
-        }}
-        QWidget#studioTransfersPage QPushButton[pill="true"]:checked {{
-            background: {pri_bg};
-            color: {pri_fg};
-            border-color: {pri_bg};
-            font-weight: 600;
-        }}
-        QWidget#studioTransfersPage QPushButton[bridge="active"] {{
-            color: {btn_fg};
-            background: {card2_hex};
-            border: 1px solid {border_strong_hex};
-            font-weight: 600;
-        }}
-        QWidget#studioTransfersPage QListView {{
-            background: transparent;
-            border: none;
-            outline: none;
-        }}
-        """
-        if self.styleSheet() != qss:
-            self.setStyleSheet(qss)
+        if has_global_qss:
+            if self.styleSheet():
+                self.setStyleSheet("")
+        else:
+            qss = build_transfers_page_qss(
+                studio_theme.name,
+                accent_key=studio_theme.accent_key,
+                density=studio_theme.density,
+            )
+            if self.styleSheet() != qss:
+                self.setStyleSheet(qss)
 
         self._active_theme_key = studio_theme.name
         if hasattr(self, "delegate") and self.delegate is not None:

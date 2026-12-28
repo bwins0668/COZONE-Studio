@@ -50,6 +50,7 @@ from .motion import (
     WindowThemeVeil,
     attach_window_frame_clock,
     motion_enabled,
+    stop_animations_for,
     sync_window_motion_policy,
 )
 from .omnibar import OmniBar, _has_raw_playback_error
@@ -1089,6 +1090,16 @@ class StudioWindow(QMainWindow):
     def workspace_popover(self, value: WorkspaceSwitcherPopover | None) -> None:
         self._workspace_popover = value
 
+    def _on_mini_pill_text_dropped(self, txt: str) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self._submit_from_omnibar(txt, "")
+
+    def _on_mini_pill_files_dropped(self, paths) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self.page_capture.handle_dropped_files(paths)
+
     @property
     def mini_pill(self) -> MiniFloatingPill:
         if self._mini_pill is None:
@@ -1097,8 +1108,8 @@ class StudioWindow(QMainWindow):
             pill = MiniFloatingPill(None)
             pill.restore_requested.connect(self._restore_from_mini_pill)
             pill.toggle_pause_requested.connect(self.host.toggle_paused)
-            pill.text_dropped.connect(lambda txt: self._submit_from_omnibar(txt, ""))
-            pill.files_dropped.connect(lambda paths: self.page_capture.handle_dropped_files(paths))
+            pill.text_dropped.connect(self._on_mini_pill_text_dropped)
+            pill.files_dropped.connect(self._on_mini_pill_files_dropped)
             resume_sig = getattr(pill, "resume_requested", None)
             if resume_sig is not None and callable(getattr(resume_sig, "connect", None)):
                 resume_sig.connect(self._on_global_resume_requested)
@@ -3132,16 +3143,23 @@ class StudioWindow(QMainWindow):
             self._ensure_music_page()
         elif norm == "ebook":
             _ = self.page_ebook
-        self._apply_workspace_rail(norm)
-        defaults = {
-            "cinema": "cinema_discover",
-            "grab": "capture",
-            "live": "live_home",
-            "music": "music_discover",
-            "ebook": "ebook_discover",
-        }
-        dest = target_page or self._workspace_last_page.get(norm) or defaults[norm]
-        self.switch_page(dest)
+        prev_defer = bool(self._defer_nav_icon_refresh)
+        self._defer_nav_icon_refresh = True
+        try:
+            self._apply_workspace_rail(norm)
+            defaults = {
+                "cinema": "cinema_discover",
+                "grab": "capture",
+                "live": "live_home",
+                "music": "music_discover",
+                "ebook": "ebook_discover",
+            }
+            dest = target_page or self._workspace_last_page.get(norm) or defaults[norm]
+            self.switch_page(dest)
+        finally:
+            self._defer_nav_icon_refresh = prev_defer
+        if not self._defer_nav_icon_refresh:
+            self._refresh_nav_icons()
 
     def switch_page(self, key: str) -> None:
         # E5 清场守卫：门户活着时切页先停泊门户，避免销毁重建卡顿
@@ -3162,7 +3180,12 @@ class StudioWindow(QMainWindow):
             if self._current_workspace != "live":
                 self._pause_cinema_for_exit()
                 self._current_workspace = "live"
-                self._apply_workspace_rail("live")
+                prev_defer = bool(self._defer_nav_icon_refresh)
+                self._defer_nav_icon_refresh = True
+                try:
+                    self._apply_workspace_rail("live")
+                finally:
+                    self._defer_nav_icon_refresh = prev_defer
             pg = self._ensure_live_page()
             self._current_page = key
             self._workspace_last_page["live"] = key
@@ -3182,7 +3205,8 @@ class StudioWindow(QMainWindow):
                 pg.show_famelack_mode("webcams")
             elif key == "live_home" and hasattr(pg, "show_home_view"):
                 pg.show_home_view()
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
             self._refresh_mini_player()
             return
         if self._current_workspace == "live" and key not in _LIVE_NAV_KEYS:
@@ -3191,7 +3215,12 @@ class StudioWindow(QMainWindow):
             if self._current_workspace != "ebook":
                 self._pause_cinema_for_exit()
                 self._current_workspace = "ebook"
-                self._apply_workspace_rail("ebook")
+                prev_defer = bool(self._defer_nav_icon_refresh)
+                self._defer_nav_icon_refresh = True
+                try:
+                    self._apply_workspace_rail("ebook")
+                finally:
+                    self._defer_nav_icon_refresh = prev_defer
             pg = self.page_ebook
             self._current_page = key
             self._workspace_last_page["ebook"] = key
@@ -3212,7 +3241,12 @@ class StudioWindow(QMainWindow):
             if self._current_workspace != "music":
                 self._pause_cinema_for_exit()
                 self._current_workspace = "music"
-                self._apply_workspace_rail("music")
+                prev_defer = bool(self._defer_nav_icon_refresh)
+                self._defer_nav_icon_refresh = True
+                try:
+                    self._apply_workspace_rail("music")
+                finally:
+                    self._defer_nav_icon_refresh = prev_defer
             pg = self._ensure_music_page()
             self._current_page = key
             self._workspace_last_page["music"] = key
@@ -3223,13 +3257,19 @@ class StudioWindow(QMainWindow):
             if hasattr(pg, "set_section"):
                 pg.set_section(raw_music_key or key)
             self._sync_cinema_watch_live_indicator()
-            self._refresh_nav_icons()
+            if not self._defer_nav_icon_refresh:
+                self._refresh_nav_icons()
             self._refresh_mini_player()
             return
         if key in _CINEMA_NAV_KEYS:
             if self._current_workspace != "cinema":
                 self._current_workspace = "cinema"
-                self._apply_workspace_rail("cinema")
+                prev_defer = bool(self._defer_nav_icon_refresh)
+                self._defer_nav_icon_refresh = True
+                try:
+                    self._apply_workspace_rail("cinema")
+                finally:
+                    self._defer_nav_icon_refresh = prev_defer
             pg = self._ensure_cinema_page()
             self._current_page = key
             self._workspace_last_page["cinema"] = key
@@ -3255,7 +3295,12 @@ class StudioWindow(QMainWindow):
         elif key in _GRAB_NAV_KEYS and self._current_workspace != "grab":
             self._pause_cinema_for_exit()
             self._current_workspace = "grab"
-            self._apply_workspace_rail("grab")
+            prev_defer = bool(self._defer_nav_icon_refresh)
+            self._defer_nav_icon_refresh = True
+            try:
+                self._apply_workspace_rail("grab")
+            finally:
+                self._defer_nav_icon_refresh = prev_defer
         self._current_page = key
         if key in _GRAB_NAV_KEYS:
             self._workspace_last_page["grab"] = key
@@ -3281,7 +3326,8 @@ class StudioWindow(QMainWindow):
         elif key == "control":
             if not just_created:
                 self._schedule_page_refresh("control")
-        self._refresh_nav_icons()
+        if not self._defer_nav_icon_refresh:
+            self._refresh_nav_icons()
         self._refresh_mini_player()
 
     def _schedule_page_refresh(self, key: str) -> None:
@@ -5840,7 +5886,15 @@ class StudioWindow(QMainWindow):
             if t.status == FAILED and any(m in (t.message or "").lower() for m in net_markers)
         ]
 
+    def _on_net_recovery_worker_done(self, ok, err) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        wk = self.sender() or getattr(self, "_net_recovery_worker", None)
+        self._on_net_recovery_probed(wk, ok, err)
+
     def _on_net_recovery_probed(self, worker, ok, err) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         from ..qthreads import release
 
         if worker is getattr(self, "_net_recovery_worker", None):
@@ -5889,10 +5943,7 @@ class StudioWindow(QMainWindow):
 
         w = FnWorker(_probe_work)
         self._net_recovery_worker = w
-        w.done.connect(
-            lambda res, err, wk=w: self._on_net_recovery_probed(wk, res, err),
-            Qt.QueuedConnection,
-        )
+        w.done.connect(self._on_net_recovery_worker_done, Qt.QueuedConnection)
         w.start()
         return 0
 
@@ -6327,24 +6378,36 @@ class StudioWindow(QMainWindow):
                 self.drawer.clear_body()
             except Exception:
                 pass
-        if self._mini_pill is not None:
+        pill = self._mini_pill
+        self._mini_pill = None
+        if pill is not None:
             try:
-                unbind_fn = getattr(self._mini_pill, "_unbind_theme", None)
+                unbind_fn = getattr(pill, "_unbind_theme", None)
                 if callable(unbind_fn):
                     unbind_fn()
-                if _qt_valid(self._mini_pill):
-                    self._mini_pill.hide()
-                    self._mini_pill.close()
+                shutdown_fn = getattr(pill, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+                if _qt_valid(pill):
+                    stop_animations_for(pill)
+                    pill.hide()
+                    pill.close()
+                    pill.deleteLater()
             except Exception:
                 pass
-        if self._pip_window is not None:
+        pip = self._pip_window
+        self._pip_window = None
+        if pip is not None:
             try:
-                if _qt_valid(self._pip_window):
-                    if hasattr(self._pip_window, "shutdown"):
-                        self._pip_window.shutdown()
+                if _qt_valid(pip):
+                    stop_animations_for(pip)
+                    if hasattr(pip, "shutdown"):
+                        pip.shutdown()
                     else:
-                        self._pip_window.detach()
-                    self._pip_window.close()
+                        pip.detach()
+                    pip.hide()
+                    pip.close()
+                    pip.deleteLater()
             except Exception:
                 pass
         local_store = getattr(self, "_local_playback_store", None)

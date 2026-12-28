@@ -961,6 +961,15 @@ class JavdbPlayerWindow(QWidget):
         self.sleep.tick.connect(lambda _s: self._sync_sleep())
 
     def _setup_shortcuts(self) -> None:
+        def _guard_sc(cb):
+            def _wrapped() -> None:
+                if self._shut or self._closing or self._shortcut_input_focused():
+                    return
+                cb()
+
+            return _wrapped
+
+        self._shortcuts: list[QShortcut] = []
         for seq, fn in (
             (",", lambda: self._step(-1)),
             (".", lambda: self._step(1)),
@@ -969,7 +978,10 @@ class JavdbPlayerWindow(QWidget):
             ("Ctrl+E", self._toggle_panel),
             ("F1", lambda: self.help_card.toggle()),
         ):
-            QShortcut(QKeySequence(seq), self).activated.connect(fn)
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(_guard_sc(fn))
+            self._shortcuts.append(sc)
 
     def _refresh_tool_icons(self) -> None:
         if self._shut:

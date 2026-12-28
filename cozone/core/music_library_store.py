@@ -391,7 +391,8 @@ def probe_audio_file(path: Path | str, *, use_ffmpeg: bool = True, timeout: floa
             try:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.run(
-                    [exe, "-hide_banner", "-i", str(p)],
+                    [exe, "-nostdin", "-hide_banner", "-i", str(p)],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     timeout=timeout,
@@ -585,6 +586,7 @@ class MusicLibraryStore:
                     """,
                 )
                 _exec(c, "CREATE INDEX IF NOT EXISTS idx_music_cue_path ON music_cue_tracks(cue_path, track_index ASC)")
+                _exec(c, "CREATE INDEX IF NOT EXISTS idx_music_cue_audio ON music_cue_tracks(audio_path, size_bytes)")
                 _exec(
                     c,
                     """
@@ -1176,8 +1178,57 @@ class MusicLibraryStore:
         )
         return [str(r["path"]) for r in rows]
 
-    def upsert_track(self, track: LocalMusicTrack) -> None:
-        params = (
+    _SCAN_BATCH_SIZE = 200
+    _UPSERT_TRACK_SQL = """
+        INSERT INTO music_tracks(
+            id, path, title, artist, album, codec, sample_rate, bit_depth,
+            bitrate, duration_sec, size_bytes, mtime_ns, lossless, lrc_path, cover_path, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            id=excluded.id,
+            title=excluded.title,
+            artist=excluded.artist,
+            album=excluded.album,
+            codec=excluded.codec,
+            sample_rate=excluded.sample_rate,
+            bit_depth=excluded.bit_depth,
+            bitrate=excluded.bitrate,
+            duration_sec=excluded.duration_sec,
+            size_bytes=excluded.size_bytes,
+            mtime_ns=excluded.mtime_ns,
+            lossless=excluded.lossless,
+            lrc_path=excluded.lrc_path,
+            cover_path=excluded.cover_path
+    """
+    _UPSERT_CUE_TRACK_SQL = """
+        INSERT INTO music_cue_tracks(
+            id, cue_path, audio_path, track_index, title, artist, album,
+            codec, sample_rate, bit_depth, bitrate, start_ms, end_ms,
+            duration_sec, size_bytes, mtime_ns, lossless, lrc_path, cover_path, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cue_path, track_index) DO UPDATE SET
+            id=excluded.id,
+            audio_path=excluded.audio_path,
+            title=excluded.title,
+            artist=excluded.artist,
+            album=excluded.album,
+            codec=excluded.codec,
+            sample_rate=excluded.sample_rate,
+            bit_depth=excluded.bit_depth,
+            bitrate=excluded.bitrate,
+            start_ms=excluded.start_ms,
+            end_ms=excluded.end_ms,
+            duration_sec=excluded.duration_sec,
+            size_bytes=excluded.size_bytes,
+            mtime_ns=excluded.mtime_ns,
+            lossless=excluded.lossless,
+            lrc_path=excluded.lrc_path,
+            cover_path=excluded.cover_path
+    """
+
+    @staticmethod
+    def _track_upsert_params(track: LocalMusicTrack) -> tuple:
+        return (
             track.id,
             track.path,
             track.title,
@@ -1196,33 +1247,37 @@ class MusicLibraryStore:
             float(track.added_at or time.time()),
         )
 
+    @staticmethod
+    def _cue_track_upsert_params(track: LocalMusicTrack) -> tuple:
+        return (
+            track.id,
+            track.cue_path,
+            track.path,
+            int(track.cue_track_index or 1),
+            track.title,
+            track.artist,
+            track.album,
+            track.codec,
+            int(track.sample_rate),
+            int(track.bit_depth),
+            int(track.bitrate),
+            max(0, int(track.cue_start_ms)),
+            max(0, int(track.cue_end_ms)),
+            float(track.duration_sec),
+            int(track.size_bytes),
+            int(track.mtime_ns),
+            1 if track.lossless else 0,
+            track.lrc_path,
+            track.cover_path,
+            float(track.added_at or time.time()),
+        )
+
+    def upsert_track(self, track: LocalMusicTrack) -> None:
+        params = self._track_upsert_params(track)
+
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
-                _exec(
-                    conn,
-                    """
-                    INSERT INTO music_tracks(
-                        id, path, title, artist, album, codec, sample_rate, bit_depth,
-                        bitrate, duration_sec, size_bytes, mtime_ns, lossless, lrc_path, cover_path, added_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        id=excluded.id,
-                        title=excluded.title,
-                        artist=excluded.artist,
-                        album=excluded.album,
-                        codec=excluded.codec,
-                        sample_rate=excluded.sample_rate,
-                        bit_depth=excluded.bit_depth,
-                        bitrate=excluded.bitrate,
-                        duration_sec=excluded.duration_sec,
-                        size_bytes=excluded.size_bytes,
-                        mtime_ns=excluded.mtime_ns,
-                        lossless=excluded.lossless,
-                        lrc_path=excluded.lrc_path,
-                        cover_path=excluded.cover_path
-                    """,
-                    params,
-                )
+                _exec(conn, self._UPSERT_TRACK_SQL, params)
 
         self._run_locked(_op)
 
@@ -1274,60 +1329,11 @@ class MusicLibraryStore:
         if not track.cue_path:
             self.upsert_track(track)
             return
-        params = (
-            track.id,
-            track.cue_path,
-            track.path,
-            int(track.cue_track_index or 1),
-            track.title,
-            track.artist,
-            track.album,
-            track.codec,
-            int(track.sample_rate),
-            int(track.bit_depth),
-            int(track.bitrate),
-            max(0, int(track.cue_start_ms)),
-            max(0, int(track.cue_end_ms)),
-            float(track.duration_sec),
-            int(track.size_bytes),
-            int(track.mtime_ns),
-            1 if track.lossless else 0,
-            track.lrc_path,
-            track.cover_path,
-            float(track.added_at or time.time()),
-        )
+        params = self._cue_track_upsert_params(track)
 
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
-                _exec(
-                    conn,
-                    """
-                    INSERT INTO music_cue_tracks(
-                        id, cue_path, audio_path, track_index, title, artist, album,
-                        codec, sample_rate, bit_depth, bitrate, start_ms, end_ms,
-                        duration_sec, size_bytes, mtime_ns, lossless, lrc_path, cover_path, added_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(cue_path, track_index) DO UPDATE SET
-                        id=excluded.id,
-                        audio_path=excluded.audio_path,
-                        title=excluded.title,
-                        artist=excluded.artist,
-                        album=excluded.album,
-                        codec=excluded.codec,
-                        sample_rate=excluded.sample_rate,
-                        bit_depth=excluded.bit_depth,
-                        bitrate=excluded.bitrate,
-                        start_ms=excluded.start_ms,
-                        end_ms=excluded.end_ms,
-                        duration_sec=excluded.duration_sec,
-                        size_bytes=excluded.size_bytes,
-                        mtime_ns=excluded.mtime_ns,
-                        lossless=excluded.lossless,
-                        lrc_path=excluded.lrc_path,
-                        cover_path=excluded.cover_path
-                    """,
-                    params,
-                )
+                _exec(conn, self._UPSERT_CUE_TRACK_SQL, params)
 
         self._run_locked(_op)
 
@@ -1519,6 +1525,26 @@ class MusicLibraryStore:
         found_paths: set[str] = set()
         found_cue_paths: set[str] = set()
         cue_covered_audio: set[str] = set()
+        pending_tracks: list[LocalMusicTrack] = []
+        pending_cues: list[LocalMusicTrack] = []
+        batch_size = self._SCAN_BATCH_SIZE
+
+        def _flush_pending_upserts() -> None:
+            if not pending_tracks and not pending_cues:
+                return
+            t_params = [self._track_upsert_params(t) for t in pending_tracks]
+            c_params = [self._cue_track_upsert_params(t) for t in pending_cues]
+            pending_tracks.clear()
+            pending_cues.clear()
+
+            def _batch_upsert(conn: sqlite3.Connection) -> None:
+                with conn:
+                    if t_params:
+                        conn.executemany(self._UPSERT_TRACK_SQL, t_params)
+                    if c_params:
+                        conn.executemany(self._UPSERT_CUE_TRACK_SQL, c_params)
+
+            self._run_locked(_batch_upsert)
 
         for root in roots:
             if callable(cancel_check) and cancel_check():
@@ -1589,7 +1615,12 @@ class MusicLibraryStore:
                             cue_end_ms=end_ms,
                             cue_track_index=int(ct.index),
                         )
-                        self.upsert_cue_track(chap_track)
+                        if chap_track.cue_path:
+                            pending_cues.append(chap_track)
+                        else:
+                            pending_tracks.append(chap_track)
+                        if len(pending_tracks) + len(pending_cues) >= batch_size:
+                            _flush_pending_upserts()
                         if prev_cue is None:
                             added += 1
                         else:
@@ -1619,13 +1650,17 @@ class MusicLibraryStore:
                     if prev is not None and prev[0] == int(st.st_mtime_ns) and prev[1] == int(st.st_size) and prev[2] == lrc_str:
                         continue
                     track = probe_audio_file(rp, use_ffmpeg=probe_ffmpeg)
-                    self.upsert_track(track)
+                    pending_tracks.append(track)
+                    if len(pending_tracks) + len(pending_cues) >= batch_size:
+                        _flush_pending_upserts()
                     if prev is None:
                         added += 1
                     else:
                         updated += 1
                 if scanned >= max_files:
                     break
+
+        _flush_pending_upserts()
 
         removed = 0
         if roots and not (callable(cancel_check) and cancel_check()):
@@ -1641,22 +1676,34 @@ class MusicLibraryStore:
                     if cue_p not in found_cue_paths and (not Path(cue_p).is_file() or not Path(aud_p).is_file())
                 }
             )
-            if missing_paths or stale_cues:
-                def _del_missing(conn: sqlite3.Connection) -> int:
-                    cnt = 0
-                    with conn:
-                        for p_str in missing_paths:
-                            _exec(conn, "DELETE FROM music_tracks WHERE path = ?", (p_str,))
-                            cnt += 1
-                        for cue_p in stale_cues:
-                            cur = conn.execute("DELETE FROM music_cue_tracks WHERE cue_path = ?", (cue_p,))
-                            try:
-                                cnt += int(cur.rowcount or 0)
-                            finally:
-                                cur.close()
-                    return cnt
+            for start in range(0, len(missing_paths), batch_size):
+                chunk = missing_paths[start : start + batch_size]
 
-                removed = self._run_locked(_del_missing)
+                def _del_tracks_chunk(conn: sqlite3.Connection, rows: list[str] = chunk) -> int:
+                    placeholders = ",".join("?" for _ in rows)
+                    with conn:
+                        cur = conn.execute(f"DELETE FROM music_tracks WHERE path IN ({placeholders})", rows)
+                        try:
+                            rc = int(cur.rowcount or 0)
+                            return rc if rc >= 0 else len(rows)
+                        finally:
+                            cur.close()
+
+                removed += self._run_locked(_del_tracks_chunk)
+
+            for start in range(0, len(stale_cues), batch_size):
+                chunk = stale_cues[start : start + batch_size]
+
+                def _del_cues_chunk(conn: sqlite3.Connection, rows: list[str] = chunk) -> int:
+                    placeholders = ",".join("?" for _ in rows)
+                    with conn:
+                        cur = conn.execute(f"DELETE FROM music_cue_tracks WHERE cue_path IN ({placeholders})", rows)
+                        try:
+                            return max(0, int(cur.rowcount or 0))
+                        finally:
+                            cur.close()
+
+                removed += self._run_locked(_del_cues_chunk)
 
         return {
             "scanned": scanned,

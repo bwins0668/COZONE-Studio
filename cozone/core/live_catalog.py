@@ -4631,9 +4631,30 @@ class LiveCatalogSearchIndex:
 
 
 _DEFAULT_INDEX_MODES: tuple[str, ...] = ("tv", "radio", "webcams")
+_SEARCH_INDEX_CACHE_MAX = 4
 _SEARCH_INDEX_LOCK = threading.Lock()
-_SEARCH_INDEX_FUTURES: dict[tuple, Future[LiveCatalogSearchIndex]] = {}
-_SEARCH_INDEX_SNAPSHOTS: dict[tuple, LiveCatalogSearchIndex] = {}
+_SEARCH_INDEX_FUTURES: OrderedDict[tuple, Future[LiveCatalogSearchIndex]] = OrderedDict()
+_SEARCH_INDEX_SNAPSHOTS: OrderedDict[tuple, LiveCatalogSearchIndex] = OrderedDict()
+
+
+def _search_index_lru_get_locked(cache: OrderedDict, key: tuple):
+    val = cache.get(key)
+    if val is not None:
+        cache.move_to_end(key)
+    return val
+
+
+def _search_index_lru_put_locked(
+    cache: OrderedDict,
+    key: tuple,
+    value,
+    *,
+    max_size: int = _SEARCH_INDEX_CACHE_MAX,
+) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
 
 
 def _normalize_index_modes(modes: Sequence[str] | None) -> tuple[str, ...]:
@@ -4662,6 +4683,23 @@ def _load_default_index_channels(
     return tuple(collected)
 
 
+def _snapshot_key(channels: Sequence[LiveChannel]) -> tuple:
+    items = channels if isinstance(channels, tuple) else tuple(channels)
+    n = len(items)
+    if n == 0:
+        return ("channels", 0, "")
+    try:
+        raw = "\x1e".join(f"{ch.key}\x1f{ch.name}\x1f{ch.group}\x1f{ch.url}" for ch in items)
+    except AttributeError:
+        raw = "\x1e".join(
+            f"{getattr(ch, 'key', '')}\x1f{getattr(ch, 'name', '')}\x1f"
+            f"{getattr(ch, 'group', '')}\x1f{getattr(ch, 'url', '')}"
+            for ch in items
+        )
+    digest = hashlib.blake2b(raw.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
+    return ("channels", n, digest)
+
+
 def _search_index_cache_key(
     channels: Sequence[LiveChannel] | None,
     modes: tuple[str, ...],
@@ -4669,20 +4707,7 @@ def _search_index_cache_key(
 ) -> tuple:
     if channels is None:
         return ("bundled", modes, bool(include_builtin))
-    items = tuple(channels)
-    n = len(items)
-    if n == 0:
-        return ("channels", 0)
-    mid = items[n // 2]
-    return (
-        "channels",
-        n,
-        getattr(items[0], "key", ""),
-        getattr(mid, "key", ""),
-        getattr(items[-1], "key", ""),
-        getattr(items[0], "url", ""),
-        getattr(items[-1], "url", ""),
-    )
+    return _snapshot_key(channels)
 
 
 def get_cached_search_index(
@@ -4694,7 +4719,7 @@ def get_cached_search_index(
     norm_modes = _normalize_index_modes(modes)
     key = ("bundled", norm_modes, bool(include_builtin))
     with _SEARCH_INDEX_LOCK:
-        return _SEARCH_INDEX_SNAPSHOTS.get(key)
+        return _search_index_lru_get_locked(_SEARCH_INDEX_SNAPSHOTS, key)
 
 
 def clear_search_index_cache() -> None:
@@ -4742,24 +4767,26 @@ def build_search_index_async(
     spawn = True
     with _SEARCH_INDEX_LOCK:
         if use_cache and not force_rebuild and cache_key is not None:
-            existing_fut = _SEARCH_INDEX_FUTURES.get(cache_key)
+            existing_fut = _search_index_lru_get_locked(_SEARCH_INDEX_FUTURES, cache_key)
             if existing_fut is not None and not existing_fut.cancelled():
                 if not existing_fut.done() or existing_fut.exception() is None:
+                    if cache_key in _SEARCH_INDEX_SNAPSHOTS:
+                        _SEARCH_INDEX_SNAPSHOTS.move_to_end(cache_key)
                     fut = existing_fut
                     spawn = False
             if spawn:
-                cached_snap = _SEARCH_INDEX_SNAPSHOTS.get(cache_key)
+                cached_snap = _search_index_lru_get_locked(_SEARCH_INDEX_SNAPSHOTS, cache_key)
                 if cached_snap is not None:
                     ready_fut: Future[LiveCatalogSearchIndex] = Future()
                     ready_fut.set_result(cached_snap)
-                    _SEARCH_INDEX_FUTURES[cache_key] = ready_fut
+                    _search_index_lru_put_locked(_SEARCH_INDEX_FUTURES, cache_key, ready_fut)
                     fut = ready_fut
                     spawn = False
 
         if spawn:
             fut = Future()
             if use_cache and cache_key is not None:
-                _SEARCH_INDEX_FUTURES[cache_key] = fut
+                _search_index_lru_put_locked(_SEARCH_INDEX_FUTURES, cache_key, fut)
 
     _attach_callback(fut)
     if not spawn:
@@ -4787,7 +4814,8 @@ def build_search_index_async(
         if use_cache and cache_key is not None:
             with _SEARCH_INDEX_LOCK:
                 if _SEARCH_INDEX_FUTURES.get(cache_key) is fut:
-                    _SEARCH_INDEX_SNAPSHOTS[cache_key] = snapshot
+                    _SEARCH_INDEX_FUTURES.move_to_end(cache_key)
+                    _search_index_lru_put_locked(_SEARCH_INDEX_SNAPSHOTS, cache_key, snapshot)
         fut.set_result(snapshot)
 
     worker = threading.Thread(target=_builder, name="og-catalog-index", daemon=True)
@@ -4810,10 +4838,12 @@ def build_search_index(
 
     if use_cache and not force_rebuild and cache_key is not None:
         with _SEARCH_INDEX_LOCK:
-            cached = _SEARCH_INDEX_SNAPSHOTS.get(cache_key)
+            cached = _search_index_lru_get_locked(_SEARCH_INDEX_SNAPSHOTS, cache_key)
             if cached is not None:
+                if cache_key in _SEARCH_INDEX_FUTURES:
+                    _SEARCH_INDEX_FUTURES.move_to_end(cache_key)
                 return cached
-            inflight = _SEARCH_INDEX_FUTURES.get(cache_key)
+            inflight = _search_index_lru_get_locked(_SEARCH_INDEX_FUTURES, cache_key)
         if inflight is not None and not inflight.cancelled():
             try:
                 return inflight.result()
@@ -4834,6 +4864,6 @@ def build_search_index(
         ready_fut: Future[LiveCatalogSearchIndex] = Future()
         ready_fut.set_result(snapshot)
         with _SEARCH_INDEX_LOCK:
-            _SEARCH_INDEX_SNAPSHOTS[cache_key] = snapshot
-            _SEARCH_INDEX_FUTURES[cache_key] = ready_fut
+            _search_index_lru_put_locked(_SEARCH_INDEX_SNAPSHOTS, cache_key, snapshot)
+            _search_index_lru_put_locked(_SEARCH_INDEX_FUTURES, cache_key, ready_fut)
     return snapshot

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+import importlib
 import inspect
 import logging
 from pathlib import Path
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -43,34 +45,23 @@ from PySide6.QtWidgets import (
 from ...core import settings as _settings
 from ...core.ebook_ast import BookDocument, BookMetadata, ChapterNode, normalize_category_key
 from ...core.ebook_hub import EbookHubService, _fold_tc_to_sc, match_chapter_index
-from ...core.ebook_importer import SUPPORTED_EBOOK_EXTS, import_local_ebooks
 from ...core.ebook_legado_engine import (
     is_invalid_chapter_content,
     is_trial_or_truncated_text,
 )
-from ...core.ebook_store import EbookStore, shared_ebook_store
-from ...core.ebook_stream_reader import (
-    download_whole_file_book,
+from ...core.ebook_store import (
+    EbookStore,
+    detach_live_ebook_stores_for_path,
+    shared_ebook_store,
 )
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_discover_section import EbookDiscoverSection
-from .ebook_export_dialog import EbookExportDialog
 from .ebook_widgets import (
     AsyncCoverPool,
     is_qt_valid,
     normalize_book_card_dict,
     retire_child_widget,
 )
-
-if TYPE_CHECKING:
-    from .ebook_pdf_view import EbookPdfView as _EbookPdfViewType
-    from .ebook_reflow_view import EbookReflowView as _EbookReflowViewType
-    from .ebook_shelf_section import EbookShelfSection as _EbookShelfSectionType
-
-# Lazily imported on first switch_section/open; kept as module globals for test monkeypatching.
-EbookPdfView: type[_EbookPdfViewType] | None = None
-EbookReflowView: type[_EbookReflowViewType] | None = None
-EbookShelfSection: type[_EbookShelfSectionType] | None = None
 from .motion import FadeSlideStack
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import (
@@ -82,6 +73,42 @@ from .widgets import (
     polish_studio_dialog,
     style_dialog_buttons,
 )
+
+if TYPE_CHECKING:
+    from .ebook_export_dialog import EbookExportDialog
+    from .ebook_pdf_view import EbookPdfView as _EbookPdfViewType
+    from .ebook_reflow_view import EbookReflowView as _EbookReflowViewType
+    from .ebook_shelf_section import EbookShelfSection as _EbookShelfSectionType
+
+# Lazily imported on first switch_section/open; kept as module globals for test monkeypatching.
+EbookPdfView: type[_EbookPdfViewType] | None = None
+EbookReflowView: type[_EbookReflowViewType] | None = None
+EbookShelfSection: type[_EbookShelfSectionType] | None = None
+
+SUPPORTED_EBOOK_EXTS: frozenset[str] = frozenset(
+    {".epub", ".pdf", ".txt", ".mobi", ".azw3", ".fb2", ".md", ".markdown", ".html", ".htm"}
+)
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EbookExportDialog": (".ebook_export_dialog", "EbookExportDialog"),
+    "import_local_ebooks": ("...core.ebook_importer", "import_local_ebooks"),
+    "download_whole_file_book": ("...core.ebook_stream_reader", "download_whole_file_book"),
+}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    return getattr(mod, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _log = logging.getLogger("cozone.page_ebook")
 BOOK_OPEN_WATCHDOG_MS = 9500
@@ -675,6 +702,7 @@ class EbookHubPage(QWidget):
         self.setObjectName("ebookHubPage")
         self._host = host_obj
 
+        self._owns_custom_store: bool = store is not None
         self.store: EbookStore = store if store is not None else shared_ebook_store()
         self.hub: EbookHubService = hub if hub is not None else EbookHubService()
         self.cover_pool: AsyncCoverPool = cover_pool if cover_pool is not None else AsyncCoverPool(self)
@@ -1343,7 +1371,8 @@ class EbookHubPage(QWidget):
         if not target_url:
             raise ValueError("缺少可下载的公开书籍文件地址")
         meta = _item_to_book_metadata(item)
-        return download_whole_file_book(
+        download_fn = _resolve_lazy_export("download_whole_file_book")
+        return download_fn(
             target_url,
             meta,
             self.store,
@@ -1917,7 +1946,8 @@ class EbookHubPage(QWidget):
         store_ref = self.store
 
         def _import_job(stop: Callable[[], bool]) -> list[str]:
-            return import_local_ebooks(clean_paths, store_ref, cancel=stop)
+            import_fn = _resolve_lazy_export("import_local_ebooks")
+            return import_fn(clean_paths, store_ref, cancel=stop)
 
         worker = self._register_worker(FnWorker(_import_job, parent=None, abandon=True))
         self._import_worker = worker
@@ -1999,6 +2029,19 @@ class EbookHubPage(QWidget):
             self._open_worker = None
 
     def shutdown(self) -> None:
+        rv = self.__dict__.get("reflow_view")
+        if rv is not None and is_qt_valid(rv):
+            try:
+                rv.flush_progress()
+            except (RuntimeError, OSError, ValueError, AttributeError, sqlite3.Error) as exc:
+                _log.debug("关闭前刷新重排阅读进度跳过: %s", exc)
+        pv = self.__dict__.get("pdf_view")
+        if pv is not None and is_qt_valid(pv):
+            try:
+                pv.flush_progress()
+            except (RuntimeError, OSError, ValueError, AttributeError, sqlite3.Error) as exc:
+                _log.debug("关闭前刷新 PDF 阅读进度跳过: %s", exc)
+
         self._shutting_down = True
         self._shutdown_event.set()
         self._stop_open_watchdog()
@@ -2047,6 +2090,17 @@ class EbookHubPage(QWidget):
         if self._active_session is not None:
             self._safe_close_session(self._active_session, context="shutdown")
             self._active_session = None
+
+        if self.store is not None:
+            try:
+                if self._owns_custom_store:
+                    close_fn = getattr(self.store, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                else:
+                    detach_live_ebook_stores_for_path(getattr(self.store, "db_path", None))
+            except (sqlite3.Error, OSError, RuntimeError, AttributeError) as exc:
+                _log.debug("释放电子书数据库句柄跳过: %s", exc)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         rv = self.__dict__.get("reflow_view")
@@ -2271,7 +2325,8 @@ class EbookHubPage(QWidget):
         if clean_fmt not in {"txt", "pdf", "epub", "azw3", "mobi", "md", "html", "fb2"}:
             clean_fmt = "epub"
 
-        dlg = EbookExportDialog(
+        dlg_cls = _resolve_lazy_export("EbookExportDialog")
+        dlg = dlg_cls(
             books,
             store=self.store,
             stream_factory=self._export_stream_factory,
@@ -2390,7 +2445,8 @@ class EbookHubPage(QWidget):
         store_ref = self.store
 
         def _job(stop: Callable[[], bool]) -> list[str]:
-            return import_local_ebooks(clean_paths, store_ref, cancel=stop)
+            import_fn = _resolve_lazy_export("import_local_ebooks")
+            return import_fn(clean_paths, store_ref, cancel=stop)
 
         worker = self._register_worker(FnWorker(_job, parent=None, abandon=True))
         self._import_worker = worker

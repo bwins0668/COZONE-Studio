@@ -1403,6 +1403,7 @@ class PortalCacheDialog(QDialog):
         if task is None:
             return
         menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
         self._ctx_menu = menu
         if task.status == "completed" and task.output_path:
             act_open = menu.addAction("阅读" if task.kind == "comic" else "播放")
@@ -1418,6 +1419,17 @@ class PortalCacheDialog(QDialog):
         act_rm_rec.triggered.connect(lambda _c=False, tid=task_id: self._on_remove_task(tid, delete_files=False))
         act_rm_all = menu.addAction("删除记录与本地文件")
         act_rm_all.triggered.connect(lambda _c=False, tid=task_id: self._on_remove_task(tid, delete_files=True))
+
+        def _cleanup_on_hide(m: QMenu = menu) -> None:
+            if getattr(self, "_ctx_menu", None) is m:
+                self._ctx_menu = None
+            if _qt_valid(m):
+                try:
+                    m.deleteLater()
+                except RuntimeError:
+                    pass
+
+        menu.aboutToHide.connect(_cleanup_on_hide)
         menu.popup(row.mapToGlobal(local_pos))
 
     # --------------------------------------------------------------- lifecycle

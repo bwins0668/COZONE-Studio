@@ -339,7 +339,10 @@ class WebtoonSource:
         self._weekday_fallback = (not self._custom_http) if fallback is None else bool(fallback)
 
     def close(self) -> None:
-        pass
+        if not self._custom_http:
+            closer = getattr(self._http, "close", None)
+            if callable(closer):
+                closer()
 
     # ---------------------------------------------------------------- pages
     def _sleep_cancel(self, seconds: float, cancel: Cancel | None) -> None:

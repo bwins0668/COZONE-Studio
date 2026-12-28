@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -43,6 +44,37 @@ _FUNCTION = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,95}\Z")
 _JSON_CONFIG = frozenset(("search_url", "detail_url", "items_path", "next_cursor_path",
                           "options_path", "item_fields", "option_fields", "quality_fields", "public_acquisition"))
 _OPDS_CONFIG = frozenset(("feed_url", "contact", "search_template", "public_acquisition"))
+_QING_LINES = (
+    (
+        "kg",
+        "小狗源 · 酷狗",
+        "https://www.kugou.com/",
+        "青听音源的小狗线路：酷狗目录检索，完整文件由青听音乐网关解析；失败时回退同曲匹配。",
+    ),
+    (
+        "tx",
+        "小Q源 · QQ音乐",
+        "https://y.qq.com/",
+        "青听音源的小Q线路：QQ音乐目录检索，完整文件由青听音乐网关解析；失败时回退同曲匹配。",
+    ),
+    (
+        "wy",
+        "小云源 · 网易云",
+        "https://music.163.com/",
+        "青听音源的小云线路：网易云全库检索，完整文件由青听音乐网关解析，标准到无损/Hi-Res按实际返回列出。",
+    ),
+    (
+        "kw",
+        "小窝源 · 酷我",
+        "https://www.kuwo.cn/",
+        "青听音源的小窝线路：酷我目录检索，完整文件由青听音乐网关解析；失败时回退同曲匹配。",
+    ),
+)
+_QING_LINE_IDS = tuple(line_id for line_id, *_ in _QING_LINES)
+_QING_LINE_METADATA = {
+    line_id: {"name": name, "homepage": homepage, "description": desc}
+    for line_id, name, homepage, desc in _QING_LINES
+}
 _UNSET = object()
 
 
@@ -241,11 +273,9 @@ def _config(provider, raw):
         if not isinstance(qualities, (list, tuple)) or len(qualities) > 32:
             raise SourceConfigError("音质标签过多")
         values["qualities"] = [_text(value, "音质标签", 64, empty=False) for value in qualities]
-        try:
-            from .qing_music_provider import LINE_IDS
-        except ImportError:
-            raise SourceConfigError("青听线路适配器不可用") from None
-        return values, source_id in LINE_IDS
+        if sys.modules.get(f"{__package__}.qing_music_provider", True) is None:
+            raise SourceConfigError("青听线路适配器不可用")
+        return values, source_id in _QING_LINE_IDS
     if raw:
         raise SourceConfigError("该内置来源不接受额外配置")
     return {}, True
@@ -286,10 +316,8 @@ def builtin_sources(kind=None):
     if kind in (None, "music"):
         # The QingTing lines the user explicitly imported; implemented against
         # fixed public catalogue endpoints rather than the app's private callbacks.
-        from .qing_music_provider import LINE_IDS, line_metadata
-
-        for position, source_id in enumerate(LINE_IDS):
-            meta = line_metadata(source_id)
+        for position, source_id in enumerate(_QING_LINE_IDS):
+            meta = _QING_LINE_METADATA[source_id]
             result.insert(position, dict(id="qing_" + source_id, name=meta["name"], kind="music",
                                         provider="qingmusic", enabled=True, deleted=False, builtin=True,
                                         status="ready", source_url=MUSIC_SOURCE_URLS[0], homepage=meta["homepage"],
@@ -299,15 +327,37 @@ def builtin_sources(kind=None):
     return tuple(result)
 
 
-_BUILTIN_KEYS = {row["id"]: row["kind"] for row in builtin_sources()}
+_BUILTIN_KEYS_CACHE: dict[str, str] | None = None
+_BUILTIN_KEYS_LOCK = threading.Lock()
+globals().pop("_BUILTIN_KEYS", None)
+
+
+def _builtin_keys() -> dict[str, str]:
+    global _BUILTIN_KEYS_CACHE
+    cached = _BUILTIN_KEYS_CACHE
+    if cached is not None:
+        return cached
+    with _BUILTIN_KEYS_LOCK:
+        if _BUILTIN_KEYS_CACHE is None:
+            _BUILTIN_KEYS_CACHE = {row["id"]: row["kind"] for row in builtin_sources()}
+        return _BUILTIN_KEYS_CACHE
+
+
+def __getattr__(name: str):
+    if name == "_BUILTIN_KEYS":
+        keys = _builtin_keys()
+        globals()["_BUILTIN_KEYS"] = keys
+        return keys
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _safe_legacy_config(provider, raw):
     """Preserve inert incompatible records, never unknown credential/script keys."""
+    builtin_keys = _builtin_keys()
     allowed = (_JSON_CONFIG if provider == "json" else _OPDS_CONFIG if provider == "opds"
                else {"language"} if provider == "wikisource" else {"contact"} if provider == "gutenberg"
                else {"source_id", "search_function", "detail_function", "qualities"} if provider == "qingmusic"
-               else set() if provider in _BUILTIN_KEYS else None)
+               else set() if provider in builtin_keys else None)
     if not isinstance(raw, dict) or allowed is None or set(raw) - allowed:
         raise SourceConfigError("来源配置含不支持的字段，原文件保持")
     if provider == "json":
@@ -355,13 +405,14 @@ def _validated_source(source, *, kind=None, retain_incompatible=False):
     item_kind = _kind(source.get("kind", kind))
     if kind is not None and item_kind != _kind(kind):
         raise SourceConfigError("来源类型与当前工作区不符")
+    builtin_keys = _builtin_keys()
     provider = _text(source.get("provider", ""), "来源适配器", 64, empty=False)
-    retired = provider not in {*_BUILTIN_KEYS, "json", "opds", "qingmusic"}
+    retired = provider not in {*builtin_keys, "json", "opds", "qingmusic"}
     if retired and not retain_incompatible:
         raise SourceConfigError("不支持的来源适配器；不会执行外部脚本")
     reserved_mismatch = (
-        identifier in _BUILTIN_KEYS and (provider != identifier or item_kind != _BUILTIN_KEYS[identifier])
-        or provider in _BUILTIN_KEYS and (provider != identifier or item_kind != _BUILTIN_KEYS[provider]))
+        identifier in builtin_keys and (provider != identifier or item_kind != builtin_keys[identifier])
+        or provider in builtin_keys and (provider != identifier or item_kind != builtin_keys[provider]))
     if provider == "qingmusic" and identifier.startswith("qing_"):
         # QingTing line rows keep their declared id while the adapter name stays
         # "qingmusic"; the line identity lives in config["source_id"].
@@ -404,11 +455,7 @@ def _validated_source(source, *, kind=None, retain_incompatible=False):
     if provider == "qingmusic":
         if ready:
             issue = ""
-            try:
-                from .qing_music_provider import line_metadata
-                meta = line_metadata(config.get("source_id", ""))
-            except ImportError:
-                meta = None
+            meta = _QING_LINE_METADATA.get(config.get("source_id", ""))
             if meta:
                 name = meta["name"]
                 description = meta["description"]
@@ -421,7 +468,7 @@ def _validated_source(source, *, kind=None, retain_incompatible=False):
     enabled = _boolean(source.get("enabled", True), "启用状态") and ready and not deleted
     return dict(id=identifier, name=name,
                 kind=item_kind, provider=provider, enabled=enabled, deleted=deleted,
-                builtin=identifier in _BUILTIN_KEYS, status="ready" if ready else "needs_config",
+                builtin=identifier in builtin_keys, status="ready" if ready else "needs_config",
                 source_url=validate_source_url(source.get("source_url", ""), empty=True),
                 homepage=validate_source_url(homepage, empty=True),
                 description=description, config=config, issue=issue)
@@ -508,7 +555,6 @@ def parse_source_preview(body, *, kind, source_url=""):
     if "lines" in data:
         if kind != "music" or set(data) != {"lines"} or not isinstance(data["lines"], list):
             raise SourceConfigError("青听来源说明仅适用于音乐，且不得含脚本")
-        from .qing_music_provider import LINE_IDS, line_metadata
 
         rows, warnings = [], []
         for line in data["lines"]:
@@ -529,7 +575,7 @@ def parse_source_preview(body, *, kind, source_url=""):
             if not isinstance(levels, (list, tuple)) or len(levels) > 32:
                 raise SourceConfigError("音质标签过多")
             levels = [_text(level, "音质标签", 64, empty=False) for level in levels]
-            if source_id not in LINE_IDS:
+            if source_id not in _QING_LINE_IDS:
                 warnings.append("「%s」线路需要原应用内置签名，本版暂未接通，已保留为停用说明；"
                                 "小云源、小Q源、小狗源、小窝源已接通。"
                                 % _text(line.get("name", source_id), "线路名", 64))
@@ -539,13 +585,13 @@ def parse_source_preview(body, *, kind, source_url=""):
                                  config=dict(source_id=source_id, search_function=functions["searchApi"],
                                              detail_function=functions["detailApi"], qualities=levels)))
                 continue
-            meta = line_metadata(source_id)
+            meta = _QING_LINE_METADATA[source_id]
             rows.append(dict(id="qing_" + source_id, name=meta["name"], kind="music",
                              provider="qingmusic", enabled=declared, source_url=source_url,
                              homepage=meta["homepage"], description=meta["description"],
                              config=dict(source_id=source_id, search_function=functions["searchApi"],
                                          detail_function=functions["detailApi"], qualities=levels)))
-        if any(row["id"] in {"qing_" + line_id for line_id in LINE_IDS} for row in rows) and not warnings:
+        if any(row["id"] in {"qing_" + line_id for line_id in _QING_LINE_IDS} for row in rows) and not warnings:
             warnings.append("已接通小云源、小Q源、小狗源、小窝源；完整文件经公开聚合接口解析，"
                             "链接有效期与地区可用性由来源决定。")
         sources = _sources(rows, kind=kind)

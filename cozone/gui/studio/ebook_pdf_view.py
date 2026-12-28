@@ -79,8 +79,8 @@ from ...core.ebook_pdf_exporter import (
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     _ensure_min_contrast,
-    _srgb_luminance,
-    _wcag_contrast,
+    _srgb_luminance as _srgb_luminance,
+    _wcag_contrast as _wcag_contrast,
     contrast_ratio,
     is_qt_valid as _qt_valid,
 )
@@ -232,6 +232,7 @@ except ImportError:
             return img
 
 PDF_CACHE_BUDGET_BYTES = 128 * 1024 * 1024  # 128 MB LRU pixmap cache
+_MAX_PAGE_TEXT_CACHE_PAGES = 128
 PROGRESS_DEBOUNCE_MS = 800
 LEFT_DOCK_WIDTH = 190
 MIN_ZOOM = 0.40
@@ -896,6 +897,7 @@ class EbookPdfView(QWidget):
     page_changed = Signal(int)
     progress_changed = Signal(float)
     loading_state_changed = Signal(bool)
+    _MAX_PAGE_TEXT_CACHE_PAGES: int = _MAX_PAGE_TEXT_CACHE_PAGES
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -926,7 +928,7 @@ class EbookPdfView(QWidget):
         self._dark_invert: bool = False
         self._reflow_font_px: int = 17
 
-        self._page_text_cache: dict[int, str] = {}
+        self._page_text_cache: OrderedDict[int, str] = OrderedDict()
         self._search_matches: list[tuple[int, int]] = []  # (page_idx, match_idx_on_page)
         self._search_cursor: int = -1
         self._search_gen: int = 0
@@ -2264,8 +2266,10 @@ class EbookPdfView(QWidget):
         )
 
     def extract_page_text(self, page_idx: int) -> str:
-        """Extract plain text for ``page_idx`` via ``QPdfDocument.getAllText(page_idx)`` with caching."""
+        """Extract plain text for ``page_idx`` via ``QPdfDocument.getAllText(page_idx)`` with bounded LRU caching."""
         if page_idx in self._page_text_cache:
+            if hasattr(self._page_text_cache, "move_to_end"):
+                self._page_text_cache.move_to_end(page_idx)
             return self._page_text_cache[page_idx]
         text = ""
         if self._pdf_doc is not None and HAS_QTPDF and 0 <= page_idx < self._page_count:
@@ -2276,6 +2280,11 @@ class EbookPdfView(QWidget):
             except Exception:
                 text = ""
         self._page_text_cache[page_idx] = text
+        if hasattr(self._page_text_cache, "move_to_end"):
+            self._page_text_cache.move_to_end(page_idx)
+        max_pages = max(1, int(self._MAX_PAGE_TEXT_CACHE_PAGES))
+        while len(self._page_text_cache) > max_pages:
+            self._page_text_cache.popitem(last=False)
         return text
 
     def current_page_reflow_paragraphs(self) -> list[str]:

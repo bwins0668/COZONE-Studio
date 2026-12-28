@@ -265,7 +265,7 @@ def test_cozone_iss_iscc_syntax_check_passes(tmp_path: Path) -> None:
         cmd = [
             str(iscc),
             "/O-",
-            "/DCozoneVersion=1.7.0",
+            "/DCozoneVersion=1.8.0",
             f"/DCozoneOutput={out_dir}",
             f"/DCozoneBundle={dummy_dist}",
             f"/DCozoneLanguage={isl}",
