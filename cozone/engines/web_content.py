@@ -124,53 +124,61 @@ class ContentEngineBase(Engine):
             em.log("本次跳过（max_items=0）")
             return
         sess = make_session(spec)
+        downloader: Optional[MediaDownloader] = None
         try:
             page = self.extract(sess, spec, em)
-        finally:
-            pass
-        selected = [it for it in page.items if it.url and self._want_item(it, spec)]
-        limit = spec.options.max_items
-        if limit is not None and limit >= 0:
-            selected = selected[:limit]
+            selected = [it for it in page.items if it.url and self._want_item(it, spec)]
+            limit = spec.options.max_items
+            if limit is not None and limit >= 0:
+                selected = selected[:limit]
 
-        folder = user_dir(spec, safe_name(page.author or page.title or self.label or self.key))
-        if not selected:
+            folder = user_dir(spec, safe_name(page.author or page.title or self.label or self.key))
+            if not selected:
+                if spec.options.captions and (page.text or page.title) and not is_dry_run(spec):
+                    stem = safe_name(page.title or f"{self.key}_note")
+                    if not caption_exists(folder / f"{stem}.txt"):
+                        write_caption(
+                            folder, stem, platform=self.key, author=page.author, date=page.date,
+                            url=spec.url, title=page.title, text=page.text, extra=page.extra or None,
+                        )
+                    em.log(f"未检测到媒体附件，已保存{self.label or self.key}正文到文案文件")
+                    return
+                em.log(f"{self.label or self.key} 页面中没有符合过滤条件的可下载媒体")
+                return
+
+            downloader = MediaDownloader(spec, em, session=sess)
+            used_names: set[str] = set()
+            targets: list[tuple[object, ContentMediaItem]] = []
+            for idx, it in enumerate(selected, 1):
+                em.control.check()
+                ext = {"video": "mp4", "audio": "mp3", "file": "bin"}.get(it.media_type, "jpg")
+                fname = safe_name(it.filename or infer_filename(it.url, idx, ext))
+                if fname in used_names:
+                    stem, suf = os.path.splitext(fname)
+                    fname = f"{stem}_{idx}{suf}"
+                used_names.add(fname)
+                target = folder / fname
+                targets.append((target, it))
+                downloader.add(it.url, target, headers=it.headers or {"User-Agent": self.default_ua, "Referer": spec.url})
+            downloader.wait()
+            if em.fail:
+                raise IncompleteError("部分媒体保存失败")
             if spec.options.captions and (page.text or page.title) and not is_dry_run(spec):
-                stem = safe_name(page.title or f"{self.key}_note")
+                stem = targets[0][0].stem if targets else safe_name(page.title or self.key)
                 if not caption_exists(folder / f"{stem}.txt"):
                     write_caption(
                         folder, stem, platform=self.key, author=page.author, date=page.date,
                         url=spec.url, title=page.title, text=page.text, extra=page.extra or None,
                     )
-                em.log(f"未检测到媒体附件，已保存{self.label or self.key}正文到文案文件")
-                return
-            em.log(f"{self.label or self.key} 页面中没有符合过滤条件的可下载媒体")
-            return
-
-        downloader = MediaDownloader(spec, em, session=sess)
-        used_names: set[str] = set()
-        targets: list[tuple[object, ContentMediaItem]] = []
-        for idx, it in enumerate(selected, 1):
-            em.control.check()
-            ext = {"video": "mp4", "audio": "mp3", "file": "bin"}.get(it.media_type, "jpg")
-            fname = safe_name(it.filename or infer_filename(it.url, idx, ext))
-            if fname in used_names:
-                stem, suf = os.path.splitext(fname)
-                fname = f"{stem}_{idx}{suf}"
-            used_names.add(fname)
-            target = folder / fname
-            targets.append((target, it))
-            downloader.add(it.url, target, headers=it.headers or {"User-Agent": self.default_ua, "Referer": spec.url})
-        downloader.wait()
-        if em.fail:
-            raise IncompleteError("部分媒体保存失败")
-        if spec.options.captions and (page.text or page.title) and not is_dry_run(spec):
-            stem = targets[0][0].stem if targets else safe_name(page.title or self.key)
-            if not caption_exists(folder / f"{stem}.txt"):
-                write_caption(
-                    folder, stem, platform=self.key, author=page.author, date=page.date,
-                    url=spec.url, title=page.title, text=page.text, extra=page.extra or None,
-                )
+        finally:
+            if downloader is not None:
+                downloader.close()
+            close_sess = getattr(sess, "close", None)
+            if callable(close_sess):
+                try:
+                    close_sess()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def spec_timeout(headers) -> float:

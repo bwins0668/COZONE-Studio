@@ -19,6 +19,7 @@ from .base import (
 from .netdisk import (
     NetdiskFile,
     NetdiskHttp,
+    close_quietly,
     drain_downloader,
     link_refresher,
     make_netdisk_downloader,
@@ -52,61 +53,75 @@ class AliyunEngine(Engine):
             meta = read_login_meta(self.key) or {}
             access = str(meta.get("access_token") or "")
             refresh = str(meta.get("refresh_token") or "")
-        http = NetdiskHttp(make_session(spec), check=em.control.check, timeout=spec.options.timeout)
-        resolver = AliyunResolver(http, access_token=access, refresh_token=refresh)
-        share = resolver.open_session(url, pwd_from_query(url))
-        em.control.check()
-        files = self._collect(resolver, share, em)
-        if not files:
-            em.log("这个分享里没有可下载的文件")
-            return
-        from ..core.netdisk_preview import filter_selected_files
-
-        files = filter_selected_files(files, spec)
-        if not files:
-            em.log("未匹配到选中的文件，跳过本次下载")
-            return
-        limit = spec.options.max_items
-        if limit is not None and limit >= 0:
-            files = files[:limit]
-        folder = user_dir(spec, safe_name(share.title or "阿里云盘分享"))
-        download_session = requests.Session()
-        download_session.trust_env = False
-        download_session.proxies = dict(http.session.proxies)
-        downloader = make_netdisk_downloader(spec, em, session=download_session)
-        targets = []
-        cleanups: list[str] = []
+        api_session = make_session(spec)
+        http = NetdiskHttp(api_session, check=em.control.check, timeout=spec.options.timeout)
+        resolver = None
+        download_session = None
+        downloader = None
+        tokens_persisted = False
         try:
-            for file in files:
-                em.control.check()
-                link = resolver.download_link(share, file)
-                if link.cleanup:
-                    cleanups.append(link.cleanup)
-                target = netdisk_target_path(
-                    folder,
-                    file,
-                    link.name,
-                    fallback="网盘文件",
-                    create_parent=not is_dry_run(spec),
-                )
-                targets.append((target, file))
-                downloader.add(list(link.mirrors) or link.url, target, headers=link.headers, size=link.size or None,
-                               refresh=link_refresher(resolver, share, file, cleanups=cleanups))
-            downloader.wait()
+            resolver = AliyunResolver(http, access_token=access, refresh_token=refresh)
+            share = resolver.open_session(url, pwd_from_query(url))
+            em.control.check()
+            files = self._collect(resolver, share, em)
+            if not files:
+                em.log("这个分享里没有可下载的文件")
+                return
+            from ..core.netdisk_preview import filter_selected_files
+
+            files = filter_selected_files(files, spec)
+            if not files:
+                em.log("未匹配到选中的文件，跳过本次下载")
+                return
+            limit = spec.options.max_items
+            if limit is not None and limit >= 0:
+                files = files[:limit]
+            folder = user_dir(spec, safe_name(share.title or "阿里云盘分享"))
+            download_session = requests.Session()
+            download_session.trust_env = False
+            download_session.proxies = dict(http.session.proxies)
+            downloader = make_netdisk_downloader(spec, em, session=download_session)
+            targets = []
+            cleanups: list[str] = []
+            try:
+                for file in files:
+                    em.control.check()
+                    link = resolver.download_link(share, file)
+                    if link.cleanup:
+                        cleanups.append(link.cleanup)
+                    target = netdisk_target_path(
+                        folder,
+                        file,
+                        link.name,
+                        fallback="网盘文件",
+                        create_parent=not is_dry_run(spec),
+                    )
+                    targets.append((target, file))
+                    downloader.add(list(link.mirrors) or link.url, target, headers=link.headers, size=link.size or None,
+                                   refresh=link_refresher(resolver, share, file, cleanups=cleanups))
+                downloader.wait()
+            finally:
+                drain_downloader(downloader)
+                self._persist_tokens(resolver, access, refresh)
+                tokens_persisted = True
+                if not is_dry_run(spec):
+                    for tok in cleanups:
+                        resolver.cleanup(tok)
+                close_quietly(download_session)
+            if em.fail:
+                raise IncompleteError("部分文件未保存成功；不把分享当作已完整下载")
+            if spec.options.captions and not is_dry_run(spec):
+                for target, file in targets:
+                    if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
+                        write_caption(target.parent, target.stem, platform=self.key, author=share.title or "阿里云盘",
+                                      date="", url=url, title=file.name, text="")
         finally:
             drain_downloader(downloader)
-            self._persist_tokens(resolver, access, refresh)
-            if not is_dry_run(spec):
-                for tok in cleanups:
-                    resolver.cleanup(tok)
-            download_session.close()
-        if em.fail:
-            raise IncompleteError("部分文件未保存成功；不把分享当作已完整下载")
-        if spec.options.captions and not is_dry_run(spec):
-            for target, file in targets:
-                if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
-                    write_caption(target.parent, target.stem, platform=self.key, author=share.title or "阿里云盘",
-                                  date="", url=url, title=file.name, text="")
+            if resolver is not None and not tokens_persisted:
+                self._persist_tokens(resolver, access, refresh)
+            close_quietly(download_session)
+            close_quietly(resolver)
+            close_quietly(api_session)
 
     def _persist_tokens(self, resolver, old_access: str, old_refresh: str) -> None:
         """续期后的新 access_token/refresh_token 回写既有凭据中心（不新建存储，不写日志）。"""

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from ..core import durable
 from ..core.errors import LOCAL_LABELS, DiskFullError, LocalError, NetworkDownError, local_kind
 from ..core.events import Emitter
 from ..core.models import TaskSpec
@@ -424,13 +425,24 @@ def _read_side(side: Path) -> Optional[dict]:
         return None
 
 
-def _write_side(side: Path, text: str) -> None:
-    tmp = side.with_name(side.name + ".tmp")
+def _write_side(side: Path, text: str) -> bool:
+    tmp = durable.tmp_path(side)
     try:
         tmp.write_text(text, "utf-8")
-        os.replace(tmp, side)
+        durable._replace(tmp, side, retries=durable.BACKGROUND_RETRIES, max_wait=durable.BACKGROUND_MAX_WAIT)
+        return True
     except OSError:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _host_of(url: str) -> str:
@@ -498,6 +510,9 @@ class _ChunkMap:
         # every range request (a table built by this process trusts the mirror set + total size)
         self.strict = bool(strict)
         self.lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._seq = 0
+        self._written_seq = 0
         self._saved = 0.0
 
     @classmethod
@@ -574,6 +589,13 @@ class _ChunkMap:
     def complete(self) -> bool:
         return all(c[2] >= c[1] - c[0] for c in self.chunks)
 
+    def _write_side(self, side: Path, text: str, seq: int) -> None:
+        with self._io_lock:
+            if seq <= self._written_seq:
+                return
+            if _write_side(side, text):
+                self._written_seq = seq
+
     def save(self, side: Path, force: bool = False, fsync_fd: Optional[int] = None) -> None:
         """Persist the table (throttled to one write per ``SAVE_INTERVAL`` unless ``force``).
         With ``fsync_fd`` the .part is synced to disk first, so the table never claims bytes the
@@ -583,6 +605,8 @@ class _ChunkMap:
             if not force and now - self._saved < self.SAVE_INTERVAL:
                 return
             self._saved = now
+            self._seq += 1
+            seq = self._seq
             data = json.dumps({"total": self.total, "chunks": [list(c) for c in self.chunks],
                                "crc": [(zlib.crc32(t) & 0xFFFFFFFF) if (t and c[2] > 0) else None
                                        for t, c in zip(self.tails, self.chunks, strict=False)],
@@ -592,7 +616,7 @@ class _ChunkMap:
                 os.fsync(fsync_fd)
             except OSError:
                 pass
-        _write_side(side, data)
+        self._write_side(side, data, seq)
 
 
 # back-off between download attempts / mirrors: 0.8×2^(n-1) seconds capped at 30; a Retry-After header takes
@@ -906,7 +930,9 @@ class MediaDownloader:
     def __init__(self, spec: TaskSpec, em: Emitter, session=None, retries: int = 3):
         self.spec = spec
         self.em = em
-        self.session = session or make_session(spec)
+        self._owns_session = session is None
+        self.session = make_session(spec) if self._owns_session else session
+        self._closed = False
         self.retries = retries
         self.timeout = spec.options.timeout
         workers = max(1, spec.options.file_workers)
@@ -1215,12 +1241,14 @@ class MediaDownloader:
         max_attempts = self.retries + len(urls) - 1
         attempt = 0
         refreshed = False
+        commit_failed = False
         while attempt < max_attempts:
             if attempt:
                 self._raise_if_stopped()         # v0.12: another file stopped the task meanwhile
             attempt += 1
             cur = urls[idx % len(urls)]
             try:
+                commit_failed = False
                 self._transfer(cur, part, headers, state, len(urls) > 1, urls, idx, side)
                 expected = state["expected"]
                 have = part.stat().st_size if part.exists() else 0
@@ -1230,8 +1258,14 @@ class MediaDownloader:
                     raise OSError(f"下载不完整 {have}/{expected}")
                 if is_sparse(part) and not _clear_sparse(part):
                     self.em.log(f"{path.name}: 无法清除稀疏文件标记（不影响文件内容）", "debug")
+                commit_failed = True
+                durable._replace(
+                    part,
+                    path,
+                    retries=durable.BACKGROUND_RETRIES,
+                    max_wait=durable.BACKGROUND_MAX_WAIT,
+                )
                 _unlink(side)
-                os.replace(part, path)
                 return
             except TooLarge:
                 _unlink(side, part)              # never leave a .part of a file skipped by the cap
@@ -1303,8 +1337,8 @@ class MediaDownloader:
                 last_err = e
                 idx += 1                     # rotate through the alternatives on errors too
                 _retry_sleep(attempt, _retry_after_of(e))
-        if not state["fast"]:
-            _unlink(side, part)              # (v0.14: with ``refresh`` the .part stays for the next attempt)
+        if not state["fast"] and not commit_failed:
+            _unlink(side, part)              # (v0.14: with ``refresh`` or a locked complete .part, keep for next attempt)
         if isinstance(last_err, _Refused) and last_err.error is not None:
             last_err = last_err.error
         if last_err is not None and local_kind(last_err) == "net":
@@ -1631,6 +1665,27 @@ class MediaDownloader:
         """Wait for every queued file.  v0.12: then raises the ``LocalError`` that stopped the task, if any."""
         self.pool.shutdown(wait=True)
         self._raise_if_stopped()
+
+    def close(self) -> None:
+        """Idempotently shut down the worker pool and close ``self.session`` only when self-owned."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        pool = getattr(self, "pool", None)
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._owns_session:
+            sess = getattr(self, "session", None)
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _display_name(part: Path) -> str:

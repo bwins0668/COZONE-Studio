@@ -18,6 +18,7 @@ from .base import Engine, MediaDownloader, caption_exists, is_dry_run, make_sess
 from .netdisk import (
     NetdiskFile,
     NetdiskHttp,
+    close_quietly,
     drain_downloader,
     link_refresher,
     netdisk_target_path,
@@ -44,62 +45,70 @@ class LanzouEngine(Engine):
         url = str(spec.url or "").strip()
         host = (urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
         if is_ilanzou_host(host):
-            resolver = ILanzouResolver(NetdiskHttp(make_session(spec), check=em.control.check,
-                                                  timeout=spec.options.timeout, ua=LANZOU_UA))
+            resolver_cls = ILanzouResolver
         elif is_lanzou_host(host):
-            resolver = LanzouResolver(NetdiskHttp(make_session(spec), check=em.control.check,
-                                                  timeout=spec.options.timeout, ua=LANZOU_UA))
+            resolver_cls = LanzouResolver
         else:
             raise UnsupportedError("这不是蓝奏家族的分享链接")
-        share = resolver.open_session(url, pwd_from_query(url))
-        em.control.check()
-        files = self._collect(resolver, share, em)
-        if not files:
-            em.log("这个分享里没有可下载的文件")
-            return
-        from ..core.netdisk_preview import filter_selected_files
-
-        files = filter_selected_files(files, spec)
-        if not files:
-            em.log("未匹配到选中的文件，跳过本次下载")
-            return
-        limit = spec.options.max_items
-        if limit is not None and limit >= 0:
-            files = files[:limit]
-        folder = user_dir(spec, safe_name(share.title or "蓝奏分享"))
-        downloader = MediaDownloader(spec, em, session=resolver.http.session)
-        targets = []
-        cleanups: list[str] = []
+        api_session = make_session(spec)
+        resolver = None
+        downloader = None
         try:
-            for file in files:
-                em.control.check()
-                link = resolver.download_link(share, file)
-                if link.cleanup:
-                    cleanups.append(link.cleanup)
-                target = netdisk_target_path(
-                    folder,
-                    file,
-                    link.name,
-                    fallback="蓝奏文件",
-                    create_parent=not is_dry_run(spec),
-                )
-                targets.append((target, file))
-                downloader.add(list(link.mirrors) or link.url, target, headers=link.headers, size=link.size or None,
-                               refresh=link_refresher(resolver, share, file, cleanups=cleanups))
-            downloader.wait()
+            resolver = resolver_cls(NetdiskHttp(api_session, check=em.control.check,
+                                                timeout=spec.options.timeout, ua=LANZOU_UA))
+            share = resolver.open_session(url, pwd_from_query(url))
+            em.control.check()
+            files = self._collect(resolver, share, em)
+            if not files:
+                em.log("这个分享里没有可下载的文件")
+                return
+            from ..core.netdisk_preview import filter_selected_files
+
+            files = filter_selected_files(files, spec)
+            if not files:
+                em.log("未匹配到选中的文件，跳过本次下载")
+                return
+            limit = spec.options.max_items
+            if limit is not None and limit >= 0:
+                files = files[:limit]
+            folder = user_dir(spec, safe_name(share.title or "蓝奏分享"))
+            downloader = MediaDownloader(spec, em, session=resolver.http.session)
+            targets = []
+            cleanups: list[str] = []
+            try:
+                for file in files:
+                    em.control.check()
+                    link = resolver.download_link(share, file)
+                    if link.cleanup:
+                        cleanups.append(link.cleanup)
+                    target = netdisk_target_path(
+                        folder,
+                        file,
+                        link.name,
+                        fallback="蓝奏文件",
+                        create_parent=not is_dry_run(spec),
+                    )
+                    targets.append((target, file))
+                    downloader.add(list(link.mirrors) or link.url, target, headers=link.headers, size=link.size or None,
+                                   refresh=link_refresher(resolver, share, file, cleanups=cleanups))
+                downloader.wait()
+            finally:
+                drain_downloader(downloader)
+                if not is_dry_run(spec):
+                    for tok in cleanups:
+                        resolver.cleanup(tok)
+            if em.fail:
+                raise IncompleteError("部分文件未保存成功；不把分享当作已完整下载")
+            if spec.options.captions and not is_dry_run(spec):
+                for target, file in targets:
+                    stem = target.stem
+                    if target.is_file() and not caption_exists(target.parent / f"{stem}.txt"):
+                        write_caption(target.parent, stem, platform=KEY, author=share.title or "蓝奏分享", date="",
+                                      url=url, title=file.name, text="")
         finally:
             drain_downloader(downloader)
-            if not is_dry_run(spec):
-                for tok in cleanups:
-                    resolver.cleanup(tok)
-        if em.fail:
-            raise IncompleteError("部分文件未保存成功；不把分享当作已完整下载")
-        if spec.options.captions and not is_dry_run(spec):
-            for target, file in targets:
-                stem = target.stem
-                if target.is_file() and not caption_exists(target.parent / f"{stem}.txt"):
-                    write_caption(target.parent, stem, platform=KEY, author=share.title or "蓝奏分享", date="",
-                                  url=url, title=file.name, text="")
+            close_quietly(resolver)
+            close_quietly(api_session)
 
     def _collect(self, resolver, share, em) -> list[NetdiskFile]:
         """Root listing; ilanzou folders expand recursively (depth and count bounded)."""

@@ -1375,7 +1375,9 @@ def merge_streams(ffmpeg: Optional[str], inputs: list, final, em: Optional[Emitt
         p = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags)
         if p.returncode != 0 or not file_exists(out):
             raise RuntimeError("ffmpeg 合并失败: " + p.stderr.decode("utf-8", "replace")[-300:].strip())
-        os.replace(out, final)
+        from ..core import durable
+
+        durable._replace(out, final, retries=durable.BACKGROUND_RETRIES, max_wait=durable.BACKGROUND_MAX_WAIT)
         if em is not None:
             em.log(f"[Merger] 已合并为 {final.name}", "debug")
     finally:
@@ -1402,8 +1404,10 @@ def download_dash(dl: MediaDownloader, ffmpeg: Optional[str], video_url, audio_u
     tmps = [vtmp]
     try:
         if not audio_url:
+            from ..core import durable
+
             dl.fetch(video_url, vtmp, headers)
-            os.replace(vtmp, path)
+            durable._replace(vtmp, path, retries=durable.BACKGROUND_RETRIES, max_wait=durable.BACKGROUND_MAX_WAIT)
             return
         if not ffmpeg or not os.path.exists(ffmpeg):
             raise RuntimeError("缺少 ffmpeg，无法合并音视频")

@@ -46,10 +46,10 @@ from .task_state import (
     _platform_label,
     error_class,
     gb_text,
-    is_expired_direct_link_task,
+    is_expired_direct_link_task as is_expired_direct_link_task,
     no_login,
     parse_rate_limit_wait,
-    rebind_task_source_url,
+    rebind_task_source_url as rebind_task_source_url,
     rebind_task_state_source_url,
     redact_sensitive_text,
     size_text,
@@ -584,6 +584,7 @@ class _SchedulerRunnerMixin:
             self._log(st, "error", msg)
             self._finish_guard(st, [msg], False, kind=ErrorKind.PERMANENT, root_ok=True)
             return
+        proc = None
         try:
             control_run["budget_spawn_started"] = True
             lease = control_run.get("budget_lease")
@@ -817,6 +818,7 @@ class _SchedulerRunnerMixin:
             control_run["budget_spawn_resolved"] = True
             orphan = getattr(e, "started_worker", None)
             if orphan is not None:
+                proc = orphan
                 with self._lock:
                     control_run["proc"] = orphan
                     st.proc = orphan
@@ -824,6 +826,17 @@ class _SchedulerRunnerMixin:
             errors.append(_diagnostic_message(st.spec, f"无法启动下载进程: {e}"))
             kind = ErrorKind.TRANSIENT
             self._log(st, "error", errors[-1])
+        finally:
+            if proc is not None:
+                _sched_mod().close_control(proc)
+                for _stream_name in ("stdout", "stderr"):
+                    _stream = getattr(proc, _stream_name, None)
+                    _close_fn = getattr(_stream, "close", None)
+                    if callable(_close_fn):
+                        try:
+                            _close_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
         if need_verify and kind != ErrorKind.NEED_LOGIN:
             kind = ErrorKind.NEED_VERIFY        # a verification demand is never retried (unless NEED_LOGIN came last)
         # v0.14: a long task's worker that went away without ``done`` - or stopped although nobody asked - is lost;

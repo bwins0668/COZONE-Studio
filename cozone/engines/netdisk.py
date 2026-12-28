@@ -170,6 +170,18 @@ def netdisk_target_path(
     return target
 
 
+def close_quietly(obj) -> None:
+    """Call ``obj.close()`` if present and callable, suppressing any teardown error."""
+    if obj is None:
+        return
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def drain_downloader(downloader) -> None:
     """Wait for any in-flight MediaDownloader pool threads before temp cleanup or token persist."""
     if downloader is None:
@@ -178,15 +190,16 @@ def drain_downloader(downloader) -> None:
     if pool is not None:
         try:
             pool.shutdown(wait=True, cancel_futures=True)
-            return
         except Exception:  # noqa: BLE001
             pass
-    wait_fn = getattr(downloader, "wait", None)
-    if callable(wait_fn):
-        try:
-            wait_fn()
-        except Exception:  # noqa: BLE001
-            pass
+    else:
+        wait_fn = getattr(downloader, "wait", None)
+        if callable(wait_fn):
+            try:
+                wait_fn()
+            except Exception:  # noqa: BLE001
+                pass
+    close_quietly(downloader)
 
 
 def link_refresher(resolver: "NetdiskResolver", share: "NetdiskSession", file: "NetdiskFile",
@@ -418,72 +431,74 @@ class GenericNetdiskEngine:
             em.log("本次没有选中要下载的文件")
             return
         url = self.validate_url(str(spec.url or "").strip())
-        http = NetdiskHttp(make_session(spec), check=em.control.check, timeout=spec.options.timeout)
-        resolver = self.make_resolver(http)
-        share = resolver.open_session(url, pwd_from_query(url))
-        em.control.check()
-        files = collect_netdisk_files(resolver, share, em)
-        if not files:
-            em.log(f"这个 {self.label or self.key} 分享里没有可下载的文件")
-            return
-        files = filter_selected_files(files, spec)
-        if not files:
-            em.log("未匹配到选中的文件，跳过本次下载")
-            return
-        limit = spec.options.max_items
-        if limit is not None and limit >= 0:
-            files = files[:limit]
-
-        folder = user_dir(spec, safe_name(share.title or f"{self.label or self.key}分享"))
-        want_chunks = min(self.chunks_cap, max(1, int(getattr(spec.options, "chunks", 1) or 1)))
-        downloader = make_netdisk_downloader(spec, em, session=http.session, chunks=want_chunks)
+        api_session = make_session(spec)
+        http = NetdiskHttp(api_session, check=em.control.check, timeout=spec.options.timeout)
+        resolver = None
+        downloader = None
         targets = []
         cleanups: list[str] = []
         try:
-            for file in files:
-                em.control.check()
-                link = resolver.download_link(share, file)
-                if link.cleanup:
-                    cleanups.append(link.cleanup)
-                target = netdisk_target_path(
-                    folder,
-                    file,
-                    link.name,
-                    fallback=f"{self.key}_file",
-                    create_parent=not is_dry_run(spec),
-                )
-                targets.append((target, file))
-                downloader.add(
-                    list(link.mirrors) or link.url,
-                    target,
-                    headers=link.headers,
-                    size=link.size or None,
-                    refresh=link_refresher(resolver, share, file, cleanups=cleanups),
-                )
-            downloader.wait()
+            resolver = self.make_resolver(http)
+            share = resolver.open_session(url, pwd_from_query(url))
+            em.control.check()
+            files = collect_netdisk_files(resolver, share, em)
+            if not files:
+                em.log(f"这个 {self.label or self.key} 分享里没有可下载的文件")
+                return
+            files = filter_selected_files(files, spec)
+            if not files:
+                em.log("未匹配到选中的文件，跳过本次下载")
+                return
+            limit = spec.options.max_items
+            if limit is not None and limit >= 0:
+                files = files[:limit]
+
+            folder = user_dir(spec, safe_name(share.title or f"{self.label or self.key}分享"))
+            want_chunks = min(self.chunks_cap, max(1, int(getattr(spec.options, "chunks", 1) or 1)))
+            downloader = make_netdisk_downloader(spec, em, session=http.session, chunks=want_chunks)
+            try:
+                for file in files:
+                    em.control.check()
+                    link = resolver.download_link(share, file)
+                    if link.cleanup:
+                        cleanups.append(link.cleanup)
+                    target = netdisk_target_path(
+                        folder,
+                        file,
+                        link.name,
+                        fallback=f"{self.key}_file",
+                        create_parent=not is_dry_run(spec),
+                    )
+                    targets.append((target, file))
+                    downloader.add(
+                        list(link.mirrors) or link.url,
+                        target,
+                        headers=link.headers,
+                        size=link.size or None,
+                        refresh=link_refresher(resolver, share, file, cleanups=cleanups),
+                    )
+                downloader.wait()
+            finally:
+                drain_downloader(downloader)
+                if not is_dry_run(spec):
+                    for tok in cleanups:
+                        resolver.cleanup(tok)
+            if em.fail:
+                raise IncompleteError("部分文件未保存成功")
+            if spec.options.captions and not is_dry_run(spec):
+                for target, file in targets:
+                    if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
+                        write_caption(
+                            target.parent,
+                            target.stem,
+                            platform=self.key,
+                            author=share.title or self.label or self.key,
+                            date="",
+                            url=url,
+                            title=file.name,
+                            text="",
+                        )
         finally:
             drain_downloader(downloader)
-            if not is_dry_run(spec):
-                for tok in cleanups:
-                    resolver.cleanup(tok)
-            close_fn = getattr(resolver, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:  # noqa: BLE001
-                    pass
-        if em.fail:
-            raise IncompleteError("部分文件未保存成功")
-        if spec.options.captions and not is_dry_run(spec):
-            for target, file in targets:
-                if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
-                    write_caption(
-                        target.parent,
-                        target.stem,
-                        platform=self.key,
-                        author=share.title or self.label or self.key,
-                        date="",
-                        url=url,
-                        title=file.name,
-                        text="",
-                    )
+            close_quietly(resolver)
+            close_quietly(api_session)

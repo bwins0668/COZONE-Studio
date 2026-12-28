@@ -29,12 +29,16 @@ CONTROL_CHUNK = 1 << 12                 # bytes per os.read of the control reade
 def feed_spec(proc: subprocess.Popen, spec: TaskSpec) -> None:
     """Hand the TaskSpec to a worker started by ``scheduler.spawn_worker`` (one JSON document, then EOF).  v0.14: a
     long task's (``LONG_PLATFORMS``) as one line, and its stdin stays open for control lines (``send_control``)."""
-    if spec.platform in LONG_PLATFORMS:
-        proc.stdin.write(spec.to_json().encode("utf-8") + b"\n")
-        proc.stdin.flush()
-        return
-    proc.stdin.write(spec.to_json().encode("utf-8"))
-    proc.stdin.close()
+    keep_open = spec.platform in LONG_PLATFORMS
+    try:
+        if keep_open:
+            proc.stdin.write(spec.to_json().encode("utf-8") + b"\n")
+            proc.stdin.flush()
+        else:
+            proc.stdin.write(spec.to_json().encode("utf-8"))
+    finally:
+        if not keep_open:
+            close_control(proc)
 
 
 def send_control(proc, msg: dict) -> bool:
@@ -55,9 +59,9 @@ def close_control(proc) -> None:
     """v0.14: the scheduler's end of a long task's control channel, once its worker is gone."""
     try:
         stdin = getattr(proc, "stdin", None)
-        if stdin is not None and not stdin.closed:
+        if stdin is not None and not getattr(stdin, "closed", False):
             stdin.close()
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
 
 

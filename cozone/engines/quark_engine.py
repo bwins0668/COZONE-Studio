@@ -20,6 +20,7 @@ from .base import (
 from .netdisk import (
     NetdiskFile,
     NetdiskHttp,
+    close_quietly,
     drain_downloader,
     link_refresher,
     make_netdisk_downloader,
@@ -46,7 +47,8 @@ class _QuarkFamilyEngine(Engine):
         url = str(spec.url or "").strip()
         if not share_id_of(url):
             raise UnsupportedError("无法从链接中识别分享 ID（需要 /s/<id> 形态）")
-        http = NetdiskHttp(make_session(spec), check=em.control.check,
+        api_session = make_session(spec)
+        http = NetdiskHttp(api_session, check=em.control.check,
                            timeout=spec.options.timeout, ua=config.api_ua)
         resolver = QuarkFamilyResolver(http, config)
         download_session = None
@@ -106,9 +108,9 @@ class _QuarkFamilyEngine(Engine):
             if not is_dry_run(spec):
                 for tok in cleanups:
                     resolver.cleanup(tok)
-            resolver.close()
-            if download_session is not None:
-                download_session.close()
+            close_quietly(resolver)
+            close_quietly(download_session)
+            close_quietly(api_session)
         if em.fail:
             raise IncompleteError("部分文件未保存成功；不把分享当作已完整下载")
         if spec.options.captions and not is_dry_run(spec):

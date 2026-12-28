@@ -1967,7 +1967,9 @@ class BilibiliEngine(Engine):
             if errors:
                 raise next((e for e in errors if isinstance(e, TooLarge)), errors[0])
             if len(tmps) == 1 and tmps[0].suffix.lower() == final.suffix.lower():
-                os.replace(tmps[0], final)
+                from ..core import durable
+
+                durable._replace(tmps[0], final, retries=durable.BACKGROUND_RETRIES, max_wait=durable.BACKGROUND_MAX_WAIT)
             else:
                 merge_streams(ffmpeg, tmps, final, self.em)   # shared ffmpeg mux (engines/common.py)
         finally:

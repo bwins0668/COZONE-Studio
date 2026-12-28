@@ -883,7 +883,9 @@ class YouTubeEngine(Engine):
                 drop = any(isinstance(e, TooLarge) for e in errors)         # (over the cap: never merged)
                 raise next((e for e in errors if isinstance(e, (TooLarge, LocalError))), errors[0])
             if len(tmps) == 1 and f".{fmts[0].get('ext') or 'mp4'}".lower() == final.suffix.lower():
-                os.replace(tmps[0], final)
+                from ..core import durable
+
+                durable._replace(tmps[0], final, retries=durable.BACKGROUND_RETRIES, max_wait=durable.BACKGROUND_MAX_WAIT)
             else:
                 try:
                     merge_streams(ffmpeg, tmps, final, self.em)
