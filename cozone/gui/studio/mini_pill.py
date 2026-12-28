@@ -34,13 +34,11 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.global_resume_hub import ResumeEntry, is_private_portal_entry
-from ..task_model import fmt_bytes
+from .qt_utils import fmt_bytes
 from .motion import (
     AnimatedProgressTracker,
     _ensure_contrast,
     _qt_valid,
-    _rel_luminance,
-    _wcag_contrast,
     animate_property,
     animate_variant,
     motion_enabled,

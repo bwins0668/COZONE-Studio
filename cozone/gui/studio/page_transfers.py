@@ -1,12 +1,14 @@
 """Transfers Hub page: Active Queue (cards + inline recovery), Bulk Batches, Archive & Task Inspector."""
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import time
+from typing import Any
 
 from PySide6.QtCore import (
     QItemSelection,
@@ -68,14 +70,11 @@ from ...core.settings import LOGIN_PLATFORMS
 from ...core.task_display import ACTION_STATUSES, label as status_label, platform_text
 from ...core.task_results import ResultOwnerRef
 from ...core.task_state import format_human_error_hint, is_expired_direct_link_task
-from ..login_dialog import LoginBrowser
 from ..result_probe_controller import ResultProbeController
 from ..result_reveal_controller import ResultRevealController
 from ..task_archive import archive_file, archive_record_key, read_archive
-from ..task_model import fmt_bytes
-from ..task_result_dialog import TaskResultDialog
 from .motion import FadeSlideStack, bind_frame_clock, motion_enabled
-from .qt_utils import wcag_ensure_contrast as _qt_wcag_ensure_contrast
+from .qt_utils import fmt_bytes, wcag_ensure_contrast as _qt_wcag_ensure_contrast
 from .theme import (
     build_transfers_page_qss,
     ensure_wcag_contrast as _theme_ensure_wcag_contrast,
@@ -116,6 +115,45 @@ from .transfers_model import (
 )
 
 _log = logging.getLogger("cozone.studio.transfers")
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "LoginBrowser": ("..login_dialog", "LoginBrowser"),
+    "TaskResultDialog": ("..task_result_dialog", "TaskResultDialog"),
+}
+
+_LAZY_BULK_ATTRS: frozenset[str] = frozenset({
+    "bulk_page",
+    "_bulk_top_bar",
+    "bulk_sel_all_cb",
+    "bulk_sel_lbl",
+    "bulk_host",
+    "bulk_lay",
+})
+_LAZY_ARCH_ATTRS: frozenset[str] = frozenset({
+    "arch_page",
+    "_arch_top_bar",
+    "arch_sel_all_cb",
+    "arch_sel_lbl",
+    "arch_host",
+    "arch_lay",
+})
+_LAZY_TRANSFERS_ATTRS: frozenset[str] = _LAZY_BULK_ATTRS | _LAZY_ARCH_ATTRS
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name) if attr_name else mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy_export(name)
 
 
 try:
@@ -949,6 +987,9 @@ class TransfersPage(QWidget):
         root.addWidget(self.filter_bar)
 
         self._shut = False
+        self._bulk_built = False
+        self._arch_built = False
+        self._lazy_building_transfers = False
         self._prev_active_count = 0
         self._post_action_fired = False
         self._batch_active_refs: dict[str, tuple[ResultOwnerRef, tuple]] = {}
@@ -1145,91 +1186,16 @@ class TransfersPage(QWidget):
         self.queue_stack.addWidget(self.queue_empty_state)
         self.stack.addWidget(self.queue_stack)
 
-        # 1: Bulk Batches (top batch bar + scrollable container)
+        # 1: Bulk Batches & 2: Archive History (lazily built on switch or attribute access)
         self._bulk_selected_ids: set[str] = set()
         self._bulk_checks: dict[str, QCheckBox] = {}
-        bulk_page = QWidget(self.stack)
-        bulk_page_lay = QVBoxLayout(bulk_page)
-        bulk_page_lay.setContentsMargins(0, 0, 0, 0)
-        bulk_page_lay.setSpacing(8)
-        self._bulk_top_bar = QFrame(bulk_page)
-        self._bulk_top_bar.setObjectName("studioSurfaceCard")
-        btl = QHBoxLayout(self._bulk_top_bar)
-        btl.setContentsMargins(12, 8, 12, 8)
-        btl.setSpacing(8)
-        self.bulk_sel_all_cb = QCheckBox("全选批次", self._bulk_top_bar)
-        self.bulk_sel_all_cb.clicked.connect(self._toggle_select_all_bulk)
-        btl.addWidget(self.bulk_sel_all_cb)
-        self.bulk_sel_lbl = QLabel("已选 0 个批次", self._bulk_top_bar)
-        self.bulk_sel_lbl.setProperty("role", "muted")
-        btl.addWidget(self.bulk_sel_lbl)
-        btl.addStretch(1)
-        b_cancel = QPushButton("取消所选", self._bulk_top_bar)
-        b_cancel.clicked.connect(self._cancel_selected_bulk)
-        b_del = QPushButton("删除所选", self._bulk_top_bar)
-        b_del.setProperty("tier", "danger")
-        b_del.clicked.connect(self._delete_selected_bulk)
-        b_clean = QPushButton("清理已结束批次", self._bulk_top_bar)
-        b_clean.setProperty("tier", "ghost")
-        b_clean.clicked.connect(self._clear_finished_bulk)
-        for btn in (b_cancel, b_del, b_clean):
-            btl.addWidget(btn)
-        self._bulk_top_bar.hide()
-        bulk_page_lay.addWidget(self._bulk_top_bar)
+        self._bulk_placeholder = QWidget(self.stack)
+        self.stack.addWidget(self._bulk_placeholder)
 
-        bulk_scroll = QScrollArea(bulk_page)
-        bulk_scroll.setWidgetResizable(True)
-        bulk_scroll.setFrameShape(QFrame.NoFrame)
-        self.bulk_host = QWidget(bulk_scroll)
-        self.bulk_lay = QVBoxLayout(self.bulk_host)
-        self.bulk_lay.setContentsMargins(0, 4, 8, 8)
-        self.bulk_lay.setSpacing(10)
-        bulk_scroll.setWidget(self.bulk_host)
-        bulk_page_lay.addWidget(bulk_scroll, 1)
-        self.stack.addWidget(bulk_page)
-
-        # 2: Archive History (top multi-select/delete bar + scrollable container)
         self._arch_selected_keys: set[str] = set()
         self._arch_checks: dict[str, QCheckBox] = {}
-        arch_page = QWidget(self.stack)
-        arch_page_lay = QVBoxLayout(arch_page)
-        arch_page_lay.setContentsMargins(0, 0, 0, 0)
-        arch_page_lay.setSpacing(8)
-        self._arch_top_bar = QFrame(arch_page)
-        self._arch_top_bar.setObjectName("studioSurfaceCard")
-        atl = QHBoxLayout(self._arch_top_bar)
-        atl.setContentsMargins(12, 8, 12, 8)
-        atl.setSpacing(8)
-        self.arch_sel_all_cb = QCheckBox("全选归档", self._arch_top_bar)
-        self.arch_sel_all_cb.clicked.connect(self._toggle_select_all_archive)
-        atl.addWidget(self.arch_sel_all_cb)
-        self.arch_sel_lbl = QLabel("已选 0 条", self._arch_top_bar)
-        self.arch_sel_lbl.setProperty("role", "muted")
-        atl.addWidget(self.arch_sel_lbl)
-        atl.addStretch(1)
-        a_open = QPushButton("打开归档目录", self._arch_top_bar)
-        a_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(archive_file().parent))))
-        a_del = QPushButton("删除所选", self._arch_top_bar)
-        a_del.setProperty("tier", "danger")
-        a_del.clicked.connect(self._delete_selected_archive)
-        a_clr = QPushButton("清空全部归档", self._arch_top_bar)
-        a_clr.setProperty("tier", "ghost")
-        a_clr.clicked.connect(self._clear_all_archive)
-        for btn in (a_open, a_del, a_clr):
-            atl.addWidget(btn)
-        self._arch_top_bar.hide()
-        arch_page_lay.addWidget(self._arch_top_bar)
-
-        arch_scroll = QScrollArea(arch_page)
-        arch_scroll.setWidgetResizable(True)
-        arch_scroll.setFrameShape(QFrame.NoFrame)
-        self.arch_host = QWidget(arch_scroll)
-        self.arch_lay = QVBoxLayout(self.arch_host)
-        self.arch_lay.setContentsMargins(0, 4, 8, 8)
-        self.arch_lay.setSpacing(8)
-        arch_scroll.setWidget(self.arch_host)
-        arch_page_lay.addWidget(arch_scroll, 1)
-        self.stack.addWidget(arch_page)
+        self._arch_placeholder = QWidget(self.stack)
+        self.stack.addWidget(self._arch_placeholder)
 
         # Multi-select batch bar
         self.bulk_bar = QFrame(self)
@@ -1297,10 +1263,152 @@ class TransfersPage(QWidget):
                 studio_theme.pixmap(self.queue_empty_state._icon_name, color_override=empty_ico_fg, size=24)
             )
 
+    def _ensure_bulk_built(self) -> QWidget | None:
+        if self.__dict__.get("_bulk_built"):
+            return self.__dict__.get("bulk_page")
+        if self.__dict__.get("_shut") or self.__dict__.get("_lazy_building_transfers"):
+            return None
+        if "stack" not in self.__dict__:
+            return None
+        self._lazy_building_transfers = True
+        try:
+            bulk_page = QWidget(self.stack)
+            bulk_page_lay = QVBoxLayout(bulk_page)
+            bulk_page_lay.setContentsMargins(0, 0, 0, 0)
+            bulk_page_lay.setSpacing(8)
+            self._bulk_top_bar = QFrame(bulk_page)
+            self._bulk_top_bar.setObjectName("studioSurfaceCard")
+            btl = QHBoxLayout(self._bulk_top_bar)
+            btl.setContentsMargins(12, 8, 12, 8)
+            btl.setSpacing(8)
+            self.bulk_sel_all_cb = QCheckBox("全选批次", self._bulk_top_bar)
+            self.bulk_sel_all_cb.clicked.connect(self._toggle_select_all_bulk)
+            btl.addWidget(self.bulk_sel_all_cb)
+            self.bulk_sel_lbl = QLabel("已选 0 个批次", self._bulk_top_bar)
+            self.bulk_sel_lbl.setProperty("role", "muted")
+            btl.addWidget(self.bulk_sel_lbl)
+            btl.addStretch(1)
+            b_cancel = QPushButton("取消所选", self._bulk_top_bar)
+            b_cancel.clicked.connect(self._cancel_selected_bulk)
+            b_del = QPushButton("删除所选", self._bulk_top_bar)
+            b_del.setProperty("tier", "danger")
+            b_del.clicked.connect(self._delete_selected_bulk)
+            b_clean = QPushButton("清理已结束批次", self._bulk_top_bar)
+            b_clean.setProperty("tier", "ghost")
+            b_clean.clicked.connect(self._clear_finished_bulk)
+            for btn in (b_cancel, b_del, b_clean):
+                btl.addWidget(btn)
+            self._bulk_top_bar.hide()
+            bulk_page_lay.addWidget(self._bulk_top_bar)
+
+            bulk_scroll = QScrollArea(bulk_page)
+            bulk_scroll.setWidgetResizable(True)
+            bulk_scroll.setFrameShape(QFrame.NoFrame)
+            self.bulk_host = QWidget(bulk_scroll)
+            self.bulk_lay = QVBoxLayout(self.bulk_host)
+            self.bulk_lay.setContentsMargins(0, 4, 8, 8)
+            self.bulk_lay.setSpacing(10)
+            bulk_scroll.setWidget(self.bulk_host)
+            bulk_page_lay.addWidget(bulk_scroll, 1)
+
+            cur_idx = self.stack.currentIndex()
+            old = self.stack.widget(1)
+            if old is not None:
+                self.stack.removeWidget(old)
+                old.hide()
+                old.deleteLater()
+            self.stack.insertWidget(1, bulk_page)
+            if cur_idx >= 0:
+                self.stack.setCurrentIndex(cur_idx)
+            self.bulk_page = bulk_page
+            self._bulk_built = True
+            return bulk_page
+        finally:
+            self._lazy_building_transfers = False
+
+    def _ensure_arch_built(self) -> QWidget | None:
+        if self.__dict__.get("_arch_built"):
+            return self.__dict__.get("arch_page")
+        if self.__dict__.get("_shut") or self.__dict__.get("_lazy_building_transfers"):
+            return None
+        if "stack" not in self.__dict__:
+            return None
+        self._lazy_building_transfers = True
+        try:
+            arch_page = QWidget(self.stack)
+            arch_page_lay = QVBoxLayout(arch_page)
+            arch_page_lay.setContentsMargins(0, 0, 0, 0)
+            arch_page_lay.setSpacing(8)
+            self._arch_top_bar = QFrame(arch_page)
+            self._arch_top_bar.setObjectName("studioSurfaceCard")
+            atl = QHBoxLayout(self._arch_top_bar)
+            atl.setContentsMargins(12, 8, 12, 8)
+            atl.setSpacing(8)
+            self.arch_sel_all_cb = QCheckBox("全选归档", self._arch_top_bar)
+            self.arch_sel_all_cb.clicked.connect(self._toggle_select_all_archive)
+            atl.addWidget(self.arch_sel_all_cb)
+            self.arch_sel_lbl = QLabel("已选 0 条", self._arch_top_bar)
+            self.arch_sel_lbl.setProperty("role", "muted")
+            atl.addWidget(self.arch_sel_lbl)
+            atl.addStretch(1)
+            a_open = QPushButton("打开归档目录", self._arch_top_bar)
+            a_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(archive_file().parent))))
+            a_del = QPushButton("删除所选", self._arch_top_bar)
+            a_del.setProperty("tier", "danger")
+            a_del.clicked.connect(self._delete_selected_archive)
+            a_clr = QPushButton("清空全部归档", self._arch_top_bar)
+            a_clr.setProperty("tier", "ghost")
+            a_clr.clicked.connect(self._clear_all_archive)
+            for btn in (a_open, a_del, a_clr):
+                atl.addWidget(btn)
+            self._arch_top_bar.hide()
+            arch_page_lay.addWidget(self._arch_top_bar)
+
+            arch_scroll = QScrollArea(arch_page)
+            arch_scroll.setWidgetResizable(True)
+            arch_scroll.setFrameShape(QFrame.NoFrame)
+            self.arch_host = QWidget(arch_scroll)
+            self.arch_lay = QVBoxLayout(self.arch_host)
+            self.arch_lay.setContentsMargins(0, 4, 8, 8)
+            self.arch_lay.setSpacing(8)
+            arch_scroll.setWidget(self.arch_host)
+            arch_page_lay.addWidget(arch_scroll, 1)
+
+            cur_idx = self.stack.currentIndex()
+            old = self.stack.widget(2)
+            if old is not None:
+                self.stack.removeWidget(old)
+                old.hide()
+                old.deleteLater()
+            self.stack.insertWidget(2, arch_page)
+            if cur_idx >= 0:
+                self.stack.setCurrentIndex(cur_idx)
+            self.arch_page = arch_page
+            self._arch_built = True
+            return arch_page
+        finally:
+            self._lazy_building_transfers = False
+
+    def __getattr__(self, name: str) -> Any:
+        if (
+            name in _LAZY_TRANSFERS_ATTRS
+            and not self.__dict__.get("_shut", False)
+            and not self.__dict__.get("_lazy_building_transfers", False)
+            and "stack" in self.__dict__
+        ):
+            if name in _LAZY_ARCH_ATTRS:
+                self._ensure_arch_built()
+            else:
+                self._ensure_bulk_built()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def _restyle_kpi_cards(self) -> None:
         import weakref
 
-        if not hasattr(self, "arch_host") or not _is_qt_valid(self.arch_host):
+        arch_host = self.__dict__.get("arch_host")
+        if arch_host is None or not _is_qt_valid(arch_host):
             return
         surface_hex = studio_theme.token("surface")
         card_hex = studio_theme.token("card")
@@ -1466,10 +1574,10 @@ class TransfersPage(QWidget):
             getattr(self, "_diag_badge", None),
             getattr(self, "inline_code_bar", None),
             getattr(self, "_inline_code_badge", None),
-            getattr(self, "bulk_bar", None),
-            getattr(self, "_bulk_top_bar", None),
-            getattr(self, "_arch_top_bar", None),
-            getattr(self, "split_inspector", None),
+            self.__dict__.get("bulk_bar"),
+            self.__dict__.get("_bulk_top_bar"),
+            self.__dict__.get("_arch_top_bar"),
+            self.__dict__.get("split_inspector"),
         ):
             if _is_qt_valid(w):
                 w.update()
@@ -1596,6 +1704,10 @@ class TransfersPage(QWidget):
 
     def _on_sub_changed(self, key: str) -> None:
         idx = {"queue": 0, "bulk": 1, "archive": 2}.get(key, 0)
+        if idx == 1:
+            self._ensure_bulk_built()
+        elif idx == 2:
+            self._ensure_arch_built()
         self.stack.setCurrentIndex(idx)
         self.filter_bar.setVisible(idx == 0)
         if idx != 0:
@@ -2403,7 +2515,7 @@ class TransfersPage(QWidget):
     def _on_row_action(self, st: TaskState, key: str) -> None:
         if key == "login":
             if st.spec.platform in LOGIN_PLATFORMS:
-                dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=False)
+                dlg = _resolve_lazy_export("LoginBrowser")(st.spec.platform, self, self._host.s, verify=False)
                 if isinstance(dlg, QDialog):
                     dlg.setAttribute(Qt.WA_DeleteOnClose, True)
                 try:
@@ -2425,7 +2537,7 @@ class TransfersPage(QWidget):
                 self.open_in_sniff_requested.emit(st.spec.url)
         elif key == "verify":
             if st.spec.platform in LOGIN_PLATFORMS:
-                dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=True, target_url=st.spec.url)
+                dlg = _resolve_lazy_export("LoginBrowser")(st.spec.platform, self, self._host.s, verify=True, target_url=st.spec.url)
                 if isinstance(dlg, QDialog):
                     dlg.setAttribute(Qt.WA_DeleteOnClose, True)
                 try:
@@ -2829,7 +2941,7 @@ class TransfersPage(QWidget):
         if getattr(self, "_result_reveal_ctrl", None) is None:
             job = getattr(self._host.sched, "_job", None)
             self._result_reveal_ctrl = ResultRevealController(self, job=job)
-        dlg = TaskResultDialog(
+        dlg = _resolve_lazy_export("TaskResultDialog")(
             self._host.sched,
             self._result_probe_ctrl,
             self,
@@ -3601,9 +3713,10 @@ class TransfersPage(QWidget):
         if aw is not None:
             self._arch_worker = None
             try:
-                from ..qthreads import release
+                from ..qthreads import disconnect_all, release
 
                 aw.cancel()
+                disconnect_all(aw.done)
                 release(aw)
             except (ImportError, RuntimeError, TypeError, AttributeError):
                 _log.debug("关闭归档加载工作线程失败", exc_info=True)
@@ -3611,9 +3724,10 @@ class TransfersPage(QWidget):
         for uw in list(getattr(self, "_unpack_workers", ())):
             self._unpack_workers.discard(uw)
             try:
-                from ..qthreads import release
+                from ..qthreads import disconnect_all, release
 
                 uw.cancel()
+                disconnect_all(uw.done)
                 release(uw)
             except (ImportError, RuntimeError, TypeError, AttributeError):
                 _log.debug("关闭解压工作线程失败", exc_info=True)
@@ -4183,6 +4297,8 @@ class TransfersPage(QWidget):
         self.refresh_bulk()
 
     def refresh_bulk(self) -> None:
+        if self._ensure_bulk_built() is None:
+            return
         batches = self._host.bulk_batches()
         self._bulk_top_bar.setVisible(bool(batches))
         status_map = {
@@ -4427,7 +4543,7 @@ class TransfersPage(QWidget):
 
         from ..qthreads import FnWorker
 
-        w = FnWorker(_load_archive_payload)
+        w = FnWorker(_load_archive_payload, abandon=True)
         self._arch_worker = w
         QObject.connect(
             w,
@@ -4453,6 +4569,8 @@ class TransfersPage(QWidget):
         self._render_archive_rows(list(rows or ()), set(existing_folders or ()))
 
     def _render_archive_rows(self, rows: list, existing_folders: set[str]) -> None:
+        if self._ensure_arch_built() is None:
+            return
         self._arch_top_bar.setVisible(bool(rows))
         if rows:
             from collections import Counter as _Counter

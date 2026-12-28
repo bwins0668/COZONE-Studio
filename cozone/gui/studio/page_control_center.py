@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import fields as _dc_fields
+from dataclasses import fields as _dc_fields, replace as _dc_replace
 from datetime import datetime
 import importlib
 import importlib.util
@@ -48,8 +48,8 @@ from ...core.platform_groups import builtin_netdisk_source_count
 from ...core.search_history_store import clear_all_workspace_search_history
 from ...core.settings import PLATFORMS, QUALITY_HEIGHTS, Settings, motion_feel_for, quality_label
 from ..qthreads import FnWorker, disconnect_all, release
-from ..task_model import fmt_bytes
 from .motion import CollapsibleSection, FadeSlideStack, sync_window_motion_policy
+from .qt_utils import fmt_bytes
 from .theme import (
     ACCENT_LABELS,
     DENSITY_LABELS,
@@ -509,6 +509,9 @@ class ControlCenterPage(QWidget):
         self._current_tab: str = "general"
         self._section_pages: dict[str, QWidget] = {}
         self._section_scrolls: dict[str, QScrollArea] = {}
+        self._section_cards_cache: dict[str, list[StudioCard]] = {}
+        self._card_search_cache: dict[int, tuple[str, str]] = {}
+        self._last_seg_labels: dict[str, str] = {}
         self._last_scrolled_card_ref: weakref.ref[QWidget] | None = None
         self._last_temp_cache_stats: dict[str, Any] | None = None
         self._quick_filter_chips: dict[str, QPushButton] = {}
@@ -734,6 +737,7 @@ class ControlCenterPage(QWidget):
         else:
             self._committed_ui_baseline.update(self._settings_tab_ui_baseline(key, self._host.s))
         self._connect_dirty_watchers_for(page)
+        self._index_section_cards(key, page)
         return page
 
     def _cancel_workers(self) -> None:
@@ -781,10 +785,33 @@ class ControlCenterPage(QWidget):
             setattr(dst, k, copy.deepcopy(v))
 
     @classmethod
+    def _fast_clone_value(cls, val: Any) -> Any:
+        t = type(val)
+        if t is dict:
+            return {k: cls._fast_clone_value(v) for k, v in val.items()}
+        if t is list:
+            return [cls._fast_clone_value(v) for v in val]
+        if t is set:
+            return {cls._fast_clone_value(v) for v in val}
+        if t is tuple:
+            return tuple(cls._fast_clone_value(v) for v in val)
+        if val is None or t in (str, int, float, bool, bytes, frozenset):
+            return val
+        return copy.deepcopy(val)
+
+    @classmethod
     def _clone_settings(cls, src: Settings) -> Settings:
-        clone = Settings()
-        if src is not None:
-            cls._restore_settings_snapshot(clone, cls._snapshot_settings(src))
+        if src is None:
+            return Settings()
+        field_copies = {
+            f.name: cls._fast_clone_value(getattr(src, f.name))
+            for f in _dc_fields(Settings)
+            if hasattr(src, f.name)
+        }
+        clone = _dc_replace(src, **field_copies)
+        for attr in _SETTINGS_RUNTIME_ATTRS:
+            if hasattr(src, attr):
+                setattr(clone, attr, cls._fast_clone_value(getattr(src, attr)))
         return clone
 
     @staticmethod
@@ -1138,6 +1165,39 @@ class ControlCenterPage(QWidget):
 
         QTimer.singleShot(0, self, _deferred_scroll)
 
+    def _index_section_cards(self, key: str, page: QWidget | None) -> list[StudioCard]:
+        if page is None:
+            self._section_cards_cache[key] = []
+            return []
+        cards = page.findChildren(StudioCard)
+        self._section_cards_cache[key] = cards
+        cache = self._card_search_cache
+        for c in cards:
+            cache[id(c)] = (self._card_search_text(c), self._card_title_text(c))
+        return cards
+
+    def _invalidate_card_search_cache(self, tab_key: str | None = None) -> None:
+        if tab_key is None:
+            self._section_cards_cache.clear()
+            self._card_search_cache.clear()
+            return
+        old_cards = self._section_cards_cache.pop(tab_key, ())
+        for c in old_cards:
+            self._card_search_cache.pop(id(c), None)
+
+    def _card_search_entry(self, card: QWidget) -> tuple[str, str]:
+        cid = id(card)
+        entry = self._card_search_cache.get(cid)
+        if entry is None:
+            entry = (self._card_search_text(card), self._card_title_text(card))
+            self._card_search_cache[cid] = entry
+        return entry
+
+    def _set_seg_label_cached(self, key: str, label: str) -> None:
+        if self._last_seg_labels.get(key) != label:
+            self._last_seg_labels[key] = label
+            self.sub_seg.set_label(key, label)
+
     def _on_search(self, text: str) -> None:
         raw_q = (text or "").strip().lower()
         stripped_q = raw_q[1:].strip() if raw_q.startswith("!") else raw_q
@@ -1155,17 +1215,22 @@ class ControlCenterPage(QWidget):
             for key in ("general", "network", "engines", "health"):
                 page = self._section_pages.get(key)
                 if page is not None:
-                    for c in page.findChildren(StudioCard):
-                        c.setVisible(True)
+                    cards = self._section_cards_cache.get(key)
+                    if cards is None:
+                        cards = self._index_section_cards(key, page)
+                    for c in cards:
+                        if c.isHidden():
+                            c.setVisible(True)
                         if c.property("search_hit") is not False:
                             c.setProperty("search_hit", False)
                             c.style().unpolish(c)
                             c.style().polish(c)
-                self.sub_seg.set_label(key, base_labels[key])
-            self.stack.setVisible(True)
-            if hasattr(self, "search_empty"):
+                self._set_seg_label_cached(key, base_labels[key])
+            if self.stack.isHidden():
+                self.stack.setVisible(True)
+            if "search_empty" in self.__dict__ and not self.search_empty.isHidden():
                 self.search_empty.setVisible(False)
-            if hasattr(self, "search_status_lbl"):
+            if "search_status_lbl" in self.__dict__:
                 self.search_status_lbl.setText(f"已定位「{base_labels[target_section]}」")
                 self.search_status_lbl.show()
             self.select_tab(target_section)
@@ -1186,12 +1251,19 @@ class ControlCenterPage(QWidget):
             page = self._section_pages.get(key)
             if page is None:
                 continue
-            cards = page.findChildren(StudioCard)
+            cards = self._section_cards_cache.get(key)
+            if cards is None:
+                cards = self._index_section_cards(key, page)
             tab_hits = 0
             for c in cards:
-                hay = self._card_search_text(c) if tokens else ""
-                matched = (not tokens) or all(tok in hay for tok in tokens)
-                c.setVisible(matched)
+                if tokens:
+                    hay, title_hay = self._card_search_entry(c)
+                    matched = all(tok in hay for tok in tokens)
+                else:
+                    title_hay = ""
+                    matched = True
+                if c.isHidden() == matched:
+                    c.setVisible(matched)
                 hit = bool(tokens) and matched
                 if c.property("search_hit") != hit:
                     c.setProperty("search_hit", hit)
@@ -1204,20 +1276,16 @@ class ControlCenterPage(QWidget):
                         if first_match_tab is None:
                             first_match_tab = key
                             first_match_card = c
-                        if title_match_tab is None:
-                            title_hay = self._card_title_text(c)
-                            if title_hay and all(tok in title_hay for tok in tokens):
-                                title_match_tab = key
-                                title_match_card = c
-            if q:
-                self.sub_seg.set_label(key, f"{base_labels[key]} ({tab_hits})")
-            else:
-                self.sub_seg.set_label(key, base_labels[key])
+                        if title_match_tab is None and title_hay and all(tok in title_hay for tok in tokens):
+                            title_match_tab = key
+                            title_match_card = c
+            self._set_seg_label_cached(key, f"{base_labels[key]} ({tab_hits})" if q else base_labels[key])
         no_match = bool(q) and total_hits == 0
-        self.stack.setVisible(not no_match)
-        if hasattr(self, "search_empty"):
+        if self.stack.isHidden() == (not no_match):
+            self.stack.setVisible(not no_match)
+        if "search_empty" in self.__dict__ and self.search_empty.isHidden() == no_match:
             self.search_empty.setVisible(no_match)
-        if hasattr(self, "search_status_lbl"):
+        if "search_status_lbl" in self.__dict__:
             if not q:
                 self.search_status_lbl.setText("")
                 self.search_status_lbl.hide()
@@ -2359,7 +2427,7 @@ class ControlCenterPage(QWidget):
                 r = sess.get(f"http://127.0.0.1:{port}/api/v1/ping", timeout=2.0)
                 return r.json()
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._workers.add(w)
         QObject.connect(
             w,
@@ -2372,6 +2440,7 @@ class ControlCenterPage(QWidget):
 
     def _on_ping_bridge_done(self, worker: FnWorker, port: int, data, err) -> None:
         self._workers.discard(worker)
+        disconnect_all(worker.done)
         release(worker)
         if self._shut:
             return

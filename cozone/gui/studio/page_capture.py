@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import importlib
 import inspect
 import ipaddress
 import os
 import re
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from PySide6.QtCore import QObject, QSettings, SIGNAL, Qt, QTimer, QUrl, Signal
@@ -39,18 +40,59 @@ from ...core.platform_groups import (
     LOGIN_FREE_PLATFORMS,
     LOGIN_PROMPT_NETDISK_KEYS,
 )
-from ...core.qr_decode import IMAGE_EXTENSIONS, decode_qr_image, extract_qr_payloads_from_files, is_image_file
 from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING
 from ...core import settings as _settings
 from ...core.netdisk_pwd import pwd_from_query, text_pwd
 from ...core.settings import QUALITY_HEIGHTS, quality_label
 from ...core.task_display import label as status_label
-from ..task_model import fmt_bytes
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
-from .qt_utils import is_qt_valid
+from .qt_utils import fmt_bytes, is_qt_valid
 from .theme import mono_font, studio_theme
-from .transfers_model import _STATUS_ROLE_MAP, _human_task_title
+from .transfers_model import _human_task_title
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
+
+_STATUS_ROLE_MAP: dict[str, str] = {
+    DONE: "ok",
+    RUNNING: "accent",
+    QUEUED: "muted",
+    PAUSED: "warn",
+    FAILED: "err",
+    NEED_LOGIN: "err",
+    NEED_VERIFY: "warn",
+    CANCELED: "muted",
+}
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "IMAGE_EXTENSIONS": ("...core.qr_decode", "IMAGE_EXTENSIONS"),
+    "decode_qr_image": ("...core.qr_decode", "decode_qr_image"),
+    "extract_qr_payloads_from_files": ("...core.qr_decode", "extract_qr_payloads_from_files"),
+    "is_image_file": ("...core.qr_decode", "is_image_file"),
+}
+
+_LAZY_CAPTURE_ATTRS: frozenset[str] = frozenset({
+    "bulk_w",
+    "_bulk_w",
+    "tor_w",
+    "_tor_w",
+    "_bt_desc_lbl",
+    "_pick_tor_btn",
+})
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    g = globals()
+    if name in g and g[name] is not None:
+        return g[name]
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name) if attr_name else mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy_export(name)
 
 
 _QUEUE_STATUS_ORDER = {
@@ -528,7 +570,8 @@ class _DropTextEdit(QPlainTextEdit):
     def insertFromMimeData(self, source) -> None:  # noqa: N802
         if source is not None and source.hasUrls():
             files = [u.toLocalFile() for u in source.urls() if u.isLocalFile()]
-            if files and any(is_image_file(f) or str(f).lower().endswith((".torrent", ".txt", ".csv")) for f in files):
+            _is_img = _resolve_lazy_export("is_image_file")
+            if files and any(_is_img(f) or str(f).lower().endswith((".torrent", ".txt", ".csv")) for f in files):
                 self.files_dropped.emit(files)
                 return
         if source is not None and source.hasImage():
@@ -591,6 +634,9 @@ class CapturePage(QWidget):
         self._recent_empty_lbl: QLabel | None = None
         self._last_recent_done_sig: tuple | None = None
         self._last_batch_preview: BatchUrlPreview = BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
+        self._bulk_built: bool = False
+        self._tor_built: bool = False
+        self._lazy_building_capture: bool = False
 
         outer = QScrollArea(self)
         outer.setWidgetResizable(True)
@@ -1012,58 +1058,11 @@ class CapturePage(QWidget):
         ll.addLayout(opt_row)
         self.sub_stack.addWidget(links_w)
 
-        # Mode 1: Bulk Import
-        bulk_w = QWidget()
-        bl = QVBoxLayout(bulk_w)
-        bl.setContentsMargins(16, 28, 16, 28)
-        bl.setSpacing(12)
-        bl.setAlignment(Qt.AlignCenter)
-        bt = QLabel("批量导入链接", bulk_w)
-        bt.setProperty("role", "section")
-        bt.setAlignment(Qt.AlignCenter)
-        bd = QLabel("TXT / CSV 最多 100 万行", bulk_w)
-        bd.setProperty("role", "muted")
-        bd.setAlignment(Qt.AlignCenter)
-        b_row = QHBoxLayout()
-        pick_bulk = QPushButton("选择 TXT / CSV 文件…", bulk_w)
-        pick_bulk.setProperty("tier", "primary")
-        pick_bulk.setCursor(Qt.PointingHandCursor)
-        pick_bulk.clicked.connect(self.pick_bulk_file)
-        view_bulk = QPushButton("查看批次", bulk_w)
-        view_bulk.setCursor(Qt.PointingHandCursor)
-        view_bulk.clicked.connect(self.open_bulk_batches_requested)
-        b_row.addStretch(1)
-        b_row.addWidget(pick_bulk)
-        b_row.addWidget(view_bulk)
-        b_row.addStretch(1)
-        bl.addWidget(bt)
-        bl.addWidget(bd)
-        bl.addLayout(b_row)
-        self.sub_stack.addWidget(bulk_w)
-
-        # Mode 2: Torrent Files
-        tor_w = QWidget()
-        tl = QVBoxLayout(tor_w)
-        tl.setContentsMargins(16, 28, 16, 28)
-        tl.setSpacing(12)
-        tl.setAlignment(Qt.AlignCenter)
-        tt = QLabel("导入种子", tor_w)
-        tt.setProperty("role", "section")
-        tt.setAlignment(Qt.AlignCenter)
-        td = QLabel("", tor_w)
-        td.setProperty("role", "muted")
-        td.setAlignment(Qt.AlignCenter)
-        self._bt_desc_lbl = td
-        pick_tor = QPushButton("选择 .torrent 种子文件…", tor_w)
-        pick_tor.setProperty("tier", "primary")
-        pick_tor.setCursor(Qt.PointingHandCursor)
-        pick_tor.clicked.connect(self.pick_torrent_files)
-        self._pick_tor_btn = pick_tor
-        self.refresh_bt_state()
-        tl.addWidget(tt)
-        tl.addWidget(td)
-        tl.addWidget(pick_tor, 0, Qt.AlignCenter)
-        self.sub_stack.addWidget(tor_w)
+        # Mode 1 & Mode 2: lazily built placeholders to keep CapturePage startup fast
+        self._bulk_placeholder = QWidget(self.sub_stack)
+        self.sub_stack.addWidget(self._bulk_placeholder)
+        self._tor_placeholder = QWidget(self.sub_stack)
+        self.sub_stack.addWidget(self._tor_placeholder)
 
         cl.addWidget(self.sub_stack)
         left_lay.addWidget(card)
@@ -1413,15 +1412,131 @@ class CapturePage(QWidget):
         btn.setCursor(Qt.PointingHandCursor)
         return btn
 
+    def _ensure_bulk_built(self) -> QWidget | None:
+        if self.__dict__.get("_bulk_built"):
+            return self.__dict__.get("bulk_w")
+        if self.__dict__.get("_shut") or self.__dict__.get("_lazy_building_capture"):
+            return None
+        if "sub_stack" not in self.__dict__:
+            return None
+        self._lazy_building_capture = True
+        try:
+            bulk_w = QWidget(self.sub_stack)
+            bl = QVBoxLayout(bulk_w)
+            bl.setContentsMargins(16, 28, 16, 28)
+            bl.setSpacing(12)
+            bl.setAlignment(Qt.AlignCenter)
+            bt = QLabel("批量导入链接", bulk_w)
+            bt.setProperty("role", "section")
+            bt.setAlignment(Qt.AlignCenter)
+            bd = QLabel("TXT / CSV 最多 100 万行", bulk_w)
+            bd.setProperty("role", "muted")
+            bd.setAlignment(Qt.AlignCenter)
+            b_row = QHBoxLayout()
+            pick_bulk = QPushButton("选择 TXT / CSV 文件…", bulk_w)
+            pick_bulk.setProperty("tier", "primary")
+            pick_bulk.setCursor(Qt.PointingHandCursor)
+            pick_bulk.clicked.connect(self.pick_bulk_file)
+            view_bulk = QPushButton("查看批次", bulk_w)
+            view_bulk.setCursor(Qt.PointingHandCursor)
+            view_bulk.clicked.connect(self.open_bulk_batches_requested)
+            b_row.addStretch(1)
+            b_row.addWidget(pick_bulk)
+            b_row.addWidget(view_bulk)
+            b_row.addStretch(1)
+            bl.addWidget(bt)
+            bl.addWidget(bd)
+            bl.addLayout(b_row)
+            cur_idx = self.sub_stack.currentIndex()
+            old = self.sub_stack.widget(1)
+            if old is not None:
+                self.sub_stack.removeWidget(old)
+                old.hide()
+                old.deleteLater()
+            self.sub_stack.insertWidget(1, bulk_w)
+            if cur_idx >= 0:
+                self.sub_stack.setCurrentIndex(cur_idx)
+            self.bulk_w = bulk_w
+            self._bulk_w = bulk_w
+            self._bulk_built = True
+            return bulk_w
+        finally:
+            self._lazy_building_capture = False
+
+    def _ensure_tor_built(self) -> QWidget | None:
+        if self.__dict__.get("_tor_built"):
+            return self.__dict__.get("tor_w")
+        if self.__dict__.get("_shut") or self.__dict__.get("_lazy_building_capture"):
+            return None
+        if "sub_stack" not in self.__dict__:
+            return None
+        self._lazy_building_capture = True
+        try:
+            tor_w = QWidget(self.sub_stack)
+            tl = QVBoxLayout(tor_w)
+            tl.setContentsMargins(16, 28, 16, 28)
+            tl.setSpacing(12)
+            tl.setAlignment(Qt.AlignCenter)
+            tt = QLabel("导入种子", tor_w)
+            tt.setProperty("role", "section")
+            tt.setAlignment(Qt.AlignCenter)
+            td = QLabel("", tor_w)
+            td.setProperty("role", "muted")
+            td.setAlignment(Qt.AlignCenter)
+            self._bt_desc_lbl = td
+            pick_tor = QPushButton("选择 .torrent 种子文件…", tor_w)
+            pick_tor.setProperty("tier", "primary")
+            pick_tor.setCursor(Qt.PointingHandCursor)
+            pick_tor.clicked.connect(self.pick_torrent_files)
+            self._pick_tor_btn = pick_tor
+            tl.addWidget(tt)
+            tl.addWidget(td)
+            tl.addWidget(pick_tor, 0, Qt.AlignCenter)
+            cur_idx = self.sub_stack.currentIndex()
+            old = self.sub_stack.widget(2)
+            if old is not None:
+                self.sub_stack.removeWidget(old)
+                old.hide()
+                old.deleteLater()
+            self.sub_stack.insertWidget(2, tor_w)
+            if cur_idx >= 0:
+                self.sub_stack.setCurrentIndex(cur_idx)
+            self.tor_w = tor_w
+            self._tor_w = tor_w
+            self._tor_built = True
+            self.refresh_bt_state()
+            return tor_w
+        finally:
+            self._lazy_building_capture = False
+
+    def __getattr__(self, name: str) -> Any:
+        if (
+            name in _LAZY_CAPTURE_ATTRS
+            and not self.__dict__.get("_shut", False)
+            and not self.__dict__.get("_lazy_building_capture", False)
+            and "sub_stack" in self.__dict__
+        ):
+            if name in ("tor_w", "_tor_w", "_bt_desc_lbl", "_pick_tor_btn"):
+                self._ensure_tor_built()
+            else:
+                self._ensure_bulk_built()
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def refresh_bt_state(self) -> None:
+        if "_bt_desc_lbl" not in self.__dict__ and "_pick_tor_btn" not in self.__dict__:
+            return
         on = bool(bt_enabled())
-        if hasattr(self, "_bt_desc_lbl"):
-            self._bt_desc_lbl.setText(
+        desc_lbl = self.__dict__.get("_bt_desc_lbl")
+        if desc_lbl is not None and is_qt_valid(desc_lbl):
+            desc_lbl.setText(
                 "已启用 BT，导入种子后加入下载。"
                 if on else "BT 未开启，可在控制中心开启，或复制磁力给外部客户端。"
             )
-        if hasattr(self, "_pick_tor_btn"):
-            self._pick_tor_btn.setEnabled(on)
+        pick_btn = self.__dict__.get("_pick_tor_btn")
+        if pick_btn is not None and is_qt_valid(pick_btn):
+            pick_btn.setEnabled(on)
 
     # ------------------------------------------------------------------ Right Column Live Queue & Recent Dock
     def showEvent(self, event) -> None:  # noqa: N802
@@ -2233,7 +2348,12 @@ class CapturePage(QWidget):
         dlg.deleteLater()
 
     def _on_mode(self, key: str) -> None:
-        self.sub_stack.setCurrentIndex({"links": 0, "bulk": 1, "torrent": 2}.get(key, 0))
+        idx = {"links": 0, "bulk": 1, "torrent": 2}.get(key, 0)
+        if idx == 1:
+            self._ensure_bulk_built()
+        elif idx == 2:
+            self._ensure_tor_built()
+        self.sub_stack.setCurrentIndex(idx)
 
     def _toggle_clipboard_watch(self, on: bool) -> None:
         self._host.s.watch_clipboard = bool(on)
@@ -2476,7 +2596,7 @@ class CapturePage(QWidget):
         else:
             self._host.toast_requested.emit("图片中没有可识别的二维码")
             return 0
-        payloads = decode_qr_image(img_arg)
+        payloads = _resolve_lazy_export("decode_qr_image")(img_arg)
         if not payloads:
             self._host.toast_requested.emit("图片中未识别出有效二维码")
             return 0
@@ -2489,7 +2609,7 @@ class CapturePage(QWidget):
     def handle_dropped_files(self, paths: list[str]) -> None:
         torrents = [p for p in paths if str(p).lower().endswith(".torrent")]
         lists = [p for p in paths if str(p).lower().endswith((".txt", ".csv"))]
-        images = [p for p in paths if is_image_file(p)]
+        images = [p for p in paths if _resolve_lazy_export("is_image_file")(p)]
         if torrents:
             a, d, errs = self._host.import_torrents(torrents)
             self._host.toast_requested.emit(f"种子导入：新增 {a}，重复 {d}" + (f"（{errs[0]}）" if errs else ""))
@@ -2505,7 +2625,7 @@ class CapturePage(QWidget):
             img_paths = list(images)
 
             def _work(_stop):
-                return extract_qr_payloads_from_files(img_paths)
+                return _resolve_lazy_export("extract_qr_payloads_from_files")(img_paths)
 
             wk = FnWorker(_work, abandon=True)
             self._qr_workers.add(wk)
@@ -2519,7 +2639,7 @@ class CapturePage(QWidget):
             wk.start()
 
     def pick_qr_images(self) -> None:
-        ext_pat = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
+        ext_pat = " ".join(f"*{ext}" for ext in sorted(_resolve_lazy_export("IMAGE_EXTENSIONS")))
         paths, _ = QFileDialog.getOpenFileNames(self, "选择包含分享二维码的图片", "", f"图片文件 ({ext_pat})")
         if paths:
             self.handle_dropped_files(paths)
