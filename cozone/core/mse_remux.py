@@ -22,6 +22,7 @@ import time
 from typing import Callable, Optional
 import uuid
 
+from . import durable
 from .mse_recorder import TrackResult
 
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
@@ -92,9 +93,19 @@ def _run(
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait()
+                    try:
+                        process.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             else:
-                process.wait()
+                try:
+                    process.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
         try:
             stderr_path.unlink(missing_ok=True)
         except OSError:
@@ -304,7 +315,12 @@ def remux_recordings(
     def _commit_staged(tmp_path: Path, desired: Path) -> Path:
         _check_cancel(cancel)
         target = _resolve_output_path(desired, overwrite=overwrite, reserved=reserved)
-        os.replace(tmp_path, target)
+        durable._replace(
+            tmp_path,
+            target,
+            retries=durable.BACKGROUND_RETRIES,
+            max_wait=durable.BACKGROUND_MAX_WAIT,
+        )
         if tmp_path in staged_temps:
             staged_temps.remove(tmp_path)
         reserved.add(target)

@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unicodedata
 
+from . import durable
 from .live_ffmpeg_bridge import resolve_ffmpeg_exe
 
 CUE_AUDIO_EXTS: tuple[str, ...] = (
@@ -1256,7 +1257,12 @@ def split_cue_track_ffmpeg(
         if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
             err_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"FFmpeg 无损分轨失败（退出码 {proc.returncode}）：{err_txt[:240]}")
-        os.replace(tmp_path, target)
+        durable._replace(
+            tmp_path,
+            target,
+            retries=durable.BACKGROUND_RETRIES,
+            max_wait=durable.BACKGROUND_MAX_WAIT,
+        )
         return target
     except Exception:
         try:

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-import errno
 import hashlib
 import ipaddress
 import json
@@ -17,6 +16,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from . import durable
 from .live_catalog import (
     LiveChannel,
     LiveSource,
@@ -573,14 +573,12 @@ class LiveCustomSourceStore:
                 fh.write(serialized)
                 fh.flush()
                 os.fsync(fh.fileno())
-            for attempt in range(3):
-                try:
-                    os.replace(tmp, self.path)
-                    break
-                except PermissionError as exc:
-                    if attempt >= 2 or getattr(exc, "errno", None) not in {errno.EACCES, errno.EPERM}:
-                        raise
-                    time.sleep(0.01)
+            durable._replace(
+                tmp,
+                self.path,
+                retries=durable.BACKGROUND_RETRIES,
+                max_wait=durable.BACKGROUND_MAX_WAIT,
+            )
             tmp = None
         finally:
             if tmp is not None:

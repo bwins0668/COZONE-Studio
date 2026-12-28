@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
+from . import durable
 from .cinema_models import (
     CinemaCategory,
     CinemaItem,
@@ -780,8 +781,21 @@ def _write_disk_cache(payload: dict[str, Any], base_dir: Path | None = None) -> 
                     merged[sec_k] = sec_v
             tmp = fp.with_suffix(f".{threading.get_ident()}.json.tmp")
             raw_txt = json.dumps(merged, ensure_ascii=False, indent=2)
-            tmp.write_text(raw_txt, encoding="utf-8")
-            os.replace(tmp, fp)
+            try:
+                tmp.write_text(raw_txt, encoding="utf-8")
+                durable._replace(
+                    tmp,
+                    fp,
+                    retries=durable.BACKGROUND_RETRIES,
+                    max_wait=durable.BACKGROUND_MAX_WAIT,
+                )
+                tmp = None
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             st = fp.stat()
             _MEM_DISK_CACHE[key] = (st.st_mtime_ns, st.st_size, merged)
     except Exception:

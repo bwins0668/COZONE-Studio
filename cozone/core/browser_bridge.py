@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import socket
 import socketserver
 import sys
 import threading
@@ -95,9 +96,12 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that suppresses traceback dumps to stderr and skips blocking reverse DNS."""
 
     daemon_threads = True
+    allow_reuse_address = False
     block_on_close = False
 
     def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         # Bypass HTTPServer.server_bind()'s blocking Windows socket.getfqdn("127.0.0.1") lookup.
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
@@ -159,12 +163,15 @@ class BrowserBridgeServer:
 
             def _reply(self, status: int, body: dict) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self._cors_headers()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(status)
+                    self._cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    self.close_connection = True
 
             def send_error(self, code, message=None, explain=None):  # noqa: D401
                 status = int(code)
@@ -279,6 +286,7 @@ class BrowserBridgeServer:
 
     def stop(self) -> None:
         srv, self._server = self._server, None
+        thread, self._thread = self._thread, None
         self.port = 0
         if srv is not None:
             try:
@@ -286,6 +294,8 @@ class BrowserBridgeServer:
                 srv.server_close()
             except Exception:
                 pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
 
 def export_companion_extension(dest_dir: str | Path, *, port: int, token: str) -> Path:

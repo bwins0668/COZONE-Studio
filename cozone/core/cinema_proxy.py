@@ -3757,7 +3757,7 @@ class LocalCinemaProxy:
         if not sub_tok:
             return
         with self._lock:
-            sub_reg = self._streams.get(sub_tok)
+            sub_reg = self._streams.pop(sub_tok, None)
             if sub_reg is not None:
                 sub_reg.cancelled = True
                 sub_reg.prefetch_gen += 1
@@ -4197,7 +4197,7 @@ class LocalCinemaProxy:
             if not sub_tok:
                 return
             with self._lock:
-                sub_reg = self._streams.get(sub_tok)
+                sub_reg = self._streams.pop(sub_tok, None)
                 if sub_reg is not None:
                     sub_reg.cancelled = True
                     sub_reg.prefetch_gen += 1

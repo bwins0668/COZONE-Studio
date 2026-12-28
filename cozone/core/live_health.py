@@ -4,7 +4,6 @@ from __future__ import annotations
 import atexit
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
-import errno
 from enum import Enum
 import hashlib
 import json
@@ -18,6 +17,8 @@ import tempfile
 import threading
 import time
 import weakref
+
+from . import durable
 
 _LOG = logging.getLogger(__name__)
 
@@ -306,18 +307,13 @@ def _atomic_write_json(target: Path, payload: dict) -> tuple[bool, str]:
             temporary = Path(handle.name)
             handle.write(serialized)
             handle.flush()
-        for attempt in range(3):
-            should_retry = False
-            with path_lock:
-                try:
-                    os.replace(temporary, target)
-                    break
-                except PermissionError as exc:
-                    if attempt >= 2 or getattr(exc, "errno", None) not in {errno.EACCES, errno.EPERM}:
-                        raise
-                    should_retry = True
-            if should_retry:
-                time.sleep(0.01)
+        with path_lock:
+            durable._replace(
+                temporary,
+                target,
+                retries=durable.BACKGROUND_RETRIES,
+                max_wait=durable.BACKGROUND_MAX_WAIT,
+            )
         temporary = None
         return True, ""
     except OSError as exc:

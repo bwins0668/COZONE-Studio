@@ -32,6 +32,7 @@ import time
 from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
 import zlib
 
+from . import durable
 from . import settings as _settings
 from .live_catalog import PublicHTTPURLError, resolve_public_addresses, validate_public_http_url
 
@@ -437,7 +438,12 @@ def _atomic_write_cache_file(target: Path, payload: bytes) -> bool:
                     getattr(errno, "EOPNOTSUPP", errno.EINVAL),
                 ):
                     raise
-        os.replace(tmp_path, target)
+        durable._replace(
+            tmp_path,
+            target,
+            retries=durable.BACKGROUND_RETRIES,
+            max_wait=durable.BACKGROUND_MAX_WAIT,
+        )
         committed = True
         return True
     except OSError:
@@ -2624,7 +2630,7 @@ def compose_quad_cover_mosaic(
     side = max(32, min(int(size or 320), 1024))
     sep = 2 if side >= 48 else (1 if side >= 24 else 0)
     try:
-        from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRect, Qt
+        from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRect
         from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
         valid: list[QImage] = []

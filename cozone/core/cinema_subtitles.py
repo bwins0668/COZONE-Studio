@@ -28,6 +28,8 @@ import zipfile
 
 import requests
 
+from . import durable
+
 _MAX_LOCAL_SUB_BYTES = 8 * 1024 * 1024
 MAX_SUBTITLE_DECOMPRESSED_BYTES = 5 * 1024 * 1024
 _MAX_REMOTE_SUB_BYTES = MAX_SUBTITLE_DECOMPRESSED_BYTES
@@ -110,7 +112,12 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
-def validate_public_subtitle_url(url: str, *, require_https: bool = True) -> str:
+def validate_public_subtitle_url(
+    url: str,
+    *,
+    require_https: bool = True,
+    resolve_dns: bool = False,
+) -> str:
     """Validate that a subtitle URL is a safe public HTTP(S) target (strict anti-SSRF guard)."""
     clean = str(url or "").strip()
     if not clean:
@@ -130,9 +137,12 @@ def validate_public_subtitle_url(url: str, *, require_https: bool = True) -> str
     if host in _FORBIDDEN_HOST_NAMES or host.endswith(_FORBIDDEN_HOST_SUFFIXES):
         raise ValueError(f"Blocked non-public subtitle host: {host}")
 
-    # Block bare integer / hex IP obfuscations (e.g. https://2130706433/ or https://0x7f000001/)
-    if host.isdigit() or host.startswith("0x"):
-        raise ValueError(f"Blocked numeric IP literal in subtitle host: {host}")
+    # Block bare integer / hex / octal / short IPv4 obfuscations (e.g. 127.1, 0177.0.0.1, 0x7f.0.0.1, 0, 0x7f000001)
+    labels = host.split(".")
+    if labels and all(re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)", lb) for lb in labels):
+        is_std_ipv4 = len(labels) == 4 and all(lb == "0" or (lb.isdigit() and not lb.startswith("0")) for lb in labels)
+        if not is_std_ipv4:
+            raise ValueError(f"Blocked numeric IP literal in subtitle host: {host}")
 
     try:
         ip_obj = ipaddress.ip_address(host)
@@ -143,6 +153,18 @@ def validate_public_subtitle_url(url: str, *, require_https: bool = True) -> str
 
     if "." not in host and ip_obj is None:
         raise ValueError(f"Blocked unqualified single-label subtitle host: {host}")
+
+    if resolve_dns and ip_obj is None:
+        from .live_catalog import PublicHTTPURLError, resolve_public_addresses
+
+        try:
+            port = sp.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            raise ValueError(f"Invalid port in subtitle URL: {clean}") from None
+        try:
+            resolve_public_addresses(host, int(port))
+        except PublicHTTPURLError as exc:
+            raise ValueError(f"Blocked non-public subtitle host via DNS: {host} ({exc})") from None
 
     return clean
 
@@ -608,7 +630,12 @@ def save_subtitle_cache_atomic(
             os.fsync(fh.fileno())
         if tmp_path.stat().st_size != len(raw):
             raise OSError("Subtitle cache temp size mismatch")
-        os.replace(tmp_path, dest)
+        durable._replace(
+            tmp_path,
+            dest,
+            retries=durable.BACKGROUND_RETRIES,
+            max_wait=durable.BACKGROUND_MAX_WAIT,
+        )
         return dest
     except BaseException:
         if fd_owned:
@@ -628,6 +655,12 @@ def _https_session(proxy: str | None = None) -> requests.Session:
     sess.trust_env = False
     if proxy:
         sess.proxies = {"http": proxy, "https": proxy}
+    else:
+        from .cinema_proxy import _PublicHTTPAdapter
+
+        adapter = _PublicHTTPAdapter()
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
     return sess
 
 
@@ -641,7 +674,8 @@ def _fetch_public_https_bytes(
     exceed_error_label: str = "Subtitle file",
 ) -> tuple[int, bytes]:
     """Perform a public-only HTTPS GET with manual redirect SSRF validation and hard byte cap."""
-    cur_url = validate_public_subtitle_url(url, require_https=True)
+    do_dns = isinstance(sess, requests.Session)
+    cur_url = validate_public_subtitle_url(url, require_https=True, resolve_dns=do_dns)
     req_timeout = (min(3.5, max(0.2, float(timeout))), max(0.5, float(timeout)))
 
     for _hop in range(_MAX_REDIRECT_HOPS + 1):
@@ -663,7 +697,7 @@ def _fetch_public_https_bytes(
         try:
             final_url = str(getattr(resp, "url", "") or "").strip()
             if final_url:
-                validate_public_subtitle_url(final_url, require_https=True)
+                validate_public_subtitle_url(final_url, require_https=True, resolve_dns=do_dns)
 
             status = int(getattr(resp, "status_code", 0) or 0)
             if status in (301, 302, 303, 307, 308):
@@ -672,7 +706,7 @@ def _fetch_public_https_bytes(
                 if not loc:
                     return status, b""
                 next_url = urljoin(cur_url, loc)
-                cur_url = validate_public_subtitle_url(next_url, require_https=True)
+                cur_url = validate_public_subtitle_url(next_url, require_https=True, resolve_dns=do_dns)
                 continue
 
             if status != 200:

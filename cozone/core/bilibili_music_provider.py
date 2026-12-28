@@ -18,6 +18,8 @@ import json
 import math
 import re
 import secrets
+import socketserver
+import sys
 import threading
 import time
 from typing import Any
@@ -653,6 +655,12 @@ class _BiliProxyUpstreamSession(requests.Session):
         self._public_only = bool(public_only)
         if proxy:
             self.proxies = {"http": proxy, "https": proxy}
+        elif self._public_only:
+            from .cinema_proxy import _PublicHTTPAdapter
+
+            adapter = _PublicHTTPAdapter()
+            self.mount("https://", adapter)
+            self.mount("http://", adapter)
 
     def request(self, method, url, **kwargs):
         if self._public_only:
@@ -682,12 +690,23 @@ class _BiliProxyStreamEntry:
 
 class _BiliRangeProxyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = False
     block_on_close = False
 
     def __init__(self, server_address, handler_cls, controller: "_BiliHeaderProxyController") -> None:
         self.controller = controller
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = int(self.server_address[1])
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
@@ -743,9 +762,13 @@ class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
         if client_if_range:
             req_headers["If-Range"] = client_if_range
 
-        session = _BiliProxyUpstreamSession(public_only=entry.public_only, proxy=entry.proxy)
+        session = controller.get_session(public_only=entry.public_only, proxy=entry.proxy)
+        if session is None:
+            self._send_simple(503, b"Proxy shutting down")
+            return
         resp: requests.Response | None = None
         head_range_fallback = False
+        headers_sent = False
         try:
             method = "HEAD" if head_only else "GET"
             resp = session.request(
@@ -770,7 +793,9 @@ class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
                     allow_redirects=True,
                     timeout=(5.0, 20.0),
                 )
-            controller.track_response(resp)
+            if not controller.track_response(resp):
+                self._send_simple(503, b"Proxy shutting down")
+                return
 
             status = int(resp.status_code)
             derived_total = ""
@@ -803,6 +828,7 @@ class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
+            headers_sent = True
 
             if head_only:
                 return
@@ -813,13 +839,22 @@ class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
                 if chunk:
                     self.wfile.write(chunk)
         except PublicHTTPURLError:
-            self._send_simple(403, b"Upstream blocked by SSRF policy")
+            if headers_sent:
+                self.close_connection = True
+            else:
+                self._send_simple(403, b"Upstream blocked by SSRF policy")
         except requests.Timeout:
-            self._send_simple(504, b"Upstream timeout")
+            if headers_sent:
+                self.close_connection = True
+            else:
+                self._send_simple(504, b"Upstream timeout")
         except requests.RequestException:
-            self._send_simple(502, b"Upstream request failed")
+            if headers_sent:
+                self.close_connection = True
+            else:
+                self._send_simple(502, b"Upstream request failed")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
+            self.close_connection = True
         finally:
             if resp is not None:
                 controller.untrack_response(resp)
@@ -827,10 +862,6 @@ class _BiliRangeProxyHandler(BaseHTTPRequestHandler):
                     resp.close()
                 except Exception:
                     pass
-            try:
-                session.close()
-            except Exception:
-                pass
 
 
 class _BiliHeaderProxyController:
@@ -842,6 +873,7 @@ class _BiliHeaderProxyController:
         self._streams: OrderedDict[str, _BiliProxyStreamEntry] = OrderedDict()
         self._key_to_token: dict[tuple, str] = {}
         self._active_responses: set[requests.Response] = set()
+        self._sessions: OrderedDict[tuple[bool, str | None], _BiliProxyUpstreamSession] = OrderedDict()
         self._httpd = _BiliRangeProxyHTTPServer(("127.0.0.1", 0), _BiliRangeProxyHandler, self)
         self.port: int = int(self._httpd.server_address[1])
         self._thread = threading.Thread(
@@ -929,15 +961,38 @@ class _BiliHeaderProxyController:
                 self._streams.move_to_end(token)
             return entry
 
-    def track_response(self, resp: requests.Response) -> None:
+    def get_session(self, *, public_only: bool, proxy: str | None) -> _BiliProxyUpstreamSession | None:
+        key = (bool(public_only), proxy or None)
+        evicted: list[_BiliProxyUpstreamSession] = []
+        with self._lock:
+            if self._closed:
+                return None
+            sess = self._sessions.get(key)
+            if sess is not None:
+                self._sessions.move_to_end(key)
+                return sess
+            sess = _BiliProxyUpstreamSession(public_only=bool(public_only), proxy=proxy or None)
+            self._sessions[key] = sess
+            while len(self._sessions) > 4:
+                _old_k, old_sess = self._sessions.popitem(last=False)
+                evicted.append(old_sess)
+        for old_sess in evicted:
+            try:
+                old_sess.close()
+            except Exception:
+                pass
+        return sess
+
+    def track_response(self, resp: requests.Response) -> bool:
         with self._lock:
             if self._closed:
                 try:
                     resp.close()
                 except Exception:
                     pass
-                return
+                return False
             self._active_responses.add(resp)
+            return True
 
     def untrack_response(self, resp: requests.Response) -> None:
         with self._lock:
@@ -950,11 +1005,18 @@ class _BiliHeaderProxyController:
             self._closed = True
             active = list(self._active_responses)
             self._active_responses.clear()
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
             self._streams.clear()
             self._key_to_token.clear()
         for resp in active:
             try:
                 resp.close()
+            except Exception:
+                pass
+        for sess in sessions:
+            try:
+                sess.close()
             except Exception:
                 pass
         try:
