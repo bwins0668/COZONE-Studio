@@ -16,6 +16,7 @@ import threading
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 import uuid
+import weakref
 
 import certifi
 import requests
@@ -64,6 +65,17 @@ _MAX_COVER_REDIRECTS = 5
 _STATE_SCHEMA_VERSION = 1
 _MIN_OAUTH_LEN = 12
 _MAX_EMPTY_TRIAL_SKIP_PAGES = 3
+_MAX_OWNED_SESSIONS = 24
+
+
+class _TlsSessionOwner:
+    """Thread-local lifetime token freed immediately when a non-Python thread exits."""
+
+    __slots__ = ("__weakref__",)
+
+    @staticmethod
+    def is_alive() -> bool:
+        return True
 
 _AUTH_EXPIRED_KEYWORDS: tuple[str, ...] = (
     "token",
@@ -277,7 +289,7 @@ class P5VodClient:
 
         self._lock = threading.RLock()
         self._tls = threading.local()
-        self._owned_sessions: list[requests.Session] = []
+        self._owned_sessions: list[tuple[weakref.ReferenceType[Any], requests.Session]] = []
 
         self._current_oauth: str = ""
         self._token: str = ""
@@ -312,16 +324,40 @@ class P5VodClient:
                 )
             return self._record_to_account(self._current_oauth, rec)
 
+    @staticmethod
+    def _close_session_quietly(sess: Any) -> None:
+        try:
+            sess._p5_evicted = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _reap_owned_sessions_locked(self) -> list[Any]:
+        alive: list[tuple[weakref.ReferenceType[Any], requests.Session]] = []
+        dead_sessions: list[Any] = []
+        for owner_ref, sess in self._owned_sessions:
+            owner_obj = owner_ref()
+            if owner_obj is not None and bool(owner_obj.is_alive()):
+                alive.append((owner_ref, sess))
+            else:
+                try:
+                    sess._p5_evicted = True
+                except Exception:  # noqa: BLE001
+                    pass
+                dead_sessions.append(sess)
+        self._owned_sessions[:] = alive
+        return dead_sessions
+
     def close(self) -> None:
         """Close any internally created thread-local HTTP sessions."""
         with self._lock:
-            sessions = list(self._owned_sessions)
+            entries = list(self._owned_sessions)
             self._owned_sessions.clear()
-        for sess in sessions:
-            try:
-                sess.close()
-            except Exception:  # noqa: BLE001
-                pass
+        for _ref, sess in entries:
+            self._close_session_quietly(sess)
 
     # ------------------------------------------------------------------ state persistence
     def _record_to_account(self, oauth_id: str, rec: dict[str, Any]) -> P5AccountInfo:
@@ -417,15 +453,69 @@ class P5VodClient:
         if self._session is not None:
             return self._session
         sess = getattr(self._tls, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            sess.trust_env = False
-            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-            sess.mount("http://", adapter)
-            sess.mount("https://", adapter)
-            self._tls.session = sess
+        if sess is not None and not getattr(sess, "_p5_evicted", False):
             with self._lock:
-                self._owned_sessions.append(sess)
+                reaped = self._reap_owned_sessions_locked()
+                still_owned = any(s is sess for _, s in self._owned_sessions)
+            for dead_s in reaped:
+                self._close_session_quietly(dead_s)
+            if still_owned:
+                return sess
+
+        sess = requests.Session()
+        sess.trust_env = False
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+
+        ct = threading.current_thread()
+        if isinstance(ct, threading._DummyThread):
+            owner: Any = _TlsSessionOwner()
+            self._tls._session_owner = owner
+        else:
+            owner = ct
+
+        self_ref = weakref.ref(self)
+
+        def _on_owner_gc(dead_ref: weakref.ReferenceType[Any]) -> None:
+            client = self_ref()
+            if client is None or not client._lock.acquire(blocking=False):
+                return
+            to_close_gc: list[Any] = []
+            try:
+                kept: list[tuple[weakref.ReferenceType[Any], requests.Session]] = []
+                for ref_item, sess_item in client._owned_sessions:
+                    obj = ref_item()
+                    if ref_item is dead_ref or obj is None or not bool(obj.is_alive()):
+                        try:
+                            sess_item._p5_evicted = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                        to_close_gc.append(sess_item)
+                    else:
+                        kept.append((ref_item, sess_item))
+                client._owned_sessions[:] = kept
+            finally:
+                client._lock.release()
+            for dead_s in to_close_gc:
+                client._close_session_quietly(dead_s)
+
+        owner_ref = weakref.ref(owner, _on_owner_gc)
+        self._tls.session = sess
+
+        to_close: list[Any] = []
+        with self._lock:
+            to_close.extend(self._reap_owned_sessions_locked())
+            self._owned_sessions.append((owner_ref, sess))
+            while len(self._owned_sessions) > _MAX_OWNED_SESSIONS:
+                _old_ref, old_sess = self._owned_sessions.pop(0)
+                try:
+                    old_sess._p5_evicted = True
+                except Exception:  # noqa: BLE001
+                    pass
+                to_close.append(old_sess)
+        for old_s in to_close:
+            self._close_session_quietly(old_s)
         return sess
 
     def _request_proxies(self, url: str) -> dict[str, str | None]:
@@ -1248,6 +1338,8 @@ class P5VodClient:
             raise ValueError("封面数据不是有效的图片格式")
         return unmasked
 
+
+P5Client = P5VodClient
 
 __all__ = [
     "DEFAULT_P5_HOSTS",

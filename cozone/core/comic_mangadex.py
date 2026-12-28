@@ -171,6 +171,7 @@ class Http:
         from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
 
         proxy = self._proxy_getter() or None
+        old_session = None
         with self._lock:
             if self._session is None or proxy != self._proxy:
                 s = _PublicProxiedSession(proxy) if proxy else _PublicSession()
@@ -178,8 +179,25 @@ class Http:
                 s.mount("https://", (HTTPAdapter if proxy else _PublicHTTPAdapter)(pool_connections=8, pool_maxsize=8))
                 s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
                 s.headers.clear()
+                old_session = self._session
                 self._session, self._proxy = s, proxy
-            return self._session
+            session = self._session
+        if old_session is not None:
+            try:
+                old_session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return session
+
+    def close(self) -> None:
+        with self._lock:
+            sess, self._session = self._session, None
+            self._proxy = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def __call__(self, method: str, url: str, *, max_bytes: int, cancel: Cancel | None = None, body: bytes | None = None,
                  timeout: float = 30.0, referer: str = "") -> tuple[int, dict, bytes]:
@@ -296,7 +314,8 @@ class MangaDexSource:
 
     def __init__(self, proxy_getter: Callable[[], str | None] = lambda: None, *, http=None, clock=time.monotonic,
                  wall=time.time, sleep=time.sleep, max_retries: int = 2):
-        self._http = http or Http(proxy_getter)
+        self._owns_http = http is None
+        self._http = Http(proxy_getter) if http is None else http
         self._clock, self._wall, self._sleep = clock, wall, sleep
         self._limit = Limiter(clock, sleep)
         self._lock = threading.Lock()
@@ -312,6 +331,10 @@ class MangaDexSource:
 
     def close(self) -> None:
         self._report.close()
+        if self._owns_http:
+            closer = getattr(self._http, "close", None)
+            if callable(closer):
+                closer()
 
     # ---------------------------------------------------------------- api
     def _sleep_cancel(self, seconds: float, cancel: Cancel | None) -> None:

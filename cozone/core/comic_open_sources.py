@@ -37,7 +37,6 @@ from .comic_mangadex import (
     CHINESE_LOCALES,
     GENRE_TAGS,
     MAX_TRANSIENT_RETRY_WAIT,
-    TRANSIENT_STATUSES,
     Limiter,
     MangaDexSource,
     parse_retry_after,
@@ -226,6 +225,7 @@ class PublicComicHttp:
         from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
 
         proxy = self._proxy_getter() or None
+        old_sess = None
         with self._lock:
             if self._session is None or proxy != self._proxy:
                 sess = _PublicProxiedSession(proxy) if proxy else _PublicSession()
@@ -235,12 +235,20 @@ class PublicComicHttp:
                 sess.mount("http://", adapter_cls(pool_connections=8, pool_maxsize=8))
                 sess.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
                 sess.headers.clear()
+                old_sess = self._session
                 self._session, self._proxy = sess, proxy
-            return self._session
+            active_sess = self._session
+        if old_sess is not None:
+            try:
+                old_sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return active_sess
 
     def close(self) -> None:
         with self._lock:
             sess, self._session = self._session, None
+            self._proxy = None
         if sess is not None:
             try:
                 sess.close()
