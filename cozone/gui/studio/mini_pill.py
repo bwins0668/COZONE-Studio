@@ -39,6 +39,8 @@ from .motion import (
     AnimatedProgressTracker,
     _ensure_contrast,
     _qt_valid,
+    _rel_luminance,  # noqa: F401
+    _wcag_contrast,  # noqa: F401
     animate_property,
     animate_variant,
     motion_enabled,

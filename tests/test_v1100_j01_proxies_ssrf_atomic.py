@@ -374,10 +374,20 @@ def test_atomic_writes_route_through_durable_replace(tmp_path: Path):
         # cinema_curated
         cinema_curated._write_disk_cache({"feeds": {"test": {"items": []}}}, base_dir=tmp_path)
 
-        # live_health
+    # live_health retries outside path_lock using durable._waits/is_busy/BACKGROUND_* constants
+    waits_calls: list[tuple[int, float]] = []
+    real_waits = durable._waits
+
+    def _spy_waits(retries, max_wait):
+        waits_calls.append((retries, max_wait))
+        return real_waits(retries, max_wait)
+
+    with patch.object(durable, "_waits", side_effect=_spy_waits):
         ok, err = live_health._atomic_write_json(tmp_path / "lh.json", {"ok": True})
         assert ok and not err
+    assert waits_calls == [(durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)]
 
+    with patch.object(durable, "_replace", side_effect=_spy):
         # live_sources_store
         store = live_sources_store.LiveCustomSourceStore(tmp_path / "ls.json")
         store._persist_items_locked({})
@@ -385,7 +395,6 @@ def test_atomic_writes_route_through_durable_replace(tmp_path: Path):
     seen_names = {p.name for p, _r, _w in calls}
     assert "cover.png" in seen_names
     assert cinema_curated.CURATED_CACHE_FILENAME in seen_names
-    assert "lh.json" in seen_names
     assert "ls.json" in seen_names
     assert all(r == durable.BACKGROUND_RETRIES and w == durable.BACKGROUND_MAX_WAIT for _p, r, w in calls)
 

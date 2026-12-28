@@ -597,6 +597,7 @@ class EbookStore:
 
         self.path = self.db_path
         self._lock = threading.RLock()
+        self._prefs_rev: int = 0
         self._conn: sqlite3.Connection | None = None
         self._closed = False
         self.last_quarantined_path: Path | None = None
@@ -2206,6 +2207,7 @@ class EbookStore:
                 )
 
         self._run_locked(_op)
+        self._prefs_rev += 1
 
     def get_pref(self, key: str, default: str = "") -> str:
         k = str(key or "").strip()

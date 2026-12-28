@@ -961,6 +961,7 @@ class EbookPdfView(QWidget):
         self._thumb_timer.setInterval(12)
         self._thumb_timer.timeout.connect(self._render_next_thumbnail_batch)
         self._cached_turn_style: tuple[int, str] | None = None
+        self._cached_turn_style_rev: int = -1
 
         self._render_gen: int = 0
         self._loading_active: bool = False
@@ -2098,16 +2099,17 @@ class EbookPdfView(QWidget):
                 except Exception:
                     style = DEFAULT_PAGE_TURN_STYLE
         self._cached_turn_style = (store_id, style)
+        self._cached_turn_style_rev = int(getattr(store, "_prefs_rev", 0)) if store is not None else 0
         return style
 
     def invalidate_page_turn_style_cache(self) -> None:
         self._cached_turn_style = None
+        self._cached_turn_style_rev = -1
 
     def set_page_turn_style(self, style: str, *, persist: bool = True) -> str:
         norm = normalize_page_turn_style(style)
         store = self._store
         store_id = id(store) if store is not None else 0
-        self._cached_turn_style = (store_id, norm)
         if norm == "none" and hasattr(self, "page_curl_overlay"):
             self.page_curl_overlay.finish_immediately()
         if persist and store is not None:
@@ -2117,13 +2119,16 @@ class EbookPdfView(QWidget):
                     set_pref("reader_turn_style", norm)
                 except Exception:
                     pass
+        self._cached_turn_style = (store_id, norm)
+        self._cached_turn_style_rev = int(getattr(store, "_prefs_rev", 0)) if store is not None else 0
         return norm
 
     def _resolve_page_turn_style(self) -> str:
         store = self._store
         store_id = id(store) if store is not None else 0
+        store_rev = int(getattr(store, "_prefs_rev", 0)) if store is not None else 0
         cached = self._cached_turn_style
-        if cached is not None and cached[0] == store_id:
+        if cached is not None and cached[0] == store_id and self._cached_turn_style_rev == store_rev:
             return cached[1]
         return self._refresh_cached_page_turn_style()
 
@@ -2997,6 +3002,7 @@ class EbookPdfView(QWidget):
         self._thumb_rendered.clear()
         self._last_thumb_top_idx = -1
         self._cached_turn_style = None
+        self._cached_turn_style_rev = -1
         if self._export_worker is not None:
             self._live_workers.discard(self._export_worker)
             self._export_worker.cancel()

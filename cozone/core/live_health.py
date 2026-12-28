@@ -307,13 +307,19 @@ def _atomic_write_json(target: Path, payload: dict) -> tuple[bool, str]:
             temporary = Path(handle.name)
             handle.write(serialized)
             handle.flush()
-        with path_lock:
-            durable._replace(
-                temporary,
-                target,
-                retries=durable.BACKGROUND_RETRIES,
-                max_wait=durable.BACKGROUND_MAX_WAIT,
-            )
+        waits = durable._waits(durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
+        for attempt in range(len(waits) + 1):
+            should_retry = False
+            with path_lock:
+                try:
+                    os.replace(temporary, target)
+                    break
+                except OSError as exc:
+                    if attempt >= len(waits) or not durable.is_busy(exc):
+                        raise
+                    should_retry = True
+            if should_retry:
+                time.sleep(waits[attempt])
         temporary = None
         return True, ""
     except OSError as exc:

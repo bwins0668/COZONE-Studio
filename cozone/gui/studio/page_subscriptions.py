@@ -1789,10 +1789,11 @@ class SubscriptionsPage(QWidget):
             self._check_one_keyword(w)
 
     def _on_kw_checked(self, kw_wk: FnWorker, res, err) -> None:
-        if kw_wk in self._kw_workers:
-            self._kw_workers.remove(kw_wk)
-        disconnect_all(kw_wk.done)
-        release(kw_wk)
+        if kw_wk is not None:
+            if kw_wk in self._kw_workers:
+                self._kw_workers.remove(kw_wk)
+            disconnect_all(kw_wk.done)
+            release(kw_wk)
         if self._shut or not _is_qt_valid(self):
             return
         try:
