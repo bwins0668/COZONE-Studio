@@ -66,8 +66,8 @@ from ...core.ebook_ast import ANNOTATION_COLORS
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     _ensure_min_contrast,
-    _srgb_luminance,
-    _wcag_contrast,
+    _srgb_luminance as _srgb_luminance,
+    _wcag_contrast as _wcag_contrast,
     contrast_ratio,
     is_qt_valid,
 )
@@ -4133,7 +4133,7 @@ class EbookReflowView(QWidget):
                     def _deferred_sync(g=gen, bid=cur_book_id, cidx=cur_ch_idx) -> None:
                         if (
                             not is_qt_valid(self)
-                            or not is_qt_valid(self.single_browser)
+                            or not is_qt_valid(getattr(self, "single_browser", None))
                             or g != self._render_generation
                             or bid != self._book_id
                             or cidx != self._current_chapter_idx
@@ -4143,7 +4143,7 @@ class EbookReflowView(QWidget):
                             return
                         self._apply_scroll_anchor_now()
 
-                    QTimer.singleShot(0, _deferred_sync)
+                    QTimer.singleShot(0, self, _deferred_sync)
         finally:
             self._restoring_view -= 1
 

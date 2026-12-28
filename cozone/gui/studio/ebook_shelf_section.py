@@ -64,6 +64,7 @@ from .widgets import (
     StudioCard,
     _bind_theme_changed,
 )
+from .widgets_dialogs import exec_and_cleanup_menu
 
 if TYPE_CHECKING:
     from ...core.ebook_hub import EbookHubService
@@ -712,7 +713,7 @@ class EbookShelfGridCard(QFrame):
         menu.addSeparator()
         act_remove = menu.addAction("移出书架")
 
-        chosen = menu.exec(event.globalPos())
+        chosen = exec_and_cleanup_menu(menu, event.globalPos())
         if chosen is None:
             return
         if chosen is act_read:
@@ -2204,7 +2205,7 @@ class EbookShelfSection(QWidget):
         menu.addSeparator()
         act_remove = menu.addAction("移出书架")
 
-        chosen = menu.exec(self.list_table.viewport().mapToGlobal(pos))
+        chosen = exec_and_cleanup_menu(menu, self.list_table.viewport().mapToGlobal(pos))
         if chosen is act_read:
             self._on_book_context_action(bid, "read")
         elif act_pause is not None and chosen is act_pause:
