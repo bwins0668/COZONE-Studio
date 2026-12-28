@@ -5,6 +5,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+import importlib
 import logging
 import math
 import os
@@ -12,6 +13,8 @@ from pathlib import Path
 import re
 import threading
 from time import monotonic, time
+from types import SimpleNamespace
+from typing import Any
 
 import shiboken6
 from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QSize, Qt, QTimer, Signal
@@ -45,18 +48,6 @@ from PySide6.QtWidgets import (
 
 from ...core import live_catalog as _live_catalog_mod
 from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, make_item_key
-from ...core.famelack_catalog import (
-    FAMELACK_CATEGORIES,
-    FAMELACK_CATEGORY_LABEL_MAP,
-    FAMELACK_MODE_MAP,
-    FAMELACK_MODES,
-    PRIORITY_COUNTRY_ORDER,
-    fetch_famelack_category_online,
-    get_famelack_category_counts,
-    get_famelack_channels,
-    parse_famelack_source_key,
-    search_famelack_channels,
-)
 from ...core.live_catalog import (
     FEATURED_LIVE_CHANNELS,
     GLOBAL_PUBLIC_SOURCES,
@@ -70,7 +61,6 @@ from ...core.live_catalog import (
     load_m3u,
     load_source as load_source_channels,
 )
-from ...core.live_epg import LiveEpgService, NO_EPG_TEXT
 from ...core.live_health import (
     LiveHealth,
     LiveHealthStatus,
@@ -78,9 +68,7 @@ from ...core.live_health import (
     load_live_prefs,
     save_live_prefs,
 )
-from ...core.live_probe import MAX_PROBE_CHANNELS, classify_live_failure, probe_channels
 from ...core.live_sources_store import LiveCustomSourceStore
-from ...core.live_youtube_resolver import is_youtube_live_url, resolve_youtube_live_hls
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, disconnect_all, release
 from .live_list_view import (
@@ -99,6 +87,79 @@ from .theme import mono_font, studio_theme
 from .widgets import EmptyState, StudioPageHeader, _bind_theme_changed
 
 _LOG = logging.getLogger(__name__)
+NO_EPG_TEXT = "暂无节目单"
+
+_LAZY_MODULE_ATTRS: dict[str, tuple[str, str]] = {
+    "FAMELACK_CATEGORIES": ("...core.famelack_catalog", "FAMELACK_CATEGORIES"),
+    "FAMELACK_CATEGORY_LABEL_MAP": ("...core.famelack_catalog", "FAMELACK_CATEGORY_LABEL_MAP"),
+    "FAMELACK_MODE_MAP": ("...core.famelack_catalog", "FAMELACK_MODE_MAP"),
+    "FAMELACK_MODES": ("...core.famelack_catalog", "FAMELACK_MODES"),
+    "PRIORITY_COUNTRY_ORDER": ("...core.famelack_catalog", "PRIORITY_COUNTRY_ORDER"),
+    "fetch_famelack_category_online": ("...core.famelack_catalog", "fetch_famelack_category_online"),
+    "get_famelack_category_counts": ("...core.famelack_catalog", "get_famelack_category_counts"),
+    "get_famelack_channels": ("...core.famelack_catalog", "get_famelack_channels"),
+    "parse_famelack_source_key": ("...core.famelack_catalog", "parse_famelack_source_key"),
+    "search_famelack_channels": ("...core.famelack_catalog", "search_famelack_channels"),
+    "LiveEpgService": ("...core.live_epg", "LiveEpgService"),
+    "MAX_PROBE_CHANNELS": ("...core.live_probe", "MAX_PROBE_CHANNELS"),
+    "classify_live_failure": ("...core.live_probe", "classify_live_failure"),
+    "probe_channels": ("...core.live_probe", "probe_channels"),
+    "is_youtube_live_url": ("...core.live_youtube_resolver", "is_youtube_live_url"),
+    "resolve_youtube_live_hls": ("...core.live_youtube_resolver", "resolve_youtube_live_hls"),
+}
+_LAZY_MOD_CACHE: dict[str, Any] = {}
+_FAMELACK_MODE_KEYS: frozenset[str] = frozenset({"tv", "radio", "webcams"})
+_HANDLED_LIVE_FILTER_EVENTS: frozenset[QEvent.Type] = frozenset({
+    QEvent.Type.WindowStateChange,
+    QEvent.Type.Show,
+    QEvent.Type.Hide,
+    QEvent.Type.Resize,
+    QEvent.Type.Move,
+    QEvent.Type.Wheel,
+    QEvent.Type.ShortcutOverride,
+    QEvent.Type.KeyPress,
+})
+
+
+def _lazy_attr(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr_name = _LAZY_MODULE_ATTRS[name]
+    mod = _LAZY_MOD_CACHE.get(mod_name)
+    if mod is None:
+        mod = importlib.import_module(mod_name, __package__)
+        _LAZY_MOD_CACHE[mod_name] = mod
+    return getattr(mod, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODULE_ATTRS:
+        return _lazy_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _is_famelack_mode(mode: str) -> bool:
+    if "FAMELACK_MODE_MAP" in globals():
+        return mode in globals()["FAMELACK_MODE_MAP"]
+    return mode in _FAMELACK_MODE_KEYS
+
+
+def _parse_famelack_key(key: str) -> tuple[str, str] | None:
+    if "parse_famelack_source_key" in globals():
+        return globals()["parse_famelack_source_key"](key)
+    raw = str(key or "").strip().lower()
+    if not raw or not raw.startswith(("famelack-", "fl-")):
+        return None
+    return _lazy_attr("parse_famelack_source_key")(key)
+
+
+def _is_youtube_url(url: str) -> bool:
+    if "is_youtube_live_url" in globals():
+        return bool(globals()["is_youtube_live_url"](url))
+    if "youtu" not in str(url or "").lower():
+        return False
+    return bool(_lazy_attr("is_youtube_live_url")(url))
 
 
 def _qt_valid(obj: object) -> bool:
@@ -359,10 +420,11 @@ def _lookup_cached_search_index(
 
 
 def _all_famelack_channels() -> tuple[LiveChannel, ...]:
+    get_fl = _lazy_attr("get_famelack_channels")
     return (
-        get_famelack_channels("tv", "all")
-        + get_famelack_channels("radio", "all")
-        + get_famelack_channels("webcams", "all")
+        get_fl("tv", "all")
+        + get_fl("radio", "all")
+        + get_fl("webcams", "all")
     )
 
 
@@ -926,6 +988,11 @@ class LiveHubPage(QWidget):
         prefs_path: str | Path | None = None,
     ):
         super().__init__(parent)
+        self._in_live_init = True
+        self._dpi_sync_pending = False
+        self._cached_init_prefs: dict | None = None
+        self._last_watched_hydrated = False
+        self._bg_health_paused_for_minimize = False
         self._host = host_obj
         self._prefs_path: Path | None = Path(prefs_path) if prefs_path is not None else None
         self._channels: list[LiveChannel] = []
@@ -1058,10 +1125,8 @@ class LiveHubPage(QWidget):
         self._health_store: LiveHealthStore | None = health_store
         self._health_store_worker: FnWorker | None = None
         self._health_store_preload_scheduled: bool = health_store is not None
-        self.custom_source_store = (
-            custom_source_store if custom_source_store is not None else LiveCustomSourceStore()
-        )
-        self.epg_service = epg_service if epg_service is not None else LiveEpgService()
+        self._custom_source_store: LiveCustomSourceStore | None = custom_source_store
+        self._epg_service: Any = epg_service
         self._epg_refresh_sig.connect(self._on_epg_refreshed, Qt.QueuedConnection)
         self._logo_ready_sig.connect(self._on_logo_ready, Qt.QueuedConnection)
         self.setObjectName("studioPage")
@@ -1400,59 +1465,7 @@ class LiveHubPage(QWidget):
         epg_lay.addLayout(play_row)
         self._side_stack.addWidget(epg_page)
 
-        # -- Left Tab 1: M3U Import + Official Pilot + Global Directory Cards --
-        dir_page = QWidget(self._side_stack)
-        dir_lay = QVBoxLayout(dir_page)
-        dir_lay.setContentsMargins(0, 0, 0, 0)
-        dir_lay.setSpacing(8)
-
-        self.import_name_edit = QLineEdit(dir_page)
-        self.import_name_edit.setPlaceholderText("订阅名称（可选）")
-        self.import_name_edit.setClearButtonEnabled(True)
-        dir_lay.addWidget(self.import_name_edit)
-        self.import_edit = QLineEdit(dir_page)
-        self.import_edit.setAccessibleName("粘贴公开播放列表地址")
-        self.import_edit.setAccessibleDescription("支持 M3U、M3U8 和 TVBox TXT 地址")
-        self.import_edit.setToolTip("粘贴公开播放列表地址")
-        self._paste_icon = self.import_edit.addAction(_theme_icon("paste"), QLineEdit.LeadingPosition)
-        self.import_edit.setClearButtonEnabled(True)
-        self.import_edit.returnPressed.connect(self.import_playlist)
-        dir_lay.addWidget(self.import_edit)
-        import_btn_row = QHBoxLayout()
-        import_btn_row.setSpacing(6)
-        self.import_btn = self._button("保存订阅源", primary=True, parent=dir_page)
-        self.import_btn.clicked.connect(self.import_playlist)
-        import_btn_row.addWidget(self.import_btn, 1)
-        self.import_local_btn = self._button("导入本地源", parent=dir_page)
-        self.import_local_btn.setToolTip("支持M3U/M3U8/TXT，可拖入")
-        self.import_local_btn.setAccessibleDescription("支持本地 M3U、M3U8 及 TVBox TXT（#genre#）；可拖入页面导入")
-        self.import_local_btn.clicked.connect(self.choose_local_playlist)
-        import_btn_row.addWidget(self.import_local_btn)
-        dir_lay.addLayout(import_btn_row)
-
-        scroll = QScrollArea(dir_page)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll_content = QWidget(scroll)
-        scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(2, 0, 6, 0)
-        scroll_layout.setSpacing(8)
-        scroll.setWidget(scroll_content)
-        dir_lay.addWidget(scroll, 1)
-        self._dir_scroll_content = scroll_content
-        self._dir_scroll_layout = scroll_layout
-
-        self._custom_sources_header = self._section_title("已保存的订阅源", scroll_content)
-        scroll_layout.addWidget(self._custom_sources_header)
-        self._custom_sources_wrap = QWidget(scroll_content)
-        self._custom_sources_lay = QVBoxLayout(self._custom_sources_wrap)
-        self._custom_sources_lay.setContentsMargins(0, 0, 0, 0)
-        self._custom_sources_lay.setSpacing(6)
-        scroll_layout.addWidget(self._custom_sources_wrap)
-        self._custom_sources_header.hide()
-        self._custom_sources_wrap.hide()
-        self._side_stack.addWidget(dir_page)
+        # Left Tab 1 (dir_page: M3U Import + Global Directory Cards) is built lazily via _ensure_dir_tab().
 
         # ---- Right Theater Stage (Video Player dominates viewport) ----
         player_panel = QWidget(splitter)
@@ -1787,6 +1800,7 @@ class LiveHubPage(QWidget):
         splitter.setSizes((380, 820))
         self._sync_region_chips(DEFAULT_LIVE_SOURCE_KEY)
         prefs = self._load_prefs()
+        self._cached_init_prefs = prefs
         self._hydrate_last_watched_from_prefs(prefs)
         self._hydrate_recent_channels_from_prefs(prefs)
         self.live_proxy_check.blockSignals(True)
@@ -1803,6 +1817,7 @@ class LiveHubPage(QWidget):
         _bind_theme_changed(self, "_refresh_theme_icons")
         self._refresh_theme_icons()
         self._update_stage_panel()
+        self._in_live_init = False
 
     _LAZY_KEYPAD_OSD_ATTRS = frozenset({"_keypad_osd"})
     _LAZY_STAGE_OSD_ATTRS = frozenset({"_stage_osd"})
@@ -1815,25 +1830,176 @@ class LiveHubPage(QWidget):
         "_fs_search_icon",
         "_fs_channel_list",
     })
+    _LAZY_DIR_TAB_ATTRS = frozenset({
+        "dir_page",
+        "_dir_page",
+        "import_name_edit",
+        "import_edit",
+        "_paste_icon",
+        "import_btn",
+        "import_local_btn",
+        "_dir_scroll",
+        "_dir_scroll_content",
+        "_dir_scroll_layout",
+        "_custom_sources_header",
+        "_custom_sources_wrap",
+        "_custom_sources_lay",
+    })
 
     def __getattr__(self, name: str):
-        if name in self._LAZY_KEYPAD_OSD_ATTRS:
-            self._ensure_keypad_osd()
-            if name in self.__dict__:
-                return self.__dict__[name]
-        elif name in self._LAZY_STAGE_OSD_ATTRS:
-            self._ensure_stage_osd()
-            if name in self.__dict__:
-                return self.__dict__[name]
-        elif name in self._LAZY_FS_EPG_ATTRS:
-            self._ensure_fs_epg_bar()
-            if name in self.__dict__:
-                return self.__dict__[name]
-        elif name in self._LAZY_FS_DRAWER_ATTRS:
-            self._ensure_fs_drawer()
-            if name in self.__dict__:
-                return self.__dict__[name]
+        d = self.__dict__
+        if not d.get("_closed", False) and _qt_valid(self):
+            if name in self._LAZY_DIR_TAB_ATTRS:
+                if not d.get("_building_dir_tab", False) and "_side_stack" in d:
+                    self._ensure_dir_tab()
+                    if name in d:
+                        return d[name]
+            elif name in self._LAZY_KEYPAD_OSD_ATTRS:
+                if not d.get("_building_keypad_osd", False):
+                    d["_building_keypad_osd"] = True
+                    try:
+                        self._ensure_keypad_osd()
+                    finally:
+                        d["_building_keypad_osd"] = False
+                    if name in d:
+                        return d[name]
+            elif name in self._LAZY_STAGE_OSD_ATTRS:
+                if not d.get("_building_stage_osd", False):
+                    d["_building_stage_osd"] = True
+                    try:
+                        self._ensure_stage_osd()
+                    finally:
+                        d["_building_stage_osd"] = False
+                    if name in d:
+                        return d[name]
+            elif name in self._LAZY_FS_EPG_ATTRS:
+                if not d.get("_building_fs_epg", False):
+                    d["_building_fs_epg"] = True
+                    try:
+                        self._ensure_fs_epg_bar()
+                    finally:
+                        d["_building_fs_epg"] = False
+                    if name in d:
+                        return d[name]
+            elif name in self._LAZY_FS_DRAWER_ATTRS:
+                if not d.get("_building_fs_drawer", False) and "channel_list" in d:
+                    d["_building_fs_drawer"] = True
+                    try:
+                        self._ensure_fs_drawer()
+                    finally:
+                        d["_building_fs_drawer"] = False
+                    if name in d:
+                        return d[name]
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def custom_source_store(self) -> LiveCustomSourceStore:
+        st = self._custom_source_store
+        if st is None:
+            st = LiveCustomSourceStore()
+            self._custom_source_store = st
+        return st
+
+    @custom_source_store.setter
+    def custom_source_store(self, value: LiveCustomSourceStore | None) -> None:
+        self._custom_source_store = value
+
+    @custom_source_store.deleter
+    def custom_source_store(self) -> None:
+        self._custom_source_store = None
+
+    @property
+    def epg_service(self) -> Any:
+        svc = self._epg_service
+        if svc is None:
+            svc = _lazy_attr("LiveEpgService")()
+            self._epg_service = svc
+        return svc
+
+    @epg_service.setter
+    def epg_service(self, value: Any) -> None:
+        self._epg_service = value
+
+    @epg_service.deleter
+    def epg_service(self) -> None:
+        self._epg_service = None
+
+    def _ensure_dir_tab(self) -> QWidget | None:
+        d = self.__dict__
+        existing = d.get("_dir_page")
+        if _qt_valid(existing):
+            return existing
+        if d.get("_closed", False) or d.get("_building_dir_tab", False) or not _qt_valid(self):
+            return None
+        side_stack = d.get("_side_stack")
+        if not _qt_valid(side_stack):
+            return None
+        d["_building_dir_tab"] = True
+        try:
+            dir_page = QWidget(side_stack)
+            dir_lay = QVBoxLayout(dir_page)
+            dir_lay.setContentsMargins(0, 0, 0, 0)
+            dir_lay.setSpacing(8)
+
+            self.import_name_edit = QLineEdit(dir_page)
+            self.import_name_edit.setPlaceholderText("订阅名称（可选）")
+            self.import_name_edit.setClearButtonEnabled(True)
+            dir_lay.addWidget(self.import_name_edit)
+            self.import_edit = QLineEdit(dir_page)
+            self.import_edit.setAccessibleName("粘贴公开播放列表地址")
+            self.import_edit.setAccessibleDescription("支持 M3U、M3U8 和 TVBox TXT 地址")
+            self.import_edit.setToolTip("粘贴公开播放列表地址")
+            self._paste_icon = self.import_edit.addAction(_theme_icon("paste"), QLineEdit.LeadingPosition)
+            self.import_edit.setClearButtonEnabled(True)
+            self.import_edit.returnPressed.connect(self.import_playlist)
+            dir_lay.addWidget(self.import_edit)
+            import_btn_row = QHBoxLayout()
+            import_btn_row.setSpacing(6)
+            self.import_btn = self._button("保存订阅源", primary=True, parent=dir_page)
+            self.import_btn.clicked.connect(self.import_playlist)
+            import_btn_row.addWidget(self.import_btn, 1)
+            self.import_local_btn = self._button("导入本地源", parent=dir_page)
+            self.import_local_btn.setToolTip("支持M3U/M3U8/TXT，可拖入")
+            self.import_local_btn.setAccessibleDescription("支持本地 M3U、M3U8 及 TVBox TXT（#genre#）；可拖入页面导入")
+            self.import_local_btn.clicked.connect(self.choose_local_playlist)
+            import_btn_row.addWidget(self.import_local_btn)
+            dir_lay.addLayout(import_btn_row)
+
+            scroll = QScrollArea(dir_page)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll_content = QWidget(scroll)
+            scroll_layout = QVBoxLayout(scroll_content)
+            scroll_layout.setContentsMargins(2, 0, 6, 0)
+            scroll_layout.setSpacing(8)
+            scroll.setWidget(scroll_content)
+            dir_lay.addWidget(scroll, 1)
+            self._dir_scroll = scroll
+            self._dir_scroll_content = scroll_content
+            self._dir_scroll_layout = scroll_layout
+
+            self._custom_sources_header = self._section_title("已保存的订阅源", scroll_content)
+            scroll_layout.addWidget(self._custom_sources_header)
+            self._custom_sources_wrap = QWidget(scroll_content)
+            self._custom_sources_lay = QVBoxLayout(self._custom_sources_wrap)
+            self._custom_sources_lay.setContentsMargins(0, 0, 0, 0)
+            self._custom_sources_lay.setSpacing(6)
+            scroll_layout.addWidget(self._custom_sources_wrap)
+            self._custom_sources_header.hide()
+            self._custom_sources_wrap.hide()
+            side_stack.addWidget(dir_page)
+            self._dir_page = dir_page
+            self.dir_page = dir_page
+
+            if not d.get("_in_live_init", False) and not d.get("_dpi_sync_pending", False):
+                for w in (self.import_btn, self.import_local_btn, self.import_edit, self.import_name_edit):
+                    if _qt_valid(w):
+                        w.setMinimumHeight(max(28, w.sizeHint().height()))
+            self._apply_stage_theme_styles()
+            return dir_page
+        finally:
+            d["_building_dir_tab"] = False
 
     @property
     def health_store(self) -> LiveHealthStore:
@@ -2083,26 +2249,33 @@ class LiveHubPage(QWidget):
         return load_live_prefs() if self._prefs_path is None else load_live_prefs(self._prefs_path)
 
     def _save_prefs(self, patch: dict) -> bool:
+        if isinstance(self._cached_init_prefs, dict) and isinstance(patch, dict):
+            self._cached_init_prefs = {**self._cached_init_prefs, **patch}
         return save_live_prefs(patch) if self._prefs_path is None else save_live_prefs(patch, self._prefs_path)
 
     def _ensure_directory_cards_built(self) -> None:
         if self._directory_cards_built:
             return
+        if self._ensure_dir_tab() is None:
+            return
         self._directory_cards_built = True
-        scroll_content = getattr(self, "_dir_scroll_content", None)
-        scroll_layout = getattr(self, "_dir_scroll_layout", None)
+        scroll_content = self.__dict__.get("_dir_scroll_content")
+        scroll_layout = self.__dict__.get("_dir_scroll_layout")
         if scroll_content is None or scroll_layout is None:
             return
         self._refresh_custom_sources_ui()
         scroll_layout.addWidget(self._section_title("全球频道分类直达（电视 29 · 电台 29 · 实景 20）", scroll_content))
-        for mode_spec in FAMELACK_MODES:
+        fl_modes = _lazy_attr("FAMELACK_MODES")
+        fl_cats = _lazy_attr("FAMELACK_CATEGORIES")
+        get_fl_counts = _lazy_attr("get_famelack_category_counts")
+        for mode_spec in fl_modes:
             card = self._card(scroll_content)
             cl = card.layout()
             hdr = QHBoxLayout()
             hdr.setSpacing(6)
-            counts = get_famelack_category_counts(mode_spec.key)
+            counts = get_fl_counts(mode_spec.key)
             all_cnt = counts.get("all", 0)
-            specs = FAMELACK_CATEGORIES.get(mode_spec.key, ())
+            specs = fl_cats.get(mode_spec.key, ())
             title = QLabel(f"{mode_spec.label} · {len(specs)} 分类（{all_cnt:,}）", card)
             title.setProperty("role", "strong")
             title.setWordWrap(True)
@@ -2414,7 +2587,9 @@ class LiveHubPage(QWidget):
         fs_search_icon = self.__dict__.get("_fs_search_icon")
         if _qt_valid(fs_search_icon):
             fs_search_icon.setIcon(_theme_icon("search"))
-        self._paste_icon.setIcon(_theme_icon("paste"))
+        paste_icon = self.__dict__.get("_paste_icon")
+        if _qt_valid(paste_icon):
+            paste_icon.setIcon(_theme_icon("paste"))
         idx = self._side_stack.currentIndex() if hasattr(self, "_side_stack") else 0
         if hasattr(self, "_epg_tab_btn"):
             self._epg_tab_btn.setIcon(_theme_icon("tv", "accent_fg" if idx == 0 else "text", 14, fallback="list"))
@@ -2451,12 +2626,18 @@ class LiveHubPage(QWidget):
         for lv in (getattr(self, "channel_list", None), self.__dict__.get("_fs_channel_list")):
             if _qt_valid(lv) and _qt_valid(lv.viewport()):
                 lv.viewport().update()
+        if not self._in_live_init and not self.isVisible() and self._dpi_sync_pending:
+            return
         self._sync_dpi_control_heights()
 
     def _sync_dpi_control_heights(self) -> None:
         """Ensure buttons, combos, strip, and header never clip at 150%/200% DPI."""
         if getattr(self, "_closed", False) or not _qt_valid(self):
             return
+        if getattr(self, "_in_live_init", False):
+            self._dpi_sync_pending = True
+            return
+        self._dpi_sync_pending = False
         if hasattr(self, "_header"):
             hdr_h = max(26, self._header.sizeHint().height())
             self._header.setMinimumHeight(hdr_h)
@@ -2491,11 +2672,12 @@ class LiveHubPage(QWidget):
             ("resume_last_btn", 28),
             ("diagnostic_btn", 28),
         )
+        d = self.__dict__
         for attr, base_h in targets:
-            btn = getattr(self, attr, None)
+            btn = d.get(attr)
             if _qt_valid(btn):
                 btn.setMinimumHeight(max(base_h, btn.sizeHint().height()))
-        for mbtn in getattr(self, "_famelack_mode_btns", {}).values():
+        for mbtn in d.get("_famelack_mode_btns", {}).values():
             if _qt_valid(mbtn):
                 mbtn.setMinimumHeight(max(26, mbtn.sizeHint().height()))
         for inp_attr in (
@@ -2508,7 +2690,7 @@ class LiveHubPage(QWidget):
             "import_edit",
             "import_name_edit",
         ):
-            inp = getattr(self, inp_attr, None)
+            inp = d.get(inp_attr)
             if _qt_valid(inp):
                 inp.setMinimumHeight(max(28, inp.sizeHint().height()))
         max_chip_h = 26
@@ -2545,7 +2727,8 @@ class LiveHubPage(QWidget):
             QEvent.Type.StyleChange,
             QEvent.Type.PaletteChange,
         }:
-            self._sync_dpi_control_heights()
+            if self.isVisible() or not self._dpi_sync_pending:
+                self._sync_dpi_control_heights()
 
     def _on_hide_dead_toggled(self, checked: bool) -> None:
         try:
@@ -2861,6 +3044,7 @@ class LiveHubPage(QWidget):
     def _switch_side_tab(self, index: int) -> None:
         idx = 1 if index else 0
         if idx == 1:
+            self._ensure_dir_tab()
             self._ensure_directory_cards_built()
         want_epg_tier = "primary" if idx == 0 else "ghost"
         want_dir_tier = "primary" if idx == 1 else "ghost"
@@ -2918,10 +3102,10 @@ class LiveHubPage(QWidget):
             return FEATURED_LIVE_CHANNELS
         if source_key == "radio":
             return RADIO_COMPANION_CHANNELS
-        parsed_fl = parse_famelack_source_key(source_key)
+        parsed_fl = _parse_famelack_key(source_key)
         if parsed_fl is not None:
             mode, slug = parsed_fl
-            return get_famelack_channels(mode, slug)
+            return _lazy_attr("get_famelack_channels")(mode, slug)
         regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
         mainland = getattr(_live_catalog_mod, "MAINLAND_VERIFIED_CHANNELS", MAINLAND_VERIFIED_CHANNELS)
         merged: list[LiveChannel] = []
@@ -3008,13 +3192,26 @@ class LiveHubPage(QWidget):
         return False
 
     def _sync_epg_tick_timer_visibility(self) -> None:
-        if self._closed or self._page_hidden or not self.isVisible() or self._is_window_minimized():
+        minimized = self._is_window_minimized()
+        if minimized:
+            if _qt_valid(self._bg_health_timer) and self._bg_health_timer.isActive():
+                self._bg_health_paused_for_minimize = True
+                self._bg_health_timer.stop()
+            for ov_attr in ("_fs_epg_bar", "_fs_drawer", "_keypad_osd", "_stage_osd"):
+                ov = self.__dict__.get(ov_attr)
+                if _qt_valid(ov):
+                    ov.hide()
+        if self._closed or self._page_hidden or not self.isVisible() or minimized:
             if _qt_valid(self._epg_tick_timer):
                 self._epg_tick_timer.stop()
             fs_epg_bar = self.__dict__.get("_fs_epg_bar")
             if _qt_valid(fs_epg_bar):
                 fs_epg_bar.hide()
             return
+        if (self._auto_probe or self._bg_health_paused_for_minimize) and _qt_valid(self._bg_health_timer):
+            self._bg_health_paused_for_minimize = False
+            if not self._bg_health_timer.isActive():
+                self._bg_health_timer.start()
         if _qt_valid(self._epg_tick_timer) and not self._epg_tick_timer.isActive():
             self._epg_tick_timer.start()
         self._on_epg_tick()
@@ -3024,6 +3221,8 @@ class LiveHubPage(QWidget):
         if self._closed:
             return
         self._page_hidden = False
+        if self._dpi_sync_pending:
+            self._sync_dpi_control_heights()
         self._bind_window_state_filter()
         if self._health_store is None and not self._health_store_preload_scheduled:
             self._health_store_preload_scheduled = True
@@ -3056,8 +3255,10 @@ class LiveHubPage(QWidget):
         else:
             self._epg_tick_timer.stop()
         if self._auto_probe:
-            if not self._bg_health_timer.isActive():
+            if not self._is_window_minimized() and not self._bg_health_timer.isActive():
                 self._bg_health_timer.start()
+            elif self._is_window_minimized():
+                self._bg_health_paused_for_minimize = True
             if not self._seed_loaded and not self._channels:
                 self._seed_loaded = True
                 self._set_catalog_loading(True, "正在加载直播频道目录…")
@@ -3071,11 +3272,14 @@ class LiveHubPage(QWidget):
         if self._closed or self._page_hidden or self._channels:
             self._set_catalog_loading(False)
             return
-        prefs = self._load_prefs()
-        self._hydrate_last_watched_from_prefs(prefs)
+        prefs = self._cached_init_prefs
+        self._cached_init_prefs = None
+        if prefs is None:
+            prefs = self._load_prefs()
+            self._hydrate_last_watched_from_prefs(prefs)
         saved_key = str(prefs.get("last_source_key") or "").strip()
         valid_keys = {s.key for s in GLOBAL_PUBLIC_SOURCES}
-        parsed_saved_fl = parse_famelack_source_key(saved_key)
+        parsed_saved_fl = _parse_famelack_key(saved_key)
         if parsed_saved_fl is not None:
             self._set_catalog_loading(False)
             self.show_famelack_mode(parsed_saved_fl[0], parsed_saved_fl[1])
@@ -3219,7 +3423,7 @@ class LiveHubPage(QWidget):
 
     def load_source(self, source: LiveSource) -> None:
         self._seed_loaded = True
-        parsed_fl = parse_famelack_source_key(source.key)
+        parsed_fl = _parse_famelack_key(source.key)
         if parsed_fl is not None:
             mode, slug = parsed_fl
             self.show_famelack_mode(mode, slug)
@@ -3251,7 +3455,10 @@ class LiveHubPage(QWidget):
         self._start_source_load(source)
 
     def _refresh_custom_sources_ui(self) -> None:
-        if not hasattr(self, "_custom_sources_lay"):
+        if "_custom_sources_lay" not in self.__dict__:
+            if self._ensure_dir_tab() is None:
+                return
+        if "_custom_sources_lay" not in self.__dict__:
             return
         while self._custom_sources_lay.count():
             it = self._custom_sources_lay.takeAt(0)
@@ -3294,7 +3501,7 @@ class LiveHubPage(QWidget):
             btn.blockSignals(True)
             btn.setChecked(mk == norm_mode)
             btn.blockSignals(False)
-        is_fl = norm_mode in FAMELACK_MODE_MAP
+        is_fl = _is_famelack_mode(norm_mode)
         if hasattr(self, "_region_row_wrap"):
             self._region_row_wrap.setVisible(not is_fl)
         if hasattr(self, "_famelack_cat_wrap"):
@@ -3302,11 +3509,11 @@ class LiveHubPage(QWidget):
 
     def _populate_famelack_category_combo(self, mode: str, selected_slug: str = "all") -> None:
         combo = getattr(self, "famelack_category_combo", None)
-        mode_spec = FAMELACK_MODE_MAP.get(mode)
+        mode_spec = _lazy_attr("FAMELACK_MODE_MAP").get(mode)
         if combo is None or mode_spec is None:
             return
-        counts = get_famelack_category_counts(mode)
-        specs = FAMELACK_CATEGORIES.get(mode, ())
+        counts = _lazy_attr("get_famelack_category_counts")(mode)
+        specs = _lazy_attr("FAMELACK_CATEGORIES").get(mode, ())
         combo.blockSignals(True)
         combo.clear()
         combo.addItem(f"{mode_spec.all_label} ({counts.get('all', 0):,})", "all")
@@ -3319,20 +3526,20 @@ class LiveHubPage(QWidget):
         self._famelack_category_slug = str(combo.currentData() or "all")
 
     def _on_catalog_mode_clicked(self, mode: str) -> None:
-        if mode in FAMELACK_MODE_MAP:
+        if _is_famelack_mode(mode):
             self.show_famelack_mode(mode, "all")
             return
         self.show_home_view()
 
     def _on_famelack_category_changed(self, _index: int) -> None:
-        if self._catalog_mode not in FAMELACK_MODE_MAP:
+        if not _is_famelack_mode(self._catalog_mode):
             return
         slug = str(self.famelack_category_combo.currentData() or "all").strip() or "all"
         self.show_famelack_mode(self._catalog_mode, slug)
 
     def show_famelack_mode(self, mode: str, category_slug: str = "all") -> None:
         norm_mode = str(mode or "").strip().lower()
-        mode_spec = FAMELACK_MODE_MAP.get(norm_mode)
+        mode_spec = _lazy_attr("FAMELACK_MODE_MAP").get(norm_mode)
         if mode_spec is None:
             self.show_home_view()
             return
@@ -3374,12 +3581,13 @@ class LiveHubPage(QWidget):
             )
             self._cancel_load()
             self._cancel_probe()
-            channels = get_famelack_channels(norm_mode, self._famelack_category_slug)
+            channels = _lazy_attr("get_famelack_channels")(norm_mode, self._famelack_category_slug)
+            fl_cats = _lazy_attr("FAMELACK_CATEGORIES")
             cat_label = (
                 mode_spec.all_label
                 if self._famelack_category_slug == "all"
                 else next(
-                    (s.label for s in FAMELACK_CATEGORIES[norm_mode] if s.slug == self._famelack_category_slug),
+                    (s.label for s in fl_cats[norm_mode] if s.slug == self._famelack_category_slug),
                     self._famelack_category_slug,
                 )
             )
@@ -3400,21 +3608,22 @@ class LiveHubPage(QWidget):
     def sync_current_famelack_category(self) -> None:
         """Asynchronously refresh the active Famelack mode/category from data.famelack.com."""
         mode = self._catalog_mode
-        mode_spec = FAMELACK_MODE_MAP.get(mode)
+        mode_spec = _lazy_attr("FAMELACK_MODE_MAP").get(mode)
         if mode_spec is None or self._closed:
             return
         slug = self._famelack_category_slug or "all"
+        fl_cats = _lazy_attr("FAMELACK_CATEGORIES")
         cat_label = (
             mode_spec.all_label
             if slug == "all"
-            else next((s.label for s in FAMELACK_CATEGORIES[mode] if s.slug == slug), slug)
+            else next((s.label for s in fl_cats[mode] if s.slug == slug), slug)
         )
         self._cancel_load()
         self._cancel_probe()
         generation = self._load_generation
         self._set_catalog_loading(True, f"正在在线同步「{mode_spec.label} · {cat_label}」…")
         worker = FnWorker(
-            lambda stop: fetch_famelack_category_online(mode, slug, cancel=stop, timeout=12.0),
+            lambda stop: _lazy_attr("fetch_famelack_category_online")(mode, slug, cancel=stop, timeout=12.0),
             abandon=True,
         )
         self._load_workers.append(worker)
@@ -3427,7 +3636,7 @@ class LiveHubPage(QWidget):
                 return
             self._set_catalog_loading(False)
             if error or not channels:
-                fallback = get_famelack_channels(mode, slug)
+                fallback = _lazy_attr("get_famelack_channels")(mode, slug)
                 if fallback:
                     self._in_source_load_callback = True
                     try:
@@ -3453,7 +3662,7 @@ class LiveHubPage(QWidget):
         worker.start()
 
     def show_home_view(self) -> None:
-        was_famelack = self._catalog_mode in FAMELACK_MODE_MAP
+        was_famelack = _is_famelack_mode(self._catalog_mode)
         self._syncing_nav_mode = True
         try:
             self._switch_side_tab(0)
@@ -3464,7 +3673,7 @@ class LiveHubPage(QWidget):
                 self.availability_combo.setCurrentIndex(0)
             if was_famelack:
                 cur_key = str(self.source_region_combo.currentData() or DEFAULT_LIVE_SOURCE_KEY).strip()
-                if parse_famelack_source_key(cur_key) is not None:
+                if _parse_famelack_key(cur_key) is not None:
                     cur_key = DEFAULT_LIVE_SOURCE_KEY
                 self._sync_region_chips(cur_key)
                 seed_channels = self._builtin_channels_for_source(cur_key) or FEATURED_LIVE_CHANNELS
@@ -3586,11 +3795,11 @@ class LiveHubPage(QWidget):
                 _append_channels(ready_global.search(raw_kw, limit=600))
             else:
                 warm_global_famelack_search_index_async()
-                _append_channels(search_famelack_channels(raw_kw, limit=600))
+                _append_channels(_lazy_attr("search_famelack_channels")(raw_kw, limit=600))
         except (OSError, ValueError, TypeError, LiveCatalogError) as exc:
             _LOG.debug("global famelack indexed search failed, falling back: %s", exc)
             try:
-                _append_channels(search_famelack_channels(raw_kw, limit=600))
+                _append_channels(_lazy_attr("search_famelack_channels")(raw_kw, limit=600))
             except (OSError, ValueError, TypeError, LiveCatalogError) as fallback_exc:
                 _LOG.debug("fallback famelack search failed: %s", fallback_exc)
 
@@ -3609,7 +3818,8 @@ class LiveHubPage(QWidget):
         self._sync_region_chips("")
         self._switch_side_tab(0)
         url = self.import_edit.text().strip()
-        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        name_edit = self.__dict__.get("import_name_edit")
+        name = name_edit.text().strip() if _qt_valid(name_edit) else ""
         self._start_load(url, name or "自定义 M3U", save_custom=True)
 
     def choose_local_playlist(self) -> None:
@@ -3628,7 +3838,8 @@ class LiveHubPage(QWidget):
         self._seed_load_timer.stop()
         self._sync_region_chips("")
         self._switch_side_tab(0)
-        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        name_edit = self.__dict__.get("import_name_edit")
+        name = name_edit.text().strip() if _qt_valid(name_edit) else ""
         provider = name or path.stem or "本地直播源"
         self._set_catalog_loading(True, f"正在解析本地源「{path.name}」…")
         try:
@@ -3650,7 +3861,8 @@ class LiveHubPage(QWidget):
         self._seed_load_timer.stop()
         self._sync_region_chips("")
         self._switch_side_tab(0)
-        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        name_edit = self.__dict__.get("import_name_edit")
+        name = name_edit.text().strip() if _qt_valid(name_edit) else ""
         provider = name or path.stem or "本地直播源"
         self._cancel_load()
         generation = self._load_generation
@@ -3862,12 +4074,13 @@ class LiveHubPage(QWidget):
     def _channel_matches_category(self, item: LiveChannel, category: str) -> bool:
         if not category:
             return True
-        if self._catalog_mode in FAMELACK_MODE_MAP or item.key.startswith("fl-"):
+        is_fl = _is_famelack_mode(self._catalog_mode)
+        if is_fl or item.key.startswith("fl-"):
             if item.category == category:
                 return True
             if item.group and category in item.group.split(";"):
                 return True
-            if self._catalog_mode not in FAMELACK_MODE_MAP:
+            if not is_fl:
                 return _normalize_category(item.category, item.name) == category
             return False
         return _normalize_category(item.category, item.name) == category
@@ -3875,15 +4088,16 @@ class LiveHubPage(QWidget):
     def _repopulate_filter_combos(self, values, *, reset_selection: bool = False) -> None:
         previous_country = "" if reset_selection else self.country_combo.currentData()
         previous_category = "" if reset_selection else self.category_combo.currentData()
-        if self._catalog_mode in FAMELACK_MODE_MAP:
+        if _is_famelack_mode(self._catalog_mode):
             country_counts = Counter(item.country for item in values if item.country)
-            priority_idx = {c: i for i, c in enumerate(PRIORITY_COUNTRY_ORDER)}
+            priority_idx = {c: i for i, c in enumerate(_lazy_attr("PRIORITY_COUNTRY_ORDER"))}
             countries = sorted(
                 country_counts,
                 key=lambda c: (0 if c in priority_idx else 1, priority_idx.get(c, 999), -country_counts[c], c),
             )
             mode_cat_order = {
-                spec.label: idx for idx, spec in enumerate(FAMELACK_CATEGORIES.get(self._catalog_mode, ()))
+                spec.label: idx
+                for idx, spec in enumerate(_lazy_attr("FAMELACK_CATEGORIES").get(self._catalog_mode, ()))
             }
             seen_cats: set[str] = set()
             for item in values:
@@ -3923,7 +4137,7 @@ class LiveHubPage(QWidget):
         self._index_workers.clear()
 
     def _rebuild_search_index(self, values: Sequence[LiveChannel]) -> ChannelSearchIndex:
-        is_fl_mode = self._catalog_mode in FAMELACK_MODE_MAP
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
         cached = _lookup_cached_search_index(values, is_fl_mode)
         if cached is not None:
             self._search_index = cached
@@ -3942,7 +4156,7 @@ class LiveHubPage(QWidget):
 
     def _start_search_index_build(self, values: Sequence[LiveChannel]) -> ChannelSearchIndex | None:
         """Build search index synchronously for tiny lists (<500) and asynchronously off the UI thread for large catalogs."""
-        is_fl_mode = self._catalog_mode in FAMELACK_MODE_MAP
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
         n = len(values)
         if n < 500:
             self._cancel_index_build()
@@ -4003,12 +4217,11 @@ class LiveHubPage(QWidget):
 
     def _ready_search_index(self) -> ChannelSearchIndex | None:
         idx = self._search_index
-        if idx is not None and len(idx) == len(self._channels) and idx.is_famelack_mode == (
-            self._catalog_mode in FAMELACK_MODE_MAP
-        ):
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
+        if idx is not None and len(idx) == len(self._channels) and idx.is_famelack_mode == is_fl_mode:
             if not self._channels or idx.channels[0] is self._channels[0]:
                 return idx
-        cached = _lookup_cached_search_index(self._channels, self._catalog_mode in FAMELACK_MODE_MAP)
+        cached = _lookup_cached_search_index(self._channels, is_fl_mode)
         if cached is not None:
             self._search_index = cached
             self._search_index_warming = False
@@ -4038,7 +4251,7 @@ class LiveHubPage(QWidget):
         qf = str(keyword or "").strip().casefold()
         qc = _SEARCH_COMPACT_RE.sub("", qf) if qf else ""
         tokens = tuple(t for t in qf.split() if t) if (" " in qf) else ()
-        is_fl_mode = self._catalog_mode in FAMELACK_MODE_MAP
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
         out: list[int] = []
         for idx, ch in enumerate(channels):
             if allowed_keys is not None and ch.key not in allowed_keys:
@@ -4080,7 +4293,7 @@ class LiveHubPage(QWidget):
             self._set_catalog_loading(False)
         values = tuple(channels)
         self._channels = list(values)
-        is_fl_mode = self._catalog_mode in FAMELACK_MODE_MAP
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
         if len(values) < 500:
             self._start_search_index_build(values)
         else:
@@ -4161,9 +4374,9 @@ class LiveHubPage(QWidget):
         self._apply_filters(preserve_scroll=True, preserve_order=True)
 
     def _on_logo_ready(self, logo_url: str) -> None:
-        if self._closed or not logo_url:
+        if self._closed or not logo_url or self._epg_service is None:
             return
-        logos = getattr(self.epg_service, "logos", None)
+        logos = getattr(self._epg_service, "logos", None)
         if logos is None:
             return
         getter = getattr(logos, "get_mem_bytes", logos.get_cached_bytes)
@@ -4492,20 +4705,27 @@ class LiveHubPage(QWidget):
                     selected_key = anchor_k
 
         proxy_url = self._live_proxy_url() if self._auto_probe else None
-        is_large_famelack = self._catalog_mode in FAMELACK_MODE_MAP and len(self._visible_channels) > 200
+        is_fl_mode = _is_famelack_mode(self._catalog_mode)
+        is_large_famelack = is_fl_mode and len(self._visible_channels) > 200
         active_fl_cat_lbl = (
-            FAMELACK_CATEGORY_LABEL_MAP.get((self._catalog_mode, self._famelack_category_slug), "")
-            if self._catalog_mode in FAMELACK_MODE_MAP and self._famelack_category_slug != "all"
+            _lazy_attr("FAMELACK_CATEGORY_LABEL_MAP").get((self._catalog_mode, self._famelack_category_slug), "")
+            if is_fl_mode and self._famelack_category_slug != "all"
             else ""
         )
         group_counts = search_idx.non_fl_group_counts if search_idx is not None else {}
-        logos = getattr(self.epg_service, "logos", None)
-        logo_getter = (
-            getattr(logos, "get_mem_bytes", logos.get_cached_bytes)
-            if logos is not None
-            else (lambda _u: None)
-        )
+        logo_state: list[Any] = []
         allow_logo_prefetch = self._epg_auto_refresh_allowed()
+
+        def _get_logos_and_getter():
+            if not logo_state:
+                logos_obj = getattr(self.epg_service, "logos", None)
+                getter_fn = (
+                    getattr(logos_obj, "get_mem_bytes", logos_obj.get_cached_bytes)
+                    if logos_obj is not None
+                    else (lambda _u: None)
+                )
+                logo_state.append((logos_obj, getter_fn))
+            return logo_state[0]
 
         def _build_virtual_row(idx: int, channel: LiveChannel) -> VirtualChannelRow:
             is_yt = channel.source_type == "youtube_live"
@@ -4531,6 +4751,7 @@ class LiveHubPage(QWidget):
                 logo_bytes = None
             else:
                 snap = self._get_epg_snapshot(channel, now_ts=now_ts)
+                logos, logo_getter = _get_logos_and_getter()
                 epg_now = snap.now_playing.title if snap.now_playing is not None else ""
                 epg_progress = snap.now_playing.progress_at(now_ts) if snap.now_playing is not None else -1.0
                 epg_start_ts = snap.now_playing.start_ts if snap.now_playing is not None else 0.0
@@ -5027,7 +5248,7 @@ class LiveHubPage(QWidget):
         if raw and _HTTP_OR_NET_ERROR_RE.search(raw):
             return True
         if raw:
-            status, _reason = classify_live_failure(error=raw)
+            status, _reason = _lazy_attr("classify_live_failure")(error=raw)
             if status in {
                 LiveHealthStatus.RESTRICTED,
                 LiveHealthStatus.AUTH_REQUIRED,
@@ -5333,7 +5554,7 @@ class LiveHubPage(QWidget):
     def play_channel(self, channel: LiveChannel, *, use_cache: bool = True) -> None:
         self._cancel_probe()
         self._cancel_yt_resolve()
-        if channel.source_type == "youtube_live" or is_youtube_live_url(channel.url):
+        if channel.source_type == "youtube_live" or _is_youtube_url(channel.url):
             self._play_youtube_live_channel(channel, use_cache=use_cache)
             return
         self._play_channel(channel, reset_auto=True)
@@ -5387,7 +5608,7 @@ class LiveHubPage(QWidget):
         target_url = channel.url
 
         def _fn(stop):
-            return resolve_youtube_live_hls(
+            return _lazy_attr("resolve_youtube_live_hls")(
                 target_url,
                 proxy=proxy_url,
                 timeout_sec=10.0,
@@ -5399,9 +5620,11 @@ class LiveHubPage(QWidget):
         self._yt_resolve_workers.append(worker)
 
         def _done(res, error, current=worker) -> None:
+            release(current)
+            if not _qt_valid(self):
+                return
             if current in self._yt_resolve_workers:
                 self._yt_resolve_workers.remove(current)
-            release(current)
             if self._closed or seq != self._play_request_seq:
                 return
             self._is_resolving_youtube = False
@@ -5430,7 +5653,7 @@ class LiveHubPage(QWidget):
             self._set_status(f"「{channel.name}」解析失败：{self._failure_message}，可点击重试或检查网络代理。")
             self._update_stage_panel()
 
-        worker.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         worker.start()
 
     @staticmethod
@@ -5916,7 +6139,7 @@ class LiveHubPage(QWidget):
         src_type = str(migrated.get("source_type") or "").strip().lower()
         url = str(migrated.get("url") or "").strip()
         if src_type not in {"hls", "stream", "youtube_live"}:
-            if is_youtube_live_url(url):
+            if _is_youtube_url(url):
                 migrated["source_type"] = "youtube_live"
                 return migrated, True
             return None, True
@@ -5924,6 +6147,7 @@ class LiveHubPage(QWidget):
 
     def _hydrate_last_watched_from_prefs(self, prefs: dict | None = None) -> None:
         data = prefs if isinstance(prefs, dict) else self._load_prefs()
+        self._last_watched_hydrated = True
         raw = data.get("last_watched_channel")
         migrated, changed = self._migrate_legacy_channel_snapshot(raw)
         if changed:
@@ -5981,8 +6205,8 @@ class LiveHubPage(QWidget):
 
     def last_watched_channel_snapshot(self) -> dict | None:
         """Return a copy of the most recently confirmed watched channel snapshot (for cross-workspace resume)."""
-        if self._last_watched_snapshot is None:
-            self._hydrate_last_watched_from_prefs()
+        if self._last_watched_snapshot is None and not self._last_watched_hydrated:
+            self._hydrate_last_watched_from_prefs(self._cached_init_prefs)
         return dict(self._last_watched_snapshot) if self._last_watched_snapshot is not None else None
 
     def last_watched_channel(self) -> LiveChannel | None:
@@ -6114,7 +6338,7 @@ class LiveHubPage(QWidget):
             self._set_status(f"播放失败：{self._safe_text(message)}。")
             return
         raw_message = str(message or "").strip()
-        status, reason = classify_live_failure(error=raw_message)
+        status, reason = _lazy_attr("classify_live_failure")(error=raw_message)
         if reason == "频道连接失败" and raw_message in {"播放器无法启动", "直播流已结束", "当前频道地址不受支持", "主源连接超时"}:
             clean_msg = raw_message
         else:
@@ -6641,23 +6865,49 @@ class LiveHubPage(QWidget):
         super().wheelEvent(event)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if event is None or self._closed:
-            return super().eventFilter(watched, event)
+        if event is None:
+            return False
         etype = event.type()
+        if etype not in _HANDLED_LIVE_FILTER_EVENTS:
+            return False
+        if self._closed or not _qt_valid(self):
+            return False
         if watched is self._watched_window:
             if etype == QEvent.Type.WindowStateChange:
                 self._sync_epg_tick_timer_visibility()
-            return super().eventFilter(watched, event)
+            return False
 
-        fs_drawer = self.__dict__.get("_fs_drawer")
-        fs_search = self.__dict__.get("_fs_search_edit")
-        fs_list = self.__dict__.get("_fs_channel_list")
-        keypad_osd = self.__dict__.get("_keypad_osd")
-        stage_osd = self.__dict__.get("_stage_osd")
-        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+        d = self.__dict__
+        fs_drawer = d.get("_fs_drawer")
+        fs_search = d.get("_fs_search_edit")
+        fs_list = d.get("_fs_channel_list")
+        keypad_osd = d.get("_keypad_osd")
+        stage_osd = d.get("_stage_osd")
+        fs_epg_bar = d.get("_fs_epg_bar")
         player = self._player
-        player_vw = getattr(player, "_video_widget", None) if _qt_valid(player) else None
         player_top_bar = getattr(player, "_top_bar", None) if _qt_valid(player) else None
+
+        if watched is player_top_bar and etype in (QEvent.Show, QEvent.Hide, QEvent.Resize, QEvent.Move):
+            self._sync_fs_epg_bar_visibility()
+
+        stage_w = d.get("stage")
+        if watched is stage_w:
+            if etype in (QEvent.Resize, QEvent.Move):
+                if _qt_valid(fs_drawer) and fs_drawer.isVisible():
+                    self._place_fs_drawer()
+                if _qt_valid(keypad_osd) and keypad_osd.isVisible():
+                    self._place_keypad_osd()
+                if _qt_valid(stage_osd) and stage_osd.isVisible():
+                    self._place_stage_osd()
+                if _qt_valid(fs_epg_bar) and fs_epg_bar.isVisible():
+                    self._place_fs_epg_bar()
+            elif etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
+                return True
+
+        if etype not in (QEvent.Wheel, QEvent.ShortcutOverride, QEvent.KeyPress):
+            return False
+
+        player_vw = getattr(player, "_video_widget", None) if _qt_valid(player) else None
         player_stage_widgets = tuple(
             w
             for w in (
@@ -6674,36 +6924,20 @@ class LiveHubPage(QWidget):
         local_stage_widgets = tuple(
             w
             for w in (
-                getattr(self, "stage", None),
-                getattr(self, "placeholder", None),
-                getattr(self, "_audio_only_card", None),
-                getattr(self, "stage_ctrl_bar", None),
-                getattr(self, "stage_play_btn", None),
-                getattr(self, "stage_mute_btn", None),
-                getattr(self, "stage_vol_slider", None),
-                getattr(self, "stage_recall_btn", None),
-                getattr(self, "stage_route_btn", None),
-                getattr(self, "stage_pip_btn", None),
-                getattr(self, "stage_fs_btn", None),
+                stage_w,
+                d.get("placeholder"),
+                d.get("_audio_only_card"),
+                d.get("stage_ctrl_bar"),
+                d.get("stage_play_btn"),
+                d.get("stage_mute_btn"),
+                d.get("stage_vol_slider"),
+                d.get("stage_recall_btn"),
+                d.get("stage_route_btn"),
+                d.get("stage_pip_btn"),
+                d.get("stage_fs_btn"),
             )
             if _qt_valid(w)
         )
-
-        if watched is player_top_bar and etype in (QEvent.Show, QEvent.Hide, QEvent.Resize, QEvent.Move):
-            self._sync_fs_epg_bar_visibility()
-
-        if watched is getattr(self, "stage", None):
-            if etype in (QEvent.Resize, QEvent.Move):
-                if _qt_valid(fs_drawer) and fs_drawer.isVisible():
-                    self._place_fs_drawer()
-                if _qt_valid(keypad_osd) and keypad_osd.isVisible():
-                    self._place_keypad_osd()
-                if _qt_valid(stage_osd) and stage_osd.isVisible():
-                    self._place_stage_osd()
-                if _qt_valid(fs_epg_bar) and fs_epg_bar.isVisible():
-                    self._place_fs_epg_bar()
-            elif etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
-                return True
 
         if watched in player_stage_widgets or watched in local_stage_widgets:
             if etype == QEvent.Wheel and self._handle_ctrl_wheel_event(event):
@@ -6755,10 +6989,10 @@ class LiveHubPage(QWidget):
                         return True
                 if watched is not fs_search and self._handle_keypad_key(event):
                     return True
-        elif watched is getattr(self, "channel_list", None) and etype == QEvent.KeyPress:
+        elif watched is d.get("channel_list") and etype == QEvent.KeyPress:
             if self._handle_keypad_key(event):
                 return True
-        return super().eventFilter(watched, event)
+        return False
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if self._handle_keypad_key(event):
@@ -7446,7 +7680,7 @@ class LiveHubPage(QWidget):
         if self._current_channel is None:
             return
         orig = self._resolved_source_originals.get(self._current_channel.key, self._current_channel)
-        if orig.source_type == "youtube_live" or is_youtube_live_url(orig.url):
+        if orig.source_type == "youtube_live" or _is_youtube_url(orig.url):
             self.play_channel(orig, use_cache=False)
         else:
             self.play_channel(orig)
@@ -7477,7 +7711,7 @@ class LiveHubPage(QWidget):
             0 if _PRIORITY_CHANNEL_RE.search(item.name or "") else 1,
             item.name.casefold(),
         ))
-        limit = MAX_PROBE_CHANNELS if force else AUTO_PROBE_CHANNELS
+        limit = _lazy_attr("MAX_PROBE_CHANNELS") if force else AUTO_PROBE_CHANNELS
         selected = ordered[:limit]
         self._probe_total = len(selected)
         generation = self._probe_generation
@@ -7492,7 +7726,7 @@ class LiveHubPage(QWidget):
                 pending.append(result)
 
         worker = FnWorker(
-            lambda stop: probe_channels(
+            lambda stop: _lazy_attr("probe_channels")(
                 selected, concurrency=PROBE_CONCURRENCY, timeout=PROBE_TIMEOUT_SEC,
                 cancel=stop, on_result=on_result, proxy=self._live_proxy_url(),
             ),
@@ -7566,6 +7800,7 @@ class LiveHubPage(QWidget):
             or not self.isVisible()
             or self._page_hidden
             or self._closed
+            or self._is_window_minimized()
             or self._probe_workers
             or not self._channels
         ):
@@ -7581,7 +7816,7 @@ class LiveHubPage(QWidget):
         selected = candidates[:BG_HEALTH_BATCH]
         generation = self._probe_generation
         worker = FnWorker(
-            lambda stop: probe_channels(
+            lambda stop: _lazy_attr("probe_channels")(
                 selected, concurrency=4, timeout=2.5, cancel=stop,
                 proxy=self._live_proxy_url(),
             ),
@@ -7672,7 +7907,7 @@ class LiveHubPage(QWidget):
                 pending.append(result)
 
         worker = FnWorker(
-            lambda stop: probe_channels(
+            lambda stop: _lazy_attr("probe_channels")(
                 targets,
                 concurrency=min(PROBE_CONCURRENCY, len(targets)),
                 timeout=PROBE_TIMEOUT_SEC,
@@ -8104,10 +8339,22 @@ class LiveHubPage(QWidget):
 
     def _get_epg_snapshot(self, channel: LiveChannel, *, now_ts: float | None = None):
         ts = self._now() if now_ts is None else float(now_ts)
+        svc = self.epg_service
+        get_snap = getattr(svc, "get_snapshot", None)
+        if not callable(get_snap):
+            return SimpleNamespace(
+                now_playing=None,
+                next_playing=None,
+                logo_url=str(getattr(channel, "logo", "") or ""),
+                matched_id="",
+                has_schedule=False,
+                now_detail_text=NO_EPG_TEXT,
+                next_detail_text="暂无后续节目",
+            )
         try:
-            return self.epg_service.get_snapshot(channel, now_ts=ts)
+            return get_snap(channel, now_ts=ts)
         except TypeError:
-            return self.epg_service.get_snapshot(channel)
+            return get_snap(channel)
 
     @staticmethod
     def _format_epg_remaining(remaining_sec: float) -> str:
@@ -8601,6 +8848,10 @@ class LiveHubPage(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._page_hidden = True
+        self._bg_health_paused_for_minimize = False
+        if self._closed:
+            super().hideEvent(event)
+            return
         if self._seed_load_timer.isActive() and not self._channels:
             self._seed_loaded = False
         if self._epg_refresh_timer.isActive():
@@ -8629,6 +8880,7 @@ class LiveHubPage(QWidget):
             return
         self._closed = True
         self._page_hidden = True
+        self._bg_health_paused_for_minimize = False
         self._epg_refresh_pending_on_show = False
         self._resume_watchdog_on_show = False
         self._unhook_player_media_state()
@@ -8676,10 +8928,14 @@ class LiveHubPage(QWidget):
                     close_hs()
                 except (OSError, RuntimeError, ValueError) as exc:
                     _LOG.debug("health_store close on shutdown failed: %s", exc)
-        try:
-            self.epg_service.shutdown()
-        except (RuntimeError, OSError) as exc:
-            _LOG.debug("epg_service shutdown failed: %s", exc)
+        epg_svc = self._epg_service
+        if epg_svc is not None:
+            shutdown_epg = getattr(epg_svc, "shutdown", None)
+            if callable(shutdown_epg):
+                try:
+                    shutdown_epg()
+                except (RuntimeError, OSError) as exc:
+                    _LOG.debug("epg_service shutdown failed: %s", exc)
         if _qt_valid(self._player):
             shutdown = getattr(self._player, "shutdown", None)
             if callable(shutdown):

@@ -23,7 +23,7 @@ from typing import Any, NamedTuple
 import xml.etree.ElementTree as ET
 import zlib
 
-from . import live_catalog
+from . import durable, live_catalog
 
 _LOG = logging.getLogger(__name__)
 
@@ -1159,6 +1159,7 @@ class LiveLogoStore:
         self._mem: OrderedDict[str, bytes] = OrderedDict()
         self._failed: OrderedDict[str, float] = OrderedDict()
         self._inflight: set[str] = set()
+        self._closed = False
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-live-logo")
 
     def _get_session(self, proxy: str | None = None):
@@ -1167,7 +1168,10 @@ class LiveLogoStore:
         from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
 
         proxy_key = str(proxy or "").strip()
+        evicted: list[Any] = []
         with self._session_lock:
+            if self._closed:
+                raise RuntimeError("LiveLogoStore is closed")
             if not proxy_key:
                 if self._direct_session is None:
                     sess = _PublicSession()
@@ -1192,11 +1196,13 @@ class LiveLogoStore:
             self._proxied_sessions.move_to_end(proxy_key)
             while len(self._proxied_sessions) > 4:
                 _old_key, old_sess = self._proxied_sessions.popitem(last=False)
-                try:
-                    old_sess.close()
-                except Exception:
-                    pass
-            return sess
+                evicted.append(old_sess)
+        for old_sess in evicted:
+            try:
+                old_sess.close()
+            except Exception:
+                pass
+        return sess
 
     def _record_failed_locked(self, url: str, *, ttl_sec: float = 1800.0) -> None:
         now_f = time.monotonic()
@@ -1270,7 +1276,7 @@ class LiveLogoStore:
                     tmp_path = Path(fh.name)
                     fh.write(data)
                     fh.flush()
-                os.replace(tmp_path, fp)
+                durable._replace(tmp_path, fp, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
                 tmp_path = None
                 self._disk_writes += 1
                 # Throttle O(N) disk eviction to every 16 writes and ignore files unlinked concurrently.
@@ -1298,6 +1304,8 @@ class LiveLogoStore:
                         pass
 
     def prefetch(self, url: str, *, proxy: str | None = None, on_ready=None) -> None:
+        if self._closed:
+            return
         clean = _safe_public_logo(url)
         if not clean:
             return
@@ -1305,7 +1313,7 @@ class LiveLogoStore:
             return
         now = time.monotonic()
         with self._lock:
-            if clean in self._inflight:
+            if self._closed or clean in self._inflight:
                 return
             fail_until = self._failed.get(clean, 0.0)
             if fail_until:
@@ -1317,16 +1325,21 @@ class LiveLogoStore:
         def _job() -> None:
             from .cinema_proxy import _EGRESS_DEADLINE
 
+            if self._closed:
+                with self._lock:
+                    self._inflight.discard(clean)
+                return
+
             # Check disk cache off the GUI thread before opening any HTTP connection.
             fp = self.cache_dir / self._disk_name(clean)
             try:
                 if fp.is_file() and fp.stat().st_size <= MAX_LOGO_BYTES:
                     disk_data = fp.read_bytes()
-                    if disk_data:
+                    if disk_data and not self._closed:
                         self._put_mem(clean, disk_data)
                         with self._lock:
                             self._inflight.discard(clean)
-                        if callable(on_ready):
+                        if callable(on_ready) and not self._closed:
                             try:
                                 on_ready(clean)
                             except Exception:
@@ -1334,6 +1347,11 @@ class LiveLogoStore:
                         return
             except OSError:
                 pass
+
+            if self._closed:
+                with self._lock:
+                    self._inflight.discard(clean)
+                return
 
             data = b""
             try:
@@ -1350,6 +1368,9 @@ class LiveLogoStore:
                     if resp.status_code == 200:
                         buf = bytearray()
                         for ch in resp.iter_content(chunk_size=16384):
+                            if self._closed:
+                                buf.clear()
+                                break
                             if ch:
                                 buf.extend(ch)
                                 if len(buf) > MAX_LOGO_BYTES:
@@ -1364,12 +1385,12 @@ class LiveLogoStore:
                 _EGRESS_DEADLINE.value = None
                 with self._lock:
                     self._inflight.discard(clean)
-                    if not data:
+                    if not data and not self._closed:
                         self._record_failed_locked(clean)
-            if data:
+            if data and not self._closed:
                 self._put_mem(clean, data)
                 self._put_disk(clean, data)
-                if callable(on_ready):
+                if callable(on_ready) and not self._closed:
                     try:
                         on_ready(clean)
                     except Exception:
@@ -1382,11 +1403,13 @@ class LiveLogoStore:
                 self._inflight.discard(clean)
 
     def shutdown(self) -> None:
+        self._closed = True
         try:
             self._pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         with self._session_lock:
+            self._closed = True
             sessions = []
             if self._direct_session is not None:
                 sessions.append(self._direct_session)
@@ -1766,7 +1789,12 @@ class LiveEpgService:
                     os.fsync(fh.fileno())
                 except OSError:
                     pass
-            os.replace(tmp_path, self.cache_path)
+            durable._replace(
+                tmp_path,
+                self.cache_path,
+                durable.BACKGROUND_RETRIES,
+                durable.BACKGROUND_MAX_WAIT,
+            )
             tmp_path = None
             with self._lock:
                 self.last_cache_error = ""
@@ -1850,6 +1878,8 @@ class LiveEpgService:
         proxy_key = str(proxy or "").strip()
         evicted: list[Any] = []
         with self._session_lock:
+            if self._closed:
+                raise RuntimeError("LiveEpgService is closed")
             if not proxy_key:
                 if self._direct_session is None:
                     sess = _PublicSession()
